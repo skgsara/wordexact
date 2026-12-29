@@ -106,6 +106,7 @@ Command: `python3 scripts/diff_phase5_m2.py --wp-cli-only` (wired into [`.github
   - `ps_sha256`: `db66bf38e09cdc75e3976c030d98f404763715ccbd606fca30e8341eab6de5dc`
   - `pdf_sha256`: `054aa1e62d666126b13c3eb990b70578e964a57d789e39849f1afb9009d23a8b`
 - **Ghostscript PS ↔ PDF parity:** `gs_pages = 2`, `gs_ps_dark_px = gs_pdf_dark_px = 25556`, **`gs_ps_pdf_diff_px = [0, 0]`**.
+- **Cross-OS CI parity:** Verified green on GitHub Actions run [`52629595633`](https://github.com/skgsara/wordexact/actions/runs/52629595633) (`54a2417`): **46/46 `[MATCH]`** bit-for-bit across `ubuntu-latest` and `windows-latest` (5 Phase 3 `wp-gui` canvas digests + 29 Phase 4 scenario artifact digests + 6 Phase 5 Milestone 1 digests + 6 Phase 5 Milestone 2 digests).
 
 ### 4.3 Live WP 8.1 Cross-Open Check
 Opening `tests/fixtures/phase5_m2_tables_cols_styles.wpd` in live `xwp` under Docker `--tmpfs` + `Xvfb` (`python3 scripts/diff_phase5_m2.py --cross-open-check`):

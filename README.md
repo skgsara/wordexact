@@ -77,6 +77,14 @@ python3 scripts/test_phase3_gui_xvfb.py
 # 5. Run Phase 4 automated differential replay (live WP 8.1 vs wp-cli json, or offline CI mode)
 python3 scripts/diff_phase4_replay.py
 python3 scripts/diff_phase4_replay.py --wp-cli-only
+
+# 6. Run Phase 5 Milestone 1 (multi-page, headers/footers, page numbers) verification
+python3 scripts/diff_phase5_multipage.py
+python3 scripts/diff_phase5_multipage.py --wp-cli-only
+
+# 7. Run Phase 5 Milestone 2 (tables, columns, styles) verification
+python3 scripts/diff_phase5_m2.py
+python3 scripts/diff_phase5_m2.py --wp-cli-only
 ```
 
 See [reference/NOTES.md](reference/NOTES.md) for required runtime `.deb`s, the `overlayfs` + `libc5` `getcwd()` `--tmpfs` workaround, and Ghidra 12.1.4 headless analysis commands.
@@ -90,7 +98,10 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
 - **Phase 2 — Font Metrics & Pixel-Exact Canvas (`wp-render`):** Complete (`docs/re/04-font-metrics-layout.md`; 100% line-wrap parity across `phase2_gate.wpd`, `minimal_hello.wpd`, and `margins_and_attrs.wpd`, 1px-tolerant ink F1 `0.909–0.980`, `<= 1.16 px` baseline delta; later improved on `phase2_gate.wpd` to `f1_1px = 0.9331` / `max_dxR = 3 px` in Phase 4).
 - **Phase 3 — Hybrid FLTK Desktop Shell (`wp-gui`):** Complete for Linux & Windows (`docs/re/05-hybrid-gui-shell.md`; `0` differing pixels on `850x568` `fl_draw_image()` blit parity in `Xvfb`, and bit-for-bit Linux ↔ Windows CI parity across all 5 cases in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)). macOS CI is opt-in via `workflow_dispatch` (`include_macos=true`) pending GitHub's Dec 2026 hosted macOS runner outage.
 - **Phase 4 — Automated Differential Testing (`wp-cli`):** Complete (`docs/re/06-differential-testing.md`; 6/6 live WP 8.1 replay scenarios passing canonical `.wpd` byte parity, exact line-wrap parity, `f1_1px = 0.9570–0.9908`, `0`-px Ghostscript PS↔PDF parity, live `--cross-open-check`, and bit-for-bit Linux ↔ Windows CI parity on run [`52605589642`](https://github.com/skgsara/wordexact/actions/runs/52605589642) — 34/34 `[MATCH]`).
-- **Phase 5 — Feature Parity Expansion (Iterative):** Next (multi-page pagination, headers/footers, tables/columns/styles, Type 1-embedded PS/PDF export matching WP 8.1 print output, macros/dialogs).
+- **Phase 5 — Feature Parity Expansion (Iterative):**
+  - **Milestone 1 (multi-page pagination, headers/footers, page numbering):** Complete (`docs/re/07-multipage-headers-pagenum.md`, CI run [`52618653850`](https://github.com/skgsara/wordexact/actions/runs/52618653850) — 40/40 `[MATCH]`).
+  - **Milestone 2 (tables, columns, and styles):** Complete (`docs/re/08-tables-columns-styles.md`, CI run [`52629595633`](https://github.com/skgsara/wordexact/actions/runs/52629595633) — 46/46 `[MATCH]`).
+  - **Next:** Milestone 3 (PostScript / PDF export engine matching WP 8.1's exact page layout), followed by macros & remaining preference dialogs.
 
 ## Hard Clean-Room Rules
 
