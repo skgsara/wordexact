@@ -143,3 +143,16 @@ python3 scripts/diff_phase5_multipage.py --cross-open-check
 ```
 
 Note: omit `--font-dir` for local live-probe runs so `wp-cli` uses `PageRenderer::new()`'s built-in Corel Type 1 directories (`reference/wp81/usr/X11R6/lib/X11/fonts/Type1` and `reference/wp81/usr/lib/wp8/shlib10`), not `shlib10/fonts/` (which holds only X11 `.bdf`/`.pcf` bitmap fonts). All probe captures, visual diffs, cross-open screenshots, exported `.ps`/`.pdf` files, and JSON summaries stay strictly under gitignored `reference/phase5_probes/` and `reference/phase5_diff/`. See `docs/re/07-multipage-headers-pagenum.md` for binary format notes, WPU/pixel formulas, WP 8.1 quirks, and verified Gate results.
+
+## 9. Phase 5 Milestone 2 Tables, Columns & Styles Verification Harness (Local Only)
+
+Reproduce the Phase 5 Milestone 2 verification suite (`tests/fixtures/phase5_m2_tables_cols_styles.wpd` offline check, 7 Stage 1 live WP 8.1 probes + 6 visual ink/gridline checks, and live WP 8.1 `--cross-open-check` under Docker `--tmpfs` + `Xvfb`):
+
+```bash
+cargo build -p wp-cli -p wp-gui
+python3 scripts/diff_phase5_m2.py --wp-cli-only
+python3 scripts/diff_phase5_m2.py
+python3 scripts/diff_phase5_m2.py --cross-open-check
+```
+
+Note: omit `--font-dir` for local live-probe runs so `wp-cli` resolves Corel Type 1 `Roman-WP`. In `1024x768` `Xvfb`, WP 8.1 opens `phase5_m2_tables_cols_styles.wpd` scrolled to the Page 1→2 split table; `--cross-open-check` captures `p2_top.png` first and drags the vertical scrollbar thumb at `x=871` to the top for `p1_top.png` and `p1_reveal.png`. All probe captures, visual diffs, cross-open screenshots, exported `.ps`/`.pdf` files, and JSON summaries stay strictly under gitignored `reference/phase5_m2_probes/` and `reference/phase5_m2_diff/`. See `docs/re/08-tables-columns-styles.md` for schemas, quirks (including the `0xDD 0x02` `tail = 0xFF` fix), and verified results.

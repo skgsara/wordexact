@@ -5,11 +5,36 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use wp_core::layout::FontStyle;
 use wp_core::{
-    export_pdf_document, export_postscript_document, sha256_hex, Attribute, Document,
+    export_pdf_document, export_postscript_document, sha256_hex, Attribute, ColumnType, Document,
     HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, Justification, PageNumberMethod,
-    PageNumberPosition, RawVariableFunction, Token, Wpu,
+    PageNumberPosition, RawVariableFunction, StyleKind, TableCellSpan, Token, Wpu,
 };
 use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
+
+fn default_span_one() -> u8 {
+    1
+}
+
+/// Optional cell merge descriptor accepted by `insert_table`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableSpanArg {
+    #[serde(default = "default_span_one")]
+    pub col_span: u8,
+    #[serde(default = "default_span_one")]
+    pub row_span: u8,
+    #[serde(default)]
+    pub covered_from_above: bool,
+}
+
+impl Default for TableSpanArg {
+    fn default() -> Self {
+        Self {
+            col_span: 1,
+            row_span: 1,
+            covered_from_above: false,
+        }
+    }
+}
 
 /// JSON command protocol accepted by `wp-cli json` (one JSON object per line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,6 +104,59 @@ pub enum Command {
     },
     InsertSuppress {
         mask: u8,
+    },
+    InsertTable {
+        cols: usize,
+        rows: usize,
+        #[serde(default)]
+        col_widths_wpu: Option<Vec<i32>>,
+        #[serde(default)]
+        cells: Vec<String>,
+        #[serde(default)]
+        cell_tokens: Option<Vec<Vec<serde_json::Value>>>,
+        #[serde(default)]
+        spans: Option<Vec<TableSpanArg>>,
+    },
+    InsertColumnsDefine {
+        col_type: String,
+        num_cols: u8,
+        #[serde(default)]
+        gutter_inches: Option<f64>,
+        #[serde(default)]
+        custom_widths_wpu: Option<Vec<i32>>,
+        #[serde(default)]
+        row_spacing: Option<f64>,
+    },
+    InsertColumnBreak,
+    InsertColumnsOff,
+    CreateStyle {
+        name: String,
+        kind: String,
+        #[serde(default)]
+        attrs: Vec<Attribute>,
+        #[serde(default)]
+        justification: Option<String>,
+        #[serde(default)]
+        center_on_margins: bool,
+    },
+    ApplyStyle {
+        #[serde(default)]
+        pid: Option<u16>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        heading_level: Option<u8>,
+        #[serde(default)]
+        start: Option<usize>,
+        #[serde(default)]
+        end: Option<usize>,
+    },
+    UpdateStyle {
+        pid: u16,
+        #[serde(default)]
+        attrs: Vec<Attribute>,
+        #[serde(default)]
+        justification: Option<String>,
     },
     MoveCursor {
         direction: String,
@@ -596,6 +674,8 @@ impl JsonSession {
                     "header_lines": pg.header_lines.iter().map(serialize_line).collect::<Vec<_>>(),
                     "footer_lines": pg.footer_lines.iter().map(serialize_line).collect::<Vec<_>>(),
                     "page_number_line": pg.page_number_line.as_ref().map(serialize_line),
+                    "table_rule_count": pg.table_rules.len(),
+                    "table_fill_count": pg.table_fills.len(),
                     "line_count": pg.lines.len(),
                     "lines": pg.lines.iter().map(serialize_line).collect::<Vec<_>>(),
                 })
@@ -628,6 +708,23 @@ impl JsonSession {
             .renderer
             .layout_document(&self.doc, self.config.enable_kerning);
         let current_page = dl.cursor.map(|c| c.displayed_page_number).unwrap_or(1);
+        let styles: Vec<serde_json::Value> = self
+            .doc
+            .styles()
+            .into_iter()
+            .map(|s| {
+                let kind = match s.kind {
+                    StyleKind::Open => "open",
+                    StyleKind::Character => "character",
+                    StyleKind::Paragraph => "paragraph",
+                };
+                serde_json::json!({
+                    "pid": s.pid,
+                    "name": s.name,
+                    "kind": kind,
+                })
+            })
+            .collect();
         serde_json::json!({
             "ok": true,
             "cursor": self.doc.cursor(),
@@ -638,7 +735,83 @@ impl JsonSession {
             "selection": sel,
             "active_attributes": self.doc.active_attributes(),
             "show_reveal_codes": self.config.show_reveal_codes,
+            "styles": styles,
         })
+    }
+
+    fn parse_col_type(col_type: &str) -> Result<ColumnType, Box<dyn std::error::Error>> {
+        match col_type.to_ascii_lowercase().as_str() {
+            "newspaper" => Ok(ColumnType::Newspaper),
+            "balanced" | "balanced_newspaper" => Ok(ColumnType::BalancedNewspaper),
+            "parallel" => Ok(ColumnType::Parallel),
+            "parallel_block_protect" | "parallel_protect" => Ok(ColumnType::ParallelBlockProtect),
+            other => Err(format!("unknown column type '{other}'").into()),
+        }
+    }
+
+    fn parse_style_kind(kind: &str) -> Result<StyleKind, Box<dyn std::error::Error>> {
+        match kind.to_ascii_lowercase().as_str() {
+            "open" => Ok(StyleKind::Open),
+            "character" | "char" => Ok(StyleKind::Character),
+            "paragraph" | "para" => Ok(StyleKind::Paragraph),
+            other => Err(format!("unknown style kind '{other}'").into()),
+        }
+    }
+
+    fn parse_cell_text(text: &str) -> Vec<Token> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("[Bold On]") {
+                out.push(Token::AttrOn(Attribute::Bold));
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("[Bold Off]") {
+                out.push(Token::AttrOff(Attribute::Bold));
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("[Italic On]") {
+                out.push(Token::AttrOn(Attribute::Italic));
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("[Italic Off]") {
+                out.push(Token::AttrOff(Attribute::Italic));
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("[Und On]") {
+                out.push(Token::AttrOn(Attribute::Underline));
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("[Und Off]") {
+                out.push(Token::AttrOff(Attribute::Underline));
+                rest = after;
+            } else {
+                let ch = rest.chars().next().unwrap();
+                match ch {
+                    '\n' => out.push(Token::HardReturn),
+                    '\t' => out.push(Token::Tab),
+                    other => out.push(Token::Char(other)),
+                }
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        out
+    }
+
+    fn parse_style_tokens(
+        attrs: &[Attribute],
+        justification: Option<&str>,
+        center_on_margins: bool,
+    ) -> Result<Vec<Token>, Box<dyn std::error::Error>> {
+        let mut on_tokens = Vec::new();
+        if let Some(jmode) = justification {
+            let j = Self::parse_justification(jmode)?;
+            on_tokens.push(Token::RawVariable(RawVariableFunction::justification(
+                j.to_wpd_code(),
+            )));
+        }
+        if center_on_margins {
+            on_tokens.push(Token::RawVariable(RawVariableFunction::center_on_margins()));
+        }
+        for &a in attrs {
+            on_tokens.push(Token::AttrOn(a));
+        }
+        Ok(on_tokens)
     }
 
     pub fn execute(&mut self, cmd: Command) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
@@ -956,6 +1129,188 @@ impl JsonSession {
                     "ok": true,
                     "mask": mask,
                     "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertTable {
+                cols,
+                rows,
+                col_widths_wpu,
+                cells,
+                cell_tokens,
+                spans,
+            } => {
+                self.delete_active_selection();
+                let parsed_cells: Vec<Vec<Token>> = if let Some(ct_list) = cell_tokens {
+                    let mut out = Vec::with_capacity(ct_list.len());
+                    for toks in ct_list {
+                        let mut row_toks = Vec::with_capacity(toks.len());
+                        for val in toks {
+                            if let Some(s) = val.as_str() {
+                                row_toks.extend(Self::parse_cell_text(s));
+                            } else {
+                                row_toks.push(serde_json::from_value::<Token>(val)?);
+                            }
+                        }
+                        out.push(row_toks);
+                    }
+                    out
+                } else {
+                    cells.iter().map(|s| Self::parse_cell_text(s)).collect()
+                };
+                let parsed_spans: Option<Vec<TableCellSpan>> = spans.map(|v| {
+                    v.into_iter()
+                        .map(|sp| TableCellSpan {
+                            col_span: sp.col_span.max(1),
+                            row_span: sp.row_span.max(1),
+                            covered_from_above: sp.covered_from_above,
+                        })
+                        .collect()
+                });
+                self.doc.insert_table(
+                    cols,
+                    rows,
+                    col_widths_wpu.as_deref(),
+                    &parsed_cells,
+                    parsed_spans.as_deref(),
+                );
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "cols": cols,
+                    "rows": rows,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertColumnsDefine {
+                col_type,
+                num_cols,
+                gutter_inches,
+                custom_widths_wpu,
+                row_spacing,
+            } => {
+                self.delete_active_selection();
+                let ct = Self::parse_col_type(&col_type)?;
+                let gutter_wpu = Wpu::from_inches(gutter_inches.unwrap_or(0.50).max(0.0)).0;
+                let row_fp16 = ((row_spacing.unwrap_or(1.0).max(0.0) * 65_536.0).round() as i64)
+                    .clamp(0, u32::MAX as i64) as u32;
+                self.doc.insert_columns_define(
+                    ct,
+                    num_cols,
+                    gutter_wpu,
+                    custom_widths_wpu.as_deref(),
+                    row_fp16,
+                );
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "col_type": col_type,
+                    "num_cols": num_cols,
+                    "gutter_wpu": gutter_wpu,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertColumnBreak => {
+                self.delete_active_selection();
+                self.doc.insert_column_break();
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertColumnsOff => {
+                self.delete_active_selection();
+                self.doc.insert_columns_off();
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::CreateStyle {
+                name,
+                kind,
+                attrs,
+                justification,
+                center_on_margins,
+            } => {
+                let sk = Self::parse_style_kind(&kind)?;
+                let on_tokens =
+                    Self::parse_style_tokens(&attrs, justification.as_deref(), center_on_margins)?;
+                let pid = self.doc.create_style(&name, sk, &on_tokens, &[]);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "pid": pid,
+                    "name": name,
+                    "kind": kind,
+                }))
+            }
+            Command::ApplyStyle {
+                pid,
+                name,
+                heading_level,
+                start,
+                end,
+            } => {
+                let target_pid = if let Some(p) = pid {
+                    p
+                } else if let Some(lvl) = heading_level {
+                    self.doc.ensure_builtin_heading_style(lvl)
+                } else if let Some(ref nm) = name {
+                    self.doc
+                        .styles()
+                        .into_iter()
+                        .find(|s| s.name == *nm)
+                        .map(|s| s.pid)
+                        .ok_or_else(|| format!("style '{nm}' not found"))?
+                } else {
+                    return Err("apply_style requires pid, name, or heading_level".into());
+                };
+                let (lo, hi) = match (start, end) {
+                    (Some(s), Some(e)) => (s, e),
+                    _ => self
+                        .normalized_selection()
+                        .unwrap_or((self.doc.cursor(), self.doc.cursor())),
+                };
+                let applied = self.doc.apply_style_to_range(target_pid, lo, hi);
+                if !applied {
+                    return Err(format!("failed to apply style pid {target_pid}").into());
+                }
+                self.selection_anchor = None;
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "pid": target_pid,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::UpdateStyle {
+                pid,
+                attrs,
+                justification,
+            } => {
+                let on_tokens =
+                    Self::parse_style_tokens(&attrs, justification.as_deref(), false)?;
+                let updated = self.doc.update_style(pid, &on_tokens, &[]);
+                if !updated {
+                    return Err(format!("style pid {pid} not found").into());
+                }
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "pid": pid,
                     "token_count": self.doc.tokens().len(),
                 }))
             }

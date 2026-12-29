@@ -279,14 +279,47 @@ jobs:
               f"pdf={p5_digests['pdf_sha256'][:12]}"
           )
 
+          # Phase 5 Milestone 2 offline verification (tables, columns, styles digests across OSes)
+          phase5_m2_dir = out_dir / "phase5_m2"
+          subprocess.run(
+              [
+                  sys.executable,
+                  "scripts/diff_phase5_m2.py",
+                  "--wp-cli-only",
+                  "--font-dir", font_dir,
+                  "--out-dir", str(phase5_m2_dir),
+              ],
+              check=True,
+          )
+          p5m2_summary = json.loads((phase5_m2_dir / "summary.json").read_text(encoding="utf-8"))
+          assert p5m2_summary.get("all_passed") is True, f"Phase 5 M2 offline verification failed: {p5m2_summary}"
+          p5m2_fix = p5m2_summary["fixture"]
+          p5m2_digests = {
+              "wpd_sha256": p5m2_fix["wpd_sha256"],
+              "page1_png_sha256": p5m2_fix["page1_png_sha256"],
+              "page2_png_sha256": p5m2_fix["page2_png_sha256"],
+              "reveal_png_sha256": p5m2_fix["reveal_png_sha256"],
+              "ps_sha256": p5m2_fix["ps_sha256"],
+              "pdf_sha256": p5m2_fix["pdf_sha256"],
+          }
+          print(
+              f"phase5_m2: wpd={p5m2_digests['wpd_sha256'][:12]} "
+              f"p1={p5m2_digests['page1_png_sha256'][:12]} "
+              f"p2={p5m2_digests['page2_png_sha256'][:12]} "
+              f"rev={p5m2_digests['reveal_png_sha256'][:12]} "
+              f"ps={p5m2_digests['ps_sha256'][:12]} "
+              f"pdf={p5m2_digests['pdf_sha256'][:12]}"
+          )
+
           report = {
               "os": matrix_os,
               "runner_os": runner_os,
               "cases": results,
               "phase4_scenarios": p4_digests,
               "phase5_multipage": p5_digests,
+              "phase5_m2": p5m2_digests,
           }
-          (out_dir / f"parity-{matrix_os}.json").write_text(json.dumps(report, indent=2) + "\n")
+          (out_dir / f"parity-{matrix_os}.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
           PY
 
       - name: Upload parity digest report
@@ -381,7 +414,29 @@ jobs:
                   if status != "MATCH":
                       failed = True
 
+          p5m2_fields = [
+              "wpd_sha256",
+              "page1_png_sha256",
+              "page2_png_sha256",
+              "reveal_png_sha256",
+              "ps_sha256",
+              "pdf_sha256",
+          ]
+          if any("phase5_m2" in reports[os_name] for os_name in expected_oses):
+              for field in p5m2_fields:
+                  vals = {
+                      os_name: reports[os_name].get("phase5_m2", {}).get(field)
+                      for os_name in expected_oses
+                  }
+                  unique = set(vals.values())
+                  status = "MATCH" if len(unique) == 1 and None not in unique else "MISMATCH"
+                  print(f"[{status}] phase5_m2.{field}:")
+                  for os_name, digest in vals.items():
+                      print(f"  {os_name:15s} {digest}")
+                  if status != "MATCH":
+                      failed = True
+
           if failed:
               sys.exit(1)
-          print(f"ALL CANVAS, PHASE 4 & PHASE 5 ARTIFACT PARITY CHECKS MATCH BIT-FOR-BIT ACROSS {', '.join(expected_oses)}!")
+          print(f"ALL CANVAS, PHASE 4 & PHASE 5 (M1+M2) ARTIFACT PARITY CHECKS MATCH BIT-FOR-BIT ACROSS {', '.join(expected_oses)}!")
           PY

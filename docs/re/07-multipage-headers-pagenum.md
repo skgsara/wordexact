@@ -106,6 +106,7 @@ Command: `python3 scripts/diff_phase5_multipage.py --wp-cli-only` (wired into [`
   - `ps_sha256`: `76d92b83c698ebc8313cf664f7c8ecbcefb2bc038b5df36e64f467f6607cce59` (10,091 B)
   - `pdf_sha256`: `b3d8b9fe8be126a3117052b999360190feee5e33828345c6a74bff5b1a2bc474` (15,214 B)
 - **Ghostscript 10.02.1 PS ↔ PDF parity:** `gs_pages = 3`, `gs_ps_dark_px = gs_pdf_dark_px = 10267`, `gs_ps_pdf_diff_px = [0, 0, 0]`.
+- **Cross-OS CI parity:** Verified green on GitHub Actions run [`52618653850`](https://github.com/skgsara/wordexact/actions/runs/52618653850) (`c4dd4ee`): **40/40 `[MATCH]`** bit-for-bit across `ubuntu-latest` and `windows-latest` (5 Phase 3 `wp-gui` canvas digests + 29 Phase 4 scenario artifact digests + 6 Phase 5 multi-page digests).
 
 ### 4.3 Live WP 8.1 Cross-Open Check
 Opening `tests/fixtures/phase5_multipage.wpd` in live `xwp` under Docker `--tmpfs` + `Xvfb` (`--cross-open-check`, WM-free `Ctrl+End` / `Up` / `Ctrl+Home` / `Alt+F3` navigation):

@@ -23,3 +23,6 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 
 ## Completed (Phase 5 — Milestone 1)
 - [07-multipage-headers-pagenum.md](07-multipage-headers-pagenum.md) — Multi-page pagination, headers/footers (`0xD6`/`0x08`), inline display numbers (`0xDA`), page numbering/suppression (`0xD1`/`0xD8`/`0xD9`/`0x62`), shared outer edge row between headers/footers and page numbers, WP 8.1 lazy total-pages quirk, `9 px` stacked inter-page gap, multi-page PS/PDF 1.4 export, and 7/7 live probe + 5/5 visual probe + cross-open verification.
+
+## Completed (Phase 5 — Milestone 2)
+- [08-tables-columns-styles.md](08-tables-columns-styles.md) — Tables (`0xD4 0x2A/2C/2B`, `0xD0 0x0A/0B/11`, `0x42`, merged-cell `0x85` spans), columns (`0xD2 0x02` Newspaper/Balanced/Parallel, `[SCol]` soft-space quirk), styles (`0x30`, `0xDD 0x00..=0x0B`, empirically verified `0xDD 0x02` `tail = 0xFF` fix), conditional PS `/TF` vs PDF `re f` `0`-px Ghostscript parity, 7/7 live + 6/6 visual probes (`f1_1px = 0.9038–0.9917`), live cross-open verification, and 49/49 filtered corpus layout+PDF stress test.

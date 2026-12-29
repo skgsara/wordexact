@@ -240,7 +240,14 @@ fn export_postscript_pages(pages: &[&PageLayout]) -> Vec<u8> {
     ps.push_str("/SF { findfont exch scalefont setfont } bind def\n");
     ps.push_str("/T { moveto show } bind def\n");
     ps.push_str("/TO { moveto false charpath 0.30 setlinewidth stroke } bind def\n");
+    let has_tables = pages
+        .iter()
+        .any(|p| !p.table_fills.is_empty() || !p.table_rules.is_empty());
     ps.push_str("/RF { rectfill } bind def\n");
+    if has_tables {
+        // Match PDF `re f` closed-path fill rasterization on 0.72 pt (1 px) table rules in Ghostscript.
+        ps.push_str("/TF { 4 2 roll moveto 1 index 0 rlineto 0 exch rlineto neg 0 rlineto closepath fill } bind def\n");
+    }
     ps.push_str("end\n");
     ps.push_str("%%EndProlog\n");
 
@@ -284,10 +291,94 @@ fn export_postscript_pages(pages: &[&PageLayout]) -> Vec<u8> {
     ps.into_bytes()
 }
 
+fn fmt_rgb_unit(v: u8) -> String {
+    if v == 0 {
+        "0".to_string()
+    } else if v == 255 {
+        "1".to_string()
+    } else {
+        let hundredths = ((v as i64) * 100 + 127) / 255;
+        fmt_centipt(hundredths)
+    }
+}
+
+fn rule_rect_centipt(page_height_wpu: i32, r: &crate::layout::LayoutRule) -> (i64, i64, i64, i64) {
+    let t = r.thickness_wpu.max(12);
+    if r.y0_wpu == r.y1_wpu {
+        let x0 = r.x0_wpu.min(r.x1_wpu);
+        let x1 = r.x0_wpu.max(r.x1_wpu);
+        (
+            wpu_to_centipt(x0),
+            page_y_centipt(page_height_wpu, r.y0_wpu + t),
+            wpu_to_centipt((x1 - x0) + t),
+            wpu_to_centipt(t),
+        )
+    } else {
+        let x0 = r.x0_wpu.min(r.x1_wpu);
+        let x1 = r.x0_wpu.max(r.x1_wpu);
+        let y0 = r.y0_wpu.min(r.y1_wpu);
+        let y1 = r.y0_wpu.max(r.y1_wpu);
+        (
+            wpu_to_centipt(x0),
+            page_y_centipt(page_height_wpu, y1 + t),
+            wpu_to_centipt((x1 - x0).max(t)),
+            wpu_to_centipt((y1 - y0) + t),
+        )
+    }
+}
+
 fn render_ps_page_body(ps: &mut String, layout: &PageLayout) {
     let mut cur_font: Option<(&'static str, i64)> = None;
     let mut cur_rgb: (u8, u8, u8) = (0, 0, 0);
     ps.push_str("0 0 0 setrgbcolor\n");
+
+    for fill in &layout.table_fills {
+        let rgb = (fill.rgb[0], fill.rgb[1], fill.rgb[2]);
+        if cur_rgb != rgb {
+            let _ = writeln!(
+                ps,
+                "{} {} {} setrgbcolor",
+                fmt_rgb_unit(rgb.0),
+                fmt_rgb_unit(rgb.1),
+                fmt_rgb_unit(rgb.2)
+            );
+            cur_rgb = rgb;
+        }
+        let x_c = wpu_to_centipt(fill.x_wpu);
+        let y_c = page_y_centipt(layout.page_height_wpu, fill.y_wpu + fill.height_wpu);
+        let w_c = wpu_to_centipt(fill.width_wpu.max(0));
+        let h_c = wpu_to_centipt(fill.height_wpu.max(0));
+        let _ = writeln!(
+            ps,
+            "{} {} {} {} TF",
+            fmt_centipt(x_c),
+            fmt_centipt(y_c),
+            fmt_centipt(w_c),
+            fmt_centipt(h_c)
+        );
+    }
+    for rule in &layout.table_rules {
+        let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
+        if cur_rgb != rgb {
+            let _ = writeln!(
+                ps,
+                "{} {} {} setrgbcolor",
+                fmt_rgb_unit(rgb.0),
+                fmt_rgb_unit(rgb.1),
+                fmt_rgb_unit(rgb.2)
+            );
+            cur_rgb = rgb;
+        }
+        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
+        let _ = writeln!(
+            ps,
+            "{} {} {} {} TF",
+            fmt_centipt(rx),
+            fmt_centipt(ry),
+            fmt_centipt(rw),
+            fmt_centipt(rh)
+        );
+    }
 
     for line in layout.all_drawable_lines() {
         for g in &line.glyphs {
@@ -412,6 +503,59 @@ fn render_pdf_page_stream(layout: &PageLayout, font_map: &BTreeMap<&'static str,
     };
 
     content.push_str("0 0 0 rg 0 0 0 RG\n");
+    for fill in &layout.table_fills {
+        let rgb = (fill.rgb[0], fill.rgb[1], fill.rgb[2]);
+        if cur_rgb != rgb {
+            let _ = writeln!(
+                content,
+                "{} {} {} rg {} {} {} RG",
+                fmt_rgb_unit(rgb.0),
+                fmt_rgb_unit(rgb.1),
+                fmt_rgb_unit(rgb.2),
+                fmt_rgb_unit(rgb.0),
+                fmt_rgb_unit(rgb.1),
+                fmt_rgb_unit(rgb.2)
+            );
+            cur_rgb = rgb;
+        }
+        let x_c = wpu_to_centipt(fill.x_wpu);
+        let y_c = page_y_centipt(layout.page_height_wpu, fill.y_wpu + fill.height_wpu);
+        let w_c = wpu_to_centipt(fill.width_wpu.max(0));
+        let h_c = wpu_to_centipt(fill.height_wpu.max(0));
+        let _ = writeln!(
+            content,
+            "{} {} {} {} re f",
+            fmt_centipt(x_c),
+            fmt_centipt(y_c),
+            fmt_centipt(w_c),
+            fmt_centipt(h_c)
+        );
+    }
+    for rule in &layout.table_rules {
+        let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
+        if cur_rgb != rgb {
+            let _ = writeln!(
+                content,
+                "{} {} {} rg {} {} {} RG",
+                fmt_rgb_unit(rgb.0),
+                fmt_rgb_unit(rgb.1),
+                fmt_rgb_unit(rgb.2),
+                fmt_rgb_unit(rgb.0),
+                fmt_rgb_unit(rgb.1),
+                fmt_rgb_unit(rgb.2)
+            );
+            cur_rgb = rgb;
+        }
+        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
+        let _ = writeln!(
+            content,
+            "{} {} {} {} re f",
+            fmt_centipt(rx),
+            fmt_centipt(ry),
+            fmt_centipt(rw),
+            fmt_centipt(rh)
+        );
+    }
     for line in layout.all_drawable_lines() {
         for g in &line.glyphs {
             let x_c = wpu_to_centipt(g.x_wpu);

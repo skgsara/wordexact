@@ -5,8 +5,9 @@
 
 use crate::afm::{AfmMetrics, WP81_AUTO_LEADING_WPU};
 use crate::codes::{
-    Attribute, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, PageNumberMethod,
-    PageNumberPosition, Token, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
+    Attribute, ColumnDef, ColumnType, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind,
+    PageNumberMethod, PageNumberPosition, Token, SUPPRESS_PAGE_NUMBER,
+    SUPPRESS_PRINT_BOTTOM_CENTER,
 };
 use crate::document::Document;
 use crate::units::Wpu;
@@ -388,6 +389,27 @@ pub struct SelectionRectWpu {
     pub line_height_wpu: i32,
 }
 
+/// Axis-aligned filled rectangle in WPU coordinates (relative to page top-left `(0, 0)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutRect {
+    pub x_wpu: i32,
+    pub y_wpu: i32,
+    pub width_wpu: i32,
+    pub height_wpu: i32,
+    pub rgb: [u8; 3],
+}
+
+/// Axis-aligned rule/border segment in WPU coordinates (relative to page top-left `(0, 0)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LayoutRule {
+    pub x0_wpu: i32,
+    pub y0_wpu: i32,
+    pub x1_wpu: i32,
+    pub y1_wpu: i32,
+    pub thickness_wpu: i32,
+    pub rgb: [u8; 3],
+}
+
 /// Complete layout for a single page (Phase 2 / Phase 5 multi-page).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageLayout {
@@ -417,6 +439,10 @@ pub struct PageLayout {
     #[serde(default)]
     pub page_number_line: Option<LayoutLine>,
     pub lines: Vec<LayoutLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_fills: Vec<LayoutRect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_rules: Vec<LayoutRule>,
     pub cursor: Option<LayoutCursor>,
 }
 
@@ -587,7 +613,7 @@ impl PageLayout {
         if self.lines.is_empty() {
             return min_cursor;
         }
-        let line = self.line_at_y_wpu(y_wpu);
+        let line = self.line_at_pos_wpu(x_wpu, y_wpu);
         if line.glyphs.is_empty() {
             return line.start_token.max(min_cursor);
         }
@@ -608,7 +634,32 @@ impl PageLayout {
         (last.token_index + 1).min(line.end_token).max(min_cursor)
     }
 
-    fn line_at_y_wpu(&self, y_wpu: i32) -> &LayoutLine {
+    fn line_at_pos_wpu(&self, x_wpu: i32, y_wpu: i32) -> &LayoutLine {
+        // When multiple lines overlap vertically (table cells or multi-column lines), prefer
+        // the line whose horizontal interval contains (or is closest to) `x_wpu`.
+        let mut best_y_match: Option<(&LayoutLine, i32)> = None;
+        for line in &self.lines {
+            let bot = line.y_top_wpu + line.line_height_wpu;
+            if y_wpu >= line.y_top_wpu && y_wpu < bot {
+                let x_left = line.margin_left_wpu;
+                let x_right = (self.page_width_wpu - line.margin_right_wpu).max(x_left);
+                let dist_x = if x_wpu < x_left {
+                    x_left - x_wpu
+                } else if x_wpu > x_right {
+                    x_wpu - x_right
+                } else {
+                    0
+                };
+                match best_y_match {
+                    None => best_y_match = Some((line, dist_x)),
+                    Some((_, best_d)) if dist_x < best_d => best_y_match = Some((line, dist_x)),
+                    _ => {}
+                }
+            }
+        }
+        if let Some((line, _)) = best_y_match {
+            return line;
+        }
         let first = &self.lines[0];
         if y_wpu < first.y_top_wpu {
             return first;
@@ -764,6 +815,14 @@ impl PageLayout {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TableResume {
+    table_start_tok: usize,
+    next_row_idx: usize,
+    /// Height deficit carried from a split `row_span` across pages (`(col_start, remaining_wpu)`).
+    col_span_open_cols: Vec<(usize, usize)>,
+}
+
 #[derive(Debug, Clone)]
 struct LayoutState {
     page_width_wpu: i32,
@@ -775,6 +834,7 @@ struct LayoutState {
     base_family: String,
     base_size_50pt: u32,
     justification: Justification,
+    pending_line_just: Option<Justification>,
     line_spacing_fp16: u32,
     attr_counts: [u16; 18],
     header_distance_wpu: i32,
@@ -786,6 +846,8 @@ struct LayoutState {
     page_number_method: PageNumberMethod,
     page_number_format: Option<String>,
     displayed_page_number: u32,
+    active_columns: Option<ColumnDef>,
+    table_resume: Option<TableResume>,
 }
 
 fn hf_slot(kind: HeaderFooterKind) -> usize {
@@ -838,6 +900,7 @@ impl LayoutState {
             base_family: init_family,
             base_size_50pt: size,
             justification: Justification::Left,
+            pending_line_just: None,
             line_spacing_fp16: 65_536, // 1.0x
             attr_counts: [0u16; 18],
             header_distance_wpu: DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
@@ -849,6 +912,8 @@ impl LayoutState {
             page_number_method: PageNumberMethod::Arabic,
             page_number_format: None,
             displayed_page_number: 1,
+            active_columns: None,
+            table_resume: None,
         }
     }
 
@@ -1024,6 +1089,14 @@ impl LayoutState {
                 }
                 if let Some(fp16) = raw.line_spacing_fp16() {
                     self.line_spacing_fp16 = fp16;
+                    handled = true;
+                }
+                if raw.is_center_on_margins() {
+                    self.pending_line_just = Some(Justification::Center);
+                    handled = true;
+                }
+                if raw.is_flush_right() {
+                    self.pending_line_just = Some(Justification::Right);
                     handled = true;
                 }
                 handled
@@ -1503,6 +1576,7 @@ fn layout_subdocument_lines(
         base_family: initial_font_family.to_string(),
         base_size_50pt: initial_size_50pt.max(50),
         justification: Justification::Left,
+        pending_line_just: None,
         line_spacing_fp16: 65_536,
         attr_counts: [0u16; 18],
         header_distance_wpu: page_state.header_distance_wpu,
@@ -1514,6 +1588,8 @@ fn layout_subdocument_lines(
         page_number_method: page_state.page_number_method,
         page_number_format: None,
         displayed_page_number: displayed_page_num,
+        active_columns: None,
+        table_resume: None,
     };
 
     let mut y_top_wpu = start_y_wpu;
@@ -1701,6 +1777,7 @@ fn layout_subdocument_lines(
             line_margin_left = state.margin_left_wpu;
             line_margin_right = state.margin_right_wpu;
             line_just = state.justification;
+            state.pending_line_just = None;
             line_spacing_fp16 = state.line_spacing_fp16;
             continue;
         }
@@ -1710,16 +1787,20 @@ fn layout_subdocument_lines(
         }
 
         if state.apply_inline_formatting_token(tok, doc) {
+            if let Some(ov) = state.pending_line_just {
+                line_just = ov;
+            } else if current.is_empty() {
+                line_just = state.justification;
+            }
             if current.is_empty() {
                 line_margin_left = state.margin_left_wpu;
                 line_margin_right = state.margin_right_wpu;
-                line_just = state.justification;
                 line_spacing_fp16 = state.line_spacing_fp16;
             }
             continue;
         }
 
-        if matches!(tok, Token::RawSingleByte(0xBC)) {
+        if matches!(tok, Token::RawSingleByte(0xBC | 0x8C | 0x88)) {
             continue;
         }
 
@@ -1847,6 +1928,9 @@ fn build_page_number_line(
         page_number_method: state.page_number_method,
         page_number_format: None,
         displayed_page_number: displayed_page_num,
+        pending_line_just: None,
+        active_columns: None,
+        table_resume: None,
     };
 
     let mut items = Vec::with_capacity(expanded.len());
@@ -2037,6 +2121,1195 @@ fn compute_page_chrome(
     }
 }
 
+struct ParsedCell {
+    start_tok: usize,
+    end_tok: usize,
+    col_idx: usize,
+    col_span: usize,
+    row_span: usize,
+    covered_from_above: bool,
+}
+
+struct ParsedRow {
+    cells: Vec<ParsedCell>,
+}
+
+struct ParsedTable {
+    col_widths: Vec<i32>,
+    col_pads_lr: Vec<(i32, i32)>,
+    pad_top: i32,
+    pad_bottom: i32,
+    rows: Vec<ParsedRow>,
+    end_tok: usize,
+}
+
+fn parse_table_at(tokens: &[Token], start_idx: usize, default_content_w: i32) -> ParsedTable {
+    let mut i = start_idx;
+    let mut pad_l_def = 100i32;
+    let mut pad_r_def = 100i32;
+    let mut pad_top = 100i32;
+    let mut pad_bottom = 48i32;
+    let mut col_widths = Vec::new();
+    let mut col_pads_lr = Vec::new();
+
+    if let Some(Token::RawVariable(r)) = tokens.get(i) {
+        if r.is_table_def_on() {
+            let (l, rr, t, b) = r.table_def_cell_margins();
+            pad_l_def = l;
+            pad_r_def = rr;
+            pad_top = t;
+            pad_bottom = b;
+            i += 1;
+            while i < tokens.len() {
+                match &tokens[i] {
+                    Token::RawVariable(rv) if rv.is_table_col_def() => {
+                        if let Some(cdef) = rv.table_col_def() {
+                            col_widths.push(cdef.width_wpu.max(120));
+                            col_pads_lr.push((cdef.margin_left_wpu, cdef.margin_right_wpu));
+                        }
+                        i += 1;
+                    }
+                    Token::RawVariable(rv) if rv.is_table_def_off() => {
+                        i += 1;
+                        break;
+                    }
+                    Token::RawVariable(rv) if rv.is_table_row() || rv.is_table_off() => {
+                        break;
+                    }
+                    _ => {
+                        // Guard against malformed corpus headers missing 0xD4 0x2B.
+                        if tokens[i].to_plain_text().is_some() {
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rows: Vec<ParsedRow> = Vec::new();
+    let mut cur_cells: Vec<ParsedCell> = Vec::new();
+    let mut cur_open_cell: Option<ParsedCell> = None;
+    let mut depth = 1usize;
+    let mut end_tok = tokens.len();
+
+    while i < tokens.len() {
+        if let Token::RawVariable(rv) = &tokens[i] {
+            if rv.is_table_def_on() {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            if rv.is_table_off() {
+                if depth > 1 {
+                    depth -= 1;
+                    i += 1;
+                    continue;
+                }
+                if let Some(mut c) = cur_open_cell.take() {
+                    c.end_tok = i;
+                    cur_cells.push(c);
+                }
+                if !cur_cells.is_empty() {
+                    rows.push(ParsedRow {
+                        cells: std::mem::take(&mut cur_cells),
+                    });
+                }
+                end_tok = i + 1;
+                break;
+            }
+            if depth == 1 && rv.is_table_row() {
+                if let Some(mut c) = cur_open_cell.take() {
+                    c.end_tok = i;
+                    cur_cells.push(c);
+                }
+                if !cur_cells.is_empty() {
+                    rows.push(ParsedRow {
+                        cells: std::mem::take(&mut cur_cells),
+                    });
+                }
+                let meta = rv.table_cell_meta();
+                cur_open_cell = Some(ParsedCell {
+                    start_tok: i + 1,
+                    end_tok: i + 1,
+                    col_idx: 0,
+                    col_span: meta.span.col_span.max(1) as usize,
+                    row_span: meta.span.row_span.max(1) as usize,
+                    covered_from_above: meta.span.covered_from_above,
+                });
+                i += 1;
+                continue;
+            }
+            if depth == 1 && rv.is_table_cell() {
+                let next_col = if let Some(mut c) = cur_open_cell.take() {
+                    c.end_tok = i;
+                    let nc = c.col_idx + c.col_span;
+                    cur_cells.push(c);
+                    nc
+                } else {
+                    0
+                };
+                let meta = rv.table_cell_meta();
+                cur_open_cell = Some(ParsedCell {
+                    start_tok: i + 1,
+                    end_tok: i + 1,
+                    col_idx: next_col,
+                    col_span: meta.span.col_span.max(1) as usize,
+                    row_span: meta.span.row_span.max(1) as usize,
+                    covered_from_above: meta.span.covered_from_above,
+                });
+                i += 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(mut c) = cur_open_cell.take() {
+        c.end_tok = i.min(tokens.len());
+        cur_cells.push(c);
+    }
+    if !cur_cells.is_empty() {
+        rows.push(ParsedRow { cells: cur_cells });
+    }
+
+    let max_cols = rows
+        .iter()
+        .flat_map(|r| r.cells.iter().map(|c| c.col_idx + c.col_span))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    if col_widths.is_empty() {
+        let base = (default_content_w.max(max_cols as i32 * 120) / max_cols as i32).max(120);
+        col_widths = vec![base; max_cols];
+        let used = base * (max_cols as i32 - 1);
+        col_widths[max_cols - 1] = (default_content_w - used).max(120);
+    } else if col_widths.len() < max_cols {
+        while col_widths.len() < max_cols {
+            col_widths.push(*col_widths.last().unwrap_or(&600));
+        }
+    }
+    while col_pads_lr.len() < col_widths.len() {
+        col_pads_lr.push((pad_l_def, pad_r_def));
+    }
+
+    ParsedTable {
+        col_widths,
+        col_pads_lr,
+        pad_top,
+        pad_bottom,
+        rows,
+        end_tok,
+    }
+}
+
+fn shift_line_xy(line: &mut LayoutLine, dx_wpu: i32, dy_wpu: i32, new_index: usize) {
+    line.line_index = new_index;
+    line.x_start_wpu += dx_wpu;
+    line.margin_left_wpu += dx_wpu;
+    line.margin_right_wpu -= dx_wpu;
+    line.y_top_wpu += dy_wpu;
+    line.baseline_y_wpu += dy_wpu;
+    for g in &mut line.glyphs {
+        g.x_wpu += dx_wpu;
+        g.baseline_y_wpu += dy_wpu;
+    }
+}
+
+fn shift_rects_rules(
+    fills: &mut [LayoutRect],
+    rules: &mut [LayoutRule],
+    dx_wpu: i32,
+    dy_wpu: i32,
+) {
+    if dx_wpu == 0 && dy_wpu == 0 {
+        return;
+    }
+    for r in fills {
+        r.x_wpu += dx_wpu;
+        r.y_wpu += dy_wpu;
+    }
+    for l in rules {
+        l.x0_wpu += dx_wpu;
+        l.y0_wpu += dy_wpu;
+        l.x1_wpu += dx_wpu;
+        l.y1_wpu += dy_wpu;
+    }
+}
+
+struct RegionLayoutOutput {
+    lines: Vec<LayoutLine>,
+    fills: Vec<LayoutRect>,
+    rules: Vec<LayoutRule>,
+    end_y_wpu: i32,
+    cursor: Option<LayoutCursor>,
+    /// First token index not placed when stopped early by `stop_at_y` or `break_on_hcol`.
+    stopped_at_tok: usize,
+    stopped_reason: RegionStopReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegionStopReason {
+    EndOfSlice,
+    HardColumn,
+    TerminatingHardColumn,
+    OverflowY,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_region_lines(
+    doc: &Document,
+    tokens: &[Token],
+    start_tok: usize,
+    end_tok: usize,
+    x_left_wpu: i32,
+    x_right_wpu: i32,
+    start_y_wpu: i32,
+    stop_at_y: Option<i32>,
+    break_on_hcol: bool,
+    base_state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    cursor_tok: Option<usize>,
+    nest_depth: usize,
+) -> RegionLayoutOutput {
+    let mut state = base_state.clone();
+    let mr = (state.page_width_wpu - x_right_wpu).max(0);
+    state.margin_left_wpu = x_left_wpu;
+    state.margin_right_wpu = mr;
+    state.pending_line_just = None;
+
+    let mut y_top_wpu = start_y_wpu;
+    let mut lines: Vec<LayoutLine> = Vec::new();
+    let mut fills: Vec<LayoutRect> = Vec::new();
+    let mut rules: Vec<LayoutRule> = Vec::new();
+    let mut current: Vec<PendingItem> = Vec::new();
+    let mut cur_sub_wpu = 0i64;
+    let mut line_start_tok = start_tok;
+    let line_margin_left = x_left_wpu;
+    let line_margin_right = mr;
+    let mut line_just = state.justification;
+    let mut line_spacing_fp16 = state.line_spacing_fp16;
+    let mut last_char: Option<(char, FontStyle)> = None;
+    let mut last_break_after: Option<usize> = None;
+    let mut f1_skip_depth = 0usize;
+    let mut cursor_pos: Option<LayoutCursor> = None;
+    let mut idx = start_tok;
+    let mut stopped_reason = RegionStopReason::EndOfSlice;
+    let mut stopped_at_tok = end_tok;
+
+    while idx < end_tok {
+        let tok = &tokens[idx];
+
+        if let Token::RawFixed { code: 0xF1, payload } = tok {
+            if let Some(&sub) = payload.first() {
+                if sub == 0x00 {
+                    f1_skip_depth = f1_skip_depth.saturating_add(1);
+                } else if sub == 0x01 {
+                    f1_skip_depth = f1_skip_depth.saturating_sub(1);
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        if f1_skip_depth > 0 {
+            idx += 1;
+            continue;
+        }
+
+        if let Token::RawVariable(rv) = tok {
+            if break_on_hcol && rv.group == 0xD0 && rv.subgroup == 0x1A {
+                if !current.is_empty() {
+                    let fb = default_metrics_for(&state, metrics);
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        state.page_width_wpu,
+                        std::mem::take(&mut current),
+                        line_start_tok,
+                        idx,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::HardReturn,
+                        fb,
+                        cursor_tok,
+                        &mut cursor_pos,
+                    );
+                }
+                stopped_reason = RegionStopReason::TerminatingHardColumn;
+                stopped_at_tok = idx + 1;
+                break;
+            }
+            if break_on_hcol && rv.is_hard_column() {
+                if !current.is_empty() || lines.is_empty() {
+                    let fb = default_metrics_for(&state, metrics);
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        state.page_width_wpu,
+                        std::mem::take(&mut current),
+                        line_start_tok,
+                        idx,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::HardReturn,
+                        fb,
+                        cursor_tok,
+                        &mut cursor_pos,
+                    );
+                }
+                stopped_reason = RegionStopReason::HardColumn;
+                stopped_at_tok = idx + 1;
+                break;
+            }
+            if rv.is_table_def_on() && nest_depth < 8 {
+                if !current.is_empty() {
+                    let fb = default_metrics_for(&state, metrics);
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        state.page_width_wpu,
+                        std::mem::take(&mut current),
+                        line_start_tok,
+                        idx,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::HardReturn,
+                        fb,
+                        cursor_tok,
+                        &mut cursor_pos,
+                    );
+                    cur_sub_wpu = 0;
+                    last_char = None;
+                    last_break_after = None;
+                }
+                let tbl = parse_table_at(tokens, idx, (x_right_wpu - x_left_wpu).max(120));
+                let tbl_end = tbl.end_tok.min(end_tok);
+                let out = layout_table_on_page(
+                    doc,
+                    tokens,
+                    &tbl,
+                    0,
+                    &[],
+                    y_top_wpu,
+                    None,
+                    true,
+                    &state,
+                    metrics,
+                    options,
+                    if cursor_pos.is_none() { cursor_tok } else { None },
+                    nest_depth + 1,
+                );
+                let base_li = lines.len();
+                for (k, mut l) in out.lines.into_iter().enumerate() {
+                    l.line_index = base_li + k;
+                    lines.push(l);
+                }
+                if cursor_pos.is_none() {
+                    if let Some(mut c) = out.cursor {
+                        c.line_index += base_li;
+                        cursor_pos = Some(c);
+                    }
+                }
+                fills.extend(out.fills);
+                rules.extend(out.rules);
+                y_top_wpu = out.end_y_wpu;
+                idx = tbl_end.max(idx + 1);
+                line_start_tok = idx;
+                continue;
+            }
+        }
+
+        if state.apply_inline_formatting_token(tok, doc) {
+            if let Some(ov) = state.pending_line_just {
+                line_just = ov;
+            } else if current.is_empty() {
+                line_just = state.justification;
+            }
+            if current.is_empty() {
+                line_spacing_fp16 = state.line_spacing_fp16;
+            }
+            // Keep cell/column horizontal bounds fixed inside this region.
+            state.margin_left_wpu = x_left_wpu;
+            state.margin_right_wpu = mr;
+            idx += 1;
+            continue;
+        }
+
+        if matches!(tok, Token::RawSingleByte(0xBC | 0x8C | 0x88)) {
+            idx += 1;
+            continue;
+        }
+
+        let is_brk = matches!(tok, Token::HardReturn | Token::HardPage)
+            || matches!(tok, Token::RawVariable(r) if r.is_hard_eol() || r.is_hard_page() || r.is_hard_eol_soft_page());
+        if is_brk {
+            let fb = default_metrics_for(&state, metrics);
+            if let Some(max_y) = stop_at_y {
+                let (lh, _, _) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
+                if !lines.is_empty() && y_top_wpu + lh > max_y {
+                    stopped_reason = RegionStopReason::OverflowY;
+                    stopped_at_tok = line_start_tok;
+                    current.clear();
+                    break;
+                }
+            }
+            finalize_line_into(
+                &mut lines,
+                &mut y_top_wpu,
+                state.page_width_wpu,
+                std::mem::take(&mut current),
+                line_start_tok,
+                idx,
+                line_margin_left,
+                line_margin_right,
+                line_just,
+                line_spacing_fp16,
+                LineBreakKind::HardReturn,
+                fb,
+                cursor_tok,
+                &mut cursor_pos,
+            );
+            cur_sub_wpu = 0;
+            last_char = None;
+            last_break_after = None;
+            line_start_tok = idx + 1;
+            line_just = state.justification;
+            state.pending_line_just = None;
+            line_spacing_fp16 = state.line_spacing_fp16;
+            idx += 1;
+            continue;
+        }
+
+        let Some(item) = make_token_pending_item(
+            tok,
+            idx,
+            cur_sub_wpu,
+            &state,
+            metrics,
+            options,
+            last_char.as_ref(),
+        ) else {
+            idx += 1;
+            continue;
+        };
+        if item.kind == PendingKind::Tab {
+            last_char = None;
+        } else if let Some((ch, ref st, _)) = item.glyph {
+            last_char = Some((ch, st.clone()));
+        }
+
+        let max_sub =
+            (x_right_wpu - x_left_wpu).max(120) as i64 * SUB_WPU_PER_WPU;
+        let would_overflow = cur_sub_wpu + item.sub_wpu_width > max_sub;
+        if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
+            let fb = default_metrics_for(&state, metrics);
+            let head_len = last_break_after.map(|b| b + 1).unwrap_or(current.len());
+            if let Some(max_y) = stop_at_y {
+                let (lh, _, _) =
+                    compute_line_height_and_baseline(&current[..head_len], line_spacing_fp16, fb);
+                if !lines.is_empty() && y_top_wpu + lh > max_y {
+                    stopped_reason = RegionStopReason::OverflowY;
+                    stopped_at_tok = line_start_tok;
+                    current.clear();
+                    break;
+                }
+            }
+            if let Some(break_after) = last_break_after {
+                let resume_tok = current[break_after].token_index + 1;
+                let tail: Vec<PendingItem> = current.drain(break_after + 1..).collect();
+                let line_end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
+                finalize_line_into(
+                    &mut lines,
+                    &mut y_top_wpu,
+                    state.page_width_wpu,
+                    std::mem::take(&mut current),
+                    line_start_tok,
+                    line_end_tok,
+                    line_margin_left,
+                    line_margin_right,
+                    line_just,
+                    line_spacing_fp16,
+                    LineBreakKind::SoftReturn,
+                    fb,
+                    cursor_tok,
+                    &mut cursor_pos,
+                );
+                line_start_tok = tail
+                    .first()
+                    .map(|it| it.token_index)
+                    .unwrap_or(idx)
+                    .min(resume_tok);
+                line_just = state.justification;
+                state.pending_line_just = None;
+                line_spacing_fp16 = state.line_spacing_fp16;
+                current = tail;
+                cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
+                last_break_after = current.iter().rposition(|it| it.can_break_after);
+            } else {
+                let line_end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
+                finalize_line_into(
+                    &mut lines,
+                    &mut y_top_wpu,
+                    state.page_width_wpu,
+                    std::mem::take(&mut current),
+                    line_start_tok,
+                    line_end_tok,
+                    line_margin_left,
+                    line_margin_right,
+                    line_just,
+                    line_spacing_fp16,
+                    LineBreakKind::SoftReturn,
+                    fb,
+                    cursor_tok,
+                    &mut cursor_pos,
+                );
+                cur_sub_wpu = 0;
+                last_break_after = None;
+                line_start_tok = item.token_index;
+                line_just = state.justification;
+                state.pending_line_just = None;
+                line_spacing_fp16 = state.line_spacing_fp16;
+            }
+        }
+        cur_sub_wpu += item.sub_wpu_width;
+        if item.can_break_after {
+            last_break_after = Some(current.len());
+        }
+        current.push(item);
+        idx += 1;
+    }
+
+    if stopped_reason == RegionStopReason::EndOfSlice && (!current.is_empty() || lines.is_empty()) {
+        let fb = default_metrics_for(&state, metrics);
+        if let Some(max_y) = stop_at_y {
+            let (lh, _, _) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
+            if !lines.is_empty() && y_top_wpu + lh > max_y {
+                stopped_reason = RegionStopReason::OverflowY;
+                stopped_at_tok = line_start_tok;
+                return RegionLayoutOutput {
+                    lines,
+                    fills,
+                    rules,
+                    end_y_wpu: y_top_wpu,
+                    cursor: cursor_pos,
+                    stopped_at_tok,
+                    stopped_reason,
+                };
+            }
+        }
+        finalize_line_into(
+            &mut lines,
+            &mut y_top_wpu,
+            state.page_width_wpu,
+            current,
+            line_start_tok,
+            end_tok,
+            line_margin_left,
+            line_margin_right,
+            line_just,
+            line_spacing_fp16,
+            LineBreakKind::EndOfDocument,
+            fb,
+            cursor_tok,
+            &mut cursor_pos,
+        );
+    }
+
+    RegionLayoutOutput {
+        lines,
+        fills,
+        rules,
+        end_y_wpu: y_top_wpu,
+        cursor: cursor_pos,
+        stopped_at_tok,
+        stopped_reason,
+    }
+}
+
+struct TablePageOutput {
+    lines: Vec<LayoutLine>,
+    fills: Vec<LayoutRect>,
+    rules: Vec<LayoutRule>,
+    end_y_wpu: i32,
+    cursor: Option<LayoutCursor>,
+    next_row_idx: Option<usize>,
+    deferred_to_next_page: bool,
+    open_spans: Vec<(usize, usize)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_table_on_page(
+    doc: &Document,
+    tokens: &[Token],
+    tbl: &ParsedTable,
+    start_row: usize,
+    incoming_open_spans: &[(usize, usize)],
+    start_y_wpu: i32,
+    stop_at_y: Option<i32>,
+    page_lines_empty: bool,
+    base_state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    cursor_tok: Option<usize>,
+    nest_depth: usize,
+) -> TablePageOutput {
+    let num_cols = tbl.col_widths.len().max(1);
+    let mut x_edges = Vec::with_capacity(num_cols + 1);
+    let mut x = base_state.margin_left_wpu;
+    x_edges.push(x);
+    for &w in &tbl.col_widths {
+        x += w.max(120);
+        x_edges.push(x);
+    }
+
+    let fb = default_metrics_for(base_state, metrics);
+    let min_cell_h = (tbl.pad_top + fb.line_height_wpu + tbl.pad_bottom).max(120);
+    let num_rows = tbl.rows.len();
+
+    // Lay out all rows >= start_row relative to y=0 to compute exact row heights (incl. row_span).
+    let mut cell_outs: Vec<Vec<Option<RegionLayoutOutput>>> = Vec::with_capacity(num_rows);
+    let mut row_heights = vec![min_cell_h; num_rows];
+
+    for (r, row) in tbl.rows.iter().enumerate() {
+        let mut row_outs = Vec::with_capacity(row.cells.len());
+        if r < start_row {
+            cell_outs.push(row_outs);
+            continue;
+        }
+        for cell in &row.cells {
+            if cell.covered_from_above {
+                row_outs.push(None);
+                continue;
+            }
+            let c0 = cell.col_idx.min(num_cols - 1);
+            let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
+            let (pad_l, _) = tbl.col_pads_lr.get(c0).copied().unwrap_or((100, 100));
+            let (_, pad_r) = tbl.col_pads_lr.get(c1 - 1).copied().unwrap_or((100, 100));
+            let x0 = x_edges[c0] + pad_l;
+            let x1 = (x_edges[c1] - pad_r).max(x0 + 120);
+            let out = layout_region_lines(
+                doc,
+                tokens,
+                cell.start_tok,
+                cell.end_tok,
+                x0,
+                x1,
+                tbl.pad_top,
+                None,
+                false,
+                base_state,
+                metrics,
+                options,
+                cursor_tok,
+                nest_depth,
+            );
+            let cell_h = (out.end_y_wpu + tbl.pad_bottom).max(min_cell_h);
+            if cell.row_span <= 1 {
+                row_heights[r] = row_heights[r].max(cell_h);
+            }
+            row_outs.push(Some(out));
+        }
+        cell_outs.push(row_outs);
+    }
+
+    // Apply row_span height deficits to the last row of each vertical span.
+    for (r, row) in tbl.rows.iter().enumerate().skip(start_row) {
+        for (ci, cell) in row.cells.iter().enumerate() {
+            if !cell.covered_from_above && cell.row_span > 1 {
+                if let Some(Some(out)) = cell_outs.get(r).and_then(|v| v.get(ci)) {
+                    let cell_h = (out.end_y_wpu + tbl.pad_bottom).max(min_cell_h);
+                    let r_end = (r + cell.row_span).min(num_rows);
+                    let span_h: i32 = row_heights[r..r_end].iter().sum();
+                    if span_h < cell_h && r_end > r {
+                        row_heights[r_end - 1] += cell_h - span_h;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cur_y = start_y_wpu;
+    let mut row_y_pos = vec![0i32; num_rows];
+    let mut end_row = start_row;
+    let mut deferred_to_next_page = false;
+
+    for r in start_row..num_rows {
+        let rh = row_heights[r];
+        if let Some(max_y) = stop_at_y {
+            let can_break = end_row > start_row || !page_lines_empty;
+            if can_break && cur_y + rh > max_y {
+                if end_row == start_row {
+                    deferred_to_next_page = true;
+                }
+                break;
+            }
+        }
+        row_y_pos[r] = cur_y;
+        cur_y += rh;
+        end_row = r + 1;
+    }
+
+    if deferred_to_next_page || end_row == start_row && num_rows > start_row {
+        return TablePageOutput {
+            lines: Vec::new(),
+            fills: Vec::new(),
+            rules: Vec::new(),
+            end_y_wpu: start_y_wpu,
+            cursor: None,
+            next_row_idx: None,
+            deferred_to_next_page: true,
+            open_spans: incoming_open_spans.to_vec(),
+        };
+    }
+
+    let mut lines: Vec<LayoutLine> = Vec::new();
+    let mut fills: Vec<LayoutRect> = Vec::new();
+    let mut rule_set: BTreeSet<LayoutRule> = BTreeSet::new();
+    let mut cursor_pos: Option<LayoutCursor> = None;
+    let add_box_rules = |rs: &mut BTreeSet<LayoutRule>, x0: i32, y0: i32, x1: i32, y1: i32| {
+        let black = [0u8, 0u8, 0u8];
+        let t = 12;
+        rs.insert(LayoutRule {
+            x0_wpu: x0,
+            y0_wpu: y0,
+            x1_wpu: x1,
+            y1_wpu: y0,
+            thickness_wpu: t,
+            rgb: black,
+        });
+        rs.insert(LayoutRule {
+            x0_wpu: x0,
+            y0_wpu: y1,
+            x1_wpu: x1,
+            y1_wpu: y1,
+            thickness_wpu: t,
+            rgb: black,
+        });
+        rs.insert(LayoutRule {
+            x0_wpu: x0,
+            y0_wpu: y0,
+            x1_wpu: x0,
+            y1_wpu: y1,
+            thickness_wpu: t,
+            rgb: black,
+        });
+        rs.insert(LayoutRule {
+            x0_wpu: x1,
+            y0_wpu: y0,
+            x1_wpu: x1,
+            y1_wpu: y1,
+            thickness_wpu: t,
+            rgb: black,
+        });
+    };
+
+    for r in start_row..end_row {
+        let row = &tbl.rows[r];
+        let ry = row_y_pos[r];
+        let row_outs = &mut cell_outs[r];
+        for (ci, cell) in row.cells.iter().enumerate() {
+            let c0 = cell.col_idx.min(num_cols - 1);
+            let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
+            let bx0 = x_edges[c0];
+            let bx1 = x_edges[c1];
+
+            if cell.covered_from_above {
+                if r == start_row {
+                    // Close vertically split row-span cell cleanly on the continuation page.
+                    let mut span_end_r = r;
+                    while span_end_r + 1 < end_row
+                        && tbl.rows[span_end_r + 1].cells.iter().any(|nc| {
+                            nc.col_idx == cell.col_idx
+                                && nc.col_span == cell.col_span
+                                && nc.covered_from_above
+                        })
+                    {
+                        span_end_r += 1;
+                    }
+                    let by1 = row_y_pos[span_end_r] + row_heights[span_end_r];
+                    add_box_rules(&mut rule_set, bx0, ry, bx1, by1);
+                }
+                continue;
+            }
+
+            let span_end_r = (r + cell.row_span - 1).min(end_row - 1);
+            let by1 = row_y_pos[span_end_r] + row_heights[span_end_r];
+            add_box_rules(&mut rule_set, bx0, ry, bx1, by1);
+
+            if let Some(mut out) = row_outs.get_mut(ci).and_then(Option::take) {
+                let base_li = lines.len();
+                for (k, mut l) in out.lines.into_iter().enumerate() {
+                    shift_line_xy(&mut l, 0, ry, base_li + k);
+                    lines.push(l);
+                }
+                shift_rects_rules(&mut out.fills, &mut out.rules, 0, ry);
+                fills.extend(out.fills);
+                for rule in out.rules {
+                    rule_set.insert(rule);
+                }
+                if cursor_pos.is_none() {
+                    if let Some(mut c) = out.cursor {
+                        c.line_index += base_li;
+                        c.y_top_wpu += ry;
+                        c.baseline_y_wpu += ry;
+                        cursor_pos = Some(c);
+                    }
+                }
+            }
+        }
+    }
+
+    let (next_row_idx, open_spans) = if end_row < num_rows {
+        let opens = tbl.rows[end_row]
+            .cells
+            .iter()
+            .filter(|c| c.covered_from_above)
+            .map(|c| (c.col_idx, c.col_span))
+            .collect();
+        (Some(end_row), opens)
+    } else {
+        (None, Vec::new())
+    };
+
+    TablePageOutput {
+        lines,
+        fills,
+        rules: rule_set.into_iter().collect(),
+        end_y_wpu: cur_y,
+        cursor: cursor_pos,
+        next_row_idx,
+        deferred_to_next_page: false,
+        open_spans,
+    }
+}
+
+struct ColumnsPageOutput {
+    lines: Vec<LayoutLine>,
+    fills: Vec<LayoutRect>,
+    rules: Vec<LayoutRule>,
+    end_y_wpu: i32,
+    cursor: Option<LayoutCursor>,
+    next_tok: usize,
+    overflowed: bool,
+    turn_off_columns: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_columns_on_page(
+    doc: &Document,
+    tokens: &[Token],
+    start_tok: usize,
+    def: &ColumnDef,
+    start_y_wpu: i32,
+    body_bottom_wpu: i32,
+    base_state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    cursor_tok: Option<usize>,
+) -> ColumnsPageOutput {
+    // Find end of this column region (next Column Define/Off, HardPage, or EOF).
+    let mut region_end = start_tok;
+    let mut turn_off_columns = false;
+    let mut region_end_after = start_tok;
+    while region_end < tokens.len() {
+        match &tokens[region_end] {
+            Token::HardPage => {
+                region_end_after = region_end;
+                break;
+            }
+            Token::RawVariable(rv) if rv.is_hard_page() => {
+                region_end_after = region_end;
+                break;
+            }
+            Token::RawVariable(rv) => {
+                if let Some(opt_def) = rv.column_def_info() {
+                    if opt_def.is_none() {
+                        turn_off_columns = true;
+                        region_end_after = region_end + 1;
+                    } else {
+                        region_end_after = region_end;
+                    }
+                    break;
+                }
+            }
+            _ => {}
+        }
+        region_end += 1;
+        region_end_after = region_end;
+    }
+
+    let cols = def.resolve_columns(
+        base_state.margin_left_wpu,
+        base_state.margin_right_wpu,
+        base_state.page_width_wpu,
+    );
+    let num_cols = cols.len().max(1);
+    let mut out_lines = Vec::new();
+    let mut out_fills = Vec::new();
+    let mut out_rules = Vec::new();
+    let mut cursor_pos: Option<LayoutCursor> = None;
+
+    match def.col_type {
+        ColumnType::Newspaper => {
+            let mut pos = start_tok;
+            let mut max_y = start_y_wpu;
+            let mut overflowed = false;
+            for (ci, &(cx, cw)) in cols.iter().enumerate() {
+                if pos >= region_end {
+                    break;
+                }
+                let out = layout_region_lines(
+                    doc,
+                    tokens,
+                    pos,
+                    region_end,
+                    cx,
+                    cx + cw,
+                    start_y_wpu,
+                    Some(body_bottom_wpu),
+                    true,
+                    base_state,
+                    metrics,
+                    options,
+                    if cursor_pos.is_none() { cursor_tok } else { None },
+                    0,
+                );
+                let base_li = out_lines.len();
+                for (k, mut l) in out.lines.into_iter().enumerate() {
+                    l.line_index = base_li + k;
+                    out_lines.push(l);
+                }
+                out_fills.extend(out.fills);
+                out_rules.extend(out.rules);
+                if cursor_pos.is_none() {
+                    if let Some(mut c) = out.cursor {
+                        c.line_index += base_li;
+                        cursor_pos = Some(c);
+                    }
+                }
+                max_y = max_y.max(out.end_y_wpu);
+                match out.stopped_reason {
+                    RegionStopReason::EndOfSlice => {
+                        pos = region_end;
+                        break;
+                    }
+                    RegionStopReason::TerminatingHardColumn => {
+                        pos = region_end;
+                        break;
+                    }
+                    RegionStopReason::HardColumn | RegionStopReason::OverflowY => {
+                        pos = out.stopped_at_tok;
+                        if ci + 1 == num_cols && pos < region_end {
+                            overflowed = true;
+                        }
+                    }
+                }
+            }
+            ColumnsPageOutput {
+                lines: out_lines,
+                fills: out_fills,
+                rules: out_rules,
+                end_y_wpu: max_y,
+                cursor: cursor_pos,
+                next_tok: if overflowed { pos } else { region_end_after },
+                overflowed,
+                turn_off_columns: !overflowed && turn_off_columns,
+            }
+        }
+        ColumnType::BalancedNewspaper => {
+            // Strip trailing `[THCol]` token if present before laying out the balanced flow.
+            let mut eff_end = region_end;
+            while eff_end > start_tok {
+                if matches!(&tokens[eff_end - 1], Token::RawVariable(rv) if rv.group == 0xD0 && rv.subgroup == 0x1A)
+                {
+                    eff_end -= 1;
+                } else {
+                    break;
+                }
+            }
+            let (col0_x, col0_w) = cols[0];
+            let mut flow = layout_region_lines(
+                doc,
+                tokens,
+                start_tok,
+                eff_end,
+                col0_x,
+                col0_x + col0_w,
+                0,
+                None,
+                false,
+                base_state,
+                metrics,
+                options,
+                cursor_tok,
+                0,
+            );
+            if flow.lines.len() > 1
+                && flow
+                    .lines
+                    .last()
+                    .is_some_and(|l| l.glyphs.is_empty() && l.ended_by == LineBreakKind::EndOfDocument)
+            {
+                flow.lines.pop();
+            }
+            let fb = default_metrics_for(base_state, metrics);
+            let avg_lh = fb.line_height_wpu.max(1);
+            let max_per_col = ((body_bottom_wpu - start_y_wpu).max(avg_lh) / avg_lh).max(1) as usize;
+            let total = flow.lines.len();
+            let capacity = max_per_col * num_cols;
+            let (place_count, overflowed, next_tok) = if total <= capacity {
+                (total, false, region_end_after)
+            } else {
+                (capacity, true, flow.lines[capacity].start_token)
+            };
+            let per_col = (place_count + num_cols - 1) / num_cols;
+            let mut max_y = start_y_wpu;
+            for (ci, &(cx, _cw)) in cols.iter().enumerate() {
+                let lo = (ci * per_col).min(place_count);
+                let hi = ((ci + 1) * per_col).min(place_count);
+                let dx = cx - col0_x;
+                let mut cy = start_y_wpu;
+                for old_li in lo..hi {
+                    let mut l = flow.lines[old_li].clone();
+                    let dy = cy - l.y_top_wpu;
+                    let new_li = out_lines.len();
+                    shift_line_xy(&mut l, dx, dy, new_li);
+                    if cursor_pos.is_none() {
+                        if let Some(c) = flow.cursor {
+                            if c.line_index == old_li {
+                                cursor_pos = Some(LayoutCursor {
+                                    token_index: c.token_index,
+                                    line_index: new_li,
+                                    x_wpu: c.x_wpu + dx,
+                                    y_top_wpu: c.y_top_wpu + dy,
+                                    baseline_y_wpu: c.baseline_y_wpu + dy,
+                                    line_height_wpu: c.line_height_wpu,
+                                });
+                            }
+                        }
+                    }
+                    cy += l.line_height_wpu;
+                    out_lines.push(l);
+                }
+                max_y = max_y.max(cy);
+            }
+            ColumnsPageOutput {
+                lines: out_lines,
+                fills: flow.fills,
+                rules: flow.rules,
+                end_y_wpu: max_y,
+                cursor: cursor_pos,
+                next_tok,
+                overflowed,
+                turn_off_columns: !overflowed && turn_off_columns,
+            }
+        }
+        ColumnType::Parallel | ColumnType::ParallelBlockProtect => {
+            // Split region on [HCol] (0xD0 0x07/0x08), stripping [THCol] (0xD0 0x1A).
+            let mut cells: Vec<(usize, usize)> = Vec::new();
+            let mut cs = start_tok;
+            for i in start_tok..region_end {
+                if let Token::RawVariable(rv) = &tokens[i] {
+                    if rv.group == 0xD0 && rv.subgroup == 0x1A {
+                        if i > cs || cells.is_empty() {
+                            cells.push((cs, i));
+                        }
+                        cs = region_end;
+                        break;
+                    }
+                    if rv.is_hard_column() {
+                        cells.push((cs, i));
+                        cs = i + 1;
+                    }
+                }
+            }
+            if cs < region_end {
+                cells.push((cs, region_end));
+            }
+            let fb = default_metrics_for(base_state, metrics);
+            let row_gap_wpu =
+                div_round_i64(fb.line_height_wpu as i64 * def.row_spacing_fp16 as i64, 65_536)
+                    .max(0) as i32;
+
+            let mut cur_y = start_y_wpu;
+            let mut overflowed = false;
+            let mut next_tok = region_end_after;
+            let num_rows = (cells.len() + num_cols - 1) / num_cols;
+            for ri in 0..num_rows {
+                let row_slice = &cells[ri * num_cols..((ri + 1) * num_cols).min(cells.len())];
+                let mut row_outs = Vec::with_capacity(row_slice.len());
+                let mut row_h = fb.line_height_wpu;
+                for (ci, &(s, e)) in row_slice.iter().enumerate() {
+                    let (cx, cw) = cols[ci];
+                    let out = layout_region_lines(
+                        doc,
+                        tokens,
+                        s,
+                        e,
+                        cx,
+                        cx + cw,
+                        0,
+                        None,
+                        false,
+                        base_state,
+                        metrics,
+                        options,
+                        cursor_tok,
+                        0,
+                    );
+                    row_h = row_h.max(out.end_y_wpu);
+                    row_outs.push(out);
+                }
+                if ri > 0 && cur_y + row_h > body_bottom_wpu {
+                    overflowed = true;
+                    next_tok = row_slice[0].0;
+                    break;
+                }
+                for mut out in row_outs {
+                    let base_li = out_lines.len();
+                    for (k, mut l) in out.lines.into_iter().enumerate() {
+                        shift_line_xy(&mut l, 0, cur_y, base_li + k);
+                        out_lines.push(l);
+                    }
+                    shift_rects_rules(&mut out.fills, &mut out.rules, 0, cur_y);
+                    out_fills.extend(out.fills);
+                    out_rules.extend(out.rules);
+                    if cursor_pos.is_none() {
+                        if let Some(mut c) = out.cursor {
+                            c.line_index += base_li;
+                            c.y_top_wpu += cur_y;
+                            c.baseline_y_wpu += cur_y;
+                            cursor_pos = Some(c);
+                        }
+                    }
+                }
+                cur_y += row_h;
+                if ri + 1 < num_rows {
+                    cur_y += row_gap_wpu;
+                }
+            }
+            ColumnsPageOutput {
+                lines: out_lines,
+                fills: out_fills,
+                rules: out_rules,
+                end_y_wpu: cur_y,
+                cursor: cursor_pos,
+                next_tok,
+                overflowed,
+                turn_off_columns: !overflowed && turn_off_columns,
+            }
+        }
+    }
+}
+
 fn layout_all_pages_pass(
     doc: &Document,
     metrics: &dyn FontMetricsProvider,
@@ -2075,38 +3348,48 @@ fn layout_all_pages_pass(
             // effect immediately on this page without requiring a hoist retry.
             let mut pre_idx = page_start_tok;
             let mut pre_f1 = f1_skip_depth;
-            while pre_idx < tokens.len() {
-                let tok = &tokens[pre_idx];
-                if let Token::RawFixed { code: 0xF1, payload } = tok {
-                    if let Some(&sub) = payload.first() {
-                        if sub == 0x00 {
-                            pre_f1 = pre_f1.saturating_add(1);
-                        } else if sub == 0x01 {
-                            pre_f1 = pre_f1.saturating_sub(1);
+            if state.table_resume.is_none() {
+                while pre_idx < tokens.len() {
+                    let tok = &tokens[pre_idx];
+                    if let Token::RawFixed { code: 0xF1, payload } = tok {
+                        if let Some(&sub) = payload.first() {
+                            if sub == 0x00 {
+                                pre_f1 = pre_f1.saturating_add(1);
+                            } else if sub == 0x01 {
+                                pre_f1 = pre_f1.saturating_sub(1);
+                            }
+                        }
+                        pre_idx += 1;
+                        continue;
+                    }
+                    if pre_f1 > 0 {
+                        pre_idx += 1;
+                        continue;
+                    }
+                    if tok.is_line_break() || tok.to_plain_text().is_some() {
+                        break;
+                    }
+                    if let Token::RawVariable(rv) = tok {
+                        if rv.is_table_def_on()
+                            || rv.is_table_row()
+                            || rv.column_def_info().is_some()
+                        {
+                            break;
                         }
                     }
-                    pre_idx += 1;
-                    continue;
-                }
-                if pre_f1 > 0 {
-                    pre_idx += 1;
-                    continue;
-                }
-                if tok.is_line_break() || tok.to_plain_text().is_some() {
-                    break;
-                }
-                if is_page_level_token(tok) {
-                    if !accepted_hoists.contains(&pre_idx) {
-                        state.apply_page_token(tok, &mut suppress_mask, doc);
+                    if is_page_level_token(tok) {
+                        if !accepted_hoists.contains(&pre_idx) {
+                            state.apply_page_token(tok, &mut suppress_mask, doc);
+                        }
+                        pre_idx += 1;
+                        continue;
+                    }
+                    if state.apply_inline_formatting_token(tok, doc) {
+                        pre_idx += 1;
+                        continue;
                     }
                     pre_idx += 1;
-                    continue;
                 }
-                if state.apply_inline_formatting_token(tok, doc) {
-                    pre_idx += 1;
-                    continue;
-                }
-                pre_idx += 1;
             }
 
             // Apply mid-page hoisted page-level tokens after the leading pre-scan so later
@@ -2139,13 +3422,15 @@ fn layout_all_pages_pass(
 
             let mut y_top_wpu = chrome.body_top_wpu;
             let mut lines: Vec<LayoutLine> = Vec::new();
+            let mut table_fills: Vec<LayoutRect> = Vec::new();
+            let mut table_rules: Vec<LayoutRule> = Vec::new();
             let mut current: Vec<PendingItem> = Vec::new();
             let mut line_start_tok = page_start_tok;
             let mut line_start_state = state.clone();
             let mut line_start_f1 = f1_skip_depth_at_page_start;
             let mut line_margin_left = state.margin_left_wpu;
             let mut line_margin_right = state.margin_right_wpu;
-            let mut line_just = state.justification;
+            let mut line_just = state.pending_line_just.unwrap_or(state.justification);
             let mut line_spacing_fp16 = state.line_spacing_fp16;
             let mut cur_sub_wpu = 0i64;
             let mut last_char: Option<(char, FontStyle)> = None;
@@ -2159,10 +3444,122 @@ fn layout_all_pages_pass(
             let mut trigger_hoist = false;
             let mut page_ended_by_overflow = false;
             let mut page_ended_by_hpg = false;
+            let mut ended_after_block = false;
             let mut next_page_start_tok = tokens.len();
             let mut next_page_state = state.clone();
             let mut next_page_f1 = f1_skip_depth;
             let mut deferred_page_tokens: Vec<usize> = Vec::new();
+
+            // Resume a multi-page split table before normal token dispatch.
+            if let Some(tr) = state.table_resume.take() {
+                let default_cw = (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu)
+                    .max(120);
+                let tbl = parse_table_at(tokens, tr.table_start_tok, default_cw);
+                let out = layout_table_on_page(
+                    doc,
+                    tokens,
+                    &tbl,
+                    tr.next_row_idx,
+                    &tr.col_span_open_cols,
+                    y_top_wpu,
+                    Some(chrome.body_bottom_wpu),
+                    true,
+                    &state,
+                    metrics,
+                    options,
+                    if doc_cursor.is_none() {
+                        Some(cursor_tok)
+                    } else {
+                        None
+                    },
+                    0,
+                );
+                let base_li = lines.len();
+                for (k, mut l) in out.lines.into_iter().enumerate() {
+                    l.line_index = base_li + k;
+                    lines.push(l);
+                }
+                if cursor_pos.is_none() {
+                    if let Some(mut c) = out.cursor {
+                        c.line_index += base_li;
+                        cursor_pos = Some(c);
+                    }
+                }
+                table_fills.extend(out.fills);
+                table_rules.extend(out.rules);
+                y_top_wpu = out.end_y_wpu;
+                if let Some(next_row) = out.next_row_idx {
+                    page_ended_by_overflow = true;
+                    next_page_start_tok = tr.table_start_tok;
+                    next_page_state = state.clone();
+                    next_page_state.table_resume = Some(TableResume {
+                        table_start_tok: tr.table_start_tok,
+                        next_row_idx: next_row,
+                        col_span_open_cols: out.open_spans,
+                    });
+                    next_page_f1 = f1_skip_depth;
+                    idx = tokens.len();
+                } else {
+                    idx = tbl.end_tok.max(tr.table_start_tok + 1);
+                    line_start_tok = idx;
+                    line_start_state = state.clone();
+                    line_start_f1 = f1_skip_depth;
+                    ended_after_block = true;
+                }
+            }
+
+            // Resume active columns across page boundaries.
+            if !page_ended_by_overflow && idx < tokens.len() {
+                if let Some(active_col) = state.active_columns.clone() {
+                    let out = layout_columns_on_page(
+                        doc,
+                        tokens,
+                        idx,
+                        &active_col,
+                        y_top_wpu,
+                        chrome.body_bottom_wpu,
+                        &state,
+                        metrics,
+                        options,
+                        if doc_cursor.is_none() {
+                            Some(cursor_tok)
+                        } else {
+                            None
+                        },
+                    );
+                    let base_li = lines.len();
+                    for (k, mut l) in out.lines.into_iter().enumerate() {
+                        l.line_index = base_li + k;
+                        lines.push(l);
+                    }
+                    if cursor_pos.is_none() {
+                        if let Some(mut c) = out.cursor {
+                            c.line_index += base_li;
+                            cursor_pos = Some(c);
+                        }
+                    }
+                    table_fills.extend(out.fills);
+                    table_rules.extend(out.rules);
+                    y_top_wpu = out.end_y_wpu;
+                    if out.overflowed {
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = out.next_tok.max(idx + 1).min(tokens.len());
+                        next_page_state = state.clone();
+                        next_page_state.active_columns = Some(active_col);
+                        next_page_f1 = f1_skip_depth;
+                        idx = tokens.len();
+                    } else {
+                        if out.turn_off_columns {
+                            state.active_columns = None;
+                        }
+                        idx = out.next_tok;
+                        line_start_tok = idx;
+                        line_start_state = state.clone();
+                        line_start_f1 = f1_skip_depth;
+                        ended_after_block = true;
+                    }
+                }
+            }
 
             let check_overflow = |lines_empty: bool,
                                   y_top: i32,
@@ -2229,16 +3626,230 @@ fn layout_all_pages_pass(
                     }
                 }
 
-                if state.apply_inline_formatting_token(tok, doc) {
-                    if current.is_empty() {
+                // Dispatch Tables (0xD4 0x2A) and Columns (0xD2 0x02).
+                if let Token::RawVariable(rv) = tok {
+                    if rv.is_table_def_on() {
+                        if !current.is_empty() {
+                            let fb = default_metrics_for(&state, metrics);
+                            finalize_line_into(
+                                &mut lines,
+                                &mut y_top_wpu,
+                                page_width_wpu,
+                                std::mem::take(&mut current),
+                                line_start_tok,
+                                idx,
+                                line_margin_left,
+                                line_margin_right,
+                                line_just,
+                                line_spacing_fp16,
+                                LineBreakKind::HardReturn,
+                                fb,
+                                if doc_cursor.is_none() {
+                                    Some(cursor_tok)
+                                } else {
+                                    None
+                                },
+                                &mut cursor_pos,
+                            );
+                            cur_sub_wpu = 0;
+                            last_char = None;
+                            last_break_after = None;
+                        }
+                        let default_cw =
+                            (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu)
+                                .max(120);
+                        let tbl = parse_table_at(tokens, idx, default_cw);
+                        let out = layout_table_on_page(
+                            doc,
+                            tokens,
+                            &tbl,
+                            0,
+                            &[],
+                            y_top_wpu,
+                            Some(chrome.body_bottom_wpu),
+                            lines.is_empty(),
+                            &state,
+                            metrics,
+                            options,
+                            if doc_cursor.is_none() {
+                                Some(cursor_tok)
+                            } else {
+                                None
+                            },
+                            0,
+                        );
+                        if out.deferred_to_next_page {
+                            page_ended_by_overflow = true;
+                            next_page_start_tok = idx;
+                            next_page_state = state.clone();
+                            next_page_f1 = f1_skip_depth;
+                            break;
+                        }
+                        let base_li = lines.len();
+                        for (k, mut l) in out.lines.into_iter().enumerate() {
+                            l.line_index = base_li + k;
+                            lines.push(l);
+                        }
+                        if cursor_pos.is_none() {
+                            if let Some(mut c) = out.cursor {
+                                c.line_index += base_li;
+                                cursor_pos = Some(c);
+                            }
+                        }
+                        table_fills.extend(out.fills);
+                        table_rules.extend(out.rules);
+                        y_top_wpu = out.end_y_wpu;
+                        if let Some(next_row) = out.next_row_idx {
+                            page_ended_by_overflow = true;
+                            next_page_start_tok = idx;
+                            next_page_state = state.clone();
+                            next_page_state.table_resume = Some(TableResume {
+                                table_start_tok: idx,
+                                next_row_idx: next_row,
+                                col_span_open_cols: out.open_spans,
+                            });
+                            next_page_f1 = f1_skip_depth;
+                            break;
+                        }
+                        idx = tbl.end_tok.max(idx + 1);
+                        line_start_tok = idx;
+                        line_start_state = state.clone();
+                        line_start_f1 = f1_skip_depth;
+                        last_break_state = state.clone();
+                        last_break_f1 = f1_skip_depth;
                         line_margin_left = state.margin_left_wpu;
                         line_margin_right = state.margin_right_wpu;
                         line_just = state.justification;
+                        state.pending_line_just = None;
+                        line_spacing_fp16 = state.line_spacing_fp16;
+                        ended_after_block = true;
+                        continue;
+                    }
+                    if let Some(opt_col) = rv.column_def_info() {
+                        if !current.is_empty() {
+                            let fb = default_metrics_for(&state, metrics);
+                            finalize_line_into(
+                                &mut lines,
+                                &mut y_top_wpu,
+                                page_width_wpu,
+                                std::mem::take(&mut current),
+                                line_start_tok,
+                                idx,
+                                line_margin_left,
+                                line_margin_right,
+                                line_just,
+                                line_spacing_fp16,
+                                LineBreakKind::HardReturn,
+                                fb,
+                                if doc_cursor.is_none() {
+                                    Some(cursor_tok)
+                                } else {
+                                    None
+                                },
+                                &mut cursor_pos,
+                            );
+                            cur_sub_wpu = 0;
+                            last_char = None;
+                            last_break_after = None;
+                        }
+                        let Some(col_def) = opt_col else {
+                            state.active_columns = None;
+                            idx += 1;
+                            line_start_tok = idx;
+                            continue;
+                        };
+                        let fb_col = default_metrics_for(&state, metrics);
+                        if !lines.is_empty()
+                            && y_top_wpu + fb_col.line_height_wpu > chrome.body_bottom_wpu
+                        {
+                            page_ended_by_overflow = true;
+                            next_page_start_tok = idx;
+                            next_page_state = state.clone();
+                            next_page_f1 = f1_skip_depth;
+                            break;
+                        }
+                        state.active_columns = Some(col_def.clone());
+                        let out = layout_columns_on_page(
+                            doc,
+                            tokens,
+                            idx + 1,
+                            &col_def,
+                            y_top_wpu,
+                            chrome.body_bottom_wpu,
+                            &state,
+                            metrics,
+                            options,
+                            if doc_cursor.is_none() {
+                                Some(cursor_tok)
+                            } else {
+                                None
+                            },
+                        );
+                        let base_li = lines.len();
+                        for (k, mut l) in out.lines.into_iter().enumerate() {
+                            l.line_index = base_li + k;
+                            lines.push(l);
+                        }
+                        if cursor_pos.is_none() {
+                            if let Some(mut c) = out.cursor {
+                                c.line_index += base_li;
+                                cursor_pos = Some(c);
+                            }
+                        }
+                        table_fills.extend(out.fills);
+                        table_rules.extend(out.rules);
+                        y_top_wpu = out.end_y_wpu;
+                        if out.overflowed {
+                            page_ended_by_overflow = true;
+                            next_page_start_tok = out.next_tok.max(idx + 1).min(tokens.len());
+                            next_page_state = state.clone();
+                            next_page_state.active_columns = Some(col_def);
+                            next_page_f1 = f1_skip_depth;
+                            break;
+                        }
+                        if out.turn_off_columns {
+                            state.active_columns = None;
+                        }
+                        idx = out.next_tok;
+                        line_start_tok = idx;
+                        line_start_state = state.clone();
+                        line_start_f1 = f1_skip_depth;
+                        last_break_state = state.clone();
+                        last_break_f1 = f1_skip_depth;
+                        line_margin_left = state.margin_left_wpu;
+                        line_margin_right = state.margin_right_wpu;
+                        line_just = state.justification;
+                        state.pending_line_just = None;
+                        line_spacing_fp16 = state.line_spacing_fp16;
+                        ended_after_block = true;
+                        continue;
+                    }
+                    if rv.group == 0xD0 && rv.subgroup == 0x1A {
+                        idx += 1;
+                        continue;
+                    }
+                }
+
+                if state.apply_inline_formatting_token(tok, doc) {
+                    if let Some(ov) = state.pending_line_just {
+                        line_just = ov;
+                    } else if current.is_empty() {
+                        line_just = state.justification;
+                    }
+                    if current.is_empty() {
+                        line_margin_left = state.margin_left_wpu;
+                        line_margin_right = state.margin_right_wpu;
                         line_spacing_fp16 = state.line_spacing_fp16;
                     }
                     idx += 1;
                     continue;
                 }
+
+                if matches!(tok, Token::RawSingleByte(0x8C | 0x88)) {
+                    idx += 1;
+                    continue;
+                }
+                ended_after_block = false;
 
                 match tok {
                     Token::HardReturn => {
@@ -2292,6 +3903,7 @@ fn layout_all_pages_pass(
                         line_margin_left = state.margin_left_wpu;
                         line_margin_right = state.margin_right_wpu;
                         line_just = state.justification;
+                        state.pending_line_just = None;
                         line_spacing_fp16 = state.line_spacing_fp16;
                         idx += 1;
                         continue;
@@ -2349,6 +3961,7 @@ fn layout_all_pages_pass(
                         line_margin_left = state.margin_left_wpu;
                         line_margin_right = state.margin_right_wpu;
                         line_just = state.justification;
+                        state.pending_line_just = None;
                         line_spacing_fp16 = state.line_spacing_fp16;
                         idx += 1;
                         continue;
@@ -2396,6 +4009,7 @@ fn layout_all_pages_pass(
                         page_ended_by_hpg = true;
                         next_page_start_tok = idx + 1;
                         next_page_state = state.clone();
+                        next_page_state.pending_line_just = None;
                         next_page_f1 = f1_skip_depth;
                         break;
                     }
@@ -2442,6 +4056,7 @@ fn layout_all_pages_pass(
                         page_ended_by_hpg = true;
                         next_page_start_tok = idx + 1;
                         next_page_state = state.clone();
+                        next_page_state.pending_line_just = None;
                         next_page_f1 = f1_skip_depth;
                         break;
                     }
@@ -2532,6 +4147,7 @@ fn layout_all_pages_pass(
                         line_margin_left = state.margin_left_wpu;
                         line_margin_right = state.margin_right_wpu;
                         line_just = state.justification;
+                        state.pending_line_just = None;
                         line_spacing_fp16 = state.line_spacing_fp16;
                         current = tail;
                         cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
@@ -2589,6 +4205,7 @@ fn layout_all_pages_pass(
                         line_margin_left = state.margin_left_wpu;
                         line_margin_right = state.margin_right_wpu;
                         line_just = state.justification;
+                        state.pending_line_just = None;
                         line_spacing_fp16 = state.line_spacing_fp16;
                     }
                 }
@@ -2607,14 +4224,15 @@ fn layout_all_pages_pass(
                 continue;
             }
 
-            // Flush final line at EOF (not when stopped by overflow or HardPage).
+            // Flush final line at EOF (not when stopped by overflow, HardPage, or right after a table/column block).
             if !page_ended_by_overflow && !page_ended_by_hpg {
                 let fb = default_metrics_for(&state, metrics);
                 if !current.is_empty()
-                    || lines.is_empty()
-                    || lines
-                        .last()
-                        .is_some_and(|l| l.ended_by == LineBreakKind::HardReturn)
+                    || (!ended_after_block
+                        && (lines.is_empty()
+                            || lines
+                                .last()
+                                .is_some_and(|l| l.ended_by == LineBreakKind::HardReturn)))
                 {
                     if check_overflow(
                         lines.is_empty(),
@@ -2709,6 +4327,8 @@ fn layout_all_pages_pass(
                     footer_lines: chrome.footer_lines,
                     page_number_line: chrome.page_number_line,
                     lines,
+                    table_fills,
+                    table_rules,
                     cursor: cursor_pos,
                 },
                 next_page_start_tok,

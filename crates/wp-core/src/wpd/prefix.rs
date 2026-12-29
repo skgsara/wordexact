@@ -23,10 +23,95 @@ pub const PACKET_PRINTER_SELECTION: u8 = 0x23;
 pub const PACKET_INITIAL_FONT: u8 = 0x25;
 pub const PACKET_STYLE_DATA: u8 = 0x30;
 pub const PACKET_DOCUMENT_DATES: u8 = 0x34;
+pub const PACKET_BORDER_STYLE: u8 = 0x42;
+pub const PACKET_FILL_STYLE: u8 = 0x43;
 pub const PACKET_DESIRED_FONT: u8 = 0x55;
 pub const PACKET_PREFIX_TIMESTAMP: u8 = 0x5E;
 pub const PACKET_PAGE_NUM_FORMAT: u8 = 0x62;
 pub const PACKET_FORMATTER_UNDO_STATE: u8 = 0x77;
+
+/// WordPerfect 6/7/8 style kind (`0x30` Style Data byte 26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum StyleKind {
+    Open = 1,
+    Character = 2,
+    Paragraph = 3,
+}
+
+impl StyleKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Open),
+            2 => Some(Self::Character),
+            3 => Some(Self::Paragraph),
+            _ => None,
+        }
+    }
+
+    pub fn default_flags(self) -> u8 {
+        match self {
+            Self::Open => 0x12,
+            Self::Character => 0x1C,
+            Self::Paragraph => 0x0C,
+        }
+    }
+}
+
+/// Decoded WordPerfect 6/7/8 Style Data (`0x30`) packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleDefinition {
+    pub pid: u16,
+    pub name: String,
+    pub system_id: Option<u32>,
+    pub kind: StyleKind,
+    pub hash: u16,
+    pub on_part1: Vec<Token>,
+    pub on_part2: Vec<Token>,
+    pub off_part1: Vec<Token>,
+    pub off_part2: Vec<Token>,
+}
+
+/// Compute a deterministic non-zero 16-bit style hash from a style name.
+pub fn compute_style_hash(name: &str) -> u16 {
+    let mut h: u32 = 0x811C;
+    for b in name.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0101);
+    }
+    let out = (h & 0xFFFF) as u16;
+    if out == 0 {
+        1
+    } else {
+        out
+    }
+}
+
+/// Map WP 6/7/8 built-in style system IDs (`0x30` bytes 32..36 when `name_end_off == 0x24`).
+pub fn system_style_name(sys_id: u32) -> Option<&'static str> {
+    match sys_id {
+        0x00A1 => Some("InitialStyle"),
+        0x00C4 => Some("Heading 1"),
+        0x00C5 => Some("Heading 2"),
+        0x00C6 => Some("Heading 3"),
+        0x00C7 => Some("Heading 4"),
+        0x00C8 => Some("Heading 5"),
+        _ => None,
+    }
+}
+
+/// Reverse lookup from built-in heading/initial style name to WP system ID.
+pub fn system_style_id_for_name(name: &str) -> Option<u32> {
+    match name {
+        "InitialStyle" => Some(0x00A1),
+        "Heading 1" => Some(0x00C4),
+        "Heading 2" => Some(0x00C5),
+        "Heading 3" => Some(0x00C6),
+        "Heading 4" => Some(0x00C7),
+        "Heading 5" => Some(0x00C8),
+        _ => None,
+    }
+}
 
 /// A single entry in the WP prefix index table together with its raw payload bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +250,131 @@ impl PrefixPacket {
         }
         data.extend_from_slice(&0u16.to_le_bytes());
         data
+    }
+
+    /// Decode a type-`0x30` Style Data packet. Returns `None` for empty/deleted slots (`02 00 ff ff`).
+    pub fn parse_style_data(&self) -> Option<StyleDefinition> {
+        if self.packet_type != PACKET_STYLE_DATA || self.data.len() < 40 {
+            return None;
+        }
+        if self.data[0..6] != [0x01, 0x00, 0x00, 0x00, 0x04, 0x00] {
+            return None;
+        }
+        let off_codes = u32::from_le_bytes(self.data[6..10].try_into().ok()?) as usize;
+        let len_on1 = u32::from_le_bytes(self.data[10..14].try_into().ok()?) as usize;
+        let len_on2 = u32::from_le_bytes(self.data[14..18].try_into().ok()?) as usize;
+        let len_off1 = u32::from_le_bytes(self.data[18..22].try_into().ok()?) as usize;
+        let len_off2 = u32::from_le_bytes(self.data[22..26].try_into().ok()?) as usize;
+        if off_codes < 36 || off_codes > self.data.len() {
+            return None;
+        }
+        let total_codes = len_on1
+            .checked_add(len_on2)?
+            .checked_add(len_off1)?
+            .checked_add(len_off2)?;
+        if off_codes.checked_add(total_codes)? > self.data.len() {
+            return None;
+        }
+        let kind = StyleKind::from_u8(self.data[26])?;
+        let hash = u16::from_le_bytes([self.data[28], self.data[29]]);
+        let name_end = u16::from_le_bytes([self.data[30], self.data[31]]) as usize;
+        let (name, system_id) = if name_end == 0x24 && self.data.len() >= 36 {
+            let sys_id = u32::from_le_bytes(self.data[32..36].try_into().ok()?);
+            let nm = system_style_name(sys_id)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Style_0x{sys_id:X}"));
+            (nm, Some(sys_id))
+        } else if name_end >= 34 && name_end <= off_codes {
+            let name_bytes = &self.data[32..name_end];
+            let mut units = Vec::with_capacity(name_bytes.len() / 2);
+            for chunk in name_bytes.as_chunks::<2>().0 {
+                let u = u16::from_le_bytes(*chunk);
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            (String::from_utf16(&units).ok()?, None)
+        } else {
+            return None;
+        };
+
+        let s1 = off_codes;
+        let s2 = s1 + len_on1;
+        let s3 = s2 + len_on2;
+        let s4 = s3 + len_off1;
+        let s5 = s4 + len_off2;
+        let decode = |slice: &[u8]| {
+            if slice.is_empty() {
+                Vec::new()
+            } else {
+                super::stream::decode_document_area(slice).unwrap_or_default()
+            }
+        };
+
+        Some(StyleDefinition {
+            pid: self.id,
+            name,
+            system_id,
+            kind,
+            hash,
+            on_part1: decode(&self.data[s1..s2]),
+            on_part2: decode(&self.data[s2..s3]),
+            off_part1: decode(&self.data[s3..s4]),
+            off_part2: decode(&self.data[s4..s5]),
+        })
+    }
+
+    /// Encode a Style Data (`0x30`) packet payload matching live WP 8.1 binary layout.
+    pub fn make_style_data(
+        name: &str,
+        kind: StyleKind,
+        hash: u16,
+        on_part1: &[Token],
+        on_part2: &[Token],
+        off_part1: &[Token],
+        off_part2: &[Token],
+    ) -> Vec<u8> {
+        let b_on1 = super::stream::encode_document_area(on_part1);
+        let b_on2 = super::stream::encode_document_area(on_part2);
+        let b_off1 = super::stream::encode_document_area(off_part1);
+        let b_off2 = super::stream::encode_document_area(off_part2);
+
+        let sys_id = system_style_id_for_name(name);
+        let (name_end_off, off_codes, name_bytes) = if let Some(sid) = sys_id {
+            let mut nb = Vec::with_capacity(8);
+            nb.extend_from_slice(&sid.to_le_bytes());
+            nb.extend_from_slice(&sid.to_le_bytes());
+            (0x24u16, 40usize, nb)
+        } else {
+            let mut nb = Vec::new();
+            for u in name.encode_utf16() {
+                nb.extend_from_slice(&u.to_le_bytes());
+            }
+            nb.extend_from_slice(&0u16.to_le_bytes());
+            let name_end = 32 + nb.len();
+            nb.extend_from_slice(&0u16.to_le_bytes()); // 2-byte zero pad before off_codes
+            (name_end as u16, 32 + nb.len(), nb)
+        };
+
+        let mut out = Vec::with_capacity(off_codes + b_on1.len() + b_on2.len() + b_off1.len() + b_off2.len());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&(off_codes as u32).to_le_bytes());
+        out.extend_from_slice(&(b_on1.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(b_on2.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(b_off1.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(b_off2.len() as u32).to_le_bytes());
+        out.push(kind as u8);
+        out.push(kind.default_flags());
+        out.extend_from_slice(&hash.to_le_bytes());
+        out.extend_from_slice(&name_end_off.to_le_bytes());
+        out.extend_from_slice(&name_bytes);
+        out.extend_from_slice(&b_on1);
+        out.extend_from_slice(&b_on2);
+        out.extend_from_slice(&b_off1);
+        out.extend_from_slice(&b_off2);
+        out
     }
 
     /// Extract the UTF-16LE font face name from a Desired Font (`0x55`) packet, if valid.
@@ -581,5 +791,73 @@ impl WpdPrefix {
     pub fn add_page_num_format_packet(&mut self, fmt: &str) -> u16 {
         let data = PrefixPacket::make_page_num_format_data(fmt);
         self.append_packet(0x00, PACKET_PAGE_NUM_FORMAT, 1, data)
+    }
+
+    /// Append a Style Data (`0x30`) packet and return `(pid, hash)`.
+    pub fn add_style_data_packet(
+        &mut self,
+        name: &str,
+        kind: StyleKind,
+        on_part1: &[Token],
+        on_part2: &[Token],
+        off_part1: &[Token],
+        off_part2: &[Token],
+    ) -> (u16, u16) {
+        let hash = compute_style_hash(name);
+        let data =
+            PrefixPacket::make_style_data(name, kind, hash, on_part1, on_part2, off_part1, off_part2);
+        let pid = self.append_packet(0x0B, PACKET_STYLE_DATA, 1, data);
+        (pid, hash)
+    }
+
+    /// Update an existing Style Data (`0x30`) packet's On/Off token definitions in place.
+    pub fn update_style_data_packet(
+        &mut self,
+        pid: u16,
+        on_part1: &[Token],
+        on_part2: &[Token],
+        off_part1: &[Token],
+        off_part2: &[Token],
+    ) -> bool {
+        let existing = match self.packets.iter().find(|p| p.id == pid) {
+            Some(p) => p.parse_style_data(),
+            None => None,
+        };
+        let def = match existing {
+            Some(d) => d,
+            None => return false,
+        };
+        let new_data = PrefixPacket::make_style_data(
+            &def.name,
+            def.kind,
+            def.hash,
+            on_part1,
+            on_part2,
+            off_part1,
+            off_part2,
+        );
+        if let Some(pkt) = self.packets.iter_mut().find(|p| p.id == pid) {
+            pkt.data = new_data;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Append the default WP 8.1 single-line grid border packet (`0x42`) from live T1 probe.
+    pub fn add_default_table_border_packet(&mut self) -> u16 {
+        if let Some(existing) = self
+            .packets
+            .iter()
+            .find(|p| p.packet_type == PACKET_BORDER_STYLE)
+        {
+            return existing.id;
+        }
+        let border_bytes = vec![
+            0x00, 0x00, 0x19, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x11, 0x00, 0x00, 0x10,
+            0x00, 0x01, 0x0B, 0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00,
+            0x00,
+        ];
+        self.append_packet(0x09, PACKET_BORDER_STYLE, 2, border_bytes)
     }
 }

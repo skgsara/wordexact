@@ -176,3 +176,46 @@ fn phase5_multipage_fixture_round_trips_and_paginates() {
     assert!(pdf.starts_with(b"%PDF-1.4\n"));
     assert!(pdf.ends_with(b"%%EOF\n"));
 }
+
+#[test]
+fn phase5_m2_fixture_round_trips_and_layouts() {
+    let bytes = std::fs::read(fixture_path("phase5_m2_tables_cols_styles.wpd"))
+        .expect("read phase5_m2_tables_cols_styles.wpd");
+    let doc = Document::from_wpd_bytes(&bytes).expect("parse phase5_m2_tables_cols_styles.wpd");
+    assert_eq!(doc.to_wpd_bytes(), bytes);
+    let style_names: Vec<String> = doc.styles().into_iter().map(|s| s.name).collect();
+    assert!(style_names.contains(&"Heading 1".to_string()), "{style_names:?}");
+    assert!(style_names.contains(&"EmphChar".to_string()), "{style_names:?}");
+    assert!(style_names.contains(&"CalloutPara".to_string()), "{style_names:?}");
+
+    let dl = wp_core::layout_document_pages(
+        &doc,
+        &wp_core::FallbackMetrics,
+        &wp_core::LayoutOptions::default(),
+    );
+    assert_eq!(dl.page_count(), 2);
+    assert!(!dl.pages[0].table_rules.is_empty());
+    assert!(!dl.pages[1].table_rules.is_empty());
+    assert_eq!(dl.pages[0].lines[0].text(), "WordExact Phase 5 Milestone 2");
+    assert_eq!(dl.pages[0].lines[0].justification, wp_core::Justification::Center);
+    assert!(dl.pages[0]
+        .lines
+        .iter()
+        .any(|l| l.text() == "Newspaper col 2 line" && l.x_start_wpu == 5400));
+    assert!(dl.pages[0]
+        .lines
+        .iter()
+        .any(|l| l.text() == "Balanced three" && l.x_start_wpu == 5400));
+    assert!(dl.pages[0]
+        .lines
+        .iter()
+        .any(|l| l.text() == "P-R1C2" && l.x_start_wpu == 5400));
+    assert!(dl.pages[1].lines.iter().any(|l| l.text() == "S5C1"));
+    assert!(dl.pages[1].lines.iter().any(|l| l.text() == "S6C3"));
+
+    let ps = wp_core::export_postscript_document(&dl);
+    assert!(ps.starts_with(b"%!PS-Adobe-3.0\n"));
+    let pdf = wp_core::export_pdf_document(&dl);
+    assert!(pdf.starts_with(b"%PDF-1.4\n"));
+    assert!(pdf.ends_with(b"%%EOF\n"));
+}

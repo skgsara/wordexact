@@ -282,4 +282,108 @@ mod tests {
         );
         assert!(rv.show_reveal_codes);
     }
+
+    #[test]
+    fn phase5_m2_render_draws_table_gridlines_and_style_reveal_chips() {
+        let mut doc = Document::new();
+        doc.insert_str("Title");
+        let h1_start = doc.min_cursor();
+        let h1_end = doc.cursor();
+        let h1_pid = doc.ensure_builtin_heading_style(1);
+        assert!(doc.apply_style_to_range(h1_pid, h1_start, h1_end));
+        doc.insert_token(Token::HardReturn);
+        doc.insert_table(
+            3,
+            2,
+            None,
+            &[
+                "A1".chars().map(Token::Char).collect(),
+                "B1".chars().map(Token::Char).collect(),
+                "C1".chars().map(Token::Char).collect(),
+                "A2".chars().map(Token::Char).collect(),
+                "B2".chars().map(Token::Char).collect(),
+                "C2".chars().map(Token::Char).collect(),
+            ],
+            None,
+        );
+        doc.insert_columns_define(wp_core::ColumnType::Newspaper, 2, 600, None, 0x0001_0000);
+        doc.insert_str("Left col");
+        doc.insert_column_break();
+        doc.insert_str("Right col");
+        doc.insert_columns_off();
+
+        let renderer = PageRenderer::new();
+        let view = renderer.render_with_metrics(
+            &doc,
+            &RenderConfig {
+                width_px: 850,
+                height_px: 568,
+                dpi: 100,
+                show_reveal_codes: true,
+                show_cursor: false,
+                ..RenderConfig::default()
+            },
+        );
+        // Check black vertical table borders at x = 100, 317, 533, 750 px (1200, 3800, 6400, 9000 WPU).
+        let top_y = view
+            .layout
+            .table_rules
+            .iter()
+            .map(|r| r.y0_wpu.min(r.y1_wpu))
+            .min()
+            .unwrap();
+        let top_py = wp_core::Wpu(top_y).to_pixels(100) as u32;
+        for wpu_x in [1200, 3800, 6400, 9000] {
+            let px_x = wp_core::Wpu(wpu_x).to_pixels(100) as u32;
+            assert_eq!(
+                view.buffer.get_pixel(px_x, top_py + 10),
+                [0, 0, 0, 255],
+                "expected vertical table border at x={px_x} y={}",
+                top_py + 10
+            );
+        }
+        // Horizontal top border spans continuously across table width (including corners).
+        assert_eq!(view.buffer.get_pixel(100, top_py), [0, 0, 0, 255]);
+        assert_eq!(view.buffer.get_pixel(400, top_py), [0, 0, 0, 255]);
+        assert_eq!(view.buffer.get_pixel(750, top_py), [0, 0, 0, 255]);
+
+        // Reveal Codes must NOT emit hitboxes for internal 0xD4 0x2C/2B or 0xDD off/sub tokens.
+        for hb in &view.reveal_hits {
+            if let Some(Token::RawVariable(v)) = doc.tokens().get(hb.token_index) {
+                assert!(!v.is_table_col_def(), "leaked D42C at {}", hb.token_index);
+                assert!(!v.is_table_def_off(), "leaked D42B at {}", hb.token_index);
+                assert!(
+                    !matches!(
+                        v.style_marker(),
+                        Some((
+                            wp_core::StyleMarkerKind::CharBeginOff
+                                | wp_core::StyleMarkerKind::CharEndOff
+                                | wp_core::StyleMarkerKind::ParaBeginOff1
+                                | wp_core::StyleMarkerKind::ParaBeginOn2
+                                | wp_core::StyleMarkerKind::ParaBeginOff2
+                                | wp_core::StyleMarkerKind::ParaEndOff
+                                | wp_core::StyleMarkerKind::OpenOff,
+                            _
+                        ))
+                    ),
+                    "leaked internal style marker {:02X}{:02X}",
+                    v.group,
+                    v.subgroup
+                );
+            }
+        }
+        // Confirm Heading 1, Tbl Def, and Col Def tokens ARE present in reveal_hits.
+        let hit_labels: Vec<String> = view
+            .reveal_hits
+            .iter()
+            .filter_map(|hb| doc.tokens().get(hb.token_index))
+            .map(|t| {
+                doc.reveal_label_for_token(t)
+                    .unwrap_or_else(|| t.to_string())
+            })
+            .collect();
+        assert!(hit_labels.iter().any(|s| s == "[Para Style: Heading 1]"), "{hit_labels:?}");
+        assert!(hit_labels.iter().any(|s| s == "[Tbl Def]"), "{hit_labels:?}");
+        assert!(hit_labels.iter().any(|s| s == "[Col Def]"), "{hit_labels:?}");
+    }
 }

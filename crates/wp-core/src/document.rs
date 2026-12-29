@@ -1,13 +1,17 @@
 //! Headless WordPerfect document model backed by a linear token stream.
 
 use crate::codes::{
-    Attribute, HeaderFooterKind, HeaderFooterOccurrence, PageNumberMethod, PageNumberPosition,
-    RawVariableFunction, Token,
+    Attribute, ColumnDef, ColumnType, ColumnWidthSpec, HeaderFooterKind, HeaderFooterOccurrence,
+    PageNumberMethod, PageNumberPosition, RawVariableFunction, StyleMarkerKind, TableCellSpan,
+    Token,
 };
 use crate::units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU,
 };
-use crate::wpd::{decode_document_area, encode_document_area, parse_wpd, WpdError, WpdPrefix};
+use crate::wpd::{
+    decode_document_area, encode_document_area, parse_wpd, StyleDefinition, StyleKind, WpdError,
+    WpdPrefix,
+};
 use serde::{Deserialize, Serialize};
 
 /// Page dimensions and margins in WPU (1200 units/inch).
@@ -826,4 +830,507 @@ impl Document {
             wpu,
         )));
     }
+
+    // ---- Tables (Phase 5 M2) ----
+
+    /// Insert a WP 8.1-compatible table (`0xD4 0x2A..0x2B`, `0xD0 0x0B`/`0x0A`, `0xD0 0x11`).
+    ///
+    /// Equal column widths default to filling the current page content width. Horizontally merged
+    /// cells omit absorbed column boundaries; vertically covered cells emit `covered_from_above`
+    /// placeholder boundaries matching WP 8.1 corpus files.
+    pub fn insert_table(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        col_widths_wpu: Option<&[i32]>,
+        cells: &[Vec<Token>],
+        spans: Option<&[TableCellSpan]>,
+    ) {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        let content_w = (self.page.width.0 - self.page.margin_left.0 - self.page.margin_right.0)
+            .max(cols as i32 * 120);
+        let widths: Vec<i32> = if let Some(custom) = col_widths_wpu {
+            if custom.len() == cols {
+                custom.iter().map(|&w| w.max(120)).collect()
+            } else {
+                equal_widths(content_w, cols)
+            }
+        } else {
+            equal_widths(content_w, cols)
+        };
+
+        let border_pid = self
+            .ensure_wpd_prefix_mut()
+            .add_default_table_border_packet();
+
+        let mut stream = Vec::new();
+        stream.push(Token::RawVariable(RawVariableFunction::table_def_on(
+            cols.min(u8::MAX as usize) as u8,
+            border_pid,
+        )));
+        for &w in &widths {
+            stream.push(Token::RawVariable(RawVariableFunction::table_col_def_fn(
+                w, 100, 100,
+            )));
+        }
+        stream.push(Token::RawVariable(RawVariableFunction::table_def_off()));
+
+        // Track vertical row-span coverage for upcoming rows (`covered[r][c] = col_span`).
+        let mut covered_above: Vec<Vec<Option<u8>>> = vec![vec![None; cols]; rows];
+
+        for r in 0..rows {
+            let mut c = 0usize;
+            while c < cols {
+                let idx = r * cols + c;
+                let explicit_span = spans.and_then(|s| s.get(idx).copied());
+
+                if let Some(cov_cs) = covered_above[r][c] {
+                    let cs = cov_cs.max(1);
+                    let sp = TableCellSpan {
+                        col_span: cs,
+                        row_span: 1,
+                        covered_from_above: true,
+                    };
+                    if c == 0 {
+                        stream.push(Token::RawVariable(RawVariableFunction::table_row(Some(sp))));
+                    } else {
+                        stream.push(Token::RawVariable(RawVariableFunction::table_cell(Some(
+                            sp,
+                        ))));
+                    }
+                    c += cs as usize;
+                    continue;
+                }
+
+                let sp = explicit_span.unwrap_or_default();
+                let cs = (sp.col_span.max(1) as usize).min(cols - c);
+                let rs = (sp.row_span.max(1) as usize).min(rows - r);
+                let eff_span = if cs > 1 || rs > 1 || sp.covered_from_above {
+                    Some(TableCellSpan {
+                        col_span: cs as u8,
+                        row_span: rs as u8,
+                        covered_from_above: sp.covered_from_above,
+                    })
+                } else {
+                    None
+                };
+
+                if c == 0 {
+                    stream.push(Token::RawVariable(RawVariableFunction::table_row(eff_span)));
+                } else {
+                    stream.push(Token::RawVariable(RawVariableFunction::table_cell(
+                        eff_span,
+                    )));
+                }
+
+                if !sp.covered_from_above {
+                    if let Some(cell_toks) = cells.get(idx) {
+                        stream.extend(cell_toks.iter().cloned());
+                    }
+                    if rs > 1 {
+                        for rr in (r + 1)..(r + rs) {
+                            covered_above[rr][c] = Some(cs as u8);
+                        }
+                    }
+                }
+                c += cs;
+            }
+        }
+
+        stream.push(Token::RawVariable(RawVariableFunction::table_off()));
+        self.insert_tokens(&stream);
+    }
+
+    // ---- Columns (Phase 5 M2) ----
+
+    /// Insert a Column Define (`0xD2 0x02`) token at the cursor.
+    pub fn insert_columns_define(
+        &mut self,
+        col_type: ColumnType,
+        num_cols: u8,
+        gutter_wpu: i32,
+        custom_widths: Option<&[i32]>,
+        row_spacing_fp16: u32,
+    ) {
+        let n = num_cols.max(2);
+        let def = if let Some(ws) = custom_widths {
+            if ws.len() == n as usize {
+                let mut specs = Vec::with_capacity(n as usize * 2 - 1);
+                for (i, &w) in ws.iter().enumerate() {
+                    specs.push(ColumnWidthSpec::FixedWpu(w.max(120)));
+                    if i + 1 < n as usize {
+                        specs.push(ColumnWidthSpec::FixedWpu(gutter_wpu.max(0)));
+                    }
+                }
+                ColumnDef {
+                    col_type,
+                    row_spacing_fp16,
+                    num_cols: n,
+                    specs,
+                }
+            } else {
+                ColumnDef::equal(col_type, n, gutter_wpu, row_spacing_fp16)
+            }
+        } else {
+            ColumnDef::equal(col_type, n, gutter_wpu, row_spacing_fp16)
+        };
+        self.insert_token(Token::RawVariable(RawVariableFunction::column_define(&def)));
+    }
+
+    /// Insert a Hard Column break (`0xD0 0x07`) at the cursor.
+    pub fn insert_column_break(&mut self) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::hard_column()));
+    }
+
+    /// Discontinue columns (`[THCol]` `0xD0 0x1A` + `0xD2 0x02` `num_cols = 1`).
+    pub fn insert_columns_off(&mut self) {
+        self.insert_token(Token::RawVariable(
+            RawVariableFunction::terminating_hard_column(),
+        ));
+        self.insert_token(Token::RawVariable(RawVariableFunction::column_off()));
+    }
+
+    // ---- Styles (Phase 5 M2) ----
+
+    /// Decode and return all active Style Data (`0x30`) definitions in the prefix table.
+    pub fn styles(&self) -> Vec<StyleDefinition> {
+        let Some(prefix) = &self.wpd_prefix else {
+            return Vec::new();
+        };
+        prefix
+            .packets
+            .iter()
+            .filter_map(|p| p.parse_style_data())
+            .collect()
+    }
+
+    /// Resolve a style's display name from its prefix packet ID (`0x30`).
+    pub fn style_name_by_pid(&self, pid: u16) -> Option<String> {
+        self.wpd_prefix
+            .as_ref()?
+            .packet_by_id(pid)?
+            .parse_style_data()
+            .map(|d| d.name)
+    }
+
+    /// Format a Reveal Codes label for `tok` using document prefix metadata (such as style names).
+    pub fn reveal_label_for_token(&self, tok: &Token) -> Option<String> {
+        let Token::RawVariable(v) = tok else {
+            return None;
+        };
+        let (kind, pid) = v.style_marker()?;
+        let label = match kind {
+            StyleMarkerKind::CharBeginOn | StyleMarkerKind::CharEndOn => "Char Style",
+            StyleMarkerKind::ParaBeginOn1 | StyleMarkerKind::ParaEndOn => "Para Style",
+            StyleMarkerKind::OpenOn => "Open Style",
+            StyleMarkerKind::CharBeginOff
+            | StyleMarkerKind::CharEndOff
+            | StyleMarkerKind::ParaBeginOff1
+            | StyleMarkerKind::ParaBeginOn2
+            | StyleMarkerKind::ParaBeginOff2
+            | StyleMarkerKind::ParaEndOff
+            | StyleMarkerKind::OpenOff => return Some(String::new()),
+        };
+        if let Some(name) = pid.and_then(|id| self.style_name_by_pid(id)) {
+            Some(format!("[{label}: {name}]"))
+        } else if kind == StyleMarkerKind::OpenOn && v.open_style_system_number() == Some(0x21) {
+            Some("[Open Style: InitialStyle]".to_string())
+        } else {
+            Some(format!("[{label}]"))
+        }
+    }
+
+    /// Create a new Style Data (`0x30`) packet and return its 1-based prefix ID.
+    ///
+    /// When `off_tokens` is empty on a Character or Paragraph style, matching `AttrOff` tokens
+    /// (and `Just:Left` when `on_tokens` sets justification) are synthesized automatically.
+    pub fn create_style(
+        &mut self,
+        name: &str,
+        kind: StyleKind,
+        on_tokens: &[Token],
+        off_tokens: &[Token],
+    ) -> u16 {
+        let resolved_off: Vec<Token> = if off_tokens.is_empty() && kind != StyleKind::Open {
+            auto_mirror_off_tokens(on_tokens)
+        } else {
+            off_tokens.to_vec()
+        };
+        let (pid, _hash) = self.ensure_wpd_prefix_mut().add_style_data_packet(
+            name,
+            kind,
+            on_tokens,
+            &[],
+            &[],
+            &resolved_off,
+        );
+        pid
+    }
+
+    /// Ensure built-in `"Heading 1"`..=`"Heading 5"` exists in the prefix table and return its PID.
+    pub fn ensure_builtin_heading_style(&mut self, level: u8) -> u16 {
+        let lvl = level.clamp(1, 5);
+        let name = format!("Heading {lvl}");
+        if let Some(existing) = self.styles().into_iter().find(|s| s.name == name) {
+            return existing.pid;
+        }
+        let (on_part1, on_part2, off_part2): (Vec<Token>, Vec<Token>, Vec<Token>) = match lvl {
+            1 => (
+                vec![
+                    Token::AttrOn(Attribute::Bold),
+                    Token::AttrOn(Attribute::VeryLarge),
+                ],
+                vec![Token::RawVariable(RawVariableFunction::center_on_margins())],
+                vec![
+                    Token::AttrOff(Attribute::Bold),
+                    Token::AttrOff(Attribute::VeryLarge),
+                ],
+            ),
+            2 => (
+                vec![
+                    Token::AttrOn(Attribute::Bold),
+                    Token::AttrOn(Attribute::Large),
+                ],
+                Vec::new(),
+                vec![
+                    Token::AttrOff(Attribute::Bold),
+                    Token::AttrOff(Attribute::Large),
+                ],
+            ),
+            3 => (
+                vec![Token::AttrOn(Attribute::Large)],
+                Vec::new(),
+                vec![Token::AttrOff(Attribute::Large)],
+            ),
+            4 => (
+                vec![Token::AttrOn(Attribute::Bold)],
+                Vec::new(),
+                vec![Token::AttrOff(Attribute::Bold)],
+            ),
+            _ => (
+                vec![Token::AttrOn(Attribute::Italic)],
+                Vec::new(),
+                vec![Token::AttrOff(Attribute::Italic)],
+            ),
+        };
+        let (pid, _hash) = self.ensure_wpd_prefix_mut().add_style_data_packet(
+            &name,
+            StyleKind::Paragraph,
+            &on_part1,
+            &on_part2,
+            &[],
+            &off_part2,
+        );
+        pid
+    }
+
+    /// Wrap `[start, end)` with a Character, Paragraph, or Open style matching live WP 8.1's
+    /// inline expanded formatting layout (`0xDD 0x00..0x0B`).
+    pub fn apply_style_to_range(&mut self, pid: u16, start: usize, end: usize) -> bool {
+        let Some(def) = self
+            .wpd_prefix
+            .as_ref()
+            .and_then(|p| p.packet_by_id(pid))
+            .and_then(|pkt| pkt.parse_style_data())
+        else {
+            return false;
+        };
+
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        let lo = start.min(end).clamp(min, len);
+        let hi = start.max(end).clamp(min, len);
+
+        if def.kind == StyleKind::Open {
+            self.set_cursor(lo);
+            return self.insert_open_style(pid);
+        }
+
+        let mut open_seq = Vec::new();
+        let mut close_seq = Vec::new();
+        match def.kind {
+            StyleKind::Character => {
+                open_seq.push(Token::RawVariable(
+                    RawVariableFunction::style_char_begin_on(pid, def.hash),
+                ));
+                open_seq.extend(def.on_part1);
+                open_seq.extend(def.on_part2);
+                open_seq.push(Token::RawVariable(
+                    RawVariableFunction::style_char_begin_off(),
+                ));
+                close_seq.push(Token::RawVariable(
+                    RawVariableFunction::style_char_end_on(pid, def.hash),
+                ));
+                close_seq.extend(def.off_part1);
+                close_seq.extend(def.off_part2);
+                close_seq.push(Token::RawVariable(
+                    RawVariableFunction::style_char_end_off(),
+                ));
+            }
+            StyleKind::Paragraph => {
+                open_seq.push(Token::RawVariable(
+                    RawVariableFunction::style_para_begin_on1(pid, def.hash),
+                ));
+                open_seq.extend(def.on_part1);
+                open_seq.extend(def.on_part2);
+                open_seq.push(Token::RawVariable(
+                    RawVariableFunction::style_para_begin_off1(),
+                ));
+                close_seq.push(Token::RawVariable(
+                    RawVariableFunction::style_para_end_on(pid, def.hash),
+                ));
+                close_seq.extend(def.off_part1);
+                close_seq.extend(def.off_part2);
+                close_seq.push(Token::RawVariable(
+                    RawVariableFunction::style_para_end_off(),
+                ));
+            }
+            StyleKind::Open => unreachable!(),
+        }
+
+        let open_len = open_seq.len();
+        let close_len = close_seq.len();
+        self.tokens.splice(hi..hi, close_seq);
+        self.tokens.splice(lo..lo, open_seq);
+        if self.cursor >= hi {
+            self.cursor += open_len + close_len;
+        } else if self.cursor >= lo {
+            self.cursor += open_len;
+        }
+        true
+    }
+
+    /// Insert an Open Style (`0xDD 0x0A ... 0xDD 0x0B`) expansion at the cursor.
+    pub fn insert_open_style(&mut self, pid: u16) -> bool {
+        let Some(def) = self
+            .wpd_prefix
+            .as_ref()
+            .and_then(|p| p.packet_by_id(pid))
+            .and_then(|pkt| pkt.parse_style_data())
+        else {
+            return false;
+        };
+        let sys_num = def
+            .system_id
+            .map(|id| (id.saturating_sub(0x80)) as u8)
+            .unwrap_or(0);
+        let mut seq = Vec::new();
+        seq.push(Token::RawVariable(RawVariableFunction::style_open_on(
+            pid, sys_num,
+        )));
+        seq.extend(def.on_part1);
+        seq.extend(def.on_part2);
+        seq.push(Token::RawVariable(RawVariableFunction::style_open_off()));
+        self.insert_tokens(&seq);
+        true
+    }
+
+    /// Update an existing style's `0x30` packet and refresh any matching inline `0xDD` spans.
+    pub fn update_style(
+        &mut self,
+        pid: u16,
+        on_tokens: &[Token],
+        off_tokens: &[Token],
+    ) -> bool {
+        let kind = match self
+            .wpd_prefix
+            .as_ref()
+            .and_then(|p| p.packet_by_id(pid))
+            .and_then(|pkt| pkt.parse_style_data())
+        {
+            Some(d) => d.kind,
+            None => return false,
+        };
+        let resolved_off: Vec<Token> = if off_tokens.is_empty() && kind != StyleKind::Open {
+            auto_mirror_off_tokens(on_tokens)
+        } else {
+            off_tokens.to_vec()
+        };
+        let ok = self
+            .wpd_prefix
+            .as_mut()
+            .is_some_and(|p| p.update_style_data_packet(pid, on_tokens, &[], &[], &resolved_off));
+        if !ok {
+            return false;
+        }
+        // Keep inline expanded tokens synchronized with the updated style definition.
+        let mut i = 0usize;
+        while i < self.tokens.len() {
+            let marker = match &self.tokens[i] {
+                Token::RawVariable(v) => v.style_marker(),
+                _ => None,
+            };
+            let (end_kind, replacement) = match marker {
+                Some((StyleMarkerKind::CharBeginOn, Some(p))) if p == pid => {
+                    (StyleMarkerKind::CharBeginOff, on_tokens)
+                }
+                Some((StyleMarkerKind::CharEndOn, Some(p))) if p == pid => {
+                    (StyleMarkerKind::CharEndOff, resolved_off.as_slice())
+                }
+                Some((StyleMarkerKind::ParaBeginOn1, Some(p))) if p == pid => {
+                    (StyleMarkerKind::ParaBeginOff1, on_tokens)
+                }
+                Some((StyleMarkerKind::ParaEndOn, Some(p))) if p == pid => {
+                    (StyleMarkerKind::ParaEndOff, resolved_off.as_slice())
+                }
+                Some((StyleMarkerKind::OpenOn, Some(p))) if p == pid => {
+                    (StyleMarkerKind::OpenOff, on_tokens)
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if let Some(rel_end) = self.tokens[i + 1..].iter().position(|t| {
+                matches!(
+                    t,
+                    Token::RawVariable(v) if matches!(v.style_marker(), Some((k, _)) if k == end_kind)
+                )
+            }) {
+                let span_start = i + 1;
+                let span_end = span_start + rel_end;
+                let old_len = rel_end;
+                let new_len = replacement.len();
+                self.tokens
+                    .splice(span_start..span_end, replacement.iter().cloned());
+                if self.cursor >= span_end {
+                    if new_len >= old_len {
+                        self.cursor += new_len - old_len;
+                    } else {
+                        self.cursor = self.cursor.saturating_sub(old_len - new_len);
+                    }
+                } else if self.cursor > span_start {
+                    self.cursor = (span_start + new_len).min(self.tokens.len());
+                }
+                i = span_start + new_len + 1;
+            } else {
+                i += 1;
+            }
+        }
+        self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
+        true
+    }
+}
+
+fn equal_widths(total_wpu: i32, cols: usize) -> Vec<i32> {
+    let base = (total_wpu / cols as i32).max(120);
+    let mut widths = vec![base; cols];
+    let used = base * (cols as i32 - 1);
+    widths[cols - 1] = (total_wpu - used).max(120);
+    widths
+}
+
+fn auto_mirror_off_tokens(on_tokens: &[Token]) -> Vec<Token> {
+    let mut off = Vec::new();
+    for tok in on_tokens.iter().rev() {
+        match tok {
+            Token::AttrOn(attr) => off.push(Token::AttrOff(*attr)),
+            Token::RawVariable(v) if v.justification_code().is_some() => {
+                off.push(Token::RawVariable(RawVariableFunction::justification(0)));
+            }
+            _ => {}
+        }
+    }
+    off
 }

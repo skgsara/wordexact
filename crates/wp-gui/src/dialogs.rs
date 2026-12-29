@@ -14,9 +14,10 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use wp_core::{
-    HeaderFooterKind, HeaderFooterOccurrence, PageNumberMethod, PageNumberPosition,
-    SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B, SUPPRESS_HEADER_A, SUPPRESS_HEADER_B,
-    SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER, SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B,
+    ColumnType, HeaderFooterKind, HeaderFooterOccurrence, Justification, PageNumberMethod,
+    PageNumberPosition, StyleDefinition, StyleKind, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
+    SUPPRESS_HEADER_A, SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
+    SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B,
 };
 
 /// Result returned from the Header/Footer modal dialog.
@@ -361,6 +362,299 @@ pub fn show_suppress_dialog() -> Option<u8> {
         app::wait();
     }
     let out = *result.borrow();
+    out
+}
+
+/// Result returned from the Columns modal dialog.
+#[derive(Debug, Clone)]
+pub enum ColumnsDialogResult {
+    Define {
+        col_type: ColumnType,
+        num_cols: u8,
+        gutter_in: f64,
+    },
+    Discontinue,
+}
+
+/// Result returned from the Styles modal dialog.
+#[derive(Debug, Clone)]
+pub enum StylesDialogResult {
+    ApplyHeading(u8),
+    ApplyExisting(u16),
+    CreateAndApply {
+        name: String,
+        kind: StyleKind,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        justification: Option<Justification>,
+    },
+}
+
+/// Show Motif Create Table dialog (default 3x3). Returns `Some((cols, rows))` on OK.
+pub fn show_create_table_dialog() -> Option<(usize, usize)> {
+    let result: Rc<RefCell<Option<(usize, usize)>>> = Rc::new(RefCell::new(None));
+
+    let mut win = Window::default()
+        .with_size(260, 150)
+        .with_label("Create Table");
+    win.make_modal(true);
+
+    let mut cols_input = Input::new(115, 22, 120, 24, "Columns:");
+    cols_input.set_value("3");
+    let mut rows_input = Input::new(115, 56, 120, 24, "Rows:");
+    rows_input.set_value("3");
+
+    let mut ok = ReturnButton::new(72, 102, 78, 26, "OK");
+    let mut cancel = Button::new(158, 102, 78, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let ci = cols_input.clone();
+        let ri = rows_input.clone();
+        ok.set_callback(move |_| {
+            let cols = ci.value().trim().parse::<usize>().unwrap_or(3).clamp(1, 32);
+            let rows = ri.value().trim().parse::<usize>().unwrap_or(3).clamp(1, 100);
+            *res.borrow_mut() = Some((cols, rows));
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *result.borrow();
+    out
+}
+
+/// Show Motif Columns dialog supporting Newspaper, Balanced Newspaper, Parallel, and Discontinue.
+pub fn show_columns_dialog() -> Option<ColumnsDialogResult> {
+    let result: Rc<RefCell<Option<ColumnsDialogResult>>> = Rc::new(RefCell::new(None));
+
+    let mut win = Window::default()
+        .with_size(340, 190)
+        .with_label("Columns");
+    win.make_modal(true);
+
+    let mut type_choice = Choice::new(135, 18, 185, 24, "Type:");
+    type_choice.add_choice("Newspaper|Balanced Newspaper|Parallel");
+    type_choice.set_value(0);
+
+    let mut num_input = Input::new(135, 52, 185, 24, "Columns:");
+    num_input.set_value("2");
+
+    let mut gutter_input = FloatInput::new(135, 86, 185, 24, "Spacing (in):");
+    gutter_input.set_value("0.50");
+
+    let mut discont = Button::new(14, 142, 102, 26, "Discontinue");
+    let mut ok = ReturnButton::new(156, 142, 78, 26, "OK");
+    let mut cancel = Button::new(242, 142, 78, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        discont.set_callback(move |_| {
+            *res.borrow_mut() = Some(ColumnsDialogResult::Discontinue);
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let tc = type_choice.clone();
+        let ni = num_input.clone();
+        let gi = gutter_input.clone();
+        ok.set_callback(move |_| {
+            let col_type = match tc.value() {
+                1 => ColumnType::BalancedNewspaper,
+                2 => ColumnType::Parallel,
+                _ => ColumnType::Newspaper,
+            };
+            let num_cols = ni.value().trim().parse::<u8>().unwrap_or(2).clamp(2, 16);
+            let gutter_in = gi.value().trim().parse::<f64>().unwrap_or(0.50).clamp(0.0, 2.0);
+            *res.borrow_mut() = Some(ColumnsDialogResult::Define {
+                col_type,
+                num_cols,
+                gutter_in,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Show Motif Styles dialog listing built-in Headings 1-5 plus existing document styles,
+/// with a nested Create Style sub-dialog.
+pub fn show_styles_dialog(existing: &[StyleDefinition]) -> Option<StylesDialogResult> {
+    let result: Rc<RefCell<Option<StylesDialogResult>>> = Rc::new(RefCell::new(None));
+
+    let mut win = Window::default()
+        .with_size(390, 210)
+        .with_label("Styles");
+    win.make_modal(true);
+
+    let mut entries: Vec<(String, StylesDialogResult)> = Vec::new();
+    for lvl in 1..=5u8 {
+        entries.push((
+            format!("Heading {lvl} (Paragraph)"),
+            StylesDialogResult::ApplyHeading(lvl),
+        ));
+    }
+    for def in existing {
+        if def.system_id == Some(0xA1)
+            || (1..=5).any(|l| def.name == format!("Heading {l}"))
+        {
+            continue;
+        }
+        let klabel = match def.kind {
+            StyleKind::Open => "Open",
+            StyleKind::Character => "Character",
+            StyleKind::Paragraph => "Paragraph",
+        };
+        entries.push((
+            format!("{} ({klabel})", def.name),
+            StylesDialogResult::ApplyExisting(def.pid),
+        ));
+    }
+
+    let mut hint = Frame::new(14, 14, 362, 20, "Available Styles:");
+    hint.set_align(Align::Left | Align::Inside);
+
+    let mut choice = Choice::new(14, 38, 362, 26, "");
+    for (lbl, _) in &entries {
+        choice.add_choice(lbl);
+    }
+    choice.set_value(0);
+
+    let mut create_btn = Button::new(14, 160, 100, 26, "Create...");
+    let mut apply_btn = ReturnButton::new(208, 160, 78, 26, "Apply");
+    let mut close_btn = Button::new(298, 160, 78, 26, "Close");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        create_btn.set_callback(move |_| {
+            if let Some(created) = show_create_style_subdialog() {
+                *res.borrow_mut() = Some(created);
+                w.hide();
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let ch = choice.clone();
+        let ent = entries.clone();
+        apply_btn.set_callback(move |_| {
+            let idx = ch.value().max(0) as usize;
+            if let Some((_, action)) = ent.get(idx) {
+                *res.borrow_mut() = Some(action.clone());
+            }
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        close_btn.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+fn show_create_style_subdialog() -> Option<StylesDialogResult> {
+    let result: Rc<RefCell<Option<StylesDialogResult>>> = Rc::new(RefCell::new(None));
+
+    let mut win = Window::default()
+        .with_size(340, 232)
+        .with_label("Create Style");
+    win.make_modal(true);
+
+    let mut name_input = Input::new(110, 16, 212, 24, "Style name:");
+    name_input.set_value("CustomStyle");
+
+    let mut type_choice = Choice::new(110, 48, 212, 24, "Type:");
+    type_choice.add_choice("Paragraph|Character|Open");
+    type_choice.set_value(0);
+
+    let mut just_choice = Choice::new(110, 80, 212, 24, "Justification:");
+    just_choice.add_choice("Unchanged|Left|Center|Right|Full");
+    just_choice.set_value(0);
+
+    let bold_cb = CheckButton::new(16, 114, 90, 22, "Bold");
+    let italic_cb = CheckButton::new(120, 114, 90, 22, "Italic");
+    let under_cb = CheckButton::new(220, 114, 100, 22, "Underline");
+
+    let mut ok = ReturnButton::new(158, 186, 78, 26, "OK");
+    let mut cancel = Button::new(244, 186, 78, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let ni = name_input.clone();
+        let tc = type_choice.clone();
+        let jc = just_choice.clone();
+        let bc = bold_cb.clone();
+        let ic = italic_cb.clone();
+        let uc = under_cb.clone();
+        ok.set_callback(move |_| {
+            let kind = match tc.value() {
+                1 => StyleKind::Character,
+                2 => StyleKind::Open,
+                _ => StyleKind::Paragraph,
+            };
+            let justification = match jc.value() {
+                1 => Some(Justification::Left),
+                2 => Some(Justification::Center),
+                3 => Some(Justification::Right),
+                4 => Some(Justification::Full),
+                _ => None,
+            };
+            *res.borrow_mut() = Some(StylesDialogResult::CreateAndApply {
+                name: ni.value(),
+                kind,
+                bold: bc.is_checked(),
+                italic: ic.is_checked(),
+                underline: uc.is_checked(),
+                justification,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
     out
 }
 

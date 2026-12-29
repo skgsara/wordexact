@@ -996,4 +996,102 @@ mod tests {
         assert_eq!(report["visual_lines_a"], serde_json::json!(["A", "B", "D", "C"]));
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn phase5_m2_json_session_tables_columns_styles_work() {
+        let tmp = std::env::temp_dir().join("wp_cli_m2_test");
+        fs::create_dir_all(&tmp).unwrap();
+        let ps_path = tmp.join("m2.ps");
+        let pdf_path = tmp.join("m2.pdf");
+        let mut session = JsonSession::new(RenderConfig::default(), PageRenderer::new());
+
+        let r_style = session
+            .execute(Command::CreateStyle {
+                name: "Emph".to_string(),
+                kind: "character".to_string(),
+                attrs: vec![wp_core::Attribute::Bold, wp_core::Attribute::Italic],
+                justification: None,
+                center_on_margins: false,
+            })
+            .unwrap();
+        let emph_pid = r_style["pid"].as_u64().unwrap() as u16;
+        assert_eq!(r_style["ok"], true);
+
+        session
+            .execute(Command::InsertText {
+                text: "Title".to_string(),
+            })
+            .unwrap();
+        session
+            .execute(Command::ApplyStyle {
+                pid: None,
+                name: None,
+                heading_level: Some(1),
+                start: Some(session.doc.min_cursor()),
+                end: Some(session.doc.cursor()),
+            })
+            .unwrap();
+        session.execute(Command::InsertTable {
+            cols: 2,
+            rows: 2,
+            col_widths_wpu: None,
+            cells: vec![
+                "A1".to_string(),
+                "[Bold On]B1[Bold Off]".to_string(),
+                "A2".to_string(),
+                "B2".to_string(),
+            ],
+            cell_tokens: None,
+            spans: None,
+        }).unwrap();
+        session
+            .execute(Command::InsertColumnsDefine {
+                col_type: "newspaper".to_string(),
+                num_cols: 2,
+                gutter_inches: Some(0.5),
+                custom_widths_wpu: None,
+                row_spacing: Some(1.0),
+            })
+            .unwrap();
+        session
+            .execute(Command::InsertText {
+                text: "Left".to_string(),
+            })
+            .unwrap();
+        session.execute(Command::InsertColumnBreak).unwrap();
+        session
+            .execute(Command::InsertText {
+                text: "Right".to_string(),
+            })
+            .unwrap();
+        session.execute(Command::InsertColumnsOff).unwrap();
+        session
+            .execute(Command::UpdateStyle {
+                pid: emph_pid,
+                attrs: vec![wp_core::Attribute::Underline],
+                justification: None,
+            })
+            .unwrap();
+
+        let state = session.state_json();
+        assert!(state["styles"].as_array().unwrap().len() >= 3);
+        let lay = session.layout_json();
+        assert!(lay["pages"][0]["table_rule_count"].as_u64().unwrap() > 0);
+
+        let r_ps = session
+            .execute(Command::ExportPs {
+                out: ps_path.clone(),
+            })
+            .unwrap();
+        let r_pdf = session
+            .execute(Command::ExportPdf {
+                out: pdf_path.clone(),
+            })
+            .unwrap();
+        assert_eq!(r_ps["ok"], true);
+        assert_eq!(r_pdf["ok"], true);
+        assert!(fs::read_to_string(&ps_path).unwrap().contains(" TF\n"));
+        assert!(fs::read(&pdf_path).unwrap().starts_with(b"%PDF-1.4\n"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

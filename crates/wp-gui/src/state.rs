@@ -4,8 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wp_core::{
-    Attribute, Document, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, PageGeometry,
-    PageNumberMethod, PageNumberPosition, RawVariableFunction, Token, Wpu,
+    Attribute, ColumnType, Document, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind,
+    Justification, PageGeometry, PageNumberMethod, PageNumberPosition, RawVariableFunction,
+    StyleKind, Token, Wpu,
 };
 use wp_render::{CanvasHit, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode};
 
@@ -450,6 +451,155 @@ impl AppState {
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
+    }
+
+    pub fn insert_table(&mut self, cols: usize, rows: usize) {
+        let c = cols.clamp(1, 32);
+        let r = rows.clamp(1, 100);
+        self.push_undo();
+        self.delete_active_selection_inner();
+        let cells = vec![Vec::new(); c * r];
+        self.document.insert_table(c, r, None, &cells, None);
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.set_status_message(&format!("Inserted {c}x{r} table"));
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn set_columns(&mut self, col_type: ColumnType, num_cols: u8, gutter_in: f64) {
+        let n = num_cols.clamp(2, 16);
+        let gutter_wpu = Wpu::from_inches(gutter_in.clamp(0.0, 2.0)).0;
+        self.push_undo();
+        self.selection_anchor = None;
+        self.document
+            .insert_columns_define(col_type, n, gutter_wpu, None, 0x0001_0000);
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.set_status_message(&format!("Defined {n} columns"));
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn discontinue_columns(&mut self) {
+        self.push_undo();
+        self.selection_anchor = None;
+        self.document.insert_columns_off();
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.set_status_message("Columns discontinued");
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    fn style_target_range(&self) -> (usize, usize) {
+        if let Some((lo, hi)) = self.normalized_selection() {
+            (lo, hi)
+        } else {
+            self.document.line_token_bounds(self.document.cursor())
+        }
+    }
+
+    pub fn apply_builtin_heading(&mut self, level: u8) {
+        self.push_undo();
+        let (lo, hi) = self.style_target_range();
+        let pid = self.document.ensure_builtin_heading_style(level);
+        self.document.apply_style_to_range(pid, lo, hi);
+        self.selection_anchor = None;
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.set_status_message(&format!("Applied Heading {}", level.clamp(1, 5)));
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn apply_style(&mut self, pid: u16) -> bool {
+        let Some(def) = self
+            .document
+            .styles()
+            .into_iter()
+            .find(|s| s.pid == pid)
+        else {
+            return false;
+        };
+        self.push_undo();
+        let ok = if def.kind == StyleKind::Open {
+            self.document.insert_open_style(pid)
+        } else {
+            let (lo, hi) = if def.kind == StyleKind::Character {
+                self.normalized_selection()
+                    .unwrap_or((self.document.cursor(), self.document.cursor()))
+            } else {
+                self.style_target_range()
+            };
+            self.document.apply_style_to_range(pid, lo, hi)
+        };
+        if ok {
+            self.selection_anchor = None;
+            self.dirty = true;
+            self.preferred_x_wpu = None;
+            self.note_activity();
+            self.set_status_message(&format!("Applied style {}", def.name));
+            self.re_render();
+            self.ensure_cursor_visible();
+        }
+        ok
+    }
+
+    pub fn create_and_apply_style(
+        &mut self,
+        name: &str,
+        kind: StyleKind,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        just: Option<Justification>,
+    ) -> u16 {
+        let mut on_tokens = Vec::new();
+        if let Some(j) = just {
+            on_tokens.push(Token::RawVariable(RawVariableFunction::justification(
+                j.to_wpd_code(),
+            )));
+        }
+        if bold {
+            on_tokens.push(Token::AttrOn(Attribute::Bold));
+        }
+        if italic {
+            on_tokens.push(Token::AttrOn(Attribute::Italic));
+        }
+        if underline {
+            on_tokens.push(Token::AttrOn(Attribute::Underline));
+        }
+        self.push_undo();
+        let clean_name = if name.trim().is_empty() {
+            "Custom Style"
+        } else {
+            name.trim()
+        };
+        let pid = self.document.create_style(clean_name, kind, &on_tokens, &[]);
+        if kind == StyleKind::Open {
+            self.document.insert_open_style(pid);
+        } else {
+            let (lo, hi) = if kind == StyleKind::Character {
+                self.normalized_selection()
+                    .unwrap_or((self.document.cursor(), self.document.cursor()))
+            } else {
+                self.style_target_range()
+            };
+            self.document.apply_style_to_range(pid, lo, hi);
+        }
+        self.selection_anchor = None;
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.set_status_message(&format!("Created style {clean_name}"));
+        self.re_render();
+        self.ensure_cursor_visible();
+        pid
     }
 
     pub fn copy(&mut self) -> Option<String> {
@@ -1346,5 +1496,41 @@ mod tests {
         assert_eq!(state.document().tokens().len(), tokens_before + 1);
         assert!(state.undo());
         assert_eq!(state.document().tokens().len(), tokens_before);
+    }
+
+    #[test]
+    fn phase5_m2_table_column_and_style_mutators_work() {
+        let mut state = test_state("Heading text", true);
+        let t0 = state.document().tokens().len();
+        state.apply_builtin_heading(1);
+        assert!(state.document().tokens().len() > t0);
+        assert!(state.document().styles().iter().any(|s| s.name == "Heading 1"));
+
+        let t1 = state.document().tokens().len();
+        state.insert_table(3, 2);
+        assert!(state.document().tokens().len() > t1);
+        assert!(!state.rendered().layout.table_rules.is_empty());
+        assert!(state.undo());
+        assert_eq!(state.document().tokens().len(), t1);
+
+        state.set_columns(ColumnType::Newspaper, 2, 0.5);
+        state.insert_text("Col1");
+        state.discontinue_columns();
+        assert!(state
+            .document()
+            .tokens()
+            .iter()
+            .any(|t| matches!(t, Token::RawVariable(v) if v.column_def_info().is_some())));
+
+        let pid = state.create_and_apply_style(
+            "NoteStyle",
+            StyleKind::Paragraph,
+            true,
+            true,
+            false,
+            Some(Justification::Center),
+        );
+        assert!(state.document().style_name_by_pid(pid).as_deref() == Some("NoteStyle"));
+        assert!(state.apply_style(pid));
     }
 }

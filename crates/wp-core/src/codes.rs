@@ -622,7 +622,698 @@ impl RawVariableFunction {
         if let Some(kind) = self.inline_number_on() {
             return Some(kind.reveal_name().to_string());
         }
+        if self.is_table_def_on() {
+            return Some("Tbl Def".to_string());
+        }
+        if self.is_table_row() {
+            return Some("Row".to_string());
+        }
+        if self.is_table_cell() {
+            return Some("Cell".to_string());
+        }
+        if self.is_table_off() {
+            return Some("Tbl Off".to_string());
+        }
+        if self.column_def_info().is_some() {
+            return Some("Col Def".to_string());
+        }
+        if self.is_hard_column() {
+            return Some("HCol".to_string());
+        }
+        if self.is_soft_column() {
+            return Some("SCol".to_string());
+        }
+        if self.is_center_on_margins() {
+            return Some("Hd Center on Marg".to_string());
+        }
+        if self.is_flush_right() {
+            return Some("Hd Flush Right".to_string());
+        }
+        if let Some((kind, _pid)) = self.style_marker() {
+            return match kind {
+                StyleMarkerKind::CharBeginOn | StyleMarkerKind::CharEndOn => {
+                    Some("Char Style".to_string())
+                }
+                StyleMarkerKind::ParaBeginOn1 | StyleMarkerKind::ParaEndOn => {
+                    Some("Para Style".to_string())
+                }
+                StyleMarkerKind::OpenOn => Some("Open Style".to_string()),
+                _ => None,
+            };
+        }
         None
+    }
+
+    // ---- Tables (0xD4 0x2A/2C/2B, 0xD0 0x0A/0B..13/10..12) ----
+
+    pub fn is_table_def_on(&self) -> bool {
+        self.group == 0xD4 && self.subgroup == 0x2A
+    }
+
+    pub fn is_table_col_def(&self) -> bool {
+        self.group == 0xD4 && self.subgroup == 0x2C
+    }
+
+    pub fn is_table_def_off(&self) -> bool {
+        self.group == 0xD4 && self.subgroup == 0x2B
+    }
+
+    pub fn is_table_cell(&self) -> bool {
+        self.group == 0xD0 && self.subgroup == 0x0A
+    }
+
+    pub fn is_table_row(&self) -> bool {
+        self.group == 0xD0 && matches!(self.subgroup, 0x0B | 0x0C | 0x0D | 0x0E | 0x13)
+    }
+
+    pub fn is_table_off(&self) -> bool {
+        self.group == 0xD0 && matches!(self.subgroup, 0x10 | 0x11 | 0x12)
+    }
+
+    /// Parse column width and horizontal cell padding from a `0xD4 0x2C` token.
+    pub fn table_col_def(&self) -> Option<TableColDef> {
+        if !self.is_table_col_def() {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() < 3 {
+            return None;
+        }
+        let width_wpu = u16::from_le_bytes([nd[1], nd[2]]) as i32;
+        let margin_left_wpu = if nd.len() >= 5 {
+            u16::from_le_bytes([nd[3], nd[4]]) as i32
+        } else {
+            100
+        };
+        let margin_right_wpu = if nd.len() >= 7 {
+            u16::from_le_bytes([nd[5], nd[6]]) as i32
+        } else {
+            100
+        };
+        Some(TableColDef {
+            width_wpu: width_wpu.max(120),
+            margin_left_wpu,
+            margin_right_wpu,
+        })
+    }
+
+    /// Return default `(left, right, top, bottom)` cell padding in WPU from `0xD4 0x2A`.
+    ///
+    /// Verified empirically on live WP 8.1 `t1_basic_table.wpd`:
+    /// `(100, 100, 100, 48)` WPU -> 1-line row = `372 WPU` (`31 px`), 3-line row = `820 WPU` (`68 px`).
+    pub fn table_def_cell_margins(&self) -> (i32, i32, i32, i32) {
+        if self.is_table_def_on() && self.body.len() >= 50 {
+            let l = u16::from_le_bytes([self.body[46], self.body[47]]) as i32;
+            let r = u16::from_le_bytes([self.body[48], self.body[49]]) as i32;
+            if l > 0 && r > 0 && l < 1200 && r < 1200 {
+                return (l, r, 100, 48);
+            }
+        }
+        (100, 100, 100, 48)
+    }
+
+    /// Extract cell span metadata from the embedded subfunction tail after `0x20` inside `non_del`.
+    pub fn table_cell_meta(&self) -> TableCellMeta {
+        let mut meta = TableCellMeta::default();
+        if !(self.is_table_cell() || self.is_table_row()) {
+            return meta;
+        }
+        let (nd, _) = match self.non_deletable_and_deletable() {
+            Some(pair) => pair,
+            None => return meta,
+        };
+        // `nd[0..2]` is the inner block length before the subfunction tail (ending with `0x20`).
+        // Prefer that exact offset; fallback to last `0x20` only when absent.
+        let inner_end = if nd.len() >= 2 {
+            let sub_len = u16::from_le_bytes([nd[0], nd[1]]) as usize;
+            let cand = 2usize.saturating_add(sub_len);
+            if cand <= nd.len() && nd.get(cand.saturating_sub(1)) == Some(&0x20) {
+                Some(cand)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let start = match inner_end.or_else(|| nd.iter().position(|&b| b == 0x20).map(|i| i + 1)) {
+            Some(i) if i < nd.len() => i,
+            _ => return meta,
+        };
+        // Inside the tail after `0x20`, paired gates `0x80..=0x8F` wrap subfunctions (skipping
+        // non-gate bytes like cached WPU heights).
+        let mut pos = start;
+        while pos < nd.len() {
+            let g = nd[pos];
+            if (0x80..=0x8F).contains(&g) {
+                if let Some(rel_end) = nd[pos + 1..].iter().position(|&b| b == g) {
+                    let payload = &nd[pos + 1..pos + 1 + rel_end];
+                    if g == 0x85 && payload.len() >= 2 {
+                        let col_byte = payload[0];
+                        let row_byte = payload[1];
+                        meta.span = TableCellSpan {
+                            covered_from_above: (col_byte & 0x80) != 0,
+                            col_span: (col_byte & 0x7F).max(1),
+                            row_span: row_byte.max(1),
+                        };
+                    }
+                    pos += rel_end + 2;
+                    continue;
+                }
+                break;
+            }
+            pos += 1;
+        }
+        meta
+    }
+
+    /// Build a WP 8.1-compatible Table Definition (`0xD4 0x2A`, 119 B framing) function.
+    pub fn table_def_on(num_cols: u8, border_pid: u16) -> Self {
+        let mut body = vec![0u8; 112];
+        // Match verified live WP 8.1 `t1_basic_table.wpd` structure (flags=0x83, 4 PID slots).
+        body[0] = 0x83;
+        body[1] = 0x04;
+        // PID slot 2 holds the border style packet (`0x42`).
+        let bp = border_pid.to_le_bytes();
+        body[6] = bp[0];
+        body[7] = bp[1];
+        // non_del / table flags
+        body[10] = 0x12;
+        body[13] = num_cols.max(1);
+        body[19] = 0x64;
+        body[20] = 0x02;
+        body[30] = num_cols.max(1);
+        body[32] = 0x01;
+        // Left/right cell padding = 100 WPU (0x0064).
+        body[46..50].copy_from_slice(&[0x64, 0x00, 0x64, 0x00]);
+        body[54..57].copy_from_slice(&[0x20, 0x58, 0x02]);
+        body[63..67].copy_from_slice(&[0x64, 0x00, 0x64, 0x00]);
+        body[71..74].copy_from_slice(&[0x20, 0x58, 0x02]);
+        body[80..84].copy_from_slice(&[0x64, 0x00, 0x64, 0x00]);
+        body[88..91].copy_from_slice(&[0x20, 0x58, 0x02]);
+        // Default margins (1200, 9000) in WP 8.1 table def trailer.
+        body[104..108].copy_from_slice(&[0xB0, 0x04, 0x28, 0x23]);
+        body[108..112].copy_from_slice(&[0xB0, 0x04, 0x28, 0x23]);
+        Self {
+            group: 0xD4,
+            subgroup: 0x2A,
+            body,
+        }
+    }
+
+    /// Build a Table Column Definition (`0xD4 0x2C`, 27 B framing) function.
+    pub fn table_col_def_fn(width_wpu: i32, left_pad: i32, right_pad: i32) -> Self {
+        let w = (width_wpu.clamp(120, u16::MAX as i32) as u16).to_le_bytes();
+        let l = (left_pad.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
+        let r = (right_pad.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
+        let mut body = vec![0u8; 20];
+        body[0] = 0x00;
+        body[1] = 0x11;
+        body[2] = 0x00;
+        body[3] = 0x00;
+        body[4..6].copy_from_slice(&w);
+        body[6..8].copy_from_slice(&l);
+        body[8..10].copy_from_slice(&r);
+        body[14] = 0x20;
+        Self {
+            group: 0xD4,
+            subgroup: 0x2C,
+            body,
+        }
+    }
+
+    /// Build a Table Definition End (`0xD4 0x2B`, 10 B framing) function.
+    pub fn table_def_off() -> Self {
+        Self {
+            group: 0xD4,
+            subgroup: 0x2B,
+            body: vec![0x03, 0x00, 0x00],
+        }
+    }
+
+    fn build_table_boundary(subgroup: u8, span: Option<TableCellSpan>) -> Self {
+        // Inner block before subfunction tail: `09 00 01 00 00 00 00 00 00 01 20` (11 B).
+        let mut nd = vec![
+            0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20,
+        ];
+        if let Some(sp) = span {
+            if sp.col_span > 1 || sp.row_span > 1 || sp.covered_from_above {
+                let col_b = (sp.col_span.clamp(1, 0x7F))
+                    | if sp.covered_from_above { 0x80 } else { 0x00 };
+                nd.extend_from_slice(&[0x85, col_b, sp.row_span.max(1), 0x85]);
+            }
+        }
+        let mut body = Vec::with_capacity(3 + nd.len());
+        body.push(0x00);
+        body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
+        body.extend_from_slice(&nd);
+        Self {
+            group: 0xD0,
+            subgroup,
+            body,
+        }
+    }
+
+    pub fn table_row(span: Option<TableCellSpan>) -> Self {
+        Self::build_table_boundary(0x0B, span)
+    }
+
+    pub fn table_cell(span: Option<TableCellSpan>) -> Self {
+        Self::build_table_boundary(0x0A, span)
+    }
+
+    pub fn table_off() -> Self {
+        Self {
+            group: 0xD0,
+            subgroup: 0x11,
+            body: vec![
+                0x00, 0x0F, 0x00, 0x0D, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0D,
+                0x02, 0x00, 0x0D, 0x20,
+            ],
+        }
+    }
+
+    // ---- Columns (0xD2 0x02, 0xD0 0x02/03/07/08/1A) ----
+
+    /// Parse a Column Define (`0xD2 0x02`) token.
+    ///
+    /// Returns:
+    /// - `None` if this is not a `0xD2 0x02` token.
+    /// - `Some(None)` if it turns Columns Off (`num_cols <= 1`).
+    /// - `Some(Some(def))` if it defines 2+ active columns.
+    pub fn column_def_info(&self) -> Option<Option<ColumnDef>> {
+        if self.group != 0xD2 || self.subgroup != 0x02 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() < 6 {
+            return Some(None);
+        }
+        let col_type = ColumnType::from_u8(nd[0]).unwrap_or(ColumnType::Newspaper);
+        let row_spacing_fp16 = u32::from_le_bytes([nd[1], nd[2], nd[3], nd[4]]);
+        let num_cols = nd[5];
+        if num_cols <= 1 {
+            return Some(None);
+        }
+        let expected_specs = (num_cols as usize) * 2 - 1;
+        let mut specs = Vec::with_capacity(expected_specs);
+        let mut off = 6usize;
+        for _ in 0..expected_specs {
+            if off + 3 > nd.len() {
+                break;
+            }
+            let kind = nd[off];
+            let val = u16::from_le_bytes([nd[off + 1], nd[off + 2]]);
+            if kind == 0x01 {
+                specs.push(ColumnWidthSpec::FixedWpu(val as i32));
+            } else {
+                specs.push(ColumnWidthSpec::Proportional(val));
+            }
+            off += 3;
+        }
+        Some(Some(ColumnDef {
+            col_type,
+            row_spacing_fp16,
+            num_cols,
+            specs,
+        }))
+    }
+
+    pub fn is_hard_column(&self) -> bool {
+        self.group == 0xD0 && matches!(self.subgroup, 0x07 | 0x08 | 0x1A)
+    }
+
+    pub fn is_soft_column(&self) -> bool {
+        self.group == 0xD0 && matches!(self.subgroup, 0x02 | 0x03)
+    }
+
+    /// Build a WP 8.1 Column Define (`0xD2 0x02`) function.
+    pub fn column_define(def: &ColumnDef) -> Self {
+        let mut nd = Vec::with_capacity(6 + def.specs.len() * 3);
+        nd.push(def.col_type as u8);
+        nd.extend_from_slice(&def.row_spacing_fp16.to_le_bytes());
+        nd.push(def.num_cols);
+        for spec in &def.specs {
+            match *spec {
+                ColumnWidthSpec::FixedWpu(wpu) => {
+                    nd.push(0x01);
+                    nd.extend_from_slice(&(wpu.clamp(0, u16::MAX as i32) as u16).to_le_bytes());
+                }
+                ColumnWidthSpec::Proportional(val) => {
+                    nd.push(0x00);
+                    nd.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+        }
+        let mut body = Vec::with_capacity(3 + nd.len());
+        body.push(0x00);
+        body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
+        body.extend_from_slice(&nd);
+        Self {
+            group: 0xD2,
+            subgroup: 0x02,
+            body,
+        }
+    }
+
+    /// Build a WP 8.1 Columns Off (`0xD2 0x02`, `num_cols = 1`) function.
+    pub fn column_off() -> Self {
+        Self {
+            group: 0xD2,
+            subgroup: 0x02,
+            body: vec![0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+        }
+    }
+
+    pub fn hard_column() -> Self {
+        Self {
+            group: 0xD0,
+            subgroup: 0x07,
+            body: vec![
+                0x00, 0x0B, 0x00, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20,
+            ],
+        }
+    }
+
+    pub fn terminating_hard_column() -> Self {
+        Self {
+            group: 0xD0,
+            subgroup: 0x1A,
+            body: vec![
+                0x00, 0x0B, 0x00, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20,
+            ],
+        }
+    }
+
+    // ---- Styles (0xDD 0x00..=0x0B) & Line Alignment (0xE0 0x40 / 0x50) ----
+
+    pub fn style_marker(&self) -> Option<(StyleMarkerKind, Option<u16>)> {
+        if self.group != 0xDD {
+            return None;
+        }
+        let kind = StyleMarkerKind::from_subgroup(self.subgroup)?;
+        let pid = self.prefix_ids().first().copied();
+        Some((kind, pid))
+    }
+
+    pub fn is_center_on_margins(&self) -> bool {
+        self.group == 0xE0 && self.subgroup == 0x40
+    }
+
+    pub fn is_flush_right(&self) -> bool {
+        self.group == 0xE0 && self.subgroup == 0x50
+    }
+
+    pub fn center_on_margins() -> Self {
+        Self {
+            group: 0xE0,
+            subgroup: 0x40,
+            body: vec![0x00, 0x00, 0x00],
+        }
+    }
+
+    pub fn flush_right() -> Self {
+        Self {
+            group: 0xE0,
+            subgroup: 0x50,
+            body: vec![0x00, 0x00, 0x00],
+        }
+    }
+
+    fn style_on_marker(subgroup: u8, flags: u8, pid: u16, hash: u16, tail: &[u8]) -> Self {
+        let p = pid.to_le_bytes();
+        let h = hash.to_le_bytes();
+        // Match verified live WP 8.1 `s1`/`s2` framing:
+        // `dd 04 10 00 82 01 0c 00 03 00 0c 7c ff 10 00 dd` (`non_del = [hash_lo, hash_hi, ...tail]`).
+        let inner_len = (2 + tail.len()) as u16;
+        let mut body = Vec::with_capacity(6 + 2 + tail.len());
+        body.push(flags);
+        body.push(0x01);
+        body.extend_from_slice(&p);
+        body.extend_from_slice(&inner_len.to_le_bytes());
+        body.extend_from_slice(&h);
+        body.extend_from_slice(tail);
+        Self {
+            group: 0xDD,
+            subgroup,
+            body,
+        }
+    }
+
+    fn style_off_marker(subgroup: u8) -> Self {
+        Self {
+            group: 0xDD,
+            subgroup,
+            body: vec![0x03, 0x00, 0x00, 0x00],
+        }
+    }
+
+    pub fn style_char_begin_on(pid: u16, hash: u16) -> Self {
+        Self::style_on_marker(0x00, 0x82, pid, hash, &[0xFF])
+    }
+    pub fn style_char_begin_off() -> Self {
+        Self::style_off_marker(0x01)
+    }
+    pub fn style_char_end_on(pid: u16, hash: u16) -> Self {
+        // Live WP 8.1 (`xwp`) and corpus `2ad3c2e1ba7c_784533.wp` require 0xFF as the third
+        // non-deletable byte in 0xDD 0x02 (`CharEndOn`); 0x00 causes WP 8.1 to ignore the closing
+        // marker and leak character attributes onto subsequent text.
+        Self::style_on_marker(0x02, 0x82, pid, hash, &[0xFF])
+    }
+    pub fn style_char_end_off() -> Self {
+        Self::style_off_marker(0x03)
+    }
+    pub fn style_para_begin_on1(pid: u16, hash: u16) -> Self {
+        Self::style_on_marker(0x04, 0x82, pid, hash, &[0xFF])
+    }
+    pub fn style_para_begin_off1() -> Self {
+        Self::style_off_marker(0x05)
+    }
+    pub fn style_para_end_on(pid: u16, hash: u16) -> Self {
+        let p = pid.to_le_bytes();
+        let h = hash.to_le_bytes();
+        Self {
+            group: 0xDD,
+            subgroup: 0x08,
+            body: vec![
+                0x83, 0x01, p[0], p[1], 0x02, 0x00, h[0], h[1], 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ],
+        }
+    }
+    pub fn style_para_end_off() -> Self {
+        Self::style_off_marker(0x09)
+    }
+    pub fn style_open_on(pid: u16, sys_num: u8) -> Self {
+        let p = pid.to_le_bytes();
+        Self {
+            group: 0xDD,
+            subgroup: 0x0A,
+            body: vec![0x83, 0x01, p[0], p[1], 0x03, 0x00, 0x02, 0x00, sys_num],
+        }
+    }
+    pub fn style_open_off() -> Self {
+        Self {
+            group: 0xDD,
+            subgroup: 0x0B,
+            body: vec![0x03, 0x00, 0x00, 0x04],
+        }
+    }
+}
+
+/// Table cell merge span parsed from `0x85 <col_byte> <row_byte> 0x85` inside `0xD0 0x0A/0B`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableCellSpan {
+    pub col_span: u8,
+    pub row_span: u8,
+    pub covered_from_above: bool,
+}
+
+impl Default for TableCellSpan {
+    fn default() -> Self {
+        Self {
+            col_span: 1,
+            row_span: 1,
+            covered_from_above: false,
+        }
+    }
+}
+
+/// Table cell layout metadata decoded from `0xD0 0x0A/0B`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TableCellMeta {
+    pub span: TableCellSpan,
+    pub shading_pct: u8,
+}
+
+/// Table column descriptor decoded from `0xD4 0x2C`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableColDef {
+    pub width_wpu: i32,
+    pub margin_left_wpu: i32,
+    pub margin_right_wpu: i32,
+}
+
+/// WordPerfect 6/7/8 column layout mode (`0xD2 0x02` `non_del[0]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ColumnType {
+    #[default]
+    Newspaper = 0,
+    BalancedNewspaper = 1,
+    Parallel = 2,
+    ParallelBlockProtect = 3,
+}
+
+impl ColumnType {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Newspaper),
+            1 => Some(Self::BalancedNewspaper),
+            2 => Some(Self::Parallel),
+            3 => Some(Self::ParallelBlockProtect),
+            _ => None,
+        }
+    }
+}
+
+/// Column width or gutter width specification in `0xD2 0x02`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColumnWidthSpec {
+    FixedWpu(i32),
+    Proportional(u16),
+}
+
+/// Decoded Column Definition (`0xD2 0x02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnDef {
+    pub col_type: ColumnType,
+    pub row_spacing_fp16: u32,
+    pub num_cols: u8,
+    /// Alternating `(col_0, gutter_0, col_1, gutter_1, ..., col_{n-1})`.
+    pub specs: Vec<ColumnWidthSpec>,
+}
+
+impl ColumnDef {
+    /// Resolve `(col_x_wpu, col_width_wpu)` for every column using exact integer WPU math.
+    pub fn resolve_columns(
+        &self,
+        margin_left_wpu: i32,
+        margin_right_wpu: i32,
+        page_width_wpu: i32,
+    ) -> Vec<(i32, i32)> {
+        let n = (self.num_cols as usize).max(1);
+        let content_w = (page_width_wpu - margin_left_wpu - margin_right_wpu).max(n as i32 * 120);
+        let mut fixed_sum = 0i32;
+        let mut prop_count = 0i32;
+        let mut resolved_specs = Vec::with_capacity(n * 2 - 1);
+
+        for i in 0..(n * 2 - 1) {
+            let spec = self.specs.get(i).copied().unwrap_or(if i % 2 == 1 {
+                ColumnWidthSpec::FixedWpu(600) // default 0.50" gutter
+            } else {
+                ColumnWidthSpec::Proportional(0x8000)
+            });
+            resolved_specs.push(spec);
+            match spec {
+                ColumnWidthSpec::FixedWpu(w) => fixed_sum += w,
+                ColumnWidthSpec::Proportional(_) => prop_count += 1,
+            }
+        }
+
+        let remaining = (content_w - fixed_sum).max(0);
+        let mut prop_used = 0i32;
+        let mut prop_idx = 0i32;
+        let mut widths = Vec::with_capacity(n * 2 - 1);
+        for spec in resolved_specs {
+            let w = match spec {
+                ColumnWidthSpec::FixedWpu(w) => w.max(0),
+                ColumnWidthSpec::Proportional(_) => {
+                    prop_idx += 1;
+                    if prop_count <= 0 {
+                        0
+                    } else if prop_idx == prop_count {
+                        (remaining - prop_used).max(120)
+                    } else {
+                        let share = (remaining / prop_count).max(120);
+                        prop_used += share;
+                        share
+                    }
+                }
+            };
+            widths.push(w);
+        }
+
+        let mut out = Vec::with_capacity(n);
+        let mut x = margin_left_wpu;
+        for c in 0..n {
+            let cw = widths[c * 2].max(120);
+            out.push((x, cw));
+            x += cw;
+            if c + 1 < n {
+                x += widths[c * 2 + 1].max(0);
+            }
+        }
+        out
+    }
+
+    /// Build a standard equal-width column definition with fixed gutter (default `600 WPU` = 0.5").
+    pub fn equal(
+        col_type: ColumnType,
+        num_cols: u8,
+        gutter_wpu: i32,
+        row_spacing_fp16: u32,
+    ) -> Self {
+        let n = num_cols.max(2);
+        let mut specs = Vec::with_capacity(n as usize * 2 - 1);
+        for i in 0..n {
+            specs.push(ColumnWidthSpec::Proportional(0x8000));
+            if i + 1 < n {
+                specs.push(ColumnWidthSpec::FixedWpu(gutter_wpu.max(0)));
+            }
+        }
+        Self {
+            col_type,
+            row_spacing_fp16,
+            num_cols: n,
+            specs,
+        }
+    }
+}
+
+/// WP 6/7/8 style marker token kinds (`0xDD 0x00..=0x0B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StyleMarkerKind {
+    CharBeginOn,
+    CharBeginOff,
+    CharEndOn,
+    CharEndOff,
+    ParaBeginOn1,
+    ParaBeginOff1,
+    ParaBeginOn2,
+    ParaBeginOff2,
+    ParaEndOn,
+    ParaEndOff,
+    OpenOn,
+    OpenOff,
+}
+
+impl StyleMarkerKind {
+    pub fn from_subgroup(sub: u8) -> Option<Self> {
+        match sub {
+            0x00 => Some(Self::CharBeginOn),
+            0x01 => Some(Self::CharBeginOff),
+            0x02 => Some(Self::CharEndOn),
+            0x03 => Some(Self::CharEndOff),
+            0x04 => Some(Self::ParaBeginOn1),
+            0x05 => Some(Self::ParaBeginOff1),
+            0x06 => Some(Self::ParaBeginOn2),
+            0x07 => Some(Self::ParaBeginOff2),
+            0x08 => Some(Self::ParaEndOn),
+            0x09 => Some(Self::ParaEndOff),
+            0x0A => Some(Self::OpenOn),
+            0x0B => Some(Self::OpenOff),
+            _ => None,
+        }
     }
 }
 
@@ -1159,7 +1850,24 @@ impl fmt::Display for Token {
                     } else {
                         write!(f, "[Open Style]")
                     }
-                } else if v.is_open_style_off() || v.inline_number_off().is_some() {
+                } else if v.is_open_style_off()
+                    || v.inline_number_off().is_some()
+                    || v.is_table_col_def()
+                    || v.is_table_def_off()
+                    || matches!(
+                        v.style_marker(),
+                        Some((
+                            StyleMarkerKind::CharBeginOff
+                                | StyleMarkerKind::CharEndOff
+                                | StyleMarkerKind::ParaBeginOff1
+                                | StyleMarkerKind::ParaBeginOn2
+                                | StyleMarkerKind::ParaBeginOff2
+                                | StyleMarkerKind::ParaEndOff
+                                | StyleMarkerKind::OpenOff,
+                            _
+                        ))
+                    )
+                {
                     Ok(())
                 } else if v.is_hard_page() {
                     write!(f, "[HPg]")

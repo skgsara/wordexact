@@ -27,6 +27,8 @@ pub struct VolatileCounts {
     pub d1_1a_1b_deletable_stripped: usize,
     pub d8_02_deletable_stripped: usize,
     pub d9_02_deletable_stripped: usize,
+    pub d0_boundary_canonicalized: usize,
+    pub d2_02_deletable_stripped: usize,
 }
 
 /// Strip accounted-for WP 8.1 runtime/formatter volatile codes and normalize equivalent EOL/formatting tokens.
@@ -248,6 +250,46 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                     out.push(Token::RawVariable(
                         RawVariableFunction::page_number_method_code(method),
                     ));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v)
+                if v.group == 0xD0
+                    && matches!(v.subgroup, 0x0A | 0x0B | 0x0C | 0x0D | 0x0E | 0x11 | 0x07 | 0x1A) =>
+            {
+                counts.d0_boundary_canonicalized += 1;
+                let normalized = if v.is_table_cell() {
+                    let sp = v.table_cell_meta().span;
+                    let opt = (sp.col_span > 1 || sp.row_span > 1 || sp.covered_from_above)
+                        .then_some(sp);
+                    RawVariableFunction::table_cell(opt)
+                } else if v.is_table_row() {
+                    let sp = v.table_cell_meta().span;
+                    let opt = (sp.col_span > 1 || sp.row_span > 1 || sp.covered_from_above)
+                        .then_some(sp);
+                    RawVariableFunction::table_row(opt)
+                } else if v.is_table_off() {
+                    RawVariableFunction::table_off()
+                } else if v.subgroup == 0x07 {
+                    RawVariableFunction::hard_column()
+                } else {
+                    RawVariableFunction::terminating_hard_column()
+                };
+                out.push(Token::RawVariable(normalized));
+            }
+            Token::RawVariable(v) if v.group == 0xD2 && v.subgroup == 0x02 => {
+                if let Some(opt_def) = v.column_def_info() {
+                    if let Some((_, del)) = v.non_deletable_and_deletable() {
+                        if !del.is_empty() {
+                            counts.d2_02_deletable_stripped += 1;
+                        }
+                    }
+                    let normalized = match opt_def {
+                        Some(def) => RawVariableFunction::column_define(&def),
+                        None => RawVariableFunction::column_off(),
+                    };
+                    out.push(Token::RawVariable(normalized));
                     continue;
                 }
                 out.push(tok.clone());

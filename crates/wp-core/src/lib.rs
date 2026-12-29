@@ -18,11 +18,12 @@ pub use afm::{
     WP81_AUTO_LEADING_WPU,
 };
 pub use codes::{
-    unicode_to_wp_extended_char, wp_extended_char_to_unicode, Attribute, HeaderFooterKind,
-    HeaderFooterOccurrence, InlineNumberKind, PageNumberMethod, PageNumberPosition,
-    RawVariableFunction, Token, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B, SUPPRESS_HEADER_A,
-    SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER, SUPPRESS_WATERMARK_A,
-    SUPPRESS_WATERMARK_B, WP_INTL_SHORTHANDS,
+    unicode_to_wp_extended_char, wp_extended_char_to_unicode, Attribute, ColumnDef, ColumnType,
+    ColumnWidthSpec, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, PageNumberMethod,
+    PageNumberPosition, RawVariableFunction, StyleMarkerKind, TableCellMeta, TableCellSpan,
+    TableColDef, Token, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B, SUPPRESS_HEADER_A, SUPPRESS_HEADER_B,
+    SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER, SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B,
+    WP_INTL_SHORTHANDS,
 };
 pub use document::{Document, PageGeometry};
 pub use export::{
@@ -33,21 +34,23 @@ pub use hash::sha256_hex;
 pub use layout::{
     layout_document, layout_document_pages, AfmMetricsProvider, DocumentCursor, DocumentLayout,
     FallbackMetrics, FontLineMetrics, FontMetricsProvider, FontStyle, Justification, LayoutCursor,
-    LayoutLine, LayoutOptions, LineBreakKind, PageLayout, PositionedGlyph, SelectionRectWpu,
-    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT, DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
-    DEFAULT_TAB_INTERVAL_WPU,
+    LayoutLine, LayoutOptions, LayoutRect, LayoutRule, LineBreakKind, PageLayout, PositionedGlyph,
+    SelectionRectWpu, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
+    DEFAULT_HEADER_FOOTER_DISTANCE_WPU, DEFAULT_TAB_INTERVAL_WPU,
 };
 pub use units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU, WPU_PER_INCH,
 };
 pub use wpd::{
-    decode_document_area, encode_document_area, fixed_function_len, parse_header, parse_wpd,
-    write_header, write_wpd, PrefixPacket, WpdError, WpdFile, WpdHeader, WpdPrefix,
-    OLE_COMPOUND_MAGIC, PACKET_DESIRED_FONT, PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS,
-    PACKET_EXTENDED_DOC_SUMMARY, PACKET_FORMATTER_UNDO_STATE, PACKET_INITIAL_FONT,
-    PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION,
-    PACKET_STYLE_DATA, PACKET_SUBDOCUMENT, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET,
-    WPD_HEADER_LEN, WPD_INDEX_ENTRY_LEN, WPD_MAGIC,
+    compute_style_hash, decode_document_area, encode_document_area, fixed_function_len,
+    parse_header, parse_wpd, system_style_id_for_name, system_style_name, write_header, write_wpd,
+    PrefixPacket, StyleDefinition, StyleKind, WpdError, WpdFile, WpdHeader, WpdPrefix,
+    OLE_COMPOUND_MAGIC, PACKET_BORDER_STYLE, PACKET_DESIRED_FONT, PACKET_DOCUMENT_DATES,
+    PACKET_DOCUMENT_SETTINGS, PACKET_EXTENDED_DOC_SUMMARY, PACKET_FILL_STYLE,
+    PACKET_FORMATTER_UNDO_STATE, PACKET_INITIAL_FONT, PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT,
+    PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION, PACKET_STYLE_DATA, PACKET_SUBDOCUMENT,
+    WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET, WPD_HEADER_LEN, WPD_INDEX_ENTRY_LEN,
+    WPD_MAGIC,
 };
 
 #[cfg(test)]
@@ -1037,5 +1040,233 @@ EndFontMetrics
         let dl1 = layout_document_pages(&d1, &FallbackMetrics, &LayoutOptions::default());
         assert_eq!(export_postscript(&dl1.pages[0]), export_postscript_document(&dl1));
         assert_eq!(export_pdf(&dl1.pages[0]), export_pdf_document(&dl1));
+    }
+
+    #[test]
+    fn phase5_m2_table_layout_spans_split_and_vector_export() {
+        let mut doc = Document::new();
+        let cells = vec![
+            "A1".chars().map(Token::Char).collect::<Vec<_>>(),
+            "B1".chars().map(Token::Char).collect::<Vec<_>>(),
+            "C1".chars().map(Token::Char).collect::<Vec<_>>(),
+            "Long wrapped cell text in row two column one to test cell word wrap"
+                .chars()
+                .map(Token::Char)
+                .collect::<Vec<_>>(),
+            vec![Token::AttrOn(Attribute::Bold), Token::Char('B'), Token::Char('2'), Token::AttrOff(Attribute::Bold)],
+            Vec::new(),
+            "A3".chars().map(Token::Char).collect::<Vec<_>>(),
+            "B3".chars().map(Token::Char).collect::<Vec<_>>(),
+            "C3".chars().map(Token::Char).collect::<Vec<_>>(),
+        ];
+        doc.insert_table(3, 3, None, &cells, None);
+        let bytes = doc.to_wpd_bytes();
+        let parsed = Document::from_wpd_bytes(&bytes).expect("round-trip table .wpd");
+        assert_eq!(parsed.to_wpd_bytes(), bytes);
+
+        let dl = layout_document_pages(&parsed, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl.page_count(), 1);
+        let p = &dl.pages[0];
+        assert!(!p.table_rules.is_empty());
+        // Vertical rules should sit at 1200, 3800, 6400, 9000 WPU (sum = 7800).
+        let xs: std::collections::BTreeSet<i32> = p
+            .table_rules
+            .iter()
+            .filter(|r| r.x0_wpu == r.x1_wpu)
+            .map(|r| r.x0_wpu)
+            .collect();
+        assert_eq!(xs.into_iter().collect::<Vec<_>>(), vec![1200, 3800, 6400, 9000]);
+        // Row 1 height = 372 WPU (100 + 224 + 48). Row 2 wraps into 3 lines => 820 WPU (100 + 672 + 48).
+        let ys: Vec<i32> = p
+            .table_rules
+            .iter()
+            .filter(|r| r.y0_wpu == r.y1_wpu)
+            .map(|r| r.y0_wpu)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert!(ys.len() >= 4, "expected 4 horizontal borders, got {ys:?}");
+        assert_eq!(ys[1] - ys[0], 372);
+        assert_eq!(ys[2] - ys[1], 820);
+        assert_eq!(ys[3] - ys[2], 372);
+
+        // Vector PS and PDF exports include filled rects and remain valid.
+        let ps = String::from_utf8(export_postscript_document(&dl)).unwrap();
+        assert!(ps.starts_with("%!PS-Adobe-3.0\n"));
+        assert!(ps.contains(" TF\n"));
+        let pdf = export_pdf_document(&dl);
+        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf.ends_with(b"%%EOF\n"));
+        assert!(String::from_utf8_lossy(&pdf).contains(" re f\n"));
+
+        // Merged cells: col_span=2 on (0,0) and row_span=2 on (1,0).
+        let mut merged = Document::new();
+        let spans = vec![
+            TableCellSpan { col_span: 2, row_span: 1, covered_from_above: false },
+            TableCellSpan::default(),
+            TableCellSpan::default(),
+            TableCellSpan { col_span: 1, row_span: 2, covered_from_above: false },
+            TableCellSpan::default(),
+            TableCellSpan::default(),
+            TableCellSpan::default(),
+            TableCellSpan::default(),
+            TableCellSpan::default(),
+        ];
+        let mcells = vec![vec![Token::Char('H')]; 9];
+        merged.insert_table(3, 3, None, &mcells, Some(&spans));
+        let m_bytes = merged.to_wpd_bytes();
+        let m_parsed = Document::from_wpd_bytes(&m_bytes).expect("round-trip merged table");
+        let mdl = layout_document_pages(&m_parsed, &FallbackMetrics, &LayoutOptions::default());
+        assert!(mdl.pages[0].table_rules.iter().any(|r| r.y0_wpu == r.y1_wpu && r.x0_wpu == 1200 && r.x1_wpu == 6400));
+
+        // Multi-page split table: 43 blank lines + 5-row table splits cleanly across 2 pages.
+        let mut split = Document::new();
+        for i in 0..43 {
+            split.insert_str(&format!("Line {}", i + 1));
+            split.insert_token(Token::HardReturn);
+        }
+        let scells: Vec<Vec<Token>> = (0..15).map(|i| format!("C{i}").chars().map(Token::Char).collect()).collect();
+        split.insert_table(3, 5, None, &scells, None);
+        let sdl = layout_document_pages(&split, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(sdl.page_count(), 2);
+        assert!(!sdl.pages[0].table_rules.is_empty());
+        assert!(!sdl.pages[1].table_rules.is_empty());
+        assert_eq!(sdl.pages[1].table_rules[0].y0_wpu, 1200);
+    }
+
+    #[test]
+    fn phase5_m2_columns_modes_and_soft_column_space() {
+        // Newspaper columns with [HCol] and Columns Off.
+        let mut news = Document::new();
+        news.insert_columns_define(ColumnType::Newspaper, 2, 600, None, 0x0001_0000);
+        news.insert_str("Col one text");
+        news.insert_column_break();
+        news.insert_str("Col two text");
+        news.insert_columns_off();
+        news.insert_str("Outro");
+        let bytes = news.to_wpd_bytes();
+        let parsed = Document::from_wpd_bytes(&bytes).expect("round-trip newspaper cols");
+        let dl = layout_document_pages(&parsed, &FallbackMetrics, &LayoutOptions::default());
+        let l1 = dl.pages[0].lines.iter().find(|l| l.text() == "Col one text").unwrap();
+        let l2 = dl.pages[0].lines.iter().find(|l| l.text() == "Col two text").unwrap();
+        assert_eq!(l1.x_start_wpu, 1200);
+        assert_eq!(l2.x_start_wpu, 5400); // 1200 + 3600 + 600 gutter
+
+        // Balanced newspaper columns: 4 lines split 2+2, and 0xD0 0x02 keeps a soft space.
+        let mut bal = Document::new();
+        bal.insert_columns_define(ColumnType::BalancedNewspaper, 2, 600, None, 0x0001_0000);
+        bal.insert_str("one\ntwo\nthree\nfour");
+        bal.insert_columns_off();
+        let bdl = layout_document_pages(&bal, &FallbackMetrics, &LayoutOptions::default());
+        let left_cnt = bdl.pages[0].lines.iter().filter(|l| l.x_start_wpu == 1200).count();
+        let right_cnt = bdl.pages[0].lines.iter().filter(|l| l.x_start_wpu == 5400).count();
+        assert_eq!((left_cnt, right_cnt), (2, 2));
+
+        let mut scol = Document::new();
+        scol.insert_columns_define(ColumnType::BalancedNewspaper, 2, 600, None, 0x0001_0000);
+        scol.insert_str("twelve");
+        scol.insert_token(Token::RawVariable(RawVariableFunction {
+            group: 0xD0,
+            subgroup: 0x02,
+            body: vec![0x00, 0x00, 0x00],
+        }));
+        scol.insert_str("thirteen");
+        scol.insert_columns_off();
+        let scdl = layout_document_pages(&scol, &FallbackMetrics, &LayoutOptions::default());
+        let joined: String = scdl.pages[0].lines.iter().map(|l| l.text()).collect();
+        assert!(joined.contains("twelve thirteen"), "expected space across 0xD0 0x02, got {joined:?}");
+
+        // Parallel columns with 1-line row spacing (0x0001_0000 => 224 WPU gap).
+        let mut par = Document::new();
+        par.insert_columns_define(ColumnType::Parallel, 2, 600, None, 0x0001_0000);
+        par.insert_str("R1C1");
+        par.insert_column_break();
+        par.insert_str("R1C2");
+        par.insert_column_break();
+        par.insert_str("R2C1");
+        par.insert_column_break();
+        par.insert_str("R2C2");
+        par.insert_columns_off();
+        let pdl = layout_document_pages(&par, &FallbackMetrics, &LayoutOptions::default());
+        let r1 = pdl.pages[0].lines.iter().find(|l| l.text() == "R1C1").unwrap();
+        let r2 = pdl.pages[0].lines.iter().find(|l| l.text() == "R2C1").unwrap();
+        assert_eq!(r2.y_top_wpu - (r1.y_top_wpu + r1.line_height_wpu), 224);
+    }
+
+    #[test]
+    fn phase5_m2_styles_crud_heading1_center_and_round_trip() {
+        let mut doc = Document::new();
+        doc.insert_str("Main Heading");
+        let h1_end = doc.cursor();
+        let h1_start = doc.min_cursor();
+        let h1_pid = doc.ensure_builtin_heading_style(1);
+        assert!(doc.apply_style_to_range(h1_pid, h1_start, h1_end));
+        doc.insert_token(Token::HardReturn);
+        doc.insert_str("Emph");
+        let emph_end = doc.cursor();
+        let emph_start = emph_end - 4;
+        let emph_pid = doc.create_style(
+            "EmphChar",
+            StyleKind::Character,
+            &[Token::AttrOn(Attribute::Bold), Token::AttrOn(Attribute::Italic)],
+            &[],
+        );
+        assert!(doc.apply_style_to_range(emph_pid, emph_start, emph_end));
+        doc.insert_token(Token::HardReturn);
+        doc.insert_str("Callout line");
+        let co_end = doc.cursor();
+        let co_start = co_end - 12;
+        let co_pid = doc.create_style(
+            "CalloutPara",
+            StyleKind::Paragraph,
+            &[Token::RawVariable(RawVariableFunction::justification(2))],
+            &[],
+        );
+        assert!(doc.apply_style_to_range(co_pid, co_start, co_end));
+
+        // Round-trip through .wpd and check decoded style definitions & labels.
+        let bytes = doc.to_wpd_bytes();
+        let parsed = Document::from_wpd_bytes(&bytes).expect("round-trip styled .wpd");
+        assert_eq!(parsed.style_name_by_pid(h1_pid).as_deref(), Some("Heading 1"));
+        assert_eq!(parsed.style_name_by_pid(emph_pid).as_deref(), Some("EmphChar"));
+        assert_eq!(parsed.style_name_by_pid(co_pid).as_deref(), Some("CalloutPara"));
+        let labels: Vec<String> = parsed
+            .tokens()
+            .iter()
+            .filter_map(|t| parsed.reveal_label_for_token(t))
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(labels.iter().any(|l| l == "[Para Style: Heading 1]"), "labels={labels:?}");
+        assert!(labels.iter().any(|l| l == "[Char Style: EmphChar]"), "labels={labels:?}");
+        let char_end = parsed
+            .tokens()
+            .iter()
+            .find_map(|t| match t {
+                Token::RawVariable(v) => match v.style_marker() {
+                    Some((StyleMarkerKind::CharEndOn, _)) => Some(v),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("CharEndOn (0xDD 0x02) token present");
+        let (nd, _) = char_end
+            .non_deletable_and_deletable()
+            .expect("CharEndOn non-deletable payload");
+        assert_eq!(nd.last().copied(), Some(0xFF));
+
+        let dl = layout_document_pages(&parsed, &FallbackMetrics, &LayoutOptions::default());
+        let h1_line = &dl.pages[0].lines[0];
+        assert_eq!(h1_line.text(), "Main Heading");
+        assert_eq!(h1_line.justification, Justification::Center);
+        assert!(h1_line.glyphs[0].style.bold);
+        assert_eq!(h1_line.glyphs[0].style.size_50pt, 900); // 150% of 600
+
+        // Updating style updates both the 0x30 packet and inline 0xDD spans.
+        let mut edited = parsed.clone();
+        assert!(edited.update_style(emph_pid, &[Token::AttrOn(Attribute::Underline)], &[]));
+        let edl = layout_document_pages(&edited, &FallbackMetrics, &LayoutOptions::default());
+        let emph_line = &edl.pages[0].lines[1];
+        assert!(emph_line.glyphs[0].underline);
+        assert!(!emph_line.glyphs[0].style.bold);
     }
 }

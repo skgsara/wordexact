@@ -7,7 +7,7 @@ use wp_core::layout::{
     layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle, LayoutLine,
     LayoutOptions, PageLayout,
 };
-use wp_core::{Attribute, Document, Token, Wpu};
+use wp_core::{Attribute, Document, StyleMarkerKind, Token, Wpu};
 
 /// Exact WP 8.1 Page View vertical gap between stacked pages at 100 DPI:
 /// `5 px #000000` + `3 px #C1C1C1` + `1 px #000000` (`9 px` total).
@@ -506,6 +506,43 @@ impl PageRenderer {
                 }
             }
 
+            // Table cell fills and rules (Phase 5 M2), clipped to the document pane.
+            for fill in &page.table_fills {
+                let fx = wpu_to_screen_x(fill.x_wpu);
+                let fy = wpu_to_screen_y(fill.y_wpu);
+                let fw = ((Wpu(fill.width_wpu).to_pixels(config.dpi) as f32) * scale)
+                    .round()
+                    .max(1.0) as i32;
+                let fh = ((Wpu(fill.height_wpu).to_pixels(config.dpi) as f32) * scale)
+                    .round()
+                    .max(1.0) as i32;
+                buf.fill_rect_clipped(
+                    fx,
+                    fy,
+                    fw,
+                    fh,
+                    [fill.rgb[0], fill.rgb[1], fill.rgb[2], 255],
+                    doc_clip,
+                );
+            }
+            for rule in &page.table_rules {
+                let thick = ((Wpu(rule.thickness_wpu.max(12)).to_pixels(config.dpi) as f32) * scale)
+                    .round()
+                    .max(1.0) as i32;
+                let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
+                if rule.y0_wpu == rule.y1_wpu {
+                    let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
+                    let x1 = wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu));
+                    let y0 = wpu_to_screen_y(rule.y0_wpu);
+                    buf.fill_rect_clipped(x0, y0, (x1 - x0) + thick, thick, rgba, doc_clip);
+                } else {
+                    let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
+                    let y0 = wpu_to_screen_y(rule.y0_wpu.min(rule.y1_wpu));
+                    let y1 = wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu));
+                    buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+                }
+            }
+
             // Crisp WP 8.1 black selection highlight behind selected body tokens.
             if let Some((sel_lo, sel_hi)) = sel {
                 for srect in page.selection_rects_wpu(sel_lo, sel_hi) {
@@ -883,43 +920,70 @@ impl PageRenderer {
             let tok = &tokens[idx];
             if matches!(
                 tok,
-                Token::RawVariable(v) if v.is_open_style_off() || v.inline_number_off().is_some()
+                Token::RawVariable(v)
+                    if v.is_open_style_off()
+                        || v.inline_number_off().is_some()
+                        || v.is_table_col_def()
+                        || v.is_table_def_off()
+                        || matches!(
+                            v.style_marker(),
+                            Some((
+                                StyleMarkerKind::CharBeginOff
+                                    | StyleMarkerKind::CharEndOff
+                                    | StyleMarkerKind::ParaBeginOff1
+                                    | StyleMarkerKind::ParaBeginOn2
+                                    | StyleMarkerKind::ParaBeginOff2
+                                    | StyleMarkerKind::ParaEndOff
+                                    | StyleMarkerKind::OpenOff,
+                                _
+                            ))
+                        )
             ) {
                 continue;
             }
 
-            let item = match tok {
-                Token::Char(' ') => {
-                    let iw = 12;
-                    (iw, RevealItem::SpaceDiamond, false)
-                }
-                Token::HardSpace => {
-                    let label = "HSpace".to_string();
-                    let iw = measure_text_px(&chip_style, &label) + 8;
-                    (
-                        iw,
-                        RevealItem::Chip {
-                            label,
-                            left_pointed: false,
-                            right_pointed: false,
-                        },
-                        false,
-                    )
-                }
-                Token::Char(ch) => {
-                    let iw = Wpu(self.catalog.char_advance_wpu(&text_style, *ch))
-                        .to_pixels(dpi)
-                        .max(4);
-                    (iw, RevealItem::Char(*ch), false)
-                }
-                Token::ExtendedChar { set, char_num } => {
-                    if let Some(ch) = wp_core::wp_extended_char_to_unicode(*set, *char_num) {
-                        let iw = Wpu(self.catalog.char_advance_wpu(&text_style, ch))
-                            .to_pixels(dpi)
-                            .max(4);
-                        (iw, RevealItem::Char(ch), false)
-                    } else {
-                        let label = format!("WP:{set},{char_num}");
+            let style_chip = match tok {
+                Token::RawVariable(v) => match v.style_marker() {
+                    Some((StyleMarkerKind::CharBeginOn | StyleMarkerKind::ParaBeginOn1, _)) => {
+                        let lbl = doc
+                            .reveal_label_for_token(tok)
+                            .unwrap_or_else(|| "[Style]".to_string())
+                            .trim_matches(|c| c == '[' || c == ']')
+                            .to_string();
+                        Some((lbl, false, true))
+                    }
+                    Some((StyleMarkerKind::CharEndOn | StyleMarkerKind::ParaEndOn, _)) => {
+                        let lbl = doc
+                            .reveal_label_for_token(tok)
+                            .unwrap_or_else(|| "[Style]".to_string())
+                            .trim_matches(|c| c == '[' || c == ']')
+                            .to_string();
+                        Some((lbl, true, false))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+
+            let item = if let Some((label, left_pointed, right_pointed)) = style_chip {
+                let iw = measure_text_px(&chip_style, &label) + 12;
+                (
+                    iw,
+                    RevealItem::Chip {
+                        label,
+                        left_pointed,
+                        right_pointed,
+                    },
+                    false,
+                )
+            } else {
+                match tok {
+                    Token::Char(' ') => {
+                        let iw = 12;
+                        (iw, RevealItem::SpaceDiamond, false)
+                    }
+                    Token::HardSpace => {
+                        let label = "HSpace".to_string();
                         let iw = measure_text_px(&chip_style, &label) + 8;
                         (
                             iw,
@@ -931,45 +995,71 @@ impl PageRenderer {
                             false,
                         )
                     }
-                }
-                Token::AttrOn(attr) => {
-                    let label = short_reveal_attr_name(*attr).to_string();
-                    let iw = measure_text_px(&chip_style, &label) + 12;
-                    (
-                        iw,
-                        RevealItem::Chip {
-                            label,
-                            left_pointed: false,
-                            right_pointed: true,
-                        },
-                        false,
-                    )
-                }
-                Token::AttrOff(attr) => {
-                    let label = short_reveal_attr_name(*attr).to_string();
-                    let iw = measure_text_px(&chip_style, &label) + 12;
-                    (
-                        iw,
-                        RevealItem::Chip {
-                            label,
-                            left_pointed: true,
-                            right_pointed: false,
-                        },
-                        false,
-                    )
-                }
-                other => {
-                    let (label, breaks) = unpaired_reveal_label(other);
-                    let iw = measure_text_px(&chip_style, &label) + 8;
-                    (
-                        iw,
-                        RevealItem::Chip {
-                            label,
-                            left_pointed: false,
-                            right_pointed: false,
-                        },
-                        breaks,
-                    )
+                    Token::Char(ch) => {
+                        let iw = Wpu(self.catalog.char_advance_wpu(&text_style, *ch))
+                            .to_pixels(dpi)
+                            .max(4);
+                        (iw, RevealItem::Char(*ch), false)
+                    }
+                    Token::ExtendedChar { set, char_num } => {
+                        if let Some(ch) = wp_core::wp_extended_char_to_unicode(*set, *char_num) {
+                            let iw = Wpu(self.catalog.char_advance_wpu(&text_style, ch))
+                                .to_pixels(dpi)
+                                .max(4);
+                            (iw, RevealItem::Char(ch), false)
+                        } else {
+                            let label = format!("WP:{set},{char_num}");
+                            let iw = measure_text_px(&chip_style, &label) + 8;
+                            (
+                                iw,
+                                RevealItem::Chip {
+                                    label,
+                                    left_pointed: false,
+                                    right_pointed: false,
+                                },
+                                false,
+                            )
+                        }
+                    }
+                    Token::AttrOn(attr) => {
+                        let label = short_reveal_attr_name(*attr).to_string();
+                        let iw = measure_text_px(&chip_style, &label) + 12;
+                        (
+                            iw,
+                            RevealItem::Chip {
+                                label,
+                                left_pointed: false,
+                                right_pointed: true,
+                            },
+                            false,
+                        )
+                    }
+                    Token::AttrOff(attr) => {
+                        let label = short_reveal_attr_name(*attr).to_string();
+                        let iw = measure_text_px(&chip_style, &label) + 12;
+                        (
+                            iw,
+                            RevealItem::Chip {
+                                label,
+                                left_pointed: true,
+                                right_pointed: false,
+                            },
+                            false,
+                        )
+                    }
+                    other => {
+                        let (label, breaks) = unpaired_reveal_label(doc, other);
+                        let iw = measure_text_px(&chip_style, &label) + 8;
+                        (
+                            iw,
+                            RevealItem::Chip {
+                                label,
+                                left_pointed: false,
+                                right_pointed: false,
+                            },
+                            breaks,
+                        )
+                    }
                 }
             };
 
@@ -1187,7 +1277,12 @@ fn short_reveal_attr_name(attr: Attribute) -> &'static str {
     }
 }
 
-fn unpaired_reveal_label(tok: &Token) -> (String, bool) {
+fn unpaired_reveal_label(doc: &Document, tok: &Token) -> (String, bool) {
+    if let Some(resolved) = doc.reveal_label_for_token(tok) {
+        if !resolved.is_empty() {
+            return (resolved.trim_matches(|c| c == '[' || c == ']').to_string(), false);
+        }
+    }
     match tok {
         Token::HardReturn => ("HRt".to_string(), true),
         Token::SoftReturn => ("SRt".to_string(), true),

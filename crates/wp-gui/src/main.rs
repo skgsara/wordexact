@@ -734,6 +734,58 @@ fn main() {
                         need_redraw = true;
                     }
                 }
+                UiAction::ShowCreateTableDialog => {
+                    if let Some((cols, rows)) = dialogs::show_create_table_dialog() {
+                        st_rc.borrow_mut().insert_table(cols, rows);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowColumnsDialog => {
+                    if let Some(res) = dialogs::show_columns_dialog() {
+                        match res {
+                            dialogs::ColumnsDialogResult::Define {
+                                col_type,
+                                num_cols,
+                                gutter_in,
+                            } => st_rc.borrow_mut().set_columns(col_type, num_cols, gutter_in),
+                            dialogs::ColumnsDialogResult::Discontinue => {
+                                st_rc.borrow_mut().discontinue_columns()
+                            }
+                        }
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowStylesDialog => {
+                    let existing = st_rc.borrow().document().styles();
+                    if let Some(res) = dialogs::show_styles_dialog(&existing) {
+                        match res {
+                            dialogs::StylesDialogResult::ApplyHeading(lvl) => {
+                                st_rc.borrow_mut().apply_builtin_heading(lvl);
+                            }
+                            dialogs::StylesDialogResult::ApplyExisting(pid) => {
+                                st_rc.borrow_mut().apply_style(pid);
+                            }
+                            dialogs::StylesDialogResult::CreateAndApply {
+                                name,
+                                kind,
+                                bold,
+                                italic,
+                                underline,
+                                justification,
+                            } => {
+                                st_rc.borrow_mut().create_and_apply_style(
+                                    &name,
+                                    kind,
+                                    bold,
+                                    italic,
+                                    underline,
+                                    justification,
+                                );
+                            }
+                        }
+                        need_redraw = true;
+                    }
+                }
                 UiAction::ShowWordCount => {
                     let stats = st_rc.borrow().word_count_stats();
                     dialogs::show_word_count_dialog(stats);
@@ -997,6 +1049,13 @@ fn main() {
         MenuFlag::Normal,
         UiAction::ShowHeaderFooterDialog,
     );
+    add_item(
+        &mut menu,
+        "&Insert/&Table...",
+        Shortcut::from_key(Key::F12),
+        MenuFlag::Normal,
+        UiAction::ShowCreateTableDialog,
+    );
 
     add_item(
         &mut menu,
@@ -1011,6 +1070,20 @@ fn main() {
         Shortcut::None,
         MenuFlag::Normal,
         UiAction::ShowMarginsDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Colu&mns...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowColumnsDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Styles...",
+        accel | Shortcut::Shift | Shortcut::from_key(Key::F8),
+        MenuFlag::Normal,
+        UiAction::ShowStylesDialog,
     );
     add_item(
         &mut menu,
