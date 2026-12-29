@@ -265,6 +265,25 @@ impl WpdPrefix {
         self.packets.get((id - 1) as usize)
     }
 
+    /// Return the document's initial font `(face_name, size_50pt)` from packet `0x25`.
+    ///
+    /// WP 6/7/8 stores the Initial Font packet payload as `[count_u16, font_pid_u16, size_50pt_u16]`,
+    /// where `size_50pt = 600` represents `12.0 pt`.
+    pub fn initial_font(&self) -> Option<(String, u32)> {
+        let pkt = self
+            .packets
+            .iter()
+            .find(|p| p.packet_type == PACKET_INITIAL_FONT && p.data.len() >= 6)?;
+        let font_pid = u16::from_le_bytes([pkt.data[2], pkt.data[3]]);
+        let size_50pt = u16::from_le_bytes([pkt.data[4], pkt.data[5]]) as u32;
+        if size_50pt == 0 {
+            return None;
+        }
+        let font_pkt = self.packet_by_id(font_pid)?;
+        let name = font_pkt.desired_font_name()?;
+        Some((name, size_50pt))
+    }
+
     /// Slice the document area from `bytes`, honoring the extended header `file_size` when valid.
     pub fn doc_area_slice<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], WpdError> {
         let start = self.header.doc_area_ptr as usize;

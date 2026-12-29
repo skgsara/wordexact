@@ -94,3 +94,15 @@ python3 scripts/test_wpd_corpus.py
 
 See `docs/re/03-corpus-testing.md` for the empirical `0x5E` Prefix TimeStamp filter (`wp_major` at bytes `10..12`, `u16` LE), `corpus-v1` provenance, and stress-test results.
 
+## 5. Phase 2 Visual & Line-Wrap Diff Harness (Local Only)
+
+Reproduce the Phase 2 Gate against live WordPerfect 8.1 (`xwp` under Docker `--tmpfs` + host `Xvfb` at `100x100 dpi`):
+
+```bash
+python3 scripts/diff_phase2_visual.py \
+  tests/fixtures/phase2_gate.wpd \
+  tests/fixtures/minimal_hello.wpd \
+  tests/fixtures/margins_and_attrs.wpd
+```
+
+All captured screenshots, WP 8.1-saved `.wpd` files, rendered PNGs, and side-by-side / overlay diff PNGs are written strictly under gitignored `reference/phase2_diff/`. Pass `--reuse-capture` after local renderer/layout edits to re-score against cached captures. See `docs/re/04-font-metrics-layout.md` for font substitution rules, WPU formulas, Reveal Codes specs, and Gate results.

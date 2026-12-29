@@ -1,14 +1,28 @@
 //! Headless CLI and JSON line-protocol runner for automated differential testing.
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use wp_core::{
-    parse_header, Attribute, Document, Token, WpdHeader, Wpu, WPU_PER_INCH,
-};
-use wp_render::{PageRenderer, RenderConfig};
+use wp_core::layout::FontStyle;
+use wp_core::{parse_header, Attribute, Document, Token, WpdHeader, Wpu, WPU_PER_INCH};
+use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRasterMode {
+    Mono,
+    Gray,
+}
+
+impl From<CliRasterMode> for RasterMode {
+    fn from(value: CliRasterMode) -> Self {
+        match value {
+            CliRasterMode::Mono => RasterMode::Monochrome,
+            CliRasterMode::Gray => RasterMode::Grayscale,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "wp-cli", version, about = "Headless runner for wordexact")]
@@ -38,6 +52,17 @@ enum Subcommands {
         #[arg(long)]
         wpd: PathBuf,
     },
+    /// Lay out a .wpd document in WPU coordinates and emit JSON line breaks and metrics.
+    Layout {
+        #[arg(long)]
+        wpd: PathBuf,
+        #[arg(long = "font-dir")]
+        font_dirs: Vec<PathBuf>,
+        #[arg(long, default_value_t = 100)]
+        dpi: u32,
+        #[arg(long)]
+        no_kerning: bool,
+    },
     /// Render a document to an RGBA PNG via wp-render.
     Render {
         #[arg(long)]
@@ -48,10 +73,32 @@ enum Subcommands {
         text: String,
         #[arg(long)]
         reveal_codes: bool,
-        #[arg(long, default_value_t = 800)]
+        #[arg(long, default_value_t = 0.28)]
+        reveal_codes_ratio: f32,
+        #[arg(long, default_value_t = 850)]
         width: u32,
         #[arg(long, default_value_t = 600)]
         height: u32,
+        #[arg(long, default_value_t = 100)]
+        dpi: u32,
+        #[arg(long = "font-dir")]
+        font_dirs: Vec<PathBuf>,
+        #[arg(long)]
+        fit_page: bool,
+        #[arg(long, value_enum, default_value_t = CliRasterMode::Mono)]
+        raster_mode: CliRasterMode,
+        #[arg(long)]
+        no_margin_guides: bool,
+        #[arg(long)]
+        show_cursor: bool,
+        #[arg(long, default_value_t = 0)]
+        scroll_y: i32,
+        #[arg(long)]
+        page_origin_x: Option<i32>,
+        #[arg(long)]
+        page_origin_y: Option<i32>,
+        #[arg(long)]
+        no_kerning: bool,
     },
     /// Run newline-delimited JSON commands from stdin for differential test harnesses.
     Json,
@@ -64,6 +111,7 @@ pub enum Command {
     OpenWpd { path: PathBuf },
     SaveWpd { path: PathBuf },
     InsertText { text: String },
+    InsertHardSpace,
     ToggleAttr { attr: Attribute },
     InsertMargin { side: String, inches: f64 },
     MoveCursor { direction: String },
@@ -140,6 +188,14 @@ fn preview_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn build_renderer(font_dirs: &[PathBuf]) -> PageRenderer {
+    if font_dirs.is_empty() {
+        PageRenderer::new()
+    } else {
+        PageRenderer::with_font_dirs(font_dirs)
+    }
+}
+
 fn execute_command(
     cmd: Command,
     doc: &mut Document,
@@ -175,6 +231,14 @@ fn execute_command(
         }
         Command::InsertText { text } => {
             doc.insert_str(&text);
+            Ok(serde_json::json!({
+                "ok": true,
+                "cursor": doc.cursor(),
+                "token_count": doc.tokens().len(),
+            }))
+        }
+        Command::InsertHardSpace => {
+            doc.insert_token(Token::HardSpace);
             Ok(serde_json::json!({
                 "ok": true,
                 "cursor": doc.cursor(),
@@ -366,13 +430,77 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
+        Subcommands::Layout {
+            wpd,
+            font_dirs,
+            dpi,
+            no_kerning,
+        } => {
+            let bytes = fs::read(&wpd)?;
+            let doc = Document::from_wpd_bytes(&bytes)?;
+            let renderer = build_renderer(&font_dirs);
+            let page = renderer.layout(&doc, !no_kerning);
+            let init_style = FontStyle {
+                family: page.initial_font_family.clone(),
+                bold: false,
+                italic: false,
+                size_50pt: page.initial_size_50pt,
+            };
+            let resolved_font = renderer.catalog().resolved_font_name(&init_style);
+            let lines_json: Vec<serde_json::Value> = page
+                .lines
+                .iter()
+                .map(|line| {
+                    serde_json::json!({
+                        "line_index": line.line_index,
+                        "text": line.text(),
+                        "x_start_wpu": line.x_start_wpu,
+                        "y_top_wpu": line.y_top_wpu,
+                        "baseline_y_wpu": line.baseline_y_wpu,
+                        "line_height_wpu": line.line_height_wpu,
+                        "width_wpu": line.width_wpu,
+                        "y_top_px": Wpu(line.y_top_wpu).to_pixels(dpi),
+                        "baseline_y_px": Wpu(line.baseline_y_wpu).to_pixels(dpi),
+                        "ended_by": line.ended_by,
+                    })
+                })
+                .collect();
+            let out = serde_json::json!({
+                "wpd": wpd,
+                "dpi": dpi,
+                "loaded_faces": renderer.catalog().face_count(),
+                "initial_font_family": page.initial_font_family,
+                "initial_size_50pt": page.initial_size_50pt,
+                "resolved_font": resolved_font,
+                "page_width_wpu": page.page_width_wpu,
+                "page_height_wpu": page.page_height_wpu,
+                "margin_left_wpu": page.margin_left_wpu,
+                "margin_right_wpu": page.margin_right_wpu,
+                "margin_top_wpu": page.margin_top_wpu,
+                "margin_bottom_wpu": page.margin_bottom_wpu,
+                "line_count": page.lines.len(),
+                "lines": lines_json,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
         Subcommands::Render {
             out,
             wpd,
             text,
             reveal_codes,
+            reveal_codes_ratio,
             width,
             height,
+            dpi,
+            font_dirs,
+            fit_page,
+            raster_mode,
+            no_margin_guides,
+            show_cursor,
+            scroll_y,
+            page_origin_x,
+            page_origin_y,
+            no_kerning,
         } => {
             let mut doc = match wpd {
                 Some(path) => {
@@ -385,18 +513,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 doc.insert_str(&text);
             }
             let config = RenderConfig {
+                dpi,
                 width_px: width,
                 height_px: height,
                 show_reveal_codes: reveal_codes,
-                ..RenderConfig::default()
+                reveal_codes_ratio,
+                view_mode: if fit_page {
+                    ViewMode::FitPage
+                } else {
+                    ViewMode::PageDirect
+                },
+                raster_mode: raster_mode.into(),
+                show_margin_guides: !no_margin_guides,
+                show_cursor,
+                scroll_x_px: 0,
+                scroll_y_px: scroll_y,
+                page_origin_x_px: page_origin_x,
+                page_origin_y_px: page_origin_y,
+                enable_kerning: !no_kerning,
             };
-            let buf = PageRenderer::new().render(&doc, &config);
+            let renderer = build_renderer(&font_dirs);
+            let buf = renderer.render(&doc, &config);
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
             buf.save_png(&out)?;
             println!(
-                "Rendered {}x{} PNG to {}",
+                "Rendered {}x{} PNG to {} (dpi={}, faces={})",
                 buf.width(),
                 buf.height(),
-                out.display()
+                out.display(),
+                dpi,
+                renderer.catalog().face_count(),
             );
         }
         Subcommands::Json => {

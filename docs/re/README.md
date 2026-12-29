@@ -12,5 +12,5 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 - [02-wpd-format.md](02-wpd-format.md) — `.wpd` prefix header (`index_area_ptr = 0x0200`), extended header `file_size`, 14-byte index table, document-area token stream codec, and live WP 8.1 Gate A–D round-trip verification.
 - [03-corpus-testing.md](03-corpus-testing.md) — Real-world WP `<= 8.1` corpus pipeline, empirical `0x5E` Prefix TimeStamp version filter, stress-test results, and pinned public-domain [`corpus-v1`](https://github.com/skgsara/wordexact/releases/tag/corpus-v1) GitHub Release.
 
-## Planned (Phase 2+)
-- `04-font-metrics-layout.md` — Corel Type 1 font metrics, FreeType rasterization flags, WPU line-breaking, and word-wrap rules verified against WP 8.1 screenshots.
+## Completed (Phase 2)
+- [04-font-metrics-layout.md](04-font-metrics-layout.md) — Corel Type 1 font metrics, deterministic FreeType monochrome rasterization flags, WPU line-breaking/layout math, Reveal Codes split-pane visual spec, and live WP 8.1 Phase 2 Gate visual diff results.

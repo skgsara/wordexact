@@ -11,7 +11,7 @@ Uses a **Hybrid UI architecture**: `fltk-rs` provides the classic Motif-style wi
 | [`crates/wp-core`](crates/wp-core) | Headless document model, Reveal Codes token stream, WPU (1200 units/inch) geometry, `.wpd` binary I/O | **None** (`serde`, `thiserror` only) |
 | [`crates/wp-render`](crates/wp-render) | FreeType Type 1 (`.pfb`/`.afm`) font loader and pure-Rust RGBA8 software renderer + PNG export | FreeType, `png` (no OS GUI) |
 | [`crates/wp-gui`](crates/wp-gui) | `fltk-rs` Motif-style desktop shell (`Scheme::Base`) blitting `wp-render`'s framebuffer | `fltk` |
-| [`crates/wp-cli`](crates/wp-cli) | Headless CLI (`info`, `inspect`, `roundtrip`, `render`) and JSON line-protocol harness (`json`) for differential testing | `clap`, `serde_json` |
+| [`crates/wp-cli`](crates/wp-cli) | Headless CLI (`info`, `inspect`, `layout`, `roundtrip`, `render`) and JSON line-protocol harness (`json`) for differential testing | `clap`, `serde_json` |
 
 ## Quick Start
 
@@ -23,11 +23,14 @@ cargo test --workspace
 cargo run -p wp-cli -- info --wpd tests/fixtures/minimal_hello.wpd
 cargo run -p wp-cli -- inspect --wpd tests/fixtures/margins_and_attrs.wpd
 
+# Lay out a .wpd document in WPU coordinates (JSON line breaks & metrics)
+cargo run -p wp-cli -- layout --wpd tests/fixtures/phase2_gate.wpd
+
 # Round-trip a .wpd file and verify token/text equality
 cargo run -p wp-cli -- roundtrip --in tests/fixtures/minimal_hello.wpd --out /tmp/out.wpd
 
 # Render a document + Reveal Codes pane headlessly to PNG
-cargo run -p wp-cli -- render --out /tmp/preview.png --text "Hello WordPerfect 8.1" --reveal-codes
+cargo run -p wp-cli -- render --wpd tests/fixtures/phase2_gate.wpd --out /tmp/preview.png --reveal-codes
 ```
 
 ### Real-World WP `<= 8.1` Test Corpus (`corpus-v1`)
@@ -50,6 +53,9 @@ All copyrighted reference assets live strictly inside `/reference/` (gitignored 
 
 # 2. Launch native 32-bit WP 8.1 in Docker (--tmpfs) against host Xvfb
 ./scripts/run_wp81_xvfb.sh --screenshot reference/wp81_shot.png [optional.wpd]
+
+# 3. Run Phase 2 line-wrap & visual diff against live WP 8.1
+python3 scripts/diff_phase2_visual.py tests/fixtures/phase2_gate.wpd tests/fixtures/minimal_hello.wpd tests/fixtures/margins_and_attrs.wpd
 ```
 
 See [reference/NOTES.md](reference/NOTES.md) for required runtime `.deb`s, the `overlayfs` + `libc5` `getcwd()` `--tmpfs` workaround, and Ghidra 12.1.4 headless analysis commands.
@@ -60,7 +66,8 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
 
 - **Phase 0 — Reference Lab & Binary Triage:** Complete (`docs/re/00-triage.md`, `docs/re/01-symbols.md`, live Docker + `Xvfb` oracle verified with `.wpd` open/save round-trip).
 - **Phase 1 — Minimal `.wpd` & Reveal Codes Engine (`wp-core`):** Complete (`docs/re/02-wpd-format.md`, `docs/re/03-corpus-testing.md`; live WP 8.1 Gate A–D round-trip verification and 335-file `corpus-v1` stress test passing 100% with 0 panics).
-- **Phase 2 — Font Metrics & Pixel-Exact Canvas (`wp-render`):** Next.
+- **Phase 2 — Font Metrics & Pixel-Exact Canvas (`wp-render`):** Complete (`docs/re/04-font-metrics-layout.md`; 100% line-wrap parity across `phase2_gate.wpd`, `minimal_hello.wpd`, and `margins_and_attrs.wpd`, 1px-tolerant ink F1 `0.909–0.980`, `<= 1.16 px` baseline delta).
+- **Phase 3 — Hybrid FLTK Desktop Shell (`wp-gui`):** Next.
 
 ## Hard Clean-Room Rules
 

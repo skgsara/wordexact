@@ -1,5 +1,6 @@
-//! Tightly packed RGBA8 pixel buffer with primitive drawing and PNG export.
+//! Tightly packed RGBA8 pixel buffer with primitive drawing, Motif bevels, glyph blitting, and PNG export.
 
+use crate::font::RasterizedGlyph;
 use crate::RenderError;
 use std::fs::File;
 use std::io::BufWriter;
@@ -56,6 +57,71 @@ impl PixelBuffer {
         self.data[idx..idx + 4].copy_from_slice(&rgba);
     }
 
+    /// Blend `rgba` onto `(x, y)` using `coverage` (`0..=255`).
+    pub fn blend_pixel(&mut self, x: i32, y: i32, rgba: [u8; 4], coverage: u8) {
+        if coverage == 0 || x < 0 || y < 0 {
+            return;
+        }
+        let ux = x as u32;
+        let uy = y as u32;
+        if ux >= self.width || uy >= self.height {
+            return;
+        }
+        let idx = ((uy as usize) * (self.width as usize) + (ux as usize)) * 4;
+        if coverage == 255 {
+            self.data[idx..idx + 4].copy_from_slice(&rgba);
+            return;
+        }
+        let a = coverage as u32;
+        let inv = 255 - a;
+        self.data[idx] = ((rgba[0] as u32 * a + self.data[idx] as u32 * inv + 127) / 255) as u8;
+        self.data[idx + 1] =
+            ((rgba[1] as u32 * a + self.data[idx + 1] as u32 * inv + 127) / 255) as u8;
+        self.data[idx + 2] =
+            ((rgba[2] as u32 * a + self.data[idx + 2] as u32 * inv + 127) / 255) as u8;
+        self.data[idx + 3] = 255;
+    }
+
+    /// Alpha-composite a rasterized glyph bitmap anchored at top-left `(x, y)`.
+    ///
+    /// Optional `clip` is `[x0, y0, x1, y1]` (half-open).
+    pub fn blit_glyph(
+        &mut self,
+        x: i32,
+        y: i32,
+        glyph: &RasterizedGlyph,
+        rgba: [u8; 4],
+        clip: Option<[i32; 4]>,
+    ) {
+        let (cx0, cy0, cx1, cy1) = match clip {
+            Some([a, b, c, d]) => (
+                a.max(0),
+                b.max(0),
+                c.min(self.width as i32),
+                d.min(self.height as i32),
+            ),
+            None => (0, 0, self.width as i32, self.height as i32),
+        };
+        let gw = glyph.width as usize;
+        for row in 0..glyph.height as i32 {
+            let py = y + row;
+            if py < cy0 || py >= cy1 {
+                continue;
+            }
+            let src_row = (row as usize) * gw;
+            for col in 0..glyph.width as i32 {
+                let px = x + col;
+                if px < cx0 || px >= cx1 {
+                    continue;
+                }
+                let cov = glyph.coverage[src_row + col as usize];
+                if cov > 0 {
+                    self.blend_pixel(px, py, rgba, cov);
+                }
+            }
+        }
+    }
+
     /// Fill an axis-aligned rectangle clipped to buffer bounds.
     pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
         let x0 = x.min(self.width);
@@ -73,6 +139,31 @@ impl PixelBuffer {
         }
     }
 
+    /// Fill an axis-aligned rectangle with signed coordinates clipped to `clip` (`[x0, y0, x1, y1]`).
+    pub fn fill_rect_clipped(&mut self, x: i32, y: i32, w: i32, h: i32, rgba: [u8; 4], clip: [i32; 4]) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.max(clip[0]).max(0);
+        let y0 = y.max(clip[1]).max(0);
+        let x1 = x.saturating_add(w).min(clip[2]).min(self.width as i32);
+        let y1 = y.saturating_add(h).min(clip[3]).min(self.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.fill_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32, rgba);
+    }
+
+    /// Draw a horizontal line segment clipped to buffer bounds.
+    pub fn draw_hline(&mut self, x: i32, y: i32, w: i32, rgba: [u8; 4]) {
+        self.fill_rect_clipped(x, y, w, 1, rgba, [0, 0, self.width as i32, self.height as i32]);
+    }
+
+    /// Draw a vertical line segment clipped to buffer bounds.
+    pub fn draw_vline(&mut self, x: i32, y: i32, h: i32, rgba: [u8; 4]) {
+        self.fill_rect_clipped(x, y, 1, h, rgba, [0, 0, self.width as i32, self.height as i32]);
+    }
+
     /// Draw a 1-pixel axis-aligned rectangle outline clipped to buffer bounds.
     pub fn draw_rect_outline(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
         if w == 0 || h == 0 {
@@ -84,6 +175,135 @@ impl PixelBuffer {
         self.fill_rect(x, bottom, w, 1, rgba);
         self.fill_rect(x, y, 1, h, rgba);
         self.fill_rect(right, y, 1, h, rgba);
+    }
+
+    /// Draw a classic Motif 3D beveled rectangle.
+    pub fn draw_bevel_rect(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        face: [u8; 4],
+        top_left: [u8; 4],
+        bottom_right: [u8; 4],
+    ) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.fill_rect(x, y, w, h, face);
+        self.fill_rect(x, y, w, 1, top_left);
+        self.fill_rect(x, y, 1, h, top_left);
+        self.fill_rect(x, y.saturating_add(h - 1), w, 1, bottom_right);
+        self.fill_rect(x.saturating_add(w - 1), y, 1, h, bottom_right);
+    }
+
+    /// Draw a WP 8.1 Reveal Codes chip with exact Motif border, highlight, fill, and shadow.
+    ///
+    /// Sampled from live WP 8.1 (`xwp` `Alt+F3`):
+    /// - Outer border: `#000000`
+    /// - Inner top/left highlight: `#FFFFFF`
+    /// - Face fill: `#C1C1C1` (`[193, 193, 193, 255]`)
+    /// - Inner bottom/right shadow: `#7F7F7F` (`[127, 127, 127, 255]`)
+    /// - `right_pointed`: paired `[Attr On ▶` chip
+    /// - `left_pointed`: paired `◀ Attr Off]` chip
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_reveal_chip(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        left_pointed: bool,
+        right_pointed: bool,
+        clip: [i32; 4],
+    ) {
+        if w < 6 || h < 6 {
+            return;
+        }
+        let border = [0, 0, 0, 255];
+        let hi = [255, 255, 255, 255];
+        let face = [193, 193, 193, 255];
+        let shadow = [127, 127, 127, 255];
+
+        let tip_w = (h / 3).min(w / 2);
+        let mid = (h - 1) as f32 * 0.5;
+
+        for row in 0..h {
+            let py = y + row;
+            if py < clip[1] || py >= clip[3] {
+                continue;
+            }
+            let dist_from_mid = (row as f32 - mid).abs();
+            let inset_f = (dist_from_mid / mid.max(1.0)) * tip_w as f32;
+            let inset = (inset_f.round() as i32).clamp(0, tip_w);
+
+            // Narrow polygon row only on the pointed side(s).
+            // Actually WP 8.1 chips keep full height near the body and taper smoothly over the tip rows.
+            let row_l = if left_pointed {
+                let d = ((row - h / 2).abs() as f32 - (h as f32 * 0.12)).max(0.0);
+                let frac = (d / (h as f32 * 0.38)).clamp(0.0, 1.0);
+                x + (frac * tip_w as f32).round() as i32
+            } else {
+                x
+            };
+            let row_r = if right_pointed {
+                let d = ((row - h / 2).abs() as f32 - (h as f32 * 0.12)).max(0.0);
+                let frac = (d / (h as f32 * 0.38)).clamp(0.0, 1.0);
+                x + w - 1 - (frac * tip_w as f32).round() as i32
+            } else {
+                x + w - 1
+            };
+            let _ = inset;
+
+            // Compute left/right edges for outer border and fill.
+            let is_top = row == 0;
+            let is_bottom = row == h - 1;
+            if is_top || is_bottom {
+                let color = border;
+                self.fill_rect_clipped(row_l, py, row_r - row_l + 1, 1, color, clip);
+                continue;
+            }
+
+            // Inner fill first, then bevel edges, then outer black outline.
+            self.fill_rect_clipped(row_l + 1, py, row_r - row_l - 1, 1, face, clip);
+            if row == 1 {
+                self.fill_rect_clipped(row_l + 1, py, row_r - row_l - 1, 1, hi, clip);
+            } else if row == h - 2 {
+                self.fill_rect_clipped(row_l + 1, py, row_r - row_l - 1, 1, shadow, clip);
+            }
+
+            if row_l + 1 < row_r {
+                self.fill_rect_clipped(row_l + 1, py, 1, 1, hi, clip);
+                self.fill_rect_clipped(row_r - 1, py, 1, 1, shadow, clip);
+            }
+
+            // Outer black vertical/sloped edges.
+            self.fill_rect_clipped(row_l, py, 1, 1, border, clip);
+            self.fill_rect_clipped(row_r, py, 1, 1, border, clip);
+
+            // Seal diagonal step gaps on pointed tips with outer black pixels.
+            if left_pointed {
+                let prev_row = (row - 1).max(0);
+                let prev_d = ((prev_row - h / 2).abs() as f32 - (h as f32 * 0.12)).max(0.0);
+                let prev_l = x + ((prev_d / (h as f32 * 0.38)).clamp(0.0, 1.0) * tip_w as f32).round() as i32;
+                let lo = row_l.min(prev_l);
+                let hi_x = row_l.max(prev_l);
+                if hi_x > lo {
+                    self.fill_rect_clipped(lo, py, hi_x - lo + 1, 1, border, clip);
+                }
+            }
+            if right_pointed {
+                let prev_row = (row - 1).max(0);
+                let prev_d = ((prev_row - h / 2).abs() as f32 - (h as f32 * 0.12)).max(0.0);
+                let prev_r = x + w - 1 - ((prev_d / (h as f32 * 0.38)).clamp(0.0, 1.0) * tip_w as f32).round() as i32;
+                let lo = row_r.min(prev_r);
+                let hi_x = row_r.max(prev_r);
+                if hi_x > lo {
+                    self.fill_rect_clipped(lo, py, hi_x - lo + 1, 1, border, clip);
+                }
+            }
+        }
     }
 
     /// Encode this RGBA8 buffer into PNG bytes.

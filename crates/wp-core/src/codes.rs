@@ -196,6 +196,57 @@ impl RawVariableFunction {
             None
         }
     }
+
+    /// Returns the referenced Desired Font (`0x55`) prefix ID for a Font Face change (`0xD4 0x1A`).
+    pub fn font_face_pid(&self) -> Option<u16> {
+        if self.group == 0xD4 && self.subgroup == 0x1A {
+            self.prefix_ids().first().copied()
+        } else {
+            None
+        }
+    }
+
+    /// Returns the font size in 1/50th points for a Font Size (`0xD4 0x1B`) or Font Face (`0xD4 0x1A`) change.
+    pub fn font_size_50pt(&self) -> Option<u32> {
+        if self.group != 0xD4 || !matches!(self.subgroup, 0x1A | 0x1B) {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        if non_del.len() >= 2 {
+            let sz = u16::from_le_bytes([non_del[0], non_del[1]]) as u32;
+            if sz > 0 {
+                return Some(sz);
+            }
+        }
+        None
+    }
+
+    /// Returns the raw WP 6/7/8 justification code from `0xD3 0x05` (`0=Left, 1=Full, 2=Center, 3=Right, 4=All`).
+    pub fn justification_code(&self) -> Option<u8> {
+        if self.group != 0xD3 || self.subgroup != 0x05 {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        non_del.first().copied()
+    }
+
+    /// Returns the 16.16 fixed-point line spacing multiplier from `0xD3 0x01` (`0x0001_0000` = 1.0).
+    ///
+    /// Verified empirically against WP 8.1 sample documents (`report`: `0x0001_4000` = 1.25x,
+    /// `newsletter`: `0x0001_1999` = 1.10x).
+    pub fn line_spacing_fp16(&self) -> Option<u32> {
+        if self.group != 0xD3 || self.subgroup != 0x01 {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        if non_del.len() >= 4 {
+            let fp = u32::from_le_bytes([non_del[0], non_del[1], non_del[2], non_del[3]]);
+            if fp > 0 {
+                return Some(fp);
+            }
+        }
+        None
+    }
 }
 
 /// WP 6/7/8 single-byte default extended international characters (`0x01..=0x20`).

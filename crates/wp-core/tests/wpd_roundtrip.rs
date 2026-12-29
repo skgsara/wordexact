@@ -102,3 +102,38 @@ fn scratch_document_round_trips_through_wpd_bytes() {
     // Second save must be byte-for-byte identical.
     assert_eq!(loaded.to_wpd_bytes(), bytes);
 }
+
+#[test]
+fn phase2_gate_fixture_round_trips_and_layouts_cleanly() {
+    let bytes = std::fs::read(fixture_path("phase2_gate.wpd")).expect("read phase2_gate.wpd");
+    let doc = Document::from_wpd_bytes(&bytes).expect("parse phase2_gate.wpd");
+
+    assert_eq!(doc.to_wpd_bytes(), bytes);
+    assert_eq!(doc.page().margin_left, Wpu(1200));
+    assert_eq!(doc.page().margin_right, Wpu(1200));
+    assert_eq!(doc.page().margin_top, Wpu(1200));
+    assert_eq!(doc.page().margin_bottom, Wpu(1200));
+
+    let text = doc.plain_text();
+    assert!(text.contains("wordexact Phase 2 Layout Gate"));
+    assert!(text.contains("WP 8.1 Parity"));
+    assert!(text.contains("clean-room"));
+    assert!(text.contains("café résumé über Straße piñata — ©"));
+    assert!(doc.tokens().contains(&Token::HardSpace));
+    assert!(doc.tokens().contains(&Token::Tab));
+    assert!(doc.tokens().contains(&Token::AttrOn(Attribute::Large)));
+    assert!(doc.tokens().contains(&Token::AttrOn(Attribute::Bold)));
+    assert!(doc.tokens().contains(&Token::AttrOn(Attribute::Italic)));
+    assert!(doc.tokens().contains(&Token::AttrOn(Attribute::Underline)));
+    assert!(doc.tokens().contains(&Token::AttrOn(Attribute::DoubleUnderline)));
+    assert!(doc.tokens().contains(&Token::AttrOn(Attribute::Strikeout)));
+    assert!(doc.tokens().contains(&Token::AttrOn(Attribute::SmallCaps)));
+
+    let layout = wp_core::layout_document(
+        &doc,
+        &wp_core::FallbackMetrics,
+        &wp_core::LayoutOptions::default(),
+    );
+    assert!(layout.lines.len() >= 10, "expected multi-line wrapped layout");
+    assert_eq!(layout.lines[0].line_height_wpu, 264); // Large (14.4pt) = 240 + 24 WPU
+}

@@ -4,16 +4,27 @@
 //! token stream, document model, and `.wpd` binary parser/writer.
 //! Strictly free of GUI, FreeType, X11, and OS-specific rendering dependencies.
 
+pub mod afm;
 pub mod codes;
 pub mod document;
+pub mod layout;
 pub mod units;
 pub mod wpd;
 
+pub use afm::{
+    adobe_glyph_name_to_unicode, unicode_to_adobe_glyph_name, AfmError, AfmMetrics,
+    WP81_AUTO_LEADING_WPU,
+};
 pub use codes::{
     unicode_to_wp_extended_char, wp_extended_char_to_unicode, Attribute, RawVariableFunction,
     Token, WP_INTL_SHORTHANDS,
 };
 pub use document::{Document, PageGeometry};
+pub use layout::{
+    layout_document, AfmMetricsProvider, FallbackMetrics, FontLineMetrics, FontMetricsProvider,
+    FontStyle, Justification, LayoutCursor, LayoutLine, LayoutOptions, LineBreakKind, PageLayout,
+    PositionedGlyph, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT, DEFAULT_TAB_INTERVAL_WPU,
+};
 pub use units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU, WPU_PER_INCH,
 };
@@ -283,5 +294,144 @@ mod tests {
         doc.set_cursor(1);
         assert_eq!(doc.delete_forward(), Some(Token::AttrOn(Attribute::Underline)));
         assert_eq!(doc.reveal_codes_string(), "abcd");
+    }
+
+    #[test]
+    fn afm_parser_handles_metrics_glyph_names_and_kerning() {
+        let sample = "\
+StartFontMetrics 2.0
+FontName Roman-WP-Test
+FullName Roman-WP Test Italic
+FamilyName Roman-WP
+Weight Normal
+ItalicAngle 0
+IsFixedPitch false
+FontBBox -100 -210 1000 800
+Ascender 689
+Descender -210
+CapHeight 662
+XHeight 445
+UnderlinePosition -133
+UnderlineThickness 20
+StartCharMetrics 5
+C 32 ; WX 333 ; N space ; B 0 0 0 0 ;
+C 65 ; WX 742 ; N A ; B 0 0 700 662 ;
+C 86 ; WX 722 ; N V ; B 0 0 700 662 ;
+C -1 ; WX 500 ; N emdash ; B 0 200 500 260 ;
+C -1 ; WX 444 ; N eacute ; B 0 0 420 680 ;
+EndCharMetrics
+StartKernData
+StartKernPairs 1
+KPX A V -80
+EndKernPairs
+EndKernData
+EndFontMetrics
+";
+        let afm = AfmMetrics::parse(sample).expect("parse AFM");
+        assert_eq!(afm.font_name, "Roman-WP-Test");
+        assert!(!afm.is_bold());
+        assert!(afm.is_italic()); // detected from FullName even when ItalicAngle == 0
+        assert_eq!(afm.char_width_em(' '), 333);
+        assert_eq!(afm.char_width_em('A'), 742);
+        assert_eq!(afm.char_width_em('—'), 500);
+        assert_eq!(afm.char_width_em('é'), 444);
+        assert_eq!(afm.kern_em('A', 'V'), -80);
+        // 12pt = 600 (1/50pt): 742 * 600 / 3000 = 148.4 -> 148 WPU
+        assert_eq!(afm.char_advance_wpu('A', 600), 148);
+        assert_eq!(afm.auto_line_height_wpu(600), 224);
+    }
+
+    #[test]
+    fn layout_engine_matches_wp81_line_heights_tabs_and_wrap_rules() {
+        let afm_text = "\
+StartFontMetrics 2.0
+FontName Roman-WP
+FamilyName Roman-WP
+Weight Normal
+Ascender 689
+Descender -210
+XHeight 445
+UnderlinePosition -133
+UnderlineThickness 20
+StartCharMetrics 4
+C 32 ; WX 333 ; N space ;
+C 65 ; WX 742 ; N A ;
+C 66 ; WX 600 ; N B ;
+C 45 ; WX 333 ; N hyphen ;
+EndCharMetrics
+EndFontMetrics
+";
+        let afm = AfmMetrics::parse(afm_text).unwrap();
+        let mut provider = AfmMetricsProvider::new();
+        provider.insert("Roman-WP", false, false, afm);
+
+        // Overlong unbreakable token of 100 'A's wraps at 52 chars (7717 WPU <= 7800 < 7865).
+        let mut doc = Document::new();
+        doc.insert_str(&"A".repeat(100));
+        let layout = layout_document(&doc, &provider, &LayoutOptions::default());
+        assert_eq!(layout.lines.len(), 2);
+        assert_eq!(layout.lines[0].text().len(), 52);
+        assert_eq!(layout.lines[1].text().len(), 48);
+        assert_eq!(layout.lines[0].ended_by, LineBreakKind::SoftReturn);
+
+        // Attribute line heights match live WP 8.1 Probe B (224 / 264 / 324 / 424 WPU).
+        let mut attr_doc = Document::new();
+        attr_doc.insert_str("A\n");
+        attr_doc.toggle_attribute(Attribute::Large);
+        attr_doc.insert_str("A");
+        attr_doc.toggle_attribute(Attribute::Large);
+        attr_doc.insert_str("\n");
+        attr_doc.toggle_attribute(Attribute::VeryLarge);
+        attr_doc.insert_str("A");
+        attr_doc.toggle_attribute(Attribute::VeryLarge);
+        attr_doc.insert_str("\n");
+        attr_doc.toggle_attribute(Attribute::ExtraLarge);
+        attr_doc.insert_str("A");
+        attr_doc.toggle_attribute(Attribute::ExtraLarge);
+        let attr_layout = layout_document(&attr_doc, &provider, &LayoutOptions::default());
+        assert_eq!(attr_layout.lines[0].line_height_wpu, 224);
+        assert_eq!(attr_layout.lines[1].line_height_wpu, 264);
+        assert_eq!(attr_layout.lines[2].line_height_wpu, 324);
+        assert_eq!(attr_layout.lines[3].line_height_wpu, 424);
+
+        // Tabs advance to 0.50" (600 WPU) multiples relative to left margin (1200 -> 1800 -> 2400).
+        let mut tab_doc = Document::new();
+        tab_doc.insert_str("A\tB\tB");
+        let tab_layout = layout_document(&tab_doc, &provider, &LayoutOptions::default());
+        assert_eq!(tab_layout.lines[0].glyphs[0].x_wpu, 1200);
+        assert_eq!(tab_layout.lines[0].glyphs[1].x_wpu, 1800);
+        assert_eq!(tab_layout.lines[0].glyphs[2].x_wpu, 2400);
+
+        // Hard space keeps words glued across wrap boundary; trailing spaces suppressed at wrap.
+        let mut wrap_doc = Document::new();
+        wrap_doc.insert_str(&"A".repeat(48));
+        wrap_doc.insert_char(' ');
+        wrap_doc.insert_str("BB");
+        wrap_doc.insert_token(Token::HardSpace);
+        wrap_doc.insert_str("BBB");
+        let wrap_layout = layout_document(&wrap_doc, &provider, &LayoutOptions::default());
+        assert_eq!(wrap_layout.lines.len(), 2);
+        assert_eq!(wrap_layout.lines[0].text(), "A".repeat(48));
+        assert_eq!(wrap_layout.lines[1].text(), "BB BBB");
+
+        // ASCII '-' (0x2D) is non-breaking in WP 8.1; RawSingleByte(0x84) is the breakable hyphen.
+        let mut nb_hyph_doc = Document::new();
+        nb_hyph_doc.insert_str(&"A".repeat(48));
+        nb_hyph_doc.insert_char(' ');
+        nb_hyph_doc.insert_str("AA-BBB");
+        let nb_hyph_layout = layout_document(&nb_hyph_doc, &provider, &LayoutOptions::default());
+        assert_eq!(nb_hyph_layout.lines.len(), 2);
+        assert_eq!(nb_hyph_layout.lines[0].text(), "A".repeat(48));
+        assert_eq!(nb_hyph_layout.lines[1].text(), "AA-BBB");
+
+        let mut hyph_doc = Document::new();
+        hyph_doc.insert_str(&"A".repeat(50));
+        hyph_doc.insert_token(Token::RawSingleByte(0x84));
+        hyph_doc.insert_str("BBBBB");
+        let hyph_layout = layout_document(&hyph_doc, &provider, &LayoutOptions::default());
+        assert_eq!(hyph_layout.lines.len(), 2);
+        assert_eq!(hyph_layout.lines[0].text(), format!("{}-", "A".repeat(50)));
+        assert_eq!(hyph_layout.lines[1].text(), "BBBBB");
+        assert!(hyph_layout.cursor.is_some());
     }
 }

@@ -20,10 +20,10 @@
 - [x] **Gate:** Round-trip test — open a real WP 8.1 `.wpd` file in `wp-cli`, save it back out, and verify the real WP 8.1 opens it cleanly.
 
 ## Phase 2: Font Metrics & Pixel-Exact Canvas (`wp-render`)
-- [ ] Load extracted Corel Type 1 fonts (`.pfb`/`.afm`) in `wp-render` using FreeType with fixed hinting/rasterization settings across all OSes.
-- [ ] Reverse-engineer WP 8.1's line-breaking, word-wrap, and WPU (WordPerfect Units, 1200 units/inch) coordinate math.
-- [ ] Render a single-page document and the bottom **Reveal Codes** split pane to an in-memory RGBA buffer (`PNG` exportable via `wp-cli`).
-- [ ] **Gate:** Visual diff of a 1-page formatted document rendered by `wp-cli` vs. a screenshot of real WP 8.1 in `Xvfb`.
+- [x] Load extracted Corel Type 1 fonts (`.pfb`/`.afm`) in `wp-render` using FreeType with fixed hinting/rasterization settings across all OSes.
+- [x] Reverse-engineer WP 8.1's line-breaking, word-wrap, and WPU (WordPerfect Units, 1200 units/inch) coordinate math.
+- [x] Render a single-page document and the bottom **Reveal Codes** split pane to an in-memory RGBA buffer (`PNG` exportable via `wp-cli`).
+- [x] **Gate:** Visual diff of a 1-page formatted document rendered by `wp-cli` vs. a screenshot of real WP 8.1 in `Xvfb`.
 
 ## Phase 3: Hybrid FLTK Desktop Shell (`wp-gui`)
 - [ ] Build the main `fltk-rs` window with classic 1990s Motif-style bevels, menu bar (`File`, `Edit`, `View`, `Insert`, `Format`, `Tools`, `Window`, `Help`), and status bar.

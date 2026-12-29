@@ -5,8 +5,11 @@ pub mod font;
 pub mod renderer;
 
 pub use buffer::PixelBuffer;
-pub use font::{FontEngine, DETERMINISTIC_LOAD_FLAGS};
-pub use renderer::{PageRenderer, RenderConfig};
+pub use font::{
+    FontCatalog, FontEngine, RasterMode, RasterizedGlyph, DETERMINISTIC_LOAD_FLAGS,
+    GRAY_LOAD_FLAGS, MONO_LOAD_FLAGS,
+};
+pub use renderer::{PageRenderer, RenderConfig, ViewMode};
 
 use thiserror::Error;
 
@@ -24,6 +27,8 @@ pub enum RenderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use wp_core::layout::FontStyle;
     use wp_core::{Attribute, Document, Token};
 
     #[test]
@@ -40,39 +45,67 @@ mod tests {
     }
 
     #[test]
-    fn freetype_font_engine_initializes() {
+    fn freetype_font_engine_initializes_and_loads_type1() {
         let _engine = FontEngine::new().expect("FreeType should initialize");
+        let sys_type1 = PathBuf::from("/usr/share/fonts/X11/Type1");
+        if sys_type1.is_dir() {
+            let catalog = FontCatalog::from_dirs(&[sys_type1]);
+            assert!(catalog.face_count() > 0, "expected system Type 1 fonts to load");
+            let style = FontStyle {
+                family: "bitstream charter".to_string(),
+                bold: false,
+                italic: false,
+                size_50pt: 600,
+            };
+            let g1 = catalog
+                .rasterize_glyph(&style, 100, RasterMode::Monochrome, 'A')
+                .expect("rasterize A");
+            let g2 = catalog
+                .rasterize_glyph(&style, 100, RasterMode::Monochrome, 'A')
+                .expect("rasterize A again");
+            assert_eq!(g1, g2);
+            assert!(g1.coverage.iter().any(|&v| v == 255));
+            assert!(g1.coverage.iter().all(|&v| v == 0 || v == 255));
+        }
     }
 
     #[test]
-    fn page_renderer_renders_with_and_without_reveal_codes() {
+    fn page_renderer_is_deterministic_and_draws_text_and_reveal_codes() {
         let mut doc = Document::new();
         doc.insert_token(Token::AttrOn(Attribute::Bold));
         doc.insert_str("Hello");
         doc.insert_token(Token::AttrOff(Attribute::Bold));
+        doc.insert_str(" world");
 
         let renderer = PageRenderer::new();
-        let plain = renderer.render(
-            &doc,
-            &RenderConfig {
-                width_px: 320,
-                height_px: 240,
-                show_reveal_codes: false,
-                ..RenderConfig::default()
-            },
-        );
-        let split = renderer.render(
-            &doc,
-            &RenderConfig {
-                width_px: 320,
-                height_px: 240,
-                show_reveal_codes: true,
-                ..RenderConfig::default()
-            },
-        );
+        let cfg_plain = RenderConfig {
+            width_px: 400,
+            height_px: 260,
+            show_reveal_codes: false,
+            view_mode: ViewMode::FitPage,
+            ..RenderConfig::default()
+        };
+        let cfg_split = RenderConfig {
+            width_px: 400,
+            height_px: 260,
+            show_reveal_codes: true,
+            view_mode: ViewMode::FitPage,
+            ..RenderConfig::default()
+        };
 
-        assert_eq!(plain.as_bytes().len(), 320 * 240 * 4);
-        assert_eq!(split.as_bytes().len(), 320 * 240 * 4);
-        assert_ne!(plain.as_bytes(), split.as_bytes());
+        let plain1 = renderer.render(&doc, &cfg_plain);
+        let plain2 = renderer.render(&doc, &cfg_plain);
+        let split = renderer.render(&doc, &cfg_split);
+
+        assert_eq!(plain1.as_bytes(), plain2.as_bytes());
+        assert_eq!(plain1.as_bytes().len(), 400 * 260 * 4);
+        assert_ne!(plain1.as_bytes(), split.as_bytes());
+
+        // Reveal codes pane should contain the solid red cursor block (255, 0, 0, 255).
+        let has_red_cursor = split
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|px| px == [255, 0, 0, 255]);
+        assert!(has_red_cursor, "expected red block cursor in Reveal Codes pane");
     }
 }
