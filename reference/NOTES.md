@@ -24,39 +24,50 @@ Source archive:
 - SHA-1: `0986af734e505d11a9e30afc5a78c5199522e6d7`
 - Extracted packages (`reference/debs/` -> `reference/wp81/`):
   - `wp-full_8.1-12_i386.deb`
-  - `fonts-16*.deb`
-  - `fonts-69*.deb`
-  - `fonts-115*.deb`
+  - `fonts-16_1.0-5.deb`
+  - `fonts-69_1.0-4.deb`
+  - `fonts-115_1.0-4.deb`
 
 ## 2. Running the Native `libc5` Binary in `Xvfb` (Live Oracle)
 
-WordPerfect 8.1 for Linux (`xwp`) is a 32-bit `i386` binary linked against legacy `libc5` and X11 libraries.
-To run it on modern Debian/Ubuntu systems (including inside the devcontainer with `i386` multiarch enabled),
-follow the compatibility setup documented at:
+WordPerfect 8.1 for Linux (`xwp`) is a 32-bit `i386` binary linked against legacy `libc5` (with X11 and Motif statically linked).
+For installing natively on modern Debian/Ubuntu desktops, see **https://xwp8users.com** (Peter Stone's `wp-utils` compatibility setup).
 
-- **https://xwp8users.com** (maintained by Peter Stone — `wp81gen.htm`, `wp81script.htm`, `wp81else.htm`)
-  - Provides the `wp-utils` compatibility package/scripts supplying the `libc5` / `ldso` runtime shims and font setup.
-
-Planned headless oracle workflow for Phase 0 & Phase 4 differential testing:
+For reproducible headless oracle testing in cloud/container VMs (with `CONFIG_IA32_EMULATION=y` and Docker), use:
 
 ```bash
-# Launch Xvfb virtual display, run xwp, drive input via xdotool, capture screenshots via import
-xvfb-run -a -s "-screen 0 1024x768x24" /path/to/xwp
-# Capture & pixel-diff using ImageMagick:
-#   import -window root reference_wp81.png
-#   compare -metric AE reference_wp81.png wordexact_out.png diff.png
+./scripts/run_wp81_xvfb.sh --screenshot reference/wp81_shot.png [optional.wpd]
 ```
+
+This script idempotently builds `reference/sysroot/` from:
+- `reference/debs/*.deb`
+- Runtime `.deb`s extracted from `reference/iso/corel_linux_1.2.iso`:
+  - `ldso_1.9.11-9.deb` (`/lib/ld-linux.so.1.9.11`)
+  - `libc5_5.4.46-3.deb`
+  - `xlib6_3.3.6-2.99.slink.1_i386.deb` (`/usr/lib/libc5-compat/`)
+  - `xlib6g_3.3.6-2.99.slink.1_i386.deb` (`/usr/X11R6/lib/X11/locale/`, `XKeysymDB`)
+  - `xpm4.7_3.4j-0.6.deb`
+- Host packages: `docker`, `xvfb`, `imagemagick`, `xdotool`, `xfonts-base`, `xfonts-75dpi`, `xfonts-100dpi`.
+
+### Why Docker `--tmpfs /work` + `--tmpfs /home/wp`?
+1997 `libc5` implements `getcwd()` in userspace by walking `..` and matching `st_ino == d_ino`.
+On Linux `overlayfs`, `st_ino` does not match `parent d_ino`, causing `xwp` to think default directories are invalid and crash inside `FilePreferences_s` (`XtSetSensitive(NULL, FALSE)`).
+Running native `xwp` in `debian:bookworm-slim` with `--tmpfs /work` and `--tmpfs /home/wp` (plus host `Xvfb` shared via `/tmp/.X11-unix`) eliminates both `overlayfs` and `qemu-i386 -L` `lstat("/")` redirection bugs.
 
 ## 3. Reverse Engineering / Ghidra Storage
 
-Store all Ghidra projects strictly inside `/reference/ghidra/` so `*.rep/` and `*.gpr` never enter Git.
-Run headless analysis with `analyzeHeadless` (requires `JAVA_HOME` pointing to OpenJDK 21):
+Store Ghidra (use **12.1.4** for OpenJDK 21; 12.2 requires Java 25) and project databases strictly inside `/reference/`:
+- Tooling: `reference/tools/ghidra_12.1.4_PUBLIC/`
+- Projects: `reference/ghidra/` (`*.rep/`, `*.gpr`)
+
+Regenerate symbol map after analysis:
 
 ```bash
-mkdir -p reference/ghidra
-# Example:
-# analyzeHeadless reference/ghidra wp81 -import reference/wp81/usr/lib/wp8/wpbin/xwp ...
+reference/tools/ghidra_12.1.4_PUBLIC/support/analyzeHeadless \
+  reference/ghidra wp81 \
+  -process xwp -noanalysis \
+  -scriptPath scripts/ghidra \
+  -postScript ExportSymbolMap.java "$PWD/docs/re/01-symbols.md"
 ```
 
-Record clean-room findings, binary triage logs (`file`, `ldd`, `nm`, `strings`), symbol maps,
-and `.wpd` format notes in `docs/re/`.
+Record clean-room findings in `docs/re/`.

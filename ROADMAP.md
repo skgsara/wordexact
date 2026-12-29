@@ -8,10 +8,10 @@
 ---
 
 ## Phase 0: Reference Lab & Binary Triage
-- [ ] Run `scripts/setup_reference.sh` to extract `wp-full_8.1-12_i386.deb` and `fonts-*` into `reference/`.
-- [ ] Run triage (`file`, `ldd`, `nm`, `strings`) on `xwp` and its shared libraries; log findings in `docs/re/00-triage.md`.
-- [ ] Verify the real WP 8.1 binary launches in headless `Xvfb` and can open/save a `.wpd` file.
-- [ ] Set up headless Ghidra (`analyzeHeadless`) to generate an initial function/symbol map in `docs/re/01-symbols.md`.
+- [x] Run `scripts/setup_reference.sh` to extract `wp-full_8.1-12_i386.deb` and `fonts-*` into `reference/`.
+- [x] Run triage (`file`, `ldd`, `nm`, `strings`) on `xwp` and its shared libraries; log findings in `docs/re/00-triage.md`.
+- [x] Verify the real WP 8.1 binary launches in headless `Xvfb` and can open/save a `.wpd` file.
+- [x] Set up headless Ghidra (`analyzeHeadless`) to generate an initial function/symbol map in `docs/re/01-symbols.md`.
 
 ## Phase 1: Minimal `.wpd` & Reveal Codes Engine (`wp-core`)
 - [ ] Implement `.wpd` prefix header, document area, and index packet parser/writer (cross-referencing `libwpd` and Ghidra).
