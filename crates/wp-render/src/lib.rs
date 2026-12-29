@@ -9,7 +9,7 @@ pub use font::{
     FontCatalog, FontEngine, RasterMode, RasterizedGlyph, DETERMINISTIC_LOAD_FLAGS,
     GRAY_LOAD_FLAGS, MONO_LOAD_FLAGS,
 };
-pub use renderer::{PageRenderer, RenderConfig, ViewMode};
+pub use renderer::{CanvasHit, PageRenderer, RenderConfig, RenderedView, RevealHitBox, ViewMode};
 
 use thiserror::Error;
 
@@ -107,5 +107,71 @@ mod tests {
             .chunks_exact(4)
             .any(|px| px == [255, 0, 0, 255]);
         assert!(has_red_cursor, "expected red block cursor in Reveal Codes pane");
+    }
+
+    #[test]
+    fn render_with_metrics_draws_selection_select_chip_and_hit_tests() {
+        let mut doc = Document::new();
+        doc.insert_token(Token::AttrOn(Attribute::Bold));
+        doc.insert_str("Hello");
+        doc.insert_token(Token::AttrOff(Attribute::Bold));
+        doc.insert_str(" world");
+        doc.set_cursor(6); // after [Bold Off]
+
+        let renderer = PageRenderer::new();
+        let cfg_unsel = RenderConfig {
+            width_px: 850,
+            height_px: 568,
+            show_reveal_codes: true,
+            show_cursor: true,
+            ..RenderConfig::default()
+        };
+        let cfg_sel = RenderConfig {
+            selection: Some((1, 6)), // "Hello" inside bold span
+            ..cfg_unsel
+        };
+
+        let unsel = renderer.render_with_metrics(&doc, &cfg_unsel);
+        let sel = renderer.render_with_metrics(&doc, &cfg_sel);
+        assert_ne!(unsel.buffer.as_bytes(), sel.buffer.as_bytes());
+        assert!(sel.show_reveal_codes);
+        assert_eq!(sel.divider_height_px, 12);
+
+        // Reveal Codes pane must contain the crimson [Select] marker border (176, 0, 0, 255)
+        // and slate-blue selection backdrop (184, 204, 228, 255).
+        assert!(sel
+            .buffer
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|px| px == [176, 0, 0, 255]));
+        assert!(sel
+            .buffer
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|px| px == [184, 204, 228, 255]));
+
+        // Hit-testing divider returns SplitDivider.
+        assert_eq!(
+            sel.hit_test_point(100, sel.split_y_px as i32 + 4, 0),
+            CanvasHit::SplitDivider
+        );
+
+        // Hit-testing first Reveal Codes chip hits token 0 ([Bold On]).
+        let hb0 = sel.reveal_hits.first().expect("expected RevealHitBox entries");
+        assert_eq!(hb0.token_index, 0);
+        assert_eq!(
+            sel.hit_test_point(hb0.x + 2, hb0.y + 4, 0),
+            CanvasHit::RevealCodes { token_index: 0 }
+        );
+
+        // Hit-testing the document pane around glyph 0 returns Document hit on token 1 ('H').
+        let g0 = &sel.layout.lines[0].glyphs[0];
+        let gx = sel.sheet_x_px + wp_core::Wpu(g0.x_wpu).to_pixels(sel.dpi);
+        let gy = sel.sheet_y_px + wp_core::Wpu(sel.layout.lines[0].y_top_wpu).to_pixels(sel.dpi);
+        assert_eq!(
+            sel.hit_test_point(gx + 1, gy + 5, 0),
+            CanvasHit::Document { token_index: 1 }
+        );
+        assert!(sel.cursor_screen_rect().is_some());
     }
 }

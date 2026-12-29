@@ -1,0 +1,237 @@
+name: CI & Cross-Platform Canvas Parity
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-test-font:
+    name: Stage Permissive Test Font
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install Bitstream Charter Type 1 font
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xfonts-scalable
+          mkdir -p /tmp/test-font
+          cp /usr/share/fonts/X11/Type1/c0648bt_.pfb /tmp/test-font/
+          cp /usr/share/fonts/X11/Type1/c0648bt_.afm /tmp/test-font/
+          ls -la /tmp/test-font
+
+      - name: Upload test Type 1 font artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-type1-font
+          path: /tmp/test-font
+          retention-days: 1
+
+  build-and-test:
+    name: Build, Test & Render (${{ matrix.os }})
+    needs: prepare-test-font
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build and Xvfb dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfreetype-dev \
+            libx11-dev libxext-dev libxft-dev libxinerama-dev \
+            libxcursor-dev libxrender-dev libxfixes-dev \
+            libpango1.0-dev libcairo2-dev \
+            cmake ninja-build xvfb xauth
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install freetype pkg-config cmake ninja
+          echo "PKG_CONFIG_PATH=$(brew --prefix freetype)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Install Windows build dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install freetype:x64-windows pkgconf:x64-windows
+          $vcpkgRoot = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed\x64-windows"
+          $pkgConfExe = Join-Path $vcpkgRoot "tools\pkgconf\pkgconf.exe"
+          $pkgConfPath = Join-Path $vcpkgRoot "lib\pkgconfig"
+          $binDir = Join-Path $vcpkgRoot "bin"
+          "PKG_CONFIG=$pkgConfExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PKG_CONFIG_PATH=$pkgConfPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$binDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Download permissive test Type 1 font
+        uses: actions/download-artifact@v4
+        with:
+          name: test-type1-font
+          path: ci-test-font
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build wp-gui
+        run: cargo build -p wp-gui
+
+      - name: Render parity cases and run native FLTK smoke check
+        shell: bash
+        env:
+          RUNNER_OS: ${{ runner.os }}
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          runner_os = os.environ["RUNNER_OS"]
+          matrix_os = os.environ["MATRIX_OS"]
+          exe = pathlib.Path("target/debug") / ("wp-gui.exe" if runner_os == "Windows" else "wp-gui")
+          fixture = "tests/fixtures/phase2_gate.wpd"
+          font_dir = str(pathlib.Path("ci-test-font").resolve())
+          out_dir = pathlib.Path("ci-parity-out")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          empty_font_dir = out_dir / "empty-fonts"
+          empty_font_dir.mkdir(exist_ok=True)
+
+          def run_case(name: str, args: list[str], use_xvfb: bool = False) -> dict:
+              cmd = [str(exe), *args]
+              if use_xvfb:
+                  cmd = ["xvfb-run", "-a", "-s", "-screen 0 1024x768x24", *cmd]
+              raw = subprocess.check_output(cmd, text=True).strip()
+              line = raw.splitlines()[-1]
+              data = json.loads(line)
+              assert data.get("ok") is True, f"{name} failed: {data}"
+              print(f"{name}: {data['rgba_sha256']} (font={data.get('resolved_font')!r})")
+              return data
+
+          env_fallback = dict(os.environ, WORDEXACT_FONT_DIR=str(empty_font_dir.resolve()))
+          results = {}
+
+          # Fallback metrics (pure Rust, zero font files on disk)
+          for label, reveal_flag in [("fallback_plain", "--no-reveal-codes"), ("fallback_reveal", "--reveal-codes")]:
+              png = out_dir / f"{label}.png"
+              cmd = [
+                  str(exe),
+                  "--font-dir", str(empty_font_dir.resolve()),
+                  "--canvas-size", "850x600",
+                  "--dpi", "100",
+                  "--hide-cursor",
+                  reveal_flag,
+                  "--dump-canvas", str(png),
+                  fixture,
+              ]
+              # PageRenderer::with_font_dirs scans only the explicitly supplied empty directory,
+              # isolating fallback_* to pure-Rust FallbackMetrics identically on all 3 OSes.
+              raw = subprocess.check_output(cmd, env=env_fallback, text=True).strip()
+              data = json.loads(raw.splitlines()[-1])
+              assert data.get("ok") is True, f"{label} failed: {data}"
+              print(f"{label}: {data['rgba_sha256']} (font={data.get('resolved_font')!r})")
+              results[label] = data
+
+          # Identical staged Bitstream Charter Type 1 font across Linux, macOS, and Windows
+          for label, reveal_flag in [("type1_plain", "--no-reveal-codes"), ("type1_reveal", "--reveal-codes")]:
+              png = out_dir / f"{label}.png"
+              results[label] = run_case(
+                  label,
+                  [
+                      "--font-dir", font_dir,
+                      "--canvas-size", "850x600",
+                      "--dpi", "100",
+                      "--hide-cursor",
+                      reveal_flag,
+                      "--dump-canvas", str(png),
+                      fixture,
+                  ],
+              )
+
+          # Native FLTK window smoke launch (wrapped in xvfb-run on Linux, native on macOS/Windows)
+          smoke_png = out_dir / "native_gui_smoke.png"
+          smoke = run_case(
+              "native_gui_smoke",
+              [
+                  "--font-dir", font_dir,
+                  "--canvas-size", "850x600",
+                  "--dpi", "100",
+                  "--hide-cursor",
+                  "--reveal-codes",
+                  "--smoke-exit-ms", "800",
+                  "--smoke-dump-canvas", str(smoke_png),
+                  fixture,
+              ],
+              use_xvfb=(runner_os == "Linux"),
+          )
+          assert smoke.get("gui_drawn") is True, f"Native FLTK window did not paint: {smoke}"
+          assert smoke["rgba_sha256"] == results["type1_reveal"]["rgba_sha256"], (
+              f"Smoke canvas hash {smoke['rgba_sha256']} != headless {results['type1_reveal']['rgba_sha256']}"
+          )
+          results["native_gui_smoke"] = smoke
+
+          report = {"os": matrix_os, "runner_os": runner_os, "cases": results}
+          (out_dir / f"parity-{matrix_os}.json").write_text(json.dumps(report, indent=2) + "\n")
+          PY
+
+      - name: Upload parity digest report
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-${{ matrix.os }}
+          path: ci-parity-out/parity-${{ matrix.os }}.json
+          retention-days: 7
+
+  verify-canvas-parity:
+    name: Verify 3-OS Bit-Exact Canvas Parity
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download parity reports from all OSes
+        uses: actions/download-artifact@v4
+        with:
+          pattern: parity-*
+          path: parity-reports
+          merge-multiple: true
+
+      - name: Assert identical RGBA SHA-256 across Linux, macOS, and Windows
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          expected_oses = ["ubuntu-latest", "macos-latest", "windows-latest"]
+          reports = {}
+          for os_name in expected_oses:
+              p = pathlib.Path("parity-reports") / f"parity-{os_name}.json"
+              reports[os_name] = json.loads(p.read_text())
+
+          cases = ["fallback_plain", "fallback_reveal", "type1_plain", "type1_reveal", "native_gui_smoke"]
+          failed = False
+          for case in cases:
+              hashes = {os_name: reports[os_name]["cases"][case]["rgba_sha256"] for os_name in expected_oses}
+              unique = set(hashes.values())
+              status = "MATCH" if len(unique) == 1 else "MISMATCH"
+              print(f"[{status}] {case}:")
+              for os_name, digest in hashes.items():
+                  font = reports[os_name]["cases"][case].get("resolved_font", "")
+                  print(f"  {os_name:15s} {digest} (font={font!r})")
+              if len(unique) != 1:
+                  failed = True
+
+          if failed:
+              sys.exit(1)
+          print("ALL 3-OS CANVAS PARITY CHECKS MATCH BIT-FOR-BIT!")
+          PY

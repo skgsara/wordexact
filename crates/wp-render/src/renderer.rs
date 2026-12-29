@@ -37,6 +37,8 @@ pub struct RenderConfig {
     /// Optional explicit paper top-left Y coordinate in viewport pixels (`PageDirect` mode).
     pub page_origin_y_px: Option<i32>,
     pub enable_kerning: bool,
+    /// Optional active token selection `(anchor_token, active_cursor_token)`.
+    pub selection: Option<(usize, usize)>,
 }
 
 impl Default for RenderConfig {
@@ -56,7 +58,127 @@ impl Default for RenderConfig {
             page_origin_x_px: None,
             page_origin_y_px: None,
             enable_kerning: true,
+            selection: None,
         }
+    }
+}
+
+/// Screen-space bounding box of a single rendered Reveal Codes token item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevealHitBox {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub token_index: usize,
+}
+
+/// Hit-test target returned when clicking inside the rendered canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasHit {
+    Document { token_index: usize },
+    SplitDivider,
+    RevealCodes { token_index: usize },
+}
+
+/// Rendered RGBA framebuffer bundled with layout and exact coordinate-mapping metadata.
+pub struct RenderedView {
+    pub buffer: PixelBuffer,
+    pub layout: PageLayout,
+    pub split_y_px: u32,
+    pub divider_height_px: u32,
+    pub sheet_x_px: i32,
+    pub sheet_y_px: i32,
+    pub sheet_w_px: i32,
+    pub sheet_h_px: i32,
+    pub scale: f32,
+    pub dpi: u32,
+    pub show_reveal_codes: bool,
+    pub reveal_hits: Vec<RevealHitBox>,
+}
+
+impl RenderedView {
+    /// Map canvas-local pixel coordinates to a document token, split divider, or Reveal Codes token.
+    pub fn hit_test_point(&self, px_x: i32, px_y: i32, min_cursor: usize) -> CanvasHit {
+        if self.show_reveal_codes {
+            let split_y = self.split_y_px as i32;
+            let div_end = split_y + self.divider_height_px as i32;
+            if px_y >= split_y && px_y < div_end {
+                return CanvasHit::SplitDivider;
+            }
+            if px_y >= div_end {
+                return CanvasHit::RevealCodes {
+                    token_index: self.hit_test_reveal_codes(px_x, px_y, min_cursor),
+                };
+            }
+        }
+        CanvasHit::Document {
+            token_index: self.hit_test_document_only(px_x, px_y, min_cursor),
+        }
+    }
+
+    /// Always map canvas-local pixel coordinates into the document pane's WPU layout.
+    pub fn hit_test_document_only(&self, px_x: i32, px_y: i32, min_cursor: usize) -> usize {
+        let scale = self.scale.max(0.01);
+        let dpi = self.dpi.max(1) as f32;
+        let wpu_x = (((px_x - self.sheet_x_px) as f32 / scale) * (1200.0 / dpi)).round() as i32;
+        let wpu_y = (((px_y - self.sheet_y_px) as f32 / scale) * (1200.0 / dpi)).round() as i32;
+        self.layout.hit_test_wpu(wpu_x, wpu_y, min_cursor)
+    }
+
+    /// Return `(x, y_top, width, height)` in canvas pixels for the active document cursor.
+    pub fn cursor_screen_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        let cur = self.layout.cursor?;
+        let x = self.sheet_x_px
+            + ((Wpu(cur.x_wpu).to_pixels(self.dpi) as f32) * self.scale).round() as i32;
+        let y = self.sheet_y_px
+            + ((Wpu(cur.y_top_wpu).to_pixels(self.dpi) as f32) * self.scale).round() as i32;
+        let h = ((Wpu(cur.line_height_wpu).to_pixels(self.dpi) as f32) * self.scale)
+            .round()
+            .max(8.0) as i32;
+        Some((x, y, 1, h))
+    }
+
+    fn hit_test_reveal_codes(&self, px_x: i32, px_y: i32, min_cursor: usize) -> usize {
+        if self.reveal_hits.is_empty() {
+            return min_cursor;
+        }
+        // Group candidate items by row band (identical `y`).
+        let mut row_y = None;
+        for hb in &self.reveal_hits {
+            if px_y >= hb.y && px_y < hb.y + hb.h {
+                row_y = Some(hb.y);
+                break;
+            }
+        }
+        let target_y = row_y.unwrap_or_else(|| {
+            self.reveal_hits
+                .iter()
+                .min_by_key(|hb| {
+                    let center = hb.y + hb.h / 2;
+                    (px_y - center).abs()
+                })
+                .map(|hb| hb.y)
+                .unwrap_or(0)
+        });
+
+        let row_boxes: Vec<&RevealHitBox> = self
+            .reveal_hits
+            .iter()
+            .filter(|hb| hb.y == target_y)
+            .collect();
+        if row_boxes.is_empty() {
+            return min_cursor;
+        }
+        if px_x < row_boxes[0].x {
+            return row_boxes[0].token_index.max(min_cursor);
+        }
+        for hb in &row_boxes {
+            if px_x < hb.x + hb.w / 2 {
+                return hb.token_index.max(min_cursor);
+            }
+        }
+        (row_boxes.last().unwrap().token_index + 1).max(min_cursor)
     }
 }
 
@@ -106,6 +228,11 @@ impl PageRenderer {
     /// Render the workspace backdrop, WPU-laid-out page sheet with FreeType Type 1 glyphs,
     /// margin guides, and (optionally) the classic WP 8.1 bottom Reveal Codes split pane.
     pub fn render(&self, doc: &Document, config: &RenderConfig) -> PixelBuffer {
+        self.render_with_metrics(doc, config).buffer
+    }
+
+    /// Render the document and return both the RGBA pixel buffer and exact hit-test metadata.
+    pub fn render_with_metrics(&self, doc: &Document, config: &RenderConfig) -> RenderedView {
         let mut buf = PixelBuffer::new(config.width_px, config.height_px);
 
         // Exact Motif palette sampled from live WordPerfect 8.1 (`xwp` under Xvfb).
@@ -152,11 +279,20 @@ impl PageRenderer {
         let sheet_h = (page_h_raw * scale).round().max(1.0) as i32;
         let doc_clip = [0, 0, config.width_px as i32, split_y as i32];
 
-        // White paper sheet + crisp Motif outline.
+        // White paper sheet + crisp Motif outline (clipped cleanly when scrolled).
         buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, sheet_h, paper, doc_clip);
-        if sheet_x >= 0 && sheet_y >= 0 && sheet_w > 0 && sheet_h > 0 {
+        if sheet_w > 0 && sheet_h > 0 {
             buf.fill_rect_clipped(sheet_x - 1, sheet_y, 1, sheet_h, paper_border, doc_clip);
             buf.fill_rect_clipped(sheet_x + sheet_w, sheet_y, 1, sheet_h, paper_border, doc_clip);
+            buf.fill_rect_clipped(sheet_x - 1, sheet_y - 1, sheet_w + 2, 1, paper_border, doc_clip);
+            buf.fill_rect_clipped(
+                sheet_x - 1,
+                sheet_y + sheet_h,
+                sheet_w + 2,
+                1,
+                paper_border,
+                doc_clip,
+            );
         }
 
         let wpu_to_screen_x = |wpu: i32| -> i32 {
@@ -178,11 +314,32 @@ impl PageRenderer {
             buf.fill_rect_clipped(sheet_x, mb_y, sheet_w, 1, margin_guide, doc_clip);
         }
 
+        // Crisp WP 8.1 black selection highlight behind selected tokens.
+        let sel = config.selection.and_then(|(a, b)| {
+            if a != b {
+                Some((a.min(b), a.max(b)))
+            } else {
+                None
+            }
+        });
+        if let Some((sel_lo, sel_hi)) = sel {
+            for rect in layout.selection_rects_wpu(sel_lo, sel_hi) {
+                let rx0 = wpu_to_screen_x(rect.x_start_wpu);
+                let rx1 = wpu_to_screen_x(rect.x_end_wpu);
+                let ry0 = wpu_to_screen_y(rect.y_top_wpu);
+                let rh = ((Wpu(rect.line_height_wpu).to_pixels(config.dpi) as f32) * scale)
+                    .round()
+                    .max(1.0) as i32;
+                buf.fill_rect_clipped(rx0, ry0, (rx1 - rx0).max(1), rh, ink, doc_clip);
+            }
+        }
+
         // Render every positioned glyph from WPU layout.
         let render_dpi = ((config.dpi as f32) * scale).round().max(24.0) as u32;
         for line in &layout.lines {
             let line_top_px = wpu_to_screen_y(line.y_top_wpu);
-            let line_bot_px = line_top_px + ((Wpu(line.line_height_wpu).to_pixels(config.dpi) as f32) * scale).round() as i32;
+            let line_bot_px = line_top_px
+                + ((Wpu(line.line_height_wpu).to_pixels(config.dpi) as f32) * scale).round() as i32;
             if line_bot_px < 0 || line_top_px > split_y as i32 {
                 continue;
             }
@@ -193,8 +350,30 @@ impl PageRenderer {
                     .round()
                     .max(1.0) as i32;
 
-                let fg = if g.reverse_video {
-                    buf.fill_rect_clipped(gx, line_top_px, adv_px, (line_bot_px - line_top_px).max(1), ink, doc_clip);
+                let in_sel = sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi);
+                let fg = if in_sel {
+                    if g.reverse_video {
+                        buf.fill_rect_clipped(
+                            gx,
+                            line_top_px,
+                            adv_px,
+                            (line_bot_px - line_top_px).max(1),
+                            paper,
+                            doc_clip,
+                        );
+                        ink
+                    } else {
+                        paper
+                    }
+                } else if g.reverse_video {
+                    buf.fill_rect_clipped(
+                        gx,
+                        line_top_px,
+                        adv_px,
+                        (line_bot_px - line_top_px).max(1),
+                        ink,
+                        doc_clip,
+                    );
                     paper
                 } else if g.redline {
                     redline_ink
@@ -222,22 +401,31 @@ impl PageRenderer {
 
                 // Underline, Double Underline, and Strikeout decorations.
                 if g.underline || g.double_underline {
-                    let ul_y = gy + ((Wpu(g.underline_offset_wpu).to_pixels(config.dpi) as f32) * scale).round().max(1.0) as i32;
-                    let thick = ((Wpu(g.underline_thickness_wpu).to_pixels(config.dpi) as f32) * scale).round().max(1.0) as i32;
+                    let ul_y = gy
+                        + ((Wpu(g.underline_offset_wpu).to_pixels(config.dpi) as f32) * scale)
+                            .round()
+                            .max(1.0) as i32;
+                    let thick = ((Wpu(g.underline_thickness_wpu).to_pixels(config.dpi) as f32)
+                        * scale)
+                        .round()
+                        .max(1.0) as i32;
                     buf.fill_rect_clipped(gx, ul_y, adv_px, thick, fg, doc_clip);
                     if g.double_underline {
                         buf.fill_rect_clipped(gx, ul_y + thick + 1, adv_px, thick, fg, doc_clip);
                     }
                 }
                 if g.strikeout {
-                    let st_y = gy - ((Wpu(g.strikeout_offset_wpu).to_pixels(config.dpi) as f32) * scale).round().max(2.0) as i32;
+                    let st_y = gy
+                        - ((Wpu(g.strikeout_offset_wpu).to_pixels(config.dpi) as f32) * scale)
+                            .round()
+                            .max(2.0) as i32;
                     buf.fill_rect_clipped(gx, st_y, adv_px, 1, fg, doc_clip);
                 }
             }
         }
 
-        // Document insertion cursor bar (vertical I-beam matching WP 8.1).
-        if config.show_cursor {
+        // Document insertion cursor bar (vertical I-beam matching WP 8.1; hidden while selecting).
+        if config.show_cursor && sel.is_none() {
             if let Some(cur) = layout.cursor {
                 let cx = wpu_to_screen_x(cur.x_wpu);
                 let cy = wpu_to_screen_y(cur.y_top_wpu);
@@ -249,11 +437,27 @@ impl PageRenderer {
         }
 
         // Classic WP 8.1 bottom Reveal Codes split pane.
-        if config.show_reveal_codes && split_y < config.height_px {
-            self.render_reveal_codes_pane(&mut buf, doc, split_y, config);
-        }
+        let (divider_height_px, reveal_hits) =
+            if config.show_reveal_codes && split_y < config.height_px {
+                self.render_reveal_codes_pane(&mut buf, doc, split_y, config)
+            } else {
+                (0, Vec::new())
+            };
 
-        buf
+        RenderedView {
+            buffer: buf,
+            layout,
+            split_y_px: split_y,
+            divider_height_px,
+            sheet_x_px: sheet_x,
+            sheet_y_px: sheet_y,
+            sheet_w_px: sheet_w,
+            sheet_h_px: sheet_h,
+            scale,
+            dpi: config.dpi,
+            show_reveal_codes: config.show_reveal_codes && split_y < config.height_px,
+            reveal_hits,
+        }
     }
 
     fn render_reveal_codes_pane(
@@ -262,7 +466,7 @@ impl PageRenderer {
         doc: &Document,
         split_y: u32,
         config: &RenderConfig,
-    ) {
+    ) -> (u32, Vec<RevealHitBox>) {
         let w = config.width_px as i32;
         let h = config.height_px as i32;
         let sy = split_y as i32;
@@ -284,6 +488,7 @@ impl PageRenderer {
             buf.fill_rect_clipped(0, dy, w, count, color, [0, sy, w, h]);
             dy += count;
         }
+        let divider_h = (dy.min(h) - sy).max(0) as u32;
 
         let pane_top = dy;
         let pane_clip = [0, pane_top, w, h];
@@ -297,6 +502,17 @@ impl PageRenderer {
         let pad_x = 4i32;
         let ink = [0, 0, 0, 255];
         let cursor_red = [255, 0, 0, 255];
+        let select_red = [176, 0, 0, 255];
+        let reveal_sel_bg = [184, 204, 228, 255];
+
+        let sel_pair = config.selection.and_then(|(anchor, active)| {
+            if anchor != active {
+                Some((anchor, active))
+            } else {
+                None
+            }
+        });
+        let sel_range = sel_pair.map(|(a, b)| (a.min(b), a.max(b)));
 
         // Build linear Reveal Codes items so we can auto-scroll to keep cursor row visible.
         #[derive(Clone)]
@@ -308,6 +524,7 @@ impl PageRenderer {
                 left_pointed: bool,
                 right_pointed: bool,
             },
+            SelectChip,
             Cursor,
         }
 
@@ -321,28 +538,58 @@ impl PageRenderer {
             acc
         };
 
-        let mut rows: Vec<Vec<(i32, i32, RevealItem)>> = Vec::new();
-        let mut cur_row: Vec<(i32, i32, RevealItem)> = Vec::new();
+        struct PlacedRevealItem {
+            x: i32,
+            w: i32,
+            token_index: Option<usize>,
+            selected: bool,
+            item: RevealItem,
+        }
+
+        let mut rows: Vec<Vec<PlacedRevealItem>> = Vec::new();
+        let mut cur_row: Vec<PlacedRevealItem> = Vec::new();
         let mut cx = pad_x;
         let mut cursor_row_idx = 0usize;
         let cursor_tok = doc.cursor();
         let tokens = doc.tokens();
 
-        let push_row = |rows: &mut Vec<Vec<(i32, i32, RevealItem)>>,
-                        cur_row: &mut Vec<(i32, i32, RevealItem)>,
+        let push_row = |rows: &mut Vec<Vec<PlacedRevealItem>>,
+                        cur_row: &mut Vec<PlacedRevealItem>,
                         cx: &mut i32| {
             rows.push(std::mem::take(cur_row));
             *cx = pad_x;
         };
 
         for idx in 0..=tokens.len() {
+            if let Some((anchor, _)) = sel_pair {
+                if idx == anchor {
+                    let iw = measure_text_px(&chip_style, "Select") + 8;
+                    if cx + iw + pad_x >= w && !cur_row.is_empty() {
+                        push_row(&mut rows, &mut cur_row, &mut cx);
+                    }
+                    cur_row.push(PlacedRevealItem {
+                        x: cx,
+                        w: iw,
+                        token_index: None,
+                        selected: false,
+                        item: RevealItem::SelectChip,
+                    });
+                    cx += iw + 1;
+                }
+            }
             if idx == cursor_tok {
                 let cw = 5i32;
                 if cx + cw + 2 >= w && !cur_row.is_empty() {
                     push_row(&mut rows, &mut cur_row, &mut cx);
                 }
                 cursor_row_idx = rows.len();
-                cur_row.push((cx, cw, RevealItem::Cursor));
+                cur_row.push(PlacedRevealItem {
+                    x: cx,
+                    w: cw,
+                    token_index: None,
+                    selected: false,
+                    item: RevealItem::Cursor,
+                });
                 cx += cw + 1;
             }
             if idx >= tokens.len() {
@@ -442,7 +689,14 @@ impl PageRenderer {
             if cx + iw + pad_x >= w && !cur_row.is_empty() {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
-            cur_row.push((cx, iw, rev_item));
+            let selected = sel_range.is_some_and(|(lo, hi)| idx >= lo && idx < hi);
+            cur_row.push(PlacedRevealItem {
+                x: cx,
+                w: iw,
+                token_index: Some(idx),
+                selected,
+                item: rev_item,
+            });
             cx += iw + 1;
             if breaks_after {
                 push_row(&mut rows, &mut cur_row, &mut cx);
@@ -459,39 +713,75 @@ impl PageRenderer {
             0
         };
 
+        let mut hit_boxes = Vec::new();
         for (vrow, row_items) in rows.iter().skip(first_row).take(visible_rows).enumerate() {
             let ry = pane_top + 2 + (vrow as i32) * row_h;
             let text_baseline = ry + 13;
             let chip_baseline = ry + 12;
 
-            for (ix, iw, item) in row_items {
-                match item {
+            for placed in row_items {
+                if let Some(tok_idx) = placed.token_index {
+                    hit_boxes.push(RevealHitBox {
+                        x: placed.x,
+                        y: ry,
+                        w: placed.w,
+                        h: row_h,
+                        token_index: tok_idx,
+                    });
+                }
+                if placed.selected {
+                    buf.fill_rect_clipped(
+                        placed.x,
+                        ry,
+                        placed.w + 1,
+                        chip_h,
+                        reveal_sel_bg,
+                        pane_clip,
+                    );
+                }
+
+                match &placed.item {
                     RevealItem::Char(ch) => {
                         if let Some(bmp) =
                             self.catalog
                                 .rasterize_glyph(&text_style, dpi, RasterMode::Monochrome, *ch)
                         {
                             buf.blit_glyph(
-                                *ix + bmp.bitmap_left,
+                                placed.x + bmp.bitmap_left,
                                 text_baseline - bmp.bitmap_top,
                                 &bmp,
                                 ink,
                                 Some(pane_clip),
                             );
                         } else {
-                            buf.fill_rect_clipped(*ix, ry + 5, (*iw - 1).max(2), 9, ink, pane_clip);
+                            buf.fill_rect_clipped(
+                                placed.x,
+                                ry + 5,
+                                (placed.w - 1).max(2),
+                                9,
+                                ink,
+                                pane_clip,
+                            );
                         }
                     }
                     RevealItem::SpaceDiamond => {
-                        draw_space_diamond(buf, *ix + 5, ry + 10, ink, pane_clip);
+                        draw_space_diamond(buf, placed.x + 5, ry + 10, ink, pane_clip);
                     }
                     RevealItem::Chip {
                         label,
                         left_pointed,
                         right_pointed,
                     } => {
-                        buf.draw_reveal_chip(*ix, ry, *iw, chip_h, *left_pointed, *right_pointed, pane_clip);
-                        let mut lx = *ix + if *left_pointed { 8 } else { 4 };
+                        buf.draw_reveal_chip(
+                            placed.x,
+                            ry,
+                            placed.w,
+                            chip_h,
+                            *left_pointed,
+                            *right_pointed,
+                            pane_clip,
+                        );
+                        let mut lx = placed.x + if *left_pointed { 8 } else { 4 };
                         for ch in label.chars() {
                             if let Some(bmp) = self.catalog.rasterize_glyph(
                                 &chip_style,
@@ -512,13 +802,64 @@ impl PageRenderer {
                                 .max(1);
                         }
                     }
+                    RevealItem::SelectChip => {
+                        buf.draw_reveal_chip(
+                            placed.x,
+                            ry,
+                            placed.w,
+                            chip_h,
+                            false,
+                            false,
+                            pane_clip,
+                        );
+                        // Highlighted crimson inner border matching WP 8.1 active [Select] anchor.
+                        buf.fill_rect_clipped(placed.x, ry, placed.w, 1, select_red, pane_clip);
+                        buf.fill_rect_clipped(
+                            placed.x,
+                            ry + chip_h - 1,
+                            placed.w,
+                            1,
+                            select_red,
+                            pane_clip,
+                        );
+                        buf.fill_rect_clipped(placed.x, ry, 1, chip_h, select_red, pane_clip);
+                        buf.fill_rect_clipped(
+                            placed.x + placed.w - 1,
+                            ry,
+                            1,
+                            chip_h,
+                            select_red,
+                            pane_clip,
+                        );
+                        let mut lx = placed.x + 4;
+                        for ch in "Select".chars() {
+                            if let Some(bmp) = self.catalog.rasterize_glyph(
+                                &chip_style,
+                                dpi,
+                                RasterMode::Monochrome,
+                                ch,
+                            ) {
+                                buf.blit_glyph(
+                                    lx + bmp.bitmap_left,
+                                    chip_baseline - bmp.bitmap_top,
+                                    &bmp,
+                                    select_red,
+                                    Some(pane_clip),
+                                );
+                            }
+                            lx += Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
+                                .to_pixels(dpi)
+                                .max(1);
+                        }
+                    }
                     RevealItem::Cursor => {
                         // Solid 5x13 red block cursor sampled from live WP 8.1 Reveal Codes.
-                        buf.fill_rect_clipped(*ix, ry + 2, 5, 13, cursor_red, pane_clip);
+                        buf.fill_rect_clipped(placed.x, ry + 2, 5, 13, cursor_red, pane_clip);
                     }
                 }
             }
         }
+        (divider_h, hit_boxes)
     }
 }
 

@@ -31,6 +31,14 @@ cargo run -p wp-cli -- roundtrip --in tests/fixtures/minimal_hello.wpd --out /tm
 
 # Render a document + Reveal Codes pane headlessly to PNG
 cargo run -p wp-cli -- render --wpd tests/fixtures/phase2_gate.wpd --out /tmp/preview.png --reveal-codes
+
+# Launch the Motif-style hybrid FLTK desktop shell
+cargo run -p wp-gui -- tests/fixtures/phase2_gate.wpd
+
+# Deterministic headless canvas dump / smoke test (flags: --font-dir, --dpi, --canvas-size WxH,
+# --reveal-codes / --no-reveal-codes, --fit-page, --no-margin-guides, --hide-cursor,
+# --dump-canvas <png>, --smoke-exit-ms <ms>, --smoke-dump-canvas <png>)
+cargo run -p wp-gui -- --canvas-size 850x568 --hide-cursor --dump-canvas /tmp/gui_canvas.png tests/fixtures/phase2_gate.wpd
 ```
 
 ### Real-World WP `<= 8.1` Test Corpus (`corpus-v1`)
@@ -56,6 +64,10 @@ All copyrighted reference assets live strictly inside `/reference/` (gitignored 
 
 # 3. Run Phase 2 line-wrap & visual diff against live WP 8.1
 python3 scripts/diff_phase2_visual.py tests/fixtures/phase2_gate.wpd tests/fixtures/minimal_hello.wpd tests/fixtures/margins_and_attrs.wpd
+
+# 4. Run Phase 3 live Xvfb GUI verification (fl_draw_image blit parity, Alt+F3, typing, drag select, Ctrl+S)
+cargo build -p wp-gui -p wp-cli
+python3 scripts/test_phase3_gui_xvfb.py
 ```
 
 See [reference/NOTES.md](reference/NOTES.md) for required runtime `.deb`s, the `overlayfs` + `libc5` `getcwd()` `--tmpfs` workaround, and Ghidra 12.1.4 headless analysis commands.
@@ -67,7 +79,7 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
 - **Phase 0 — Reference Lab & Binary Triage:** Complete (`docs/re/00-triage.md`, `docs/re/01-symbols.md`, live Docker + `Xvfb` oracle verified with `.wpd` open/save round-trip).
 - **Phase 1 — Minimal `.wpd` & Reveal Codes Engine (`wp-core`):** Complete (`docs/re/02-wpd-format.md`, `docs/re/03-corpus-testing.md`; live WP 8.1 Gate A–D round-trip verification and 335-file `corpus-v1` stress test passing 100% with 0 panics).
 - **Phase 2 — Font Metrics & Pixel-Exact Canvas (`wp-render`):** Complete (`docs/re/04-font-metrics-layout.md`; 100% line-wrap parity across `phase2_gate.wpd`, `minimal_hello.wpd`, and `margins_and_attrs.wpd`, 1px-tolerant ink F1 `0.909–0.980`, `<= 1.16 px` baseline delta).
-- **Phase 3 — Hybrid FLTK Desktop Shell (`wp-gui`):** Next.
+- **Phase 3 — Hybrid FLTK Desktop Shell (`wp-gui`):** Implementation & Linux `Xvfb` verification complete (`docs/re/05-hybrid-gui-shell.md`; `0` differing pixels on `850x568` `fl_draw_image()` blit parity, `Alt+F3`, bold typing, mouse selection, `[Select]` marker, `Ctrl+S` round-trip). Cross-platform Gate workflow ready in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (pending 3-OS Actions run).
 
 ## Hard Clean-Room Rules
 

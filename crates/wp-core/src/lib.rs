@@ -23,7 +23,8 @@ pub use document::{Document, PageGeometry};
 pub use layout::{
     layout_document, AfmMetricsProvider, FallbackMetrics, FontLineMetrics, FontMetricsProvider,
     FontStyle, Justification, LayoutCursor, LayoutLine, LayoutOptions, LineBreakKind, PageLayout,
-    PositionedGlyph, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT, DEFAULT_TAB_INTERVAL_WPU,
+    PositionedGlyph, SelectionRectWpu, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
+    DEFAULT_TAB_INTERVAL_WPU,
 };
 pub use units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU, WPU_PER_INCH,
@@ -433,5 +434,183 @@ EndFontMetrics
         assert_eq!(hyph_layout.lines[0].text(), format!("{}-", "A".repeat(50)));
         assert_eq!(hyph_layout.lines[1].text(), "BBBBB");
         assert!(hyph_layout.cursor.is_some());
+    }
+
+    #[test]
+    fn document_delete_range_preserves_attribute_balance_and_min_cursor() {
+        // Inside bold span: keeps surrounding Bold On/Off.
+        let mut doc = Document::new();
+        doc.toggle_attribute(Attribute::Bold);
+        doc.insert_str("abcd");
+        doc.toggle_attribute(Attribute::Bold);
+        let removed = doc.delete_range(2, 4); // "bc"
+        assert_eq!(removed, vec![Token::Char('b'), Token::Char('c')]);
+        assert_eq!(doc.reveal_codes_string(), "[Bold On]ad[Bold Off]");
+        assert_eq!(doc.cursor(), 2);
+
+        // Selecting across Bold Off keeps Bold Off for unselected prefix.
+        let mut d2 = Document::new();
+        d2.toggle_attribute(Attribute::Bold);
+        d2.insert_str("ab");
+        d2.toggle_attribute(Attribute::Bold);
+        d2.insert_str("cd");
+        d2.delete_range(2, 5); // "b[Bold Off]c"
+        assert_eq!(d2.reveal_codes_string(), "[Bold On]a[Bold Off]d");
+        assert_eq!(d2.cursor(), 3); // immediately after kept [Bold Off]
+
+        // Selecting across Bold On keeps Bold On for unselected suffix.
+        let mut d3 = Document::new();
+        d3.insert_str("ab");
+        d3.toggle_attribute(Attribute::Bold);
+        d3.insert_str("cd");
+        d3.toggle_attribute(Attribute::Bold);
+        d3.delete_range(1, 4); // "b[Bold On]c"
+        assert_eq!(d3.reveal_codes_string(), "a[Bold On]d[Bold Off]");
+        assert_eq!(d3.cursor(), 1); // immediately before kept [Bold On]
+
+        // Selecting across Bold Off..Bold On keeps both boundary codes and parks cursor between.
+        let mut d4 = Document::new();
+        d4.toggle_attribute(Attribute::Bold);
+        d4.insert_str("ab");
+        d4.toggle_attribute(Attribute::Bold);
+        d4.insert_str("cd");
+        d4.toggle_attribute(Attribute::Bold);
+        d4.insert_str("ef");
+        d4.toggle_attribute(Attribute::Bold);
+        d4.delete_range(2, 8); // "b[Bold Off]cd[Bold On]e"
+        assert_eq!(
+            d4.reveal_codes_string(),
+            "[Bold On]a[Bold Off][Bold On]f[Bold Off]"
+        );
+        assert_eq!(d4.cursor(), 3);
+
+        // Selecting full Bold pair removes both AttrOn and AttrOff together.
+        let mut d5 = Document::new();
+        d5.insert_str("x");
+        d5.toggle_attribute(Attribute::Bold);
+        d5.insert_str("yz");
+        d5.toggle_attribute(Attribute::Bold);
+        d5.insert_str("w");
+        d5.delete_range(1, 5);
+        assert_eq!(d5.reveal_codes_string(), "xw");
+        assert_eq!(d5.cursor(), 1);
+
+        // Open-style prefix protection clamps start to min_cursor().
+        let bytes = d5.to_wpd_bytes();
+        let mut loaded = Document::from_wpd_bytes(&bytes).unwrap();
+        let min = loaded.min_cursor();
+        assert!(min > 0);
+        loaded.delete_range(0, min + 1);
+        assert_eq!(loaded.open_style_prefix_len(), min);
+        assert_eq!(loaded.plain_text(), "w");
+        assert_eq!(loaded.cursor(), min);
+    }
+
+    #[test]
+    fn document_tokens_range_balances_and_word_line_bounds() {
+        let mut doc = Document::new();
+        doc.insert_str("Hello ");
+        doc.toggle_attribute(Attribute::Bold);
+        doc.insert_str("world foo");
+        doc.toggle_attribute(Attribute::Bold);
+        doc.insert_str("\nSecond line");
+
+        // Slice strictly inside bold span ("world").
+        let slice = doc.tokens_range(7, 12);
+        assert_eq!(
+            slice,
+            vec![
+                Token::AttrOn(Attribute::Bold),
+                Token::Char('w'),
+                Token::Char('o'),
+                Token::Char('r'),
+                Token::Char('l'),
+                Token::Char('d'),
+                Token::AttrOff(Attribute::Bold),
+            ]
+        );
+        assert_eq!(doc.plain_text_range(7, 12), "world");
+
+        // Word bounds on "world" (indices 7..12) and at end edge of "Hello" (index 5).
+        assert_eq!(doc.word_bounds_at(9), (7, 12));
+        assert_eq!(doc.word_bounds_at(5), (0, 5));
+        // Double space run selects whitespace when not adjacent to a preceding word token.
+        let mut ws_doc = Document::new();
+        ws_doc.insert_str("a   b");
+        assert_eq!(ws_doc.word_bounds_at(2), (1, 4));
+        // Line bounds on second line ("Second line").
+        let line_start = doc.tokens().len() - "Second line".len();
+        assert_eq!(doc.line_token_bounds(line_start + 3), (line_start, doc.tokens().len()));
+
+        // Insert balanced slice at end.
+        doc.move_cursor_doc_end();
+        doc.insert_char(' ');
+        doc.insert_tokens(&slice);
+        assert!(doc.reveal_codes_string().ends_with(" [Bold On]world[Bold Off]"));
+    }
+
+    #[test]
+    fn page_layout_hit_test_selection_rects_and_soft_wrap_cursor() {
+        let afm_text = "\
+StartFontMetrics 2.0
+FontName Roman-WP
+FamilyName Roman-WP
+Weight Normal
+Ascender 689
+Descender -210
+XHeight 445
+UnderlinePosition -133
+UnderlineThickness 20
+StartCharMetrics 3
+C 32 ; WX 333 ; N space ;
+C 65 ; WX 742 ; N A ;
+C 66 ; WX 600 ; N B ;
+EndCharMetrics
+EndFontMetrics
+";
+        let afm = AfmMetrics::parse(afm_text).unwrap();
+        let mut provider = AfmMetricsProvider::new();
+        provider.insert("Roman-WP", false, false, afm);
+
+        // 60 'A's wraps into 52 on line 0 and 8 on line 1.
+        let mut doc = Document::new();
+        doc.insert_str(&"A".repeat(60));
+        // Cursor at index 52 (first token of soft-wrapped continuation line) must sit on line 1!
+        doc.set_cursor(52);
+        let layout = layout_document(&doc, &provider, &LayoutOptions::default());
+        assert_eq!(layout.lines.len(), 2);
+        let cur = layout.cursor.expect("cursor geometry");
+        assert_eq!(cur.line_index, 1);
+        assert_eq!(cur.x_wpu, layout.margin_left_wpu);
+        assert_eq!(layout.line_index_for_cursor(52), 1);
+        assert_eq!(layout.visual_line_bounds(0, 0), (0, 52));
+        assert_eq!(layout.visual_line_bounds(52, 0), (52, 60));
+
+        // Vertical navigation preserves horizontal column.
+        let (down_tok, down_x) = layout
+            .move_cursor_vertical(2, 1, None, 0)
+            .expect("should move down from line 0");
+        assert!(down_tok >= 52 && down_tok <= 56);
+        let (up_tok, _) = layout
+            .move_cursor_vertical(down_tok, -1, Some(down_x), 0)
+            .expect("should move up from line 1");
+        assert_eq!(up_tok, 2);
+
+        // Selection rects span both visual lines cleanly.
+        let rects = layout.selection_rects_wpu(50, 55);
+        assert_eq!(rects.len(), 2);
+        assert!(rects[0].x_end_wpu > rects[0].x_start_wpu);
+        assert!(rects[1].x_end_wpu > rects[1].x_start_wpu);
+        assert_eq!(rects[0].line_index, 0);
+        assert_eq!(rects[1].line_index, 1);
+
+        // Hit-testing line 0 glyph 0 midpoint edges.
+        let g0 = &layout.lines[0].glyphs[0];
+        let mid_y = layout.lines[0].y_top_wpu + layout.lines[0].line_height_wpu / 2;
+        assert_eq!(layout.hit_test_wpu(g0.x_wpu + 10, mid_y, 0), 0);
+        assert_eq!(layout.hit_test_wpu(g0.x_wpu + g0.advance_wpu - 10, mid_y, 0), 1);
+        // Past end of line 1 hits token 60.
+        let mid_y1 = layout.lines[1].y_top_wpu + layout.lines[1].line_height_wpu / 2;
+        assert_eq!(layout.hit_test_wpu(9000, mid_y1, 0), 60);
     }
 }

@@ -357,6 +357,16 @@ pub struct LayoutCursor {
     pub line_height_wpu: i32,
 }
 
+/// Screen-space selection rectangle for a single visual line, in WPU coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionRectWpu {
+    pub line_index: usize,
+    pub x_start_wpu: i32,
+    pub x_end_wpu: i32,
+    pub y_top_wpu: i32,
+    pub line_height_wpu: i32,
+}
+
 /// Complete layout for a single page (Phase 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageLayout {
@@ -371,6 +381,183 @@ pub struct PageLayout {
     pub initial_size_50pt: u32,
     pub lines: Vec<LayoutLine>,
     pub cursor: Option<LayoutCursor>,
+}
+
+impl PageLayout {
+    /// Map a page-relative WPU coordinate to the nearest legal token cursor index.
+    pub fn hit_test_wpu(&self, x_wpu: i32, y_wpu: i32, min_cursor: usize) -> usize {
+        if self.lines.is_empty() {
+            return min_cursor;
+        }
+        let line = self.line_at_y_wpu(y_wpu);
+        if line.glyphs.is_empty() {
+            return line.start_token.max(min_cursor);
+        }
+        let first = &line.glyphs[0];
+        if x_wpu <= first.x_wpu {
+            if line.start_token < first.token_index && x_wpu < (line.x_start_wpu + first.x_wpu) / 2
+            {
+                return line.start_token.max(min_cursor);
+            }
+            return first.token_index.max(min_cursor);
+        }
+        for g in &line.glyphs {
+            if x_wpu < g.x_wpu + g.advance_wpu / 2 {
+                return g.token_index.max(min_cursor);
+            }
+        }
+        let last = line.glyphs.last().unwrap();
+        (last.token_index + 1).min(line.end_token).max(min_cursor)
+    }
+
+    fn line_at_y_wpu(&self, y_wpu: i32) -> &LayoutLine {
+        let first = &self.lines[0];
+        if y_wpu < first.y_top_wpu {
+            return first;
+        }
+        for (i, line) in self.lines.iter().enumerate() {
+            let bot = line.y_top_wpu + line.line_height_wpu;
+            if y_wpu < bot {
+                return line;
+            }
+            if let Some(next) = self.lines.get(i + 1) {
+                if y_wpu < next.y_top_wpu {
+                    let dist_cur = y_wpu - bot;
+                    let dist_next = next.y_top_wpu - y_wpu;
+                    return if dist_next < dist_cur { next } else { line };
+                }
+            }
+        }
+        self.lines.last().unwrap()
+    }
+
+    /// Return the horizontal WPU coordinate for `token_index` on visual line `line_idx`.
+    pub fn token_x_wpu_on_line(&self, line_idx: usize, token_index: usize) -> i32 {
+        let Some(line) = self.lines.get(line_idx) else {
+            return self.margin_left_wpu;
+        };
+        if token_index <= line.start_token {
+            return line.x_start_wpu;
+        }
+        for g in &line.glyphs {
+            if g.token_index >= token_index {
+                return g.x_wpu;
+            }
+        }
+        line.x_start_wpu + line.width_wpu
+    }
+
+    /// Compute one WPU selection highlight rectangle per visual line intersecting `[start, end)`.
+    pub fn selection_rects_wpu(
+        &self,
+        start_token: usize,
+        end_token: usize,
+    ) -> Vec<SelectionRectWpu> {
+        let lo = start_token.min(end_token);
+        let hi = start_token.max(end_token);
+        if lo == hi {
+            return Vec::new();
+        }
+        let mut rects = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            let is_hard_break =
+                matches!(line.ended_by, LineBreakKind::HardReturn | LineBreakKind::HardPage);
+            let line_inclusive_end = if is_hard_break {
+                line.end_token.saturating_add(1)
+            } else {
+                line.end_token
+            };
+            if lo < line_inclusive_end && hi > line.start_token {
+                let x0 = self.token_x_wpu_on_line(i, lo.max(line.start_token));
+                let mut x1 = if hi >= line.end_token {
+                    line.x_start_wpu + line.width_wpu
+                } else {
+                    self.token_x_wpu_on_line(i, hi)
+                };
+                if is_hard_break && hi > line.end_token {
+                    x1 = x1.max(x0) + 120;
+                } else if x1 <= x0 {
+                    x1 = x0 + 40;
+                }
+                rects.push(SelectionRectWpu {
+                    line_index: i,
+                    x_start_wpu: x0,
+                    x_end_wpu: x1,
+                    y_top_wpu: line.y_top_wpu,
+                    line_height_wpu: line.line_height_wpu,
+                });
+            }
+        }
+        rects
+    }
+
+    /// Return the index of the visual line owning `cursor_token`.
+    pub fn line_index_for_cursor(&self, cursor_token: usize) -> usize {
+        if self.lines.is_empty() {
+            return 0;
+        }
+        for (i, line) in self.lines.iter().enumerate() {
+            let owns = if line.ended_by == LineBreakKind::SoftReturn {
+                cursor_token >= line.start_token && cursor_token < line.end_token
+            } else {
+                cursor_token >= line.start_token && cursor_token <= line.end_token
+            };
+            if owns {
+                return i;
+            }
+        }
+        if cursor_token < self.lines[0].start_token {
+            0
+        } else {
+            self.lines.len() - 1
+        }
+    }
+
+    /// Return `(start, end)` token bounds for the visual line owning `cursor_token`.
+    pub fn visual_line_bounds(&self, cursor_token: usize, min_cursor: usize) -> (usize, usize) {
+        if self.lines.is_empty() {
+            return (min_cursor, min_cursor);
+        }
+        let line = &self.lines[self.line_index_for_cursor(cursor_token)];
+        let start = line.start_token.max(min_cursor);
+        let end = if line.ended_by == LineBreakKind::SoftReturn {
+            line.glyphs
+                .last()
+                .map(|g| (g.token_index + 1).min(line.end_token))
+                .unwrap_or(line.end_token)
+                .max(start)
+        } else {
+            line.end_token.max(start)
+        };
+        (start, end)
+    }
+
+    /// Move `cursor_token` vertically by `delta_lines`, preserving `preferred_x_wpu` when set.
+    ///
+    /// Returns `Some((new_cursor_token, target_x_wpu))`, or `None` if already at the boundary line.
+    pub fn move_cursor_vertical(
+        &self,
+        cursor_token: usize,
+        delta_lines: isize,
+        preferred_x_wpu: Option<i32>,
+        min_cursor: usize,
+    ) -> Option<(usize, i32)> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let cur_idx = self.line_index_for_cursor(cursor_token);
+        let max_idx = (self.lines.len() - 1) as isize;
+        let target_idx = (cur_idx as isize + delta_lines).clamp(0, max_idx) as usize;
+        if target_idx == cur_idx {
+            return None;
+        }
+        let target_x = preferred_x_wpu
+            .unwrap_or_else(|| self.token_x_wpu_on_line(cur_idx, cursor_token));
+        let target_line = &self.lines[target_idx];
+        let mid_y = target_line.y_top_wpu + target_line.line_height_wpu / 2;
+        let new_tok = self.hit_test_wpu(target_x, mid_y, min_cursor);
+        Some((new_tok, target_x))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -761,7 +948,12 @@ pub fn layout_document(
             }
         }
 
-        if cursor_pos.is_none() && cursor_tok >= start_tok && cursor_tok <= end_tok {
+        let owns_end = if ended_by == LineBreakKind::SoftReturn {
+            cursor_tok >= start_tok && cursor_tok < end_tok
+        } else {
+            cursor_tok >= start_tok && cursor_tok <= end_tok
+        };
+        if cursor_pos.is_none() && owns_end {
             let end_x = ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32;
             *cursor_pos = Some(LayoutCursor {
                 token_index: cursor_tok,

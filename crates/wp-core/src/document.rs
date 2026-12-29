@@ -449,6 +449,231 @@ impl Document {
         }
     }
 
+    /// Insert a slice of tokens sequentially at the cursor position.
+    pub fn insert_tokens(&mut self, tokens: &[Token]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let min = self.min_cursor();
+        if self.cursor < min {
+            self.cursor = min;
+        }
+        let count = tokens.len();
+        self.tokens
+            .splice(self.cursor..self.cursor, tokens.iter().cloned());
+        self.cursor += count;
+    }
+
+    /// Delete tokens within `[start, end)` while keeping paired attributes balanced across boundaries.
+    ///
+    /// - Paired `AttrOn`/`AttrOff` tokens with both ends inside `[lo, hi)` are removed together.
+    /// - An unmatched `AttrOff` inside `[lo, hi)` matching an open `AttrOn` before `lo` is kept.
+    /// - An unmatched `AttrOn` inside `[lo, hi)` matching a closing `AttrOff` at or after `hi` is kept.
+    pub fn delete_range(&mut self, start: usize, end: usize) -> Vec<Token> {
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        let lo = start.min(end).clamp(min, len);
+        let hi = start.max(end).clamp(min, len);
+        if lo == hi {
+            self.cursor = lo;
+            return Vec::new();
+        }
+
+        let range_len = hi - lo;
+        let mut keep = vec![false; range_len];
+
+        let mut open_before = [0usize; 18];
+        for tok in &self.tokens[min..lo] {
+            match tok {
+                Token::AttrOn(attr) => {
+                    let slot = attr.to_wpd_code() as usize;
+                    open_before[slot] = open_before[slot].saturating_add(1);
+                }
+                Token::AttrOff(attr) => {
+                    let slot = attr.to_wpd_code() as usize;
+                    open_before[slot] = open_before[slot].saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+
+        let mut inside_on_stack: [Vec<usize>; 18] = std::array::from_fn(|_| Vec::new());
+        for i in lo..hi {
+            match &self.tokens[i] {
+                Token::AttrOn(attr) => {
+                    inside_on_stack[attr.to_wpd_code() as usize].push(i);
+                }
+                Token::AttrOff(attr) => {
+                    let slot = attr.to_wpd_code() as usize;
+                    if inside_on_stack[slot].pop().is_none() && open_before[slot] > 0 {
+                        keep[i - lo] = true;
+                        open_before[slot] -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut nested_on_after = [0usize; 18];
+        let mut unmatched_off_after = [0usize; 18];
+        for tok in &self.tokens[hi..len] {
+            match tok {
+                Token::AttrOn(attr) => {
+                    let slot = attr.to_wpd_code() as usize;
+                    nested_on_after[slot] = nested_on_after[slot].saturating_add(1);
+                }
+                Token::AttrOff(attr) => {
+                    let slot = attr.to_wpd_code() as usize;
+                    if nested_on_after[slot] > 0 {
+                        nested_on_after[slot] -= 1;
+                    } else {
+                        unmatched_off_after[slot] = unmatched_off_after[slot].saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for slot in 0..18 {
+            let need = unmatched_off_after[slot];
+            let stack = &inside_on_stack[slot];
+            let keep_count = need.min(stack.len());
+            for &idx in &stack[stack.len() - keep_count..] {
+                keep[idx - lo] = true;
+            }
+        }
+
+        let mut removed = Vec::with_capacity(range_len);
+        let mut kept = Vec::new();
+        let mut kept_before_first_on = 0usize;
+        let mut saw_kept_on = false;
+
+        for (offset, tok) in self.tokens.drain(lo..hi).enumerate() {
+            if keep[offset] {
+                if matches!(tok, Token::AttrOn(_)) {
+                    saw_kept_on = true;
+                } else if !saw_kept_on && matches!(tok, Token::AttrOff(_)) {
+                    kept_before_first_on += 1;
+                }
+                kept.push(tok);
+            } else {
+                removed.push(tok);
+            }
+        }
+
+        self.tokens.splice(lo..lo, kept);
+        self.cursor = (lo + kept_before_first_on).clamp(self.min_cursor(), self.tokens.len());
+        removed
+    }
+
+    /// Extract plain text content within `[start, end)` (clamped to editable document bounds).
+    pub fn plain_text_range(&self, start: usize, end: usize) -> String {
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        let lo = start.min(end).clamp(min, len);
+        let hi = start.max(end).clamp(min, len);
+        let mut out = String::new();
+        for tok in &self.tokens[lo..hi] {
+            if let Some(ch) = tok.to_plain_text() {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Return a self-contained copy of `[start, end)` with balanced paired attributes.
+    pub fn tokens_range(&self, start: usize, end: usize) -> Vec<Token> {
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        let lo = start.min(end).clamp(min, len);
+        let hi = start.max(end).clamp(min, len);
+        if lo == hi {
+            return Vec::new();
+        }
+
+        let mut open_attrs: Vec<Attribute> = Vec::new();
+        for tok in &self.tokens[min..lo] {
+            match tok {
+                Token::AttrOn(attr) => open_attrs.push(*attr),
+                Token::AttrOff(attr) => {
+                    if let Some(pos) = open_attrs.iter().rposition(|a| a == attr) {
+                        open_attrs.remove(pos);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut out: Vec<Token> = open_attrs.iter().copied().map(Token::AttrOn).collect();
+        for tok in &self.tokens[lo..hi] {
+            match tok {
+                Token::AttrOn(attr) => {
+                    open_attrs.push(*attr);
+                    out.push(tok.clone());
+                }
+                Token::AttrOff(attr) => {
+                    if let Some(pos) = open_attrs.iter().rposition(|a| a == attr) {
+                        open_attrs.remove(pos);
+                        out.push(tok.clone());
+                    }
+                }
+                _ => out.push(tok.clone()),
+            }
+        }
+        for attr in open_attrs.into_iter().rev() {
+            out.push(Token::AttrOff(attr));
+        }
+        out
+    }
+
+    /// Return token bounds `(start, end)` for the word, whitespace run, or token at `pos`.
+    pub fn word_bounds_at(&self, pos: usize) -> (usize, usize) {
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        if min >= len {
+            return (min, min);
+        }
+        let p = pos.clamp(min, len);
+        let anchor = if p < len && Self::is_word_token(&self.tokens[p]) {
+            p
+        } else if p > min && Self::is_word_token(&self.tokens[p - 1]) {
+            p - 1
+        } else if p < len {
+            p
+        } else {
+            p - 1
+        };
+
+        if Self::is_word_token(&self.tokens[anchor]) {
+            let mut start = anchor;
+            while start > min && Self::is_word_token(&self.tokens[start - 1]) {
+                start -= 1;
+            }
+            let mut end = anchor + 1;
+            while end < len && Self::is_word_token(&self.tokens[end]) {
+                end += 1;
+            }
+            (start, end)
+        } else if self.tokens[anchor].to_plain_text() == Some(' ') {
+            let mut start = anchor;
+            while start > min && self.tokens[start - 1].to_plain_text() == Some(' ') {
+                start -= 1;
+            }
+            let mut end = anchor + 1;
+            while end < len && self.tokens[end].to_plain_text() == Some(' ') {
+                end += 1;
+            }
+            (start, end)
+        } else {
+            (anchor, (anchor + 1).min(len))
+        }
+    }
+
+    /// Return token bounds `(start, end)` for the logical paragraph/line containing `pos`.
+    pub fn line_token_bounds(&self, pos: usize) -> (usize, usize) {
+        self.line_bounds(pos)
+    }
+
     /// Extract plain text content without inline formatting codes.
     pub fn plain_text(&self) -> String {
         let mut out = String::new();

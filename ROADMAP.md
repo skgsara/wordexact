@@ -26,10 +26,10 @@
 - [x] **Gate:** Visual diff of a 1-page formatted document rendered by `wp-cli` vs. a screenshot of real WP 8.1 in `Xvfb`.
 
 ## Phase 3: Hybrid FLTK Desktop Shell (`wp-gui`)
-- [ ] Build the main `fltk-rs` window with classic 1990s Motif-style bevels, menu bar (`File`, `Edit`, `View`, `Insert`, `Format`, `Tools`, `Window`, `Help`), and status bar.
-- [ ] Embed a custom FLTK widget that blits `wp-render`'s RGBA framebuffer via `fl_draw_image()`.
-- [ ] Wire keyboard events, blinking cursor, mouse selection, and `Alt+F3` (toggle Reveal Codes).
-- [ ] **Gate:** Compile and run natively on Linux, macOS, and Windows with identical document canvas rendering.
+- [x] Build the main `fltk-rs` window with classic 1990s Motif-style bevels, menu bar (`File`, `Edit`, `View`, `Insert`, `Format`, `Tools`, `Window`, `Help`), and status bar.
+- [x] Embed a custom FLTK widget that blits `wp-render`'s RGBA framebuffer via `fl_draw_image()`.
+- [x] Wire keyboard events, blinking cursor, mouse selection, and `Alt+F3` (toggle Reveal Codes).
+- [ ] **Gate:** Compile and run natively on Linux, macOS, and Windows with identical document canvas rendering. *(Linux `Xvfb` verified with `0` blit diff pixels; `.github/workflows/ci.yml` ready for 3-OS Actions run.)*
 
 ## Phase 4: Automated Differential Testing (`wp-cli`)
 - [ ] Build a JSON command interface in `wp-cli` (open, type, apply format code, save `.wpd`, dump PNG, export PS/PDF).

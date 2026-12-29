@@ -1,0 +1,410 @@
+//! Custom FLTK `DocumentCanvas` widget blitting `wp-render`'s RGBA8 buffer via `fl_draw_image()`.
+
+use crate::state::AppState;
+use fltk::app;
+use fltk::draw;
+use fltk::enums::{Color, ColorDepth, Cursor, Event, FrameType, Key, Shortcut};
+use fltk::prelude::*;
+use fltk::widget::Widget;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use wp_core::Attribute;
+use wp_render::CanvasHit;
+
+/// Motif sunken bevel width around the RGBA pixel canvas (used identically in draw and hit-test).
+pub const CANVAS_BEZEL_PX: i32 = 2;
+
+/// High-level editor/window actions dispatched from keyboard, mouse, menus, and toolbar.
+#[derive(Debug, Clone)]
+pub enum UiAction {
+    NewDoc,
+    OpenDoc,
+    SaveDoc,
+    SaveDocAs,
+    ExitApp,
+
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    RequestPaste,
+    PasteText(String),
+    SelectAll,
+    ClearSelection,
+
+    ToggleRevealCodes,
+    ToggleMarginGuides,
+    SetPageDirectView,
+    SetFitPageView,
+    ResetView,
+
+    InsertText(String),
+    InsertHardReturn,
+    InsertTab,
+    InsertHardSpace,
+    InsertHardPage,
+    DeleteBackward,
+    DeleteForward,
+
+    MoveLeft(bool),
+    MoveRight(bool),
+    MoveWordLeft(bool),
+    MoveWordRight(bool),
+    MoveUp(bool),
+    MoveDown(bool),
+    MoveLineStart(bool),
+    MoveLineEnd(bool),
+    MoveDocStart(bool),
+    MoveDocEnd(bool),
+    MovePageUp(bool),
+    MovePageDown(bool),
+
+    ToggleAttr(Attribute),
+    ShowFontDialog,
+    ShowMarginsDialog,
+    ShowWordCount,
+    ShowDocumentInfo,
+    ShowShortcutsDialog,
+    ShowAboutDialog,
+
+    SyncChrome,
+}
+
+/// Custom FLTK widget owning the Motif sunken canvas frame and blitting `wp-render`'s framebuffer.
+#[derive(Clone)]
+pub struct DocumentCanvas {
+    inner: Widget,
+}
+
+fltk::widget_extends!(DocumentCanvas, Widget, inner);
+
+impl DocumentCanvas {
+    pub fn new(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        state: Rc<RefCell<AppState>>,
+        draw_counter: Rc<Cell<u64>>,
+        dispatch: Rc<dyn Fn(UiAction)>,
+    ) -> Self {
+        let mut inner = Widget::new(x, y, w, h, "");
+        inner.set_frame(FrameType::DownBox);
+        inner.set_color(Color::from_rgb(211, 211, 211));
+        inner.set_visible_focus();
+
+        // Blit wp-render's RGBA8 pixel buffer directly onto the canvas via fl_draw_image().
+        {
+            let draw_state = Rc::clone(&state);
+            let counter = Rc::clone(&draw_counter);
+            inner.draw(move |wid| {
+                let wx = wid.x();
+                let wy = wid.y();
+                let ww = wid.w();
+                let wh = wid.h();
+                draw::draw_box(
+                    FrameType::DownBox,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    Color::from_rgb(211, 211, 211),
+                );
+                let inner_w = (ww - CANVAS_BEZEL_PX * 2).max(1);
+                let inner_h = (wh - CANVAS_BEZEL_PX * 2).max(1);
+                if let Ok(mut st) = draw_state.try_borrow_mut() {
+                    if st.framebuffer().width() != inner_w as u32
+                        || st.framebuffer().height() != inner_h as u32
+                    {
+                        st.resize(inner_w as u32, inner_h as u32);
+                    }
+                    let buf = st.framebuffer();
+                    draw::push_clip(
+                        wx + CANVAS_BEZEL_PX,
+                        wy + CANVAS_BEZEL_PX,
+                        inner_w,
+                        inner_h,
+                    );
+                    let _ = draw::draw_image(
+                        buf.as_bytes(),
+                        wx + CANVAS_BEZEL_PX,
+                        wy + CANVAS_BEZEL_PX,
+                        buf.width() as i32,
+                        buf.height() as i32,
+                        ColorDepth::Rgba8,
+                    );
+                    draw::pop_clip();
+                    counter.set(counter.get().saturating_add(1));
+                }
+            });
+        }
+
+        // Mouse, focus, wheel, paste, and keyboard event handling.
+        {
+            let ev_state = Rc::clone(&state);
+            let dispatch = Rc::clone(&dispatch);
+            let dragging_selection: Rc<Cell<Option<(usize, bool)>>> = Rc::new(Cell::new(None));
+            let dragging_divider: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+
+            inner.handle(move |wid, ev| {
+                let local_x = app::event_x() - wid.x() - CANVAS_BEZEL_PX;
+                let local_y = app::event_y() - wid.y() - CANVAS_BEZEL_PX;
+
+                match ev {
+                    Event::Focus => {
+                        if let Ok(mut st) = ev_state.try_borrow_mut() {
+                            st.set_focus(true);
+                        }
+                        wid.redraw();
+                        dispatch(UiAction::SyncChrome);
+                        true
+                    }
+                    Event::Unfocus => {
+                        if let Ok(mut st) = ev_state.try_borrow_mut() {
+                            st.set_focus(false);
+                        }
+                        wid.redraw();
+                        dispatch(UiAction::SyncChrome);
+                        true
+                    }
+                    Event::Enter | Event::Move => {
+                        let cursor = ev_state.try_borrow().ok().map(|st| {
+                            match st.hit_test(local_x, local_y) {
+                                CanvasHit::SplitDivider => Cursor::NS,
+                                CanvasHit::Document { .. } => {
+                                    let rv = st.rendered();
+                                    let on_paper = local_x >= rv.sheet_x_px
+                                        && local_x < rv.sheet_x_px + rv.sheet_w_px
+                                        && local_y >= rv.sheet_y_px
+                                        && local_y < rv.sheet_y_px + rv.sheet_h_px;
+                                    if on_paper {
+                                        Cursor::Insert
+                                    } else {
+                                        Cursor::Default
+                                    }
+                                }
+                                CanvasHit::RevealCodes { .. } => Cursor::Default,
+                            }
+                        });
+                        if let (Some(cur), Some(mut win)) = (cursor, wid.top_window()) {
+                            win.set_cursor(cur);
+                        }
+                        true
+                    }
+                    Event::Leave => {
+                        if let Some(mut win) = wid.top_window() {
+                            win.set_cursor(Cursor::Default);
+                        }
+                        true
+                    }
+                    Event::Push => {
+                        let _ = wid.take_focus();
+                        if app::event_button() == 1 {
+                            let clicks = app::event_clicks_num();
+                            let shift = app::event_state().contains(Shortcut::Shift);
+                            let mut start_sel_drag = None;
+                            let mut start_div_drag = false;
+                            if let Ok(mut st) = ev_state.try_borrow_mut() {
+                                let hit = st.click_at(local_x, local_y, clicks, shift);
+                                match hit {
+                                    CanvasHit::SplitDivider => {
+                                        start_div_drag = true;
+                                    }
+                                    CanvasHit::Document { .. } if clicks == 0 => {
+                                        let anchor = st
+                                            .selection_pair()
+                                            .map(|(a, _)| a)
+                                            .unwrap_or_else(|| st.document().cursor());
+                                        start_sel_drag = Some((anchor, false));
+                                    }
+                                    CanvasHit::RevealCodes { .. } if clicks == 0 => {
+                                        let anchor = st
+                                            .selection_pair()
+                                            .map(|(a, _)| a)
+                                            .unwrap_or_else(|| st.document().cursor());
+                                        start_sel_drag = Some((anchor, true));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            dragging_divider.set(start_div_drag);
+                            dragging_selection.set(start_sel_drag);
+                            wid.redraw();
+                            dispatch(UiAction::SyncChrome);
+                            return true;
+                        }
+                        false
+                    }
+                    Event::Drag => {
+                        if dragging_divider.get() {
+                            if let Ok(mut st) = ev_state.try_borrow_mut() {
+                                st.set_reveal_codes_ratio_from_y(local_y);
+                            }
+                            wid.redraw();
+                            dispatch(UiAction::SyncChrome);
+                            return true;
+                        }
+                        if let Some((anchor, in_reveal)) = dragging_selection.get() {
+                            if let Ok(mut st) = ev_state.try_borrow_mut() {
+                                st.drag_select_to(local_x, local_y, anchor, in_reveal);
+                            }
+                            wid.redraw();
+                            dispatch(UiAction::SyncChrome);
+                            return true;
+                        }
+                        false
+                    }
+                    Event::Released => {
+                        dragging_divider.set(false);
+                        dragging_selection.set(None);
+                        true
+                    }
+                    Event::MouseWheel => {
+                        let dy = app::event_dy_value();
+                        if dy != 0 {
+                            let delta_px = match app::event_dy() {
+                                app::MouseWheel::Up => -(dy.abs() * 36),
+                                app::MouseWheel::Down => dy.abs() * 36,
+                                _ => dy * 36,
+                            };
+                            if let Ok(mut st) = ev_state.try_borrow_mut() {
+                                st.scroll_by(0, delta_px);
+                            }
+                            wid.redraw();
+                            dispatch(UiAction::SyncChrome);
+                            return true;
+                        }
+                        false
+                    }
+                    Event::Paste => {
+                        let text = app::event_text();
+                        dispatch(UiAction::PasteText(text));
+                        true
+                    }
+                    Event::KeyDown => {
+                        if let Some(action) =
+                            translate_keydown(app::event_key(), app::event_state(), &app::event_text())
+                        {
+                            dispatch(action);
+                            return true;
+                        }
+                        false
+                    }
+                    _ => false,
+                }
+            });
+        }
+
+        Self { inner }
+    }
+}
+
+fn translate_keydown(key: Key, mods: Shortcut, text: &str) -> Option<UiAction> {
+    let shift = mods.contains(Shortcut::Shift);
+    let alt = mods.contains(Shortcut::Alt);
+    let ctrl = mods.contains(Shortcut::Ctrl);
+    let meta = mods.contains(Shortcut::Meta);
+    let accel = if cfg!(target_os = "macos") {
+        meta || ctrl
+    } else {
+        ctrl
+    };
+
+    // Reveal Codes toggle (WP 8.1 classic Alt+F3).
+    if key == Key::F3 && alt {
+        return Some(UiAction::ToggleRevealCodes);
+    }
+
+    // Classic WordPerfect 8.1 function keys.
+    if !accel && !alt && !meta {
+        match key {
+            Key::F6 => return Some(UiAction::ToggleAttr(Attribute::Bold)),
+            Key::F7 => return Some(UiAction::ToggleAttr(Attribute::Italic)),
+            Key::F8 => return Some(UiAction::ToggleAttr(Attribute::Underline)),
+            Key::F9 => return Some(UiAction::ShowFontDialog),
+            _ => {}
+        }
+    }
+
+    // Ctrl / Cmd shortcuts.
+    if accel && !alt {
+        if key == Key::from_char(' ') {
+            return Some(UiAction::InsertHardSpace);
+        }
+        if matches!(key, Key::Enter | Key::KPEnter) {
+            return Some(UiAction::InsertHardPage);
+        }
+        if key == Key::Home {
+            return Some(UiAction::MoveDocStart(shift));
+        }
+        if key == Key::End {
+            return Some(UiAction::MoveDocEnd(shift));
+        }
+        if key == Key::Left {
+            return Some(UiAction::MoveWordLeft(shift));
+        }
+        if key == Key::Right {
+            return Some(UiAction::MoveWordRight(shift));
+        }
+        if let Some(ch) = key_ascii_lower(key) {
+            return match ch {
+                'n' => Some(UiAction::NewDoc),
+                'o' => Some(UiAction::OpenDoc),
+                's' if shift => Some(UiAction::SaveDocAs),
+                's' => Some(UiAction::SaveDoc),
+                'q' => Some(UiAction::ExitApp),
+                'z' if shift => Some(UiAction::Redo),
+                'z' => Some(UiAction::Undo),
+                'y' => Some(UiAction::Redo),
+                'x' => Some(UiAction::Cut),
+                'c' => Some(UiAction::Copy),
+                'v' => Some(UiAction::RequestPaste),
+                'a' => Some(UiAction::SelectAll),
+                'b' => Some(UiAction::ToggleAttr(Attribute::Bold)),
+                'i' => Some(UiAction::ToggleAttr(Attribute::Italic)),
+                'u' => Some(UiAction::ToggleAttr(Attribute::Underline)),
+                _ => None,
+            };
+        }
+        return None;
+    }
+
+    // Navigation & editing keys (no Ctrl/Alt/Meta).
+    if !alt && !meta {
+        match key {
+            Key::Left => return Some(UiAction::MoveLeft(shift)),
+            Key::Right => return Some(UiAction::MoveRight(shift)),
+            Key::Up => return Some(UiAction::MoveUp(shift)),
+            Key::Down => return Some(UiAction::MoveDown(shift)),
+            Key::Home => return Some(UiAction::MoveLineStart(shift)),
+            Key::End => return Some(UiAction::MoveLineEnd(shift)),
+            Key::PageUp => return Some(UiAction::MovePageUp(shift)),
+            Key::PageDown => return Some(UiAction::MovePageDown(shift)),
+            Key::BackSpace => return Some(UiAction::DeleteBackward),
+            Key::Delete => return Some(UiAction::DeleteForward),
+            Key::Enter | Key::KPEnter => return Some(UiAction::InsertHardReturn),
+            Key::Tab => return Some(UiAction::InsertTab),
+            Key::Escape => return Some(UiAction::ClearSelection),
+            _ => {}
+        }
+
+        let printable: String = text
+            .chars()
+            .filter(|&c| !c.is_control() && c != '\x7f')
+            .collect();
+        if !printable.is_empty() {
+            return Some(UiAction::InsertText(printable));
+        }
+    }
+
+    None
+}
+
+fn key_ascii_lower(key: Key) -> Option<char> {
+    let bits = key.bits();
+    if (0..=127).contains(&bits) {
+        Some((bits as u8 as char).to_ascii_lowercase())
+    } else {
+        None
+    }
+}

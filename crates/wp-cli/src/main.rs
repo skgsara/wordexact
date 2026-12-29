@@ -531,6 +531,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 page_origin_x_px: page_origin_x,
                 page_origin_y_px: page_origin_y,
                 enable_kerning: !no_kerning,
+                selection: None,
             };
             let renderer = build_renderer(&font_dirs);
             let buf = renderer.render(&doc, &config);
