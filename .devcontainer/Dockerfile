@@ -39,6 +39,11 @@ RUN dpkg --add-architecture i386 \
         xvfb \
         imagemagick \
         xdotool \
+        x11-utils \
+        xfonts-utils \
+        xfonts-base \
+        xfonts-75dpi \
+        xfonts-100dpi \
     && rm -rf /var/lib/apt/lists/*
 
 # Debian 12 (bookworm) does not include openjdk-21-jdk in default repos;

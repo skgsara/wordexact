@@ -20,8 +20,9 @@
 !/tests/fixtures/*.wpd
 !/tests/fixtures/**/*.wpd
 
-# OS / editor noise
+# OS / editor / runtime noise
 .DS_Store
 *.swp
 *.swo
 *~
+.wprc/
