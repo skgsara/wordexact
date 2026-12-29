@@ -1,0 +1,11 @@
+[package]
+name = "wp-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hybrid FLTK desktop shell blitting wp-render's RGBA framebuffer onto a Motif-style canvas."
+
+[dependencies]
+wp-core.workspace = true
+wp-render.workspace = true
+fltk.workspace = true

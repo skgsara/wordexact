@@ -1,0 +1,27 @@
+# Build artifacts
+/target
+
+# Reference lab: ignore everything except clean-room notes
+/reference/*
+!/reference/NOTES.md
+
+# Hard rule: never commit proprietary Corel binaries, ISOs, packages, fonts, or Ghidra databases
+*.iso
+*.deb
+*.pfb
+*.afm
+*.pfm
+*.rep
+*.rep/
+*.gpr
+
+# Ignore .wpd documents except small synthetic test fixtures
+*.wpd
+!/tests/fixtures/*.wpd
+!/tests/fixtures/**/*.wpd
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
+*~

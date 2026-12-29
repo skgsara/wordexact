@@ -1,0 +1,11 @@
+[package]
+name = "wp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless document model, Reveal Codes stream, .wpd parser/serializer, and WPU pagination engine."
+
+# HARD RULE: Zero GUI, FreeType, X11, or OS-specific rendering dependencies allowed here.
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "wp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless CLI and JSON command runner for automated differential testing against WP 8.1."
+
+[dependencies]
+wp-core.workspace = true
+wp-render.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
