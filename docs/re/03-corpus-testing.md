@@ -107,3 +107,51 @@ Six diverse external round-tripped `.wpd` files were opened via `./scripts/run_w
 | `044846.wp` | `govdocs1:044` / `libwpd` | 249,875 B | IMO circular letterhead with vector emblem, multi-column table, Helve-WP |
 | `WP6_tableBorders.wpd` | `libwpd` seed corpus | 5,388 B | Single-border, borderless, and double-border tables |
 | `661637.wp` | `libwpd` seed corpus | 14,775 B | EPA Office of Water notice, Courier 10cpi, 0.75" margins (`Pos 0.75"`) |
+
+## 5. Pinned Public-Domain Release (`corpus-v1`)
+
+To avoid committing third-party binaries to Git history or breaking CI due to upstream link rot, the verified public-domain / permissively licensed subset is published as a non-latest GitHub Release (`corpus-v1`) on `skgsara/wordexact`:
+
+- **Fast-path fetch (pinned SHA-256 verified):**
+
+```bash
+python3 scripts/fetch_wpd_corpus.py --from-release
+cargo build -p wp-cli
+python3 scripts/test_wpd_corpus.py
+```
+
+- **Rebuild / stage locally from upstream:**
+
+```bash
+python3 scripts/fetch_wpd_corpus.py --govdocs-shards 1000 --clean-only --package-release reference/corpus/release_staging
+```
+
+### Release Composition & Provenance
+
+- **Archive:** `wpd-corpus-v1.tar.gz`
+  - **Compressed size:** 8,639,261 bytes (8.24 MiB)
+  - **Uncompressed size:** 34,812,692 bytes (33.20 MiB)
+  - **SHA-256:** `4f2b7db70595d516d4681dbb22bf865dc76f5a37dd0adb3eba02ecb44672e45d`
+  - **Accompanying assets:** `manifest.json`, `PROVENANCE.md`, `SHA256SUMS`
+- **Included sources (335 unique SHA-256 files; 378 candidates scanned across all 1,000 `govdocs1` shards with 0 failed shards, 359 unique SHA-256 total, 21 rejected WP 9+, 3 rejected non-WP/unsupported):**
+  - DigitalCorpora `govdocs1` (`000..999`, U.S. `.gov` public domain, 17 U.S.C. § 105): 326 unique kept files (364 extracted)
+  - `openpreserve/format-corpus` (CC0): 5 files
+  - `LibreOffice/core` (`writerperfect/qa/unit/data/writer/libwpd/pass/`, MPL-2.0): 4 files
+  - `apache/tika` (Apache-2.0): 3 files
+  - *(3 files overlap across sources after SHA-256 deduplication: `testWordPerfect_42.doc` in OPF & Tika, `testWordPerfect_5_0.wp` in Tika & `govdocs1:126`, and `testWordPerfect_5_1.wp` in Tika & `govdocs1:758`.)*
+- **Explicitly excluded from `corpus-v1`:** `wp81_local` (Corel proprietary files), `libwpd_fuzz` (unverified SourceForge seed archive), and `libreoffice_cve` (malformed exploit regression inputs).
+- **Filtered WP 9+ / unsupported exclusions from the 1,000-shard clean scan:** 21 WP 9+ (`9`: 13, `10`: 2, `11`: 2, `12`: 2, `13`: 2) and 3 non-WP/unsupported (`039629.wp` and `253121.wp` `file_type=58`, `946494.wp` `unsupported_version_2.3`). Within kept `wp61_81_bare` (43 files), 17 carry `0x5E` `wp_major=8` and 26 have no `0x5E` packet.
+
+### `corpus-v1` Stress-Test Results (`wp-cli` on 335 Clean Files)
+
+| Bucket | Total | Pass | Byte-Exact | Clean Reject | Fail (Real) | Fail (Fuzz) | Panic |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `wp60` | 6 | **6** | 0 | 0 | 0 | 0 | 0 |
+| `wp61_81_bare` | 43 | **43** | 0 | 0 | 0 | 0 | 0 |
+| `wp51` | 272 | 0 | 0 | **272** | 0 | 0 | 0 |
+| `wp50` | 10 | 0 | 0 | **10** | 0 | 0 | 0 |
+| `wp42_and_mac` | 4 | 0 | 0 | **4** | 0 | 0 | 0 |
+| **Total** | **335** | **49** | 0 | **286** | **0** | **0** | **0** |
+
+- **100% (49/49)** of WP 6.0–8.1 bare documents passed round-trip (`reparsed_tokens_match: true`, `reparsed_text_match: true`).
+- **100% (286/286)** of legacy WP 4.2/Mac/5.0/5.1 documents exited cleanly with zero panics.

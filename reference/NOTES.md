@@ -74,7 +74,15 @@ Record clean-room findings in `docs/re/`.
 
 ## 4. Real-World WP `<= 8.1` Test Corpus (Local Only)
 
-Download, deduplicate, and version-filter public real-world `.wpd` / `.wp` files strictly into gitignored `reference/corpus/`, then stress-test `wp-cli` across all kept files:
+Fast path — download and SHA-256-verify the pinned public-domain / permissive `corpus-v1` GitHub Release into gitignored `reference/corpus/`:
+
+```bash
+python3 scripts/fetch_wpd_corpus.py --from-release
+cargo build -p wp-cli
+python3 scripts/test_wpd_corpus.py
+```
+
+Full local rebuild from upstream (adds optional `libwpd_fuzz`, archive ISOs, web probe, and local `wp81_local` samples; never upload `wp81_local` or `libwpd_fuzz` to public releases):
 
 ```bash
 python3 scripts/fetch_wpd_corpus.py --govdocs-shards 100 --with-archive-isos --with-web-pages
@@ -82,5 +90,5 @@ cargo build -p wp-cli
 python3 scripts/test_wpd_corpus.py
 ```
 
-See `docs/re/03-corpus-testing.md` for the empirical `0x5E` Prefix TimeStamp filter (`wp_major` at bytes `10..12`, `u16` LE) and stress-test results.
+See `docs/re/03-corpus-testing.md` for the empirical `0x5E` Prefix TimeStamp filter (`wp_major` at bytes `10..12`, `u16` LE), `corpus-v1` provenance, and stress-test results.
 
