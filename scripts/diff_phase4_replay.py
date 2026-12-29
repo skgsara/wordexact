@@ -431,38 +431,77 @@ def validate_ps_pdf(
     gs_bin = shutil.which("gs")
     if gs_bin:
         result["gs_checked"] = True
+        page_pngs: dict[str, list[Path]] = {"ps": [], "pdf": []}
         for kind, src in [("ps", ps_path), ("pdf", pdf_path)]:
-            png_out = out_dir / f"gs_{kind}.png"
+            for old in out_dir.glob(f"gs_{kind}_p*.png"):
+                old.unlink(missing_ok=True)
+            pattern = out_dir / f"gs_{kind}_p%d.png"
             cp = subprocess.run(
                 [
                     gs_bin, "-q", "-dBATCH", "-dNOPAUSE",
                     "-sDEVICE=png16m", "-r100",
-                    f"-sOutputFile={png_out}",
+                    f"-sOutputFile={pattern}",
                     str(src),
                 ],
                 capture_output=True,
                 text=True,
                 check=False,
             )
+            pngs = sorted(
+                out_dir.glob(f"gs_{kind}_p*.png"),
+                key=lambda p: int(p.stem.rsplit("_p", 1)[1]),
+            )
+            page_pngs[kind] = pngs
             dark_px = 0
             has_im = os.name != "nt" and shutil.which("identify") and shutil.which("convert")
-            if cp.returncode == 0 and png_out.is_file():
-                if has_im:
-                    _, _, rgb = read_rgb(png_out)
-                    dark_px = sum(
-                        1
-                        for i in range(0, len(rgb), 3)
-                        if rgb[i] < 128 and rgb[i + 1] < 128 and rgb[i + 2] < 128
-                    )
-                    gs_ok = dark_px > 0
-                else:
-                    gs_ok = png_out.stat().st_size > 0
+            if cp.returncode == 0 and pngs:
+                all_pages_ok = True
+                for p in pngs:
+                    if has_im:
+                        _, _, rgb = read_rgb(p)
+                        p_dark = sum(
+                            1
+                            for i in range(0, len(rgb), 3)
+                            if rgb[i] < 128 and rgb[i + 1] < 128 and rgb[i + 2] < 128
+                        )
+                        dark_px += p_dark
+                        if p_dark == 0:
+                            all_pages_ok = False
+                    elif p.stat().st_size == 0:
+                        all_pages_ok = False
+                gs_ok = all_pages_ok
             else:
                 gs_ok = False
             result[f"gs_{kind}_ok"] = gs_ok
             result[f"gs_{kind}_dark_px"] = dark_px
             if cp.returncode != 0:
                 result[f"gs_{kind}_stderr"] = cp.stderr.strip()[:300]
+
+        ps_pngs = page_pngs["ps"]
+        pdf_pngs = page_pngs["pdf"]
+        result["gs_pages"] = len(pdf_pngs)
+        diff_px_list: list[int] = []
+        has_im = os.name != "nt" and shutil.which("identify") and shutil.which("convert")
+        if len(ps_pngs) != len(pdf_pngs) or not pdf_pngs:
+            result["gs_ps_ok"] = False
+            result["gs_pdf_ok"] = False
+        elif has_im:
+            for ps_p, pdf_p in zip(ps_pngs, pdf_pngs):
+                w1, h1, rgb1 = read_rgb(ps_p)
+                w2, h2, rgb2 = read_rgb(pdf_p)
+                if (w1, h1) != (w2, h2):
+                    diff_px_list.append(-1)
+                else:
+                    dpx = sum(
+                        1
+                        for i in range(0, len(rgb1), 3)
+                        if rgb1[i] != rgb2[i] or rgb1[i + 1] != rgb2[i + 1] or rgb1[i + 2] != rgb2[i + 2]
+                    )
+                    diff_px_list.append(dpx)
+            if any(d != 0 for d in diff_px_list):
+                result["gs_ps_ok"] = False
+                result["gs_pdf_ok"] = False
+        result["gs_ps_pdf_diff_px"] = diff_px_list
     return result
 
 

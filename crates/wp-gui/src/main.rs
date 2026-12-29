@@ -705,6 +705,35 @@ fn main() {
                         need_redraw = true;
                     }
                 }
+                UiAction::ShowHeaderFooterDialog => {
+                    if let Some(res) = dialogs::show_header_footer_dialog() {
+                        if res.occurrence == wp_core::HeaderFooterOccurrence::Discontinue {
+                            st_rc.borrow_mut().discontinue_header_footer(res.kind);
+                        } else {
+                            st_rc
+                                .borrow_mut()
+                                .insert_header_footer(res.kind, res.occurrence, &res.text);
+                        }
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowPageNumberingDialog => {
+                    if let Some(res) = dialogs::show_page_numbering_dialog() {
+                        st_rc.borrow_mut().set_page_numbering(
+                            res.position,
+                            res.method,
+                            res.new_page_number,
+                            res.format.as_deref(),
+                        );
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowSuppressDialog => {
+                    if let Some(mask) = dialogs::show_suppress_dialog() {
+                        st_rc.borrow_mut().suppress_current_page(mask);
+                        need_redraw = true;
+                    }
+                }
                 UiAction::ShowWordCount => {
                     let stats = st_rc.borrow().word_count_stats();
                     dialogs::show_word_count_dialog(stats);
@@ -958,8 +987,15 @@ fn main() {
         &mut menu,
         "&Insert/Hard &Page",
         accel | Shortcut::from_key(Key::Enter),
-        MenuFlag::Normal,
+        MenuFlag::MenuDivider,
         UiAction::InsertHardPage,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/Header\\/&Footer...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowHeaderFooterDialog,
     );
 
     add_item(
@@ -973,8 +1009,22 @@ fn main() {
         &mut menu,
         "&Format/&Margins...",
         Shortcut::None,
-        MenuFlag::MenuDivider,
+        MenuFlag::Normal,
         UiAction::ShowMarginsDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Page &Numbering...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowPageNumberingDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Suppress...",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::ShowSuppressDialog,
     );
     add_item(
         &mut menu,

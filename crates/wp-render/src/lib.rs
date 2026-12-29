@@ -9,7 +9,10 @@ pub use font::{
     FontCatalog, FontEngine, RasterMode, RasterizedGlyph, DETERMINISTIC_LOAD_FLAGS,
     GRAY_LOAD_FLAGS, MONO_LOAD_FLAGS,
 };
-pub use renderer::{CanvasHit, PageRenderer, RenderConfig, RenderedView, RevealHitBox, ViewMode};
+pub use renderer::{
+    CanvasHit, PageRenderer, PageScreenRect, RenderConfig, RenderedView, RevealHitBox, ViewMode,
+    INTER_PAGE_GAP_PX,
+};
 
 use thiserror::Error;
 
@@ -29,7 +32,10 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use wp_core::layout::FontStyle;
-    use wp_core::{Attribute, Document, Token};
+    use wp_core::{
+        Attribute, Document, HeaderFooterKind, HeaderFooterOccurrence, PageNumberPosition,
+        RawVariableFunction, Token,
+    };
 
     #[test]
     fn pixel_buffer_draws_and_encodes_valid_png() {
@@ -173,5 +179,107 @@ mod tests {
             CanvasHit::Document { token_index: 1 }
         );
         assert!(sel.cursor_screen_rect().is_some());
+    }
+
+    #[test]
+    fn multipage_render_draws_gap_separators_page_targeting_and_hits() {
+        let mut doc = Document::new();
+        let hdr: Vec<Token> = "Hdr Line".chars().map(Token::Char).collect();
+        doc.insert_header_footer(
+            HeaderFooterKind::HeaderA,
+            HeaderFooterOccurrence::Every,
+            &hdr,
+        );
+        doc.insert_page_number_position(PageNumberPosition::BottomCenter);
+        doc.insert_str("First");
+        doc.insert_token(Token::HardPage);
+        doc.insert_str("Second");
+
+        let renderer = PageRenderer::new();
+        let dl = renderer.layout_document(&doc, true);
+        assert_eq!(dl.page_count(), 2);
+
+        // Scroll right across the Page 1 -> Page 2 boundary (1100 px tall at 100 DPI).
+        let cfg_gap = RenderConfig {
+            width_px: 850,
+            height_px: 200,
+            scroll_y_px: 1050,
+            show_cursor: true,
+            ..RenderConfig::default()
+        };
+        let view_gap = renderer.render_with_metrics(&doc, &cfg_gap);
+        assert_eq!(view_gap.page_rects.len(), 2);
+        assert_eq!(view_gap.total_content_h_px, 1100 * 2 + INTER_PAGE_GAP_PX);
+
+        // At viewport y = 50 (content y = 1100), verify the 9 px gap (5 black + 3 #C1C1C1 + 1 black).
+        let sample_x = (view_gap.page_rects[0].x + 20) as u32;
+        for row in 0..5 {
+            assert_eq!(view_gap.buffer.get_pixel(sample_x, 50 + row), [0, 0, 0, 255]);
+        }
+        for row in 5..8 {
+            assert_eq!(
+                view_gap.buffer.get_pixel(sample_x, 50 + row),
+                [193, 193, 193, 255]
+            );
+        }
+        assert_eq!(view_gap.buffer.get_pixel(sample_x, 58), [0, 0, 0, 255]);
+        // First pixel of Page 2 at y = 59 is white paper.
+        assert_eq!(view_gap.buffer.get_pixel(sample_x, 59), [255, 255, 255, 255]);
+
+        // Page 2 targeting in PageDirect puts Page 2 top at viewport y=0.
+        let cfg_p2 = RenderConfig {
+            width_px: 850,
+            height_px: 400,
+            page_index: Some(1),
+            show_margin_guides: true,
+            ..RenderConfig::default()
+        };
+        let view_p2 = renderer.render_with_metrics(&doc, &cfg_p2);
+        assert_eq!(view_p2.layout.page_index, 1);
+        assert_eq!(view_p2.page_rects[1].y, 0);
+        // Header separator line (#CCCCCC) present below Page 2 header.
+        let sep_wpu = view_p2.layout.header_separator_y_wpu.unwrap();
+        let sep_px = wp_core::Wpu(sep_wpu).to_pixels(100) as u32;
+        assert_eq!(
+            view_p2.buffer.get_pixel(20, sep_px),
+            [204, 204, 204, 255]
+        );
+        // Hit-testing Page 2 line 0 glyph 0 hits token index of 'S' in "Second".
+        let s_tok = doc
+            .tokens()
+            .iter()
+            .position(|t| *t == Token::Char('S'))
+            .unwrap();
+        let g = &view_p2.layout.lines[0].glyphs[0];
+        let gx = view_p2.page_rects[1].x + wp_core::Wpu(g.x_wpu).to_pixels(100);
+        let gy = view_p2.page_rects[1].y + wp_core::Wpu(view_p2.layout.lines[0].y_top_wpu).to_pixels(100);
+        assert_eq!(view_p2.hit_test_document_only(gx + 1, gy + 5, 0), s_tok);
+        assert!(view_p2.cursor_screen_rect().is_some());
+
+        // FitPage renders the requested page_index.
+        let cfg_fit_p2 = RenderConfig {
+            width_px: 400,
+            height_px: 400,
+            view_mode: ViewMode::FitPage,
+            page_index: Some(1),
+            ..RenderConfig::default()
+        };
+        let fit_p2 = renderer.render_with_metrics(&doc, &cfg_fit_p2);
+        assert_eq!(fit_p2.layout.page_index, 1);
+        assert_eq!(fit_p2.page_rects.len(), 1);
+        assert_eq!(fit_p2.page_rects[0].page_index, 1);
+
+        // Reveal Codes skips 0xDA 0x05 off-marker without crashing.
+        doc.insert_token(Token::RawVariable(RawVariableFunction::inline_number_off_code(
+            wp_core::InlineNumberKind::PageNumber,
+        )));
+        let rv = renderer.render_with_metrics(
+            &doc,
+            &RenderConfig {
+                show_reveal_codes: true,
+                ..cfg_p2
+            },
+        );
+        assert!(rv.show_reveal_codes);
     }
 }

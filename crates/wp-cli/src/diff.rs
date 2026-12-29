@@ -23,6 +23,10 @@ pub struct VolatileCounts {
     pub d3_05_deletable_stripped: usize,
     pub d3_01_deletable_stripped: usize,
     pub e0_30_deletable_stripped: usize,
+    pub d1_02_deletable_stripped: usize,
+    pub d1_1a_1b_deletable_stripped: usize,
+    pub d8_02_deletable_stripped: usize,
+    pub d9_02_deletable_stripped: usize,
 }
 
 /// Strip accounted-for WP 8.1 runtime/formatter volatile codes and normalize equivalent EOL/formatting tokens.
@@ -35,7 +39,9 @@ pub struct VolatileCounts {
 /// - `0xBC` (`ISRt`) is reflowable invisible soft break inside overlong words.
 /// - `0xD0 0x09`/`0x1C` normalizes to `HardPage` (`0xC7`); `0xD0 0x04..0x06`/`0x17..0x19` to `HardReturn` (`0xCC`).
 /// - `SoftReturn` (`0xCF`) and `0xD0` soft EOL normalize to soft space `' '` (`0x80`).
-/// - `0xD3 0x05` (Justification) and `0xD3 0x01` (Line Spacing) strip trailing deletable history byte(s).
+/// - `0xD3 0x05` (Justification), `0xD3 0x01` (Line Spacing), `0xD1 0x02` (Suppress),
+///   `0xD1 0x1A`/`0x1B` (Header/Footer Distance), `0xD8 0x02` (New Page Number), and
+///   `0xD9 0x02` (Page Number Method) strip trailing deletable history byte(s).
 pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
     let mut out = Vec::with_capacity(tokens.len());
     let mut counts = VolatileCounts::default();
@@ -165,6 +171,84 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                         out.push(Token::RawVariable(RawVariableFunction::line_spacing(fp16)));
                         continue;
                     }
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v)
+                if v.group == 0xD1 && v.subgroup == 0x02 && v.flags() == Some(0) =>
+            {
+                if let (Some(mask), Some((_, del))) =
+                    (v.suppress_mask(), v.non_deletable_and_deletable())
+                {
+                    if !del.is_empty() {
+                        counts.d1_02_deletable_stripped += 1;
+                    }
+                    out.push(Token::RawVariable(RawVariableFunction::suppress(mask)));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v)
+                if v.group == 0xD1 && v.subgroup == 0x1A && v.flags() == Some(0) =>
+            {
+                if let (Some(wpu), Some((_, del))) =
+                    (v.header_distance_wpu(), v.non_deletable_and_deletable())
+                {
+                    if !del.is_empty() {
+                        counts.d1_1a_1b_deletable_stripped += 1;
+                    }
+                    out.push(Token::RawVariable(RawVariableFunction::header_distance(
+                        wp_core::Wpu(wpu),
+                    )));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v)
+                if v.group == 0xD1 && v.subgroup == 0x1B && v.flags() == Some(0) =>
+            {
+                if let (Some(wpu), Some((_, del))) =
+                    (v.footer_distance_wpu(), v.non_deletable_and_deletable())
+                {
+                    if !del.is_empty() {
+                        counts.d1_1a_1b_deletable_stripped += 1;
+                    }
+                    out.push(Token::RawVariable(RawVariableFunction::footer_distance(
+                        wp_core::Wpu(wpu),
+                    )));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v)
+                if v.group == 0xD8 && v.subgroup == 0x02 && v.flags() == Some(0) =>
+            {
+                if let (Some(val), Some((_, del))) =
+                    (v.new_page_number(), v.non_deletable_and_deletable())
+                {
+                    if !del.is_empty() {
+                        counts.d8_02_deletable_stripped += 1;
+                    }
+                    out.push(Token::RawVariable(RawVariableFunction::new_page_number_code(
+                        val.min(u16::MAX as u32) as u16,
+                    )));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v)
+                if v.group == 0xD9 && v.subgroup == 0x02 && v.flags() == Some(0) =>
+            {
+                if let (Some(method), Some((_, del))) =
+                    (v.page_number_method(), v.non_deletable_and_deletable())
+                {
+                    if !del.is_empty() {
+                        counts.d9_02_deletable_stripped += 1;
+                    }
+                    out.push(Token::RawVariable(
+                        RawVariableFunction::page_number_method_code(method),
+                    ));
+                    continue;
                 }
                 out.push(tok.clone());
             }

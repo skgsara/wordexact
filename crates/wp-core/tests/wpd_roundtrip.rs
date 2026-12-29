@@ -137,3 +137,42 @@ fn phase2_gate_fixture_round_trips_and_layouts_cleanly() {
     assert!(layout.lines.len() >= 10, "expected multi-line wrapped layout");
     assert_eq!(layout.lines[0].line_height_wpu, 264); // Large (14.4pt) = 240 + 24 WPU
 }
+
+#[test]
+fn phase5_multipage_fixture_round_trips_and_paginates() {
+    let bytes = std::fs::read(fixture_path("phase5_multipage.wpd")).expect("read phase5_multipage.wpd");
+    let doc = Document::from_wpd_bytes(&bytes).expect("parse phase5_multipage.wpd");
+    assert_eq!(doc.to_wpd_bytes(), bytes);
+    assert_eq!(doc.wpd_prefix().unwrap().packets.len(), 6);
+
+    let dl = wp_core::layout_document_pages(
+        &doc,
+        &wp_core::FallbackMetrics,
+        &wp_core::LayoutOptions::default(),
+    );
+    assert_eq!(dl.page_count(), 3);
+    assert_eq!(dl.pages[0].lines.len(), 44);
+    assert_eq!(dl.pages[1].lines.len(), 2);
+    assert_eq!(dl.pages[2].lines.len(), 1);
+    assert_eq!(dl.pages[0].header_lines[0].text(), "wordexact Phase 5 — Page 1 of 3");
+    assert_eq!(dl.pages[1].header_lines[0].text(), "wordexact Phase 5 — Page 2 of 3");
+    assert!(dl.pages[2].header_lines.is_empty());
+    assert_eq!(dl.pages[0].footer_lines[0].text(), "Confidential — Multi-Page Layout Gate");
+    assert_eq!(dl.pages[1].footer_lines[0].text(), "Confidential — Multi-Page Layout Gate");
+    assert_eq!(dl.pages[2].footer_lines[0].text(), "Confidential — Multi-Page Layout Gate");
+    assert!(dl.pages[0].page_number_line.is_none());
+    assert_eq!(dl.pages[1].page_number_line.as_ref().unwrap().text(), "2");
+    assert_eq!(dl.pages[2].page_number_line.as_ref().unwrap().text(), "3");
+    for page_idx in [1, 2] {
+        assert_eq!(dl.pages[page_idx].body_bottom_wpu, 11576);
+        assert_eq!(dl.pages[page_idx].footer_lines[0].y_top_wpu, 11776);
+        assert_eq!(
+            dl.pages[page_idx].page_number_line.as_ref().unwrap().y_top_wpu,
+            11776
+        );
+    }
+
+    let pdf = wp_core::export_pdf_document(&dl);
+    assert!(pdf.starts_with(b"%PDF-1.4\n"));
+    assert!(pdf.ends_with(b"%%EOF\n"));
+}

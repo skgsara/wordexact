@@ -1,10 +1,13 @@
 //! Headless WordPerfect document model backed by a linear token stream.
 
-use crate::codes::{Attribute, Token};
+use crate::codes::{
+    Attribute, HeaderFooterKind, HeaderFooterOccurrence, PageNumberMethod, PageNumberPosition,
+    RawVariableFunction, Token,
+};
 use crate::units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU,
 };
-use crate::wpd::{encode_document_area, parse_wpd, WpdError, WpdPrefix};
+use crate::wpd::{decode_document_area, encode_document_area, parse_wpd, WpdError, WpdPrefix};
 use serde::{Deserialize, Serialize};
 
 /// Page dimensions and margins in WPU (1200 units/inch).
@@ -71,6 +74,12 @@ impl Document {
                 Token::MarginRight(w) => page.margin_right = *w,
                 Token::MarginTop(w) => page.margin_top = *w,
                 Token::MarginBottom(w) => page.margin_bottom = *w,
+                Token::RawVariable(v) => {
+                    if let Some((w, h)) = v.paper_size_wpu() {
+                        page.width = Wpu(w);
+                        page.height = Wpu(h);
+                    }
+                }
                 _ => {}
             }
         }
@@ -692,5 +701,129 @@ impl Document {
             out.push_str(&tok.to_string());
         }
         out
+    }
+
+    /// Ensure this document owns a materialized `WpdPrefix`, initializing a minimal WP 8.1
+    /// prefix and leading `[Open Style: InitialStyle]` pair if absent.
+    pub fn ensure_wpd_prefix_mut(&mut self) -> &mut WpdPrefix {
+        if self.wpd_prefix.is_none() {
+            let (prefix, open_style) = WpdPrefix::minimal_wp81();
+            let has_open_style = matches!(
+                self.tokens.first(),
+                Some(Token::RawVariable(v)) if v.is_open_style_on()
+            );
+            if !has_open_style {
+                let shift = open_style.len();
+                self.tokens.splice(0..0, open_style);
+                self.cursor = self.cursor.saturating_add(shift);
+            }
+            self.wpd_prefix = Some(prefix);
+        }
+        self.wpd_prefix.as_mut().expect("just initialized")
+    }
+
+    /// Decode and return the token stream inside a referenced type-`0x08` Subdocument packet.
+    pub fn subdocument_tokens(&self, pid: u16) -> Option<Vec<Token>> {
+        let pkt = self.wpd_prefix.as_ref()?.packet_by_id(pid)?;
+        let stream = pkt.subdocument_stream_bytes()?;
+        decode_document_area(stream).ok()
+    }
+
+    /// Return the decoded UTF-16LE format string from a type-`0x62` Page Number Format packet.
+    pub fn page_num_format_by_pid(&self, pid: u16) -> Option<String> {
+        self.wpd_prefix
+            .as_ref()?
+            .packet_by_id(pid)?
+            .page_num_format_string()
+    }
+
+    /// Append a Header/Footer subdocument packet and insert its `0xD6` token at the cursor.
+    pub fn insert_header_footer(
+        &mut self,
+        kind: HeaderFooterKind,
+        occurrence: HeaderFooterOccurrence,
+        content_tokens: &[Token],
+    ) -> u16 {
+        let pid = self
+            .ensure_wpd_prefix_mut()
+            .add_subdocument_packet(content_tokens);
+        self.insert_token(Token::RawVariable(RawVariableFunction::header_footer(
+            kind,
+            occurrence,
+            Some(pid),
+        )));
+        pid
+    }
+
+    /// Insert a Header/Footer discontinue token (`0xD6`, `occ=0`, `pid=0`) at the cursor.
+    pub fn discontinue_header_footer(&mut self, kind: HeaderFooterKind) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::header_footer(
+            kind,
+            HeaderFooterOccurrence::Discontinue,
+            None,
+        )));
+    }
+
+    /// Insert a Page Number Position token (`0xD1 0x03`) at the cursor using the initial font size.
+    pub fn insert_page_number_position(&mut self, pos: PageNumberPosition) {
+        let size_50pt = self
+            .wpd_prefix
+            .as_ref()
+            .and_then(|p| p.initial_font())
+            .map(|(_, sz)| sz)
+            .unwrap_or(600);
+        self.insert_token(Token::RawVariable(RawVariableFunction::page_number_pos(
+            pos, size_50pt,
+        )));
+    }
+
+    /// Insert a Page Numbering Method token (`0xD9 0x02`) at the cursor.
+    pub fn insert_page_number_method(&mut self, method: PageNumberMethod) {
+        self.insert_token(Token::RawVariable(
+            RawVariableFunction::page_number_method_code(method),
+        ));
+    }
+
+    /// Insert a Set New Page Number Value token (`0xD8 0x02`) at the cursor.
+    pub fn insert_new_page_number(&mut self, value: u16) {
+        self.insert_token(Token::RawVariable(
+            RawVariableFunction::new_page_number_code(value),
+        ));
+    }
+
+    /// Store a page number format string in packet `0x62` and insert `0xD1 0x18` at the cursor.
+    ///
+    /// Normalizes `"[Pg #]"` and `"^B"` to `'\u{F920}'` and `"[Total Pgs]"` to `'\u{F924}'`.
+    pub fn insert_page_number_format(&mut self, format_str: &str) -> u16 {
+        let normalized = format_str
+            .replace("[Pg #]", "\u{F920}")
+            .replace("^B", "\u{F920}")
+            .replace("[Total Pgs]", "\u{F924}");
+        let pid = self
+            .ensure_wpd_prefix_mut()
+            .add_page_num_format_packet(&normalized);
+        self.insert_token(Token::RawVariable(RawVariableFunction::page_number_format(
+            pid,
+        )));
+        pid
+    }
+
+    /// Insert a Suppress Page Characteristics bitmask token (`0xD1 0x02`) at the cursor.
+    pub fn insert_suppress(&mut self, mask: u8) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::suppress(mask)));
+    }
+
+    /// Insert a Header Separation Distance token (`0xD1 0x1A`) at the cursor.
+    pub fn insert_header_distance(&mut self, wpu: Wpu) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::header_distance(
+            wpu,
+        )));
+    }
+
+    /// Insert a Footer Separation Distance token (`0xD1 0x1B`) at the cursor.
+    pub fn insert_footer_distance(&mut self, wpu: Wpu) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::footer_distance(
+            wpu,
+        )));
     }
 }

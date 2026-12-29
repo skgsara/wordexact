@@ -247,11 +247,44 @@ jobs:
                   f"pdf={(ps_pdf.get('pdf_sha256') or 'n/a')[:12]}"
               )
 
+          # Phase 5 multi-page offline verification (deterministic .wpd, pages 1-3 PNG, PS, PDF across OSes)
+          phase5_dir = out_dir / "phase5"
+          subprocess.run(
+              [
+                  sys.executable,
+                  "scripts/diff_phase5_multipage.py",
+                  "--wp-cli-only",
+                  "--font-dir", font_dir,
+                  "--out-dir", str(phase5_dir),
+              ],
+              check=True,
+          )
+          p5_summary = json.loads((phase5_dir / "summary.json").read_text())
+          assert p5_summary.get("all_passed") is True, f"Phase 5 offline verification failed: {p5_summary}"
+          p5_fix = p5_summary["fixture"]
+          p5_digests = {
+              "wpd_sha256": p5_fix["wpd_sha256"],
+              "page1_png_sha256": p5_fix["page1_png_sha256"],
+              "page2_png_sha256": p5_fix["page2_png_sha256"],
+              "page3_png_sha256": p5_fix["page3_png_sha256"],
+              "ps_sha256": p5_fix["ps_sha256"],
+              "pdf_sha256": p5_fix["pdf_sha256"],
+          }
+          print(
+              f"phase5_multipage: wpd={p5_digests['wpd_sha256'][:12]} "
+              f"p1={p5_digests['page1_png_sha256'][:12]} "
+              f"p2={p5_digests['page2_png_sha256'][:12]} "
+              f"p3={p5_digests['page3_png_sha256'][:12]} "
+              f"ps={p5_digests['ps_sha256'][:12]} "
+              f"pdf={p5_digests['pdf_sha256'][:12]}"
+          )
+
           report = {
               "os": matrix_os,
               "runner_os": runner_os,
               "cases": results,
               "phase4_scenarios": p4_digests,
+              "phase5_multipage": p5_digests,
           }
           (out_dir / f"parity-{matrix_os}.json").write_text(json.dumps(report, indent=2) + "\n")
           PY
@@ -326,7 +359,29 @@ jobs:
                   if len(unique) != 1:
                       failed = True
 
+          p5_fields = [
+              "wpd_sha256",
+              "page1_png_sha256",
+              "page2_png_sha256",
+              "page3_png_sha256",
+              "ps_sha256",
+              "pdf_sha256",
+          ]
+          if any("phase5_multipage" in reports[os_name] for os_name in expected_oses):
+              for field in p5_fields:
+                  vals = {
+                      os_name: reports[os_name].get("phase5_multipage", {}).get(field)
+                      for os_name in expected_oses
+                  }
+                  unique = set(vals.values())
+                  status = "MATCH" if len(unique) == 1 and None not in unique else "MISMATCH"
+                  print(f"[{status}] phase5_multipage.{field}:")
+                  for os_name, digest in vals.items():
+                      print(f"  {os_name:15s} {digest}")
+                  if status != "MATCH":
+                      failed = True
+
           if failed:
               sys.exit(1)
-          print(f"ALL CANVAS & PHASE 4 ARTIFACT PARITY CHECKS MATCH BIT-FOR-BIT ACROSS {', '.join(expected_oses)}!")
+          print(f"ALL CANVAS, PHASE 4 & PHASE 5 ARTIFACT PARITY CHECKS MATCH BIT-FOR-BIT ACROSS {', '.join(expected_oses)}!")
           PY

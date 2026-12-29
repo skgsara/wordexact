@@ -5,7 +5,7 @@
 //! zero timestamps, and zero random IDs so output bytes are bit-for-bit
 //! identical across Linux, macOS, and Windows.
 
-use crate::layout::{FontStyle, PageLayout, PositionedGlyph};
+use crate::layout::{DocumentLayout, FontStyle, PageLayout, PositionedGlyph};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -155,16 +155,42 @@ fn decoration_rules_centipt(
 
 /// Export a single laid-out page as deterministic PostScript (DSC 3.0) bytes.
 pub fn export_postscript(layout: &PageLayout) -> Vec<u8> {
-    let pw_c = wpu_to_centipt(layout.page_width_wpu);
-    let ph_c = wpu_to_centipt(layout.page_height_wpu);
+    export_postscript_pages(&[layout])
+}
+
+/// Export all pages of a `DocumentLayout` as deterministic PostScript (DSC 3.0) bytes.
+pub fn export_postscript_document(layout: &DocumentLayout) -> Vec<u8> {
+    let refs: Vec<&PageLayout> = layout.pages.iter().collect();
+    export_postscript_pages(&refs)
+}
+
+fn export_postscript_pages(pages: &[&PageLayout]) -> Vec<u8> {
+    let first_w = pages.first().map(|p| p.page_width_wpu).unwrap_or(10_200);
+    let first_h = pages.first().map(|p| p.page_height_wpu).unwrap_or(13_200);
+    let max_w = pages
+        .iter()
+        .map(|p| p.page_width_wpu)
+        .max()
+        .unwrap_or(first_w);
+    let max_h = pages
+        .iter()
+        .map(|p| p.page_height_wpu)
+        .max()
+        .unwrap_or(first_h);
+    let pw_c = wpu_to_centipt(max_w);
+    let ph_c = wpu_to_centipt(max_h);
     let bb_w = (pw_c + 99) / 100;
     let bb_h = (ph_c + 99) / 100;
+    let setup_pw_c = wpu_to_centipt(first_w);
+    let setup_ph_c = wpu_to_centipt(first_h);
 
-    // Collect deterministic sorted list of used Base-14 font names.
+    // Collect deterministic sorted list of used Base-14 font names across all pages.
     let mut fonts: BTreeMap<&'static str, ()> = BTreeMap::new();
-    for line in &layout.lines {
-        for g in &line.glyphs {
-            fonts.insert(base14_font_name(&g.style), ());
+    for page in pages {
+        for line in page.all_drawable_lines() {
+            for g in &line.glyphs {
+                fonts.insert(base14_font_name(&g.style), ());
+            }
         }
     }
 
@@ -179,7 +205,7 @@ pub fn export_postscript(layout: &PageLayout) -> Vec<u8> {
         fmt_centipt(pw_c),
         fmt_centipt(ph_c)
     );
-    ps.push_str("%%Pages: 1\n");
+    let _ = writeln!(ps, "%%Pages: {}", pages.len());
     if !fonts.is_empty() {
         let names: Vec<&str> = fonts.keys().copied().collect();
         let _ = writeln!(ps, "%%DocumentNeededResources: font {}", names.join(" "));
@@ -222,8 +248,8 @@ pub fn export_postscript(layout: &PageLayout) -> Vec<u8> {
     let _ = writeln!(
         ps,
         "<< /PageSize [{} {}] >> setpagedevice",
-        fmt_centipt(pw_c),
-        fmt_centipt(ph_c)
+        fmt_centipt(setup_pw_c),
+        fmt_centipt(setup_ph_c)
     );
     ps.push_str("WE_Dict begin\n");
     for name in fonts.keys() {
@@ -232,15 +258,38 @@ pub fn export_postscript(layout: &PageLayout) -> Vec<u8> {
     ps.push_str("end\n");
     ps.push_str("%%EndSetup\n");
 
-    ps.push_str("%%Page: 1 1\n");
-    ps.push_str("gsave\n");
-    ps.push_str("WE_Dict begin\n");
+    let mut prev_size = (first_w, first_h);
+    for (i, layout) in pages.iter().enumerate() {
+        let num = i + 1;
+        let _ = writeln!(ps, "%%Page: {num} {num}");
+        let cur_size = (layout.page_width_wpu, layout.page_height_wpu);
+        if cur_size != prev_size {
+            let _ = writeln!(
+                ps,
+                "<< /PageSize [{} {}] >> setpagedevice",
+                fmt_centipt(wpu_to_centipt(cur_size.0)),
+                fmt_centipt(wpu_to_centipt(cur_size.1))
+            );
+            prev_size = cur_size;
+        }
+        ps.push_str("gsave\n");
+        ps.push_str("WE_Dict begin\n");
+        render_ps_page_body(&mut ps, layout);
+        ps.push_str("end\n");
+        ps.push_str("grestore\n");
+        ps.push_str("showpage\n");
+    }
+    ps.push_str("%%Trailer\n");
+    ps.push_str("%%EOF\n");
+    ps.into_bytes()
+}
 
+fn render_ps_page_body(ps: &mut String, layout: &PageLayout) {
     let mut cur_font: Option<(&'static str, i64)> = None;
     let mut cur_rgb: (u8, u8, u8) = (0, 0, 0);
     ps.push_str("0 0 0 setrgbcolor\n");
 
-    for line in &layout.lines {
+    for line in layout.all_drawable_lines() {
         for g in &line.glyphs {
             let x_c = wpu_to_centipt(g.x_wpu);
             let y_c = page_y_centipt(layout.page_height_wpu, g.baseline_y_wpu);
@@ -330,33 +379,20 @@ pub fn export_postscript(layout: &PageLayout) -> Vec<u8> {
             }
         }
     }
-
-    ps.push_str("end\n");
-    ps.push_str("grestore\n");
-    ps.push_str("showpage\n");
-    ps.push_str("%%Trailer\n");
-    ps.push_str("%%EOF\n");
-    ps.into_bytes()
 }
 
 /// Export a single laid-out page as deterministic PDF 1.4 bytes.
 pub fn export_pdf(layout: &PageLayout) -> Vec<u8> {
-    let pw_c = wpu_to_centipt(layout.page_width_wpu);
-    let ph_c = wpu_to_centipt(layout.page_height_wpu);
+    export_pdf_pages(&[layout])
+}
 
-    // Deterministic sorted Base-14 fonts -> /F1, /F2, ...
-    let mut font_map: BTreeMap<&'static str, String> = BTreeMap::new();
-    for line in &layout.lines {
-        for g in &line.glyphs {
-            font_map.entry(base14_font_name(&g.style)).or_default();
-        }
-    }
-    let font_list: Vec<&'static str> = font_map.keys().copied().collect();
-    for (idx, name) in font_list.iter().enumerate() {
-        font_map.insert(*name, format!("F{}", idx + 1));
-    }
+/// Export all pages of a `DocumentLayout` as deterministic PDF 1.4 bytes.
+pub fn export_pdf_document(layout: &DocumentLayout) -> Vec<u8> {
+    let refs: Vec<&PageLayout> = layout.pages.iter().collect();
+    export_pdf_pages(&refs)
+}
 
-    // Build page content stream.
+fn render_pdf_page_stream(layout: &PageLayout, font_map: &BTreeMap<&'static str, String>) -> String {
     let mut content = String::new();
     let mut in_text = false;
     let mut cur_font: Option<(&'static str, i64)> = None;
@@ -376,7 +412,7 @@ pub fn export_pdf(layout: &PageLayout) -> Vec<u8> {
     };
 
     content.push_str("0 0 0 rg 0 0 0 RG\n");
-    for line in &layout.lines {
+    for line in layout.all_drawable_lines() {
         for g in &line.glyphs {
             let x_c = wpu_to_centipt(g.x_wpu);
             let y_c = page_y_centipt(layout.page_height_wpu, g.baseline_y_wpu);
@@ -471,6 +507,26 @@ pub fn export_pdf(layout: &PageLayout) -> Vec<u8> {
     if in_text {
         content.push_str("ET\n");
     }
+    content
+}
+
+fn export_pdf_pages(pages: &[&PageLayout]) -> Vec<u8> {
+    // Deterministic sorted Base-14 fonts -> /F1, /F2, ... across all pages.
+    let mut font_map: BTreeMap<&'static str, String> = BTreeMap::new();
+    for page in pages {
+        for line in page.all_drawable_lines() {
+            for g in &line.glyphs {
+                font_map.entry(base14_font_name(&g.style)).or_default();
+            }
+        }
+    }
+    let font_list: Vec<&'static str> = font_map.keys().copied().collect();
+    for (idx, name) in font_list.iter().enumerate() {
+        font_map.insert(*name, format!("F{}", idx + 1));
+    }
+
+    let n = pages.len();
+    let font_base_id = 3 + 2 * n;
 
     // Assemble PDF 1.4 binary with exact byte-offset xref table.
     let mut pdf = Vec::<u8>::new();
@@ -494,37 +550,43 @@ pub fn export_pdf(layout: &PageLayout) -> Vec<u8> {
         1,
         b"<< /Type /Catalog /Pages 2 0 R >>",
     );
-    // 2: Pages
-    push_obj(
-        &mut pdf,
-        &mut offsets,
-        2,
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    );
-    // 3: Page
+    // 2: Pages (Kids: 3, 5, ..., 3 + 2*(N-1))
+    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + 2 * i)).collect();
+    let pages_dict = format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" "));
+    push_obj(&mut pdf, &mut offsets, 2, pages_dict.as_bytes());
+
     let mut font_res = String::new();
     for (idx, name) in font_list.iter().enumerate() {
-        let obj_id = 5 + idx;
+        let obj_id = font_base_id + idx;
         let res_name = &font_map[name];
         let _ = write!(font_res, " /{res_name} {obj_id} 0 R");
     }
-    let page_dict = format!(
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font <<{font_res} >> >> /Contents 4 0 R >>",
-        fmt_centipt(pw_c),
-        fmt_centipt(ph_c)
-    );
-    push_obj(&mut pdf, &mut offsets, 3, page_dict.as_bytes());
 
-    // 4: Content stream
-    let content_bytes = content.as_bytes();
-    let mut stream_obj = format!("<< /Length {} >>\nstream\n", content_bytes.len()).into_bytes();
-    stream_obj.extend_from_slice(content_bytes);
-    stream_obj.extend_from_slice(b"endstream");
-    push_obj(&mut pdf, &mut offsets, 4, &stream_obj);
+    // 3 + 2*i: Page dict, 4 + 2*i: Content stream
+    for (i, layout) in pages.iter().enumerate() {
+        let page_obj_id = 3 + 2 * i;
+        let content_obj_id = 4 + 2 * i;
+        let pw_c = wpu_to_centipt(layout.page_width_wpu);
+        let ph_c = wpu_to_centipt(layout.page_height_wpu);
+        let page_dict = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font <<{font_res} >> >> /Contents {content_obj_id} 0 R >>",
+            fmt_centipt(pw_c),
+            fmt_centipt(ph_c)
+        );
+        push_obj(&mut pdf, &mut offsets, page_obj_id, page_dict.as_bytes());
 
-    // 5..: Base-14 Type1 Font dictionaries
+        let content = render_pdf_page_stream(layout, &font_map);
+        let content_bytes = content.as_bytes();
+        let mut stream_obj =
+            format!("<< /Length {} >>\nstream\n", content_bytes.len()).into_bytes();
+        stream_obj.extend_from_slice(content_bytes);
+        stream_obj.extend_from_slice(b"endstream");
+        push_obj(&mut pdf, &mut offsets, content_obj_id, &stream_obj);
+    }
+
+    // (3 + 2*N)..: Base-14 Type1 Font dictionaries
     for (idx, name) in font_list.iter().enumerate() {
-        let obj_id = 5 + idx;
+        let obj_id = font_base_id + idx;
         let font_dict = format!(
             "<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >>"
         );

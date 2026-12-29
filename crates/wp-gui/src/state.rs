@@ -3,7 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use wp_core::{Attribute, Document, PageGeometry, Token, Wpu};
+use wp_core::{
+    Attribute, Document, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, PageGeometry,
+    PageNumberMethod, PageNumberPosition, RawVariableFunction, Token, Wpu,
+};
 use wp_render::{CanvasHit, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode};
 
 const MAX_UNDO_HISTORY: usize = 200;
@@ -18,6 +21,7 @@ struct Snapshot {
 /// Summary statistics displayed in the Word Count / Document Info dialogs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DocumentStats {
+    pub pages: usize,
     pub words: usize,
     pub characters: usize,
     pub lines: usize,
@@ -383,6 +387,71 @@ impl AppState {
         self.ensure_cursor_visible();
     }
 
+    pub fn insert_header_footer(
+        &mut self,
+        kind: HeaderFooterKind,
+        occ: HeaderFooterOccurrence,
+        text: &str,
+    ) {
+        let tokens = parse_hf_tokens(text);
+        self.push_undo();
+        self.selection_anchor = None;
+        self.document.insert_header_footer(kind, occ, &tokens);
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn discontinue_header_footer(&mut self, kind: HeaderFooterKind) {
+        self.push_undo();
+        self.selection_anchor = None;
+        self.document.discontinue_header_footer(kind);
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn set_page_numbering(
+        &mut self,
+        pos: PageNumberPosition,
+        method: PageNumberMethod,
+        new_page_num: Option<u16>,
+        fmt: Option<&str>,
+    ) {
+        self.push_undo();
+        self.selection_anchor = None;
+        self.document.insert_page_number_method(method);
+        if let Some(num) = new_page_num.filter(|&v| v >= 1) {
+            self.document.insert_new_page_number(num);
+        }
+        if let Some(f) = fmt {
+            if !f.is_empty() && f != "[Pg #]" {
+                self.document.insert_page_number_format(f);
+            }
+        }
+        self.document.insert_page_number_position(pos);
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn suppress_current_page(&mut self, mask: u8) {
+        self.push_undo();
+        self.selection_anchor = None;
+        self.document.insert_suppress(mask);
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
     pub fn copy(&mut self) -> Option<String> {
         let (lo, hi) = self.normalized_selection()?;
         let plain = self.document.plain_text_range(lo, hi);
@@ -538,7 +607,7 @@ impl AppState {
         self.prepare_cursor_move(extend);
         let (start, _) = self
             .rendered
-            .layout
+            .document_layout
             .visual_line_bounds(self.document.cursor(), self.document.min_cursor());
         self.document.set_cursor(start);
         self.finish_cursor_move(true);
@@ -548,7 +617,7 @@ impl AppState {
         self.prepare_cursor_move(extend);
         let (_, end) = self
             .rendered
-            .layout
+            .document_layout
             .visual_line_bounds(self.document.cursor(), self.document.min_cursor());
         self.document.set_cursor(end);
         self.finish_cursor_move(true);
@@ -594,10 +663,10 @@ impl AppState {
         self.prepare_cursor_move(extend);
         let min = self.document.min_cursor();
         let cur = self.document.cursor();
-        if let Some((new_tok, target_x)) =
-            self.rendered
-                .layout
-                .move_cursor_vertical(cur, delta_lines, self.preferred_x_wpu, min)
+        if let Some((new_tok, target_x)) = self
+            .rendered
+            .document_layout
+            .move_cursor_vertical(cur, delta_lines, self.preferred_x_wpu, min)
         {
             self.preferred_x_wpu = Some(target_x);
             self.document.set_cursor(new_tok);
@@ -712,8 +781,8 @@ impl AppState {
                 page_h: viewport_h,
             };
         }
-        let page_w = self.rendered.sheet_w_px;
-        let page_h = self.rendered.sheet_h_px;
+        let page_w = self.rendered.total_content_w_px;
+        let page_h = self.rendered.total_content_h_px;
         let max_x = (page_w - viewport_w).max(0);
         let max_y = (page_h - viewport_h).max(0);
         ScrollMetrics {
@@ -955,24 +1024,27 @@ impl AppState {
 
     /// Right status bar well: classic WP 8.1 inch position readout.
     pub fn status_position_text(&self) -> String {
-        let (ln_in, pos_in) = match self.rendered.layout.cursor {
-            Some(cur) => (
-                Wpu(cur.y_top_wpu).to_inches(),
-                Wpu(cur.x_wpu).to_inches(),
+        let (pg, ln_in, pos_in) = match self.rendered.document_layout.cursor {
+            Some(dc) => (
+                dc.displayed_page_number,
+                Wpu(dc.cursor.y_top_wpu).to_inches(),
+                Wpu(dc.cursor.x_wpu).to_inches(),
             ),
             None => (
+                1,
                 Wpu(self.document.page().margin_top.0).to_inches(),
                 Wpu(self.document.page().margin_left.0).to_inches(),
             ),
         };
-        format!(" Pg 1  Ln {ln_in:.2}\"  Pos {pos_in:.2}\"")
+        format!(" Pg {pg}  Ln {ln_in:.2}\"  Pos {pos_in:.2}\"")
     }
 
     pub fn word_count_stats(&self) -> DocumentStats {
         let plain = self.document.plain_text();
         let words = plain.split_whitespace().count();
         let characters = plain.chars().count();
-        let lines = self.rendered.layout.lines.len();
+        let pages = self.rendered.document_layout.page_count();
+        let lines = self.rendered.document_layout.total_body_lines();
         let tokens = self.document.tokens().len();
         let formatting_codes = self
             .document
@@ -986,6 +1058,7 @@ impl AppState {
             .map(|p| p.packets.len())
             .unwrap_or(0);
         DocumentStats {
+            pages,
             words,
             characters,
             lines,
@@ -999,6 +1072,44 @@ impl AppState {
     pub fn rgba_sha256_hex(&self) -> String {
         sha256_hex(self.rendered.buffer.as_bytes())
     }
+}
+
+/// Convert header/footer dialog text into a WP subdocument token stream, expanding
+/// `[Pg #]` and `[Total Pgs]` into `0xDA` inline display number pairs.
+pub(crate) fn parse_hf_tokens(text: &str) -> Vec<Token> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::new();
+    let mut rest = normalized.as_str();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("[Pg #]") {
+            out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
+                InlineNumberKind::PageNumber,
+            )));
+            out.push(Token::Char('1'));
+            out.push(Token::RawVariable(
+                RawVariableFunction::inline_number_off_code(InlineNumberKind::PageNumber),
+            ));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("[Total Pgs]") {
+            out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
+                InlineNumberKind::TotalPages,
+            )));
+            out.push(Token::Char('1'));
+            out.push(Token::RawVariable(
+                RawVariableFunction::inline_number_off_code(InlineNumberKind::TotalPages),
+            ));
+            rest = after;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            match ch {
+                '\n' => out.push(Token::HardReturn),
+                '\t' => out.push(Token::Tab),
+                other => out.push(Token::Char(other)),
+            }
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
 }
 
 pub use wp_core::sha256_hex;
@@ -1200,5 +1311,40 @@ mod tests {
         assert_eq!(fresh.document().plain_text(), "Roundtrip test");
         assert!(!fresh.is_dirty());
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn multipage_status_nav_scroll_and_mutators_work() {
+        let mut state = test_state("", true);
+        state.insert_header_footer(
+            HeaderFooterKind::HeaderA,
+            HeaderFooterOccurrence::Every,
+            "Hdr [Pg #]/[Total Pgs]",
+        );
+        state.set_page_numbering(
+            PageNumberPosition::BottomRight,
+            PageNumberMethod::LowerRoman,
+            Some(3),
+            Some("Pg [Pg #]"),
+        );
+        state.suppress_current_page(wp_core::SUPPRESS_PAGE_NUMBER);
+        state.insert_text("Page 1 body");
+        state.insert_token(Token::HardPage);
+        state.insert_text("Page 2 body");
+
+        assert_eq!(state.word_count_stats().pages, 2);
+        assert!(state.status_position_text().starts_with(" Pg 4 ")); // displayed 3 -> next page 4!
+        assert!(state.scroll_metrics().page_h > 2200);
+
+        // Up arrow moves across the page boundary back to displayed Page 3.
+        state.move_up(false);
+        assert!(state.status_position_text().starts_with(" Pg 3 "));
+
+        // Discontinue Header A and undo restores it.
+        let tokens_before = state.document().tokens().len();
+        state.discontinue_header_footer(HeaderFooterKind::HeaderA);
+        assert_eq!(state.document().tokens().len(), tokens_before + 1);
+        assert!(state.undo());
+        assert_eq!(state.document().tokens().len(), tokens_before);
     }
 }

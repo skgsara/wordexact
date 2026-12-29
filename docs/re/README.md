@@ -20,3 +20,6 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 
 ## Completed (Phase 4)
 - [06-differential-testing.md](06-differential-testing.md) — Expanded `wp-cli` JSON command protocol, canonical `.wpd` differ (`diff-wpd`), pure-Rust integer-centipt PostScript/PDF 1.4 exporters, empirically verified WP 8.1 quirks (`0xF1` undo polarity, `0x84` typed hyphen, `0xD0 0x09` Hard Page, `0xE0 0x30` QuickIndent + ~1-space tab clearance, regular-width bold spaces), and 6/6 passing live WP 8.1 replay results.
+
+## Completed (Phase 5 — Milestone 1)
+- [07-multipage-headers-pagenum.md](07-multipage-headers-pagenum.md) — Multi-page pagination, headers/footers (`0xD6`/`0x08`), inline display numbers (`0xDA`), page numbering/suppression (`0xD1`/`0xD8`/`0xD9`/`0x62`), shared outer edge row between headers/footers and page numbers, WP 8.1 lazy total-pages quirk, `9 px` stacked inter-page gap, multi-page PS/PDF 1.4 export, and 7/7 live probe + 5/5 visual probe + cross-open verification.

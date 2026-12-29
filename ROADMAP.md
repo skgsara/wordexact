@@ -36,7 +36,7 @@
 - [x] Write a test runner script that replays identical keystroke sequences in both real WP 8.1 (`Xvfb` + `xdotool`) and `wp-cli`, then compares `.wpd` bytes and rendered pixels.
 
 ## Phase 5: Feature Parity Expansion (Iterative)
-- [ ] Multi-page pagination, headers/footers, and page numbering.
+- [x] Multi-page pagination, headers/footers, and page numbering.
 - [ ] Tables, columns, and styles.
 - [ ] PostScript / PDF export engine matching WP 8.1's exact page layout.
 - [ ] Macro engine & remaining preference dialogs.

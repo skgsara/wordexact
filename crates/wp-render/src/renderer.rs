@@ -4,9 +4,14 @@ use crate::buffer::PixelBuffer;
 use crate::font::{FontCatalog, RasterMode};
 use std::path::PathBuf;
 use wp_core::layout::{
-    layout_document, FontMetricsProvider, FontStyle, LayoutOptions, PageLayout,
+    layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle, LayoutLine,
+    LayoutOptions, PageLayout,
 };
 use wp_core::{Attribute, Document, Token, Wpu};
+
+/// Exact WP 8.1 Page View vertical gap between stacked pages at 100 DPI:
+/// `5 px #000000` + `3 px #C1C1C1` + `1 px #000000` (`9 px` total).
+pub const INTER_PAGE_GAP_PX: i32 = 9;
 
 /// Scaling/viewport projection mode for the document pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,6 +41,8 @@ pub struct RenderConfig {
     pub page_origin_x_px: Option<i32>,
     /// Optional explicit paper top-left Y coordinate in viewport pixels (`PageDirect` mode).
     pub page_origin_y_px: Option<i32>,
+    /// Optional 0-based target page index (`PageDirect` shifts stack origin to this page; `FitPage` renders it).
+    pub page_index: Option<usize>,
     pub enable_kerning: bool,
     /// Optional active token selection `(anchor_token, active_cursor_token)`.
     pub selection: Option<(usize, usize)>,
@@ -57,10 +64,21 @@ impl Default for RenderConfig {
             scroll_y_px: 0,
             page_origin_x_px: None,
             page_origin_y_px: None,
+            page_index: None,
             enable_kerning: true,
             selection: None,
         }
     }
+}
+
+/// Viewport-relative screen rectangle for a single rendered page sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageScreenRect {
+    pub page_index: usize,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
 }
 
 /// Screen-space bounding box of a single rendered Reveal Codes token item.
@@ -85,6 +103,10 @@ pub enum CanvasHit {
 pub struct RenderedView {
     pub buffer: PixelBuffer,
     pub layout: PageLayout,
+    pub document_layout: DocumentLayout,
+    pub page_rects: Vec<PageScreenRect>,
+    pub total_content_w_px: i32,
+    pub total_content_h_px: i32,
     pub split_y_px: u32,
     pub divider_height_px: u32,
     pub sheet_x_px: i32,
@@ -117,17 +139,61 @@ impl RenderedView {
         }
     }
 
-    /// Always map canvas-local pixel coordinates into the document pane's WPU layout.
+    /// Always map canvas-local pixel coordinates into the document pane's multi-page WPU layout.
     pub fn hit_test_document_only(&self, px_x: i32, px_y: i32, min_cursor: usize) -> usize {
         let scale = self.scale.max(0.01);
         let dpi = self.dpi.max(1) as f32;
+        if let Some(rect) = self.page_rect_for_y(px_y) {
+            let wpu_x = (((px_x - rect.x) as f32 / scale) * (1200.0 / dpi)).round() as i32;
+            let wpu_y = (((px_y - rect.y) as f32 / scale) * (1200.0 / dpi)).round() as i32;
+            return self
+                .document_layout
+                .hit_test_page_wpu(rect.page_index, wpu_x, wpu_y, min_cursor);
+        }
         let wpu_x = (((px_x - self.sheet_x_px) as f32 / scale) * (1200.0 / dpi)).round() as i32;
         let wpu_y = (((px_y - self.sheet_y_px) as f32 / scale) * (1200.0 / dpi)).round() as i32;
         self.layout.hit_test_wpu(wpu_x, wpu_y, min_cursor)
     }
 
+    fn page_rect_for_y(&self, px_y: i32) -> Option<PageScreenRect> {
+        if self.page_rects.is_empty() {
+            return None;
+        }
+        for r in &self.page_rects {
+            if px_y >= r.y && px_y < r.y + r.h {
+                return Some(*r);
+            }
+        }
+        self.page_rects
+            .iter()
+            .copied()
+            .min_by_key(|r| {
+                if px_y < r.y {
+                    r.y - px_y
+                } else {
+                    px_y - (r.y + r.h)
+                }
+            })
+    }
+
     /// Return `(x, y_top, width, height)` in canvas pixels for the active document cursor.
     pub fn cursor_screen_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        if let Some(dc) = self.document_layout.cursor {
+            let (ox, oy) = self
+                .page_rects
+                .iter()
+                .find(|r| r.page_index == dc.page_index)
+                .map(|r| (r.x, r.y))
+                .unwrap_or((self.sheet_x_px, self.sheet_y_px));
+            let cur = dc.cursor;
+            let x = ox + ((Wpu(cur.x_wpu).to_pixels(self.dpi) as f32) * self.scale).round() as i32;
+            let y =
+                oy + ((Wpu(cur.y_top_wpu).to_pixels(self.dpi) as f32) * self.scale).round() as i32;
+            let h = ((Wpu(cur.line_height_wpu).to_pixels(self.dpi) as f32) * self.scale)
+                .round()
+                .max(8.0) as i32;
+            return Some((x, y, 1, h));
+        }
         let cur = self.layout.cursor?;
         let x = self.sheet_x_px
             + ((Wpu(cur.x_wpu).to_pixels(self.dpi) as f32) * self.scale).round() as i32;
@@ -213,9 +279,9 @@ impl PageRenderer {
         &self.catalog
     }
 
-    /// Compute headless WPU page layout using this renderer's active font catalog.
-    pub fn layout(&self, doc: &Document, enable_kerning: bool) -> PageLayout {
-        layout_document(
+    /// Compute headless multi-page WPU layout using this renderer's active font catalog.
+    pub fn layout_document(&self, doc: &Document, enable_kerning: bool) -> DocumentLayout {
+        layout_document_pages(
             doc,
             &self.catalog,
             &LayoutOptions {
@@ -225,8 +291,17 @@ impl PageRenderer {
         )
     }
 
-    /// Render the workspace backdrop, WPU-laid-out page sheet with FreeType Type 1 glyphs,
-    /// margin guides, and (optionally) the classic WP 8.1 bottom Reveal Codes split pane.
+    /// Compute headless WPU layout for page 1 using this renderer's active font catalog.
+    pub fn layout(&self, doc: &Document, enable_kerning: bool) -> PageLayout {
+        self.layout_document(doc, enable_kerning)
+            .pages
+            .into_iter()
+            .next()
+            .expect("document layout always has at least one page")
+    }
+
+    /// Render the workspace backdrop, WPU-laid-out page sheet(s) with FreeType Type 1 glyphs,
+    /// margin guides, header/footer separators, and (optionally) the Reveal Codes split pane.
     pub fn render(&self, doc: &Document, config: &RenderConfig) -> PixelBuffer {
         self.render_with_metrics(doc, config).buffer
     }
@@ -240,6 +315,7 @@ impl PageRenderer {
         let paper = [255, 255, 255, 255];
         let paper_border = [116, 116, 116, 255];
         let margin_guide = [204, 204, 204, 255];
+        let gap_mid = [193, 193, 193, 255];
         let ink = [0, 0, 0, 255];
         let redline_ink = [192, 0, 0, 255];
 
@@ -252,69 +328,21 @@ impl PageRenderer {
             config.height_px
         };
 
-        let layout = self.layout(doc, config.enable_kerning);
-        let page_w_raw = Wpu(layout.page_width_wpu).to_pixels(config.dpi).max(1) as f32;
-        let page_h_raw = Wpu(layout.page_height_wpu).to_pixels(config.dpi).max(1) as f32;
+        let doc_layout = self.layout_document(doc, config.enable_kerning);
+        let page_count = doc_layout.pages.len();
+        let target_idx = config
+            .page_index
+            .or_else(|| {
+                if config.view_mode == ViewMode::FitPage {
+                    doc_layout.cursor.map(|c| c.page_index)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+            .min(page_count.saturating_sub(1));
 
-        let (sheet_x, sheet_y, scale) = match config.view_mode {
-            ViewMode::PageDirect => {
-                let default_x = ((config.width_px as i32) - page_w_raw as i32) / 2;
-                let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px;
-                let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px;
-                (sx, sy, 1.0f32)
-            }
-            ViewMode::FitPage => {
-                let pad = 12u32;
-                let avail_w = config.width_px.saturating_sub(pad * 2).max(1) as f32;
-                let avail_h = split_y.saturating_sub(pad * 2).max(1) as f32;
-                let sc = (avail_w / page_w_raw).min(avail_h / page_h_raw).min(1.0);
-                let sw = (page_w_raw * sc).round() as i32;
-                let sx = ((config.width_px as i32) - sw) / 2;
-                let sy = pad as i32;
-                (sx, sy, sc)
-            }
-        };
-
-        let sheet_w = (page_w_raw * scale).round().max(1.0) as i32;
-        let sheet_h = (page_h_raw * scale).round().max(1.0) as i32;
         let doc_clip = [0, 0, config.width_px as i32, split_y as i32];
-
-        // White paper sheet + crisp Motif outline (clipped cleanly when scrolled).
-        buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, sheet_h, paper, doc_clip);
-        if sheet_w > 0 && sheet_h > 0 {
-            buf.fill_rect_clipped(sheet_x - 1, sheet_y, 1, sheet_h, paper_border, doc_clip);
-            buf.fill_rect_clipped(sheet_x + sheet_w, sheet_y, 1, sheet_h, paper_border, doc_clip);
-            buf.fill_rect_clipped(sheet_x - 1, sheet_y - 1, sheet_w + 2, 1, paper_border, doc_clip);
-            buf.fill_rect_clipped(
-                sheet_x - 1,
-                sheet_y + sheet_h,
-                sheet_w + 2,
-                1,
-                paper_border,
-                doc_clip,
-            );
-        }
-
-        let wpu_to_screen_x = |wpu: i32| -> i32 {
-            sheet_x + ((Wpu(wpu).to_pixels(config.dpi) as f32) * scale).round() as i32
-        };
-        let wpu_to_screen_y = |wpu: i32| -> i32 {
-            sheet_y + ((Wpu(wpu).to_pixels(config.dpi) as f32) * scale).round() as i32
-        };
-
-        // Subtle #CCCCCC margin guidelines extending across the sheet (matching WP 8.1 Page View).
-        if config.show_margin_guides {
-            let ml_x = wpu_to_screen_x(layout.margin_left_wpu);
-            let mr_x = wpu_to_screen_x(layout.page_width_wpu - layout.margin_right_wpu);
-            let mt_y = wpu_to_screen_y(layout.margin_top_wpu);
-            let mb_y = wpu_to_screen_y(layout.page_height_wpu - layout.margin_bottom_wpu);
-            buf.fill_rect_clipped(ml_x, sheet_y, 1, sheet_h, margin_guide, doc_clip);
-            buf.fill_rect_clipped(mr_x, sheet_y, 1, sheet_h, margin_guide, doc_clip);
-            buf.fill_rect_clipped(sheet_x, mt_y, sheet_w, 1, margin_guide, doc_clip);
-            buf.fill_rect_clipped(sheet_x, mb_y, sheet_w, 1, margin_guide, doc_clip);
-        }
-
-        // Crisp WP 8.1 black selection highlight behind selected tokens.
         let sel = config.selection.and_then(|(a, b)| {
             if a != b {
                 Some((a.min(b), a.max(b)))
@@ -322,31 +350,324 @@ impl PageRenderer {
                 None
             }
         });
-        if let Some((sel_lo, sel_hi)) = sel {
-            for rect in layout.selection_rects_wpu(sel_lo, sel_hi) {
-                let rx0 = wpu_to_screen_x(rect.x_start_wpu);
-                let rx1 = wpu_to_screen_x(rect.x_end_wpu);
-                let ry0 = wpu_to_screen_y(rect.y_top_wpu);
-                let rh = ((Wpu(rect.line_height_wpu).to_pixels(config.dpi) as f32) * scale)
-                    .round()
-                    .max(1.0) as i32;
-                buf.fill_rect_clipped(rx0, ry0, (rx1 - rx0).max(1), rh, ink, doc_clip);
+
+        let mut total_content_w_px = 0i32;
+        let mut total_content_h_px = 0i32;
+        let mut stack_y: Vec<i32> = Vec::with_capacity(page_count);
+        for (i, p) in doc_layout.pages.iter().enumerate() {
+            if i > 0 {
+                total_content_h_px += INTER_PAGE_GAP_PX;
+            }
+            stack_y.push(total_content_h_px);
+            let pw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
+            let ph = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
+            total_content_w_px = total_content_w_px.max(pw);
+            total_content_h_px += ph;
+        }
+
+        let (page_rects, primary_rect, scale, primary_idx) = match config.view_mode {
+            ViewMode::PageDirect => {
+                let target_origin_offset = config
+                    .page_index
+                    .map(|idx| stack_y[idx.min(page_count.saturating_sub(1))])
+                    .unwrap_or(0);
+                let mut rects = Vec::with_capacity(page_count);
+                for (i, p) in doc_layout.pages.iter().enumerate() {
+                    let pw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
+                    let ph = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
+                    let default_x = ((config.width_px as i32) - pw) / 2;
+                    let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px;
+                    let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px
+                        + stack_y[i]
+                        - target_origin_offset;
+                    rects.push(PageScreenRect {
+                        page_index: i,
+                        x: sx,
+                        y: sy,
+                        w: pw,
+                        h: ph,
+                    });
+                }
+                let p_idx = config.page_index.unwrap_or(0).min(page_count - 1);
+                let primary = rects[p_idx];
+                (rects, primary, 1.0f32, p_idx)
+            }
+            ViewMode::FitPage => {
+                let p = &doc_layout.pages[target_idx];
+                let page_w_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1) as f32;
+                let page_h_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1) as f32;
+                let pad = 12u32;
+                let avail_w = config.width_px.saturating_sub(pad * 2).max(1) as f32;
+                let avail_h = split_y.saturating_sub(pad * 2).max(1) as f32;
+                let sc = (avail_w / page_w_raw).min(avail_h / page_h_raw).min(1.0);
+                let sw = (page_w_raw * sc).round().max(1.0) as i32;
+                let sh = (page_h_raw * sc).round().max(1.0) as i32;
+                let sx = ((config.width_px as i32) - sw) / 2;
+                let sy = pad as i32;
+                let rect = PageScreenRect {
+                    page_index: target_idx,
+                    x: sx,
+                    y: sy,
+                    w: sw,
+                    h: sh,
+                };
+                (vec![rect], rect, sc, target_idx)
+            }
+        };
+
+        let render_dpi = ((config.dpi as f32) * scale).round().max(24.0) as u32;
+        let is_multipage_direct = config.view_mode == ViewMode::PageDirect && page_count > 1;
+
+        for rect in &page_rects {
+            let page = &doc_layout.pages[rect.page_index];
+            let sheet_x = rect.x;
+            let sheet_y = rect.y;
+            let sheet_w = rect.w;
+            let sheet_h = rect.h;
+
+            // Draw inter-page gap directly below this sheet when stacking multiple pages.
+            let draw_gap_after = is_multipage_direct && rect.page_index + 1 < page_count;
+            let gap_end = if draw_gap_after {
+                sheet_y + sheet_h + INTER_PAGE_GAP_PX
+            } else {
+                sheet_y + sheet_h
+            };
+            if gap_end < -2 || sheet_y > split_y as i32 + 2 {
+                continue;
+            }
+
+            // White paper sheet + crisp Motif outline (clipped cleanly when scrolled).
+            buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, sheet_h, paper, doc_clip);
+            if sheet_w > 0 && sheet_h > 0 {
+                buf.fill_rect_clipped(sheet_x - 1, sheet_y, 1, sheet_h, paper_border, doc_clip);
+                buf.fill_rect_clipped(
+                    sheet_x + sheet_w,
+                    sheet_y,
+                    1,
+                    sheet_h,
+                    paper_border,
+                    doc_clip,
+                );
+                if !(is_multipage_direct && rect.page_index > 0) {
+                    buf.fill_rect_clipped(
+                        sheet_x - 1,
+                        sheet_y - 1,
+                        sheet_w + 2,
+                        1,
+                        paper_border,
+                        doc_clip,
+                    );
+                }
+                if !draw_gap_after {
+                    buf.fill_rect_clipped(
+                        sheet_x - 1,
+                        sheet_y + sheet_h,
+                        sheet_w + 2,
+                        1,
+                        paper_border,
+                        doc_clip,
+                    );
+                }
+            }
+
+            if draw_gap_after {
+                // Exact WP 8.1 Page View 9px inter-page divider: 5px #000000, 3px #C1C1C1, 1px #000000.
+                let gy = sheet_y + sheet_h;
+                buf.fill_rect_clipped(sheet_x - 1, gy, sheet_w + 2, 5, ink, doc_clip);
+                buf.fill_rect_clipped(sheet_x - 1, gy + 5, sheet_w + 2, 3, gap_mid, doc_clip);
+                buf.fill_rect_clipped(sheet_x - 1, gy + 8, sheet_w + 2, 1, ink, doc_clip);
+            }
+
+            let wpu_to_screen_x = |wpu: i32| -> i32 {
+                sheet_x + ((Wpu(wpu).to_pixels(config.dpi) as f32) * scale).round() as i32
+            };
+            let wpu_to_screen_y = |wpu: i32| -> i32 {
+                sheet_y + ((Wpu(wpu).to_pixels(config.dpi) as f32) * scale).round() as i32
+            };
+
+            // Subtle #CCCCCC margin guidelines extending across the sheet (matching WP 8.1 Page View).
+            if config.show_margin_guides {
+                let ml_x = wpu_to_screen_x(page.margin_left_wpu);
+                let mr_x = wpu_to_screen_x(page.page_width_wpu - page.margin_right_wpu);
+                let mt_y = wpu_to_screen_y(page.margin_top_wpu);
+                let mb_y = wpu_to_screen_y(page.page_height_wpu - page.margin_bottom_wpu);
+                buf.fill_rect_clipped(ml_x, sheet_y, 1, sheet_h, margin_guide, doc_clip);
+                buf.fill_rect_clipped(mr_x, sheet_y, 1, sheet_h, margin_guide, doc_clip);
+                buf.fill_rect_clipped(sheet_x, mt_y, sheet_w, 1, margin_guide, doc_clip);
+                buf.fill_rect_clipped(sheet_x, mb_y, sheet_w, 1, margin_guide, doc_clip);
+
+                if let Some(sep_y_wpu) = page.header_separator_y_wpu {
+                    let sy = wpu_to_screen_y(sep_y_wpu);
+                    buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
+                }
+                if let Some(sep_y_wpu) = page.footer_separator_y_wpu {
+                    let sy = wpu_to_screen_y(sep_y_wpu);
+                    buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
+                }
+            }
+
+            // Crisp WP 8.1 black selection highlight behind selected body tokens.
+            if let Some((sel_lo, sel_hi)) = sel {
+                for srect in page.selection_rects_wpu(sel_lo, sel_hi) {
+                    let rx0 = wpu_to_screen_x(srect.x_start_wpu);
+                    let rx1 = wpu_to_screen_x(srect.x_end_wpu);
+                    let ry0 = wpu_to_screen_y(srect.y_top_wpu);
+                    let rh = ((Wpu(srect.line_height_wpu).to_pixels(config.dpi) as f32) * scale)
+                        .round()
+                        .max(1.0) as i32;
+                    buf.fill_rect_clipped(rx0, ry0, (rx1 - rx0).max(1), rh, ink, doc_clip);
+                }
+            }
+
+            // Draw body lines (selection-aware), then non-editable header/footer/page-number lines.
+            self.draw_layout_lines(
+                &mut buf,
+                &page.lines,
+                sel,
+                sheet_x,
+                sheet_y,
+                scale,
+                config.dpi,
+                render_dpi,
+                config.raster_mode,
+                split_y,
+                doc_clip,
+                ink,
+                paper,
+                redline_ink,
+            );
+            if !page.header_lines.is_empty() {
+                self.draw_layout_lines(
+                    &mut buf,
+                    &page.header_lines,
+                    None,
+                    sheet_x,
+                    sheet_y,
+                    scale,
+                    config.dpi,
+                    render_dpi,
+                    config.raster_mode,
+                    split_y,
+                    doc_clip,
+                    ink,
+                    paper,
+                    redline_ink,
+                );
+            }
+            if !page.footer_lines.is_empty() {
+                self.draw_layout_lines(
+                    &mut buf,
+                    &page.footer_lines,
+                    None,
+                    sheet_x,
+                    sheet_y,
+                    scale,
+                    config.dpi,
+                    render_dpi,
+                    config.raster_mode,
+                    split_y,
+                    doc_clip,
+                    ink,
+                    paper,
+                    redline_ink,
+                );
+            }
+            if let Some(ref pn_line) = page.page_number_line {
+                self.draw_layout_lines(
+                    &mut buf,
+                    std::slice::from_ref(pn_line),
+                    None,
+                    sheet_x,
+                    sheet_y,
+                    scale,
+                    config.dpi,
+                    render_dpi,
+                    config.raster_mode,
+                    split_y,
+                    doc_clip,
+                    ink,
+                    paper,
+                    redline_ink,
+                );
+            }
+
+            // Document insertion cursor bar on the owning page (hidden while selecting).
+            if config.show_cursor && sel.is_none() {
+                if let Some(cur) = page.cursor {
+                    let cx = wpu_to_screen_x(cur.x_wpu);
+                    let cy = wpu_to_screen_y(cur.y_top_wpu);
+                    let ch = ((Wpu(cur.line_height_wpu).to_pixels(config.dpi) as f32) * scale)
+                        .round()
+                        .max(8.0) as i32;
+                    buf.fill_rect_clipped(cx, cy, 1, ch, ink, doc_clip);
+                }
             }
         }
 
-        // Render every positioned glyph from WPU layout.
-        let render_dpi = ((config.dpi as f32) * scale).round().max(24.0) as u32;
-        for line in &layout.lines {
+        // Classic WP 8.1 bottom Reveal Codes split pane.
+        let (divider_height_px, reveal_hits) =
+            if config.show_reveal_codes && split_y < config.height_px {
+                self.render_reveal_codes_pane(&mut buf, doc, split_y, config)
+            } else {
+                (0, Vec::new())
+            };
+
+        let layout = doc_layout.pages[primary_idx].clone();
+        RenderedView {
+            buffer: buf,
+            layout,
+            document_layout: doc_layout,
+            page_rects,
+            total_content_w_px,
+            total_content_h_px,
+            split_y_px: split_y,
+            divider_height_px,
+            sheet_x_px: primary_rect.x,
+            sheet_y_px: primary_rect.y,
+            sheet_w_px: primary_rect.w,
+            sheet_h_px: primary_rect.h,
+            scale,
+            dpi: config.dpi,
+            show_reveal_codes: config.show_reveal_codes && split_y < config.height_px,
+            reveal_hits,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_layout_lines(
+        &self,
+        buf: &mut PixelBuffer,
+        lines: &[LayoutLine],
+        sel: Option<(usize, usize)>,
+        sheet_x: i32,
+        sheet_y: i32,
+        scale: f32,
+        dpi: u32,
+        render_dpi: u32,
+        raster_mode: RasterMode,
+        split_y: u32,
+        doc_clip: [i32; 4],
+        ink: [u8; 4],
+        paper: [u8; 4],
+        redline_ink: [u8; 4],
+    ) {
+        let wpu_to_screen_x = |wpu: i32| -> i32 {
+            sheet_x + ((Wpu(wpu).to_pixels(dpi) as f32) * scale).round() as i32
+        };
+        let wpu_to_screen_y = |wpu: i32| -> i32 {
+            sheet_y + ((Wpu(wpu).to_pixels(dpi) as f32) * scale).round() as i32
+        };
+        for line in lines {
             let line_top_px = wpu_to_screen_y(line.y_top_wpu);
             let line_bot_px = line_top_px
-                + ((Wpu(line.line_height_wpu).to_pixels(config.dpi) as f32) * scale).round() as i32;
+                + ((Wpu(line.line_height_wpu).to_pixels(dpi) as f32) * scale).round() as i32;
             if line_bot_px < 0 || line_top_px > split_y as i32 {
                 continue;
             }
             for g in &line.glyphs {
                 let gx = wpu_to_screen_x(g.x_wpu);
                 let gy = wpu_to_screen_y(g.baseline_y_wpu);
-                let adv_px = ((Wpu(g.advance_wpu).to_pixels(config.dpi) as f32) * scale)
+                let adv_px = ((Wpu(g.advance_wpu).to_pixels(dpi) as f32) * scale)
                     .round()
                     .max(1.0) as i32;
 
@@ -384,7 +705,7 @@ impl PageRenderer {
                 if !g.is_space {
                     if let Some(bmp) =
                         self.catalog
-                            .rasterize_glyph(&g.style, render_dpi, config.raster_mode, g.ch)
+                            .rasterize_glyph(&g.style, render_dpi, raster_mode, g.ch)
                     {
                         buf.blit_glyph(
                             gx + bmp.bitmap_left,
@@ -402,11 +723,10 @@ impl PageRenderer {
                 // Underline, Double Underline, and Strikeout decorations.
                 if g.underline || g.double_underline {
                     let ul_y = gy
-                        + ((Wpu(g.underline_offset_wpu).to_pixels(config.dpi) as f32) * scale)
+                        + ((Wpu(g.underline_offset_wpu).to_pixels(dpi) as f32) * scale)
                             .round()
                             .max(1.0) as i32;
-                    let thick = ((Wpu(g.underline_thickness_wpu).to_pixels(config.dpi) as f32)
-                        * scale)
+                    let thick = ((Wpu(g.underline_thickness_wpu).to_pixels(dpi) as f32) * scale)
                         .round()
                         .max(1.0) as i32;
                     buf.fill_rect_clipped(gx, ul_y, adv_px, thick, fg, doc_clip);
@@ -416,47 +736,12 @@ impl PageRenderer {
                 }
                 if g.strikeout {
                     let st_y = gy
-                        - ((Wpu(g.strikeout_offset_wpu).to_pixels(config.dpi) as f32) * scale)
+                        - ((Wpu(g.strikeout_offset_wpu).to_pixels(dpi) as f32) * scale)
                             .round()
                             .max(2.0) as i32;
                     buf.fill_rect_clipped(gx, st_y, adv_px, 1, fg, doc_clip);
                 }
             }
-        }
-
-        // Document insertion cursor bar (vertical I-beam matching WP 8.1; hidden while selecting).
-        if config.show_cursor && sel.is_none() {
-            if let Some(cur) = layout.cursor {
-                let cx = wpu_to_screen_x(cur.x_wpu);
-                let cy = wpu_to_screen_y(cur.y_top_wpu);
-                let ch = ((Wpu(cur.line_height_wpu).to_pixels(config.dpi) as f32) * scale)
-                    .round()
-                    .max(8.0) as i32;
-                buf.fill_rect_clipped(cx, cy, 1, ch, ink, doc_clip);
-            }
-        }
-
-        // Classic WP 8.1 bottom Reveal Codes split pane.
-        let (divider_height_px, reveal_hits) =
-            if config.show_reveal_codes && split_y < config.height_px {
-                self.render_reveal_codes_pane(&mut buf, doc, split_y, config)
-            } else {
-                (0, Vec::new())
-            };
-
-        RenderedView {
-            buffer: buf,
-            layout,
-            split_y_px: split_y,
-            divider_height_px,
-            sheet_x_px: sheet_x,
-            sheet_y_px: sheet_y,
-            sheet_w_px: sheet_w,
-            sheet_h_px: sheet_h,
-            scale,
-            dpi: config.dpi,
-            show_reveal_codes: config.show_reveal_codes && split_y < config.height_px,
-            reveal_hits,
         }
     }
 
@@ -596,7 +881,10 @@ impl PageRenderer {
                 break;
             }
             let tok = &tokens[idx];
-            if matches!(tok, Token::RawVariable(v) if v.is_open_style_off()) {
+            if matches!(
+                tok,
+                Token::RawVariable(v) if v.is_open_style_off() || v.inline_number_off().is_some()
+            ) {
                 continue;
             }
 
@@ -922,8 +1210,12 @@ fn unpaired_reveal_label(tok: &Token) -> (String, bool) {
                 ("Open Style: InitialStyle".to_string(), false)
             } else if v.is_hard_page() {
                 ("HPg".to_string(), true)
+            } else if v.is_hard_eol_soft_page() {
+                ("HRt-SPg".to_string(), true)
             } else if v.is_hard_eol() {
                 ("HRt".to_string(), true)
+            } else if v.is_soft_eol_soft_page() {
+                ("SRt-SPg".to_string(), true)
             } else if v.is_soft_eol() {
                 ("SRt".to_string(), true)
             } else if v.is_hard_left_indent() {

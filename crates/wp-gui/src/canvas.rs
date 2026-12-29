@@ -62,6 +62,9 @@ pub enum UiAction {
     ToggleAttr(Attribute),
     ShowFontDialog,
     ShowMarginsDialog,
+    ShowHeaderFooterDialog,
+    ShowPageNumberingDialog,
+    ShowSuppressDialog,
     ShowWordCount,
     ShowDocumentInfo,
     ShowShortcutsDialog,
@@ -173,10 +176,12 @@ impl DocumentCanvas {
                                 CanvasHit::SplitDivider => Cursor::NS,
                                 CanvasHit::Document { .. } => {
                                     let rv = st.rendered();
-                                    let on_paper = local_x >= rv.sheet_x_px
-                                        && local_x < rv.sheet_x_px + rv.sheet_w_px
-                                        && local_y >= rv.sheet_y_px
-                                        && local_y < rv.sheet_y_px + rv.sheet_h_px;
+                                    let on_paper = rv.page_rects.iter().any(|r| {
+                                        local_x >= r.x
+                                            && local_x < r.x + r.w
+                                            && local_y >= r.y
+                                            && local_y < r.y + r.h
+                                    });
                                     if on_paper {
                                         Cursor::Insert
                                     } else {

@@ -5,8 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use wp_core::layout::FontStyle;
 use wp_core::{
-    export_pdf, export_postscript, sha256_hex, Attribute, Document, Justification,
-    RawVariableFunction, Token, Wpu,
+    export_pdf_document, export_postscript_document, sha256_hex, Attribute, Document,
+    HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, Justification, PageNumberMethod,
+    PageNumberPosition, RawVariableFunction, Token, Wpu,
 };
 use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
 
@@ -49,6 +50,35 @@ pub enum Command {
     },
     InsertLineSpacing {
         spacing: f64,
+    },
+    InsertHeaderFooter {
+        kind: String,
+        occurrence: String,
+        text: String,
+    },
+    DiscontinueHeaderFooter {
+        kind: String,
+    },
+    InsertHeaderDistance {
+        inches: f64,
+    },
+    InsertFooterDistance {
+        inches: f64,
+    },
+    InsertPageNumberPosition {
+        position: String,
+    },
+    InsertPageNumberMethod {
+        method: String,
+    },
+    InsertNewPageNumber {
+        value: u16,
+    },
+    InsertPageNumberFormat {
+        format: String,
+    },
+    InsertSuppress {
+        mask: u8,
     },
     MoveCursor {
         direction: String,
@@ -93,6 +123,8 @@ pub enum Command {
         #[serde(default)]
         page_origin_y: Option<Option<i32>>,
         #[serde(default)]
+        page: Option<Option<usize>>,
+        #[serde(default)]
         scroll_x: Option<i32>,
         #[serde(default)]
         scroll_y: Option<i32>,
@@ -115,6 +147,8 @@ pub enum Command {
         page_origin_x: Option<Option<i32>>,
         #[serde(default)]
         page_origin_y: Option<Option<i32>>,
+        #[serde(default)]
+        page: Option<usize>,
         #[serde(default)]
         reveal_codes_ratio: Option<f32>,
     },
@@ -191,6 +225,88 @@ impl JsonSession {
         }
     }
 
+    fn parse_hf_kind(kind: &str) -> Result<HeaderFooterKind, Box<dyn std::error::Error>> {
+        match kind.to_ascii_lowercase().as_str() {
+            "header_a" | "headera" => Ok(HeaderFooterKind::HeaderA),
+            "header_b" | "headerb" => Ok(HeaderFooterKind::HeaderB),
+            "footer_a" | "footera" => Ok(HeaderFooterKind::FooterA),
+            "footer_b" | "footerb" => Ok(HeaderFooterKind::FooterB),
+            other => Err(format!("unknown header/footer kind '{other}'").into()),
+        }
+    }
+
+    fn parse_hf_occ(occ: &str) -> Result<HeaderFooterOccurrence, Box<dyn std::error::Error>> {
+        match occ.to_ascii_lowercase().as_str() {
+            "every" | "all" => Ok(HeaderFooterOccurrence::Every),
+            "odd" => Ok(HeaderFooterOccurrence::Odd),
+            "even" => Ok(HeaderFooterOccurrence::Even),
+            "discontinue" | "off" => Ok(HeaderFooterOccurrence::Discontinue),
+            other => Err(format!("unknown header/footer occurrence '{other}'").into()),
+        }
+    }
+
+    fn parse_pn_pos(pos: &str) -> Result<PageNumberPosition, Box<dyn std::error::Error>> {
+        match pos.to_ascii_lowercase().as_str() {
+            "none" | "no_page_numbers" => Ok(PageNumberPosition::None),
+            "top_left" => Ok(PageNumberPosition::TopLeft),
+            "top_center" => Ok(PageNumberPosition::TopCenter),
+            "top_right" => Ok(PageNumberPosition::TopRight),
+            "alternating_top" | "alt_top" => Ok(PageNumberPosition::AlternatingTop),
+            "bottom_left" => Ok(PageNumberPosition::BottomLeft),
+            "bottom_center" => Ok(PageNumberPosition::BottomCenter),
+            "bottom_right" => Ok(PageNumberPosition::BottomRight),
+            "alternating_bottom" | "alt_bottom" => Ok(PageNumberPosition::AlternatingBottom),
+            other => Err(format!("unknown page number position '{other}'").into()),
+        }
+    }
+
+    fn parse_pn_method(method: &str) -> Result<PageNumberMethod, Box<dyn std::error::Error>> {
+        match method.to_ascii_lowercase().as_str() {
+            "arabic" | "1,2,3" => Ok(PageNumberMethod::Arabic),
+            "lower_alpha" | "alpha_lower" => Ok(PageNumberMethod::LowerAlpha),
+            "upper_alpha" | "alpha_upper" => Ok(PageNumberMethod::UpperAlpha),
+            "lower_roman" | "roman_lower" => Ok(PageNumberMethod::LowerRoman),
+            "upper_roman" | "roman_upper" => Ok(PageNumberMethod::UpperRoman),
+            other => Err(format!("unknown page number method '{other}'").into()),
+        }
+    }
+
+    fn parse_hf_tokens(text: &str) -> Vec<Token> {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut out = Vec::new();
+        let mut rest = normalized.as_str();
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("[Pg #]") {
+                out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
+                    InlineNumberKind::PageNumber,
+                )));
+                out.push(Token::Char('1'));
+                out.push(Token::RawVariable(
+                    RawVariableFunction::inline_number_off_code(InlineNumberKind::PageNumber),
+                ));
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("[Total Pgs]") {
+                out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
+                    InlineNumberKind::TotalPages,
+                )));
+                out.push(Token::Char('1'));
+                out.push(Token::RawVariable(
+                    RawVariableFunction::inline_number_off_code(InlineNumberKind::TotalPages),
+                ));
+                rest = after;
+            } else {
+                let ch = rest.chars().next().unwrap();
+                match ch {
+                    '\n' => out.push(Token::HardReturn),
+                    '\t' => out.push(Token::Tab),
+                    other => out.push(Token::Char(other)),
+                }
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        out
+    }
+
     fn insert_typed_text(&mut self, text: &str) {
         self.delete_active_selection();
         for ch in text.chars() {
@@ -226,15 +342,19 @@ impl JsonSession {
             }
             "home" => {
                 self.preferred_x_wpu = None;
-                let layout = self.renderer.layout(&self.doc, self.config.enable_kerning);
-                let (line_start, _) = layout.visual_line_bounds(before, min);
+                let dl = self
+                    .renderer
+                    .layout_document(&self.doc, self.config.enable_kerning);
+                let (line_start, _) = dl.visual_line_bounds(before, min);
                 self.doc.set_cursor(line_start);
                 self.doc.cursor() != before
             }
             "end" => {
                 self.preferred_x_wpu = None;
-                let layout = self.renderer.layout(&self.doc, self.config.enable_kerning);
-                let (_, line_end) = layout.visual_line_bounds(before, min);
+                let dl = self
+                    .renderer
+                    .layout_document(&self.doc, self.config.enable_kerning);
+                let (_, line_end) = dl.visual_line_bounds(before, min);
                 self.doc.set_cursor(line_end);
                 self.doc.cursor() != before
             }
@@ -258,9 +378,11 @@ impl JsonSession {
             }
             "up" | "down" => {
                 let delta = if direction == "up" { -1 } else { 1 };
-                let layout = self.renderer.layout(&self.doc, self.config.enable_kerning);
+                let dl = self
+                    .renderer
+                    .layout_document(&self.doc, self.config.enable_kerning);
                 if let Some((new_tok, target_x)) =
-                    layout.move_cursor_vertical(before, delta, self.preferred_x_wpu, min)
+                    dl.move_cursor_vertical(before, delta, self.preferred_x_wpu, min)
                 {
                     self.preferred_x_wpu = Some(target_x);
                     self.doc.set_cursor(new_tok);
@@ -426,7 +548,10 @@ impl JsonSession {
     }
 
     pub fn layout_json(&self) -> serde_json::Value {
-        let page = self.renderer.layout(&self.doc, self.config.enable_kerning);
+        let doc_layout = self
+            .renderer
+            .layout_document(&self.doc, self.config.enable_kerning);
+        let page = doc_layout.first_page();
         let init_style = FontStyle {
             family: page.initial_font_family.clone(),
             bold: false,
@@ -434,28 +559,51 @@ impl JsonSession {
             size_50pt: page.initial_size_50pt,
         };
         let resolved_font = self.renderer.catalog().resolved_font_name(&init_style);
-        let lines_json: Vec<serde_json::Value> = page
-            .lines
+        let dpi = self.config.dpi;
+        let serialize_line = |line: &wp_core::LayoutLine| {
+            serde_json::json!({
+                "line_index": line.line_index,
+                "text": line.text(),
+                "x_start_wpu": line.x_start_wpu,
+                "y_top_wpu": line.y_top_wpu,
+                "baseline_y_wpu": line.baseline_y_wpu,
+                "line_height_wpu": line.line_height_wpu,
+                "width_wpu": line.width_wpu,
+                "y_top_px": Wpu(line.y_top_wpu).to_pixels(dpi),
+                "baseline_y_px": Wpu(line.baseline_y_wpu).to_pixels(dpi),
+                "justification": line.justification,
+                "ended_by": line.ended_by,
+            })
+        };
+        let lines_json: Vec<serde_json::Value> = page.lines.iter().map(serialize_line).collect();
+        let pages_json: Vec<serde_json::Value> = doc_layout
+            .pages
             .iter()
-            .map(|line| {
+            .map(|pg| {
                 serde_json::json!({
-                    "line_index": line.line_index,
-                    "text": line.text(),
-                    "x_start_wpu": line.x_start_wpu,
-                    "y_top_wpu": line.y_top_wpu,
-                    "baseline_y_wpu": line.baseline_y_wpu,
-                    "line_height_wpu": line.line_height_wpu,
-                    "width_wpu": line.width_wpu,
-                    "y_top_px": Wpu(line.y_top_wpu).to_pixels(self.config.dpi),
-                    "baseline_y_px": Wpu(line.baseline_y_wpu).to_pixels(self.config.dpi),
-                    "justification": line.justification,
-                    "ended_by": line.ended_by,
+                    "page_index": pg.page_index,
+                    "displayed_page_number": pg.displayed_page_number,
+                    "page_width_wpu": pg.page_width_wpu,
+                    "page_height_wpu": pg.page_height_wpu,
+                    "margin_left_wpu": pg.margin_left_wpu,
+                    "margin_right_wpu": pg.margin_right_wpu,
+                    "margin_top_wpu": pg.margin_top_wpu,
+                    "margin_bottom_wpu": pg.margin_bottom_wpu,
+                    "body_top_wpu": pg.body_top_wpu,
+                    "body_bottom_wpu": pg.body_bottom_wpu,
+                    "header_separator_y_wpu": pg.header_separator_y_wpu,
+                    "footer_separator_y_wpu": pg.footer_separator_y_wpu,
+                    "header_lines": pg.header_lines.iter().map(serialize_line).collect::<Vec<_>>(),
+                    "footer_lines": pg.footer_lines.iter().map(serialize_line).collect::<Vec<_>>(),
+                    "page_number_line": pg.page_number_line.as_ref().map(serialize_line),
+                    "line_count": pg.lines.len(),
+                    "lines": pg.lines.iter().map(serialize_line).collect::<Vec<_>>(),
                 })
             })
             .collect();
         serde_json::json!({
             "ok": true,
-            "dpi": self.config.dpi,
+            "dpi": dpi,
             "loaded_faces": self.renderer.catalog().face_count(),
             "initial_font_family": page.initial_font_family,
             "initial_size_50pt": page.initial_size_50pt,
@@ -467,6 +615,8 @@ impl JsonSession {
             "margin_top_wpu": page.margin_top_wpu,
             "margin_bottom_wpu": page.margin_bottom_wpu,
             "cursor": page.cursor,
+            "page_count": doc_layout.page_count(),
+            "pages": pages_json,
             "line_count": page.lines.len(),
             "lines": lines_json,
         })
@@ -474,11 +624,17 @@ impl JsonSession {
 
     pub fn state_json(&self) -> serde_json::Value {
         let sel = self.normalized_selection().map(|(lo, hi)| [lo, hi]);
+        let dl = self
+            .renderer
+            .layout_document(&self.doc, self.config.enable_kerning);
+        let current_page = dl.cursor.map(|c| c.displayed_page_number).unwrap_or(1);
         serde_json::json!({
             "ok": true,
             "cursor": self.doc.cursor(),
             "min_cursor": self.doc.min_cursor(),
             "token_count": self.doc.tokens().len(),
+            "page_count": dl.page_count(),
+            "current_page": current_page,
             "selection": sel,
             "active_attributes": self.doc.active_attributes(),
             "show_reveal_codes": self.config.show_reveal_codes,
@@ -668,6 +824,141 @@ impl JsonSession {
                     "token_count": self.doc.tokens().len(),
                 }))
             }
+            Command::InsertHeaderFooter {
+                kind,
+                occurrence,
+                text,
+            } => {
+                self.delete_active_selection();
+                let hf_kind = Self::parse_hf_kind(&kind)?;
+                let hf_occ = Self::parse_hf_occ(&occurrence)?;
+                if hf_occ == HeaderFooterOccurrence::Discontinue {
+                    self.doc.discontinue_header_footer(hf_kind);
+                    self.preferred_x_wpu = None;
+                    self.sync_render_selection();
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "kind": kind,
+                        "occurrence": occurrence,
+                        "cursor": self.doc.cursor(),
+                        "token_count": self.doc.tokens().len(),
+                    }));
+                }
+                let tokens = Self::parse_hf_tokens(&text);
+                let pid = self.doc.insert_header_footer(hf_kind, hf_occ, &tokens);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "kind": kind,
+                    "occurrence": occurrence,
+                    "pid": pid,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::DiscontinueHeaderFooter { kind } => {
+                self.delete_active_selection();
+                let hf_kind = Self::parse_hf_kind(&kind)?;
+                self.doc.discontinue_header_footer(hf_kind);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "kind": kind,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertHeaderDistance { inches } => {
+                self.delete_active_selection();
+                let wpu = Wpu::from_inches(inches.max(0.0));
+                self.doc.insert_header_distance(wpu);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "wpu": wpu.0,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertFooterDistance { inches } => {
+                self.delete_active_selection();
+                let wpu = Wpu::from_inches(inches.max(0.0));
+                self.doc.insert_footer_distance(wpu);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "wpu": wpu.0,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertPageNumberPosition { position } => {
+                self.delete_active_selection();
+                let pos = Self::parse_pn_pos(&position)?;
+                self.doc.insert_page_number_position(pos);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "position": position,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertPageNumberMethod { method } => {
+                self.delete_active_selection();
+                let meth = Self::parse_pn_method(&method)?;
+                self.doc.insert_page_number_method(meth);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "method": method,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertNewPageNumber { value } => {
+                self.delete_active_selection();
+                self.doc.insert_new_page_number(value);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "value": value,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertPageNumberFormat { format } => {
+                self.delete_active_selection();
+                let pid = self.doc.insert_page_number_format(&format);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "format": format,
+                    "pid": pid,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertSuppress { mask } => {
+                self.delete_active_selection();
+                self.doc.insert_suppress(mask);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "mask": mask,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
             Command::MoveCursor { direction, extend } => {
                 let moved = self.move_cursor(&direction, extend)?;
                 self.sync_render_selection();
@@ -774,6 +1065,7 @@ impl JsonSession {
                 raster_mode,
                 page_origin_x,
                 page_origin_y,
+                page,
                 scroll_x,
                 scroll_y,
                 enable_kerning,
@@ -819,6 +1111,9 @@ impl JsonSession {
                 if let Some(oy) = page_origin_y {
                     self.config.page_origin_y_px = oy;
                 }
+                if let Some(pg) = page {
+                    self.config.page_index = pg.map(|p| p.saturating_sub(1));
+                }
                 if let Some(sx) = scroll_x {
                     self.config.scroll_x_px = sx;
                 }
@@ -839,6 +1134,7 @@ impl JsonSession {
                     "show_cursor": self.config.show_cursor,
                     "page_origin_x": self.config.page_origin_x_px,
                     "page_origin_y": self.config.page_origin_y_px,
+                    "page": self.config.page_index.map(|i| i + 1),
                     "enable_kerning": self.config.enable_kerning,
                 }))
             }
@@ -851,6 +1147,7 @@ impl JsonSession {
                 show_cursor,
                 page_origin_x,
                 page_origin_y,
+                page,
                 reveal_codes_ratio,
             } => {
                 let mut cfg = self.config;
@@ -876,6 +1173,9 @@ impl JsonSession {
                 if let Some(oy) = page_origin_y {
                     cfg.page_origin_y_px = oy;
                 }
+                if let Some(p) = page {
+                    cfg.page_index = Some(p.saturating_sub(1));
+                }
                 if let Some(r) = reveal_codes_ratio {
                     cfg.reveal_codes_ratio = r;
                 }
@@ -899,8 +1199,10 @@ impl JsonSession {
                 }))
             }
             Command::ExportPs { out } => {
-                let layout = self.renderer.layout(&self.doc, self.config.enable_kerning);
-                let bytes = export_postscript(&layout);
+                let doc_layout = self
+                    .renderer
+                    .layout_document(&self.doc, self.config.enable_kerning);
+                let bytes = export_postscript_document(&doc_layout);
                 Self::ensure_parent_dir(&out)?;
                 fs::write(&out, &bytes)?;
                 Ok(serde_json::json!({
@@ -908,12 +1210,14 @@ impl JsonSession {
                     "out": out,
                     "bytes": bytes.len(),
                     "sha256": sha256_hex(&bytes),
-                    "pages": 1,
+                    "pages": doc_layout.page_count(),
                 }))
             }
             Command::ExportPdf { out } => {
-                let layout = self.renderer.layout(&self.doc, self.config.enable_kerning);
-                let bytes = export_pdf(&layout);
+                let doc_layout = self
+                    .renderer
+                    .layout_document(&self.doc, self.config.enable_kerning);
+                let bytes = export_pdf_document(&doc_layout);
                 Self::ensure_parent_dir(&out)?;
                 fs::write(&out, &bytes)?;
                 Ok(serde_json::json!({
@@ -921,7 +1225,7 @@ impl JsonSession {
                     "out": out,
                     "bytes": bytes.len(),
                     "sha256": sha256_hex(&bytes),
-                    "pages": 1,
+                    "pages": doc_layout.page_count(),
                 }))
             }
             Command::DumpRevealCodes => {

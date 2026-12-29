@@ -130,3 +130,16 @@ python3 scripts/diff_phase4_replay.py --wp-cli-only
 ```
 
 All saved `.wpd` files, screenshots, overlays, `.ps`/`.pdf` exports, and JSON reports are written strictly under gitignored `reference/phase4_diff/`. See `docs/re/06-differential-testing.md` for verified WP 8.1 quirks and Gate results (`6/6` canonical `.wpd` byte parity and `f1_1px` `0.9570–0.9908`).
+
+## 8. Phase 5 Milestone 1 Multi-Page Verification Harness (Local Only)
+
+Reproduce the Phase 5 Milestone 1 verification suite (`tests/fixtures/phase5_multipage.wpd` offline check, 7 Stage 1 live WP 8.1 layout probes + 5 top-of-page / inter-page gap visual checks, and live WP 8.1 `--cross-open-check` under Docker `--tmpfs` + `Xvfb`):
+
+```bash
+cargo build -p wp-cli -p wp-gui
+python3 scripts/diff_phase5_multipage.py --wp-cli-only
+python3 scripts/diff_phase5_multipage.py
+python3 scripts/diff_phase5_multipage.py --cross-open-check
+```
+
+Note: omit `--font-dir` for local live-probe runs so `wp-cli` uses `PageRenderer::new()`'s built-in Corel Type 1 directories (`reference/wp81/usr/X11R6/lib/X11/fonts/Type1` and `reference/wp81/usr/lib/wp8/shlib10`), not `shlib10/fonts/` (which holds only X11 `.bdf`/`.pcf` bitmap fonts). All probe captures, visual diffs, cross-open screenshots, exported `.ps`/`.pdf` files, and JSON summaries stay strictly under gitignored `reference/phase5_probes/` and `reference/phase5_diff/`. See `docs/re/07-multipage-headers-pagenum.md` for binary format notes, WPU/pixel formulas, WP 8.1 quirks, and verified Gate results.

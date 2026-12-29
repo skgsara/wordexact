@@ -179,6 +179,11 @@ impl RawVariableFunction {
         self.group == 0xD0 && matches!(self.subgroup, 0x04..=0x06 | 0x17..=0x19)
     }
 
+    /// Returns `true` for a variable-length hard end-of-line that also forces a soft page break (`0xD0 0x06` / `0x19`).
+    pub fn is_hard_eol_soft_page(&self) -> bool {
+        self.group == 0xD0 && matches!(self.subgroup, 0x06 | 0x19)
+    }
+
     /// Returns `true` for a variable-length hard end-of-page (`0xD0 0x09` / `0x1C`) code.
     pub fn is_hard_page(&self) -> bool {
         self.group == 0xD0 && matches!(self.subgroup, 0x09 | 0x1C)
@@ -187,6 +192,284 @@ impl RawVariableFunction {
     /// Returns `true` for a variable-length soft end-of-line (`0xD0`) code.
     pub fn is_soft_eol(&self) -> bool {
         self.group == 0xD0 && matches!(self.subgroup, 0x01..=0x03 | 0x14..=0x16)
+    }
+
+    /// Returns `true` for a variable-length soft end-of-line that also triggers a soft page break (`0xD0 0x03` / `0x16`).
+    pub fn is_soft_eol_soft_page(&self) -> bool {
+        self.group == 0xD0 && matches!(self.subgroup, 0x03 | 0x16)
+    }
+
+    /// Decode a Header/Footer definition or discontinuation (`0xD6 0x00..=0x03`).
+    ///
+    /// Verified against live WP 8.1 and 57 corpus/sample files:
+    /// `flags = 0x80`, 1 PID referencing a type-`0x08` Subdocument packet (or `0` when discontinued),
+    /// `non_del = [occurrence]` (`0=Discontinue, 1=Odd, 2=Even, 3=Every`).
+    pub fn header_footer_def(&self) -> Option<(HeaderFooterKind, HeaderFooterOccurrence, Option<u16>)> {
+        if self.group != 0xD6 {
+            return None;
+        }
+        let kind = HeaderFooterKind::from_wpd_subgroup(self.subgroup)?;
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        let occ = HeaderFooterOccurrence::from_wpd_code(*non_del.first()?)?;
+        let pid = self.prefix_ids().first().copied().filter(|&p| p != 0);
+        Some((kind, occ, pid))
+    }
+
+    /// Build a Header/Footer definition or discontinue variable function (`0xD6 0x00..=0x03`, 21 bytes).
+    pub fn header_footer(
+        kind: HeaderFooterKind,
+        occurrence: HeaderFooterOccurrence,
+        subdoc_pid: Option<u16>,
+    ) -> Self {
+        let pid = if occurrence == HeaderFooterOccurrence::Discontinue {
+            0u16
+        } else {
+            subdoc_pid.unwrap_or(0)
+        };
+        let [p0, p1] = pid.to_le_bytes();
+        let occ = occurrence.to_wpd_code();
+        let tail = if occurrence == HeaderFooterOccurrence::Discontinue {
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        } else {
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF]
+        };
+        let mut body = Vec::with_capacity(14);
+        body.extend_from_slice(&[0x80, 0x01, p0, p1, 0x01, 0x00, occ]);
+        body.extend_from_slice(&tail);
+        Self {
+            group: 0xD6,
+            subgroup: kind.to_wpd_subgroup(),
+            body,
+        }
+    }
+
+    /// Decode Header Separation Distance (`0xD1 0x1A`) in WPU.
+    pub fn header_distance_wpu(&self) -> Option<i32> {
+        if self.group != 0xD1 || self.subgroup != 0x1A {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        if non_del.len() >= 2 {
+            Some(u16::from_le_bytes([non_del[0], non_del[1]]) as i32)
+        } else {
+            None
+        }
+    }
+
+    /// Decode Footer Separation Distance (`0xD1 0x1B`) in WPU.
+    pub fn footer_distance_wpu(&self) -> Option<i32> {
+        if self.group != 0xD1 || self.subgroup != 0x1B {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        if non_del.len() >= 2 {
+            Some(u16::from_le_bytes([non_del[0], non_del[1]]) as i32)
+        } else {
+            None
+        }
+    }
+
+    /// Build a clean non-deletable Header Separation Distance (`0xD1 0x1A`) function.
+    pub fn header_distance(wpu: Wpu) -> Self {
+        let [lo, hi] = (wpu.0.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
+        Self {
+            group: 0xD1,
+            subgroup: 0x1A,
+            body: vec![0x00, 0x02, 0x00, lo, hi],
+        }
+    }
+
+    /// Build a clean non-deletable Footer Separation Distance (`0xD1 0x1B`) function.
+    pub fn footer_distance(wpu: Wpu) -> Self {
+        let [lo, hi] = (wpu.0.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
+        Self {
+            group: 0xD1,
+            subgroup: 0x1B,
+            body: vec![0x00, 0x02, 0x00, lo, hi],
+        }
+    }
+
+    /// Decode Suppress Page Characteristics bitmask (`0xD1 0x02`).
+    pub fn suppress_mask(&self) -> Option<u8> {
+        if self.group != 0xD1 || self.subgroup != 0x02 {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        non_del.first().copied()
+    }
+
+    /// Build a Suppress Page Characteristics (`0xD1 0x02`, 13 bytes matching WP 8.1) function.
+    pub fn suppress(mask: u8) -> Self {
+        Self {
+            group: 0xD1,
+            subgroup: 0x02,
+            body: vec![0x00, 0x01, 0x00, mask, 0x00, 0x0A],
+        }
+    }
+
+    /// Decode Page Number Position (`0xD1 0x03`): `(position, font_pid, size_50pt)`.
+    pub fn page_number_position(&self) -> Option<(PageNumberPosition, Option<u16>, Option<u32>)> {
+        if self.group != 0xD1 || self.subgroup != 0x03 {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        if non_del.len() < 12 {
+            return None;
+        }
+        let pos = PageNumberPosition::from_wpd_code(non_del[7])?;
+        let font_pid = self.prefix_ids().first().copied().filter(|&p| p != 0);
+        let raw_sz = u16::from_le_bytes([non_del[10], non_del[11]]) as u32;
+        let size_50pt = (raw_sz > 0).then_some(raw_sz);
+        Some((pos, font_pid, size_50pt))
+    }
+
+    /// Build a Page Number Position (`0xD1 0x03`, 56 bytes matching live WP 8.1) function.
+    pub fn page_number_pos(pos: PageNumberPosition, size_50pt: u32) -> Self {
+        let [s_lo, s_hi] = (size_50pt.clamp(50, u16::MAX as u32) as u16).to_le_bytes();
+        let mut body = vec![
+            0x80, 0x01, 0x00, 0x00, // flags=0x80, 1 PID = 0
+            0x16, 0x00, // non_del_len = 22
+            0x84, 0x3A, 0x01, 0x00, 0x00, 0x00, 0x00, pos.to_wpd_code(), 0x00, 0x00, s_lo, s_hi,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0xE0, 0x00,
+        ];
+        let mut del = [0u8; 21];
+        del[17] = 0x64;
+        del[18] = 0xC8;
+        del[20] = 0x03;
+        body.extend_from_slice(&del);
+        Self {
+            group: 0xD1,
+            subgroup: 0x03,
+            body,
+        }
+    }
+
+    /// Decode Page Number Format packet PID (`0xD1 0x18`, referencing packet type `0x62`).
+    pub fn page_number_format_pid(&self) -> Option<u16> {
+        if self.group != 0xD1 || self.subgroup != 0x18 {
+            return None;
+        }
+        self.prefix_ids().first().copied().filter(|&p| p != 0)
+    }
+
+    /// Build a Page Number Format (`0xD1 0x18`) function referencing a type-`0x62` packet PID.
+    pub fn page_number_format(pid: u16) -> Self {
+        let [p0, p1] = pid.to_le_bytes();
+        Self {
+            group: 0xD1,
+            subgroup: 0x18,
+            body: vec![0x80, 0x01, p0, p1, 0x00, 0x00, 0x00, 0x00],
+        }
+    }
+
+    /// Decode Page Numbering Method (`0xD9 0x02`, level `0x00`).
+    pub fn page_number_method(&self) -> Option<PageNumberMethod> {
+        if self.group != 0xD9 || self.subgroup != 0x02 {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        if non_del.len() >= 2 && non_del[0] == 0x00 {
+            PageNumberMethod::from_wpd_code(non_del[1])
+        } else {
+            None
+        }
+    }
+
+    /// Build a clean non-deletable Page Numbering Method (`0xD9 0x02`) function.
+    pub fn page_number_method_code(method: PageNumberMethod) -> Self {
+        Self {
+            group: 0xD9,
+            subgroup: 0x02,
+            body: vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()],
+        }
+    }
+
+    /// Decode Set New Page Number Value (`0xD8 0x02`, level `0x0001`).
+    pub fn new_page_number(&self) -> Option<u32> {
+        if self.group != 0xD8 || self.subgroup != 0x02 {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        if non_del.len() >= 4 && non_del[0] == 0x01 && non_del[1] == 0x00 {
+            let val = u16::from_le_bytes([non_del[2], non_del[3]]) as u32;
+            (val > 0).then_some(val)
+        } else {
+            None
+        }
+    }
+
+    /// Build a clean non-deletable Set New Page Number Value (`0xD8 0x02`) function.
+    pub fn new_page_number_code(val: u16) -> Self {
+        let [lo, hi] = val.max(1).to_le_bytes();
+        Self {
+            group: 0xD8,
+            subgroup: 0x02,
+            body: vec![0x00, 0x04, 0x00, 0x01, 0x00, lo, hi],
+        }
+    }
+
+    /// Decode Paper Size/Orientation (`0xD1 0x11`) returning `(width_wpu, height_wpu)`.
+    ///
+    /// Empirically verified on WP 6.0–8.1 corpus files: `non_del[3..5]` is page height
+    /// and `non_del[5..7]` is page width (`A4`: `9921 x 14031`; `A4 Landscape`: `14032 x 9922`;
+    /// `US Letter`: `10200 x 13200`).
+    pub fn paper_size_wpu(&self) -> Option<(i32, i32)> {
+        if self.group != 0xD1 || self.subgroup != 0x11 {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        if non_del.len() < 7 {
+            return None;
+        }
+        let height = u16::from_le_bytes([non_del[3], non_del[4]]) as i32;
+        let width = u16::from_le_bytes([non_del[5], non_del[6]]) as i32;
+        if width >= 1200 && height >= 1200 {
+            Some((width, height))
+        } else {
+            None
+        }
+    }
+
+    /// Decode an inline Display Number On token (`0xDA 0x04` Page Number, `0xDA 0x14` Total Pages).
+    pub fn inline_number_on(&self) -> Option<InlineNumberKind> {
+        if self.group != 0xDA {
+            return None;
+        }
+        match self.subgroup {
+            0x04 => Some(InlineNumberKind::PageNumber),
+            0x14 => Some(InlineNumberKind::TotalPages),
+            _ => None,
+        }
+    }
+
+    /// Decode an inline Display Number Off token (`0xDA 0x05` Page Number, `0xDA 0x15` Total Pages).
+    pub fn inline_number_off(&self) -> Option<InlineNumberKind> {
+        if self.group != 0xDA {
+            return None;
+        }
+        match self.subgroup {
+            0x05 => Some(InlineNumberKind::PageNumber),
+            0x15 => Some(InlineNumberKind::TotalPages),
+            _ => None,
+        }
+    }
+
+    /// Build an inline Display Number On (`0xDA 0x04` / `0x14`, 13 bytes matching WP 8.1) function.
+    pub fn inline_number_on_code(kind: InlineNumberKind) -> Self {
+        Self {
+            group: 0xDA,
+            subgroup: kind.on_subgroup(),
+            body: vec![0x03, 0x01, 0x00, 0x00, 0x00, 0x00],
+        }
+    }
+
+    /// Build an inline Display Number Off (`0xDA 0x05` / `0x15`, 10 bytes matching WP 8.1) function.
+    pub fn inline_number_off_code(kind: InlineNumberKind) -> Self {
+        Self {
+            group: 0xDA,
+            subgroup: kind.off_subgroup(),
+            body: vec![0x03, 0x00, 0x00],
+        }
     }
 
     /// Build a clean non-deletable Justification (`0xD3 0x05`) variable function (`0=Left..4=All`).
@@ -286,7 +569,7 @@ impl RawVariableFunction {
         None
     }
 
-    /// Human-readable Reveal Codes label for `0xD3 0x05` justification or `0xD3 0x01` line spacing.
+    /// Human-readable Reveal Codes label for formatting and pagination variable functions.
     pub fn formatting_reveal_label(&self) -> Option<String> {
         if let Some(code) = self.justification_code() {
             let name = match code {
@@ -308,7 +591,348 @@ impl RawVariableFunction {
                 hundredths % 100
             ));
         }
+        if let Some((kind, occ, _pid)) = self.header_footer_def() {
+            return if occ == HeaderFooterOccurrence::Discontinue {
+                Some(format!("{}:Off", kind.reveal_name()))
+            } else {
+                Some(kind.reveal_name().to_string())
+            };
+        }
+        if let Some(wpu) = self.header_distance_wpu() {
+            return Some(format!("Hdr Dist:{}", Wpu(wpu)));
+        }
+        if let Some(wpu) = self.footer_distance_wpu() {
+            return Some(format!("Ftr Dist:{}", Wpu(wpu)));
+        }
+        if self.suppress_mask().is_some() {
+            return Some("Suppress".to_string());
+        }
+        if let Some((pos, _, _)) = self.page_number_position() {
+            return Some(format!("Pg Num Pos:{}", pos.reveal_name()));
+        }
+        if self.page_number_format_pid().is_some() {
+            return Some("Pg Num Fmt".to_string());
+        }
+        if let Some(val) = self.new_page_number() {
+            return Some(format!("Pg Num Set:{val}"));
+        }
+        if let Some(method) = self.page_number_method() {
+            return Some(format!("Pg Num Meth:{}", method.reveal_name()));
+        }
+        if let Some(kind) = self.inline_number_on() {
+            return Some(kind.reveal_name().to_string());
+        }
         None
+    }
+}
+
+/// Suppress Page Characteristics bitmask constants (`0xD1 0x02`), verified empirically against WP 8.1.
+pub const SUPPRESS_PAGE_NUMBER: u8 = 0x01;
+pub const SUPPRESS_PRINT_BOTTOM_CENTER: u8 = 0x02;
+pub const SUPPRESS_HEADER_A: u8 = 0x04;
+pub const SUPPRESS_HEADER_B: u8 = 0x08;
+pub const SUPPRESS_FOOTER_A: u8 = 0x10;
+pub const SUPPRESS_FOOTER_B: u8 = 0x20;
+pub const SUPPRESS_WATERMARK_A: u8 = 0x40;
+pub const SUPPRESS_WATERMARK_B: u8 = 0x80;
+
+/// WordPerfect Header/Footer slot (`0xD6 0x00..=0x03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum HeaderFooterKind {
+    HeaderA,
+    HeaderB,
+    FooterA,
+    FooterB,
+}
+
+impl HeaderFooterKind {
+    pub fn from_wpd_subgroup(sub: u8) -> Option<Self> {
+        match sub {
+            0x00 => Some(Self::HeaderA),
+            0x01 => Some(Self::HeaderB),
+            0x02 => Some(Self::FooterA),
+            0x03 => Some(Self::FooterB),
+            _ => None,
+        }
+    }
+
+    pub fn to_wpd_subgroup(self) -> u8 {
+        match self {
+            Self::HeaderA => 0x00,
+            Self::HeaderB => 0x01,
+            Self::FooterA => 0x02,
+            Self::FooterB => 0x03,
+        }
+    }
+
+    pub fn is_header(self) -> bool {
+        matches!(self, Self::HeaderA | Self::HeaderB)
+    }
+
+    pub fn reveal_name(self) -> &'static str {
+        match self {
+            Self::HeaderA => "Header A",
+            Self::HeaderB => "Header B",
+            Self::FooterA => "Footer A",
+            Self::FooterB => "Footer B",
+        }
+    }
+
+    pub fn suppress_bit(self) -> u8 {
+        match self {
+            Self::HeaderA => SUPPRESS_HEADER_A,
+            Self::HeaderB => SUPPRESS_HEADER_B,
+            Self::FooterA => SUPPRESS_FOOTER_A,
+            Self::FooterB => SUPPRESS_FOOTER_B,
+        }
+    }
+}
+
+/// Page occurrence mode for Header/Footer (`0xD6` `non_del[0]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HeaderFooterOccurrence {
+    Discontinue,
+    Odd,
+    Even,
+    Every,
+}
+
+impl HeaderFooterOccurrence {
+    pub fn from_wpd_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Discontinue),
+            1 => Some(Self::Odd),
+            2 => Some(Self::Even),
+            3 => Some(Self::Every),
+            _ => None,
+        }
+    }
+
+    pub fn to_wpd_code(self) -> u8 {
+        match self {
+            Self::Discontinue => 0,
+            Self::Odd => 1,
+            Self::Even => 2,
+            Self::Every => 3,
+        }
+    }
+
+    pub fn matches_page(self, displayed_page_num: u32) -> bool {
+        match self {
+            Self::Discontinue => false,
+            Self::Odd => displayed_page_num % 2 == 1,
+            Self::Even => displayed_page_num % 2 == 0,
+            Self::Every => true,
+        }
+    }
+}
+
+/// Page number placement (`0xD1 0x03` `non_del[7]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PageNumberPosition {
+    #[default]
+    None,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    AlternatingTop,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+    AlternatingBottom,
+}
+
+impl PageNumberPosition {
+    pub fn from_wpd_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::None),
+            1 => Some(Self::TopLeft),
+            2 => Some(Self::TopCenter),
+            3 => Some(Self::TopRight),
+            4 => Some(Self::AlternatingTop),
+            5 => Some(Self::BottomLeft),
+            6 => Some(Self::BottomCenter),
+            7 => Some(Self::BottomRight),
+            8 => Some(Self::AlternatingBottom),
+            _ => None,
+        }
+    }
+
+    pub fn to_wpd_code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::TopLeft => 1,
+            Self::TopCenter => 2,
+            Self::TopRight => 3,
+            Self::AlternatingTop => 4,
+            Self::BottomLeft => 5,
+            Self::BottomCenter => 6,
+            Self::BottomRight => 7,
+            Self::AlternatingBottom => 8,
+        }
+    }
+
+    pub fn is_top(self) -> bool {
+        matches!(
+            self,
+            Self::TopLeft | Self::TopCenter | Self::TopRight | Self::AlternatingTop
+        )
+    }
+
+    pub fn is_bottom(self) -> bool {
+        matches!(
+            self,
+            Self::BottomLeft | Self::BottomCenter | Self::BottomRight | Self::AlternatingBottom
+        )
+    }
+
+    pub fn reveal_name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::TopLeft => "Top Left",
+            Self::TopCenter => "Top Center",
+            Self::TopRight => "Top Right",
+            Self::AlternatingTop => "Alt Top",
+            Self::BottomLeft => "Bottom Left",
+            Self::BottomCenter => "Bottom Center",
+            Self::BottomRight => "Bottom Right",
+            Self::AlternatingBottom => "Alt Bottom",
+        }
+    }
+}
+
+/// Page numbering display style (`0xD9 0x02` `non_del[1]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PageNumberMethod {
+    #[default]
+    Arabic,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+}
+
+impl PageNumberMethod {
+    pub fn from_wpd_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Arabic),
+            1 => Some(Self::LowerAlpha),
+            2 => Some(Self::UpperAlpha),
+            3 => Some(Self::LowerRoman),
+            4 => Some(Self::UpperRoman),
+            _ => None,
+        }
+    }
+
+    pub fn to_wpd_code(self) -> u8 {
+        match self {
+            Self::Arabic => 0,
+            Self::LowerAlpha => 1,
+            Self::UpperAlpha => 2,
+            Self::LowerRoman => 3,
+            Self::UpperRoman => 4,
+        }
+    }
+
+    pub fn reveal_name(self) -> &'static str {
+        match self {
+            Self::Arabic => "1,2,3",
+            Self::LowerAlpha => "a,b,c",
+            Self::UpperAlpha => "A,B,C",
+            Self::LowerRoman => "i,ii,iii",
+            Self::UpperRoman => "I,II,III",
+        }
+    }
+
+    /// Format a 1-based page number using pure integer math (no floats).
+    pub fn format_number(self, n: u32) -> String {
+        match self {
+            Self::Arabic => n.to_string(),
+            Self::LowerAlpha => format_alpha(n, false),
+            Self::UpperAlpha => format_alpha(n, true),
+            Self::LowerRoman => format_roman(n, false),
+            Self::UpperRoman => format_roman(n, true),
+        }
+    }
+}
+
+fn format_alpha(n: u32, upper: bool) -> String {
+    if n == 0 {
+        return "0".to_string();
+    }
+    let mut rem = n;
+    let mut bytes = Vec::new();
+    while rem > 0 {
+        rem -= 1;
+        let ch = ((rem % 26) as u8) + if upper { b'A' } else { b'a' };
+        bytes.push(ch);
+        rem /= 26;
+    }
+    bytes.reverse();
+    String::from_utf8(bytes).unwrap_or_else(|_| n.to_string())
+}
+
+fn format_roman(n: u32, upper: bool) -> String {
+    if n == 0 || n >= 4000 {
+        return n.to_string();
+    }
+    const TABLE: [(u32, &str); 13] = [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let mut rem = n;
+    let mut out = String::new();
+    for (val, sym) in TABLE {
+        while rem >= val {
+            if upper {
+                out.push_str(&sym.to_ascii_uppercase());
+            } else {
+                out.push_str(sym);
+            }
+            rem -= val;
+        }
+    }
+    out
+}
+
+/// Inline display number reference pair (`0xDA 0x04/0x05` Page Number, `0xDA 0x14/0x15` Total Pages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InlineNumberKind {
+    PageNumber,
+    TotalPages,
+}
+
+impl InlineNumberKind {
+    pub fn on_subgroup(self) -> u8 {
+        match self {
+            Self::PageNumber => 0x04,
+            Self::TotalPages => 0x14,
+        }
+    }
+
+    pub fn off_subgroup(self) -> u8 {
+        match self {
+            Self::PageNumber => 0x05,
+            Self::TotalPages => 0x15,
+        }
+    }
+
+    pub fn reveal_name(self) -> &'static str {
+        match self {
+            Self::PageNumber => "Pg Num",
+            Self::TotalPages => "Total Pgs",
+        }
     }
 }
 
@@ -535,12 +1159,16 @@ impl fmt::Display for Token {
                     } else {
                         write!(f, "[Open Style]")
                     }
-                } else if v.is_open_style_off() {
+                } else if v.is_open_style_off() || v.inline_number_off().is_some() {
                     Ok(())
                 } else if v.is_hard_page() {
                     write!(f, "[HPg]")
+                } else if v.is_hard_eol_soft_page() {
+                    write!(f, "[HRt-SPg]")
                 } else if v.is_hard_eol() {
                     write!(f, "[HRt]")
+                } else if v.is_soft_eol_soft_page() {
+                    write!(f, "[SRt-SPg]")
                 } else if v.is_soft_eol() {
                     write!(f, "[SRt]")
                 } else if v.is_hard_left_indent() {

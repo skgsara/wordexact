@@ -12,8 +12,8 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use wp_core::layout::FontStyle;
 use wp_core::{
-    export_pdf, export_postscript, parse_header, sha256_hex, Attribute, Document, WpdHeader, Wpu,
-    WPU_PER_INCH,
+    export_pdf_document, export_postscript_document, parse_header, sha256_hex, Attribute,
+    Document, WpdHeader, Wpu, WPU_PER_INCH,
 };
 use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
 
@@ -105,6 +105,9 @@ enum Subcommands {
         page_origin_x: Option<i32>,
         #[arg(long)]
         page_origin_y: Option<i32>,
+        /// Optional 1-based page number to align at top (PageDirect) or display (FitPage).
+        #[arg(long)]
+        page: Option<usize>,
         #[arg(long)]
         no_kerning: bool,
     },
@@ -371,7 +374,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let page = renderer.layout(&doc, !no_kerning);
+            let doc_layout = renderer.layout_document(&doc, !no_kerning);
+            let page = doc_layout.first_page();
             let init_style = FontStyle {
                 family: page.initial_font_family.clone(),
                 bold: false,
@@ -379,21 +383,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 size_50pt: page.initial_size_50pt,
             };
             let resolved_font = renderer.catalog().resolved_font_name(&init_style);
-            let lines_json: Vec<serde_json::Value> = page
-                .lines
+            let serialize_line = |line: &wp_core::LayoutLine| {
+                serde_json::json!({
+                    "line_index": line.line_index,
+                    "text": line.text(),
+                    "x_start_wpu": line.x_start_wpu,
+                    "y_top_wpu": line.y_top_wpu,
+                    "baseline_y_wpu": line.baseline_y_wpu,
+                    "line_height_wpu": line.line_height_wpu,
+                    "width_wpu": line.width_wpu,
+                    "y_top_px": Wpu(line.y_top_wpu).to_pixels(dpi),
+                    "baseline_y_px": Wpu(line.baseline_y_wpu).to_pixels(dpi),
+                    "justification": line.justification,
+                    "ended_by": line.ended_by,
+                })
+            };
+            let lines_json: Vec<serde_json::Value> =
+                page.lines.iter().map(serialize_line).collect();
+            let pages_json: Vec<serde_json::Value> = doc_layout
+                .pages
                 .iter()
-                .map(|line| {
+                .map(|pg| {
                     serde_json::json!({
-                        "line_index": line.line_index,
-                        "text": line.text(),
-                        "x_start_wpu": line.x_start_wpu,
-                        "y_top_wpu": line.y_top_wpu,
-                        "baseline_y_wpu": line.baseline_y_wpu,
-                        "line_height_wpu": line.line_height_wpu,
-                        "width_wpu": line.width_wpu,
-                        "y_top_px": Wpu(line.y_top_wpu).to_pixels(dpi),
-                        "baseline_y_px": Wpu(line.baseline_y_wpu).to_pixels(dpi),
-                        "ended_by": line.ended_by,
+                        "page_index": pg.page_index,
+                        "displayed_page_number": pg.displayed_page_number,
+                        "page_width_wpu": pg.page_width_wpu,
+                        "page_height_wpu": pg.page_height_wpu,
+                        "margin_left_wpu": pg.margin_left_wpu,
+                        "margin_right_wpu": pg.margin_right_wpu,
+                        "margin_top_wpu": pg.margin_top_wpu,
+                        "margin_bottom_wpu": pg.margin_bottom_wpu,
+                        "body_top_wpu": pg.body_top_wpu,
+                        "body_bottom_wpu": pg.body_bottom_wpu,
+                        "header_separator_y_wpu": pg.header_separator_y_wpu,
+                        "footer_separator_y_wpu": pg.footer_separator_y_wpu,
+                        "header_lines": pg.header_lines.iter().map(serialize_line).collect::<Vec<_>>(),
+                        "footer_lines": pg.footer_lines.iter().map(serialize_line).collect::<Vec<_>>(),
+                        "page_number_line": pg.page_number_line.as_ref().map(serialize_line),
+                        "line_count": pg.lines.len(),
+                        "lines": pg.lines.iter().map(serialize_line).collect::<Vec<_>>(),
                     })
                 })
                 .collect();
@@ -410,6 +438,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "margin_right_wpu": page.margin_right_wpu,
                 "margin_top_wpu": page.margin_top_wpu,
                 "margin_bottom_wpu": page.margin_bottom_wpu,
+                "page_count": doc_layout.page_count(),
+                "pages": pages_json,
                 "line_count": page.lines.len(),
                 "lines": lines_json,
             });
@@ -432,6 +462,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             scroll_y,
             page_origin_x,
             page_origin_y,
+            page,
             no_kerning,
         } => {
             let mut doc = match wpd {
@@ -462,6 +493,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scroll_y_px: scroll_y,
                 page_origin_x_px: page_origin_x,
                 page_origin_y_px: page_origin_y,
+                page_index: page.map(|p| p.saturating_sub(1)),
                 enable_kerning: !no_kerning,
                 selection: None,
             };
@@ -491,8 +523,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let layout = renderer.layout(&doc, !no_kerning);
-            let ps_bytes = export_postscript(&layout);
+            let doc_layout = renderer.layout_document(&doc, !no_kerning);
+            let ps_bytes = export_postscript_document(&doc_layout);
             write_file_with_parent(&out, &ps_bytes)?;
             let summary = serde_json::json!({
                 "ok": true,
@@ -500,7 +532,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "out": out,
                 "bytes": ps_bytes.len(),
                 "sha256": sha256_hex(&ps_bytes),
-                "pages": 1,
+                "pages": doc_layout.page_count(),
             });
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
@@ -513,8 +545,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let layout = renderer.layout(&doc, !no_kerning);
-            let pdf_bytes = export_pdf(&layout);
+            let doc_layout = renderer.layout_document(&doc, !no_kerning);
+            let pdf_bytes = export_pdf_document(&doc_layout);
             write_file_with_parent(&out, &pdf_bytes)?;
             let summary = serde_json::json!({
                 "ok": true,
@@ -522,7 +554,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "out": out,
                 "bytes": pdf_bytes.len(),
                 "sha256": sha256_hex(&pdf_bytes),
-                "pages": 1,
+                "pages": doc_layout.page_count(),
             });
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
@@ -756,6 +788,7 @@ mod tests {
                 show_cursor: Some(false),
                 page_origin_x: None,
                 page_origin_y: None,
+                page: None,
                 reveal_codes_ratio: None,
             })
             .unwrap();
@@ -769,6 +802,117 @@ mod tests {
         assert_eq!(state["ok"], true);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn json_phase5_multipage_commands_and_diff_canonicalization_work() {
+        let mut s = test_session();
+        s.execute(serde_json::from_str(r#"{"cmd":"insert_header_footer","kind":"header_a","occurrence":"every","text":"H [Pg #]/[Total Pgs]"}"#).unwrap()).unwrap();
+        s.execute(serde_json::from_str(r#"{"cmd":"insert_header_distance","inches":0.25}"#).unwrap()).unwrap();
+        s.execute(serde_json::from_str(r#"{"cmd":"insert_footer_distance","inches":0.20}"#).unwrap()).unwrap();
+        s.execute(serde_json::from_str(r#"{"cmd":"insert_page_number_method","method":"lower_roman"}"#).unwrap()).unwrap();
+        s.execute(serde_json::from_str(r#"{"cmd":"insert_new_page_number","value":5}"#).unwrap()).unwrap();
+        s.execute(serde_json::from_str(r#"{"cmd":"insert_page_number_format","format":"P-[Pg #]"}"#).unwrap()).unwrap();
+        s.execute(serde_json::from_str(r#"{"cmd":"insert_page_number_position","position":"alternating_top"}"#).unwrap()).unwrap();
+        s.execute(serde_json::from_str(r#"{"cmd":"insert_suppress","mask":1}"#).unwrap()).unwrap();
+        s.execute(Command::InsertText {
+            text: "First page".to_string(),
+        })
+        .unwrap();
+        s.execute(Command::InsertHardPage).unwrap();
+        s.execute(serde_json::from_str(r#"{"cmd":"discontinue_header_footer","kind":"header_a"}"#).unwrap()).unwrap();
+        s.execute(Command::InsertText {
+            text: "Second page".to_string(),
+        })
+        .unwrap();
+
+        let layout = s.execute(Command::DumpLayout).unwrap();
+        assert_eq!(layout["page_count"], 2);
+        assert_eq!(layout["pages"][0]["displayed_page_number"], 5);
+        assert_eq!(layout["pages"][1]["displayed_page_number"], 6);
+        assert!(layout["pages"][1]["header_lines"].as_array().unwrap().is_empty());
+        assert_eq!(
+            layout["pages"][1]["page_number_line"]["text"],
+            "P-vi"
+        );
+
+        let st = s.execute(Command::GetState).unwrap();
+        assert_eq!(st["page_count"], 2);
+        assert_eq!(st["current_page"], 6);
+
+        let tmp = std::env::temp_dir().join("wp_cli_phase5_exports");
+        let ps_resp = s
+            .execute(Command::ExportPs {
+                out: tmp.join("p5.ps"),
+            })
+            .unwrap();
+        let pdf_resp = s
+            .execute(Command::ExportPdf {
+                out: tmp.join("p5.pdf"),
+            })
+            .unwrap();
+        let png_resp = s
+            .execute(Command::RenderPng {
+                out: tmp.join("p5_p2.png"),
+                reveal_codes: Some(false),
+                width: Some(300),
+                height: Some(200),
+                dpi: None,
+                show_cursor: Some(false),
+                page_origin_x: None,
+                page_origin_y: None,
+                page: Some(2),
+                reveal_codes_ratio: None,
+            })
+            .unwrap();
+        assert_eq!(ps_resp["pages"], 2);
+        assert_eq!(pdf_resp["pages"], 2);
+        assert_eq!(png_resp["ok"], true);
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Verify diff.rs strips deletable trailing bytes on D1:02, D1:1A, D1:1B, D8:02, D9:02.
+        let with_del = vec![
+            Token::RawVariable(RawVariableFunction {
+                group: 0xD1,
+                subgroup: 0x02,
+                body: vec![0x00, 0x01, 0x00, 0x05, 0x00, 0x0a],
+            }),
+            Token::RawVariable(RawVariableFunction {
+                group: 0xD1,
+                subgroup: 0x1A,
+                body: vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
+            }),
+            Token::RawVariable(RawVariableFunction {
+                group: 0xD1,
+                subgroup: 0x1B,
+                body: vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
+            }),
+            Token::RawVariable(RawVariableFunction {
+                group: 0xD8,
+                subgroup: 0x02,
+                body: vec![0x00, 0x04, 0x00, 0x01, 0x00, 0x05, 0x00, 0xaa],
+            }),
+            Token::RawVariable(RawVariableFunction {
+                group: 0xD9,
+                subgroup: 0x02,
+                body: vec![0x00, 0x02, 0x00, 0x00, 0x03, 0xbb],
+            }),
+        ];
+        let (canon, counts) = diff::canonicalize_tokens(&with_del);
+        assert_eq!(counts.d1_02_deletable_stripped, 1);
+        assert_eq!(counts.d1_1a_1b_deletable_stripped, 2);
+        assert_eq!(counts.d8_02_deletable_stripped, 1);
+        assert_eq!(counts.d9_02_deletable_stripped, 1);
+        let expected = vec![
+            Token::RawVariable(RawVariableFunction::suppress(0x05)),
+            Token::RawVariable(RawVariableFunction::header_distance(Wpu(300))),
+            Token::RawVariable(RawVariableFunction::footer_distance(Wpu(300))),
+            Token::RawVariable(RawVariableFunction::new_page_number_code(5)),
+            Token::RawVariable(RawVariableFunction::page_number_method_code(
+                wp_core::PageNumberMethod::LowerRoman,
+            )),
+        ];
+        assert_eq!(canon, expected);
     }
 
     #[test]

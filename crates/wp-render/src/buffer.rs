@@ -57,6 +57,20 @@ impl PixelBuffer {
         self.data[idx..idx + 4].copy_from_slice(&rgba);
     }
 
+    /// Return the RGBA pixel at `(x, y)`, or `[0, 0, 0, 0]` if out of bounds.
+    pub fn get_pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        if x >= self.width || y >= self.height {
+            return [0, 0, 0, 0];
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        [
+            self.data[idx],
+            self.data[idx + 1],
+            self.data[idx + 2],
+            self.data[idx + 3],
+        ]
+    }
+
     /// Blend `rgba` onto `(x, y)` using `coverage` (`0..=255`).
     pub fn blend_pixel(&mut self, x: i32, y: i32, rgba: [u8; 4], coverage: u8) {
         if coverage == 0 || x < 0 || y < 0 {

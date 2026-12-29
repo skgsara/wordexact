@@ -18,16 +18,23 @@ pub use afm::{
     WP81_AUTO_LEADING_WPU,
 };
 pub use codes::{
-    unicode_to_wp_extended_char, wp_extended_char_to_unicode, Attribute, RawVariableFunction,
-    Token, WP_INTL_SHORTHANDS,
+    unicode_to_wp_extended_char, wp_extended_char_to_unicode, Attribute, HeaderFooterKind,
+    HeaderFooterOccurrence, InlineNumberKind, PageNumberMethod, PageNumberPosition,
+    RawVariableFunction, Token, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B, SUPPRESS_HEADER_A,
+    SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER, SUPPRESS_WATERMARK_A,
+    SUPPRESS_WATERMARK_B, WP_INTL_SHORTHANDS,
 };
 pub use document::{Document, PageGeometry};
-pub use export::{base14_font_name, char_to_winansi, export_pdf, export_postscript, fmt_centipt};
+pub use export::{
+    base14_font_name, char_to_winansi, export_pdf, export_pdf_document, export_postscript,
+    export_postscript_document, fmt_centipt,
+};
 pub use hash::sha256_hex;
 pub use layout::{
-    layout_document, AfmMetricsProvider, FallbackMetrics, FontLineMetrics, FontMetricsProvider,
-    FontStyle, Justification, LayoutCursor, LayoutLine, LayoutOptions, LineBreakKind, PageLayout,
-    PositionedGlyph, SelectionRectWpu, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
+    layout_document, layout_document_pages, AfmMetricsProvider, DocumentCursor, DocumentLayout,
+    FallbackMetrics, FontLineMetrics, FontMetricsProvider, FontStyle, Justification, LayoutCursor,
+    LayoutLine, LayoutOptions, LineBreakKind, PageLayout, PositionedGlyph, SelectionRectWpu,
+    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT, DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
     DEFAULT_TAB_INTERVAL_WPU,
 };
 pub use units::{
@@ -38,9 +45,9 @@ pub use wpd::{
     write_header, write_wpd, PrefixPacket, WpdError, WpdFile, WpdHeader, WpdPrefix,
     OLE_COMPOUND_MAGIC, PACKET_DESIRED_FONT, PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS,
     PACKET_EXTENDED_DOC_SUMMARY, PACKET_FORMATTER_UNDO_STATE, PACKET_INITIAL_FONT,
-    PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION, PACKET_STYLE_DATA,
-    WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET, WPD_HEADER_LEN, WPD_INDEX_ENTRY_LEN,
-    WPD_MAGIC,
+    PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION,
+    PACKET_STYLE_DATA, PACKET_SUBDOCUMENT, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET,
+    WPD_HEADER_LEN, WPD_INDEX_ENTRY_LEN, WPD_MAGIC,
 };
 
 #[cfg(test)]
@@ -721,5 +728,314 @@ EndFontMetrics
         d_close.insert_str("A");
         let lc = layout_document(&d_close, &provider, &LayoutOptions::default());
         assert_eq!(lc.lines[0].glyphs.last().unwrap().x_wpu, 3000);
+    }
+
+    #[test]
+    fn multipage_pagination_capacities_hoisting_and_hard_page() {
+        // Plain US Letter 1" margins at 12pt (224 WPU/line): 48 lines on Page 1.
+        let mut d48 = Document::new();
+        for i in 1..=52 {
+            d48.insert_str(&format!("Line {i:02}"));
+            if i < 52 {
+                d48.insert_char('\n');
+            }
+        }
+        let dl48 = layout_document_pages(&d48, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl48.page_count(), 2);
+        assert_eq!(dl48.pages[0].lines.len(), 48);
+        assert_eq!(dl48.pages[1].lines.len(), 4);
+        assert_eq!(dl48.pages[0].lines[47].text(), "Line 48");
+        assert_eq!(dl48.pages[1].lines[0].text(), "Line 49");
+        assert_eq!(dl48.pages[1].lines[0].y_top_wpu, 1200);
+
+        // Mid-page MarginTop(2.0") + MarginBottom(2.0") hoists onto Page 1 -> 37 lines.
+        let mut d37 = Document::new();
+        for i in 1..=45 {
+            d37.insert_str(&format!("M{i:02}\n"));
+            if i == 4 {
+                d37.insert_token(Token::MarginTop(Wpu(2400)));
+                d37.insert_token(Token::MarginBottom(Wpu(2400)));
+            }
+        }
+        d37.insert_str("M46");
+        let dl37 = layout_document_pages(&d37, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl37.page_count(), 2);
+        assert_eq!(dl37.pages[0].margin_top_wpu, 2400);
+        assert_eq!(dl37.pages[0].margin_bottom_wpu, 2400);
+        assert_eq!(dl37.pages[0].body_top_wpu, 2400);
+        assert_eq!(dl37.pages[0].lines[0].y_top_wpu, 2400);
+        assert_eq!(dl37.pages[0].lines.len(), 37);
+        assert_eq!(dl37.pages[0].lines[36].text(), "M37");
+        assert_eq!(dl37.pages[1].lines[0].text(), "M38");
+
+        // Mid-page MarginTop placed after line 39 gets pushed past shrunk Page 1 -> reverted to Page 2.
+        let mut d_rev = Document::new();
+        for i in 1..=50 {
+            d_rev.insert_str(&format!("R{i:02}"));
+            if i < 50 {
+                d_rev.insert_char('\n');
+            }
+            if i == 39 {
+                d_rev.insert_token(Token::MarginTop(Wpu(3600))); // 3" top -> only 37 lines fit
+            }
+        }
+        let dl_rev = layout_document_pages(&d_rev, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl_rev.page_count(), 2);
+        assert_eq!(dl_rev.pages[0].margin_top_wpu, 1200);
+        assert_eq!(dl_rev.pages[0].lines.len(), 48);
+        assert_eq!(dl_rev.pages[1].margin_top_wpu, 3600);
+
+        // HardPage at EOF still creates a blank Page 2 so cursor can live on Page 2.
+        let mut d_hpg = Document::new();
+        d_hpg.insert_str("Only page 1");
+        d_hpg.insert_token(Token::HardPage);
+        let dl_hpg = layout_document_pages(&d_hpg, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl_hpg.page_count(), 2);
+        assert_eq!(dl_hpg.pages[0].lines[0].ended_by, LineBreakKind::HardPage);
+        assert_eq!(dl_hpg.pages[1].lines.len(), 1);
+        assert_eq!(dl_hpg.pages[1].lines[0].text(), "");
+        assert_eq!(dl_hpg.cursor.unwrap().page_index, 1);
+
+        // Cross-page vertical navigation.
+        let (down_tok, pref_x) = dl48
+            .move_cursor_vertical(dl48.pages[0].lines[47].start_token, 1, None, 0)
+            .expect("should step from page 1 line 48 to page 2 line 1");
+        assert_eq!(dl48.page_and_line_for_cursor(down_tok), (1, 0));
+        let (up_tok, _) = dl48
+            .move_cursor_vertical(down_tok, -1, Some(pref_x), 0)
+            .expect("should step back to page 1 line 48");
+        assert_eq!(dl48.page_and_line_for_cursor(up_tok), (0, 47));
+    }
+
+    #[test]
+    fn headers_footers_inline_numbers_and_subdocument_roundtrip() {
+        let mut doc = Document::new();
+        let mut hdr_tokens: Vec<Token> = "Header A - Page ".chars().map(Token::Char).collect();
+        hdr_tokens.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
+            InlineNumberKind::PageNumber,
+        )));
+        hdr_tokens.push(Token::Char('1')); // stale cached text
+        hdr_tokens.push(Token::RawVariable(RawVariableFunction::inline_number_off_code(
+            InlineNumberKind::PageNumber,
+        )));
+        hdr_tokens.extend(" of ".chars().map(Token::Char));
+        hdr_tokens.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
+            InlineNumberKind::TotalPages,
+        )));
+        hdr_tokens.push(Token::Char('1')); // stale cached text
+        hdr_tokens.push(Token::RawVariable(RawVariableFunction::inline_number_off_code(
+            InlineNumberKind::TotalPages,
+        )));
+
+        let ftr_tokens: Vec<Token> = "Footer A".chars().map(Token::Char).collect();
+        let hdr_pid = doc.insert_header_footer(
+            HeaderFooterKind::HeaderA,
+            HeaderFooterOccurrence::Every,
+            &hdr_tokens,
+        );
+        doc.insert_header_footer(
+            HeaderFooterKind::FooterA,
+            HeaderFooterOccurrence::Every,
+            &ftr_tokens,
+        );
+
+        for i in 1..=52 {
+            doc.insert_str(&format!("B{i:02}\n"));
+        }
+        doc.insert_token(Token::HardPage);
+        doc.discontinue_header_footer(HeaderFooterKind::HeaderA);
+        doc.insert_str("Page 3 body");
+
+        // Round-trip through .wpd bytes and verify subdocument 0x08 packet survives intact.
+        let bytes = doc.to_wpd_bytes();
+        let loaded = Document::from_wpd_bytes(&bytes).expect("round-trip load");
+        assert!(loaded.subdocument_tokens(hdr_pid).is_some());
+
+        let dl = layout_document_pages(&loaded, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl.page_count(), 3);
+        // Header A (224+200=424) + Footer A (224+200=424) leaves 44 body lines on Page 1.
+        assert_eq!(dl.pages[0].body_top_wpu, 1624);
+        assert_eq!(dl.pages[0].body_bottom_wpu, 11576);
+        assert_eq!(dl.pages[0].header_separator_y_wpu, Some(1624));
+        assert_eq!(dl.pages[0].footer_separator_y_wpu, Some(11576));
+        assert_eq!(dl.pages[0].lines.len(), 44);
+        assert_eq!(dl.pages[0].header_lines[0].text(), "Header A - Page 1 of 3");
+        assert_eq!(dl.pages[0].footer_lines[0].text(), "Footer A");
+        assert_eq!(dl.pages[1].header_lines[0].text(), "Header A - Page 2 of 3");
+        assert_eq!(dl.pages[1].footer_lines[0].text(), "Footer A");
+        // Discontinued Header A absent on Page 3, Footer A still active.
+        assert!(dl.pages[2].header_lines.is_empty());
+        assert_eq!(dl.pages[2].footer_lines[0].text(), "Footer A");
+
+        // Unclosed inline number tag does not crash or hang.
+        let mut d_unclosed = Document::new();
+        d_unclosed.insert_header_footer(
+            HeaderFooterKind::HeaderB,
+            HeaderFooterOccurrence::Odd,
+            &[
+                Token::Char('X'),
+                Token::RawVariable(RawVariableFunction::inline_number_on_code(
+                    InlineNumberKind::PageNumber,
+                )),
+                Token::Char('9'),
+                Token::HardReturn,
+                Token::Char('Y'),
+            ],
+        );
+        d_unclosed.insert_str("hi");
+        let dlu = layout_document_pages(&d_unclosed, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dlu.pages[0].header_lines[0].text(), "X1");
+        assert_eq!(dlu.pages[0].header_lines[1].text(), "Y");
+    }
+
+    #[test]
+    fn page_numbering_methods_formats_suppress_and_paper_size() {
+        // Number formatting methods.
+        assert_eq!(PageNumberMethod::Arabic.format_number(12), "12");
+        assert_eq!(PageNumberMethod::LowerAlpha.format_number(1), "a");
+        assert_eq!(PageNumberMethod::LowerAlpha.format_number(27), "aa");
+        assert_eq!(PageNumberMethod::UpperAlpha.format_number(28), "ab".to_uppercase());
+        assert_eq!(PageNumberMethod::LowerRoman.format_number(5), "v");
+        assert_eq!(PageNumberMethod::LowerRoman.format_number(14), "xiv");
+        assert_eq!(PageNumberMethod::UpperRoman.format_number(1999), "MCMXCIX");
+
+        // Bottom center page number -> 46 body lines.
+        let mut d_bc = Document::new();
+        d_bc.insert_page_number_position(PageNumberPosition::BottomCenter);
+        for i in 1..=50 {
+            d_bc.insert_str(&format!("P{i:02}"));
+            if i < 50 {
+                d_bc.insert_char('\n');
+            }
+        }
+        let dl_bc = layout_document_pages(&d_bc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl_bc.pages[0].lines.len(), 46);
+        assert_eq!(
+            dl_bc.pages[0].page_number_line.as_ref().unwrap().text(),
+            "1"
+        );
+        assert_eq!(
+            dl_bc.pages[0]
+                .page_number_line
+                .as_ref()
+                .unwrap()
+                .justification,
+            Justification::Center
+        );
+
+        // Alternating Top + LowerRoman + NewPageNumber(5) + Format("Page [Pg #]") + Suppress Pg 1.
+        let mut d_alt = Document::new();
+        d_alt.insert_page_number_method(PageNumberMethod::LowerRoman);
+        d_alt.insert_new_page_number(5);
+        d_alt.insert_page_number_format("Page [Pg #]");
+        d_alt.insert_page_number_position(PageNumberPosition::AlternatingTop);
+        d_alt.insert_suppress(SUPPRESS_PAGE_NUMBER);
+        d_alt.insert_str("First");
+        d_alt.insert_token(Token::HardPage);
+        d_alt.insert_str("Second");
+        d_alt.insert_token(Token::HardPage);
+        d_alt.insert_suppress(SUPPRESS_PRINT_BOTTOM_CENTER | SUPPRESS_PAGE_NUMBER);
+        d_alt.insert_str("Third");
+        let bytes = d_alt.to_wpd_bytes();
+        let loaded = Document::from_wpd_bytes(&bytes).expect("round-trip");
+        let dl_alt = layout_document_pages(&loaded, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl_alt.page_count(), 3);
+        // Pg 1 (displayed 5) suppressed -> no page number, full body_top=1200.
+        assert!(dl_alt.pages[0].page_number_line.is_none());
+        assert_eq!(dl_alt.pages[0].body_top_wpu, 1200);
+        // Pg 2 (displayed 6, even) -> Left-aligned "Page vi".
+        let pn2 = dl_alt.pages[1].page_number_line.as_ref().unwrap();
+        assert_eq!(pn2.text(), "Page vi");
+        assert_eq!(pn2.justification, Justification::Left);
+        // Pg 3 (displayed 7) has SUPPRESS_PRINT_BOTTOM_CENTER -> BottomCenter "Page vii".
+        let pn3 = dl_alt.pages[2].page_number_line.as_ref().unwrap();
+        assert_eq!(pn3.text(), "Page vii");
+        assert_eq!(pn3.justification, Justification::Center);
+        assert!(pn3.y_top_wpu > 11_000);
+
+        // 0xD1 0x11 A4 Portrait & Landscape decoding.
+        let mut nd = vec![0u8; 82];
+        nd[3..5].copy_from_slice(&14031u16.to_le_bytes()); // height
+        nd[5..7].copy_from_slice(&9921u16.to_le_bytes()); // width
+        let mut body = vec![0x00, nd.len() as u8, 0x00];
+        body.extend_from_slice(&nd);
+        let a4_raw = RawVariableFunction {
+            group: 0xD1,
+            subgroup: 0x11,
+            body,
+        };
+        assert_eq!(a4_raw.paper_size_wpu(), Some((9921, 14031)));
+
+        let mut d_a4 = Document::new();
+        d_a4.insert_token(Token::RawVariable(a4_raw));
+        d_a4.insert_str("A4 text");
+        let dla4 = layout_document_pages(&d_a4, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dla4.pages[0].page_width_wpu, 9921);
+        assert_eq!(dla4.pages[0].page_height_wpu, 14031);
+    }
+
+    #[test]
+    fn multipage_ps_and_pdf_export_valid_and_deterministic() {
+        let mut doc = Document::new();
+        let hdr: Vec<Token> = "RunHdr".chars().map(Token::Char).collect();
+        doc.insert_header_footer(
+            HeaderFooterKind::HeaderA,
+            HeaderFooterOccurrence::Every,
+            &hdr,
+        );
+        doc.insert_page_number_position(PageNumberPosition::BottomRight);
+        doc.insert_str("Page one");
+        doc.insert_token(Token::HardPage);
+        doc.insert_str("Page two");
+        doc.insert_token(Token::HardPage);
+        doc.insert_str("Page three");
+
+        let dl = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl.page_count(), 3);
+
+        let ps1 = export_postscript_document(&dl);
+        let ps2 = export_postscript_document(&dl);
+        assert_eq!(ps1, ps2);
+        let ps_text = String::from_utf8(ps1).unwrap();
+        assert!(ps_text.contains("%%Pages: 3\n"));
+        assert!(ps_text.contains("%%Page: 1 1\n"));
+        assert!(ps_text.contains("%%Page: 2 2\n"));
+        assert!(ps_text.contains("%%Page: 3 3\n"));
+
+        let pdf1 = export_pdf_document(&dl);
+        let pdf2 = export_pdf_document(&dl);
+        assert_eq!(pdf1, pdf2);
+        let pdf_text = String::from_utf8_lossy(&pdf1);
+        assert!(pdf_text.contains("/Kids [3 0 R 5 0 R 7 0 R] /Count 3"));
+
+        // Verify every PDF xref offset points directly to "<id> 0 obj\n".
+        let sx = pdf1
+            .windows(b"startxref\n".len())
+            .rposition(|w| w == b"startxref\n")
+            .unwrap();
+        let xref_off: usize = std::str::from_utf8(&pdf1[sx + 10..])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let xref_lines: Vec<&str> = std::str::from_utf8(&pdf1[xref_off..sx])
+            .unwrap()
+            .lines()
+            .collect();
+        let count: usize = xref_lines[1].split_whitespace().nth(1).unwrap().parse().unwrap();
+        for obj_id in 1..count {
+            let off: usize = xref_lines[2 + obj_id][..10].parse().unwrap();
+            let prefix = format!("{obj_id} 0 obj\n");
+            assert!(pdf1[off..].starts_with(prefix.as_bytes()));
+        }
+
+        // Single-page export_pdf/export_postscript match *_document for 1-page docs without chrome.
+        let mut d1 = Document::new();
+        d1.insert_str("Hello single page");
+        let dl1 = layout_document_pages(&d1, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(export_postscript(&dl1.pages[0]), export_postscript_document(&dl1));
+        assert_eq!(export_pdf(&dl1.pages[0]), export_pdf_document(&dl1));
     }
 }
