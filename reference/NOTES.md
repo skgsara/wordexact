@@ -106,3 +106,14 @@ python3 scripts/diff_phase2_visual.py \
 ```
 
 All captured screenshots, WP 8.1-saved `.wpd` files, rendered PNGs, and side-by-side / overlay diff PNGs are written strictly under gitignored `reference/phase2_diff/`. Pass `--reuse-capture` after local renderer/layout edits to re-score against cached captures. See `docs/re/04-font-metrics-layout.md` for font substitution rules, WPU formulas, Reveal Codes specs, and Gate results.
+
+## 6. Phase 3 Live Xvfb GUI Verification (Local Only)
+
+Reproduce the Phase 3 Motif FLTK shell verification (`fl_draw_image()` RGBA8 blit parity, native smoke mode, `Alt+F3` Reveal Codes toggle, bold typing, mouse drag selection, `[Select]` marker, and `Ctrl+S` save round-trip):
+
+```bash
+cargo build -p wp-gui -p wp-cli
+python3 scripts/test_phase3_gui_xvfb.py
+```
+
+All screenshots, scratch `.wpd` files, and diff images are written strictly under gitignored `reference/phase3_verify/`. See `docs/re/05-hybrid-gui-shell.md` for architecture notes, `Xvfb` results (`0` differing blit pixels), and Linux ↔ Windows CI parity hashes (macOS CI opt-in via `workflow_dispatch` `-f include_macos=true`).

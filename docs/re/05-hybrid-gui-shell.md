@@ -73,7 +73,7 @@ Visual inspection of `reference/phase3_verify/01_initial_reveal.png` and `05_sel
 
 ### Verified Linux ↔ Windows Bit-Exact Parity Results
 
-Verified on GitHub Actions runs [`52587444557`](https://github.com/skgsara/wordexact/actions/runs/52587444557) (`8a8bcee`) and [`52590571646`](https://github.com/skgsara/wordexact/actions/runs/52590571646) (`0aea8d8`) at `850x600`, `100 DPI`, `--hide-cursor` on `tests/fixtures/phase2_gate.wpd`:
+Verified end-to-end on green GitHub Actions run [`52596285112`](https://github.com/skgsara/wordexact/actions/runs/52596285112) (`eb77c95`, where `Verify Cross-Platform Bit-Exact Canvas Parity` ran and passed across `ubuntu-latest` and `windows-latest`), consistent with runs [`52587444557`](https://github.com/skgsara/wordexact/actions/runs/52587444557) (`8a8bcee`) and [`52590571646`](https://github.com/skgsara/wordexact/actions/runs/52590571646) (`0aea8d8`), at `850x600`, `100 DPI`, `--hide-cursor` on `tests/fixtures/phase2_gate.wpd`:
 
 | Case | Resolved Font | Linux (`ubuntu-latest`) & Windows (`windows-latest`) `rgba_sha256` | Parity |
 | --- | --- | --- | :---: |
@@ -86,4 +86,8 @@ Verified on GitHub Actions runs [`52587444557`](https://github.com/skgsara/worde
 Both `ubuntu-latest` and `windows-latest` passed `cargo test --workspace`, built `wp-gui`, and reported `gui_drawn: true`, `draw_count: 1` matching `type1_reveal` bit-for-bit.
 
 ### Deferred macOS CI Note
-Both `macos-latest` (arm64, run `52587444557`) and `macos-15-intel` (x86_64, run `52590571646`) were cancelled after 15m 01s queued with zero steps executed (`"The job was not acquired by Runner of type hosted even after multiple attempts"`) due to the December 2026 GitHub-wide hosted macOS runner capacity outage. macOS CI is temporarily opt-in (`include_macos=true`) and will be re-run once GitHub restores macOS runner availability.
+Both `macos-latest` (arm64, run `52587444557`) and `macos-15-intel` (x86_64, run `52590571646`) were cancelled after 15m 01s queued with zero steps executed (`"The job was not acquired by Runner of type hosted even after multiple attempts"`) due to the December 2026 GitHub-wide hosted macOS runner capacity outage. macOS CI is temporarily opt-in (`include_macos=true`) and can be re-run once GitHub restores hosted macOS runner availability:
+
+```bash
+gh workflow run ci.yml -R skgsara/wordexact --ref main -f include_macos=true
+```
