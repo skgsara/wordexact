@@ -196,7 +196,7 @@ def run_wp_cli_json_commands(
         args.extend(["--font-dir", str(fd)])
     payload = "\n".join(json.dumps(c) for c in cmds) + "\n"
     proc = subprocess.run(
-        args, input=payload, text=True, capture_output=True, check=False
+        args, input=payload, text=True, encoding="utf-8", capture_output=True, check=False
     )
     responses = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
     if proc.returncode != 0:

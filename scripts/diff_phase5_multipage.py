@@ -41,7 +41,7 @@ def run_wp_cli_layout(wp_cli: Path, wpd_path: Path, font_dirs: list[Path]) -> di
     args = [str(wp_cli), "layout", "--wpd", str(wpd_path), "--dpi", "100"]
     for fd in font_dirs:
         args.extend(["--font-dir", str(fd)])
-    out = subprocess.check_output(args, text=True)
+    out = subprocess.check_output(args, text=True, encoding="utf-8")
     return json.loads(out)
 
 
@@ -468,6 +468,9 @@ def main() -> int:
         f"ps={fix_rec['ps_sha256'][:12]} "
         f"pdf={fix_rec['pdf_sha256'][:12]}"
     )
+    if not fix_ok:
+        failed_checks = [k for k, v in fix_rec["checks"].items() if not v]
+        print(f"  failed_checks={failed_checks} ps_pdf={fix_rec['ps_pdf']}")
 
     summary: dict = {
         "mode": "wp-cli-only" if args.wp_cli_only else "live",
