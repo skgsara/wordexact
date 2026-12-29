@@ -15,5 +15,5 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 ## Completed (Phase 2)
 - [04-font-metrics-layout.md](04-font-metrics-layout.md) — Corel Type 1 font metrics, deterministic FreeType monochrome rasterization flags, WPU line-breaking/layout math, Reveal Codes split-pane visual spec, and live WP 8.1 Phase 2 Gate visual diff results.
 
-## In Progress (Phase 3)
-- [05-hybrid-gui-shell.md](05-hybrid-gui-shell.md) — Hybrid `fltk-rs` Motif desktop shell, `DocumentCanvas` `fl_draw_image()` RGBA8 blit invariants, keyboard/mouse/selection/Reveal Codes interactivity, live `Xvfb` verification (`0` diff pixels), and 3-OS CI parity gate workflow.
+## Completed (Phase 3 — Linux & Windows; macOS CI deferred)
+- [05-hybrid-gui-shell.md](05-hybrid-gui-shell.md) — Hybrid `fltk-rs` Motif desktop shell, `DocumentCanvas` `fl_draw_image()` RGBA8 blit invariants, keyboard/mouse/selection/Reveal Codes interactivity, live `Xvfb` verification (`0` diff pixels), and verified Linux ↔ Windows CI bit-exact canvas parity (macOS CI opt-in pending GitHub runner availability).

@@ -66,9 +66,24 @@ Visual inspection of `reference/phase3_verify/01_initial_reveal.png` and `05_sel
 
 ## 5. Cross-Platform CI Parity Gate
 
-[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) defines the automated Linux (`ubuntu-latest`), macOS (`macos-latest`), and Windows (`windows-latest`) Gate check:
-1. `prepare-test-font` stages permissive Bitstream Charter (`c0648bt_.{pfb,afm}`) as a temporary artifact (never committed to Git).
-2. `build-and-test` installs native FreeType/FLTK build deps on each OS, runs `cargo test --workspace`, builds `wp-gui`, captures 4 headless `--dump-canvas` SHA-256 digests (`fallback_plain`, `fallback_reveal`, `type1_plain`, `type1_reveal`) plus a native FLTK window smoke draw (`native_gui_smoke`, under `xvfb-run` on Linux and natively on macOS/Windows) on `tests/fixtures/phase2_gate.wpd`.
-3. `verify-canvas-parity` asserts exact `rgba_sha256` equality across all 3 operating systems for all 5 cases.
+[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs `ubuntu-latest` and `windows-latest` by default (with macOS opt-in via `workflow_dispatch` inputs `include_macos=true` and `macos_runner`):
+1. `prepare-test-font` emits the OS matrix and stages permissive Bitstream Charter (`c0648bt_.{pfb,afm}`) as a temporary artifact (never committed to Git).
+2. `build-and-test` installs native FreeType/FLTK build deps on each OS, runs `cargo test --workspace`, builds `wp-gui`, captures 4 headless `--dump-canvas` SHA-256 digests (`fallback_plain`, `fallback_reveal`, `type1_plain`, `type1_reveal`) plus a native FLTK window smoke draw (`native_gui_smoke`, under `xvfb-run` on Linux and natively on Windows/macOS; `--smoke-exit-ms 1500`) on `tests/fixtures/phase2_gate.wpd`.
+3. `verify-canvas-parity` asserts exact `rgba_sha256` equality across every OS in the matrix for all 5 cases.
 
-*Status:* Local Linux implementation and `Xvfb` checks pass. Run the workflow on GitHub Actions to close the cross-platform Phase 3 Gate.
+### Verified Linux ↔ Windows Bit-Exact Parity Results
+
+Verified on GitHub Actions runs [`52587444557`](https://github.com/skgsara/wordexact/actions/runs/52587444557) (`8a8bcee`) and [`52590571646`](https://github.com/skgsara/wordexact/actions/runs/52590571646) (`0aea8d8`) at `850x600`, `100 DPI`, `--hide-cursor` on `tests/fixtures/phase2_gate.wpd`:
+
+| Case | Resolved Font | Linux (`ubuntu-latest`) & Windows (`windows-latest`) `rgba_sha256` | Parity |
+| --- | --- | --- | :---: |
+| `fallback_plain` | *(fallback)* | `b58a765e696f9df8e9be86781de30ac61ab85ac42eae67b674ded204266afad1` | **MATCH** |
+| `fallback_reveal` | *(fallback)* | `e92b555f5a42f97b3c10dac37cb4e4e0c244c60c2a48eb3241fcb848b9c83353` | **MATCH** |
+| `type1_plain` | `CharterBT-Roman` | `8da70f078f4408fa2dee3505a2f979b86dee55f7f90422ee3189bd29672bec26` | **MATCH** |
+| `type1_reveal` | `CharterBT-Roman` | `82678a3902819bd995d940f4538775d04f02bfc630a07afc45db0361a4e9afd9` | **MATCH** |
+| `native_gui_smoke` | `CharterBT-Roman` | `82678a3902819bd995d940f4538775d04f02bfc630a07afc45db0361a4e9afd9` | **MATCH** |
+
+Both `ubuntu-latest` and `windows-latest` passed `cargo test --workspace`, built `wp-gui`, and reported `gui_drawn: true`, `draw_count: 1` matching `type1_reveal` bit-for-bit.
+
+### Deferred macOS CI Note
+Both `macos-latest` (arm64, run `52587444557`) and `macos-15-intel` (x86_64, run `52590571646`) were cancelled after 15m 01s queued with zero steps executed (`"The job was not acquired by Runner of type hosted even after multiple attempts"`) due to the December 2026 GitHub-wide hosted macOS runner capacity outage. macOS CI is temporarily opt-in (`include_macos=true`) and will be re-run once GitHub restores macOS runner availability.

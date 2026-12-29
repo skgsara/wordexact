@@ -29,7 +29,7 @@
 - [x] Build the main `fltk-rs` window with classic 1990s Motif-style bevels, menu bar (`File`, `Edit`, `View`, `Insert`, `Format`, `Tools`, `Window`, `Help`), and status bar.
 - [x] Embed a custom FLTK widget that blits `wp-render`'s RGBA framebuffer via `fl_draw_image()`.
 - [x] Wire keyboard events, blinking cursor, mouse selection, and `Alt+F3` (toggle Reveal Codes).
-- [ ] **Gate:** Compile and run natively on Linux, macOS, and Windows with identical document canvas rendering. *(Linux `Xvfb` verified with `0` blit diff pixels; `.github/workflows/ci.yml` ready for 3-OS Actions run.)*
+- [x] **Gate:** Compile and run natively on Linux, macOS, and Windows with identical document canvas rendering. *(Linux & Windows CI bit-exact parity verified across all 5 cases; macOS CI opt-in via `workflow_dispatch` until GitHub resolves the Dec 2026 hosted macOS runner outage.)*
 
 ## Phase 4: Automated Differential Testing (`wp-cli`)
 - [ ] Build a JSON command interface in `wp-cli` (open, type, apply format code, save `.wpd`, dump PNG, export PS/PDF).

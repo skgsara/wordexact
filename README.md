@@ -79,7 +79,8 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
 - **Phase 0 — Reference Lab & Binary Triage:** Complete (`docs/re/00-triage.md`, `docs/re/01-symbols.md`, live Docker + `Xvfb` oracle verified with `.wpd` open/save round-trip).
 - **Phase 1 — Minimal `.wpd` & Reveal Codes Engine (`wp-core`):** Complete (`docs/re/02-wpd-format.md`, `docs/re/03-corpus-testing.md`; live WP 8.1 Gate A–D round-trip verification and 335-file `corpus-v1` stress test passing 100% with 0 panics).
 - **Phase 2 — Font Metrics & Pixel-Exact Canvas (`wp-render`):** Complete (`docs/re/04-font-metrics-layout.md`; 100% line-wrap parity across `phase2_gate.wpd`, `minimal_hello.wpd`, and `margins_and_attrs.wpd`, 1px-tolerant ink F1 `0.909–0.980`, `<= 1.16 px` baseline delta).
-- **Phase 3 — Hybrid FLTK Desktop Shell (`wp-gui`):** Implementation & Linux `Xvfb` verification complete (`docs/re/05-hybrid-gui-shell.md`; `0` differing pixels on `850x568` `fl_draw_image()` blit parity, `Alt+F3`, bold typing, mouse selection, `[Select]` marker, `Ctrl+S` round-trip). Cross-platform Gate workflow ready in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (pending 3-OS Actions run).
+- **Phase 3 — Hybrid FLTK Desktop Shell (`wp-gui`):** Complete for Linux & Windows (`docs/re/05-hybrid-gui-shell.md`; `0` differing pixels on `850x568` `fl_draw_image()` blit parity in `Xvfb`, and bit-for-bit Linux ↔ Windows CI parity across all 5 cases in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)). macOS CI is opt-in via `workflow_dispatch` (`include_macos=true`) pending GitHub's Dec 2026 hosted macOS runner outage.
+- **Phase 4 — Automated Differential Testing (`wp-cli`):** Next.
 
 ## Hard Clean-Room Rules
 

@@ -5,6 +5,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Include macOS runner (opt-in while GitHub hosted macOS pools have capacity constraints)"
+        type: boolean
+        required: false
+        default: false
+      macos_runner:
+        description: "macOS runner label when include_macos is true"
+        type: string
+        required: false
+        default: "macos-latest"
 
 permissions:
   contents: read
@@ -13,7 +24,30 @@ jobs:
   prepare-test-font:
     name: Stage Permissive Test Font
     runs-on: ubuntu-latest
+    outputs:
+      oses: ${{ steps.set-matrix.outputs.oses }}
     steps:
+      - name: Determine target OS matrix
+        id: set-matrix
+        env:
+          INCLUDE_MACOS: ${{ inputs.include_macos }}
+          MACOS_RUNNER: ${{ inputs.macos_runner }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          include_macos = os.environ.get("INCLUDE_MACOS", "").lower() == "true"
+          macos_runner = (os.environ.get("MACOS_RUNNER") or "").strip() or "macos-latest"
+          oses = ["ubuntu-latest", "windows-latest"]
+          if include_macos:
+              oses.insert(1, macos_runner)
+          encoded = json.dumps(oses)
+          print(f"Selected OS matrix: {encoded}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"oses={encoded}\n")
+          PY
+
       - name: Install Bitstream Charter Type 1 font
         run: |
           sudo apt-get update
@@ -37,8 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Use macos-15-intel to avoid arm64 hosted-runner queue cancellations.
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: ${{ fromJson(needs.prepare-test-font.outputs.oses) }}
 
     steps:
       - name: Check out repository
@@ -195,8 +228,8 @@ jobs:
           retention-days: 7
 
   verify-canvas-parity:
-    name: Verify 3-OS Bit-Exact Canvas Parity
-    needs: build-and-test
+    name: Verify Cross-Platform Bit-Exact Canvas Parity
+    needs: [prepare-test-font, build-and-test]
     runs-on: ubuntu-latest
     steps:
       - name: Download parity reports from all OSes
@@ -206,14 +239,17 @@ jobs:
           path: parity-reports
           merge-multiple: true
 
-      - name: Assert identical RGBA SHA-256 across Linux, macOS, and Windows
+      - name: Assert identical RGBA SHA-256 across all matrix OSes
+        env:
+          EXPECTED_OSES: ${{ needs.prepare-test-font.outputs.oses }}
         run: |
           python3 - <<'PY'
           import json
+          import os
           import pathlib
           import sys
 
-          expected_oses = ["ubuntu-latest", "macos-15-intel", "windows-latest"]
+          expected_oses = json.loads(os.environ["EXPECTED_OSES"])
           reports = {}
           for os_name in expected_oses:
               p = pathlib.Path("parity-reports") / f"parity-{os_name}.json"
@@ -234,5 +270,5 @@ jobs:
 
           if failed:
               sys.exit(1)
-          print("ALL 3-OS CANVAS PARITY CHECKS MATCH BIT-FOR-BIT!")
+          print(f"ALL CANVAS PARITY CHECKS MATCH BIT-FOR-BIT ACROSS {', '.join(expected_oses)}!")
           PY
