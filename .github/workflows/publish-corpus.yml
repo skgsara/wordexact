@@ -1,0 +1,287 @@
+name: Publish WP <= 8.1 Test Corpus
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to create (e.g. corpus-v1)"
+        type: string
+        required: true
+        default: "corpus-v1"
+      govdocs_shards:
+        description: "Number of DigitalCorpora govdocs1 shards (000..N-1) to scan"
+        type: string
+        required: true
+        default: "1000"
+      verify_pinned_sha256:
+        description: "Assert staged tarball matches DEFAULT_RELEASE_SHA256 in scripts/fetch_wpd_corpus.py"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish-corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install native FreeType dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfreetype-dev
+
+      - name: Build wp-cli
+        run: cargo build -p wp-cli
+
+      - name: Scan govdocs1 and stage clean corpus release bundle
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GOVDOCS_SHARDS: ${{ inputs.govdocs_shards }}
+        run: |
+          set -euo pipefail
+          ASSET_NAME="wpd-${RELEASE_TAG}.tar.gz"
+          python3 scripts/fetch_wpd_corpus.py \
+            --govdocs-shards "${GOVDOCS_SHARDS}" \
+            --clean-only \
+            --release-tag "${RELEASE_TAG}" \
+            --release-asset "${ASSET_NAME}" \
+            --package-release reference/corpus/release_staging
+
+      - name: Audit staged release provenance, checksums, and pinned SHA-256
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          VERIFY_PINNED_SHA256: ${{ inputs.verify_pinned_sha256 }}
+        run: |
+          set -euo pipefail
+          (cd reference/corpus/release_staging && sha256sum -c SHA256SUMS)
+          ASSET_NAME="wpd-${RELEASE_TAG}.tar.gz" \
+          python3 -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import sys
+          import tarfile
+
+          stage = pathlib.Path("reference/corpus/release_staging")
+          repo = pathlib.Path(".")
+          asset_name = os.environ["ASSET_NAME"]
+          verify_pinned = os.environ["VERIFY_PINNED_SHA256"].lower() == "true"
+
+          manifest = json.loads((stage / "manifest.json").read_text())
+          allowed_prefixes = ("govdocs1:", "openpreserve_opf", "apache_tika", "libreoffice_core")
+          tarball = stage / asset_name
+
+          with tarfile.open(tarball, "r:gz") as tf:
+              members = tf.getmembers()
+              names = set()
+              for m in members:
+                  if not (m.isfile() or m.isdir()):
+                      raise SystemExit(f"Unsafe non-file/non-dir tar member: {m.name!r}")
+                  if m.name.startswith("/") or ".." in pathlib.PurePosixPath(m.name).parts:
+                      raise SystemExit(f"Unsafe tar path: {m.name!r}")
+                  for forbidden in ("wp81_local", "libwpd_fuzz", "license.wpd"):
+                      if forbidden in m.name:
+                          raise SystemExit(f"Forbidden entry in tarball: {m.name!r}")
+                  names.add(m.name)
+
+          if "manifest.json" not in names or "PROVENANCE.md" not in names:
+              raise SystemExit("Tarball missing manifest.json or PROVENANCE.md")
+
+          for entry in manifest["entries"]:
+              if entry.get("decision") != "keep":
+                  raise SystemExit(f"Non-keep entry in release manifest: {entry}")
+              if entry.get("is_fuzz_regression") is not False:
+                  raise SystemExit(f"Fuzz flag set in release manifest: {entry}")
+              if "raw_path" in entry:
+                  raise SystemExit(f"raw_path leaked in release manifest: {entry}")
+              sources = entry.get("sources") or []
+              if not sources:
+                  raise SystemExit(f"Entry missing sources: {entry}")
+              for src in sources:
+                  if not src.startswith(allowed_prefixes):
+                      raise SystemExit(f"Disallowed source {src!r} in {entry.get('orig_name')}")
+                  if src == "wp81_local" or src.startswith("libwpd_fuzz"):
+                      raise SystemExit(f"Forbidden source {src!r} in {entry.get('orig_name')}")
+              fp = entry["filtered_path"]
+              if not fp.startswith("reference/corpus/filtered/"):
+                  raise SystemExit(f"Unexpected filtered_path: {fp!r}")
+              if not (repo / fp).is_file():
+                  raise SystemExit(f"Missing filtered file on disk: {fp!r}")
+              arc = fp.removeprefix("reference/corpus/")
+              if arc not in names:
+                  raise SystemExit(f"Missing archive member for {fp!r}: {arc!r}")
+
+          h = hashlib.sha256()
+          with tarball.open("rb") as fh:
+              for chunk in iter(lambda: fh.read(65536), b""):
+                  h.update(chunk)
+          actual_sha = h.hexdigest()
+          print(f"Verified {len(manifest['entries'])} clean entries in {asset_name}")
+          print(f"Actual SHA-256:   {actual_sha}")
+
+          if verify_pinned:
+              sys.path.insert(0, "scripts")
+              import fetch_wpd_corpus
+              expected_sha = fetch_wpd_corpus.DEFAULT_RELEASE_SHA256.strip().lower()
+              print(f"Expected SHA-256: {expected_sha}")
+              if actual_sha != expected_sha:
+                  raise SystemExit(
+                      f"Pinned SHA-256 mismatch!\n  expected: {expected_sha}\n  actual:   {actual_sha}"
+                  )
+              print("Pinned SHA-256 match confirmed.")
+          PY
+
+      - name: Stress-test wp-cli on staged corpus
+        run: |
+          set -euo pipefail
+          python3 scripts/test_wpd_corpus.py
+          python3 - <<'PY'
+          import json
+          import pathlib
+
+          manifest = json.loads(pathlib.Path("reference/corpus/release_staging/manifest.json").read_text())
+          report = json.loads(pathlib.Path("reference/corpus/test_report.json").read_text())
+
+          if report["total_tested"] != manifest["total_files"]:
+              raise SystemExit(
+                  f"Tested count mismatch: tested={report['total_tested']} manifest={manifest['total_files']}"
+              )
+
+          stats = report["stats_by_bucket"]
+          for bucket, st in sorted(stats.items()):
+              if st["panic"] != 0 or st["fail_real"] != 0 or st["fail_fuzz"] != 0:
+                  raise SystemExit(f"Non-zero failures/panics in bucket {bucket}: {st}")
+              if bucket in ("wp60", "wp61_81_bare") and st["pass"] != st["total"]:
+                  raise SystemExit(f"Incomplete round-trip pass rate in {bucket}: {st}")
+
+          print("Stress-test assertions passed:", json.dumps(stats, sort_keys=True))
+          PY
+
+      - name: Generate release notes
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GOVDOCS_SHARDS: ${{ inputs.govdocs_shards }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import textwrap
+
+          tag = os.environ["RELEASE_TAG"]
+          shards = os.environ["GOVDOCS_SHARDS"]
+          asset_name = f"wpd-{tag}.tar.gz"
+          stage = pathlib.Path("reference/corpus/release_staging")
+          manifest = json.loads((stage / "manifest.json").read_text())
+          report = json.loads(pathlib.Path("reference/corpus/test_report.json").read_text())
+          tarball = stage / asset_name
+          comp_bytes = tarball.stat().st_size
+          uncomp_bytes = manifest["total_bytes"]
+
+          sha_map = {}
+          for line in (stage / "SHA256SUMS").read_text().splitlines():
+              parts = line.split()
+              if len(parts) == 2:
+                  sha_map[parts[1]] = parts[0]
+          tarball_sha = sha_map[asset_name]
+
+          bucket_rows = "\n".join(
+              f"| `{k}` | {v} |" for k, v in sorted(manifest["bucket_counts"].items())
+          )
+          source_rows = "\n".join(
+              f"- `{k}`: {v} files" for k, v in sorted(manifest["source_counts"].items())
+          )
+          stats = report["stats_by_bucket"]
+          rt_total = sum(stats.get(b, {}).get("total", 0) for b in ("wp60", "wp61_81_bare"))
+          rt_pass = sum(stats.get(b, {}).get("pass", 0) for b in ("wp60", "wp61_81_bare"))
+          leg_total = sum(
+              st["total"] for b, st in stats.items() if b not in ("wp60", "wp61_81_bare")
+          )
+          leg_reject = sum(
+              st["clean_reject"] for b, st in stats.items() if b not in ("wp60", "wp61_81_bare")
+          )
+
+          template = textwrap.dedent("""\
+              Pinned, public-domain / permissively licensed WordPerfect `<= 8.1` real-world test corpus for `wordexact` (kept outside Git history to avoid repo bloat and preserve clean provenance).
+
+              ## Quick Start
+
+              ```bash
+              python3 scripts/fetch_wpd_corpus.py --from-release
+              cargo build -p wp-cli
+              python3 scripts/test_wpd_corpus.py
+              ```
+
+              ## Bundle Summary
+
+              - **Archive:** `{asset_name}`
+              - **Compressed size:** {comp_bytes:,} bytes ({comp_mib:.2f} MiB)
+              - **Uncompressed size:** {uncomp_bytes:,} bytes ({uncomp_mib:.2f} MiB)
+              - **Unique files (SHA-256):** {total_files}
+              - **SHA-256:** `{tarball_sha}`
+              - **Accompanying assets:** `manifest.json`, `PROVENANCE.md`, `SHA256SUMS`
+
+              ### Files by Bucket
+
+              | Bucket | Count |
+              | --- | ---: |
+              {bucket_rows}
+              | **Total** | **{total_files}** |
+
+              ## `wp-cli` Stress-Test Results
+
+              - **WP 6.0-8.1 bare round-trip:** {rt_pass}/{rt_total} passed (`reparsed_tokens_match: true`, `reparsed_text_match: true`, 0 failures, 0 panics).
+              - **Legacy WP 4.2/Mac/5.0/5.1:** {leg_reject}/{leg_total} cleanly rejected with typed errors (0 panics).
+
+              ## Provenance & Exclusions
+
+              `govdocs1` shards scanned: `{shards}` (U.S. federal `.gov` works, public domain under 17 U.S.C. § 105).
+
+              {source_rows}
+
+              - **Zero** proprietary Corel assets (`wp81_local`), **zero** unverified SourceForge `libwpd_fuzz` archive files, and **zero** CVE/EDB exploit regression inputs are included. See `PROVENANCE.md` for details.
+          """)
+          notes = template.format(
+              asset_name=asset_name,
+              comp_bytes=comp_bytes,
+              comp_mib=comp_bytes / (1024 * 1024),
+              uncomp_bytes=uncomp_bytes,
+              uncomp_mib=uncomp_bytes / (1024 * 1024),
+              total_files=manifest["total_files"],
+              tarball_sha=tarball_sha,
+              bucket_rows=bucket_rows,
+              rt_pass=rt_pass,
+              rt_total=rt_total,
+              leg_reject=leg_reject,
+              leg_total=leg_total,
+              shards=shards,
+              source_rows=source_rows,
+          )
+          (stage / "RELEASE_NOTES.md").write_text(notes)
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ASSET_NAME="wpd-${RELEASE_TAG}.tar.gz"
+          gh release create "${RELEASE_TAG}" \
+            "reference/corpus/release_staging/${ASSET_NAME}" \
+            reference/corpus/release_staging/manifest.json \
+            reference/corpus/release_staging/PROVENANCE.md \
+            reference/corpus/release_staging/SHA256SUMS \
+            --target "${GITHUB_SHA}" \
+            --latest=false \
+            --title "WordPerfect <= 8.1 Public-Domain Test Corpus (${RELEASE_TAG})" \
+            --notes-file reference/corpus/release_staging/RELEASE_NOTES.md
