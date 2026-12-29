@@ -8,10 +8,10 @@ Uses a **Hybrid UI architecture**: `fltk-rs` provides the classic Motif-style wi
 
 | Crate | Role | Rendering / GUI Deps |
 | --- | --- | --- |
-| [`crates/wp-core`](crates/wp-core) | Headless document model, Reveal Codes token stream, WPU (1200 units/inch) geometry, `.wpd` binary I/O | **None** (`serde`, `thiserror` only) |
+| [`crates/wp-core`](crates/wp-core) | Headless document model, Reveal Codes token stream, WPU (1200 units/inch) geometry, `.wpd` binary I/O, deterministic PostScript/PDF 1.4 export, and SHA-256 | **None** (`serde`, `thiserror` only) |
 | [`crates/wp-render`](crates/wp-render) | FreeType Type 1 (`.pfb`/`.afm`) font loader and pure-Rust RGBA8 software renderer + PNG export | FreeType, `png` (no OS GUI) |
 | [`crates/wp-gui`](crates/wp-gui) | `fltk-rs` Motif-style desktop shell (`Scheme::Base`) blitting `wp-render`'s framebuffer | `fltk` |
-| [`crates/wp-cli`](crates/wp-cli) | Headless CLI (`info`, `inspect`, `layout`, `roundtrip`, `render`) and JSON line-protocol harness (`json`) for differential testing | `clap`, `serde_json` |
+| [`crates/wp-cli`](crates/wp-cli) | Headless CLI (`info`, `inspect`, `layout`, `roundtrip`, `render`, `export-ps`, `export-pdf`, `diff-wpd`) and stateful JSON line-protocol harness (`json`) for differential testing | `clap`, `serde_json` |
 
 ## Quick Start
 
@@ -28,6 +28,11 @@ cargo run -p wp-cli -- layout --wpd tests/fixtures/phase2_gate.wpd
 
 # Round-trip a .wpd file and verify token/text equality
 cargo run -p wp-cli -- roundtrip --in tests/fixtures/minimal_hello.wpd --out /tmp/out.wpd
+
+# Export deterministic PostScript (DSC 3.0) or PDF 1.4, or canonically diff two .wpd files
+cargo run -p wp-cli -- export-ps --wpd tests/fixtures/phase2_gate.wpd --out /tmp/out.ps
+cargo run -p wp-cli -- export-pdf --wpd tests/fixtures/phase2_gate.wpd --out /tmp/out.pdf
+cargo run -p wp-cli -- diff-wpd --a tests/fixtures/minimal_hello.wpd --b /tmp/out.wpd
 
 # Render a document + Reveal Codes pane headlessly to PNG
 cargo run -p wp-cli -- render --wpd tests/fixtures/phase2_gate.wpd --out /tmp/preview.png --reveal-codes
@@ -68,6 +73,10 @@ python3 scripts/diff_phase2_visual.py tests/fixtures/phase2_gate.wpd tests/fixtu
 # 4. Run Phase 3 live Xvfb GUI verification (fl_draw_image blit parity, Alt+F3, typing, drag select, Ctrl+S)
 cargo build -p wp-gui -p wp-cli
 python3 scripts/test_phase3_gui_xvfb.py
+
+# 5. Run Phase 4 automated differential replay (live WP 8.1 vs wp-cli json, or offline CI mode)
+python3 scripts/diff_phase4_replay.py
+python3 scripts/diff_phase4_replay.py --wp-cli-only
 ```
 
 See [reference/NOTES.md](reference/NOTES.md) for required runtime `.deb`s, the `overlayfs` + `libc5` `getcwd()` `--tmpfs` workaround, and Ghidra 12.1.4 headless analysis commands.
@@ -78,9 +87,10 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
 
 - **Phase 0 — Reference Lab & Binary Triage:** Complete (`docs/re/00-triage.md`, `docs/re/01-symbols.md`, live Docker + `Xvfb` oracle verified with `.wpd` open/save round-trip).
 - **Phase 1 — Minimal `.wpd` & Reveal Codes Engine (`wp-core`):** Complete (`docs/re/02-wpd-format.md`, `docs/re/03-corpus-testing.md`; live WP 8.1 Gate A–D round-trip verification and 335-file `corpus-v1` stress test passing 100% with 0 panics).
-- **Phase 2 — Font Metrics & Pixel-Exact Canvas (`wp-render`):** Complete (`docs/re/04-font-metrics-layout.md`; 100% line-wrap parity across `phase2_gate.wpd`, `minimal_hello.wpd`, and `margins_and_attrs.wpd`, 1px-tolerant ink F1 `0.909–0.980`, `<= 1.16 px` baseline delta).
+- **Phase 2 — Font Metrics & Pixel-Exact Canvas (`wp-render`):** Complete (`docs/re/04-font-metrics-layout.md`; 100% line-wrap parity across `phase2_gate.wpd`, `minimal_hello.wpd`, and `margins_and_attrs.wpd`, 1px-tolerant ink F1 `0.909–0.980`, `<= 1.16 px` baseline delta; later improved on `phase2_gate.wpd` to `f1_1px = 0.9331` / `max_dxR = 3 px` in Phase 4).
 - **Phase 3 — Hybrid FLTK Desktop Shell (`wp-gui`):** Complete for Linux & Windows (`docs/re/05-hybrid-gui-shell.md`; `0` differing pixels on `850x568` `fl_draw_image()` blit parity in `Xvfb`, and bit-for-bit Linux ↔ Windows CI parity across all 5 cases in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)). macOS CI is opt-in via `workflow_dispatch` (`include_macos=true`) pending GitHub's Dec 2026 hosted macOS runner outage.
-- **Phase 4 — Automated Differential Testing (`wp-cli`):** Next.
+- **Phase 4 — Automated Differential Testing (`wp-cli`):** Complete (`docs/re/06-differential-testing.md`; 6/6 live WP 8.1 replay scenarios passing canonical `.wpd` byte parity, exact line-wrap parity, `f1_1px = 0.9570–0.9908`, `0`-px Ghostscript PS↔PDF parity, live `--cross-open-check`, and bit-for-bit Linux ↔ Windows CI parity on run [`52605589642`](https://github.com/skgsara/wordexact/actions/runs/52605589642) — 34/34 `[MATCH]`).
+- **Phase 5 — Feature Parity Expansion (Iterative):** Next (multi-page pagination, headers/footers, tables/columns/styles, Type 1-embedded PS/PDF export matching WP 8.1 print output, macros/dialogs).
 
 ## Hard Clean-Room Rules
 
