@@ -1,0 +1,21 @@
+{
+  "name": "01_basic_typing_and_tabs",
+  "description": "Multi-line typing, spaces, breakable hyphen, blank line, and default 0.5-inch tab stops.",
+  "base_wpd": null,
+  "capture_reveal_codes": true,
+  "export_ps_pdf": true,
+  "steps": [
+    {"action": "type", "text": "WordPerfect clean-room replay check."},
+    {"action": "key", "key": "Return"},
+    {"action": "key", "key": "Return"},
+    {"action": "key", "key": "Tab"},
+    {"action": "type", "text": "Item 1"},
+    {"action": "key", "key": "Tab"},
+    {"action": "type", "text": "Alpha"},
+    {"action": "key", "key": "Return"},
+    {"action": "key", "key": "Tab"},
+    {"action": "type", "text": "Item 2"},
+    {"action": "key", "key": "Tab"},
+    {"action": "type", "text": "Beta"}
+  ]
+}

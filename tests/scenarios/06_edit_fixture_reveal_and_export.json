@@ -1,0 +1,20 @@
+{
+  "name": "06_edit_fixture_reveal_and_export",
+  "description": "Opens minimal_hello.wpd, appends text and Center/Right/Left justification lines, captures Reveal Codes, and exports PS/PDF.",
+  "base_wpd": "tests/fixtures/minimal_hello.wpd",
+  "capture_reveal_codes": true,
+  "export_ps_pdf": true,
+  "steps": [
+    {"action": "key", "key": "Ctrl+End"},
+    {"action": "type", "text": "Appended by replay."},
+    {"action": "key", "key": "Return"},
+    {"action": "key", "key": "Ctrl+e"},
+    {"action": "type", "text": "Centered Heading"},
+    {"action": "key", "key": "Return"},
+    {"action": "key", "key": "Ctrl+r"},
+    {"action": "type", "text": "Right aligned note"},
+    {"action": "key", "key": "Return"},
+    {"action": "key", "key": "Ctrl+l"},
+    {"action": "type", "text": "Back to left."}
+  ]
+}

@@ -117,3 +117,16 @@ python3 scripts/test_phase3_gui_xvfb.py
 ```
 
 All screenshots, scratch `.wpd` files, and diff images are written strictly under gitignored `reference/phase3_verify/`. See `docs/re/05-hybrid-gui-shell.md` for architecture notes, `Xvfb` results (`0` differing blit pixels), and Linux ↔ Windows CI parity hashes (macOS CI opt-in via `workflow_dispatch` `-f include_macos=true`).
+
+## 7. Phase 4 Automated Differential Replay (Local Only)
+
+Reproduce the Phase 4 live keystroke differential gate across all 6 clean-room scenarios in `tests/scenarios/` (comparing live WP 8.1 under Docker `--tmpfs` + `Xvfb` + `xdotool` against `wp-cli json`, validating canonical `.wpd` bytes, pixels, and Ghostscript PS/PDF raster output):
+
+```bash
+cargo build -p wp-cli
+python3 scripts/diff_phase4_replay.py
+python3 scripts/diff_phase4_replay.py --reuse-wp81 --cross-open-check tests/scenarios/01_basic_typing_and_tabs.json tests/scenarios/06_edit_fixture_reveal_and_export.json
+python3 scripts/diff_phase4_replay.py --wp-cli-only
+```
+
+All saved `.wpd` files, screenshots, overlays, `.ps`/`.pdf` exports, and JSON reports are written strictly under gitignored `reference/phase4_diff/`. See `docs/re/06-differential-testing.md` for verified WP 8.1 quirks and Gate results (`6/6` canonical `.wpd` byte parity and `f1_1px` `0.9570–0.9908`).

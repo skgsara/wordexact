@@ -1,0 +1,31 @@
+{
+  "name": "04_cursor_nav_and_editing",
+  "description": "Cursor navigation (arrows, Home/End, Ctrl+Home/End), BackSpace, Delete, and mid-document insertion.",
+  "base_wpd": null,
+  "capture_reveal_codes": false,
+  "export_ps_pdf": true,
+  "steps": [
+    {"action": "type", "text": "Line one alpha"},
+    {"action": "key", "key": "Return"},
+    {"action": "type", "text": "Line two beta"},
+    {"action": "key", "key": "Return"},
+    {"action": "type", "text": "Line three gamxma"},
+    {"action": "key", "key": "Left"},
+    {"action": "key", "key": "Left"},
+    {"action": "key", "key": "Left"},
+    {"action": "key", "key": "Delete"},
+    {"action": "key", "key": "Up"},
+    {"action": "key", "key": "End"},
+    {"action": "key", "key": "BackSpace"},
+    {"action": "key", "key": "BackSpace"},
+    {"action": "key", "key": "BackSpace"},
+    {"action": "key", "key": "BackSpace"},
+    {"action": "type", "text": "BETA"},
+    {"action": "key", "key": "Ctrl+Home"},
+    {"action": "key", "key": "End"},
+    {"action": "type", "text": "!"},
+    {"action": "key", "key": "Ctrl+End"},
+    {"action": "key", "key": "Return"},
+    {"action": "type", "text": "Done."}
+  ]
+}

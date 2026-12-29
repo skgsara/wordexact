@@ -1,0 +1,31 @@
+{
+  "name": "02_paired_attributes",
+  "description": "Bold, Italic, Underline, and nested Bold+Italic paired Reveal Codes formatting.",
+  "base_wpd": null,
+  "capture_reveal_codes": true,
+  "export_ps_pdf": true,
+  "steps": [
+    {"action": "type", "text": "Plain "},
+    {"action": "key", "key": "Ctrl+b"},
+    {"action": "type", "text": "Bold"},
+    {"action": "key", "key": "Ctrl+b"},
+    {"action": "type", "text": " "},
+    {"action": "key", "key": "Ctrl+i"},
+    {"action": "type", "text": "Italic"},
+    {"action": "key", "key": "Ctrl+i"},
+    {"action": "type", "text": " "},
+    {"action": "key", "key": "Ctrl+u"},
+    {"action": "type", "text": "Underline"},
+    {"action": "key", "key": "Ctrl+u"},
+    {"action": "key", "key": "Return"},
+    {"action": "type", "text": "Nested: "},
+    {"action": "key", "key": "Ctrl+b"},
+    {"action": "type", "text": "B "},
+    {"action": "key", "key": "Ctrl+i"},
+    {"action": "type", "text": "BI"},
+    {"action": "key", "key": "Ctrl+i"},
+    {"action": "type", "text": " B"},
+    {"action": "key", "key": "Ctrl+b"},
+    {"action": "type", "text": " end."}
+  ]
+}

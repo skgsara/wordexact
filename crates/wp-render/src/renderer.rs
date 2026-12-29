@@ -916,13 +916,20 @@ fn unpaired_reveal_label(tok: &Token) -> (String, bool) {
                 (format!("WP:{set},{char_num}"), false)
             }
         }
+        Token::RawSingleByte(0x84) => ("- Hyphen".to_string(), false),
         Token::RawVariable(v) => {
             if v.is_open_style_on() {
                 ("Open Style: InitialStyle".to_string(), false)
+            } else if v.is_hard_page() {
+                ("HPg".to_string(), true)
             } else if v.is_hard_eol() {
                 ("HRt".to_string(), true)
             } else if v.is_soft_eol() {
                 ("SRt".to_string(), true)
+            } else if v.is_hard_left_indent() {
+                ("Hd Left Ind".to_string(), false)
+            } else if let Some(label) = v.formatting_reveal_label() {
+                (label, false)
             } else {
                 (format!("{:02X}{:02X}", v.group, v.subgroup), false)
             }

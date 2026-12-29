@@ -1,0 +1,18 @@
+{
+  "name": "03_word_wrap_paragraph",
+  "description": "Multi-line soft-wrapped paragraph spanning >6.5 inches with inline Bold and Italic spans.",
+  "base_wpd": null,
+  "capture_reveal_codes": true,
+  "export_ps_pdf": true,
+  "steps": [
+    {"action": "type", "text": "This paragraph tests exact WordPerfect line breaking across a full "},
+    {"action": "key", "key": "Ctrl+b"},
+    {"action": "type", "text": "six and a half inch"},
+    {"action": "key", "key": "Ctrl+b"},
+    {"action": "type", "text": " column using deterministic integer width math and "},
+    {"action": "key", "key": "Ctrl+i"},
+    {"action": "type", "text": "matching Type 1 metrics"},
+    {"action": "key", "key": "Ctrl+i"},
+    {"action": "type", "text": " for every glyph on the page."}
+  ]
+}

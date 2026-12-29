@@ -216,7 +216,43 @@ jobs:
           )
           results["native_gui_smoke"] = smoke
 
-          report = {"os": matrix_os, "runner_os": runner_os, "cases": results}
+          # Phase 4 offline differential scenario replay (deterministic .wpd, PNG, PS, PDF across OSes)
+          phase4_dir = out_dir / "phase4"
+          subprocess.run(
+              [
+                  sys.executable,
+                  "scripts/diff_phase4_replay.py",
+                  "--wp-cli-only",
+                  "--font-dir", font_dir,
+                  "--out-dir", str(phase4_dir),
+              ],
+              check=True,
+          )
+          p4_summary = json.loads((phase4_dir / "summary.json").read_text())
+          assert p4_summary.get("all_passed") is True, f"Phase 4 offline replay failed: {p4_summary}"
+          p4_digests = {}
+          for sname, srec in sorted(p4_summary["scenarios"].items()):
+              ps_pdf = srec.get("ps_pdf") or {}
+              p4_digests[sname] = {
+                  "wpd_sha256": srec["wpd_sha256"],
+                  "page_rgba_sha256": srec["page_rgba_sha256"],
+                  "reveal_rgba_sha256": srec.get("reveal_rgba_sha256"),
+                  "ps_sha256": ps_pdf.get("ps_sha256"),
+                  "pdf_sha256": ps_pdf.get("pdf_sha256"),
+              }
+              print(
+                  f"phase4:{sname}: wpd={srec['wpd_sha256'][:12]} "
+                  f"png={srec['page_rgba_sha256'][:12]} "
+                  f"ps={(ps_pdf.get('ps_sha256') or 'n/a')[:12]} "
+                  f"pdf={(ps_pdf.get('pdf_sha256') or 'n/a')[:12]}"
+              )
+
+          report = {
+              "os": matrix_os,
+              "runner_os": runner_os,
+              "cases": results,
+              "phase4_scenarios": p4_digests,
+          }
           (out_dir / f"parity-{matrix_os}.json").write_text(json.dumps(report, indent=2) + "\n")
           PY
 
@@ -268,7 +304,29 @@ jobs:
               if len(unique) != 1:
                   failed = True
 
+          all_scenarios = sorted({
+              name
+              for os_name in expected_oses
+              for name in reports[os_name].get("phase4_scenarios", {}).keys()
+          })
+          digest_fields = ["wpd_sha256", "page_rgba_sha256", "reveal_rgba_sha256", "ps_sha256", "pdf_sha256"]
+          for sname in all_scenarios:
+              for field in digest_fields:
+                  vals = {
+                      os_name: reports[os_name].get("phase4_scenarios", {}).get(sname, {}).get(field)
+                      for os_name in expected_oses
+                  }
+                  if all(v is None for v in vals.values()):
+                      continue
+                  unique = set(vals.values())
+                  status = "MATCH" if len(unique) == 1 else "MISMATCH"
+                  print(f"[{status}] phase4:{sname}.{field}:")
+                  for os_name, digest in vals.items():
+                      print(f"  {os_name:15s} {digest}")
+                  if len(unique) != 1:
+                      failed = True
+
           if failed:
               sys.exit(1)
-          print(f"ALL CANVAS PARITY CHECKS MATCH BIT-FOR-BIT ACROSS {', '.join(expected_oses)}!")
+          print(f"ALL CANVAS & PHASE 4 ARTIFACT PARITY CHECKS MATCH BIT-FOR-BIT ACROSS {', '.join(expected_oses)}!")
           PY

@@ -17,3 +17,6 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 
 ## Completed (Phase 3 — Linux & Windows; macOS CI deferred)
 - [05-hybrid-gui-shell.md](05-hybrid-gui-shell.md) — Hybrid `fltk-rs` Motif desktop shell, `DocumentCanvas` `fl_draw_image()` RGBA8 blit invariants, keyboard/mouse/selection/Reveal Codes interactivity, live `Xvfb` verification (`0` diff pixels), and verified Linux ↔ Windows CI bit-exact canvas parity (macOS CI opt-in pending GitHub runner availability).
+
+## Completed (Phase 4)
+- [06-differential-testing.md](06-differential-testing.md) — Expanded `wp-cli` JSON command protocol, canonical `.wpd` differ (`diff-wpd`), pure-Rust integer-centipt PostScript/PDF 1.4 exporters, empirically verified WP 8.1 quirks (`0xF1` undo polarity, `0x84` typed hyphen, `0xD0 0x09` Hard Page, `0xE0 0x30` QuickIndent + ~1-space tab clearance, regular-width bold spaces), and 6/6 passing live WP 8.1 replay results.

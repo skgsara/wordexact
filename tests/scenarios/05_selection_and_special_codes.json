@@ -1,0 +1,28 @@
+{
+  "name": "05_selection_and_special_codes",
+  "description": "Shift+Left selection formatted with Ctrl+b, selection overwrite by typing, Hard Space (Ctrl+Space), and Hard Page (Ctrl+Return).",
+  "base_wpd": null,
+  "capture_reveal_codes": true,
+  "export_ps_pdf": true,
+  "steps": [
+    {"action": "type", "text": "Select test: normal bold"},
+    {"action": "key", "key": "Shift+Left"},
+    {"action": "key", "key": "Shift+Left"},
+    {"action": "key", "key": "Shift+Left"},
+    {"action": "key", "key": "Shift+Left"},
+    {"action": "key", "key": "Ctrl+b"},
+    {"action": "key", "key": "End"},
+    {"action": "key", "key": "Return"},
+    {"action": "type", "text": "Replace XYZ"},
+    {"action": "key", "key": "Shift+Left"},
+    {"action": "key", "key": "Shift+Left"},
+    {"action": "key", "key": "Shift+Left"},
+    {"action": "type", "text": "OK"},
+    {"action": "key", "key": "Return"},
+    {"action": "type", "text": "Keep"},
+    {"action": "key", "key": "Ctrl+space"},
+    {"action": "type", "text": "together"},
+    {"action": "key", "key": "Ctrl+Return"},
+    {"action": "type", "text": "Page two line"}
+  ]
+}

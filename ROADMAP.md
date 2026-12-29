@@ -32,8 +32,8 @@
 - [x] **Gate:** Compile and run natively on Linux, macOS, and Windows with identical document canvas rendering. *(Linux & Windows CI bit-exact parity verified across all 5 cases; macOS CI opt-in via `workflow_dispatch` until GitHub resolves the Dec 2026 hosted macOS runner outage.)*
 
 ## Phase 4: Automated Differential Testing (`wp-cli`)
-- [ ] Build a JSON command interface in `wp-cli` (open, type, apply format code, save `.wpd`, dump PNG, export PS/PDF).
-- [ ] Write a test runner script that replays identical keystroke sequences in both real WP 8.1 (`Xvfb` + `xdotool`) and `wp-cli`, then compares `.wpd` bytes and rendered pixels.
+- [x] Build a JSON command interface in `wp-cli` (open, type, apply format code, save `.wpd`, dump PNG, export PS/PDF).
+- [x] Write a test runner script that replays identical keystroke sequences in both real WP 8.1 (`Xvfb` + `xdotool`) and `wp-cli`, then compares `.wpd` bytes and rendered pixels.
 
 ## Phase 5: Feature Parity Expansion (Iterative)
 - [ ] Multi-page pagination, headers/footers, and page numbering.

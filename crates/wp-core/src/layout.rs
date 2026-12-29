@@ -44,6 +44,16 @@ impl Justification {
             _ => None,
         }
     }
+
+    pub fn to_wpd_code(self) -> u8 {
+        match self {
+            Justification::Left => 0,
+            Justification::Full => 1,
+            Justification::Center => 2,
+            Justification::Right => 3,
+            Justification::All => 4,
+        }
+    }
 }
 
 /// Resolved style key passed to `FontMetricsProvider` and `wp-render`.
@@ -1052,6 +1062,25 @@ pub fn layout_document(
                 );
                 break;
             }
+            Token::RawVariable(raw) if raw.is_hard_page() => {
+                let fb = default_metrics_for(&state);
+                finalize_line(
+                    &mut lines,
+                    &mut y_top_wpu,
+                    std::mem::take(&mut current),
+                    line_start_tok,
+                    idx,
+                    line_margin_left,
+                    line_margin_right,
+                    line_just,
+                    line_spacing_fp16,
+                    LineBreakKind::HardPage,
+                    fb,
+                    cursor_tok,
+                    &mut cursor_pos,
+                );
+                break;
+            }
             Token::RawVariable(raw) if raw.is_hard_eol() => {
                 let fb = default_metrics_for(&state);
                 finalize_line(
@@ -1093,9 +1122,44 @@ pub fn layout_document(
         // Convert visible token to PendingItem.
         let maybe_item = match tok {
             Token::Tab => {
-                let interval = options.tab_interval_wpu.max(120) as i64 * SUB_WPU_PER_WPU;
-                let next_stop = ((cur_sub_wpu / interval) + 1) * interval;
-                let tab_sub = (next_stop - cur_sub_wpu).max(0);
+                let (_, sp_style, _) = state.effective_style_and_offset(' ');
+                let sp_metric_style = FontStyle {
+                    bold: false,
+                    ..sp_style
+                };
+                let sp_em = metrics.char_width_em(&sp_metric_style, ' ') as i64;
+                let sp_wpu = div_round_i64(sp_em * sp_metric_style.size_50pt as i64, SUB_WPU_PER_WPU);
+                let interval_wpu = options.tab_interval_wpu.max(120) as i64;
+                let cur_wpu = div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU);
+                // Live WP 8.1 requires at least ~1 space of clearance before a tab stop
+                // (verified: "aaaaar" @511 WPU -> 2.00", "aaaaac" / "Item 1" @533 WPU -> 2.50").
+                let next_stop_wpu = ((cur_wpu + sp_wpu) / interval_wpu + 1) * interval_wpu;
+                let tab_sub = (next_stop_wpu * SUB_WPU_PER_WPU - cur_sub_wpu).max(0);
+                let lm = default_metrics_for(&state);
+                Some(PendingItem {
+                    token_index: idx,
+                    kind: PendingKind::Tab,
+                    sub_wpu_width: tab_sub,
+                    advance_wpu: div_round_i64(tab_sub, SUB_WPU_PER_WPU) as i32,
+                    y_shift_wpu: 0,
+                    line_metrics: lm,
+                    can_break_after: true,
+                    suppress_at_wrap: false,
+                    glyph: None,
+                })
+            }
+            Token::RawVariable(raw) if raw.is_hard_left_indent() => {
+                let (_, sp_style, _) = state.effective_style_and_offset(' ');
+                let sp_metric_style = FontStyle {
+                    bold: false,
+                    ..sp_style
+                };
+                let sp_em = metrics.char_width_em(&sp_metric_style, ' ') as i64;
+                let sp_wpu = div_round_i64(sp_em * sp_metric_style.size_50pt as i64, SUB_WPU_PER_WPU);
+                let interval_wpu = options.tab_interval_wpu.max(120) as i64;
+                let cur_wpu = div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU);
+                let next_stop_wpu = ((cur_wpu + sp_wpu) / interval_wpu + 1) * interval_wpu;
+                let tab_sub = (next_stop_wpu * SUB_WPU_PER_WPU - cur_sub_wpu).max(0);
                 let lm = default_metrics_for(&state);
                 Some(PendingItem {
                     token_index: idx,
@@ -1111,7 +1175,11 @@ pub fn layout_document(
             }
             Token::HardSpace => {
                 let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(' ');
-                let em = metrics.char_width_em(&style, draw_ch) as i64;
+                let metric_style = FontStyle {
+                    bold: false,
+                    ..style.clone()
+                };
+                let em = metrics.char_width_em(&metric_style, draw_ch) as i64;
                 let sub_w = em * style.size_50pt as i64;
                 let lm = metrics.line_metrics_wpu(&style);
                 let dec = Decorations::from_state(&state);
@@ -1129,7 +1197,11 @@ pub fn layout_document(
             }
             Token::SoftReturn => {
                 let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(' ');
-                let em = metrics.char_width_em(&style, draw_ch) as i64;
+                let metric_style = FontStyle {
+                    bold: false,
+                    ..style.clone()
+                };
+                let em = metrics.char_width_em(&metric_style, draw_ch) as i64;
                 let sub_w = em * style.size_50pt as i64;
                 let lm = metrics.line_metrics_wpu(&style);
                 let dec = Decorations::from_state(&state);
@@ -1147,7 +1219,11 @@ pub fn layout_document(
             }
             Token::RawVariable(raw) if raw.is_soft_eol() => {
                 let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(' ');
-                let em = metrics.char_width_em(&style, draw_ch) as i64;
+                let metric_style = FontStyle {
+                    bold: false,
+                    ..style.clone()
+                };
+                let em = metrics.char_width_em(&metric_style, draw_ch) as i64;
                 let sub_w = em * style.size_50pt as i64;
                 let lm = metrics.line_metrics_wpu(&style);
                 let dec = Decorations::from_state(&state);
@@ -1192,8 +1268,18 @@ pub fn layout_document(
             _ => {
                 if let Some(ch) = tok.to_plain_text() {
                     let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(ch);
-                    let mut em = metrics.char_width_em(&style, draw_ch) as i64;
-                    if options.enable_kerning && draw_ch != ' ' {
+                    // Live WP 8.1 measures bold spaces using the regular face width.
+                    let is_space = draw_ch == ' ';
+                    let metric_style = if is_space && style.bold {
+                        FontStyle {
+                            bold: false,
+                            ..style.clone()
+                        }
+                    } else {
+                        style.clone()
+                    };
+                    let mut em = metrics.char_width_em(&metric_style, draw_ch) as i64;
+                    if options.enable_kerning && !is_space {
                         if let Some((prev_ch, ref prev_style)) = last_char {
                             if prev_style == &style {
                                 em += metrics.kern_em(&style, prev_ch, draw_ch) as i64;
@@ -1203,7 +1289,6 @@ pub fn layout_document(
                     let sub_w = (em * style.size_50pt as i64).max(0);
                     let lm = metrics.line_metrics_wpu(&style);
                     let dec = Decorations::from_state(&state);
-                    let is_space = draw_ch == ' ';
                     Some(PendingItem {
                         token_index: idx,
                         kind: if is_space {

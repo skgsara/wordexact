@@ -7,6 +7,8 @@
 pub mod afm;
 pub mod codes;
 pub mod document;
+pub mod export;
+pub mod hash;
 pub mod layout;
 pub mod units;
 pub mod wpd;
@@ -20,6 +22,8 @@ pub use codes::{
     Token, WP_INTL_SHORTHANDS,
 };
 pub use document::{Document, PageGeometry};
+pub use export::{base14_font_name, char_to_winansi, export_pdf, export_postscript, fmt_centipt};
+pub use hash::sha256_hex;
 pub use layout::{
     layout_document, AfmMetricsProvider, FallbackMetrics, FontLineMetrics, FontMetricsProvider,
     FontStyle, Justification, LayoutCursor, LayoutLine, LayoutOptions, LineBreakKind, PageLayout,
@@ -612,5 +616,110 @@ EndFontMetrics
         // Past end of line 1 hits token 60.
         let mid_y1 = layout.lines[1].y_top_wpu + layout.lines[1].line_height_wpu / 2;
         assert_eq!(layout.hit_test_wpu(9000, mid_y1, 0), 60);
+    }
+
+    #[test]
+    fn breakable_hyphen_hard_page_and_formatting_builders_work() {
+        // 0x84 breakable hyphen renders as '-' in plain_text and '[- Hyphen]' in Reveal Codes.
+        let hyph = Token::RawSingleByte(0x84);
+        assert_eq!(hyph.to_plain_text(), Some('-'));
+        assert_eq!(hyph.to_string(), "[- Hyphen]");
+
+        // Justification and line-spacing builders encode/decode cleanly.
+        for j in [
+            Justification::Left,
+            Justification::Full,
+            Justification::Center,
+            Justification::Right,
+            Justification::All,
+        ] {
+            let code = j.to_wpd_code();
+            assert_eq!(Justification::from_wpd_code(code), Some(j));
+            let raw = RawVariableFunction::justification(code);
+            assert_eq!(raw.justification_code(), Some(code));
+        }
+        assert_eq!(
+            Token::RawVariable(RawVariableFunction::justification(2)).to_string(),
+            "[Just:Center]"
+        );
+        let ls = RawVariableFunction::line_spacing(0x0001_8000); // 1.50
+        assert_eq!(ls.line_spacing_fp16(), Some(0x0001_8000));
+        assert_eq!(Token::RawVariable(ls).to_string(), "[Ln Spacing:1.50]");
+
+        // Variable Hard Page (0xD0 0x09) breaks page 1 and displays as [HPg].
+        let hpg = RawVariableFunction {
+            group: 0xD0,
+            subgroup: 0x09,
+            body: vec![0x00, 0x00, 0x00],
+        };
+        assert!(hpg.is_hard_page());
+        assert!(!hpg.is_hard_eol());
+        assert!(Token::RawVariable(hpg.clone()).is_line_break());
+        assert_eq!(Token::RawVariable(hpg.clone()).to_plain_text(), Some('\n'));
+        assert_eq!(Token::RawVariable(hpg.clone()).to_string(), "[HPg]");
+
+        let mut doc = Document::new();
+        doc.insert_str("Page1");
+        doc.insert_token(Token::RawVariable(hpg));
+        doc.insert_str("Page2");
+        let layout = layout_document(&doc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(layout.lines.len(), 1);
+        assert_eq!(layout.lines[0].text(), "Page1");
+        assert_eq!(layout.lines[0].ended_by, LineBreakKind::HardPage);
+    }
+
+    #[test]
+    fn bold_spaces_use_regular_width_and_quick_indent_honors_clearance() {
+        let reg_afm = AfmMetrics::parse(
+            "StartFontMetrics 2.0\nFontName Roman-WP\nFamilyName Roman-WP\nWeight Normal\n\
+             Ascender 689\nDescender -210\nStartCharMetrics 4\n\
+             C 32 ; WX 333 ; N space ;\nC 65 ; WX 742 ; N A ;\n\
+             C 97 ; WX 444 ; N a ;\nC 114 ; WX 333 ; N r ;\nEndCharMetrics\nEndFontMetrics\n",
+        )
+        .unwrap();
+        let bold_afm = AfmMetrics::parse(
+            "StartFontMetrics 2.0\nFontName Roman-WP-Bold\nFamilyName Roman-WP\nWeight Bold\n\
+             Ascender 689\nDescender -210\nStartCharMetrics 2\n\
+             C 32 ; WX 389 ; N space ;\nC 65 ; WX 742 ; N A ;\nEndCharMetrics\nEndFontMetrics\n",
+        )
+        .unwrap();
+        let mut provider = AfmMetricsProvider::new();
+        provider.insert("Roman-WP", false, false, reg_afm);
+        provider.insert("Roman-WP", true, false, bold_afm);
+
+        // Bold spaces must match regular spaces (333 em = 67 WPU, not 389 em = 78 WPU).
+        let mut norm = Document::new();
+        norm.insert_str("A     A");
+        let mut bold = Document::new();
+        bold.insert_str("A");
+        bold.toggle_attribute(Attribute::Bold);
+        bold.insert_str("     ");
+        bold.toggle_attribute(Attribute::Bold);
+        bold.insert_str("A");
+        let ln = layout_document(&norm, &provider, &LayoutOptions::default());
+        let lb = layout_document(&bold, &provider, &LayoutOptions::default());
+        assert_eq!(lb.lines[0].width_wpu, ln.lines[0].width_wpu);
+
+        // QuickIndent (0xE0 0x30) clears to 2.50" (3000 WPU) for "aaaaaa" (533 WPU),
+        // but stays at 2.00" (2400 WPU) for "aaaaar" (511 WPU).
+        let hli = RawVariableFunction::hard_left_indent();
+        assert!(hli.is_hard_left_indent());
+        assert_eq!(Token::RawVariable(hli.clone()).to_string(), "[Hd Left Ind]");
+
+        let mut d_short = Document::new();
+        d_short.insert_token(Token::Tab);
+        d_short.insert_str("aaaaar");
+        d_short.insert_token(Token::RawVariable(hli.clone()));
+        d_short.insert_str("A");
+        let ls = layout_document(&d_short, &provider, &LayoutOptions::default());
+        assert_eq!(ls.lines[0].glyphs.last().unwrap().x_wpu, 2400);
+
+        let mut d_close = Document::new();
+        d_close.insert_token(Token::Tab);
+        d_close.insert_str("aaaaaa");
+        d_close.insert_token(Token::RawVariable(hli));
+        d_close.insert_str("A");
+        let lc = layout_document(&d_close, &provider, &LayoutOptions::default());
+        assert_eq!(lc.lines[0].glyphs.last().unwrap().x_wpu, 3000);
     }
 }

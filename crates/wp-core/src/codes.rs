@@ -174,14 +174,52 @@ impl RawVariableFunction {
         self.group == 0xDD && self.subgroup == 0x0B
     }
 
-    /// Returns `true` for a variable-length hard end-of-line/page (`0xD0`) code.
+    /// Returns `true` for a variable-length hard end-of-line (`0xD0`) code (excluding Hard Page).
     pub fn is_hard_eol(&self) -> bool {
-        self.group == 0xD0 && matches!(self.subgroup, 0x04..=0x06 | 0x09 | 0x17..=0x19 | 0x1C)
+        self.group == 0xD0 && matches!(self.subgroup, 0x04..=0x06 | 0x17..=0x19)
+    }
+
+    /// Returns `true` for a variable-length hard end-of-page (`0xD0 0x09` / `0x1C`) code.
+    pub fn is_hard_page(&self) -> bool {
+        self.group == 0xD0 && matches!(self.subgroup, 0x09 | 0x1C)
     }
 
     /// Returns `true` for a variable-length soft end-of-line (`0xD0`) code.
     pub fn is_soft_eol(&self) -> bool {
         self.group == 0xD0 && matches!(self.subgroup, 0x01..=0x03 | 0x14..=0x16)
+    }
+
+    /// Build a clean non-deletable Justification (`0xD3 0x05`) variable function (`0=Left..4=All`).
+    pub fn justification(code: u8) -> Self {
+        Self {
+            group: 0xD3,
+            subgroup: 0x05,
+            body: vec![0x00, 0x01, 0x00, code],
+        }
+    }
+
+    /// Returns `true` for a Hard Left Indent / QuickIndent (`0xE0 0x30`) code.
+    pub fn is_hard_left_indent(&self) -> bool {
+        self.group == 0xE0 && self.subgroup == 0x30
+    }
+
+    /// Build a clean non-deletable Hard Left Indent / QuickIndent (`0xE0 0x30`) function.
+    pub fn hard_left_indent() -> Self {
+        Self {
+            group: 0xE0,
+            subgroup: 0x30,
+            body: vec![0x00, 0x00, 0x00],
+        }
+    }
+
+    /// Build a clean non-deletable Line Spacing (`0xD3 0x01`) variable function (16.16 fixed-point).
+    pub fn line_spacing(fp16: u32) -> Self {
+        let [b0, b1, b2, b3] = fp16.to_le_bytes();
+        Self {
+            group: 0xD3,
+            subgroup: 0x01,
+            body: vec![0x00, 0x04, 0x00, b0, b1, b2, b3],
+        }
     }
 
     /// Returns the system style number if this is a Global On (`0xDD 0x0A`) function.
@@ -244,6 +282,31 @@ impl RawVariableFunction {
             if fp > 0 {
                 return Some(fp);
             }
+        }
+        None
+    }
+
+    /// Human-readable Reveal Codes label for `0xD3 0x05` justification or `0xD3 0x01` line spacing.
+    pub fn formatting_reveal_label(&self) -> Option<String> {
+        if let Some(code) = self.justification_code() {
+            let name = match code {
+                0 => "Left",
+                1 => "Full",
+                2 => "Center",
+                3 => "Right",
+                4 => "All",
+                _ => return None,
+            };
+            return Some(format!("Just:{name}"));
+        }
+        if let Some(fp16) = self.line_spacing_fp16() {
+            // Pure integer hundredths rounding: (fp16 * 100 + 32768) / 65536.
+            let hundredths = ((fp16 as u64) * 100 + 32_768) / 65_536;
+            return Some(format!(
+                "Ln Spacing:{}.{:02}",
+                hundredths / 100,
+                hundredths % 100
+            ));
         }
         None
     }
@@ -407,11 +470,11 @@ pub enum Token {
 }
 
 impl Token {
-    /// Returns `true` if this token terminates a line (`[HRt]`, `[SRt]`, `[HPg]`, or `0xD0` EOL).
+    /// Returns `true` if this token terminates a line (`[HRt]`, `[SRt]`, `[HPg]`, or `0xD0` EOL/page).
     pub fn is_line_break(&self) -> bool {
         match self {
             Token::HardReturn | Token::SoftReturn | Token::HardPage => true,
-            Token::RawVariable(v) => v.is_hard_eol() || v.is_soft_eol(),
+            Token::RawVariable(v) => v.is_hard_eol() || v.is_hard_page() || v.is_soft_eol(),
             _ => false,
         }
     }
@@ -424,7 +487,8 @@ impl Token {
             Token::SoftReturn | Token::HardSpace => Some(' '),
             Token::Tab => Some('\t'),
             Token::ExtendedChar { set, char_num } => wp_extended_char_to_unicode(*set, *char_num),
-            Token::RawVariable(v) if v.is_hard_eol() => Some('\n'),
+            Token::RawSingleByte(0x84) => Some('-'),
+            Token::RawVariable(v) if v.is_hard_eol() || v.is_hard_page() => Some('\n'),
             Token::RawVariable(v) if v.is_soft_eol() => Some(' '),
             Token::AttrOn(_)
             | Token::AttrOff(_)
@@ -461,6 +525,7 @@ impl fmt::Display for Token {
                     write!(f, "[WPChar:{set},{char_num}]")
                 }
             }
+            Token::RawSingleByte(0x84) => write!(f, "[- Hyphen]"),
             Token::RawSingleByte(b) => write!(f, "[0x{b:02X}]"),
             Token::RawFixed { code, .. } => write!(f, "[Fixed:0x{code:02X}]"),
             Token::RawVariable(v) => {
@@ -472,10 +537,16 @@ impl fmt::Display for Token {
                     }
                 } else if v.is_open_style_off() {
                     Ok(())
+                } else if v.is_hard_page() {
+                    write!(f, "[HPg]")
                 } else if v.is_hard_eol() {
                     write!(f, "[HRt]")
                 } else if v.is_soft_eol() {
                     write!(f, "[SRt]")
+                } else if v.is_hard_left_indent() {
+                    write!(f, "[Hd Left Ind]")
+                } else if let Some(label) = v.formatting_reveal_label() {
+                    write!(f, "[{label}]")
                 } else {
                     write!(f, "[Var:{:02X}{:02X}]", v.group, v.subgroup)
                 }

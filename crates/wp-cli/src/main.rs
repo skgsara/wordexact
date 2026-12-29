@@ -1,12 +1,20 @@
 //! Headless CLI and JSON line-protocol runner for automated differential testing.
 
+mod diff;
+mod json_session;
+
+pub use json_session::{Command, JsonSession};
+
 use clap::{Parser, Subcommand, ValueEnum};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use wp_core::layout::FontStyle;
-use wp_core::{parse_header, Attribute, Document, Token, WpdHeader, Wpu, WPU_PER_INCH};
+use wp_core::{
+    export_pdf, export_postscript, parse_header, sha256_hex, Attribute, Document, WpdHeader, Wpu,
+    WPU_PER_INCH,
+};
 use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -100,26 +108,60 @@ enum Subcommands {
         #[arg(long)]
         no_kerning: bool,
     },
-    /// Run newline-delimited JSON commands from stdin for differential test harnesses.
-    Json,
-}
-
-/// JSON command protocol accepted by `wp-cli json` (one JSON object per line).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-pub enum Command {
-    OpenWpd { path: PathBuf },
-    SaveWpd { path: PathBuf },
-    InsertText { text: String },
-    InsertHardSpace,
-    ToggleAttr { attr: Attribute },
-    InsertMargin { side: String, inches: f64 },
-    MoveCursor { direction: String },
-    DeleteBackward,
-    DeleteForward,
-    ToggleRevealCodes,
-    RenderPng { out: PathBuf },
-    DumpRevealCodes,
+    /// Export a .wpd document to deterministic PostScript (DSC 3.0).
+    ExportPs {
+        #[arg(long)]
+        wpd: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long = "font-dir")]
+        font_dirs: Vec<PathBuf>,
+        #[arg(long)]
+        no_kerning: bool,
+    },
+    /// Export a .wpd document to deterministic PDF 1.4.
+    ExportPdf {
+        #[arg(long)]
+        wpd: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long = "font-dir")]
+        font_dirs: Vec<PathBuf>,
+        #[arg(long)]
+        no_kerning: bool,
+    },
+    /// Structurally and canonically compare two .wpd files as JSON.
+    DiffWpd {
+        #[arg(long)]
+        a: PathBuf,
+        #[arg(long)]
+        b: PathBuf,
+        #[arg(long)]
+        fail_on_diff: bool,
+    },
+    /// Run newline-delimited JSON commands from stdin (or --script) for differential harnesses.
+    Json {
+        #[arg(long = "font-dir")]
+        font_dirs: Vec<PathBuf>,
+        #[arg(long)]
+        script: Option<PathBuf>,
+        #[arg(long, default_value_t = 850)]
+        width: u32,
+        #[arg(long, default_value_t = 600)]
+        height: u32,
+        #[arg(long, default_value_t = 100)]
+        dpi: u32,
+        #[arg(long)]
+        page_origin_x: Option<i32>,
+        #[arg(long)]
+        page_origin_y: Option<i32>,
+        #[arg(long)]
+        show_cursor: bool,
+        #[arg(long)]
+        no_kerning: bool,
+        #[arg(long)]
+        continue_on_error: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -196,160 +238,55 @@ fn build_renderer(font_dirs: &[PathBuf]) -> PageRenderer {
     }
 }
 
-fn execute_command(
-    cmd: Command,
-    doc: &mut Document,
-    config: &mut RenderConfig,
-    renderer: &PageRenderer,
-) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    match cmd {
-        Command::OpenWpd { path } => {
-            let bytes = fs::read(&path)?;
-            *doc = Document::from_wpd_bytes(&bytes)?;
-            let packet_count = doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
-            Ok(serde_json::json!({
-                "ok": true,
-                "path": path,
-                "packet_count": packet_count,
-                "cursor": doc.cursor(),
-                "token_count": doc.tokens().len(),
-            }))
+fn write_file_with_parent(path: &PathBuf, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
         }
-        Command::SaveWpd { path } => {
-            let bytes = doc.to_wpd_bytes();
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-            fs::write(&path, &bytes)?;
-            Ok(serde_json::json!({
-                "ok": true,
-                "path": path,
-                "bytes": bytes.len(),
-            }))
-        }
-        Command::InsertText { text } => {
-            doc.insert_str(&text);
-            Ok(serde_json::json!({
-                "ok": true,
-                "cursor": doc.cursor(),
-                "token_count": doc.tokens().len(),
-            }))
-        }
-        Command::InsertHardSpace => {
-            doc.insert_token(Token::HardSpace);
-            Ok(serde_json::json!({
-                "ok": true,
-                "cursor": doc.cursor(),
-                "token_count": doc.tokens().len(),
-            }))
-        }
-        Command::ToggleAttr { attr } => {
-            doc.toggle_attribute(attr);
-            Ok(serde_json::json!({
-                "ok": true,
-                "attr": attr,
-                "active": doc.is_attribute_active(attr),
-                "cursor": doc.cursor(),
-                "token_count": doc.tokens().len(),
-            }))
-        }
-        Command::InsertMargin { side, inches } => {
-            let wpu = Wpu::from_inches(inches);
-            let token = match side.as_str() {
-                "left" => Token::MarginLeft(wpu),
-                "right" => Token::MarginRight(wpu),
-                "top" => Token::MarginTop(wpu),
-                "bottom" => Token::MarginBottom(wpu),
-                other => return Err(format!("unknown margin side '{other}'").into()),
-            };
-            doc.insert_token(token);
-            Ok(serde_json::json!({
-                "ok": true,
-                "side": side,
-                "wpu": wpu.0,
-                "cursor": doc.cursor(),
-                "token_count": doc.tokens().len(),
-            }))
-        }
-        Command::MoveCursor { direction } => {
-            let moved = match direction.as_str() {
-                "left" => doc.move_cursor_left(),
-                "right" => doc.move_cursor_right(),
-                "home" => {
-                    let before = doc.cursor();
-                    doc.move_cursor_line_start();
-                    doc.cursor() != before
-                }
-                "end" => {
-                    let before = doc.cursor();
-                    doc.move_cursor_line_end();
-                    doc.cursor() != before
-                }
-                "doc_start" => {
-                    let before = doc.cursor();
-                    doc.move_cursor_doc_start();
-                    doc.cursor() != before
-                }
-                "doc_end" => {
-                    let before = doc.cursor();
-                    doc.move_cursor_doc_end();
-                    doc.cursor() != before
-                }
-                "word_left" => doc.move_cursor_word_left(),
-                "word_right" => doc.move_cursor_word_right(),
-                "up" => doc.move_cursor_up(),
-                "down" => doc.move_cursor_down(),
-                other => return Err(format!("unknown cursor direction '{other}'").into()),
-            };
-            Ok(serde_json::json!({
-                "ok": true,
-                "moved": moved,
-                "cursor": doc.cursor(),
-            }))
-        }
-        Command::DeleteBackward => {
-            let deleted = doc.delete_backward().map(|t| t.to_string());
-            Ok(serde_json::json!({
-                "ok": true,
-                "deleted": deleted,
-                "cursor": doc.cursor(),
-                "token_count": doc.tokens().len(),
-            }))
-        }
-        Command::DeleteForward => {
-            let deleted = doc.delete_forward().map(|t| t.to_string());
-            Ok(serde_json::json!({
-                "ok": true,
-                "deleted": deleted,
-                "cursor": doc.cursor(),
-                "token_count": doc.tokens().len(),
-            }))
-        }
-        Command::ToggleRevealCodes => {
-            config.show_reveal_codes = !config.show_reveal_codes;
-            Ok(serde_json::json!({
-                "ok": true,
-                "show_reveal_codes": config.show_reveal_codes,
-            }))
-        }
-        Command::RenderPng { out } => {
-            let buf = renderer.render(doc, config);
-            buf.save_png(&out)?;
-            Ok(serde_json::json!({
-                "ok": true,
-                "out": out,
-                "width": buf.width(),
-                "height": buf.height(),
-            }))
-        }
-        Command::DumpRevealCodes => Ok(serde_json::json!({
-            "ok": true,
-            "plain_text": doc.plain_text(),
-            "reveal_codes": doc.reveal_codes_string(),
-        })),
     }
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+fn run_json_stream<R: BufRead>(
+    reader: R,
+    session: &mut JsonSession,
+    continue_on_error: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut stdout = io::stdout();
+    let mut had_error = false;
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Command>(trimmed) {
+            Ok(cmd) => match session.execute(cmd) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    had_error = true;
+                    serde_json::json!({
+                        "ok": false,
+                        "error": err.to_string(),
+                    })
+                }
+            },
+            Err(err) => {
+                had_error = true;
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!("invalid command JSON: {err}"),
+                })
+            }
+        };
+        writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
+        stdout.flush()?;
+        if had_error && !continue_on_error {
+            return Ok(true);
+        }
+    }
+    Ok(had_error)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -393,12 +330,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let in_bytes = fs::read(&input)?;
             let doc = Document::from_wpd_bytes(&in_bytes)?;
             let out_bytes = doc.to_wpd_bytes();
-            if let Some(parent) = out.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-            fs::write(&out, &out_bytes)?;
+            write_file_with_parent(&out, &out_bytes)?;
 
             let reparsed = Document::from_wpd_bytes(&out_bytes)?;
             let packet_count = doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
@@ -550,119 +482,374 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 renderer.catalog().face_count(),
             );
         }
-        Subcommands::Json => {
-            let mut doc = Document::new();
-            let mut config = RenderConfig::default();
-            let renderer = PageRenderer::new();
-            let stdin = io::stdin();
-            let mut stdout = io::stdout();
-
-            for line in stdin.lock().lines() {
-                let line = line?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+        Subcommands::ExportPs {
+            wpd,
+            out,
+            font_dirs,
+            no_kerning,
+        } => {
+            let bytes = fs::read(&wpd)?;
+            let doc = Document::from_wpd_bytes(&bytes)?;
+            let renderer = build_renderer(&font_dirs);
+            let layout = renderer.layout(&doc, !no_kerning);
+            let ps_bytes = export_postscript(&layout);
+            write_file_with_parent(&out, &ps_bytes)?;
+            let summary = serde_json::json!({
+                "ok": true,
+                "wpd": wpd,
+                "out": out,
+                "bytes": ps_bytes.len(),
+                "sha256": sha256_hex(&ps_bytes),
+                "pages": 1,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Subcommands::ExportPdf {
+            wpd,
+            out,
+            font_dirs,
+            no_kerning,
+        } => {
+            let bytes = fs::read(&wpd)?;
+            let doc = Document::from_wpd_bytes(&bytes)?;
+            let renderer = build_renderer(&font_dirs);
+            let layout = renderer.layout(&doc, !no_kerning);
+            let pdf_bytes = export_pdf(&layout);
+            write_file_with_parent(&out, &pdf_bytes)?;
+            let summary = serde_json::json!({
+                "ok": true,
+                "wpd": wpd,
+                "out": out,
+                "bytes": pdf_bytes.len(),
+                "sha256": sha256_hex(&pdf_bytes),
+                "pages": 1,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Subcommands::DiffWpd { a, b, fail_on_diff } => {
+            let report = diff::diff_wpd(&a, &b)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if fail_on_diff && report["canonical_doc_area_equal"] != true {
+                std::process::exit(1);
+            }
+        }
+        Subcommands::Json {
+            font_dirs,
+            script,
+            width,
+            height,
+            dpi,
+            page_origin_x,
+            page_origin_y,
+            show_cursor,
+            no_kerning,
+            continue_on_error,
+        } => {
+            let config = RenderConfig {
+                width_px: width,
+                height_px: height,
+                dpi,
+                page_origin_x_px: page_origin_x,
+                page_origin_y_px: page_origin_y,
+                show_cursor,
+                enable_kerning: !no_kerning,
+                ..RenderConfig::default()
+            };
+            let renderer = build_renderer(&font_dirs);
+            let mut session = JsonSession::new(config, renderer);
+            let had_error = match script {
+                Some(path) => {
+                    let file = fs::File::open(path)?;
+                    run_json_stream(BufReader::new(file), &mut session, continue_on_error)?
                 }
-                let cmd: Command = serde_json::from_str(trimmed)?;
-                let response = execute_command(cmd, &mut doc, &mut config, &renderer)?;
-                writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
-                stdout.flush()?;
+                None => run_json_stream(io::stdin().lock(), &mut session, continue_on_error)?,
+            };
+            if had_error && !continue_on_error {
+                std::process::exit(1);
             }
         }
     }
+    let _ = Attribute::Bold;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wp_core::{RawVariableFunction, Token, WpdPrefix};
 
-    #[test]
-    fn json_command_deserializes_and_executes() {
-        let mut doc = Document::new();
-        let mut config = RenderConfig {
+    fn test_session() -> JsonSession {
+        let config = RenderConfig {
             width_px: 200,
             height_px: 150,
             ..RenderConfig::default()
         };
-        let renderer = PageRenderer::new();
+        JsonSession::new(config, PageRenderer::with_font_dirs(&[]))
+    }
+
+    #[test]
+    fn json_command_deserializes_and_executes() {
+        let mut session = test_session();
 
         let insert: Command =
             serde_json::from_str(r#"{"cmd":"insert_text","text":"Alpha\nBeta"}"#).unwrap();
-        let resp = execute_command(insert, &mut doc, &mut config, &renderer).unwrap();
+        let resp = session.execute(insert).unwrap();
         assert_eq!(resp["ok"], true);
 
         let toggle: Command =
             serde_json::from_str(r#"{"cmd":"toggle_reveal_codes"}"#).unwrap();
-        let resp = execute_command(toggle, &mut doc, &mut config, &renderer).unwrap();
+        let resp = session.execute(toggle).unwrap();
         assert_eq!(resp["show_reveal_codes"], true);
 
         let dump: Command =
             serde_json::from_str(r#"{"cmd":"dump_reveal_codes"}"#).unwrap();
-        let resp = execute_command(dump, &mut doc, &mut config, &renderer).unwrap();
+        let resp = session.execute(dump).unwrap();
         assert_eq!(resp["reveal_codes"], "Alpha[HRt]Beta");
     }
 
     #[test]
     fn json_editing_and_wpd_roundtrip_commands_work() {
-        let mut doc = Document::new();
-        let mut config = RenderConfig::default();
-        let renderer = PageRenderer::new();
+        let mut session = test_session();
 
         let margin: Command =
             serde_json::from_str(r#"{"cmd":"insert_margin","side":"left","inches":1.5}"#).unwrap();
-        assert_eq!(
-            execute_command(margin, &mut doc, &mut config, &renderer).unwrap()["wpu"],
-            1800
-        );
+        assert_eq!(session.execute(margin).unwrap()["wpu"], 1800);
 
         let bold_on: Command =
             serde_json::from_str(r#"{"cmd":"toggle_attr","attr":"Bold"}"#).unwrap();
-        assert_eq!(
-            execute_command(bold_on, &mut doc, &mut config, &renderer).unwrap()["active"],
-            true
-        );
+        assert_eq!(session.execute(bold_on).unwrap()["active"], true);
 
         let insert: Command =
             serde_json::from_str(r#"{"cmd":"insert_text","text":"Hi"}"#).unwrap();
-        execute_command(insert, &mut doc, &mut config, &renderer).unwrap();
+        session.execute(insert).unwrap();
 
         let bold_off: Command =
             serde_json::from_str(r#"{"cmd":"toggle_attr","attr":"Bold"}"#).unwrap();
-        assert_eq!(
-            execute_command(bold_off, &mut doc, &mut config, &renderer).unwrap()["active"],
-            false
-        );
+        assert_eq!(session.execute(bold_off).unwrap()["active"], false);
 
         let move_left: Command =
             serde_json::from_str(r#"{"cmd":"move_cursor","direction":"doc_start"}"#).unwrap();
-        assert_eq!(
-            execute_command(move_left, &mut doc, &mut config, &renderer).unwrap()["cursor"],
-            0
-        );
+        assert_eq!(session.execute(move_left).unwrap()["cursor"], 0);
 
-        let bytes = doc.to_wpd_bytes();
+        let bytes = session.doc.to_wpd_bytes();
         let reloaded = Document::from_wpd_bytes(&bytes).unwrap();
         assert_eq!(reloaded.plain_text(), "Hi");
         assert!(reloaded.reveal_codes_string().contains("[Lft Mar:1.50\"]"));
         assert!(reloaded.reveal_codes_string().contains("[Bold On]Hi[Bold Off]"));
 
         // Save/open roundtrip via temporary path.
-        let tmp_path = std::env::temp_dir().join("wp_cli_phase1_test.wpd");
-        let save: Command = Command::SaveWpd {
-            path: tmp_path.clone(),
-        };
-        let resp = execute_command(save, &mut doc, &mut config, &renderer).unwrap();
+        let tmp_path = std::env::temp_dir().join("wp_cli_phase4_test.wpd");
+        let resp = session
+            .execute(Command::SaveWpd {
+                path: tmp_path.clone(),
+            })
+            .unwrap();
         assert_eq!(resp["ok"], true);
+        assert_eq!(resp["sha256"].as_str().unwrap().len(), 64);
 
-        let mut fresh = Document::new();
-        let open: Command = Command::OpenWpd {
-            path: tmp_path.clone(),
-        };
-        let resp = execute_command(open, &mut fresh, &mut config, &renderer).unwrap();
+        let mut fresh = test_session();
+        let resp = fresh
+            .execute(Command::OpenWpd {
+                path: tmp_path.clone(),
+            })
+            .unwrap();
         assert_eq!(resp["ok"], true);
         assert_eq!(resp["packet_count"], 4);
-        assert_eq!(fresh.plain_text(), "Hi");
+        assert_eq!(fresh.doc.plain_text(), "Hi");
         let _ = fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn json_phase4_type_text_press_key_selection_and_exports_work() {
+        let mut s = test_session();
+
+        // type_text emits 0x84 for '-' while insert_text keeps 0x2D.
+        s.execute(Command::TypeText {
+            text: "a-b".to_string(),
+        })
+        .unwrap();
+        assert!(s.doc.tokens().contains(&Token::RawSingleByte(0x84)));
+        assert_eq!(s.doc.plain_text(), "a-b");
+
+        s.execute(Command::PressKey {
+            key: "Return".to_string(),
+        })
+        .unwrap();
+        s.execute(Command::PressKey {
+            key: "Ctrl+e".to_string(),
+        })
+        .unwrap();
+        s.execute(Command::TypeText {
+            text: "Center".to_string(),
+        })
+        .unwrap();
+        s.execute(Command::PressKey {
+            key: "Shift+Left".to_string(),
+        })
+        .unwrap();
+        s.execute(Command::PressKey {
+            key: "Shift+Left".to_string(),
+        })
+        .unwrap();
+        // Wrap selection "er" in Bold.
+        s.execute(Command::PressKey {
+            key: "Ctrl+b".to_string(),
+        })
+        .unwrap();
+        assert!(s
+            .doc
+            .reveal_codes_string()
+            .contains("[Just:Center]Cent[Bold On]er[Bold Off]"));
+
+        // Overwrite selection via typing.
+        s.execute(Command::PressKey {
+            key: "End".to_string(),
+        })
+        .unwrap();
+        s.execute(Command::TypeText {
+            text: " xyz".to_string(),
+        })
+        .unwrap();
+        s.execute(Command::PressKey {
+            key: "Shift+Left".to_string(),
+        })
+        .unwrap();
+        s.execute(Command::PressKey {
+            key: "Shift+Left".to_string(),
+        })
+        .unwrap();
+        s.execute(Command::TypeText {
+            text: "Q".to_string(),
+        })
+        .unwrap();
+        assert!(s.doc.plain_text().ends_with(" xQ"));
+
+        // Test export_ps, export_pdf, render_png, dump_layout, and get_state.
+        let tmp = std::env::temp_dir().join("wp_cli_phase4_exports");
+        let ps_path = tmp.join("out.ps");
+        let pdf_path = tmp.join("out.pdf");
+        let png_path = tmp.join("out.png");
+
+        let ps_resp = s
+            .execute(Command::ExportPs {
+                out: ps_path.clone(),
+            })
+            .unwrap();
+        assert_eq!(ps_resp["ok"], true);
+        assert!(fs::read(&ps_path).unwrap().starts_with(b"%!PS-Adobe-3.0\n"));
+
+        let pdf_resp = s
+            .execute(Command::ExportPdf {
+                out: pdf_path.clone(),
+            })
+            .unwrap();
+        assert_eq!(pdf_resp["ok"], true);
+        assert!(fs::read(&pdf_path).unwrap().starts_with(b"%PDF-1.4\n"));
+
+        let png_resp = s
+            .execute(Command::RenderPng {
+                out: png_path.clone(),
+                reveal_codes: Some(true),
+                width: Some(320),
+                height: Some(200),
+                dpi: None,
+                show_cursor: Some(false),
+                page_origin_x: None,
+                page_origin_y: None,
+                reveal_codes_ratio: None,
+            })
+            .unwrap();
+        assert_eq!(png_resp["width"], 320);
+        assert_eq!(png_resp["height"], 200);
+        assert_eq!(png_resp["rgba_sha256"].as_str().unwrap().len(), 64);
+
+        let layout = s.execute(Command::DumpLayout).unwrap();
+        assert!(layout["line_count"].as_u64().unwrap() >= 2);
+        let state = s.execute(Command::GetState).unwrap();
+        assert_eq!(state["ok"], true);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn diff_wpd_canonicalizes_f1_undo_d0_codes_srt_and_deletable_just() {
+        let (prefix, open_style) = WpdPrefix::minimal_wp81();
+        let mut tokens_a = open_style.clone();
+        // Simulated live WP 8.1 stream with spellcheck, F1 insert/delete spans, D0 04/09, SRt, deletable D3 05, ISRt.
+        tokens_a.push(Token::RawVariable(RawVariableFunction {
+            group: 0xD4,
+            subgroup: 0x5F,
+            body: vec![0, 6, 0, 3, 0, 0, 0, 0, 3],
+        }));
+        tokens_a.push(Token::RawFixed {
+            code: 0xF1,
+            payload: vec![0x02, 0x01, 0x00],
+        });
+        tokens_a.push(Token::Char('A'));
+        tokens_a.push(Token::RawFixed {
+            code: 0xF1,
+            payload: vec![0x00, 0x02, 0x00],
+        });
+        tokens_a.push(Token::Char('Z')); // deleted!
+        tokens_a.push(Token::RawFixed {
+            code: 0xF1,
+            payload: vec![0x01, 0x02, 0x00],
+        });
+        tokens_a.push(Token::SoftReturn);
+        tokens_a.push(Token::Char('B'));
+        tokens_a.push(Token::RawSingleByte(0xBC));
+        tokens_a.push(Token::Char('D'));
+        tokens_a.push(Token::RawFixed {
+            code: 0xF1,
+            payload: vec![0x03, 0x01, 0x00],
+        });
+        tokens_a.push(Token::RawVariable(RawVariableFunction {
+            group: 0xD0,
+            subgroup: 0x04,
+            body: vec![0, 0, 0],
+        }));
+        tokens_a.push(Token::RawVariable(RawVariableFunction {
+            group: 0xD3,
+            subgroup: 0x05,
+            body: vec![0x00, 0x01, 0x00, 0x02, 0x00], // deletable prev=0
+        }));
+        tokens_a.push(Token::Char('C'));
+        tokens_a.push(Token::RawVariable(RawVariableFunction {
+            group: 0xD0,
+            subgroup: 0x09,
+            body: vec![0, 0, 0],
+        }));
+
+        let mut tokens_b = open_style;
+        tokens_b.extend([
+            Token::Char('A'),
+            Token::Char(' '),
+            Token::Char('B'),
+            Token::Char('D'),
+            Token::HardReturn,
+            Token::RawVariable(RawVariableFunction::justification(2)),
+            Token::Char('C'),
+            Token::HardPage,
+        ]);
+
+        let tmp = std::env::temp_dir().join("wp_cli_diff_test");
+        fs::create_dir_all(&tmp).unwrap();
+        let pa = tmp.join("a.wpd");
+        let pb = tmp.join("b.wpd");
+        fs::write(&pa, prefix.serialize_with_doc_area(&wp_core::encode_document_area(&tokens_a))).unwrap();
+        fs::write(&pb, prefix.serialize_with_doc_area(&wp_core::encode_document_area(&tokens_b))).unwrap();
+
+        let report = diff::diff_wpd(&pa, &pb).unwrap();
+        assert_eq!(report["header_equal"], true);
+        assert_eq!(report["canonical_doc_area_equal"], true);
+        assert_eq!(report["plain_text_equal"], true);
+        assert_eq!(report["canonical_reveal_codes_equal"], true);
+        assert_eq!(report["stripped_volatile_counts"]["a"]["deleted_tokens_skipped"], 1);
+        assert_eq!(report["stripped_volatile_counts"]["a"]["d4_5f_spellcheck"], 1);
+        assert_eq!(report["stripped_volatile_counts"]["a"]["d0_hard_page_normalized"], 1);
+        assert_eq!(report["stripped_volatile_counts"]["a"]["d0_hard_eol_normalized"], 1);
+        assert_eq!(report["stripped_volatile_counts"]["a"]["d3_05_deletable_stripped"], 1);
+        assert_eq!(report["visual_lines_a"], serde_json::json!(["A", "B", "D", "C"]));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
