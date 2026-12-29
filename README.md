@@ -11,7 +11,7 @@ Uses a **Hybrid UI architecture**: `fltk-rs` provides the classic Motif-style wi
 | [`crates/wp-core`](crates/wp-core) | Headless document model, Reveal Codes token stream, WPU (1200 units/inch) geometry, `.wpd` binary I/O | **None** (`serde`, `thiserror` only) |
 | [`crates/wp-render`](crates/wp-render) | FreeType Type 1 (`.pfb`/`.afm`) font loader and pure-Rust RGBA8 software renderer + PNG export | FreeType, `png` (no OS GUI) |
 | [`crates/wp-gui`](crates/wp-gui) | `fltk-rs` Motif-style desktop shell (`Scheme::Base`) blitting `wp-render`'s framebuffer | `fltk` |
-| [`crates/wp-cli`](crates/wp-cli) | Headless CLI (`info`, `render`) and JSON line-protocol harness (`json`) for differential testing | `clap`, `serde_json` |
+| [`crates/wp-cli`](crates/wp-cli) | Headless CLI (`info`, `inspect`, `roundtrip`, `render`) and JSON line-protocol harness (`json`) for differential testing | `clap`, `serde_json` |
 
 ## Quick Start
 
@@ -19,11 +19,25 @@ Uses a **Hybrid UI architecture**: `fltk-rs` provides the classic Motif-style wi
 cargo build --workspace
 cargo test --workspace
 
-# Inspect engine metadata (or add --wpd <file.wpd> to parse a prefix header)
-cargo run -p wp-cli -- info
+# Inspect engine metadata or a .wpd file's header/packets/tokens
+cargo run -p wp-cli -- info --wpd tests/fixtures/minimal_hello.wpd
+cargo run -p wp-cli -- inspect --wpd tests/fixtures/margins_and_attrs.wpd
+
+# Round-trip a .wpd file and verify token/text equality
+cargo run -p wp-cli -- roundtrip --in tests/fixtures/minimal_hello.wpd --out /tmp/out.wpd
 
 # Render a document + Reveal Codes pane headlessly to PNG
 cargo run -p wp-cli -- render --out /tmp/preview.png --text "Hello WordPerfect 8.1" --reveal-codes
+```
+
+### Real-World WP `<= 8.1` Test Corpus (`corpus-v1`)
+
+Download the pinned public-domain / permissively licensed [corpus-v1 release](https://github.com/skgsara/wordexact/releases/tag/corpus-v1) (335 unique files, 8.24 MiB compressed) into gitignored `reference/corpus/` and run the `wp-cli` differential stress test:
+
+```bash
+python3 scripts/fetch_wpd_corpus.py --from-release
+cargo build -p wp-cli
+python3 scripts/test_wpd_corpus.py
 ```
 
 ## Reference Lab & Live WP 8.1 Oracle
@@ -45,7 +59,8 @@ See [reference/NOTES.md](reference/NOTES.md) for required runtime `.deb`s, the `
 See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
 
 - **Phase 0 — Reference Lab & Binary Triage:** Complete (`docs/re/00-triage.md`, `docs/re/01-symbols.md`, live Docker + `Xvfb` oracle verified with `.wpd` open/save round-trip).
-- **Phase 1 — Minimal `.wpd` & Reveal Codes Engine (`wp-core`):** Next.
+- **Phase 1 — Minimal `.wpd` & Reveal Codes Engine (`wp-core`):** Complete (`docs/re/02-wpd-format.md`, `docs/re/03-corpus-testing.md`; live WP 8.1 Gate A–D round-trip verification and 335-file `corpus-v1` stress test passing 100% with 0 panics).
+- **Phase 2 — Font Metrics & Pixel-Exact Canvas (`wp-render`):** Next.
 
 ## Hard Clean-Room Rules
 

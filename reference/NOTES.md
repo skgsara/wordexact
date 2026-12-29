@@ -74,13 +74,15 @@ Record clean-room findings in `docs/re/`.
 
 ## 4. Real-World WP `<= 8.1` Test Corpus (Local Only)
 
-Fast path — download and SHA-256-verify the pinned public-domain / permissive `corpus-v1` GitHub Release into gitignored `reference/corpus/`:
+Fast path — download and SHA-256-verify the pinned public-domain / permissive [`corpus-v1` GitHub Release](https://github.com/skgsara/wordexact/releases/tag/corpus-v1) into gitignored `reference/corpus/`:
 
 ```bash
 python3 scripts/fetch_wpd_corpus.py --from-release
 cargo build -p wp-cli
 python3 scripts/test_wpd_corpus.py
 ```
+
+Future release refreshes can be published reproducibly via `.github/workflows/publish-corpus.yml` (manual `workflow_dispatch`).
 
 Full local rebuild from upstream (adds optional `libwpd_fuzz`, archive ISOs, web probe, and local `wp81_local` samples; never upload `wp81_local` or `libwpd_fuzz` to public releases):
 

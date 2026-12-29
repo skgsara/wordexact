@@ -110,9 +110,11 @@ Six diverse external round-tripped `.wpd` files were opened via `./scripts/run_w
 
 ## 5. Pinned Public-Domain Release (`corpus-v1`)
 
-To avoid committing third-party binaries to Git history or breaking CI due to upstream link rot, the verified public-domain / permissively licensed subset is published as a non-latest GitHub Release (`corpus-v1`) on `skgsara/wordexact`:
+To avoid committing third-party binaries to Git history or breaking CI due to upstream link rot, the verified public-domain / permissively licensed subset is published as a non-latest GitHub Release ([`corpus-v1`](https://github.com/skgsara/wordexact/releases/tag/corpus-v1)) on `skgsara/wordexact`.
 
-- **Fast-path fetch (pinned SHA-256 verified):**
+Publishing is automated via [`.github/workflows/publish-corpus.yml`](../../.github/workflows/publish-corpus.yml) (manual `workflow_dispatch` using GitHub's native `GITHUB_TOKEN`, verified in run [`52577888018`](https://github.com/skgsara/wordexact/actions/runs/52577888018) with bit-for-bit pinned SHA-256 verification on `ubuntu-latest`).
+
+- **Fast-path fetch (pinned SHA-256 verified end-to-end against live `corpus-v1`):**
 
 ```bash
 python3 scripts/fetch_wpd_corpus.py --from-release
