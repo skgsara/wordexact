@@ -116,8 +116,8 @@ jobs:
       - name: Run workspace unit tests
         run: cargo test --workspace
 
-      - name: Build wp-gui
-        run: cargo build -p wp-gui
+      - name: Build wp-gui and wp-cli
+        run: cargo build -p wp-gui -p wp-cli
 
       - name: Render parity cases and run native FLTK smoke check
         shell: bash
