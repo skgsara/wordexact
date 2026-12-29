@@ -189,7 +189,7 @@ if [[ -n "${DOC_PATH}" ]]; then
         -e LD_LIBRARY_PATH=/usr/lib/wp8/wpbin:/usr/lib/wp8/shlib10:/usr/lib/libc5-compat:/lib:/usr/lib
         -w /work
         "${DOCKER_IMAGE}"
-        /usr/lib/wp8/wpbin/xwp -display ":${DISPLAY_NUM}" "/in/${DOC_NAME}"
+        sh -c 'cp "$1" "/work/$2" && chmod u+w "/work/$2" && exec /usr/lib/wp8/wpbin/xwp -display "$3" "/work/$2"' _ "/in/${DOC_NAME}" "${DOC_NAME}" ":${DISPLAY_NUM}"
     )
 fi
 

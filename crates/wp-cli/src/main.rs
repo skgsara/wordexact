@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use wp_core::{parse_header, Document, WpdHeader, WPU_PER_INCH};
+use wp_core::{
+    parse_header, Attribute, Document, Token, WpdHeader, Wpu, WPU_PER_INCH,
+};
 use wp_render::{PageRenderer, RenderConfig};
 
 #[derive(Debug, Parser)]
@@ -17,15 +19,31 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Subcommands {
-    /// Print workspace/engine metadata as JSON, optionally inspecting a .wpd header.
+    /// Print workspace/engine metadata as JSON, optionally inspecting a .wpd file.
     Info {
         #[arg(long)]
         wpd: Option<PathBuf>,
+    },
+    /// Open a .wpd file, re-serialize it through wp-core, and write the output .wpd file.
+    Roundtrip {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        dump_codes: bool,
+    },
+    /// Inspect a .wpd file's plain text, Reveal Codes stream, token count, and packet count.
+    Inspect {
+        #[arg(long)]
+        wpd: PathBuf,
     },
     /// Render a document to an RGBA PNG via wp-render.
     Render {
         #[arg(long)]
         out: PathBuf,
+        #[arg(long)]
+        wpd: Option<PathBuf>,
         #[arg(long, default_value = "")]
         text: String,
         #[arg(long)]
@@ -40,13 +58,33 @@ enum Subcommands {
 }
 
 /// JSON command protocol accepted by `wp-cli json` (one JSON object per line).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
+    OpenWpd { path: PathBuf },
+    SaveWpd { path: PathBuf },
     InsertText { text: String },
+    ToggleAttr { attr: Attribute },
+    InsertMargin { side: String, inches: f64 },
+    MoveCursor { direction: String },
+    DeleteBackward,
+    DeleteForward,
     ToggleRevealCodes,
     RenderPng { out: PathBuf },
     DumpRevealCodes,
+}
+
+#[derive(Debug, Serialize)]
+struct PacketSummary {
+    id: u16,
+    flags: u8,
+    packet_type: u8,
+    packet_type_name: &'static str,
+    use_count: u16,
+    hidden_count: u16,
+    size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    font_name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,6 +95,49 @@ struct InfoOutput {
     crates: [&'static str; 4],
     #[serde(skip_serializing_if = "Option::is_none")]
     wpd_header: Option<WpdHeader>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packet_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packets: Option<Vec<PacketSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plain_text_preview: Option<String>,
+}
+
+fn summarize_packets(doc: &Document) -> (Option<usize>, Option<Vec<PacketSummary>>) {
+    match doc.wpd_prefix() {
+        Some(prefix) => {
+            let packets = prefix
+                .packets
+                .iter()
+                .map(|p| PacketSummary {
+                    id: p.id,
+                    flags: p.flags,
+                    packet_type: p.packet_type,
+                    packet_type_name: p.packet_type_name(),
+                    use_count: p.use_count,
+                    hidden_count: p.hidden_count,
+                    size: p.data.len(),
+                    font_name: p.desired_font_name(),
+                })
+                .collect();
+            (Some(prefix.packets.len()), Some(packets))
+        }
+        None => (None, None),
+    }
+}
+
+fn preview_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn execute_command(
@@ -66,10 +147,118 @@ fn execute_command(
     renderer: &PageRenderer,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     match cmd {
+        Command::OpenWpd { path } => {
+            let bytes = fs::read(&path)?;
+            *doc = Document::from_wpd_bytes(&bytes)?;
+            let packet_count = doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
+            Ok(serde_json::json!({
+                "ok": true,
+                "path": path,
+                "packet_count": packet_count,
+                "cursor": doc.cursor(),
+                "token_count": doc.tokens().len(),
+            }))
+        }
+        Command::SaveWpd { path } => {
+            let bytes = doc.to_wpd_bytes();
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&path, &bytes)?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "path": path,
+                "bytes": bytes.len(),
+            }))
+        }
         Command::InsertText { text } => {
             doc.insert_str(&text);
             Ok(serde_json::json!({
                 "ok": true,
+                "cursor": doc.cursor(),
+                "token_count": doc.tokens().len(),
+            }))
+        }
+        Command::ToggleAttr { attr } => {
+            doc.toggle_attribute(attr);
+            Ok(serde_json::json!({
+                "ok": true,
+                "attr": attr,
+                "active": doc.is_attribute_active(attr),
+                "cursor": doc.cursor(),
+                "token_count": doc.tokens().len(),
+            }))
+        }
+        Command::InsertMargin { side, inches } => {
+            let wpu = Wpu::from_inches(inches);
+            let token = match side.as_str() {
+                "left" => Token::MarginLeft(wpu),
+                "right" => Token::MarginRight(wpu),
+                "top" => Token::MarginTop(wpu),
+                "bottom" => Token::MarginBottom(wpu),
+                other => return Err(format!("unknown margin side '{other}'").into()),
+            };
+            doc.insert_token(token);
+            Ok(serde_json::json!({
+                "ok": true,
+                "side": side,
+                "wpu": wpu.0,
+                "cursor": doc.cursor(),
+                "token_count": doc.tokens().len(),
+            }))
+        }
+        Command::MoveCursor { direction } => {
+            let moved = match direction.as_str() {
+                "left" => doc.move_cursor_left(),
+                "right" => doc.move_cursor_right(),
+                "home" => {
+                    let before = doc.cursor();
+                    doc.move_cursor_line_start();
+                    doc.cursor() != before
+                }
+                "end" => {
+                    let before = doc.cursor();
+                    doc.move_cursor_line_end();
+                    doc.cursor() != before
+                }
+                "doc_start" => {
+                    let before = doc.cursor();
+                    doc.move_cursor_doc_start();
+                    doc.cursor() != before
+                }
+                "doc_end" => {
+                    let before = doc.cursor();
+                    doc.move_cursor_doc_end();
+                    doc.cursor() != before
+                }
+                "word_left" => doc.move_cursor_word_left(),
+                "word_right" => doc.move_cursor_word_right(),
+                "up" => doc.move_cursor_up(),
+                "down" => doc.move_cursor_down(),
+                other => return Err(format!("unknown cursor direction '{other}'").into()),
+            };
+            Ok(serde_json::json!({
+                "ok": true,
+                "moved": moved,
+                "cursor": doc.cursor(),
+            }))
+        }
+        Command::DeleteBackward => {
+            let deleted = doc.delete_backward().map(|t| t.to_string());
+            Ok(serde_json::json!({
+                "ok": true,
+                "deleted": deleted,
+                "cursor": doc.cursor(),
+                "token_count": doc.tokens().len(),
+            }))
+        }
+        Command::DeleteForward => {
+            let deleted = doc.delete_forward().map(|t| t.to_string());
+            Ok(serde_json::json!({
+                "ok": true,
+                "deleted": deleted,
                 "cursor": doc.cursor(),
                 "token_count": doc.tokens().len(),
             }))
@@ -103,12 +292,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Subcommands::Info { wpd } => {
-            let wpd_header = match wpd {
+            let (wpd_header, packet_count, packets, token_count, plain_text_preview) = match wpd {
                 Some(path) => {
                     let bytes = fs::read(&path)?;
-                    Some(parse_header(&bytes)?)
+                    let header = parse_header(&bytes)?;
+                    match Document::from_wpd_bytes(&bytes) {
+                        Ok(doc) => {
+                            let (pc, pkts) = summarize_packets(&doc);
+                            let tc = Some(doc.tokens().len());
+                            let preview = Some(preview_text(&doc.plain_text(), 200));
+                            (Some(header), pc, pkts, tc, preview)
+                        }
+                        Err(_) => (Some(header), None, None, None, None),
+                    }
                 }
-                None => None,
+                None => (None, None, None, None, None),
             };
             let info = InfoOutput {
                 name: "wordexact",
@@ -116,17 +314,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 wpu_per_inch: WPU_PER_INCH,
                 crates: ["wp-core", "wp-render", "wp-gui", "wp-cli"],
                 wpd_header,
+                packet_count,
+                packets,
+                token_count,
+                plain_text_preview,
             };
             println!("{}", serde_json::to_string_pretty(&info)?);
         }
+        Subcommands::Roundtrip {
+            input,
+            out,
+            dump_codes,
+        } => {
+            let in_bytes = fs::read(&input)?;
+            let doc = Document::from_wpd_bytes(&in_bytes)?;
+            let out_bytes = doc.to_wpd_bytes();
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&out, &out_bytes)?;
+
+            let reparsed = Document::from_wpd_bytes(&out_bytes)?;
+            let packet_count = doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
+            let mut summary = serde_json::json!({
+                "ok": true,
+                "input": input,
+                "out": out,
+                "input_bytes": in_bytes.len(),
+                "output_bytes": out_bytes.len(),
+                "packet_count": packet_count,
+                "token_count": doc.tokens().len(),
+                "reparsed_tokens_match": reparsed.tokens() == doc.tokens(),
+                "reparsed_text_match": reparsed.plain_text() == doc.plain_text(),
+            });
+            if dump_codes {
+                summary["reveal_codes"] = serde_json::Value::String(doc.reveal_codes_string());
+            }
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Subcommands::Inspect { wpd } => {
+            let bytes = fs::read(&wpd)?;
+            let doc = Document::from_wpd_bytes(&bytes)?;
+            let packet_count = doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
+            let out = serde_json::json!({
+                "plain_text": doc.plain_text(),
+                "reveal_codes": doc.reveal_codes_string(),
+                "token_count": doc.tokens().len(),
+                "packet_count": packet_count,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
         Subcommands::Render {
             out,
+            wpd,
             text,
             reveal_codes,
             width,
             height,
         } => {
-            let mut doc = Document::new();
+            let mut doc = match wpd {
+                Some(path) => {
+                    let bytes = fs::read(&path)?;
+                    Document::from_wpd_bytes(&bytes)?
+                }
+                None => Document::new(),
+            };
             if !text.is_empty() {
                 doc.insert_str(&text);
             }
@@ -196,5 +450,68 @@ mod tests {
             serde_json::from_str(r#"{"cmd":"dump_reveal_codes"}"#).unwrap();
         let resp = execute_command(dump, &mut doc, &mut config, &renderer).unwrap();
         assert_eq!(resp["reveal_codes"], "Alpha[HRt]Beta");
+    }
+
+    #[test]
+    fn json_editing_and_wpd_roundtrip_commands_work() {
+        let mut doc = Document::new();
+        let mut config = RenderConfig::default();
+        let renderer = PageRenderer::new();
+
+        let margin: Command =
+            serde_json::from_str(r#"{"cmd":"insert_margin","side":"left","inches":1.5}"#).unwrap();
+        assert_eq!(
+            execute_command(margin, &mut doc, &mut config, &renderer).unwrap()["wpu"],
+            1800
+        );
+
+        let bold_on: Command =
+            serde_json::from_str(r#"{"cmd":"toggle_attr","attr":"Bold"}"#).unwrap();
+        assert_eq!(
+            execute_command(bold_on, &mut doc, &mut config, &renderer).unwrap()["active"],
+            true
+        );
+
+        let insert: Command =
+            serde_json::from_str(r#"{"cmd":"insert_text","text":"Hi"}"#).unwrap();
+        execute_command(insert, &mut doc, &mut config, &renderer).unwrap();
+
+        let bold_off: Command =
+            serde_json::from_str(r#"{"cmd":"toggle_attr","attr":"Bold"}"#).unwrap();
+        assert_eq!(
+            execute_command(bold_off, &mut doc, &mut config, &renderer).unwrap()["active"],
+            false
+        );
+
+        let move_left: Command =
+            serde_json::from_str(r#"{"cmd":"move_cursor","direction":"doc_start"}"#).unwrap();
+        assert_eq!(
+            execute_command(move_left, &mut doc, &mut config, &renderer).unwrap()["cursor"],
+            0
+        );
+
+        let bytes = doc.to_wpd_bytes();
+        let reloaded = Document::from_wpd_bytes(&bytes).unwrap();
+        assert_eq!(reloaded.plain_text(), "Hi");
+        assert!(reloaded.reveal_codes_string().contains("[Lft Mar:1.50\"]"));
+        assert!(reloaded.reveal_codes_string().contains("[Bold On]Hi[Bold Off]"));
+
+        // Save/open roundtrip via temporary path.
+        let tmp_path = std::env::temp_dir().join("wp_cli_phase1_test.wpd");
+        let save: Command = Command::SaveWpd {
+            path: tmp_path.clone(),
+        };
+        let resp = execute_command(save, &mut doc, &mut config, &renderer).unwrap();
+        assert_eq!(resp["ok"], true);
+
+        let mut fresh = Document::new();
+        let open: Command = Command::OpenWpd {
+            path: tmp_path.clone(),
+        };
+        let resp = execute_command(open, &mut fresh, &mut config, &renderer).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["packet_count"], 4);
+        assert_eq!(fresh.plain_text(), "Hi");
+        let _ = fs::remove_file(&tmp_path);
     }
 }

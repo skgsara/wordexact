@@ -22,7 +22,8 @@
 - Work through `ROADMAP.md` **one milestone at a time**.
 - Do not start a new phase until the current phase's **Gate** check passes.
 
-## Reference Oracle & Phase 0 Handoff
+## Reference Oracle & Phase Handoff
 - Phase 0 triage and symbol maps are complete in [`docs/re/00-triage.md`](docs/re/00-triage.md) and [`docs/re/01-symbols.md`](docs/re/01-symbols.md).
+- Phase 1 `.wpd` binary format spec, corpus round-trip results, and live WP 8.1 Gate A–D verification are complete in [`docs/re/02-wpd-format.md`](docs/re/02-wpd-format.md) (header bytes 14–15 confirmed and serialized as `index_area_ptr = 0x0200`).
 - Acquire WP 8.1 assets locally with `./scripts/setup_reference.sh` and launch the live headless oracle with `./scripts/run_wp81_xvfb.sh` (see [`reference/NOTES.md`](reference/NOTES.md) for the Docker `--tmpfs` + `Xvfb` setup). Note: in fresh cloud VMs, `/reference/` is gitignored and unpopulated until `scripts/setup_reference.sh` is run.
-- **Phase 1 note:** Every WP 6/7/8 `.wpd` observed in Phase 0 (including a fresh WP 8.1 save) sets prefix header bytes 14–15 to `00 02`, whereas `wp-core::wpd::write_header` currently emits `00 00`. Verify and update this while implementing full prefix index packets.
+- **Next milestone (Phase 2):** Load extracted Corel Type 1 fonts (`.pfb`/`.afm`) in `wp-render` with FreeType fixed hinting, reverse-engineer WP 8.1 line-breaking/WPU layout math, and render a 1-page document + Reveal Codes pane to RGBA PNG for visual diff against live WP 8.1 in `Xvfb`.

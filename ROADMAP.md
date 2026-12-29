@@ -14,10 +14,10 @@
 - [x] Set up headless Ghidra (`analyzeHeadless`) to generate an initial function/symbol map in `docs/re/01-symbols.md`.
 
 ## Phase 1: Minimal `.wpd` & Reveal Codes Engine (`wp-core`)
-- [ ] Implement `.wpd` prefix header, document area, and index packet parser/writer (cross-referencing `libwpd` and Ghidra).
-- [ ] Model WordPerfect's linear streaming token buffer (characters + paired/unpaired Reveal Codes: `[Bold On]`, `[Bold Off]`, `[HRt]`, `[SRt]`, `[Tab]`, `[Margin]`).
-- [ ] Implement cursor navigation and basic text insertion/deletion over the token stream.
-- [ ] **Gate:** Round-trip test — open a real WP 8.1 `.wpd` file in `wp-cli`, save it back out, and verify the real WP 8.1 opens it cleanly.
+- [x] Implement `.wpd` prefix header, document area, and index packet parser/writer (cross-referencing `libwpd` and Ghidra).
+- [x] Model WordPerfect's linear streaming token buffer (characters + paired/unpaired Reveal Codes: `[Bold On]`, `[Bold Off]`, `[HRt]`, `[SRt]`, `[Tab]`, `[Margin]`).
+- [x] Implement cursor navigation and basic text insertion/deletion over the token stream.
+- [x] **Gate:** Round-trip test — open a real WP 8.1 `.wpd` file in `wp-cli`, save it back out, and verify the real WP 8.1 opens it cleanly.
 
 ## Phase 2: Font Metrics & Pixel-Exact Canvas (`wp-render`)
 - [ ] Load extracted Corel Type 1 fonts (`.pfb`/`.afm`) in `wp-render` using FreeType with fixed hinting/rasterization settings across all OSes.

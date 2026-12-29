@@ -1,9 +1,10 @@
 //! Headless WordPerfect document model backed by a linear token stream.
 
-use crate::codes::Token;
+use crate::codes::{Attribute, Token};
 use crate::units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU,
 };
+use crate::wpd::{encode_document_area, parse_wpd, WpdError, WpdPrefix};
 use serde::{Deserialize, Serialize};
 
 /// Page dimensions and margins in WPU (1200 units/inch).
@@ -36,6 +37,8 @@ pub struct Document {
     tokens: Vec<Token>,
     cursor: usize,
     page: PageGeometry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wpd_prefix: Option<WpdPrefix>,
 }
 
 impl Default for Document {
@@ -51,7 +54,65 @@ impl Document {
             tokens: Vec::new(),
             cursor: 0,
             page: PageGeometry::default(),
+            wpd_prefix: None,
         }
+    }
+
+    /// Decode a WP 6/7/8 `.wpd` byte buffer into a `Document`, preserving its prefix packets.
+    pub fn from_wpd_bytes(bytes: &[u8]) -> Result<Self, WpdError> {
+        let file = parse_wpd(bytes)?;
+        let mut page = PageGeometry::default();
+        for tok in &file.tokens {
+            if tok.to_plain_text().is_some() {
+                break;
+            }
+            match tok {
+                Token::MarginLeft(w) => page.margin_left = *w,
+                Token::MarginRight(w) => page.margin_right = *w,
+                Token::MarginTop(w) => page.margin_top = *w,
+                Token::MarginBottom(w) => page.margin_bottom = *w,
+                _ => {}
+            }
+        }
+        let mut doc = Self {
+            tokens: file.tokens,
+            cursor: 0,
+            page,
+            wpd_prefix: Some(file.prefix),
+        };
+        doc.cursor = doc.min_cursor();
+        Ok(doc)
+    }
+
+    /// Serialize this document as a valid WP 6/7/8 `.wpd` byte buffer.
+    ///
+    /// Preserves the loaded `WpdPrefix` when present; otherwise generates a minimal
+    /// WP 8.1 prefix and prepends matching InitialStyle Open Style tokens if absent.
+    pub fn to_wpd_bytes(&self) -> Vec<u8> {
+        if let Some(prefix) = &self.wpd_prefix {
+            let doc_area = encode_document_area(&self.tokens);
+            prefix.serialize_with_doc_area(&doc_area)
+        } else {
+            let (prefix, open_style) = WpdPrefix::minimal_wp81();
+            let has_open_style = matches!(
+                self.tokens.first(),
+                Some(Token::RawVariable(v)) if v.is_open_style_on()
+            );
+            let doc_area = if has_open_style {
+                encode_document_area(&self.tokens)
+            } else {
+                let mut stream = Vec::with_capacity(open_style.len() + self.tokens.len());
+                stream.extend(open_style);
+                stream.extend(self.tokens.iter().cloned());
+                encode_document_area(&stream)
+            };
+            prefix.serialize_with_doc_area(&doc_area)
+        }
+    }
+
+    /// Borrow the preserved `.wpd` prefix metadata, if this document was loaded from `.wpd`.
+    pub fn wpd_prefix(&self) -> Option<&WpdPrefix> {
+        self.wpd_prefix.as_ref()
     }
 
     /// Borrow the full linear token stream.
@@ -59,7 +120,7 @@ impl Document {
         &self.tokens
     }
 
-    /// Current insertion point index in `tokens()` (`0..=tokens().len()`).
+    /// Current insertion point index in `tokens()` (`min_cursor()..=tokens().len()`).
     pub fn cursor(&self) -> usize {
         self.cursor
     }
@@ -69,8 +130,52 @@ impl Document {
         &self.page
     }
 
+    /// Replace the document's page geometry metadata.
+    pub fn set_page_geometry(&mut self, page: PageGeometry) {
+        self.page = page;
+    }
+
+    /// Number of leading tokens belonging to an `[Open Style: InitialStyle]` pair.
+    pub fn open_style_prefix_len(&self) -> usize {
+        let Some(Token::RawVariable(first)) = self.tokens.first() else {
+            return 0;
+        };
+        if !first.is_open_style_on() {
+            return 0;
+        }
+        let mut depth = 0usize;
+        for (idx, tok) in self.tokens.iter().enumerate() {
+            if let Token::RawVariable(v) = tok {
+                if v.is_open_style_on() {
+                    depth += 1;
+                } else if v.is_open_style_off() {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return idx + 1;
+                    }
+                }
+            }
+        }
+        1
+    }
+
+    /// Minimum legal cursor position (immediately after any leading Open Style code).
+    pub fn min_cursor(&self) -> usize {
+        self.open_style_prefix_len()
+    }
+
+    /// Clamp and set the cursor position within `min_cursor()..=tokens.len()`.
+    pub fn set_cursor(&mut self, pos: usize) -> usize {
+        self.cursor = pos.clamp(self.min_cursor(), self.tokens.len());
+        self.cursor
+    }
+
     /// Insert a single token at the cursor and advance the cursor by 1.
     pub fn insert_token(&mut self, token: Token) {
+        let min = self.min_cursor();
+        if self.cursor < min {
+            self.cursor = min;
+        }
         self.tokens.insert(self.cursor, token);
         self.cursor += 1;
     }
@@ -92,18 +197,80 @@ impl Document {
         }
     }
 
-    /// Delete the token immediately before the cursor, if any.
+    /// Delete the token immediately before the cursor, if allowed.
+    ///
+    /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner.
     pub fn delete_backward(&mut self) -> Option<Token> {
-        if self.cursor == 0 {
+        let min = self.min_cursor();
+        if self.cursor <= min {
             return None;
         }
         self.cursor -= 1;
-        Some(self.tokens.remove(self.cursor))
+        let removed = self.tokens.remove(self.cursor);
+        self.remove_matching_attr_partner(self.cursor, &removed);
+        Some(removed)
     }
 
-    /// Move the cursor one token left, returning whether it moved.
+    /// Delete the token immediately at the cursor, if any.
+    ///
+    /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner.
+    pub fn delete_forward(&mut self) -> Option<Token> {
+        if self.cursor >= self.tokens.len() {
+            return None;
+        }
+        let removed = self.tokens.remove(self.cursor);
+        self.remove_matching_attr_partner(self.cursor, &removed);
+        Some(removed)
+    }
+
+    fn remove_matching_attr_partner(&mut self, removed_idx: usize, removed: &Token) {
+        let min = self.min_cursor();
+        match removed {
+            Token::AttrOn(attr) => {
+                let mut depth = 0usize;
+                for i in removed_idx..self.tokens.len() {
+                    match &self.tokens[i] {
+                        Token::AttrOn(a) if a == attr => depth += 1,
+                        Token::AttrOff(a) if a == attr => {
+                            if depth == 0 {
+                                self.tokens.remove(i);
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Token::AttrOff(attr) => {
+                let mut depth = 0usize;
+                for i in (min..removed_idx).rev() {
+                    match &self.tokens[i] {
+                        Token::AttrOff(a) if a == attr => depth += 1,
+                        Token::AttrOn(a) if a == attr => {
+                            if depth == 0 {
+                                self.tokens.remove(i);
+                                if self.cursor > i {
+                                    self.cursor -= 1;
+                                }
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
+    }
+
+    /// Move the cursor one token left (never crossing before `min_cursor()`).
     pub fn move_cursor_left(&mut self) -> bool {
-        if self.cursor == 0 {
+        let min = self.min_cursor();
+        if self.cursor <= min {
+            self.cursor = min;
             return false;
         }
         self.cursor -= 1;
@@ -119,19 +286,175 @@ impl Document {
         true
     }
 
+    /// Move the cursor to the beginning of the editable document (`min_cursor()`).
+    pub fn move_cursor_doc_start(&mut self) {
+        self.cursor = self.min_cursor();
+    }
+
+    /// Move the cursor to the end of the document (`tokens.len()`).
+    pub fn move_cursor_doc_end(&mut self) {
+        self.cursor = self.tokens.len();
+    }
+
+    fn line_bounds(&self, pos: usize) -> (usize, usize) {
+        let min = self.min_cursor();
+        let clamped = pos.clamp(min, self.tokens.len());
+        let mut start = clamped;
+        while start > min && !self.tokens[start - 1].is_line_break() {
+            start -= 1;
+        }
+        let mut end = clamped;
+        while end < self.tokens.len() && !self.tokens[end].is_line_break() {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    /// Move the cursor to the start of the current line (clamped at `min_cursor()`).
+    pub fn move_cursor_line_start(&mut self) {
+        let (start, _) = self.line_bounds(self.cursor);
+        self.cursor = start;
+    }
+
+    /// Move the cursor to the end of the current line (just before any line break token).
+    pub fn move_cursor_line_end(&mut self) {
+        let (_, end) = self.line_bounds(self.cursor);
+        self.cursor = end;
+    }
+
+    fn is_word_token(tok: &Token) -> bool {
+        tok.to_plain_text()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+    }
+
+    /// Move the cursor left to the start of the previous word.
+    pub fn move_cursor_word_left(&mut self) -> bool {
+        let min = self.min_cursor();
+        let old = self.cursor;
+        if self.cursor <= min {
+            self.cursor = min;
+            return false;
+        }
+        while self.cursor > min && !Self::is_word_token(&self.tokens[self.cursor - 1]) {
+            self.cursor -= 1;
+        }
+        while self.cursor > min && Self::is_word_token(&self.tokens[self.cursor - 1]) {
+            self.cursor -= 1;
+        }
+        self.cursor != old
+    }
+
+    /// Move the cursor right to the start of the next word.
+    pub fn move_cursor_word_right(&mut self) -> bool {
+        let len = self.tokens.len();
+        let old = self.cursor;
+        if self.cursor >= len {
+            return false;
+        }
+        while self.cursor < len && Self::is_word_token(&self.tokens[self.cursor]) {
+            self.cursor += 1;
+        }
+        while self.cursor < len && !Self::is_word_token(&self.tokens[self.cursor]) {
+            self.cursor += 1;
+        }
+        self.cursor != old
+    }
+
+    /// Move the cursor up one line, preserving token column offset within the line.
+    pub fn move_cursor_up(&mut self) -> bool {
+        let min = self.min_cursor();
+        let (line_start, _) = self.line_bounds(self.cursor);
+        if line_start <= min {
+            return false;
+        }
+        let col = self.cursor - line_start;
+        let prev_end = line_start - 1;
+        let (prev_start, _) = self.line_bounds(prev_end);
+        self.cursor = (prev_start + col).min(prev_end);
+        true
+    }
+
+    /// Move the cursor down one line, preserving token column offset within the line.
+    pub fn move_cursor_down(&mut self) -> bool {
+        let (line_start, line_end) = self.line_bounds(self.cursor);
+        if line_end >= self.tokens.len() {
+            return false;
+        }
+        let col = self.cursor - line_start;
+        let next_start = line_end + 1;
+        let (_, next_end) = self.line_bounds(next_start);
+        self.cursor = (next_start + col).min(next_end);
+        true
+    }
+
+    /// Return the list of character attributes currently active at the cursor.
+    pub fn active_attributes(&self) -> Vec<Attribute> {
+        let mut active: Vec<Attribute> = Vec::new();
+        for tok in &self.tokens[..self.cursor.min(self.tokens.len())] {
+            match tok {
+                Token::AttrOn(attr) => {
+                    if !active.contains(attr) {
+                        active.push(*attr);
+                    }
+                }
+                Token::AttrOff(attr) => {
+                    if let Some(pos) = active.iter().rposition(|a| a == attr) {
+                        active.remove(pos);
+                    }
+                }
+                _ => {}
+            }
+        }
+        active
+    }
+
+    /// Returns `true` if `attr` is currently active at the cursor position.
+    pub fn is_attribute_active(&self, attr: Attribute) -> bool {
+        self.active_attributes().contains(&attr)
+    }
+
+    /// Toggle a paired character attribute at the cursor using WordPerfect semantics.
+    ///
+    /// - If inactive, inserts `[AttrOn, AttrOff]` and leaves the cursor between them.
+    /// - If active and immediately before `AttrOff`, steps past `AttrOff`.
+    /// - If active inside a span, splits it by inserting `[AttrOff, AttrOn]` with cursor between.
+    pub fn toggle_attribute(&mut self, attr: Attribute) {
+        if !self.is_attribute_active(attr) {
+            let pos = self.cursor.max(self.min_cursor());
+            self.tokens.insert(pos, Token::AttrOff(attr));
+            self.tokens.insert(pos, Token::AttrOn(attr));
+            self.cursor = pos + 1;
+        } else if self.tokens.get(self.cursor) == Some(&Token::AttrOff(attr)) {
+            self.cursor += 1;
+        } else {
+            let pos = self.cursor.max(self.min_cursor());
+            self.tokens.insert(pos, Token::AttrOn(attr));
+            self.tokens.insert(pos, Token::AttrOff(attr));
+            self.cursor = pos + 1;
+        }
+    }
+
+    /// Wrap `[start, end)` with paired `AttrOn`/`AttrOff` tokens, clamped to `min_cursor()..=len`.
+    pub fn apply_attribute_to_range(&mut self, attr: Attribute, start: usize, end: usize) {
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        let lo = start.min(end).clamp(min, len);
+        let hi = start.max(end).clamp(min, len);
+        self.tokens.insert(hi, Token::AttrOff(attr));
+        self.tokens.insert(lo, Token::AttrOn(attr));
+        if self.cursor >= hi {
+            self.cursor += 2;
+        } else if self.cursor >= lo {
+            self.cursor += 1;
+        }
+    }
+
     /// Extract plain text content without inline formatting codes.
     pub fn plain_text(&self) -> String {
         let mut out = String::new();
         for tok in &self.tokens {
-            match tok {
-                Token::Char(ch) => out.push(*ch),
-                Token::HardReturn => out.push('\n'),
-                Token::SoftReturn => out.push(' '),
-                Token::Tab => out.push('\t'),
-                Token::AttrOn(_)
-                | Token::AttrOff(_)
-                | Token::MarginLeft(_)
-                | Token::MarginRight(_) => {}
+            if let Some(ch) = tok.to_plain_text() {
+                out.push(ch);
             }
         }
         out

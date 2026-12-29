@@ -1,0 +1,104 @@
+use std::path::PathBuf;
+use wp_core::{
+    parse_header, parse_wpd, Attribute, Document, Token, Wpu, WPD_DEFAULT_INDEX_AREA_PTR,
+    WPD_FILE_SIZE_OFFSET,
+};
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+}
+
+#[test]
+fn minimal_hello_fixture_loads_edits_and_round_trips() {
+    let bytes = std::fs::read(fixture_path("minimal_hello.wpd")).expect("read fixture");
+    let header = parse_header(&bytes).expect("parse header");
+    assert_eq!(header.product_type, 1);
+    assert_eq!(header.file_type, 10);
+    assert_eq!(header.major_version, 2);
+    assert_eq!(header.minor_version, 1);
+    assert_eq!(header.index_area_ptr, WPD_DEFAULT_INDEX_AREA_PTR);
+
+    let file_size = u32::from_le_bytes(
+        bytes[WPD_FILE_SIZE_OFFSET..WPD_FILE_SIZE_OFFSET + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    assert_eq!(file_size, bytes.len());
+
+    let mut doc = Document::from_wpd_bytes(&bytes).expect("load fixture");
+    assert_eq!(doc.open_style_prefix_len(), 2);
+    assert_eq!(doc.cursor(), 2);
+    assert!(!doc.move_cursor_left()); // locked right of Open Style
+    assert_eq!(doc.plain_text(), "Hello from wordexact!\n\tSecond line.\n");
+    assert!(doc.reveal_codes_string().contains("[Bold On]Hello[Bold Off]"));
+    assert!(doc.reveal_codes_string().contains("[Italic On]wordexact[Italic Off]"));
+    assert!(doc.reveal_codes_string().contains("[Tab]"));
+
+    let out = doc.to_wpd_bytes();
+    assert_eq!(out, bytes);
+
+    // Edit at the end and verify round-trip stability.
+    doc.move_cursor_doc_end();
+    doc.insert_str("Done.");
+    let edited_bytes = doc.to_wpd_bytes();
+    let edited_reload = Document::from_wpd_bytes(&edited_bytes).expect("reload edited");
+    assert_eq!(
+        edited_reload.plain_text(),
+        "Hello from wordexact!\n\tSecond line.\nDone."
+    );
+    assert_eq!(edited_reload.tokens(), doc.tokens());
+}
+
+#[test]
+fn margins_and_attrs_fixture_preserves_geometry_attrs_and_intl_chars() {
+    let bytes = std::fs::read(fixture_path("margins_and_attrs.wpd")).expect("read fixture");
+    let doc = Document::from_wpd_bytes(&bytes).expect("load fixture");
+
+    assert_eq!(doc.page().margin_left, Wpu(1500));
+    assert_eq!(doc.page().margin_right, Wpu(1500));
+    assert_eq!(doc.page().margin_top, Wpu(900));
+    assert_eq!(doc.page().margin_bottom, Wpu(1200));
+
+    let text = doc.plain_text();
+    assert!(text.contains("Margins & Attributes"));
+    assert!(text.contains("Double Strike SmallCaps"));
+    assert!(text.contains("café résumé über Straße piñata — ©"));
+
+    let tokens = doc.tokens();
+    assert!(tokens.contains(&Token::AttrOn(Attribute::Underline)));
+    assert!(tokens.contains(&Token::AttrOn(Attribute::DoubleUnderline)));
+    assert!(tokens.contains(&Token::AttrOn(Attribute::Strikeout)));
+    assert!(tokens.contains(&Token::AttrOn(Attribute::SmallCaps)));
+    assert!(tokens.contains(&Token::ExtendedChar { set: 4, char_num: 34 })); // '—'
+    assert!(tokens.contains(&Token::ExtendedChar { set: 4, char_num: 23 })); // '©'
+
+    let reserialized = doc.to_wpd_bytes();
+    assert_eq!(reserialized, bytes);
+
+    let reparsed = parse_wpd(&reserialized).expect("reparse");
+    assert_eq!(reparsed.prefix.packets.len(), 4);
+    assert_eq!(reparsed.tokens, doc.tokens());
+}
+
+#[test]
+fn scratch_document_round_trips_through_wpd_bytes() {
+    let mut doc = Document::new();
+    doc.insert_token(Token::MarginLeft(Wpu(1800)));
+    doc.insert_token(Token::AttrOn(Attribute::Bold));
+    doc.insert_str("Clean room");
+    doc.insert_token(Token::AttrOff(Attribute::Bold));
+    doc.insert_char('\t');
+    doc.insert_str("test\n");
+
+    let bytes = doc.to_wpd_bytes();
+    let loaded = Document::from_wpd_bytes(&bytes).expect("load scratch");
+    assert_eq!(loaded.plain_text(), "Clean room\ttest\n");
+    assert_eq!(loaded.page().margin_left, Wpu(1800));
+    assert_eq!(loaded.open_style_prefix_len(), 2);
+    assert_eq!(loaded.wpd_prefix().unwrap().packets.len(), 4);
+
+    // Second save must be byte-for-byte identical.
+    assert_eq!(loaded.to_wpd_bytes(), bytes);
+}

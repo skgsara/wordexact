@@ -1,0 +1,285 @@
+//! WordPerfect 6/7/8 document-area streaming token decoder and encoder.
+
+use super::WpdError;
+use crate::codes::{
+    unicode_to_wp_extended_char, Attribute, RawVariableFunction, Token, WP_INTL_SHORTHANDS,
+};
+use crate::units::Wpu;
+
+/// Return the total byte length of a fixed-length multi-byte function (`0xF0..=0xFE`).
+///
+/// `0xFF` is invalid/reserved and returns `None`.
+pub fn fixed_function_len(code: u8) -> Option<usize> {
+    match code {
+        0xF0 => Some(4),
+        0xF1 => Some(5),
+        0xF2..=0xF5 => Some(3),
+        0xF6..=0xF8 => Some(4),
+        0xF9 | 0xFA => Some(5),
+        0xFB | 0xFC => Some(6),
+        0xFD | 0xFE => Some(8),
+        _ => None,
+    }
+}
+
+/// Decode a raw WordPerfect 6/7/8 document area into a linear `Token` stream.
+pub fn decode_document_area(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
+    let mut tokens = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        match b {
+            0x00 => {
+                tokens.push(Token::RawSingleByte(0x00));
+                pos += 1;
+            }
+            0x01..=0x20 => {
+                tokens.push(Token::Char(WP_INTL_SHORTHANDS[(b - 1) as usize]));
+                pos += 1;
+            }
+            0x21..=0x7F => {
+                tokens.push(Token::Char(b as char));
+                pos += 1;
+            }
+            0x80 => {
+                // Soft space (ASCII 0x20 is 'ß' in WP 6/7/8).
+                tokens.push(Token::Char(' '));
+                pos += 1;
+            }
+            0x81 => {
+                tokens.push(Token::HardSpace);
+                pos += 1;
+            }
+            0xC7 => {
+                tokens.push(Token::HardPage);
+                pos += 1;
+            }
+            0xCC => {
+                tokens.push(Token::HardReturn);
+                pos += 1;
+            }
+            0xCF => {
+                tokens.push(Token::SoftReturn);
+                pos += 1;
+            }
+            0x82..=0xCE => {
+                tokens.push(Token::RawSingleByte(b));
+                pos += 1;
+            }
+            0xD0..=0xEF => {
+                if pos + 7 > bytes.len() {
+                    return Err(WpdError::TruncatedFunction {
+                        offset: pos,
+                        code: b,
+                    });
+                }
+                let subgroup = bytes[pos + 1];
+                let size = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+                if size < 7 || pos + size > bytes.len() {
+                    return Err(WpdError::InvalidFunctionSize {
+                        offset: pos,
+                        code: b,
+                        size,
+                        remaining: bytes.len() - pos,
+                    });
+                }
+                let end_size =
+                    u16::from_le_bytes([bytes[pos + size - 3], bytes[pos + size - 2]]) as usize;
+                let end_group = bytes[pos + size - 1];
+                if end_size != size || end_group != b {
+                    return Err(WpdError::MismatchedGate {
+                        offset: pos,
+                        open_code: b,
+                        close_code: end_group,
+                        open_size: size,
+                        close_size: end_size,
+                    });
+                }
+
+                let raw = RawVariableFunction {
+                    group: b,
+                    subgroup,
+                    body: bytes[pos + 4..pos + size - 3].to_vec(),
+                };
+                tokens.push(decode_variable_token(raw));
+                pos += size;
+            }
+            0xF0..=0xFE => {
+                let len = fixed_function_len(b).expect("0xF0..=0xFE always have fixed lengths");
+                if pos + len > bytes.len() {
+                    return Err(WpdError::TruncatedFunction {
+                        offset: pos,
+                        code: b,
+                    });
+                }
+                let close_code = bytes[pos + len - 1];
+                if close_code != b {
+                    return Err(WpdError::MismatchedGate {
+                        offset: pos,
+                        open_code: b,
+                        close_code,
+                        open_size: len,
+                        close_size: len,
+                    });
+                }
+                let payload = &bytes[pos + 1..pos + len - 1];
+                tokens.push(decode_fixed_token(b, payload));
+                pos += len;
+            }
+            0xFF => {
+                return Err(WpdError::InvalidDocumentCode {
+                    offset: pos,
+                    code: 0xFF,
+                });
+            }
+        }
+    }
+
+    Ok(tokens)
+}
+
+fn decode_variable_token(raw: RawVariableFunction) -> Token {
+    // Margins (0xD2 Left/Right, 0xD1 Top/Bottom): decode when flags == 0 and non_del holds 2-byte WPU.
+    if raw.flags() == Some(0) {
+        if let Some((non_del, _deletable)) = raw.non_deletable_and_deletable() {
+            match (raw.group, raw.subgroup) {
+                (0xD2, 0x00) if non_del.len() == 2 => {
+                    let wpu = u16::from_le_bytes([non_del[0], non_del[1]]) as i32;
+                    return Token::MarginLeft(Wpu(wpu));
+                }
+                (0xD2, 0x01) if non_del.len() == 2 => {
+                    let wpu = u16::from_le_bytes([non_del[0], non_del[1]]) as i32;
+                    return Token::MarginRight(Wpu(wpu));
+                }
+                (0xD1, 0x00) if non_del.len() == 2 => {
+                    let wpu = u16::from_le_bytes([non_del[0], non_del[1]]) as i32;
+                    return Token::MarginTop(Wpu(wpu));
+                }
+                (0xD1, 0x01) if non_del.len() == 2 => {
+                    let wpu = u16::from_le_bytes([non_del[0], non_del[1]]) as i32;
+                    return Token::MarginBottom(Wpu(wpu));
+                }
+                // Left Tab (0xE0 0x10 hard or 0xE0 0x11 soft) with empty non-deletable payload.
+                (0xE0, 0x10 | 0x11) if non_del.is_empty() => {
+                    return Token::Tab;
+                }
+                _ => {}
+            }
+        }
+    }
+    Token::RawVariable(raw)
+}
+
+fn decode_fixed_token(code: u8, payload: &[u8]) -> Token {
+    match (code, payload) {
+        // Extended character byte order is <0xF0> <char_num> <set> <0xF0>.
+        (0xF0, &[char_num, set]) => Token::ExtendedChar { set, char_num },
+        (0xF2, &[attr_byte]) if attr_byte < 18 => {
+            if let Some(attr) = Attribute::from_wpd_code(attr_byte) {
+                Token::AttrOn(attr)
+            } else {
+                Token::RawFixed {
+                    code,
+                    payload: payload.to_vec(),
+                }
+            }
+        }
+        (0xF3, &[attr_byte]) if attr_byte < 18 => {
+            if let Some(attr) = Attribute::from_wpd_code(attr_byte) {
+                Token::AttrOff(attr)
+            } else {
+                Token::RawFixed {
+                    code,
+                    payload: payload.to_vec(),
+                }
+            }
+        }
+        _ => Token::RawFixed {
+            code,
+            payload: payload.to_vec(),
+        },
+    }
+}
+
+/// Encode a linear `Token` stream into a valid WordPerfect 6/7/8 document area byte buffer.
+pub fn encode_document_area(tokens: &[Token]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        match token {
+            Token::Char(ch) => encode_char(*ch, &mut out),
+            Token::HardReturn => out.push(0xCC),
+            Token::SoftReturn => out.push(0xCF),
+            Token::HardSpace => out.push(0x81),
+            Token::HardPage => out.push(0xC7),
+            Token::Tab => {
+                // WP 8.1 emits 0xE0 0x11 (soft left tab), flags=0, non_del_len=0.
+                push_variable(&mut out, 0xE0, 0x11, &[0x00, 0x00, 0x00]);
+            }
+            Token::AttrOn(attr) => {
+                out.extend_from_slice(&[0xF2, attr.to_wpd_code(), 0xF2]);
+            }
+            Token::AttrOff(attr) => {
+                out.extend_from_slice(&[0xF3, attr.to_wpd_code(), 0xF3]);
+            }
+            Token::MarginLeft(wpu) => encode_margin(&mut out, 0xD2, 0x00, *wpu),
+            Token::MarginRight(wpu) => encode_margin(&mut out, 0xD2, 0x01, *wpu),
+            Token::MarginTop(wpu) => encode_margin(&mut out, 0xD1, 0x00, *wpu),
+            Token::MarginBottom(wpu) => encode_margin(&mut out, 0xD1, 0x01, *wpu),
+            Token::ExtendedChar { set, char_num } => {
+                out.extend_from_slice(&[0xF0, *char_num, *set, 0xF0]);
+            }
+            Token::RawSingleByte(b) => out.push(*b),
+            Token::RawFixed { code, payload } => {
+                out.push(*code);
+                out.extend_from_slice(payload);
+                out.push(*code);
+            }
+            Token::RawVariable(raw) => {
+                push_variable(&mut out, raw.group, raw.subgroup, &raw.body);
+            }
+        }
+    }
+    out
+}
+
+fn encode_char(ch: char, out: &mut Vec<u8>) {
+    if ch == ' ' {
+        // Space MUST be encoded as 0x80 (Soft Space), never 0x20 ('ß').
+        out.push(0x80);
+    } else if ch == '\n' {
+        out.push(0xCC);
+    } else if ch == '\t' {
+        push_variable(out, 0xE0, 0x11, &[0x00, 0x00, 0x00]);
+    } else if ch.is_ascii() {
+        let b = ch as u8;
+        if (0x21..=0x7F).contains(&b) {
+            out.push(b);
+        } else {
+            out.push(b'?');
+        }
+    } else if let Some(idx) = WP_INTL_SHORTHANDS.iter().position(|&c| c == ch) {
+        out.push((idx + 1) as u8);
+    } else if let Some((set, char_num)) = unicode_to_wp_extended_char(ch) {
+        out.extend_from_slice(&[0xF0, char_num, set, 0xF0]);
+    } else {
+        // Never emit raw UTF-8 bytes >= 0x80 (they are interpreted as WP function codes).
+        out.push(b'?');
+    }
+}
+
+fn encode_margin(out: &mut Vec<u8>, group: u8, subgroup: u8, wpu: Wpu) {
+    let val = wpu.0.clamp(0, u16::MAX as i32) as u16;
+    let [lo, hi] = val.to_le_bytes();
+    push_variable(out, group, subgroup, &[0x00, 0x02, 0x00, lo, hi]);
+}
+
+fn push_variable(out: &mut Vec<u8>, group: u8, subgroup: u8, body: &[u8]) {
+    let size = (7 + body.len()) as u16;
+    out.push(group);
+    out.push(subgroup);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(body);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.push(group);
+}
