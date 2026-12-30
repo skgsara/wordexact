@@ -4375,7 +4375,7 @@ fn apply_eof_cursor_fallback(pages: &mut [PageLayout], cursor_tok: usize) -> Opt
 }
 
 fn shift_page_tokens(page: &mut PageLayout, delta: isize) {
-    let shift = |idx: usize| -> usize { (idx as isize + delta).max(0) as usize };
+    let shift = |idx: usize| -> usize { idx.checked_add_signed(delta).unwrap_or(0) };
     for line in &mut page.lines {
         line.start_token = shift(line.start_token);
         line.end_token = shift(line.end_token);
@@ -4386,7 +4386,7 @@ fn shift_page_tokens(page: &mut PageLayout, delta: isize) {
 }
 
 fn shift_checkpoint_tokens(cp: &mut CachedPageCheckpoint, delta: isize) {
-    let shift = |idx: usize| -> usize { (idx as isize + delta).max(0) as usize };
+    let shift = |idx: usize| -> usize { idx.checked_add_signed(delta).unwrap_or(0) };
     cp.page_start_tok = shift(cp.page_start_tok);
     cp.max_inspected_tok = shift(cp.max_inspected_tok);
     if let Some(ref mut tr) = cp.entry_state.table_resume {

@@ -264,6 +264,9 @@ def wordexact_container_cmd(
 ) -> list[str]:
     cmd = base_docker_args(cname, cpu_cap, mem_cap_mb, display_num, io_dir)
     cmd += ["-v", f"{stage_dir}:/opt/we:ro"]
+    for fc_path in ("/etc/fonts", "/usr/share/fonts", "/var/cache/fontconfig"):
+        if Path(fc_path).exists():
+            cmd += ["-v", f"{fc_path}:{fc_path}:ro"]
     extra_args = []
     if font_dir is not None:
         cmd += ["-v", f"{font_dir}:/opt/fonts:ro"]

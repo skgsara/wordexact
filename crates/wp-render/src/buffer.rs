@@ -15,17 +15,21 @@ pub struct PixelBuffer {
 }
 
 impl PixelBuffer {
-    /// Allocate a new RGBA8 pixel buffer initialized to opaque white.
-    pub fn new(width: u32, height: u32) -> Self {
-        let len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .expect("PixelBuffer dimensions overflow usize");
-        Self {
+    /// Fallibly allocate a new RGBA8 pixel buffer initialized to opaque white.
+    ///
+    /// Rejects dimensions exceeding `i32::MAX` or whose `width * height * 4` overflows `usize`.
+    pub fn try_new(width: u32, height: u32) -> Option<Self> {
+        let len = checked_rgba_len(width, height)?;
+        Some(Self {
             width,
             height,
             data: vec![255u8; len],
-        }
+        })
+    }
+
+    /// Allocate a new RGBA8 pixel buffer initialized to opaque white.
+    pub fn new(width: u32, height: u32) -> Self {
+        Self::try_new(width, height).expect("pixel buffer dimensions overflow")
     }
 
     pub fn width(&self) -> u32 {
@@ -50,10 +54,7 @@ impl PixelBuffer {
 
     /// Resize (if dimensions changed) and fill with `rgba`, reusing the backing allocation when possible.
     pub fn resize_clear(&mut self, width: u32, height: u32, rgba: [u8; 4]) {
-        let len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .expect("PixelBuffer dimensions overflow usize");
+        let len = checked_rgba_len(width, height).expect("pixel buffer dimensions overflow");
         self.width = width;
         self.height = height;
         if self.data.len() != len {
@@ -68,18 +69,28 @@ impl PixelBuffer {
         if w <= 0 || h <= 0 {
             return;
         }
-        let x0 = x.max(0).min(self.width as i32) as usize;
-        let y0 = y.max(0).min(self.height as i32) as usize;
-        let x1 = x.saturating_add(w).max(0).min(self.width as i32) as usize;
-        let y1 = y.saturating_add(h).max(0).min(self.height as i32) as usize;
+        let bw = self.width as i32;
+        let bh = self.height as i32;
+        let x0 = x.max(0).min(bw) as usize;
+        let y0 = y.max(0).min(bh) as usize;
+        let x1 = x.saturating_add(w).max(0).min(bw) as usize;
+        let y1 = y.saturating_add(h).max(0).min(bh) as usize;
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let row_bytes = (x1 - x0) * 4;
-        let stride = self.width as usize * 4;
-        out.reserve(row_bytes * (y1 - y0));
+        let row_bytes = (x1 - x0).checked_mul(4).expect("row byte count overflow");
+        let stride = (self.width as usize)
+            .checked_mul(4)
+            .expect("buffer stride overflow");
+        let total = row_bytes
+            .checked_mul(y1 - y0)
+            .expect("saved rect byte count overflow");
+        out.reserve(total);
         for py in y0..y1 {
-            let start = py * stride + x0 * 4;
+            let start = py
+                .checked_mul(stride)
+                .and_then(|s| s.checked_add(x0.checked_mul(4)?))
+                .expect("buffer offset overflow");
             out.extend_from_slice(&self.data[start..start + row_bytes]);
         }
     }
@@ -89,23 +100,33 @@ impl PixelBuffer {
         if w <= 0 || h <= 0 || src.is_empty() {
             return;
         }
-        let x0 = x.max(0).min(self.width as i32) as usize;
-        let y0 = y.max(0).min(self.height as i32) as usize;
-        let x1 = x.saturating_add(w).max(0).min(self.width as i32) as usize;
-        let y1 = y.saturating_add(h).max(0).min(self.height as i32) as usize;
+        let bw = self.width as i32;
+        let bh = self.height as i32;
+        let x0 = x.max(0).min(bw) as usize;
+        let y0 = y.max(0).min(bh) as usize;
+        let x1 = x.saturating_add(w).max(0).min(bw) as usize;
+        let y1 = y.saturating_add(h).max(0).min(bh) as usize;
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let row_bytes = (x1 - x0) * 4;
-        let stride = self.width as usize * 4;
+        let row_bytes = (x1 - x0).checked_mul(4).expect("row byte count overflow");
+        let stride = (self.width as usize)
+            .checked_mul(4)
+            .expect("buffer stride overflow");
         let mut off = 0usize;
         for py in y0..y1 {
-            if off + row_bytes > src.len() {
+            let Some(next_off) = off.checked_add(row_bytes) else {
+                break;
+            };
+            if next_off > src.len() {
                 break;
             }
-            let start = py * stride + x0 * 4;
-            self.data[start..start + row_bytes].copy_from_slice(&src[off..off + row_bytes]);
-            off += row_bytes;
+            let start = py
+                .checked_mul(stride)
+                .and_then(|s| s.checked_add(x0.checked_mul(4)?))
+                .expect("buffer offset overflow");
+            self.data[start..start + row_bytes].copy_from_slice(&src[off..next_off]);
+            off = next_off;
         }
     }
 
@@ -179,19 +200,25 @@ impl PixelBuffer {
         };
         let gw = glyph.width as usize;
         for row in 0..glyph.height as i32 {
-            let py = y + row;
+            let py = y.saturating_add(row);
             if py < cy0 || py >= cy1 {
                 continue;
             }
-            let src_row = (row as usize) * gw;
+            let Some(src_row) = (row as usize).checked_mul(gw) else {
+                break;
+            };
             for col in 0..glyph.width as i32 {
-                let px = x + col;
+                let px = x.saturating_add(col);
                 if px < cx0 || px >= cx1 {
                     continue;
                 }
-                let cov = glyph.coverage[src_row + col as usize];
-                if cov > 0 {
-                    self.blend_pixel(px, py, rgba, cov);
+                let Some(cov_idx) = src_row.checked_add(col as usize) else {
+                    break;
+                };
+                if let Some(&cov) = glyph.coverage.get(cov_idx) {
+                    if cov > 0 {
+                        self.blend_pixel(px, py, rgba, cov);
+                    }
                 }
             }
         }
@@ -222,10 +249,10 @@ impl PixelBuffer {
         if gw <= 0 || gh <= 0 {
             return;
         }
-        let col_start = (cx0 - x).max(0).min(gw);
-        let col_end = (cx1 - x).max(0).min(gw);
-        let row_start = (cy0 - y).max(0).min(gh);
-        let row_end = (cy1 - y).max(0).min(gh);
+        let col_start = (cx0.saturating_sub(x)).max(0).min(gw);
+        let col_end = (cx1.saturating_sub(x)).max(0).min(gw);
+        let row_start = (cy0.saturating_sub(y)).max(0).min(gh);
+        let row_end = (cy1.saturating_sub(y)).max(0).min(gh);
         if col_start >= col_end || row_start >= row_end {
             return;
         }
@@ -236,11 +263,17 @@ impl PixelBuffer {
                 let rs = *row_stride as usize;
                 for row in row_start..row_end {
                     let py = (y + row) as usize;
-                    let src_row = (row as usize) * rs;
-                    let dst_row = py * stride_px;
+                    let Some(src_row) = (row as usize).checked_mul(rs) else {
+                        break;
+                    };
+                    let Some(dst_row) = py.checked_mul(stride_px) else {
+                        break;
+                    };
                     for col in col_start..col_end {
                         let cu = col as usize;
-                        let byte = bits[src_row + (cu >> 3)];
+                        let Some(&byte) = bits.get(src_row + (cu >> 3)) else {
+                            continue;
+                        };
                         if (byte >> (7 - (cu & 7))) & 1 != 0 {
                             let idx = (dst_row + (x + col) as usize) * 4;
                             self.data[idx..idx + 4].copy_from_slice(&rgba);
@@ -252,11 +285,14 @@ impl PixelBuffer {
                 let gwu = glyph.width as usize;
                 for row in row_start..row_end {
                     let py = y + row;
-                    let src_row = (row as usize) * gwu;
+                    let Some(src_row) = (row as usize).checked_mul(gwu) else {
+                        break;
+                    };
                     for col in col_start..col_end {
-                        let cov = gray[src_row + col as usize];
-                        if cov > 0 {
-                            self.blend_pixel(x + col, py, rgba, cov);
+                        if let Some(&cov) = gray.get(src_row + col as usize) {
+                            if cov > 0 {
+                                self.blend_pixel(x + col, py, rgba, cov);
+                            }
                         }
                     }
                 }
@@ -270,10 +306,14 @@ impl PixelBuffer {
         let y0 = y.min(self.height);
         let x1 = x.saturating_add(w).min(self.width);
         let y1 = y.saturating_add(h).min(self.height);
-        let stride = self.width as usize;
+        let stride = (self.width as usize)
+            .checked_mul(4)
+            .expect("buffer stride overflow");
 
         for py in y0..y1 {
-            let row_start = (py as usize) * stride * 4;
+            let row_start = (py as usize)
+                .checked_mul(stride)
+                .expect("buffer offset overflow");
             for px in x0..x1 {
                 let idx = row_start + (px as usize) * 4;
                 self.data[idx..idx + 4].copy_from_slice(&rgba);
@@ -369,34 +409,26 @@ impl PixelBuffer {
         let shadow = [127, 127, 127, 255];
 
         let tip_w = (h / 3).min(w / 2);
-        let mid = (h - 1) as f32 * 0.5;
 
         for row in 0..h {
             let py = y + row;
             if py < clip[1] || py >= clip[3] {
                 continue;
             }
-            let dist_from_mid = (row as f32 - mid).abs();
-            let inset_f = (dist_from_mid / mid.max(1.0)) * tip_w as f32;
-            let inset = (inset_f.round() as i32).clamp(0, tip_w);
 
             // Narrow polygon row only on the pointed side(s).
-            // Actually WP 8.1 chips keep full height near the body and taper smoothly over the tip rows.
+            // WP 8.1 chips keep full height near the body and taper smoothly over the tip rows.
+            let tip_inset = reveal_chip_tip_inset(row, h, tip_w);
             let row_l = if left_pointed {
-                let d = ((row - h / 2).abs() as f32 - (h as f32 * 0.12)).max(0.0);
-                let frac = (d / (h as f32 * 0.38)).clamp(0.0, 1.0);
-                x + (frac * tip_w as f32).round() as i32
+                x + tip_inset
             } else {
                 x
             };
             let row_r = if right_pointed {
-                let d = ((row - h / 2).abs() as f32 - (h as f32 * 0.12)).max(0.0);
-                let frac = (d / (h as f32 * 0.38)).clamp(0.0, 1.0);
-                x + w - 1 - (frac * tip_w as f32).round() as i32
+                x + w - 1 - tip_inset
             } else {
                 x + w - 1
             };
-            let _ = inset;
 
             // Compute left/right edges for outer border and fill.
             let is_top = row == 0;
@@ -425,10 +457,9 @@ impl PixelBuffer {
             self.fill_rect_clipped(row_r, py, 1, 1, border, clip);
 
             // Seal diagonal step gaps on pointed tips with outer black pixels.
+            let prev_inset = reveal_chip_tip_inset((row - 1).max(0), h, tip_w);
             if left_pointed {
-                let prev_row = (row - 1).max(0);
-                let prev_d = ((prev_row - h / 2).abs() as f32 - (h as f32 * 0.12)).max(0.0);
-                let prev_l = x + ((prev_d / (h as f32 * 0.38)).clamp(0.0, 1.0) * tip_w as f32).round() as i32;
+                let prev_l = x + prev_inset;
                 let lo = row_l.min(prev_l);
                 let hi_x = row_l.max(prev_l);
                 if hi_x > lo {
@@ -436,9 +467,7 @@ impl PixelBuffer {
                 }
             }
             if right_pointed {
-                let prev_row = (row - 1).max(0);
-                let prev_d = ((prev_row - h / 2).abs() as f32 - (h as f32 * 0.12)).max(0.0);
-                let prev_r = x + w - 1 - ((prev_d / (h as f32 * 0.38)).clamp(0.0, 1.0) * tip_w as f32).round() as i32;
+                let prev_r = x + w - 1 - prev_inset;
                 let lo = row_r.min(prev_r);
                 let hi_x = row_r.max(prev_r);
                 if hi_x > lo {
@@ -472,4 +501,27 @@ impl PixelBuffer {
         writer.write_image_data(&self.data)?;
         Ok(())
     }
+}
+
+#[inline]
+fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
+    let _ = i32::try_from(width).ok()?;
+    let _ = i32::try_from(height).ok()?;
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let len = w.checked_mul(h)?.checked_mul(4)?;
+    let _ = isize::try_from(len).ok()?;
+    Some(len)
+}
+
+#[inline]
+pub(crate) fn reveal_chip_tip_inset(row: i32, h: i32, tip_w: i32) -> i32 {
+    let d100 = (i64::from((row - h / 2).abs()) * 100 - i64::from(h) * 12).max(0);
+    let denom = i64::from(h) * 38;
+    if denom <= 0 {
+        return 0;
+    }
+    let clamped = d100.min(denom);
+    // denom = h * 38 is always even, so (clamped * tip_w + denom / 2) / denom is exact half-away-from-zero.
+    ((clamped * i64::from(tip_w) + denom / 2) / denom) as i32
 }

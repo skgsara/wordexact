@@ -9,3 +9,7 @@ description = "Hybrid FLTK desktop shell blitting wp-render's RGBA framebuffer o
 wp-core.workspace = true
 wp-render.workspace = true
 fltk.workspace = true
+
+[features]
+default = []
+no-pango = ["fltk/no-pango"]

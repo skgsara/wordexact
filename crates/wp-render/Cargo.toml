@@ -7,6 +7,10 @@ description = "Type 1 (.pfb/.afm) font loader via FreeType and pure-Rust RGBA pi
 
 [dependencies]
 wp-core.workspace = true
-freetype-rs.workspace = true
+freetype-sys-nopng.workspace = true
 png.workspace = true
 thiserror.workspace = true
+
+[features]
+default = ["bundled-freetype"]
+bundled-freetype = ["freetype-sys-nopng/bundled"]

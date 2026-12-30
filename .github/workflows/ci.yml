@@ -7,45 +7,124 @@ on:
   workflow_dispatch:
     inputs:
       include_macos:
-        description: "Include macOS runner (opt-in while GitHub hosted macOS pools have capacity constraints)"
+        description: "Include macOS runners (opt-in while GitHub hosted macOS pools have capacity constraints)"
         type: boolean
         required: false
         default: false
-      macos_runner:
-        description: "macOS runner label when include_macos is true"
+      macos_arm_runner:
+        description: "macOS arm64 runner label when include_macos is true"
         type: string
         required: false
-        default: "macos-latest"
+        default: "macos-15"
+      macos_intel_runner:
+        description: "macOS x86_64 runner label when include_macos is true"
+        type: string
+        required: false
+        default: "macos-15-intel"
 
 permissions:
   contents: read
 
 jobs:
   prepare-test-font:
-    name: Stage Permissive Test Font
-    runs-on: ubuntu-latest
+    name: Stage Permissive Test Font & Matrix
+    runs-on: ubuntu-24.04
     outputs:
-      oses: ${{ steps.set-matrix.outputs.oses }}
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      platforms: ${{ steps.set-matrix.outputs.platforms }}
     steps:
-      - name: Determine target OS matrix
+      - name: Determine target platform matrix
         id: set-matrix
         env:
           INCLUDE_MACOS: ${{ inputs.include_macos }}
-          MACOS_RUNNER: ${{ inputs.macos_runner }}
+          MACOS_ARM_RUNNER: ${{ inputs.macos_arm_runner }}
+          MACOS_INTEL_RUNNER: ${{ inputs.macos_intel_runner }}
         run: |
           python3 - <<'PY'
           import json
           import os
 
           include_macos = os.environ.get("INCLUDE_MACOS", "").lower() == "true"
-          macos_runner = (os.environ.get("MACOS_RUNNER") or "").strip() or "macos-latest"
-          oses = ["ubuntu-latest", "windows-latest"]
+          macos_arm = (os.environ.get("MACOS_ARM_RUNNER") or "").strip() or "macos-15"
+          macos_intel = (os.environ.get("MACOS_INTEL_RUNNER") or "").strip() or "macos-15-intel"
+
+          matrix = [
+              {
+                  "platform": "linux-x86_64",
+                  "runs_on": "ubuntu-24.04",
+                  "target": "x86_64-unknown-linux-gnu",
+                  "mode": "native-linux",
+                  "verify_no_pango": True,
+              },
+              {
+                  "platform": "linux-aarch64",
+                  "runs_on": "ubuntu-24.04-arm",
+                  "target": "aarch64-unknown-linux-gnu",
+                  "mode": "native-linux",
+                  "verify_no_pango": False,
+              },
+              {
+                  "platform": "linux-i686",
+                  "runs_on": "ubuntu-24.04",
+                  "target": "i686-unknown-linux-gnu",
+                  "mode": "docker-i686",
+                  "verify_no_pango": False,
+              },
+              {
+                  "platform": "linux-armv7",
+                  "runs_on": "ubuntu-24.04",
+                  "target": "armv7-unknown-linux-gnueabihf",
+                  "mode": "docker-armv7",
+                  "verify_no_pango": False,
+              },
+              {
+                  "platform": "windows-x86_64",
+                  "runs_on": "windows-latest",
+                  "target": "x86_64-pc-windows-msvc",
+                  "mode": "windows",
+                  "msvc_arch": "amd64",
+                  "verify_no_pango": False,
+              },
+              {
+                  "platform": "windows-i686",
+                  "runs_on": "windows-latest",
+                  "target": "i686-pc-windows-msvc",
+                  "mode": "windows",
+                  "msvc_arch": "amd64_x86",
+                  "verify_no_pango": False,
+              },
+              {
+                  "platform": "windows-aarch64",
+                  "runs_on": "windows-11-arm",
+                  "target": "aarch64-pc-windows-msvc",
+                  "mode": "windows",
+                  "msvc_arch": "arm64",
+                  "verify_no_pango": False,
+              },
+          ]
           if include_macos:
-              oses.insert(1, macos_runner)
-          encoded = json.dumps(oses)
-          print(f"Selected OS matrix: {encoded}")
+              matrix.extend([
+                  {
+                      "platform": "macos-arm64",
+                      "runs_on": macos_arm,
+                      "target": "aarch64-apple-darwin",
+                      "mode": "macos",
+                      "verify_no_pango": False,
+                  },
+                  {
+                      "platform": "macos-x86_64",
+                      "runs_on": macos_intel,
+                      "target": "x86_64-apple-darwin",
+                      "mode": "macos",
+                      "verify_no_pango": False,
+                  },
+              ])
+
+          platforms = [entry["platform"] for entry in matrix]
+          print(f"Selected platform matrix ({len(platforms)}): {platforms}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"oses={encoded}\n")
+              fh.write(f"matrix={json.dumps(matrix)}\n")
+              fh.write(f"platforms={json.dumps(platforms)}\n")
           PY
 
       - name: Install Bitstream Charter Type 1 font
@@ -65,47 +144,17 @@ jobs:
           retention-days: 1
 
   build-and-test:
-    name: Build, Test & Render (${{ matrix.os }})
+    name: Build, Test & Parity (${{ matrix.platform }})
     needs: prepare-test-font
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJson(needs.prepare-test-font.outputs.oses) }}
+        include: ${{ fromJson(needs.prepare-test-font.outputs.matrix) }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
-
-      - name: Install Linux build and Xvfb dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libfreetype-dev \
-            libx11-dev libxext-dev libxft-dev libxinerama-dev \
-            libxcursor-dev libxrender-dev libxfixes-dev \
-            libpango1.0-dev libcairo2-dev \
-            cmake ninja-build xvfb xauth
-
-      - name: Install macOS build dependencies
-        if: runner.os == 'macOS'
-        run: |
-          brew install freetype pkg-config cmake ninja
-          echo "PKG_CONFIG_PATH=$(brew --prefix freetype)/lib/pkgconfig" >> "$GITHUB_ENV"
-
-      - name: Install Windows build dependencies
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install freetype:x64-windows pkgconf:x64-windows
-          $vcpkgRoot = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed\x64-windows"
-          $pkgConfExe = Join-Path $vcpkgRoot "tools\pkgconf\pkgconf.exe"
-          $pkgConfPath = Join-Path $vcpkgRoot "lib\pkgconfig"
-          $binDir = Join-Path $vcpkgRoot "bin"
-          "PKG_CONFIG=$pkgConfExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "PKG_CONFIG_PATH=$pkgConfPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "$binDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Download permissive test Type 1 font
         uses: actions/download-artifact@v4
@@ -113,440 +162,150 @@ jobs:
           name: test-type1-font
           path: ci-test-font
 
-      - name: Run workspace unit tests
-        run: cargo test --workspace
+      # --- Native Linux (x86_64, aarch64) ---
+      - name: Install Linux build and Xvfb dependencies
+        if: matrix.mode == 'native-linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config binutils \
+            libx11-dev libxext-dev libxft-dev libxinerama-dev \
+            libxcursor-dev libxrender-dev libxfixes-dev \
+            libfontconfig1-dev libpango1.0-dev libcairo2-dev \
+            cmake ninja-build xvfb xauth
 
-      - name: Build wp-gui and wp-cli
-        run: cargo build -p wp-gui -p wp-cli
-
-      - name: Render parity cases and run native FLTK smoke check
-        shell: bash
+      - name: Test, build, isolate symbols & run parity (native Linux)
+        if: matrix.mode == 'native-linux'
         env:
-          RUNNER_OS: ${{ runner.os }}
-          MATRIX_OS: ${{ matrix.os }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          VERIFY_NO_PANGO: ${{ matrix.verify_no_pango }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import subprocess
-          import sys
+          cargo test --workspace
+          cargo build -p wp-gui -p wp-cli
+          if nm -D target/debug/wp-gui | grep -E ' [TW] FT_'; then
+            echo "ERROR: wp-gui exports FT_* symbols dynamically!" >&2
+            exit 1
+          fi
+          EXTRA_ARGS=()
+          if [ "${VERIFY_NO_PANGO}" = "true" ]; then
+            cargo build -p wp-gui --features no-pango --target-dir target-nopango
+            if nm -D target-nopango/debug/wp-gui | grep -E ' [TW] FT_'; then
+              echo "ERROR: no-pango wp-gui exports FT_* symbols dynamically!" >&2
+              exit 1
+            fi
+            if ldd target-nopango/debug/wp-gui | grep -iE 'libpango|libcairo|libharfbuzz|libglib|libpixman'; then
+              echo "ERROR: no-pango wp-gui unexpectedly links Pango/Cairo/HarfBuzz/GLib!" >&2
+              exit 1
+            fi
+            EXTRA_ARGS=(--extra-wp-gui-no-pango target-nopango/debug/wp-gui)
+          fi
+          python3 scripts/run_ci_parity.py \
+            --platform "${PLATFORM}" \
+            --target "${TARGET}" \
+            --wp-gui target/debug/wp-gui \
+            --wp-cli target/debug/wp-cli \
+            --font-dir ci-test-font \
+            --out-dir ci-parity-out \
+            --use-xvfb \
+            "${EXTRA_ARGS[@]}"
 
-          runner_os = os.environ["RUNNER_OS"]
-          matrix_os = os.environ["MATRIX_OS"]
-          exe = pathlib.Path("target/debug") / ("wp-gui.exe" if runner_os == "Windows" else "wp-gui")
-          fixture = "tests/fixtures/phase2_gate.wpd"
-          font_dir = str(pathlib.Path("ci-test-font").resolve())
-          out_dir = pathlib.Path("ci-parity-out")
-          out_dir.mkdir(parents=True, exist_ok=True)
-          empty_font_dir = out_dir / "empty-fonts"
-          empty_font_dir.mkdir(exist_ok=True)
+      # --- Docker Linux i686 ---
+      - name: Test, build & run parity (Docker linux-i686)
+        if: matrix.mode == 'docker-i686'
+        run: |
+          set -euo pipefail
+          mkdir -p ci-parity-out
+          docker run --rm --platform linux/386 -v "$PWD:/work" -w /work \
+            i386/debian:bookworm linux32 bash scripts/ci_linux_i686.sh ci-test-font ci-parity-out
 
-          def run_case(name: str, args: list[str], use_xvfb: bool = False) -> dict:
-              cmd = [str(exe), *args]
-              if use_xvfb:
-                  cmd = ["xvfb-run", "-a", "-s", "-screen 0 1024x768x24", *cmd]
-              raw = subprocess.check_output(cmd, text=True).strip()
-              line = raw.splitlines()[-1]
-              data = json.loads(line)
-              assert data.get("ok") is True, f"{name} failed: {data}"
-              print(f"{name}: {data['rgba_sha256']} (font={data.get('resolved_font')!r})")
-              return data
+      # --- Docker Linux armv7 (cross + qemu-arm-static) ---
+      - name: Test, build & run parity (Docker linux-armv7)
+        if: matrix.mode == 'docker-armv7'
+        run: |
+          set -euo pipefail
+          mkdir -p ci-parity-out
+          docker run --rm -v "$PWD:/work" -w /work \
+            debian:bookworm bash scripts/ci_linux_armv7.sh ci-test-font ci-parity-out
 
-          env_fallback = dict(os.environ, WORDEXACT_FONT_DIR=str(empty_font_dir.resolve()))
-          results = {}
+      # --- Windows MSVC (x86_64, i686, aarch64) ---
+      - name: Configure MSVC toolchain (${{ matrix.msvc_arch }})
+        if: matrix.mode == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
 
-          # Fallback metrics (pure Rust, zero font files on disk)
-          for label, reveal_flag in [("fallback_plain", "--no-reveal-codes"), ("fallback_reveal", "--reveal-codes")]:
-              png = out_dir / f"{label}.png"
-              cmd = [
-                  str(exe),
-                  "--font-dir", str(empty_font_dir.resolve()),
-                  "--canvas-size", "850x600",
-                  "--dpi", "100",
-                  "--hide-cursor",
-                  reveal_flag,
-                  "--dump-canvas", str(png),
-                  fixture,
-              ]
-              # PageRenderer::with_font_dirs scans only the explicitly supplied empty directory,
-              # isolating fallback_* to pure-Rust FallbackMetrics identically on all 3 OSes.
-              raw = subprocess.check_output(cmd, env=env_fallback, text=True).strip()
-              data = json.loads(raw.splitlines()[-1])
-              assert data.get("ok") is True, f"{label} failed: {data}"
-              print(f"{label}: {data['rgba_sha256']} (font={data.get('resolved_font')!r})")
-              results[label] = data
+      - name: Test, build & run parity (Windows MSVC)
+        if: matrix.mode == 'windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          rustup target add "${TARGET}"
+          cargo test --workspace --target "${TARGET}"
+          cargo build -p wp-gui -p wp-cli --target "${TARGET}"
+          PYTHON="$(command -v python3 || command -v python)"
+          "${PYTHON}" scripts/run_ci_parity.py \
+            --platform "${PLATFORM}" \
+            --target "${TARGET}" \
+            --wp-gui "target/${TARGET}/debug/wp-gui.exe" \
+            --wp-cli "target/${TARGET}/debug/wp-cli.exe" \
+            --font-dir ci-test-font \
+            --out-dir ci-parity-out
 
-          # Identical staged Bitstream Charter Type 1 font across Linux, macOS, and Windows
-          for label, reveal_flag in [("type1_plain", "--no-reveal-codes"), ("type1_reveal", "--reveal-codes")]:
-              png = out_dir / f"{label}.png"
-              results[label] = run_case(
-                  label,
-                  [
-                      "--font-dir", font_dir,
-                      "--canvas-size", "850x600",
-                      "--dpi", "100",
-                      "--hide-cursor",
-                      reveal_flag,
-                      "--dump-canvas", str(png),
-                      fixture,
-                  ],
-              )
+      # --- macOS (opt-in via include_macos=true) ---
+      - name: Install macOS build tools
+        if: matrix.mode == 'macos'
+        run: brew install cmake ninja
 
-          # Native FLTK window smoke launch (wrapped in xvfb-run on Linux, native on macOS/Windows)
-          smoke_png = out_dir / "native_gui_smoke.png"
-          smoke = run_case(
-              "native_gui_smoke",
-              [
-                  "--font-dir", font_dir,
-                  "--canvas-size", "850x600",
-                  "--dpi", "100",
-                  "--hide-cursor",
-                  "--reveal-codes",
-                  "--smoke-exit-ms", "1500",
-                  "--smoke-dump-canvas", str(smoke_png),
-                  fixture,
-              ],
-              use_xvfb=(runner_os == "Linux"),
-          )
-          assert smoke.get("gui_drawn") is True, f"Native FLTK window did not paint: {smoke}"
-          assert smoke["rgba_sha256"] == results["type1_reveal"]["rgba_sha256"], (
-              f"Smoke canvas hash {smoke['rgba_sha256']} != headless {results['type1_reveal']['rgba_sha256']}"
-          )
-          results["native_gui_smoke"] = smoke
-
-          # Phase 4 offline differential scenario replay (deterministic .wpd, PNG, PS, PDF across OSes)
-          phase4_dir = out_dir / "phase4"
-          subprocess.run(
-              [
-                  sys.executable,
-                  "scripts/diff_phase4_replay.py",
-                  "--wp-cli-only",
-                  "--font-dir", font_dir,
-                  "--out-dir", str(phase4_dir),
-              ],
-              check=True,
-          )
-          p4_summary = json.loads((phase4_dir / "summary.json").read_text())
-          assert p4_summary.get("all_passed") is True, f"Phase 4 offline replay failed: {p4_summary}"
-          p4_digests = {}
-          for sname, srec in sorted(p4_summary["scenarios"].items()):
-              ps_pdf = srec.get("ps_pdf") or {}
-              p4_digests[sname] = {
-                  "wpd_sha256": srec["wpd_sha256"],
-                  "page_rgba_sha256": srec["page_rgba_sha256"],
-                  "reveal_rgba_sha256": srec.get("reveal_rgba_sha256"),
-                  "ps_sha256": ps_pdf.get("ps_sha256"),
-                  "pdf_sha256": ps_pdf.get("pdf_sha256"),
-              }
-              print(
-                  f"phase4:{sname}: wpd={srec['wpd_sha256'][:12]} "
-                  f"png={srec['page_rgba_sha256'][:12]} "
-                  f"ps={(ps_pdf.get('ps_sha256') or 'n/a')[:12]} "
-                  f"pdf={(ps_pdf.get('pdf_sha256') or 'n/a')[:12]}"
-              )
-
-          # Phase 5 multi-page offline verification (deterministic .wpd, pages 1-3 PNG, PS, PDF across OSes)
-          phase5_dir = out_dir / "phase5"
-          subprocess.run(
-              [
-                  sys.executable,
-                  "scripts/diff_phase5_multipage.py",
-                  "--wp-cli-only",
-                  "--font-dir", font_dir,
-                  "--out-dir", str(phase5_dir),
-              ],
-              check=True,
-          )
-          p5_summary = json.loads((phase5_dir / "summary.json").read_text())
-          assert p5_summary.get("all_passed") is True, f"Phase 5 offline verification failed: {p5_summary}"
-          p5_fix = p5_summary["fixture"]
-          p5_digests = {
-              "wpd_sha256": p5_fix["wpd_sha256"],
-              "page1_png_sha256": p5_fix["page1_png_sha256"],
-              "page2_png_sha256": p5_fix["page2_png_sha256"],
-              "page3_png_sha256": p5_fix["page3_png_sha256"],
-              "ps_sha256": p5_fix["ps_sha256"],
-              "pdf_sha256": p5_fix["pdf_sha256"],
-          }
-          print(
-              f"phase5_multipage: wpd={p5_digests['wpd_sha256'][:12]} "
-              f"p1={p5_digests['page1_png_sha256'][:12]} "
-              f"p2={p5_digests['page2_png_sha256'][:12]} "
-              f"p3={p5_digests['page3_png_sha256'][:12]} "
-              f"ps={p5_digests['ps_sha256'][:12]} "
-              f"pdf={p5_digests['pdf_sha256'][:12]}"
-          )
-
-          # Phase 5 Milestone 2 offline verification (tables, columns, styles digests across OSes)
-          phase5_m2_dir = out_dir / "phase5_m2"
-          subprocess.run(
-              [
-                  sys.executable,
-                  "scripts/diff_phase5_m2.py",
-                  "--wp-cli-only",
-                  "--font-dir", font_dir,
-                  "--out-dir", str(phase5_m2_dir),
-              ],
-              check=True,
-          )
-          p5m2_summary = json.loads((phase5_m2_dir / "summary.json").read_text(encoding="utf-8"))
-          assert p5m2_summary.get("all_passed") is True, f"Phase 5 M2 offline verification failed: {p5m2_summary}"
-          p5m2_fix = p5m2_summary["fixture"]
-          p5m2_digests = {
-              "wpd_sha256": p5m2_fix["wpd_sha256"],
-              "page1_png_sha256": p5m2_fix["page1_png_sha256"],
-              "page2_png_sha256": p5m2_fix["page2_png_sha256"],
-              "reveal_png_sha256": p5m2_fix["reveal_png_sha256"],
-              "ps_sha256": p5m2_fix["ps_sha256"],
-              "pdf_sha256": p5m2_fix["pdf_sha256"],
-          }
-          print(
-              f"phase5_m2: wpd={p5m2_digests['wpd_sha256'][:12]} "
-              f"p1={p5m2_digests['page1_png_sha256'][:12]} "
-              f"p2={p5m2_digests['page2_png_sha256'][:12]} "
-              f"rev={p5m2_digests['reveal_png_sha256'][:12]} "
-              f"ps={p5m2_digests['ps_sha256'][:12]} "
-              f"pdf={p5m2_digests['pdf_sha256'][:12]}"
-          )
-
-          # Phase 5 Milestone 3 offline verification (PS/PDF export engine, Type 1 embedding, page subset digests across OSes)
-          phase5_m3_dir = out_dir / "phase5_m3"
-          subprocess.run(
-              [
-                  sys.executable,
-                  "scripts/diff_phase5_m3.py",
-                  "--wp-cli-only",
-                  "--font-dir", font_dir,
-                  "--out-dir", str(phase5_m3_dir),
-              ],
-              check=True,
-          )
-          p5m3_summary = json.loads((phase5_m3_dir / "summary.json").read_text(encoding="utf-8"))
-          assert p5m3_summary.get("all_passed") is True, f"Phase 5 M3 offline verification failed: {p5m3_summary}"
-          p5m3_fix = p5m3_summary["fixture"]
-          p5m3_digests = {
-              "wpd_sha256": p5m3_fix["wpd_sha256"],
-              "base14_ps_sha256": p5m3_fix["base14_ps_sha256"],
-              "base14_pdf_sha256": p5m3_fix["base14_pdf_sha256"],
-              "embed_ps_sha256": p5m3_fix["embed_ps_sha256"],
-              "embed_pdf_sha256": p5m3_fix["embed_pdf_sha256"],
-              "subset_pdf_sha256": p5m3_fix["subset_pdf_sha256"],
-          }
-          print(
-              f"phase5_m3: wpd={p5m3_digests['wpd_sha256'][:12]} "
-              f"b14ps={p5m3_digests['base14_ps_sha256'][:12]} "
-              f"b14pdf={p5m3_digests['base14_pdf_sha256'][:12]} "
-              f"embps={p5m3_digests['embed_ps_sha256'][:12]} "
-              f"embpdf={p5m3_digests['embed_pdf_sha256'][:12]} "
-              f"subpdf={p5m3_digests['subset_pdf_sha256'][:12]}"
-          )
-
-          # Phase 5 Milestone 4 offline verification (macros, prefs, find/replace, case, summary 0x12 digests across OSes)
-          phase5_m4_dir = out_dir / "phase5_m4"
-          subprocess.run(
-              [
-                  sys.executable,
-                  "scripts/diff_phase5_m4.py",
-                  "--wp-cli-only",
-                  "--font-dir", font_dir,
-                  "--out-dir", str(phase5_m4_dir),
-              ],
-              check=True,
-          )
-          p5m4_summary = json.loads((phase5_m4_dir / "summary.json").read_text(encoding="utf-8"))
-          assert p5m4_summary.get("all_passed") is True, f"Phase 5 M4 offline verification failed: {p5m4_summary}"
-          p5m4_art = p5m4_summary["artifacts"]
-          p5m4_digests = {
-              "m1_wpd_sha256": p5m4_art["m1_wpd_sha256"],
-              "m1_png_sha256": p5m4_art["m1_png_sha256"],
-              "m2_wpd_sha256": p5m4_art["m2_wpd_sha256"],
-              "recorded_wcm_sha256": p5m4_art["recorded_wcm_sha256"],
-              "prefs_png_sha256": p5m4_art["prefs_png_sha256"],
-              "summary_wpd_sha256": p5m4_art["summary_wpd_sha256"],
-          }
-          print(
-              f"phase5_m4: m1wpd={p5m4_digests['m1_wpd_sha256'][:12]} "
-              f"m1png={p5m4_digests['m1_png_sha256'][:12]} "
-              f"m2wpd={p5m4_digests['m2_wpd_sha256'][:12]} "
-              f"recwcm={p5m4_digests['recorded_wcm_sha256'][:12]} "
-              f"prefpng={p5m4_digests['prefs_png_sha256'][:12]} "
-              f"sumwpd={p5m4_digests['summary_wpd_sha256'][:12]}"
-          )
-
-          report = {
-              "os": matrix_os,
-              "runner_os": runner_os,
-              "cases": results,
-              "phase4_scenarios": p4_digests,
-              "phase5_multipage": p5_digests,
-              "phase5_m2": p5m2_digests,
-              "phase5_m3": p5m3_digests,
-              "phase5_m4": p5m4_digests,
-          }
-          (out_dir / f"parity-{matrix_os}.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-          PY
+      - name: Test, build & run parity (macOS)
+        if: matrix.mode == 'macos'
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          rustup target add "${TARGET}"
+          cargo test --workspace --target "${TARGET}"
+          cargo build -p wp-gui -p wp-cli --target "${TARGET}"
+          python3 scripts/run_ci_parity.py \
+            --platform "${PLATFORM}" \
+            --target "${TARGET}" \
+            --wp-gui "target/${TARGET}/debug/wp-gui" \
+            --wp-cli "target/${TARGET}/debug/wp-cli" \
+            --font-dir ci-test-font \
+            --out-dir ci-parity-out
 
       - name: Upload parity digest report
         uses: actions/upload-artifact@v4
         with:
-          name: parity-${{ matrix.os }}
-          path: ci-parity-out/parity-${{ matrix.os }}.json
+          name: parity-${{ matrix.platform }}
+          path: ci-parity-out/parity-${{ matrix.platform }}.json
           retention-days: 7
 
   verify-canvas-parity:
-    name: Verify Cross-Platform Bit-Exact Canvas Parity
+    name: Verify Bit-Exact Parity Across All Platforms
     needs: [prepare-test-font, build-and-test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - name: Download parity reports from all OSes
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download parity reports from all platforms
         uses: actions/download-artifact@v4
         with:
           pattern: parity-*
           path: parity-reports
           merge-multiple: true
 
-      - name: Assert identical RGBA SHA-256 across all matrix OSes
+      - name: Assert FreeType 2.13.2 and 58/58 bit-exact digests across matrix
         env:
-          EXPECTED_OSES: ${{ needs.prepare-test-font.outputs.oses }}
+          EXPECTED_PLATFORMS: ${{ needs.prepare-test-font.outputs.platforms }}
         run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import sys
-
-          expected_oses = json.loads(os.environ["EXPECTED_OSES"])
-          reports = {}
-          for os_name in expected_oses:
-              p = pathlib.Path("parity-reports") / f"parity-{os_name}.json"
-              reports[os_name] = json.loads(p.read_text())
-
-          cases = ["fallback_plain", "fallback_reveal", "type1_plain", "type1_reveal", "native_gui_smoke"]
-          failed = False
-          for case in cases:
-              hashes = {os_name: reports[os_name]["cases"][case]["rgba_sha256"] for os_name in expected_oses}
-              unique = set(hashes.values())
-              status = "MATCH" if len(unique) == 1 else "MISMATCH"
-              print(f"[{status}] {case}:")
-              for os_name, digest in hashes.items():
-                  font = reports[os_name]["cases"][case].get("resolved_font", "")
-                  print(f"  {os_name:15s} {digest} (font={font!r})")
-              if len(unique) != 1:
-                  failed = True
-
-          all_scenarios = sorted({
-              name
-              for os_name in expected_oses
-              for name in reports[os_name].get("phase4_scenarios", {}).keys()
-          })
-          digest_fields = ["wpd_sha256", "page_rgba_sha256", "reveal_rgba_sha256", "ps_sha256", "pdf_sha256"]
-          for sname in all_scenarios:
-              for field in digest_fields:
-                  vals = {
-                      os_name: reports[os_name].get("phase4_scenarios", {}).get(sname, {}).get(field)
-                      for os_name in expected_oses
-                  }
-                  if all(v is None for v in vals.values()):
-                      continue
-                  unique = set(vals.values())
-                  status = "MATCH" if len(unique) == 1 else "MISMATCH"
-                  print(f"[{status}] phase4:{sname}.{field}:")
-                  for os_name, digest in vals.items():
-                      print(f"  {os_name:15s} {digest}")
-                  if len(unique) != 1:
-                      failed = True
-
-          p5_fields = [
-              "wpd_sha256",
-              "page1_png_sha256",
-              "page2_png_sha256",
-              "page3_png_sha256",
-              "ps_sha256",
-              "pdf_sha256",
-          ]
-          if any("phase5_multipage" in reports[os_name] for os_name in expected_oses):
-              for field in p5_fields:
-                  vals = {
-                      os_name: reports[os_name].get("phase5_multipage", {}).get(field)
-                      for os_name in expected_oses
-                  }
-                  unique = set(vals.values())
-                  status = "MATCH" if len(unique) == 1 and None not in unique else "MISMATCH"
-                  print(f"[{status}] phase5_multipage.{field}:")
-                  for os_name, digest in vals.items():
-                      print(f"  {os_name:15s} {digest}")
-                  if status != "MATCH":
-                      failed = True
-
-          p5m2_fields = [
-              "wpd_sha256",
-              "page1_png_sha256",
-              "page2_png_sha256",
-              "reveal_png_sha256",
-              "ps_sha256",
-              "pdf_sha256",
-          ]
-          if any("phase5_m2" in reports[os_name] for os_name in expected_oses):
-              for field in p5m2_fields:
-                  vals = {
-                      os_name: reports[os_name].get("phase5_m2", {}).get(field)
-                      for os_name in expected_oses
-                  }
-                  unique = set(vals.values())
-                  status = "MATCH" if len(unique) == 1 and None not in unique else "MISMATCH"
-                  print(f"[{status}] phase5_m2.{field}:")
-                  for os_name, digest in vals.items():
-                      print(f"  {os_name:15s} {digest}")
-                  if status != "MATCH":
-                      failed = True
-
-          p5m3_fields = [
-              "wpd_sha256",
-              "base14_ps_sha256",
-              "base14_pdf_sha256",
-              "embed_ps_sha256",
-              "embed_pdf_sha256",
-              "subset_pdf_sha256",
-          ]
-          if any("phase5_m3" in reports[os_name] for os_name in expected_oses):
-              for field in p5m3_fields:
-                  vals = {
-                      os_name: reports[os_name].get("phase5_m3", {}).get(field)
-                      for os_name in expected_oses
-                  }
-                  unique = set(vals.values())
-                  status = "MATCH" if len(unique) == 1 and None not in unique else "MISMATCH"
-                  print(f"[{status}] phase5_m3.{field}:")
-                  for os_name, digest in vals.items():
-                      print(f"  {os_name:15s} {digest}")
-                  if status != "MATCH":
-                      failed = True
-
-          p5m4_fields = [
-              "m1_wpd_sha256",
-              "m1_png_sha256",
-              "m2_wpd_sha256",
-              "recorded_wcm_sha256",
-              "prefs_png_sha256",
-              "summary_wpd_sha256",
-          ]
-          if any("phase5_m4" in reports[os_name] for os_name in expected_oses):
-              for field in p5m4_fields:
-                  vals = {
-                      os_name: reports[os_name].get("phase5_m4", {}).get(field)
-                      for os_name in expected_oses
-                  }
-                  unique = set(vals.values())
-                  status = "MATCH" if len(unique) == 1 and None not in unique else "MISMATCH"
-                  print(f"[{status}] phase5_m4.{field}:")
-                  for os_name, digest in vals.items():
-                      print(f"  {os_name:15s} {digest}")
-                  if status != "MATCH":
-                      failed = True
-
-          if failed:
-              sys.exit(1)
-          print(f"ALL CANVAS, PHASE 4 & PHASE 5 (M1+M2+M3+M4) ARTIFACT PARITY CHECKS MATCH BIT-FOR-BIT ACROSS {', '.join(expected_oses)}!")
-          PY
+          python3 scripts/verify_ci_parity.py \
+            --reports-dir parity-reports \
+            --platforms "${EXPECTED_PLATFORMS}" \
+            --expected-freetype 2.13.2

@@ -68,7 +68,7 @@ pub fn decode_document_area(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
                 pos += 1;
             }
             0xD0..=0xEF => {
-                if pos + 7 > bytes.len() {
+                if pos.checked_add(7).is_none_or(|end| end > bytes.len()) {
                     return Err(WpdError::TruncatedFunction {
                         offset: pos,
                         code: b,
@@ -76,7 +76,15 @@ pub fn decode_document_area(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
                 }
                 let subgroup = bytes[pos + 1];
                 let size = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
-                if size < 7 || pos + size > bytes.len() {
+                let Some(func_end) = pos.checked_add(size) else {
+                    return Err(WpdError::InvalidFunctionSize {
+                        offset: pos,
+                        code: b,
+                        size,
+                        remaining: bytes.len() - pos,
+                    });
+                };
+                if size < 7 || func_end > bytes.len() {
                     return Err(WpdError::InvalidFunctionSize {
                         offset: pos,
                         code: b,
@@ -85,8 +93,8 @@ pub fn decode_document_area(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
                     });
                 }
                 let end_size =
-                    u16::from_le_bytes([bytes[pos + size - 3], bytes[pos + size - 2]]) as usize;
-                let end_group = bytes[pos + size - 1];
+                    u16::from_le_bytes([bytes[func_end - 3], bytes[func_end - 2]]) as usize;
+                let end_group = bytes[func_end - 1];
                 if end_size != size || end_group != b {
                     return Err(WpdError::MismatchedGate {
                         offset: pos,
@@ -100,20 +108,26 @@ pub fn decode_document_area(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
                 let raw = RawVariableFunction {
                     group: b,
                     subgroup,
-                    body: bytes[pos + 4..pos + size - 3].to_vec(),
+                    body: bytes[pos + 4..func_end - 3].to_vec(),
                 };
                 tokens.push(decode_variable_token(raw));
-                pos += size;
+                pos = func_end;
             }
             0xF0..=0xFE => {
                 let len = fixed_function_len(b).expect("0xF0..=0xFE always have fixed lengths");
-                if pos + len > bytes.len() {
+                let Some(func_end) = pos.checked_add(len) else {
+                    return Err(WpdError::TruncatedFunction {
+                        offset: pos,
+                        code: b,
+                    });
+                };
+                if func_end > bytes.len() {
                     return Err(WpdError::TruncatedFunction {
                         offset: pos,
                         code: b,
                     });
                 }
-                let close_code = bytes[pos + len - 1];
+                let close_code = bytes[func_end - 1];
                 if close_code != b {
                     return Err(WpdError::MismatchedGate {
                         offset: pos,
@@ -123,9 +137,9 @@ pub fn decode_document_area(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
                         close_size: len,
                     });
                 }
-                let payload = &bytes[pos + 1..pos + len - 1];
+                let payload = &bytes[pos + 1..func_end - 1];
                 tokens.push(decode_fixed_token(b, payload));
-                pos += len;
+                pos = func_end;
             }
             0xFF => {
                 return Err(WpdError::InvalidDocumentCode {
@@ -282,7 +296,12 @@ fn encode_margin(out: &mut Vec<u8>, group: u8, subgroup: u8, wpu: Wpu) {
 }
 
 fn push_variable(out: &mut Vec<u8>, group: u8, subgroup: u8, body: &[u8]) {
-    let size = (7 + body.len()) as u16;
+    let size = u16::try_from(
+        7usize
+            .checked_add(body.len())
+            .expect("variable function size overflow"),
+    )
+    .expect("variable function exceeds u16::MAX");
     out.push(group);
     out.push(subgroup);
     out.extend_from_slice(&size.to_le_bytes());

@@ -102,14 +102,136 @@ pub enum ViewMode {
     FitPage,
 }
 
+/// Exact rational scaling factor (`num / den`) eliminating floating-point drift across CPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScaleRatio {
+    pub num: u32,
+    pub den: u32,
+}
+
+impl ScaleRatio {
+    /// Exact 1:1 identity scale.
+    pub const ONE: Self = Self { num: 1, den: 1 };
+
+    /// Construct a reduced positive rational scale ratio (`den` clamped to `>= 1`).
+    pub fn new(num: u32, den: u32) -> Self {
+        let den = den.max(1);
+        if num == 0 {
+            return Self { num: 0, den: 1 };
+        }
+        let g = gcd_u64(u64::from(num), u64::from(den));
+        Self {
+            num: (u64::from(num) / g) as u32,
+            den: (u64::from(den) / g) as u32,
+        }
+    }
+
+    /// Construct a zoom scale ratio from a percentage clamped to `25..=400`.
+    pub fn from_percent(pct: u16) -> Self {
+        Self::new(u32::from(pct.clamp(25, 400)), 100)
+    }
+
+    /// Exact fit-page scale ratio `min(avail_w / page_w, avail_h / page_h, 1 / 1)`.
+    pub fn fit(avail_w: u32, avail_h: u32, page_w: u32, page_h: u32) -> Self {
+        let pw = u64::from(page_w.max(1));
+        let ph = u64::from(page_h.max(1));
+        let aw = u64::from(avail_w);
+        let ah = u64::from(avail_h);
+        let mut num = 1u64;
+        let mut den = 1u64;
+        if aw.saturating_mul(den) < num.saturating_mul(pw) {
+            num = aw;
+            den = pw;
+        }
+        if ah.saturating_mul(den) < num.saturating_mul(ph) {
+            num = ah;
+            den = ph;
+        }
+        let g = gcd_u64(num, den);
+        Self {
+            num: (num / g).min(u64::from(u32::MAX)) as u32,
+            den: (den / g).max(1).min(u64::from(u32::MAX)) as u32,
+        }
+    }
+
+    #[inline]
+    pub fn is_one(self) -> bool {
+        self.num == self.den
+    }
+
+    #[inline]
+    pub fn scale_i32(self, value: i32) -> i32 {
+        let den = i128::from(self.den.max(1));
+        let rounded = div_round_half_away(i128::from(value) * i128::from(self.num), den);
+        rounded.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+    }
+
+    #[inline]
+    pub fn scale_u32(self, value: u32) -> u32 {
+        let den = u128::from(self.den.max(1));
+        let rounded = div_round_half_away_u128(u128::from(value) * u128::from(self.num), den);
+        rounded.min(u128::from(u32::MAX)) as u32
+    }
+
+    /// Invert screen pixel offset back to integer WPU (`px * den * 1200 / (num * dpi)`).
+    #[inline]
+    pub fn unscale_px_to_wpu(self, px_delta: i32, dpi: u32) -> i32 {
+        let num = i128::from(px_delta) * i128::from(self.den.max(1)) * 1200;
+        let den = i128::from(self.num.max(1)) * i128::from(dpi.max(1));
+        let rounded = div_round_half_away(num, den);
+        rounded.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+    }
+}
+
+impl Default for ScaleRatio {
+    fn default() -> Self {
+        Self::ONE
+    }
+}
+
+#[inline]
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+#[inline]
+fn div_round_half_away(num: i128, den: i128) -> i128 {
+    debug_assert!(den > 0);
+    if num >= 0 {
+        (num * 2 + den) / (den * 2)
+    } else {
+        (num * 2 - den) / (den * 2)
+    }
+}
+
+#[inline]
+fn div_round_half_away_u128(num: u128, den: u128) -> u128 {
+    debug_assert!(den > 0);
+    (num * 2 + den) / (den * 2)
+}
+
+/// Compute the pixel Y coordinate of the Reveal Codes split divider using exact integer basis points.
+#[inline]
+pub fn reveal_codes_split_y(height_px: u32, ratio_bps: u16) -> u32 {
+    let clamped_bps = u32::from(ratio_bps.clamp(1000, 7000));
+    let top_bps = u128::from(10_000u32 - clamped_bps);
+    div_round_half_away_u128(u128::from(height_px) * top_bps, 10_000) as u32
+}
+
 /// Configuration controlling pure-Rust software rendering of a document view.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderConfig {
     pub dpi: u32,
     pub width_px: u32,
     pub height_px: u32,
     pub show_reveal_codes: bool,
-    pub reveal_codes_ratio: f32,
+    /// Height share of the Reveal Codes pane in basis points (`2800` = `28.00%`).
+    pub reveal_codes_ratio_bps: u16,
     pub view_mode: ViewMode,
     pub raster_mode: RasterMode,
     pub show_margin_guides: bool,
@@ -144,7 +266,7 @@ impl Default for RenderConfig {
             width_px: 850,
             height_px: 600,
             show_reveal_codes: false,
-            reveal_codes_ratio: 0.28,
+            reveal_codes_ratio_bps: 2800,
             view_mode: ViewMode::PageDirect,
             raster_mode: RasterMode::Monochrome,
             show_margin_guides: true,
@@ -175,7 +297,7 @@ impl RenderConfig {
     pub fn apply_preferences(&mut self, prefs: &wp_core::Preferences) {
         self.show_margin_guides = prefs.display.show_margin_guides;
         self.show_table_gridlines = prefs.display.show_table_gridlines;
-        self.reveal_codes_ratio = (prefs.display.reveal_codes_ratio_pct.clamp(12, 70) as f32) / 100.0;
+        self.reveal_codes_ratio_bps = u16::from(prefs.display.reveal_codes_ratio_pct.clamp(12, 70)) * 100;
         self.reveal_wrap_lines = prefs.display.reveal_wrap_lines;
         self.reveal_show_spaces_as_diamonds = prefs.display.reveal_show_spaces_as_diamonds;
         self.doc_bg_rgb = prefs.colors.doc_bg_rgb;
@@ -234,7 +356,7 @@ pub struct RenderedView {
     pub sheet_y_px: i32,
     pub sheet_w_px: i32,
     pub sheet_h_px: i32,
-    pub scale: f32,
+    pub scale: ScaleRatio,
     pub dpi: u32,
     pub show_reveal_codes: bool,
     pub reveal_hits: Vec<RevealHitBox>,
@@ -306,17 +428,16 @@ impl RenderedView {
 
     /// Always map canvas-local pixel coordinates into the document pane's multi-page WPU layout.
     pub fn hit_test_document_only(&self, px_x: i32, px_y: i32, min_cursor: usize) -> usize {
-        let scale = self.scale.max(0.01);
-        let dpi = self.dpi.max(1) as f32;
+        let dpi = self.dpi.max(1);
         if let Some(rect) = self.page_rect_for_y(px_y) {
-            let wpu_x = (((px_x - rect.x) as f32 / scale) * (1200.0 / dpi)).round() as i32;
-            let wpu_y = (((px_y - rect.y) as f32 / scale) * (1200.0 / dpi)).round() as i32;
+            let wpu_x = self.scale.unscale_px_to_wpu(px_x - rect.x, dpi);
+            let wpu_y = self.scale.unscale_px_to_wpu(px_y - rect.y, dpi);
             return self
                 .document_layout
                 .hit_test_page_wpu(rect.page_index, wpu_x, wpu_y, min_cursor);
         }
-        let wpu_x = (((px_x - self.sheet_x_px) as f32 / scale) * (1200.0 / dpi)).round() as i32;
-        let wpu_y = (((px_y - self.sheet_y_px) as f32 / scale) * (1200.0 / dpi)).round() as i32;
+        let wpu_x = self.scale.unscale_px_to_wpu(px_x - self.sheet_x_px, dpi);
+        let wpu_y = self.scale.unscale_px_to_wpu(px_y - self.sheet_y_px, dpi);
         self.layout.hit_test_wpu(wpu_x, wpu_y, min_cursor)
     }
 
@@ -351,22 +472,21 @@ impl RenderedView {
                 .map(|r| (r.x, r.y))
                 .unwrap_or((self.sheet_x_px, self.sheet_y_px));
             let cur = dc.cursor;
-            let x = ox + ((Wpu(cur.x_wpu).to_pixels(self.dpi) as f32) * self.scale).round() as i32;
-            let y =
-                oy + ((Wpu(cur.y_top_wpu).to_pixels(self.dpi) as f32) * self.scale).round() as i32;
-            let h = ((Wpu(cur.line_height_wpu).to_pixels(self.dpi) as f32) * self.scale)
-                .round()
-                .max(8.0) as i32;
+            let x = ox + self.scale.scale_i32(Wpu(cur.x_wpu).to_pixels(self.dpi));
+            let y = oy + self.scale.scale_i32(Wpu(cur.y_top_wpu).to_pixels(self.dpi));
+            let h = self
+                .scale
+                .scale_i32(Wpu(cur.line_height_wpu).to_pixels(self.dpi))
+                .max(8);
             return Some((x, y, 1, h));
         }
         let cur = self.layout.cursor?;
-        let x = self.sheet_x_px
-            + ((Wpu(cur.x_wpu).to_pixels(self.dpi) as f32) * self.scale).round() as i32;
-        let y = self.sheet_y_px
-            + ((Wpu(cur.y_top_wpu).to_pixels(self.dpi) as f32) * self.scale).round() as i32;
-        let h = ((Wpu(cur.line_height_wpu).to_pixels(self.dpi) as f32) * self.scale)
-            .round()
-            .max(8.0) as i32;
+        let x = self.sheet_x_px + self.scale.scale_i32(Wpu(cur.x_wpu).to_pixels(self.dpi));
+        let y = self.sheet_y_px + self.scale.scale_i32(Wpu(cur.y_top_wpu).to_pixels(self.dpi));
+        let h = self
+            .scale
+            .scale_i32(Wpu(cur.line_height_wpu).to_pixels(self.dpi))
+            .max(8);
         Some((x, y, 1, h))
     }
 
@@ -464,6 +584,11 @@ impl PageRenderer {
         )
     }
 
+    /// Return the linked FreeType `(major, minor, patch)` version, if initialized.
+    pub fn freetype_version(&self) -> Option<(i32, i32, i32)> {
+        self.catalog.freetype_version()
+    }
+
     /// Compute headless WPU layout for page 1 using this renderer's active font catalog.
     pub fn layout(&self, doc: &Document, enable_kerning: bool) -> PageLayout {
         self.layout_document(doc, enable_kerning)
@@ -535,8 +660,7 @@ impl PageRenderer {
         let w = config.width_px as i32;
         let h = config.height_px as i32;
         let split_y = if config.show_reveal_codes {
-            let ratio = config.reveal_codes_ratio.clamp(0.1, 0.7);
-            ((config.height_px as f32) * (1.0 - ratio)).round() as u32
+            reveal_codes_split_y(config.height_px, config.reveal_codes_ratio_bps)
         } else {
             config.height_px
         };
@@ -811,7 +935,7 @@ impl PageRenderer {
         config: &RenderConfig,
         sel: Option<(usize, usize)>,
         split_y: u32,
-        scale: f32,
+        scale: ScaleRatio,
         doc_clip: [i32; 4],
     ) {
         if doc_clip[2] <= doc_clip[0] || doc_clip[3] <= doc_clip[1] {
@@ -852,7 +976,7 @@ impl PageRenderer {
         );
 
         let page_count = doc_layout.pages.len();
-        let render_dpi = ((config.dpi as f32) * scale).round().max(24.0) as u32;
+        let render_dpi = scale.scale_u32(config.dpi).max(24);
         let is_multipage_direct = config.view_mode == ViewMode::PageDirect && page_count > 1;
 
         for rect in page_rects {
@@ -916,10 +1040,10 @@ impl PageRenderer {
             }
 
             let wpu_to_screen_x = |wpu: i32| -> i32 {
-                sheet_x + ((Wpu(wpu).to_pixels(config.dpi) as f32) * scale).round() as i32
+                sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(config.dpi))
             };
             let wpu_to_screen_y = |wpu: i32| -> i32 {
-                sheet_y + ((Wpu(wpu).to_pixels(config.dpi) as f32) * scale).round() as i32
+                sheet_y + scale.scale_i32(Wpu(wpu).to_pixels(config.dpi))
             };
 
             // Subtle #CCCCCC margin guidelines extending across the sheet (matching WP 8.1 Page View).
@@ -947,12 +1071,12 @@ impl PageRenderer {
             for fill in &page.table_fills {
                 let fx = wpu_to_screen_x(fill.x_wpu);
                 let fy = wpu_to_screen_y(fill.y_wpu);
-                let fw = ((Wpu(fill.width_wpu).to_pixels(config.dpi) as f32) * scale)
-                    .round()
-                    .max(1.0) as i32;
-                let fh = ((Wpu(fill.height_wpu).to_pixels(config.dpi) as f32) * scale)
-                    .round()
-                    .max(1.0) as i32;
+                let fw = scale
+                    .scale_i32(Wpu(fill.width_wpu).to_pixels(config.dpi))
+                    .max(1);
+                let fh = scale
+                    .scale_i32(Wpu(fill.height_wpu).to_pixels(config.dpi))
+                    .max(1);
                 buf.fill_rect_clipped(
                     fx,
                     fy,
@@ -964,10 +1088,9 @@ impl PageRenderer {
             }
             if config.show_table_gridlines {
                 for rule in &page.table_rules {
-                    let thick = ((Wpu(rule.thickness_wpu.max(12)).to_pixels(config.dpi) as f32)
-                        * scale)
-                        .round()
-                        .max(1.0) as i32;
+                    let thick = scale
+                        .scale_i32(Wpu(rule.thickness_wpu.max(12)).to_pixels(config.dpi))
+                        .max(1);
                     let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
                     if rule.y0_wpu == rule.y1_wpu {
                         let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
@@ -989,9 +1112,9 @@ impl PageRenderer {
                     let rx0 = wpu_to_screen_x(srect.x_start_wpu);
                     let rx1 = wpu_to_screen_x(srect.x_end_wpu);
                     let ry0 = wpu_to_screen_y(srect.y_top_wpu);
-                    let rh = ((Wpu(srect.line_height_wpu).to_pixels(config.dpi) as f32) * scale)
-                        .round()
-                        .max(1.0) as i32;
+                    let rh = scale
+                        .scale_i32(Wpu(srect.line_height_wpu).to_pixels(config.dpi))
+                        .max(1);
                     buf.fill_rect_clipped(rx0, ry0, (rx1 - rx0).max(1), rh, ink, doc_clip);
                 }
             }
@@ -1074,7 +1197,7 @@ impl PageRenderer {
         sel: Option<(usize, usize)>,
         sheet_x: i32,
         sheet_y: i32,
-        scale: f32,
+        scale: ScaleRatio,
         dpi: u32,
         render_dpi: u32,
         raster_mode: RasterMode,
@@ -1084,15 +1207,14 @@ impl PageRenderer {
         redline_ink: [u8; 4],
     ) {
         let wpu_to_screen_x = |wpu: i32| -> i32 {
-            sheet_x + ((Wpu(wpu).to_pixels(dpi) as f32) * scale).round() as i32
+            sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(dpi))
         };
         let wpu_to_screen_y = |wpu: i32| -> i32 {
-            sheet_y + ((Wpu(wpu).to_pixels(dpi) as f32) * scale).round() as i32
+            sheet_y + scale.scale_i32(Wpu(wpu).to_pixels(dpi))
         };
         for line in lines {
             let line_top_px = wpu_to_screen_y(line.y_top_wpu);
-            let line_h_px = ((Wpu(line.line_height_wpu).to_pixels(dpi) as f32) * scale).round()
-                as i32;
+            let line_h_px = scale.scale_i32(Wpu(line.line_height_wpu).to_pixels(dpi));
             let line_bot_px = line_top_px + line_h_px;
             let pad = 24.max(line_h_px);
             if line_bot_px + pad < doc_clip[1] || line_top_px - pad > doc_clip[3] {
@@ -1101,9 +1223,7 @@ impl PageRenderer {
             for g in &line.glyphs {
                 let gx = wpu_to_screen_x(g.x_wpu);
                 let gy = wpu_to_screen_y(g.baseline_y_wpu);
-                let adv_px = ((Wpu(g.advance_wpu).to_pixels(dpi) as f32) * scale)
-                    .round()
-                    .max(1.0) as i32;
+                let adv_px = scale.scale_i32(Wpu(g.advance_wpu).to_pixels(dpi)).max(1);
 
                 let in_sel = sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi);
                 let fg = if in_sel {
@@ -1160,12 +1280,12 @@ impl PageRenderer {
                 // Underline, Double Underline, and Strikeout decorations.
                 if g.underline || g.double_underline {
                     let ul_y = gy
-                        + ((Wpu(g.underline_offset_wpu).to_pixels(dpi) as f32) * scale)
-                            .round()
-                            .max(1.0) as i32;
-                    let thick = ((Wpu(g.underline_thickness_wpu).to_pixels(dpi) as f32) * scale)
-                        .round()
-                        .max(1.0) as i32;
+                        + scale
+                            .scale_i32(Wpu(g.underline_offset_wpu).to_pixels(dpi))
+                            .max(1);
+                    let thick = scale
+                        .scale_i32(Wpu(g.underline_thickness_wpu).to_pixels(dpi))
+                        .max(1);
                     buf.fill_rect_clipped(gx, ul_y, adv_px, thick, fg, doc_clip);
                     if g.double_underline {
                         buf.fill_rect_clipped(gx, ul_y + thick + 1, adv_px, thick, fg, doc_clip);
@@ -1173,9 +1293,9 @@ impl PageRenderer {
                 }
                 if g.strikeout {
                     let st_y = gy
-                        - ((Wpu(g.strikeout_offset_wpu).to_pixels(dpi) as f32) * scale)
-                            .round()
-                            .max(2.0) as i32;
+                        - scale
+                            .scale_i32(Wpu(g.strikeout_offset_wpu).to_pixels(dpi))
+                            .max(2);
                     buf.fill_rect_clipped(gx, st_y, adv_px, 1, fg, doc_clip);
                 }
             }
@@ -1688,7 +1808,7 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
         && a.width_px == b.width_px
         && a.height_px == b.height_px
         && a.show_reveal_codes == b.show_reveal_codes
-        && a.reveal_codes_ratio == b.reveal_codes_ratio
+        && a.reveal_codes_ratio_bps == b.reveal_codes_ratio_bps
         && a.view_mode == b.view_mode
         && a.raster_mode == b.raster_mode
         && a.show_margin_guides == b.show_margin_guides
@@ -1714,7 +1834,7 @@ fn compute_page_geometry(
     doc_layout: &DocumentLayout,
     config: &RenderConfig,
     split_y: u32,
-) -> (Vec<PageScreenRect>, PageScreenRect, f32, usize, i32, i32) {
+) -> (Vec<PageScreenRect>, PageScreenRect, ScaleRatio, usize, i32, i32) {
     let page_count = doc_layout.pages.len();
     let target_idx = config
         .page_index
@@ -1729,9 +1849,9 @@ fn compute_page_geometry(
         .min(page_count.saturating_sub(1));
 
     let zoom_scale = if config.view_mode == ViewMode::PageDirect && config.zoom_percent != 100 {
-        (config.zoom_percent.clamp(25, 400) as f32) / 100.0
+        ScaleRatio::from_percent(config.zoom_percent)
     } else {
-        1.0f32
+        ScaleRatio::ONE
     };
 
     let mut total_content_w_px = 0i32;
@@ -1744,12 +1864,12 @@ fn compute_page_geometry(
         stack_y.push(total_content_h_px);
         let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
         let ph_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
-        let (pw, ph) = if zoom_scale == 1.0 {
+        let (pw, ph) = if zoom_scale.is_one() {
             (pw_raw, ph_raw)
         } else {
             (
-                ((pw_raw as f32) * zoom_scale).round().max(1.0) as i32,
-                ((ph_raw as f32) * zoom_scale).round().max(1.0) as i32,
+                zoom_scale.scale_i32(pw_raw).max(1),
+                zoom_scale.scale_i32(ph_raw).max(1),
             )
         };
         total_content_w_px = total_content_w_px.max(pw);
@@ -1766,12 +1886,12 @@ fn compute_page_geometry(
             for (i, p) in doc_layout.pages.iter().enumerate() {
                 let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
                 let ph_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
-                let (pw, ph) = if zoom_scale == 1.0 {
+                let (pw, ph) = if zoom_scale.is_one() {
                     (pw_raw, ph_raw)
                 } else {
                     (
-                        ((pw_raw as f32) * zoom_scale).round().max(1.0) as i32,
-                        ((ph_raw as f32) * zoom_scale).round().max(1.0) as i32,
+                        zoom_scale.scale_i32(pw_raw).max(1),
+                        zoom_scale.scale_i32(ph_raw).max(1),
                     )
                 };
                 let default_x = ((config.width_px as i32) - pw) / 2;
@@ -1793,14 +1913,14 @@ fn compute_page_geometry(
         }
         ViewMode::FitPage => {
             let p = &doc_layout.pages[target_idx];
-            let page_w_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1) as f32;
-            let page_h_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1) as f32;
+            let page_w_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1) as u32;
+            let page_h_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1) as u32;
             let pad = 12u32;
-            let avail_w = config.width_px.saturating_sub(pad * 2).max(1) as f32;
-            let avail_h = split_y.saturating_sub(pad * 2).max(1) as f32;
-            let sc = (avail_w / page_w_raw).min(avail_h / page_h_raw).min(1.0);
-            let sw = (page_w_raw * sc).round().max(1.0) as i32;
-            let sh = (page_h_raw * sc).round().max(1.0) as i32;
+            let avail_w = config.width_px.saturating_sub(pad * 2).max(1);
+            let avail_h = split_y.saturating_sub(pad * 2).max(1);
+            let sc = ScaleRatio::fit(avail_w, avail_h, page_w_raw, page_h_raw);
+            let sw = sc.scale_u32(page_w_raw).max(1) as i32;
+            let sh = sc.scale_u32(page_h_raw).max(1) as i32;
             let sx = ((config.width_px as i32) - sw) / 2;
             let sy = pad as i32;
             let rect = PageScreenRect {
@@ -1831,7 +1951,7 @@ fn page_diff_vertical_band(
     gap_after: i32,
     selection_changed: bool,
     dpi: u32,
-    scale: f32,
+    scale: ScaleRatio,
     split_y: i32,
 ) -> Option<(i32, i32)> {
     let page_span = || {
@@ -1871,8 +1991,8 @@ fn page_diff_vertical_band(
     let mut max_lh = 0i32;
     let common = old_p.lines.len().min(new_p.lines.len());
     let mut record = |line: &LayoutLine| {
-        let ly0 = rect.y + ((Wpu(line.y_top_wpu).to_pixels(dpi) as f32) * scale).round() as i32;
-        let lh = ((Wpu(line.line_height_wpu).to_pixels(dpi) as f32) * scale).round() as i32;
+        let ly0 = rect.y + scale.scale_i32(Wpu(line.y_top_wpu).to_pixels(dpi));
+        let lh = scale.scale_i32(Wpu(line.line_height_wpu).to_pixels(dpi));
         min_y = min_y.min(ly0);
         max_y = max_y.max(ly0 + lh);
         max_lh = max_lh.max(lh);
@@ -1909,19 +2029,18 @@ fn build_caret_overlay(
     page_rects: &[PageScreenRect],
     config: &RenderConfig,
     split_y: u32,
-    scale: f32,
+    scale: ScaleRatio,
     color: [u8; 4],
     visible: bool,
 ) -> Option<CaretOverlay> {
     let dc = doc_layout.cursor?;
     let page_rect = page_rects.iter().find(|r| r.page_index == dc.page_index)?;
     let cur = dc.cursor;
-    let cx = page_rect.x + ((Wpu(cur.x_wpu).to_pixels(config.dpi) as f32) * scale).round() as i32;
-    let cy =
-        page_rect.y + ((Wpu(cur.y_top_wpu).to_pixels(config.dpi) as f32) * scale).round() as i32;
-    let ch = ((Wpu(cur.line_height_wpu).to_pixels(config.dpi) as f32) * scale)
-        .round()
-        .max(8.0) as i32;
+    let cx = page_rect.x + scale.scale_i32(Wpu(cur.x_wpu).to_pixels(config.dpi));
+    let cy = page_rect.y + scale.scale_i32(Wpu(cur.y_top_wpu).to_pixels(config.dpi));
+    let ch = scale
+        .scale_i32(Wpu(cur.line_height_wpu).to_pixels(config.dpi))
+        .max(8);
     let rect = DirtyRect {
         x: cx,
         y: cy,

@@ -1750,7 +1750,8 @@ impl JsonSession {
                     self.config.show_reveal_codes = rc;
                 }
                 if let Some(ratio) = reveal_codes_ratio {
-                    self.config.reveal_codes_ratio = ratio;
+                    self.config.reveal_codes_ratio_bps =
+                        (ratio.clamp(0.10, 0.70) * 10_000.0).round() as u16;
                 }
                 if let Some(guides) = show_margin_guides {
                     self.config.show_margin_guides = guides;
@@ -1796,7 +1797,7 @@ impl JsonSession {
                     "height": self.config.height_px,
                     "dpi": self.config.dpi,
                     "show_reveal_codes": self.config.show_reveal_codes,
-                    "reveal_codes_ratio": self.config.reveal_codes_ratio,
+                    "reveal_codes_ratio": self.config.reveal_codes_ratio_bps as f32 / 10_000.0,
                     "show_margin_guides": self.config.show_margin_guides,
                     "show_cursor": self.config.show_cursor,
                     "page_origin_x": self.config.page_origin_x_px,
@@ -1844,7 +1845,8 @@ impl JsonSession {
                     cfg.page_index = Some(p.saturating_sub(1));
                 }
                 if let Some(r) = reveal_codes_ratio {
-                    cfg.reveal_codes_ratio = r;
+                    cfg.reveal_codes_ratio_bps =
+                        (r.clamp(0.10, 0.70) * 10_000.0).round() as u16;
                 }
                 let view = self.renderer.render_with_metrics(&self.doc, &cfg);
                 Self::ensure_parent_dir(&out)?;
@@ -1856,6 +1858,10 @@ impl JsonSession {
                     size_50pt: view.layout.initial_size_50pt,
                 };
                 let resolved_font = self.renderer.catalog().resolved_font_name(&init_style);
+                let ft_ver = self
+                    .renderer
+                    .freetype_version()
+                    .map(|(ma, mi, pa)| format!("{ma}.{mi}.{pa}"));
                 Ok(serde_json::json!({
                     "ok": true,
                     "out": out,
@@ -1863,6 +1869,7 @@ impl JsonSession {
                     "height": view.buffer.height(),
                     "rgba_sha256": sha256_hex(view.buffer.as_bytes()),
                     "resolved_font": resolved_font,
+                    "freetype_version": ft_ver,
                 }))
             }
             Command::ExportPs {

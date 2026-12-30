@@ -2,6 +2,7 @@
 
 pub mod buffer;
 pub mod font;
+mod ft_ffi;
 pub mod renderer;
 
 pub use buffer::PixelBuffer;
@@ -10,9 +11,10 @@ pub use font::{
     DEFAULT_GLYPH_CACHE_MAX_BYTES, DEFAULT_GLYPH_CACHE_MAX_ENTRIES, DETERMINISTIC_LOAD_FLAGS,
     GRAY_LOAD_FLAGS, MONO_LOAD_FLAGS,
 };
+pub use ft_ffi::FtError;
 pub use renderer::{
-    CanvasHit, DirtyRect, PageRenderer, PageScreenRect, RenderConfig, RenderedView, RevealHitBox,
-    ViewMode, INTER_PAGE_GAP_PX,
+    reveal_codes_split_y, CanvasHit, DirtyRect, PageRenderer, PageScreenRect, RenderConfig,
+    RenderedView, RevealHitBox, ScaleRatio, ViewMode, INTER_PAGE_GAP_PX,
 };
 
 use thiserror::Error;
@@ -21,7 +23,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum RenderError {
     #[error("FreeType error: {0}")]
-    FreeType(#[from] freetype::Error),
+    FreeType(#[from] FtError),
     #[error("PNG encoding error: {0}")]
     Png(#[from] png::EncodingError),
     #[error("I/O error: {0}")]
@@ -662,5 +664,59 @@ mod tests {
             d_local.h < cfg.height_px as i32,
             "expected strict vertical dirty band, got {d_local:?}"
         );
+    }
+
+    #[test]
+    fn phase8_bundled_freetype_version_integer_scaling_and_overflow_guards() {
+        let engine = FontEngine::new().expect("FreeType initializes");
+        if cfg!(feature = "bundled-freetype") {
+            assert_eq!(engine.freetype_version(), (2, 13, 2));
+        }
+        let renderer = PageRenderer::new();
+        if cfg!(feature = "bundled-freetype") {
+            assert_eq!(renderer.freetype_version(), Some((2, 13, 2)));
+        }
+
+        // PixelBuffer::try_new rejects overflow dimensions cleanly on both 32- and 64-bit targets.
+        assert!(PixelBuffer::try_new(u32::MAX, 4).is_none());
+        assert!(PixelBuffer::try_new(i32::MAX as u32, i32::MAX as u32).is_none());
+        assert!(PixelBuffer::try_new(i32::MAX as u32 + 1, 1).is_none());
+        #[cfg(target_pointer_width = "32")]
+        assert!(PixelBuffer::try_new(65_536, 65_536).is_none());
+        assert!(PixelBuffer::try_new(4, 4).is_some());
+
+        // ScaleRatio exact rational arithmetic and half-away-from-zero rounding.
+        assert_eq!(ScaleRatio::new(150, 100), ScaleRatio { num: 3, den: 2 });
+        assert_eq!(ScaleRatio::from_percent(25), ScaleRatio { num: 1, den: 4 });
+        assert_eq!(ScaleRatio::from_percent(400), ScaleRatio { num: 4, den: 1 });
+        assert_eq!(ScaleRatio::new(1, 2).scale_i32(1), 1);
+        assert_eq!(ScaleRatio::new(1, 2).scale_i32(-1), -1);
+        assert_eq!(ScaleRatio::new(3, 2).scale_i32(3), 5);
+        assert_eq!(ScaleRatio::new(3, 2).scale_i32(-3), -5);
+        assert_eq!(ScaleRatio::new(1, 2).scale_u32(3), 2);
+        assert_eq!(ScaleRatio::ONE.unscale_px_to_wpu(100, 100), 1200);
+        assert_eq!(ScaleRatio::from_percent(200).unscale_px_to_wpu(200, 100), 1200);
+
+        let fit = ScaleRatio::fit(826, 576, 850, 1100);
+        assert_eq!(fit.scale_u32(850), 445);
+        assert_eq!(fit.scale_u32(1100), 576);
+        assert_eq!(fit.scale_u32(100), 52);
+
+        // Reveal codes split divider integer basis points.
+        assert_eq!(reveal_codes_split_y(600, 2800), 432);
+        assert_eq!(reveal_codes_split_y(568, 2800), 409);
+
+        // Reveal chip tip inset is symmetric about h / 2.
+        for h in 6..=32 {
+            let tip_w = h / 3;
+            assert_eq!(buffer::reveal_chip_tip_inset(h / 2, h, tip_w), 0);
+            assert_eq!(buffer::reveal_chip_tip_inset(0, h, tip_w), tip_w);
+            for k in 1..(h / 2) {
+                assert_eq!(
+                    buffer::reveal_chip_tip_inset(h / 2 - k, h, tip_w),
+                    buffer::reveal_chip_tip_inset(h / 2 + k, h, tip_w),
+                );
+            }
+        }
     }
 }

@@ -14,6 +14,10 @@ use wp_render::CanvasHit;
 /// Motif sunken bevel width around the RGBA pixel canvas (used identically in draw and hit-test).
 pub const CANVAS_BEZEL_PX: i32 = 2;
 
+/// Maximum rows passed to each `fl_draw_image()` call so FLTK's internal static Xlib conversion
+/// buffer (`Fl_Xlib_Graphics_Driver_image.cxx`) stays capped at ~106 KiB instead of a full frame.
+const BLIT_STRIP_ROWS: i32 = 32;
+
 /// High-level editor/window actions dispatched from keyboard, mouse, menus, and toolbar.
 #[derive(Debug, Clone)]
 pub enum UiAction {
@@ -164,29 +168,49 @@ impl DocumentCanvas {
                             {
                                 let buf = st.framebuffer();
                                 let src = buf.as_bytes();
-                                let stride = buf.width() as usize * 4;
-                                let row_bytes = clamped.w as usize * 4;
+                                let stride = (buf.width() as usize)
+                                    .checked_mul(4)
+                                    .expect("canvas stride overflow");
+                                let row_bytes = (clamped.w as usize)
+                                    .checked_mul(4)
+                                    .expect("dirty row bytes overflow");
+                                let strip_max_len = row_bytes
+                                    .checked_mul(BLIT_STRIP_ROWS.min(clamped.h) as usize)
+                                    .expect("dirty strip bytes overflow");
+                                let x_byte_off = (clamped.x as usize)
+                                    .checked_mul(4)
+                                    .expect("dirty x byte offset overflow");
                                 let mut tmp = scratch.borrow_mut();
                                 tmp.clear();
-                                tmp.reserve(row_bytes * clamped.h as usize);
-                                for row in clamped.y..(clamped.y + clamped.h) {
-                                    let start = (row as usize) * stride + (clamped.x as usize) * 4;
-                                    tmp.extend_from_slice(&src[start..start + row_bytes]);
-                                }
+                                tmp.reserve(strip_max_len);
                                 draw::push_clip(
                                     wx + CANVAS_BEZEL_PX + clamped.x,
                                     wy + CANVAS_BEZEL_PX + clamped.y,
                                     clamped.w,
                                     clamped.h,
                                 );
-                                let _ = draw::draw_image(
-                                    &tmp,
-                                    wx + CANVAS_BEZEL_PX + clamped.x,
-                                    wy + CANVAS_BEZEL_PX + clamped.y,
-                                    clamped.w,
-                                    clamped.h,
-                                    ColorDepth::Rgba8,
-                                );
+                                let mut sy = clamped.y;
+                                let y_end = clamped.y + clamped.h;
+                                while sy < y_end {
+                                    let sh = (y_end - sy).min(BLIT_STRIP_ROWS);
+                                    tmp.clear();
+                                    for row in sy..(sy + sh) {
+                                        let start = (row as usize)
+                                            .checked_mul(stride)
+                                            .and_then(|s| s.checked_add(x_byte_off))
+                                            .expect("canvas blit offset overflow");
+                                        tmp.extend_from_slice(&src[start..start + row_bytes]);
+                                    }
+                                    let _ = draw::draw_image(
+                                        &tmp,
+                                        wx + CANVAS_BEZEL_PX + clamped.x,
+                                        wy + CANVAS_BEZEL_PX + sy,
+                                        clamped.w,
+                                        sh,
+                                        ColorDepth::Rgba8,
+                                    );
+                                    sy += sh;
+                                }
                                 draw::pop_clip();
                                 counter.set(counter.get().saturating_add(1));
                                 return;
@@ -202,20 +226,40 @@ impl DocumentCanvas {
                         Color::from_rgb(211, 211, 211),
                     );
                     let buf = st.framebuffer();
+                    let bw = buf.width() as i32;
+                    let bh = buf.height() as i32;
+                    let stride = (buf.width() as usize)
+                        .checked_mul(4)
+                        .expect("canvas stride overflow");
+                    let bytes = buf.as_bytes();
                     draw::push_clip(
                         wx + CANVAS_BEZEL_PX,
                         wy + CANVAS_BEZEL_PX,
                         inner_w,
                         inner_h,
                     );
-                    let _ = draw::draw_image(
-                        buf.as_bytes(),
-                        wx + CANVAS_BEZEL_PX,
-                        wy + CANVAS_BEZEL_PX,
-                        buf.width() as i32,
-                        buf.height() as i32,
-                        ColorDepth::Rgba8,
-                    );
+                    let mut y0 = 0;
+                    while y0 < bh {
+                        let sh = (bh - y0).min(BLIT_STRIP_ROWS);
+                        let start = (y0 as usize)
+                            .checked_mul(stride)
+                            .expect("canvas strip start overflow");
+                        let strip_bytes = (sh as usize)
+                            .checked_mul(stride)
+                            .expect("canvas strip len overflow");
+                        let end = start
+                            .checked_add(strip_bytes)
+                            .expect("canvas strip end overflow");
+                        let _ = draw::draw_image(
+                            &bytes[start..end],
+                            wx + CANVAS_BEZEL_PX,
+                            wy + CANVAS_BEZEL_PX + y0,
+                            bw,
+                            sh,
+                            ColorDepth::Rgba8,
+                        );
+                        y0 += sh;
+                    }
                     draw::pop_clip();
                     counter.set(counter.get().saturating_add(1));
                 }

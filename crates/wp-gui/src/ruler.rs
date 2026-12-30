@@ -13,6 +13,7 @@ use fltk::widget::Widget;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wp_core::{MeasureUnit, Wpu};
+use wp_render::ScaleRatio;
 
 /// Height of the horizontal Motif Ruler Bar in pixels.
 pub const RULER_H: i32 = 24;
@@ -31,13 +32,13 @@ pub enum MarginHandle {
 }
 
 /// Convert a paper-relative WPU coordinate to a ruler-local X pixel coordinate.
-pub fn wpu_to_ruler_x(sheet_x: i32, wpu: i32, dpi: u32, scale: f32) -> i32 {
-    sheet_x + ((Wpu(wpu).to_pixels(dpi.max(1)) as f32) * scale.max(0.01)).round() as i32
+pub fn wpu_to_ruler_x(sheet_x: i32, wpu: i32, dpi: u32, scale: ScaleRatio) -> i32 {
+    sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(dpi.max(1)))
 }
 
 /// Convert a ruler-local X pixel coordinate to a snapped paper-relative WPU value (`1/8"` = `150 WPU`).
-pub fn ruler_x_to_snapped_wpu(sheet_x: i32, x: i32, dpi: u32, scale: f32) -> i32 {
-    let raw = (((x - sheet_x) as f32 / scale.max(0.01)) * (1200.0 / dpi.max(1) as f32)).round() as i32;
+pub fn ruler_x_to_snapped_wpu(sheet_x: i32, x: i32, dpi: u32, scale: ScaleRatio) -> i32 {
+    let raw = scale.unscale_px_to_wpu(x - sheet_x, dpi.max(1));
     let snapped = if raw >= 0 {
         ((raw + SNAP_WPU / 2) / SNAP_WPU) * SNAP_WPU
     } else {
@@ -125,7 +126,7 @@ impl RulerBar {
                 };
                 let rv = st.rendered();
                 let dpi = st.config().dpi.max(1);
-                let scale = rv.scale.max(0.01);
+                let scale = rv.scale;
                 let (page_w_wpu, ml_wpu, mr_wpu) = st.active_page_margins_wpu();
                 let unit = st.preferences().display.units_of_measure;
 
@@ -163,9 +164,9 @@ impl RulerBar {
                 draw::set_draw_color(Color::Black);
                 let is_metric = matches!(unit, MeasureUnit::Centimeters | MeasureUnit::Millimeters);
                 if is_metric {
-                    let total_mm = ((page_w_wpu as f64 / 1200.0) * 25.4).floor() as i32;
+                    let total_mm = ((i64::from(page_w_wpu.max(0)) * 254) / 12_000) as i32;
                     for mm in (0..=total_mm).step_by(5) {
-                        let wpu = ((mm as f64 / 25.4) * 1200.0).round() as i32;
+                        let wpu = ((i64::from(mm) * 12_000 + 127) / 254) as i32;
                         let tx = wpu_to_ruler_x(sheet_x, wpu, dpi, scale);
                         if mm % 10 == 0 {
                             let cm = mm / 10;
@@ -234,7 +235,7 @@ impl RulerBar {
                         let hit = ev_state.try_borrow().ok().and_then(|st| {
                             let rv = st.rendered();
                             let dpi = st.config().dpi.max(1);
-                            let scale = rv.scale.max(0.01);
+                            let scale = rv.scale;
                             let (pw, ml, mr) = st.active_page_margins_wpu();
                             let sheet_x = wid.x() + CANVAS_BEZEL_PX + rv.sheet_x_px;
                             let lx = wpu_to_ruler_x(sheet_x, ml, dpi, scale);
@@ -265,7 +266,7 @@ impl RulerBar {
                         let found = ev_state.try_borrow().ok().and_then(|st| {
                             let rv = st.rendered();
                             let dpi = st.config().dpi.max(1);
-                            let scale = rv.scale.max(0.01);
+                            let scale = rv.scale;
                             let (pw, ml, mr) = st.active_page_margins_wpu();
                             let sheet_x = wid.x() + CANVAS_BEZEL_PX + rv.sheet_x_px;
                             let lx = wpu_to_ruler_x(sheet_x, ml, dpi, scale);
@@ -290,7 +291,7 @@ impl RulerBar {
                             let preview = ev_state.try_borrow().ok().map(|st| {
                                 let rv = st.rendered();
                                 let dpi = st.config().dpi.max(1);
-                                let scale = rv.scale.max(0.01);
+                                let scale = rv.scale;
                                 let (pw, _, _) = st.active_page_margins_wpu();
                                 let sheet_x = wid.x() + CANVAS_BEZEL_PX + rv.sheet_x_px;
                                 let max_m = (pw / 2 - 600).max(300);
@@ -337,13 +338,13 @@ mod tests {
 
     #[test]
     fn ruler_wpu_pixel_and_hit_test_helpers_roundtrip() {
-        assert_eq!(wpu_to_ruler_x(10, 1200, 100, 1.0), 110);
-        assert_eq!(wpu_to_ruler_x(10, 9000, 100, 1.0), 760);
-        assert_eq!(ruler_x_to_snapped_wpu(10, 110, 100, 1.0), 1200);
+        assert_eq!(wpu_to_ruler_x(10, 1200, 100, ScaleRatio::ONE), 110);
+        assert_eq!(wpu_to_ruler_x(10, 9000, 100, ScaleRatio::ONE), 760);
+        assert_eq!(ruler_x_to_snapped_wpu(10, 110, 100, ScaleRatio::ONE), 1200);
         // 113 px -> 103 px = 1236 WPU -> snaps to 1200 WPU (1/8" = 150 WPU).
-        assert_eq!(ruler_x_to_snapped_wpu(10, 113, 100, 1.0), 1200);
+        assert_eq!(ruler_x_to_snapped_wpu(10, 113, 100, ScaleRatio::ONE), 1200);
         // 122 px -> 112 px = 1344 WPU -> snaps to 1350 WPU (1.125").
-        assert_eq!(ruler_x_to_snapped_wpu(10, 122, 100, 1.0), 1350);
+        assert_eq!(ruler_x_to_snapped_wpu(10, 122, 100, ScaleRatio::ONE), 1350);
 
         assert_eq!(hit_test_margin_handle(110, 110, 760), Some(MarginHandle::Left));
         assert_eq!(hit_test_margin_handle(115, 110, 760), Some(MarginHandle::Left));

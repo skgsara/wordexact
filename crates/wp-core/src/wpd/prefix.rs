@@ -301,18 +301,20 @@ impl PrefixPacket {
         if self.packet_type != PACKET_SUBDOCUMENT || self.data.len() < 10 {
             return None;
         }
-        let inner_off = u32::from_le_bytes([
+        let inner_off = usize::try_from(u32::from_le_bytes([
             self.data[2],
             self.data[3],
             self.data[4],
             self.data[5],
-        ]) as usize;
-        let inner_len = u32::from_le_bytes([
+        ]))
+        .ok()?;
+        let inner_len = usize::try_from(u32::from_le_bytes([
             self.data[6],
             self.data[7],
             self.data[8],
             self.data[9],
-        ]) as usize;
+        ]))
+        .ok()?;
         if inner_off < 10 {
             return None;
         }
@@ -325,10 +327,14 @@ impl PrefixPacket {
 
     /// Wrap an encoded WP token stream in a type-`0x08` Subdocument packet payload.
     pub fn make_subdocument_data(inner_stream: &[u8]) -> Vec<u8> {
-        let mut data = Vec::with_capacity(10 + inner_stream.len());
+        let len_u32 = u32::try_from(inner_stream.len()).expect("subdocument stream exceeds u32::MAX");
+        let total = 10usize
+            .checked_add(inner_stream.len())
+            .expect("subdocument packet size overflow");
+        let mut data = Vec::with_capacity(total);
         data.extend_from_slice(&1u16.to_le_bytes());
         data.extend_from_slice(&10u32.to_le_bytes());
-        data.extend_from_slice(&(inner_stream.len() as u32).to_le_bytes());
+        data.extend_from_slice(&len_u32.to_le_bytes());
         data.extend_from_slice(inner_stream);
         data
     }
@@ -353,7 +359,12 @@ impl PrefixPacket {
 
     /// Encode a format string as a null-terminated UTF-16LE type-`0x62` packet payload.
     pub fn make_page_num_format_data(fmt: &str) -> Vec<u8> {
-        let mut data = Vec::with_capacity((fmt.len() + 1) * 2);
+        let cap = fmt
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(2))
+            .expect("page number format packet size overflow");
+        let mut data = Vec::with_capacity(cap);
         for unit in fmt.encode_utf16() {
             data.extend_from_slice(&unit.to_le_bytes());
         }
@@ -369,11 +380,11 @@ impl PrefixPacket {
         if self.data[0..6] != [0x01, 0x00, 0x00, 0x00, 0x04, 0x00] {
             return None;
         }
-        let off_codes = u32::from_le_bytes(self.data[6..10].try_into().ok()?) as usize;
-        let len_on1 = u32::from_le_bytes(self.data[10..14].try_into().ok()?) as usize;
-        let len_on2 = u32::from_le_bytes(self.data[14..18].try_into().ok()?) as usize;
-        let len_off1 = u32::from_le_bytes(self.data[18..22].try_into().ok()?) as usize;
-        let len_off2 = u32::from_le_bytes(self.data[22..26].try_into().ok()?) as usize;
+        let off_codes = usize::try_from(u32::from_le_bytes(self.data[6..10].try_into().ok()?)).ok()?;
+        let len_on1 = usize::try_from(u32::from_le_bytes(self.data[10..14].try_into().ok()?)).ok()?;
+        let len_on2 = usize::try_from(u32::from_le_bytes(self.data[14..18].try_into().ok()?)).ok()?;
+        let len_off1 = usize::try_from(u32::from_le_bytes(self.data[18..22].try_into().ok()?)).ok()?;
+        let len_off2 = usize::try_from(u32::from_le_bytes(self.data[22..26].try_into().ok()?)).ok()?;
         if off_codes < 36 || off_codes > self.data.len() {
             return None;
         }
@@ -409,10 +420,10 @@ impl PrefixPacket {
         };
 
         let s1 = off_codes;
-        let s2 = s1 + len_on1;
-        let s3 = s2 + len_on2;
-        let s4 = s3 + len_off1;
-        let s5 = s4 + len_off2;
+        let s2 = s1.checked_add(len_on1)?;
+        let s3 = s2.checked_add(len_on2)?;
+        let s4 = s3.checked_add(len_off1)?;
+        let s5 = s4.checked_add(len_off2)?;
         let decode = |slice: &[u8]| {
             if slice.is_empty() {
                 Vec::new()
@@ -543,14 +554,23 @@ impl WpdPrefix {
         }
 
         let index_start = header.index_area_ptr as usize;
-        if index_start < WPD_HEADER_LEN || index_start + WPD_INDEX_ENTRY_LEN > bytes.len() {
+        if index_start < WPD_HEADER_LEN
+            || index_start
+                .checked_add(WPD_INDEX_ENTRY_LEN)
+                .is_none_or(|end| end > bytes.len())
+        {
             return Err(WpdError::InvalidIndexArea {
                 offset: index_start,
                 file_len: bytes.len(),
             });
         }
 
-        let doc_area_ptr = header.doc_area_ptr as usize;
+        let doc_area_ptr = usize::try_from(header.doc_area_ptr).map_err(|_| {
+            WpdError::InvalidDocAreaOffset {
+                offset: usize::MAX,
+                file_len: bytes.len(),
+            }
+        })?;
         if doc_area_ptr > bytes.len() || doc_area_ptr < index_start + WPD_INDEX_ENTRY_LEN {
             return Err(WpdError::InvalidDocAreaOffset {
                 offset: doc_area_ptr,
@@ -588,23 +608,49 @@ impl WpdPrefix {
         let slot_count = num_indices.saturating_sub(1);
         let mut packets = Vec::with_capacity(slot_count);
         for slot in 1..=slot_count {
-            let off = index_start + slot * WPD_INDEX_ENTRY_LEN;
+            let slot_id = u16::try_from(slot).map_err(|_| WpdError::InvalidIndexArea {
+                offset: index_start,
+                file_len: bytes.len(),
+            })?;
+            let off = slot
+                .checked_mul(WPD_INDEX_ENTRY_LEN)
+                .and_then(|o| index_start.checked_add(o))
+                .ok_or(WpdError::InvalidIndexArea {
+                    offset: index_start,
+                    file_len: bytes.len(),
+                })?;
             let flags = bytes[off];
             let packet_type = bytes[off + 1];
             let use_count = u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]);
             let hidden_count = u16::from_le_bytes([bytes[off + 4], bytes[off + 5]]);
-            let data_size = u32::from_le_bytes([
+            let raw_data_size = u32::from_le_bytes([
                 bytes[off + 6],
                 bytes[off + 7],
                 bytes[off + 8],
                 bytes[off + 9],
-            ]) as usize;
-            let data_offset = u32::from_le_bytes([
+            ]);
+            let raw_data_offset = u32::from_le_bytes([
                 bytes[off + 10],
                 bytes[off + 11],
                 bytes[off + 12],
                 bytes[off + 13],
-            ]) as usize;
+            ]);
+            let data_size = usize::try_from(raw_data_size).map_err(|_| {
+                WpdError::InvalidPacketBounds {
+                    id: slot_id,
+                    offset: usize::MAX,
+                    size: usize::MAX,
+                    limit: bytes.len(),
+                }
+            })?;
+            let data_offset = usize::try_from(raw_data_offset).map_err(|_| {
+                WpdError::InvalidPacketBounds {
+                    id: slot_id,
+                    offset: usize::MAX,
+                    size: data_size,
+                    limit: bytes.len(),
+                }
+            })?;
 
             let data = if data_size == 0 {
                 Vec::new()
@@ -612,14 +658,14 @@ impl WpdPrefix {
                 let end = data_offset
                     .checked_add(data_size)
                     .ok_or(WpdError::InvalidPacketBounds {
-                        id: slot as u16,
+                        id: slot_id,
                         offset: data_offset,
                         size: data_size,
                         limit: bytes.len(),
                     })?;
                 if end > bytes.len() {
                     return Err(WpdError::InvalidPacketBounds {
-                        id: slot as u16,
+                        id: slot_id,
                         offset: data_offset,
                         size: data_size,
                         limit: bytes.len(),
@@ -629,7 +675,7 @@ impl WpdPrefix {
             };
 
             packets.push(PrefixPacket {
-                id: slot as u16,
+                id: slot_id,
                 flags,
                 packet_type,
                 use_count,
@@ -677,7 +723,12 @@ impl WpdPrefix {
 
     /// Slice the document area from `bytes`, honoring the extended header `file_size` when valid.
     pub fn doc_area_slice<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], WpdError> {
-        let start = self.header.doc_area_ptr as usize;
+        let start = usize::try_from(self.header.doc_area_ptr).map_err(|_| {
+            WpdError::InvalidDocAreaOffset {
+                offset: usize::MAX,
+                file_len: bytes.len(),
+            }
+        })?;
         if start > bytes.len() {
             return Err(WpdError::InvalidDocAreaOffset {
                 offset: start,
@@ -685,16 +736,16 @@ impl WpdPrefix {
             });
         }
         let end = if self.extended_header.len() >= 8 {
-            let file_size = u32::from_le_bytes([
+            let file_size = usize::try_from(u32::from_le_bytes([
                 self.extended_header[4],
                 self.extended_header[5],
                 self.extended_header[6],
                 self.extended_header[7],
-            ]) as usize;
-            if file_size >= start && file_size <= bytes.len() {
-                file_size
-            } else {
-                bytes.len()
+            ]))
+            .ok();
+            match file_size {
+                Some(fs) if fs >= start && fs <= bytes.len() => fs,
+                _ => bytes.len(),
             }
         } else {
             bytes.len()
@@ -705,22 +756,42 @@ impl WpdPrefix {
     /// Serialize this prefix together with an encoded document area, recomputing
     /// `index_area_ptr`, packet offsets, `doc_area_ptr`, and the extended header `file_size`.
     pub fn serialize_with_doc_area(&self, doc_area: &[u8]) -> Vec<u8> {
-        let index_area_ptr = WPD_HEADER_LEN + self.extended_header.len();
-        let num_indices = 1 + self.packets.len();
-        let index_table_len = num_indices * WPD_INDEX_ENTRY_LEN;
-        let packets_start = index_area_ptr + index_table_len;
-        let packets_total_len: usize = self.packets.iter().map(|p| p.data.len()).sum();
-        let doc_area_ptr = packets_start + packets_total_len;
-        let total_file_size = doc_area_ptr + doc_area.len();
+        let index_area_ptr = WPD_HEADER_LEN
+            .checked_add(self.extended_header.len())
+            .expect("WPD index area offset overflow");
+        let num_indices = 1usize
+            .checked_add(self.packets.len())
+            .expect("WPD index count overflow");
+        let num_indices_u16 = u16::try_from(num_indices).expect("WPD index count exceeds u16::MAX");
+        let index_table_len = num_indices
+            .checked_mul(WPD_INDEX_ENTRY_LEN)
+            .expect("WPD index table length overflow");
+        let packets_start = index_area_ptr
+            .checked_add(index_table_len)
+            .expect("WPD packets start offset overflow");
+        let packets_total_len: usize = self.packets.iter().fold(0usize, |acc, p| {
+            acc.checked_add(p.data.len())
+                .expect("WPD packets total size overflow")
+        });
+        let doc_area_ptr = packets_start
+            .checked_add(packets_total_len)
+            .expect("WPD document area offset overflow");
+        let total_file_size = doc_area_ptr
+            .checked_add(doc_area.len())
+            .expect("WPD total file size overflow");
 
         let mut header = self.header;
-        header.index_area_ptr = index_area_ptr as u16;
-        header.doc_area_ptr = doc_area_ptr as u32;
+        header.index_area_ptr =
+            u16::try_from(index_area_ptr).expect("WPD index_area_ptr exceeds u16::MAX");
+        header.doc_area_ptr =
+            u32::try_from(doc_area_ptr).expect("WPD doc_area_ptr exceeds u32::MAX");
+        let total_file_size_u32 =
+            u32::try_from(total_file_size).expect("WPD file size exceeds u32::MAX");
 
         let mut ext = self.extended_header.clone();
         if ext.len() >= (WPD_FILE_SIZE_OFFSET - WPD_HEADER_LEN) + 4 {
             let off = WPD_FILE_SIZE_OFFSET - WPD_HEADER_LEN;
-            ext[off..off + 4].copy_from_slice(&(total_file_size as u32).to_le_bytes());
+            ext[off..off + 4].copy_from_slice(&total_file_size_u32.to_le_bytes());
         }
 
         let mut out = Vec::with_capacity(total_file_size);
@@ -730,7 +801,7 @@ impl WpdPrefix {
         // Index header (14 bytes).
         out.push(self.index_header_flags);
         out.push(self.index_header_reserved1);
-        out.extend_from_slice(&(num_indices as u16).to_le_bytes());
+        out.extend_from_slice(&num_indices_u16.to_le_bytes());
         out.extend_from_slice(&self.index_header_reserved);
 
         // Index records (14 bytes per slot), keeping empty slots in place.
@@ -740,11 +811,17 @@ impl WpdPrefix {
             out.push(pkt.packet_type);
             out.extend_from_slice(&pkt.use_count.to_le_bytes());
             out.extend_from_slice(&pkt.hidden_count.to_le_bytes());
-            let size = pkt.data.len() as u32;
-            let offset = if size == 0 { 0 } else { cursor as u32 };
+            let size = u32::try_from(pkt.data.len()).expect("WPD packet size exceeds u32::MAX");
+            let offset = if size == 0 {
+                0
+            } else {
+                u32::try_from(cursor).expect("WPD packet offset exceeds u32::MAX")
+            };
             out.extend_from_slice(&size.to_le_bytes());
             out.extend_from_slice(&offset.to_le_bytes());
-            cursor += pkt.data.len();
+            cursor = cursor
+                .checked_add(pkt.data.len())
+                .expect("WPD packet cursor overflow");
         }
 
         // Packet payloads sequentially.
@@ -1067,13 +1144,16 @@ impl PrefixPacket {
         let mut out = DocumentSummary::default();
         let mut pos = 0usize;
         let mut saw_any = false;
-        while pos + 8 <= self.data.len() {
+        while pos.checked_add(8).is_some_and(|hdr_end| hdr_end <= self.data.len()) {
             let rec_len = u16::from_le_bytes([self.data[pos], self.data[pos + 1]]) as usize;
             let tag = u16::from_le_bytes([self.data[pos + 2], self.data[pos + 3]]);
-            if rec_len < 8 || pos + rec_len > self.data.len() {
+            let Some(rec_end) = pos.checked_add(rec_len) else {
+                break;
+            };
+            if rec_len < 8 || rec_end > self.data.len() {
                 break;
             }
-            let payload = &self.data[pos + 8..pos + rec_len];
+            let payload = &self.data[pos + 8..rec_end];
             match tag {
                 0x0011 => out.descriptive_name = decode_utf16le_nul_terminated(payload),
                 0x0012 => out.descriptive_type = decode_utf16le_nul_terminated(payload),
@@ -1088,7 +1168,7 @@ impl PrefixPacket {
                 _ => {}
             }
             saw_any = true;
-            pos += rec_len;
+            pos = rec_end;
         }
         saw_any.then_some(out)
     }

@@ -20,7 +20,7 @@ serde_json = "1.0"
 thiserror = "2.0"
 png = "0.18"
 clap = { version = "4.5", features = ["derive"] }
-freetype-rs = "0.39"
+freetype-sys-nopng = { version = "0.24.0", default-features = false }
 fltk = "1.5"
 
 [profile.release]

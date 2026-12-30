@@ -1707,4 +1707,42 @@ NOT VALID AT ALL \x7f\x7f
         let _ = cache.update(&doc, &metrics, &opts);
         assert_eq!(cache.last_rebuilt_pages(), 0);
     }
+
+    #[test]
+    fn phase8_32bit_overflow_guards_reject_malformed_wpd_and_extreme_wpu() {
+        // 1. Craft a minimal .wpd with doc_area_ptr = u32::MAX.
+        let base_doc = Document::new();
+        let mut bytes = base_doc.to_wpd_bytes();
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Document::from_wpd_bytes(&bytes).is_err());
+
+        // 2. Craft a packet entry with data_offset = u32::MAX - 2 and data_size = 16.
+        let mut pkt_bytes = base_doc.to_wpd_bytes();
+        let idx_start = u16::from_le_bytes([pkt_bytes[14], pkt_bytes[15]]) as usize;
+        let slot1 = idx_start + 14;
+        pkt_bytes[slot1 + 6..slot1 + 10].copy_from_slice(&16u32.to_le_bytes());
+        pkt_bytes[slot1 + 10..slot1 + 14].copy_from_slice(&(u32::MAX - 2).to_le_bytes());
+        assert!(Document::from_wpd_bytes(&pkt_bytes).is_err());
+
+        // 3. Craft a 0x08 Subdocument packet with inner_off = u32::MAX - 1, inner_len = 8.
+        let mut sub_data = vec![0u8; 16];
+        sub_data[0..2].copy_from_slice(&1u16.to_le_bytes());
+        sub_data[2..6].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+        sub_data[6..10].copy_from_slice(&8u32.to_le_bytes());
+        let sub_pkt = PrefixPacket {
+            id: 99,
+            flags: 0x08,
+            packet_type: PACKET_SUBDOCUMENT,
+            use_count: 1,
+            hidden_count: 0,
+            data: sub_data,
+        };
+        assert!(sub_pkt.subdocument_stream_bytes().is_none());
+
+        // 4. Extreme Wpu::to_pixels values clamp cleanly instead of wrapping.
+        assert_eq!(Wpu(i32::MAX).to_pixels(12000), i32::MAX);
+        assert_eq!(Wpu(i32::MIN).to_pixels(12000), i32::MIN);
+        assert_eq!(Wpu(1200).to_pixels(100), 100);
+        assert_eq!(Wpu(-1200).to_pixels(100), -100);
+    }
 }

@@ -42,11 +42,12 @@ impl Wpu {
     pub fn to_pixels(self, dpi: u32) -> i32 {
         let num = self.0 as i64 * dpi as i64;
         let den = WPU_PER_INCH as i64;
-        if num >= 0 {
-            ((num + den / 2) / den) as i32
+        let q = if num >= 0 {
+            (num + den / 2) / den
         } else {
-            ((num - den / 2) / den) as i32
-        }
+            (num - den / 2) / den
+        };
+        q.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 }
 

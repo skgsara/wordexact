@@ -975,12 +975,14 @@ fn main() {
             .active_font_info()
             .2
             .unwrap_or_default();
+        let ft_ver = initial_state.freetype_version_string();
         println!(
-            "{{\"ok\":true,\"mode\":\"dump_canvas\",\"width\":{},\"height\":{},\"dpi\":{},\"resolved_font\":\"{}\",\"show_reveal_codes\":{},\"rgba_sha256\":\"{}\"}}",
+            "{{\"ok\":true,\"mode\":\"dump_canvas\",\"width\":{},\"height\":{},\"dpi\":{},\"resolved_font\":\"{}\",\"freetype_version\":\"{}\",\"show_reveal_codes\":{},\"rgba_sha256\":\"{}\"}}",
             fb.width(),
             fb.height(),
             initial_state.config().dpi,
             json_escape(&faces),
+            json_escape(&ft_ver),
             initial_state.config().show_reveal_codes,
             sha
         );
@@ -2808,14 +2810,16 @@ fn main() {
             let draws = smoke_draws.get();
             let sha = st.rgba_sha256_hex();
             let resolved = st.active_font_info().2.unwrap_or_default();
+            let ft_ver = st.freetype_version_string();
             println!(
-                "{{\"ok\":true,\"mode\":\"smoke\",\"gui_drawn\":{},\"draw_count\":{},\"width\":{},\"height\":{},\"dpi\":{},\"resolved_font\":\"{}\",\"show_reveal_codes\":{},\"rgba_sha256\":\"{}\"}}",
+                "{{\"ok\":true,\"mode\":\"smoke\",\"gui_drawn\":{},\"draw_count\":{},\"width\":{},\"height\":{},\"dpi\":{},\"resolved_font\":\"{}\",\"freetype_version\":\"{}\",\"show_reveal_codes\":{},\"rgba_sha256\":\"{}\"}}",
                 draws > 0,
                 draws,
                 fb.width(),
                 fb.height(),
                 st.config().dpi,
                 json_escape(&resolved),
+                json_escape(&ft_ver),
                 st.config().show_reveal_codes,
                 sha
             );

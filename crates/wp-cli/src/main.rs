@@ -536,7 +536,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 width_px: width,
                 height_px: height,
                 show_reveal_codes: reveal_codes,
-                reveal_codes_ratio,
+                reveal_codes_ratio_bps: (reveal_codes_ratio.clamp(0.10, 0.70) * 10_000.0).round() as u16,
                 view_mode: if fit_page {
                     ViewMode::FitPage
                 } else {

@@ -70,7 +70,7 @@ pub struct DocumentSession {
     view_mode: ViewMode,
     zoom_percent: u16,
     show_reveal_codes: bool,
-    reveal_codes_ratio: f32,
+    reveal_codes_ratio_bps: u16,
     show_margin_guides: bool,
     scroll_x_px: i32,
     scroll_y_px: i32,
@@ -91,7 +91,7 @@ impl DocumentSession {
             view_mode: cfg.view_mode,
             zoom_percent: cfg.zoom_percent,
             show_reveal_codes: cfg.show_reveal_codes,
-            reveal_codes_ratio: cfg.reveal_codes_ratio,
+            reveal_codes_ratio_bps: cfg.reveal_codes_ratio_bps,
             show_margin_guides: cfg.show_margin_guides,
             scroll_x_px: cfg.scroll_x_px,
             scroll_y_px: cfg.scroll_y_px,
@@ -121,7 +121,7 @@ impl DocumentSession {
         cfg.view_mode = self.view_mode;
         cfg.zoom_percent = self.zoom_percent;
         cfg.show_reveal_codes = self.show_reveal_codes;
-        cfg.reveal_codes_ratio = self.reveal_codes_ratio;
+        cfg.reveal_codes_ratio_bps = self.reveal_codes_ratio_bps;
         cfg.show_margin_guides = self.show_margin_guides;
         cfg.scroll_x_px = self.scroll_x_px;
         cfg.scroll_y_px = self.scroll_y_px;
@@ -317,8 +317,8 @@ impl AppState {
         self.preferences.display.default_view.apply_to_render_view(&mut base_cfg.view_mode);
         base_cfg.zoom_percent = self.preferences.display.default_zoom.percent();
         base_cfg.show_margin_guides = self.preferences.display.show_margin_guides;
-        base_cfg.reveal_codes_ratio =
-            (self.preferences.display.reveal_codes_ratio_pct.clamp(12, 70) as f32) / 100.0;
+        base_cfg.reveal_codes_ratio_bps =
+            u16::from(self.preferences.display.reveal_codes_ratio_pct.clamp(12, 70)) * 100;
         base_cfg.scroll_x_px = 0;
         base_cfg.scroll_y_px = 0;
         base_cfg.page_index = None;
@@ -541,6 +541,13 @@ impl AppState {
             }
         }
         (family, size_50pt, just, spacing)
+    }
+
+    pub fn freetype_version_string(&self) -> String {
+        self.renderer
+            .freetype_version()
+            .map(|(ma, mi, pa)| format!("{ma}.{mi}.{pa}"))
+            .unwrap_or_default()
     }
 
     pub fn active_font_info(&self) -> (String, u32, Option<String>) {
@@ -1307,9 +1314,12 @@ impl AppState {
 
     fn visible_lines_estimate(&self) -> usize {
         let rv = self.rendered();
-        let doc_h = rv.split_y_px.max(24) as f32;
-        let line_px = (18.67f32 * (self.config.dpi as f32 / 100.0) * rv.scale).max(12.0);
-        (doc_h / line_px).floor().max(1.0) as usize
+        let doc_h = rv.split_y_px.max(24) as i32;
+        let line_px = rv
+            .scale
+            .scale_i32(wp_core::Wpu(224).to_pixels(self.config.dpi))
+            .max(12);
+        (doc_h / line_px).max(1) as usize
     }
 
     fn move_vertical(&mut self, delta_lines: isize, extend: bool) {
@@ -1404,10 +1414,11 @@ impl AppState {
     }
 
     pub fn set_reveal_codes_ratio_from_y(&mut self, px_y: i32) {
-        let h = self.config.height_px.max(1) as f32;
-        let ratio = (1.0 - (px_y as f32 / h)).clamp(0.12, 0.70);
-        if (self.active().reveal_codes_ratio - ratio).abs() > 0.002 {
-            self.active_mut().reveal_codes_ratio = ratio;
+        let h = i64::from(self.config.height_px.max(1));
+        let bottom = (h - i64::from(px_y)).max(0);
+        let bps = ((bottom * 10_000 + h / 2) / h).clamp(1200, 7000) as u16;
+        if self.active().reveal_codes_ratio_bps.abs_diff(bps) >= 20 {
+            self.active_mut().reveal_codes_ratio_bps = bps;
             self.re_render();
         }
     }
@@ -1661,7 +1672,7 @@ impl AppState {
         s.view_mode = ViewMode::PageDirect;
         s.zoom_percent = 100;
         s.show_margin_guides = true;
-        s.reveal_codes_ratio = 0.28;
+        s.reveal_codes_ratio_bps = 2800;
         s.scroll_x_px = 0;
         s.scroll_y_px = 0;
         s.page_index = None;
@@ -1804,12 +1815,12 @@ impl AppState {
         self.preferences = prefs;
         self.config.apply_preferences(&self.preferences);
         let show_guides = self.config.show_margin_guides;
-        let reveal_ratio = self.config.reveal_codes_ratio;
+        let reveal_ratio_bps = self.config.reveal_codes_ratio_bps;
         let zoom_pct = self.config.zoom_percent;
         let view_mode = self.config.view_mode;
         let s = self.active_mut();
         s.show_margin_guides = show_guides;
-        s.reveal_codes_ratio = reveal_ratio;
+        s.reveal_codes_ratio_bps = reveal_ratio_bps;
         s.zoom_percent = zoom_pct;
         s.view_mode = view_mode;
         self.note_activity();
@@ -2678,7 +2689,7 @@ mod tests {
     #[test]
     fn reveal_codes_click_and_divider_drag_work() {
         let mut state = test_state("Hello world", true);
-        let orig_ratio = state.config().reveal_codes_ratio;
+        let orig_ratio_bps = state.config().reveal_codes_ratio_bps;
         let hb = *state.rendered().reveal_hits.first().expect("reveal hit");
         assert!(matches!(
             state.click_at(hb.x + 1, hb.y + 4, 0, false),
@@ -2687,8 +2698,8 @@ mod tests {
         assert_eq!(state.document().cursor(), 0);
 
         state.set_reveal_codes_ratio_from_y(284);
-        assert!(state.config().reveal_codes_ratio > orig_ratio);
-        assert!((state.config().reveal_codes_ratio - 0.50).abs() < 0.02);
+        assert!(state.config().reveal_codes_ratio_bps > orig_ratio_bps);
+        assert!(state.config().reveal_codes_ratio_bps.abs_diff(5000) < 200);
     }
 
     #[test]

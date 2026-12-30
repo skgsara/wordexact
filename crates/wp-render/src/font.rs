@@ -1,10 +1,12 @@
 //! FreeType Type 1 (`.pfb`/`.afm`) font metric loader with lazy AFM indexing,
 //! bounded face caching, and a packed 1-bit monochrome glyph LRU cache.
 
+use crate::ft_ffi::{
+    FtFace, FtLibrary, FT_LOAD_MONOCHROME, FT_LOAD_NO_AUTOHINT, FT_LOAD_RENDER,
+    FT_LOAD_TARGET_MONO, FT_LOAD_TARGET_NORMAL, FT_PIXEL_MODE_GRAY_U8, FT_PIXEL_MODE_MONO_U8,
+    FT_RENDER_MODE_MONO, FT_RENDER_MODE_NORMAL,
+};
 use crate::RenderError;
-use freetype::bitmap::PixelMode;
-use freetype::face::LoadFlag;
-use freetype::{Face, Library, RenderMode};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -18,17 +20,13 @@ use wp_core::layout::{
 };
 
 /// Deterministic monochrome load flags matching live WP 8.1 X11 1-bit rendering.
-pub const MONO_LOAD_FLAGS: LoadFlag = LoadFlag::from_bits_truncate(
-    LoadFlag::NO_AUTOHINT.bits() | LoadFlag::TARGET_MONO.bits() | LoadFlag::MONOCHROME.bits(),
-);
+pub const MONO_LOAD_FLAGS: i32 = FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO | FT_LOAD_MONOCHROME;
 
 /// Deterministic grayscale load flags (identical hinting rules across OSes).
-pub const GRAY_LOAD_FLAGS: LoadFlag =
-    LoadFlag::from_bits_truncate(LoadFlag::NO_AUTOHINT.bits() | LoadFlag::TARGET_NORMAL.bits());
+pub const GRAY_LOAD_FLAGS: i32 = FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_NORMAL;
 
 /// Locked default FreeType glyph load flags kept identical across macOS, Windows, and Linux.
-pub const DETERMINISTIC_LOAD_FLAGS: LoadFlag =
-    LoadFlag::from_bits_truncate(MONO_LOAD_FLAGS.bits() | LoadFlag::RENDER.bits());
+pub const DETERMINISTIC_LOAD_FLAGS: i32 = MONO_LOAD_FLAGS | FT_LOAD_RENDER;
 
 /// Maximum number of live FreeType `Face` handles retained concurrently.
 const MAX_CACHED_FACES: usize = 8;
@@ -97,13 +95,15 @@ impl CachedGlyph {
         let coverage = match &self.pixels {
             GlyphPixels::Mono1Bit { row_stride, bits } => {
                 let rs = *row_stride as usize;
-                let mut out = vec![0u8; w * h];
+                let total = w.checked_mul(h).expect("glyph bitmap size overflow");
+                let mut out = vec![0u8; total];
                 for row in 0..h {
-                    let src = row * rs;
+                    let src = row.checked_mul(rs).expect("glyph row offset overflow");
                     for col in 0..w {
-                        let b = bits[src + (col >> 3)];
-                        if (b >> (7 - (col & 7))) & 1 != 0 {
-                            out[row * w + col] = 255;
+                        if let Some(&b) = bits.get(src + (col >> 3)) {
+                            if (b >> (7 - (col & 7))) & 1 != 0 {
+                                out[row * w + col] = 255;
+                            }
                         }
                     }
                 }
@@ -135,43 +135,30 @@ pub struct GlyphCacheStats {
 
 /// Wrapper around a FreeType library handle for loading Corel Type 1 fonts.
 pub struct FontEngine {
-    library: Library,
+    library: FtLibrary,
 }
 
 impl FontEngine {
     /// Initialize FreeType.
     pub fn new() -> Result<Self, RenderError> {
-        let library = Library::init()?;
+        let library = FtLibrary::init()?;
         Ok(Self { library })
     }
 
+    /// Return the linked FreeType `(major, minor, patch)` version.
+    pub fn freetype_version(&self) -> (i32, i32, i32) {
+        self.library.version()
+    }
+
     /// Load a Type 1 outline font (`.pfb`) and optionally attach its metrics (`.afm`).
-    ///
-    /// Note: `freetype-rs 0.39.0`'s `Face::attach_file(&str)` does not append a trailing NUL
-    /// byte before calling C `FT_Attach_File`; this wrapper validates against interior NULs
-    /// and passes an explicitly NUL-terminated path slice.
-    pub fn load_type1_face(
+    pub(crate) fn load_type1_face(
         &self,
         pfb_path: &Path,
         afm_path: Option<&Path>,
-    ) -> Result<Face, RenderError> {
+    ) -> Result<FtFace, RenderError> {
         let face = self.library.new_face(pfb_path, 0)?;
         if let Some(afm) = afm_path {
-            let afm_str = afm.to_str().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("AFM font path is not valid UTF-8: {}", afm.display()),
-                )
-            })?;
-            if afm_str.contains('\0') {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("AFM font path contains interior NUL: {}", afm.display()),
-                )
-                .into());
-            }
-            let nul_terminated = format!("{afm_str}\0");
-            face.attach_file(&nul_terminated)?;
+            face.attach_file(afm)?;
         }
         Ok(face)
     }
@@ -392,6 +379,9 @@ impl BoundedGlyphLru {
 
 /// Discovers, lazily measures, and deterministically rasterizes Type 1 (`.pfb`/`.afm`) fonts.
 pub struct FontCatalog {
+    /// Bounded LRU of live FreeType `FtFace` handles (`MAX_CACHED_FACES`).
+    /// Declared before `engine` as defense-in-depth drop ordering alongside `Rc<FtLibraryInner>`.
+    face_cache: RefCell<Vec<(usize, FtFace)>>,
     engine: Option<FontEngine>,
     /// Flat indexed font slots with lazily parsed full `AfmMetrics`.
     slots: Vec<FontSlot>,
@@ -404,8 +394,6 @@ pub struct FontCatalog {
     last_resolve: RefCell<Option<(String, bool, bool, Option<usize>)>>,
     /// Bounded `(family, bold, italic) -> Option<slot_id>` cache.
     resolve_cache: RefCell<HashMap<(String, bool, bool), Option<usize>>>,
-    /// Bounded LRU of live FreeType `Face` handles (`MAX_CACHED_FACES`).
-    face_cache: RefCell<Vec<(usize, Face)>>,
     /// Bounded `O(1)` packed glyph bitmap LRU cache.
     glyph_cache: RefCell<BoundedGlyphLru>,
 }
@@ -420,6 +408,7 @@ impl FontCatalog {
     /// Empty catalog that uses pure-Rust `FallbackMetrics` with no disk font dependencies.
     pub fn empty() -> Self {
         Self {
+            face_cache: RefCell::new(Vec::with_capacity(MAX_CACHED_FACES)),
             engine: FontEngine::new().ok(),
             slots: Vec::new(),
             entries: BTreeMap::new(),
@@ -427,12 +416,16 @@ impl FontCatalog {
             default_family: None,
             last_resolve: RefCell::new(None),
             resolve_cache: RefCell::new(HashMap::new()),
-            face_cache: RefCell::new(Vec::with_capacity(MAX_CACHED_FACES)),
             glyph_cache: RefCell::new(BoundedGlyphLru::new(
                 DEFAULT_GLYPH_CACHE_MAX_ENTRIES,
                 DEFAULT_GLYPH_CACHE_MAX_BYTES,
             )),
         }
+    }
+
+    /// Return the linked FreeType `(major, minor, patch)` version, if initialized.
+    pub fn freetype_version(&self) -> Option<(i32, i32, i32)> {
+        self.engine.as_ref().map(FontEngine::freetype_version)
     }
 
     /// Build a font catalog by scanning the given directories for paired `.pfb`/`.afm` files.
@@ -739,7 +732,7 @@ impl FontCatalog {
     ) -> Option<R> {
         let slot_id = self.resolve_slot(style)?;
         let key = GlyphCacheKey {
-            slot_id: slot_id as u32,
+            slot_id: u32::try_from(slot_id).ok()?,
             size_50pt: style.size_50pt,
             dpi: dpi.min(u16::MAX as u32) as u16,
             mode,
@@ -800,36 +793,30 @@ impl FontCatalog {
         };
         let face = &faces[idx].1;
 
-        // Convert WP 1/50pt to FreeType 26.6 fixed-point points.
-        let size_26_6 = ((style.size_50pt as i64 * 64 + 25) / 50).max(64) as isize;
+        // Convert WP 1/50pt to FreeType 26.6 fixed-point points safely across LP64/LLP64/ILP32.
+        let size_26_6 = FtFace::clamp_size_26_6(style.size_50pt);
         face.set_char_size(size_26_6, 0, dpi, dpi).ok()?;
 
         // Prefer Unicode cmap lookup, then fall back to Adobe glyph name lookup (Type 1 safe).
-        let glyph_index = face
-            .get_char_index(ch as usize)
-            .filter(|&idx| idx != 0)
-            .or_else(|| {
-                unicode_to_adobe_glyph_name(ch)
-                    .and_then(|name| face.get_name_index(name))
-                    .filter(|&idx| idx != 0)
-            })?;
+        let glyph_index = face.get_char_index(ch).or_else(|| {
+            unicode_to_adobe_glyph_name(ch).and_then(|name| face.get_name_index(name))
+        })?;
 
         let (load_flags, render_mode) = match mode {
-            RasterMode::Monochrome => (MONO_LOAD_FLAGS, RenderMode::Mono),
-            RasterMode::Grayscale => (GRAY_LOAD_FLAGS, RenderMode::Normal),
+            RasterMode::Monochrome => (MONO_LOAD_FLAGS, FT_RENDER_MODE_MONO),
+            RasterMode::Grayscale => (GRAY_LOAD_FLAGS, FT_RENDER_MODE_NORMAL),
         };
         face.load_glyph(glyph_index, load_flags).ok()?;
-        let slot = face.glyph();
-        slot.render_glyph(render_mode).ok()?;
+        face.render_glyph(render_mode).ok()?;
 
-        let bm = slot.bitmap();
-        let w = bm.width().max(0) as u32;
-        let h = bm.rows().max(0) as u32;
-        let left = slot.bitmap_left().clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let top = slot.bitmap_top().clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let pitch = bm.pitch();
-        let pitch_abs = pitch.unsigned_abs() as usize;
-        let raw = bm.buffer();
+        let bm = face.glyph_bitmap()?;
+        let w = bm.width.max(0) as u32;
+        let h = bm.rows.max(0) as u32;
+        let left = bm.bitmap_left.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let top = bm.bitmap_top.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let pitch = bm.pitch;
+        let pitch_abs = usize::try_from(pitch.unsigned_abs()).ok()?;
+        let raw = bm.buffer;
 
         if w == 0 || h == 0 || pitch_abs == 0 {
             let pixels = match mode {
@@ -848,48 +835,42 @@ impl FontCatalog {
             });
         }
 
-        let pixel_mode = bm.pixel_mode().ok()?;
-        let pixels = match pixel_mode {
-            PixelMode::Mono => {
-                let row_stride = (w as usize).div_ceil(8);
-                let mut bits = vec![0u8; row_stride * h as usize];
+        let wu = usize::try_from(w).ok()?;
+        let hu = usize::try_from(h).ok()?;
+        let pixels = match bm.pixel_mode {
+            FT_PIXEL_MODE_MONO_U8 => {
+                let row_stride = wu.div_ceil(8);
+                let total = row_stride.checked_mul(hu)?;
+                let mut bits = vec![0u8; total];
                 let trailing_bits = w & 7;
                 let tail_mask = if trailing_bits == 0 {
                     0xFFu8
                 } else {
                     0xFFu8 << (8 - trailing_bits)
                 };
-                for row in 0..h as usize {
-                    let src_row = if pitch >= 0 {
-                        row * pitch_abs
-                    } else {
-                        (h as usize - 1 - row) * pitch_abs
-                    };
-                    let dst_row = row * row_stride;
+                for row in 0..hu {
+                    let src_idx = if pitch >= 0 { row } else { hu - 1 - row };
+                    let src_row = src_idx.checked_mul(pitch_abs)?;
+                    let dst_row = row.checked_mul(row_stride)?;
                     if src_row < raw.len() {
-                        let copy_n = row_stride
-                            .min(pitch_abs)
-                            .min(raw.len() - src_row);
+                        let copy_n = row_stride.min(pitch_abs).min(raw.len() - src_row);
                         bits[dst_row..dst_row + copy_n]
                             .copy_from_slice(&raw[src_row..src_row + copy_n]);
                         bits[dst_row + row_stride - 1] &= tail_mask;
                     }
                 }
                 GlyphPixels::Mono1Bit {
-                    row_stride: row_stride.min(u16::MAX as usize) as u16,
+                    row_stride: u16::try_from(row_stride).ok()?,
                     bits: bits.into_boxed_slice(),
                 }
             }
-            PixelMode::Gray => {
-                let wu = w as usize;
-                let mut gray = vec![0u8; wu * h as usize];
-                for row in 0..h as usize {
-                    let src_row = if pitch >= 0 {
-                        row * pitch_abs
-                    } else {
-                        (h as usize - 1 - row) * pitch_abs
-                    };
-                    let dst_row = row * wu;
+            FT_PIXEL_MODE_GRAY_U8 => {
+                let total = wu.checked_mul(hu)?;
+                let mut gray = vec![0u8; total];
+                for row in 0..hu {
+                    let src_idx = if pitch >= 0 { row } else { hu - 1 - row };
+                    let src_row = src_idx.checked_mul(pitch_abs)?;
+                    let dst_row = row.checked_mul(wu)?;
                     if src_row < raw.len() {
                         let copy_n = wu.min(pitch_abs).min(raw.len() - src_row);
                         gray[dst_row..dst_row + copy_n]
