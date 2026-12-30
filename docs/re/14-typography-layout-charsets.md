@@ -124,4 +124,7 @@ PostScript"): set 1 codes 0-239, set 4 codes 0-103, set 5 codes 0-254, set 6 cod
 Sets 2, 7 and 9-14 were not checked. Files saved by earlier wordexact versions hold the old codes, so
 some symbols in them now show as they always did in WP.
 
+The fixture `phase5_m3_export_layout.wpd` held the old codes for `“`, `”` and `‘`; its three code bytes
+were corrected.
+
 Regression tests: `crates/wp-core/tests/wp_characters.rs`.
