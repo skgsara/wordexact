@@ -98,6 +98,9 @@ pub struct Document {
     edit_ring_len: usize,
     #[serde(skip, default)]
     undo_capture: Option<ActiveUndoCapture>,
+    /// Whether the text holds WP's own undo markers (`0xF1`); `None` until looked up.
+    #[serde(skip, default)]
+    has_undo_marks: Option<bool>,
 }
 
 impl Clone for Document {
@@ -113,6 +116,7 @@ impl Clone for Document {
             edit_ring_head: self.edit_ring_head,
             edit_ring_len: self.edit_ring_len,
             undo_capture: None,
+            has_undo_marks: None,
         }
     }
 }
@@ -148,6 +152,7 @@ impl Document {
             edit_ring_head: 0,
             edit_ring_len: 0,
             undo_capture: None,
+            has_undo_marks: None,
         }
     }
 
@@ -191,6 +196,7 @@ impl Document {
             edit_ring_head: 0,
             edit_ring_len: 0,
             undo_capture: None,
+            has_undo_marks: None,
         };
         doc.cursor = doc.min_cursor();
         Ok(doc)
@@ -419,6 +425,7 @@ impl Document {
                 });
             }
         }
+        self.note_undo_marks(std::slice::from_ref(&token));
         self.tokens.insert(p, token);
         self.record_edit(p, p, 1);
     }
@@ -450,6 +457,7 @@ impl Document {
         if lo == hi && ins_len == 0 {
             return Vec::new();
         }
+        self.note_undo_marks(&replacement);
         if let Some(cap) = self.undo_capture.as_mut() {
             let can_coalesce = rem_len == 0
                 && cap
@@ -482,6 +490,7 @@ impl Document {
     /// Revert a recorded `UndoEntry` in reverse patch order.
     pub fn apply_undo(&mut self, entry: &UndoEntry) {
         self.undo_capture = None;
+        self.has_undo_marks = None;
         for patch in entry.token_patches.iter().rev() {
             let end = patch.pos + patch.inserted.len();
             self.tokens
@@ -516,6 +525,7 @@ impl Document {
     /// Re-apply a previously undone `UndoEntry` in forward patch order.
     pub fn apply_redo(&mut self, entry: &UndoEntry) {
         self.undo_capture = None;
+        self.has_undo_marks = None;
         for patch in &entry.token_patches {
             let end = patch.pos + patch.removed.len();
             self.tokens
@@ -658,12 +668,17 @@ impl Document {
 
     /// Delete the token immediately before the cursor, if allowed.
     ///
+    /// Text WP keeps for its own undo is invisible and is stepped over: deleting one of its
+    /// `0xF1` markers would hide everything up to the next one.
+    ///
     /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner.
     pub fn delete_backward(&mut self) -> Option<Token> {
         let min = self.min_cursor();
-        if self.cursor <= min {
+        let pos = self.skip_undo_text_backward(self.cursor);
+        if pos <= min {
             return None;
         }
+        self.cursor = pos;
         if let Some(removed) = self.delete_expansion_at(self.cursor - 1) {
             return Some(removed);
         }
@@ -673,19 +688,151 @@ impl Document {
         Some(removed)
     }
 
-    /// Delete the token immediately at the cursor, if any.
+    /// Delete the token immediately at the cursor, if any, stepping over WP's undo text.
     ///
     /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner.
     pub fn delete_forward(&mut self) -> Option<Token> {
-        if self.cursor >= self.tokens.len() {
+        let pos = self.skip_undo_text_forward(self.cursor);
+        if pos >= self.tokens.len() {
             return None;
         }
+        self.cursor = pos;
         if let Some(removed) = self.delete_expansion_at(self.cursor) {
             return Some(removed);
         }
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
         Some(removed)
+    }
+
+    /// Second byte of a `0xF1` undo marker: `0`/`1` start and end text WP deleted (hidden),
+    /// `2`/`3` start and end text it inserted (shown).
+    fn undo_mark(token: &Token) -> Option<u8> {
+        match token {
+            Token::RawFixed { code: 0xF1, payload } => payload.first().copied(),
+            _ => None,
+        }
+    }
+
+    fn note_undo_marks(&mut self, inserted: &[Token]) {
+        if inserted.iter().any(|t| Self::undo_mark(t).is_some()) {
+            self.has_undo_marks = Some(true);
+        }
+    }
+
+    fn has_undo_marks(&mut self) -> bool {
+        let tokens = &self.tokens;
+        *self
+            .has_undo_marks
+            .get_or_insert_with(|| tokens.iter().any(|t| Self::undo_mark(t).is_some()))
+    }
+
+    /// Nesting depth of hidden undo text before token `pos`, counted as the layout counts it.
+    fn undo_depth_at(&self, pos: usize) -> usize {
+        self.tokens.iter_range(0..pos).fold(0usize, |d, t| match Self::undo_mark(t) {
+            Some(0) => d + 1,
+            Some(1) => d.saturating_sub(1),
+            _ => d,
+        })
+    }
+
+    /// Nearest position at or before `pos` whose previous token is visible text or a code.
+    fn skip_undo_text_backward(&mut self, mut pos: usize) -> usize {
+        if !self.has_undo_marks() {
+            return pos;
+        }
+        let min = self.min_cursor();
+        let mut depth = self.undo_depth_at(pos);
+        while pos > min {
+            match Self::undo_mark(&self.tokens[pos - 1]) {
+                Some(0) => depth = depth.saturating_sub(1),
+                Some(1) => depth += 1,
+                Some(_) => {}
+                None if depth == 0 => break,
+                None => {}
+            }
+            pos -= 1;
+        }
+        pos
+    }
+
+    /// Nearest position at or after `pos` that holds visible text or a code.
+    fn skip_undo_text_forward(&mut self, mut pos: usize) -> usize {
+        if !self.has_undo_marks() {
+            return pos;
+        }
+        let mut depth = self.undo_depth_at(pos);
+        while let Some(tok) = self.tokens.get(pos) {
+            match Self::undo_mark(tok) {
+                Some(0) => depth += 1,
+                Some(1) => depth = depth.saturating_sub(1),
+                Some(_) => {}
+                None if depth == 0 => break,
+                None => {}
+            }
+            pos += 1;
+        }
+        pos
+    }
+
+    /// Move the cursor out of hidden undo text, where typed text would not show.
+    fn leave_undo_text(&mut self) {
+        if self.has_undo_marks() && self.undo_depth_at(self.cursor) > 0 {
+            let mut depth = self.undo_depth_at(self.cursor);
+            let end = (self.cursor..self.tokens.len()).find(|&i| {
+                match Self::undo_mark(&self.tokens[i]) {
+                    Some(0) => depth += 1,
+                    Some(1) => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            if let Some(end) = end {
+                self.cursor = end + 1;
+            }
+        }
+    }
+
+    /// Which tokens of `[lo, hi)` must survive a deletion so that every remaining undo marker
+    /// keeps its partner: markers paired with one outside, and hidden text that starts or ends
+    /// outside.
+    fn undo_text_to_keep(&mut self, lo: usize, hi: usize) -> Vec<bool> {
+        let mut keep = vec![false; hi - lo];
+        if !self.has_undo_marks() {
+            return keep;
+        }
+        let mut open_hidden: Vec<usize> = Vec::new();
+        let mut open_shown: Vec<usize> = Vec::new();
+        let mut outer = self.undo_depth_at(lo);
+        for i in lo..hi {
+            let mark = Self::undo_mark(&self.tokens[i]);
+            keep[i - lo] = outer > 0;
+            match mark {
+                Some(0) => open_hidden.push(i),
+                Some(1) if open_hidden.pop().is_none() => outer = outer.saturating_sub(1),
+                Some(2) => open_shown.push(i),
+                Some(3) if open_shown.pop().is_none() => keep[i - lo] = true,
+                _ => {}
+            }
+        }
+        for i in open_shown {
+            keep[i - lo] = true;
+        }
+        if let Some(&first) = open_hidden.first() {
+            keep[first - lo..].fill(true);
+        }
+        keep
+    }
+
+    /// Tokens of `[lo, hi)` that `undo_text_to_keep` selects.
+    fn unpaired_undo_marks(&mut self, lo: usize, hi: usize) -> Vec<Token> {
+        let keep = self.undo_text_to_keep(lo, hi);
+        self.tokens
+            .iter_range(lo..hi)
+            .zip(keep)
+            .filter(|(_, k)| *k)
+            .map(|(t, _)| t.clone())
+            .collect()
     }
 
     /// If token `pos` belongs to a paragraph number, counter display, note reference or the
@@ -716,10 +863,12 @@ impl Document {
                 .find(|&i| is_end(&self.tokens[i]))
                 .and_then(|i| Some(i..self.expansion_end(i)?));
             if let Some(end) = end {
-                self.splice_tokens_raw(end.start, end.end, Vec::new());
+                let kept = self.unpaired_undo_marks(end.start, end.end);
+                self.splice_tokens_raw(end.start, end.end, kept);
             }
         }
-        self.splice_tokens_raw(unit.start, unit.end, Vec::new());
+        let kept = self.unpaired_undo_marks(unit.start, unit.end);
+        self.splice_tokens_raw(unit.start, unit.end, kept);
         self.cursor = unit.start;
         removed
     }
@@ -740,6 +889,7 @@ impl Document {
     /// Move the cursor out of the inside of a unit: WP 8.1 regenerates the contents and would
     /// drop whatever is typed there.
     fn leave_expansion(&mut self) {
+        self.leave_undo_text();
         if let Some(unit) = self.expansion_containing(self.cursor) {
             if unit.start < self.cursor {
                 self.cursor = unit.end;
@@ -980,6 +1130,7 @@ impl Document {
     /// - If active and immediately before `AttrOff`, steps past `AttrOff`.
     /// - If active inside a span, splits it by inserting `[AttrOff, AttrOn]` with cursor between.
     pub fn toggle_attribute(&mut self, attr: Attribute) {
+        self.leave_undo_text();
         if !self.is_attribute_active(attr) {
             let pos = self.cursor.max(self.min_cursor());
             self.splice_tokens_raw(pos, pos, vec![Token::AttrOn(attr), Token::AttrOff(attr)]);
@@ -1018,10 +1169,53 @@ impl Document {
         if self.cursor < min {
             self.cursor = min;
         }
+        let tokens = Self::without_split_undo_text(tokens);
         let count = tokens.len();
         let pos = self.cursor;
-        self.splice_tokens_raw(pos, pos, tokens.to_vec());
+        self.splice_tokens_raw(pos, pos, tokens);
         self.cursor += count;
+    }
+
+    /// Copied text may hold one half of a pair of undo markers. Drop the markers and the hidden
+    /// text then, so they cannot hide what follows the insertion.
+    fn without_split_undo_text(tokens: &[Token]) -> Vec<Token> {
+        let (mut hidden, mut shown, mut split) = (0i32, 0i32, false);
+        for t in tokens {
+            match Self::undo_mark(t) {
+                Some(0) => hidden += 1,
+                Some(1) => hidden -= 1,
+                Some(2) => shown += 1,
+                Some(3) => shown -= 1,
+                _ => {}
+            }
+            split |= hidden < 0 || shown < 0;
+        }
+        if !split && hidden == 0 && shown == 0 {
+            return tokens.to_vec();
+        }
+        // An end marker without a start means the copied text began inside hidden text.
+        let mut depth = 0i32;
+        let mut lowest = 0i32;
+        for t in tokens {
+            match Self::undo_mark(t) {
+                Some(0) => depth += 1,
+                Some(1) => depth -= 1,
+                _ => {}
+            }
+            lowest = lowest.min(depth);
+        }
+        let mut depth = -lowest;
+        let mut out = Vec::with_capacity(tokens.len());
+        for t in tokens {
+            match Self::undo_mark(t) {
+                Some(0) => depth += 1,
+                Some(1) => depth -= 1,
+                Some(_) => {}
+                None if depth == 0 => out.push(t.clone()),
+                None => {}
+            }
+        }
+        out
     }
 
     /// Delete tokens within `[start, end)` while keeping paired attributes balanced across boundaries.
@@ -1040,7 +1234,7 @@ impl Document {
         }
 
         let range_len = hi - lo;
-        let mut keep = vec![false; range_len];
+        let mut keep = self.undo_text_to_keep(lo, hi);
 
         let mut open_before = [0usize; 18];
         for tok in self.tokens.iter_range(min..lo) {
@@ -3987,6 +4181,7 @@ impl Document {
             edit_ring_head: 0,
             edit_ring_len: 0,
             undo_capture: None,
+            has_undo_marks: None,
         };
         out.cursor = out.min_cursor();
         out
