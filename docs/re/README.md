@@ -60,3 +60,7 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 ## Completed (Phase 10 safety fixes)
 - [19-table-pagination.md](19-table-pagination.md) — Tables, tall rows and columns continuing across pages, and the off-page text warning.
 - [20-safe-saving.md](20-safe-saving.md) — Atomic saving, save prompt, timed and original backups, format question and macro file errors.
+
+## Phase 11 foundation (native file compatibility)
+- [21-lossless-round-trip.md](21-lossless-round-trip.md) — How every byte of a WP file survives open and save, what a new document contains, and rules for adding typed codes.
+- [22-real-file-comparison.md](22-real-file-comparison.md) — Automated comparison with live WP 8.1 over the three real-file sets, the WP 4.2/5.x conversion tables and raw-code names.

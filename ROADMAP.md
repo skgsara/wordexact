@@ -95,14 +95,14 @@ Each item means reading **and** writing WP's own encoding, and converting files 
 | Corel's shipped US templates and samples (gitignored `reference/`) | 99 | Forms, graphics, merge, tables; never committed |
 
 Fetch the corpus with `python3 scripts/fetch_wpd_corpus.py --from-release`. In its 49 WP 6-8 files, the codes wordexact still shows as raw most often are `0xE2 0x02`/`0x01` (23 and 22 files), `0xD1 0x16`/`0x17` (19), `0xD4 0x5F` (17), graphics lines `0xDF 0x03` (16), and `0xD4 0x0A`/`0x0B` (14). Identify them in WP's Reveal Codes first.
-- [ ] Automated comparison over all three sets, reporting per file: text equal, page count equal, unknown codes, missing graphics.
-- [ ] WP 4.2/5.x import matches WP 8.1 (known failures: lost title centring, a wrong 23.26-inch paper height, 2 files not converted).
+- [x] Automated comparison over all three sets, reporting per file: text equal, page count equal, unknown codes, missing graphics (`scripts/compare_real_files.py`, [docs/re/22](docs/re/22-real-file-comparison.md)). Text equals WP's in 49/49 corpus WP 6-8 files, 99/99 shipped files and 281/285 legacy files; page counts in 26/49, 86/99 and 160/283.
+- [~] WP 4.2/5.x import matches WP 8.1. All 286 files now import; 97.4% of formatting codes equal those of WP's own converter (30.5% before). Open: WP 4.2 fonts and notes, graphics, parallel-column spacing.
 - [ ] Graphics boxes and lines (`0xDF`), including images, text boxes, charts and equations.
 - [ ] Merge commands (`0xDE`); merge Corel's `form.ltr` with `address` correctly (8 records).
 - [ ] Table line styles, fills, alignment, cell attributes, fixed row heights and native formulas.
 - [ ] Hyperlinks, contents/index/authorities lists, cross-references, subdocuments and floating cells.
 - [ ] Automatic dates, labels, subdivided pages, remaining column types, curly quotes and named-font matching.
-- [ ] Lossless round trip: keep tab position bytes and margin trailing bytes (12,455 tab codes in 56 files are shortened today).
+- [x] Lossless round trip: 148/148 real files byte-identical after an unedited save, and an inserted word changes only itself and the file size field ([docs/re/21](docs/re/21-lossless-round-trip.md), `scripts/test_lossless_roundtrip.py`).
 - [ ] **Gate:** 148/148 real files byte-identical after an unedited round trip; WP 8.1 shows no `[Unknown]` code in any wordexact file.
 
 ## Phase 12: Performance Envelope
