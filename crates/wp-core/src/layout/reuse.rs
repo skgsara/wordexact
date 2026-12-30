@@ -417,6 +417,18 @@ mod tests {
         s.chars().map(|c| if c == '\n' { Token::HardReturn } else { Token::Char(c) }).collect()
     }
 
+    /// Codes that change how the cells after cell `i` look.
+    fn cell_codes(i: usize) -> Vec<Token> {
+        let mut doc = Document::new();
+        let start = doc.tokens().len();
+        match i % 7 {
+            2 => doc.insert_font_size(400 + 50 * (i as u32 % 5)),
+            4 => doc.insert_line_spacing(1.0 + (i % 9) as f64 / 8.0),
+            _ => {}
+        }
+        doc.tokens().iter_range(start..doc.tokens().len()).cloned().collect()
+    }
+
     /// Lay out `doc`, whose layout must measure about `n` characters, and return its page count.
     fn assert_linear(doc: &Document, n: usize) -> usize {
         let metrics = Counting::default();
@@ -437,6 +449,18 @@ mod tests {
         let cells: Vec<Vec<Token>> = (0..6000).map(|i| chars(&format!("cell {i:04}"))).collect();
         let mut doc = Document::new();
         doc.insert_table(3, 2000, None, &cells, None);
+        assert!(assert_linear(&doc, 6000 * 9) > 30);
+
+        // A different state in nearly every cell, below header rows.
+        let cells: Vec<Vec<Token>> =
+            (0..6000).map(|i| [cell_codes(i), chars(&format!("cell {i:04}"))].concat()).collect();
+        let mut doc = Document::new();
+        doc.insert_table(3, 2000, None, &cells, None);
+        assert!(doc.table_move_prev_cell());
+        for r in 0..2 {
+            let format = RowFormat { is_header: true, ..RowFormat::default() };
+            assert!(doc.set_table_row_format(Some(r), &format));
+        }
         assert!(assert_linear(&doc, 6000 * 9) > 30);
 
         let mut doc = Document::new();
@@ -506,6 +530,35 @@ mod tests {
         }
         cells[20 * 3 + 1] = text(900);
         doc.insert_table(3, 30, None, &cells, Some(&spans));
+        doc.insert_str("After");
+        docs.push(doc);
+
+        // Header rows, rows of fixed height, and formats that hold for the cells after them.
+        let mut doc = Document::new();
+        let cells: Vec<Vec<Token>> = (0..240)
+            .map(|i| match i {
+                61 => text(700),
+                _ => [cell_codes(i), text(1 + (i * 5) % 17)].concat(),
+            })
+            .collect();
+        let mut spans = vec![plain; 240];
+        spans[20 * 3 + 2].row_span = 2;
+        spans[21 * 3 + 2].covered_from_above = true;
+        doc.insert_table(3, 80, None, &cells, Some(&spans));
+        assert!(doc.table_move_prev_cell());
+        for (r, format) in [
+            (0, RowFormat { is_header: true, ..RowFormat::default() }),
+            (1, RowFormat { is_header: true, margin_top_wpu: Some(200), ..RowFormat::default() }),
+            (7, RowFormat { single_line: true, ..RowFormat::default() }),
+            (21, RowFormat { fixed_height_wpu: Some(300), ..RowFormat::default() }),
+            (40, RowFormat { fixed_height_wpu: Some(900), ..RowFormat::default() }),
+        ] {
+            assert!(doc.set_table_row_format(Some(r), &format));
+        }
+        let format = doc.table_column_format(Some(1)).unwrap();
+        let justify = CellJustify::Decimal;
+        assert!(doc.set_table_column_format(Some(1), &ColumnFormat { justify, ..format }));
+        doc.set_cursor(doc.tokens().len());
         doc.insert_str("After");
         docs.push(doc);
 
