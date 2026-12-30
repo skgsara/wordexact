@@ -11,7 +11,7 @@ use crate::units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU,
 };
 use crate::wpd::{
-    decode_document_area, encode_document_area_iter, parse_wpd, StyleDefinition, StyleKind,
+    decode_document_area, encode_paired_document_area, parse_wpd, StyleDefinition, StyleKind,
     WpdError, WpdPrefix,
 };
 use serde::{Deserialize, Serialize};
@@ -159,7 +159,8 @@ impl Document {
 
     /// Decode a WP 6/7/8 `.wpd` byte buffer into a `Document`, preserving its prefix packets.
     pub fn from_wpd_bytes(bytes: &[u8]) -> Result<Self, WpdError> {
-        let file = parse_wpd(bytes)?;
+        let mut file = parse_wpd(bytes)?;
+        file.tokens = crate::wpd::upgrade_legacy_codes(&mut file.prefix, file.tokens);
         let mut page = PageGeometry::default();
         for tok in &file.tokens {
             if tok.to_plain_text().is_some() {
@@ -201,7 +202,7 @@ impl Document {
     /// WP 8.1 prefix and prepends matching InitialStyle Open Style tokens if absent.
     pub fn to_wpd_bytes(&self) -> Vec<u8> {
         if let Some(prefix) = &self.wpd_prefix {
-            let doc_area = encode_document_area_iter(self.tokens.iter());
+            let doc_area = encode_paired_document_area(self.tokens.iter());
             prefix.serialize_with_doc_area(&doc_area)
         } else {
             let (prefix, open_style) = WpdPrefix::minimal_wp81();
@@ -210,9 +211,9 @@ impl Document {
                 Some(Token::RawVariable(v)) if v.is_open_style_on()
             );
             let doc_area = if has_open_style {
-                encode_document_area_iter(self.tokens.iter())
+                encode_paired_document_area(self.tokens.iter())
             } else {
-                encode_document_area_iter(open_style.iter().chain(self.tokens.iter()))
+                encode_paired_document_area(open_style.iter().chain(self.tokens.iter()))
             };
             prefix.serialize_with_doc_area(&doc_area)
         }
@@ -602,6 +603,7 @@ impl Document {
 
     /// Insert a single token at the cursor and advance the cursor by 1.
     pub fn insert_token(&mut self, token: Token) {
+        self.leave_expansion();
         let min = self.min_cursor();
         if self.cursor < min {
             self.cursor = min;
@@ -626,6 +628,7 @@ impl Document {
         if text.is_empty() {
             return;
         }
+        self.leave_expansion();
         let mut chars = text.chars();
         let first = chars.next().unwrap();
         if let Some(second) = chars.next() {
@@ -661,6 +664,9 @@ impl Document {
         if self.cursor <= min {
             return None;
         }
+        if let Some(removed) = self.delete_expansion_at(self.cursor - 1) {
+            return Some(removed);
+        }
         self.cursor -= 1;
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
@@ -674,9 +680,100 @@ impl Document {
         if self.cursor >= self.tokens.len() {
             return None;
         }
+        if let Some(removed) = self.delete_expansion_at(self.cursor) {
+            return Some(removed);
+        }
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
         Some(removed)
+    }
+
+    /// If token `pos` belongs to a paragraph number, counter display, note reference or the
+    /// expansion that starts a paragraph style, delete that whole unit as WP 8.1 does and
+    /// return the token that was at `pos`. A half-deleted unit makes WP 8.1 hang.
+    fn delete_expansion_at(&mut self, pos: usize) -> Option<Token> {
+        let unit = self.expansion_containing(pos)?;
+        let removed = self.tokens.get(pos).cloned();
+        let para_style = match self.tokens.get(unit.start) {
+            Some(Token::RawVariable(v)) => match v.style_marker() {
+                Some((StyleMarkerKind::ParaBeginOn1, pid)) => pid,
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(pid) = para_style {
+            // The end codes of the same paragraph style go with it.
+            let is_end = |t: &Token| {
+                matches!(t, Token::RawVariable(v)
+                    if v.style_marker() == Some((StyleMarkerKind::ParaEndOn, Some(pid))))
+            };
+            let is_start = |t: &Token| {
+                matches!(t, Token::RawVariable(v)
+                    if matches!(v.style_marker(), Some((StyleMarkerKind::ParaBeginOn1, _))))
+            };
+            let end = (unit.end..self.tokens.len())
+                .take_while(|&i| !is_start(&self.tokens[i]))
+                .find(|&i| is_end(&self.tokens[i]))
+                .and_then(|i| Some(i..self.expansion_end(i)?));
+            if let Some(end) = end {
+                self.splice_tokens_raw(end.start, end.end, Vec::new());
+            }
+        }
+        self.splice_tokens_raw(unit.start, unit.end, Vec::new());
+        self.cursor = unit.start;
+        removed
+    }
+
+    /// Outermost unit (see `delete_expansion_at`) that contains token `pos`.
+    fn expansion_containing(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        // Units are a few dozen tokens long; the limit keeps typing in long paragraphs fast.
+        const MAX_UNIT: usize = 256;
+        let limit = self.min_cursor().max(pos.saturating_sub(MAX_UNIT));
+        (limit..=pos)
+            .rev()
+            .take_while(|&i| i == pos || !self.tokens.get(i).is_some_and(Token::is_line_break))
+            .filter_map(|i| Some(i..self.expansion_end(i)?))
+            .filter(|unit| unit.end > pos)
+            .last()
+    }
+
+    /// Move the cursor out of the inside of a unit: WP 8.1 regenerates the contents and would
+    /// drop whatever is typed there.
+    fn leave_expansion(&mut self) {
+        if let Some(unit) = self.expansion_containing(self.cursor) {
+            if unit.start < self.cursor {
+                self.cursor = unit.end;
+            }
+        }
+    }
+
+    /// End (exclusive) of the unit whose first code is token `start`; see `delete_expansion_at`.
+    fn expansion_end(&self, start: usize) -> Option<usize> {
+        let code = |i: usize| match self.tokens.get(i) {
+            Some(Token::RawVariable(v)) => v.expansion_pair(),
+            _ => None,
+        };
+        let close = |start: usize| {
+            let (group, on, is_on) = code(start)?;
+            if !is_on {
+                return None;
+            }
+            (start + 1..self.tokens.len())
+                .take_while(|&i| !self.tokens[i].is_line_break())
+                .find(|&i| code(i) == Some((group, on, false)))
+                .map(|i| i + 1)
+        };
+        match code(start)? {
+            (0xDD, 0x04, true) => {
+                let end = close(start)?;
+                match code(end) {
+                    Some((0xDD, 0x06, true)) => close(end),
+                    _ => Some(end),
+                }
+            }
+            (0xD4 | 0xD7 | 0xDA, ..) | (0xDD, 0x08, true) => close(start),
+            _ => None,
+        }
     }
 
     fn remove_matching_attr_partner(&mut self, removed_idx: usize, removed: &Token) {
@@ -916,6 +1013,7 @@ impl Document {
         if tokens.is_empty() {
             return;
         }
+        self.leave_expansion();
         let min = self.min_cursor();
         if self.cursor < min {
             self.cursor = min;
@@ -1575,19 +1673,16 @@ impl Document {
                 format!("[{}: {trimmed}]", kind.reveal_name())
             });
         }
-        if let Some((preset, pid_opt)) = v.outline_define() {
-            if let Some(style) = pid_opt
-                .and_then(|pid| self.wpd_prefix.as_ref().and_then(|p| p.outline_style_by_pid(pid)))
-            {
-                return Some(format!("[Outline: {}]", style.name));
-            }
-            return Some(format!("[Outline: {}]", preset.display_name()));
+        if let Some((pid, _)) = v.outline_define() {
+            let style = pid.and_then(|p| self.wpd_prefix.as_ref()?.outline_style_by_pid(p));
+            return Some(match style {
+                Some(style) => format!("[Outline: {}]", style.name),
+                None => "[Outline]".to_string(),
+            });
         }
-        if let Some((pid, levels)) = v.counter_define() {
-            if let Some(def) = self.wpd_prefix.as_ref().and_then(|p| p.counter_by_pid(pid)) {
-                return Some(format!("[Count Def: {} ({levels} lvl)]", def.name));
-            }
-            return Some(format!("[Count Def:{levels} lvl]"));
+        if let Some((pid, op)) = v.counter_op() {
+            let def = self.wpd_prefix.as_ref().and_then(|p| p.counter_by_pid(pid))?;
+            return Some(format!("[{}: {}]", op.label(), def.name));
         }
         if let Some(hl) = v.hyperlink_begin() {
             let label = if hl.is_button {
@@ -1756,11 +1851,15 @@ impl Document {
                 open_seq.push(Token::RawVariable(
                     RawVariableFunction::style_para_begin_on1(pid, def.hash),
                 ));
-                open_seq.extend(def.on_part1);
-                open_seq.extend(def.on_part2);
-                open_seq.push(Token::RawVariable(
-                    RawVariableFunction::style_para_begin_off1(),
-                ));
+                if def.name.starts_with("Bullet ") && def.on_part1.is_empty() {
+                    open_seq = RawVariableFunction::bullet_tokens(&def);
+                } else {
+                    open_seq.extend(def.on_part1);
+                    open_seq.extend(def.on_part2);
+                    open_seq.push(Token::RawVariable(
+                        RawVariableFunction::style_para_begin_off1(),
+                    ));
+                }
                 close_seq.push(Token::RawVariable(
                     RawVariableFunction::style_para_end_on(pid, def.hash),
                 ));
@@ -1856,6 +1955,10 @@ impl Document {
                 }
                 Some((StyleMarkerKind::ParaBeginOn1, Some(p))) if p == pid => {
                     (StyleMarkerKind::ParaBeginOff1, on_tokens)
+                }
+                // The packet's second On part was just cleared.
+                Some((StyleMarkerKind::ParaBeginOn2, Some(p))) if p == pid => {
+                    (StyleMarkerKind::ParaBeginOff2, [].as_slice())
                 }
                 Some((StyleMarkerKind::ParaEndOn, Some(p))) if p == pid => {
                     (StyleMarkerKind::ParaEndOff, resolved_off.as_slice())
@@ -2285,10 +2388,7 @@ impl Document {
     }
 
     fn insert_note_internal(&mut self, kind: crate::codes::NoteKind, body_tokens: &[Token]) -> u16 {
-        let num_kind = match kind {
-            crate::codes::NoteKind::Footnote => crate::codes::InlineNumberKind::FootnoteNumber,
-            crate::codes::NoteKind::Endnote => crate::codes::InlineNumberKind::EndnoteNumber,
-        };
+        let num_kind = kind.inline_number();
         let has_inline_num = body_tokens.iter().any(|t| {
             matches!(t, Token::RawVariable(rv) if rv.inline_number_on() == Some(num_kind))
         });
@@ -2304,12 +2404,15 @@ impl Document {
         let pid = self
             .ensure_wpd_prefix_mut()
             .add_subdocument_packet(&sub_toks);
+        let style = self.ensure_wpd_prefix_mut().ensure_note_ref_style(kind);
         let seq = [
             Token::RawVariable(RawVariableFunction::note_on_code(kind, pid)),
+            Token::RawVariable(RawVariableFunction::note_ref_style_on(kind, style)),
             Token::AttrOn(Attribute::Superscript),
             Token::RawVariable(RawVariableFunction::inline_number_on_code(num_kind)),
             Token::RawVariable(RawVariableFunction::inline_number_off_code(num_kind)),
             Token::AttrOff(Attribute::Superscript),
+            Token::RawVariable(RawVariableFunction::note_ref_style_off()),
             Token::RawVariable(RawVariableFunction::note_off_code(kind)),
         ];
         self.insert_tokens(&seq);
@@ -2348,11 +2451,12 @@ impl Document {
         )));
     }
 
-    /// Insert Footnote Options (`0xD4 0x60`) at the cursor.
+    /// Insert Footnote Options (`0xD1 0x0E` / `0x07` / `0x0B`) at the cursor.
     pub fn set_footnote_options(&mut self, opts: crate::codes::FootnoteOptions) {
-        self.insert_token(Token::RawVariable(
-            RawVariableFunction::footnote_options_code(opts),
-        ));
+        let line = self.ensure_wpd_prefix_mut().add_default_table_border_packet();
+        self.insert_tokens(
+            &RawVariableFunction::footnote_options_codes(opts, line).map(Token::RawVariable),
+        );
     }
 
     /// Enumerate all Footnotes/Endnotes in document order as `(token_idx, kind, subdoc_pid, plain_text)`.
@@ -2719,65 +2823,135 @@ impl Document {
         true
     }
 
-    /// Insert an Outline Definition (`0xDC 0x50` referencing a `0x31` Outline Style packet).
+    /// Start a new outline at the cursor: definition (`0xD3 0x0E`, `0x31` packet) and number reset.
     pub fn insert_outline_define(
         &mut self,
         preset: crate::outline::OutlinePreset,
         style_name: Option<&str>,
     ) -> u16 {
         let name = style_name.unwrap_or_else(|| preset.display_name());
-        let pid = self
-            .ensure_wpd_prefix_mut()
-            .add_outline_style_packet(&crate::wpd::OutlineStylePacket {
-                name: name.to_string(),
-                preset,
-            });
-        self.insert_token(Token::RawVariable(RawVariableFunction::outline_define_code(
-            pid, preset,
-        )));
+        let style = crate::outline::OutlineStylePacket::from_preset(preset, name);
+        let pid = self.ensure_wpd_prefix_mut().add_outline_style_packet(&style);
+        self.insert_tokens(
+            &RawVariableFunction::outline_start_codes(pid, &style).map(Token::RawVariable),
+        );
         pid
     }
 
-    /// Insert an Outline or Bullet item marker (`0xDC 0x51 .. cached .. 0xDC 0x52 [Tab]`).
-    pub fn insert_outline_item(&mut self, level: u8, is_bullet: bool, cached_marker: &str) {
-        let lvl = level.clamp(1, 8);
-        let mut seq = Vec::with_capacity(cached_marker.len() + 3);
-        seq.push(Token::RawVariable(RawVariableFunction::outline_item_on_code(
-            lvl, is_bullet,
-        )));
-        for ch in cached_marker.chars() {
-            seq.push(Token::Char(ch));
+    /// Outline definition and running paragraph numbers in force before token `pos`.
+    fn outline_state_at(&self, pos: usize) -> crate::outline::OutlineState {
+        let mut state = crate::outline::OutlineState::default();
+        for tok in self.tokens.iter_range(0..pos) {
+            if let Token::RawVariable(rv) = tok {
+                state.apply(rv);
+            }
         }
-        seq.push(Token::RawVariable(RawVariableFunction::outline_item_off_code()));
+        state
+    }
+
+    /// Tokens of a `level` item placed at `pos`, or `None` when no outline is defined there.
+    fn outline_item_at(&self, pos: usize, level: u8) -> Option<Vec<Token>> {
+        let mut state = self.outline_state_at(pos);
+        let style = self.wpd_prefix.as_ref()?.outline_style_by_pid(state.pid?)?;
+        crate::outline::advance_outline_counts(&mut state.counts, level);
+        Some(crate::outline::outline_item_tokens(&state, &style, level))
+    }
+
+    /// Insert an Outline item (`0xD4 0x32` .. number .. `0xD4 0x33` `[Tab]`) or a bullet.
+    ///
+    /// The number is computed from the outline in force at the cursor; without one, WP 8.1's
+    /// default Paragraph outline is defined first. `_marker` is accepted for older callers.
+    pub fn insert_outline_item(&mut self, level: u8, is_bullet: bool, _marker: &str) {
+        let level = level.clamp(1, 8);
+        if is_bullet {
+            return self.insert_bullet_item(level);
+        }
+        self.leave_expansion();
+        let pos = self.cursor.max(self.min_cursor());
+        let mut seq = match self.outline_item_at(pos, level) {
+            Some(seq) => seq,
+            None => {
+                self.insert_outline_define(crate::outline::OutlinePreset::Paragraph, None);
+                self.outline_item_at(self.cursor, level).unwrap_or_default()
+            }
+        };
         seq.push(Token::Tab);
         self.insert_tokens(&seq);
     }
 
-    /// Insert a Bullet item marker at `level` (`1..=8`).
+    /// Insert a bullet at `level` (`1..=8`) as an expanded "Bullet N" paragraph style.
     pub fn insert_bullet_item(&mut self, level: u8) {
-        let ch = crate::outline::OutlinePreset::bullet_for_level(level);
-        self.insert_outline_item(level, true, &ch.to_string());
+        let style = self.ensure_wpd_prefix_mut().ensure_bullet_style(level);
+        self.insert_tokens(&RawVariableFunction::bullet_tokens(&style));
     }
 
     fn shift_outline_level_at_cursor(&mut self, delta: i8) -> bool {
         let (line_start, line_end) = self.line_bounds(self.cursor);
         let scan_end = (line_end + 1).min(self.tokens.len());
+        let shifted = |level: u8| (level as i8 + delta).clamp(1, 8) as u8;
+        let mut found = None;
         for idx in line_start..scan_end {
-            if let Some(Token::RawVariable(rv)) = self.tokens.get(idx) {
-                if let Some((lvl, is_bullet)) = rv.outline_item_on() {
-                    let next_lvl = (lvl as i8 + delta).clamp(1, 8) as u8;
-                    if next_lvl == lvl {
-                        return false;
-                    }
-                    let new_tok = Token::RawVariable(RawVariableFunction::outline_item_on_code(
-                        next_lvl, is_bullet,
-                    ));
-                    self.splice_tokens_raw(idx, idx + 1, vec![new_tok]);
-                    return true;
+            let Some(Token::RawVariable(rv)) = self.tokens.get(idx) else {
+                continue;
+            };
+            if let Some(level) = rv.outline_item_on() {
+                found = Some((idx, level, None));
+                break;
+            }
+            if let Some((StyleMarkerKind::ParaBeginOn1, Some(pid))) = rv.style_marker() {
+                let name = self.style_name_by_pid(pid);
+                let bullet = |l: &u8| name.as_deref() == Some(&*crate::wpd::bullet_style_name(*l));
+                if let Some(level) = (1..=8).find(bullet) {
+                    found = Some((idx, level, Some(pid)));
+                    break;
                 }
             }
         }
-        false
+        let Some((start, level, bullet_pid)) = found else {
+            return false;
+        };
+        let next = shifted(level);
+        if next == level {
+            return false;
+        }
+        let is_end = |t: &Token| match t {
+            Token::RawVariable(v) if bullet_pid.is_some() => {
+                matches!(v.style_marker(), Some((StyleMarkerKind::ParaBeginOff2, _)))
+            }
+            Token::RawVariable(v) => v.is_outline_item_off(),
+            _ => false,
+        };
+        let Some(len) = self.tokens.iter_range(start..scan_end).position(is_end) else {
+            return false;
+        };
+        let end = start + len + 1;
+        let new = match bullet_pid {
+            Some(old_pid) => {
+                let style = self.ensure_wpd_prefix_mut().ensure_bullet_style(next);
+                // Keep an optional end-of-paragraph style code on the same style.
+                for i in end..scan_end {
+                    let ends_old = matches!(self.tokens.get(i), Some(Token::RawVariable(v))
+                        if v.style_marker() == Some((StyleMarkerKind::ParaEndOn, Some(old_pid))));
+                    if ends_old {
+                        let code = RawVariableFunction::style_para_end_on(style.pid, style.hash);
+                        self.splice_tokens_raw(i, i + 1, vec![Token::RawVariable(code)]);
+                    }
+                }
+                RawVariableFunction::bullet_tokens(&style)
+            }
+            None => match self.outline_item_at(start, next) {
+                Some(new) => new,
+                None => return false,
+            },
+        };
+        let new_end = start + new.len();
+        self.splice_tokens_raw(start, end, new);
+        if self.cursor >= end {
+            self.cursor = self.cursor - end + new_end;
+        } else if self.cursor > start {
+            self.cursor = new_end;
+        }
+        true
     }
 
     /// Promote the Outline/Bullet item on the current line (decrement level toward 1).
@@ -2790,39 +2964,74 @@ impl Document {
         self.shift_outline_level_at_cursor(1)
     }
 
-    /// Define a named multi-level Counter (`0x11` packet + `0xDC 0x53` token).
+    /// Define a named multi-level Counter (`0x11` packet) and set its initial values (`0xD8 0x00`).
     pub fn define_counter(&mut self, def: &crate::wpd::CounterPacketDef) -> u16 {
         let pid = self.ensure_wpd_prefix_mut().add_counter_packet(def);
-        self.insert_token(Token::RawVariable(RawVariableFunction::counter_define_code(
-            pid, def.levels,
-        )));
+        let set = crate::codes::CounterCode::set(def.levels, &def.initial_values);
+        self.insert_token(Token::RawVariable(RawVariableFunction::counter_code(pid, &set)));
         pid
     }
 
-    /// Insert a Counter Action (`0xDC 0x54`), wrapping a cached `'0'` between Begin/End for
-    /// displaying actions.
+    /// Insert Counter codes (`0xD8`/`0xDB`/`0xDC`/`0xDA` `0x00`), with the current number as
+    /// cached text for displaying actions. An unknown counter is defined first.
     pub fn insert_counter_op(
         &mut self,
         name: &str,
         level: u8,
         action: crate::outline::CounterAction,
     ) {
-        let code = Token::RawVariable(RawVariableFunction::counter_action_code(
-            name, level, action,
-        ));
-        if matches!(
-            action,
-            crate::outline::CounterAction::Display
-                | crate::outline::CounterAction::IncreaseAndDisplay
-        ) {
-            self.insert_tokens(&[
-                code,
-                Token::Char('0'),
-                Token::RawVariable(RawVariableFunction::counter_display_off_code()),
-            ]);
-        } else {
-            self.insert_token(code);
+        use crate::codes::CounterCode;
+        use crate::outline::CounterAction;
+        let level = level.clamp(1, 5);
+        let known = self.wpd_prefix.as_ref().and_then(|p| p.counter_by_name(name));
+        let (pid, def) = match known {
+            Some((pid, def)) if level <= def.levels => (pid, def),
+            _ => {
+                let mut def = known.map(|k| k.1).unwrap_or_else(|| crate::wpd::CounterPacketDef {
+                    name: crate::outline::counter_name(name),
+                    levels: level,
+                    methods: Default::default(),
+                    initial_values: [1; 5],
+                });
+                def.levels = def.levels.max(level);
+                self.snapshot_prefix_replace_if_capturing();
+                let pid = self.ensure_wpd_prefix_mut().add_counter_packet(&def);
+                self.note_prefix_mutated();
+                (pid, def)
+            }
+        };
+        let mut state = crate::outline::CounterState::new();
+        state.define(&def.name, def.levels, def.methods, def.initial_values);
+        self.leave_expansion();
+        let pos = self.cursor.max(self.min_cursor());
+        for tok in self.tokens.iter_range(0..pos) {
+            if let Token::RawVariable(rv) = tok {
+                if let Some((_, op)) = rv.counter_op().filter(|(p, _)| *p == pid) {
+                    state.apply(&def, &op);
+                }
+            }
         }
+        let op = match action {
+            CounterAction::Set { value } => {
+                state.set(&def.name, level, value);
+                Some(CounterCode::set(def.levels, &state.entries[&def.name].values))
+            }
+            CounterAction::Increase | CounterAction::IncreaseAndDisplay => {
+                Some(CounterCode::Increase(level))
+            }
+            CounterAction::Decrease => Some(CounterCode::Decrease(level)),
+            CounterAction::Display => None,
+        };
+        let mut seq = Vec::new();
+        if let Some(op) = op {
+            state.apply(&def, &op);
+            seq.push(Token::RawVariable(RawVariableFunction::counter_code(pid, &op)));
+        }
+        if matches!(action, CounterAction::Display | CounterAction::IncreaseAndDisplay) {
+            let text = state.display(&def.name, level);
+            seq.extend(RawVariableFunction::counter_display_tokens(pid, level, &text));
+        }
+        self.insert_tokens(&seq);
     }
 
     /// Wrap `[start, end)` in Table of Contents mark tokens (`0xDB 0x50..0x51`).

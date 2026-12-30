@@ -254,7 +254,7 @@ fn resolve_xref_value(kind: &CrossRefKind, target: &str, index: &LayoutIndexData
         CrossRefKind::EndnoteNumber => val.endnote_number.to_string(),
         CrossRefKind::Counter(name) => val
             .counter_values
-            .get(name)
+            .get(&crate::outline::counter_name(name))
             .cloned()
             .unwrap_or_else(|| "?".to_string()),
     };

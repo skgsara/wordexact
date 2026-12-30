@@ -2386,6 +2386,9 @@ impl PageRenderer {
                         || v.is_endnote_placement_off()
                         || v.is_outline_item_off()
                         || v.is_counter_display_off()
+                        || v.is_para_number_display_off()
+                        // WP 8.1 shows a note reference as one code.
+                        || matches!(v.open_style_system_number(), Some(0x10 | 0x11))
                         || v.is_mark_toc_end()
                         || v.is_cross_ref_end()
                         || matches!(

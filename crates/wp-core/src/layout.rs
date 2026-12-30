@@ -1017,10 +1017,26 @@ struct LayoutState {
     footnote_options: crate::codes::FootnoteOptions,
     pending_endnotes: Vec<(u32, u16)>,
     active_hyperlink: Option<crate::codes::HyperlinkDef>,
-    active_outline_preset: crate::outline::OutlinePreset,
-    outline_counts: [u32; 8],
+    outline: crate::outline::OutlineState,
     counters: crate::outline::CounterState,
     last_outline_marker: String,
+}
+
+impl LayoutState {
+    /// Apply a Counter code and return the text a display code shows.
+    fn apply_counter(
+        &mut self,
+        doc: &Document,
+        pid: u16,
+        op: &crate::codes::CounterCode,
+    ) -> Option<String> {
+        let def = doc.wpd_prefix()?.counter_by_pid(pid)?;
+        self.counters.apply(&def, op);
+        match op {
+            crate::codes::CounterCode::Display(level) => Some(self.counters.display(&def.name, *level)),
+            _ => None,
+        }
+    }
 }
 
 fn hf_slot(kind: HeaderFooterKind) -> usize {
@@ -1123,8 +1139,7 @@ impl LayoutState {
             footnote_options: crate::codes::FootnoteOptions::default(),
             pending_endnotes: Vec::new(),
             active_hyperlink: None,
-            active_outline_preset: crate::outline::OutlinePreset::Outline,
-            outline_counts: [0u32; 8],
+            outline: crate::outline::OutlineState::default(),
             counters: crate::outline::CounterState::new(),
             last_outline_marker: String::new(),
         }
@@ -1402,23 +1417,16 @@ impl LayoutState {
                     }
                     handled = true;
                 }
-                if let Some(opts) = raw.footnote_options() {
-                    self.footnote_options = opts;
+                if let Some(opt) = raw.footnote_option() {
+                    self.footnote_options.apply(opt);
                     handled = true;
                 }
-                if let Some((preset, pid_opt)) = raw.outline_define() {
-                    self.active_outline_preset = pid_opt
-                        .and_then(|pid| doc.wpd_prefix().and_then(|p| p.outline_style_by_pid(pid)))
-                        .map(|s| s.preset)
-                        .unwrap_or(preset);
-                    self.outline_counts = [0u32; 8];
+                if raw.outline_define().is_some() || raw.para_number_set().is_some() {
+                    self.outline.apply(raw);
                     handled = true;
                 }
-                if let Some((pid, _levels)) = raw.counter_define() {
-                    if let Some(def) = doc.wpd_prefix().and_then(|p| p.counter_by_pid(pid)) {
-                        self.counters
-                            .define(&def.name, def.levels, def.methods, def.initial_values);
-                    }
+                if let Some((pid, op @ crate::codes::CounterCode::Set(..))) = raw.counter_op() {
+                    self.apply_counter(doc, pid, &op);
                     handled = true;
                 }
                 handled
@@ -2466,8 +2474,7 @@ fn layout_subdocument_lines(
         footnote_options: page_state.footnote_options,
         pending_endnotes: Vec::new(),
         active_hyperlink: None,
-        active_outline_preset: crate::outline::OutlinePreset::Outline,
-        outline_counts: [0u32; 8],
+        outline: crate::outline::OutlineState::default(),
         counters: crate::outline::CounterState::new(),
         last_outline_marker: String::new(),
     };
@@ -2873,8 +2880,7 @@ fn build_page_number_line(
         footnote_options: crate::codes::FootnoteOptions::default(),
         pending_endnotes: Vec::new(),
         active_hyperlink: None,
-        active_outline_preset: crate::outline::OutlinePreset::Outline,
-        outline_counts: [0u32; 8],
+        outline: crate::outline::OutlineState::default(),
         counters: crate::outline::CounterState::new(),
         last_outline_marker: String::new(),
     };
@@ -4785,7 +4791,8 @@ fn layout_single_page(
                         || rv.bookmark_pid().is_some()
                         || rv.hyperlink_begin().is_some()
                         || rv.outline_item_on().is_some()
-                        || rv.counter_action().is_some()
+                        || rv.para_number_display_on().is_some()
+                        || rv.counter_op().is_some_and(|(_, op)| !matches!(op, crate::codes::CounterCode::Set(..)))
                         || rv.inline_number_on().is_some()
                         || rv.graphics_box_full().is_some()
                         || rv.table_pro_meta().is_some()
@@ -4867,7 +4874,7 @@ fn layout_single_page(
         let mut bookmark_log: Vec<(usize, String, i32)> = Vec::new();
         let mut current_note_ref: Option<(crate::codes::NoteKind, u32)> = None;
         let mut skip_inline_number: Option<InlineNumberKind> = None;
-        let mut skip_outline_off = false;
+        let mut skip_para_number = false;
         let mut skip_counter_off = false;
         let mut skip_endnote_place_off = false;
 
@@ -5045,14 +5052,14 @@ fn layout_single_page(
             let is_hard_brk = tok.is_line_break();
             if is_hard_brk {
                 skip_inline_number = None;
-                skip_outline_off = false;
+                skip_para_number = false;
                 skip_counter_off = false;
                 skip_endnote_place_off = false;
             }
             if let Token::RawVariable(rv) = tok {
-                if skip_outline_off {
-                    if rv.is_outline_item_off() {
-                        skip_outline_off = false;
+                if skip_para_number {
+                    if rv.is_para_number_display_off() {
+                        skip_para_number = false;
                     }
                     idx += 1;
                     continue;
@@ -5081,7 +5088,7 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-            } else if skip_outline_off || skip_counter_off || skip_endnote_place_off || skip_inline_number.is_some() {
+            } else if skip_para_number || skip_counter_off || skip_endnote_place_off || skip_inline_number.is_some() {
                 idx += 1;
                 continue;
             }
@@ -5324,60 +5331,22 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if let Some((lvl, is_bullet)) = rv.outline_item_on() {
-                    let marker = if is_bullet {
-                        crate::outline::OutlinePreset::bullet_for_level(lvl).to_string()
-                    } else {
-                        crate::outline::advance_outline_counts(&mut state.outline_counts, lvl);
-                        crate::outline::format_outline_marker(
-                            state.active_outline_preset,
-                            lvl,
-                            &state.outline_counts,
-                        )
-                    };
-                    state.last_outline_marker = marker.clone();
-                    for ch in marker.chars() {
-                        let mut it = make_char_pending_item(
-                            idx,
-                            ch,
-                            &state,
-                            metrics,
-                            options,
-                            last_char.as_ref(),
-                        );
-                        it.hyperlink_slot = active_hyperlink_slot;
-                        if let Some((c, ref st, _)) = it.glyph {
-                            last_char = Some((c, st.clone()));
-                        }
-                        cur_sub_wpu += it.sub_wpu_width;
-                        current.push(it);
-                    }
-                    skip_outline_off = true;
+                if rv.outline_item_on().is_some() {
+                    state.outline.apply(rv);
+                    state.last_outline_marker =
+                        state.outline.marker_text(tokens.iter_range(idx + 1..tokens.len()));
                     idx += 1;
                     continue;
                 }
-                if let Some((name, lvl, action)) = rv.counter_action() {
-                    let emit = match action {
-                        crate::outline::CounterAction::Set { value } => {
-                            state.counters.set(&name, lvl, value);
-                            None
-                        }
-                        crate::outline::CounterAction::Increase => {
-                            state.counters.increment(&name, lvl);
-                            None
-                        }
-                        crate::outline::CounterAction::Decrease => {
-                            state.counters.decrement(&name, lvl);
-                            None
-                        }
-                        crate::outline::CounterAction::Display => {
-                            Some(state.counters.display(&name, lvl))
-                        }
-                        crate::outline::CounterAction::IncreaseAndDisplay => {
-                            Some(state.counters.increment_and_display(&name, lvl))
-                        }
-                    };
-                    if let Some(txt) = emit {
+                let para_number = rv.para_number_display_on().map(|l| state.outline.format_level(l));
+                let counter = rv.counter_op();
+                if para_number.is_some() || counter.is_some() {
+                    skip_para_number = para_number.is_some();
+                    let shown = para_number.or_else(|| {
+                        let (pid, op) = counter.as_ref()?;
+                        state.apply_counter(doc, *pid, op)
+                    });
+                    if let Some(txt) = shown {
                         for ch in txt.chars() {
                             let mut it = make_char_pending_item(
                                 idx,
@@ -5394,7 +5363,7 @@ fn layout_single_page(
                             cur_sub_wpu += it.sub_wpu_width;
                             current.push(it);
                         }
-                        skip_counter_off = true;
+                        skip_counter_off = !skip_para_number;
                     }
                     idx += 1;
                     continue;
@@ -7196,8 +7165,7 @@ pub fn collect_layout_index(
     let mut data = LayoutIndexData::default();
     let mut footnote_seq = 0u32;
     let mut endnote_seq = 0u32;
-    let mut active_outline_preset = crate::outline::OutlinePreset::Outline;
-    let mut outline_counts = [0u32; 8];
+    let mut outline = crate::outline::OutlineState::default();
     let mut last_outline_marker = String::new();
     let mut counters = crate::outline::CounterState::new();
     let mut active_toc: Option<(u8, String, (u32, PageNumberMethod))> = None;
@@ -7226,37 +7194,14 @@ pub fn collect_layout_index(
                     crate::codes::NoteKind::Footnote => footnote_seq = footnote_seq.saturating_add(1),
                     crate::codes::NoteKind::Endnote => endnote_seq = endnote_seq.saturating_add(1),
                 }
-            } else if let Some((preset, pid_opt)) = rv.outline_define() {
-                active_outline_preset = pid_opt
-                    .and_then(|pid| doc.wpd_prefix().and_then(|p| p.outline_style_by_pid(pid)))
-                    .map(|s| s.preset)
-                    .unwrap_or(preset);
-                outline_counts = [0u32; 8];
-            } else if let Some((lvl, is_bullet)) = rv.outline_item_on() {
-                if is_bullet {
+            } else if outline.apply(rv) {
+                if rv.outline_item_on().is_some() {
                     last_outline_marker =
-                        crate::outline::OutlinePreset::bullet_for_level(lvl).to_string();
-                } else {
-                    crate::outline::advance_outline_counts(&mut outline_counts, lvl);
-                    last_outline_marker = crate::outline::format_outline_marker(
-                        active_outline_preset,
-                        lvl,
-                        &outline_counts,
-                    );
+                        outline.marker_text(tokens.iter_range(idx + 1..tokens.len()));
                 }
-            } else if let Some((pid, _)) = rv.counter_define() {
+            } else if let Some((pid, op)) = rv.counter_op() {
                 if let Some(def) = doc.wpd_prefix().and_then(|p| p.counter_by_pid(pid)) {
-                    counters.define(&def.name, def.levels, def.methods, def.initial_values);
-                }
-            } else if let Some((name, lvl, action)) = rv.counter_action() {
-                match action {
-                    crate::outline::CounterAction::Set { value } => counters.set(&name, lvl, value),
-                    crate::outline::CounterAction::Increase
-                    | crate::outline::CounterAction::IncreaseAndDisplay => {
-                        counters.increment(&name, lvl)
-                    }
-                    crate::outline::CounterAction::Decrease => counters.decrement(&name, lvl),
-                    crate::outline::CounterAction::Display => {}
+                    counters.apply(&def, &op);
                 }
             } else if let Some(lvl) = rv.mark_toc_begin() {
                 active_toc = Some((lvl, String::new(), page_for_tok[idx]));
@@ -7468,7 +7413,7 @@ impl IncrementalLayoutCache {
                         if rv.note_on().is_some()
                             || rv.endnote_placement().is_some()
                             || rv.note_set_number().is_some()
-                            || rv.footnote_options().is_some()
+                            || rv.footnote_option().is_some()
                 )
             });
 

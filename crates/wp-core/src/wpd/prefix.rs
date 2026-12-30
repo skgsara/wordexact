@@ -5,7 +5,8 @@ use super::header::{
     WPD_HEADER_LEN,
 };
 use super::WpdError;
-use crate::codes::{RawVariableFunction, Token};
+use crate::codes::{NoteKind, RawVariableFunction, Token};
+pub use crate::outline::OutlineStylePacket;
 use serde::{Deserialize, Serialize};
 
 /// OLE Compound Document magic bytes (`D0 CF 11 E0`).
@@ -92,6 +93,11 @@ pub fn compute_style_hash(name: &str) -> u16 {
     } else {
         out
     }
+}
+
+/// Name of the paragraph style that carries bullets of 1-based `level`.
+pub fn bullet_style_name(level: u8) -> String {
+    format!("Bullet {}", level.clamp(1, 8))
 }
 
 /// Map WP 6/7/8 built-in style system IDs (`0x30` bytes 32..36 when `name_end_off == 0x24`).
@@ -1330,115 +1336,127 @@ impl PrefixPacket {
         vec![0x01, 0x00, p0, p1, 0x00]
     }
 
-    /// Decode a clean-room or WP 6/7/8 Counters Data (`0x11`) packet.
+    /// Decode a WP 6/7/8 Counters Data (`0x11`) packet. Counters start at 1 at every level.
     pub fn parse_counter_data(&self) -> Option<CounterPacketDef> {
-        if self.packet_type != PACKET_COUNTERS_DATA {
+        if self.packet_type != PACKET_COUNTERS_DATA || self.data.len() < 38 {
             return None;
         }
-        // Clean-room tagged layout (`WEC1` magic at 0..4) for unambiguous round-trip.
-        if self.data.len() >= 32 && &self.data[0..4] == b"WEC1" {
-            let levels = self.data[4].clamp(1, 5);
-            let mut methods = [crate::codes::PageNumberMethod::Arabic; 5];
-            let mut initial_values = [0u32; 5];
-            for i in 0..5 {
-                methods[i] = crate::codes::PageNumberMethod::from_wpd_code(self.data[5 + i])
-                    .unwrap_or(crate::codes::PageNumberMethod::Arabic);
-                let off = 10 + i * 4;
-                initial_values[i] = u32::from_le_bytes([
-                    self.data[off],
-                    self.data[off + 1],
-                    self.data[off + 2],
-                    self.data[off + 3],
-                ]);
-            }
-            let name = decode_utf16le_nul_terminated(&self.data[30..]);
-            return Some(CounterPacketDef {
-                name,
-                levels,
-                methods,
-                initial_values,
-            });
+        // Units 0x81..=0x85 stand for WP's own caption counters.
+        let name = match self.data[..2] {
+            [n @ 0x81..=0x85, 0] => format!("System Counter {}", n - 0x80),
+            _ => decode_utf16le_nul_terminated(&self.data[..32]),
+        };
+        let mut methods = [crate::codes::PageNumberMethod::Arabic; 5];
+        for (m, &code) in methods.iter_mut().zip(&self.data[33..38]) {
+            *m = crate::codes::PageNumberMethod::from_wpd_code(code).unwrap_or(*m);
         }
-        if self.data.len() < 42 {
-            return None;
-        }
-        let levels = self.data[32].clamp(1, 5);
-        let name = decode_utf16le_nul_terminated(&self.data[42..]);
         Some(CounterPacketDef {
             name: if name.is_empty() {
                 format!("Counter{}", self.id)
             } else {
                 name
             },
-            levels,
-            methods: [crate::codes::PageNumberMethod::Arabic; 5],
-            initial_values: [0u32; 5],
+            levels: self.data[32].clamp(1, 5),
+            methods,
+            initial_values: [1; 5],
         })
     }
 
-    /// Encode a Counters Data (`0x11`) packet payload.
+    /// Encode a Counters Data (`0x11`) packet payload in WP 8.1's fixed 198-byte layout.
+    /// Initial values are not part of it: they are a `[Count Set]` code in the text.
     pub fn make_counter_data(def: &CounterPacketDef) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64);
-        out.extend_from_slice(b"WEC1");
-        out.push(def.levels.clamp(1, 5));
-        for m in &def.methods {
-            out.push(m.to_wpd_code());
+        fn put_name(slot: &mut [u8], name: &str) {
+            for (dst, u) in slot.as_chunks_mut::<2>().0.iter_mut().zip(name.encode_utf16()) {
+                *dst = u.to_le_bytes();
+            }
         }
-        for v in &def.initial_values {
-            out.extend_from_slice(&v.to_le_bytes());
+        let mut out = vec![0u8; 198];
+        put_name(&mut out[..32], &crate::outline::counter_name(&def.name));
+        out[32] = def.levels.clamp(1, 5);
+        for (dst, m) in out[33..38].iter_mut().zip(&def.methods) {
+            *dst = m.to_wpd_code();
         }
-        for u in def.name.encode_utf16() {
-            out.extend_from_slice(&u.to_le_bytes());
+        for level in 0..5 {
+            put_name(&mut out[42 + level * 32..], &format!("Level {}", level + 1));
         }
-        out.extend_from_slice(&[0x00, 0x00]);
         out
     }
 
-    /// Decode an Outline Style (`0x31`) packet.
+    /// Decode a WP 6/7/8 Outline Style (`0x31`) packet.
     pub fn parse_outline_style(&self) -> Option<OutlineStylePacket> {
-        if self.packet_type != PACKET_OUTLINE_STYLE || self.data.len() < 8 {
+        if self.packet_type != PACKET_OUTLINE_STYLE {
             return None;
         }
-        if &self.data[0..4] == b"WEO1" {
-            let preset = crate::outline::OutlinePreset::from_u8(self.data[4])?;
-            let name = decode_utf16le_nul_terminated(&self.data[6..]);
-            return Some(OutlineStylePacket {
-                name: if name.is_empty() {
-                    preset.display_name().to_string()
-                } else {
-                    name
-                },
-                preset,
-            });
+        let d = &self.data;
+        let word = |off: usize| Some(u16::from_le_bytes([*d.get(off)?, *d.get(off + 1)?]));
+        if word(0)? != 8 {
+            return None;
         }
-        // Best-effort extraction from native WP 6/7/8 0x31 packets.
-        let name = if self.data.len() > 48 {
-            decode_utf16le_nul_terminated(&self.data[46..])
-        } else {
-            String::new()
+        let name_end = usize::from(word(29)?);
+        let name = match d.get(47..name_end)? {
+            [id @ 0xAD..=0xB3, 0, 0, 0] => [
+                "Paragraph",
+                "Outline",
+                "Legal",
+                "Bullets",
+                "Headings",
+                "Legal 2",
+                "Numbers",
+            ][usize::from(id - 0xAD)]
+            .to_string(),
+            raw => decode_utf16le_nul_terminated(raw),
         };
-        let preset = crate::outline::OutlinePreset::from_name(&name)
-            .unwrap_or(crate::outline::OutlinePreset::Outline);
+        let mut templates: [String; 8] = Default::default();
+        for (i, t) in templates.iter_mut().enumerate() {
+            let mut off = usize::from(word(31 + i * 2)?);
+            while let Some(u) = word(off).filter(|&u| u != 0) {
+                let [lo, set] = u.to_le_bytes();
+                t.push(if set == 0 {
+                    char::from(lo)
+                } else {
+                    crate::wp_charsets::wp_extended_char_to_unicode(set, lo).unwrap_or('?')
+                });
+                off += 2;
+            }
+        }
         Some(OutlineStylePacket {
-            name: if name.is_empty() {
-                preset.display_name().to_string()
-            } else {
-                name
-            },
-            preset,
+            name,
+            hash: word(19)?,
+            methods: d.get(21..29)?.try_into().ok()?,
+            templates,
         })
     }
 
-    /// Encode an Outline Style (`0x31`) packet payload.
+    /// Encode an Outline Style (`0x31`) packet payload in WP 8.1's layout.
     pub fn make_outline_style(def: &OutlineStylePacket) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32);
-        out.extend_from_slice(b"WEO1");
-        out.push(def.preset.to_u8());
-        out.push(0x00);
-        for u in def.name.encode_utf16() {
+        let mut out = vec![0x08, 0x00];
+        out.extend_from_slice(&[0; 16]); // no per-level paragraph styles
+        out.push(crate::codes::OUTLINE_FLAGS_PLAIN_NUMBERS);
+        out.extend_from_slice(&def.hash.to_le_bytes());
+        out.extend_from_slice(&def.methods);
+        out.resize(47, 0);
+        for u in def.name.encode_utf16().take(63) {
             out.extend_from_slice(&u.to_le_bytes());
         }
-        out.extend_from_slice(&[0x00, 0x00]);
+        out.extend_from_slice(&[0, 0]);
+        let name_end = (out.len() as u16).to_le_bytes();
+        out[29..31].copy_from_slice(&name_end);
+        out.extend_from_slice(&[0, 0]);
+        for (i, t) in def.templates.iter().enumerate() {
+            let off = (out.len() as u16).to_le_bytes();
+            out[31 + i * 2..33 + i * 2].copy_from_slice(&off);
+            for c in t.chars() {
+                let unit = if c.is_ascii() {
+                    [c as u8, 0]
+                } else {
+                    let (set, n) =
+                        crate::wp_charsets::unicode_to_wp_extended_char(c).unwrap_or((0, b'?'));
+                    [n, set]
+                };
+                out.extend_from_slice(&unit);
+            }
+            out.extend_from_slice(&[0, 0]);
+        }
         out
     }
 }
@@ -1459,13 +1477,6 @@ pub struct CounterPacketDef {
     pub levels: u8,
     pub methods: [crate::codes::PageNumberMethod; 5],
     pub initial_values: [u32; 5],
-}
-
-/// Decoded Outline Style (`0x31`) packet definition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutlineStylePacket {
-    pub name: String,
-    pub preset: crate::outline::OutlinePreset,
 }
 
 impl WpdPrefix {
@@ -1502,15 +1513,24 @@ impl WpdPrefix {
     /// Append or update a Counters Data (`0x11`) packet and return its PID.
     pub fn add_counter_packet(&mut self, def: &CounterPacketDef) -> u16 {
         let payload = PrefixPacket::make_counter_data(def);
+        let name = crate::outline::counter_name(&def.name);
         if let Some(pkt) = self.packets.iter_mut().find(|p| {
-            p.packet_type == PACKET_COUNTERS_DATA
-                && p.parse_counter_data()
-                    .is_some_and(|c| c.name.eq_ignore_ascii_case(&def.name))
+            p.parse_counter_data()
+                .is_some_and(|c| c.name.eq_ignore_ascii_case(&name))
         }) {
             pkt.data = payload;
             return pkt.id;
         }
         self.append_packet(0x08, PACKET_COUNTERS_DATA, 1, payload)
+    }
+
+    /// Find a counter definition by name.
+    pub fn counter_by_name(&self, name: &str) -> Option<(u16, CounterPacketDef)> {
+        let name = crate::outline::counter_name(name);
+        self.packets
+            .iter()
+            .filter_map(|p| Some((p.id, p.parse_counter_data()?)))
+            .find(|(_, c)| c.name.eq_ignore_ascii_case(&name))
     }
 
     /// Look up and decode a Counters Data (`0x11`) packet by PID.
@@ -1519,10 +1539,85 @@ impl WpdPrefix {
             .and_then(PrefixPacket::parse_counter_data)
     }
 
-    /// Append an Outline Style (`0x31`) packet and return its PID.
+    /// Append an Outline Style (`0x31`) packet, or reuse an identical one, and return its PID.
     pub fn add_outline_style_packet(&mut self, def: &OutlineStylePacket) -> u16 {
-        let payload = PrefixPacket::make_outline_style(def);
-        self.append_packet(0x08, PACKET_OUTLINE_STYLE, 1, payload)
+        self.ensure_packet(0x09, PACKET_OUTLINE_STYLE, PrefixPacket::make_outline_style(def))
+    }
+
+    /// Return the PID of the packet holding exactly `data`, appending it if absent.
+    fn ensure_packet(&mut self, flags: u8, packet_type: u8, data: Vec<u8>) -> u16 {
+        match self
+            .packets
+            .iter()
+            .find(|p| p.packet_type == packet_type && p.data == data)
+        {
+            Some(p) => p.id,
+            None => self.append_packet(flags, packet_type, 1, data),
+        }
+    }
+
+    /// Ensure the paragraph style used for bullets of 1-based `level` exists: the bullet
+    /// character followed by a left indent, both in the style's second On part as WP 8.1 does.
+    pub fn ensure_bullet_style(&mut self, level: u8) -> StyleDefinition {
+        let name = bullet_style_name(level);
+        if let Some(def) = self
+            .packets
+            .iter()
+            .filter_map(PrefixPacket::parse_style_data)
+            .find(|d| d.name == name && d.kind == StyleKind::Paragraph)
+        {
+            return def;
+        }
+        let on = [
+            Token::Char(crate::outline::OutlinePreset::bullet_for_level(level)),
+            Token::RawVariable(RawVariableFunction::hard_left_indent()),
+        ];
+        let (pid, hash) =
+            self.add_style_data_packet(&name, StyleKind::Paragraph, &[], &on, &[], &[]);
+        StyleDefinition {
+            pid,
+            name,
+            system_id: None,
+            kind: StyleKind::Paragraph,
+            hash,
+            on_part1: Vec::new(),
+            on_part2: on.to_vec(),
+            off_part1: Vec::new(),
+            off_part2: Vec::new(),
+        }
+    }
+
+    /// Ensure WP 8.1's system style for note reference numbers in the text exists.
+    pub fn ensure_note_ref_style(&mut self, kind: NoteKind) -> u16 {
+        let sys_id = 0x80 + u32::from(kind.ref_style_number());
+        if let Some(p) = self
+            .packets
+            .iter()
+            .find(|p| p.parse_style_data().is_some_and(|d| d.system_id == Some(sys_id)))
+        {
+            return p.id;
+        }
+        let on1 = super::stream::encode_document_area(&[Token::AttrOn(
+            crate::codes::Attribute::Superscript,
+        )]);
+        let on2 = super::stream::encode_document_area(&[
+            Token::RawVariable(RawVariableFunction::inline_number_on_code(kind.inline_number())),
+            Token::Char('1'),
+            Token::RawVariable(RawVariableFunction::inline_number_off_code(kind.inline_number())),
+            Token::AttrOff(crate::codes::Attribute::Superscript),
+        ]);
+        let mut data = vec![0x01, 0x00, 0x00, 0x00, 0x04, 0x00];
+        for v in [40, on1.len() as u32, on2.len() as u32, 0, 0] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(&[StyleKind::Open as u8, 0x13]);
+        data.extend_from_slice(&kind.ref_style_hash().to_le_bytes());
+        data.extend_from_slice(&[0x24, 0x00]);
+        data.extend_from_slice(&sys_id.to_le_bytes());
+        data.extend_from_slice(&sys_id.to_le_bytes());
+        data.extend_from_slice(&on1);
+        data.extend_from_slice(&on2);
+        self.append_packet(0x0B, PACKET_STYLE_DATA, 1, data)
     }
 
     /// Look up and decode an Outline Style (`0x31`) packet by PID.
