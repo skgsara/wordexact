@@ -10,6 +10,7 @@ use crate::wpd::{WpdError, WpdPrefix};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 const MAX_GENERATE_PASSES: usize = 4;
@@ -500,6 +501,46 @@ pub fn expand_master_document(
     Ok(report)
 }
 
+/// File contents for the expanded subdocument text `inner` of `doc`.
+///
+/// The master holds only the text and the packets it refers to. Everything else in the
+/// existing file at `dst` (Document Summary, initial style, printer, unknown packets, ...) is
+/// kept. An existing file that is not a readable subdocument is an error: something else took
+/// its place since it was expanded.
+fn subdocument_file_bytes(doc: &Document, inner: &[Token], dst: &Path) -> io::Result<Vec<u8>> {
+    let old = match fs::read(dst) {
+        Ok(bytes) => Some(Document::from_wpd_bytes(&bytes).map_err(io::Error::other)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let (prefix, tokens) = match old.as_ref().and_then(|o| Some((o, o.wpd_prefix()?))) {
+        Some((old, old_prefix)) => {
+            let min = old.min_cursor();
+            let old_body: Vec<Token> =
+                old.tokens().iter_range(min..old.tokens().len()).cloned().collect();
+            let mut prefix = old_prefix.clone();
+            prefix.remove_packets_of_tokens(&old_body);
+            let mut body = inner.to_vec();
+            if let Some(master) = doc.wpd_prefix() {
+                prefix.clone_and_remap_from(master, &mut body);
+            }
+            let mut tokens: Vec<Token> = old.tokens().iter_range(0..min).cloned().collect();
+            tokens.extend(body);
+            (prefix, tokens)
+        }
+        None => match doc.wpd_prefix() {
+            Some(p) => p.extract_subset_for_tokens(inner),
+            None => {
+                let (p, mut os) = WpdPrefix::minimal_wp81();
+                os.extend(inner.iter().cloned());
+                (p, os)
+            }
+        },
+    };
+    let encoded = crate::wpd::encode_document_area(&tokens);
+    Ok(prefix.serialize_with_doc_area(&encoded))
+}
+
 /// Condense expanded `[Subdoc Begin: path]..[Subdoc End: path]` blocks back into `[Subdoc: path]`,
 /// optionally extracting and saving each subdocument's subset prefix and tokens to disk.
 pub fn condense_master_document(
@@ -542,15 +583,6 @@ pub fn condense_master_document(
         }
         let inner = &body[i + 1..j.min(body.len())];
         if save_subdocs {
-            let (sub_prefix, sub_tokens) = if let Some(p) = doc.wpd_prefix() {
-                p.extract_subset_for_tokens(inner)
-            } else {
-                let (p, mut os) = WpdPrefix::minimal_wp81();
-                os.extend(inner.iter().cloned());
-                (p, os)
-            };
-            let encoded = crate::wpd::encode_document_area(&sub_tokens);
-            let bytes = sub_prefix.serialize_with_doc_area(&encoded);
             let dst = {
                 let p = Path::new(&path_str);
                 if p.is_absolute() {
@@ -564,7 +596,9 @@ pub fn condense_master_document(
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            if crate::atomic_file::atomic_write(&dst, &bytes).is_ok() {
+            let written = subdocument_file_bytes(doc, inner, &dst)
+                .and_then(|bytes| crate::atomic_file::atomic_write(&dst, &bytes));
+            if written.is_ok() {
                 report.saved_paths.push(path_str.clone());
             } else {
                 // The master holds the only copy of these edits: keep the text expanded.
@@ -592,6 +626,62 @@ pub fn condense_master_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn condense_keeps_what_the_master_does_not_hold() {
+        let dir = std::env::temp_dir().join(format!("wx_condense_keep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.wpd");
+        let mut child = Document::new();
+        child.insert_str("Chapter ");
+        child.insert_header_footer(
+            crate::codes::HeaderFooterKind::HeaderA,
+            crate::codes::HeaderFooterOccurrence::Every,
+            &[Token::Char('H')],
+        );
+        child.set_document_summary(&crate::wpd::DocumentSummary {
+            author: "Jane".to_string(),
+            ..Default::default()
+        });
+        // Something this program knows nothing about.
+        child.ensure_wpd_prefix_mut().append_packet(0, 0x7E, 1, vec![1, 2, 3]);
+        fs::write(&path, child.to_wpd_bytes()).unwrap();
+
+        let round = |edit: &str| {
+            let mut master = Document::new();
+            master.insert_subdoc_link("c.wpd");
+            expand_master_document(&mut master, &dir).unwrap();
+            if !edit.is_empty() {
+                assert_eq!(master.replace_all("Chapter", edit, Default::default()), 1);
+            }
+            let rep = condense_master_document(&mut master, &dir, true).unwrap();
+            assert_eq!(rep.saved_paths, ["c.wpd"]);
+            fs::read(&path).unwrap()
+        };
+        let first = round("");
+        let saved = Document::from_wpd_bytes(&first).unwrap();
+        assert_eq!(saved.reveal_codes_string(), child.reveal_codes_string());
+        let prefix = saved.wpd_prefix().unwrap();
+        assert_eq!(prefix.document_summary().unwrap().author, "Jane");
+        assert!(prefix.packets.iter().any(|p| p.packet_type == 0x7E && p.data == [1, 2, 3]));
+        // Doing it again must not pile up copies of the packets the text uses.
+        assert_eq!(round(""), first);
+        let edited = Document::from_wpd_bytes(&round("Edited")).unwrap();
+        assert!(edited.plain_text().starts_with("Edited"));
+        assert!(edited.wpd_prefix().unwrap().document_summary().is_some());
+
+        // Another kind of file took its place: leave it alone and keep the text expanded.
+        let mut master = Document::new();
+        master.insert_subdoc_link("c.wpd");
+        expand_master_document(&mut master, &dir).unwrap();
+        fs::write(&path, b"not a document").unwrap();
+        let rep = condense_master_document(&mut master, &dir, true).unwrap();
+        assert_eq!(rep.missing_paths, ["c.wpd"]);
+        assert_eq!(fs::read(&path).unwrap(), b"not a document");
+        assert!(master.plain_text().contains("Edited"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn condense_keeps_text_expanded_when_its_file_cannot_be_saved() {

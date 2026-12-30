@@ -36,7 +36,7 @@ pub use afm::{
     adobe_glyph_name_to_unicode, unicode_to_adobe_glyph_name, AfmError, AfmHeader, AfmMetrics,
     WP81_AUTO_LEADING_WPU,
 };
-pub use atomic_file::{atomic_write, atomic_write_private};
+pub use atomic_file::{atomic_write, atomic_write_private, backup_original};
 pub use chart::{
     ChartSeries, ChartSpec, ChartType, VectorScene, VectorShape, DEFAULT_CHART_PALETTE,
 };

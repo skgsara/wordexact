@@ -272,20 +272,24 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
+/// Also returns a warning to show once the window is open.
+fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), String> {
     let renderer = if opts.font_dirs.is_empty() {
         PageRenderer::new()
     } else {
         PageRenderer::with_font_dirs(&opts.font_dirs)
     };
-    let (doc, first_format) = match opts.file_paths.first() {
+    let mut first_file = None;
+    let doc = match opts.file_paths.first() {
         Some(path) => {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-            wp_core::import_document(&bytes, None, Some(path), None)
-                .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?
+            let (doc, format) = wp_core::import_document(&bytes, None, Some(path), None)
+                .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+            first_file = Some((path.clone(), format, wp_core::sha256_hex(&bytes)));
+            doc
         }
-        None => (seed_document(), wp_core::DocumentFormat::Wpd68),
+        None => seed_document(),
     };
     let config = RenderConfig {
         dpi: opts.dpi,
@@ -307,11 +311,22 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
         ..RenderConfig::default()
     };
     let mut state = AppState::with_renderer(doc, config, renderer);
-    if let Some(first_path) = opts.file_paths.first() {
-        state.set_opened_file(first_path.clone(), first_format);
+    if let Some((path, format, digest)) = first_file {
+        state.set_opened_file(path, format, digest);
     }
+    let mut warning = None;
     if let Some(prefs_path) = &opts.prefs_path {
         state.load_preferences_file(prefs_path)?;
+    } else if opts.dump_canvas.is_none() && opts.smoke_exit_ms.is_none() {
+        // Captures and smoke tests must not depend on who runs them.
+        warning = state.load_default_preferences(&AppState::default_prefs_path());
+        // Options on the command line win over the saved preferences.
+        if opts.two_page || opts.draft || opts.fit_page {
+            state.set_view_mode(config.view_mode);
+        }
+        if !opts.show_margin_guides && state.config().show_margin_guides {
+            state.toggle_margin_guides();
+        }
     }
     if opts.show_spell_as_you_go && !state.show_spell_as_you_go() {
         state.toggle_spell_as_you_go();
@@ -335,8 +350,9 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
     }
     if let Some(macro_path) = &opts.macro_path {
         state.play_macro_file(macro_path)?;
+        warning = warning.or(state.take_save_warning());
     }
-    Ok(state)
+    Ok((state, warning))
 }
 
 /// Show the result of an export or print, warning when some text lies off the paper.
@@ -949,11 +965,22 @@ impl ChromeHandles {
 }
 
 fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool {
-    let need = if force_save_as {
+    let mut need = if force_save_as {
         SaveNeed::FileName
     } else {
         state.borrow().save_need()
     };
+    if need != SaveNeed::FileName && state.borrow().file_changed_on_disk() {
+        let name = {
+            let st = state.borrow();
+            st.document_display_name(st.active_document_index())
+        };
+        match dialogs::show_changed_file_dialog(&name) {
+            dialogs::ChangedFileChoice::SaveAs => need = SaveNeed::FileName,
+            dialogs::ChangedFileChoice::Overwrite => {}
+            dialogs::ChangedFileChoice::Cancel => return false,
+        }
+    }
     let res = match need {
         SaveNeed::Nothing => state.borrow_mut().save_in_place(None),
         SaveNeed::FileName => match save_as(state) {
@@ -1029,7 +1056,14 @@ fn save_as(state: &Rc<RefCell<AppState>>) -> Option<Result<usize, String>> {
         Some(pw) if matches!(ext_format, None | Some(wp_core::DocumentFormat::Wpd68)) => {
             dialogs::confirm_keep_password_dialog(&name)?.then_some(pw)
         }
-        _ => None,
+        Some(_) => {
+            let format = ext_format.unwrap_or(wp_core::DocumentFormat::Wpd68);
+            if !dialogs::confirm_drop_password_dialog(&name, format) {
+                return None;
+            }
+            None
+        }
+        None => None,
     };
     let res = state
         .borrow_mut()
@@ -1037,11 +1071,45 @@ fn save_as(state: &Rc<RefCell<AppState>>) -> Option<Result<usize, String>> {
     Some(res)
 }
 
+/// Stop recording. A macro that cannot be written stays available until it is saved under
+/// another name or thrown away on purpose.
+fn finish_macro_recording(state: &Rc<RefCell<AppState>>) {
+    let res = state.borrow_mut().stop_macro_recording();
+    let Err(state::UnsavedMacro {
+        source,
+        mut message,
+    }) = res
+    else {
+        return;
+    };
+    while let Some(path) = dialogs::show_unsaved_recording_dialog(&message) {
+        let res = state.borrow_mut().save_macro_source(&path, &source);
+        match res {
+            Ok(()) => return,
+            Err(e) => message = e,
+        }
+    }
+}
+
+/// Report what went wrong in a macro, or with a file it saved.
+fn report_macro_problems(state: &Rc<RefCell<AppState>>, error: Option<String>) {
+    let warning = state.borrow_mut().take_save_warning();
+    for msg in [warning, error].into_iter().flatten() {
+        dialogs::show_error_dialog(&msg);
+    }
+}
+
 /// Offer the documents that crashed instances left in the Timed Backup folder.
 fn offer_leftover_backups(state: &Rc<RefCell<AppState>>) -> bool {
     let leftovers = state.borrow().find_leftover_backups();
     let mut opened = false;
     for left in leftovers {
+        if left.missing {
+            if dialogs::show_missing_backup_dialog(&left.title, left.data_path()) {
+                left.forget();
+            }
+            continue;
+        }
         let age = left.saved_at.elapsed().ok();
         match dialogs::show_recover_dialog(&left.title, left.original.as_deref(), age) {
             dialogs::RecoverChoice::Later => {}
@@ -1125,7 +1193,7 @@ fn main() {
         }
     };
 
-    let initial_state = match build_initial_state(&opts) {
+    let (initial_state, startup_warning) = match build_initial_state(&opts) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
@@ -2320,19 +2388,14 @@ fn main() {
                     let dir = st_rc.borrow().preferences().files.macros_dir.clone();
                     if let Some(path) = dialogs::show_macro_play_dialog(&dir) {
                         let res = st_rc.borrow_mut().play_macro_file(&path);
-                        if let Err(e) = res {
-                            dialogs::show_error_dialog(&e);
-                        }
+                        report_macro_problems(&st_rc, res.err());
                         need_full_redraw = true;
                     }
                 }
                 UiAction::ShowMacroRecordDialog => {
                     let recording = st_rc.borrow().is_macro_recording();
                     if recording {
-                        let res = st_rc.borrow_mut().stop_macro_recording();
-                        if let Err(e) = res {
-                            dialogs::show_error_dialog(&e);
-                        }
+                        finish_macro_recording(&st_rc);
                         need_redraw = true;
                     } else {
                         let dir = st_rc.borrow().preferences().files.macros_dir.clone();
@@ -2347,45 +2410,32 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::ShowMacroEditorDialog => {
-                    let (last_path, initial_src) = {
+                    let (last_path, initial_src, loaded) = {
                         let st = st_rc.borrow();
                         let p = st.last_macro_path().map(|x| x.to_path_buf());
-                        let src = p
+                        let file = p
                             .as_deref()
                             .and_then(|path| std::fs::read(path).ok())
-                            .and_then(|b| wp_core::decode_wcm_source(&b).ok())
-                            .unwrap_or_else(|| {
-                                "Application (A1; \"WordPerfect\"; Default; \"US\")\nType ({Text: \"Hello from macro\"})\n".to_string()
-                            });
-                        (p, src)
+                            .and_then(|b| Some((wp_core::decode_wcm_source(&b).ok()?, b)));
+                        match file {
+                            Some((src, bytes)) => (p, src, Some(bytes)),
+                            None => (p, "Application (A1; \"WordPerfect\"; Default; \"US\")\nType ({Text: \"Hello from macro\"})\n".to_string(), None),
+                        }
                     };
                     if let Some(action) =
-                        dialogs::show_macro_editor_dialog(&initial_src, last_path.as_deref())
+                        dialogs::show_macro_editor_dialog(&initial_src, last_path.as_deref(), loaded)
                     {
                         match action {
                             dialogs::MacroEditorAction::Play(src) => {
                                 let res = st_rc.borrow_mut().play_macro_source(&src);
-                                if let Err(e) = res {
-                                    dialogs::show_error_dialog(&e);
-                                }
+                                report_macro_problems(&st_rc, res.err());
                                 need_full_redraw = true;
                             }
-                            dialogs::MacroEditorAction::SaveAndClose { path, source } => {
-                                let bytes = wp_core::encode_wcm_bytes(&source);
-                                if let Some(parent) = path.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                match wp_core::atomic_write(&path, &bytes) {
-                                    Ok(()) => st_rc.borrow_mut().set_status_message(format!(
-                                        "Saved macro {} ({} bytes)",
-                                        path.display(),
-                                        bytes.len()
-                                    )),
-                                    Err(e) => dialogs::show_error_dialog(&format!(
-                                        "Failed to save {}: {e}",
-                                        path.display()
-                                    )),
-                                }
+                            dialogs::MacroEditorAction::Saved { path, bytes } => {
+                                st_rc.borrow_mut().set_status_message(format!(
+                                    "Saved macro {} ({bytes} bytes)",
+                                    path.display()
+                                ));
                                 need_redraw = true;
                             }
                         }
@@ -4280,6 +4330,9 @@ fn main() {
     wind.show();
     let _ = canvas.clone().take_focus();
 
+    if let Some(w) = startup_warning {
+        dialogs::show_error_dialog(&w);
+    }
     if interactive && offer_leftover_backups(&shared_state) {
         let handles = chrome_cell.borrow().clone();
         if let Some(mut h) = handles {

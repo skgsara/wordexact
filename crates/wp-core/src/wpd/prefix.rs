@@ -271,6 +271,28 @@ impl PrefixPacket {
         Some(ids)
     }
 
+    /// IDs of all packets this one names, in its child list or in the text it holds.
+    fn referenced_ids(&self) -> Vec<u16> {
+        let mut ids = self.child_ids().unwrap_or_default();
+        ids.extend(self.comment_subdoc_pid());
+        let mut streams: Vec<Token> = Vec::new();
+        if let Some(bytes) = self.subdocument_stream_bytes() {
+            streams.extend(super::stream::decode_document_area(bytes).unwrap_or_default());
+        }
+        if let Some(d) = self.parse_style_data() {
+            for part in [d.on_part1, d.on_part2, d.off_part1, d.off_part2] {
+                streams.extend(part);
+            }
+        }
+        for tok in &streams {
+            if let Token::RawVariable(rv) = tok {
+                ids.extend(rv.prefix_ids());
+            }
+        }
+        ids.retain(|&id| id != 0);
+        ids
+    }
+
     /// Human-readable name for common packet types.
     pub fn packet_type_name(&self) -> &'static str {
         match self.packet_type {
@@ -1761,5 +1783,59 @@ impl WpdPrefix {
         sub_prefix.clone_and_remap_from(self, &mut body_tokens);
         open_style.extend(body_tokens);
         (sub_prefix, open_style)
+    }
+
+    /// Empty the slots of the packets that only `tokens` use: those
+    /// [`Self::clone_and_remap_from`] would copy along with them, except packets that a
+    /// remaining packet still names. All other packets keep their IDs.
+    pub fn remove_packets_of_tokens(&mut self, tokens: &[Token]) {
+        let mut scratch = self.clone();
+        scratch.packets.clear();
+        let used = scratch.clone_and_remap_from(self, &mut tokens.to_vec());
+        // Copies of these get new child IDs; copies of all others keep the IDs they were read
+        // with, so what they name has to stay where it is.
+        let remapped = |p: &PrefixPacket| {
+            used.contains_key(&p.id)
+                && matches!(
+                    p.packet_type,
+                    PACKET_GRAPHICS_BOX_STYLE | PACKET_COMMENT_REF | PACKET_SUBDOCUMENT
+                )
+        };
+        let mut keep: std::collections::BTreeSet<u16> = self
+            .packets
+            .iter()
+            .map(|p| p.id)
+            .filter(|id| !used.contains_key(id))
+            .collect();
+        loop {
+            let before = keep.len();
+            for p in &self.packets {
+                if keep.contains(&p.id) || !remapped(p) {
+                    keep.extend(p.referenced_ids());
+                }
+            }
+            if keep.len() == before {
+                break;
+            }
+        }
+        for p in &mut self.packets {
+            if !keep.contains(&p.id) {
+                *p = PrefixPacket {
+                    id: p.id,
+                    flags: 0,
+                    packet_type: 0,
+                    use_count: 0,
+                    hidden_count: 0,
+                    data: Vec::new(),
+                };
+            }
+        }
+        while self
+            .packets
+            .last()
+            .is_some_and(|p| p.packet_type == 0 && p.data.is_empty())
+        {
+            self.packets.pop();
+        }
     }
 }

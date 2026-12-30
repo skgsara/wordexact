@@ -57,6 +57,11 @@ pub struct LeftoverBackup {
     /// File the document came from, when it had one.
     pub original: Option<PathBuf>,
     pub saved_at: SystemTime,
+    /// The first copy was written completely, so a missing data file means that its folder is
+    /// not available (a drive that is not connected), not that there never was one.
+    complete: bool,
+    /// The data file cannot be found at the moment.
+    pub missing: bool,
 }
 
 impl LeftoverBackup {
@@ -72,6 +77,11 @@ impl LeftoverBackup {
     /// Delete the recovery files for good.
     pub fn delete(self) {
         self.slot.remove();
+    }
+
+    /// Stop offering this document; its data file, wherever it is now, is left alone.
+    pub fn forget(self) {
+        let _ = fs::remove_file(&self.slot.record);
     }
 }
 
@@ -270,13 +280,15 @@ impl BackupStore {
                 };
                 if !left.slot.data.is_file() {
                     // The crash hit before the first copy was complete.
-                    if fs::metadata(&left.slot.data)
-                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    if !left.complete
+                        && fs::metadata(&left.slot.data)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
                         && left.slot.data.parent().is_some_and(Path::is_dir)
                     {
                         let _ = fs::remove_file(&record);
+                        continue;
                     }
-                    continue;
+                    left.missing = true;
                 }
                 if left.title.is_empty() {
                     left.title = "Untitled".to_string();
@@ -289,33 +301,6 @@ impl BackupStore {
     }
 }
 
-/// Copy the existing version of `target` aside before it is replaced ("Original Document
-/// Backup"). Returns the path of the copy, or `None` when there is no previous version.
-///
-/// As in live WP 8.1 the copy is `<name>BK!` in the document's own folder, whatever the Backup
-/// directory preference says, and each save replaces the previous copy.
-pub fn backup_original(target: &Path) -> io::Result<Option<PathBuf>> {
-    let perms = match fs::metadata(target) {
-        Ok(m) if m.is_file() => m.permissions(),
-        Ok(_) => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let Some(name) = target.file_name() else {
-        return Ok(None);
-    };
-    let mut copy_name = name.to_os_string();
-    copy_name.push("BK!");
-    let dest = target.with_file_name(copy_name);
-    let bytes = fs::read(target)?;
-    let is_new = !dest.exists();
-    atomic_write_private(&dest, &bytes)?;
-    if is_new {
-        let _ = fs::set_permissions(&dest, perms);
-    }
-    Ok(Some(dest))
-}
-
 fn write_pair(
     record: &Path,
     data: &Path,
@@ -326,7 +311,7 @@ fn write_pair(
 ) -> io::Result<BackupSlot> {
     let fresh = old.is_none_or(|s| s.data != data);
     let original = original.and_then(|p| std::path::absolute(p).ok());
-    let mut text = Vec::new();
+    let mut text = Vec::new(); // record of an incomplete backup
     text.extend_from_slice(RECORD_MAGIC.as_bytes());
     text.push(b'\n');
     push_field(&mut text, "data", &path_bytes(data)?);
@@ -339,23 +324,29 @@ fn write_pair(
         "saved",
         unix_secs(SystemTime::now()).to_string().as_bytes(),
     );
+    let mut complete = text.clone();
+    push_field(&mut complete, "complete", b"1");
     if fresh && old.is_some() {
         // Moving to another folder: the record keeps naming the old copy until the new one is
         // complete.
         atomic_write_private(data, bytes)?;
-        if let Err(e) = atomic_write_private(record, &text) {
+        if let Err(e) = atomic_write_private(record, &complete) {
             let _ = fs::remove_file(data);
             return Err(e);
         }
     } else {
         // The record goes first: a record without data is ignored, but data without a record
         // would never be offered or cleaned up.
-        atomic_write_private(record, &text)?;
+        atomic_write_private(record, if fresh { &text } else { &complete })?;
         if let Err(e) = atomic_write_private(data, bytes) {
             if fresh {
                 let _ = fs::remove_file(record);
             }
             return Err(e);
+        }
+        if fresh {
+            // The backup is usable without this; the next refresh tries again.
+            let _ = atomic_write_private(record, &complete);
         }
     }
     Ok(BackupSlot {
@@ -403,6 +394,7 @@ fn parse_record(record: &Path, claim: &Rc<Claim>) -> Option<LeftoverBackup> {
         return None;
     }
     let (mut data, mut original, mut title, mut saved) = (None, None, String::new(), 0u64);
+    let mut complete = false;
     for line in lines {
         let Some(eq) = line.iter().position(|&b| b == b'=') else {
             continue;
@@ -411,6 +403,7 @@ fn parse_record(record: &Path, claim: &Rc<Claim>) -> Option<LeftoverBackup> {
         match &line[..eq] {
             b"data" => data = bytes_path(value),
             b"original" => original = bytes_path(value),
+            b"complete" => complete = true,
             b"title" => title = String::from_utf8_lossy(&value).into_owned(),
             b"saved" => saved = String::from_utf8_lossy(&value).parse().unwrap_or(0),
             _ => {}
@@ -427,6 +420,8 @@ fn parse_record(record: &Path, claim: &Rc<Claim>) -> Option<LeftoverBackup> {
         saved_at: UNIX_EPOCH
             .checked_add(Duration::from_secs(saved))
             .unwrap_or(UNIX_EPOCH),
+        complete,
+        missing: false,
     })
 }
 
@@ -602,6 +597,37 @@ mod tests {
     }
 
     #[test]
+    fn record_survives_while_the_backup_folder_is_not_available() {
+        let d = TestDir::new("umount");
+        let (root, usb) = (d.0.join("root"), d.0.join("usb"));
+        let mut a = BackupStore::new(root.clone());
+        let (slot, _) = a.write(None, Some(&usb), "x", None, b"X").unwrap();
+        drop(a);
+        // Not mounted: the mount point is there, but empty.
+        fs::remove_file(&slot.data).unwrap();
+        let left = BackupStore::new(root.clone()).find_leftovers();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].missing);
+        drop(left);
+        // Mounted again: the document can be recovered.
+        fs::write(&slot.data, b"X").unwrap();
+        let left = BackupStore::new(root.clone()).find_leftovers();
+        assert!(!left[0].missing);
+        assert_eq!(left[0].read().unwrap(), b"X");
+        // Forgetting it does not touch the data.
+        left.into_iter().for_each(LeftoverBackup::forget);
+        assert!(slot.data.exists());
+        assert!(BackupStore::new(root.clone()).find_leftovers().is_empty());
+
+        // A crash before the first copy was complete leaves nothing to offer.
+        let record = root.join("dead-1_1.rec");
+        let text = format!("{RECORD_MAGIC}\ndata={}\n", root.join("wp_bk1.wpd").display());
+        fs::write(&record, text.replace('\\', "\\\\")).unwrap();
+        assert!(BackupStore::new(root).find_leftovers().is_empty());
+        assert!(!record.exists());
+    }
+
+    #[test]
     fn unusable_backup_dir_falls_back_and_dir_change_moves_the_copy() {
         let d = TestDir::new("dirs");
         let root = d.0.join("root");
@@ -622,19 +648,5 @@ mod tests {
         let left = BackupStore::new(root).find_leftovers();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].read().unwrap(), b"2");
-    }
-
-    #[test]
-    fn original_backup_keeps_the_previous_version() {
-        let d = TestDir::new("orig");
-        let doc = d.0.join("letter.wpd");
-        assert_eq!(backup_original(&doc).unwrap(), None);
-        fs::write(&doc, b"v1").unwrap();
-        let bk = backup_original(&doc).unwrap().unwrap();
-        assert_eq!(bk, d.0.join("letter.wpdBK!"));
-        assert_eq!(fs::read(&bk).unwrap(), b"v1");
-        fs::write(&doc, b"v2").unwrap();
-        backup_original(&doc).unwrap();
-        assert_eq!(fs::read(&bk).unwrap(), b"v2");
     }
 }
