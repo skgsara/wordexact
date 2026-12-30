@@ -333,7 +333,7 @@ pub fn execute_mail_merge(
                 let suppress = opts.remove_blank_lines_from_empty_fields
                     && *had_empty
                     && !*had_visible
-                    && buf.iter().all(|t| matches!(t, Token::Char(' ') | Token::Tab));
+                    && buf.iter().all(|t| t.is_tab() || matches!(t, Token::Char(' ')));
                 if suppress {
                     *removed += 1;
                     buf.clear();
@@ -438,7 +438,7 @@ pub fn execute_mail_merge(
                 if !active {
                     continue;
                 }
-                match tok {
+                match &*tok.typed() {
                     Token::HardReturn => flush_line(
                         &mut out_doc,
                         &mut line_buf,
@@ -455,15 +455,15 @@ pub fn execute_mail_merge(
                         &mut report.blank_lines_removed,
                         Some(Token::HardPage),
                     ),
-                    other => {
-                        if let Some(ch) = other.to_plain_text() {
+                    _ => {
+                        if let Some(ch) = tok.to_plain_text() {
                             if !ch.is_whitespace() {
                                 line_had_visible_content = true;
                             }
                         } else {
                             // Keep formatting codes without counting as visible text on blank-field lines.
                         }
-                        line_buf.push(other.clone());
+                        line_buf.push(tok.clone());
                     }
                 }
             }

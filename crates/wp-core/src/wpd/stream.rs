@@ -282,35 +282,24 @@ pub fn decode_document_area(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
 }
 
 fn decode_variable_token(raw: RawVariableFunction) -> Token {
-    // Margins (0xD2 Left/Right, 0xD1 Top/Bottom): decode when flags == 0 and non_del holds 2-byte WPU.
-    if raw.flags() == Some(0) {
-        if let Some((non_del, _deletable)) = raw.non_deletable_and_deletable() {
-            match (raw.group, raw.subgroup) {
-                (0xD2, 0x00) if non_del.len() == 2 => {
-                    let wpu = u16::from_le_bytes([non_del[0], non_del[1]]) as i32;
-                    return Token::MarginLeft(Wpu(wpu));
-                }
-                (0xD2, 0x01) if non_del.len() == 2 => {
-                    let wpu = u16::from_le_bytes([non_del[0], non_del[1]]) as i32;
-                    return Token::MarginRight(Wpu(wpu));
-                }
-                (0xD1, 0x00) if non_del.len() == 2 => {
-                    let wpu = u16::from_le_bytes([non_del[0], non_del[1]]) as i32;
-                    return Token::MarginTop(Wpu(wpu));
-                }
-                (0xD1, 0x01) if non_del.len() == 2 => {
-                    let wpu = u16::from_le_bytes([non_del[0], non_del[1]]) as i32;
-                    return Token::MarginBottom(Wpu(wpu));
-                }
-                // Left Tab (0xE0 0x10 hard or 0xE0 0x11 soft) with empty non-deletable payload.
-                (0xE0, 0x10 | 0x11) if non_del.is_empty() => {
-                    return Token::Tab;
-                }
-                _ => {}
-            }
-        }
+    // A typed token may only stand for the exact bytes it is encoded to. Anything more (stored tab
+    // position, previous margin value, flags) stays in the raw function; `Token::typed` still
+    // shows such a function as a tab or margin.
+    match raw.typed_equivalent() {
+        Some(typed) if encodes_to(&typed, &raw) => typed,
+        _ => Token::RawVariable(raw),
     }
-    Token::RawVariable(raw)
+}
+
+fn encodes_to(token: &Token, raw: &RawVariableFunction) -> bool {
+    match token {
+        Token::Tab => (raw.group, raw.subgroup) == (0xE0, 0x11) && raw.body == TAB_BODY,
+        Token::MarginLeft(w)
+        | Token::MarginRight(w)
+        | Token::MarginTop(w)
+        | Token::MarginBottom(w) => raw.body == margin_body(*w),
+        _ => false,
+    }
 }
 
 fn decode_fixed_token(code: u8, payload: &[u8]) -> Token {
@@ -362,8 +351,7 @@ pub fn encode_document_area_iter<'a>(tokens: impl IntoIterator<Item = &'a Token>
             Token::HardSpace => out.push(0x81),
             Token::HardPage => out.push(0xC7),
             Token::Tab => {
-                // WP 8.1 emits 0xE0 0x11 (soft left tab), flags=0, non_del_len=0.
-                push_variable(&mut out, 0xE0, 0x11, &[0x00, 0x00, 0x00]);
+                push_variable(&mut out, 0xE0, 0x11, &TAB_BODY);
             }
             Token::AttrOn(attr) => {
                 out.extend_from_slice(&[0xF2, attr.to_wpd_code(), 0xF2]);
@@ -399,7 +387,7 @@ fn encode_char(ch: char, out: &mut Vec<u8>) {
     } else if ch == '\n' {
         out.push(0xCC);
     } else if ch == '\t' {
-        push_variable(out, 0xE0, 0x11, &[0x00, 0x00, 0x00]);
+        push_variable(out, 0xE0, 0x11, &TAB_BODY);
     } else if ch.is_ascii() {
         let b = ch as u8;
         if (0x21..=0x7F).contains(&b) {
@@ -418,9 +406,15 @@ fn encode_char(ch: char, out: &mut Vec<u8>) {
 }
 
 fn encode_margin(out: &mut Vec<u8>, group: u8, subgroup: u8, wpu: Wpu) {
-    let val = wpu.0.clamp(0, u16::MAX as i32) as u16;
-    let [lo, hi] = val.to_le_bytes();
-    push_variable(out, group, subgroup, &[0x00, 0x02, 0x00, lo, hi]);
+    push_variable(out, group, subgroup, &margin_body(wpu));
+}
+
+/// Body of a soft left tab (`0xE0 0x11`): no flags, no non-deletable data, no stored position.
+const TAB_BODY: [u8; 3] = [0x00, 0x00, 0x00];
+
+fn margin_body(wpu: Wpu) -> [u8; 5] {
+    let [lo, hi] = (wpu.0.clamp(0, i32::from(u16::MAX)) as u16).to_le_bytes();
+    [0x00, 0x02, 0x00, lo, hi]
 }
 
 fn push_variable(out: &mut Vec<u8>, group: u8, subgroup: u8, body: &[u8]) {

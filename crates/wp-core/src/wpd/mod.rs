@@ -4,6 +4,7 @@
 //! and prefix packets, and the linear document-area token stream.
 
 pub mod header;
+pub(crate) mod complete;
 mod legacy;
 pub mod prefix;
 pub mod stream;
@@ -15,7 +16,7 @@ pub use header::{
 pub(crate) use legacy::upgrade_legacy_codes;
 pub use prefix::{
     bullet_style_name, compute_style_hash, system_style_id_for_name, system_style_name, BookmarkPacketData,
-    CounterPacketDef, DocumentSummary, OutlineStylePacket, PrefixPacket, StyleDefinition,
+    CounterPacketDef, DocumentSummary, OutlineStylePacket, PrefixPacket, StyleDefinition, EmptySlotOffset, FileLeftovers,
     StyleKind, SummaryDate, WpdPrefix, OLE_COMPOUND_MAGIC, PACKET_BOOKMARK_DATA,
     PACKET_BORDER_STYLE, PACKET_COMMENT_REF, PACKET_COUNTERS_DATA, PACKET_DESIRED_FONT,
     PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS, PACKET_EXTENDED_DOC_SUMMARY,

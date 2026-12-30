@@ -1805,7 +1805,7 @@ pub fn export_rtf(doc: &Document) -> Vec<u8> {
     let mut row_open = false;
 
     while i < tokens.len() {
-        match &tokens[i] {
+        match &*tokens[i].typed() {
             Token::Char(ch) => out.push_str(&escape_rtf_char(*ch)),
             Token::HardReturn => out.push_str("\\par\n"),
             Token::HardPage => out.push_str("\\page\n"),
@@ -2482,7 +2482,7 @@ pub fn export_html(doc: &Document) -> Vec<u8> {
     let mut in_link = false;
 
     for tok in &tokens {
-        match tok {
+        match &*tok.typed() {
             Token::Char(ch) => out.push_str(&escape_html_char(*ch)),
             Token::HardSpace => out.push_str("&nbsp;"),
             Token::Tab => out.push_str("&#9;"),
@@ -2664,12 +2664,23 @@ pub fn export_document(
     format: DocumentFormat,
     password: Option<&str>,
 ) -> Result<Vec<u8>, ConvertError> {
+    export_document_with_layout(doc, format, password, None)
+}
+
+/// Like [`export_document`]; WP formats use `layout` as [`Document::to_wpd_bytes_with_layout`].
+pub fn export_document_with_layout(
+    doc: &Document,
+    format: DocumentFormat,
+    password: Option<&str>,
+    layout: Option<&crate::layout::DocumentLayout>,
+) -> Result<Vec<u8>, ConvertError> {
+    let wpd_bytes = || layout.map_or_else(|| doc.to_wpd_bytes(), |l| doc.to_wpd_bytes_with_layout(l));
     match format {
-        DocumentFormat::Wpd68 => Ok(doc.to_wpd_bytes()),
-        DocumentFormat::WpdOle2 => Ok(wrap_ole2_wpd_stream(&doc.to_wpd_bytes())),
+        DocumentFormat::Wpd68 => Ok(wpd_bytes()),
+        DocumentFormat::WpdOle2 => Ok(wrap_ole2_wpd_stream(&wpd_bytes())),
         DocumentFormat::WpdEncrypted => {
             let pw = password.filter(|s| !s.is_empty()).ok_or(ConvertError::EmptyPassword)?;
-            encrypt_wpd_bytes(&doc.to_wpd_bytes(), pw)
+            encrypt_wpd_bytes(&wpd_bytes(), pw)
         }
         DocumentFormat::Rtf => Ok(export_rtf(doc)),
         DocumentFormat::Html => Ok(export_html(doc)),

@@ -190,6 +190,30 @@ impl RawVariableFunction {
         Some((&self.body[non_del_start..non_del_end], &self.body[non_del_end..]))
     }
 
+    /// The typed token with the same meaning as this function, for functions WP writes with more
+    /// bytes than wordexact needs: left tabs (`0xE0 0x10/0x11`, which store their position) and
+    /// margins (`0xD1`/`0xD2 0x00/0x01`, which store the previous value). See [`Token::typed`].
+    pub fn typed_equivalent(&self) -> Option<Token> {
+        if self.is_hard_page() {
+            return Some(Token::HardPage);
+        }
+        if !matches!(self.group, 0xD1 | 0xD2 | 0xE0) || self.flags() != Some(0) {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        if self.group == 0xE0 {
+            return (matches!(self.subgroup, 0x10 | 0x11) && non_del.is_empty()).then_some(Token::Tab);
+        }
+        let wpu = Wpu(i32::from(u16::from_le_bytes(non_del.try_into().ok()?)));
+        match (self.group, self.subgroup) {
+            (0xD2, 0x00) => Some(Token::MarginLeft(wpu)),
+            (0xD2, 0x01) => Some(Token::MarginRight(wpu)),
+            (0xD1, 0x00) => Some(Token::MarginTop(wpu)),
+            (0xD1, 0x01) => Some(Token::MarginBottom(wpu)),
+            _ => None,
+        }
+    }
+
     /// Returns `true` for a Global On (`0xDD 0x0A`) code.
     pub fn is_open_style_on(&self) -> bool {
         self.group == 0xDD && self.subgroup == 0x0A
@@ -1291,6 +1315,64 @@ impl RawVariableFunction {
             subgroup,
             body,
         }
+    }
+
+    /// This Table Row/Cell code as a row or cell start with `span`, keeping all other attributes.
+    pub fn table_boundary_with(&self, starts_row: bool, span: Option<TableCellSpan>) -> Self {
+        let was_row = self.is_table_row();
+        let mut out = self.clone();
+        if was_row != starts_row {
+            out.subgroup = if starts_row { 0x0B } else { 0x0A };
+        }
+        let wanted = span.unwrap_or_default();
+        let same_span = self.table_cell_meta().span == wanted;
+        if same_span && (was_row == starts_row || !was_row) {
+            return out;
+        }
+        let Some((nd, del)) = self.non_deletable_and_deletable() else {
+            return Self::build_table_boundary(out.subgroup, span);
+        };
+        // `nd` is a sized block ending in 0x20, then blocks enclosed in a pair of equal gates.
+        let tail = 2 + nd.first_chunk().map_or(0, |n| usize::from(u16::from_le_bytes(*n)));
+        if self.flags() != Some(0) || tail > nd.len() || nd[tail - 1] != 0x20 {
+            return Self::build_table_boundary(out.subgroup, span);
+        }
+        let mut new_nd = nd[..tail].to_vec();
+        let mut rest = &nd[tail..];
+        while let [gate, inner @ ..] = rest {
+            let end = match inner.iter().position(|b| b == gate) {
+                Some(i) if (0x80..=0x8F).contains(gate) => i + 2,
+                _ => 1,
+            };
+            // 0x80 describes the row, 0x85 the span.
+            let drop = (*gate == 0x80 && end > 1 && was_row && !starts_row)
+                || (*gate == 0x85 && end > 1 && !same_span);
+            if !drop {
+                new_nd.extend_from_slice(&rest[..end]);
+            }
+            rest = &rest[end..];
+        }
+        if !same_span && wanted != TableCellSpan::default() {
+            let above = if wanted.covered_from_above { 0x80 } else { 0 };
+            let cols = wanted.col_span.clamp(1, 0x7F) | above;
+            new_nd.extend_from_slice(&[0x85, cols, wanted.row_span.max(1), 0x85]);
+        }
+        out.body = vec![0];
+        out.body.extend_from_slice(&(new_nd.len() as u16).to_le_bytes());
+        out.body.extend_from_slice(&new_nd);
+        out.body.extend_from_slice(del);
+        out
+    }
+
+    /// Overwrite non-deletable bytes in place; ignored if they do not exist.
+    pub(crate) fn patch_non_deletable(&mut self, at: usize, bytes: &[u8]) {
+        let start = match self.non_deletable_and_deletable() {
+            Some((nd, del)) if at + bytes.len() <= nd.len() => {
+                self.body.len() - del.len() - nd.len() + at
+            }
+            _ => return,
+        };
+        self.body[start..start + bytes.len()].copy_from_slice(bytes);
     }
 
     pub fn table_row(span: Option<TableCellSpan>) -> Self {
@@ -4498,6 +4580,23 @@ pub enum Token {
 }
 
 impl Token {
+    /// This token for reading its meaning. Files from WP keep tabs and margins as
+    /// [`Token::RawVariable`] so that no byte is lost; here they appear as [`Token::Tab`],
+    /// [`Token::MarginLeft`] and so on. Match on this wherever those variants matter, and never
+    /// store the result back into a document.
+    pub fn typed(&self) -> std::borrow::Cow<'_, Token> {
+        use std::borrow::Cow;
+        match self {
+            Token::RawVariable(v) => v.typed_equivalent().map_or(Cow::Borrowed(self), Cow::Owned),
+            _ => Cow::Borrowed(self),
+        }
+    }
+
+    /// Returns `true` for a left tab, with or without a stored position.
+    pub fn is_tab(&self) -> bool {
+        matches!(*self.typed(), Token::Tab)
+    }
+
     /// Returns `true` if this token terminates a line (`[HRt]`, `[SRt]`, `[HPg]`, or `0xD0` EOL/page).
     pub fn is_line_break(&self) -> bool {
         match self {
@@ -4521,7 +4620,7 @@ impl Token {
 
     /// Extract the plain-text character represented by this token, if any.
     pub fn to_plain_text(&self) -> Option<char> {
-        match self {
+        match &*self.typed() {
             Token::Char(ch) => Some(*ch),
             Token::HardReturn | Token::HardPage => Some('\n'),
             Token::SoftReturn | Token::HardSpace => Some(' '),
@@ -4548,7 +4647,7 @@ impl Token {
 
 impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        match &*self.typed() {
             Token::Char(ch) => write!(f, "{ch}"),
             Token::HardReturn => write!(f, "[HRt]"),
             Token::SoftReturn => write!(f, "[SRt]"),

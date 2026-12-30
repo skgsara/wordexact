@@ -1522,7 +1522,7 @@ impl QuickCorrectEngine {
         // Smart quotes when typing `"` or `'`.
         if self.options.smart_quotes && (trigger_char == '"' || trigger_char == '\'') {
             let prev = if cursor >= min_c + 2 {
-                doc.tokens().get(cursor - 2).cloned()
+                doc.tokens().get(cursor - 2).map(|t| t.typed().into_owned())
             } else {
                 None
             };
@@ -1706,7 +1706,7 @@ fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize) -> bool {
     let mut saw_space = false;
     while i > min_c {
         i -= 1;
-        match doc.tokens().get(i) {
+        match doc.tokens().get(i).map(Token::typed).as_deref() {
             Some(Token::Char(' ')) | Some(Token::HardSpace) | Some(Token::Tab) => {
                 saw_space = true;
             }

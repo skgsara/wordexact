@@ -3352,7 +3352,7 @@ fn unpaired_reveal_label(doc: &Document, tok: &Token) -> (String, bool) {
             return (resolved.trim_matches(|c| c == '[' || c == ']').to_string(), false);
         }
     }
-    match tok {
+    match &*tok.typed() {
         Token::HardReturn => ("HRt".to_string(), true),
         Token::SoftReturn => ("SRt".to_string(), true),
         Token::HardPage => ("HPg".to_string(), true),

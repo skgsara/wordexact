@@ -1991,7 +1991,7 @@ impl Interpreter {
                 if cur <= min {
                     return MacroValue::Int(0);
                 }
-                match tokens.get(cur - 1) {
+                match tokens.get(cur - 1).map(Token::typed).as_deref() {
                     // Empirically matched against shipped transpos.wcm:
                     // 0 = regular character, 132 = breakable hyphen (0x84).
                     Some(Token::Char(' ')) => MacroValue::Int(128),
@@ -2007,7 +2007,7 @@ impl Interpreter {
                 if cur >= tokens.len() {
                     return MacroValue::Int(0);
                 }
-                match tokens.get(cur) {
+                match tokens.get(cur).map(Token::typed).as_deref() {
                     Some(Token::Char(' ')) => MacroValue::Int(128),
                     Some(Token::Char(_)) => MacroValue::Int(1),
                     Some(Token::RawSingleByte(0x84)) => MacroValue::Int(132),
@@ -2995,7 +2995,7 @@ impl Interpreter {
                 if i > min {
                     i -= 1;
                 }
-                while i > min && !matches!(doc.tokens().get(i - 1), Some(Token::HardReturn | Token::HardPage)) {
+                while i > min && !matches!(doc.tokens().get(i - 1).map(Token::typed).as_deref(), Some(Token::HardReturn | Token::HardPage)) {
                     i -= 1;
                 }
                 doc.set_cursor(i);
@@ -3006,7 +3006,7 @@ impl Interpreter {
                 let len = doc.tokens().len();
                 let mut i = doc.cursor();
                 while i < len {
-                    let is_brk = matches!(doc.tokens().get(i), Some(Token::HardReturn | Token::HardPage));
+                    let is_brk = matches!(doc.tokens().get(i).map(Token::typed).as_deref(), Some(Token::HardReturn | Token::HardPage));
                     i += 1;
                     if is_brk {
                         break;
@@ -3041,7 +3041,7 @@ impl Interpreter {
                 let cur = doc.cursor();
                 let mut s = cur;
                 while s > min {
-                    match doc.tokens().get(s - 1) {
+                    match doc.tokens().get(s - 1).map(Token::typed).as_deref() {
                         Some(Token::HardReturn | Token::HardPage) => break,
                         Some(Token::Char('.' | '!' | '?')) => break,
                         _ => s -= 1,
@@ -3052,7 +3052,7 @@ impl Interpreter {
                 }
                 let mut e = cur;
                 while e < len {
-                    match doc.tokens().get(e) {
+                    match doc.tokens().get(e).map(Token::typed).as_deref() {
                         Some(Token::HardReturn | Token::HardPage) => break,
                         Some(Token::Char('.' | '!' | '?')) => {
                             e += 1;

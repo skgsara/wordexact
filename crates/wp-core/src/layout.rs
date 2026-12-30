@@ -379,6 +379,9 @@ pub struct LayoutLine {
     pub justification: Justification,
     pub ended_by: LineBreakKind,
     pub glyphs: Vec<PositionedGlyph>,
+    /// Token index and end position of each plain left tab, for saving (`wpd::complete`).
+    #[serde(skip)]
+    pub tab_ends: Vec<(usize, i32)>,
 }
 
 impl LayoutLine {
@@ -1137,7 +1140,7 @@ fn wmk_slot(kind: crate::codes::WatermarkKind) -> usize {
 }
 
 fn is_page_level_token(token: &Token) -> bool {
-    match token {
+    match &*token.typed() {
         Token::MarginTop(_) | Token::MarginBottom(_) => true,
         Token::RawVariable(raw) => {
             raw.header_footer_def().is_some()
@@ -1294,7 +1297,7 @@ impl LayoutState {
     }
 
     fn apply_page_token(&mut self, token: &Token, suppress_mask: &mut u8, doc: &Document) -> bool {
-        match token {
+        match &*token.typed() {
             Token::MarginTop(w) => {
                 self.margin_top_wpu = w.0;
                 true
@@ -1404,7 +1407,7 @@ impl LayoutState {
     }
 
     fn apply_inline_formatting_token(&mut self, token: &Token, doc: &Document) -> bool {
-        match token {
+        match &*token.typed() {
             Token::MarginLeft(w) => {
                 self.margin_left_wpu = w.0;
                 true
@@ -1870,6 +1873,7 @@ fn finalize_line_core(
     }
 
     let mut glyphs = Vec::with_capacity(items.len());
+    let mut tab_ends = Vec::new();
     let mut run_sub = x_offset_wpu as i64 * SUB_WPU_PER_WPU;
     let mut seen_spaces = 0i64;
     let line_idx = lines.len();
@@ -1973,6 +1977,9 @@ fn finalize_line_core(
         }
         if i < vis_end {
             run_sub += step;
+            if it.kind == PendingKind::Tab && it.tab_meta.is_none() {
+                tab_ends.push((it.token_index, ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32));
+            }
         }
     }
 
@@ -2082,6 +2089,7 @@ fn finalize_line_core(
         justification: reported_just,
         ended_by,
         glyphs,
+        tab_ends,
     });
 
     *y_top_wpu += line_height_wpu;
@@ -2290,7 +2298,7 @@ fn make_token_pending_item(
     options: &LayoutOptions,
     last_char: Option<&(char, FontStyle)>,
 ) -> Option<PendingItem> {
-    match tok {
+    match &*tok.typed() {
         Token::Tab => Some(make_tab_pending_item(
             token_index,
             cur_sub_wpu,
@@ -5622,8 +5630,7 @@ fn layout_single_page(
                     || tok.to_plain_text().is_some()
                     || matches!(
                         tok,
-                        Token::Tab
-                            | Token::RawSingleByte(
+                        Token::RawSingleByte(
                                 crate::codes::HYPH_SOFT
                                     | crate::codes::HYPH_HARD
                                     | crate::codes::HYPH_SOFT_RETURN
@@ -7915,6 +7922,9 @@ fn shift_page_tokens(page: &mut PageLayout, delta: isize) {
         line.end_token = shift(line.end_token);
         for g in &mut line.glyphs {
             g.token_index = shift(g.token_index);
+        }
+        for (token, _) in &mut line.tab_ends {
+            *token = shift(*token);
         }
     }
     for cm in &mut page.comments {

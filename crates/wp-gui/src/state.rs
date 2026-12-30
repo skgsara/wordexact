@@ -2809,7 +2809,7 @@ impl AppState {
         let end = doc.cursor().min(tokens.len());
         let lo = page_start.min(end);
         for tok in tokens.iter_range(lo..end) {
-            match tok {
+            match &*tok.typed() {
                 Token::MarginLeft(w) => ml = w.0,
                 Token::MarginRight(w) => mr = w.0,
                 _ => {}
@@ -3282,7 +3282,28 @@ impl AppState {
         } else {
             inferred
         };
-        let bytes = wp_core::export_document(&self.active().document, fmt, encrypt_password)
+        let is_wpd = matches!(
+            fmt,
+            wp_core::DocumentFormat::Wpd68
+                | wp_core::DocumentFormat::WpdOle2
+                | wp_core::DocumentFormat::WpdEncrypted
+        );
+        let layout = (is_wpd && self.active().document.save_needs_layout()).then(|| {
+            self.renderer.layout_document_with_options(
+                &self.active().document,
+                &LayoutOptions {
+                    enable_kerning: self.config.enable_kerning,
+                    size_ratios: self.config.size_ratios,
+                    ..LayoutOptions::default()
+                },
+            )
+        });
+        let bytes = wp_core::export_document_with_layout(
+            &self.active().document,
+            fmt,
+            encrypt_password,
+            layout.as_ref(),
+        )
             .map_err(|e| format!("Failed to encode {}: {e}", path.display()))?;
         self.save_warning = None;
         if let Some(parent) = path.parent() {
