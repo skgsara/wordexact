@@ -63,6 +63,28 @@ Deliberate differences:
 - A table inside *balanced* columns, or balanced columns that would run past the page, fill the
   columns in order. Page breaks match WP; the last page is not balanced.
 
+### Footnotes and endnotes
+
+Read from WP 8.1 prints of synthetic documents (one line after another, 12 pt):
+
+- A note is split line by line. The line with the reference stays on its page if the first note that
+  does not fit still gets at least two lines there (or all of them, if it is shorter). Otherwise
+  that line moves to the next page.
+- The rest of the note stands at the foot of the next page under a separator, before that page's
+  own notes. When a page is full after one note, the later notes of the same line move on too.
+- If continued notes fill the page, it holds no text.
+- The same rule applies to a table row with a reference in one of its cells. Notes in cells, columns
+  and body text share one numbering in document order.
+
+Page breaks match WP line for line for one note of 12 to 150 lines at various heights, and for a
+12-line note in rows 20, 24, 26 and 28 of a table. Known differences:
+
+- WP puts the notes of newspaper columns below each column; wordexact puts them at the foot of the
+  page over its full width.
+- WP drops text when a cell or its note is taller than a page; wordexact continues it.
+- The gap between notes and the gap before endnotes differ, which can move a break by one line when
+  several short notes share a line.
+
 ## 4. Implementation
 
 - `slice_region()` cuts laid-out cell or column content at a height that splits no line. Nested
@@ -70,6 +92,8 @@ Deliberate differences:
 - `TableResume` keeps the next row, whether that row was already started, and the consumed height
   of each unfinished cell. `LayoutState::parallel_resume` does the same for parallel columns.
 - Every page places at least one line, so layout always ends.
+- `LayoutState::footnote_carry` holds footnote lines for the next page; `pending_endnotes` keeps the
+  lines of an endnote that are still to be placed.
 
 ## 5. Off-page check
 
@@ -98,7 +122,7 @@ Corel Type 1 fonts, 49 corpus documents + 92 templates:
 Most of the 531 words are run-together neighbours (`REPORTSCREEN` for `REPORT SCREEN`), not lost
 text. The output of all 12 fixtures in `tests/fixtures/` is byte-identical before and after.
 
-Regression tests: `crates/wp-core/tests/table_pagination.rs`.
+Regression tests: `crates/wp-core/tests/table_pagination.rs`, `crates/wp-core/tests/note_pagination.rs`.
 
 ## 7. Known gaps
 
