@@ -87,6 +87,18 @@ pub(super) fn upgrade_table_codes(prefix: &mut WpdPrefix, tokens: Vec<Token>) ->
     if floating_open {
         out.push(Token::RawVariable(native_table::floating_cell_end()));
     }
+    // The formulas know a table without a name as `Table1`, `Table2`, ...; WP needs the name.
+    let mut number = 0;
+    for tok in &mut out {
+        let Token::RawVariable(rv) = tok else { continue };
+        if rv.is_table_def_on() {
+            number += 1;
+            if prefix.table_name(rv).is_none() {
+                let name = Some(format!("Table{number}"));
+                native_table::TableFormat { name, ..Default::default() }.apply(rv, prefix);
+            }
+        }
+    }
     if metas.is_empty() {
         return out;
     }

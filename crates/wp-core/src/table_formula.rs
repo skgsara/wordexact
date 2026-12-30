@@ -910,7 +910,7 @@ fn variance(args: &[f64], less: f64) -> Result<f64, String> {
 
 /// WP's loan functions: `PMT(Rate, PV, Periods, FV)`, `PV(Rate, Payment, Periods, FV)` and
 /// `FV(Rate, PV, Payment, Periods)`, each with an optional type (1 = payment at the start).
-/// With a type, WP gives the result the opposite sign.
+/// Without a type WP gives the size of the amount; with one, also 0, the opposite sign.
 fn loan_value(name: &str, args: &[f64]) -> Result<f64, String> {
     let (rate, a, b, c, kind) = match *args {
         [rate, a, b, c] => (rate, a, b, c, None),
@@ -930,7 +930,7 @@ fn loan_value(name: &str, args: &[f64]) -> Result<f64, String> {
         "PV" => (a * series + c) / growth,
         _ => a * growth + b * series,
     };
-    Ok(if kind.is_some() { -v } else { v })
+    Ok(if kind.is_some() { -v } else { v.abs() })
 }
 
 /// `TABLE A` is written `TABLE_A` in formulas.

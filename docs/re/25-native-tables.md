@@ -90,7 +90,8 @@ text looks like a number but stores none; they are left alone until the cell is 
 ### Packets
 
 `0x42` line style, `0x43` fill, `0x44` border, `0x61` table name, `0x60` floating cell name, `0x67`
-floating cell number type. Built-in lines: 0 single (16), -1 double, -2 dashed, -3 dotted,
+floating cell number type. Names are in capitals; WP does not find others,
+although formulas may refer to them in any case. Built-in lines: 0 single (16), -1 double, -2 dashed, -3 dotted,
 -4 thick (80), -5 extra thick (160), -6 thin/thick, -7 thick/thin, -8 and -9 button.
 
 ## How WP draws a table
@@ -118,7 +119,9 @@ WP writes height 0 for a row inserted next to one with a fixed height; wordexact
 ## Calculating
 
 Measured with formulas typed into live WP: text counts as 0 in arithmetic, `-2^2` = 4, `2^3^2` = 512,
-`PMT(rate, present value, periods, future value [, type])`. A formula that uses something wordexact
+`PMT(rate, present value, periods, future value [, type])`, likewise `PV(rate, payment, periods,
+future value)` and `FV(rate, present value, payment, periods)`. Without a type the result is never
+negative; with one, also 0, it has the sign opposite to the amounts. A formula that uses something wordexact
 does not know keeps the result it has.
 
 ## wordexact's old private codes

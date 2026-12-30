@@ -312,6 +312,12 @@ fn private_codes_of_older_versions_become_native() {
     assert!(codes(&d).iter().filter_map(CellCode::parse).any(|c| c.has_formula()));
     assert!(codes(&d).iter().any(|c| row_format(c).is_header));
     let numbers = codes(&d).iter().filter_map(CellCode::parse).filter(|c| c.value().is_some()).count();
+    let define = d.tokens().iter().find_map(|t| match t {
+        Token::RawVariable(v) if v.is_table_def_on() => Some(v.clone()),
+        _ => None,
+    });
+    let name = d.wpd_prefix().unwrap().table_name(&define.unwrap());
+    assert_eq!(name.as_deref(), Some("TABLE1"), "the floating cells use the name of the table");
     assert!(numbers >= 20, "WP calculates with stored numbers only: {numbers}");
     assert!(d.tokens().iter().any(|t| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xD4, 0x44))));
 }
@@ -392,4 +398,25 @@ fn an_ignored_cell_does_not_count() {
     d.set_table_cell_formula(Some(0), Some(2), "SUM(A1:B1)", CellNumberFormat::General);
     d.recalculate_tables();
     assert_eq!(text(&reload(&d))[0][2], "7");
+}
+
+/// Results that live WP gave for the same formulas.
+#[test]
+fn loan_functions_have_the_sign_wp_gives_them() {
+    let cases = [
+        ("PMT(0.1,-1000,12,100)", "142.09"),
+        ("PMT(0.1,1000,12,-100)", "142.09"),
+        ("PMT(0.1,-1000,12,-100)", "151.44"),
+        ("PMT(0.1,1000,12,0,0)", "-146.76"),
+        ("PMT(0.1,1000,12,100,1)", "-137.67"),
+        ("PV(0.1,-100,12,-50)", "697.30"),
+        ("PV(0.1,-100,12,50,0)", "665.44"),
+        ("FV(0.1,-1000,-100,12)", "5276.86"),
+        ("FV(0.1,1000,-100,12,1)", "-786.16"),
+    ];
+    let mut d = table(1, 1);
+    for (formula, want) in cases {
+        d.set_table_cell_formula(Some(0), Some(0), formula, CellNumberFormat::Fixed(2));
+        assert_eq!(text(&d)[0][0], want, "{formula}");
+    }
 }

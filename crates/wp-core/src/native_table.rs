@@ -1253,8 +1253,9 @@ fn line_packet(edge: BorderEdgeStyle) -> Vec<u8> {
     style_packet(style, &p)
 }
 
+/// WP keeps names in capitals and does not find others.
 fn name_packet(name: &str) -> Vec<u8> {
-    let units: Vec<u16> = name.encode_utf16().take(200).chain([0]).collect();
+    let units: Vec<u16> = name.to_uppercase().encode_utf16().take(200).chain([0]).collect();
     let mut p = (units.len() as u16 * 2 + 4).to_le_bytes().to_vec();
     p.extend([0, 0]);
     p.extend(units.iter().flat_map(|u| u.to_le_bytes()));
@@ -1390,6 +1391,9 @@ impl TableFormat {
         nd.resize(nd.len().max(18), 0);
         if let Some(name) = self.name.as_deref().filter(|n| !n.trim().is_empty()) {
             // The packet also holds the names of cells; those follow the table name.
+            if pids[0] == 0 {
+                pids[0] = prefix.append_packet(0, PACKET_TABLE_NUMBER, 1, vec![0x10, 0]);
+            }
             pids[3] = prefix.append_packet(0, PACKET_TABLE_NAME, 1, name_packet(name.trim()));
         }
         if let Some(position) = self.position {

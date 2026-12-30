@@ -584,11 +584,11 @@ pub(crate) fn wp_argument_order(formula: &str) -> String {
         let Some(close) = close else { continue };
         let zero = "0";
         let arg = |i: usize| args.get(i).copied().unwrap_or(zero);
-        // Money received used to be positive; WP gives payments the sign of the amount.
+        // Money received used to be positive. In WP the sign is like that with a type (0) only.
         let new = match name {
-            "PMT" if args.len() == 3 => format!("-PMT({},{},{},0)", arg(0), arg(2), arg(1)),
-            "PV" if args.len() >= 3 => format!("-PV({},{},{},{})", arg(0), arg(2), arg(1), arg(3)),
-            "FV" if args.len() >= 3 => format!("-FV({},{},{},{})", arg(0), arg(3), arg(2), arg(1)),
+            "PMT" if args.len() == 3 => format!("PMT({},{},{},0,0)", arg(0), arg(2), arg(1)),
+            "PV" if args.len() >= 3 => format!("PV({},{},{},{},0)", arg(0), arg(2), arg(1), arg(3)),
+            "FV" if args.len() >= 3 => format!("FV({},{},{},{},0)", arg(0), arg(3), arg(2), arg(1)),
             "NPV" if args.len() >= 2 => format!("NPV({},{})", args[1..].join(","), arg(0)),
             _ => continue,
         };
@@ -648,7 +648,7 @@ mod tests {
         assert_eq!(encode_formula("SUM(A1", 0, 0)[0], 0x1A);
         assert_eq!(wp_notation("SUM($A1:B$2)+$C$3"), "SUM([A]1:B[2])+[C3]");
         assert_eq!(encode_formula("[A]1+B[2]", 4, 4), encode_formula("$A1+B$2", 4, 4));
-        assert_eq!(wp_argument_order("PMT(0.05/12, 12, -1000)"), "-PMT(0.05/12,-1000,12,0)");
+        assert_eq!(wp_argument_order("PMT(0.05/12, 12, -1000)"), "PMT(0.05/12,-1000,12,0,0)");
     }
 
     #[test]
