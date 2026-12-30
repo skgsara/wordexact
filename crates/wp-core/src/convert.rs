@@ -1805,7 +1805,7 @@ pub fn export_rtf(doc: &Document) -> Vec<u8> {
     let mut row_open = false;
 
     while i < tokens.len() {
-        match &tokens[i] {
+        match &*tokens[i].typed() {
             Token::Char(ch) => out.push_str(&escape_rtf_char(*ch)),
             Token::HardReturn => out.push_str("\\par\n"),
             Token::HardPage => out.push_str("\\page\n"),
@@ -2482,7 +2482,7 @@ pub fn export_html(doc: &Document) -> Vec<u8> {
     let mut in_link = false;
 
     for tok in &tokens {
-        match tok {
+        match &*tok.typed() {
             Token::Char(ch) => out.push_str(&escape_html_char(*ch)),
             Token::HardSpace => out.push_str("&nbsp;"),
             Token::Tab => out.push_str("&#9;"),

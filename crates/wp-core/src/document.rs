@@ -166,7 +166,7 @@ impl Document {
             if tok.to_plain_text().is_some() {
                 break;
             }
-            match tok {
+            match &*tok.typed() {
                 Token::MarginLeft(w) => page.margin_left = *w,
                 Token::MarginRight(w) => page.margin_right = *w,
                 Token::MarginTop(w) => page.margin_top = *w,
@@ -1631,7 +1631,8 @@ impl Document {
     /// Format a Reveal Codes label for `tok` using document prefix metadata (such as style names,
     /// bookmark names, comment previews, note previews, counter names, and outline styles).
     pub fn reveal_label_for_token(&self, tok: &Token) -> Option<String> {
-        let Token::RawVariable(v) = tok else {
+        let typed = tok.typed();
+        let Token::RawVariable(v) = &*typed else {
             return None;
         };
         if let Some(pid) = v.bookmark_pid() {
@@ -2354,7 +2355,7 @@ impl Document {
                     updated.push(Token::Char(new_ch));
                 }
                 other => {
-                    if other.is_line_break() || matches!(other, Token::Tab | Token::HardSpace) {
+                    if other.is_line_break() || other.is_tab() || matches!(other, Token::HardSpace) {
                         at_word_start = true;
                     }
                     updated.push(other.clone());
@@ -3468,11 +3469,13 @@ impl Document {
                 covered_from_above: false,
                 style: None,
                 content: Vec::new(),
+                code: None,
             });
         }
         shift_table_formulas(&mut t, true, insert_r, 1);
         let row_new = EditableRow {
             meta: None,
+            code: None,
             cells,
         };
         let mut ed = t.into_editable(&self.tokens);
@@ -3529,6 +3532,7 @@ impl Document {
         let new_cols = t.col_widths.len() + 1;
         let mut ed = t.into_editable(&self.tokens);
         ed.col_widths = equal_widths(total_w, new_cols);
+        ed.col_codes.insert(insert_c.min(new_cols - 1), None);
         for row in &mut ed.rows {
             let ic = insert_c.min(row.cells.len());
             row.cells.insert(
@@ -3540,6 +3544,7 @@ impl Document {
                     covered_from_above: false,
                     style: None,
                     content: Vec::new(),
+                    code: None,
                 },
             );
             for (i, cl) in row.cells.iter_mut().enumerate() {
@@ -3567,6 +3572,9 @@ impl Document {
         let new_cols = t.col_widths.len() - 1;
         let mut ed = t.into_editable(&self.tokens);
         ed.col_widths = equal_widths(total_w, new_cols);
+        if ctx.col <= new_cols {
+            ed.col_codes.remove(ctx.col);
+        }
         for row in &mut ed.rows {
             if ctx.col < row.cells.len() {
                 row.cells.remove(ctx.col);
@@ -3617,6 +3625,7 @@ impl Document {
                             covered_from_above: false,
                             style: cell.style,
                             content: merged_content.clone(),
+                            code: cell.code,
                         });
                     } else {
                         next_cells.push(EditableCell {
@@ -3626,6 +3635,7 @@ impl Document {
                             covered_from_above: true,
                             style: None,
                             content: Vec::new(),
+                            code: None,
                         });
                     }
                 } else if cell.col_idx > ca && cell.col_idx <= cb {
@@ -3669,6 +3679,7 @@ impl Document {
                             covered_from_above: false,
                             style: if r == ctx.row { c.style.clone() } else { None },
                             content: if r == ctx.row { c.content.clone() } else { Vec::new() },
+                            code: existing.code,
                         });
                         for k in 1..cs {
                             rebuilt_row.push(EditableCell {
@@ -3678,6 +3689,7 @@ impl Document {
                                 covered_from_above: false,
                                 style: None,
                                 content: Vec::new(),
+                                code: None,
                             });
                         }
                     } else {
@@ -4125,7 +4137,6 @@ struct ScannedRow {
 struct ScannedTable {
     meta_tok: Option<usize>,
     pro_meta: Option<crate::codes::TableProMeta>,
-    border_pid: u16,
     table_start: usize,
     table_end: usize,
     col_widths: Vec<i32>,
@@ -4140,29 +4151,57 @@ struct EditableCell {
     covered_from_above: bool,
     style: Option<crate::codes::TableCellStyle>,
     content: Vec<Token>,
+    /// The original Table Row/Cell code (`None` for a new cell).
+    code: Option<RawVariableFunction>,
 }
 
 #[derive(Debug, Clone)]
 struct EditableRow {
     meta: Option<crate::codes::TableRowMeta>,
+    /// The original Table Row code (`None` for a new row).
+    code: Option<RawVariableFunction>,
     cells: Vec<EditableCell>,
 }
 
 #[derive(Debug, Clone)]
 struct EditableTable {
     pro_meta: Option<crate::codes::TableProMeta>,
-    border_pid: u16,
     col_widths: Vec<i32>,
+    /// The original column code for each entry of `col_widths` (`None` for a new column).
+    col_codes: Vec<Option<RawVariableFunction>>,
+    /// Original codes from Table Define up to the first row.
+    definition: Vec<Token>,
+    off_code: RawVariableFunction,
     rows: Vec<EditableRow>,
 }
 
 impl ScannedTable {
     fn into_editable(self, tokens: &crate::gap_buffer::GapBuffer<Token>) -> EditableTable {
+        let raw = |i: usize| match tokens.get(i) {
+            Some(Token::RawVariable(v)) => Some(v.clone()),
+            _ => None,
+        };
+        let first_row = self.rows.first().and_then(|r| r.cells.first());
+        let definition_end = first_row.map_or(self.table_end.saturating_sub(1), |c| c.marker_tok);
+        let definition: Vec<Token> =
+            tokens.iter_range(self.table_start..definition_end).cloned().collect();
+        let mut col_codes: Vec<_> = definition
+            .iter()
+            .filter_map(|t| match t {
+                Token::RawVariable(v) if v.table_col_def().is_some() => Some(Some(v.clone())),
+                _ => None,
+            })
+            .collect();
+        col_codes.resize(self.col_widths.len(), None);
+        let off_code = raw(self.table_end.saturating_sub(1))
+            .filter(|v| v.is_table_off())
+            .unwrap_or_else(RawVariableFunction::table_off);
         let rows = self
             .rows
             .into_iter()
             .map(|r| EditableRow {
                 meta: r.meta,
+                code: r.cells.first().and_then(|c| raw(c.marker_tok)),
                 cells: r
                     .cells
                     .into_iter()
@@ -4178,6 +4217,7 @@ impl ScannedTable {
                             covered_from_above: c.covered_from_above,
                             style: c.style,
                             content,
+                            code: raw(c.marker_tok),
                         }
                     })
                     .collect(),
@@ -4185,8 +4225,10 @@ impl ScannedTable {
             .collect();
         EditableTable {
             pro_meta: self.pro_meta,
-            border_pid: self.border_pid,
             col_widths: self.col_widths,
+            col_codes,
+            definition,
+            off_code,
             rows,
         }
     }
@@ -4198,19 +4240,35 @@ impl EditableTable {
         if let Some(m) = &self.pro_meta {
             out.push(Token::RawVariable(RawVariableFunction::table_pro_meta_code(m)));
         }
-        let ncols = self.col_widths.len().max(1);
-        out.push(Token::RawVariable(RawVariableFunction::table_def_on(
-            ncols.min(u8::MAX as usize) as u8,
-            self.border_pid,
-        )));
-        for &w in &self.col_widths {
-            out.push(Token::RawVariable(RawVariableFunction::table_col_def_fn(
-                w.max(120),
-                100,
-                100,
-            )));
+        let ncols = self.col_widths.len().clamp(1, usize::from(u8::MAX)) as u8;
+        let mut columns = self.col_widths.iter().zip(&self.col_codes).map(|(&w, code)| {
+            let w = w.max(120);
+            Token::RawVariable(match code {
+                Some(code) if code.table_col_def().is_some_and(|d| d.width_wpu == w) => code.clone(),
+                Some(code) => {
+                    let mut code = code.clone();
+                    let w = w.min(i32::from(u16::MAX)) as u16;
+                    code.patch_non_deletable(1, &w.to_le_bytes());
+                    code
+                }
+                None => RawVariableFunction::table_col_def_fn(w, 100, 100),
+            })
+        });
+        for tok in &self.definition {
+            match tok {
+                Token::RawVariable(v) if v.is_table_def_on() => {
+                    let mut v = v.clone();
+                    v.patch_non_deletable(1, &[ncols]);
+                    out.push(Token::RawVariable(v));
+                }
+                Token::RawVariable(v) if v.is_table_col_def() => out.extend(columns.next()),
+                Token::RawVariable(v) if v.is_table_def_off() => {
+                    out.extend(columns.by_ref());
+                    out.push(tok.clone());
+                }
+                _ => out.push(tok.clone()),
+            }
         }
-        out.push(Token::RawVariable(RawVariableFunction::table_def_off()));
         for row in &self.rows {
             for (ci, cell) in row.cells.iter().enumerate() {
                 let sp = if cell.col_span > 1 || cell.row_span > 1 || cell.covered_from_above {
@@ -4222,13 +4280,19 @@ impl EditableTable {
                 } else {
                     None
                 };
-                if ci == 0 {
-                    out.push(Token::RawVariable(RawVariableFunction::table_row(sp)));
-                    if let Some(rm) = &row.meta {
-                        out.push(Token::RawVariable(RawVariableFunction::table_row_meta_code(rm)));
-                    }
-                } else {
-                    out.push(Token::RawVariable(RawVariableFunction::table_cell(sp)));
+                // A row that lost its first cell keeps its row attributes.
+                let own_row_code = cell.code.as_ref().filter(|c| c.is_table_row());
+                let original = match ci {
+                    0 => own_row_code.or(row.code.as_ref()).or(cell.code.as_ref()),
+                    _ => cell.code.as_ref(),
+                };
+                out.push(Token::RawVariable(match original {
+                    Some(code) => code.table_boundary_with(ci == 0, sp),
+                    None if ci == 0 => RawVariableFunction::table_row(sp),
+                    None => RawVariableFunction::table_cell(sp),
+                }));
+                if let (0, Some(rm)) = (ci, &row.meta) {
+                    out.push(Token::RawVariable(RawVariableFunction::table_row_meta_code(rm)));
                 }
                 if let Some(st) = &cell.style {
                     out.push(Token::RawVariable(RawVariableFunction::table_cell_style_code(st)));
@@ -4236,7 +4300,7 @@ impl EditableTable {
                 out.extend(cell.content.iter().cloned());
             }
         }
-        out.push(Token::RawVariable(RawVariableFunction::table_off()));
+        out.push(Token::RawVariable(self.off_code.clone()));
         out
     }
 }
@@ -4275,7 +4339,6 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                 continue;
             }
             if rv.is_table_def_on() {
-                let border_pid = rv.prefix_ids().get(2).copied().unwrap_or(0);
                 let table_start = i;
                 let (meta_tok, pro_meta) = match pending_meta.take() {
                     Some((mt, m)) => (Some(mt), Some(m)),
@@ -4422,7 +4485,6 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                 tables.push(ScannedTable {
                     meta_tok,
                     pro_meta,
-                    border_pid,
                     table_start,
                     table_end,
                     col_widths,

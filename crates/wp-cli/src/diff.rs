@@ -39,6 +39,7 @@ pub struct VolatileCounts {
     pub e0_tab_action_stripped: usize,
     pub db_80_86_canonicalized: usize,
     pub db_90_9b_canonicalized: usize,
+    pub tab_margin_tail_stripped: usize,
 }
 
 /// Strip accounted-for WP 8.1 runtime/formatter volatile codes and normalize equivalent EOL/formatting tokens.
@@ -117,6 +118,12 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
             }
         }
 
+        // Tabs and margins: compare the meaning, not the stored position or previous value.
+        if let std::borrow::Cow::Owned(typed) = tok.typed() {
+            counts.tab_margin_tail_stripped += 1;
+            out.push(typed);
+            continue;
+        }
         match tok {
             Token::RawVariable(v) if v.group == 0xD4 && v.subgroup == 0x5F => {
                 counts.d4_5f_spellcheck += 1;
@@ -488,7 +495,7 @@ pub fn extract_visual_lines(tokens: &[Token]) -> Vec<String> {
         if deleted_depth > 0 {
             continue;
         }
-        match tok {
+        match &*tok.typed() {
             Token::AttrOn(Attribute::SmallCaps) => {
                 small_caps_depth = small_caps_depth.saturating_add(1);
             }

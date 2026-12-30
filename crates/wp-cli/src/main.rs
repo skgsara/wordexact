@@ -565,6 +565,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 "output_bytes": out_bytes.len(),
                 "packet_count": packet_count,
                 "token_count": doc.tokens().len(),
+                "bytes_identical": out_bytes == in_bytes,
                 "reparsed_tokens_match": reparsed.tokens() == doc.tokens(),
                 "reparsed_text_match": reparsed.plain_text() == doc.plain_text(),
             });

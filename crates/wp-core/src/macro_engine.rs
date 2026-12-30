@@ -1971,7 +1971,7 @@ impl Interpreter {
                 if cur <= min {
                     return MacroValue::Int(0);
                 }
-                match tokens.get(cur - 1) {
+                match tokens.get(cur - 1).map(Token::typed).as_deref() {
                     // Empirically matched against shipped transpos.wcm:
                     // 0 = regular character, 132 = breakable hyphen (0x84).
                     Some(Token::Char(' ')) => MacroValue::Int(128),
@@ -1987,7 +1987,7 @@ impl Interpreter {
                 if cur >= tokens.len() {
                     return MacroValue::Int(0);
                 }
-                match tokens.get(cur) {
+                match tokens.get(cur).map(Token::typed).as_deref() {
                     Some(Token::Char(' ')) => MacroValue::Int(128),
                     Some(Token::Char(_)) => MacroValue::Int(1),
                     Some(Token::RawSingleByte(0x84)) => MacroValue::Int(132),

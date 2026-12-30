@@ -1244,7 +1244,7 @@ impl JsonSession {
                     if tok.is_line_break() {
                         break;
                     }
-                    if matches!(tok, Token::Tab)
+                    if tok.is_tab()
                         || matches!(tok, Token::RawVariable(v) if v.is_hard_left_indent())
                     {
                         continue;

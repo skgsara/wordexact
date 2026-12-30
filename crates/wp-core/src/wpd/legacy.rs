@@ -233,7 +233,7 @@ fn upgrade_stream(
                     let style = prefix.ensure_bullet_style(level);
                     out.extend(RawVariableFunction::bullet_tokens(&style));
                     // The bullet style brings its own indent.
-                    if tokens.get(i) == Some(&Token::Tab) {
+                    if tokens.get(i).is_some_and(Token::is_tab) {
                         i += 1;
                     }
                     continue;

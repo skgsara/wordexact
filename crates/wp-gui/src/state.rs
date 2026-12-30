@@ -2797,7 +2797,7 @@ impl AppState {
         let end = doc.cursor().min(tokens.len());
         let lo = page_start.min(end);
         for tok in tokens.iter_range(lo..end) {
-            match tok {
+            match &*tok.typed() {
                 Token::MarginLeft(w) => ml = w.0,
                 Token::MarginRight(w) => mr = w.0,
                 _ => {}

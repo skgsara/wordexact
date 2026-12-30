@@ -1106,7 +1106,7 @@ fn wmk_slot(kind: crate::codes::WatermarkKind) -> usize {
 }
 
 fn is_page_level_token(token: &Token) -> bool {
-    match token {
+    match &*token.typed() {
         Token::MarginTop(_) | Token::MarginBottom(_) => true,
         Token::RawVariable(raw) => {
             raw.header_footer_def().is_some()
@@ -1262,7 +1262,7 @@ impl LayoutState {
     }
 
     fn apply_page_token(&mut self, token: &Token, suppress_mask: &mut u8, doc: &Document) -> bool {
-        match token {
+        match &*token.typed() {
             Token::MarginTop(w) => {
                 self.margin_top_wpu = w.0;
                 true
@@ -1372,7 +1372,7 @@ impl LayoutState {
     }
 
     fn apply_inline_formatting_token(&mut self, token: &Token, doc: &Document) -> bool {
-        match token {
+        match &*token.typed() {
             Token::MarginLeft(w) => {
                 self.margin_left_wpu = w.0;
                 true
@@ -2258,7 +2258,7 @@ fn make_token_pending_item(
     options: &LayoutOptions,
     last_char: Option<&(char, FontStyle)>,
 ) -> Option<PendingItem> {
-    match tok {
+    match &*tok.typed() {
         Token::Tab => Some(make_tab_pending_item(
             token_index,
             cur_sub_wpu,
@@ -5140,8 +5140,7 @@ fn layout_single_page(
                     || tok.to_plain_text().is_some()
                     || matches!(
                         tok,
-                        Token::Tab
-                            | Token::RawSingleByte(
+                        Token::RawSingleByte(
                                 crate::codes::HYPH_SOFT
                                     | crate::codes::HYPH_HARD
                                     | crate::codes::HYPH_SOFT_RETURN

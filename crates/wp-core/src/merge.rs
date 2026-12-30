@@ -333,7 +333,7 @@ pub fn execute_mail_merge(
                 let suppress = opts.remove_blank_lines_from_empty_fields
                     && *had_empty
                     && !*had_visible
-                    && buf.iter().all(|t| matches!(t, Token::Char(' ') | Token::Tab));
+                    && buf.iter().all(|t| t.is_tab() || matches!(t, Token::Char(' ')));
                 if suppress {
                     *removed += 1;
                     buf.clear();

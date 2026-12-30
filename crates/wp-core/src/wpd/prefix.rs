@@ -217,6 +217,20 @@ fn push_summary_date_record(out: &mut Vec<u8>, tag: u16, rtype: u16, date: Optio
     }
 }
 
+/// `(tag, whole record)` of each record in Extended Document Summary data.
+fn summary_records(data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    let mut rest = data;
+    std::iter::from_fn(move || {
+        let len = usize::from(u16::from_le_bytes([*rest.first()?, *rest.get(1)?]));
+        if len < 8 || len > rest.len() {
+            return None;
+        }
+        let (record, tail) = rest.split_at(len);
+        rest = tail;
+        Some((u16::from_le_bytes([record[2], record[3]]), record))
+    })
+}
+
 fn parse_summary_date_payload(payload: &[u8]) -> Option<SummaryDate> {
     if payload.len() < 7 {
         return None;
@@ -543,6 +557,37 @@ pub struct WpdPrefix {
     pub index_header_reserved: [u8; 10],
     /// Ordered 1-based prefix packet slots (empty slots are preserved to keep PIDs intact).
     pub packets: Vec<PrefixPacket>,
+    /// File details without meaning, kept so that an unedited document is saved unchanged.
+    #[serde(default)]
+    pub leftovers: FileLeftovers,
+}
+
+/// What a file holds beyond packets and document text. Both lists are empty for nearly all files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLeftovers {
+    /// Prefix IDs of empty slots whose data offset is not the usual one (see [`EmptySlotOffset`]).
+    pub odd_empty_slots: Vec<(u16, EmptySlotOffset)>,
+    /// Bytes after the file size recorded in the extended header.
+    pub trailing: Vec<u8>,
+}
+
+/// Data offset stored in the index entry of a packet without data. WP repeats the offset of the
+/// previous packet for unused slots (type 0) and stores the next free offset for other types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EmptySlotOffset {
+    Zero,
+    Previous,
+    Next,
+}
+
+impl EmptySlotOffset {
+    fn usual(packet_type: u8) -> Self {
+        if packet_type == 0 {
+            Self::Previous
+        } else {
+            Self::Next
+        }
+    }
 }
 
 impl WpdPrefix {
@@ -621,6 +666,8 @@ impl WpdPrefix {
 
         let slot_count = num_indices.saturating_sub(1);
         let mut packets = Vec::with_capacity(slot_count);
+        let mut leftovers = FileLeftovers::default();
+        let (mut previous_offset, mut next_offset) = (0usize, index_table_end);
         for slot in 1..=slot_count {
             let slot_id = u16::try_from(slot).map_err(|_| WpdError::InvalidIndexArea {
                 offset: index_start,
@@ -667,6 +714,17 @@ impl WpdPrefix {
             })?;
 
             let data = if data_size == 0 {
+                let usual = EmptySlotOffset::usual(packet_type);
+                let candidates = [
+                    (EmptySlotOffset::Previous, previous_offset),
+                    (EmptySlotOffset::Next, next_offset),
+                    (EmptySlotOffset::Zero, 0),
+                ];
+                if !candidates.contains(&(usual, data_offset)) {
+                    let odd = candidates.iter().find(|(_, off)| *off == data_offset);
+                    leftovers.odd_empty_slots.extend(odd.map(|(kind, _)| (slot_id, *kind)));
+                }
+                previous_offset = data_offset;
                 Vec::new()
             } else {
                 let end = data_offset
@@ -685,6 +743,8 @@ impl WpdPrefix {
                         limit: bytes.len(),
                     });
                 }
+                previous_offset = data_offset;
+                next_offset = end;
                 bytes[data_offset..end].to_vec()
             };
 
@@ -698,14 +758,18 @@ impl WpdPrefix {
             });
         }
 
-        Ok(Self {
+        let mut prefix = Self {
             header,
             extended_header,
             index_header_flags,
             index_header_reserved1,
             index_header_reserved,
             packets,
-        })
+            leftovers,
+        };
+        let doc_area_end = doc_area_ptr + prefix.doc_area_slice(bytes)?.len();
+        prefix.leftovers.trailing = bytes[doc_area_end..].to_vec();
+        Ok(prefix)
     }
 
     /// Look up a prefix packet by its 1-based prefix ID.
@@ -808,7 +872,7 @@ impl WpdPrefix {
             ext[off..off + 4].copy_from_slice(&total_file_size_u32.to_le_bytes());
         }
 
-        let mut out = Vec::with_capacity(total_file_size);
+        let mut out = Vec::with_capacity(total_file_size + self.leftovers.trailing.len());
         out.extend_from_slice(&write_header(&header));
         out.extend_from_slice(&ext);
 
@@ -820,17 +884,26 @@ impl WpdPrefix {
 
         // Index records (14 bytes per slot), keeping empty slots in place.
         let mut cursor = packets_start;
+        let mut previous = 0usize;
+        let mut odd_slots = self.leftovers.odd_empty_slots.iter().peekable();
         for pkt in &self.packets {
             out.push(pkt.flags);
             out.push(pkt.packet_type);
             out.extend_from_slice(&pkt.use_count.to_le_bytes());
             out.extend_from_slice(&pkt.hidden_count.to_le_bytes());
             let size = u32::try_from(pkt.data.len()).expect("WPD packet size exceeds u32::MAX");
-            let offset = if size == 0 {
-                0
+            let odd = odd_slots.next_if(|(id, _)| *id == pkt.id).map(|(_, kind)| *kind);
+            let kind = if size == 0 {
+                odd.unwrap_or_else(|| EmptySlotOffset::usual(pkt.packet_type))
             } else {
-                u32::try_from(cursor).expect("WPD packet offset exceeds u32::MAX")
+                EmptySlotOffset::Next
             };
+            previous = match kind {
+                EmptySlotOffset::Zero => 0,
+                EmptySlotOffset::Previous => previous,
+                EmptySlotOffset::Next => cursor,
+            };
+            let offset = u32::try_from(previous).expect("WPD packet offset exceeds u32::MAX");
             out.extend_from_slice(&size.to_le_bytes());
             out.extend_from_slice(&offset.to_le_bytes());
             cursor = cursor
@@ -847,6 +920,7 @@ impl WpdPrefix {
 
         // Document area.
         out.extend_from_slice(doc_area);
+        out.extend_from_slice(&self.leftovers.trailing);
         out
     }
 
@@ -940,6 +1014,7 @@ impl WpdPrefix {
             index_header_reserved1: 0x00,
             index_header_reserved: [0u8; 10],
             packets,
+            leftovers: FileLeftovers::default(),
         };
 
         // Matching Open Style: InitialStyle pair referencing Style Data PID 3.
@@ -1081,29 +1156,23 @@ impl WpdPrefix {
         off_part1: &[Token],
         off_part2: &[Token],
     ) -> bool {
-        let existing = match self.packets.iter().find(|p| p.id == pid) {
-            Some(p) => p.parse_style_data(),
-            None => None,
+        let Some(pkt) = self
+            .packets
+            .iter_mut()
+            .find(|p| p.id == pid && p.parse_style_data().is_some())
+        else {
+            return false;
         };
-        let def = match existing {
-            Some(d) => d,
-            None => return false,
-        };
-        let new_data = PrefixPacket::make_style_data(
-            &def.name,
-            def.kind,
-            def.hash,
-            on_part1,
-            on_part2,
-            off_part1,
-            off_part2,
-        );
-        if let Some(pkt) = self.packets.iter_mut().find(|p| p.id == pid) {
-            pkt.data = new_data;
-            true
-        } else {
-            false
+        // Everything before the codes (name, flags, child count) belongs to the style; keep it.
+        let parts = [on_part1, on_part2, off_part1, off_part2].map(super::encode_document_area);
+        let codes_start = u32::from_le_bytes([pkt.data[6], pkt.data[7], pkt.data[8], pkt.data[9]]);
+        pkt.data.truncate(codes_start as usize);
+        for (i, part) in parts.iter().enumerate() {
+            let at = 10 + i * 4;
+            pkt.data[at..at + 4].copy_from_slice(&(part.len() as u32).to_le_bytes());
         }
+        pkt.data.extend(parts.iter().flatten());
+        true
     }
 
     /// Append the default WP 8.1 single-line grid border packet (`0x42`) from live T1 probe.
@@ -1165,7 +1234,6 @@ impl WpdPrefix {
     /// Update an existing Extended Document Summary (`0x12`) packet or append a new one,
     /// returning its 1-based prefix ID.
     pub fn set_document_summary(&mut self, summary: &DocumentSummary) -> u16 {
-        let data = PrefixPacket::make_document_summary_data(summary);
         if let Some(pkt) = self
             .packets
             .iter_mut()
@@ -1173,9 +1241,10 @@ impl WpdPrefix {
         {
             pkt.flags = 0x08;
             pkt.use_count = pkt.use_count.max(1);
-            pkt.data = data;
+            pkt.data = pkt.updated_document_summary_data(summary);
             return pkt.id;
         }
+        let data = PrefixPacket::make_document_summary_data(summary);
         self.append_packet(0x08, PACKET_EXTENDED_DOC_SUMMARY, 1, data)
     }
 
@@ -1230,6 +1299,32 @@ impl PrefixPacket {
             pos = rec_end;
         }
         saw_any.then_some(out)
+    }
+
+    /// This summary packet with only the records rewritten whose value differs from `summary`.
+    fn updated_document_summary_data(&self, summary: &DocumentSummary) -> Vec<u8> {
+        let fresh = Self::make_document_summary_data(summary);
+        let Some(current) = self.parse_document_summary() else {
+            return fresh;
+        };
+        let current = Self::make_document_summary_data(&current);
+        let changed: Vec<_> = summary_records(&fresh)
+            .filter(|(tag, record)| !summary_records(&current).any(|r| r == (*tag, *record)))
+            .collect();
+        let mut out = Vec::with_capacity(self.data.len());
+        let mut kept = 0;
+        for (tag, record) in summary_records(&self.data) {
+            let new = changed.iter().find(|(t, _)| *t == tag);
+            out.extend_from_slice(new.map_or(record, |(_, r)| *r));
+            kept += record.len();
+        }
+        for (tag, record) in &changed {
+            if !summary_records(&self.data).any(|(t, _)| t == *tag) {
+                out.extend_from_slice(record);
+            }
+        }
+        out.extend_from_slice(&self.data[kept..]);
+        out
     }
 
     /// Encode a `DocumentSummary` into WP 8.1's canonical 10-record type-`0x12` payload.
