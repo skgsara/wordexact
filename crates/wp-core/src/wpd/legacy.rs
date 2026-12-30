@@ -5,6 +5,7 @@
 //! after others, so they are replaced while loading and can never be written again.
 //! See `docs/re/18-native-outline-encoding.md`.
 
+use super::legacy_refs::{has_legacy_refs, upgrade_refs};
 use super::prefix::{
     CounterPacketDef, OutlineStylePacket, PrefixPacket, WpdPrefix, PACKET_COUNTERS_DATA,
     PACKET_OUTLINE_STYLE, PACKET_SUBDOCUMENT,
@@ -128,17 +129,19 @@ pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, tokens: Vec<Token>) -
             continue;
         };
         let sub = upgrade_stream(prefix, &counters, sub);
+        let sub = upgrade_refs(prefix, sub);
         prefix.update_subdocument_packet(pid, &sub);
     }
     if has_legacy(&tokens) {
-        upgrade_stream(prefix, &counters, tokens)
+        let tokens = upgrade_stream(prefix, &counters, tokens);
+        upgrade_refs(prefix, tokens)
     } else {
         tokens
     }
 }
 
 fn has_legacy(tokens: &[Token]) -> bool {
-    tokens.iter().enumerate().any(|(i, t)| {
+    has_legacy_refs(tokens) || tokens.iter().enumerate().any(|(i, t)| {
         matches!(t, Token::RawVariable(rv)
             if legacy_code(rv).is_some() || bare_note_ref(&tokens[i..]).is_some())
     })

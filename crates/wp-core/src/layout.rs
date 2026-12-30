@@ -357,6 +357,9 @@ pub struct PositionedGlyph {
     pub strikeout_offset_wpu: i32,
     #[serde(default, skip_serializing_if = "is_black_rgb")]
     pub color_rgb: [u8; 3],
+    /// Color behind highlighted text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_rgb: Option<[u8; 3]>,
 }
 
 fn is_black_rgb(rgb: &[u8; 3]) -> bool {
@@ -451,14 +454,23 @@ pub struct LayoutHyperlink {
     pub y1_wpu: i32,
     pub target: String,
     pub bookmark: String,
-    pub is_button: bool,
 }
 
 /// Collected TOC mark emitted during `collect_layout_index()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TocIndexEntry {
     pub level: u8,
-    pub text: String,
+    /// The marked text with all codes in it.
+    pub text: Vec<Token>,
+    pub page_number: u32,
+    pub page_method: PageNumberMethod,
+}
+
+/// Collected mark for a named list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListIndexEntry {
+    pub list: String,
+    pub text: Vec<Token>,
     pub page_number: u32,
     pub page_method: PageNumberMethod,
 }
@@ -469,18 +481,21 @@ pub struct IndexMarkEntry {
     pub heading: String,
     pub subheading: String,
     pub page_number: u32,
+    pub page_method: PageNumberMethod,
 }
 
 /// Collected Table of Authorities mark emitted during `collect_layout_index()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToaMarkEntry {
-    pub section: u8,
+    /// Section of a full form; `None` for a short form.
+    pub section: Option<String>,
     pub short_form: String,
-    pub full_text: String,
+    pub full_text: Vec<Token>,
     pub page_number: u32,
+    pub page_method: PageNumberMethod,
 }
 
-/// Resolved snapshot captured at a `[Target: name]` (`0xDB 0x58`) token.
+/// Resolved snapshot captured at a `[Target: name]` (`0xD4 0x08`) token.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrossRefTargetValue {
     pub page: u32,
@@ -495,6 +510,7 @@ pub struct CrossRefTargetValue {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutIndexData {
     pub toc_entries: Vec<TocIndexEntry>,
+    pub list_entries: Vec<ListIndexEntry>,
     pub index_entries: Vec<IndexMarkEntry>,
     pub toa_entries: Vec<ToaMarkEntry>,
     pub targets: BTreeMap<String, CrossRefTargetValue>,
@@ -1072,6 +1088,7 @@ struct LayoutState {
     /// Content heights already placed for each cell of a parallel-column row split across pages.
     parallel_resume: Vec<i32>,
     text_color_rgb: [u8; 3],
+    highlight_rgb: Option<[u8; 3]>,
     size_ratios: crate::prefs::SizeAttributeRatios,
     // Phase 9 M1 state:
     tab_set: Option<crate::codes::TabSetDef>,
@@ -1199,6 +1216,7 @@ impl LayoutState {
             table_resume: None,
             parallel_resume: Vec::new(),
             text_color_rgb: [0, 0, 0],
+            highlight_rgb: None,
             size_ratios: options.size_ratios,
             tab_set: None,
             decimal_align_char: '.',
@@ -1232,9 +1250,6 @@ impl LayoutState {
     }
 
     fn effective_text_color(&self) -> [u8; 3] {
-        if self.active_hyperlink.is_some() {
-            return [0, 0, 255];
-        }
         if self.text_shading_pct < 100 {
             let pct = self.text_shading_pct.clamp(0, 100) as u32;
             let blend = |c: u8| -> u8 { ((c as u32 * pct + 255 * (100 - pct) + 50) / 100).min(255) as u8 };
@@ -1421,6 +1436,19 @@ impl LayoutState {
                 *slot = slot.saturating_add(1);
                 true
             }
+            Token::RawFixed { code: 0xFB, payload } => {
+                // Highlight: color and its strength in percent.
+                if let [r, g, b, shade] = payload[..] {
+                    let pct = u32::from(shade.min(100));
+                    let mix = |c: u8| ((u32::from(c) * pct + 255 * (100 - pct) + 50) / 100) as u8;
+                    self.highlight_rgb = Some([mix(r), mix(g), mix(b)]);
+                }
+                true
+            }
+            Token::RawFixed { code: 0xFC, .. } => {
+                self.highlight_rgb = None;
+                true
+            }
             Token::AttrOff(attr) => {
                 let slot = &mut self.attr_counts[attr.to_wpd_code() as usize];
                 *slot = slot.saturating_sub(1);
@@ -1586,12 +1614,13 @@ struct Decorations {
     outline: bool,
     shadow: bool,
     color_rgb: [u8; 3],
+    highlight_rgb: Option<[u8; 3]>,
 }
 
 impl Decorations {
     fn from_state(state: &LayoutState) -> Self {
         Self {
-            underline: state.has(Attribute::Underline) || state.active_hyperlink.is_some(),
+            underline: state.has(Attribute::Underline),
             double_underline: state.has(Attribute::DoubleUnderline),
             strikeout: state.has(Attribute::Strikeout),
             redline: state.has(Attribute::Redline),
@@ -1599,6 +1628,7 @@ impl Decorations {
             outline: state.has(Attribute::Outline),
             shadow: state.has(Attribute::Shadow),
             color_rgb: state.effective_text_color(),
+            highlight_rgb: state.highlight_rgb,
         }
     }
 }
@@ -1942,6 +1972,7 @@ fn finalize_line_core(
                             underline_thickness_wpu: tm.dot_lm.underline_thickness_wpu,
                             strikeout_offset_wpu: tm.dot_lm.strikeout_offset_wpu,
                             color_rgb: tm.dot_dec.color_rgb,
+                            highlight_rgb: tm.dot_dec.highlight_rgb,
                         });
                         dx += tm.dot_step_wpu;
                     }
@@ -1972,6 +2003,7 @@ fn finalize_line_core(
                     underline_thickness_wpu: it.line_metrics.underline_thickness_wpu,
                     strikeout_offset_wpu: it.line_metrics.strikeout_offset_wpu,
                     color_rgb: dec.color_rgb,
+                    highlight_rgb: dec.highlight_rgb,
                 });
             }
         }
@@ -2046,7 +2078,6 @@ fn finalize_line_core(
                                 y1_wpu: line_y_top + line_height_wpu,
                                 target: def.target.clone(),
                                 bookmark: def.bookmark.clone(),
-                                is_button: def.is_button,
                             });
                         }
                     }
@@ -2068,7 +2099,6 @@ fn finalize_line_core(
                         y1_wpu: line_y_top + line_height_wpu,
                         target: def.target.clone(),
                         bookmark: def.bookmark.clone(),
-                        is_button: def.is_button,
                     });
                 }
             }
@@ -2541,6 +2571,7 @@ fn layout_subdocument_lines(
         table_resume: None,
         parallel_resume: Vec::new(),
         text_color_rgb: [0, 0, 0],
+        highlight_rgb: None,
         size_ratios: options.size_ratios,
         tab_set: None,
         decimal_align_char: '.',
@@ -2949,6 +2980,7 @@ fn build_page_number_line(
         table_resume: None,
         parallel_resume: Vec::new(),
         text_color_rgb: [0, 0, 0],
+        highlight_rgb: None,
         size_ratios: options.size_ratios,
         tab_set: None,
         decimal_align_char: '.',
@@ -5652,7 +5684,7 @@ fn layout_single_page(
                         || rv.endnote_placement().is_some()
                         || rv.comment_pid().is_some()
                         || rv.bookmark_pid().is_some()
-                        || rv.hyperlink_begin().is_some()
+                        || (rv.group, rv.subgroup) == (0xD4, 0x34)
                         || rv.outline_item_on().is_some()
                         || rv.para_number_display_on().is_some()
                         || rv.counter_op().is_some_and(|(_, op)| !matches!(op, crate::codes::CounterCode::Set(..)))
@@ -6072,7 +6104,7 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if let Some(def) = rv.hyperlink_begin() {
+                if let Some(crate::refs::RefCode::LinkBegin(def)) = doc.ref_code(rv) {
                     let slot = hyperlink_defs.len();
                     hyperlink_defs.push(def.clone());
                     state.active_hyperlink = Some(def);
@@ -6080,7 +6112,7 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if rv.is_hyperlink_end() {
+                if (rv.group, rv.subgroup) == (0xD4, 0x36) {
                     state.active_hyperlink = None;
                     active_hyperlink_slot = None;
                     idx += 1;
@@ -6367,6 +6399,7 @@ fn layout_single_page(
                             outline: false,
                             shadow: false,
                             color_rgb: [0x99, 0x00, 0x00],
+                            highlight_rgb: None,
                         };
                         for ch in label.chars() {
                             let adv_sub =
@@ -8097,6 +8130,7 @@ pub fn collect_layout_index(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> LayoutIndexData {
+    use crate::refs::RefCode;
     let layout = layout_document_pages(doc, metrics, options);
     let tokens = doc.tokens();
     let tok_len = tokens.len();
@@ -8130,39 +8164,29 @@ pub fn collect_layout_index(
         }
     }
 
-    // Pre-scan Full Form TOA marks so Short Form references map to the right section.
-    let mut toa_sections: BTreeMap<String, u8> = BTreeMap::new();
-    let mut gen_depth = 0usize;
-    for tok in tokens.iter() {
-        if let Token::RawVariable(rv) = tok {
-            if rv.is_gen_txt_begin() {
-                gen_depth = gen_depth.saturating_add(1);
-                continue;
-            }
-            if rv.is_gen_txt_end() {
-                gen_depth = gen_depth.saturating_sub(1);
-                continue;
-            }
-            if gen_depth == 0 {
-                if let Some((sec, short, _)) = rv.mark_toa_full() {
-                    if !short.trim().is_empty() {
-                        toa_sections.insert(short.trim().to_ascii_lowercase(), sec);
-                    }
-                }
-            }
-        }
-    }
-
     let mut data = LayoutIndexData::default();
     let mut footnote_seq = 0u32;
     let mut endnote_seq = 0u32;
     let mut outline = crate::outline::OutlineState::default();
     let mut last_outline_marker = String::new();
     let mut counters = crate::outline::CounterState::new();
-    let mut active_toc: Option<(u8, String, (u32, PageNumberMethod))> = None;
-    gen_depth = 0;
+    let mut active_toc: Option<(u8, Vec<Token>, (u32, PageNumberMethod))> = None;
+    let mut active_list: Option<(String, Vec<Token>, (u32, PageNumberMethod))> = None;
+    let mut gen_depth = 0usize;
+    let mut deleted_depth = 0usize;
 
     for (idx, tok) in tokens.iter().enumerate() {
+        if let Token::RawFixed { code: 0xF1, payload } = tok {
+            match payload.first() {
+                Some(0) => deleted_depth += 1,
+                Some(1) => deleted_depth = deleted_depth.saturating_sub(1),
+                _ => {}
+            }
+            continue;
+        }
+        if deleted_depth > 0 {
+            continue;
+        }
         if let Token::RawVariable(rv) = tok {
             if rv.is_gen_txt_begin() {
                 gen_depth = gen_depth.saturating_add(1);
@@ -8186,94 +8210,106 @@ pub fn collect_layout_index(
                     crate::codes::NoteKind::Endnote => endnote_seq = endnote_seq.saturating_add(1),
                 }
             } else if outline.apply(rv) {
-                if rv.outline_item_on().is_some() {
-                    last_outline_marker =
-                        outline.marker_text(tokens.iter_range(idx + 1..tokens.len()));
+                if let Some(level) = rv.outline_item_on() {
+                    last_outline_marker = outline.reference_text(level);
                 }
             } else if let Some((pid, op)) = rv.counter_op() {
                 if let Some(def) = doc.wpd_prefix().and_then(|p| p.counter_by_pid(pid)) {
                     counters.apply(&def, &op);
                 }
-            } else if let Some(lvl) = rv.mark_toc_begin() {
-                active_toc = Some((lvl, String::new(), page_for_tok[idx]));
-            } else if rv.is_mark_toc_end() {
-                if let Some((lvl, text, (pg, method))) = active_toc.take() {
-                    let trimmed = text.trim().to_string();
-                    if !trimmed.is_empty() {
-                        data.toc_entries.push(TocIndexEntry {
-                            level: lvl,
-                            text: trimmed,
-                            page_number: pg,
-                            page_method: method,
-                        });
-                    }
+            }
+            match doc.ref_code(rv) {
+                Some(RefCode::TocMark(level)) => {
+                    active_toc = Some((level, Vec::new(), page_for_tok[idx]));
+                    continue;
                 }
-            } else if let Some((heading, subheading)) = rv.mark_index() {
-                data.index_entries.push(IndexMarkEntry {
-                    heading,
-                    subheading,
-                    page_number: page_for_tok[idx].0,
-                });
-            } else if let Some((sec, short, pid)) = rv.mark_toa_full() {
-                let full_text = doc
-                    .subdocument_tokens(pid)
-                    .map(|toks| toks.iter().filter_map(|t| t.to_plain_text()).collect())
-                    .unwrap_or_default();
-                data.toa_entries.push(ToaMarkEntry {
-                    section: sec,
-                    short_form: short,
-                    full_text,
-                    page_number: page_for_tok[idx].0,
-                });
-            } else if let Some(short) = rv.mark_toa_short() {
-                let sec = toa_sections
-                    .get(&short.trim().to_ascii_lowercase())
-                    .copied()
-                    .unwrap_or(1);
-                data.toa_entries.push(ToaMarkEntry {
-                    section: sec,
-                    short_form: short,
-                    full_text: String::new(),
-                    page_number: page_for_tok[idx].0,
-                });
-            } else if let Some(name) = rv.cross_ref_target() {
-                let (pg, method) = page_for_tok[idx];
-                let mut fn_num = footnote_seq;
-                let mut en_num = endnote_seq;
-                if let Some(Token::RawVariable(nxt)) = tokens.get(idx + 1) {
-                    if let Some((k, _)) = nxt.note_on() {
-                        if k == crate::codes::NoteKind::Footnote && fn_num == 0 {
-                            fn_num = 1;
-                        } else if k == crate::codes::NoteKind::Endnote && en_num == 0 {
-                            en_num = 1;
+                Some(RefCode::ListMark(name)) => {
+                    active_list = Some((name, Vec::new(), page_for_tok[idx]));
+                    continue;
+                }
+                Some(RefCode::TocMarkEnd) => {
+                    if let Some((level, text, (page_number, page_method))) = active_toc.take() {
+                        data.toc_entries.push(TocIndexEntry { level, text, page_number, page_method });
+                    }
+                    continue;
+                }
+                Some(RefCode::ListMarkEnd) => {
+                    if let Some((list, text, (page_number, page_method))) = active_list.take() {
+                        data.list_entries.push(ListIndexEntry { list, text, page_number, page_method });
+                    }
+                    continue;
+                }
+                Some(RefCode::IndexMark { heading, subheading }) => {
+                    let (page_number, page_method) = page_for_tok[idx];
+                    data.index_entries.push(IndexMarkEntry {
+                        heading,
+                        subheading,
+                        page_number,
+                        page_method,
+                    });
+                    continue;
+                }
+                Some(RefCode::ToaFull { section, short_form, text_pid }) => {
+                    let (page_number, page_method) = page_for_tok[idx];
+                    data.toa_entries.push(ToaMarkEntry {
+                        section: Some(section),
+                        short_form,
+                        full_text: doc.subdocument_tokens(text_pid).unwrap_or_default(),
+                        page_number,
+                        page_method,
+                    });
+                    continue;
+                }
+                Some(RefCode::ToaShort(short_form)) => {
+                    let (page_number, page_method) = page_for_tok[idx];
+                    data.toa_entries.push(ToaMarkEntry {
+                        section: None,
+                        short_form,
+                        full_text: Vec::new(),
+                        page_number,
+                        page_method,
+                    });
+                    continue;
+                }
+                Some(RefCode::Target(name)) => {
+                    let (pg, method) = page_for_tok[idx];
+                    let mut fn_num = footnote_seq;
+                    let mut en_num = endnote_seq;
+                    if let Some(Token::RawVariable(nxt)) = tokens.get(idx + 1) {
+                        if let Some((k, _)) = nxt.note_on() {
+                            if k == crate::codes::NoteKind::Footnote && fn_num == 0 {
+                                fn_num = 1;
+                            } else if k == crate::codes::NoteKind::Endnote && en_num == 0 {
+                                en_num = 1;
+                            }
                         }
                     }
+                    let mut counter_values = BTreeMap::new();
+                    for (cname, cval) in &counters.entries {
+                        counter_values.insert(cname.clone(), cval.format_level(1));
+                    }
+                    data.targets.insert(
+                        name,
+                        CrossRefTargetValue {
+                            page: pg,
+                            page_method: method,
+                            footnote_number: fn_num,
+                            endnote_number: en_num,
+                            paragraph_number: last_outline_marker.clone(),
+                            counter_values,
+                        },
+                    );
+                    continue;
                 }
-                let mut counter_values = BTreeMap::new();
-                for (cname, cval) in &counters.entries {
-                    counter_values.insert(cname.clone(), cval.format_level(1));
-                }
-                data.targets.insert(
-                    name,
-                    CrossRefTargetValue {
-                        page: pg,
-                        page_method: method,
-                        footnote_number: fn_num,
-                        endnote_number: en_num,
-                        paragraph_number: last_outline_marker.clone(),
-                        counter_values,
-                    },
-                );
+                _ => {}
             }
-            continue;
+            // Attributes and other codes in the text go into the entry.
         }
         if gen_depth > 0 {
             continue;
         }
-        if let Some((_, ref mut buf, _)) = active_toc {
-            if let Some(ch) = tok.to_plain_text() {
-                buf.push(ch);
-            }
+        for text in [active_toc.as_mut().map(|a| &mut a.1), active_list.as_mut().map(|a| &mut a.1)] {
+            text.into_iter().for_each(|t| t.push(tok.clone()));
         }
     }
 

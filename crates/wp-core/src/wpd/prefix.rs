@@ -118,7 +118,7 @@ pub fn system_style_name(sys_id: u32) -> Option<&'static str> {
         0x00C6 => Some("Heading 3"),
         0x00C7 => Some("Heading 4"),
         0x00C8 => Some("Heading 5"),
-        _ => None,
+        _ => crate::refs::system_style_name(sys_id),
     }
 }
 
@@ -1214,7 +1214,8 @@ impl WpdPrefix {
     }
 
     /// Find an existing Desired Font (`0x55`) packet matching `font_name` (case-insensitive),
-    /// or append a new one using verified WP 8.1 24-byte metrics headers and return its PID.
+    /// or append one as WP 8.1 writes it for `Roman-WP`, `Helve-WP` and `Courier-WP`, and return
+    /// its PID.
     pub fn add_desired_font_packet(&mut self, font_name: &str) -> u16 {
         if let Some(existing) = self.packets.iter().find(|p| {
             p.packet_type == PACKET_DESIRED_FONT
@@ -1224,36 +1225,31 @@ impl WpdPrefix {
             return existing.id;
         }
 
-        let lower = font_name.to_ascii_lowercase();
-        let is_courier = lower.contains("courier") || lower.contains("mono");
-        let mut tail = Vec::new();
-        for unit in font_name.encode_utf16() {
-            tail.extend_from_slice(&unit.to_le_bytes());
-        }
-        tail.extend_from_slice(&[0x00, 0x00]);
-        if !is_courier {
-            tail.extend_from_slice(&[0x00, 0x00]);
-            for unit in "Type 1".encode_utf16() {
-                tail.extend_from_slice(&unit.to_le_bytes());
-            }
-            tail.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // null + pad
-        }
+        // Name with the end WP 8.1 writes for the fonts in its own list.
+        let mut tail: Vec<u8> = font_name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        tail.extend_from_slice(&[0; 8]);
 
-        let mut header: [u8; 24] = if lower.contains("helve") || lower.contains("arial") {
+        // Average width, ascent, height of x, descent (all of 10000), slant, family, pitch and
+        // weight. WP goes by the name, and by these if it does not have the font.
+        const SANS: [&str; 16] = [
+            "helve", "arial", "univers", "swiss", "futura", "humanist", "humanst", "sans", "gothic",
+            "verdana", "tahoma", "calibri", "geneva", "avant garde", "kabel", "segoe",
+        ];
+        let lower = font_name.to_ascii_lowercase();
+        let mut header: [u8; 24] = if lower.contains("courier") || lower.contains("mono") {
             [
-                0x30, 0x00, 0x0C, 0x1C, 0x6E, 0x14, 0x16, 0x08, 0x00, 0x00, 0x16, 0x41, 0x01, 0x00,
-                0x70, 0x60, 0x00, 0x10, 0x00, 0x00, 0x8A, 0x14, 0x24, 0x00,
+                0x3C, 0x00, 0xA6, 0x18, 0xF4, 0x10, 0x04, 0x06, 0x00, 0x00, 0x01, 0x39, 0x10, 0x00,
+                0x70, 0x60, 0x00, 0x2B, 0x05, 0x00, 0x00, 0x14, 0x00, 0x00,
             ]
-        } else if is_courier {
-            // As WP 8.1 writes it. With other family and spacing bytes WP picks a script font.
+        } else if SANS.iter().any(|s| lower.contains(s)) {
             [
-                0x3C, 0x00, 0xD4, 0x17, 0x36, 0x10, 0x58, 0x07, 0x00, 0x00, 0x13, 0x91, 0x00, 0x00,
-                0x60, 0x00, 0x2B, 0x05, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+                0x2C, 0x00, 0x0C, 0x1C, 0x6E, 0x14, 0x16, 0x08, 0x00, 0x00, 0x16, 0x41, 0x10, 0x00,
+                0x70, 0x60, 0x00, 0x17, 0x08, 0x00, 0x00, 0x14, 0x00, 0x00,
             ]
         } else {
             [
-                0x2E, 0x00, 0xEA, 0x1A, 0x62, 0x11, 0x34, 0x08, 0x00, 0x00, 0x11, 0x09, 0x01, 0x00,
-                0x70, 0x68, 0x00, 0x10, 0x00, 0x00, 0x8A, 0x14, 0x24, 0x00,
+                0x29, 0x00, 0xEA, 0x1A, 0x62, 0x11, 0x34, 0x08, 0x00, 0x00, 0x11, 0x09, 0x10, 0x00,
+                0x70, 0x60, 0x00, 0x1B, 0x01, 0x00, 0x00, 0x14, 0x00, 0x00,
             ]
         };
         let tail_len = (tail.len() as u16).to_le_bytes();
@@ -1518,7 +1514,7 @@ impl PrefixPacket {
         } else {
             avail
         };
-        let name = decode_utf16le_nul_terminated(slice);
+        let name = crate::refs::take_name(&mut &*slice);
         if name.is_empty() && flag != 0x08 && !is_selected {
             return None;
         }
@@ -1542,13 +1538,13 @@ impl PrefixPacket {
         out.push(0x00);
         out.push(0x00);
         out.push(if data.is_selected { 0x88 } else { 0x08 });
-        let units: Vec<u16> = data.name.encode_utf16().collect();
-        let count = (units.len() + 1).min(u8::MAX as usize) as u8;
-        out.push(count);
-        for u in units.iter().take(u8::MAX as usize - 1) {
-            out.extend_from_slice(&u.to_le_bytes());
+        let mut name = crate::refs::name_bytes(&data.name);
+        name.truncate(2 * (usize::from(u8::MAX) - 1));
+        if !name.ends_with(&[0, 0]) || name.len() % 2 == 1 {
+            name.extend_from_slice(&[0, 0]);
         }
-        out.extend_from_slice(&[0x00, 0x00]);
+        out.push((name.len() / 2) as u8);
+        out.extend(name);
         out
     }
 
@@ -1977,6 +1973,10 @@ impl WpdPrefix {
                 })
             }
             PACKET_BORDER_STYLE => candidates.find(|p| p.data == pkt.data),
+            // Names of links, marks and subdocuments.
+            0x07 | 0x0C..=0x0F | 0x17 if pkt.flags & 1 == 0 => {
+                candidates.find(|p| p.flags == pkt.flags && p.data == pkt.data)
+            }
             PACKET_STYLE_DATA => {
                 let def = pkt.parse_style_data()?;
                 candidates.find(|p| {

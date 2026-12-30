@@ -179,8 +179,9 @@ fn font_codes_record_the_replaced_font() {
     let types: Vec<u8> = packets.iter().map(|p| p.packet_type).collect();
     assert_eq!(types, [0x55, 0x25, 0x30, 0x23, 0x55, 0x55, 0x77, 0x34, 0x02, 0x10, 0x6D]);
     assert_eq!([packets[0].use_count, packets[4].use_count, packets[5].use_count], [1, 2, 1]);
-    // Name with its end only: WP 8.1 picks another font when more follows.
-    assert_eq!(packets[4].data.len(), 24 + 2 * "Courier 10 Pitch".len() + 2);
+    // Name with eight zero bytes, and upright (byte 16), as WP 8.1 writes `Courier-WP`.
+    assert_eq!(packets[4].data.len(), 24 + 2 * "Courier 10 Pitch".len() + 8);
+    assert_eq!(packets[4].data[10..22], [1, 0x39, 0x10, 0, 0x70, 0x60, 0, 0x2B, 5, 0, 0, 0x14]);
     assert_eq!(packets[9].data, [1, 0]);
     // Window settings, as every new WP document has them.
     assert_eq!(packets[10].data[13..], [0xFF, 0x55, 0x1A, 0x8B, 0xFF, 0, 0, 0xC0, 0xC0, 0xC0]);

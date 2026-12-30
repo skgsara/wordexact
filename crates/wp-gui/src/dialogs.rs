@@ -20,7 +20,7 @@ use std::rc::Rc;
 use wp_core::{
     parse_macro, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode, AdvanceKind,
     Attribute, CenterPageMode, ColorScheme, ColumnType, CompareGranularity, CompareOptions,
-    CounterAction, CounterPacketDef, CrossRefKind, DefToa, DefToc, DefaultViewPref,
+    CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, DefaultViewPref,
     DefaultZoomPref, DocumentSummary, FindOptions, FootnoteOptions, HeaderFooterKind,
     HeaderFooterOccurrence, HyperlinkDef, Justification, KeyboardProfile, MeasureUnit, NoteKind,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences, RawVariableFunction,
@@ -3663,7 +3663,7 @@ pub enum HyperlinkDialogResult {
     Remove,
 }
 
-/// Insert -> Hyperlink dialog (external URL/file or internal `#bookmark`, text vs button).
+/// Insert -> Hyperlink dialog (external URL/file or internal bookmark).
 pub fn show_hyperlink_dialog(bookmarks: &[String]) -> Option<HyperlinkDialogResult> {
     let result: Rc<RefCell<Option<HyperlinkDialogResult>>> = Rc::new(RefCell::new(None));
     let mut win = Window::default().with_size(390, 235).with_label("Hyperlink");
@@ -3675,7 +3675,6 @@ pub fn show_hyperlink_dialog(bookmarks: &[String]) -> Option<HyperlinkDialogResu
         bm_in.set_value(first);
     }
     let label_in = Input::new(130, 82, 242, 24, "Link text (opt):");
-    let btn_chk = CheckButton::new(130, 118, 210, 22, "Make text appear as a button");
 
     let mut rem_btn = Button::new(14, 182, 112, 26, "Remove Link");
     let mut ok = ReturnButton::new(212, 182, 76, 26, "OK");
@@ -3696,7 +3695,6 @@ pub fn show_hyperlink_dialog(bookmarks: &[String]) -> Option<HyperlinkDialogResu
             let def = HyperlinkDef {
                 target: target_in.value().trim().to_string(),
                 bookmark: bm_in.value().trim().to_string(),
-                is_button: btn_chk.is_checked(),
             };
             if !def.target.is_empty() || !def.bookmark.is_empty() {
                 *res.borrow_mut() = Some(HyperlinkDialogResult::Apply {
@@ -3883,8 +3881,10 @@ pub fn show_counter_dialog() -> Option<CounterDialogResult> {
 pub enum MarkTextDialogResult {
     MarkToc { level: u8 },
     MarkIndex { heading: String, subheading: String },
-    MarkToaFull { section: u8, short_form: String, full_text: String },
+    MarkToaFull { section: String, short_form: String, full_text: String },
     MarkToaShort { short_form: String },
+    MarkList { name: String },
+    DefList(DefList),
     CrossRefTarget(String),
     CrossRef { kind: CrossRefKind, target: String },
     DefToc(DefToc),
@@ -3902,21 +3902,21 @@ pub fn show_mark_text_dialog() -> Option<MarkTextDialogResult> {
 
     let mut kind_ch = Choice::new(130, 16, 250, 24, "Action:");
     kind_ch.add_choice(
-        "Mark TOC (Selection)|Mark Index Entry|Mark TOA Full Form|Mark TOA Short Form|Cross-Ref Target|Insert Cross-Ref|Define Table of Contents|Define Index|Define Table of Authorities",
+        "Mark TOC (Selection)|Mark Index Entry|Mark TOA Full Form|Mark TOA Short Form|Cross-Ref Target|Insert Cross-Ref|Define Table of Contents|Define Index|Define Table of Authorities|Mark List (Selection)|Define List",
     );
     kind_ch.set_value(0);
 
     let f1 = Input::new(130, 54, 250, 24, "Text / Target:");
     let f2 = Input::new(130, 86, 250, 24, "Sub / Full Form:");
-    let mut num_in = IntInput::new(130, 118, 90, 24, "Level / Section:");
+    let mut num_in = IntInput::new(130, 118, 90, 24, "Level:");
     num_in.set_value("1");
 
     let mut fmt_ch = Choice::new(130, 150, 250, 24, "Page Format:");
     fmt_ch.add_choice("Flush Right ... #|Flush Right #|Follows Entry|Follows ( # )|None");
     fmt_ch.set_value(0);
 
-    let passim_chk = CheckButton::new(130, 182, 200, 22, "Use passim (TOA)");
-    passim_chk.set_checked(true);
+    let mut sec_in = Input::new(130, 182, 250, 24, "Section / List:");
+    sec_in.set_value(&DefToa::section_name(1));
 
     let mut ok = ReturnButton::new(222, 224, 76, 26, "OK");
     let mut cancel = Button::new(308, 224, 76, 26, "Cancel");
@@ -3935,6 +3935,7 @@ pub fn show_mark_text_dialog() -> Option<MarkTextDialogResult> {
             let lvl = num_in.value().trim().parse::<u8>().unwrap_or(1).clamp(1, 5);
             let s1 = f1.value().trim().to_string();
             let s2 = f2.value().trim().to_string();
+            let section = sec_in.value().trim().to_string();
             let picked = match kind_ch.value() {
                 0 => Some(MarkTextDialogResult::MarkToc { level: lvl }),
                 1 if !s1.is_empty() => Some(MarkTextDialogResult::MarkIndex {
@@ -3942,7 +3943,7 @@ pub fn show_mark_text_dialog() -> Option<MarkTextDialogResult> {
                     subheading: s2,
                 }),
                 2 if !s1.is_empty() => Some(MarkTextDialogResult::MarkToaFull {
-                    section: lvl,
+                    section,
                     short_form: s1,
                     full_text: s2,
                 }),
@@ -3959,11 +3960,14 @@ pub fn show_mark_text_dialog() -> Option<MarkTextDialogResult> {
                 })),
                 7 => Some(MarkTextDialogResult::DefIndex(fmt)),
                 8 => Some(MarkTextDialogResult::DefToa(DefToa {
-                    section: lvl,
+                    section,
                     format: fmt,
-                    use_passim: passim_chk.is_checked(),
-                    underlining_allowed: true,
-                    blank_line_between: false,
+                    ..DefToa::default()
+                })),
+                9 if !section.is_empty() => Some(MarkTextDialogResult::MarkList { name: section }),
+                10 if !section.is_empty() => Some(MarkTextDialogResult::DefList(DefList {
+                    name: section,
+                    format: fmt,
                 })),
                 _ => None,
             };

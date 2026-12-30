@@ -1932,7 +1932,7 @@ fn main() {
                                 section,
                                 short_form,
                                 full_text,
-                            } => st.insert_toa_full(section, &short_form, &full_text),
+                            } => st.insert_toa_full(&section, &short_form, &full_text),
                             dialogs::MarkTextDialogResult::MarkToaShort { short_form } => {
                                 st.insert_toa_short(&short_form);
                             }
@@ -1942,6 +1942,10 @@ fn main() {
                             dialogs::MarkTextDialogResult::CrossRef { kind, target } => {
                                 st.insert_cross_ref(&kind, &target);
                             }
+                            dialogs::MarkTextDialogResult::MarkList { name } => {
+                                st.mark_list_selection(&name);
+                            }
+                            dialogs::MarkTextDialogResult::DefList(def) => st.insert_def_list(&def),
                             dialogs::MarkTextDialogResult::DefToc(def) => st.insert_def_toc(&def),
                             dialogs::MarkTextDialogResult::DefIndex(fmt) => {
                                 st.insert_def_index(fmt);

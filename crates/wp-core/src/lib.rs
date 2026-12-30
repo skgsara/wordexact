@@ -26,6 +26,7 @@ pub mod outline;
 pub mod prefs;
 pub mod print;
 pub mod proofing;
+pub mod refs;
 pub mod table_formula;
 pub mod undo;
 pub mod units;
@@ -44,7 +45,7 @@ pub use chart::{
 pub use codes::{
     AdvanceKind, Attribute, BorderEdgeStyle, BorderLineStyle, BoxAnchor, BoxHorizAlign,
     BoxVertAlign, BoxWrapType, CaptionPosition, CenterPageMode, ColumnDef, ColumnType,
-    ColumnWidthSpec, CrossRefKind, DefToa, DefToc, DelayCodesSpec, FloatingCellDef,
+    ColumnWidthSpec, CrossRefKind, DefList, DefToa, DefToc, DelayCodesSpec, FloatingCellDef,
     FootnoteOptions, GraphicsBoxDef, GraphicsBoxKind, HeaderFooterKind, HeaderFooterOccurrence,
     HyperlinkDef, InlineNumberKind, KeepTogetherKind, NoteKind, PageNumberMethod,
     PageNumberPosition, RawVariableFunction, StyleMarkerKind, TabAction, TabAlign, TabSetDef,
@@ -2141,14 +2142,13 @@ NOT VALID AT ALL \x7f\x7f
             &HyperlinkDef {
                 target: "https://example.org".to_string(),
                 bookmark: String::new(),
-                is_button: true,
             },
             "VeryLongClickableHyperlinkLabel TextHere",
         );
         let h_rt = Document::from_wpd_bytes(&hdoc.to_wpd_bytes()).expect("hl roundtrip");
         let hlay = layout_document_pages(&h_rt, &FallbackMetrics, &LayoutOptions::default());
         assert!(hlay.pages[0].hyperlinks.len() >= 1);
-        assert!(hlay.pages[0].hyperlinks.iter().all(|h| h.target == "https://example.org" && h.is_button));
+        assert!(hlay.pages[0].hyperlinks.iter().all(|h| h.target == "https://example.org"));
 
         // 6. Outlines, promote/demote, Bullets & multi-level Counters
         let mut odoc = Document::new();
@@ -2180,7 +2180,7 @@ NOT VALID AT ALL \x7f\x7f
         // WP 8.1 restarts deeper counter levels at 1, not 0.
         assert!(otext.iter().any(|t| t.contains("2.1")), "got {otext:?}");
 
-        // 7. Generated Lists (TOC, Index w/ range collapsing 2-4, TOA w/ passim, Cross-Ref) + idempotency
+        // 7. Generated Lists (TOC, Index w/ range collapsing 2-4, TOA, Cross-Ref) + idempotency
         assert_eq!(
             collapse_page_ranges(&[2u32, 3, 4, 7].into_iter().collect()),
             "2-4, 7"
@@ -2192,11 +2192,9 @@ NOT VALID AT ALL \x7f\x7f
         gdoc.insert_def_index(TocPageFormat::FollowsEntry);
         gdoc.insert_str("\nTOA:\n");
         gdoc.insert_def_toa(&DefToa {
-            section: 1,
+            section: "Cases".to_string(),
             format: TocPageFormat::FollowsEntry,
-            use_passim: true,
-            underlining_allowed: true,
-            blank_line_between: false,
+            ..DefToa::default()
         });
         gdoc.insert_str("\nREF: ");
         gdoc.insert_cross_ref(&CrossRefKind::Page, "sec_one");
@@ -2207,7 +2205,7 @@ NOT VALID AT ALL \x7f\x7f
         gdoc.mark_toc_range(1, h_start, h_end);
         gdoc.insert_cross_ref_target("sec_one");
         gdoc.insert_index_mark("Topic", "");
-        gdoc.insert_toa_full(1, "Smith", &[Token::Char('S'), Token::Char('m'), Token::Char('i'), Token::Char('t'), Token::Char('h'), Token::Char(' '), Token::Char('v'), Token::Char('.'), Token::Char(' '), Token::Char('D'), Token::Char('o'), Token::Char('e')]);
+        gdoc.insert_toa_full("Cases", "Smith", &[Token::Char('S'), Token::Char('m'), Token::Char('i'), Token::Char('t'), Token::Char('h'), Token::Char(' '), Token::Char('v'), Token::Char('.'), Token::Char(' '), Token::Char('D'), Token::Char('o'), Token::Char('e')]);
         for p in 3..=7u32 {
             gdoc.insert_token(Token::HardPage);
             if p <= 4 {
@@ -2221,7 +2219,7 @@ NOT VALID AT ALL \x7f\x7f
         let snap1 = gdoc.plain_text();
         assert!(snap1.contains("Heading One"), "missing TOC entry in {snap1}");
         assert!(snap1.contains("2-4"), "missing collapsed index range in {snap1}");
-        assert!(snap1.contains("passim"), "missing passim in {snap1}");
+        assert!(snap1.contains("Smith v. Doe 2-7"), "missing authority in {snap1}");
         assert!(snap1.contains("REF: 2"), "missing xref page 2 in {snap1}");
         let _rep2 = generate_document(&mut gdoc, &FallbackMetrics, &LayoutOptions::default());
         assert_eq!(gdoc.plain_text(), snap1, "generate_document must be idempotent");

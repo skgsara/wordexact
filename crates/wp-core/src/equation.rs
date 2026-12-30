@@ -716,6 +716,7 @@ fn layout_text_run(
             redline: false,
             reverse_video: false,
             color_rgb: [0, 0, 0],
+            highlight_rgb: None,
             underline_offset_wpu: 24,
             underline_thickness_wpu: 12,
             strikeout_offset_wpu: asc / 2,

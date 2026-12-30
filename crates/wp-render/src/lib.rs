@@ -819,7 +819,6 @@ mod tests {
             &wp_core::HyperlinkDef {
                 target: "https://example.org".to_string(),
                 bookmark: String::new(),
-                is_button: true,
             },
             "Link",
         );
@@ -873,7 +872,6 @@ mod tests {
         let hy = rect.y + wp_core::Wpu((hl.y0_wpu + hl.y1_wpu) / 2).to_pixels(100);
         let hit_hl = view.hyperlink_at_px(hx, hy).expect("expected hyperlink hit");
         assert_eq!(hit_hl.target, "https://example.org");
-        assert!(hit_hl.is_button);
 
         // Verify Reveal Codes renders paired chips without crashing on M2 off/end tokens.
         let rv = renderer.render_with_metrics(
