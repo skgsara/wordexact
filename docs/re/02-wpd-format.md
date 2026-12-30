@@ -97,8 +97,8 @@ Key decoded functions (verified in `phase1_oracle.wpd` and `license.wpd`):
 
 ### Fixed-Length Multi-Byte Range (`0xF0..=0xFE`)
 Every fixed function opens and closes with the same byte (`0xFF` is invalid):
-- `0xF0` (4B): Extended Character — byte order is **`<0xF0> <char_num> <set> <0xF0>`** (`char_num` first, `set` second). Mapped via clean-room Multinational (set 1) and Typographic Symbols (set 4) tables.
-- `0xF1` (5B): Undo markers (preserved verbatim as `RawFixed`).
+- `0xF0` (4B): Extended Character — byte order is **`<0xF0> <char_num> <set> <0xF0>`** (`char_num` first, `set` second). Tables: [14](14-typography-layout-charsets.md), section 6.
+- `0xF1` (5B): Undo markers (preserved verbatim as `RawFixed`). `00`..`01` enclose deleted, hidden text and `02`..`03` inserted text. A marker without its partner hides everything up to the next one, and WP 8.1 fails on such a file (a synthetic one crashed `xwp` and stopped `wprint`). Backspace and Delete therefore step over hidden text, and deleting a range keeps markers whose partner is outside it (`crates/wp-core/tests/undo_text.rs`).
 - `0xF2` / `0xF3` (3B): Attribute On / Off for codes `0..=17` (verified: Italic = `0x08`, Bold = `0x0C`, Underline = `0x0E`). Values with bit 7 set (`>= 18`, "ignore enclosed duplicate") are preserved verbatim as `RawFixed`.
 - `0xF4`/`0xF5` (3B), `0xF6..=0xF8` (4B), `0xF9`/`0xFA` (5B), `0xFB`/`0xFC` (6B), `0xFD`/`0xFE` (8B): preserved verbatim.
 

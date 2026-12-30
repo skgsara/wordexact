@@ -1815,9 +1815,8 @@ pub fn export_rtf(doc: &Document) -> Vec<u8> {
             Token::AttrOn(a) => out.push_str(rtf_attr_code(*a, true)),
             Token::AttrOff(a) => out.push_str(rtf_attr_code(*a, false)),
             Token::ExtendedChar { set, char_num } => {
-                if let Some(ch) = wp_extended_char_to_unicode(*set, *char_num) {
-                    out.push_str(&escape_rtf_char(ch));
-                }
+                let ch = wp_extended_char_to_unicode(*set, *char_num).unwrap_or('□');
+                out.push_str(&escape_rtf_char(ch));
             }
             Token::RawVariable(rv) => {
                 if rv.is_table_def_on() {
@@ -2498,9 +2497,8 @@ pub fn export_html(doc: &Document) -> Vec<u8> {
             Token::AttrOn(a) => out.push_str(html_attr_tag(*a, true)),
             Token::AttrOff(a) => out.push_str(html_attr_tag(*a, false)),
             Token::ExtendedChar { set, char_num } => {
-                if let Some(ch) = wp_extended_char_to_unicode(*set, *char_num) {
-                    out.push_str(&escape_html_char(ch));
-                }
+                let ch = wp_extended_char_to_unicode(*set, *char_num).unwrap_or('□');
+                out.push_str(&escape_html_char(ch));
             }
             Token::RawVariable(rv) => {
                 if rv.is_table_def_on() {
