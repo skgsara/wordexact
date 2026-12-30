@@ -8,7 +8,7 @@ use crate::document::Document;
 use crate::layout::{collect_layout_index, FontMetricsProvider, LayoutIndexData, LayoutOptions};
 use crate::wpd::{WpdError, WpdPrefix};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,23 @@ pub struct MasterDocReport {
     pub subdocs_processed: usize,
     pub saved_paths: Vec<String>,
     pub missing_paths: Vec<String>,
+    /// Those of `missing_paths` whose file was changed by something else since it was expanded.
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    /// For condensing: why each of `missing_paths` was left expanded.
+    #[serde(default)]
+    pub problems: Vec<String>,
+}
+
+impl MasterDocReport {
+    fn leave_expanded(&mut self, path: &str, why: &str) {
+        self.missing_paths.push(path.to_string());
+        self.problems.push(format!("{path}: {why}"));
+    }
+}
+
+fn file_digest(bytes: &[u8]) -> String {
+    crate::sha256_hex(bytes)[..16].to_string()
 }
 
 /// Collapse sorted distinct page numbers into compact ranges (e.g. `{1,2,3,5,8,9}` -> `"1-3, 5, 8-9"`).
@@ -464,7 +481,7 @@ fn expand_tokens_recursive(
 
         report.subdocs_processed += 1;
         out.push(Token::RawVariable(
-            RawVariableFunction::subdoc_expanded_begin_code(&rel_str),
+            RawVariableFunction::subdoc_expanded_begin_code(&rel_str, &file_digest(&bytes)),
         ));
         out.extend(expanded_child);
         out.push(Token::RawVariable(
@@ -541,83 +558,146 @@ fn subdocument_file_bytes(doc: &Document, inner: &[Token], dst: &Path) -> io::Re
     Ok(prefix.serialize_with_doc_area(&encoded))
 }
 
+/// Position of the `[Subdoc End]` that closes the `[Subdoc Begin: path]` at `begin`.
+fn subdocument_end(body: &[Token], begin: usize, path: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (i, tok) in body.iter().enumerate().skip(begin + 1) {
+        let Token::RawVariable(rv) = tok else { continue };
+        if rv.subdoc_expanded_begin().is_some_and(|p| p == path) {
+            depth += 1;
+        } else if rv.subdoc_expanded_end().is_some_and(|p| p == path) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 /// Condense expanded `[Subdoc Begin: path]..[Subdoc End: path]` blocks back into `[Subdoc: path]`,
 /// optionally extracting and saving each subdocument's subset prefix and tokens to disk.
+///
+/// Text that cannot be saved, or whose end is not marked any more, stays expanded.
 pub fn condense_master_document(
     doc: &mut Document,
     base_dir: &Path,
     save_subdocs: bool,
 ) -> Result<MasterDocReport, WpdError> {
+    condense_master_document_with(doc, base_dir, save_subdocs, false)
+}
+
+/// `condense_master_document` that with `overwrite_changed` also replaces files that something
+/// else changed since they were expanded.
+pub fn condense_master_document_with(
+    doc: &mut Document,
+    base_dir: &Path,
+    save_subdocs: bool,
+    overwrite_changed: bool,
+) -> Result<MasterDocReport, WpdError> {
+    struct Block {
+        range: std::ops::Range<usize>,
+        path: String,
+        digest: Option<String>,
+    }
+    /// The file of one or more blocks and what to write to it.
+    struct Target {
+        dst: PathBuf,
+        bytes: Vec<u8>,
+        problem: Option<String>,
+    }
+
     let min = doc.min_cursor();
     let body: Vec<Token> = doc.tokens().iter_range(min..doc.tokens().len()).cloned().collect();
     let mut report = MasterDocReport::default();
-    let mut out = Vec::with_capacity(body.len());
+    let mut blocks: Vec<Block> = Vec::new();
     let mut i = 0usize;
-    let mut changed = false;
-
     while i < body.len() {
-        let begin_path = match &body[i] {
-            Token::RawVariable(rv) => rv.subdoc_expanded_begin(),
-            _ => None,
-        };
-        let Some(path_str) = begin_path else {
-            out.push(body[i].clone());
-            i += 1;
-            continue;
-        };
+        if let Token::RawVariable(rv) = &body[i] {
+            if let Some(path) = rv.subdoc_expanded_begin() {
+                if let Some(end) = subdocument_end(&body, i, &path) {
+                    let digest = rv.subdoc_expanded_digest();
+                    blocks.push(Block { range: i..end + 1, path, digest });
+                    i = end;
+                } else {
+                    report.leave_expanded(&path, "the code that marks its end is missing");
+                }
+            }
+        }
+        i += 1;
+    }
 
-        let mut depth = 1usize;
-        let mut j = i + 1;
-        while j < body.len() {
-            if let Token::RawVariable(rv) = &body[j] {
-                if rv.subdoc_expanded_begin().is_some() {
-                    depth += 1;
-                } else if rv.subdoc_expanded_end().is_some() {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        break;
+    // One file can be linked more than once, and then all its copies must agree.
+    let mut targets: BTreeMap<PathBuf, Target> = BTreeMap::new();
+    let mut target_keys: Vec<PathBuf> = Vec::new();
+    for b in blocks.iter().filter(|_| save_subdocs) {
+        let dst = base_dir.join(&b.path);
+        let key = fs::canonicalize(&dst).unwrap_or_else(|_| dst.clone());
+        target_keys.push(key.clone());
+        let built = subdocument_file_bytes(doc, &body[b.range.start + 1..b.range.end - 1], &dst);
+        let (bytes, mut problem) = match built {
+            Ok(bytes) => (bytes, None),
+            Err(e) => (Vec::new(), Some(format!("cannot save it ({e})"))),
+        };
+        if problem.is_none() && !overwrite_changed {
+            // The same check as for saving a document whose file changed since it was opened.
+            let on_disk = fs::read(&dst).ok();
+            if on_disk.is_some_and(|d| d != bytes && b.digest != Some(file_digest(&d))) {
+                problem = Some("its file was changed by something else since it was expanded".into());
+                if !report.changed_paths.contains(&b.path) {
+                    report.changed_paths.push(b.path.clone());
+                }
+            }
+        }
+        match targets.entry(key) {
+            Entry::Vacant(e) => {
+                e.insert(Target { dst, bytes, problem });
+            }
+            Entry::Occupied(mut e) => {
+                let first = e.get_mut();
+                if first.problem.is_none() {
+                    first.problem = problem.or_else(|| {
+                        (first.bytes != bytes)
+                            .then(|| "it is included more than once and the copies differ".into())
+                    });
+                }
+            }
+        }
+    }
+    let mut saved: BTreeSet<&PathBuf> = BTreeSet::new();
+
+    let mut out = Vec::with_capacity(body.len());
+    let mut pos = 0usize;
+    for (n, b) in blocks.iter().enumerate() {
+        out.extend_from_slice(&body[pos..b.range.start]);
+        pos = b.range.end;
+        if save_subdocs {
+            let key = &target_keys[n];
+            let target = targets.get_mut(key).expect("one target for each block");
+            if target.problem.is_none() && saved.insert(key) {
+                if let Some(parent) = target.dst.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.exists() {
+                        let _ = fs::create_dir_all(parent);
                     }
                 }
-            }
-            j += 1;
-        }
-        let inner = &body[i + 1..j.min(body.len())];
-        if save_subdocs {
-            let dst = {
-                let p = Path::new(&path_str);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    base_dir.join(p)
-                }
-            };
-            if let Some(parent) = dst.parent() {
-                if !parent.as_os_str().is_empty() && !parent.exists() {
-                    let _ = fs::create_dir_all(parent);
+                match crate::atomic_file::atomic_write(&target.dst, &target.bytes) {
+                    Ok(_) => report.saved_paths.push(b.path.clone()),
+                    Err(e) => target.problem = Some(format!("cannot save it ({e})")),
                 }
             }
-            let written = subdocument_file_bytes(doc, inner, &dst)
-                .and_then(|bytes| crate::atomic_file::atomic_write(&dst, &bytes));
-            if written.is_ok() {
-                report.saved_paths.push(path_str.clone());
-            } else {
+            if let Some(why) = &target.problem {
                 // The master holds the only copy of these edits: keep the text expanded.
-                report.missing_paths.push(path_str.clone());
-                let next = (j + 1).min(body.len());
-                out.extend_from_slice(&body[i..next]);
-                i = next;
+                report.leave_expanded(&b.path, why);
+                out.extend_from_slice(&body[b.range.clone()]);
                 continue;
             }
         }
         report.subdocs_processed += 1;
-        out.push(Token::RawVariable(RawVariableFunction::subdoc_link_code(
-            &path_str,
-        )));
-        changed = true;
-        i = if j < body.len() { j + 1 } else { j };
+        out.push(Token::RawVariable(RawVariableFunction::subdoc_link_code(&b.path)));
     }
+    out.extend_from_slice(&body[pos..]);
 
-    if changed {
+    if report.subdocs_processed > 0 {
         doc.replace_body_tokens_preserving_prefix(out);
     }
     Ok(report)
@@ -680,6 +760,118 @@ mod tests {
         assert_eq!(rep.missing_paths, ["c.wpd"]);
         assert_eq!(fs::read(&path).unwrap(), b"not a document");
         assert!(master.plain_text().contains("Edited"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Master `M1 [Subdoc] M2 [Subdoc]..` with every link to `c.wpd` expanded.
+    fn expanded_master(dir: &Path, links: usize) -> Document {
+        let mut child = Document::new();
+        child.insert_str("Chapter text");
+        // A packet, so that the copies refer to different packet ids.
+        child.insert_font_face("Courier", Some(600));
+        child.insert_str(" more");
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("c.wpd"), child.to_wpd_bytes()).unwrap();
+        let mut master = Document::new();
+        for i in 0..links {
+            master.insert_str(&format!("M{i} "));
+            master.insert_subdoc_link("c.wpd");
+        }
+        master.insert_str(" Tail");
+        expand_master_document(&mut master, dir).unwrap();
+        // The master may be closed and opened again before it is condensed.
+        Document::from_wpd_bytes(&master.to_wpd_bytes()).unwrap()
+    }
+
+    fn file_text(path: &Path) -> String {
+        Document::from_wpd_bytes(&fs::read(path).unwrap()).unwrap().plain_text()
+    }
+
+    #[test]
+    fn condense_leaves_a_subdocument_without_end_code_expanded() {
+        let dir = std::env::temp_dir().join(format!("wx_condense_end_{}", std::process::id()));
+        for save in [false, true] {
+            let master = expanded_master(&dir, 2);
+            let is_end = |t: &Token| {
+                matches!(t, Token::RawVariable(rv) if rv.subdoc_expanded_end().is_some())
+            };
+            // Without the first end code, then without the last one.
+            for skip in 0..2 {
+                let mut n = 0;
+                let min = master.min_cursor();
+                let body: Vec<Token> = master
+                    .tokens()
+                    .iter_range(min..master.tokens().len())
+                    .filter(|t| {
+                        n += usize::from(is_end(t));
+                        !(is_end(t) && n == skip + 1)
+                    })
+                    .cloned()
+                    .collect();
+                let mut doc = master.clone();
+                doc.replace_body_tokens_preserving_prefix(body);
+                let rep = condense_master_document(&mut doc, &dir, save).unwrap();
+                assert_eq!((rep.subdocs_processed, rep.missing_paths.len()), (1, 1));
+                assert!(rep.problems[0].contains("end is missing"), "{:?}", rep.problems);
+                let text = doc.plain_text();
+                assert!(text.contains("M0 ") && text.contains("M1 "), "{text}");
+                assert!(text.ends_with(" Tail") && text.contains("Chapter text"), "{text}");
+                assert_eq!(file_text(&dir.join("c.wpd")), "Chapter text more");
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn condense_does_not_overwrite_a_file_changed_since_it_was_expanded() {
+        let dir = std::env::temp_dir().join(format!("wx_condense_chg_{}", std::process::id()));
+        let mut master = expanded_master(&dir, 1);
+        let path = dir.join("c.wpd");
+        let mut other = Document::from_wpd_bytes(&fs::read(&path).unwrap()).unwrap();
+        other.insert_str("Other author ");
+        fs::write(&path, other.to_wpd_bytes()).unwrap();
+
+        let expanded = master.reveal_codes_string();
+        let rep = condense_master_document(&mut master, &dir, true).unwrap();
+        assert_eq!(rep.changed_paths, ["c.wpd"]);
+        assert_eq!(rep.missing_paths, ["c.wpd"]);
+        assert_eq!(master.reveal_codes_string(), expanded);
+        assert!(file_text(&path).contains("Other author"));
+
+        // Told to, it does replace the file.
+        let rep = condense_master_document_with(&mut master, &dir, true, true).unwrap();
+        assert_eq!((rep.saved_paths, rep.missing_paths), (vec!["c.wpd".to_string()], vec![]));
+        assert_eq!(file_text(&path), "Chapter text more");
+        assert!(!master.plain_text().contains("Chapter"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn condense_does_not_drop_edits_in_one_of_two_copies() {
+        let dir = std::env::temp_dir().join(format!("wx_condense_two_{}", std::process::id()));
+        let path = dir.join("c.wpd");
+        // Same text in both: saved once.
+        let mut master = expanded_master(&dir, 2);
+        assert_eq!(master.replace_all("Chapter", "Edited", Default::default()), 2);
+        let rep = condense_master_document(&mut master, &dir, true).unwrap();
+        assert_eq!((rep.subdocs_processed, rep.saved_paths.len()), (2, 1));
+        assert_eq!(file_text(&path), "Edited text more");
+
+        for copy in 0..2 {
+            let mut master = expanded_master(&dir, 2);
+            let at = (0..master.tokens().len())
+                .filter(|&i| master.tokens().get(i) == Some(&Token::Char('C')))
+                .nth(copy)
+                .unwrap();
+            master.set_cursor(at);
+            master.insert_str("New ");
+            let rep = condense_master_document(&mut master, &dir, true).unwrap();
+            assert_eq!(rep.missing_paths, ["c.wpd", "c.wpd"]);
+            assert!(rep.saved_paths.is_empty());
+            assert!(master.plain_text().contains("New Chapter text"));
+            assert_eq!(file_text(&path), "Chapter text more");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

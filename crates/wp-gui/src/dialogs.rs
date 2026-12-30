@@ -294,6 +294,16 @@ pub fn show_changed_file_dialog(doc_name: &str) -> ChangedFileChoice {
     }
 }
 
+/// Ask whether condensing may replace subdocument files that were changed by something else.
+pub fn show_changed_subdocuments_dialog(paths: &[String]) -> bool {
+    let msg = format!(
+        "Changed by another window or program since the master document was expanded:\n{}\n\
+         Overwriting discards those changes. Otherwise the text stays expanded.",
+        paths.join("\n")
+    );
+    button_dialog("File Changed", &msg, ["&Cancel", "&Overwrite"]) == Some(1)
+}
+
 /// Decision about one document found in the Timed Backup folder at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoverChoice {

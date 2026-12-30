@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use wp_core::layout::FontStyle;
 use wp_core::{
-    compare_documents, condense_master_document, decode_wcm_source, encode_wcm_bytes,
+    compare_documents, condense_master_document_with, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, export_pdf_with_options,
     export_postscript_with_options, generate_document, remove_compare_markings, sha256_hex,
     AdvanceKind, Attribute, CaseMode, CenterPageMode, ColumnType, CompareGranularity,
@@ -622,6 +622,9 @@ pub enum Command {
         base_dir: Option<PathBuf>,
         #[serde(default)]
         save_subdocs: bool,
+        /// Also replace files that were changed by something else since they were expanded.
+        #[serde(default)]
+        overwrite_changed: bool,
     },
     CompareWith {
         original: PathBuf,
@@ -3418,6 +3421,7 @@ impl JsonSession {
             Command::CondenseMaster {
                 base_dir,
                 save_subdocs,
+                overwrite_changed,
             } => {
                 let dir = base_dir
                     .or_else(|| {
@@ -3426,7 +3430,12 @@ impl JsonSession {
                             .and_then(|s| Path::new(s).parent().map(Path::to_path_buf))
                     })
                     .unwrap_or_else(|| PathBuf::from("."));
-                let rep = condense_master_document(&mut self.doc, &dir, save_subdocs)?;
+                let rep = condense_master_document_with(
+                    &mut self.doc,
+                    &dir,
+                    save_subdocs,
+                    overwrite_changed,
+                )?;
                 Ok(serde_json::json!({ "ok": true, "report": rep }))
             }
             Command::CompareWith {

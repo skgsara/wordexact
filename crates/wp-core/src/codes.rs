@@ -2877,10 +2877,20 @@ impl RawVariableFunction {
         read_len_utf8(nd, &mut off)
     }
 
-    pub fn subdoc_expanded_begin_code(path: &str) -> Self {
-        let mut nd = Vec::with_capacity(2 + path.len());
+    /// `digest` identifies the version of the file that was expanded.
+    pub fn subdoc_expanded_begin_code(path: &str, digest: &str) -> Self {
+        let mut nd = Vec::with_capacity(4 + path.len() + digest.len());
         push_len_utf8(&mut nd, path);
+        push_len_utf8(&mut nd, digest);
         Self::from_nd(0xDB, 0x71, &nd)
+    }
+    /// Digest of the expanded file, missing in codes written before it was kept.
+    pub fn subdoc_expanded_digest(&self) -> Option<String> {
+        self.subdoc_expanded_begin()?;
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let mut off = 0usize;
+        read_len_utf8(nd, &mut off)?;
+        read_len_utf8(nd, &mut off)
     }
     pub fn subdoc_expanded_begin(&self) -> Option<String> {
         if self.group != 0xDB || self.subgroup != 0x71 {
