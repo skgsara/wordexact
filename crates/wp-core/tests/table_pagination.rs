@@ -36,7 +36,9 @@ fn doc_with(paras: usize, body: impl FnOnce(&mut Document)) -> Document {
 }
 
 fn row_doc(paras: usize, cells: &[Vec<Token>], spans: Option<&[TableCellSpan]>) -> Document {
-    doc_with(paras, |d| d.insert_table(2, cells.len() / 2, None, cells, spans))
+    doc_with(paras, |d| {
+        d.insert_table(2, cells.len() / 2, None, cells, spans);
+    })
 }
 
 /// Rebuild `doc` after changing its table boundary codes.

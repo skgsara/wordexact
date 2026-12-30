@@ -6,9 +6,11 @@
 //!   end of a heading joins the next paragraph to it, and the end moves behind that paragraph.
 //! * Deleting part of a table only empties cells, and Backspace steps over table codes.
 //! * A copy of part of a style keeps its attributes without the style. A copy of part of a table
-//!   is plain text, with a tab for each cell and a hard return for each row.
+//!   is plain text, with a tab for each cell and a hard return for each row. So is a whole table
+//!   that is pasted into a table.
 
 use super::*;
+use crate::native_table::UndoText;
 use std::ops::Range;
 
 /// THRt: the paragraph end WP 8.1 puts in front of a table that starts in the middle of a line.
@@ -34,12 +36,129 @@ fn is_table_detail(token: &Token) -> bool {
         if v.table_row_meta().is_some() || v.table_cell_style().is_some())
 }
 
+/// Codes from Tbl Def On to Tbl Def Off, in front of the first row.
+fn is_table_definition_code(token: &Token) -> bool {
+    matches!(token, Token::RawVariable(v)
+        if v.is_table_def_on() || v.is_table_col_def() || v.is_table_def_off())
+}
+
+/// Writes text in place of table codes, as WP 8.1 does where a table cannot go.
+struct TableText {
+    at_line_start: bool,
+    after_def: bool,
+}
+
+impl TableText {
+    fn new() -> Self {
+        Self { at_line_start: true, after_def: false }
+    }
+
+    /// Notice that `tok` is written as it is.
+    fn see(&mut self, tok: &Token) {
+        if tok.is_paragraph_end() {
+            self.at_line_start = true;
+        } else if tok.to_plain_text().is_some() {
+            self.at_line_start = false;
+        }
+    }
+
+    fn replace(&mut self, code: &RawVariableFunction, out: &mut Vec<Token>) {
+        if code.is_table_def_on() {
+            if out.last() == Some(&TABLE_HARD_RETURN) {
+                out.pop();
+            }
+            if !self.at_line_start {
+                out.push(Token::HardReturn);
+            }
+            self.at_line_start = true;
+            self.after_def = true;
+        } else if code.is_table_cell() {
+            out.push(Token::Tab);
+            self.at_line_start = false;
+        } else if code.is_table_row() {
+            // The first row starts with its table.
+            if !std::mem::take(&mut self.after_def) {
+                out.push(Token::HardReturn);
+                self.at_line_start = true;
+            }
+        }
+    }
+}
+
+/// `tokens` with their tables turned into text.
+fn tables_as_text(tokens: &[Token]) -> Vec<Token> {
+    let mut undo = UndoText::default();
+    let mut text = TableText::new();
+    let mut out = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        match tok {
+            _ if undo.hides(tok) => {}
+            Token::RawVariable(v) if is_table_code(tok) => text.replace(v, &mut out),
+            _ => {
+                text.see(tok);
+                out.push(tok.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Text that was typed between style codes, rather than a code or the paragraph's Hard Return.
 fn is_typed_text(token: &Token) -> bool {
     token.to_plain_text().is_some() && !token.is_paragraph_end()
 }
 
 impl Document {
+    /// Whether `pos` lies in a table that has an end.
+    pub(super) fn is_inside_table(&self, pos: usize) -> bool {
+        let mut undo = UndoText::default();
+        let mut depth = 0usize;
+        for (i, tok) in self.tokens.iter_range(0..self.tokens.len()).enumerate() {
+            if i == pos && depth == 0 {
+                return false;
+            }
+            let Token::RawVariable(v) = tok else {
+                undo.hides(tok);
+                continue;
+            };
+            if undo.hides(tok) {
+                continue;
+            }
+            if v.is_table_def_on() {
+                depth += 1;
+            } else if v.is_table_off() {
+                depth = depth.saturating_sub(1);
+                if i >= pos && depth == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// `tokens` as they can be inserted at the cursor: a table inside a table becomes text, as in
+    /// WP 8.1, which has no nested tables.
+    pub(super) fn fit_into_table(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let has_table = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_table_def_on());
+        if tokens.iter().any(has_table) && self.is_inside_table(self.cursor) {
+            return tables_as_text(&tokens);
+        }
+        tokens
+    }
+
+    /// Where text typed at `pos` belongs: in the first cell, not in the definition of the table.
+    pub(super) fn leave_table_definition(&self, pos: usize) -> usize {
+        let is_def = |i: usize| self.tokens.get(i).is_some_and(is_table_definition_code);
+        if pos == 0 || !is_def(pos - 1) {
+            return pos;
+        }
+        let row = (pos..self.tokens.len()).find(|&i| !is_def(i));
+        match row.filter(|&i| matches!(&self.tokens[i], Token::RawVariable(v) if v.is_table_row())) {
+            Some(row) => row + 1,
+            None => pos,
+        }
+    }
+
     fn style_kind(&self, i: usize) -> Option<StyleMarkerKind> {
         match self.tokens.get(i) {
             Some(Token::RawVariable(v)) => v.style_marker().map(|m| m.0),
@@ -292,8 +411,10 @@ impl Document {
         // Positions in `codes` where the tables open at this point start.
         let mut open: Vec<usize> = Vec::new();
         let mut ends_outer = 0;
+        // Rows that WP keeps for its own undo are not part of the table.
+        let mut undo = UndoText::at_depth(self.undo_depth_at(lo));
         for (off, tok) in self.tokens.iter_range(lo..hi).enumerate() {
-            if !is_table_code(tok) {
+            if undo.hides(tok) || !is_table_code(tok) {
                 continue;
             }
             let Token::RawVariable(v) = tok else { continue };
@@ -320,11 +441,21 @@ impl Document {
         // Tables open at `lo`, and tables that end after `hi` without starting there.
         let def = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_table_def_on());
         let off = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_table_off());
+        let mut undo_before = UndoText::default();
         let before = self.tokens.iter_range(0..lo).fold(0usize, |d, t| {
-            if def(t) { d + 1 } else { d.saturating_sub(usize::from(off(t))) }
+            if undo_before.hides(t) {
+                d
+            } else if def(t) {
+                d + 1
+            } else {
+                d.saturating_sub(usize::from(off(t)))
+            }
         });
         let mut depth = 0usize;
         let ends_after = self.tokens.iter_range(hi..self.tokens.len()).any(|t| {
+            if undo.hides(t) {
+                return false;
+            }
             if def(t) {
                 depth += 1;
             } else if off(t) {
@@ -352,31 +483,18 @@ impl Document {
         let mut styles = self.split_styles(lo, hi);
         styles.retain(|half| !half.is_start || self.next_style_end(hi, half.is_para).is_some());
         let mut table_codes = self.split_table_codes(lo, hi, false).into_iter().peekable();
+        let splits_table = table_codes.peek().is_some();
+        let mut undo = UndoText::at_depth(self.undo_depth_at(lo));
         let mut out: Vec<Token> = Vec::with_capacity(hi - lo);
-        let mut at_line_start = true;
-        let mut after_def = false;
+        let mut text = TableText::new();
         for i in lo..hi {
             let tok = &self.tokens[i];
+            if undo.hides(tok) && splits_table && is_table_code(tok) {
+                continue;
+            }
             if table_codes.next_if_eq(&i).is_some() {
-                let Token::RawVariable(v) = tok else { continue };
-                if v.is_table_def_on() {
-                    if out.last() == Some(&TABLE_HARD_RETURN) {
-                        out.pop();
-                    }
-                    if !at_line_start {
-                        out.push(Token::HardReturn);
-                    }
-                    at_line_start = true;
-                    after_def = true;
-                } else if v.is_table_cell() {
-                    out.push(Token::Tab);
-                    at_line_start = false;
-                } else if v.is_table_row() {
-                    // The first row starts with its table.
-                    if !std::mem::take(&mut after_def) {
-                        out.push(Token::HardReturn);
-                        at_line_start = true;
-                    }
+                if let Token::RawVariable(v) = tok {
+                    text.replace(v, &mut out);
                 }
                 continue;
             }
@@ -388,11 +506,7 @@ impl Document {
                     continue;
                 }
             }
-            if tok.is_paragraph_end() {
-                at_line_start = true;
-            } else if tok.to_plain_text().is_some() {
-                at_line_start = false;
-            }
+            text.see(tok);
             out.push(tok.clone());
         }
         out

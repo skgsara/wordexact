@@ -305,3 +305,116 @@ fn text_is_never_typed_between_style_codes() {
         assert_eq!(d.tokens().to_vec(), doc.tokens().to_vec());
     }
 }
+
+/// Live WP 8.1: pasting a table while the cursor is in a cell gives `one[Tab]two[HRt]three..`, and
+/// Table Create is disabled there.
+#[test]
+fn a_table_inside_a_table_becomes_text() {
+    let source = table();
+    let whole = source.tokens_range(find(&source, "intro") + 6, find(&source, "tail"));
+    assert_eq!(show(&whole), "<T/A1|B1/A2|B2T>");
+    for (at, want) in [
+        ("A1", "intro\n<T/A1\tB1\nA2\tB2A1|B1/A2|B2T>tail\n"),
+        ("B1", "intro\n<T/A1|A1\tB1\nA2\tB2B1/A2|B2T>tail\n"),
+        ("tail", "intro\n<T/A1|B1/A2|B2T><T/A1|B1/A2|B2T>tail\n"),
+    ] {
+        let mut doc = table();
+        doc.set_cursor(find(&doc, at));
+        doc.insert_tokens(&whole);
+        assert_eq!(show_doc(&doc), want);
+        assert_eq!(show_doc(&reload(&doc)), want);
+    }
+    let mut doc = table();
+    let before = show_doc(&doc);
+    doc.set_cursor(find(&doc, "B1"));
+    assert!(!doc.insert_table(2, 2, None, &[], None));
+    assert_eq!(show_doc(&doc), before);
+    // In front of the table is not in the table.
+    doc.set_cursor(find(&doc, "intro") + 6);
+    assert!(doc.insert_table(1, 1, None, &[chars("x")], None));
+    assert_eq!(show_doc(&doc), "intro\n<T/xT><T/A1|B1/A2|B2T>tail\n");
+}
+
+#[test]
+fn text_is_never_typed_into_a_table_definition() {
+    let source = table();
+    for pos in source.min_cursor()..=source.tokens().len() {
+        let mut doc = source.clone();
+        doc.set_cursor(pos);
+        doc.insert_char('Q');
+        let shown = show_doc(&doc);
+        assert!(!shown.contains("<TQ"), "typed at {pos}: {shown}");
+    }
+}
+
+/// Table codes as WP writes them when they carry nothing: one byte long.
+fn table_of_one_byte_codes() -> Document {
+    let mut doc = table();
+    let short = |t: &Token| match t {
+        Token::RawVariable(v) if v.is_table_row() || v.is_table_cell() || v.is_table_off() => {
+            Token::RawVariable(RawVariableFunction { body: Vec::new(), ..v.clone() })
+        }
+        t => t.clone(),
+    };
+    let tokens: Vec<Token> = doc.tokens().iter().map(short).collect();
+    doc.replace_range_with_tokens(0, tokens.len(), &tokens);
+    let bytes = doc.to_wpd_bytes();
+    assert!([0xC5, 0xC6, 0xBF].iter().all(|b| bytes.contains(b)));
+    let doc = Document::from_wpd_bytes(&bytes).unwrap();
+    assert_eq!(show_doc(&doc), show_doc(&table()));
+    doc
+}
+
+#[test]
+fn one_byte_table_codes_are_kept_whole() {
+    let whole = "intro\n<T/A1|B1/A2|B2T>tail\n";
+    for (from, to, copy, left) in [
+        ("tro", "B1", "tro\nA1\t", "in<T/|B1/A2|B2T>tail\n"),
+        ("B1", "B2", "B1\nA2\t", "intro\n<T/A1|/|B2T>tail\n"),
+        ("A2", "il", "A2\tB2ta", "intro\n<T/A1|B1/|T>il\n"),
+        ("tro", "il", "tro\n<T/A1|B1/A2|B2T>ta", "inil\n"),
+    ] {
+        let mut doc = table_of_one_byte_codes();
+        let (lo, hi) = (find(&doc, from), find(&doc, to));
+        assert_eq!(show(&doc.tokens_range(lo, hi)), copy);
+        doc.delete_range(lo, hi);
+        assert_eq!(show_doc(&doc), left, "{from}..{to}");
+        assert_eq!(show_doc(&reload(&doc)), left);
+    }
+    let mut doc = table_of_one_byte_codes();
+    for at in ["A1", "B1", "A2", "B2", "tail"] {
+        doc.set_cursor(find(&doc, at));
+        assert_eq!(doc.delete_backward(), None);
+        assert_eq!(doc.delete_forward(), None, "{at}");
+        assert_eq!(show_doc(&doc), whole);
+    }
+}
+
+/// Rows WP keeps for its own undo are not rows of the table when a block is copied or deleted.
+#[test]
+fn old_rows_kept_for_undo_do_not_come_back() {
+    let mark = |sub| Token::RawFixed { code: 0xF1, payload: vec![sub, 1, 0] };
+    let mut doc = table();
+    let at = find(&doc, "A2") - 1;
+    let mut tokens: Vec<Token> = doc.tokens().iter().cloned().collect();
+    let old = [mark(0), Token::RawVariable(RawVariableFunction::table_off()), tokens[at].clone(), mark(1)];
+    tokens.splice(at..at, old);
+    let (start, end) = (0, doc.tokens().len());
+    doc.replace_range_with_tokens(start, end, &tokens);
+    let (lo, hi) = (find(&doc, "B1"), find(&doc, "B2"));
+    let visible = |tokens: &[Token]| {
+        let mut hidden = false;
+        let mut out = Vec::new();
+        for t in tokens {
+            match t {
+                Token::RawFixed { code: 0xF1, payload } => hidden = payload[0] == 0,
+                _ if !hidden => out.push(t.clone()),
+                _ => {}
+            }
+        }
+        show(&out)
+    };
+    assert_eq!(visible(&doc.tokens_range(lo, hi)), "B1\nA2\t");
+    doc.delete_range(lo, hi);
+    assert_eq!(visible(&doc.tokens().to_vec()), "intro\n<T/A1|/|B2T>tail\n");
+}

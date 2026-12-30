@@ -1122,11 +1122,17 @@ impl AppState {
     pub fn insert_table(&mut self, cols: usize, rows: usize) {
         let c = cols.clamp(1, 32);
         let r = rows.clamp(1, 100);
-        self.edit_with_undo(|doc, sel| {
+        let (inserted, changed) = self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
             let cells = vec![Vec::new(); c * r];
-            doc.insert_table(c, r, None, &cells, None);
+            doc.insert_table(c, r, None, &cells, None)
         });
+        if !inserted {
+            self.active_mut().dirty |= changed;
+            self.set_status_message("A table cannot be created inside a table");
+            self.re_render();
+            return;
+        }
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();

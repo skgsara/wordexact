@@ -116,6 +116,13 @@ although formulas may refer to them in any case. Built-in lines: 0 single (16), 
 
 WP writes height 0 for a row inserted next to one with a fixed height; wordexact copies the height.
 
+## Tables inside tables
+
+WP 8.1 has none. Checked live by copying a 3 x 2 table: pasted into a cell it becomes text, with a tab
+for every cell and a hard return for every row after the first; pasted anywhere else it stays a table.
+With the cursor in a table, the toolbar's table button is disabled. wordexact does the same, and
+`TableCreate` does nothing there. Files that hold nested tables are still shown and kept.
+
 ## Calculating
 
 Measured with formulas typed into live WP: text counts as 0 in arithmetic, `-2^2` = 4, `2^3^2` = 512,
@@ -123,6 +130,10 @@ Measured with formulas typed into live WP: text counts as 0 in arithmetic, `-2^2
 future value)` and `FV(rate, present value, payment, periods)`. Without a type the result is never
 negative; with one, also 0, it has the sign opposite to the amounts. A formula that uses something wordexact
 does not know keeps the result it has.
+
+Powers, `EXP`, `LN` and `LOG` are calculated with additions, multiplications and divisions only
+(`portable_math.rs`), so that stored results do not depend on the platform's maths library. `SIN`, `COS`,
+`TAN` and `ATAN` still use that library.
 
 ## wordexact's old private codes
 

@@ -1019,6 +1019,7 @@ impl Document {
             }
         }
         self.cursor = self.leave_style_codes(self.cursor);
+        self.cursor = self.leave_table_definition(self.cursor);
     }
 
     /// End (exclusive) of the unit whose first code is token `start`; see `delete_expansion_at`.
@@ -1293,7 +1294,7 @@ impl Document {
         if self.cursor < min {
             self.cursor = min;
         }
-        let tokens = Self::without_split_undo_text(tokens);
+        let tokens = self.fit_into_table(Self::without_split_undo_text(tokens));
         let count = tokens.len();
         let pos = self.cursor;
         self.splice_tokens_raw(pos, pos, tokens);
@@ -1799,6 +1800,9 @@ impl Document {
     /// Equal column widths default to filling the current page content width. Horizontally merged
     /// cells omit absorbed column boundaries; vertically covered cells emit `covered_from_above`
     /// placeholder boundaries matching WP 8.1 corpus files.
+    ///
+    /// Returns `false` and does nothing when the cursor is in a table: WP 8.1 has no tables inside
+    /// tables and disables the command there.
     pub fn insert_table(
         &mut self,
         cols: usize,
@@ -1806,7 +1810,11 @@ impl Document {
         col_widths_wpu: Option<&[i32]>,
         cells: &[Vec<Token>],
         spans: Option<&[TableCellSpan]>,
-    ) {
+    ) -> bool {
+        self.leave_expansion();
+        if self.is_inside_table(self.cursor) {
+            return false;
+        }
         let cols = cols.max(1);
         let rows = rows.max(1);
         let content_w = (self.page.width.0 - self.page.margin_left.0 - self.page.margin_right.0)
@@ -1905,6 +1913,7 @@ impl Document {
             crate::native_table::place_first_row(code);
         }
         self.insert_tokens(&stream);
+        true
     }
 
     // ---- Columns (Phase 5 M2) ----

@@ -2675,10 +2675,10 @@ impl Interpreter {
                 let cols = Self::arg(&args, &["columns", "cols"], 0).map(|v| v.as_i64().clamp(1, 32) as usize).unwrap_or(2);
                 let rows = Self::arg(&args, &["rows"], 1).map(|v| v.as_i64().clamp(1, 100) as usize).unwrap_or(2);
                 let cells = vec![Vec::new(); cols * rows];
-                host.document_mut().insert_table(cols, rows, None, &cells, None);
                 let doc = host.document_mut();
+                let created = doc.insert_table(cols, rows, None, &cells, None);
                 let end = doc.cursor();
-                let min = doc.min_cursor();
+                let min = if created { doc.min_cursor() } else { end };
                 for i in (min..end).rev() {
                     if matches!(doc.tokens().get(i), Some(Token::RawVariable(rv)) if rv.is_table_def_off()) {
                         let a1 = (i + 2).min(end);

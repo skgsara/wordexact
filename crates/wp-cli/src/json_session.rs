@@ -2101,7 +2101,7 @@ impl JsonSession {
                         })
                         .collect()
                 });
-                self.doc.insert_table(
+                let ok = self.doc.insert_table(
                     cols,
                     rows,
                     col_widths_wpu.as_deref(),
@@ -2111,7 +2111,7 @@ impl JsonSession {
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
-                    "ok": true,
+                    "ok": ok,
                     "cols": cols,
                     "rows": rows,
                     "cursor": self.doc.cursor(),

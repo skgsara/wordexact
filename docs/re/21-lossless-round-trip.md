@@ -137,6 +137,8 @@ Seen in live WP 8.1 (Reveal Codes and the re-saved bytes) and implemented in
 
 When a paragraph's Hard Return was wrapped by joining, WP stores it between `DD 08` and `DD 09`.
 
+A whole table pasted into a cell also becomes text; see `25-native-tables.md`.
+
 Not implemented: a block inside one table opens a Selection/Row/Column dialog when copied (its default
 pastes the cells as a table) and a Columns/Rows/Cell Contents dialog when deleted; here it is copied as
 text and only its text is deleted. Delete in front of Tbl Def opens a Delete Table dialog; here it does

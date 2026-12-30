@@ -94,6 +94,9 @@ Run via `python3 scripts/bench_phase7_vs_xwp.py --cpu-cap 0.10 --mem-cap-mb 24 -
 Layout time must grow with the document, not with its square:
 - Table rows are laid out as pages fill, and cells (also parallel columns) that continue on the next
   page are laid out once per pass. `slice_region` looks only at the lines near its segment.
+- Each cell is kept with the state it was laid out with (font, alignment, attributes of its column and
+  cell). Codes in one cell also apply to later cells: the state before the first cell of the next
+  page is handed on, so that the rows already placed are not read again (`TableFlow`).
 - The end of the line being filled is kept up to date item by item (`PendingLine`).
 - Pages with the same watermark share its lines, and PDF/PostScript files hold it once.
 
