@@ -1,0 +1,471 @@
+//! What a deletion or copy does with codes that only work in pairs or groups when the block holds
+//! part of them: styles (`0xDD 0x00`..`0x09`) and tables. A missing half makes WP 8.1 hang or drop
+//! text. The rules are those seen in live WP 8.1:
+//!
+//! * Deleting text on both sides of a style's start leaves the start in place. Deleting over the
+//!   end of a heading joins the next paragraph to it, and the end moves behind that paragraph.
+//! * Deleting part of a table only empties cells, and Backspace steps over table codes.
+//! * A copy of part of a style keeps its attributes without the style. A copy of part of a table
+//!   is plain text, with a tab for each cell and a hard return for each row.
+
+use super::*;
+use std::ops::Range;
+
+/// THRt: the paragraph end WP 8.1 puts in front of a table that starts in the middle of a line.
+const TABLE_HARD_RETURN: Token = Token::RawSingleByte(0xB9);
+
+#[derive(Clone)]
+struct StyleHalf {
+    range: Range<usize>,
+    is_start: bool,
+    is_para: bool,
+}
+
+/// Codes that make up a table's structure, including the row and cell details after its markers.
+fn is_table_code(token: &Token) -> bool {
+    matches!(token, Token::RawVariable(v)
+        if v.is_table_def_on() || v.is_table_col_def() || v.is_table_def_off()
+            || v.is_table_row() || v.is_table_cell() || v.is_table_off()
+            || is_table_detail(token) || v.table_pro_meta().is_some())
+}
+
+fn is_table_detail(token: &Token) -> bool {
+    matches!(token, Token::RawVariable(v)
+        if v.table_row_meta().is_some() || v.table_cell_style().is_some())
+}
+
+/// Text that was typed between style codes, rather than a code or the paragraph's Hard Return.
+fn is_typed_text(token: &Token) -> bool {
+    token.to_plain_text().is_some() && !token.is_paragraph_end()
+}
+
+impl Document {
+    fn style_kind(&self, i: usize) -> Option<StyleMarkerKind> {
+        match self.tokens.get(i) {
+            Some(Token::RawVariable(v)) => v.style_marker().map(|m| m.0),
+            _ => None,
+        }
+    }
+
+    /// End (exclusive) of the style codes that start at token `start`.
+    fn style_codes_end(&self, start: usize) -> Option<usize> {
+        let off = match self.style_kind(start)? {
+            StyleMarkerKind::CharBeginOn => StyleMarkerKind::CharBeginOff,
+            StyleMarkerKind::CharEndOn => StyleMarkerKind::CharEndOff,
+            StyleMarkerKind::OpenOn => StyleMarkerKind::OpenOff,
+            _ => return self.para_style_codes_end(start),
+        };
+        let end = (start + 1..self.tokens.len()).find(|&i| self.style_kind(i).is_some())?;
+        (self.style_kind(end) == Some(off)).then_some(end + 1)
+    }
+
+    /// Style codes with token boundary `pos` inside them, unless text was typed there.
+    fn style_codes_around(&self, pos: usize) -> Option<Range<usize>> {
+        const MAX_CODES: usize = 256;
+        let limit = self.min_cursor().max(pos.saturating_sub(MAX_CODES));
+        let start = (limit..pos).rev().find(|&i| self.style_kind(i).is_some())?;
+        let end = self.style_codes_end(start)?;
+        let has_text = self.style_kind(start) != Some(StyleMarkerKind::ParaBeginOn1)
+            && self.tokens.iter_range(start..end).any(is_typed_text);
+        (end > pos && !has_text).then_some(start..end)
+    }
+
+    /// Where text typed at `pos` belongs: not inside style codes, which WP 8.1 regenerates.
+    pub(super) fn leave_style_codes(&self, pos: usize) -> usize {
+        let Some(codes) = self.style_codes_around(pos) else { return pos };
+        match codes.clone().find(|&i| self.tokens[i].is_paragraph_end()) {
+            Some(end) if pos <= end => codes.start,
+            _ => codes.end,
+        }
+    }
+
+    /// Extend or shrink `[lo, hi)` so that it does not split style codes. WP 8.1 may keep the
+    /// paragraph's Hard Return inside the end codes; a boundary then goes to the side of it that
+    /// it was on.
+    pub(super) fn cover_style_codes(&self, lo: usize, hi: usize) -> (usize, usize) {
+        if lo == hi {
+            return (lo, hi);
+        }
+        let place = |pos: usize, is_lo: bool| {
+            let Some(codes) = self.style_codes_around(pos) else { return pos };
+            let before = match codes.clone().find(|&i| self.tokens[i].is_paragraph_end()) {
+                Some(end) => pos <= end,
+                None => is_lo,
+            };
+            if before { codes.start } else { codes.end }
+        };
+        let (lo, hi) = (place(lo, true), place(hi, false));
+        (lo, hi.max(lo))
+    }
+
+    /// Style starts in `[lo, hi)` whose end is not in it, and the reverse, in document order.
+    fn split_styles(&self, lo: usize, hi: usize) -> Vec<StyleHalf> {
+        let mut open: Vec<StyleHalf> = Vec::new();
+        let mut undo_depth = None;
+        let mut i = lo;
+        while i < hi {
+            if let Some(mark) = Self::undo_mark(&self.tokens[i]) {
+                let depth = undo_depth.get_or_insert_with(|| self.undo_depth_at(i));
+                match mark {
+                    0 => *depth += 1,
+                    1 => *depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            let half = match self.style_kind(i) {
+                Some(StyleMarkerKind::ParaBeginOn1) => Some((true, true)),
+                Some(StyleMarkerKind::ParaEndOn) => Some((false, true)),
+                Some(StyleMarkerKind::CharBeginOn) => Some((true, false)),
+                Some(StyleMarkerKind::CharEndOn) => Some((false, false)),
+                _ => None,
+            };
+            let codes = half.and_then(|h| Some((h, self.style_codes_end(i)?)));
+            let Some(((is_start, is_para), end)) = codes.filter(|c| c.1 <= hi) else {
+                i += 1;
+                continue;
+            };
+            if *undo_depth.get_or_insert_with(|| self.undo_depth_at(i)) > 0 {
+                i += 1;
+                continue;
+            }
+            let start = open.iter().rposition(|h| h.is_para == is_para && h.is_start);
+            match start.filter(|_| !is_start) {
+                Some(start) => drop(open.remove(start)),
+                None => open.push(StyleHalf { range: i..end, is_start, is_para }),
+            }
+            i = end;
+        }
+        open
+    }
+
+    /// First token of the next style half at or after `from` of the given type, if it is an end.
+    fn next_style_end(&self, from: usize, is_para: bool) -> Option<usize> {
+        let (start, end) = if is_para {
+            (StyleMarkerKind::ParaBeginOn1, StyleMarkerKind::ParaEndOn)
+        } else {
+            (StyleMarkerKind::CharBeginOn, StyleMarkerKind::CharEndOn)
+        };
+        let mut i = from;
+        while i < self.tokens.len() {
+            if let Some(after) = self.undo_text_end(i) {
+                i = after;
+                continue;
+            }
+            match self.style_kind(i) {
+                Some(kind) if kind == start => return None,
+                Some(kind) if kind == end => return Some(i),
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    /// Whether a style of the given type is open just before token `pos`.
+    fn style_open_at(&self, pos: usize, is_para: bool) -> bool {
+        let half = |i: usize| match self.style_kind(i) {
+            Some(StyleMarkerKind::ParaBeginOn1) if is_para => Some(true),
+            Some(StyleMarkerKind::ParaEndOn) if is_para => Some(false),
+            Some(StyleMarkerKind::CharBeginOn) if !is_para => Some(true),
+            Some(StyleMarkerKind::CharEndOn) if !is_para => Some(false),
+            _ => None,
+        };
+        let mut undo_depth = self.undo_depth_at(pos);
+        for i in (self.min_cursor()..pos).rev() {
+            match Self::undo_mark(&self.tokens[i]) {
+                Some(0) => undo_depth = undo_depth.saturating_sub(1),
+                Some(1) => undo_depth += 1,
+                _ if undo_depth > 0 => {}
+                _ => {
+                    if let Some(is_start) = half(i) {
+                        return is_start;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Complete the `keep` list of a deletion of `[lo, hi)` for styles and tables that lie partly
+    /// outside. Returns tokens to put in place of a range at or after `hi`: the end codes of a
+    /// paragraph style that now also covers the paragraph joined to it.
+    pub(super) fn keep_split_groups(
+        &self,
+        lo: usize,
+        hi: usize,
+        keep: &mut [bool],
+    ) -> Option<(Range<usize>, Vec<Token>)> {
+        let table_codes = self.split_table_codes(lo, hi, true);
+        for &i in &table_codes {
+            keep[i - lo] = true;
+        }
+        let mut set = |half: &StyleHalf, value: bool| {
+            for i in half.range.clone() {
+                let tok = &self.tokens[i];
+                let is_bullet = half.is_start && half.is_para;
+                if Self::undo_mark(tok).is_none() && (is_bullet || !is_typed_text(tok)) {
+                    keep[i - lo] = value;
+                }
+            }
+        };
+        let mut para_end: Option<StyleHalf> = None;
+        let mut para_start: Option<StyleHalf> = None;
+        for half in self.split_styles(lo, hi) {
+            let paired = if half.is_start {
+                // A new bullet has no end codes until it is saved: its paragraph end closes it.
+                let mut rest = half.range.end..hi;
+                self.next_style_end(hi, half.is_para).is_some()
+                    || half.is_para && !rest.any(|i| self.tokens[i].is_paragraph_end())
+            } else {
+                self.style_open_at(lo, half.is_para)
+            };
+            set(&half, paired);
+            if paired && half.is_para {
+                let slot = if half.is_start { &mut para_start } else { &mut para_end };
+                *slot = Some(half);
+            }
+        }
+        let para_end = para_end?;
+        if table_codes.iter().any(|&i| i > para_end.range.start) {
+            return None;
+        }
+        // The two paragraphs become one, in the style of the first.
+        set(&para_end, false);
+        let mut close = self.style_end_without_return(para_end.range.clone());
+        let at = match para_start {
+            Some(start) => {
+                set(&start, false);
+                match self.next_style_end(hi, true) {
+                    Some(end_codes) => end_codes..self.style_codes_end(end_codes)?,
+                    None => self.joined_paragraph_end(hi),
+                }
+            }
+            None => self.joined_paragraph_end(hi),
+        };
+        close.extend(self.tokens.iter_range(at.clone()).filter(|t| t.is_paragraph_end()).cloned());
+        Some((at, close))
+    }
+
+    /// The end codes `codes` of a paragraph style without the Hard Return WP may keep in them.
+    fn style_end_without_return(&self, codes: Range<usize>) -> Vec<Token> {
+        let has_return = codes.clone().any(|i| self.tokens[i].is_paragraph_end());
+        self.tokens
+            .iter_range(codes)
+            .filter(|t| {
+                !matches!(t, Token::RawSingleByte(_)) && !t.is_line_break()
+                    && !is_typed_text(t)
+                    && Self::undo_mark(t).is_none()
+            })
+            .map(|t| match t {
+                Token::RawVariable(v) if has_return && v.subgroup == 0x08 && v.body.len() >= 8 => {
+                    let pid = v.prefix_ids().first().copied().unwrap_or(0);
+                    let hash = u16::from_le_bytes([v.body[6], v.body[7]]);
+                    Token::RawVariable(RawVariableFunction::style_para_end_on(pid, hash))
+                }
+                t => t.clone(),
+            })
+            .collect()
+    }
+
+    /// Where the paragraph that continues at `from` ends, or its text meets a table or a style.
+    fn joined_paragraph_end(&self, from: usize) -> Range<usize> {
+        let mut i = from;
+        while let Some(tok) = self.tokens.get(i) {
+            if let Some(after) = self.undo_text_end(i) {
+                i = after;
+            } else if tok.is_paragraph_end()
+                || is_table_code(tok)
+                || *tok == TABLE_HARD_RETURN
+                || self.style_kind(i) == Some(StyleMarkerKind::ParaBeginOn1)
+            {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        i..i
+    }
+
+    /// Table codes in `[lo, hi)` of tables that lie partly outside. With `only_complete`, codes
+    /// that do not belong to a table with both a start and an end are left out.
+    fn split_table_codes(&self, lo: usize, hi: usize, only_complete: bool) -> Vec<usize> {
+        let mut codes: Vec<usize> = Vec::new();
+        // Positions in `codes` where the tables open at this point start.
+        let mut open: Vec<usize> = Vec::new();
+        let mut ends_outer = 0;
+        for (off, tok) in self.tokens.iter_range(lo..hi).enumerate() {
+            if !is_table_code(tok) {
+                continue;
+            }
+            let Token::RawVariable(v) = tok else { continue };
+            codes.push(lo + off);
+            if v.is_table_def_on() {
+                let mut first = codes.len() - 1;
+                let is_meta = |i: usize| {
+                    matches!(&self.tokens[i], Token::RawVariable(v) if v.table_pro_meta().is_some())
+                };
+                if first > 0 && codes[first - 1] + 1 == codes[first] && is_meta(codes[first - 1]) {
+                    first -= 1;
+                }
+                open.push(first);
+            } else if v.is_table_off() {
+                match open.pop() {
+                    Some(first) => codes.truncate(first),
+                    None => ends_outer = codes.len(),
+                }
+            }
+        }
+        if !only_complete || codes.is_empty() {
+            return codes;
+        }
+        // Tables open at `lo`, and tables that end after `hi` without starting there.
+        let def = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_table_def_on());
+        let off = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_table_off());
+        let before = self.tokens.iter_range(0..lo).fold(0usize, |d, t| {
+            if def(t) { d + 1 } else { d.saturating_sub(usize::from(off(t))) }
+        });
+        let mut depth = 0usize;
+        let ends_after = self.tokens.iter_range(hi..self.tokens.len()).any(|t| {
+            if def(t) {
+                depth += 1;
+            } else if off(t) {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            false
+        });
+        let starts = open.first().copied().unwrap_or(codes.len());
+        let mut kept = codes;
+        if !ends_after {
+            // Neither tables that start here nor codes after the last table end have an end.
+            kept.truncate(if before > 0 { ends_outer.min(starts) } else { 0 });
+        } else if before == 0 {
+            kept.drain(..starts);
+        }
+        kept
+    }
+
+    /// `[lo, hi)` for the clipboard: attributes stay, but codes of styles and tables that lie
+    /// partly outside do not.
+    pub(super) fn tokens_without_split_groups(&self, lo: usize, hi: usize) -> Vec<Token> {
+        let mut styles = self.split_styles(lo, hi);
+        styles.retain(|half| !half.is_start || self.next_style_end(hi, half.is_para).is_some());
+        let mut table_codes = self.split_table_codes(lo, hi, false).into_iter().peekable();
+        let mut out: Vec<Token> = Vec::with_capacity(hi - lo);
+        let mut at_line_start = true;
+        let mut after_def = false;
+        for i in lo..hi {
+            let tok = &self.tokens[i];
+            if table_codes.next_if_eq(&i).is_some() {
+                let Token::RawVariable(v) = tok else { continue };
+                if v.is_table_def_on() {
+                    if out.last() == Some(&TABLE_HARD_RETURN) {
+                        out.pop();
+                    }
+                    if !at_line_start {
+                        out.push(Token::HardReturn);
+                    }
+                    at_line_start = true;
+                    after_def = true;
+                } else if v.is_table_cell() {
+                    out.push(Token::Tab);
+                    at_line_start = false;
+                } else if v.is_table_row() {
+                    // The first row starts with its table.
+                    if !std::mem::take(&mut after_def) {
+                        out.push(Token::HardReturn);
+                        at_line_start = true;
+                    }
+                }
+                continue;
+            }
+            if let Some(half) = styles.iter().find(|h| h.range.contains(&i)) {
+                let is_text = !half.is_start && tok.is_paragraph_end()
+                    || !(half.is_start && half.is_para) && is_typed_text(tok);
+                let is_attr = matches!(tok, Token::AttrOn(_) | Token::AttrOff(_));
+                if !is_text && !is_attr && Self::undo_mark(tok).is_none() {
+                    continue;
+                }
+            }
+            if tok.is_paragraph_end() {
+                at_line_start = true;
+            } else if tok.to_plain_text().is_some() {
+                at_line_start = false;
+            }
+            out.push(tok.clone());
+        }
+        out
+    }
+
+    /// If the token before `pos` belongs to the structure of a table, the position before that
+    /// code: Backspace moves there and deletes nothing.
+    pub(super) fn step_over_table_code_backward(&self, pos: usize) -> Option<usize> {
+        let is_code = |i: usize| i > self.min_cursor() && is_table_code(&self.tokens[i - 1]);
+        if !is_code(pos) || self.split_table_codes(pos - 1, pos, true).is_empty() {
+            return None;
+        }
+        let mut at = pos;
+        while is_code(at) && is_table_detail(&self.tokens[at - 1]) {
+            at -= 1;
+        }
+        let is_marker = |i: usize| matches!(&self.tokens[i], Token::RawVariable(v)
+            if v.group == 0xD0 && !v.is_table_off());
+        if is_code(at) {
+            let marker = is_marker(at - 1);
+            at -= 1;
+            // The table definition and its first row are stepped over together.
+            while marker && is_code(at) && matches!(&self.tokens[at - 1], Token::RawVariable(v)
+                if v.group != 0xD0 && !is_table_detail(&self.tokens[at - 1]))
+            {
+                at -= 1;
+            }
+        }
+        Some(at)
+    }
+
+    /// Backspace or Delete when the next token in that direction is one of the end codes of a
+    /// paragraph style that hold the paragraph's Hard Return. Those codes count as the Hard Return:
+    /// deleting it joins the next paragraph. Returns `None` if there are no such codes, or if the
+    /// cursor was only moved to their near side and the usual deletion applies.
+    pub(super) fn delete_return_in_style_codes(&mut self, backward: bool) -> Option<Option<Token>> {
+        let inner = if backward { self.cursor - 1 } else { self.cursor + 1 };
+        let codes = self
+            .style_codes_around(self.cursor)
+            .or_else(|| self.style_codes_around(inner))?;
+        let end = codes.clone().find(|&i| self.tokens[i].is_paragraph_end())?;
+        if backward && self.cursor <= end {
+            self.cursor = codes.start;
+            if codes.start <= self.min_cursor() {
+                return Some(None);
+            }
+            return None;
+        }
+        if !backward && self.cursor > end {
+            self.cursor = codes.end;
+            if codes.end >= self.tokens.len() {
+                return Some(None);
+            }
+            return None;
+        }
+        let removed = self.tokens.get(end).cloned();
+        self.delete_range(codes.start, codes.end);
+        Some(removed)
+    }
+
+    /// Where Delete at `pos` works: behind details of the cell the cursor is in. `None` if the
+    /// next code belongs to the structure of a table, which Delete does not remove.
+    pub(super) fn skip_table_codes_forward(&self, mut pos: usize) -> Option<usize> {
+        let in_table = |i: usize| {
+            self.tokens.get(i).is_some_and(is_table_code)
+                && !self.split_table_codes(i, i + 1, true).is_empty()
+        };
+        while in_table(pos) {
+            if !is_table_detail(&self.tokens[pos]) {
+                return None;
+            }
+            pos += 1;
+        }
+        Some(pos)
+    }
+}

@@ -18,6 +18,8 @@ use crate::wpd::{
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod block_edit;
+
 const EDIT_RING_CAP: usize = 64;
 const FULL_DOC_DIRTY_SENTINEL: isize = isize::MIN;
 
@@ -728,6 +730,8 @@ impl Document {
     /// Text WP keeps for its own undo is invisible and is stepped over: deleting one of its
     /// `0xF1` markers would hide everything up to the next one.
     ///
+    /// Codes that make up a table are stepped over too and never deleted, as in WP 8.1.
+    ///
     /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner.
     pub fn delete_backward(&mut self) -> Option<Token> {
         let min = self.min_cursor();
@@ -736,6 +740,13 @@ impl Document {
             return None;
         }
         self.cursor = pos;
+        if let Some(before) = self.step_over_table_code_backward(pos) {
+            self.cursor = before;
+            return None;
+        }
+        if let Some(removed) = self.delete_return_in_style_codes(true) {
+            return removed;
+        }
         if let Some(removed) = self.delete_expansion_at(self.cursor - 1) {
             return Some(removed);
         }
@@ -745,7 +756,8 @@ impl Document {
         Some(removed)
     }
 
-    /// Delete the token immediately at the cursor, if any, stepping over WP's undo text.
+    /// Delete the token immediately at the cursor, if any, stepping over WP's undo text. Codes that
+    /// make up a table are not deleted.
     ///
     /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner.
     pub fn delete_forward(&mut self) -> Option<Token> {
@@ -753,7 +765,13 @@ impl Document {
         if pos >= self.tokens.len() {
             return None;
         }
-        self.cursor = pos;
+        self.cursor = self.skip_table_codes_forward(pos)?;
+        if self.cursor >= self.tokens.len() {
+            return None;
+        }
+        if let Some(removed) = self.delete_return_in_style_codes(false) {
+            return removed;
+        }
         if let Some(removed) = self.delete_expansion_at(self.cursor) {
             return Some(removed);
         }
@@ -966,6 +984,7 @@ impl Document {
                 self.cursor = unit.end;
             }
         }
+        self.cursor = self.leave_style_codes(self.cursor);
     }
 
     /// End (exclusive) of the unit whose first code is token `start`; see `delete_expansion_at`.
@@ -1315,12 +1334,14 @@ impl Document {
     /// - An unmatched `AttrOff` inside `[lo, hi)` matching an open `AttrOn` before `lo` is kept.
     /// - An unmatched `AttrOn` inside `[lo, hi)` matching a closing `AttrOff` at or after `hi` is kept.
     /// - A number, counter display or note that is partly inside `[lo, hi)` is removed as a whole.
+    /// - Styles and tables that are partly inside keep their codes (see `block_edit`).
     pub fn delete_range(&mut self, start: usize, end: usize) -> Vec<Token> {
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
         let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
         if lo == hi {
             self.cursor = lo;
             return Vec::new();
@@ -1391,6 +1412,8 @@ impl Document {
             }
         }
 
+        let style_end = self.keep_split_groups(lo, hi, &mut keep);
+
         let mut removed = Vec::with_capacity(range_len);
         let mut kept = Vec::new();
         let mut kept_before_first_on = 0usize;
@@ -1398,7 +1421,7 @@ impl Document {
 
         for (offset, tok) in self.tokens.iter_range(lo..hi).enumerate() {
             if keep[offset] {
-                if matches!(tok, Token::AttrOn(_)) {
+                if matches!(tok, Token::AttrOn(_) | Token::RawVariable(_)) {
                     saw_kept_on = true;
                 } else if !saw_kept_on && matches!(tok, Token::AttrOff(_)) {
                     kept_before_first_on += 1;
@@ -1409,6 +1432,9 @@ impl Document {
             }
         }
 
+        if let Some((at, codes)) = style_end {
+            self.splice_tokens_raw(at.start, at.end, codes);
+        }
         self.splice_tokens_raw(lo, hi, kept);
         self.cursor = (lo + kept_before_first_on).clamp(self.min_cursor(), self.tokens.len());
         removed
@@ -1424,13 +1450,15 @@ impl Document {
     }
 
     /// Return a self-contained copy of `[start, end)` with balanced paired attributes. It covers
-    /// the same tokens that `delete_range` removes.
+    /// the same tokens that `delete_range` removes, but parts of styles and tables are copied
+    /// without their codes (see `block_edit`).
     pub fn tokens_range(&self, start: usize, end: usize) -> Vec<Token> {
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
         let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
         if lo == hi {
             return Vec::new();
         }
@@ -1449,7 +1477,7 @@ impl Document {
         }
 
         let mut out: Vec<Token> = open_attrs.iter().copied().map(Token::AttrOn).collect();
-        for tok in self.tokens.iter_range(lo..hi) {
+        for tok in &self.tokens_without_split_groups(lo, hi) {
             match tok {
                 Token::AttrOn(attr) => {
                     open_attrs.push(*attr);
@@ -2659,6 +2687,11 @@ impl Document {
         let mut visible: Vec<(usize, char)> = Vec::new();
         let mut idx = min;
         while idx < len {
+            // Deleted text that WP keeps for its own undo is not part of the document.
+            if Self::undo_mark(&self.tokens[idx]) == Some(0) {
+                idx = self.undo_text_end(idx).unwrap_or(len);
+                continue;
+            }
             if let Some(end) = self.expansion_end(idx) {
                 // A shown number separates the text before it from the text after it.
                 if self.tokens.iter_range(idx..end).any(|t| t.to_plain_text().is_some()) {
@@ -2786,9 +2819,12 @@ impl Document {
         let mut count = 0usize;
         let mut pos = self.min_cursor();
         while let Some((lo, hi)) = self.find_text(needle, pos, fwd_opts) {
-            let (_, new_end) = self.replace_range_with_text(lo, hi, replacement);
+            let len_before = self.tokens.len();
+            let (start, new_end) = self.replace_range_with_text(lo, hi, replacement);
             count += 1;
-            pos = new_end;
+            // Never search the same text again, even if nothing could be deleted.
+            let kept_all = self.tokens.len() == len_before + (new_end - start);
+            pos = if kept_all { hi + (new_end - start) } else { new_end };
             if pos >= self.tokens.len() {
                 break;
             }
@@ -3799,7 +3835,8 @@ impl Document {
     pub fn table_context_at_cursor(&self) -> Option<TableCursorContext> {
         let tables = scan_doc_tables(&self.tokens);
         for (ti, t) in tables.iter().enumerate() {
-            if self.cursor >= t.table_start && self.cursor < t.table_end {
+            // A damaged file may hold a table definition without any rows.
+            if !t.rows.is_empty() && self.cursor >= t.table_start && self.cursor < t.table_end {
                 let mut cur_r = 0usize;
                 let mut cur_c = 0usize;
                 let mut cstart = self.cursor;
