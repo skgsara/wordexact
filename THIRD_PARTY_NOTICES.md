@@ -22,7 +22,7 @@ wp-render compiles in 12 Type 1 faces from the TeX Gyre collection (Termes, Hero
 
 ## SCOWL word list
 
-The built-in English spelling list is derived from SCOWL (Spell Checker Oriented Word Lists), copyright 2000-2020 Kevin Atkinson and others. A binary release must ship `crates/wp-core/assets/spell/LICENSE.scowl`.
+The built-in English spelling list is derived from SCOWL (Spell Checker Oriented Word Lists), copyright Kevin Atkinson and others (full notices in the file below). A binary release must ship `crates/wp-core/assets/spell/LICENSE.scowl`.
 
 ## Rust crates
 
