@@ -143,6 +143,56 @@ impl DocumentSession {
     }
 }
 
+/// Shown on the canvas and status bar when a document cannot be drawn.
+const RENDER_FAILURE_NOTICE: &str =
+    "This document could not be displayed. Its contents are still loaded and have not been changed.";
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_RENDER_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Render `session` into the view shared by all tabs.
+///
+/// FLTK swallows panics raised inside its callbacks, so without this a document that makes the
+/// renderer panic would leave the previously shown document's pixels under the new tab. The view is
+/// replaced by a notice page instead, and the failure text is returned for the status bar.
+fn render_or_notice(
+    renderer: &PageRenderer,
+    session: &mut DocumentSession,
+    config: &RenderConfig,
+    view: &mut Option<RenderedView>,
+) -> (DirtyRect, Option<&'static str>) {
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        assert!(!FORCE_RENDER_PANIC.get(), "forced render failure");
+        renderer.render_with_cache_into(&session.document, config, &mut session.layout_cache, view)
+    }));
+    if let Ok(dirty) = attempt {
+        return (dirty, None);
+    }
+    session.layout_cache.invalidate();
+    *view = None;
+    let mut notice = Document::new();
+    notice.insert_str(RENDER_FAILURE_NOTICE);
+    let notice_config = RenderConfig {
+        show_reveal_codes: false,
+        show_cursor: false,
+        selection: None,
+        scroll_x_px: 0,
+        scroll_y_px: 0,
+        page_index: None,
+        ..*config
+    };
+    let dirty = renderer.render_with_cache_into(
+        &notice,
+        &notice_config,
+        &mut IncrementalLayoutCache::new(),
+        view,
+    );
+    (dirty, Some(RENDER_FAILURE_NOTICE))
+}
+
 /// Owns open MDI document sessions, shared renderer + single RGBA view, and UI chrome state.
 pub struct AppState {
     sessions: Vec<DocumentSession>,
@@ -188,12 +238,8 @@ impl AppState {
         Self::sync_quick_correct_from_prefs(&mut quick_correct, &preferences.proofing);
         let mut initial = DocumentSession::new(1, document, &config);
         let mut rendered_opt: Option<RenderedView> = None;
-        let initial_dirty = renderer.render_with_cache_into(
-            &initial.document,
-            &config,
-            &mut initial.layout_cache,
-            &mut rendered_opt,
-        );
+        let (initial_dirty, failure) =
+            render_or_notice(&renderer, &mut initial, &config, &mut rendered_opt);
         Self {
             sessions: vec![initial],
             active_session: 0,
@@ -209,7 +255,7 @@ impl AppState {
             cursor_blink_on: true,
             suppress_cursor,
             last_activity: Instant::now(),
-            status_message: None,
+            status_message: failure.map(str::to_string),
             preferences,
             macro_recorder: MacroRecorder::new(),
             last_find: String::new(),
@@ -2733,12 +2779,11 @@ impl AppState {
         self.config.show_cursor =
             !self.suppress_cursor && self.has_focus && self.cursor_blink_on && sel.is_none();
         let s = &mut self.sessions[self.active_session];
-        let dirty = self.renderer.render_with_cache_into(
-            &s.document,
-            &self.config,
-            &mut s.layout_cache,
-            &mut self.rendered_opt,
-        );
+        let (dirty, failure) =
+            render_or_notice(&self.renderer, s, &self.config, &mut self.rendered_opt);
+        if let Some(msg) = failure {
+            self.set_status_message(msg);
+        }
         self.record_dirty(dirty);
     }
 
@@ -4694,5 +4739,49 @@ mod tests {
             .expect("open enc");
         assert!(st.document().plain_text().contains("wordexact"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_render_never_leaves_another_documents_canvas_on_screen() {
+        let mut first = Document::new();
+        first.insert_str("Unsaved work in the first document");
+        let mut st = AppState::new(first, RenderConfig::default());
+        let first_px = st.framebuffer().as_bytes().to_vec();
+
+        FORCE_RENDER_PANIC.set(true);
+        st.new_document_tab();
+        let failed_px = st.framebuffer().as_bytes().to_vec();
+        assert_ne!(failed_px, first_px, "canvas still shows the first document");
+        assert_eq!(st.status_message.as_deref(), Some(RENDER_FAILURE_NOTICE));
+
+        // The other tab, and the failing one once it can be drawn, come back normally.
+        FORCE_RENDER_PANIC.set(false);
+        assert!(st.switch_document(0));
+        assert_eq!(st.framebuffer().as_bytes(), first_px);
+        assert!(st.switch_document(1));
+        assert_ne!(st.framebuffer().as_bytes(), failed_px);
+    }
+
+    #[test]
+    fn document_with_malformed_jpeg_opens_with_a_placeholder() {
+        let jpg = wp_core::encode_baseline_jpeg_rgb(16, 8, &[90; 16 * 8 * 3]).unwrap();
+        let mut doc = Document::new();
+        doc.insert_str("Text beside a damaged picture");
+        doc.insert_image_box(&jpg, wp_core::GraphicsBoxDef::default(), None).unwrap();
+        let sos = jpg.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        let mut bytes = doc.to_wpd_bytes();
+        let at = bytes.windows(jpg.len()).position(|w| w == jpg).unwrap();
+        bytes[at + sos + 6] = 0x77;
+
+        let dir = std::env::temp_dir().join(format!("wordexact_badjpg_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("badjpg.wpd");
+        fs::write(&path, &bytes).unwrap();
+        let mut st = AppState::new(Document::new(), RenderConfig::default());
+        let opened = st.open_document_file(&path, true, None);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(opened.is_ok());
+        assert!(st.document().plain_text().contains("Text beside"));
+        assert_ne!(st.status_message.as_deref(), Some(RENDER_FAILURE_NOTICE));
     }
 }
