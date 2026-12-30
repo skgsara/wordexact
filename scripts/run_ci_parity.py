@@ -2,7 +2,7 @@
 """Cross-platform parity digest generator for CI and local multi-arch verification.
 
 Runs the 5 Phase 3 wp-gui canvas parity checks (including native FLTK smoke launch),
-plus the Phase 4 (6 scenarios), Phase 5 (M1–M4), and Phase 9 (M1–M2) offline deterministic wp-cli suites,
+plus the Phase 4 (6 scenarios), Phase 5 (M1–M4), and Phase 9 (M1–M4) offline deterministic wp-cli suites,
 asserts the exact bundled FreeType version, and writes parity-<platform>.json.
 """
 
@@ -486,6 +486,43 @@ def main() -> int:
         f"pdf={p9m3_digests['pdf_sha256'][:12]}"
     )
 
+    # 12. Phase 9 Milestone 4 (proofing, QuickCorrect, thesaurus, mail merge, envelopes/labels, sort, converters, print, full macro).
+    phase9_m4_dir = out_dir / "phase9_m4"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/diff_phase9_m4.py",
+            "--wp-cli-only",
+            "--wp-cli",
+            str(cli),
+            "--font-dir",
+            font_dir,
+            "--out-dir",
+            str(phase9_m4_dir),
+        ],
+        check=True,
+    )
+    p9m4_summary = json.loads((phase9_m4_dir / "summary.json").read_text(encoding="utf-8"))
+    if p9m4_summary.get("all_passed") is not True:
+        raise AssertionError(f"Phase 9 M4 offline verification failed: {p9m4_summary}")
+    p9m4_art = p9m4_summary["artifacts"]
+    p9m4_digests = {
+        "merged_wpd_sha256": p9m4_art["merged_wpd_sha256"],
+        "spell_png_sha256": p9m4_art["spell_png_sha256"],
+        "envelope_pdf_sha256": p9m4_art["envelope_pdf_sha256"],
+        "rtf_roundtrip_wpd_sha256": p9m4_art["rtf_roundtrip_wpd_sha256"],
+        "html_roundtrip_wpd_sha256": p9m4_art["html_roundtrip_wpd_sha256"],
+        "macro_m4_wpd_sha256": p9m4_art["macro_m4_wpd_sha256"],
+    }
+    print(
+        f"phase9_m4: merged={p9m4_digests['merged_wpd_sha256'][:12]} "
+        f"spell={p9m4_digests['spell_png_sha256'][:12]} "
+        f"env_pdf={p9m4_digests['envelope_pdf_sha256'][:12]} "
+        f"rtf={p9m4_digests['rtf_roundtrip_wpd_sha256'][:12]} "
+        f"html={p9m4_digests['html_roundtrip_wpd_sha256'][:12]} "
+        f"mac={p9m4_digests['macro_m4_wpd_sha256'][:12]}"
+    )
+
     report = {
         "platform": args.platform,
         "target": args.target,
@@ -501,6 +538,7 @@ def main() -> int:
         "phase9_m1": p9m1_digests,
         "phase9_m2": p9m2_digests,
         "phase9_m3": p9m3_digests,
+        "phase9_m4": p9m4_digests,
     }
     out_file = out_dir / f"parity-{args.platform}.json"
     out_file.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

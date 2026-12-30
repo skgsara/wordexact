@@ -733,11 +733,128 @@ pub enum Command {
         num_format: wp_core::CellNumberFormat,
     },
     RecalculateTables,
+    // ---- Phase 9 M4: Proofing, QuickCorrect, Thesaurus, Merge, Envelopes, Labels, Sort, Converters, Print ----
+    SpellCheck,
+    SpellReplace {
+        start: usize,
+        end: usize,
+        replacement: String,
+    },
+    SpellAddWord {
+        word: String,
+    },
+    SpellLoadDict {
+        dic_path: PathBuf,
+        #[serde(default)]
+        aff_path: Option<PathBuf>,
+    },
+    SetSpellAsYouGo {
+        enabled: bool,
+    },
+    QuickCorrectAdd {
+        from: String,
+        to: String,
+    },
+    QuickCorrectApply,
+    SetQuickCorrect {
+        enabled: bool,
+    },
+    ThesaurusLookup {
+        word: String,
+    },
+    InsertMergeField {
+        name: String,
+    },
+    InsertMergeEndField,
+    InsertMergeEndRecord,
+    InsertMergeFieldNames {
+        names: Vec<String>,
+    },
+    InsertMergeCode {
+        kind: String,
+        #[serde(default)]
+        arg: String,
+    },
+    ExecuteMailMerge {
+        data_path: PathBuf,
+        #[serde(default)]
+        out_path: Option<PathBuf>,
+        #[serde(default)]
+        fixed_date: Option<String>,
+        #[serde(default)]
+        keep_blank_lines: bool,
+        #[serde(default)]
+        delimiter: Option<String>,
+    },
+    CreateEnvelope {
+        #[serde(default)]
+        size: Option<String>,
+        #[serde(default)]
+        return_address: String,
+        #[serde(default)]
+        mailing_address: String,
+        #[serde(default = "default_true")]
+        include_postnet: bool,
+        #[serde(default)]
+        append: bool,
+    },
+    CreateLabels {
+        #[serde(default)]
+        preset: Option<String>,
+        entries: Vec<String>,
+    },
+    SortDocument {
+        #[serde(default)]
+        record_type: Option<String>,
+        #[serde(default)]
+        key_type: Option<String>,
+        #[serde(default)]
+        order: Option<String>,
+        #[serde(default = "default_one_usize")]
+        field: usize,
+        #[serde(default = "default_one_usize")]
+        word: usize,
+        #[serde(default)]
+        case_sensitive: bool,
+    },
+    ImportFile {
+        path: PathBuf,
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    ExportFile {
+        path: PathBuf,
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    PrintDocument {
+        #[serde(default)]
+        printer: Option<String>,
+        #[serde(default = "default_one_u16")]
+        copies: u16,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        spool_file: Option<PathBuf>,
+        #[serde(default)]
+        format: Option<String>,
+    },
+    ListPrinters,
     DumpRevealCodes,
     DumpLayout,
     GetState,
 }
 
+fn default_one_usize() -> usize {
+    1
+}
+fn default_one_u16() -> u16 {
+    1
+}
 fn default_split_cols() -> usize {
     2
 }
@@ -762,6 +879,11 @@ struct SessionMacroHost<'a> {
     doc: &'a mut Document,
     selection_anchor: &'a mut Option<usize>,
     show_reveal_codes: &'a mut bool,
+    show_spell_as_you_go: &'a mut bool,
+    spell_dict: &'a mut wp_core::SpellDictionary,
+    quick_correct: &'a mut wp_core::QuickCorrectEngine,
+    thesaurus: &'a wp_core::Thesaurus,
+    fixed_date: Option<&'a str>,
     prefs: &'a Preferences,
     doc_path: Option<&'a str>,
     clipboard: &'a mut String,
@@ -802,6 +924,24 @@ impl MacroHost for SessionMacroHost<'_> {
     fn log_message(&mut self, msg: &str) {
         self.messages.push(msg.to_string());
     }
+    fn spell_dictionary_mut(&mut self) -> Option<&mut wp_core::SpellDictionary> {
+        Some(self.spell_dict)
+    }
+    fn quick_correct_mut(&mut self) -> Option<&mut wp_core::QuickCorrectEngine> {
+        Some(self.quick_correct)
+    }
+    fn thesaurus(&self) -> Option<&wp_core::Thesaurus> {
+        Some(self.thesaurus)
+    }
+    fn show_spell_as_you_go(&self) -> bool {
+        *self.show_spell_as_you_go
+    }
+    fn set_spell_as_you_go(&mut self, on: bool) {
+        *self.show_spell_as_you_go = on;
+    }
+    fn fixed_date(&self) -> Option<&str> {
+        self.fixed_date
+    }
 }
 
 /// Stateful headless editing/rendering/export session driven by `Command`s.
@@ -816,10 +956,16 @@ pub struct JsonSession {
     pub clipboard: String,
     pub macro_messages: Vec<String>,
     pub doc_path: Option<String>,
+    pub quick_correct: wp_core::QuickCorrectEngine,
+    pub thesaurus: wp_core::Thesaurus,
+    pub fixed_date: Option<String>,
 }
 
 impl JsonSession {
     pub fn new(config: RenderConfig, renderer: PageRenderer) -> Self {
+        let mut quick_correct = wp_core::QuickCorrectEngine::new();
+        // Disabled by default in headless JSON sessions so pre-M4 replay scripts stay verbatim.
+        quick_correct.options.enabled = false;
         Self {
             doc: Document::new(),
             selection_anchor: None,
@@ -831,6 +977,9 @@ impl JsonSession {
             clipboard: String::new(),
             macro_messages: Vec::new(),
             doc_path: None,
+            quick_correct,
+            thesaurus: wp_core::Thesaurus::new(),
+            fixed_date: None,
         }
     }
 
@@ -2481,6 +2630,11 @@ impl JsonSession {
                     doc: &mut self.doc,
                     selection_anchor: &mut self.selection_anchor,
                     show_reveal_codes: &mut self.config.show_reveal_codes,
+                    show_spell_as_you_go: &mut self.config.show_spell_as_you_go,
+                    spell_dict: self.renderer.spell_dictionary_mut(),
+                    quick_correct: &mut self.quick_correct,
+                    thesaurus: &self.thesaurus,
+                    fixed_date: self.fixed_date.as_deref(),
                     prefs: &self.preferences,
                     doc_path: self.doc_path.as_deref(),
                     clipboard: &mut self.clipboard,
@@ -3418,6 +3572,329 @@ impl JsonSession {
             Command::RecalculateTables => {
                 let rep = self.doc.recalculate_tables();
                 Ok(serde_json::json!({ "ok": true, "report": rep }))
+            }
+            Command::SpellCheck => {
+                let issues = self.renderer.spell_dictionary().check_document(&self.doc);
+                let arr: Vec<serde_json::Value> = issues
+                    .into_iter()
+                    .map(|iss| {
+                        serde_json::json!({
+                            "start": iss.start_tok,
+                            "end": iss.end_tok,
+                            "word": iss.word,
+                            "kind": format!("{:?}", iss.kind),
+                            "suggestions": iss.suggestions,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "issue_count": arr.len(),
+                    "issues": arr,
+                }))
+            }
+            Command::SpellReplace {
+                start,
+                end,
+                replacement,
+            } => {
+                let lo = start.max(self.doc.min_cursor()).min(self.doc.tokens().len());
+                let hi = end.max(lo).min(self.doc.tokens().len());
+                self.doc.replace_range_with_text(lo, hi, &replacement);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::SpellAddWord { word } => {
+                let added = self.renderer.spell_dictionary_mut().add_user_word(&word);
+                Ok(serde_json::json!({ "ok": true, "added": added }))
+            }
+            Command::SpellLoadDict { dic_path, aff_path } => {
+                let dic_bytes = fs::read(&dic_path)?;
+                let dic_txt = String::from_utf8_lossy(&dic_bytes);
+                let aff_txt = match aff_path {
+                    Some(ap) => Some(fs::read_to_string(ap)?),
+                    None => None,
+                };
+                let loaded = self
+                    .renderer
+                    .spell_dictionary_mut()
+                    .load_hunspell_dic_aff(&dic_txt, aff_txt.as_deref());
+                Ok(serde_json::json!({ "ok": true, "loaded": loaded }))
+            }
+            Command::SetSpellAsYouGo { enabled } => {
+                self.config.show_spell_as_you_go = enabled;
+                Ok(serde_json::json!({ "ok": true, "enabled": enabled }))
+            }
+            Command::QuickCorrectAdd { from, to } => {
+                self.quick_correct.add_entry(&from, &to);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::QuickCorrectApply => {
+                let was_enabled = self.quick_correct.options.enabled;
+                self.quick_correct.options.enabled = true;
+                let replaced = self.quick_correct.apply_to_document(&mut self.doc);
+                self.quick_correct.options.enabled = was_enabled;
+                Ok(serde_json::json!({ "ok": true, "replaced": replaced }))
+            }
+            Command::SetQuickCorrect { enabled } => {
+                self.quick_correct.options.enabled = enabled;
+                Ok(serde_json::json!({ "ok": true, "enabled": enabled }))
+            }
+            Command::ThesaurusLookup { word } => {
+                let entries: Vec<serde_json::Value> = self
+                    .thesaurus
+                    .lookup(&word)
+                    .into_iter()
+                    .map(|e| {
+                        serde_json::json!({
+                            "headword": e.headword,
+                            "pos": e.pos,
+                            "gloss": e.gloss,
+                            "synonyms": e.synonyms,
+                            "antonyms": e.antonyms,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({ "ok": true, "entries": entries }))
+            }
+            Command::InsertMergeField { name } => {
+                self.doc.insert_merge_field(&name);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertMergeEndField => {
+                self.doc.insert_merge_end_field();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertMergeEndRecord => {
+                self.doc.insert_merge_end_record();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertMergeFieldNames { names } => {
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                self.doc.insert_merge_field_names(&refs);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertMergeCode { kind, arg } => {
+                let rv = match kind.trim().to_ascii_lowercase().as_str() {
+                    "date" => RawVariableFunction::merge_date(),
+                    "if" => RawVariableFunction::merge_if(&arg),
+                    "else" => RawVariableFunction::merge_else(),
+                    "endif" => RawVariableFunction::merge_endif(),
+                    "ifblank" | "if_blank" => RawVariableFunction::merge_if_blank(&arg),
+                    "ifnotblank" | "if_not_blank" => RawVariableFunction::merge_if_not_blank(&arg),
+                    "nextrecord" | "next_record" => RawVariableFunction::merge_next_record(),
+                    "comment" => RawVariableFunction::merge_comment(&arg),
+                    "field" => RawVariableFunction::merge_field(&arg),
+                    "endfield" | "end_field" => RawVariableFunction::merge_end_field(),
+                    "endrecord" | "end_record" => RawVariableFunction::merge_end_record(),
+                    other => return Err(format!("unknown merge code kind '{other}'").into()),
+                };
+                self.doc.insert_merge_code(rv);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::ExecuteMailMerge {
+                data_path,
+                out_path,
+                fixed_date,
+                keep_blank_lines,
+                delimiter,
+            } => {
+                let bytes = fs::read(&data_path)?;
+                let mut conv_prefs = self.preferences.convert.clone();
+                if let Some(d) = delimiter {
+                    conv_prefs.field_delimiter = d;
+                }
+                let ds = if let Ok((data_doc, _)) =
+                    wp_core::import_document(&bytes, None, Some(&data_path), None)
+                {
+                    if data_doc.tokens().iter().any(|t| {
+                        matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
+                    }) || data_doc.first_table_grid_text().is_some()
+                    {
+                        wp_core::MergeDataSource::from_wpd_data_doc(&data_doc)
+                    } else {
+                        let text = String::from_utf8_lossy(&bytes);
+                        wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
+                    }
+                } else {
+                    let text = String::from_utf8_lossy(&bytes);
+                    wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
+                };
+                let opts = wp_core::MergeOptions {
+                    remove_blank_lines_from_empty_fields: !keep_blank_lines,
+                    fixed_date: fixed_date.or_else(|| self.fixed_date.clone()),
+                    ..wp_core::MergeOptions::default()
+                };
+                let (merged, report) = wp_core::execute_mail_merge(&self.doc, &ds, &opts)?;
+                let wpd_bytes = merged.to_wpd_bytes();
+                let sha = sha256_hex(&wpd_bytes);
+                if let Some(op) = out_path {
+                    Self::ensure_parent_dir(&op)?;
+                    fs::write(&op, &wpd_bytes)?;
+                } else {
+                    self.doc = merged;
+                    self.selection_anchor = None;
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "bytes": wpd_bytes.len(),
+                    "sha256": sha,
+                    "report": report,
+                }))
+            }
+            Command::CreateEnvelope {
+                size,
+                return_address,
+                mailing_address,
+                include_postnet,
+                append,
+            } => {
+                let spec = wp_core::EnvelopeSpec {
+                    size: wp_core::EnvelopeSize::from_name(size.as_deref().unwrap_or("com10")),
+                    return_address,
+                    mailing_address,
+                    include_postnet,
+                    postnet_zip: None,
+                };
+                if append {
+                    wp_core::append_envelope_to_document(&mut self.doc, &spec);
+                } else {
+                    self.doc = wp_core::build_envelope_document(&spec);
+                    self.selection_anchor = None;
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::CreateLabels { preset, entries } => {
+                let lp = wp_core::LabelPreset::from_name(preset.as_deref().unwrap_or("avery5160"));
+                self.doc = wp_core::build_labels_document(&lp.spec(), &entries)?;
+                self.selection_anchor = None;
+                Ok(serde_json::json!({ "ok": true, "entries": entries.len() }))
+            }
+            Command::SortDocument {
+                record_type,
+                key_type,
+                order,
+                field,
+                word,
+                case_sensitive,
+            } => {
+                let rt = match record_type
+                    .as_deref()
+                    .unwrap_or("line")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "paragraph" | "para" => wp_core::SortRecordType::Paragraph,
+                    "merge" | "merge_record" => wp_core::SortRecordType::MergeRecord,
+                    "table" | "table_row" => wp_core::SortRecordType::TableRow,
+                    _ => wp_core::SortRecordType::Line,
+                };
+                let kt = match key_type
+                    .as_deref()
+                    .unwrap_or("alpha")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "numeric" | "num" => wp_core::SortKeyType::Numeric,
+                    _ => wp_core::SortKeyType::Alpha,
+                };
+                let ord = match order
+                    .as_deref()
+                    .unwrap_or("asc")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "desc" | "descending" => wp_core::SortOrder::Descending,
+                    _ => wp_core::SortOrder::Ascending,
+                };
+                let opts = wp_core::SortOptions {
+                    record_type: rt,
+                    keys: vec![wp_core::SortKey {
+                        key_type: kt,
+                        order: ord,
+                        field: field.max(1),
+                        line: 1,
+                        word: (word.max(1)).min(i32::MAX as usize) as i32,
+                    }],
+                    case_sensitive,
+                    ..wp_core::SortOptions::default()
+                };
+                let sorted = wp_core::sort_document(&mut self.doc, &opts)?;
+                Ok(serde_json::json!({ "ok": true, "records_sorted": sorted }))
+            }
+            Command::ImportFile {
+                path,
+                format,
+                password,
+            } => {
+                let bytes = fs::read(&path)?;
+                let fmt = format.as_deref().and_then(wp_core::DocumentFormat::from_name);
+                let (doc, detected) =
+                    wp_core::import_document(&bytes, fmt, Some(&path), password.as_deref())?;
+                self.doc = doc;
+                self.selection_anchor = None;
+                self.doc_path = Some(path.to_string_lossy().into_owned());
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "format": format!("{detected:?}").to_lowercase(),
+                    "plain_text": self.doc.plain_text(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::ExportFile {
+                path,
+                format,
+                password,
+            } => {
+                let fmt = format
+                    .as_deref()
+                    .and_then(wp_core::DocumentFormat::from_name)
+                    .or_else(|| {
+                        path.extension()
+                            .and_then(|e| e.to_str())
+                            .and_then(wp_core::DocumentFormat::from_name)
+                    })
+                    .unwrap_or(wp_core::DocumentFormat::Wpd68);
+                let bytes = wp_core::export_document(&self.doc, fmt, password.as_deref())?;
+                Self::ensure_parent_dir(&path)?;
+                fs::write(&path, &bytes)?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "format": format!("{fmt:?}").to_lowercase(),
+                    "bytes": bytes.len(),
+                    "sha256": sha256_hex(&bytes),
+                }))
+            }
+            Command::PrintDocument {
+                printer,
+                copies,
+                dry_run,
+                spool_file,
+                format,
+            } => {
+                let dl = self
+                    .renderer
+                    .layout_document(&self.doc, self.config.enable_kerning);
+                let payload_format = match format.as_deref().unwrap_or("ps").to_ascii_lowercase().as_str() {
+                    "pdf" => wp_core::PrintPayloadFormat::Pdf,
+                    _ => wp_core::PrintPayloadFormat::PostScript,
+                };
+                let report = wp_core::print_document_layout(
+                    &dl,
+                    None,
+                    &wp_core::PrintJobOptions {
+                        printer_name: printer,
+                        copies: copies.max(1),
+                        dry_run,
+                        spool_to_file: spool_file,
+                        payload_format,
+                        ..wp_core::PrintJobOptions::default()
+                    },
+                )?;
+                Ok(serde_json::json!({ "ok": true, "report": report }))
+            }
+            Command::ListPrinters => {
+                let printers = wp_core::list_printers();
+                Ok(serde_json::json!({ "ok": true, "printers": printers }))
             }
             Command::DumpRevealCodes => {
                 let sel = self.normalized_selection().map(|(lo, hi)| [lo, hi]);

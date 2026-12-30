@@ -8,6 +8,7 @@ pub mod afm;
 pub mod chart;
 pub mod codes;
 pub mod compare;
+pub mod convert;
 pub mod document;
 pub mod equation;
 pub mod export;
@@ -18,8 +19,11 @@ pub mod hash;
 pub mod hyphen;
 pub mod layout;
 pub mod macro_engine;
+pub mod merge;
 pub mod outline;
 pub mod prefs;
+pub mod print;
+pub mod proofing;
 pub mod table_formula;
 pub mod undo;
 pub mod units;
@@ -45,6 +49,12 @@ pub use codes::{
     HYPH_SOFT, HYPH_SOFT_RETURN, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B, SUPPRESS_HEADER_A,
     SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER, SUPPRESS_WATERMARK_A,
     SUPPRESS_WATERMARK_B, WP_INTL_SHORTHANDS,
+};
+pub use convert::{
+    decrypt_wpd_bytes, detect_format, encrypt_wpd_bytes, export_document, export_html,
+    export_plain_text, export_rtf, extract_ole2_wpd_stream, import_document, import_html,
+    import_plain_text, import_rtf, import_wp42, import_wp5, wp_password_checksum, wp_xor_crypt,
+    wrap_ole2_wpd_stream, ConvertError, DocumentFormat, WP42_ENCRYPTED_MAGIC,
 };
 pub use equation::{layout_equation_wpu, parse_equation, EqLineSegment, EqNode, LaidOutEquation};
 pub use graphics::{
@@ -100,11 +110,27 @@ pub use macro_engine::{
     MacroHost, MacroProgram, MacroRecorder, MacroRunResult, MacroValue, RecordedAction,
     DEFAULT_MAX_MACRO_STEPS, MAX_MACRO_CALL_DEPTH,
 };
+pub use merge::{
+    append_envelope_to_document, build_envelope_document, build_labels_document,
+    detect_mailing_address, encode_postnet_wpg2, execute_mail_merge, extract_zip_digits,
+    sort_document, EnvelopeSize, EnvelopeSpec, LabelPreset, LabelSpec, MergeDataSource,
+    MergeError, MergeOptions, MergeRecord, MergeReport, SortKey, SortKeyType, SortOptions,
+    SortOrder, SortRecordType,
+};
 pub use prefs::{
     AppBarPrefs, ColorScheme, ColorsPrefs, ConvertPrefs, DefaultViewPref, DefaultZoomPref,
     DisplayPrefs, EnvironmentPrefs, FilesPrefs, FontPrefs, KeyboardPrefs, KeyboardProfile,
-    MeasureUnit, Preferences, PrefsError, PrintPrefs, RedlineMethod, SaveWorkspacePref,
-    SizeAttributeRatios, SummaryPrefs,
+    MeasureUnit, Preferences, PrefsError, PrintPrefs, ProofingPrefs, RedlineMethod,
+    SaveWorkspacePref, SizeAttributeRatios, SummaryPrefs,
+};
+pub use print::{
+    list_printers, parse_lpstat_output, parse_windows_printer_csv, plan_print_command,
+    print_document_layout, DuplexMode, PrintCommandPlan, PrintError, PrintJobOptions,
+    PrintJobReport, PrintPayloadFormat, PrintTargetOs, PrinterInfo,
+};
+pub use proofing::{
+    scan_document_words, QuickCorrectEngine, QuickCorrectEvent, QuickCorrectOptions,
+    SpellCheckOptions, SpellDictionary, SpellIssue, SpellIssueKind, Thesaurus, ThesaurusEntry,
 };
 pub use units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU, WPU_PER_INCH,

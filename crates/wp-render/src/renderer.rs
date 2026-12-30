@@ -269,6 +269,8 @@ pub struct RenderConfig {
     pub size_ratios: wp_core::SizeAttributeRatios,
     pub zoom_percent: u16,
     pub show_comments: bool,
+    /// Draw wavy red Spell-As-You-Go underlines under flagged words (defaults `false` to preserve pre-M4 pixel parity).
+    pub show_spell_as_you_go: bool,
 }
 
 impl Default for RenderConfig {
@@ -301,6 +303,7 @@ impl Default for RenderConfig {
             size_ratios: wp_core::SizeAttributeRatios::default(),
             zoom_percent: 100,
             show_comments: true,
+            show_spell_as_you_go: false,
         }
     }
 }
@@ -320,6 +323,7 @@ impl RenderConfig {
         self.margin_guide_rgb = prefs.colors.margin_guide_rgb;
         self.size_ratios = prefs.font.size_ratios;
         self.zoom_percent = prefs.display.default_zoom.percent();
+        self.show_spell_as_you_go = prefs.proofing.spell_as_you_go;
         self.view_mode = match prefs.display.default_view {
             wp_core::DefaultViewPref::FitPage => ViewMode::FitPage,
             wp_core::DefaultViewPref::Page => ViewMode::PageDirect,
@@ -381,6 +385,7 @@ pub struct RenderedView {
     pub(crate) last_config: Option<RenderConfig>,
     pub(crate) last_doc_id: u64,
     pub(crate) last_doc_revision: u64,
+    pub(crate) last_spell_dict_rev: u64,
 }
 
 impl RenderedView {
@@ -390,6 +395,7 @@ impl RenderedView {
         self.last_config = None;
         self.last_doc_id = 0;
         self.last_doc_revision = 0;
+        self.last_spell_dict_rev = 0;
         self.caret_overlay = None;
     }
 
@@ -620,6 +626,8 @@ fn comment_bubble_rect(
 /// Renders a `Document` into an RGBA8 `PixelBuffer` without OS GUI dependencies.
 pub struct PageRenderer {
     catalog: FontCatalog,
+    spell_dict: wp_core::SpellDictionary,
+    spell_dict_rev: u64,
 }
 
 impl Default for PageRenderer {
@@ -633,6 +641,8 @@ impl PageRenderer {
     pub fn new() -> Self {
         Self {
             catalog: FontCatalog::discover_default(),
+            spell_dict: wp_core::SpellDictionary::new(),
+            spell_dict_rev: 0,
         }
     }
 
@@ -640,12 +650,31 @@ impl PageRenderer {
     pub fn with_font_dirs(dirs: &[PathBuf]) -> Self {
         Self {
             catalog: FontCatalog::from_dirs(dirs),
+            spell_dict: wp_core::SpellDictionary::new(),
+            spell_dict_rev: 0,
         }
     }
 
     /// Borrow the loaded font catalog.
     pub fn catalog(&self) -> &FontCatalog {
         &self.catalog
+    }
+
+    /// Borrow the active spell-check dictionary.
+    pub fn spell_dictionary(&self) -> &wp_core::SpellDictionary {
+        &self.spell_dict
+    }
+
+    /// Mutably borrow the active spell-check dictionary and invalidate cached Spell-As-You-Go pixels.
+    pub fn spell_dictionary_mut(&mut self) -> &mut wp_core::SpellDictionary {
+        self.spell_dict_rev = self.spell_dict_rev.wrapping_add(1);
+        &mut self.spell_dict
+    }
+
+    /// Replace the active spell-check dictionary and invalidate cached Spell-As-You-Go pixels.
+    pub fn set_spell_dictionary(&mut self, dict: wp_core::SpellDictionary) {
+        self.spell_dict = dict;
+        self.spell_dict_rev = self.spell_dict_rev.wrapping_add(1);
     }
 
     /// Compute headless multi-page WPU layout using explicit `LayoutOptions`.
@@ -783,8 +812,23 @@ impl PageRenderer {
 
         let doc_id = doc.doc_id();
         let rev = doc.revision();
+        let spell_spans: Vec<(usize, usize)> = if config.show_spell_as_you_go {
+            self.spell_dict
+                .check_document(doc)
+                .into_iter()
+                .map(|iss| (iss.start_tok, iss.end_tok))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let spell_opt: Option<&[(usize, usize)]> = if config.show_spell_as_you_go {
+            Some(&spell_spans)
+        } else {
+            None
+        };
         let can_reuse_buf = view.as_ref().is_some_and(|rv| {
             rv.last_doc_id == doc_id
+                && rv.last_spell_dict_rev == self.spell_dict_rev
                 && rv.buffer.width() == config.width_px
                 && rv.buffer.height() == config.height_px
                 && rv.split_y_px == split_y
@@ -860,6 +904,7 @@ impl PageRenderer {
                         &page_rects,
                         config,
                         sel,
+                        spell_opt,
                         split_y,
                         scale,
                         clip,
@@ -875,6 +920,7 @@ impl PageRenderer {
                     &page_rects,
                     config,
                     sel,
+                    spell_opt,
                     split_y,
                     scale,
                     clip,
@@ -939,6 +985,7 @@ impl PageRenderer {
             rv.last_config = Some(*config);
             rv.last_doc_id = doc_id;
             rv.last_doc_revision = rev;
+            rv.last_spell_dict_rev = self.spell_dict_rev;
             return dirty.clamp_to(config.width_px, config.height_px);
         }
 
@@ -961,6 +1008,7 @@ impl PageRenderer {
             &page_rects,
             config,
             sel,
+            spell_opt,
             split_y,
             scale,
             doc_clip,
@@ -1008,6 +1056,7 @@ impl PageRenderer {
             last_config: Some(*config),
             last_doc_id: doc_id,
             last_doc_revision: rev,
+            last_spell_dict_rev: self.spell_dict_rev,
         });
         DirtyRect::full(config.width_px, config.height_px)
     }
@@ -1020,6 +1069,7 @@ impl PageRenderer {
         page_rects: &[PageScreenRect],
         config: &RenderConfig,
         sel: Option<(usize, usize)>,
+        spell_spans: Option<&[(usize, usize)]>,
         split_y: u32,
         scale: ScaleRatio,
         doc_clip: [i32; 4],
@@ -1328,6 +1378,21 @@ impl PageRenderer {
                 paper,
                 redline_ink,
             );
+            if let Some(spans) = spell_spans {
+                if !spans.is_empty() {
+                    draw_spell_squiggles(
+                        buf,
+                        &page.lines,
+                        spans,
+                        sheet_x,
+                        sheet_y,
+                        y_off_wpu,
+                        scale,
+                        config.dpi,
+                        doc_clip,
+                    );
+                }
+            }
             if !page.footnote_lines.is_empty() {
                 self.draw_layout_lines(
                     buf,
@@ -2712,6 +2777,58 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
         && a.size_ratios == b.size_ratios
         && a.zoom_percent == b.zoom_percent
         && a.show_comments == b.show_comments
+        && a.show_spell_as_you_go == b.show_spell_as_you_go
+}
+
+/// Pure-integer 2-px amplitude wavy red underline (`#DC1414`) for Spell-As-You-Go flagged spans.
+#[allow(clippy::too_many_arguments)]
+fn draw_spell_squiggles(
+    buf: &mut PixelBuffer,
+    lines: &[LayoutLine],
+    spans: &[(usize, usize)],
+    sheet_x: i32,
+    sheet_y: i32,
+    content_y_offset_wpu: i32,
+    scale: ScaleRatio,
+    dpi: u32,
+    doc_clip: [i32; 4],
+) {
+    const SPELL_RED: [u8; 4] = [220, 20, 20, 255];
+    let wpu_to_screen_x = |wpu: i32| -> i32 {
+        sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(dpi))
+    };
+    let wpu_to_screen_y = |wpu: i32| -> i32 {
+        sheet_y + scale.scale_i32(Wpu(wpu - content_y_offset_wpu).to_pixels(dpi))
+    };
+    for line in lines {
+        let line_top_px = wpu_to_screen_y(line.y_top_wpu);
+        let line_h_px = scale.scale_i32(Wpu(line.line_height_wpu).to_pixels(dpi));
+        let line_bot_px = line_top_px + line_h_px;
+        let pad = 24.max(line_h_px);
+        if line_bot_px + pad < doc_clip[1] || line_top_px - pad > doc_clip[3] {
+            continue;
+        }
+        for g in &line.glyphs {
+            if g.is_space {
+                continue;
+            }
+            if !spans.iter().any(|&(lo, hi)| g.token_index >= lo && g.token_index < hi) {
+                continue;
+            }
+            let gx = wpu_to_screen_x(g.x_wpu);
+            let gy = wpu_to_screen_y(g.baseline_y_wpu);
+            let adv_px = scale.scale_i32(Wpu(g.advance_wpu).to_pixels(dpi)).max(1);
+            let base_y = gy + 2;
+            for px in gx..(gx + adv_px) {
+                let dy = match px.rem_euclid(4) {
+                    0 => 0,
+                    1 | 3 => 1,
+                    _ => 2,
+                };
+                buf.fill_rect_clipped(px, base_y + dy, 1, 1, SPELL_RED, doc_clip);
+            }
+        }
+    }
 }
 
 fn draft_page_bounds_wpu(p: &PageLayout) -> (i32, i32) {

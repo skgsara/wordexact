@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify bit-exact parity across all 76 canvas/Phase-4/Phase-5/Phase-9-M1/M2/M3 digests and FreeType version."""
+"""Verify bit-exact parity across all 82 canvas/Phase-4/Phase-5/Phase-9-M1/M2/M3/M4 digests and FreeType version."""
 
 from __future__ import annotations
 
@@ -169,6 +169,17 @@ def main() -> int:
                 "page3_png_sha256",
                 "ps_sha256",
                 "pdf_sha256",
+            ],
+        ),
+        (
+            "phase9_m4",
+            [
+                "merged_wpd_sha256",
+                "spell_png_sha256",
+                "envelope_pdf_sha256",
+                "rtf_roundtrip_wpd_sha256",
+                "html_roundtrip_wpd_sha256",
+                "macro_m4_wpd_sha256",
             ],
         ),
     ]

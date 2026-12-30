@@ -38,6 +38,7 @@ pub struct VolatileCounts {
     pub d1_15_opaque_id_normalized: usize,
     pub e0_tab_action_stripped: usize,
     pub db_80_86_canonicalized: usize,
+    pub db_90_9b_canonicalized: usize,
 }
 
 /// Strip accounted-for WP 8.1 runtime/formatter volatile codes and normalize equivalent EOL/formatting tokens.
@@ -418,6 +419,33 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                 };
                 if let Some(c) = canon {
                     counts.db_80_86_canonicalized += 1;
+                    out.push(Token::RawVariable(c));
+                } else {
+                    out.push(tok.clone());
+                }
+            }
+            Token::RawVariable(v) if v.group == 0xDB && (0x90..=0x9B).contains(&v.subgroup) => {
+                let canon = match v.subgroup {
+                    0x90 => v.merge_field_name().map(|n| RawVariableFunction::merge_field(&n)),
+                    0x91 => Some(RawVariableFunction::merge_end_field()),
+                    0x92 => Some(RawVariableFunction::merge_end_record()),
+                    0x93 => Some(RawVariableFunction::merge_date()),
+                    0x94 => v.merge_if_expr().map(|e| RawVariableFunction::merge_if(&e)),
+                    0x95 => Some(RawVariableFunction::merge_else()),
+                    0x96 => Some(RawVariableFunction::merge_endif()),
+                    0x97 => v.merge_if_blank_field().map(|f| RawVariableFunction::merge_if_blank(&f)),
+                    0x98 => v
+                        .merge_if_not_blank_field()
+                        .map(|f| RawVariableFunction::merge_if_not_blank(&f)),
+                    0x99 => v
+                        .merge_field_names()
+                        .map(|ns| RawVariableFunction::merge_field_names_code(&ns)),
+                    0x9A => Some(RawVariableFunction::merge_next_record()),
+                    0x9B => v.merge_comment_text().map(|t| RawVariableFunction::merge_comment(&t)),
+                    _ => None,
+                };
+                if let Some(c) = canon {
+                    counts.db_90_9b_canonicalized += 1;
                     out.push(Token::RawVariable(c));
                 } else {
                     out.push(tok.clone());

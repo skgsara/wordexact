@@ -4790,6 +4790,7 @@ fn layout_single_page(
                         || rv.graphics_box_full().is_some()
                         || rv.table_pro_meta().is_some()
                         || rv.floating_cell_begin().is_some()
+                        || rv.is_merge_code()
                     {
                         break;
                     }
@@ -5437,6 +5438,61 @@ fn layout_single_page(
                     || rv.floating_cell_begin().is_some()
                     || rv.is_floating_cell_end()
                 {
+                    idx += 1;
+                    continue;
+                }
+                if rv.is_merge_code() {
+                    let placeholder = if let Some(name) = rv.merge_field_name() {
+                        Some(format!("FIELD({name})"))
+                    } else if rv.is_merge_date() {
+                        Some("DATE".to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(label) = placeholder {
+                        let (_, style, y_shift_wpu) = state.effective_style_and_offset('F');
+                        let lm = metrics.line_metrics_wpu(&style);
+                        let dec = Decorations {
+                            underline: false,
+                            double_underline: false,
+                            strikeout: false,
+                            redline: false,
+                            reverse_video: false,
+                            outline: false,
+                            shadow: false,
+                            color_rgb: [0x99, 0x00, 0x00],
+                        };
+                        for ch in label.chars() {
+                            let adv_sub =
+                                metrics.char_width_em(&style, ch) as i64 * style.size_50pt as i64;
+                            let adv_wpu = div_round_i64(adv_sub, SUB_WPU_PER_WPU) as i32;
+                            if current.is_empty() && !active_exclusions.is_empty() {
+                                let (cl, cr) = constrain_margins_for_exclusions(
+                                    &active_exclusions,
+                                    &mut y_top_wpu,
+                                    lm.line_height_wpu,
+                                    page_width_wpu,
+                                    state.margin_left_wpu,
+                                    state.margin_right_wpu,
+                                );
+                                line_margin_left = cl;
+                                line_margin_right = cr;
+                            }
+                            current.push(PendingItem {
+                                token_index: idx,
+                                kind: PendingKind::Glyph,
+                                sub_wpu_width: adv_sub,
+                                advance_wpu: adv_wpu,
+                                y_shift_wpu,
+                                line_metrics: lm,
+                                can_break_after: false,
+                                suppress_at_wrap: false,
+                                glyph: Some((ch, style.clone(), dec)),
+                                tab_meta: None,
+                                hyperlink_slot: None,
+                            });
+                        }
+                    }
                     idx += 1;
                     continue;
                 }

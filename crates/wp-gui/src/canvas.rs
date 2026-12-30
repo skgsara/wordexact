@@ -169,6 +169,22 @@ pub enum UiAction {
     ShowShortcutsDialog,
     ShowAboutDialog,
 
+    SaveDocEncrypted,
+    ToggleSpellAsYouGo,
+    ShowSpellCheckerDialog,
+    SpellReplace {
+        start: usize,
+        end: usize,
+        replacement: String,
+    },
+    SpellAddWord(String),
+    SpellIgnoreWord(String),
+    ShowQuickCorrectDialog,
+    ShowThesaurusDialog,
+    ShowMailMergeDialog,
+    ShowEnvelopeDialog,
+    ShowLabelsDialog,
+    ShowSortDialog,
     SyncChrome,
 }
 
@@ -346,6 +362,10 @@ impl DocumentCanvas {
                 "Hide Reveal Codes",
                 "Preferences...",
             ]);
+            let prev_grp = fltk::group::Group::try_current();
+            fltk::group::Group::set_current(None::<&fltk::group::Group>);
+            let dyn_spell_menu = Rc::new(RefCell::new(fltk::menu::MenuButton::new(0, 0, 0, 0, "")));
+            fltk::group::Group::set_current(prev_grp.as_ref());
 
             inner.handle(move |wid, ev| {
                 let local_x = app::event_x() - wid.x() - CANVAS_BEZEL_PX;
@@ -409,29 +429,99 @@ impl DocumentCanvas {
                     Event::Push => {
                         let _ = wid.take_focus();
                         if app::event_button() == 3 {
-                            let (in_reveal, moved) = if let Ok(mut st) = ev_state.try_borrow_mut() {
-                                let hit = st.hit_test(local_x, local_y);
-                                match hit {
-                                    CanvasHit::RevealCodes { .. } => (true, false),
-                                    CanvasHit::Document { .. } => {
-                                        if st.selection_pair().is_none() {
-                                            st.click_at(local_x, local_y, 0, false);
-                                            (false, true)
-                                        } else {
-                                            (false, false)
+                            let (in_reveal, moved, spell_issue) =
+                                if let Ok(mut st) = ev_state.try_borrow_mut() {
+                                    let hit = st.hit_test(local_x, local_y);
+                                    match hit {
+                                        CanvasHit::RevealCodes { .. } => (true, false, None),
+                                        CanvasHit::Document { token_index } => {
+                                            let iss = if st.show_spell_as_you_go() {
+                                                st.spell_issue_at_token(token_index)
+                                            } else {
+                                                None
+                                            };
+                                            if st.selection_pair().is_none() {
+                                                st.click_at(local_x, local_y, 0, false);
+                                                (false, true, iss)
+                                            } else {
+                                                (false, false, iss)
+                                            }
                                         }
+                                        CanvasHit::SplitDivider => return true,
                                     }
-                                    CanvasHit::SplitDivider => return true,
-                                }
-                            } else {
-                                return false;
-                            };
+                                } else {
+                                    return false;
+                                };
                             if moved {
                                 wid.redraw();
                                 dispatch(UiAction::SyncChrome);
                             }
                             let popup_x = app::event_x();
                             let popup_y = app::event_y();
+                            if let Some(iss) = spell_issue {
+                                let suggs: Vec<String> =
+                                    iss.suggestions.iter().take(5).cloned().collect();
+                                let mut labels: Vec<String> = suggs.clone();
+                                if labels.is_empty() {
+                                    labels.push("(no suggestions)".to_string());
+                                }
+                                let sugg_count = labels.len();
+                                labels.push("Add to Dictionary".to_string());
+                                labels.push("Ignore in Document".to_string());
+                                labels.push("Spell Check...".to_string());
+                                labels.push("Cut".to_string());
+                                labels.push("Copy".to_string());
+                                labels.push("Paste".to_string());
+                                labels.push("Select All".to_string());
+                                let picked = {
+                                    let mut menu_btn = dyn_spell_menu.borrow_mut();
+                                    menu_btn.clear();
+                                    menu_btn.set_pos(popup_x, popup_y);
+                                    for (i, lbl) in labels.iter().enumerate() {
+                                        let escaped = lbl.replace('\\', "\\\\").replace('/', "\\/");
+                                        let flags = if i + 1 == sugg_count || lbl == "Spell Check..."
+                                        {
+                                            fltk::menu::MenuFlag::MenuDivider
+                                        } else {
+                                            fltk::menu::MenuFlag::Normal
+                                        };
+                                        menu_btn.add(&escaped, Shortcut::None, flags, |_| {});
+                                    }
+                                    menu_btn.popup()
+                                };
+                                if let Some(item) = picked {
+                                    if let Some(lbl) = item.label() {
+                                        let action = if suggs.iter().any(|s| s == &lbl) {
+                                            Some(UiAction::SpellReplace {
+                                                start: iss.start_tok,
+                                                end: iss.end_tok,
+                                                replacement: lbl,
+                                            })
+                                        } else {
+                                            match lbl.as_str() {
+                                                "Add to Dictionary" => {
+                                                    Some(UiAction::SpellAddWord(iss.word.clone()))
+                                                }
+                                                "Ignore in Document" => {
+                                                    Some(UiAction::SpellIgnoreWord(iss.word.clone()))
+                                                }
+                                                "Spell Check..." => {
+                                                    Some(UiAction::ShowSpellCheckerDialog)
+                                                }
+                                                "Cut" => Some(UiAction::Cut),
+                                                "Copy" => Some(UiAction::Copy),
+                                                "Paste" => Some(UiAction::RequestPaste),
+                                                "Select All" => Some(UiAction::SelectAll),
+                                                _ => None,
+                                            }
+                                        };
+                                        if let Some(act) = action {
+                                            dispatch(act);
+                                        }
+                                    }
+                                }
+                                return true;
+                            }
                             let picked = if in_reveal {
                                 reveal_ctx_menu.popup(popup_x, popup_y)
                             } else {

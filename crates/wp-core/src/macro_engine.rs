@@ -5,17 +5,33 @@
 //! in the document area. Writing uncompiled `.wcm` files (no `0x0A`/`0x13`/`0x15` packets) allows
 //! live `xwp -macro` to auto-compile and execute them in place with zero proprietary bytecode.
 
+use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
-    Attribute, ColumnType, HeaderFooterKind, HeaderFooterOccurrence, PageNumberMethod,
-    PageNumberPosition, RawVariableFunction, Token,
+    Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefToa, DefToc,
+    GraphicsBoxDef, HeaderFooterKind, HeaderFooterOccurrence, HyperlinkDef, NoteKind,
+    PageNumberMethod, PageNumberPosition, RawVariableFunction, TabAlign, TabSetDef, TabStop,
+    TableCellStyle, TocPageFormat, Token, WatermarkKind,
 };
+use crate::compare::{compare_documents, remove_compare_markings, CompareOptions, RemoveMarkingsMode};
+use crate::convert::{export_document, import_document, DocumentFormat};
 use crate::document::{CaseMode, Document, FindOptions};
-use crate::layout::Justification;
+use crate::generate::{condense_master_document, expand_master_document, generate_document};
+use crate::layout::{layout_document_pages, FallbackMetrics, Justification, LayoutOptions};
+use crate::merge::{
+    build_envelope_document, build_labels_document, execute_mail_merge, sort_document,
+    EnvelopeSize, EnvelopeSpec, LabelPreset, MergeDataSource, MergeOptions, SortKey, SortKeyType,
+    SortOptions, SortOrder, SortRecordType,
+};
+use crate::outline::{CounterAction, OutlinePreset};
 use crate::prefs::Preferences;
+use crate::print::{print_document_layout, PrintJobOptions, PrintPayloadFormat};
+use crate::proofing::{QuickCorrectEngine, SpellDictionary, Thesaurus};
+use crate::table_formula::CellNumberFormat;
 use crate::units::Wpu;
-use crate::wpd::{WpdError, WPD_MAGIC};
+use crate::wpd::{CounterPacketDef, WpdError, WPD_MAGIC};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 use thiserror::Error;
 
 /// Default maximum interpreter execution steps to prevent infinite macro loops.
@@ -1272,6 +1288,26 @@ pub trait MacroHost {
     fn clipboard_set(&mut self, _text: &str) {}
     fn log_message(&mut self, _msg: &str) {}
     fn on_beep(&mut self) {}
+    fn spell_dictionary_mut(&mut self) -> Option<&mut SpellDictionary> {
+        None
+    }
+    fn quick_correct_mut(&mut self) -> Option<&mut QuickCorrectEngine> {
+        None
+    }
+    fn thesaurus(&self) -> Option<&Thesaurus> {
+        None
+    }
+    fn show_spell_as_you_go(&self) -> bool {
+        false
+    }
+    fn set_spell_as_you_go(&mut self, _on: bool) {}
+    fn fixed_date(&self) -> Option<&str> {
+        None
+    }
+    fn set_document(&mut self, doc: Document) {
+        *self.document_mut() = doc;
+    }
+    fn set_doc_path(&mut self, _path: Option<String>) {}
 }
 
 /// Self-contained headless `MacroHost` wrapping a `&mut Document`.
@@ -1284,6 +1320,11 @@ pub struct HeadlessMacroHost<'a> {
     pub clipboard: String,
     pub messages: Vec<String>,
     pub beeps: usize,
+    pub spell_dict: SpellDictionary,
+    pub quick_correct: QuickCorrectEngine,
+    pub thesaurus: Thesaurus,
+    pub spell_as_you_go: bool,
+    pub fixed_date: Option<String>,
 }
 
 impl<'a> HeadlessMacroHost<'a> {
@@ -1297,6 +1338,11 @@ impl<'a> HeadlessMacroHost<'a> {
             clipboard: String::new(),
             messages: Vec::new(),
             beeps: 0,
+            spell_dict: SpellDictionary::new(),
+            quick_correct: QuickCorrectEngine::new(),
+            thesaurus: Thesaurus::new(),
+            spell_as_you_go: false,
+            fixed_date: None,
         }
     }
 }
@@ -1337,6 +1383,27 @@ impl MacroHost for HeadlessMacroHost<'_> {
     }
     fn on_beep(&mut self) {
         self.beeps += 1;
+    }
+    fn spell_dictionary_mut(&mut self) -> Option<&mut SpellDictionary> {
+        Some(&mut self.spell_dict)
+    }
+    fn quick_correct_mut(&mut self) -> Option<&mut QuickCorrectEngine> {
+        Some(&mut self.quick_correct)
+    }
+    fn thesaurus(&self) -> Option<&Thesaurus> {
+        Some(&self.thesaurus)
+    }
+    fn show_spell_as_you_go(&self) -> bool {
+        self.spell_as_you_go
+    }
+    fn set_spell_as_you_go(&mut self, on: bool) {
+        self.spell_as_you_go = on;
+    }
+    fn fixed_date(&self) -> Option<&str> {
+        self.fixed_date.as_deref()
+    }
+    fn set_doc_path(&mut self, path: Option<String>) {
+        self.doc_path = path;
     }
 }
 
@@ -1723,7 +1790,7 @@ impl Interpreter {
             }
             Expr::Call { name, args } => {
                 let evaled = self.eval_args(args, host)?;
-                self.eval_builtin_fn(name, &evaled)
+                self.eval_builtin_fn(name, &evaled, host)
             }
         }
     }
@@ -1732,6 +1799,7 @@ impl Interpreter {
         &self,
         name: &str,
         args: &[(Option<String>, MacroValue)],
+        host: &mut dyn MacroHost,
     ) -> Result<MacroValue, MacroError> {
         let lower = name.to_ascii_lowercase();
         let get = |i: usize| args.get(i).map(|(_, v)| v);
@@ -1747,6 +1815,32 @@ impl Interpreter {
                 let len = get(2).map(|v| v.as_i64().max(0) as usize).unwrap_or(usize::MAX);
                 MacroValue::Str(s.chars().skip(start).take(len).collect())
             }
+            "strleft" => {
+                let s = get(0).map(MacroValue::as_string).unwrap_or_default();
+                let n = get(1).map(|v| v.as_i64().max(0) as usize).unwrap_or(0);
+                MacroValue::Str(s.chars().take(n).collect())
+            }
+            "strright" => {
+                let s = get(0).map(MacroValue::as_string).unwrap_or_default();
+                let n = get(1).map(|v| v.as_i64().max(0) as usize).unwrap_or(0);
+                let chars: Vec<char> = s.chars().collect();
+                let start = chars.len().saturating_sub(n);
+                MacroValue::Str(chars[start..].iter().collect())
+            }
+            "trim" | "strtrim" => {
+                let s = get(0).map(MacroValue::as_string).unwrap_or_default();
+                MacroValue::Str(s.trim().to_string())
+            }
+            "strreplace" => {
+                let hay = get(0).map(MacroValue::as_string).unwrap_or_default();
+                let needle = get(1).map(MacroValue::as_string).unwrap_or_default();
+                let repl = get(2).map(MacroValue::as_string).unwrap_or_default();
+                if needle.is_empty() {
+                    MacroValue::Str(hay)
+                } else {
+                    MacroValue::Str(hay.replace(&needle, &repl))
+                }
+            }
             "strpos" => {
                 let hay = get(0).map(MacroValue::as_string).unwrap_or_default();
                 let needle = get(1).map(MacroValue::as_string).unwrap_or_default();
@@ -1759,6 +1853,32 @@ impl Interpreter {
             "strnum" | "numstr" => MacroValue::Str(get(0).map(MacroValue::as_string).unwrap_or_default()),
             "int" => MacroValue::Int(get(0).map(|v| v.as_f64().trunc() as i64).unwrap_or(0)),
             "round" => MacroValue::Int(get(0).map(|v| v.as_f64().round() as i64).unwrap_or(0)),
+            "min" => {
+                let a = get(0).cloned().unwrap_or(MacroValue::Int(0));
+                let b = get(1).cloned().unwrap_or(MacroValue::Int(0));
+                if a.compare_ord(&b) != std::cmp::Ordering::Greater {
+                    a
+                } else {
+                    b
+                }
+            }
+            "max" => {
+                let a = get(0).cloned().unwrap_or(MacroValue::Int(0));
+                let b = get(1).cloned().unwrap_or(MacroValue::Int(0));
+                if a.compare_ord(&b) != std::cmp::Ordering::Less {
+                    a
+                } else {
+                    b
+                }
+            }
+            "mod" => {
+                let a = get(0).map(MacroValue::as_i64).unwrap_or(0);
+                let b = get(1).map(MacroValue::as_i64).unwrap_or(0);
+                if b == 0 {
+                    return Err(MacroError::RuntimeError("modulo by zero".to_string()));
+                }
+                MacroValue::Int(a % b)
+            }
             "abs" => {
                 let v = get(0).cloned().unwrap_or(MacroValue::Int(0));
                 match v {
@@ -1774,6 +1894,28 @@ impl Interpreter {
                 let s = get(0).map(MacroValue::as_string).unwrap_or_default();
                 MacroValue::Int(s.chars().next().map(|c| c as i64).unwrap_or(0))
             }
+            "datestring" => {
+                let d = host.fixed_date().unwrap_or("2026-01-01");
+                MacroValue::Str(d.to_string())
+            }
+            "timestring" => MacroValue::Str("00:00:00".to_string()),
+            "spellcheckword" => {
+                let w = get(0).map(MacroValue::as_string).unwrap_or_default();
+                let ok = host
+                    .spell_dictionary_mut()
+                    .map(|d| d.check_word(&w))
+                    .unwrap_or_else(|| SpellDictionary::new().check_word(&w));
+                MacroValue::Bool(ok)
+            }
+            "thesaurusfirst" => {
+                let w = get(0).map(MacroValue::as_string).unwrap_or_default();
+                let syn = host
+                    .thesaurus()
+                    .and_then(|t| t.lookup(&w).into_iter().next())
+                    .and_then(|e| e.synonyms.into_iter().next())
+                    .unwrap_or_default();
+                MacroValue::Str(syn)
+            }
             _ => MacroValue::Empty,
         })
     }
@@ -1784,7 +1926,8 @@ impl Interpreter {
         let min = doc.min_cursor();
         let tokens = doc.tokens();
         match name.to_ascii_lowercase().as_str() {
-            "blockactive" => {
+            "version" => MacroValue::Str("8.1".to_string()),
+            "blockactive" | "selectionactive" => {
                 let active = host.selection_anchor().is_some_and(|a| a != cur);
                 MacroValue::Int(i64::from(active))
             }
@@ -1875,8 +2018,89 @@ impl Interpreter {
             }
             "cursorpos" => MacroValue::Int(cur as i64),
             "tokencount" => MacroValue::Int(tokens.len() as i64),
+            "wordcount" => MacroValue::Int(crate::proofing::scan_document_words(doc).len() as i64),
+            "docsize" => MacroValue::Int(doc.plain_text().len() as i64),
+            "currentword" => {
+                let (s, e) = doc.word_bounds_at(cur);
+                MacroValue::Str(doc.plain_text_range(s, e))
+            }
+            "page" => {
+                let dl = layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default());
+                let pg = dl.cursor.map(|c| c.page_index + 1).unwrap_or(1);
+                MacroValue::Int(pg as i64)
+            }
+            "line" => {
+                let dl = layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default());
+                let ln = dl.cursor.map(|c| c.cursor.line_index + 1).unwrap_or(1);
+                MacroValue::Int(ln as i64)
+            }
+            "pos" => {
+                let dl = layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default());
+                let pos_wpu = dl
+                    .cursor
+                    .map(|c| c.cursor.x_wpu)
+                    .unwrap_or(doc.page().margin_left.0);
+                MacroValue::Int(pos_wpu as i64)
+            }
+            "intable" => MacroValue::Int(i64::from(doc.table_context_at_cursor().is_some())),
+            "tablecell" => {
+                let s = doc
+                    .table_context_at_cursor()
+                    .map(|ctx| format!("{}{}", col_idx_to_letters(ctx.col), ctx.row + 1))
+                    .unwrap_or_default();
+                MacroValue::Str(s)
+            }
+            "tablerow" => MacroValue::Int(
+                doc.table_context_at_cursor()
+                    .map(|c| c.row as i64 + 1)
+                    .unwrap_or(0),
+            ),
+            "tablecolumn" => MacroValue::Int(
+                doc.table_context_at_cursor()
+                    .map(|c| c.col as i64 + 1)
+                    .unwrap_or(0),
+            ),
+            "tablecolumns" => MacroValue::Int(
+                doc.table_context_at_cursor()
+                    .map(|c| c.num_cols as i64)
+                    .unwrap_or(0),
+            ),
+            "tablerows" => MacroValue::Int(
+                doc.table_context_at_cursor()
+                    .map(|c| c.num_rows as i64)
+                    .unwrap_or(0),
+            ),
+            "bold" => MacroValue::Int(i64::from(doc.is_attribute_active(Attribute::Bold))),
+            "italics" | "italic" => {
+                MacroValue::Int(i64::from(doc.is_attribute_active(Attribute::Italic)))
+            }
+            "underline" => {
+                MacroValue::Int(i64::from(doc.is_attribute_active(Attribute::Underline)))
+            }
+            "footnotecount" => {
+                let n = tokens
+                    .iter_range(min..tokens.len())
+                    .filter(|t| matches!(t, Token::RawVariable(rv) if matches!(rv.note_on(), Some((NoteKind::Footnote, _)))))
+                    .count();
+                MacroValue::Int(n as i64)
+            }
+            "endnotecount" => {
+                let n = tokens
+                    .iter_range(min..tokens.len())
+                    .filter(|t| matches!(t, Token::RawVariable(rv) if matches!(rv.note_on(), Some((NoteKind::Endnote, _)))))
+                    .count();
+                MacroValue::Int(n as i64)
+            }
+            "bookmarkcount" => MacroValue::Int(doc.bookmarks().len() as i64),
+            "graphicsboxcount" => {
+                let n = tokens
+                    .iter_range(min..tokens.len())
+                    .filter(|t| matches!(t, Token::RawVariable(rv) if rv.graphics_box_full().is_some()))
+                    .count();
+                MacroValue::Int(n as i64)
+            }
             "docblank" => MacroValue::Int(i64::from(doc.plain_text().is_empty())),
-            "substructure" | "tableintable" => MacroValue::Int(0),
+            "substructure" | "tableintable" => MacroValue::Int(i64::from(doc.table_context_at_cursor().is_some())),
             "justification" => {
                 let j = tokens
                     .iter_range(min..cur)
@@ -2421,6 +2645,16 @@ impl Interpreter {
                 let rows = Self::arg(&args, &["rows"], 1).map(|v| v.as_i64().clamp(1, 100) as usize).unwrap_or(2);
                 let cells = vec![Vec::new(); cols * rows];
                 host.document_mut().insert_table(cols, rows, None, &cells, None);
+                let doc = host.document_mut();
+                let end = doc.cursor();
+                let min = doc.min_cursor();
+                for i in (min..end).rev() {
+                    if matches!(doc.tokens().get(i), Some(Token::RawVariable(rv)) if rv.is_table_def_off()) {
+                        let a1 = (i + 2).min(end);
+                        doc.set_cursor(a1);
+                        break;
+                    }
+                }
             }
             "columnsdefine" => {
                 let n = Self::arg(&args, &["columns", "cols"], 0).map(|v| v.as_i64().clamp(2, 16) as u8).unwrap_or(2);
@@ -2677,12 +2911,1003 @@ impl Interpreter {
                 }
             }
             "beep" => host.on_beep(),
+            // ---- Phase 9 M1: Typography, Layout, Navigation, Editing ----
+            "wpchar" | "typechar" => {
+                let set = Self::arg(&args, &["set", "charset"], 0)
+                    .map(|v| v.as_i64().clamp(0, 14) as u8)
+                    .unwrap_or(0);
+                let ch = Self::arg(&args, &["char", "character", "code"], 1)
+                    .map(|v| v.as_i64().clamp(0, 255) as u8)
+                    .unwrap_or(0);
+                host.document_mut().insert_wp_char(set, ch);
+            }
+            "pospagenext" | "pospagetop" => {
+                let dl = layout_document_pages(host.document(), &FallbackMetrics, &LayoutOptions::default());
+                let cur_p = dl.cursor.map(|c| c.page_index).unwrap_or(0);
+                let target_p = if lower == "pospagenext" { cur_p + 1 } else { cur_p };
+                if let Some(p) = dl.pages.get(target_p) {
+                    if let Some(l) = p.lines.first() {
+                        if let Some(g) = l.glyphs.first() {
+                            host.set_selection_anchor(None);
+                            host.document_mut().set_cursor(g.token_index);
+                        }
+                    }
+                }
+            }
+            "pospageprevious" => {
+                let dl = layout_document_pages(host.document(), &FallbackMetrics, &LayoutOptions::default());
+                let cur_p = dl.cursor.map(|c| c.page_index).unwrap_or(0);
+                if cur_p > 0 {
+                    if let Some(p) = dl.pages.get(cur_p - 1) {
+                        if let Some(l) = p.lines.first() {
+                            if let Some(g) = l.glyphs.first() {
+                                host.set_selection_anchor(None);
+                                host.document_mut().set_cursor(g.token_index);
+                            }
+                        }
+                    }
+                }
+            }
+            "posgoto" => {
+                let target = Self::arg(&args, &["page", "target", "value"], 0)
+                    .map(|v| v.as_i64().max(1) as usize)
+                    .unwrap_or(1);
+                let dl = layout_document_pages(host.document(), &FallbackMetrics, &LayoutOptions::default());
+                if let Some(p) = dl.pages.get(target - 1) {
+                    if let Some(l) = p.lines.first() {
+                        if let Some(g) = l.glyphs.first() {
+                            host.set_selection_anchor(None);
+                            host.document_mut().set_cursor(g.token_index);
+                        }
+                    }
+                }
+            }
+            "posparagraphprevious" => {
+                host.set_selection_anchor(None);
+                let doc = host.document_mut();
+                let min = doc.min_cursor();
+                let mut i = doc.cursor();
+                if i > min {
+                    i -= 1;
+                }
+                while i > min && !matches!(doc.tokens().get(i - 1), Some(Token::HardReturn | Token::HardPage)) {
+                    i -= 1;
+                }
+                doc.set_cursor(i);
+            }
+            "posparagraphnext" => {
+                host.set_selection_anchor(None);
+                let doc = host.document_mut();
+                let len = doc.tokens().len();
+                let mut i = doc.cursor();
+                while i < len {
+                    let is_brk = matches!(doc.tokens().get(i), Some(Token::HardReturn | Token::HardPage));
+                    i += 1;
+                    if is_brk {
+                        break;
+                    }
+                }
+                doc.set_cursor(i);
+            }
+            "deletewordprevious" => {
+                let cur = host.document().cursor();
+                let min = host.document().min_cursor();
+                let mut s = cur;
+                while s > min && matches!(host.document().tokens().get(s - 1), Some(Token::Char(' '))) {
+                    s -= 1;
+                }
+                while s > min && matches!(host.document().tokens().get(s - 1), Some(Token::Char(c)) if !c.is_whitespace()) {
+                    s -= 1;
+                }
+                if s < cur {
+                    host.document_mut().delete_range(s, cur);
+                }
+            }
+            "deleteline" => {
+                let (s, e) = host.document().line_token_bounds(host.document().cursor());
+                if s < e {
+                    host.document_mut().delete_range(s, e);
+                }
+            }
+            "selectsentence" => {
+                let doc = host.document();
+                let min = doc.min_cursor();
+                let len = doc.tokens().len();
+                let cur = doc.cursor();
+                let mut s = cur;
+                while s > min {
+                    match doc.tokens().get(s - 1) {
+                        Some(Token::HardReturn | Token::HardPage) => break,
+                        Some(Token::Char('.' | '!' | '?')) => break,
+                        _ => s -= 1,
+                    }
+                }
+                while s < len && matches!(doc.tokens().get(s), Some(Token::Char(' '))) {
+                    s += 1;
+                }
+                let mut e = cur;
+                while e < len {
+                    match doc.tokens().get(e) {
+                        Some(Token::HardReturn | Token::HardPage) => break,
+                        Some(Token::Char('.' | '!' | '?')) => {
+                            e += 1;
+                            break;
+                        }
+                        _ => e += 1,
+                    }
+                }
+                host.set_selection_anchor((s != e).then_some(s));
+                host.document_mut().set_cursor(e);
+            }
+            "selectparagraph" => {
+                let (s, e) = host.document().line_token_bounds(host.document().cursor());
+                host.set_selection_anchor((s != e).then_some(s));
+                host.document_mut().set_cursor(e);
+            }
+            "selectpage" => {
+                let dl = layout_document_pages(host.document(), &FallbackMetrics, &LayoutOptions::default());
+                let cur_p = dl.cursor.map(|c| c.page_index).unwrap_or(0);
+                if let Some(p) = dl.pages.get(cur_p) {
+                    let s = p.lines.first().and_then(|l| l.glyphs.first()).map(|g| g.token_index);
+                    let e = p.lines.last().and_then(|l| l.glyphs.last()).map(|g| g.token_index + 1);
+                    if let (Some(lo), Some(hi)) = (s, e) {
+                        host.set_selection_anchor(Some(lo));
+                        host.document_mut().set_cursor(hi);
+                    }
+                }
+            }
+            "datetext" => {
+                let d = host.fixed_date().unwrap_or("2026-01-01").to_string();
+                host.document_mut().insert_str(&d);
+            }
+            "documentsummaryset" => {
+                let mut sum = host.document().document_summary().unwrap_or_default();
+                if let Some(v) = Self::arg(&args, &["title", "name", "descriptivename"], 0) {
+                    sum.descriptive_name = v.as_string();
+                }
+                if let Some(v) = Self::arg(&args, &["subject"], 1) {
+                    sum.subject = v.as_string();
+                }
+                if let Some(v) = Self::arg(&args, &["author"], 2) {
+                    sum.author = v.as_string();
+                }
+                if let Some(v) = Self::arg(&args, &["typist"], 3) {
+                    sum.typist = v.as_string();
+                }
+                if let Some(v) = Self::arg(&args, &["account"], 4) {
+                    sum.account = v.as_string();
+                }
+                if let Some(v) = Self::arg(&args, &["keywords"], 5) {
+                    sum.keywords = v.as_string();
+                }
+                if let Some(v) = Self::arg(&args, &["abstract"], 6) {
+                    sum.abstract_text = v.as_string();
+                }
+                host.document_mut().set_document_summary(&sum);
+            }
+            "tabset" => {
+                let mut def = TabSetDef {
+                    relative: true,
+                    origin_wpu: 0,
+                    stops: Vec::new(),
+                };
+                if let Some(v) = Self::arg(&args, &["position", "pos"], 0) {
+                    let pos = val_to_wpu(v).0.clamp(0, u16::MAX as i32) as u16;
+                    let align = Self::arg(&args, &["type", "align"], 1)
+                        .map(|a| match a.as_string().to_ascii_lowercase().as_str() {
+                            "center" => TabAlign::Center,
+                            "right" => TabAlign::Right,
+                            "decimal" => TabAlign::Decimal,
+                            _ => TabAlign::Left,
+                        })
+                        .unwrap_or(TabAlign::Left);
+                    let dot_leader = Self::arg(&args, &["dotleader", "dots"], 2)
+                        .map(MacroValue::as_bool)
+                        .unwrap_or(false);
+                    def.stops.push(TabStop {
+                        pos_wpu: pos,
+                        align,
+                        dot_leader,
+                    });
+                } else {
+                    def = TabSetDef::default();
+                }
+                host.document_mut().insert_tab_set(&def);
+            }
+            "keeptogether" => {
+                let lines = Self::arg(&args, &["lines"], 0)
+                    .map(|v| v.as_i64().clamp(0, 255) as u8)
+                    .unwrap_or(0);
+                if lines > 0 {
+                    host.document_mut().insert_cond_eop(lines);
+                } else {
+                    let on = Self::arg(&args, &["state"], 0)
+                        .map(MacroValue::as_bool)
+                        .unwrap_or(true);
+                    host.document_mut().insert_block_protect(on);
+                }
+            }
+            "delaycodes" => {
+                let pages = Self::arg(&args, &["pages"], 0)
+                    .map(|v| v.as_i64().clamp(1, 999) as u16)
+                    .unwrap_or(1);
+                let txt = Self::arg(&args, &["text"], 1)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let toks: Vec<Token> = txt.chars().map(Token::Char).collect();
+                host.document_mut().insert_delay_codes(pages, &toks);
+            }
+            // ---- Phase 9 M2: Notes, Watermarks, Comments, Bookmarks, Links, Outlines, Lists, Compare ----
+            "footnotecreate" => {
+                let text = Self::arg(&args, &["text"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let toks: Vec<Token> = text.chars().map(Token::Char).collect();
+                host.document_mut().insert_footnote(&toks);
+            }
+            "footnotenumberset" => {
+                let n = Self::arg(&args, &["number", "value"], 0)
+                    .map(|v| v.as_i64().clamp(1, 65535) as u16)
+                    .unwrap_or(1);
+                host.document_mut().set_note_number(NoteKind::Footnote, n);
+            }
+            "endnotecreate" => {
+                let text = Self::arg(&args, &["text"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let toks: Vec<Token> = text.chars().map(Token::Char).collect();
+                host.document_mut().insert_endnote(&toks);
+            }
+            "endnotenumberset" => {
+                let n = Self::arg(&args, &["number", "value"], 0)
+                    .map(|v| v.as_i64().clamp(1, 65535) as u16)
+                    .unwrap_or(1);
+                host.document_mut().set_note_number(NoteKind::Endnote, n);
+            }
+            "endnoteplacement" => {
+                let restart = Self::arg(&args, &["restart"], 0)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(false);
+                host.document_mut().insert_endnote_placement(restart);
+            }
+            "watermarka" | "watermarkb" => {
+                let kind = if lower == "watermarkb" {
+                    WatermarkKind::WatermarkB
+                } else {
+                    WatermarkKind::WatermarkA
+                };
+                let text = Self::arg(&args, &["text"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let shading = Self::arg(&args, &["shading", "percent"], 1)
+                    .map(|v| v.as_i64().clamp(1, 100) as u8);
+                let toks: Vec<Token> = text.chars().map(Token::Char).collect();
+                host.document_mut()
+                    .insert_watermark(kind, HeaderFooterOccurrence::Every, &toks, shading);
+            }
+            "commentcreate" => {
+                let text = Self::arg(&args, &["text"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let toks: Vec<Token> = text.chars().map(Token::Char).collect();
+                host.document_mut().insert_comment(&toks);
+            }
+            "bookmarkcreate" => {
+                let name = Self::arg(&args, &["name"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_else(|| "Bookmark".to_string());
+                host.document_mut().insert_bookmark(&name);
+            }
+            "bookmarkfind" => {
+                if let Some(v) = Self::arg(&args, &["name"], 0) {
+                    if let Some(pos) = host.document().find_bookmark(&v.as_string()) {
+                        host.set_selection_anchor(None);
+                        host.document_mut().set_cursor(pos);
+                    }
+                }
+            }
+            "bookmarkdelete" => {
+                if let Some(v) = Self::arg(&args, &["name"], 0) {
+                    host.document_mut().delete_bookmark(&v.as_string());
+                }
+            }
+            "quickmarkset" => {
+                host.document_mut().set_quickmark();
+            }
+            "quickmarkfind" => {
+                if let Some(pos) = host.document().find_quickmark() {
+                    host.set_selection_anchor(None);
+                    host.document_mut().set_cursor(pos);
+                }
+            }
+            "hyperlinkcreate" => {
+                let target = Self::arg(&args, &["url", "target", "document"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let label = Self::arg(&args, &["label", "text"], 1)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_else(|| target.clone());
+                let bookmark = Self::arg(&args, &["bookmark"], 2)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let is_button = Self::arg(&args, &["button"], 3)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(false);
+                host.document_mut().insert_hyperlink(
+                    &HyperlinkDef {
+                        target,
+                        bookmark,
+                        is_button,
+                    },
+                    &label,
+                );
+            }
+            "outlinedefine" => {
+                let preset = Self::arg(&args, &["style", "preset", "name"], 0)
+                    .and_then(|v| OutlinePreset::from_name(&v.as_string()))
+                    .unwrap_or(OutlinePreset::Outline);
+                host.document_mut().insert_outline_define(preset, None);
+            }
+            "outlineitem" => {
+                let lvl = Self::arg(&args, &["level"], 0)
+                    .map(|v| v.as_i64().clamp(1, 8) as u8)
+                    .unwrap_or(1);
+                let marker = Self::arg(&args, &["marker", "text"], 1)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_else(|| format!("{lvl}."));
+                host.document_mut().insert_outline_item(lvl, false, &marker);
+            }
+            "bulletinsert" => {
+                let lvl = Self::arg(&args, &["level"], 0)
+                    .map(|v| v.as_i64().clamp(1, 8) as u8)
+                    .unwrap_or(1);
+                host.document_mut().insert_bullet_item(lvl);
+            }
+            "outlinepromote" => {
+                host.document_mut().promote_outline_at_cursor();
+            }
+            "outlinedemote" => {
+                host.document_mut().demote_outline_at_cursor();
+            }
+            "counterdefine" => {
+                let name = Self::arg(&args, &["name"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_else(|| "Counter".to_string());
+                let levels = Self::arg(&args, &["levels"], 1)
+                    .map(|v| v.as_i64().clamp(1, 5) as u8)
+                    .unwrap_or(1);
+                host.document_mut().define_counter(&CounterPacketDef {
+                    name,
+                    levels,
+                    methods: [PageNumberMethod::Arabic; 5],
+                    initial_values: [1; 5],
+                });
+            }
+            "counterincrement" | "counterdecrement" | "counterset" | "counterdisplay" => {
+                let name = Self::arg(&args, &["name"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_else(|| "Counter".to_string());
+                let level = Self::arg(&args, &["level"], 1)
+                    .map(|v| v.as_i64().clamp(1, 5) as u8)
+                    .unwrap_or(1);
+                let action = match lower.as_str() {
+                    "counterdecrement" => CounterAction::Decrease,
+                    "counterset" => CounterAction::Set {
+                        value: Self::arg(&args, &["value"], 2)
+                            .map(|v| v.as_i64().max(0) as u32)
+                            .unwrap_or(1),
+                    },
+                    "counterdisplay" => CounterAction::Display,
+                    _ => CounterAction::IncreaseAndDisplay,
+                };
+                host.document_mut().insert_counter_op(&name, level, action);
+            }
+            "marktexttoc" => {
+                let level = Self::arg(&args, &["level"], 0)
+                    .map(|v| v.as_i64().clamp(1, 5) as u8)
+                    .unwrap_or(1);
+                if let Some(a) = host.selection_anchor() {
+                    let c = host.document().cursor();
+                    host.document_mut().mark_toc_range(level, a.min(c), a.max(c));
+                    host.set_selection_anchor(None);
+                } else {
+                    let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
+                    host.document_mut().mark_toc_range(level, lo, hi);
+                }
+            }
+            "marktextindex" => {
+                let heading = Self::arg(&args, &["heading"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let sub = Self::arg(&args, &["subheading"], 1)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                host.document_mut().insert_index_mark(&heading, &sub);
+            }
+            "marktexttoa" => {
+                let sec = Self::arg(&args, &["section"], 0)
+                    .map(|v| v.as_i64().clamp(1, 16) as u8)
+                    .unwrap_or(1);
+                let short = Self::arg(&args, &["shortform", "short"], 1)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let full = Self::arg(&args, &["fullform", "full"], 2)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_else(|| short.clone());
+                let toks: Vec<Token> = full.chars().map(Token::Char).collect();
+                host.document_mut().insert_toa_full(sec, &short, &toks);
+            }
+            "definetoc" => {
+                let levels = Self::arg(&args, &["levels"], 0)
+                    .map(|v| v.as_i64().clamp(1, 5) as u8)
+                    .unwrap_or(3);
+                host.document_mut().insert_def_toc(&DefToc {
+                    num_levels: levels,
+                    ..DefToc::default()
+                });
+            }
+            "defineindex" => {
+                let fmt = Self::arg(&args, &["format"], 0)
+                    .and_then(|v| TocPageFormat::from_name(&v.as_string()))
+                    .unwrap_or(TocPageFormat::FlushRightDotLeader);
+                host.document_mut().insert_def_index(fmt);
+            }
+            "definetoa" => {
+                let sec = Self::arg(&args, &["section"], 0)
+                    .map(|v| v.as_i64().clamp(1, 16) as u8)
+                    .unwrap_or(1);
+                host.document_mut().insert_def_toa(&DefToa {
+                    section: sec,
+                    ..DefToa::default()
+                });
+            }
+            "crossreftarget" => {
+                let name = Self::arg(&args, &["name", "target"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                host.document_mut().insert_cross_ref_target(&name);
+            }
+            "crossrefreference" => {
+                let kind_s = Self::arg(&args, &["kind", "type"], 0)
+                    .map(|v| v.as_string().to_ascii_lowercase())
+                    .unwrap_or_else(|| "page".to_string());
+                let target = Self::arg(&args, &["name", "target"], 1)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let kind = match kind_s.as_str() {
+                    "secondary" | "secondarypage" => CrossRefKind::SecondaryPage,
+                    "chapter" => CrossRefKind::Chapter,
+                    "volume" => CrossRefKind::Volume,
+                    "paragraph" | "paragraphnumber" => CrossRefKind::ParagraphNumber,
+                    "footnote" | "footnotenumber" => CrossRefKind::FootnoteNumber,
+                    "endnote" | "endnotenumber" => CrossRefKind::EndnoteNumber,
+                    _ => CrossRefKind::Page,
+                };
+                host.document_mut().insert_cross_ref(&kind, &target);
+            }
+            "generate" => {
+                let _ = generate_document(
+                    host.document_mut(),
+                    &FallbackMetrics,
+                    &LayoutOptions::default(),
+                );
+            }
+            "subdocumentinclude" => {
+                if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
+                    host.document_mut().insert_subdoc_link(&v.as_string());
+                }
+            }
+            "masterdocumentexpand" => {
+                let dir = Self::arg(&args, &["basedir", "dir"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_else(|| ".".to_string());
+                let _ = expand_master_document(host.document_mut(), Path::new(&dir));
+            }
+            "masterdocumentcondense" => {
+                let dir = Self::arg(&args, &["basedir", "dir"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_else(|| ".".to_string());
+                let save = Self::arg(&args, &["save"], 1)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(false);
+                let _ = condense_master_document(host.document_mut(), Path::new(&dir), save);
+            }
+            "documentcompare" => {
+                if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
+                    let p_str = v.as_string();
+                    let p = Path::new(&p_str);
+                    if let Ok(bytes) = std::fs::read(p) {
+                        if let Ok((orig, _)) = import_document(&bytes, None, Some(p), None) {
+                            let (marked, _sum) =
+                                compare_documents(&orig, host.document(), CompareOptions::default());
+                            host.set_document(marked);
+                        }
+                    }
+                }
+            }
+            "documentcompareremove" => {
+                let mode = Self::arg(&args, &["mode"], 0)
+                    .map(|v| match v.as_string().to_ascii_lowercase().as_str() {
+                        "reject" | "original" => RemoveMarkingsMode::RejectChanges,
+                        "strikeoutonly" | "strikeout_only" => RemoveMarkingsMode::RemoveStrikeoutOnly,
+                        _ => RemoveMarkingsMode::RemoveRedlineAndStrikeout,
+                    })
+                    .unwrap_or(RemoveMarkingsMode::RemoveRedlineAndStrikeout);
+                remove_compare_markings(host.document_mut(), mode);
+            }
+            // ---- Phase 9 M3: Table Pro, Floating Cells, Graphics Boxes, Equations, Charts ----
+            "tableposnextcell" | "postablecellnext" => {
+                let auto_row = Self::arg(&args, &["autoappend"], 0)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(false);
+                host.document_mut().table_move_next_cell(auto_row);
+            }
+            "tableposprevcell" | "postablecellprevious" => {
+                host.document_mut().table_move_prev_cell();
+            }
+            "tableinsertrow" => {
+                let above = Self::arg(&args, &["above"], 0)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(false);
+                host.document_mut().insert_table_row(above);
+            }
+            "tabledeleterow" => {
+                host.document_mut().delete_table_row();
+            }
+            "tableinsertcolumn" => {
+                let left = Self::arg(&args, &["left"], 0)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(false);
+                host.document_mut().insert_table_col(left);
+            }
+            "tabledeletecolumn" => {
+                host.document_mut().delete_table_col();
+            }
+            "tablejoincells" | "tablemergecells" => {
+                let r0 = Self::arg(&args, &["r0", "row0"], 0).map(|v| v.as_i64().max(0) as usize).unwrap_or(0);
+                let c0 = Self::arg(&args, &["c0", "col0"], 1).map(|v| v.as_i64().max(0) as usize).unwrap_or(0);
+                let r1 = Self::arg(&args, &["r1", "row1"], 2).map(|v| v.as_i64().max(0) as usize).unwrap_or(r0);
+                let c1 = Self::arg(&args, &["c1", "col1"], 3).map(|v| v.as_i64().max(0) as usize).unwrap_or(c0 + 1);
+                host.document_mut().merge_table_cells(r0, c0, r1, c1);
+            }
+            "tablesplitcell" => {
+                let cols = Self::arg(&args, &["columns", "cols"], 0).map(|v| v.as_i64().clamp(1, 16) as usize).unwrap_or(2);
+                let rows = Self::arg(&args, &["rows"], 1).map(|v| v.as_i64().clamp(1, 16) as usize).unwrap_or(1);
+                host.document_mut().split_table_cell(cols, rows);
+            }
+            "tableheaderrow" => {
+                let on = Self::arg(&args, &["state"], 0)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(true);
+                host.document_mut().set_table_row_header(on);
+            }
+            "tablecellformula" => {
+                let formula = Self::arg(&args, &["formula"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let fmt = Self::arg(&args, &["format"], 1)
+                    .map(|v| parse_cell_format(&v.as_string()))
+                    .unwrap_or(CellNumberFormat::General);
+                host.document_mut()
+                    .set_table_cell_formula(None, None, &formula, fmt);
+            }
+            "tablecellformat" => {
+                let fmt = Self::arg(&args, &["format"], 0)
+                    .map(|v| parse_cell_format(&v.as_string()))
+                    .unwrap_or(CellNumberFormat::General);
+                host.document_mut().set_table_cell_style(
+                    None,
+                    None,
+                    TableCellStyle {
+                        num_format: fmt,
+                        ..TableCellStyle::default()
+                    },
+                );
+            }
+            "tablerecalculate" | "tablecalculateall" => {
+                let _ = host.document_mut().recalculate_tables();
+            }
+            "floatingcellcreate" => {
+                let fc_name = Self::arg(&args, &["name"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_else(|| "Total".to_string());
+                let formula = Self::arg(&args, &["formula"], 1)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_else(|| "0".to_string());
+                let num_format = Self::arg(&args, &["format"], 2)
+                    .map(|v| parse_cell_format(&v.as_string()))
+                    .unwrap_or(CellNumberFormat::General);
+                host.document_mut()
+                    .insert_floating_cell(&fc_name, &formula, num_format);
+            }
+            "boxcreate" => {
+                if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
+                    let p_str = v.as_string();
+                    let p = Path::new(&p_str);
+                    if let Ok(bytes) = std::fs::read(p) {
+                        let mut def = GraphicsBoxDef::default();
+                        if let Some(w) = Self::arg(&args, &["width"], 1) {
+                            def.width_wpu = val_to_wpu(w).0.max(120);
+                        }
+                        if let Some(h) = Self::arg(&args, &["height"], 2) {
+                            def.height_wpu = val_to_wpu(h).0.max(120);
+                        }
+                        let _ = host.document_mut().insert_image_box(&bytes, def, None);
+                    }
+                }
+            }
+            "textboxcreate" => {
+                let text = Self::arg(&args, &["text"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let mut def = GraphicsBoxDef::default();
+                def.border = BorderEdgeStyle {
+                    style: BorderLineStyle::Single,
+                    ..BorderEdgeStyle::default()
+                };
+                let toks: Vec<Token> = text.chars().map(Token::Char).collect();
+                host.document_mut().insert_text_box(&toks, def, None);
+            }
+            "equationcreate" => {
+                let src = Self::arg(&args, &["source", "equation", "text"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let inline = Self::arg(&args, &["inline"], 1)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(false);
+                host.document_mut()
+                    .insert_equation_box(&src, GraphicsBoxDef::default(), inline, None);
+            }
+            "chartcreate" => {
+                let title = Self::arg(&args, &["title"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_else(|| "Chart".to_string());
+                let ctype = Self::arg(&args, &["type"], 1)
+                    .map(|v| match v.as_string().to_ascii_lowercase().as_str() {
+                        "line" => ChartType::Line,
+                        "pie" => ChartType::Pie,
+                        "area" => ChartType::Area,
+                        "scatter" => ChartType::Scatter,
+                        "stackedbar" | "stacked_bar" => ChartType::StackedBar,
+                        _ => ChartType::Bar,
+                    })
+                    .unwrap_or(ChartType::Bar);
+                let chart = ChartSpec {
+                    chart_type: ctype,
+                    title,
+                    x_label: String::new(),
+                    y_label: String::new(),
+                    categories: vec!["Q1".into(), "Q2".into(), "Q3".into()],
+                    series: vec![ChartSeries {
+                        name: "Values".into(),
+                        values_milli: vec![10_000, 20_000, 15_000],
+                        rgb: [0x33, 0x66, 0x99],
+                    }],
+                    width_wpu: 4800,
+                    height_wpu: 2800,
+                };
+                host.document_mut()
+                    .insert_chart_box(&chart, GraphicsBoxDef::default(), None);
+            }
+            // ---- Phase 9 M4: Proofing, QuickCorrect, Mail Merge, Envelopes, Labels, Sort, File I/O, Print ----
+            "spellcheck" => {
+                let dict = host
+                    .spell_dictionary_mut()
+                    .cloned()
+                    .unwrap_or_else(SpellDictionary::new);
+                let issues = dict.check_document(host.document());
+                let msg = format!("SpellCheck: {} issue(s)", issues.len());
+                host.log_message(&msg);
+                self.messages.push(msg);
+            }
+            "spellasyougo" => {
+                let on = Self::arg(&args, &["state"], 0)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(!host.show_spell_as_you_go());
+                host.set_spell_as_you_go(on);
+            }
+            "spelladdword" => {
+                if let Some(v) = Self::arg(&args, &["word"], 0) {
+                    if let Some(d) = host.spell_dictionary_mut() {
+                        d.add_user_word(&v.as_string());
+                    }
+                }
+            }
+            "quickcorrect" => {
+                let on = Self::arg(&args, &["state"], 0)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(true);
+                if let Some(qc) = host.quick_correct_mut() {
+                    qc.options.enabled = on;
+                }
+            }
+            "quickcorrectadd" => {
+                if let (Some(f), Some(t)) = (
+                    Self::arg(&args, &["from", "abbreviation"], 0),
+                    Self::arg(&args, &["to", "replacement"], 1),
+                ) {
+                    if let Some(qc) = host.quick_correct_mut() {
+                        qc.add_entry(&f.as_string(), &t.as_string());
+                    }
+                }
+            }
+            "quickcorrectdelete" => {
+                if let Some(f) = Self::arg(&args, &["from", "abbreviation"], 0) {
+                    if let Some(qc) = host.quick_correct_mut() {
+                        qc.remove_entry(&f.as_string());
+                    }
+                }
+            }
+            "quickcorrectrun" => {
+                let qc_opt = host.quick_correct_mut().cloned();
+                let qc = qc_opt.unwrap_or_else(QuickCorrectEngine::new);
+                let n = qc.apply_to_document(host.document_mut());
+                self.replacements += n;
+            }
+            "mergefield" => {
+                let field = Self::arg(&args, &["field", "name"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                host.document_mut().insert_merge_field(&field);
+            }
+            "mergeendfield" => host.document_mut().insert_merge_end_field(),
+            "mergeendrecord" => host.document_mut().insert_merge_end_record(),
+            "mergefieldnames" => {
+                let names: Vec<String> = args
+                    .iter()
+                    .map(|(_, v)| v.as_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                host.document_mut().insert_merge_field_names(&refs);
+            }
+            "mergedate" => {
+                host.document_mut()
+                    .insert_merge_code(RawVariableFunction::merge_date());
+            }
+            "mergeif" => {
+                let expr = Self::arg(&args, &["expr", "condition"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                host.document_mut()
+                    .insert_merge_code(RawVariableFunction::merge_if(&expr));
+            }
+            "mergeelse" => {
+                host.document_mut()
+                    .insert_merge_code(RawVariableFunction::merge_else());
+            }
+            "mergeendif" => {
+                host.document_mut()
+                    .insert_merge_code(RawVariableFunction::merge_endif());
+            }
+            "mergeifblank" => {
+                let field = Self::arg(&args, &["field", "name"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                host.document_mut()
+                    .insert_merge_code(RawVariableFunction::merge_if_blank(&field));
+            }
+            "mergeifnotblank" => {
+                let field = Self::arg(&args, &["field", "name"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                host.document_mut()
+                    .insert_merge_code(RawVariableFunction::merge_if_not_blank(&field));
+            }
+            "mergerun" => {
+                let data_path = Self::arg(&args, &["data", "datafile"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let out_path = Self::arg(&args, &["out", "output"], 1)
+                    .map(MacroValue::as_string);
+                if let Ok(bytes) = std::fs::read(&data_path) {
+                    let ds = if let Ok((data_doc, _)) =
+                        import_document(&bytes, None, Some(Path::new(&data_path)), None)
+                    {
+                        if data_doc.tokens().iter().any(|t| {
+                            matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
+                        }) {
+                            MergeDataSource::from_wpd_data_doc(&data_doc)
+                        } else {
+                            let text = String::from_utf8_lossy(&bytes);
+                            MergeDataSource::from_delimited_text(&text, &host.preferences().convert)
+                        }
+                    } else {
+                        let text = String::from_utf8_lossy(&bytes);
+                        MergeDataSource::from_delimited_text(&text, &host.preferences().convert)
+                    };
+                    let opts = MergeOptions {
+                        fixed_date: host.fixed_date().map(str::to_string),
+                        ..MergeOptions::default()
+                    };
+                    if let Ok((merged, _rep)) = execute_mail_merge(host.document(), &ds, &opts) {
+                        if let Some(op) = out_path {
+                            let _ = std::fs::write(op, merged.to_wpd_bytes());
+                        } else {
+                            host.set_document(merged);
+                        }
+                    }
+                }
+            }
+            "envelopecreate" => {
+                let size = Self::arg(&args, &["size"], 0)
+                    .map(|v| EnvelopeSize::from_name(&v.as_string()))
+                    .unwrap_or(EnvelopeSize::Com10);
+                let return_address = Self::arg(&args, &["returnaddress", "from"], 1)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let mailing_address = Self::arg(&args, &["mailingaddress", "to"], 2)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let include_postnet = Self::arg(&args, &["postnet", "barcode"], 3)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(true);
+                let env_doc = build_envelope_document(&EnvelopeSpec {
+                    size,
+                    return_address,
+                    mailing_address,
+                    include_postnet,
+                    ..EnvelopeSpec::default()
+                });
+                host.set_document(env_doc);
+            }
+            "labelscreate" => {
+                let preset = Self::arg(&args, &["preset"], 0)
+                    .map(|v| LabelPreset::from_name(&v.as_string()))
+                    .unwrap_or(LabelPreset::Avery5160);
+                let text = Self::arg(&args, &["text"], 1)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let entries: Vec<String> = text.split('|').map(|s| s.to_string()).collect();
+                if let Ok(lbl_doc) = build_labels_document(&preset.spec(), &entries) {
+                    host.set_document(lbl_doc);
+                }
+            }
+            "sort" => {
+                let record_type = Self::arg(&args, &["type", "recordtype"], 0)
+                    .map(|v| match v.as_string().to_ascii_lowercase().as_str() {
+                        "paragraph" | "para" => SortRecordType::Paragraph,
+                        "merge" | "mergerecord" => SortRecordType::MergeRecord,
+                        "table" | "tablerow" => SortRecordType::TableRow,
+                        _ => SortRecordType::Line,
+                    })
+                    .unwrap_or(SortRecordType::Line);
+                let order = Self::arg(&args, &["order"], 1)
+                    .map(|v| match v.as_string().to_ascii_lowercase().as_str() {
+                        "desc" | "descending" => SortOrder::Descending,
+                        _ => SortOrder::Ascending,
+                    })
+                    .unwrap_or(SortOrder::Ascending);
+                let key_type = Self::arg(&args, &["keytype"], 2)
+                    .map(|v| match v.as_string().to_ascii_lowercase().as_str() {
+                        "numeric" | "num" => SortKeyType::Numeric,
+                        _ => SortKeyType::Alpha,
+                    })
+                    .unwrap_or(SortKeyType::Alpha);
+                let opts = SortOptions {
+                    record_type,
+                    keys: vec![SortKey {
+                        key_type,
+                        order,
+                        field: 1,
+                        word: 1,
+                        ..SortKey::default()
+                    }],
+                    ..SortOptions::default()
+                };
+                let _ = sort_document(host.document_mut(), &opts);
+            }
+            "filenew" => {
+                host.set_selection_anchor(None);
+                host.set_document(Document::new());
+                host.set_doc_path(None);
+            }
+            "fileopen" => {
+                if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
+                    let p = v.as_string();
+                    let pw = Self::arg(&args, &["password"], 1).map(MacroValue::as_string);
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        if let Ok((opened, _)) =
+                            import_document(&bytes, None, Some(Path::new(&p)), pw.as_deref())
+                        {
+                            host.set_selection_anchor(None);
+                            host.set_document(opened);
+                            host.set_doc_path(Some(p));
+                        }
+                    }
+                }
+            }
+            "filesave" => {
+                let target = Self::arg(&args, &["filename", "path"], 0)
+                    .map(MacroValue::as_string)
+                    .or_else(|| host.doc_path().map(str::to_string));
+                let pw = Self::arg(&args, &["password"], 1).map(MacroValue::as_string);
+                if let Some(p) = target {
+                    let fmt = DocumentFormat::from_name(
+                        Path::new(&p).extension().and_then(|e| e.to_str()).unwrap_or("wpd"),
+                    )
+                    .unwrap_or(DocumentFormat::Wpd68);
+                    if let Ok(bytes) = export_document(host.document(), fmt, pw.as_deref()) {
+                        let _ = std::fs::write(&p, bytes);
+                        host.set_doc_path(Some(p));
+                    }
+                }
+            }
+            "exportpdf" | "exportpostscript" => {
+                if let Some(v) = Self::arg(&args, &["filename", "path", "out"], 0) {
+                    let p = v.as_string();
+                    let dl = layout_document_pages(
+                        host.document(),
+                        &FallbackMetrics,
+                        &LayoutOptions::default(),
+                    );
+                    let bytes = if lower == "exportpdf" {
+                        crate::export::export_pdf_document(&dl)
+                    } else {
+                        crate::export::export_postscript_document(&dl)
+                    };
+                    let _ = std::fs::write(p, bytes);
+                }
+            }
+            "print" => {
+                let printer_name = Self::arg(&args, &["printer"], 0).map(MacroValue::as_string);
+                let copies = Self::arg(&args, &["copies"], 1)
+                    .map(|v| v.as_i64().clamp(1, 999) as u16)
+                    .unwrap_or(1);
+                let dry_run = Self::arg(&args, &["dryrun"], 2)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(true);
+                let spool_to_file = Self::arg(&args, &["outfile", "spool"], 3)
+                    .map(|v| std::path::PathBuf::from(v.as_string()));
+                let dl = layout_document_pages(
+                    host.document(),
+                    &FallbackMetrics,
+                    &LayoutOptions::default(),
+                );
+                let _ = print_document_layout(
+                    &dl,
+                    None,
+                    &PrintJobOptions {
+                        printer_name,
+                        copies,
+                        dry_run,
+                        spool_to_file,
+                        payload_format: PrintPayloadFormat::PostScript,
+                        ..PrintJobOptions::default()
+                    },
+                );
+            }
             _ => {
                 // Unknown UI-specific commands are safely ignored for forward compatibility
                 // with real WP 8.1 macros (e.g. XDialog*/ButtonBar*).
             }
         }
         Ok(())
+    }
+}
+
+fn col_idx_to_letters(mut col: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        chars.push((b'A' + (col % 26) as u8) as char);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn parse_cell_format(s: &str) -> CellNumberFormat {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "currency" | "currency2" => CellNumberFormat::Currency(2),
+        "percent" | "percent1" => CellNumberFormat::Percent(1),
+        "percent2" => CellNumberFormat::Percent(2),
+        "fixed" | "fixed2" => CellNumberFormat::Fixed(2),
+        "commas" | "commas2" => CellNumberFormat::Commas(2),
+        "integer" | "int" => CellNumberFormat::Integer,
+        "accounting" => CellNumberFormat::Accounting(2),
+        _ => CellNumberFormat::General,
     }
 }
 
@@ -2765,6 +3990,17 @@ pub enum RecordedAction {
     DeleteBackward,
     DeleteForward,
     CursorMove(&'static str),
+    WpChar { set: u8, ch: u8 },
+    Footnote(String),
+    Endnote(String),
+    Bookmark(String),
+    Hyperlink { url: String, label: String },
+    TableCellFormula { formula: String },
+    TableRecalculate,
+    MergeField(String),
+    QuickCorrectAdd { from: String, to: String },
+    SpellAddWord(String),
+    Sort { record_type: String, order: String },
 }
 
 /// Records editing actions into live-WP-8.1-compatible PerfectScript source / `.wcm` bytes.
@@ -2922,6 +4158,49 @@ impl MacroRecorder {
                 RecordedAction::DeleteForward => out.push_str("DeleteCharNext ()\n"),
                 RecordedAction::CursorMove(cmd) => {
                     out.push_str(&format!("{cmd} ()\n"));
+                }
+                RecordedAction::WpChar { set, ch } => {
+                    out.push_str(&format!("WPChar (Set: {set}; Char: {ch})\n"));
+                }
+                RecordedAction::Footnote(text) => {
+                    let esc = text.replace('"', "\"\"");
+                    out.push_str(&format!("FootnoteCreate (Text: \"{esc}\")\n"));
+                }
+                RecordedAction::Endnote(text) => {
+                    let esc = text.replace('"', "\"\"");
+                    out.push_str(&format!("EndnoteCreate (Text: \"{esc}\")\n"));
+                }
+                RecordedAction::Bookmark(name) => {
+                    let esc = name.replace('"', "\"\"");
+                    out.push_str(&format!("BookmarkCreate (Name: \"{esc}\")\n"));
+                }
+                RecordedAction::Hyperlink { url, label } => {
+                    let eu = url.replace('"', "\"\"");
+                    let el = label.replace('"', "\"\"");
+                    out.push_str(&format!("HyperlinkCreate (Url: \"{eu}\"; Label: \"{el}\")\n"));
+                }
+                RecordedAction::TableCellFormula { formula } => {
+                    let ef = formula.replace('"', "\"\"");
+                    out.push_str(&format!("TableCellFormula (Formula: \"{ef}\")\n"));
+                }
+                RecordedAction::TableRecalculate => {
+                    out.push_str("TableRecalculate ()\n");
+                }
+                RecordedAction::MergeField(name) => {
+                    let en = name.replace('"', "\"\"");
+                    out.push_str(&format!("MergeField (Field: \"{en}\")\n"));
+                }
+                RecordedAction::QuickCorrectAdd { from, to } => {
+                    let ef = from.replace('"', "\"\"");
+                    let et = to.replace('"', "\"\"");
+                    out.push_str(&format!("QuickCorrectAdd (From: \"{ef}\"; To: \"{et}\")\n"));
+                }
+                RecordedAction::SpellAddWord(word) => {
+                    let ew = word.replace('"', "\"\"");
+                    out.push_str(&format!("SpellAddWord (Word: \"{ew}\")\n"));
+                }
+                RecordedAction::Sort { record_type, order } => {
+                    out.push_str(&format!("Sort (Type: \"{record_type}\"; Order: \"{order}\")\n"));
                 }
             }
         }
@@ -3136,5 +4415,88 @@ EndIf
         execute_macro(sel_src, &mut shost, DEFAULT_MAX_MACRO_STEPS).expect("sel clear");
         assert_eq!(shost.selection_anchor(), None);
         assert_eq!(sdoc.plain_text(), " qux baz foo");
+    }
+
+    #[test]
+    fn phase9_full_perfectscript_coverage() {
+        let src = "\
+Application (A1; \"WordPerfect\"; Default; \"US\")
+Type (\"Title \")
+WPChar (Set: 4; Char: 19)
+HardReturn ()
+TabSet (Position: 1.5\"; Type: Right!; DotLeader: True)
+FootnoteCreate (Text: \"Note one\")
+BookmarkCreate (Name: \"sec1\")
+HyperlinkCreate (Url: \"https://example.org\"; Label: \"Site\")
+HardReturn ()
+OutlineDefine (Style: \"Outline\")
+OutlineItem (Level: 1; Marker: \"I.\")
+Type (\"Alpha\")
+HardReturn ()
+CounterDefine (Name: \"Fig\"; Levels: 1)
+CounterIncrement (Name: \"Fig\"; Level: 1)
+HardReturn ()
+TableCreate (Columns: 2; Rows: 2)
+TablePosNextCell ()
+Type (\"10\")
+TablePosNextCell ()
+Type (\"20\")
+TablePosNextCell ()
+TableCellFormula (Formula: \"B1+A2\"; Format: \"Currency\")
+TableRecalculate ()
+InT := ?InTable
+Cell := ?TableCell
+PosDocBottom ()
+HardReturn ()
+EquationCreate (Source: \"a OVER b\"; Inline: True)
+HardReturn ()
+FloatingCellCreate (Name: \"F\"; Formula: \"2+3\"; Format: \"General\")
+HardReturn ()
+QuickCorrectAdd (From: \"wpx\"; To: \"wordexact\")
+Type (\"wpx\")
+QuickCorrectRun ()
+HardReturn ()
+MergeField (Field: \"Name\")
+HardReturn ()
+Type (\"v=\" + ?Version + \" fn=\" + NumStr(?FootnoteCount) + \" bm=\" + NumStr(?BookmarkCount) + \" gb=\" + NumStr(?GraphicsBoxCount) + \" t=\" + NumStr(InT) + \" c=\" + Cell)
+Type (\" wc=\" + NumStr(?WordCount) + \" tr=\" + Trim(\" ok \") + \" sr=\" + StrReplace(\"ab\",\"b\",\"c\") + \" d=\" + DateString())
+Type (\" sp=\" + StrNum(SpellCheckWord(\"hello\")) + \" th=\" + ThesaurusFirst(\"quick\"))
+Type (\" l=\" + StrLeft(\"abcd\"; 2) + \" r=\" + StrRight(\"abcd\"; 2) + \" mn=\" + NumStr(Min(7; 3)) + \" mx=\" + NumStr(Max(7; 3)) + \" md=\" + NumStr(Mod(7; 4)))
+";
+        let mut doc = Document::new();
+        let mut host = HeadlessMacroHost::new(&mut doc);
+        host.fixed_date = Some("2026-01-15".to_string());
+        let res = execute_macro(src, &mut host, DEFAULT_MAX_MACRO_STEPS).expect("exec p9 macro");
+        assert!(res.commands_executed >= 20);
+        let text = doc.plain_text();
+        let codes = doc.reveal_codes_string();
+        assert!(text.contains("wordexact"), "text={text}");
+        assert!(text.contains("v=8.1"), "text={text}");
+        assert!(text.contains("fn=1 bm=1 gb=1 t=1 c=B2"), "text={text}");
+        assert!(text.contains("tr=ok sr=ac d=2026-01-15"), "text={text}");
+        assert!(text.contains("l=ab r=cd mn=3 mx=7 md=3"), "text={text}");
+        assert!(codes.contains("[Footnote"), "codes={codes}");
+        assert!(codes.contains("[Bookmark"), "codes={codes}");
+        assert!(codes.contains("[Hyperlink"), "codes={codes}");
+        assert!(codes.contains("[MRG:FIELD(Name)]"), "codes={codes}");
+        assert!(doc.table_context_at_cursor().is_none());
+
+        // Verify SpellAsYouGo + SpellAddWord + Sort commands work cleanly.
+        let src2 = "\
+SpellAsYouGo (State: True)
+SpellAddWord (Word: \"zxqword\")
+Type (\"cherry\")
+HardReturn ()
+Type (\"apple\")
+HardReturn ()
+Type (\"banana\")
+Sort (Type: \"line\"; Order: \"asc\"; KeyType: \"alpha\")
+";
+        let mut doc2 = Document::new();
+        let mut host2 = HeadlessMacroHost::new(&mut doc2);
+        execute_macro(src2, &mut host2, DEFAULT_MAX_MACRO_STEPS).expect("exec p9 m4");
+        assert!(host2.show_spell_as_you_go());
+        assert!(host2.spell_dict.check_word("zxqword"));
+        assert_eq!(doc2.plain_text(), "apple\nbanana\ncherry");
     }
 }

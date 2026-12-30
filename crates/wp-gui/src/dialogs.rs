@@ -47,11 +47,17 @@ pub struct PageNumberingDialogResult {
     pub format: Option<String>,
 }
 
-/// Prompt to open a WordPerfect (`.wpd`) file.
+/// Prompt to open a WordPerfect or convertible document file.
 pub fn open_file_dialog() -> Option<PathBuf> {
     let mut dlg = FileDialog::new(FileDialogType::BrowseFile);
-    dlg.set_title("Open WordPerfect Document");
-    dlg.set_filter("WordPerfect Documents\t*.{wpd,WPD}\nAll Files\t*");
+    dlg.set_title("Open Document");
+    dlg.set_filter(
+        "WordPerfect Documents\t*.{wpd,WPD,wp,WP,wp5,wp4,doc}\n\
+         Rich Text Format\t*.{rtf,RTF}\n\
+         HTML Documents\t*.{html,htm,HTML,HTM}\n\
+         Plain Text\t*.{txt,TXT,csv,tsv}\n\
+         All Files\t*",
+    );
     dlg.show();
     let path = dlg.filename();
     if path.as_os_str().is_empty() {
@@ -61,12 +67,18 @@ pub fn open_file_dialog() -> Option<PathBuf> {
     }
 }
 
-/// Prompt to choose a destination `.wpd` path for Save / Save As.
+/// Prompt to choose a destination path for Save / Save As (`.wpd`, `.rtf`, `.html`, `.txt`).
 pub fn save_file_dialog(default_name: Option<&str>) -> Option<PathBuf> {
     let mut dlg = FileDialog::new(FileDialogType::BrowseSaveFile);
-    dlg.set_title("Save WordPerfect Document");
+    dlg.set_title("Save Document");
     dlg.set_option(FileDialogOptions::SaveAsConfirm);
-    dlg.set_filter("WordPerfect Documents\t*.wpd\nAll Files\t*");
+    dlg.set_filter(
+        "WordPerfect Documents\t*.wpd\n\
+         Rich Text Format\t*.rtf\n\
+         HTML Documents\t*.html\n\
+         Plain Text\t*.txt\n\
+         All Files\t*",
+    );
     if let Some(name) = default_name {
         dlg.set_preset_file(name);
     }
@@ -894,6 +906,7 @@ fn show_info_window(title: &str, body: &str, w: i32, h: i32) {
 pub enum ExportFormatChoice {
     Pdf,
     PostScript,
+    NativePrinter,
 }
 
 /// Result returned from the Motif Print / Export dialog.
@@ -901,6 +914,11 @@ pub enum ExportFormatChoice {
 pub struct PrintExportDialogResult {
     pub format: ExportFormatChoice,
     pub options: wp_core::ExportOptions,
+    pub printer_name: Option<String>,
+    pub copies: u16,
+    pub collate: bool,
+    pub duplex: wp_core::DuplexMode,
+    pub spool_to_file: Option<PathBuf>,
 }
 
 /// Prompt to choose a destination `.pdf` path.
@@ -939,21 +957,40 @@ pub fn save_ps_file_dialog(default_name: Option<&str>) -> Option<PathBuf> {
     }
 }
 
-/// Show classic Motif Print / Export dialog (PDF 1.4 & PostScript DSC 3.0).
+/// Show classic Motif Print / Export dialog (PDF 1.4, PostScript DSC 3.0, and Native OS Printer).
 pub fn show_print_export_dialog(current_page: usize, total_pages: usize) -> Option<PrintExportDialogResult> {
     let result: Rc<RefCell<Option<PrintExportDialogResult>>> = Rc::new(RefCell::new(None));
+    let printers = wp_core::list_printers();
 
     let mut win = Window::default()
-        .with_size(390, 325)
+        .with_size(420, 440)
         .with_label("Print / Export Document");
     win.make_modal(true);
 
-    let mut fmt_choice = Choice::new(115, 16, 255, 24, "Format:");
+    let mut fmt_choice = Choice::new(120, 16, 280, 24, "Destination:");
     fmt_choice.add_choice("PDF 1.4 (.pdf)");
     fmt_choice.add_choice("PostScript DSC 3.0 (.ps)");
+    fmt_choice.add_choice("Native OS Printer");
     fmt_choice.set_value(0);
 
-    let mut range_choice = Choice::new(115, 50, 255, 24, "Pages:");
+    let mut printer_choice = Choice::new(120, 48, 280, 24, "Printer:");
+    printer_choice.add_choice("(System Default)");
+    for p in &printers {
+        printer_choice.add_choice(&p.name);
+    }
+    printer_choice.set_value(0);
+
+    let mut copies_in = IntInput::new(120, 80, 72, 24, "Copies:");
+    copies_in.set_value("1");
+    let chk_collate = CheckButton::new(208, 80, 82, 24, "Collate");
+    chk_collate.set_checked(true);
+    let mut duplex_choice = Choice::new(300, 80, 100, 24, "");
+    duplex_choice.add_choice("Simplex|Long Edge|Short Edge");
+    duplex_choice.set_value(0);
+
+    let spool_in = Input::new(120, 112, 280, 24, "Spool File:");
+
+    let mut range_choice = Choice::new(120, 148, 280, 24, "Pages:");
     range_choice.add_choice(&format!("All Pages (1-{})", total_pages.max(1)));
     range_choice.add_choice(&format!("Current Page ({current_page})"));
     range_choice.add_choice("Custom Range");
@@ -961,29 +998,30 @@ pub fn show_print_export_dialog(current_page: usize, total_pages: usize) -> Opti
     range_choice.add_choice("Even Pages Only");
     range_choice.set_value(0);
 
-    let mut range_input = Input::new(115, 82, 255, 24, "Custom:");
+    let mut range_input = Input::new(120, 180, 280, 24, "Custom:");
     range_input.set_value(&format!("1-{}", total_pages.max(1)));
 
-    let chk_embed = CheckButton::new(115, 114, 255, 22, "Embed Type 1 Fonts");
+    let chk_embed = CheckButton::new(120, 214, 260, 22, "Embed Type 1 Fonts");
     chk_embed.set_checked(true);
-    let chk_reverse = CheckButton::new(115, 138, 255, 22, "Reverse Page Order");
-    let chk_labels = CheckButton::new(115, 162, 255, 22, "Emit PDF Page Labels");
+    let chk_reverse = CheckButton::new(120, 238, 260, 22, "Reverse Page Order");
+    let chk_labels = CheckButton::new(120, 262, 260, 22, "Emit PDF Page Labels");
     chk_labels.set_checked(true);
 
-    let title_input = Input::new(115, 194, 255, 24, "Title:");
-    let author_input = Input::new(115, 226, 255, 24, "Author:");
+    let title_input = Input::new(120, 294, 280, 24, "Title:");
+    let author_input = Input::new(120, 326, 280, 24, "Author:");
 
-    let mut ok = ReturnButton::new(206, 274, 78, 26, "Export...");
-    let mut cancel = Button::new(292, 274, 78, 26, "Cancel");
+    let mut ok = ReturnButton::new(236, 386, 78, 28, "Print / Go");
+    let mut cancel = Button::new(322, 386, 78, 28, "Cancel");
 
     {
         let res = Rc::clone(&result);
         let mut w_close = win.clone();
+        let printer_names: Vec<String> = printers.iter().map(|p| p.name.clone()).collect();
         ok.set_callback(move |_| {
-            let format = if fmt_choice.value() == 1 {
-                ExportFormatChoice::PostScript
-            } else {
-                ExportFormatChoice::Pdf
+            let format = match fmt_choice.value() {
+                1 => ExportFormatChoice::PostScript,
+                2 => ExportFormatChoice::NativePrinter,
+                _ => ExportFormatChoice::Pdf,
             };
             let page_subset = match range_choice.value() {
                 1 => wp_core::PageSubset::Pages(vec![current_page.max(1)]),
@@ -1008,6 +1046,27 @@ pub fn show_print_export_dialog(current_page: usize, total_pages: usize) -> Opti
                 let t = s.trim();
                 if t.is_empty() { None } else { Some(t.to_string()) }
             };
+            let p_idx = printer_choice.value();
+            let printer_name = if p_idx > 0 {
+                printer_names.get((p_idx - 1) as usize).cloned()
+            } else {
+                None
+            };
+            let copies = copies_in.value().trim().parse::<u16>().unwrap_or(1).clamp(1, 999);
+            let duplex = match duplex_choice.value() {
+                1 => wp_core::DuplexMode::LongEdge,
+                2 => wp_core::DuplexMode::ShortEdge,
+                _ => wp_core::DuplexMode::Simplex,
+            };
+            let spool_to_file = {
+                let raw = spool_in.value();
+                let tr = raw.trim();
+                if tr.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(tr))
+                }
+            };
             *res.borrow_mut() = Some(PrintExportDialogResult {
                 format,
                 options: wp_core::ExportOptions {
@@ -1025,6 +1084,11 @@ pub fn show_print_export_dialog(current_page: usize, total_pages: usize) -> Opti
                         ..wp_core::ExportMetadata::default()
                     },
                 },
+                printer_name,
+                copies,
+                collate: chk_collate.is_checked(),
+                duplex,
+                spool_to_file,
             });
             w_close.hide();
         });
@@ -1808,6 +1872,22 @@ fn show_pref_display_dialog(cur: &Preferences) -> Option<Preferences> {
     ratio_in.set_value(&cur.display.reveal_codes_ratio_pct.to_string());
     g_rev.end();
 
+    // Proofing tab
+    let g_proof = Group::new(12, 36, 376, 200, "Proofing");
+    let chk_sayg = CheckButton::new(28, 52, 290, 22, "Spell-As-You-Go wavy underlines");
+    chk_sayg.set_checked(cur.proofing.spell_as_you_go);
+    let chk_qc = CheckButton::new(28, 78, 290, 22, "Enable QuickCorrect as you type");
+    chk_qc.set_checked(cur.proofing.quick_correct_enabled);
+    let chk_qc_cap = CheckButton::new(28, 104, 290, 22, "Capitalize first letter of sentences");
+    chk_qc_cap.set_checked(cur.proofing.quick_correct_caps_sentence);
+    let chk_qc_two = CheckButton::new(28, 130, 290, 22, "Correct TWo INitial CApitals");
+    chk_qc_two.set_checked(cur.proofing.quick_correct_two_caps);
+    let chk_qc_q = CheckButton::new(28, 156, 290, 22, "Smart typographic quotes");
+    chk_qc_q.set_checked(cur.proofing.quick_correct_smart_quotes);
+    let chk_dup = CheckButton::new(28, 182, 290, 22, "Flag duplicate words");
+    chk_dup.set_checked(cur.proofing.check_duplicate_words);
+    g_proof.end();
+
     tabs.end();
 
     let mut ok = ReturnButton::new(226, 248, 76, 26, "OK");
@@ -1847,6 +1927,12 @@ fn show_pref_display_dialog(cur: &Preferences) -> Option<Preferences> {
                 .parse::<u8>()
                 .unwrap_or(28)
                 .clamp(12, 70);
+            next.proofing.spell_as_you_go = chk_sayg.is_checked();
+            next.proofing.quick_correct_enabled = chk_qc.is_checked();
+            next.proofing.quick_correct_caps_sentence = chk_qc_cap.is_checked();
+            next.proofing.quick_correct_two_caps = chk_qc_two.is_checked();
+            next.proofing.quick_correct_smart_quotes = chk_qc_q.is_checked();
+            next.proofing.check_duplicate_words = chk_dup.is_checked();
             *res.borrow_mut() = Some(next);
             w.hide();
         });
@@ -4825,6 +4911,769 @@ pub fn show_floating_cell_dialog() -> Option<FloatingCellDialogResult> {
                     dec_in.value().parse::<u8>().unwrap_or(2),
                 ),
             });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+// ---- Phase 9 M4 Motif Modal Dialogs ----
+
+/// Action returned from the Spell Checker modal dialog.
+#[derive(Debug, Clone)]
+pub enum SpellDialogAction {
+    Replace {
+        start: usize,
+        end: usize,
+        replacement: String,
+    },
+    AddWord(String),
+    IgnoreAll(String),
+    LoadHunspell {
+        dic_path: PathBuf,
+        aff_path: Option<PathBuf>,
+    },
+}
+
+/// Interactive Motif Spell Checker dialog.
+pub fn show_spell_checker_dialog(
+    issues: &[wp_core::SpellIssue],
+) -> Option<SpellDialogAction> {
+    let result: Rc<RefCell<Option<SpellDialogAction>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(450, 310).with_label("Spell Checker");
+    win.make_modal(true);
+
+    let Some(first) = issues.first() else {
+        let _lbl = Frame::new(20, 28, 410, 48, "Spell check complete: no issues found.")
+            .with_align(Align::Center | Align::Inside);
+        let mut close = ReturnButton::new(185, 110, 80, 28, "Close");
+        win.set_size(450, 160);
+        let mut w = win.clone();
+        close.set_callback(move |_| w.hide());
+        win.end();
+        win.show();
+        while win.shown() {
+            app::wait();
+        }
+        return None;
+    };
+
+    let kind_lbl = match first.kind {
+        wp_core::SpellIssueKind::Misspelled => "Not found:",
+        wp_core::SpellIssueKind::DuplicateWord => "Duplicate word:",
+        wp_core::SpellIssueKind::IrregularCase => "Irregular capitalization:",
+    };
+    let mut word_in = Input::new(130, 16, 200, 24, kind_lbl);
+    word_in.set_value(&first.word);
+
+    let mut rep_in = Input::new(130, 48, 200, 24, "Replace with:");
+    if let Some(s) = first.suggestions.first() {
+        rep_in.set_value(s);
+    }
+
+    let mut sug_browser = HoldBrowser::new(16, 92, 314, 170, "Suggestions:");
+    sug_browser.set_align(Align::TopLeft);
+    for s in &first.suggestions {
+        sug_browser.add(s);
+    }
+    if !first.suggestions.is_empty() {
+        sug_browser.select(1);
+    }
+
+    let mut btn_replace = ReturnButton::new(342, 16, 94, 26, "Replace");
+    let mut btn_skip = Button::new(342, 48, 94, 26, "Skip All");
+    let mut btn_add = Button::new(342, 80, 94, 26, "Add");
+    let mut btn_load = Button::new(342, 118, 94, 26, "Load Dict...");
+    let mut btn_close = Button::new(342, 236, 94, 26, "Close");
+
+    let count_msg = format!("{} issue(s) remaining in document", issues.len());
+    let _footer = Frame::new(16, 272, 314, 24, "").with_label(&count_msg);
+
+    {
+        let mut r_in = rep_in.clone();
+        let sb = sug_browser.clone();
+        sug_browser.set_callback(move |_| {
+            let idx = sb.value();
+            if idx > 0 {
+                if let Some(t) = sb.text(idx) {
+                    r_in.set_value(&t);
+                }
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let (st, en) = (first.start_tok, first.end_tok);
+        let r_in = rep_in.clone();
+        btn_replace.set_callback(move |_| {
+            let rep = r_in.value();
+            *res.borrow_mut() = Some(SpellDialogAction::Replace {
+                start: st,
+                end: en,
+                replacement: rep,
+            });
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let word = first.word.clone();
+        btn_skip.set_callback(move |_| {
+            *res.borrow_mut() = Some(SpellDialogAction::IgnoreAll(word.clone()));
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let word = first.word.clone();
+        btn_add.set_callback(move |_| {
+            *res.borrow_mut() = Some(SpellDialogAction::AddWord(word.clone()));
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        btn_load.set_callback(move |_| {
+            let mut fd = FileDialog::new(FileDialogType::BrowseFile);
+            fd.set_title("Load Hunspell Dictionary (.dic)");
+            fd.set_filter("Hunspell Dictionaries\t*.{dic,txt}\nAll Files\t*");
+            fd.show();
+            let dic_path = fd.filename();
+            if !dic_path.as_os_str().is_empty() {
+                let candidate_aff = dic_path.with_extension("aff");
+                let aff_path = candidate_aff.is_file().then_some(candidate_aff);
+                *res.borrow_mut() = Some(SpellDialogAction::LoadHunspell { dic_path, aff_path });
+                w.hide();
+            }
+        });
+    }
+    {
+        let mut w = win.clone();
+        btn_close.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Action returned from the QuickCorrect modal dialog.
+#[derive(Debug, Clone)]
+pub enum QuickCorrectDialogResult {
+    Add { from: String, to: String },
+    Delete(String),
+    RunBatch,
+    ToggleEnabled(bool),
+}
+
+/// Classic Motif QuickCorrect editor & batch runner dialog.
+pub fn show_quick_correct_dialog(
+    entries: &std::collections::BTreeMap<String, String>,
+    enabled: bool,
+) -> Option<QuickCorrectDialogResult> {
+    let result: Rc<RefCell<Option<QuickCorrectDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(450, 340).with_label("QuickCorrect");
+    win.make_modal(true);
+
+    let chk_enabled = CheckButton::new(16, 12, 260, 22, "Replace words as you type");
+    chk_enabled.set_checked(enabled);
+
+    let from_in = Input::new(72, 42, 130, 24, "Replace:");
+    let to_in = Input::new(252, 42, 180, 24, "With:");
+
+    let mut list = HoldBrowser::new(16, 78, 314, 210, "Entries:");
+    list.set_align(Align::TopLeft);
+    for (k, v) in entries.iter().take(200) {
+        list.add(&format!("{k} -> {v}"));
+    }
+
+    let mut btn_add = ReturnButton::new(342, 78, 94, 26, "Add Entry");
+    let mut btn_del = Button::new(342, 110, 94, 26, "Delete");
+    let mut btn_run = Button::new(342, 148, 94, 26, "Check Doc");
+    let mut btn_ok = Button::new(342, 262, 94, 26, "Close");
+
+    let mut toggle_cb = chk_enabled.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        toggle_cb.set_callback(move |b| {
+            *res.borrow_mut() = Some(QuickCorrectDialogResult::ToggleEnabled(b.is_checked()));
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let fi = from_in.clone();
+        let ti = to_in.clone();
+        btn_add.set_callback(move |_| {
+            let f = fi.value().trim().to_string();
+            let t = ti.value().to_string();
+            if !f.is_empty() {
+                *res.borrow_mut() = Some(QuickCorrectDialogResult::Add { from: f, to: t });
+                w.hide();
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let lb = list.clone();
+        btn_del.set_callback(move |_| {
+            let idx = lb.value();
+            if idx > 0 {
+                if let Some(txt) = lb.text(idx) {
+                    if let Some((k, _)) = txt.split_once(" -> ") {
+                        *res.borrow_mut() = Some(QuickCorrectDialogResult::Delete(k.to_string()));
+                        w.hide();
+                    }
+                }
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        btn_run.set_callback(move |_| {
+            *res.borrow_mut() = Some(QuickCorrectDialogResult::RunBatch);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        btn_ok.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Interactive Motif Thesaurus dialog with recursive drill-down and Back history.
+pub fn show_thesaurus_dialog(
+    thesaurus: &wp_core::Thesaurus,
+    initial_word: &str,
+) -> Option<String> {
+    let result: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let history: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let mut win = Window::default().with_size(460, 340).with_label("Thesaurus");
+    win.make_modal(true);
+
+    let mut word_in = Input::new(82, 16, 200, 24, "Word:");
+    word_in.set_value(initial_word);
+    let mut btn_lookup = Button::new(290, 16, 76, 24, "Look Up");
+    let mut btn_back = Button::new(372, 16, 72, 24, "Back");
+
+    let rep_in = Input::new(82, 48, 200, 24, "Replace:");
+    let mut list = HoldBrowser::new(16, 92, 330, 200, "Synonyms / Antonyms:");
+    list.set_align(Align::TopLeft);
+
+    let populate = {
+        let th = thesaurus.clone();
+        let lb_ref = list.clone();
+        let ri_ref = rep_in.clone();
+        Rc::new(move |word: &str| {
+            let mut lb = lb_ref.clone();
+            let mut ri = ri_ref.clone();
+            lb.clear();
+            let entries = th.lookup(word);
+            if entries.is_empty() {
+                lb.add("(no entries found)");
+                return;
+            }
+            for e in entries {
+                lb.add(&format!("--- {} ({}) ---", e.headword, e.pos));
+                for s in e.synonyms {
+                    lb.add(&s);
+                }
+                for a in e.antonyms {
+                    lb.add(&format!("[ant] {a}"));
+                }
+            }
+            if lb.size() >= 2 {
+                if let Some(first) = lb.text(2) {
+                    if !first.starts_with("---") && !first.starts_with("[ant] ") {
+                        ri.set_value(&first);
+                    }
+                }
+            }
+        })
+    };
+    populate(initial_word);
+
+    let mut btn_replace = ReturnButton::new(358, 92, 86, 26, "Replace");
+    let mut btn_drill = Button::new(358, 124, 86, 26, "Drill Down");
+    let mut btn_close = Button::new(358, 266, 86, 26, "Close");
+
+    {
+        let pop = Rc::clone(&populate);
+        let hist = Rc::clone(&history);
+        let wi = word_in.clone();
+        btn_lookup.set_callback(move |_| {
+            let next = wi.value().trim().to_string();
+            if !next.is_empty() {
+                hist.borrow_mut().push(next.clone());
+                pop(&next);
+            }
+        });
+    }
+    {
+        let pop = Rc::clone(&populate);
+        let hist = Rc::clone(&history);
+        let mut wi = word_in.clone();
+        btn_back.set_callback(move |_| {
+            let prev = {
+                let mut h = hist.borrow_mut();
+                if h.len() >= 2 {
+                    h.pop();
+                    h.last().cloned()
+                } else {
+                    None
+                }
+            };
+            if let Some(w) = prev {
+                wi.set_value(&w);
+                pop(&w);
+            }
+        });
+    }
+    {
+        let lb = list.clone();
+        let mut ri = rep_in.clone();
+        list.set_callback(move |_| {
+            let idx = lb.value();
+            if idx > 0 {
+                if let Some(txt) = lb.text(idx) {
+                    if !txt.starts_with("---") && !txt.starts_with('(') {
+                        let clean = txt.trim_start_matches("[ant] ").to_string();
+                        ri.set_value(&clean);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let pop = Rc::clone(&populate);
+        let hist = Rc::clone(&history);
+        let mut wi = word_in.clone();
+        let ri = rep_in.clone();
+        btn_drill.set_callback(move |_| {
+            let target = ri.value().trim().to_string();
+            if !target.is_empty() {
+                hist.borrow_mut().push(target.clone());
+                wi.set_value(&target);
+                pop(&target);
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let ri = rep_in.clone();
+        btn_replace.set_callback(move |_| {
+            let val = ri.value().trim().to_string();
+            if !val.is_empty() {
+                *res.borrow_mut() = Some(val);
+            }
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        btn_close.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Action returned from the Mail Merge modal dialog.
+#[derive(Debug, Clone)]
+pub enum MailMergeDialogResult {
+    InsertField(String),
+    InsertCode(RawVariableFunction),
+    RunMerge {
+        data_path: PathBuf,
+        remove_blank_lines: bool,
+    },
+}
+
+/// Classic Motif Mail Merge dialog (insert merge codes or run merge into a new MDI tab).
+pub fn show_mail_merge_dialog() -> Option<MailMergeDialogResult> {
+    let result: Rc<RefCell<Option<MailMergeDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(430, 260).with_label("Mail Merge");
+    win.make_modal(true);
+
+    let mut field_in = Input::new(110, 18, 200, 24, "Field Name:");
+    field_in.set_value("Name");
+    let mut btn_ins_field = Button::new(320, 18, 94, 24, "Insert Field");
+
+    let mut btn_date = Button::new(16, 56, 94, 24, "DATE");
+    let mut btn_endf = Button::new(118, 56, 94, 24, "ENDFIELD");
+    let mut btn_endr = Button::new(220, 56, 94, 24, "ENDRECORD");
+    let mut btn_endif = Button::new(322, 56, 92, 24, "ENDIF");
+
+    let data_in = Input::new(110, 108, 220, 24, "Data File:");
+    let mut btn_browse = Button::new(338, 108, 76, 24, "Browse...");
+    let chk_blank = CheckButton::new(110, 140, 280, 22, "Remove blank lines for empty fields");
+    chk_blank.set_checked(true);
+
+    let mut btn_run = ReturnButton::new(220, 204, 96, 28, "Merge...");
+    let mut btn_cancel = Button::new(324, 204, 90, 28, "Cancel");
+
+    {
+        let mut di = data_in.clone();
+        btn_browse.set_callback(move |_| {
+            let mut fd = FileDialog::new(FileDialogType::BrowseFile);
+            fd.set_title("Select Merge Data File");
+            fd.set_filter("Merge Data\t*.{wpd,csv,tsv,txt}\nAll Files\t*");
+            fd.show();
+            let p = fd.filename();
+            if !p.as_os_str().is_empty() {
+                di.set_value(&p.display().to_string());
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let fi = field_in.clone();
+        btn_ins_field.set_callback(move |_| {
+            let name = fi.value().trim().to_string();
+            if !name.is_empty() {
+                *res.borrow_mut() = Some(MailMergeDialogResult::InsertField(name));
+                w.hide();
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        btn_date.set_callback(move |_| {
+            *res.borrow_mut() = Some(MailMergeDialogResult::InsertCode(
+                RawVariableFunction::merge_date(),
+            ));
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        btn_endf.set_callback(move |_| {
+            *res.borrow_mut() = Some(MailMergeDialogResult::InsertCode(
+                RawVariableFunction::merge_end_field(),
+            ));
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        btn_endr.set_callback(move |_| {
+            *res.borrow_mut() = Some(MailMergeDialogResult::InsertCode(
+                RawVariableFunction::merge_end_record(),
+            ));
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        btn_endif.set_callback(move |_| {
+            *res.borrow_mut() = Some(MailMergeDialogResult::InsertCode(
+                RawVariableFunction::merge_endif(),
+            ));
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let di = data_in.clone();
+        btn_run.set_callback(move |_| {
+            let p = di.value().trim().to_string();
+            if p.is_empty() {
+                show_error_dialog("Please choose a merge data file.");
+                return;
+            }
+            *res.borrow_mut() = Some(MailMergeDialogResult::RunMerge {
+                data_path: PathBuf::from(p),
+                remove_blank_lines: chk_blank.is_checked(),
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        btn_cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from the Envelope modal dialog.
+#[derive(Debug, Clone)]
+pub struct EnvelopeDialogResult {
+    pub spec: wp_core::EnvelopeSpec,
+    pub append_to_active: bool,
+}
+
+/// Classic Motif Envelope dialog pre-filled with auto-detected mailing address.
+pub fn show_envelope_dialog(detected_mailing: Option<&str>) -> Option<EnvelopeDialogResult> {
+    let result: Rc<RefCell<Option<EnvelopeDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(430, 320).with_label("Envelope");
+    win.make_modal(true);
+
+    let mut size_ch = Choice::new(120, 16, 286, 24, "Envelope Size:");
+    size_ch.add_choice("#10 Commercial (9.5 x 4.125 in)|#9 Commercial|Monarch|ISO DL");
+    size_ch.set_value(0);
+
+    let mut ret_in = MultilineInput::new(120, 50, 286, 68, "Return Address:");
+    ret_in.set_value("");
+    let mut mail_in = MultilineInput::new(120, 128, 286, 82, "Mailing Address:");
+    if let Some(addr) = detected_mailing {
+        mail_in.set_value(addr);
+    }
+    let chk_postnet = CheckButton::new(120, 218, 240, 22, "Include POSTNET barcode");
+    chk_postnet.set_checked(true);
+    let chk_append = CheckButton::new(120, 242, 240, 22, "Append to current document");
+
+    let mut ok = ReturnButton::new(236, 276, 80, 28, "Create");
+    let mut cancel = Button::new(326, 276, 80, 28, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let size = match size_ch.value() {
+                1 => wp_core::EnvelopeSize::Com9,
+                2 => wp_core::EnvelopeSize::Monarch,
+                3 => wp_core::EnvelopeSize::Dl,
+                _ => wp_core::EnvelopeSize::Com10,
+            };
+            *res.borrow_mut() = Some(EnvelopeDialogResult {
+                spec: wp_core::EnvelopeSpec {
+                    size,
+                    return_address: ret_in.value(),
+                    mailing_address: mail_in.value(),
+                    include_postnet: chk_postnet.is_checked(),
+                    postnet_zip: None,
+                },
+                append_to_active: chk_append.is_checked(),
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from the Labels modal dialog.
+#[derive(Debug, Clone)]
+pub struct LabelsDialogResult {
+    pub spec: wp_core::LabelSpec,
+    pub entries: Vec<String>,
+}
+
+/// Classic Motif Labels dialog with Avery presets.
+pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
+    let result: Rc<RefCell<Option<LabelsDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(430, 310).with_label("Labels");
+    win.make_modal(true);
+
+    let mut preset_ch = Choice::new(115, 16, 294, 24, "Preset:");
+    preset_ch.add_choice("Avery 5160 (3x10 Address)|Avery 5161 (2x10 Address)|Avery 5162 (2x7 Address)|Avery 5163 (2x5 Shipping)|Avery 5164 (2x3 Shipping)|Avery 5167 (4x20 Return)");
+    preset_ch.set_value(0);
+
+    let mut entries_in = MultilineInput::new(115, 52, 294, 196, "Labels (blank line\nseparates):");
+    entries_in.set_value("Alice Smith\n123 Main St\nAnytown, CA 90210\n\nBob Jones\n456 Oak Ave\nPortland, OR 97201");
+
+    let mut ok = ReturnButton::new(236, 264, 80, 28, "Create");
+    let mut cancel = Button::new(326, 264, 80, 28, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let preset = match preset_ch.value() {
+                1 => wp_core::LabelPreset::Avery5161,
+                2 => wp_core::LabelPreset::Avery5162,
+                3 => wp_core::LabelPreset::Avery5163,
+                4 => wp_core::LabelPreset::Avery5164,
+                5 => wp_core::LabelPreset::Avery5167,
+                _ => wp_core::LabelPreset::Avery5160,
+            };
+            let raw = entries_in.value().replace("\r\n", "\n");
+            let entries: Vec<String> = raw
+                .split("\n\n")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            *res.borrow_mut() = Some(LabelsDialogResult {
+                spec: preset.spec(),
+                entries,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Classic Motif Multi-Key Sort dialog.
+pub fn show_sort_dialog() -> Option<wp_core::SortOptions> {
+    let result: Rc<RefCell<Option<wp_core::SortOptions>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(380, 230).with_label("Sort Document");
+    win.make_modal(true);
+
+    let mut rt_ch = Choice::new(120, 18, 240, 24, "Sort By:");
+    rt_ch.add_choice("Lines|Paragraphs|Merge Records|Table Rows");
+    rt_ch.set_value(0);
+
+    let mut kt_ch = Choice::new(120, 52, 240, 24, "Key Type:");
+    kt_ch.add_choice("Alphanumeric|Numeric");
+    kt_ch.set_value(0);
+
+    let mut ord_ch = Choice::new(120, 86, 240, 24, "Order:");
+    ord_ch.add_choice("Ascending|Descending");
+    ord_ch.set_value(0);
+
+    let mut field_in = IntInput::new(120, 120, 72, 24, "Field:");
+    field_in.set_value("1");
+    let mut word_in = IntInput::new(288, 120, 72, 24, "Word:");
+    word_in.set_value("1");
+
+    let chk_case = CheckButton::new(120, 152, 220, 22, "Case sensitive");
+
+    let mut ok = ReturnButton::new(190, 188, 80, 28, "Sort");
+    let mut cancel = Button::new(280, 188, 80, 28, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let record_type = match rt_ch.value() {
+                1 => wp_core::SortRecordType::Paragraph,
+                2 => wp_core::SortRecordType::MergeRecord,
+                3 => wp_core::SortRecordType::TableRow,
+                _ => wp_core::SortRecordType::Line,
+            };
+            let key_type = if kt_ch.value() == 1 {
+                wp_core::SortKeyType::Numeric
+            } else {
+                wp_core::SortKeyType::Alpha
+            };
+            let order = if ord_ch.value() == 1 {
+                wp_core::SortOrder::Descending
+            } else {
+                wp_core::SortOrder::Ascending
+            };
+            let field = field_in.value().trim().parse::<usize>().unwrap_or(1).max(1);
+            let word = word_in.value().trim().parse::<i32>().unwrap_or(1).max(1);
+            *res.borrow_mut() = Some(wp_core::SortOptions {
+                record_type,
+                keys: vec![wp_core::SortKey {
+                    key_type,
+                    order,
+                    field,
+                    line: 1,
+                    word,
+                }],
+                case_sensitive: chk_case.is_checked(),
+                ..wp_core::SortOptions::default()
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Prompt for a document encryption/decryption password.
+pub fn show_password_dialog(title: &str, prompt: &str) -> Option<String> {
+    let result: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(340, 140).with_label(title);
+    win.make_modal(true);
+
+    let _lbl = Frame::new(14, 14, 312, 24, prompt).with_align(Align::Left | Align::Inside);
+    let pw_in = fltk::input::SecretInput::new(94, 46, 232, 24, "Password:");
+
+    let mut ok = ReturnButton::new(156, 94, 80, 28, "OK");
+    let mut cancel = Button::new(246, 94, 80, 28, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let v = pw_in.value();
+            if !v.is_empty() {
+                *res.borrow_mut() = Some(v);
+            }
             w.hide();
         });
     }

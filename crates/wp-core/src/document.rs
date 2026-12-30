@@ -218,6 +218,23 @@ impl Document {
         }
     }
 
+    /// Load a bare, OLE2-wrapped, or XOR-encrypted WP 6/7/8 `.wpd` buffer.
+    pub fn from_wpd_bytes_with_password(
+        bytes: &[u8],
+        password: Option<&str>,
+    ) -> Result<Self, crate::convert::ConvertError> {
+        let (doc, _) = crate::convert::import_document(bytes, None, None, password)?;
+        Ok(doc)
+    }
+
+    /// Serialize this document as an XOR-encrypted WP 6/7/8 `.wpd` buffer.
+    pub fn to_encrypted_wpd_bytes(
+        &self,
+        password: &str,
+    ) -> Result<Vec<u8>, crate::convert::ConvertError> {
+        crate::convert::encrypt_wpd_bytes(&self.to_wpd_bytes(), password)
+    }
+
     /// Borrow the preserved `.wpd` prefix metadata, if this document was loaded from `.wpd`.
     pub fn wpd_prefix(&self) -> Option<&WpdPrefix> {
         self.wpd_prefix.as_ref()
@@ -3714,6 +3731,144 @@ impl Document {
             self.replace_tok_span(start, end, &toks);
         }
         report
+    }
+
+    // ---- Mail Merge & Sort Helpers (Phase 9 M4) ----
+
+    /// Insert a Merge `FIELD(name)` code (`0xDB 0x90`).
+    pub fn insert_merge_field(&mut self, name: &str) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::merge_field(name)));
+    }
+
+    /// Insert a Merge `ENDFIELD` code (`0xDB 0x91`).
+    pub fn insert_merge_end_field(&mut self) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::merge_end_field()));
+    }
+
+    /// Insert a Merge `ENDRECORD` code (`0xDB 0x92`).
+    pub fn insert_merge_end_record(&mut self) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::merge_end_record()));
+    }
+
+    /// Insert a Merge `FIELDNAMES(...)` declaration (`0xDB 0x99`).
+    pub fn insert_merge_field_names(&mut self, names: &[&str]) {
+        let owned: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        self.insert_token(Token::RawVariable(
+            RawVariableFunction::merge_field_names_code(&owned),
+        ));
+    }
+
+    /// Insert any `RawVariableFunction` merge code at the cursor.
+    pub fn insert_merge_code(&mut self, rv: RawVariableFunction) {
+        self.insert_token(Token::RawVariable(rv));
+    }
+
+    /// Create an empty document preserving this document's prefix packets and open style prefix.
+    pub fn clone_shell_for_output(&self) -> Self {
+        let min_c = self.min_cursor();
+        let open_prefix: Vec<Token> = self.tokens.iter().take(min_c).cloned().collect();
+        let mut out = Self {
+            tokens: GapBuffer::from_vec(open_prefix),
+            cursor: min_c,
+            page: self.page,
+            wpd_prefix: self.wpd_prefix.clone(),
+            doc_id: next_doc_id(),
+            revision: 1,
+            edit_ring: [(0, 0, 0, 0); EDIT_RING_CAP],
+            edit_ring_head: 0,
+            edit_ring_len: 0,
+            undo_capture: None,
+        };
+        out.cursor = out.min_cursor();
+        out
+    }
+
+    /// Extract visible cell strings from the first table in the document (for Mail Merge data files).
+    pub fn first_table_grid_text(&self) -> Option<Vec<Vec<String>>> {
+        let tables = scan_doc_tables(&self.tokens);
+        let t = tables.first()?;
+        let mut out = Vec::with_capacity(t.rows.len());
+        for row in &t.rows {
+            let mut rv = Vec::with_capacity(t.col_widths.len());
+            for c in 0..t.col_widths.len() {
+                if let Some(cell) = row.cells.iter().find(|cl| cl.col_idx == c) {
+                    rv.push(tokens_plain_text_slice(
+                        &self.tokens,
+                        cell.body_start,
+                        cell.end_tok,
+                    ));
+                } else {
+                    rv.push(String::new());
+                }
+            }
+            out.push(rv);
+        }
+        Some(out)
+    }
+
+    /// Append a `0x6F` graphics data packet to this document's prefix and return its PID.
+    pub fn add_graphics_data_packet_public(&mut self, bytes: &[u8]) -> u16 {
+        self.ensure_wpd_prefix_mut().add_graphics_data_packet(bytes)
+    }
+
+    /// Replace token span `[start, end)` with `replacement` while recording undo/dirty tracking.
+    pub fn replace_range_with_tokens(&mut self, start: usize, end: usize, replacement: &[Token]) {
+        let lo = start.max(self.min_cursor()).min(self.tokens.len());
+        let hi = end.max(lo).min(self.tokens.len());
+        self.replace_tok_span(lo, hi, replacement);
+    }
+
+    /// Sort non-header rows of the table at the cursor, keeping `is_header` rows pinned at top.
+    pub fn sort_table_rows_at_cursor<F, C>(&mut self, keep_pred: F, cmp: C) -> Option<usize>
+    where
+        F: Fn(&[String]) -> bool,
+        C: Fn(&[String], &[String]) -> std::cmp::Ordering,
+    {
+        let ctx = self.table_context_at_cursor()?;
+        let tables = scan_doc_tables(&self.tokens);
+        let t = tables[ctx.table_index].clone();
+        let header_count = t
+            .pro_meta
+            .as_ref()
+            .map(|m| m.header_rows as usize)
+            .unwrap_or(0);
+        let mut ed = t.into_editable(&self.tokens);
+        let mut headers = Vec::new();
+        let mut data_rows = Vec::new();
+        for (i, row) in ed.rows.into_iter().enumerate() {
+            let is_hdr = i < header_count || row.meta.as_ref().is_some_and(|m| m.is_header);
+            if is_hdr && data_rows.is_empty() {
+                headers.push(row);
+            } else {
+                data_rows.push(row);
+            }
+        }
+        let row_texts = |row: &EditableRow| -> Vec<String> {
+            row.cells
+                .iter()
+                .map(|c| c.content.iter().filter_map(Token::to_plain_text).collect())
+                .collect()
+        };
+        data_rows.retain(|r| keep_pred(&row_texts(r)));
+        data_rows.sort_by(|a, b| cmp(&row_texts(a), &row_texts(b)));
+        let sorted_count = data_rows.len();
+        headers.extend(data_rows);
+        ed.rows = headers;
+        let rebuilt = ed.to_tokens();
+        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
+        self.restore_table_cursor(ctx.table_index, 0, 0);
+        Some(sorted_count)
+    }
+
+    /// Replace the document's prefix packet table (used by converters importing RTF/HTML/WP metadata).
+    pub fn set_wpd_prefix(&mut self, prefix: WpdPrefix) {
+        self.wpd_prefix = Some(prefix);
+        self.record_edit(0, 0, FULL_DOC_DIRTY_SENTINEL);
+    }
+
+    /// Record a full-document layout invalidation (e.g. after bulk prefix updates).
+    pub fn mark_prefix_dirty(&mut self) {
+        self.record_edit(0, 0, FULL_DOC_DIRTY_SENTINEL);
     }
 }
 

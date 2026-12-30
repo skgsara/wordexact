@@ -974,4 +974,52 @@ mod tests {
         assert!(has_red, "WPG 2.0 ellipse should render red pixels");
         assert!(rv.reveal_hits.len() >= 3);
     }
+
+    #[test]
+    fn phase9_m4_spell_as_you_go_squiggle_and_invalidation() {
+        let mut doc = Document::new();
+        doc.insert_str("Teh recieve ");
+        doc.insert_merge_field("Name");
+
+        let mut renderer = PageRenderer::new();
+        let mut cfg = RenderConfig {
+            width_px: 850,
+            height_px: 400,
+            dpi: 100,
+            show_reveal_codes: true,
+            show_spell_as_you_go: false,
+            ..RenderConfig::default()
+        };
+        let count_spell_red = |view: &RenderedView| -> usize {
+            view.buffer
+                .as_bytes()
+                .chunks_exact(4)
+                .filter(|px| px[0] == 220 && px[1] == 20 && px[2] == 20)
+                .count()
+        };
+
+        let mut cache = wp_core::IncrementalLayoutCache::new();
+        let mut view = None;
+        renderer.render_with_cache_into(&doc, &cfg, &mut cache, &mut view);
+        assert_eq!(
+            count_spell_red(view.as_ref().unwrap()),
+            0,
+            "default show_spell_as_you_go=false must draw zero red squiggle pixels"
+        );
+        assert!(doc.reveal_codes_string().contains("[MRG:FIELD(Name)]"));
+
+        cfg.show_spell_as_you_go = true;
+        renderer.render_with_cache_into(&doc, &cfg, &mut cache, &mut view);
+        let before = count_spell_red(view.as_ref().unwrap());
+        assert!(before > 0, "expected red squiggle pixels when enabled");
+
+        // Adding a flagged word must bump spell_dict_rev and repaint the cached buffer.
+        renderer.spell_dictionary_mut().add_user_word("recieve");
+        renderer.render_with_cache_into(&doc, &cfg, &mut cache, &mut view);
+        let after = count_spell_red(view.as_ref().unwrap());
+        assert!(
+            after < before,
+            "expected fewer red squiggle pixels after add_user_word (before={before}, after={after})"
+        );
+    }
 }

@@ -556,10 +556,45 @@ impl Default for ColorsPrefs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofingPrefs {
+    pub spell_as_you_go: bool,
+    pub quick_correct_enabled: bool,
+    pub quick_correct_caps_sentence: bool,
+    pub quick_correct_two_caps: bool,
+    pub quick_correct_smart_quotes: bool,
+    pub quick_correct_double_space: bool,
+    pub check_duplicate_words: bool,
+    pub check_irregular_caps: bool,
+    pub ignore_words_with_numbers: bool,
+    pub ignore_all_caps: bool,
+    pub user_dictionary_path: String,
+}
+
+impl Default for ProofingPrefs {
+    fn default() -> Self {
+        Self {
+            spell_as_you_go: false,
+            quick_correct_enabled: true,
+            quick_correct_caps_sentence: true,
+            quick_correct_two_caps: true,
+            quick_correct_smart_quotes: false,
+            quick_correct_double_space: false,
+            check_duplicate_words: true,
+            check_irregular_caps: true,
+            ignore_words_with_numbers: true,
+            ignore_all_caps: true,
+            user_dictionary_path: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrintPrefs {
     pub default_embed_fonts: bool,
     pub default_emit_page_labels: bool,
     pub default_reverse_order: bool,
+    pub default_printer: String,
+    pub default_copies: u16,
 }
 
 impl Default for PrintPrefs {
@@ -568,11 +603,13 @@ impl Default for PrintPrefs {
             default_embed_fonts: true,
             default_emit_page_labels: true,
             default_reverse_order: false,
+            default_printer: String::new(),
+            default_copies: 1,
         }
     }
 }
 
-/// Complete preferences state across all 10 WordPerfect 8.1 categories.
+/// Complete preferences state across all WordPerfect 8.1 categories plus Proofing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     pub display: DisplayPrefs,
@@ -585,6 +622,7 @@ pub struct Preferences {
     pub keyboard: KeyboardPrefs,
     pub colors: ColorsPrefs,
     pub print: PrintPrefs,
+    pub proofing: ProofingPrefs,
 }
 
 fn fmt_rgb_hex(rgb: [u8; 3]) -> String {
@@ -832,6 +870,60 @@ impl Preferences {
             "default_reverse_order = {}\n",
             self.print.default_reverse_order
         ));
+        out.push_str(&format!(
+            "default_printer = {}\n",
+            escape_ini_val(&self.print.default_printer)
+        ));
+        out.push_str(&format!(
+            "default_copies = {}\n",
+            self.print.default_copies.clamp(1, 999)
+        ));
+
+        out.push_str("\n[proofing]\n");
+        out.push_str(&format!(
+            "spell_as_you_go = {}\n",
+            self.proofing.spell_as_you_go
+        ));
+        out.push_str(&format!(
+            "quick_correct_enabled = {}\n",
+            self.proofing.quick_correct_enabled
+        ));
+        out.push_str(&format!(
+            "quick_correct_caps_sentence = {}\n",
+            self.proofing.quick_correct_caps_sentence
+        ));
+        out.push_str(&format!(
+            "quick_correct_two_caps = {}\n",
+            self.proofing.quick_correct_two_caps
+        ));
+        out.push_str(&format!(
+            "quick_correct_smart_quotes = {}\n",
+            self.proofing.quick_correct_smart_quotes
+        ));
+        out.push_str(&format!(
+            "quick_correct_double_space = {}\n",
+            self.proofing.quick_correct_double_space
+        ));
+        out.push_str(&format!(
+            "check_duplicate_words = {}\n",
+            self.proofing.check_duplicate_words
+        ));
+        out.push_str(&format!(
+            "check_irregular_caps = {}\n",
+            self.proofing.check_irregular_caps
+        ));
+        out.push_str(&format!(
+            "ignore_words_with_numbers = {}\n",
+            self.proofing.ignore_words_with_numbers
+        ));
+        out.push_str(&format!(
+            "ignore_all_caps = {}\n",
+            self.proofing.ignore_all_caps
+        ));
+        out.push_str(&format!(
+            "user_dictionary_path = {}\n",
+            escape_ini_val(&self.proofing.user_dictionary_path)
+        ));
 
         out
     }
@@ -1050,6 +1142,54 @@ impl Preferences {
                 }
                 ("print", "default_reverse_order") => {
                     prefs.print.default_reverse_order = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("print", "default_printer") => {
+                    prefs.print.default_printer = unescape_ini_val(val);
+                }
+                ("print", "default_copies") => {
+                    let n = val.parse::<u16>().map_err(|_| invalid())?;
+                    prefs.print.default_copies = n.clamp(1, 999);
+                }
+                ("proofing", "spell_as_you_go") => {
+                    prefs.proofing.spell_as_you_go = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "quick_correct_enabled") => {
+                    prefs.proofing.quick_correct_enabled =
+                        parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "quick_correct_caps_sentence") => {
+                    prefs.proofing.quick_correct_caps_sentence =
+                        parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "quick_correct_two_caps") => {
+                    prefs.proofing.quick_correct_two_caps =
+                        parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "quick_correct_smart_quotes") => {
+                    prefs.proofing.quick_correct_smart_quotes =
+                        parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "quick_correct_double_space") => {
+                    prefs.proofing.quick_correct_double_space =
+                        parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "check_duplicate_words") => {
+                    prefs.proofing.check_duplicate_words =
+                        parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "check_irregular_caps") => {
+                    prefs.proofing.check_irregular_caps =
+                        parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "ignore_words_with_numbers") => {
+                    prefs.proofing.ignore_words_with_numbers =
+                        parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "ignore_all_caps") => {
+                    prefs.proofing.ignore_all_caps = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "user_dictionary_path") => {
+                    prefs.proofing.user_dictionary_path = unescape_ini_val(val);
                 }
                 _ => {
                     // Forward compatibility: tolerate unknown sections/keys.

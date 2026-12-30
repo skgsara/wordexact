@@ -114,6 +114,8 @@ enum Subcommands {
         page: Option<usize>,
         #[arg(long)]
         no_kerning: bool,
+        #[arg(long)]
+        spell_as_you_go: bool,
     },
     /// Export a .wpd document to deterministic PostScript (DSC 3.0).
     ExportPs {
@@ -178,6 +180,8 @@ enum Subcommands {
         font_dirs: Vec<PathBuf>,
         #[arg(long)]
         dump_codes: bool,
+        #[arg(long)]
+        fixed_date: Option<String>,
     },
     /// Decode and validate a .wcm macro file and output JSON diagnostics.
     InspectMacro {
@@ -256,6 +260,106 @@ enum Subcommands {
     InspectGraphic {
         #[arg(long)]
         file: PathBuf,
+    },
+    /// Run clean-room spell checking (and optional Hunspell/wordlist loading) on a .wpd file.
+    SpellCheck {
+        #[arg(long)]
+        wpd: PathBuf,
+        #[arg(long)]
+        dict: Option<PathBuf>,
+        #[arg(long)]
+        aff: Option<PathBuf>,
+        #[arg(long)]
+        wordlist: Option<PathBuf>,
+        #[arg(long)]
+        auto_fix: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Look up synonyms and antonyms in the clean-room Thesaurus.
+    Thesaurus {
+        #[arg(long)]
+        word: String,
+        #[arg(long)]
+        custom: Option<PathBuf>,
+    },
+    /// Execute a Mail Merge combining a form document with a .wpd, table, or delimited data file.
+    MailMerge {
+        #[arg(long)]
+        form: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        delimiter: Option<String>,
+        #[arg(long)]
+        fixed_date: Option<String>,
+        #[arg(long)]
+        keep_blank_lines: bool,
+    },
+    /// Sort lines, paragraphs, merge records, or table rows in a .wpd file.
+    Sort {
+        #[arg(long)]
+        wpd: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "line")]
+        record_type: String,
+        #[arg(long, default_value = "alpha")]
+        key_type: String,
+        #[arg(long, default_value = "asc")]
+        order: String,
+        #[arg(long, default_value_t = 1)]
+        field: usize,
+        #[arg(long, default_value_t = 1)]
+        word: usize,
+        #[arg(long)]
+        case_sensitive: bool,
+    },
+    /// Convert between WPD 6-8, OLE2 WPD, encrypted WPD, WP 4.2/5.x, RTF, HTML5, and plain text.
+    Convert {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        encrypt_password: Option<String>,
+    },
+    /// Print a .wpd document via native OS spooler (CUPS / Win32) with dry-run and spool-to-file support.
+    Print {
+        #[arg(long)]
+        wpd: Option<PathBuf>,
+        #[arg(long)]
+        printer: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        copies: u16,
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(long)]
+        reverse: bool,
+        #[arg(long)]
+        collate: bool,
+        #[arg(long)]
+        duplex: Option<String>,
+        #[arg(long, default_value = "ps")]
+        format: String,
+        #[arg(long)]
+        embed_fonts: bool,
+        #[arg(long = "font-dir")]
+        font_dirs: Vec<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        spool_file: Option<PathBuf>,
+        #[arg(long)]
+        list_printers: bool,
     },
 }
 
@@ -560,6 +664,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             page_origin_y,
             page,
             no_kerning,
+            spell_as_you_go,
         } => {
             let mut doc = match wpd {
                 Some(path) => {
@@ -592,6 +697,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 page_index: page.map(|p| p.saturating_sub(1)),
                 enable_kerning: !no_kerning,
                 selection: None,
+                show_spell_as_you_go: spell_as_you_go,
                 ..RenderConfig::default()
             };
             let renderer = build_renderer(&font_dirs);
@@ -732,6 +838,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out,
             font_dirs,
             dump_codes,
+            fixed_date,
         } => {
             let _ = build_renderer(&font_dirs);
             let macro_bytes = fs::read(&macro_path)?;
@@ -744,6 +851,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref p) = input {
                 host.doc_path = Some(p.to_string_lossy().into_owned());
             }
+            host.fixed_date = fixed_date;
             let run = execute_macro(&source, &mut host, DEFAULT_MAX_MACRO_STEPS)?;
             let out_bytes = doc.to_wpd_bytes();
             write_file_with_parent(&out, &out_bytes)?;
@@ -975,6 +1083,324 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "sha256": sha256_hex(&bytes),
                 }))?
             );
+        }
+        Subcommands::SpellCheck {
+            wpd,
+            dict,
+            aff,
+            wordlist,
+            auto_fix,
+            out,
+        } => {
+            let mut sp = wp_core::SpellDictionary::new();
+            let mut loaded_extra = 0usize;
+            if let Some(wl) = wordlist {
+                loaded_extra += sp.load_wordlist_str(&fs::read_to_string(wl)?);
+            }
+            if let Some(dp) = dict {
+                let dic_bytes = fs::read(dp)?;
+                let dic_txt = String::from_utf8_lossy(&dic_bytes);
+                let aff_txt = match aff {
+                    Some(ap) => Some(fs::read_to_string(ap)?),
+                    None => None,
+                };
+                loaded_extra += sp.load_hunspell_dic_aff(&dic_txt, aff_txt.as_deref());
+            }
+            let bytes = fs::read(&wpd)?;
+            let (mut doc, _) = wp_core::import_document(&bytes, None, Some(&wpd), None)?;
+            let issues = sp.check_document(&doc);
+            let mut fixed = 0usize;
+            if auto_fix {
+                let mut rev_issues = issues.clone();
+                rev_issues.sort_by(|a, b| b.start_tok.cmp(&a.start_tok));
+                for iss in rev_issues {
+                    if let Some(first) = iss.suggestions.first() {
+                        doc.replace_range_with_text(iss.start_tok, iss.end_tok, first);
+                        fixed += 1;
+                    }
+                }
+                if let Some(op) = out {
+                    write_file_with_parent(&op, &doc.to_wpd_bytes())?;
+                }
+            }
+            let items: Vec<serde_json::Value> = issues
+                .into_iter()
+                .map(|iss| {
+                    serde_json::json!({
+                        "start": iss.start_tok,
+                        "end": iss.end_tok,
+                        "word": iss.word,
+                        "kind": format!("{:?}", iss.kind),
+                        "suggestions": iss.suggestions,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "loaded_extra": loaded_extra,
+                    "issue_count": items.len(),
+                    "fixed": fixed,
+                    "issues": items,
+                }))?
+            );
+        }
+        Subcommands::Thesaurus { word, custom } => {
+            let mut th = wp_core::Thesaurus::new();
+            if let Some(cp) = custom {
+                th.load_custom_str(&fs::read_to_string(cp)?);
+            }
+            let entries: Vec<serde_json::Value> = th
+                .lookup(&word)
+                .into_iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "headword": e.headword,
+                        "pos": e.pos,
+                        "gloss": e.gloss,
+                        "synonyms": e.synonyms,
+                        "antonyms": e.antonyms,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "word": word,
+                    "entries": entries,
+                }))?
+            );
+        }
+        Subcommands::MailMerge {
+            form,
+            data,
+            out,
+            delimiter,
+            fixed_date,
+            keep_blank_lines,
+        } => {
+            let form_bytes = fs::read(&form)?;
+            let (form_doc, _) = wp_core::import_document(&form_bytes, None, Some(&form), None)?;
+            let data_bytes = fs::read(&data)?;
+            let mut conv_prefs = wp_core::ConvertPrefs::default();
+            if let Some(d) = delimiter {
+                conv_prefs.field_delimiter = d;
+            }
+            let ds = if let Ok((data_doc, _)) =
+                wp_core::import_document(&data_bytes, None, Some(&data), None)
+            {
+                if data_doc.tokens().iter().any(|t| {
+                    matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
+                }) || data_doc.first_table_grid_text().is_some()
+                {
+                    wp_core::MergeDataSource::from_wpd_data_doc(&data_doc)
+                } else {
+                    let text = String::from_utf8_lossy(&data_bytes);
+                    wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
+                }
+            } else {
+                let text = String::from_utf8_lossy(&data_bytes);
+                wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
+            };
+            let opts = wp_core::MergeOptions {
+                remove_blank_lines_from_empty_fields: !keep_blank_lines,
+                fixed_date,
+                ..wp_core::MergeOptions::default()
+            };
+            let (merged, report) = wp_core::execute_mail_merge(&form_doc, &ds, &opts)?;
+            let out_bytes = merged.to_wpd_bytes();
+            write_file_with_parent(&out, &out_bytes)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "out": out,
+                    "bytes": out_bytes.len(),
+                    "sha256": sha256_hex(&out_bytes),
+                    "report": report,
+                }))?
+            );
+        }
+        Subcommands::Sort {
+            wpd,
+            out,
+            record_type,
+            key_type,
+            order,
+            field,
+            word,
+            case_sensitive,
+        } => {
+            let bytes = fs::read(&wpd)?;
+            let (mut doc, _) = wp_core::import_document(&bytes, None, Some(&wpd), None)?;
+            let rt = match record_type.to_ascii_lowercase().as_str() {
+                "paragraph" | "para" => wp_core::SortRecordType::Paragraph,
+                "merge" | "merge_record" => wp_core::SortRecordType::MergeRecord,
+                "table" | "table_row" => wp_core::SortRecordType::TableRow,
+                _ => wp_core::SortRecordType::Line,
+            };
+            let kt = match key_type.to_ascii_lowercase().as_str() {
+                "numeric" | "num" => wp_core::SortKeyType::Numeric,
+                _ => wp_core::SortKeyType::Alpha,
+            };
+            let ord = match order.to_ascii_lowercase().as_str() {
+                "desc" | "descending" => wp_core::SortOrder::Descending,
+                _ => wp_core::SortOrder::Ascending,
+            };
+            let opts = wp_core::SortOptions {
+                record_type: rt,
+                keys: vec![wp_core::SortKey {
+                    key_type: kt,
+                    order: ord,
+                    field: field.max(1),
+                    line: 1,
+                    word: word.max(1).min(i32::MAX as usize) as i32,
+                }],
+                case_sensitive,
+                ..wp_core::SortOptions::default()
+            };
+            let records_sorted = wp_core::sort_document(&mut doc, &opts)?;
+            let out_bytes = doc.to_wpd_bytes();
+            write_file_with_parent(&out, &out_bytes)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "out": out,
+                    "records_sorted": records_sorted,
+                    "bytes": out_bytes.len(),
+                    "sha256": sha256_hex(&out_bytes),
+                }))?
+            );
+        }
+        Subcommands::Convert {
+            input,
+            out,
+            from,
+            to,
+            password,
+            encrypt_password,
+        } => {
+            let bytes = fs::read(&input)?;
+            let in_fmt = from.as_deref().and_then(wp_core::DocumentFormat::from_name);
+            let (doc, detected) =
+                wp_core::import_document(&bytes, in_fmt, Some(&input), password.as_deref())?;
+            let out_fmt = to
+                .as_deref()
+                .and_then(wp_core::DocumentFormat::from_name)
+                .or_else(|| {
+                    out.extension()
+                        .and_then(|e| e.to_str())
+                        .and_then(wp_core::DocumentFormat::from_name)
+                })
+                .unwrap_or(wp_core::DocumentFormat::Wpd68);
+            let final_fmt = if encrypt_password.is_some() && out_fmt == wp_core::DocumentFormat::Wpd68 {
+                wp_core::DocumentFormat::WpdEncrypted
+            } else {
+                out_fmt
+            };
+            let out_bytes =
+                wp_core::export_document(&doc, final_fmt, encrypt_password.as_deref())?;
+            write_file_with_parent(&out, &out_bytes)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "from": format!("{detected:?}").to_lowercase(),
+                    "to": format!("{final_fmt:?}").to_lowercase(),
+                    "out": out,
+                    "bytes": out_bytes.len(),
+                    "sha256": sha256_hex(&out_bytes),
+                    "plain_text_len": doc.plain_text().len(),
+                }))?
+            );
+        }
+        Subcommands::Print {
+            wpd,
+            printer,
+            copies,
+            pages,
+            reverse,
+            collate,
+            duplex,
+            format,
+            embed_fonts,
+            font_dirs,
+            dry_run,
+            spool_file,
+            list_printers,
+        } => {
+            if list_printers {
+                let printers = wp_core::list_printers();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "printers": printers,
+                    }))?
+                );
+            } else {
+                let wpd_path = wpd.ok_or("print requires --wpd (or --list-printers)")?;
+                let bytes = fs::read(&wpd_path)?;
+                let (doc, _) = wp_core::import_document(&bytes, None, Some(&wpd_path), None)?;
+                let renderer = build_renderer(&font_dirs);
+                let layout = renderer.layout_document(&doc, true);
+                let payload_format = match format.to_ascii_lowercase().as_str() {
+                    "pdf" => wp_core::PrintPayloadFormat::Pdf,
+                    _ => wp_core::PrintPayloadFormat::PostScript,
+                };
+                let duplex_mode = match duplex.as_deref().unwrap_or("simplex").to_ascii_lowercase().as_str() {
+                    "long" | "long_edge" | "longedge" => wp_core::DuplexMode::LongEdge,
+                    "short" | "short_edge" | "shortedge" => wp_core::DuplexMode::ShortEdge,
+                    _ => wp_core::DuplexMode::Simplex,
+                };
+                let page_subset = match pages.as_deref() {
+                    Some(spec) => PageSubset::parse(spec)?,
+                    None => PageSubset::All,
+                };
+                let font_embed_mode = if embed_fonts {
+                    FontEmbedMode::EmbedType1
+                } else {
+                    FontEmbedMode::Base14
+                };
+                let provider: Option<&dyn wp_core::FontEmbedProvider> = if embed_fonts {
+                    Some(renderer.catalog())
+                } else {
+                    None
+                };
+                let report = wp_core::print_document_layout(
+                    &layout,
+                    provider,
+                    &wp_core::PrintJobOptions {
+                        printer_name: printer,
+                        copies: copies.max(1),
+                        collate,
+                        duplex: duplex_mode,
+                        job_title: wpd_path
+                            .file_name()
+                            .map(|f| f.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "wordexact".to_string()),
+                        payload_format,
+                        export_options: ExportOptions {
+                            font_embed_mode,
+                            page_subset,
+                            reverse_order: reverse,
+                            ..ExportOptions::default()
+                        },
+                        dry_run,
+                        spool_to_file: spool_file,
+                    },
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "report": report,
+                    }))?
+                );
+            }
         }
     }
     let _ = Attribute::Bold;
@@ -2051,5 +2477,50 @@ mod tests {
         let toks = sess.doc.tokens().to_vec();
         let (_, counts) = diff::canonicalize_tokens(&toks);
         assert!(counts.db_80_86_canonicalized >= 5);
+    }
+
+    #[test]
+    fn phase9_m4_json_commands_and_merge_canonicalizer() {
+        let mut sess = json_session::JsonSession::new(
+            RenderConfig::default(),
+            PageRenderer::new(),
+        );
+        let cmds = [
+            r#"{"cmd":"type_text","text":"Teh recieve quick fox\n"}"#,
+            r#"{"cmd":"spell_check"}"#,
+            r#"{"cmd":"set_spell_as_you_go","enabled":true}"#,
+            r#"{"cmd":"spell_add_word","word":"recieve"}"#,
+            r#"{"cmd":"quick_correct_add","from":"wpx","to":"wordexact"}"#,
+            r#"{"cmd":"type_text","text":"wpx "}"#,
+            r#"{"cmd":"quick_correct_apply"}"#,
+            r#"{"cmd":"thesaurus_lookup","word":"quick"}"#,
+            r#"{"cmd":"insert_merge_field","name":"Name"}"#,
+            r#"{"cmd":"insert_merge_code","kind":"date"}"#,
+            r#"{"cmd":"insert_merge_code","kind":"if","arg":"Tier=Gold"}"#,
+            r#"{"cmd":"insert_merge_code","kind":"else"}"#,
+            r#"{"cmd":"insert_merge_code","kind":"endif"}"#,
+            r#"{"cmd":"print_document","dry_run":true,"format":"pdf"}"#,
+            r#"{"cmd":"list_printers"}"#,
+        ];
+        for line in cmds {
+            let cmd: json_session::Command = serde_json::from_str(line).unwrap();
+            let resp = sess.execute(cmd).unwrap();
+            assert_eq!(resp["ok"], true, "failed cmd {line}: {resp}");
+        }
+        assert!(sess.config.show_spell_as_you_go);
+        assert!(sess.doc.plain_text().contains("wordexact"));
+        let toks = sess.doc.tokens().to_vec();
+        let (_, counts) = diff::canonicalize_tokens(&toks);
+        assert_eq!(counts.db_90_9b_canonicalized, 5);
+        assert!(sess.renderer.spell_dictionary().check_word("recieve"));
+
+        // Envelope & Labels & Sort smoke checks.
+        for line in [
+            r#"{"cmd":"create_envelope","size":"com10","return_address":"From","mailing_address":"To\n90210-1234"}"#,
+            r#"{"cmd":"create_labels","preset":"avery5160","entries":["Alice","Bob"]}"#,
+        ] {
+            let cmd: json_session::Command = serde_json::from_str(line).unwrap();
+            assert_eq!(sess.execute(cmd).unwrap()["ok"], true);
+        }
     }
 }

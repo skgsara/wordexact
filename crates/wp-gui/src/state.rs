@@ -24,6 +24,13 @@ use wp_render::{
     CanvasHit, DirtyRect, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode,
 };
 
+/// Error returned when opening a document file from disk (distinguishing password prompts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenDocError {
+    NeedPassword(String),
+    Message(String),
+}
+
 const BLINK_IDLE_GRACE: Duration = Duration::from_millis(400);
 
 /// MDI workspace presentation mode inside the desktop shell.
@@ -159,6 +166,8 @@ pub struct AppState {
     last_replace: String,
     last_macro_path: Option<PathBuf>,
     typeover_mode: bool,
+    quick_correct: wp_core::QuickCorrectEngine,
+    thesaurus: wp_core::Thesaurus,
 }
 
 impl AppState {
@@ -174,6 +183,9 @@ impl AppState {
     ) -> Self {
         let suppress_cursor = !config.show_cursor;
         config.selection = None;
+        let preferences = Preferences::default();
+        let mut quick_correct = wp_core::QuickCorrectEngine::new();
+        Self::sync_quick_correct_from_prefs(&mut quick_correct, &preferences.proofing);
         let mut initial = DocumentSession::new(1, document, &config);
         let mut rendered_opt: Option<RenderedView> = None;
         let initial_dirty = renderer.render_with_cache_into(
@@ -198,13 +210,26 @@ impl AppState {
             suppress_cursor,
             last_activity: Instant::now(),
             status_message: None,
-            preferences: Preferences::default(),
+            preferences,
             macro_recorder: MacroRecorder::new(),
             last_find: String::new(),
             last_replace: String::new(),
             last_macro_path: None,
             typeover_mode: false,
+            quick_correct,
+            thesaurus: wp_core::Thesaurus::new(),
         }
+    }
+
+    fn sync_quick_correct_from_prefs(
+        qc: &mut wp_core::QuickCorrectEngine,
+        prefs: &wp_core::ProofingPrefs,
+    ) {
+        qc.options.enabled = prefs.quick_correct_enabled;
+        qc.options.capitalize_sentence = prefs.quick_correct_caps_sentence;
+        qc.options.correct_two_caps = prefs.quick_correct_two_caps;
+        qc.options.smart_quotes = prefs.quick_correct_smart_quotes;
+        qc.options.double_space_to_single = prefs.quick_correct_double_space;
     }
 
     #[inline]
@@ -690,6 +715,11 @@ impl AppState {
             return;
         }
         let typeover = self.typeover_mode;
+        let qc_opt = (self.preferences.proofing.quick_correct_enabled
+            && self.quick_correct.options.enabled
+            && normalized.chars().count() == 1)
+            .then(|| self.quick_correct.clone());
+        let trigger_ch = normalized.chars().next();
         self.edit_with_undo(|doc, sel| {
             let had_selection = Self::delete_active_selection_in(doc, sel);
             if typeover && !had_selection && !normalized.contains('\n') {
@@ -701,6 +731,9 @@ impl AppState {
                 }
             } else {
                 doc.insert_str(&normalized);
+            }
+            if let (Some(qc), Some(ch)) = (qc_opt, trigger_ch) {
+                let _ = qc.apply_on_boundary(doc, ch);
             }
         });
         for seg in normalized.split_inclusive('\n') {
@@ -723,17 +756,38 @@ impl AppState {
     }
 
     pub fn insert_token(&mut self, token: Token) {
-        match &token {
-            Token::HardReturn => self.macro_recorder.record(RecordedAction::HardReturn),
-            Token::Tab => self.macro_recorder.record(RecordedAction::Tab),
-            Token::HardSpace => self.macro_recorder.record(RecordedAction::HardSpace),
-            Token::HardPage => self.macro_recorder.record(RecordedAction::HardPageBreak),
-            Token::Char(c) => self.macro_recorder.record(RecordedAction::Type(c.to_string())),
-            _ => {}
-        }
+        let boundary_ch = match &token {
+            Token::HardReturn => {
+                self.macro_recorder.record(RecordedAction::HardReturn);
+                Some('\n')
+            }
+            Token::Tab => {
+                self.macro_recorder.record(RecordedAction::Tab);
+                Some('\t')
+            }
+            Token::HardSpace => {
+                self.macro_recorder.record(RecordedAction::HardSpace);
+                None
+            }
+            Token::HardPage => {
+                self.macro_recorder.record(RecordedAction::HardPageBreak);
+                None
+            }
+            Token::Char(c) => {
+                self.macro_recorder.record(RecordedAction::Type(c.to_string()));
+                Some(*c)
+            }
+            _ => None,
+        };
+        let qc_opt = (self.preferences.proofing.quick_correct_enabled
+            && self.quick_correct.options.enabled)
+            .then(|| self.quick_correct.clone());
         self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
             doc.insert_token(token);
+            if let (Some(qc), Some(ch)) = (qc_opt, boundary_ch) {
+                let _ = qc.apply_on_boundary(doc, ch);
+            }
         });
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
@@ -2688,6 +2742,7 @@ impl AppState {
         self.record_dirty(dirty);
     }
 
+    #[cfg(test)]
     pub fn open_wpd_file(&mut self, path: &Path) -> Result<(), String> {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         let doc = Document::from_wpd_bytes(&bytes)
@@ -2711,6 +2766,7 @@ impl AppState {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn save_wpd_file(&mut self, path: &Path) -> Result<usize, String> {
         let bytes = self.active().document.to_wpd_bytes();
         if let Some(parent) = path.parent() {
@@ -2805,6 +2861,7 @@ impl AppState {
 
     pub fn set_preferences(&mut self, prefs: Preferences) {
         self.preferences = prefs;
+        Self::sync_quick_correct_from_prefs(&mut self.quick_correct, &self.preferences.proofing);
         self.config.apply_preferences(&self.preferences);
         let show_guides = self.config.show_margin_guides;
         let reveal_ratio_bps = self.config.reveal_codes_ratio_bps;
@@ -2818,6 +2875,380 @@ impl AppState {
         self.note_activity();
         self.clamp_scroll();
         self.re_render();
+    }
+
+    // ---- Phase 9 M4: Multi-format I/O, Proofing, Merge, Envelopes, Labels, Sort, Native Print ----
+
+    /// Open a document in any supported format (`.wpd`, OLE2, encrypted, WP 4.2/5.x, RTF, HTML, text).
+    pub fn open_document_file(
+        &mut self,
+        path: &Path,
+        in_new_tab: bool,
+        password: Option<&str>,
+    ) -> Result<usize, OpenDocError> {
+        let bytes = fs::read(path)
+            .map_err(|e| OpenDocError::Message(format!("Failed to read {}: {e}", path.display())))?;
+        let (doc, fmt) = wp_core::import_document(&bytes, None, Some(path), password).map_err(|e| {
+            match e {
+                wp_core::ConvertError::PasswordRequired(_) => {
+                    OpenDocError::NeedPassword("This document is password-protected.".to_string())
+                }
+                wp_core::ConvertError::WrongPasswordOrUnsupportedEncryption { .. } => {
+                    OpenDocError::NeedPassword("Incorrect password (or unsupported encryption).".to_string())
+                }
+                other => OpenDocError::Message(format!("Failed to open {}: {other}", path.display())),
+            }
+        })?;
+        let target_idx = if in_new_tab {
+            let mut base_cfg = self.config;
+            base_cfg.scroll_x_px = 0;
+            base_cfg.scroll_y_px = 0;
+            base_cfg.page_index = None;
+            let mut session = DocumentSession::new(self.next_untitled_num, doc, &base_cfg);
+            self.next_untitled_num += 1;
+            session.file_path = Some(path.to_path_buf());
+            self.sessions.push(session);
+            self.active_session = self.sessions.len() - 1;
+            self.active_session
+        } else {
+            let s = self.active_mut();
+            s.document = doc;
+            s.file_path = Some(path.to_path_buf());
+            s.dirty = false;
+            s.selection_anchor = None;
+            s.preferred_x_wpu = None;
+            s.undo_log.clear();
+            s.layout_cache.invalidate();
+            s.scroll_x_px = 0;
+            s.scroll_y_px = 0;
+            s.page_index = None;
+            self.active_session
+        };
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
+        }
+        self.set_status_message(format!("Opened {} ({})", path.display(), fmt.display_name()));
+        self.note_activity();
+        self.re_render();
+        Ok(target_idx)
+    }
+
+    /// Save the active document in `.wpd` (or OLE2/encrypted/RTF/HTML/plain text).
+    pub fn save_document_file(
+        &mut self,
+        path: &Path,
+        format_override: Option<wp_core::DocumentFormat>,
+        encrypt_password: Option<&str>,
+    ) -> Result<usize, String> {
+        let inferred = format_override
+            .or_else(|| {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .and_then(wp_core::DocumentFormat::from_name)
+            })
+            .unwrap_or(wp_core::DocumentFormat::Wpd68);
+        let fmt = if encrypt_password.is_some() && inferred == wp_core::DocumentFormat::Wpd68 {
+            wp_core::DocumentFormat::WpdEncrypted
+        } else {
+            inferred
+        };
+        let bytes = wp_core::export_document(&self.active().document, fmt, encrypt_password)
+            .map_err(|e| format!("Failed to encode {}: {e}", path.display()))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+            }
+        }
+        fs::write(path, &bytes)
+            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        let s = self.active_mut();
+        if matches!(
+            fmt,
+            wp_core::DocumentFormat::Wpd68
+                | wp_core::DocumentFormat::WpdOle2
+                | wp_core::DocumentFormat::WpdEncrypted
+        ) {
+            s.file_path = Some(path.to_path_buf());
+            s.dirty = false;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("document");
+        self.set_status_message(format!("Saved {name} ({} bytes)", bytes.len()));
+        Ok(bytes.len())
+    }
+
+    pub fn show_spell_as_you_go(&self) -> bool {
+        self.config.show_spell_as_you_go
+    }
+
+    pub fn toggle_spell_as_you_go(&mut self) {
+        let next = !self.config.show_spell_as_you_go;
+        self.config.show_spell_as_you_go = next;
+        self.preferences.proofing.spell_as_you_go = next;
+        self.set_status_message(if next {
+            "Spell-As-You-Go: On"
+        } else {
+            "Spell-As-You-Go: Off"
+        });
+        self.re_render();
+    }
+
+    pub fn spell_issues(&self) -> Vec<wp_core::SpellIssue> {
+        self.renderer
+            .spell_dictionary()
+            .check_document(&self.active().document)
+    }
+
+    pub fn spell_issue_at_token(&self, tok_idx: usize) -> Option<wp_core::SpellIssue> {
+        self.spell_issues()
+            .into_iter()
+            .find(|iss| tok_idx >= iss.start_tok && tok_idx <= iss.end_tok)
+    }
+
+    pub fn spell_replace_span(&mut self, start: usize, end: usize, replacement: &str) {
+        self.edit_with_undo(|doc, sel| {
+            let lo = start.max(doc.min_cursor()).min(doc.tokens().len());
+            let hi = end.max(lo).min(doc.tokens().len());
+            doc.replace_range_with_text(lo, hi, replacement);
+            *sel = None;
+        });
+        self.active_mut().dirty = true;
+        self.re_render();
+    }
+
+    pub fn spell_add_word(&mut self, word: &str) -> bool {
+        let added = self.renderer.spell_dictionary_mut().add_user_word(word);
+        if added {
+            self.set_status_message(format!("Added '{word}' to user dictionary"));
+            self.re_render();
+        }
+        added
+    }
+
+    pub fn spell_ignore_word(&mut self, word: &str) {
+        self.renderer.spell_dictionary_mut().skip_all_word(word);
+        self.set_status_message(format!("Ignoring '{word}' in this session"));
+        self.re_render();
+    }
+
+    pub fn spell_load_hunspell(
+        &mut self,
+        dic_path: &Path,
+        aff_path: Option<&Path>,
+    ) -> Result<usize, String> {
+        let dic_bytes = fs::read(dic_path)
+            .map_err(|e| format!("Failed to read {}: {e}", dic_path.display()))?;
+        let dic_txt = String::from_utf8_lossy(&dic_bytes);
+        let aff_txt = match aff_path {
+            Some(ap) => Some(
+                fs::read_to_string(ap)
+                    .map_err(|e| format!("Failed to read {}: {e}", ap.display()))?,
+            ),
+            None => None,
+        };
+        let n = self
+            .renderer
+            .spell_dictionary_mut()
+            .load_hunspell_dic_aff(&dic_txt, aff_txt.as_deref());
+        self.re_render();
+        Ok(n)
+    }
+
+    pub fn quick_correct(&self) -> &wp_core::QuickCorrectEngine {
+        &self.quick_correct
+    }
+
+    pub fn quick_correct_mut(&mut self) -> &mut wp_core::QuickCorrectEngine {
+        &mut self.quick_correct
+    }
+
+    pub fn run_quick_correct_batch(&mut self) -> usize {
+        let qc = self.quick_correct.clone();
+        let (count, _) = self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            qc.apply_to_document(doc)
+        });
+        if count > 0 {
+            self.active_mut().dirty = true;
+            self.re_render();
+        }
+        self.set_status_message(format!("QuickCorrect replaced {count} item(s)"));
+        count
+    }
+
+    pub fn thesaurus(&self) -> &wp_core::Thesaurus {
+        &self.thesaurus
+    }
+
+    pub fn current_word_span(&self) -> Option<(usize, usize, String)> {
+        let doc = &self.active().document;
+        let (s, e) = doc.word_bounds_at(doc.cursor());
+        if s >= e {
+            return None;
+        }
+        let w = doc.plain_text_range(s, e);
+        if w.trim().is_empty() {
+            None
+        } else {
+            Some((s, e, w))
+        }
+    }
+
+    pub fn replace_word_span(&mut self, start: usize, end: usize, replacement: &str) {
+        self.spell_replace_span(start, end, replacement);
+    }
+
+    pub fn insert_merge_field(&mut self, name: &str) {
+        self.macro_recorder
+            .record(RecordedAction::MergeField(name.to_string()));
+        self.edit_with_undo(|doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_merge_field(name);
+        });
+        self.active_mut().dirty = true;
+        self.re_render();
+    }
+
+    pub fn insert_merge_code(&mut self, rv: RawVariableFunction) {
+        self.edit_with_undo(|doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_merge_code(rv);
+        });
+        self.active_mut().dirty = true;
+        self.re_render();
+    }
+
+    pub fn execute_mail_merge_into_new_tab(
+        &mut self,
+        data_path: &Path,
+        opts: &wp_core::MergeOptions,
+    ) -> Result<usize, String> {
+        let bytes = fs::read(data_path)
+            .map_err(|e| format!("Failed to read {}: {e}", data_path.display()))?;
+        let ds = if let Ok((data_doc, _)) =
+            wp_core::import_document(&bytes, None, Some(data_path), None)
+        {
+            if data_doc.tokens().iter().any(|t| {
+                matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
+            }) || data_doc.first_table_grid_text().is_some()
+            {
+                wp_core::MergeDataSource::from_wpd_data_doc(&data_doc)
+            } else {
+                let text = String::from_utf8_lossy(&bytes);
+                wp_core::MergeDataSource::from_delimited_text(&text, &self.preferences.convert)
+            }
+        } else {
+            let text = String::from_utf8_lossy(&bytes);
+            wp_core::MergeDataSource::from_delimited_text(&text, &self.preferences.convert)
+        };
+        let (merged, report) = wp_core::execute_mail_merge(&self.active().document, &ds, opts)
+            .map_err(|e| format!("Mail merge failed: {e}"))?;
+        let mut base_cfg = self.config;
+        base_cfg.scroll_x_px = 0;
+        base_cfg.scroll_y_px = 0;
+        base_cfg.page_index = None;
+        let untitled = self.next_untitled_num;
+        self.next_untitled_num += 1;
+        let mut session = DocumentSession::new(untitled, merged, &base_cfg);
+        session.dirty = true;
+        self.sessions.push(session);
+        self.active_session = self.sessions.len() - 1;
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
+        }
+        self.set_status_message(format!(
+            "Mail Merge complete ({} record(s))",
+            report.records_merged
+        ));
+        self.re_render();
+        Ok(self.active_session)
+    }
+
+    pub fn create_envelope(&mut self, spec: &wp_core::EnvelopeSpec, append_to_active: bool) {
+        if append_to_active {
+            self.edit_with_undo(|doc, sel| {
+                *sel = None;
+                wp_core::append_envelope_to_document(doc, spec);
+            });
+            self.active_mut().dirty = true;
+            self.set_status_message("Appended envelope");
+        } else {
+            let env_doc = wp_core::build_envelope_document(spec);
+            let mut base_cfg = self.config;
+            base_cfg.scroll_x_px = 0;
+            base_cfg.scroll_y_px = 0;
+            base_cfg.page_index = None;
+            let untitled = self.next_untitled_num;
+            self.next_untitled_num += 1;
+            let mut session = DocumentSession::new(untitled, env_doc, &base_cfg);
+            session.dirty = true;
+            self.sessions.push(session);
+            self.active_session = self.sessions.len() - 1;
+            if let Some(ref mut rv) = self.rendered_opt {
+                rv.invalidate_pixel_cache();
+            }
+            self.set_status_message("Created envelope");
+        }
+        self.re_render();
+    }
+
+    pub fn create_labels_into_new_tab(
+        &mut self,
+        spec: &wp_core::LabelSpec,
+        entries: &[String],
+    ) -> Result<usize, String> {
+        let lbl_doc = wp_core::build_labels_document(spec, entries)
+            .map_err(|e| format!("Failed to build labels: {e}"))?;
+        let mut base_cfg = self.config;
+        base_cfg.scroll_x_px = 0;
+        base_cfg.scroll_y_px = 0;
+        base_cfg.page_index = None;
+        let untitled = self.next_untitled_num;
+        self.next_untitled_num += 1;
+        let mut session = DocumentSession::new(untitled, lbl_doc, &base_cfg);
+        session.dirty = true;
+        self.sessions.push(session);
+        self.active_session = self.sessions.len() - 1;
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
+        }
+        self.set_status_message(format!("Created {} label(s)", entries.len()));
+        self.re_render();
+        Ok(self.active_session)
+    }
+
+    pub fn sort_active_document(
+        &mut self,
+        opts: &wp_core::SortOptions,
+    ) -> Result<usize, String> {
+        let (res, _) = self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            wp_core::sort_document(doc, opts)
+        });
+        let count = res.map_err(|e| format!("Sort failed: {e}"))?;
+        self.active_mut().dirty = true;
+        self.set_status_message(format!("Sorted {count} record(s)"));
+        self.re_render();
+        Ok(count)
+    }
+
+    pub fn print_active_document(
+        &self,
+        opts: &wp_core::PrintJobOptions,
+    ) -> Result<wp_core::PrintJobReport, String> {
+        let layout = self
+            .renderer
+            .layout_document(&self.active().document, self.config.enable_kerning);
+        let provider: Option<&dyn wp_core::FontEmbedProvider> =
+            if opts.export_options.font_embed_mode == FontEmbedMode::EmbedType1 {
+                Some(self.renderer.catalog())
+            } else {
+                None
+            };
+        wp_core::print_document_layout(&layout, provider, opts).map_err(|e| e.to_string())
     }
 
     pub fn default_prefs_path() -> PathBuf {
@@ -2933,6 +3364,10 @@ impl AppState {
             .map(|p| p.to_string_lossy().into_owned());
         let mut reveal_flag = self.active().show_reveal_codes;
         let prefs = &self.preferences;
+        let thesaurus = &self.thesaurus;
+        let quick_correct = &mut self.quick_correct;
+        let spell_dict = self.renderer.spell_dictionary_mut();
+        let mut spell_ayg = self.config.show_spell_as_you_go;
         let s = &mut self.sessions[self.active_session];
         let sel_before = s.selection_anchor;
         s.document.begin_undo_capture();
@@ -2941,6 +3376,10 @@ impl AppState {
                 doc: &mut s.document,
                 selection_anchor: &mut s.selection_anchor,
                 show_reveal_codes: &mut reveal_flag,
+                show_spell_as_you_go: &mut spell_ayg,
+                spell_dict,
+                quick_correct,
+                thesaurus,
                 prefs,
                 doc_path: doc_path_str.as_deref(),
                 clipboard: &mut clip_text,
@@ -2948,6 +3387,7 @@ impl AppState {
             };
             execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS)
         };
+        self.config.show_spell_as_you_go = spell_ayg;
         let sel_after = s.selection_anchor;
         if let Some(entry) = s.document.finish_undo_capture(sel_before, sel_after) {
             s.undo_log.push(entry);
@@ -3507,6 +3947,10 @@ struct GuiMacroHost<'a> {
     doc: &'a mut Document,
     selection_anchor: &'a mut Option<usize>,
     show_reveal_codes: &'a mut bool,
+    show_spell_as_you_go: &'a mut bool,
+    spell_dict: &'a mut wp_core::SpellDictionary,
+    quick_correct: &'a mut wp_core::QuickCorrectEngine,
+    thesaurus: &'a wp_core::Thesaurus,
     prefs: &'a Preferences,
     doc_path: Option<&'a str>,
     clipboard: &'a mut String,
@@ -3546,6 +3990,21 @@ impl MacroHost for GuiMacroHost<'_> {
     }
     fn log_message(&mut self, msg: &str) {
         self.messages.push(msg.to_string());
+    }
+    fn spell_dictionary_mut(&mut self) -> Option<&mut wp_core::SpellDictionary> {
+        Some(self.spell_dict)
+    }
+    fn quick_correct_mut(&mut self) -> Option<&mut wp_core::QuickCorrectEngine> {
+        Some(self.quick_correct)
+    }
+    fn thesaurus(&self) -> Option<&wp_core::Thesaurus> {
+        Some(self.thesaurus)
+    }
+    fn show_spell_as_you_go(&self) -> bool {
+        *self.show_spell_as_you_go
+    }
+    fn set_spell_as_you_go(&mut self, on: bool) {
+        *self.show_spell_as_you_go = on;
     }
 }
 
@@ -4159,5 +4618,81 @@ mod tests {
         assert!(state.document().plain_text().contains("5"));
         assert!(state.undo());
         assert!(state.redo());
+    }
+
+    #[test]
+    fn phase9_m4_proofing_merge_sort_and_convert() {
+        let mut st = test_state("Teh recieve quick fox", false);
+        assert!(!st.show_spell_as_you_go());
+        st.toggle_spell_as_you_go();
+        assert!(st.show_spell_as_you_go());
+        let issues = st.spell_issues();
+        assert!(issues.iter().any(|i| i.word == "recieve"));
+        let rec = issues.iter().find(|i| i.word == "recieve").unwrap().clone();
+        assert!(st.spell_issue_at_token(rec.start_tok).is_some());
+        st.spell_replace_span(rec.start_tok, rec.end_tok, "receive");
+        assert!(st.document().plain_text().contains("receive"));
+
+        // Thesaurus lookup & QuickCorrect batch.
+        assert!(!st.thesaurus().lookup("quick").is_empty());
+        st.quick_correct_mut().add_entry("wpx", "wordexact");
+        st.insert_text(" wpx");
+        assert!(st.run_quick_correct_batch() >= 1);
+        assert!(st.document().plain_text().contains("wordexact"));
+
+        // Undoable Sort.
+        let mut sdoc = test_state("cherry\napple\nbanana", false);
+        let n = sdoc
+            .sort_active_document(&wp_core::SortOptions::default())
+            .expect("sort");
+        assert_eq!(n, 3);
+        assert_eq!(sdoc.document().plain_text(), "apple\nbanana\ncherry");
+        assert!(sdoc.undo());
+        assert_eq!(sdoc.document().plain_text(), "cherry\napple\nbanana");
+
+        // Envelope & Labels open new tabs cleanly.
+        let before_tabs = sdoc.document_count();
+        sdoc.create_envelope(
+            &wp_core::EnvelopeSpec {
+                return_address: "From".into(),
+                mailing_address: "To\n90210-1234".into(),
+                ..wp_core::EnvelopeSpec::default()
+            },
+            false,
+        );
+        assert_eq!(sdoc.document_count(), before_tabs + 1);
+        sdoc.create_labels_into_new_tab(
+            &wp_core::LabelPreset::Avery5160.spec(),
+            &["Alice".into(), "Bob".into()],
+        )
+        .expect("labels");
+        assert_eq!(sdoc.document_count(), before_tabs + 2);
+
+        // Multi-format RTF, HTML, and encrypted WPD open/save round-trip.
+        let dir = std::env::temp_dir().join("wordexact_gui_m4_test");
+        let _ = fs::create_dir_all(&dir);
+        let rtf_p = dir.join("test.rtf");
+        let html_p = dir.join("test.html");
+        let enc_p = dir.join("secret.wpd");
+        st.save_document_file(&rtf_p, None, None).expect("save rtf");
+        st.save_document_file(&html_p, None, None).expect("save html");
+        st.save_document_file(&enc_p, None, Some("PASS123"))
+            .expect("save enc");
+        st.open_document_file(&rtf_p, true, None).expect("open rtf");
+        assert!(st.document().plain_text().contains("wordexact"));
+        st.open_document_file(&html_p, true, None).expect("open html");
+        assert!(st.document().plain_text().contains("wordexact"));
+        assert!(matches!(
+            st.open_document_file(&enc_p, true, None),
+            Err(OpenDocError::NeedPassword(_))
+        ));
+        assert!(matches!(
+            st.open_document_file(&enc_p, true, Some("WRONG")),
+            Err(OpenDocError::NeedPassword(_))
+        ));
+        st.open_document_file(&enc_p, true, Some("PASS123"))
+            .expect("open enc");
+        assert!(st.document().plain_text().contains("wordexact"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

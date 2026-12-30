@@ -89,6 +89,7 @@ struct CliOptions {
     draft: bool,
     two_page: bool,
     show_margin_guides: bool,
+    show_spell_as_you_go: bool,
     hide_cursor: bool,
     dump_canvas: Option<PathBuf>,
     smoke_exit_ms: Option<u64>,
@@ -113,6 +114,7 @@ impl Default for CliOptions {
             draft: false,
             two_page: false,
             show_margin_guides: true,
+            show_spell_as_you_go: false,
             hide_cursor: false,
             dump_canvas: None,
             smoke_exit_ms: None,
@@ -146,6 +148,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                        --draft                      Start in continuous Draft View mode\n\
                        --two-page                   Start in side-by-side Two Page spread mode\n\
                        --no-margin-guides           Hide #CCCCCC margin guide lines\n\
+                       --spell-as-you-go            Highlight misspelled words with wavy red squiggles\n\
                        --hide-cursor                Suppress document caret for deterministic captures\n\
                        --dump-canvas <OUT.png>      Render headlessly without X11/GUI and emit JSON SHA-256\n\
                        --smoke-exit-ms <MS>         Launch native window, paint, emit JSON, exit after MS\n\
@@ -201,6 +204,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
             "--draft" => opts.draft = true,
             "--two-page" => opts.two_page = true,
             "--no-margin-guides" => opts.show_margin_guides = false,
+            "--spell-as-you-go" => opts.show_spell_as_you_go = true,
             "--hide-cursor" => opts.hide_cursor = true,
             "--dump-canvas" => {
                 i += 1;
@@ -277,7 +281,8 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
         Some(path) => {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-            Document::from_wpd_bytes(&bytes)
+            wp_core::import_document(&bytes, None, Some(path), None)
+                .map(|(d, _)| d)
                 .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?
         }
         None => seed_document(),
@@ -297,6 +302,7 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
             ViewMode::PageDirect
         },
         show_margin_guides: opts.show_margin_guides,
+        show_spell_as_you_go: opts.show_spell_as_you_go,
         show_cursor: !opts.hide_cursor,
         ..RenderConfig::default()
     };
@@ -307,9 +313,17 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
     if let Some(prefs_path) = &opts.prefs_path {
         state.load_preferences_file(prefs_path)?;
     }
+    if opts.show_spell_as_you_go && !state.show_spell_as_you_go() {
+        state.toggle_spell_as_you_go();
+    }
     if opts.file_paths.len() > 1 {
         for path in &opts.file_paths[1..] {
-            state.open_wpd_in_new_tab(path)?;
+            state
+                .open_document_file(path, true, None)
+                .map_err(|e| match e {
+                    state::OpenDocError::NeedPassword(msg)
+                    | state::OpenDocError::Message(msg) => msg,
+                })?;
         }
         state.switch_document(0);
     }
@@ -724,6 +738,12 @@ impl ChromeHandles {
         set_menu_active(&mut self.menu, "Edit/Redo", can_redo);
         set_menu_active(&mut self.menu, "Tools/Macro/Pause", macro_recording);
         set_menu_checked(&mut self.menu, "Tools/Macro/Pause", macro_paused);
+        let spell_ayg = shared_state
+            .try_borrow()
+            .ok()
+            .map(|s| s.show_spell_as_you_go())
+            .unwrap_or(false);
+        set_menu_checked(&mut self.menu, "Tools/Spell-As-You-Go", spell_ayg);
         set_menu_checked(&mut self.menu, "View/Toolbar", vis_tb);
         set_menu_checked(&mut self.menu, "View/Property Bar", vis_pb);
         set_menu_checked(&mut self.menu, "View/Ruler Bar", vis_rl);
@@ -937,7 +957,7 @@ fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool 
         existing_path.unwrap()
     };
 
-    let res = state.borrow_mut().save_wpd_file(&target);
+    let res = state.borrow_mut().save_document_file(&target, None, None);
     match res {
         Ok(_) => true,
         Err(err) => {
@@ -1072,15 +1092,33 @@ fn main() {
                 UiAction::OpenDoc => {
                     if let Some(path) = dialogs::open_file_dialog() {
                         let replace_empty = st_rc.borrow().is_single_empty_untitled();
-                        let res = if replace_empty {
-                            st_rc.borrow_mut().open_wpd_file(&path)
-                        } else {
-                            st_rc.borrow_mut().open_wpd_in_new_tab(&path).map(|_| ())
-                        };
-                        if let Err(err) = res {
-                            dialogs::show_error_dialog(&err);
+                        let mut password: Option<String> = None;
+                        loop {
+                            let res = st_rc.borrow_mut().open_document_file(
+                                &path,
+                                !replace_empty,
+                                password.as_deref(),
+                            );
+                            match res {
+                                Ok(_) => {
+                                    need_full_redraw = true;
+                                    break;
+                                }
+                                Err(state::OpenDocError::NeedPassword(msg)) => {
+                                    match dialogs::show_password_dialog(
+                                        "Open Password-Protected Document",
+                                        &msg,
+                                    ) {
+                                        Some(pw) => password = Some(pw),
+                                        None => break,
+                                    }
+                                }
+                                Err(state::OpenDocError::Message(err)) => {
+                                    dialogs::show_error_dialog(&err);
+                                    break;
+                                }
+                            }
                         }
-                        need_full_redraw = true;
                     }
                 }
                 UiAction::CloseDoc => {
@@ -1181,6 +1219,29 @@ fn main() {
                                     }
                                     need_redraw = true;
                                 }
+                            }
+                            dialogs::ExportFormatChoice::NativePrinter => {
+                                let opts = wp_core::PrintJobOptions {
+                                    printer_name: req.printer_name,
+                                    copies: req.copies,
+                                    collate: req.collate,
+                                    duplex: req.duplex,
+                                    job_title: base_name.clone(),
+                                    payload_format: wp_core::PrintPayloadFormat::PostScript,
+                                    export_options: req.options,
+                                    dry_run: false,
+                                    spool_to_file: req.spool_to_file,
+                                };
+                                let res = st_rc.borrow().print_active_document(&opts);
+                                match res {
+                                    Ok(rep) => st_rc.borrow_mut().set_status_message(format!(
+                                        "Printed ({} bytes, {})",
+                                        rep.payload_bytes,
+                                        &rep.payload_sha256[..rep.payload_sha256.len().min(8)]
+                                    )),
+                                    Err(e) => dialogs::show_error_dialog(&e),
+                                }
+                                need_redraw = true;
                             }
                         }
                     }
@@ -2344,6 +2405,197 @@ fn main() {
                 }
                 UiAction::ShowShortcutsDialog => dialogs::show_shortcuts_dialog(),
                 UiAction::ShowAboutDialog => dialogs::show_about_dialog(),
+                UiAction::SaveDocEncrypted => {
+                    if let Some(pw) = dialogs::show_password_dialog(
+                        "Save Password-Protected Document",
+                        "Enter password to encrypt this .wpd file:",
+                    ) {
+                        let preset = st_rc
+                            .borrow()
+                            .file_path()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_string());
+                        if let Some(path) = dialogs::save_file_dialog(preset.as_deref()) {
+                            let res = st_rc.borrow_mut().save_document_file(
+                                &path,
+                                Some(wp_core::DocumentFormat::WpdEncrypted),
+                                Some(&pw),
+                            );
+                            if let Err(err) = res {
+                                dialogs::show_error_dialog(&err);
+                            }
+                            need_redraw = true;
+                        }
+                    }
+                }
+                UiAction::ToggleSpellAsYouGo => {
+                    st_rc.borrow_mut().toggle_spell_as_you_go();
+                    need_full_redraw = true;
+                }
+                UiAction::SpellReplace {
+                    start,
+                    end,
+                    replacement,
+                } => {
+                    st_rc
+                        .borrow_mut()
+                        .spell_replace_span(start, end, &replacement);
+                    need_full_redraw = true;
+                }
+                UiAction::SpellAddWord(w) => {
+                    st_rc.borrow_mut().spell_add_word(&w);
+                    need_full_redraw = true;
+                }
+                UiAction::SpellIgnoreWord(w) => {
+                    st_rc.borrow_mut().spell_ignore_word(&w);
+                    need_full_redraw = true;
+                }
+                UiAction::ShowSpellCheckerDialog => {
+                    loop {
+                        let issues = st_rc.borrow().spell_issues();
+                        let Some(act) = dialogs::show_spell_checker_dialog(&issues) else {
+                            break;
+                        };
+                        match act {
+                            dialogs::SpellDialogAction::Replace {
+                                start,
+                                end,
+                                replacement,
+                            } => {
+                                st_rc
+                                    .borrow_mut()
+                                    .spell_replace_span(start, end, &replacement);
+                            }
+                            dialogs::SpellDialogAction::AddWord(w) => {
+                                st_rc.borrow_mut().spell_add_word(&w);
+                            }
+                            dialogs::SpellDialogAction::IgnoreAll(w) => {
+                                st_rc.borrow_mut().spell_ignore_word(&w);
+                            }
+                            dialogs::SpellDialogAction::LoadHunspell { dic_path, aff_path } => {
+                                if let Err(err) = st_rc
+                                    .borrow_mut()
+                                    .spell_load_hunspell(&dic_path, aff_path.as_deref())
+                                {
+                                    dialogs::show_error_dialog(&err);
+                                }
+                            }
+                        }
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowQuickCorrectDialog => {
+                    loop {
+                        let (entries, enabled) = {
+                            let st = st_rc.borrow();
+                            let qc = st.quick_correct();
+                            (qc.entries().clone(), qc.options.enabled)
+                        };
+                        let Some(res) = dialogs::show_quick_correct_dialog(&entries, enabled)
+                        else {
+                            break;
+                        };
+                        match res {
+                            dialogs::QuickCorrectDialogResult::Add { from, to } => {
+                                st_rc.borrow_mut().quick_correct_mut().add_entry(&from, &to);
+                            }
+                            dialogs::QuickCorrectDialogResult::Delete(from) => {
+                                st_rc.borrow_mut().quick_correct_mut().remove_entry(&from);
+                            }
+                            dialogs::QuickCorrectDialogResult::ToggleEnabled(en) => {
+                                let mut prefs = st_rc.borrow().preferences().clone();
+                                prefs.proofing.quick_correct_enabled = en;
+                                let mut st = st_rc.borrow_mut();
+                                st.set_preferences(prefs);
+                                st.quick_correct_mut().options.enabled = en;
+                            }
+                            dialogs::QuickCorrectDialogResult::RunBatch => {
+                                let n = st_rc.borrow_mut().run_quick_correct_batch();
+                                st_rc
+                                    .borrow_mut()
+                                    .set_status_message(format!("QuickCorrect: {n} replacement(s)"));
+                                need_full_redraw = true;
+                                break;
+                            }
+                        }
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowThesaurusDialog => {
+                    let (span, th) = {
+                        let st = st_rc.borrow();
+                        (st.current_word_span(), st.thesaurus().clone())
+                    };
+                    let initial_word = span
+                        .as_ref()
+                        .map(|(_, _, w)| w.as_str())
+                        .unwrap_or("");
+                    if let Some(rep) = dialogs::show_thesaurus_dialog(&th, initial_word) {
+                        if let Some((start, end, _)) = span {
+                            st_rc.borrow_mut().replace_word_span(start, end, &rep);
+                        } else {
+                            st_rc.borrow_mut().insert_text(&rep);
+                        }
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowMailMergeDialog => {
+                    if let Some(res) = dialogs::show_mail_merge_dialog() {
+                        match res {
+                            dialogs::MailMergeDialogResult::InsertField(name) => {
+                                st_rc.borrow_mut().insert_merge_field(&name);
+                            }
+                            dialogs::MailMergeDialogResult::InsertCode(rv) => {
+                                st_rc.borrow_mut().insert_merge_code(rv);
+                            }
+                            dialogs::MailMergeDialogResult::RunMerge {
+                                data_path,
+                                remove_blank_lines,
+                            } => {
+                                let opts = wp_core::MergeOptions {
+                                    remove_blank_lines_from_empty_fields: remove_blank_lines,
+                                    ..wp_core::MergeOptions::default()
+                                };
+                                if let Err(err) = st_rc
+                                    .borrow_mut()
+                                    .execute_mail_merge_into_new_tab(&data_path, &opts)
+                                {
+                                    dialogs::show_error_dialog(&err);
+                                }
+                            }
+                        }
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowEnvelopeDialog => {
+                    let detected = wp_core::detect_mailing_address(st_rc.borrow().document());
+                    if let Some(req) = dialogs::show_envelope_dialog(detected.as_deref()) {
+                        st_rc
+                            .borrow_mut()
+                            .create_envelope(&req.spec, req.append_to_active);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowLabelsDialog => {
+                    if let Some(req) = dialogs::show_labels_dialog() {
+                        if let Err(err) = st_rc
+                            .borrow_mut()
+                            .create_labels_into_new_tab(&req.spec, &req.entries)
+                        {
+                            dialogs::show_error_dialog(&err);
+                        }
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowSortDialog => {
+                    if let Some(opts) = dialogs::show_sort_dialog() {
+                        if let Err(err) = st_rc.borrow_mut().sort_active_document(&opts) {
+                            dialogs::show_error_dialog(&err);
+                        }
+                        need_full_redraw = true;
+                    }
+                }
                 UiAction::SyncChrome => {}
             }
 
@@ -2689,8 +2941,15 @@ fn main() {
         &mut menu,
         "&File/Save &As...",
         accel | Shortcut::Shift | 's',
-        MenuFlag::MenuDivider,
+        MenuFlag::Normal,
         UiAction::SaveDocAs,
+    );
+    add_item(
+        &mut menu,
+        "&File/Save Password-&Protected...",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::SaveDocEncrypted,
     );
     add_item(
         &mut menu,
@@ -3096,6 +3355,20 @@ fn main() {
     );
     add_item(
         &mut menu,
+        "&Format/&Envelope...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowEnvelopeDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Labels...",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::ShowLabelsDialog,
+    );
+    add_item(
+        &mut menu,
         "&Format/Line &Spacing...",
         Shortcut::None,
         MenuFlag::Normal,
@@ -3414,6 +3687,48 @@ fn main() {
         UiAction::ToggleAttr(Attribute::Subscript),
     );
 
+    add_item(
+        &mut menu,
+        "&Tools/&Spell Check...",
+        accel | Shortcut::from_key(Key::F1),
+        MenuFlag::Normal,
+        UiAction::ShowSpellCheckerDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/Spell-As-You-&Go",
+        Shortcut::None,
+        MenuFlag::Toggle,
+        UiAction::ToggleSpellAsYouGo,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/&Thesaurus...",
+        Shortcut::Alt | Shortcut::from_key(Key::F1),
+        MenuFlag::Normal,
+        UiAction::ShowThesaurusDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/&QuickCorrect...",
+        accel | Shortcut::Shift | Shortcut::from_key(Key::F1),
+        MenuFlag::MenuDivider,
+        UiAction::ShowQuickCorrectDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/&Merge...",
+        Shortcut::Shift | Shortcut::from_key(Key::F9),
+        MenuFlag::Normal,
+        UiAction::ShowMailMergeDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/So&rt...",
+        Shortcut::Alt | Shortcut::from_key(Key::F9),
+        MenuFlag::MenuDivider,
+        UiAction::ShowSortDialog,
+    );
     add_item(
         &mut menu,
         "&Tools/&Macro/&Play...",
