@@ -68,7 +68,7 @@ pub fn open_file_dialog() -> Option<PathBuf> {
 }
 
 /// Prompt to choose a destination path for Save / Save As (`.wpd`, `.rtf`, `.html`, `.txt`).
-pub fn save_file_dialog(default_name: Option<&str>) -> Option<PathBuf> {
+pub fn save_file_dialog(suggested: Option<&Path>) -> Option<PathBuf> {
     let mut dlg = FileDialog::new(FileDialogType::BrowseSaveFile);
     dlg.set_title("Save Document");
     dlg.set_option(FileDialogOptions::SaveAsConfirm);
@@ -79,8 +79,11 @@ pub fn save_file_dialog(default_name: Option<&str>) -> Option<PathBuf> {
          Plain Text\t*.txt\n\
          All Files\t*",
     );
-    if let Some(name) = default_name {
+    if let Some(name) = suggested.and_then(Path::file_name).and_then(|n| n.to_str()) {
         dlg.set_preset_file(name);
+    }
+    if let Some(dir) = suggested.and_then(Path::parent).filter(|d| d.is_dir()) {
+        let _ = dlg.set_directory(&dir);
     }
     dlg.show();
     let path = dlg.filename();
@@ -99,13 +102,205 @@ pub enum UnsavedChoice {
     Cancel,
 }
 
+/// WP 8.1's "Save changes to ...?" prompt. Return answers Yes (save).
 pub fn confirm_unsaved_dialog(doc_name: &str) -> UnsavedChoice {
-    let msg = format!("Save changes to {doc_name} before continuing?");
-    match dialog::choice2_default(&msg, "Cancel", "Discard", "Save") {
-        Some(2) => UnsavedChoice::Save,
+    let msg = format!("Save changes to {doc_name}?");
+    match button_dialog("WordPerfect", &msg, ["&Yes", "&No", "&Cancel"]) {
+        Some(0) => UnsavedChoice::Save,
         Some(1) => UnsavedChoice::Discard,
         _ => UnsavedChoice::Cancel,
     }
+}
+
+/// Modal question with up to three equally spaced buttons. The first one is the default, which
+/// is what Return activates; Escape and closing the window answer `None`.
+fn button_dialog<const N: usize>(title: &str, msg: &str, buttons: [&str; N]) -> Option<usize> {
+    const BTN_W: i32 = 84;
+    let answer: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
+    let msg = wrap_long_words(msg, 56);
+    let lines = msg.split('\n').map(|l| 1 + l.chars().count() as i32 / 56).sum::<i32>();
+    let w = 380;
+    let h = 86 + 16 * lines.max(1);
+    let mut win = Window::default().with_size(w, h).with_label(title);
+    win.make_modal(true);
+    // Escaped: FLTK labels treat '@' as the start of a symbol.
+    let label = msg.replace('@', "@@");
+    let _msg = Frame::new(16, 12, w - 32, h - 68, None)
+        .with_label(&label)
+        .with_align(Align::Center | Align::Inside | Align::Wrap);
+    let slot = (w - 16) / N as i32;
+    for (i, text) in buttons.iter().enumerate() {
+        let x = 8 + slot * i as i32 + (slot - BTN_W) / 2;
+        let ans = Rc::clone(&answer);
+        let mut dlg = win.clone();
+        let cb = move || {
+            *ans.borrow_mut() = Some(i);
+            dlg.hide();
+        };
+        if i == 0 {
+            let mut b = ReturnButton::new(x, h - 40, BTN_W, 28, None).with_label(text);
+            let mut cb = cb;
+            b.set_callback(move |_| cb());
+            let _ = b.take_focus();
+        } else {
+            let mut b = Button::new(x, h - 40, BTN_W, 28, None).with_label(text);
+            let mut cb = cb;
+            b.set_callback(move |_| cb());
+        }
+    }
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *answer.borrow();
+    out
+}
+
+/// Break words longer than `max` characters (long paths) so that a label can wrap them.
+fn wrap_long_words(msg: &str, max: usize) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut run = 0usize;
+    for ch in msg.chars() {
+        if ch.is_whitespace() {
+            run = 0;
+        } else {
+            if run == max {
+                out.push('\n');
+                run = 0;
+            }
+            run += 1;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Answer to the format question asked when saving over a file in another format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveFormatChoice {
+    WordPerfect68,
+    Original,
+    /// Pick a name and type in the Save As dialog.
+    Other,
+}
+
+/// WP 8.1's "File: ... was originally in ... format. Save file in:" dialog.
+pub fn show_save_format_dialog(
+    file_name: &str,
+    original: wp_core::DocumentFormat,
+    can_write_original: bool,
+) -> Option<SaveFormatChoice> {
+    let result: Rc<RefCell<Option<SaveFormatChoice>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(380, 226).with_label("Save Format");
+    win.make_modal(true);
+
+    let text = format!(
+        "File: {} was originally in\n{} format. Save file in:",
+        wrap_long_words(file_name, 44),
+        original.display_name()
+    )
+    .replace('@', "@@");
+    let _msg = Frame::new(14, 8, 352, 48, None)
+        .with_label(&text)
+        .with_align(Align::Left | Align::Inside | Align::Wrap);
+
+    let mut group = Group::new(14, 74, 352, 96, "Format");
+    group.set_frame(FrameType::EngravedFrame);
+    group.set_align(Align::TopLeft);
+    let mut rb_wp = RadioRoundButton::new(24, 80, 330, 24, "WordPerfect 6.x/7/8");
+    let orig_label = if can_write_original {
+        original.display_name().to_string()
+    } else {
+        format!("{} (cannot be written)", original.display_name())
+    };
+    let mut rb_orig = RadioRoundButton::new(24, 108, 330, 24, None).with_label(&orig_label);
+    if !can_write_original {
+        rb_orig.deactivate();
+    }
+    let rb_other = RadioRoundButton::new(24, 136, 330, 24, "Other...");
+    rb_wp.set_value(true);
+    group.end();
+
+    let mut ok = ReturnButton::new(196, 184, 80, 28, "OK");
+    let mut cancel = Button::new(286, 184, 80, 28, "Cancel");
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            *res.borrow_mut() = Some(if rb_other.value() {
+                SaveFormatChoice::Other
+            } else if rb_orig.value() {
+                SaveFormatChoice::Original
+            } else {
+                SaveFormatChoice::WordPerfect68
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *result.borrow();
+    out
+}
+
+/// Ask whether a copy of a password-protected document keeps its password.
+pub fn confirm_keep_password_dialog(doc_name: &str) -> Option<bool> {
+    let msg = format!("{doc_name} is password-protected.\nKeep the password on the saved file?");
+    match button_dialog("Password Protection", &msg, ["&Yes", "&No", "&Cancel"]) {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// Decision about one document found in the Timed Backup folder at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoverChoice {
+    Open,
+    Delete,
+    /// Decide later; the document is offered again at the next start.
+    Later,
+}
+
+/// Offer a Timed Backup left over by a session that did not exit cleanly. Return opens it.
+pub fn show_recover_dialog(
+    title: &str,
+    original: Option<&Path>,
+    age: Option<std::time::Duration>,
+) -> RecoverChoice {
+    let mut msg = format!("wordexact did not close properly. A timed backup of {title} exists.");
+    if let Some(p) = original {
+        msg.push_str(&format!("\nFile: {}", p.display()));
+    }
+    if let Some(age) = age {
+        let mins = age.as_secs() / 60;
+        let when = match mins {
+            0 => "less than a minute ago".to_string(),
+            1..=119 => format!("{mins} minute(s) ago"),
+            120..=2879 => format!("{} hours ago", mins / 60),
+            _ => format!("{} days ago", mins / 1440),
+        };
+        msg.push_str(&format!("\nBacked up {when}."));
+    }
+    match button_dialog("Timed Backup", &msg, ["&Open", "&Delete", "&Later"]) {
+        Some(0) => RecoverChoice::Open,
+        Some(1) => RecoverChoice::Delete,
+        _ => RecoverChoice::Later,
+    }
+}
+
+/// Second question before a recovery copy is deleted for good. Return keeps it.
+pub fn confirm_delete_backup_dialog(title: &str) -> bool {
+    let msg = format!("Delete the timed backup of {title}? This cannot be undone.");
+    button_dialog("Timed Backup", &msg, ["&Keep", "&Delete"]) == Some(1)
 }
 
 pub fn show_error_dialog(msg: &str) {
@@ -1756,7 +1951,7 @@ pub fn show_preferences_hub_dialog(
                 let _ = std::fs::create_dir_all(parent);
             }
             let ini = d.borrow().to_ini_string();
-            if let Err(e) = std::fs::write(&p, ini.as_bytes()) {
+            if let Err(e) = wp_core::atomic_write(&p, ini.as_bytes()) {
                 show_error_dialog(&format!("Failed to write {}: {e}", p.display()));
             }
         });

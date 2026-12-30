@@ -56,3 +56,7 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 
 ## Completed (Native outline encoding)
 - [18-native-outline-encoding.md](18-native-outline-encoding.md) — WP 8.1's own codes for outlines, bullets, counters, note references and footnote options, and conversion of old wordexact files that made WP hang or drop text.
+
+## Completed (Phase 10 safety fixes)
+- [19-table-pagination.md](19-table-pagination.md) — Tables, tall rows and columns continuing across pages, and the off-page text warning.
+- [20-safe-saving.md](20-safe-saving.md) — Atomic saving, save prompt, timed and original backups, format question and macro file errors.

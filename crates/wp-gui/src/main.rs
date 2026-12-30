@@ -5,6 +5,7 @@
 //! `wp-render`'s deterministic pure-Rust RGBA8 pixel buffer onto `DocumentCanvas`
 //! via `fltk::draw::draw_image()`.
 
+mod backup;
 mod canvas;
 mod dialogs;
 mod icons;
@@ -26,7 +27,7 @@ use fltk::window::DoubleWindow;
 use icons::{apply_icon, IconId};
 use mdi::{MdiTabBar, MdiWorkspace, DOC_TAB_H};
 use ruler::RulerBar;
-use state::{AppState, MdiMode};
+use state::{AppState, MdiMode, SaveNeed};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -277,15 +278,14 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
     } else {
         PageRenderer::with_font_dirs(&opts.font_dirs)
     };
-    let doc = match opts.file_paths.first() {
+    let (doc, first_format) = match opts.file_paths.first() {
         Some(path) => {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
             wp_core::import_document(&bytes, None, Some(path), None)
-                .map(|(d, _)| d)
                 .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?
         }
-        None => seed_document(),
+        None => (seed_document(), wp_core::DocumentFormat::Wpd68),
     };
     let config = RenderConfig {
         dpi: opts.dpi,
@@ -308,7 +308,7 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
     };
     let mut state = AppState::with_renderer(doc, config, renderer);
     if let Some(first_path) = opts.file_paths.first() {
-        state.set_file_path(Some(first_path.clone()));
+        state.set_opened_file(first_path.clone(), first_format);
     }
     if let Some(prefs_path) = &opts.prefs_path {
         state.load_preferences_file(prefs_path)?;
@@ -949,26 +949,59 @@ impl ChromeHandles {
 }
 
 fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool {
-    let existing_path = state
-        .borrow()
-        .file_path()
-        .map(|p| p.to_path_buf());
-    let target = if force_save_as || existing_path.is_none() {
-        let preset = existing_path
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str());
-        match dialogs::save_file_dialog(preset) {
-            Some(p) => p,
-            None => return false,
-        }
+    let need = if force_save_as {
+        SaveNeed::FileName
     } else {
-        existing_path.unwrap()
+        state.borrow().save_need()
     };
+    let res = match need {
+        SaveNeed::Nothing => state.borrow_mut().save_in_place(None),
+        SaveNeed::FileName => match save_as(state) {
+            Some(r) => r,
+            None => return false,
+        },
+        SaveNeed::Format(original) => {
+            let (name, can_keep, protected) = {
+                let st = state.borrow();
+                (
+                    st.document_display_name(st.active_document_index()),
+                    st.can_keep_disk_format(),
+                    st.file_password().is_some(),
+                )
+            };
+            match dialogs::show_save_format_dialog(&name, original, can_keep) {
+                Some(dialogs::SaveFormatChoice::WordPerfect68) => {
+                    let format = if protected {
+                        wp_core::DocumentFormat::WpdEncrypted
+                    } else {
+                        wp_core::DocumentFormat::Wpd68
+                    };
+                    state.borrow_mut().save_in_place(Some(format))
+                }
+                Some(dialogs::SaveFormatChoice::Original) => {
+                    state.borrow_mut().save_in_place(None)
+                }
+                Some(dialogs::SaveFormatChoice::Other) => match save_as(state) {
+                    Some(r) => r,
+                    None => return false,
+                },
+                None => return false,
+            }
+        }
+    };
+    finish_save(state, res)
+}
 
-    let res = state.borrow_mut().save_document_file(&target, None, None);
+/// Report the outcome of a save. Only a successful one may let a document close.
+fn finish_save(state: &Rc<RefCell<AppState>>, res: Result<usize, String>) -> bool {
     match res {
-        Ok(_) => true,
+        Ok(_) => {
+            let warning = state.borrow_mut().take_save_warning();
+            if let Some(w) = warning {
+                dialogs::show_error_dialog(&w);
+            }
+            true
+        }
         Err(err) => {
             dialogs::show_error_dialog(&err);
             false
@@ -976,11 +1009,91 @@ fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool 
     }
 }
 
+/// Run the Save As dialog; `None` when it was cancelled.
+fn save_as(state: &Rc<RefCell<AppState>>) -> Option<Result<usize, String>> {
+    let (suggested, password, name) = {
+        let st = state.borrow();
+        (
+            st.save_as_suggestion(),
+            st.file_password(),
+            st.document_display_name(st.active_document_index()),
+        )
+    };
+    let target = dialogs::save_file_dialog(suggested.as_deref())?;
+    let ext_format = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(wp_core::DocumentFormat::from_name);
+    // Only the WordPerfect 6/7/8 writer can encrypt.
+    let keep = match password {
+        Some(pw) if matches!(ext_format, None | Some(wp_core::DocumentFormat::Wpd68)) => {
+            dialogs::confirm_keep_password_dialog(&name)?.then_some(pw)
+        }
+        _ => None,
+    };
+    let res = state
+        .borrow_mut()
+        .save_document_file(&target, None, keep.as_deref());
+    Some(res)
+}
+
+/// Offer the documents that crashed instances left in the Timed Backup folder.
+fn offer_leftover_backups(state: &Rc<RefCell<AppState>>) -> bool {
+    let leftovers = state.borrow().find_leftover_backups();
+    let mut opened = false;
+    for left in leftovers {
+        let age = left.saved_at.elapsed().ok();
+        match dialogs::show_recover_dialog(&left.title, left.original.as_deref(), age) {
+            dialogs::RecoverChoice::Later => {}
+            dialogs::RecoverChoice::Delete => {
+                if dialogs::confirm_delete_backup_dialog(&left.title) {
+                    left.delete();
+                }
+            }
+            dialogs::RecoverChoice::Open => {
+                let mut password: Option<String> = None;
+                loop {
+                    let res = state
+                        .borrow_mut()
+                        .open_leftover_backup(&left, password.as_deref());
+                    match res {
+                        Ok(()) => {
+                            opened = true;
+                            // This instance takes over: drop the old copy once it has its own.
+                            let problem = state.borrow_mut().write_backups();
+                            if state.borrow().active_is_backed_up() {
+                                left.delete();
+                            } else if let Some(msg) = problem {
+                                dialogs::show_error_dialog(&msg);
+                            }
+                            break;
+                        }
+                        Err(state::OpenDocError::NeedPassword(msg)) => {
+                            match dialogs::show_password_dialog(
+                                "Open Password-Protected Document",
+                                &msg,
+                            ) {
+                                Some(pw) => password = Some(pw),
+                                None => break,
+                            }
+                        }
+                        Err(state::OpenDocError::Message(err)) => {
+                            dialogs::show_error_dialog(&err);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    opened
+}
+
 fn confirm_close_index(state: &Rc<RefCell<AppState>>, index: usize) -> bool {
     let (dirty, title) = {
         let st = state.borrow();
         let is_dirty = st.dirty_document_indices().contains(&index);
-        (is_dirty, st.document_display_name(index))
+        (is_dirty, st.document_prompt_name(index))
     };
     if !dirty {
         return true;
@@ -1299,6 +1412,7 @@ fn main() {
                 }
                 UiAction::ExitApp => {
                     if confirm_exit_all(&st_rc) {
+                        st_rc.borrow_mut().close_backups();
                         app::quit();
                         return;
                     }
@@ -1788,13 +1902,11 @@ fn main() {
                                 }
                             }
                             dialogs::MasterDocDialogResult::Condense { save_subdocs } => {
-                                if let Err(err) =
-                                    st_rc.borrow_mut().condense_master(save_subdocs)
-                                {
+                                let res = st_rc.borrow_mut().condense_master(save_subdocs);
+                                if let Err(err) = res {
                                     dialogs::show_error_dialog(&err);
-                                } else {
-                                    need_full_redraw = true;
                                 }
+                                need_full_redraw = true;
                             }
                         }
                     }
@@ -2207,16 +2319,18 @@ fn main() {
                 UiAction::ShowMacroPlayDialog => {
                     let dir = st_rc.borrow().preferences().files.macros_dir.clone();
                     if let Some(path) = dialogs::show_macro_play_dialog(&dir) {
-                        if let Err(e) = st_rc.borrow_mut().play_macro_file(&path) {
+                        let res = st_rc.borrow_mut().play_macro_file(&path);
+                        if let Err(e) = res {
                             dialogs::show_error_dialog(&e);
                         }
-                        need_redraw = true;
+                        need_full_redraw = true;
                     }
                 }
                 UiAction::ShowMacroRecordDialog => {
                     let recording = st_rc.borrow().is_macro_recording();
                     if recording {
-                        if let Err(e) = st_rc.borrow_mut().stop_macro_recording() {
+                        let res = st_rc.borrow_mut().stop_macro_recording();
+                        if let Err(e) = res {
                             dialogs::show_error_dialog(&e);
                         }
                         need_redraw = true;
@@ -2250,17 +2364,18 @@ fn main() {
                     {
                         match action {
                             dialogs::MacroEditorAction::Play(src) => {
-                                if let Err(e) = st_rc.borrow_mut().play_macro_source(&src) {
+                                let res = st_rc.borrow_mut().play_macro_source(&src);
+                                if let Err(e) = res {
                                     dialogs::show_error_dialog(&e);
                                 }
-                                need_redraw = true;
+                                need_full_redraw = true;
                             }
                             dialogs::MacroEditorAction::SaveAndClose { path, source } => {
                                 let bytes = wp_core::encode_wcm_bytes(&source);
                                 if let Some(parent) = path.parent() {
                                     let _ = std::fs::create_dir_all(parent);
                                 }
-                                match std::fs::write(&path, &bytes) {
+                                match wp_core::atomic_write(&path, &bytes) {
                                     Ok(()) => st_rc.borrow_mut().set_status_message(format!(
                                         "Saved macro {} ({} bytes)",
                                         path.display(),
@@ -2415,21 +2530,14 @@ fn main() {
                         "Save Password-Protected Document",
                         "Enter password to encrypt this .wpd file:",
                     ) {
-                        let preset = st_rc
-                            .borrow()
-                            .file_path()
-                            .and_then(|p| p.file_name())
-                            .and_then(|n| n.to_str())
-                            .map(|s| s.to_string());
-                        if let Some(path) = dialogs::save_file_dialog(preset.as_deref()) {
+                        let suggested = st_rc.borrow().save_as_suggestion();
+                        if let Some(path) = dialogs::save_file_dialog(suggested.as_deref()) {
                             let res = st_rc.borrow_mut().save_document_file(
                                 &path,
                                 Some(wp_core::DocumentFormat::WpdEncrypted),
                                 Some(&pw),
                             );
-                            if let Err(err) = res {
-                                dialogs::show_error_dialog(&err);
-                            }
+                            let _ = finish_save(&st_rc, res);
                             need_redraw = true;
                         }
                     }
@@ -4110,6 +4218,28 @@ fn main() {
         });
     }
 
+    // Timed Backup: a cheap check every few seconds against the interval in the preferences.
+    let interactive = opts.smoke_exit_ms.is_none();
+    if interactive {
+        shared_state
+            .borrow_mut()
+            .enable_backups(backup::default_recovery_dir());
+        let backup_state = Rc::clone(&shared_state);
+        let backup_chrome = Rc::clone(&chrome_cell);
+        app::add_timeout3(5.0, move |handle| {
+            let has_message = backup_state
+                .try_borrow_mut()
+                .is_ok_and(|mut st| st.tick_timed_backup());
+            if has_message {
+                let handles = backup_chrome.borrow().clone();
+                if let Some(mut h) = handles {
+                    h.sync(&backup_state);
+                }
+            }
+            app::repeat_timeout3(5.0, handle);
+        });
+    }
+
     // Optional automated smoke test exit timer for CI across Linux/macOS/Windows.
     if let Some(exit_ms) = opts.smoke_exit_ms {
         let smoke_state = Rc::clone(&shared_state);
@@ -4149,6 +4279,18 @@ fn main() {
     wind.end();
     wind.show();
     let _ = canvas.clone().take_focus();
+
+    if interactive && offer_leftover_backups(&shared_state) {
+        let handles = chrome_cell.borrow().clone();
+        if let Some(mut h) = handles {
+            h.sync(&shared_state);
+            h.apply_bar_visibility(&shared_state);
+            h.workspace.layout_children(&shared_state.borrow());
+            h.workspace.redraw();
+            h.canvas.redraw();
+        }
+        let _ = canvas.clone().take_focus();
+    }
 
     app.run().expect("FLTK event loop exited with error");
 }

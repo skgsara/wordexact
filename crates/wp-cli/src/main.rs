@@ -451,7 +451,7 @@ fn write_file_with_parent(path: &PathBuf, bytes: &[u8]) -> Result<(), Box<dyn st
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(path, bytes)?;
+    wp_core::atomic_write(path, bytes)?;
     Ok(())
 }
 
@@ -1014,7 +1014,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     fs::create_dir_all(parent)?;
                 }
             }
-            fs::write(&out, &out_bytes)?;
+            wp_core::atomic_write(&out, &out_bytes)?;
             println!(
                 "{}",
                 serde_json::to_string(&serde_json::json!({
@@ -1053,7 +1053,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     fs::create_dir_all(parent)?;
                 }
             }
-            fs::write(&out, &out_bytes)?;
+            wp_core::atomic_write(&out, &out_bytes)?;
             println!(
                 "{}",
                 serde_json::to_string(&serde_json::json!({
@@ -1075,7 +1075,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     fs::create_dir_all(parent)?;
                 }
             }
-            fs::write(&out, &out_bytes)?;
+            wp_core::atomic_write(&out, &out_bytes)?;
             println!(
                 "{}",
                 serde_json::to_string(&serde_json::json!({

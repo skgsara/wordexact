@@ -2,8 +2,6 @@
 
 use crate::font::{CachedGlyph, GlyphPixels, RasterizedGlyph};
 use crate::RenderError;
-use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 
 /// Pure-Rust in-memory RGBA8 framebuffer (4 bytes per pixel, row-major).
@@ -492,13 +490,7 @@ impl PixelBuffer {
 
     /// Encode and write this RGBA8 buffer as a PNG file on disk.
     pub fn save_png(&self, path: &Path) -> Result<(), RenderError> {
-        let file = File::create(path)?;
-        let buf_writer = BufWriter::new(file);
-        let mut encoder = png::Encoder::new(buf_writer, self.width, self.height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(&self.data)?;
+        wp_core::atomic_write(path, &self.encode_png()?)?;
         Ok(())
     }
 

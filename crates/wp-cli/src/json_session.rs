@@ -885,7 +885,7 @@ struct SessionMacroHost<'a> {
     thesaurus: &'a wp_core::Thesaurus,
     fixed_date: Option<&'a str>,
     prefs: &'a Preferences,
-    doc_path: Option<&'a str>,
+    doc_path: &'a mut Option<String>,
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
 }
@@ -913,7 +913,10 @@ impl MacroHost for SessionMacroHost<'_> {
         self.prefs
     }
     fn doc_path(&self) -> Option<&str> {
-        self.doc_path
+        self.doc_path.as_deref()
+    }
+    fn set_doc_path(&mut self, path: Option<String>) {
+        *self.doc_path = path;
     }
     fn clipboard_get(&self) -> String {
         self.clipboard.clone()
@@ -1599,6 +1602,7 @@ impl JsonSession {
         match cmd {
             Command::NewDoc => {
                 self.doc = Document::new();
+                self.doc_path = None;
                 self.selection_anchor = None;
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -1623,7 +1627,7 @@ impl JsonSession {
             Command::SaveWpd { path } => {
                 let bytes = self.doc.to_wpd_bytes();
                 Self::ensure_parent_dir(&path)?;
-                fs::write(&path, &bytes)?;
+                wp_core::atomic_write(&path, &bytes)?;
                 self.doc_path = Some(path.to_string_lossy().into_owned());
                 let packet_count = self.doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
                 Ok(serde_json::json!({
@@ -2513,7 +2517,7 @@ impl JsonSession {
                 };
                 let bytes = export_postscript_with_options(&doc_layout, &opts, provider)?;
                 Self::ensure_parent_dir(&out)?;
-                fs::write(&out, &bytes)?;
+                wp_core::atomic_write(&out, &bytes)?;
                 Ok(serde_json::json!({
                     "ok": true,
                     "out": out,
@@ -2572,7 +2576,7 @@ impl JsonSession {
                 };
                 let bytes = export_pdf_with_options(&doc_layout, &opts, provider)?;
                 Self::ensure_parent_dir(&out)?;
-                fs::write(&out, &bytes)?;
+                wp_core::atomic_write(&out, &bytes)?;
                 Ok(serde_json::json!({
                     "ok": true,
                     "out": out,
@@ -2607,7 +2611,7 @@ impl JsonSession {
                 let sha = sha256_hex(&bytes);
                 if let Some(ref path) = out_wcm {
                     Self::ensure_parent_dir(path)?;
-                    fs::write(path, &bytes)?;
+                    wp_core::atomic_write(path, &bytes)?;
                 }
                 Ok(serde_json::json!({
                     "ok": true,
@@ -2640,7 +2644,7 @@ impl JsonSession {
                     thesaurus: &self.thesaurus,
                     fixed_date: self.fixed_date.as_deref(),
                     prefs: &self.preferences,
-                    doc_path: self.doc_path.as_deref(),
+                    doc_path: &mut self.doc_path,
                     clipboard: &mut self.clipboard,
                     messages: &mut self.macro_messages,
                 };
@@ -2819,7 +2823,7 @@ impl JsonSession {
             Command::SavePreferences { path } => {
                 let ini = self.preferences.to_ini_string();
                 Self::ensure_parent_dir(&path)?;
-                fs::write(&path, ini.as_bytes())?;
+                wp_core::atomic_write(&path, ini.as_bytes())?;
                 Ok(serde_json::json!({
                     "ok": true,
                     "path": path,
@@ -3733,7 +3737,7 @@ impl JsonSession {
                 let sha = sha256_hex(&wpd_bytes);
                 if let Some(op) = out_path {
                     Self::ensure_parent_dir(&op)?;
-                    fs::write(&op, &wpd_bytes)?;
+                    wp_core::atomic_write(&op, &wpd_bytes)?;
                 } else {
                     self.doc = merged;
                     self.selection_anchor = None;
@@ -3860,7 +3864,7 @@ impl JsonSession {
                     .unwrap_or(wp_core::DocumentFormat::Wpd68);
                 let bytes = wp_core::export_document(&self.doc, fmt, password.as_deref())?;
                 Self::ensure_parent_dir(&path)?;
-                fs::write(&path, &bytes)?;
+                wp_core::atomic_write(&path, &bytes)?;
                 Ok(serde_json::json!({
                     "ok": true,
                     "format": format!("{fmt:?}").to_lowercase(),

@@ -5,6 +5,7 @@
 //! delta undo (`UndoLog`), incremental layout caching (`IncrementalLayoutCache`), and
 //! dirty-rect caret blinking.
 
+use crate::backup::{self, BackupSlot, BackupStore, LeftoverBackup};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -29,6 +30,16 @@ use wp_render::{
 pub enum OpenDocError {
     NeedPassword(String),
     Message(String),
+}
+
+/// What a plain "Save" has to ask before it may write the active document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveNeed {
+    /// The document has no file yet.
+    FileName,
+    /// The file on disk is not a WordPerfect 6/7/8 file: ask which format to write.
+    Format(wp_core::DocumentFormat),
+    Nothing,
 }
 
 const BLINK_IDLE_GRACE: Duration = Duration::from_millis(400);
@@ -73,6 +84,14 @@ pub struct DocumentSession {
     pub untitled_num: usize,
     document: Document,
     file_path: Option<PathBuf>,
+    /// Format of the file at `file_path` (what "Save" would overwrite).
+    disk_format: wp_core::DocumentFormat,
+    /// Password of an encrypted file, so that saving it again keeps it encrypted.
+    password: Option<String>,
+    /// Name (and original location) of a document reopened from a Timed Backup.
+    recovered: Option<(String, Option<PathBuf>)>,
+    backup_slot: Option<BackupSlot>,
+    backed_up_rev: Option<(u64, u64)>,
     dirty: bool,
     selection_anchor: Option<usize>,
     preferred_x_wpu: Option<i32>,
@@ -95,6 +114,11 @@ impl DocumentSession {
             untitled_num,
             document,
             file_path: None,
+            disk_format: wp_core::DocumentFormat::Wpd68,
+            password: None,
+            recovered: None,
+            backup_slot: None,
+            backed_up_rev: None,
             dirty: false,
             selection_anchor: None,
             preferred_x_wpu: None,
@@ -118,6 +142,11 @@ impl DocumentSession {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .map(|s| s.to_string())
+            .or_else(|| {
+                self.recovered
+                    .as_ref()
+                    .map(|(title, _)| format!("{title} (recovered)"))
+            })
             .unwrap_or_else(|| format!("Document{}", self.untitled_num))
     }
 
@@ -218,6 +247,10 @@ pub struct AppState {
     typeover_mode: bool,
     quick_correct: wp_core::QuickCorrectEngine,
     thesaurus: wp_core::Thesaurus,
+    /// `None` until the interactive shell enables Timed Backup.
+    backup: Option<BackupStore>,
+    last_timed_backup: Instant,
+    save_warning: Option<String>,
 }
 
 impl AppState {
@@ -264,6 +297,9 @@ impl AppState {
             typeover_mode: false,
             quick_correct,
             thesaurus: wp_core::Thesaurus::new(),
+            backup: None,
+            last_timed_backup: Instant::now(),
+            save_warning: None,
         }
     }
 
@@ -349,6 +385,15 @@ impl AppState {
             .get(index)
             .map(DocumentSession::display_name)
             .unwrap_or_else(|| "Document1".to_string())
+    }
+
+    /// Name for the "Save changes to ...?" prompt: the full path when there is one, as in WP.
+    pub fn document_prompt_name(&self, index: usize) -> String {
+        self.sessions
+            .get(index)
+            .and_then(|s| s.file_path.as_deref())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| self.document_display_name(index))
     }
 
     pub fn dirty_document_indices(&self) -> Vec<usize> {
@@ -471,6 +516,7 @@ impl AppState {
         if index >= self.sessions.len() {
             return false;
         }
+        self.drop_backup(index);
         if self.sessions.len() == 1 {
             let mut base_cfg = self.config;
             base_cfg.scroll_x_px = 0;
@@ -523,8 +569,16 @@ impl AppState {
         self.active().file_path.as_deref()
     }
 
+    #[cfg(test)]
     pub fn set_file_path(&mut self, path: Option<PathBuf>) {
         self.active_mut().file_path = path;
+    }
+
+    /// Record which file (and format) the active document was loaded from.
+    pub fn set_opened_file(&mut self, path: PathBuf, format: wp_core::DocumentFormat) {
+        let s = self.active_mut();
+        s.file_path = Some(path);
+        s.disk_format = format;
     }
 
     #[cfg(test)]
@@ -2026,6 +2080,12 @@ impl AppState {
                 ));
                 self.re_render();
                 self.ensure_cursor_visible();
+                if !rep.missing_paths.is_empty() {
+                    return Err(format!(
+                        "Could not save subdocument(s), left expanded: {}",
+                        rep.missing_paths.join(", ")
+                    ));
+                }
                 Ok(rep)
             }
             Err(e) => Err(e.to_string()),
@@ -2820,7 +2880,7 @@ impl AppState {
                     .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
             }
         }
-        fs::write(path, &bytes)
+        wp_core::atomic_write(path, &bytes)
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         let s = self.active_mut();
         s.file_path = Some(path.to_path_buf());
@@ -2856,7 +2916,7 @@ impl AppState {
                     .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
             }
         }
-        fs::write(path, &bytes)
+        wp_core::atomic_write(path, &bytes)
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         Ok(bytes.len())
     }
@@ -2884,7 +2944,7 @@ impl AppState {
                     .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
             }
         }
-        fs::write(path, &bytes)
+        wp_core::atomic_write(path, &bytes)
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         Ok(bytes.len())
     }
@@ -2944,6 +3004,8 @@ impl AppState {
                 other => OpenDocError::Message(format!("Failed to open {}: {other}", path.display())),
             }
         })?;
+        // Only given after the import asked for one, so the file is protected.
+        let file_password = password.map(str::to_string);
         let target_idx = if in_new_tab {
             let mut base_cfg = self.config;
             base_cfg.scroll_x_px = 0;
@@ -2952,13 +3014,19 @@ impl AppState {
             let mut session = DocumentSession::new(self.next_untitled_num, doc, &base_cfg);
             self.next_untitled_num += 1;
             session.file_path = Some(path.to_path_buf());
+            session.disk_format = fmt;
+            session.password = file_password;
             self.sessions.push(session);
             self.active_session = self.sessions.len() - 1;
             self.active_session
         } else {
+            self.drop_backup(self.active_session);
             let s = self.active_mut();
             s.document = doc;
             s.file_path = Some(path.to_path_buf());
+            s.disk_format = fmt;
+            s.password = file_password;
+            s.recovered = None;
             s.dirty = false;
             s.selection_anchor = None;
             s.preferred_x_wpu = None;
@@ -2976,6 +3044,196 @@ impl AppState {
         self.note_activity();
         self.re_render();
         Ok(target_idx)
+    }
+
+    /// What has to be asked before "Save" may write the active document to its own file.
+    pub fn save_need(&self) -> SaveNeed {
+        use wp_core::DocumentFormat as F;
+        let s = self.active();
+        if s.file_path.is_none() {
+            return SaveNeed::FileName;
+        }
+        match s.disk_format {
+            F::Wpd68 => SaveNeed::Nothing,
+            F::WpdEncrypted if s.password.is_some() => SaveNeed::Nothing,
+            other => SaveNeed::Format(other),
+        }
+    }
+
+    /// "Save": write the active document back to its own file, in the format that file has
+    /// unless `format` names another one. A password-protected document stays protected.
+    pub fn save_in_place(
+        &mut self,
+        format: Option<wp_core::DocumentFormat>,
+    ) -> Result<usize, String> {
+        let s = self.active();
+        let Some(path) = s.file_path.clone() else {
+            return Err("The document has no file name".to_string());
+        };
+        let (format, password) = (format.unwrap_or(s.disk_format), s.password.clone());
+        self.save_document_file(&path, Some(format), password.as_deref())
+    }
+
+    /// Whether "Save" can write the format the active document's file has now.
+    pub fn can_keep_disk_format(&self) -> bool {
+        use wp_core::DocumentFormat as F;
+        let s = self.active();
+        match s.disk_format {
+            F::Wp51 | F::Wp50 | F::Wp42 => false,
+            F::WpdEncrypted => s.password.is_some(),
+            F::Wpd68 => true,
+            // These writers cannot encrypt.
+            F::WpdOle2 | F::Rtf | F::Html | F::PlainText => s.password.is_none(),
+        }
+    }
+
+    /// Password the active document's file is encrypted with.
+    pub fn file_password(&self) -> Option<String> {
+        self.active().password.clone()
+    }
+
+    /// Where Save As should start: the current file, or the original of a recovered document.
+    pub fn save_as_suggestion(&self) -> Option<PathBuf> {
+        let s = self.active();
+        s.file_path.clone().or_else(|| {
+            s.recovered
+                .as_ref()
+                .and_then(|(_, original)| original.clone())
+        })
+    }
+
+    /// Problem that did not stop the last save (the original could not be backed up).
+    pub fn take_save_warning(&mut self) -> Option<String> {
+        self.save_warning.take()
+    }
+
+    // ---- Timed Backup & recovery ----
+
+    /// Turn on Timed Backup for this process (interactive shell only).
+    pub fn enable_backups(&mut self, root: PathBuf) {
+        self.backup = Some(BackupStore::new(root));
+        self.last_timed_backup = Instant::now();
+    }
+
+    fn drop_backup(&mut self, index: usize) {
+        if let Some(s) = self.sessions.get_mut(index) {
+            s.backed_up_rev = None;
+            if let (Some(store), Some(slot)) = (self.backup.as_ref(), s.backup_slot.take()) {
+                store.remove(&slot);
+            }
+        }
+    }
+
+    /// Run the Timed Backup when its interval has passed. Returns true if it left a message.
+    pub fn tick_timed_backup(&mut self) -> bool {
+        self.timed_backup_after(self.last_timed_backup.elapsed())
+    }
+
+    fn timed_backup_after(&mut self, elapsed: Duration) -> bool {
+        let minutes = u64::from(self.preferences.files.timed_backup_minutes);
+        if self.backup.is_none()
+            || minutes == 0
+            || elapsed < Duration::from_secs(minutes * 60)
+        {
+            return false;
+        }
+        self.last_timed_backup = Instant::now();
+        match self.write_backups() {
+            Some(msg) => {
+                self.set_status_message(msg);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Write a recovery copy of every modified document that changed since its last copy.
+    pub fn write_backups(&mut self) -> Option<String> {
+        let store = self.backup.as_mut()?;
+        let dir = backup::preference_dir(&self.preferences.files.backup_dir);
+        let mut message = None;
+        for s in &mut self.sessions {
+            let rev = (s.document.doc_id(), s.document.revision());
+            if !s.dirty || s.backed_up_rev == Some(rev) {
+                continue;
+            }
+            // Never put the text of a password-protected document on disk in the clear.
+            let format = if s.password.is_some() {
+                wp_core::DocumentFormat::WpdEncrypted
+            } else {
+                wp_core::DocumentFormat::Wpd68
+            };
+            let title = match (&s.file_path, &s.recovered) {
+                (None, Some((title, _))) => title.clone(),
+                _ => s.display_name(),
+            };
+            let original = s
+                .file_path
+                .as_deref()
+                .or_else(|| s.recovered.as_ref().and_then(|(_, p)| p.as_deref()));
+            let written = wp_core::export_document(&s.document, format, s.password.as_deref())
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    store
+                        .write(s.backup_slot.as_ref(), dir.as_deref(), &title, original, &bytes)
+                        .map_err(|e| e.to_string())
+                });
+            match written {
+                Ok((slot, warning)) => {
+                    s.backup_slot = Some(slot);
+                    s.backed_up_rev = Some(rev);
+                    if let Some(w) = warning {
+                        message = Some(w);
+                    }
+                }
+                Err(e) => message = Some(format!("Timed backup of {title} failed: {e}")),
+            }
+        }
+        message
+    }
+
+    /// Documents left behind by instances that crashed.
+    pub fn find_leftover_backups(&self) -> Vec<LeftoverBackup> {
+        self.backup
+            .as_ref()
+            .map(BackupStore::find_leftovers)
+            .unwrap_or_default()
+    }
+
+    /// Reopen a recovery copy as a new, modified document that is not tied to the user's file.
+    /// The old recovery copy is removed only once this instance has written its own.
+    pub fn open_leftover_backup(
+        &mut self,
+        leftover: &LeftoverBackup,
+        password: Option<&str>,
+    ) -> Result<(), OpenDocError> {
+        let replace_empty = self.is_single_empty_untitled();
+        self.open_document_file(leftover.data_path(), !replace_empty, password)?;
+        let s = self.active_mut();
+        s.file_path = None;
+        s.disk_format = wp_core::DocumentFormat::Wpd68;
+        s.recovered = Some((leftover.title.clone(), leftover.original.clone()));
+        s.dirty = true;
+        let title = leftover.title.clone();
+        self.set_status_message(format!("Recovered {title}; use Save to keep it"));
+        Ok(())
+    }
+
+    /// True when the active document's current contents have a recovery copy of this instance.
+    pub fn active_is_backed_up(&self) -> bool {
+        let s = self.active();
+        s.backup_slot.is_some()
+            && s.backed_up_rev == Some((s.document.doc_id(), s.document.revision()))
+    }
+
+    /// Clean exit: nothing is left to recover.
+    pub fn close_backups(&mut self) {
+        for i in 0..self.sessions.len() {
+            self.drop_backup(i);
+        }
+        if let Some(store) = self.backup.as_mut() {
+            store.close();
+        }
     }
 
     /// Save the active document in `.wpd` (or OLE2/encrypted/RTF/HTML/plain text).
@@ -2999,24 +3257,33 @@ impl AppState {
         };
         let bytes = wp_core::export_document(&self.active().document, fmt, encrypt_password)
             .map_err(|e| format!("Failed to encode {}: {e}", path.display()))?;
+        self.save_warning = None;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
             }
         }
-        fs::write(path, &bytes)
-            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-        let s = self.active_mut();
-        if matches!(
-            fmt,
-            wp_core::DocumentFormat::Wpd68
-                | wp_core::DocumentFormat::WpdOle2
-                | wp_core::DocumentFormat::WpdEncrypted
-        ) {
-            s.file_path = Some(path.to_path_buf());
-            s.dirty = false;
+        if self.preferences.files.original_doc_backup {
+            if let Err(e) = backup::backup_original(path) {
+                self.save_warning = Some(format!(
+                    "The document was saved, but no backup of the original could be made: {e}"
+                ));
+            }
         }
+        wp_core::atomic_write(path, &bytes)
+            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        self.drop_backup(self.active_session);
+        let s = self.active_mut();
+        s.file_path = Some(path.to_path_buf());
+        s.disk_format = fmt;
+        s.password = if fmt == wp_core::DocumentFormat::WpdEncrypted {
+            encrypt_password.map(str::to_string)
+        } else {
+            None
+        };
+        s.recovered = None;
+        s.dirty = false;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -3338,7 +3605,7 @@ impl AppState {
             }
         }
         let ini = self.preferences.to_ini_string();
-        fs::write(path, ini.as_bytes())
+        wp_core::atomic_write(path, ini.as_bytes())
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         self.set_status_message(format!("Saved preferences to {}", path.display()));
         Ok(())
@@ -3392,7 +3659,7 @@ impl AppState {
                 }
             }
             let bytes = encode_wcm_bytes(&src);
-            fs::write(&path, &bytes)
+            wp_core::atomic_write(&path, &bytes)
                 .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
             let name = path
                 .file_name()
@@ -3422,6 +3689,7 @@ impl AppState {
             .file_path
             .as_deref()
             .map(|p| p.to_string_lossy().into_owned());
+        let password = self.active().password.clone();
         let mut reveal_flag = self.active().show_reveal_codes;
         let prefs = &self.preferences;
         let thesaurus = &self.thesaurus;
@@ -3430,8 +3698,9 @@ impl AppState {
         let mut spell_ayg = self.config.show_spell_as_you_go;
         let s = &mut self.sessions[self.active_session];
         let sel_before = s.selection_anchor;
+        let clean_rev = (!s.dirty).then(|| (s.document.doc_id(), s.document.revision()));
         s.document.begin_undo_capture();
-        let res = {
+        let (res, last, displaced) = {
             let mut host = GuiMacroHost {
                 doc: &mut s.document,
                 selection_anchor: &mut s.selection_anchor,
@@ -3441,18 +3710,22 @@ impl AppState {
                 quick_correct,
                 thesaurus,
                 prefs,
-                doc_path: doc_path_str.as_deref(),
+                file: MacroFileState {
+                    path: doc_path_str,
+                    password,
+                    clean_rev,
+                    file_changed: false,
+                },
+                displaced: Vec::new(),
                 clipboard: &mut clip_text,
                 messages: &mut messages,
             };
-            execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS)
+            let res = execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS);
+            (res, host.file, host.displaced)
         };
         self.config.show_spell_as_you_go = spell_ayg;
-        let sel_after = s.selection_anchor;
-        if let Some(entry) = s.document.finish_undo_capture(sel_before, sel_after) {
-            s.undo_log.push(entry);
-        }
         s.show_reveal_codes = reveal_flag;
+        self.adopt_macro_documents(sel_before, last, displaced);
         if was_recording && !was_paused {
             self.macro_recorder.resume();
         }
@@ -3462,7 +3735,6 @@ impl AppState {
                     let toks: Vec<Token> = clip_text.chars().map(Token::Char).collect();
                     self.internal_clipboard = Some((clip_text, toks));
                 }
-                self.active_mut().dirty = true;
                 self.active_mut().preferred_x_wpu = None;
                 self.note_activity();
                 self.set_status_message(format!(
@@ -3473,7 +3745,75 @@ impl AppState {
                 self.ensure_cursor_visible();
                 Ok(run)
             }
-            Err(e) => Err(format!("Macro error: {e}")),
+            Err(e) => {
+                // The commands before the failing one did change the document.
+                self.active_mut().preferred_x_wpu = None;
+                self.note_activity();
+                self.re_render();
+                self.ensure_cursor_visible();
+                Err(format!("Macro error: {e}"))
+            }
+        }
+    }
+
+    /// Bring the open documents in line with what a macro did to its document: `FileNew`,
+    /// `FileOpen` and the like open a document of their own (as in WP) instead of replacing
+    /// the text of the one that was active, and a document that the macro opened or saved and
+    /// did not touch afterwards is unmodified.
+    fn adopt_macro_documents(
+        &mut self,
+        sel_before: Option<usize>,
+        last: MacroFileState,
+        displaced: Vec<(Document, MacroFileState)>,
+    ) {
+        let idx = self.active_session;
+        let mut displaced = displaced.into_iter();
+        let Some((first_doc, first)) = displaced.next() else {
+            let s = &mut self.sessions[idx];
+            let sel_after = s.selection_anchor;
+            if let Some(entry) = s.document.finish_undo_capture(sel_before, sel_after) {
+                s.undo_log.push(entry);
+            }
+            last.apply_to(s);
+            if !s.dirty {
+                self.drop_backup(idx);
+            }
+            return;
+        };
+        let s = &mut self.sessions[idx];
+        let last_doc = std::mem::replace(&mut s.document, first_doc);
+        let last_sel = s.selection_anchor.take();
+        if let Some(entry) = s.document.finish_undo_capture(sel_before, None) {
+            s.undo_log.push(entry);
+        }
+        first.apply_to(s);
+        s.preferred_x_wpu = None;
+        s.layout_cache.invalidate();
+        let replace_first = !s.dirty && s.file_path.is_none();
+        if !s.dirty {
+            self.drop_backup(idx);
+        }
+
+        self.sync_config_from_active();
+        let mut base_cfg = self.config;
+        base_cfg.scroll_x_px = 0;
+        base_cfg.scroll_y_px = 0;
+        base_cfg.page_index = None;
+        let unsaved = displaced.filter(|(doc, file)| !file.is_clean(doc));
+        for (mut doc, file) in unsaved.chain(std::iter::once((last_doc, last))) {
+            doc.cancel_undo_capture();
+            let mut session = DocumentSession::new(self.next_untitled_num, doc, &base_cfg);
+            self.next_untitled_num += 1;
+            file.apply_to(&mut session);
+            self.sessions.push(session);
+        }
+        if replace_first {
+            self.sessions.remove(idx);
+        }
+        self.active_session = self.sessions.len() - 1;
+        self.active_mut().selection_anchor = last_sel;
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
         }
     }
 
@@ -4003,6 +4343,37 @@ pub(crate) fn parse_hf_tokens(text: &str) -> Vec<Token> {
     out
 }
 
+/// File a macro's current document belongs to, and the revision that file holds.
+struct MacroFileState {
+    path: Option<String>,
+    password: Option<String>,
+    clean_rev: Option<(u64, u64)>,
+    /// The macro opened, saved or created the document.
+    file_changed: bool,
+}
+
+impl MacroFileState {
+    fn is_clean(&self, doc: &Document) -> bool {
+        self.clean_rev == Some((doc.doc_id(), doc.revision()))
+    }
+
+    fn apply_to(self, s: &mut DocumentSession) {
+        s.dirty = !self.is_clean(&s.document);
+        if !self.file_changed {
+            return;
+        }
+        s.recovered = None;
+        s.password = self.password;
+        s.file_path = self.path.map(PathBuf::from);
+        s.disk_format = match &s.file_path {
+            Some(p) => fs::read(p).map_or(wp_core::DocumentFormat::Wpd68, |bytes| {
+                wp_core::detect_format(&bytes, Some(p))
+            }),
+            None => wp_core::DocumentFormat::Wpd68,
+        };
+    }
+}
+
 struct GuiMacroHost<'a> {
     doc: &'a mut Document,
     selection_anchor: &'a mut Option<usize>,
@@ -4012,7 +4383,9 @@ struct GuiMacroHost<'a> {
     quick_correct: &'a mut wp_core::QuickCorrectEngine,
     thesaurus: &'a wp_core::Thesaurus,
     prefs: &'a Preferences,
-    doc_path: Option<&'a str>,
+    file: MacroFileState,
+    /// Documents the macro left for another one (`FileNew`, `FileOpen`, ...).
+    displaced: Vec<(Document, MacroFileState)>,
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
 }
@@ -4040,7 +4413,27 @@ impl MacroHost for GuiMacroHost<'_> {
         self.prefs
     }
     fn doc_path(&self) -> Option<&str> {
-        self.doc_path
+        self.file.path.as_deref()
+    }
+    fn set_doc_path(&mut self, path: Option<String>) {
+        self.file.path = path;
+        self.file.file_changed = true;
+        self.file.clean_rev = Some((self.doc.doc_id(), self.doc.revision()));
+    }
+    fn set_doc_password(&mut self, password: Option<String>) {
+        self.file.password = password;
+    }
+    fn set_document(&mut self, doc: Document) {
+        let old = std::mem::replace(&mut *self.doc, doc);
+        let untitled = MacroFileState {
+            path: None,
+            password: None,
+            clean_rev: None,
+            file_changed: true,
+        };
+        let old_file = std::mem::replace(&mut self.file, untitled);
+        self.displaced.push((old, old_file));
+        *self.selection_anchor = None;
     }
     fn clipboard_get(&self) -> String {
         self.clipboard.clone()
@@ -4798,5 +5191,203 @@ mod tests {
         assert!(opened.is_ok());
         assert!(st.document().plain_text().contains("Text beside"));
         assert_ne!(st.status_message.as_deref(), Some(RENDER_FAILURE_NOTICE));
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("wx_save_{}_{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            Self(d)
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+        fn count(&self) -> usize {
+            fs::read_dir(&self.0).unwrap().count()
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Smallest WP 5.1 file the importer accepts: a header and plain text.
+    fn wp51_bytes(text: &str) -> Vec<u8> {
+        let mut b = vec![0xFF, b'W', b'P', b'C', 16, 0, 0, 0, 1, 10, 0, 1, 0, 0, 0, 0];
+        b.extend_from_slice(text.as_bytes());
+        b
+    }
+
+    #[test]
+    fn saving_over_another_format_needs_an_answer() {
+        use wp_core::DocumentFormat as F;
+        let d = TestDir::new("formats");
+        let old = d.path("old.wp");
+        fs::write(&old, wp51_bytes("legacy text")).unwrap();
+        let mut state = test_state("", false);
+        assert_eq!(state.save_need(), SaveNeed::FileName);
+        state.open_document_file(&old, false, None).unwrap();
+        state.insert_text("x");
+        assert_eq!(state.save_need(), SaveNeed::Format(F::Wp51));
+        assert!(!state.can_keep_disk_format());
+        // The original format has no writer: the file must stay as it is and stay modified.
+        let before = fs::read(&old).unwrap();
+        assert!(state.save_in_place(None).is_err());
+        assert!(state.is_dirty());
+        assert_eq!(fs::read(&old).unwrap(), before);
+        // After an explicit answer the file is a WordPerfect 6/7/8 file and no longer asks.
+        state.save_in_place(Some(F::Wpd68)).unwrap();
+        assert!(!state.is_dirty());
+        assert_eq!(state.save_need(), SaveNeed::Nothing);
+        assert_eq!(wp_core::detect_format(&fs::read(&old).unwrap(), None), F::Wpd68);
+
+        // Other formats keep their format, ask every time (as WP does), and clear the flag.
+        let rtf = d.path("note.rtf");
+        state.save_document_file(&rtf, None, None).unwrap();
+        assert!(!state.is_dirty());
+        assert_eq!(state.file_path(), Some(rtf.as_path()));
+        assert_eq!(state.save_need(), SaveNeed::Format(F::Rtf));
+        state.insert_text("more");
+        assert!(state
+            .save_document_file(&d.path("no.rtf").join("x.rtf").join("y"), None, None)
+            .is_ok());
+        state.insert_text("more");
+        fs::create_dir_all(d.path("dir.rtf")).unwrap();
+        assert!(state.save_document_file(&d.path("dir.rtf"), None, None).is_err());
+        assert!(state.is_dirty(), "a failed save keeps the modified flag");
+    }
+
+    #[test]
+    fn encrypted_document_stays_encrypted_on_save_and_backup() {
+        use wp_core::DocumentFormat as F;
+        let d = TestDir::new("enc");
+        let p = d.path("secret.wpd");
+        let mut state = test_state("Secret words", false);
+        state
+            .save_document_file(&p, Some(F::WpdEncrypted), Some("pw"))
+            .unwrap();
+        let mut state = test_state("", false);
+        state.open_document_file(&p, false, Some("pw")).unwrap();
+        state.insert_text("x");
+        state.enable_backups(d.path("bk"));
+        assert_eq!(state.write_backups(), None);
+        let left = {
+            let slot_dir = fs::read_dir(d.path("bk")).unwrap();
+            slot_dir
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|e| e == "wpd"))
+                .unwrap()
+        };
+        assert_eq!(wp_core::detect_format(&fs::read(left).unwrap(), None), F::WpdEncrypted);
+        assert_eq!(state.save_need(), SaveNeed::Nothing);
+        state.save_in_place(None).unwrap();
+        assert_eq!(wp_core::detect_format(&fs::read(&p).unwrap(), None), F::WpdEncrypted);
+    }
+
+    #[test]
+    fn timed_backup_is_recovered_after_a_crash_and_removed_after_a_clean_exit() {
+        let d = TestDir::new("timed");
+        let root = d.path("recovery");
+        let doc = d.path("letter.wpd");
+        let mut state = test_state("On disk.", false);
+        state.save_document_file(&doc, None, None).unwrap();
+        let on_disk = fs::read(&doc).unwrap();
+        state.enable_backups(root.clone());
+
+        // Nothing modified: nothing to back up, whatever the clock says.
+        state.timed_backup_after(Duration::from_secs(600));
+        assert!(state.sessions[0].backup_slot.is_none());
+
+        state.insert_text(" Unsaved.");
+        state.timed_backup_after(Duration::from_secs(599));
+        assert!(state.sessions[0].backup_slot.is_none(), "interval has not passed yet");
+        state.timed_backup_after(Duration::from_secs(600));
+        assert!(state.active_is_backed_up());
+        assert_eq!(fs::read(&doc).unwrap(), on_disk, "the user's file is never touched");
+        drop(state); // crash
+
+        let mut next = test_state("", false);
+        next.enable_backups(root.clone());
+        let left = next.find_leftover_backups().pop().expect("leftover");
+        assert_eq!(left.title, "letter.wpd");
+        next.open_leftover_backup(&left, None).unwrap();
+        assert!(next.document().plain_text().contains("Unsaved."));
+        assert!(next.is_dirty());
+        assert_eq!(next.save_need(), SaveNeed::FileName, "never bound to the user's file");
+        assert_eq!(next.save_as_suggestion().as_deref(), Some(doc.as_path()));
+        assert_eq!(next.write_backups(), None);
+        assert!(next.active_is_backed_up());
+        left.delete();
+        next.close_backups();
+        let mut third = test_state("", false);
+        third.enable_backups(root);
+        assert!(third.find_leftover_backups().is_empty());
+    }
+
+    #[test]
+    fn original_document_backup_preference_keeps_previous_version() {
+        let d = TestDir::new("orig");
+        let doc = d.path("a.wpd");
+        let mut state = test_state("one", false);
+        state.save_document_file(&doc, None, None).unwrap();
+        assert_eq!(d.count(), 1, "off by default");
+        let v1 = fs::read(&doc).unwrap();
+        state.preferences.files.original_doc_backup = true;
+        state.insert_text("two");
+        state.save_in_place(None).unwrap();
+        assert_eq!(fs::read(d.path("a.wpdBK!")).unwrap(), v1);
+        assert_ne!(fs::read(&doc).unwrap(), v1);
+        assert_eq!(state.take_save_warning(), None);
+    }
+
+    #[test]
+    fn macro_file_commands_do_not_mix_up_documents() {
+        let d = TestDir::new("macro");
+        let a = d.path("a.wpd");
+        let b = d.path("b.wpd");
+        let esc = |p: &Path| p.display().to_string().replace('\\', "/");
+        let mut st = test_state("Doc B", false);
+        st.save_document_file(&b, None, None).unwrap();
+        let mut state = test_state("Doc A", false);
+        state.save_document_file(&a, None, None).unwrap();
+        let a_bytes = fs::read(&a).unwrap();
+        state.insert_text(" edited");
+        state
+            .play_macro_source(&format!(
+                "FileOpen (Filename: \"{}\")\nType (\"!\")\n",
+                esc(&b)
+            ))
+            .unwrap();
+        // The edited document is still open under its own name; the macro got its own window.
+        assert_eq!(state.document_count(), 2);
+        assert_eq!(state.document_display_name(1), "b.wpd");
+        assert_eq!(state.active_document_index(), 1);
+        assert_eq!(state.dirty_document_indices(), vec![0, 1]);
+        state.save_in_place(None).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), a_bytes);
+        state.switch_document(0);
+        assert_eq!(state.document().plain_text(), "Doc A edited");
+        assert!(state.undo());
+
+        // A failing command is an error, and the edits made before it still count.
+        state.save_in_place(None).unwrap();
+        let err = state
+            .play_macro_source(&format!(
+                "Type (\"Z\")\nFileSave (Filename: \"{}/none/x.wpd\")\n",
+                esc(&d.0)
+            ))
+            .unwrap_err();
+        assert!(err.contains("FileSave"), "{err}");
+        assert!(state.is_dirty());
+        // FileSave to the document's own file leaves it unmodified.
+        state.play_macro_source("FileSave ()\n").unwrap();
+        assert!(!state.is_dirty());
+        assert_eq!(state.file_path(), Some(a.as_path()));
     }
 }
