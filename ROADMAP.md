@@ -86,7 +86,17 @@
 - [ ] **Gate:** live WP 8.1 opens, edits and saves every fixture without a hang or lost text; full CI green.
 
 ## Phase 11: Native File Compatibility
-Test inputs: Corel's shipped templates and samples (kept in gitignored `reference/`), plus the corpus. Each item means reading **and** writing WP's own encoding, and converting files that contain the old invented codes.
+Each item means reading **and** writing WP's own encoding, and converting files that contain the old invented codes. Test inputs, always opened in live WP 8.1 for comparison:
+
+| Set | Files | Use |
+|---|---:|---|
+| `corpus-v1` WP 6-8 (`wp60`, `wp61_81_bare`) | 49 | Real users' documents: codes, layout, page counts, round trip |
+| `corpus-v1` WP 4.2/5.x and Mac (`wp42_and_mac`, `wp50`, `wp51`) | 286 | Import: compare our conversion with WP 8.1 opening the same file |
+| Corel's shipped US templates and samples (gitignored `reference/`) | 99 | Forms, graphics, merge, tables; never committed |
+
+Fetch the corpus with `python3 scripts/fetch_wpd_corpus.py --from-release`. In its 49 WP 6-8 files, the codes wordexact still shows as raw most often are `0xE2 0x02`/`0x01` (23 and 22 files), `0xD1 0x16`/`0x17` (19), `0xD4 0x5F` (17), graphics lines `0xDF 0x03` (16), and `0xD4 0x0A`/`0x0B` (14). Identify them in WP's Reveal Codes first.
+- [ ] Automated comparison over all three sets, reporting per file: text equal, page count equal, unknown codes, missing graphics.
+- [ ] WP 4.2/5.x import matches WP 8.1 (known failures: lost title centring, a wrong 23.26-inch paper height, 2 files not converted).
 - [ ] Graphics boxes and lines (`0xDF`), including images, text boxes, charts and equations.
 - [ ] Merge commands (`0xDE`); merge Corel's `form.ltr` with `address` correctly (8 records).
 - [ ] Table line styles, fills, alignment, cell attributes, fixed row heights and native formulas.
