@@ -3119,12 +3119,13 @@ impl Document {
 
     // ---- Graphics Boxes, Vector/Chart & Equation Boxes (Phase 9 M3) ----
 
-    /// Decode a Graphics Data (`0x6F`) packet (or resolve a `0x40` ref packet).
-    pub fn decode_graphics_packet(&self, pid: u16) -> Option<crate::graphics::DecodedGraphic> {
+    /// The picture in a Graphics Data (`0x6F`) packet (or behind a `0x40` ref packet), or `None`
+    /// if it cannot be decoded.
+    pub fn graphics_packet(&self, pid: u16) -> Option<crate::graphics::SharedGraphic> {
         let prefix = self.wpd_prefix.as_ref()?;
         let data_pid = prefix.graphics_ref_data_pid(pid)?;
         let bytes = prefix.graphics_data_bytes(data_pid)?;
-        crate::graphics::decode_graphic(bytes).ok()
+        crate::graphics::SharedGraphic::from_encoded(bytes)
     }
 
     /// Insert an Image Graphics Box (`0xDB 0x80` + `0x6F` graphic bytes + optional `0x08` caption).

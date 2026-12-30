@@ -7,6 +7,7 @@
 
 use crate::afm::AfmMetrics;
 use crate::codes::PageNumberMethod;
+use crate::graphics::{DecodedGraphic, DecodedRaster, SharedGraphic};
 use crate::layout::{DocumentLayout, FontStyle, PageLayout, PositionedGlyph};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -1106,20 +1107,21 @@ impl FontRegistry {
                         register_style(g.ch, &g.style);
                     }
                 }
-                match &gbox.content {
-                    crate::layout::LayoutBoxContent::TextBox { lines } => {
+                let graphic = gbox.content.graphic();
+                match (&gbox.content, graphic.as_deref()) {
+                    (crate::layout::LayoutBoxContent::TextBox { lines }, _) => {
                         for tl in lines {
                             for g in &tl.glyphs {
                                 register_style(g.ch, &g.style);
                             }
                         }
                     }
-                    crate::layout::LayoutBoxContent::Equation(eq) => {
+                    (crate::layout::LayoutBoxContent::Equation(eq), _) => {
                         for g in &eq.glyphs {
                             register_style(g.ch, &g.style);
                         }
                     }
-                    crate::layout::LayoutBoxContent::Vector(vg) => {
+                    (_, Some(DecodedGraphic::Vector(vg))) => {
                         for prim in &vg.primitives {
                             if let crate::graphics::VectorPrimitive::Text {
                                 text,
@@ -1141,7 +1143,7 @@ impl FontRegistry {
                             }
                         }
                     }
-                    crate::layout::LayoutBoxContent::Raster(_) => {}
+                    (crate::layout::LayoutBoxContent::Graphic(_), _) => {}
                 }
             }
         }
@@ -1222,7 +1224,12 @@ fn export_postscript_pages(
         }
     }
 
+    let mut images = ExportImages::collect(pages, MAX_EXPORT_PIXELS);
     let mut ps = String::new();
+    if !images.images.is_empty() {
+        // Growing by doubling could need twice the memory. The rest is a guess at the text.
+        ps.reserve_exact(images.output_len() + (pages.len() << 18).min(1 << 26) + (1 << 20));
+    }
     ps.push_str("%!PS-Adobe-3.0\n");
     ps.push_str("%%Creator: wordexact\n");
     if let Some(title) = options.metadata.title.as_deref().filter(|s| !s.is_empty()) {
@@ -1334,6 +1341,19 @@ fn export_postscript_pages(
             }
         }
     }
+    // Pictures shown more than once are sent once.
+    for (index, image) in images.images.iter().enumerate() {
+        if image.uses > 1 {
+            let name = ps_image_name(index);
+            let (_, _, rgb) = images.pixels(image.raster(&image.graphic.decoded()));
+            let _ = writeln!(
+                ps,
+                "/{name} currentfile /ASCIIHexDecode filter << >> /ReusableStreamDecode filter"
+            );
+            push_ascii_hex_rgb888(&mut ps, &rgb);
+            ps.push_str("\ndef\n");
+        }
+    }
     ps.push_str("end\n");
     ps.push_str("%%EndSetup\n");
 
@@ -1363,7 +1383,7 @@ fn export_postscript_pages(
         }
         ps.push_str("gsave\n");
         ps.push_str("WE_Dict begin\n");
-        render_ps_page_body(&mut ps, layout, &registry);
+        render_ps_page_body(&mut ps, layout, &registry, &mut images);
         ps.push_str("end\n");
         ps.push_str("grestore\n");
         ps.push_str("showpage\n");
@@ -1396,9 +1416,14 @@ fn scale_round_i64(v: i64, num: i64, den: i64) -> i64 {
     }
 }
 
-fn encode_ascii_hex_rgb888(rgb: &[u8]) -> String {
+/// Length of `push_ascii_hex_rgb888`'s output for `rgb_len` bytes.
+fn ascii_hex_len(rgb_len: usize) -> usize {
+    rgb_len * 2 + rgb_len / 36 + 1
+}
+
+fn push_ascii_hex_rgb888(out: &mut String, rgb: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(rgb.len() * 2 + rgb.len() / 36 + 4);
+    out.reserve(ascii_hex_len(rgb.len()));
     let mut col = 0usize;
     for &b in rgb {
         out.push(HEX[(b >> 4) as usize] as char);
@@ -1410,7 +1435,139 @@ fn encode_ascii_hex_rgb888(rgb: &[u8]) -> String {
         }
     }
     out.push('>');
-    out
+}
+
+/// Pixels written by one export. Images are reduced when all together have more, so that a small
+/// file with many large pictures cannot ask for any amount of memory. A pixel takes six bytes.
+const MAX_EXPORT_PIXELS: u64 = 128 * 1024 * 1024;
+
+struct ExportImage {
+    graphic: SharedGraphic,
+    /// Position in `DecodedGraphic::rasters`.
+    raster_index: usize,
+    pixels: (u32, u32),
+    uses: usize,
+}
+
+impl ExportImage {
+    fn raster<'a>(&self, decoded: &'a DecodedGraphic) -> &'a DecodedRaster {
+        decoded.rasters().nth(self.raster_index).expect("raster counted when collected")
+    }
+}
+
+/// The distinct bitmaps of an export and the order in which the pages draw them.
+struct ExportImages {
+    images: Vec<ExportImage>,
+    /// Index into `images` for every drawn bitmap, page by page in z-order.
+    drawn: Vec<usize>,
+    /// First entry of `drawn` for each page.
+    page_start: Vec<usize>,
+    next: usize,
+    /// Images are written with `1 / shrink` of their width and height.
+    shrink: u32,
+}
+
+impl ExportImages {
+    fn collect(pages: &[&PageLayout], max_pixels: u64) -> Self {
+        let mut out = Self {
+            images: Vec::new(),
+            drawn: Vec::new(),
+            page_start: Vec::new(),
+            next: 0,
+            shrink: 1,
+        };
+        for page in pages {
+            out.page_start.push(out.drawn.len());
+            for_each_box_in_zorder(page, |gbox| out.add_box(&gbox.content));
+        }
+        while out.total_pixels() > max_pixels && out.shrink < crate::graphics::MAX_GRAPHIC_DIM {
+            out.shrink += 1;
+        }
+        out
+    }
+
+    fn add_box(&mut self, content: &crate::layout::LayoutBoxContent) {
+        let crate::layout::LayoutBoxContent::Graphic(graphic) = content else {
+            return;
+        };
+        // All bitmaps of a picture are added together, in order.
+        let known = self.images.iter().position(|i| i.graphic.same_source(graphic));
+        let first = known.unwrap_or(self.images.len());
+        if known.is_none() {
+            for (raster_index, r) in graphic.decoded().rasters().enumerate() {
+                self.images.push(ExportImage {
+                    graphic: graphic.clone(),
+                    raster_index,
+                    pixels: (r.width, r.height),
+                    uses: 0,
+                });
+            }
+        }
+        for index in first..self.images.len() {
+            if !self.images[index].graphic.same_source(graphic) {
+                break;
+            }
+            self.images[index].uses += 1;
+            self.drawn.push(index);
+        }
+    }
+
+    fn scaled(&self, (w, h): (u32, u32)) -> (u32, u32) {
+        (w.div_ceil(self.shrink), h.div_ceil(self.shrink))
+    }
+
+    fn scaled_size(&self, r: &DecodedRaster) -> (u32, u32) {
+        self.scaled((r.width, r.height))
+    }
+
+    fn total_pixels(&self) -> u64 {
+        let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+        self.images.iter().map(|i| area(self.scaled(i.pixels))).sum()
+    }
+
+    /// Bytes that the image data adds to the output.
+    fn output_len(&self) -> usize {
+        ascii_hex_len(usize::try_from(self.total_pixels() * 3).unwrap_or(0))
+    }
+
+    /// Index of the next bitmap to draw, and whether it is drawn more than once.
+    fn next_image(&mut self) -> Option<(usize, bool)> {
+        let index = *self.drawn.get(self.next)?;
+        self.next += 1;
+        Some((index, self.images[index].uses > 1))
+    }
+
+    /// `(width, height, RGB888)` over white; reduced images average the pixels they merge.
+    fn pixels(&self, r: &DecodedRaster) -> (u32, u32, Vec<u8>) {
+        let rgb = r.composite_over_white_rgb888();
+        if self.shrink == 1 {
+            return (r.width, r.height, rgb);
+        }
+        let (w, h) = self.scaled_size(r);
+        let (step, src_w, src_h) = (self.shrink as usize, r.width as usize, r.height as usize);
+        let mut out = Vec::with_capacity(w as usize * h as usize * 3);
+        for y0 in (0..src_h).step_by(step) {
+            for x0 in (0..src_w).step_by(step) {
+                let mut sum = [0u32; 3];
+                let mut n = 0u32;
+                for y in y0..(y0 + step).min(src_h) {
+                    for x in x0..(x0 + step).min(src_w) {
+                        let at = (y * src_w + x) * 3;
+                        for (s, v) in sum.iter_mut().zip(&rgb[at..at + 3]) {
+                            *s += u32::from(*v);
+                        }
+                        n += 1;
+                    }
+                }
+                out.extend(sum.map(|s| ((s + n / 2) / n) as u8));
+            }
+        }
+        (w, h, out)
+    }
+}
+
+fn ps_image_name(index: usize) -> String {
+    format!("WE_Im{}", index + 1)
 }
 
 fn rect_wpu_to_centipt(
@@ -1607,23 +1764,33 @@ fn emit_ps_raster(
     y_bot_c: i64,
     w_c: i64,
     h_c: i64,
-    raster: &crate::graphics::DecodedRaster,
+    raster: &DecodedRaster,
+    images: &mut ExportImages,
 ) {
-    if w_c <= 0 || h_c <= 0 || raster.width == 0 || raster.height == 0 {
+    let Some((index, repeated)) = images.next_image() else {
+        return;
+    };
+    if w_c <= 0 || h_c <= 0 {
         return;
     }
-    let rgb = raster.composite_over_white_rgb888();
-    let hex = encode_ascii_hex_rgb888(&rgb);
     let _ = writeln!(ps, "gsave");
     let _ = writeln!(ps, "{} {} translate", fmt_centipt(x_c), fmt_centipt(y_bot_c));
     let _ = writeln!(ps, "{} {} scale", fmt_centipt(w_c), fmt_centipt(h_c));
-    let _ = writeln!(
-        ps,
-        "{} {} 8 [{} 0 0 -{} 0 {}] currentfile /ASCIIHexDecode filter false 3 colorimage",
-        raster.width, raster.height, raster.width, raster.height, raster.height
-    );
-    ps.push_str(&hex);
-    ps.push_str("\ngrestore\n");
+    if repeated {
+        let (w, h) = images.scaled_size(raster);
+        let name = ps_image_name(index);
+        let _ = writeln!(ps, "{name} 0 setfileposition");
+        let _ = writeln!(ps, "{w} {h} 8 [{w} 0 0 -{h} 0 {h}] {name} false 3 colorimage");
+        ps.push_str("grestore\n");
+    } else {
+        let (w, h, rgb) = images.pixels(raster);
+        let _ = writeln!(
+            ps,
+            "{w} {h} 8 [{w} 0 0 -{h} 0 {h}] currentfile /ASCIIHexDecode filter false 3 colorimage"
+        );
+        push_ascii_hex_rgb888(ps, &rgb);
+        ps.push_str("\ngrestore\n");
+    }
 }
 
 fn render_ps_graphics_box(
@@ -1633,6 +1800,7 @@ fn render_ps_graphics_box(
     registry: &FontRegistry,
     cur_font: &mut Option<(String, i64)>,
     cur_rgb: &mut (u8, u8, u8),
+    images: &mut ExportImages,
 ) {
     use crate::graphics::VectorPrimitive;
     use crate::layout::LayoutBoxContent;
@@ -1660,11 +1828,13 @@ fn render_ps_graphics_box(
         gbox.content_w_wpu,
         gbox.content_h_wpu,
     );
-    match &gbox.content {
-        LayoutBoxContent::Raster(r) => {
-            emit_ps_raster(ps, ccx, ccy, ccw, cch, r);
+    let graphic = gbox.content.graphic();
+    match (&gbox.content, graphic.as_deref()) {
+        (LayoutBoxContent::Graphic(_), None) => {}
+        (_, Some(DecodedGraphic::Raster(r))) => {
+            emit_ps_raster(ps, ccx, ccy, ccw, cch, r, images);
         }
-        LayoutBoxContent::Vector(vg) => {
+        (_, Some(DecodedGraphic::Vector(vg))) => {
             let saved_rgb = *cur_rgb;
             let saved_font = cur_font.clone();
             ps.push_str("gsave\n");
@@ -1953,6 +2123,7 @@ fn render_ps_graphics_box(
                             (p_br.0 - p_tl.0).abs().max(0),
                             (p_tl.1 - p_br.1).abs().max(0),
                             raster,
+                            images,
                         );
                     }
                 }
@@ -1961,10 +2132,10 @@ fn render_ps_graphics_box(
             *cur_rgb = saved_rgb;
             *cur_font = saved_font;
         }
-        LayoutBoxContent::TextBox { lines } => {
+        (LayoutBoxContent::TextBox { lines }, None) => {
             render_ps_lines(ps, lines.iter(), page_height_wpu, registry, cur_font, cur_rgb);
         }
-        LayoutBoxContent::Equation(eq) => {
+        (LayoutBoxContent::Equation(eq), None) => {
             let (ox, oy) = crate::layout::equation_origin_wpu(gbox, eq);
             for rule in &eq.rules {
                 let shifted = crate::layout::LayoutRule {
@@ -2042,7 +2213,12 @@ fn render_ps_graphics_box(
     }
 }
 
-fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegistry) {
+fn render_ps_page_body(
+    ps: &mut String,
+    layout: &PageLayout,
+    registry: &FontRegistry,
+    images: &mut ExportImages,
+) {
     let mut cur_font: Option<(String, i64)> = None;
     let mut cur_rgb: (u8, u8, u8) = (0, 0, 0);
     ps.push_str("0 0 0 setrgbcolor\n");
@@ -2061,7 +2237,7 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
 
     for gbox in &layout.graphics_boxes {
         if gbox.wrap == crate::codes::BoxWrapType::NoWrapBehind {
-            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb);
+            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb, images);
         }
     }
 
@@ -2099,7 +2275,7 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
         if gbox.wrap != crate::codes::BoxWrapType::NoWrapBehind
             && gbox.wrap != crate::codes::BoxWrapType::NoWrapInFront
         {
-            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb);
+            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb, images);
         }
     }
 
@@ -2114,7 +2290,7 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
 
     for gbox in &layout.graphics_boxes {
         if gbox.wrap == crate::codes::BoxWrapType::NoWrapInFront {
-            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb);
+            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb, images);
         }
     }
 }
@@ -2308,18 +2484,19 @@ fn emit_pdf_raster(
     y_bot_c: i64,
     w_c: i64,
     h_c: i64,
-    img_name: &str,
+    img_index: usize,
 ) {
     if w_c <= 0 || h_c <= 0 {
         return;
     }
     let _ = writeln!(
         content,
-        "q\n{} 0 0 {} {} {} cm\n/{img_name} Do\nQ",
+        "q\n{} 0 0 {} {} {} cm\n/Im{} Do\nQ",
         fmt_centipt(w_c),
         fmt_centipt(h_c),
         fmt_centipt(x_c),
-        fmt_centipt(y_bot_c)
+        fmt_centipt(y_bot_c),
+        img_index + 1
     );
 }
 
@@ -2330,7 +2507,7 @@ fn render_pdf_graphics_box(
     page_height_wpu: i32,
     registry: &FontRegistry,
     res_map: &BTreeMap<String, String>,
-    page_img_names: &[String],
+    page_images: &[usize],
     img_cursor: &mut usize,
     in_text: &mut bool,
     cur_font: &mut Option<(String, i64)>,
@@ -2371,17 +2548,17 @@ fn render_pdf_graphics_box(
         gbox.content_w_wpu,
         gbox.content_h_wpu,
     );
-    match &gbox.content {
-        LayoutBoxContent::Raster(r) => {
+    let graphic = gbox.content.graphic();
+    match (&gbox.content, graphic.as_deref()) {
+        (LayoutBoxContent::Graphic(_), None) => {}
+        (_, Some(DecodedGraphic::Raster(_))) => {
             close_text(content, in_text);
-            if r.width > 0 && r.height > 0 {
-                if let Some(name) = page_img_names.get(*img_cursor) {
-                    emit_pdf_raster(content, ccx, ccy, ccw, cch, name);
-                }
-                *img_cursor += 1;
+            if let Some(index) = page_images.get(*img_cursor) {
+                emit_pdf_raster(content, ccx, ccy, ccw, cch, *index);
             }
+            *img_cursor += 1;
         }
-        LayoutBoxContent::Vector(vg) => {
+        (_, Some(DecodedGraphic::Vector(vg))) => {
             close_text(content, in_text);
             let saved_rgb = *cur_rgb;
             let saved_font = cur_font.clone();
@@ -2671,31 +2848,29 @@ fn render_pdf_graphics_box(
                         y,
                         w,
                         h,
-                        raster,
+                        raster: _,
                     } => {
                         close_text(content, in_text);
-                        if raster.width > 0 && raster.height > 0 {
-                            let p_tl = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x, *y);
-                            let p_br = vec_pt_centipt(
-                                gbox,
-                                vw,
-                                vh,
-                                page_height_wpu,
-                                x.saturating_add(*w),
-                                y.saturating_add(*h),
+                        let p_tl = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x, *y);
+                        let p_br = vec_pt_centipt(
+                            gbox,
+                            vw,
+                            vh,
+                            page_height_wpu,
+                            x.saturating_add(*w),
+                            y.saturating_add(*h),
+                        );
+                        if let Some(index) = page_images.get(*img_cursor) {
+                            emit_pdf_raster(
+                                content,
+                                p_tl.0.min(p_br.0),
+                                p_tl.1.min(p_br.1),
+                                (p_br.0 - p_tl.0).abs().max(0),
+                                (p_tl.1 - p_br.1).abs().max(0),
+                                *index,
                             );
-                            if let Some(name) = page_img_names.get(*img_cursor) {
-                                emit_pdf_raster(
-                                    content,
-                                    p_tl.0.min(p_br.0),
-                                    p_tl.1.min(p_br.1),
-                                    (p_br.0 - p_tl.0).abs().max(0),
-                                    (p_tl.1 - p_br.1).abs().max(0),
-                                    name,
-                                );
-                            }
-                            *img_cursor += 1;
                         }
+                        *img_cursor += 1;
                     }
                 }
             }
@@ -2705,7 +2880,7 @@ fn render_pdf_graphics_box(
             *cur_font = saved_font;
             *cur_tr = saved_tr;
         }
-        LayoutBoxContent::TextBox { lines } => {
+        (LayoutBoxContent::TextBox { lines }, None) => {
             render_pdf_lines(
                 content,
                 lines.iter(),
@@ -2718,7 +2893,7 @@ fn render_pdf_graphics_box(
                 cur_tr,
             );
         }
-        LayoutBoxContent::Equation(eq) => {
+        (LayoutBoxContent::Equation(eq), None) => {
             let (ox, oy) = crate::layout::equation_origin_wpu(gbox, eq);
             if !eq.rules.is_empty() || !eq.segments.is_empty() {
                 close_text(content, in_text);
@@ -2835,7 +3010,7 @@ fn render_pdf_page_stream(
     layout: &PageLayout,
     registry: &FontRegistry,
     res_map: &BTreeMap<String, String>,
-    page_img_names: &[String],
+    page_images: &[usize],
 ) -> String {
     let mut content = String::new();
     let mut in_text = false;
@@ -2870,7 +3045,7 @@ fn render_pdf_page_stream(
                 layout.page_height_wpu,
                 registry,
                 res_map,
-                page_img_names,
+                page_images,
                 &mut img_cursor,
                 &mut in_text,
                 &mut cur_font,
@@ -2923,7 +3098,7 @@ fn render_pdf_page_stream(
                 layout.page_height_wpu,
                 registry,
                 res_map,
-                page_img_names,
+                page_images,
                 &mut img_cursor,
                 &mut in_text,
                 &mut cur_font,
@@ -2953,7 +3128,7 @@ fn render_pdf_page_stream(
                 layout.page_height_wpu,
                 registry,
                 res_map,
-                page_img_names,
+                page_images,
                 &mut img_cursor,
                 &mut in_text,
                 &mut cur_font,
@@ -3283,48 +3458,13 @@ fn export_pdf_pages(
     }
 
     // Pre-allocate PDF Image XObjects strictly AFTER info_id and annot_objects.
-    let mut page_img_names: Vec<Vec<String>> = vec![Vec::new(); n];
-    let mut page_img_objs: Vec<Vec<(String, usize)>> = vec![Vec::new(); n];
-    let mut image_objects: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut next_img_id = info_id + 1 + annot_objects.len();
-    let mut global_img_idx = 0usize;
-    let mut push_raster = |page_i: usize, r: &crate::graphics::DecodedRaster| {
-        if r.width == 0 || r.height == 0 {
-            return;
-        }
-        global_img_idx += 1;
-        let oid = next_img_id;
-        next_img_id += 1;
-        let name = format!("Im{global_img_idx}");
-        let rgb = r.composite_over_white_rgb888();
-        let hex = encode_ascii_hex_rgb888(&rgb);
-        let hex_bytes = hex.as_bytes();
-        let mut body = format!(
-            "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n",
-            r.width,
-            r.height,
-            hex_bytes.len()
-        )
-        .into_bytes();
-        body.extend_from_slice(hex_bytes);
-        body.extend_from_slice(b"\nendstream");
-        page_img_names[page_i].push(name.clone());
-        page_img_objs[page_i].push((name, oid));
-        image_objects.push((oid, body));
+    // A picture shown more than once is one object.
+    let images = ExportImages::collect(pages, MAX_EXPORT_PIXELS);
+    let first_img_id = info_id + 1 + annot_objects.len();
+    let page_images = |i: usize| -> &[usize] {
+        let end = images.page_start.get(i + 1).copied().unwrap_or(images.drawn.len());
+        &images.drawn[images.page_start[i]..end]
     };
-    for (i, layout) in pages.iter().enumerate() {
-        for_each_box_in_zorder(layout, |gbox| match &gbox.content {
-            crate::layout::LayoutBoxContent::Raster(r) => push_raster(i, r),
-            crate::layout::LayoutBoxContent::Vector(vg) => {
-                for prim in &vg.primitives {
-                    if let crate::graphics::VectorPrimitive::Raster { raster, .. } = prim {
-                        push_raster(i, raster);
-                    }
-                }
-            }
-            _ => {}
-        });
-    }
 
     // Assemble PDF 1.4 binary with exact byte-offset xref table.
     let mut pdf = Vec::<u8>::new();
@@ -3379,12 +3519,12 @@ fn export_pdf_pages(
                 .collect();
             format!(" /Annots [{}]", refs.join(" "))
         };
-        let xobj_part = if page_img_objs[i].is_empty() {
+        let xobj_part = if page_images(i).is_empty() {
             String::new()
         } else {
             let mut s = String::from(" /XObject <<");
-            for (nm, oid) in &page_img_objs[i] {
-                let _ = write!(s, " /{nm} {oid} 0 R");
+            for k in page_images(i).iter().collect::<BTreeSet<_>>() {
+                let _ = write!(s, " /Im{} {} 0 R", k + 1, first_img_id + k);
             }
             s.push_str(" >>");
             s
@@ -3396,7 +3536,7 @@ fn export_pdf_pages(
         );
         push_obj(&mut pdf, &mut offsets, page_obj_id, page_dict.as_bytes());
 
-        let content = render_pdf_page_stream(layout, &registry, &res_map, &page_img_names[i]);
+        let content = render_pdf_page_stream(layout, &registry, &res_map, page_images(i));
         let content_bytes = content.as_bytes();
         let mut stream_obj =
             format!("<< /Length {} >>\nstream\n", content_bytes.len()).into_bytes();
@@ -3526,8 +3666,24 @@ fn export_pdf_pages(
     for (aid, body) in annot_objects {
         push_obj(&mut pdf, &mut offsets, aid, body.as_bytes());
     }
-    for (oid, body) in image_objects {
-        push_obj(&mut pdf, &mut offsets, oid, &body);
+    // Exact, because growing by doubling could need twice the memory; the rest is the xref table.
+    pdf.reserve_exact(images.output_len() + 512 * images.images.len() + 20 * offsets.len() + 1024);
+    for (index, image) in images.images.iter().enumerate() {
+        let (w, h, rgb) = images.pixels(image.raster(&image.graphic.decoded()));
+        let mut hex = String::new();
+        push_ascii_hex_rgb888(&mut hex, &rgb);
+        drop(rgb);
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            format!(
+                "{} 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n",
+                first_img_id + index,
+                hex.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(hex.as_bytes());
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
     }
 
     let xref_offset = pdf.len();
@@ -3963,6 +4119,43 @@ mod tests {
         assert!(pdf.contains("/Subtype /Link"));
         assert!(pdf.contains("/URI (https://example.org/spec)"));
         assert!(pdf.contains("/Dest [5 0 R /XYZ null "));
+    }
+
+    #[test]
+    fn exported_images_are_reduced_to_the_pixel_limit() {
+        let raster = DecodedRaster {
+            width: 5,
+            height: 3,
+            rgba: (0..15u8).flat_map(|i| [i * 10, 0, 255, 255]).collect(),
+        };
+        let mut page = layout_document(&Document::new(), &FallbackMetrics, &LayoutOptions::default());
+        let mut doc = Document::new();
+        doc.insert_vector_box(
+            &crate::chart::VectorScene {
+                width_wpu: 100,
+                height_wpu: 100,
+                bg_rgb: None,
+                shapes: Vec::new(),
+            },
+            crate::codes::GraphicsBoxDef::default(),
+            None,
+        );
+        let mut gbox = layout_document(&doc, &FallbackMetrics, &LayoutOptions::default())
+            .graphics_boxes
+            .remove(0);
+        gbox.content = crate::layout::LayoutBoxContent::Graphic(
+            DecodedGraphic::Raster(raster.clone()).into(),
+        );
+        page.graphics_boxes = vec![gbox];
+
+        let full = ExportImages::collect(&[&page], 15);
+        assert_eq!((full.shrink, full.total_pixels()), (1, 15));
+        let half = ExportImages::collect(&[&page], 14);
+        let (w, h, rgb) = half.pixels(&raster);
+        assert_eq!((half.shrink, half.total_pixels(), w, h), (2, 6, 3, 2));
+        // 0, 10, 50, 60 -> 30; the last column and row merge fewer pixels.
+        assert_eq!(rgb[..9], [30, 0, 255, 50, 0, 255, 65, 0, 255]);
+        assert_eq!(rgb[9..], [105, 0, 255, 125, 0, 255, 140, 0, 255]);
     }
 
     #[test]

@@ -556,10 +556,21 @@ pub struct PageLayout {
 /// Content rendered inside a laid-out Graphics Box (`0xDB 0x80`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayoutBoxContent {
-    Raster(crate::graphics::DecodedRaster),
-    Vector(crate::graphics::VectorGraphic),
     TextBox { lines: Vec<LayoutLine> },
     Equation(crate::equation::LaidOutEquation),
+    /// A picture, serialized as `{"Raster": ..}` or `{"Vector": ..}`.
+    #[serde(untagged)]
+    Graphic(crate::graphics::SharedGraphic),
+}
+
+impl LayoutBoxContent {
+    /// The decoded picture, if this is one. Drop it after use: the pixels can be large.
+    pub fn graphic(&self) -> Option<std::sync::Arc<crate::graphics::DecodedGraphic>> {
+        match self {
+            Self::Graphic(g) => Some(g.decoded()),
+            _ => None,
+        }
+    }
 }
 
 /// Positioned Graphics Box ready for `wp-render` and `wp-core::export`.
@@ -6435,7 +6446,7 @@ fn layout_single_page(
                             let (stop, _, _) =
                                 resolve_next_tab_stop(cur_wpu, sp_wpu, &state, options);
                             state.temp_left_indent_wpu =
-                                stop.clamp(0, (page_width_wpu - state.margin_left_wpu) as i64 / 2)
+                                stop.clamp(0, (page_width_wpu - state.margin_left_wpu).max(0) as i64 / 2)
                                     as i32;
                         }
                         Some(crate::codes::TabAction::DoubleIndent) => {
@@ -6448,7 +6459,7 @@ fn layout_single_page(
                             let (stop, _, _) =
                                 resolve_next_tab_stop(cur_wpu, sp_wpu, &state, options);
                             let ind =
-                                stop.clamp(0, (page_width_wpu - state.margin_left_wpu) as i64 / 3)
+                                stop.clamp(0, (page_width_wpu - state.margin_left_wpu).max(0) as i64 / 3)
                                     as i32;
                             state.temp_left_indent_wpu = ind;
                             state.temp_right_indent_wpu = ind;
@@ -7427,14 +7438,22 @@ fn layout_all_pages_pass_with_checkpoints(
         if !next_state.delayed_codes.is_empty() {
             let mut due_pids = Vec::new();
             let mut still_waiting = Vec::new();
-            for (rem, pid) in next_state.delayed_codes.drain(..) {
+            // A packet due on one page is applied once, in place of its last request: a packet
+            // that delays itself several times would otherwise multiply on every page.
+            let mut seen = BTreeSet::new();
+            for (rem, pid) in next_state.delayed_codes.drain(..).rev() {
                 let next_rem = rem.saturating_sub(1);
+                if !seen.insert((next_rem, pid)) {
+                    continue;
+                }
                 if next_rem == 0 {
                     due_pids.push(pid);
                 } else {
                     still_waiting.push((next_rem, pid));
                 }
             }
+            due_pids.reverse();
+            still_waiting.reverse();
             next_state.delayed_codes = still_waiting;
             let mut dummy_sup = 0u8;
             for pid in due_pids {
@@ -8362,17 +8381,16 @@ fn build_graphics_box_layout(
             }
             LayoutBoxContent::TextBox { lines: out.lines }
         }
-        _ => match doc.decode_graphics_packet(content_pid) {
-            Some(crate::graphics::DecodedGraphic::Raster(r)) => LayoutBoxContent::Raster(r),
-            Some(crate::graphics::DecodedGraphic::Vector(v)) => LayoutBoxContent::Vector(v),
-            None => LayoutBoxContent::Vector(crate::graphics::VectorGraphic {
+        _ => LayoutBoxContent::Graphic(doc.graphics_packet(content_pid).unwrap_or_else(|| {
+            crate::graphics::VectorGraphic {
                 width_wpu: box_w,
                 height_wpu: box_h,
                 bg_rgb: Some([244, 244, 244]),
                 primitives: Vec::new(),
                 meta_json: None,
-            }),
-        },
+            }
+            .into()
+        })),
     };
 
     if def.horiz_align == BoxHorizAlign::Full && def.anchor != BoxAnchor::Character {

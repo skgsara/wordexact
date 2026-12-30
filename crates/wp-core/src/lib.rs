@@ -65,7 +65,7 @@ pub use graphics::{
     decode_jpeg, decode_png, decode_tiff, decode_wpg1, decode_wpg2, detect_image_format,
     ellipse_polygon_points, encode_baseline_jpeg_rgb, encode_wpg1, encode_wpg2,
     integer_sin_cos_1024, rounded_rect_polygon_points, subdivide_cubic_bezier, DecodedGraphic,
-    DecodedRaster, GraphicsError, ImageFormat, VectorGraphic, VectorPrimitive, MAX_GRAPHIC_DIM,
+    DecodedRaster, GraphicsError, ImageFormat, SharedGraphic, VectorGraphic, VectorPrimitive, MAX_GRAPHIC_DIM,
     WPG_META_MAGIC,
 };
 pub use table_formula::{

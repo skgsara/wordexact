@@ -10,7 +10,7 @@ use wp_core::layout::{
 };
 use wp_core::{
     arc_polygon_points, rounded_rect_polygon_points, subdivide_cubic_bezier, Attribute,
-    BoxWrapType, Document, StyleMarkerKind, Token, VectorPrimitive, Wpu, DEFAULT_FONT_FAMILY,
+    BoxWrapType, DecodedGraphic, Document, StyleMarkerKind, Token, VectorPrimitive, Wpu, DEFAULT_FONT_FAMILY,
 };
 
 /// Exact WP 8.1 Page View vertical gap between stacked pages at 100 DPI:
@@ -1608,11 +1608,13 @@ impl PageRenderer {
         ];
 
         // 3. Content payload.
-        match &gbox.content {
-            LayoutBoxContent::Raster(r) => {
+        let graphic = gbox.content.graphic();
+        match (&gbox.content, graphic.as_deref()) {
+            (LayoutBoxContent::Graphic(_), None) => {}
+            (_, Some(DecodedGraphic::Raster(r))) => {
                 buf.blit_rgba_scaled_clipped(cx, cy, cw, ch, r.width, r.height, &r.rgba, content_clip);
             }
-            LayoutBoxContent::Vector(vg) => {
+            (_, Some(DecodedGraphic::Vector(vg))) => {
                 if let Some(bg) = vg.bg_rgb {
                     buf.fill_rect_clipped(cx, cy, cw, ch, [bg[0], bg[1], bg[2], 255], content_clip);
                 }
@@ -1951,7 +1953,7 @@ impl PageRenderer {
                     }
                 }
             }
-            LayoutBoxContent::TextBox { lines } => {
+            (LayoutBoxContent::TextBox { lines }, None) => {
                 self.draw_layout_lines(
                     buf,
                     lines,
@@ -1969,7 +1971,7 @@ impl PageRenderer {
                     redline_ink,
                 );
             }
-            LayoutBoxContent::Equation(eq) => {
+            (LayoutBoxContent::Equation(eq), None) => {
                 let (ox, oy) = equation_origin_wpu(gbox, eq);
                 for rule in &eq.rules {
                     let thick = scale
