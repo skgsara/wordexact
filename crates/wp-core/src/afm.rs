@@ -353,6 +353,12 @@ impl AfmMetrics {
                 return w;
             }
         }
+        if ('\u{2500}'..='\u{259F}').contains(&ch) {
+            return 600;
+        }
+        if ('\u{0370}'..='\u{03FF}').contains(&ch) || ('\u{2190}'..='\u{22FF}').contains(&ch) {
+            return 580;
+        }
         self.default_width
     }
 
@@ -389,9 +395,14 @@ impl AfmMetrics {
         self.em_to_wpu(self.kern_em(left, right), size_50pt)
     }
 
-    /// WP 8.1 auto line height in WPU (`font_size_wpu + WP81_AUTO_LEADING_WPU`).
+    /// WP 8.1 auto line height in WPU (`font_size_wpu + WP81_AUTO_LEADING_WPU` for proportional
+    /// fonts; truncating `size_50pt / 3` with `0 WPU` auto leading for fixed-pitch fonts).
     pub fn auto_line_height_wpu(&self, size_50pt: u32) -> i32 {
-        Self::font_size_wpu(size_50pt) + WP81_AUTO_LEADING_WPU
+        if self.is_fixed_pitch {
+            (size_50pt / 3) as i32
+        } else {
+            Self::font_size_wpu(size_50pt) + WP81_AUTO_LEADING_WPU
+        }
     }
 }
 
@@ -641,6 +652,55 @@ pub fn adobe_glyph_name_to_unicode(name: &str) -> Option<char> {
         "Ydieresis" => Some('Ÿ'),
         "fi" => Some('ﬁ'),
         "fl" => Some('ﬂ'),
+        "Lslash" => Some('Ł'),
+        "lslash" => Some('ł'),
+        "Eth" => Some('Ð'),
+        "eth" => Some('ð'),
+        "Thorn" => Some('Þ'),
+        "thorn" => Some('þ'),
+        "Yacute" => Some('Ý'),
+        "Igrave" => Some('Ì'),
+        "Icircumflex" => Some('Î'),
+        "Idieresis" => Some('Ï'),
+        "Ograve" => Some('Ò'),
+        "Oacute" => Some('Ó'),
+        "Ocircumflex" => Some('Ô'),
+        "Ucircumflex" => Some('Û'),
+        // Greek (Adobe Symbol / Type 1 standard names)
+        "Alpha" => Some('Α'), "Beta" => Some('Β'), "Gamma" => Some('Γ'), "Delta" => Some('Δ'),
+        "Epsilon" => Some('Ε'), "Zeta" => Some('Ζ'), "Eta" => Some('Η'), "Theta" => Some('Θ'),
+        "Iota" => Some('Ι'), "Kappa" => Some('Κ'), "Lambda" => Some('Λ'), "Mu" => Some('Μ'),
+        "Nu" => Some('Ν'), "Xi" => Some('Ξ'), "Omicron" => Some('Ο'), "Pi" => Some('Π'),
+        "Rho" => Some('Ρ'), "Sigma" => Some('Σ'), "Tau" => Some('Τ'), "Upsilon" => Some('Υ'),
+        "Phi" => Some('Φ'), "Chi" => Some('Χ'), "Psi" => Some('Ψ'), "Omega" => Some('Ω'),
+        "alpha" => Some('α'), "beta" => Some('β'), "gamma" => Some('γ'), "delta" => Some('δ'),
+        "epsilon" => Some('ε'), "zeta" => Some('ζ'), "eta" => Some('η'), "theta" => Some('θ'),
+        "iota" => Some('ι'), "kappa" => Some('κ'), "lambda" => Some('λ'), "mu" => Some('μ'),
+        "nu" => Some('ν'), "xi" => Some('ξ'), "omicron" => Some('ο'), "pi" => Some('π'),
+        "rho" => Some('ρ'), "sigma1" => Some('ς'), "sigma" => Some('σ'), "tau" => Some('τ'),
+        "upsilon" => Some('υ'), "phi" => Some('φ'), "chi" => Some('χ'), "psi" => Some('ψ'),
+        "omega" => Some('ω'), "theta1" => Some('ϑ'), "phi1" => Some('ϕ'), "omega1" => Some('ϖ'),
+        // Math / Scientific & Iconic
+        "lessequal" => Some('≤'), "greaterequal" => Some('≥'),
+        "notequal" => Some('≠'), "approxequal" => Some('≈'), "equivalence" => Some('≡'),
+        "infinity" => Some('∞'), "partialdiff" => Some('∂'), "gradient" => Some('∇'),
+        "radical" => Some('√'), "summation" => Some('∑'), "product" => Some('∏'),
+        "integral" => Some('∫'), "element" => Some('∈'), "notelement" => Some('∉'),
+        "suchthat" => Some('∋'), "propersubset" => Some('⊂'), "propersuperset" => Some('⊃'),
+        "reflexsubset" => Some('⊆'), "reflexsuperset" => Some('⊇'), "notsubset" => Some('⊄'),
+        "union" => Some('∪'), "intersection" => Some('∩'), "emptyset" => Some('∅'),
+        "universal" => Some('∀'), "existential" => Some('∃'), "logicaland" => Some('∧'),
+        "logicalor" => Some('∨'), "logicalnot" => Some('¬'), "proportional" => Some('∝'),
+        "arrowleft" => Some('←'), "arrowright" => Some('→'), "arrowup" => Some('↑'),
+        "arrowdown" => Some('↓'), "arrowboth" => Some('↔'), "arrowdblleft" => Some('⇐'),
+        "arrowdblright" => Some('⇒'), "arrowdblup" => Some('⇑'), "arrowdbldown" => Some('⇓'),
+        "arrowdblboth" => Some('⇔'), "therefore" => Some('∴'), "perpendicular" => Some('⊥'),
+        "angle" => Some('∠'), "circleplus" => Some('⊕'), "circlemultiply" => Some('⊗'),
+        "aleph" => Some('ℵ'), "Ifraktur" => Some('ℑ'), "Rfraktur" => Some('ℜ'),
+        "weierstrass" => Some('℘'), "heart" => Some('♥'), "diamond" => Some('♦'),
+        "club" => Some('♣'), "spade" => Some('♠'), "lozenge" => Some('◊'),
+        "minute" => Some('′'), "second" => Some('″'), "similar" => Some('∼'),
+        "congruent" => Some('≅'), "openbullet" => Some('◦'), "filledbox" => Some('▪'),
         _ => None,
     }
 }
@@ -777,6 +837,53 @@ pub fn unicode_to_adobe_glyph_name(ch: char) -> Option<&'static str> {
         'Ÿ' => Some("Ydieresis"),
         'ﬁ' => Some("fi"),
         'ﬂ' => Some("fl"),
+        'Ł' => Some("Lslash"),
+        'ł' => Some("lslash"),
+        'Ð' => Some("Eth"),
+        'ð' => Some("eth"),
+        'Þ' => Some("Thorn"),
+        'þ' => Some("thorn"),
+        'Ý' => Some("Yacute"),
+        'Ì' => Some("Igrave"),
+        'Î' => Some("Icircumflex"),
+        'Ï' => Some("Idieresis"),
+        'Ò' => Some("Ograve"),
+        'Ó' => Some("Oacute"),
+        'Ô' => Some("Ocircumflex"),
+        'Û' => Some("Ucircumflex"),
+        'Α' => Some("Alpha"), 'Β' => Some("Beta"), 'Γ' => Some("Gamma"), 'Δ' => Some("Delta"),
+        'Ε' => Some("Epsilon"), 'Ζ' => Some("Zeta"), 'Η' => Some("Eta"), 'Θ' => Some("Theta"),
+        'Ι' => Some("Iota"), 'Κ' => Some("Kappa"), 'Λ' => Some("Lambda"), 'Μ' => Some("Mu"),
+        'Ν' => Some("Nu"), 'Ξ' => Some("Xi"), 'Ο' => Some("Omicron"), 'Π' => Some("Pi"),
+        'Ρ' => Some("Rho"), 'Σ' => Some("Sigma"), 'Τ' => Some("Tau"), 'Υ' => Some("Upsilon"),
+        'Φ' => Some("Phi"), 'Χ' => Some("Chi"), 'Ψ' => Some("Psi"), 'Ω' => Some("Omega"),
+        'α' => Some("alpha"), 'β' => Some("beta"), 'γ' => Some("gamma"), 'δ' => Some("delta"),
+        'ε' => Some("epsilon"), 'ζ' => Some("zeta"), 'η' => Some("eta"), 'θ' => Some("theta"),
+        'ι' => Some("iota"), 'κ' => Some("kappa"), 'λ' => Some("lambda"), 'μ' => Some("mu"),
+        'ν' => Some("nu"), 'ξ' => Some("xi"), 'ο' => Some("omicron"), 'π' => Some("pi"),
+        'ρ' => Some("rho"), 'ς' => Some("sigma1"), 'σ' => Some("sigma"), 'τ' => Some("tau"),
+        'υ' => Some("upsilon"), 'φ' => Some("phi"), 'χ' => Some("chi"), 'ψ' => Some("psi"),
+        'ω' => Some("omega"), 'ϑ' => Some("theta1"), 'ϕ' => Some("phi1"), 'ϖ' => Some("omega1"),
+        '−' => Some("minus"), '≤' => Some("lessequal"), '≥' => Some("greaterequal"),
+        '≠' => Some("notequal"), '≈' => Some("approxequal"), '≡' => Some("equivalence"),
+        '∞' => Some("infinity"), '∂' => Some("partialdiff"), '∇' => Some("gradient"),
+        '√' => Some("radical"), '∑' => Some("summation"), '∏' => Some("product"),
+        '∫' => Some("integral"), '∈' => Some("element"), '∉' => Some("notelement"),
+        '∋' => Some("suchthat"), '⊂' => Some("propersubset"), '⊃' => Some("propersuperset"),
+        '⊆' => Some("reflexsubset"), '⊇' => Some("reflexsuperset"), '⊄' => Some("notsubset"),
+        '∪' => Some("union"), '∩' => Some("intersection"), '∅' => Some("emptyset"),
+        '∀' => Some("universal"), '∃' => Some("existential"), '∧' => Some("logicaland"),
+        '∨' => Some("logicalor"), '¬' => Some("logicalnot"), '∝' => Some("proportional"),
+        '←' => Some("arrowleft"), '→' => Some("arrowright"), '↑' => Some("arrowup"),
+        '↓' => Some("arrowdown"), '↔' => Some("arrowboth"), '⇐' => Some("arrowdblleft"),
+        '⇒' => Some("arrowdblright"), '⇑' => Some("arrowdblup"), '⇓' => Some("arrowdbldown"),
+        '⇔' => Some("arrowdblboth"), '∴' => Some("therefore"), '⊥' => Some("perpendicular"),
+        '∠' => Some("angle"), '⊕' => Some("circleplus"), '⊗' => Some("circlemultiply"),
+        'ℵ' => Some("aleph"), 'ℑ' => Some("Ifraktur"), 'ℜ' => Some("Rfraktur"),
+        '℘' => Some("weierstrass"), '♥' => Some("heart"), '♦' => Some("diamond"),
+        '♣' => Some("club"), '♠' => Some("spade"), '◊' => Some("lozenge"),
+        '′' => Some("minute"), '″' => Some("second"), '∼' => Some("similar"),
+        '≅' => Some("congruent"), '◦' => Some("openbullet"), '▪' => Some("filledbox"),
         'A'..='Z' | 'a'..='z' => {
             // Static slice lookup for ASCII letters.
             const UPPER: [&str; 26] = [

@@ -2152,6 +2152,172 @@ impl Interpreter {
                     host.document_mut().insert_line_spacing(v.as_f64());
                 }
             }
+            "hangingindent" => {
+                host.document_mut().insert_hanging_indent();
+            }
+            "indentleftright" | "doubleindent" => {
+                host.document_mut()
+                    .insert_tab_action(crate::codes::TabAction::DoubleIndent);
+            }
+            "backtab" => {
+                host.document_mut()
+                    .insert_tab_action(crate::codes::TabAction::BackTab);
+            }
+            "center" => {
+                host.document_mut()
+                    .insert_tab_action(crate::codes::TabAction::CenterOnMargins {
+                        dot_leader: false,
+                    });
+            }
+            "flushright" => {
+                host.document_mut()
+                    .insert_tab_action(crate::codes::TabAction::FlushRight { dot_leader: false });
+            }
+            "tableft" | "tabcenter" | "tabright" | "tabdecimal" => {
+                let dot = Self::arg(&args, &["type"], 0)
+                    .map(|v| v.as_string().to_ascii_lowercase().contains("dot"))
+                    .unwrap_or(false);
+                let act = match lower.as_str() {
+                    "tabcenter" => crate::codes::TabAction::CenterTab { dot_leader: dot },
+                    "tabright" => crate::codes::TabAction::RightTab { dot_leader: dot },
+                    "tabdecimal" => crate::codes::TabAction::DecimalTab { dot_leader: dot },
+                    _ => crate::codes::TabAction::LeftTab { dot_leader: dot },
+                };
+                host.document_mut().insert_tab_action(act);
+            }
+            "tableftdot" => {
+                host.document_mut()
+                    .insert_tab_action(crate::codes::TabAction::LeftTab { dot_leader: true });
+            }
+            "tabcenterdot" => {
+                host.document_mut()
+                    .insert_tab_action(crate::codes::TabAction::CenterTab { dot_leader: true });
+            }
+            "tabrightdot" => {
+                host.document_mut()
+                    .insert_tab_action(crate::codes::TabAction::RightTab { dot_leader: true });
+            }
+            "tabdecimaldot" => {
+                host.document_mut()
+                    .insert_tab_action(crate::codes::TabAction::DecimalTab { dot_leader: true });
+            }
+            "decimalalignmentcharacter" => {
+                if let Some(v) = Self::arg(&args, &["character"], 0) {
+                    let ch = match v {
+                        MacroValue::Int(n) => char::from_u32((*n).clamp(1, 0xFFFF) as u32),
+                        _ => v.as_string().chars().next(),
+                    }
+                    .unwrap_or('.');
+                    host.document_mut().insert_decimal_align_char(ch);
+                }
+            }
+            "dotleader" => {
+                let ch = Self::arg(&args, &["character"], 0)
+                    .and_then(|v| match v {
+                        MacroValue::Int(n) => char::from_u32((*n).clamp(1, 0xFFFF) as u32),
+                        _ => v.as_string().chars().next(),
+                    })
+                    .unwrap_or('.');
+                let sp = Self::arg(&args, &["spacecount", "spaces"], 1)
+                    .map(|v| v.as_i64().clamp(0, 16) as u8)
+                    .unwrap_or(1);
+                host.document_mut().insert_dot_leader(ch, sp);
+            }
+            "hyphenation" => {
+                let on = Self::arg(&args, &["state"], 0)
+                    .map(|v| !matches!(v.as_string().to_ascii_lowercase().as_str(), "off" | "0" | "false"))
+                    .unwrap_or(true);
+                host.document_mut().insert_hyphenation(on);
+            }
+            "hyphenationzoneleft" => {
+                if let Some(v) = Self::arg(&args, &["hzone", "percent"], 0) {
+                    let pct = v.as_i64().clamp(0, 100) as u8;
+                    host.document_mut().insert_token(Token::RawVariable(
+                        crate::codes::RawVariableFunction::hzone_left_code(pct),
+                    ));
+                }
+            }
+            "hyphenationzoneright" => {
+                if let Some(v) = Self::arg(&args, &["hzone", "percent"], 0) {
+                    let pct = v.as_i64().clamp(0, 100) as u8;
+                    host.document_mut().insert_token(Token::RawVariable(
+                        crate::codes::RawVariableFunction::hzone_right_code(pct),
+                    ));
+                }
+            }
+            "softhyphen" => {
+                host.document_mut().insert_soft_hyphen();
+            }
+            "hardhyphen" => {
+                host.document_mut().insert_hard_hyphen();
+            }
+            "hyphenationsoftreturn" => {
+                host.document_mut().insert_hyphenation_soft_return();
+            }
+            "hyphenationignore" | "cancelhyphenation" => {
+                host.document_mut().insert_cancel_hyphenation();
+            }
+            "widoworphan" => {
+                let on = Self::arg(&args, &["state"], 0)
+                    .map(|v| !matches!(v.as_string().to_ascii_lowercase().as_str(), "off" | "0" | "false"))
+                    .unwrap_or(true);
+                host.document_mut().insert_widow_orphan(on);
+            }
+            "conditionalendofpage" => {
+                let lines = Self::arg(&args, &["linestogether", "lines"], 0)
+                    .map(|v| v.as_i64().clamp(1, 255) as u8)
+                    .unwrap_or(2);
+                host.document_mut().insert_cond_eop(lines);
+            }
+            "blockprotect" => {
+                let on = Self::arg(&args, &["state"], 0)
+                    .map(|v| !matches!(v.as_string().to_ascii_lowercase().as_str(), "off" | "0" | "false"))
+                    .unwrap_or(true);
+                host.document_mut().insert_block_protect(on);
+            }
+            "centercurrentpage" | "centerpage" => {
+                let on = Self::arg(&args, &["state"], 0)
+                    .map(|v| !matches!(v.as_string().to_ascii_lowercase().as_str(), "off" | "0" | "false"))
+                    .unwrap_or(true);
+                host.document_mut().insert_center_page(if on {
+                    crate::codes::CenterPageMode::CurrentOn
+                } else {
+                    crate::codes::CenterPageMode::CurrentOff
+                });
+            }
+            "centerpages" => {
+                let on = Self::arg(&args, &["state"], 0)
+                    .map(|v| !matches!(v.as_string().to_ascii_lowercase().as_str(), "off" | "0" | "false"))
+                    .unwrap_or(true);
+                host.document_mut().insert_center_page(if on {
+                    crate::codes::CenterPageMode::PagesOn
+                } else {
+                    crate::codes::CenterPageMode::PagesOff
+                });
+            }
+            "advance" => {
+                let kind = Self::arg(&args, &["where"], 0)
+                    .map(|v| match v.as_string().to_ascii_lowercase().as_str() {
+                        "0" | "advanceleft" | "left" => crate::codes::AdvanceKind::Left,
+                        "1" | "advanceright" | "right" => crate::codes::AdvanceKind::Right,
+                        "2" | "advancefromleftedge" | "fromleftedge" => {
+                            crate::codes::AdvanceKind::FromLeftEdge
+                        }
+                        "3" | "advanceup" | "up" => crate::codes::AdvanceKind::Up,
+                        "5" | "advancefromtop" | "advancefromtopedge" | "fromtop" => {
+                            crate::codes::AdvanceKind::FromTopEdge
+                        }
+                        _ => crate::codes::AdvanceKind::Down,
+                    })
+                    .unwrap_or(crate::codes::AdvanceKind::Down);
+                let amt = Self::arg(&args, &["amount"], 1)
+                    .map(|v| match v {
+                        MacroValue::Int(n) if *n > 10 => *n as i32,
+                        _ => Wpu::from_inches(v.as_f64()).0,
+                    })
+                    .unwrap_or(0);
+                host.document_mut().insert_advance(kind, amt);
+            }
             "marginleft" | "marginright" | "margintop" | "marginbottom" => {
                 if let Some(v) = Self::arg(&args, &["margin", "size"], 0) {
                     let w = match v {

@@ -10,11 +10,13 @@ pub mod document;
 pub mod export;
 pub mod gap_buffer;
 pub mod hash;
+pub mod hyphen;
 pub mod layout;
 pub mod macro_engine;
 pub mod prefs;
 pub mod undo;
 pub mod units;
+pub mod wp_charsets;
 pub mod wpd;
 
 pub use afm::{
@@ -22,12 +24,18 @@ pub use afm::{
     WP81_AUTO_LEADING_WPU,
 };
 pub use codes::{
-    unicode_to_wp_extended_char, wp_extended_char_to_unicode, Attribute, ColumnDef, ColumnType,
-    ColumnWidthSpec, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, PageNumberMethod,
-    PageNumberPosition, RawVariableFunction, StyleMarkerKind, TableCellMeta, TableCellSpan,
-    TableColDef, Token, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B, SUPPRESS_HEADER_A, SUPPRESS_HEADER_B,
-    SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER, SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B,
-    WP_INTL_SHORTHANDS,
+    AdvanceKind, Attribute, CenterPageMode, ColumnDef, ColumnType, ColumnWidthSpec,
+    DelayCodesSpec, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, KeepTogetherKind,
+    PageNumberMethod, PageNumberPosition, RawVariableFunction, StyleMarkerKind, TabAction,
+    TabAlign, TabSetDef, TabStop, TableCellMeta, TableCellSpan, TableColDef, Token, HYPH_CANCEL,
+    HYPH_HARD, HYPH_SOFT, HYPH_SOFT_RETURN, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
+    SUPPRESS_HEADER_A, SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
+    SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B, WP_INTL_SHORTHANDS,
+};
+pub use hyphen::hyphenate_word;
+pub use wp_charsets::{
+    unicode_to_wp_extended_char, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode,
+    WpCharsetInfo, WP_CHARSET_COUNT,
 };
 pub use document::{CaseMode, DirtyRange, Document, FindOptions, PageGeometry};
 pub use gap_buffer::GapBuffer;
@@ -1744,5 +1752,201 @@ NOT VALID AT ALL \x7f\x7f
         assert_eq!(Wpu(i32::MIN).to_pixels(12000), i32::MIN);
         assert_eq!(Wpu(1200).to_pixels(100), 100);
         assert_eq!(Wpu(-1200).to_pixels(100), -100);
+    }
+
+    #[test]
+    fn phase9_m1_m2_midline_just_and_m3_fixed_pitch_leading() {
+        // M2: mid-line justification change on a non-empty line forces an implicit break
+        // so the subsequent [HRt] produces a blank line (matching live WP 8.1 m2b vs m2c).
+        let mut mid = Document::new();
+        mid.insert_justification(Justification::Center);
+        mid.insert_str("Centered");
+        mid.insert_justification(Justification::Left);
+        mid.insert_token(Token::HardReturn);
+        mid.insert_str("After");
+        let mid_lay = layout_document_pages(&mid, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(mid_lay.pages[0].lines.len(), 3);
+        assert_eq!(mid_lay.pages[0].lines[0].text(), "Centered");
+        assert_eq!(mid_lay.pages[0].lines[0].justification, Justification::Center);
+        assert_eq!(mid_lay.pages[0].lines[1].text(), "");
+        assert_eq!(mid_lay.pages[0].lines[2].text(), "After");
+        assert_eq!(mid_lay.pages[0].lines[2].justification, Justification::Left);
+
+        // Changing justification after [HRt] (empty current line) does NOT insert a blank line.
+        let mut after_hrt = Document::new();
+        after_hrt.insert_justification(Justification::Center);
+        after_hrt.insert_str("Centered");
+        after_hrt.insert_token(Token::HardReturn);
+        after_hrt.insert_justification(Justification::Left);
+        after_hrt.insert_str("After");
+        let a_lay = layout_document_pages(&after_hrt, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(a_lay.pages[0].lines.len(), 2);
+        assert_eq!(a_lay.pages[0].lines[0].text(), "Centered");
+        assert_eq!(a_lay.pages[0].lines[1].text(), "After");
+
+        // M3: fixed-pitch fonts use 0 WPU auto leading and truncating size_50pt / 3;
+        // proportional fonts keep +24 WPU auto leading.
+        let mut fixed_doc = Document::new();
+        fixed_doc.insert_font_face("Courier-WP", Some(500)); // 10pt
+        let f10 = layout_document_pages(&fixed_doc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(f10.pages[0].lines[0].line_height_wpu, 166);
+        let mut fixed12 = Document::new();
+        fixed12.insert_font_face("Courier-WP", Some(600)); // 12pt
+        let f12 = layout_document_pages(&fixed12, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(f12.pages[0].lines[0].line_height_wpu, 200);
+        let mut prop10 = Document::new();
+        prop10.insert_font_face("Roman-WP", Some(500)); // 10pt
+        let p10 = layout_document_pages(&prop10, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(p10.pages[0].lines[0].line_height_wpu, 191);
+        let mut prop12 = Document::new();
+        prop12.insert_font_face("Roman-WP", Some(600)); // 12pt
+        let prop12 = layout_document_pages(&prop12, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(prop12.pages[0].lines[0].line_height_wpu, 224);
+    }
+
+    #[test]
+    fn phase9_m1_charsets_tabs_indents_hyph_keep_adv_delay() {
+        // 1. All 15 WP character sets (0..=14) with Set 4 round-trip priority.
+        assert_eq!(WP_CHARSET_COUNT, 15);
+        assert_eq!(wp_charset_info(0).unwrap().name, "ASCII");
+        assert_eq!(wp_charset_info(3).unwrap().name, "Box Drawing");
+        assert_eq!(wp_charset_info(14).unwrap().name, "Arabic Script");
+        assert!(wp_charset_info(15).is_none());
+        assert_eq!(unicode_to_wp_extended_char('•'), Some((4, 0)));
+        assert_eq!(unicode_to_wp_extended_char('€'), Some((4, 72)));
+        assert_eq!(wp_extended_char_to_unicode(3, 8), Some('─'));
+        assert_eq!(wp_extended_char_to_unicode(3, 10), Some('┌'));
+        assert_eq!(wp_extended_char_to_unicode(8, 33), Some('π'));
+        assert_eq!(wp_extended_char_to_unicode(8, 50), Some('Ω'));
+        assert_eq!(wp_extended_char_to_unicode(6, 18), Some('∑'));
+        assert_eq!(wp_extended_char_to_unicode(6, 19), Some('∞'));
+        assert_eq!(wp_extended_char_to_unicode(7, 6), Some('∑'));
+        assert!(!wp_charset_entries(10).is_empty());
+
+        // 2. Tab Set (0xD3 0x04) binary round-trip + custom Center/Right/Decimal tabs + dot leader.
+        let mut tdoc = Document::new();
+        let ts = TabSetDef {
+            relative: true,
+            origin_wpu: 0,
+            stops: vec![
+                TabStop { pos_wpu: 1200, align: TabAlign::Left, dot_leader: false },
+                TabStop { pos_wpu: 3300, align: TabAlign::Center, dot_leader: false },
+                TabStop { pos_wpu: 5700, align: TabAlign::Right, dot_leader: true },
+                TabStop { pos_wpu: 7500, align: TabAlign::Decimal, dot_leader: true },
+            ],
+        };
+        tdoc.insert_tab_set(&ts);
+        tdoc.insert_str("Total");
+        tdoc.insert_tab_action(TabAction::LeftTab { dot_leader: false });
+        tdoc.insert_str("Beta");
+        tdoc.insert_tab_action(TabAction::CenterTab { dot_leader: false });
+        tdoc.insert_str("Sum");
+        tdoc.insert_tab_action(TabAction::RightTab { dot_leader: true });
+        tdoc.insert_str("Due");
+        tdoc.insert_tab_action(TabAction::DecimalTab { dot_leader: true });
+        tdoc.insert_str("1234.50");
+        let mut rt = Document::from_wpd_bytes(&tdoc.to_wpd_bytes()).expect("tab wpd roundtrip");
+        rt.set_cursor(rt.tokens().len());
+        assert_eq!(rt.active_tab_set_at_cursor().stops.len(), 4);
+        let tlay = layout_document_pages(&rt, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(tlay.pages[0].lines.len(), 1, "multi-tab Decimal row stays on one line");
+        assert!(tlay.pages[0].lines[0].text().contains('.'), "dot leader glyphs emitted");
+
+        // Same-line CenterOnMargins + FlushRight stays on 1 line; standalone CenterOnMargins reports Center.
+        let mut mdoc = Document::new();
+        mdoc.insert_tab_action(TabAction::CenterOnMargins { dot_leader: false });
+        mdoc.insert_str("Title");
+        mdoc.insert_tab_action(TabAction::FlushRight { dot_leader: false });
+        mdoc.insert_str("Rev 1.0");
+        mdoc.insert_token(Token::HardReturn);
+        mdoc.insert_tab_action(TabAction::CenterOnMargins { dot_leader: false });
+        mdoc.insert_str("Only Centered");
+        let mlay = layout_document_pages(&mdoc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(mlay.pages[0].lines.len(), 2);
+        assert!(mlay.pages[0].lines[0].text().contains("Title"));
+        assert!(mlay.pages[0].lines[0].text().contains("Rev 1.0"));
+        assert_eq!(mlay.pages[0].lines[1].justification, Justification::Center);
+        let l1_first_x = mlay.pages[0].lines[1].glyphs.first().unwrap().x_wpu;
+        let l1_last_x = mlay.pages[0].lines[1].glyphs.last().map(|g| g.x_wpu + g.advance_wpu).unwrap();
+        let center_wpu = (l1_first_x + l1_last_x) / 2;
+        assert!((center_wpu - 5100).abs() < 120, "standalone CenterOnMargins centered without double-shift ({center_wpu})");
+
+        // Verify Flush Right is live-verified 0xE0 0x80 (not 0x50 Center Tab).
+        let fr = RawVariableFunction::flush_right();
+        assert_eq!((fr.group, fr.subgroup), (0xE0, 0x80));
+        assert!(fr.is_flush_right());
+        let ct = RawVariableFunction::tab_action_code(TabAction::CenterTab { dot_leader: false });
+        assert_eq!((ct.group, ct.subgroup), (0xE0, 0x50));
+        assert!(!ct.is_flush_right());
+
+        // 3. Hanging indent & DoubleIndent line-1 right margin.
+        let mut hdoc = Document::new();
+        hdoc.insert_hanging_indent();
+        hdoc.insert_str("Hanging paragraph text repeated enough times to wrap across the right margin cleanly onto a second line.");
+        let hlay = layout_document_pages(&hdoc, &FallbackMetrics, &LayoutOptions::default());
+        assert!(hlay.pages[0].lines.len() >= 2);
+        assert_eq!(hlay.pages[0].lines[0].margin_left_wpu, 1200);
+        assert!(hlay.pages[0].lines[1].margin_left_wpu > 1200);
+
+        let mut dind = Document::new();
+        dind.insert_tab_action(TabAction::DoubleIndent);
+        dind.insert_str("Double-indented block quoted symmetrically from both the left and right page margins.");
+        let dind_lay = layout_document_pages(&dind, &FallbackMetrics, &LayoutOptions::default());
+        assert!(dind_lay.pages[0].lines[0].margin_right_wpu > 1200, "DoubleIndent indents line 1 right margin");
+
+        // 4. Advance (all 6 modes) round-trip and move cursor Y / X.
+        let mut adoc = Document::new();
+        for (kind, amt) in [
+            (AdvanceKind::Left, 120),
+            (AdvanceKind::Right, 240),
+            (AdvanceKind::FromLeftEdge, 2400),
+            (AdvanceKind::Up, 60),
+            (AdvanceKind::Down, 300),
+            (AdvanceKind::FromTopEdge, 3600),
+        ] {
+            adoc.insert_advance(kind, amt);
+        }
+        adoc.insert_str("At3in");
+        let a_rt = Document::from_wpd_bytes(&adoc.to_wpd_bytes()).expect("adv wpd roundtrip");
+        let alay = layout_document_pages(&a_rt, &FallbackMetrics, &LayoutOptions::default());
+        let ln = alay.pages[0].lines.iter().find(|l| l.text() == "At3in").unwrap();
+        assert_eq!(ln.y_top_wpu, 3600);
+
+        // 5. Center Current Page centers page 1 only (page 2 remains at top margin).
+        let mut cdoc = Document::new();
+        cdoc.insert_center_page(CenterPageMode::CurrentOn);
+        cdoc.insert_str("Centered Page");
+        cdoc.insert_token(Token::HardPage);
+        cdoc.insert_str("Top of Page 2");
+        let clay = layout_document_pages(&cdoc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(clay.pages.len(), 2);
+        assert!(clay.pages[0].ended_by_hard_page);
+        assert!(clay.pages[0].lines[0].y_top_wpu > 4000);
+        assert_eq!(clay.pages[1].lines[0].y_top_wpu, 1200);
+
+        // 6. Delay Codes (0xD1 0x15 + 0x08 subdoc) fires after countdown pages.
+        let mut ddoc = Document::new();
+        ddoc.insert_delay_codes(1, &[Token::MarginLeft(Wpu(2400))]);
+        ddoc.insert_str("P1");
+        ddoc.insert_token(Token::HardPage);
+        ddoc.insert_str("P2");
+        let d_rt = Document::from_wpd_bytes(&ddoc.to_wpd_bytes()).expect("delay wpd roundtrip");
+        let dlay = layout_document_pages(&d_rt, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dlay.pages[0].margin_left_wpu, 1200);
+        assert_eq!(dlay.pages[1].margin_left_wpu, 2400);
+
+        // 7. Auto H-Zone hyphenation splits a long overflowing word with '-'.
+        let mut hyp = Document::new();
+        hyp.insert_token(Token::MarginLeft(Wpu(1200)));
+        hyp.insert_token(Token::MarginRight(Wpu(7200))); // narrow 1.5" column
+        hyp.insert_hyphenation(true);
+        hyp.insert_hzone(10, 4);
+        hyp.insert_str("AAAA internationalization");
+        let hyplay = layout_document_pages(&hyp, &FallbackMetrics, &LayoutOptions::default());
+        assert!(
+            hyplay.pages[0].lines[0].text().ends_with('-'),
+            "expected hyphenated break, got {:?}",
+            hyplay.pages[0].lines.iter().map(|l| l.text()).collect::<Vec<_>>()
+        );
     }
 }

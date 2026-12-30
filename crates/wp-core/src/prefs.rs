@@ -100,6 +100,7 @@ pub enum DefaultViewPref {
     Page,
     Draft,
     FitPage,
+    TwoPage,
 }
 
 impl DefaultViewPref {
@@ -108,6 +109,7 @@ impl DefaultViewPref {
             DefaultViewPref::Page => "page",
             DefaultViewPref::Draft => "draft",
             DefaultViewPref::FitPage => "fit_page",
+            DefaultViewPref::TwoPage => "two_page",
         }
     }
 
@@ -116,6 +118,7 @@ impl DefaultViewPref {
             "page" => Some(DefaultViewPref::Page),
             "draft" => Some(DefaultViewPref::Draft),
             "fit_page" | "fitpage" => Some(DefaultViewPref::FitPage),
+            "two_page" | "twopage" => Some(DefaultViewPref::TwoPage),
             _ => None,
         }
     }

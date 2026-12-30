@@ -86,6 +86,8 @@ struct CliOptions {
     show_tabs: bool,
     cascade: bool,
     fit_page: bool,
+    draft: bool,
+    two_page: bool,
     show_margin_guides: bool,
     hide_cursor: bool,
     dump_canvas: Option<PathBuf>,
@@ -108,6 +110,8 @@ impl Default for CliOptions {
             show_tabs: false,
             cascade: false,
             fit_page: false,
+            draft: false,
+            two_page: false,
             show_margin_guides: true,
             hide_cursor: false,
             dump_canvas: None,
@@ -139,6 +143,8 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                        --tabs                       Force Document Tabs bar visible with 1 document\n\
                        --cascade                    Start in Motif Cascaded MDI window mode\n\
                        --fit-page                   Start in Fit Page zoom mode\n\
+                       --draft                      Start in continuous Draft View mode\n\
+                       --two-page                   Start in side-by-side Two Page spread mode\n\
                        --no-margin-guides           Hide #CCCCCC margin guide lines\n\
                        --hide-cursor                Suppress document caret for deterministic captures\n\
                        --dump-canvas <OUT.png>      Render headlessly without X11/GUI and emit JSON SHA-256\n\
@@ -192,6 +198,8 @@ fn parse_cli_args() -> Result<CliOptions, String> {
             "--tabs" => opts.show_tabs = true,
             "--cascade" => opts.cascade = true,
             "--fit-page" => opts.fit_page = true,
+            "--draft" => opts.draft = true,
+            "--two-page" => opts.two_page = true,
             "--no-margin-guides" => opts.show_margin_guides = false,
             "--hide-cursor" => opts.hide_cursor = true,
             "--dump-canvas" => {
@@ -279,7 +287,11 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
         width_px: opts.canvas_w,
         height_px: opts.canvas_h,
         show_reveal_codes: opts.show_reveal_codes,
-        view_mode: if opts.fit_page {
+        view_mode: if opts.two_page {
+            ViewMode::TwoPage
+        } else if opts.draft {
+            ViewMode::Draft
+        } else if opts.fit_page {
             ViewMode::FitPage
         } else {
             ViewMode::PageDirect
@@ -726,8 +738,18 @@ impl ChromeHandles {
         );
         set_menu_checked(
             &mut self.menu,
+            "View/Draft",
+            view_mode == ViewMode::Draft,
+        );
+        set_menu_checked(
+            &mut self.menu,
             "View/Fit Page",
             view_mode == ViewMode::FitPage,
+        );
+        set_menu_checked(
+            &mut self.menu,
+            "View/Two Page",
+            view_mode == ViewMode::TwoPage,
         );
         set_menu_checked(&mut self.menu, "Window/Cascade", mdi_mode == MdiMode::Cascaded);
         set_menu_checked(
@@ -1301,6 +1323,116 @@ fn main() {
                 UiAction::SetFitPageView => {
                     st_rc.borrow_mut().set_view_mode(ViewMode::FitPage);
                     need_full_redraw = true;
+                }
+                UiAction::SetDraftView => {
+                    st_rc.borrow_mut().set_view_mode(ViewMode::Draft);
+                    need_full_redraw = true;
+                }
+                UiAction::SetTwoPageView => {
+                    st_rc.borrow_mut().set_view_mode(ViewMode::TwoPage);
+                    need_full_redraw = true;
+                }
+                UiAction::InsertTabAction(act) => {
+                    st_rc.borrow_mut().insert_tab_action(act);
+                    need_redraw = true;
+                }
+                UiAction::InsertHangingIndent => {
+                    st_rc.borrow_mut().insert_hanging_indent();
+                    need_redraw = true;
+                }
+                UiAction::InsertSoftHyphen => {
+                    st_rc.borrow_mut().insert_soft_hyphen();
+                    need_redraw = true;
+                }
+                UiAction::InsertHardHyphen => {
+                    st_rc.borrow_mut().insert_hard_hyphen();
+                    need_redraw = true;
+                }
+                UiAction::InsertHyphSoftReturn => {
+                    st_rc.borrow_mut().insert_hyphenation_soft_return();
+                    need_redraw = true;
+                }
+                UiAction::InsertCancelHyph => {
+                    st_rc.borrow_mut().insert_cancel_hyphenation();
+                    need_redraw = true;
+                }
+                UiAction::ApplyTabSet(def) => {
+                    st_rc.borrow_mut().insert_tab_set(&def);
+                    need_redraw = true;
+                }
+                UiAction::ShowWpCharsDialog => {
+                    let st_ins = Rc::clone(&st_rc);
+                    let ch_ins = Rc::clone(&chrome_rc);
+                    dialogs::show_wp_chars_dialog(Rc::new(move |set, char_num| {
+                        st_ins.borrow_mut().insert_wp_char(set, char_num);
+                        if let Some(mut handles) = ch_ins.borrow().clone() {
+                            handles.sync(&st_ins);
+                            handles.canvas.redraw_dirty();
+                            handles.ruler_bar.redraw();
+                        }
+                    }));
+                    need_redraw = true;
+                }
+                UiAction::ShowTabSetDialog => {
+                    let current = st_rc.borrow().active_tab_set_at_cursor();
+                    if let Some(res) = dialogs::show_tab_set_dialog(&current) {
+                        let mut st = st_rc.borrow_mut();
+                        st.insert_tab_set(&res.tab_set);
+                        if let Some(dc) = res.decimal_char {
+                            if dc != '.' {
+                                st.insert_decimal_align_char(dc);
+                            }
+                        }
+                        if let Some((lc, sp)) = res.dot_leader {
+                            if lc != '.' || sp != 0 {
+                                st.insert_dot_leader(lc, sp);
+                            }
+                        }
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowHyphenationDialog => {
+                    if let Some(res) = dialogs::show_hyphenation_dialog() {
+                        let mut st = st_rc.borrow_mut();
+                        st.insert_hyphenation(res.enabled);
+                        st.insert_hzone(res.left_pct, res.right_pct);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowKeepTogetherDialog => {
+                    if let Some(res) = dialogs::show_keep_together_dialog() {
+                        let mut st = st_rc.borrow_mut();
+                        if let Some(wo) = res.widow_orphan {
+                            st.insert_widow_orphan(wo);
+                        }
+                        if let Some(lines) = res.cond_eop_lines {
+                            st.insert_cond_eop(lines);
+                        }
+                        if let Some(bp) = res.block_protect {
+                            st.insert_block_protect(bp);
+                        }
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowCenterPageDialog => {
+                    if let Some(mode) = dialogs::show_center_page_dialog() {
+                        st_rc.borrow_mut().insert_center_page(mode);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowAdvanceDialog => {
+                    if let Some(res) = dialogs::show_advance_dialog() {
+                        st_rc.borrow_mut().insert_advance(res.kind, res.amount_wpu);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowDelayCodesDialog => {
+                    if let Some(res) = dialogs::show_delay_codes_dialog() {
+                        st_rc
+                            .borrow_mut()
+                            .insert_delay_codes(res.pages, &res.deferred_tokens);
+                        need_redraw = true;
+                    }
                 }
                 UiAction::SetZoomPercent(pct) => {
                     st_rc.borrow_mut().set_zoom_percent(pct);
@@ -2239,6 +2371,13 @@ fn main() {
     );
     add_item(
         &mut menu,
+        "&View/&Draft",
+        Shortcut::None,
+        MenuFlag::Radio,
+        UiAction::SetDraftView,
+    );
+    add_item(
+        &mut menu,
         "&View/&Page View",
         Shortcut::None,
         MenuFlag::Radio,
@@ -2248,8 +2387,15 @@ fn main() {
         &mut menu,
         "&View/&Fit Page",
         Shortcut::None,
-        MenuFlag::Radio | MenuFlag::MenuDivider,
+        MenuFlag::Radio,
         UiAction::SetFitPageView,
+    );
+    add_item(
+        &mut menu,
+        "&View/T&wo Page",
+        Shortcut::None,
+        MenuFlag::Radio | MenuFlag::MenuDivider,
+        UiAction::SetTwoPageView,
     );
     add_item(
         &mut menu,
@@ -2280,6 +2426,13 @@ fn main() {
         accel | Shortcut::from_key(Key::Enter),
         MenuFlag::MenuDivider,
         UiAction::InsertHardPage,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/S&ymbol...",
+        accel | 'w',
+        MenuFlag::Normal,
+        UiAction::ShowWpCharsDialog,
     );
     add_item(
         &mut menu,
@@ -2323,6 +2476,122 @@ fn main() {
         Shortcut::None,
         MenuFlag::Normal,
         UiAction::ShowLineSpacingDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Line/Tab &Set...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowTabSetDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Line/&Center",
+        Shortcut::Shift | Shortcut::from_key(Key::F7),
+        MenuFlag::Normal,
+        UiAction::InsertTabAction(wp_core::TabAction::CenterOnMargins {
+            dot_leader: false,
+        }),
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Line/&Flush Right",
+        Shortcut::Alt | Shortcut::from_key(Key::F7),
+        MenuFlag::MenuDivider,
+        UiAction::InsertTabAction(wp_core::TabAction::FlushRight {
+            dot_leader: false,
+        }),
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Line/&Hyphenation...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowHyphenationDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Line/Breakable &Hyphen",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::InsertHardHyphen,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Line/Soft H&yphen",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::InsertSoftHyphen,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Line/Hyphenation Soft &Return",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::InsertHyphSoftReturn,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Line/Cancel Hyphenat&ion",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::InsertCancelHyph,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Paragraph/&Indent",
+        Shortcut::from_key(Key::F4),
+        MenuFlag::Normal,
+        UiAction::InsertTabAction(wp_core::TabAction::LeftIndent),
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Paragraph/&Hanging Indent",
+        accel | Shortcut::from_key(Key::F7),
+        MenuFlag::Normal,
+        UiAction::InsertHangingIndent,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Paragraph/&Double Indent",
+        accel | Shortcut::Shift | Shortcut::from_key(Key::F7),
+        MenuFlag::Normal,
+        UiAction::InsertTabAction(wp_core::TabAction::DoubleIndent),
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Paragraph/&Back Tab",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::InsertTabAction(wp_core::TabAction::BackTab),
+    );
+    add_item(
+        &mut menu,
+        "&Format/Pa&ge/&Center...",
+        Shortcut::Alt | Shortcut::from_key(Key::F5),
+        MenuFlag::Normal,
+        UiAction::ShowCenterPageDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Pa&ge/&Delay Codes...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowDelayCodesDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Keep Text Together...",
+        accel | Shortcut::from_key(Key::F5),
+        MenuFlag::Normal,
+        UiAction::ShowKeepTogetherDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Typesetting/&Advance...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowAdvanceDialog,
     );
     add_item(
         &mut menu,

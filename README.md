@@ -48,7 +48,7 @@ cargo run --release -p wp-cli -- bench --pages 20
 cargo run -p wp-gui -- tests/fixtures/phase2_gate.wpd
 
 # Deterministic headless canvas dump / smoke test (flags: --font-dir, --dpi, --canvas-size WxH,
-# --prefs <ini>, --macro <wcm>, --ruler, --tabs, --cascade, --reveal-codes / --no-reveal-codes,
+# --prefs <ini>, --macro <wcm>, --ruler, --tabs, --cascade, --draft, --two-page, --reveal-codes / --no-reveal-codes,
 # --fit-page, --no-margin-guides, --hide-cursor, --dump-canvas <png>, --smoke-exit-ms <ms>, --smoke-dump-canvas <png>)
 cargo run -p wp-gui -- --canvas-size 850x568 --hide-cursor --dump-canvas /tmp/gui_canvas.png tests/fixtures/phase2_gate.wpd
 ```
@@ -113,6 +113,10 @@ python3 scripts/bench_phase7_vs_xwp.py --cpu-cap 0.10 --mem-cap-mb 24 --trials 3
 cargo build --release -p wp-gui --features no-pango
 python3 scripts/bench_phase7_vs_xwp.py --wordexact-only --cpu-cap 0.10 --mem-cap-mb 16 --trials 3 --out-dir reference/phase8_bench_nopango
 python3 scripts/verify_ci_parity.py --reports-dir reference/phase8_ci_local/out --platforms linux-x86_64,linux-i686,linux-armv7 --expected-freetype 2.13.2
+
+# 13. Phase 9 Milestone 1 (M2/M3 layout fixes, tabs, indents, hyphenation, keep/advance/delay, Draft/Two-Page, WP charsets)
+python3 scripts/diff_phase9_m1.py --live-oracle --gui-xvfb --font-dir reference/wp81/usr/X11R6/lib/X11/fonts/Type1
+python3 scripts/diff_phase9_m1.py --wp-cli-only --font-dir reference/wp81/usr/X11R6/lib/X11/fonts/Type1
 ```
 
 See [reference/NOTES.md](reference/NOTES.md) for required runtime `.deb`s, the `overlayfs` + `libc5` `getcwd()` `--tmpfs` workaround, and Ghidra 12.1.4 headless analysis commands.
@@ -134,6 +138,8 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
 - **Phase 6 — Authentic WP 8.1 FLTK GUI & Clean-Room Motif Icon Set (`wp-gui`):** Complete (`docs/re/11-motif-gui-and-icons.md`; 40 clean-room 16-color VGA/Motif icons + etched disabled variants, 22-icon Toolbar with QuickTips, context-sensitive Property Bar, toggleable `Alt+Shift+F3` / `--ruler` Ruler Bar, scrollbar `@-38|>`/`@-32|>` page-jump buttons, interactive 4-well Application Bar, static Document/Reveal Codes QuickMenus, and illustrated 10-icon Preferences Hub; 5/5 live `Xvfb` checks passing with `0` diff blit px, leaving `wp-core`/`wp-render` untouched).
 - **Phase 7 — Core Performance Architecture, MDI & Head-to-Head Benchmark vs `xwp`:** Complete (`docs/re/12-performance-mdi-benchmark.md`; pure-safe `GapBuffer<Token>`, bounded delta `UndoLog` `5,056×` smaller on 20-page docs, `Document::doc_id()` cache guard, `AfmHeader` lazy indexing `10.15 ms` / `0 → 3` AFMs on Corel 504-AFM corpus, `IncrementalLayoutCache` `15.3×–44.4×` speedup rebuilding `1` page, 1-bit packed glyph LRU `3,891 B` for 90 glyphs, persistent `PixelBuffer` + `1 px` caret dirty-rect repaint, single-buffer Motif MDI tabs & cascaded child windows `5/5` debug & release in `Xvfb`, stripped LTO `2.8 MiB` `wp-gui` vs `7.8 MiB` `xwp`, and constrained Docker benchmark at `0.10` CPU / `24 MiB`: **2.8× faster** cold startup, **3.1× faster** multipage open, `20.11 MiB` 5-doc MDI Peak RSS with `+0.43 MiB` delta for 4 extra docs; **83/83** debug & release tests passing with 0 warnings and all **58/58** offline CI parity checks green).
 - **Phase 8 — 9-Platform Build & Bit-Exact Parity Matrix:** Complete for Linux & Windows; 2 macOS targets opt-in (`docs/re/13-cross-platform-parity-matrix.md`; pure-integer `wp-render` with `0` floats, statically bundled FreeType `2.13.2` via `freetype-sys-nopng 0.24.0` + `ft_ffi.rs` + Linux `hide_ft.map` ELF symbol isolation, 32-bit overflow audit & streaming SHA-256, optional Linux `no-pango` FLTK build + `BLIT_STRIP_ROWS = 32` strip-blitting achieving **`14.61 MiB`** cold / **`14.93 MiB`** multipage / **`15.24 MiB`** 5-doc MDI Peak RSS inside `16 MiB` Docker cap with full host fontconfig and `0` OOMs; **85/85** debug & release tests with 0 warnings; live GitHub Actions run [`52684111180`](https://github.com/skgsara/wordexact/actions/runs/52684111180) (`0a2dca9`): **58/58 `[MATCH]`** bit-for-bit across `linux-x86_64`, `linux-aarch64`, `linux-i686`, `linux-armv7`, `windows-x86_64`, `windows-i686`, and `windows-aarch64`).
+- **Phase 9 — Complete WordPerfect 8.1 Feature Parity (Iterative):**
+  - **Milestone 1 (typography & layout completeness):** Complete (`docs/re/14-typography-layout-charsets.md`; M2 `0xD3 0x05` mid-line flush `f1_1px=0.8863` and M3 fixed-pitch `0 WPU` auto-leading + truncating `size_50pt / 3` `f1_1px=0.8765` up from `0.7100`, custom tab stops & dot leaders, inline `TabTarget` same-line `CenterOnMargins`+`FlushRight`, multi-tab `Decimal`/`Right`/`Center` wrap math, Left/Hanging/Double indents with line-1 right margin & Back Tab, hyphenation & clean-room H-Zone engine, Keep Together / Widow-Orphan / Center Page, Advance 6 modes, Delay Codes `0xD1 0x15`+`0x08`, Draft & Two-Page Views, all 15 WP Character Sets `Ctrl+W` with verified Set 3/6/7/8 indices, zero-float procedural fallbacks, Box Drawing vector + conditional Base-14 `Symbol`/`/WESymbolToUnicode` export; **91/91** debug & release tests with 0 warnings, **0** floats in `wp-render`, **64/64 `[MATCH]`** local determinism digests, live WP 8.1 cross-open & GUI `Xvfb` suites passing, `no-pango` `FT_SYMBOLS=0`, and **49/49** `--embed-fonts` corpus PDFs / `1,331` pages).
 
 ## Hard Clean-Room Rules
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify bit-exact parity across all 58 canvas/Phase-4/Phase-5 digests and FreeType version."""
+"""Verify bit-exact parity across all 64 canvas/Phase-4/Phase-5/Phase-9-M1 digests and FreeType version."""
 
 from __future__ import annotations
 
@@ -136,6 +136,17 @@ def main() -> int:
                 "recorded_wcm_sha256",
                 "prefs_png_sha256",
                 "summary_wpd_sha256",
+            ],
+        ),
+        (
+            "phase9_m1",
+            [
+                "wpd_sha256",
+                "page1_png_sha256",
+                "draft_png_sha256",
+                "twopage_png_sha256",
+                "ps_sha256",
+                "pdf_sha256",
             ],
         ),
     ]

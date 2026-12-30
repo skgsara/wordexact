@@ -13,6 +13,9 @@ use wp_core::{Attribute, Document, StyleMarkerKind, Token, Wpu};
 /// `5 px #000000` + `3 px #C1C1C1` + `1 px #000000` (`9 px` total).
 pub const INTER_PAGE_GAP_PX: i32 = 9;
 
+/// Vertical gap in pixels between consecutive pages in Draft View (hosts soft/hard break rule).
+pub const DRAFT_BREAK_GAP_PX: i32 = 8;
+
 /// Axis-aligned pixel rectangle (`x, y, w, h`) used for incremental dirty-rect blitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DirtyRect {
@@ -100,6 +103,10 @@ pub enum ViewMode {
     PageDirect,
     /// Scale the full paper sheet to fit inside the viewport.
     FitPage,
+    /// Continuous body-only Draft View omitting margin voids, headers, footers, and page numbers.
+    Draft,
+    /// Side-by-side 2-up spread scaled to fit inside the viewport.
+    TwoPage,
 }
 
 /// Exact rational scaling factor (`num / den`) eliminating floating-point drift across CPUs.
@@ -309,7 +316,9 @@ impl RenderConfig {
         self.zoom_percent = prefs.display.default_zoom.percent();
         self.view_mode = match prefs.display.default_view {
             wp_core::DefaultViewPref::FitPage => ViewMode::FitPage,
-            wp_core::DefaultViewPref::Page | wp_core::DefaultViewPref::Draft => ViewMode::PageDirect,
+            wp_core::DefaultViewPref::Page => ViewMode::PageDirect,
+            wp_core::DefaultViewPref::Draft => ViewMode::Draft,
+            wp_core::DefaultViewPref::TwoPage => ViewMode::TwoPage,
         };
     }
 }
@@ -322,6 +331,8 @@ pub struct PageScreenRect {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// Top body WPU offset mapped to `y` (`0` in Page/Fit/TwoPage; body start in Draft View).
+    pub content_y_offset_wpu: i32,
 }
 
 /// Screen-space bounding box of a single rendered Reveal Codes token item.
@@ -429,9 +440,9 @@ impl RenderedView {
     /// Always map canvas-local pixel coordinates into the document pane's multi-page WPU layout.
     pub fn hit_test_document_only(&self, px_x: i32, px_y: i32, min_cursor: usize) -> usize {
         let dpi = self.dpi.max(1);
-        if let Some(rect) = self.page_rect_for_y(px_y) {
+        if let Some(rect) = self.page_rect_for_point(px_x, px_y) {
             let wpu_x = self.scale.unscale_px_to_wpu(px_x - rect.x, dpi);
-            let wpu_y = self.scale.unscale_px_to_wpu(px_y - rect.y, dpi);
+            let wpu_y = rect.content_y_offset_wpu + self.scale.unscale_px_to_wpu(px_y - rect.y, dpi);
             return self
                 .document_layout
                 .hit_test_page_wpu(rect.page_index, wpu_x, wpu_y, min_cursor);
@@ -441,39 +452,46 @@ impl RenderedView {
         self.layout.hit_test_wpu(wpu_x, wpu_y, min_cursor)
     }
 
-    fn page_rect_for_y(&self, px_y: i32) -> Option<PageScreenRect> {
+    pub fn page_rect_for_point(&self, px_x: i32, px_y: i32) -> Option<PageScreenRect> {
         if self.page_rects.is_empty() {
             return None;
         }
         for r in &self.page_rects {
-            if px_y >= r.y && px_y < r.y + r.h {
+            if px_x >= r.x && px_x < r.x + r.w && px_y >= r.y && px_y < r.y + r.h {
                 return Some(*r);
             }
         }
-        self.page_rects
-            .iter()
-            .copied()
-            .min_by_key(|r| {
-                if px_y < r.y {
-                    r.y - px_y
-                } else {
-                    px_y - (r.y + r.h)
-                }
-            })
+        self.page_rects.iter().copied().min_by_key(|r| {
+            let dx = if px_x < r.x {
+                r.x - px_x
+            } else if px_x >= r.x + r.w {
+                px_x - (r.x + r.w - 1)
+            } else {
+                0
+            };
+            let dy = if px_y < r.y {
+                r.y - px_y
+            } else if px_y >= r.y + r.h {
+                px_y - (r.y + r.h - 1)
+            } else {
+                0
+            };
+            dx.saturating_add(dy)
+        })
     }
 
     /// Return `(x, y_top, width, height)` in canvas pixels for the active document cursor.
     pub fn cursor_screen_rect(&self) -> Option<(i32, i32, i32, i32)> {
         if let Some(dc) = self.document_layout.cursor {
-            let (ox, oy) = self
+            let (ox, oy, y_off_wpu) = self
                 .page_rects
                 .iter()
                 .find(|r| r.page_index == dc.page_index)
-                .map(|r| (r.x, r.y))
-                .unwrap_or((self.sheet_x_px, self.sheet_y_px));
+                .map(|r| (r.x, r.y, r.content_y_offset_wpu))
+                .unwrap_or((self.sheet_x_px, self.sheet_y_px, 0));
             let cur = dc.cursor;
             let x = ox + self.scale.scale_i32(Wpu(cur.x_wpu).to_pixels(self.dpi));
-            let y = oy + self.scale.scale_i32(Wpu(cur.y_top_wpu).to_pixels(self.dpi));
+            let y = oy + self.scale.scale_i32(Wpu(cur.y_top_wpu - y_off_wpu).to_pixels(self.dpi));
             let h = self
                 .scale
                 .scale_i32(Wpu(cur.line_height_wpu).to_pixels(self.dpi))
@@ -735,10 +753,12 @@ impl PageRenderer {
                 let page_count = doc_layout.pages.len();
                 let is_multipage_direct =
                     config.view_mode == ViewMode::PageDirect && page_count > 1;
+                let is_multipage_draft = config.view_mode == ViewMode::Draft && page_count > 1;
                 for rect in &page_rects {
-                    let draw_gap_after = is_multipage_direct && rect.page_index + 1 < page_count;
-                    let gap_after = if draw_gap_after {
+                    let gap_after = if is_multipage_direct && rect.page_index + 1 < page_count {
                         INTER_PAGE_GAP_PX
+                    } else if is_multipage_draft && rect.page_index + 1 < page_count {
+                        DRAFT_BREAK_GAP_PX
                     } else {
                         0
                     };
@@ -977,7 +997,9 @@ impl PageRenderer {
 
         let page_count = doc_layout.pages.len();
         let render_dpi = scale.scale_u32(config.dpi).max(24);
+        let is_draft = config.view_mode == ViewMode::Draft;
         let is_multipage_direct = config.view_mode == ViewMode::PageDirect && page_count > 1;
+        let is_multipage_draft = is_draft && page_count > 1;
 
         for rect in page_rects {
             let page = &doc_layout.pages[rect.page_index];
@@ -985,31 +1007,41 @@ impl PageRenderer {
             let sheet_y = rect.y;
             let sheet_w = rect.w;
             let sheet_h = rect.h;
+            let y_off_wpu = rect.content_y_offset_wpu;
 
             let draw_gap_after = is_multipage_direct && rect.page_index + 1 < page_count;
-            let gap_end = if draw_gap_after {
-                sheet_y + sheet_h + INTER_PAGE_GAP_PX
+            let draw_draft_break = is_multipage_draft && rect.page_index + 1 < page_count;
+            let gap_after_px = if draw_gap_after {
+                INTER_PAGE_GAP_PX
+            } else if draw_draft_break {
+                DRAFT_BREAK_GAP_PX
             } else {
-                sheet_y + sheet_h
+                0
             };
+            let gap_end = sheet_y + sheet_h + gap_after_px;
             if gap_end < doc_clip[1] - 2 || sheet_y > doc_clip[3] + 2 || sheet_y > split_y as i32 + 2
             {
                 continue;
             }
 
             // White paper sheet + crisp Motif outline (clipped cleanly when scrolled/dirty).
-            buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, sheet_h, paper, doc_clip);
-            if sheet_w > 0 && sheet_h > 0 {
-                buf.fill_rect_clipped(sheet_x - 1, sheet_y, 1, sheet_h, paper_border, doc_clip);
+            let paper_h = if draw_draft_break {
+                sheet_h + DRAFT_BREAK_GAP_PX
+            } else {
+                sheet_h
+            };
+            buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, paper_h, paper, doc_clip);
+            if sheet_w > 0 && paper_h > 0 {
+                buf.fill_rect_clipped(sheet_x - 1, sheet_y, 1, paper_h, paper_border, doc_clip);
                 buf.fill_rect_clipped(
                     sheet_x + sheet_w,
                     sheet_y,
                     1,
-                    sheet_h,
+                    paper_h,
                     paper_border,
                     doc_clip,
                 );
-                if !(is_multipage_direct && rect.page_index > 0) {
+                if !((is_multipage_direct || is_multipage_draft) && rect.page_index > 0) {
                     buf.fill_rect_clipped(
                         sheet_x - 1,
                         sheet_y - 1,
@@ -1019,7 +1051,7 @@ impl PageRenderer {
                         doc_clip,
                     );
                 }
-                if !draw_gap_after {
+                if !draw_gap_after && !draw_draft_break {
                     buf.fill_rect_clipped(
                         sheet_x - 1,
                         sheet_y + sheet_h,
@@ -1037,33 +1069,45 @@ impl PageRenderer {
                 buf.fill_rect_clipped(sheet_x - 1, gy, sheet_w + 2, 5, ink, doc_clip);
                 buf.fill_rect_clipped(sheet_x - 1, gy + 5, sheet_w + 2, 3, gap_mid, doc_clip);
                 buf.fill_rect_clipped(sheet_x - 1, gy + 8, sheet_w + 2, 1, ink, doc_clip);
+            } else if draw_draft_break {
+                // Draft View page break indicator: single rule (soft break) vs double rule (hard break).
+                let gy = sheet_y + sheet_h;
+                if page.ended_by_hard_page {
+                    let hard_rule = [64, 64, 64, 255];
+                    buf.fill_rect_clipped(sheet_x, gy + 2, sheet_w, 1, hard_rule, doc_clip);
+                    buf.fill_rect_clipped(sheet_x, gy + 5, sheet_w, 1, hard_rule, doc_clip);
+                } else {
+                    buf.fill_rect_clipped(sheet_x, gy + 3, sheet_w, 1, paper_border, doc_clip);
+                }
             }
 
             let wpu_to_screen_x = |wpu: i32| -> i32 {
                 sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(config.dpi))
             };
             let wpu_to_screen_y = |wpu: i32| -> i32 {
-                sheet_y + scale.scale_i32(Wpu(wpu).to_pixels(config.dpi))
+                sheet_y + scale.scale_i32(Wpu(wpu - y_off_wpu).to_pixels(config.dpi))
             };
 
-            // Subtle #CCCCCC margin guidelines extending across the sheet (matching WP 8.1 Page View).
+            // Subtle #CCCCCC margin guidelines (left/right only in Draft View).
             if config.show_margin_guides {
                 let ml_x = wpu_to_screen_x(page.margin_left_wpu);
                 let mr_x = wpu_to_screen_x(page.page_width_wpu - page.margin_right_wpu);
-                let mt_y = wpu_to_screen_y(page.margin_top_wpu);
-                let mb_y = wpu_to_screen_y(page.page_height_wpu - page.margin_bottom_wpu);
-                buf.fill_rect_clipped(ml_x, sheet_y, 1, sheet_h, margin_guide, doc_clip);
-                buf.fill_rect_clipped(mr_x, sheet_y, 1, sheet_h, margin_guide, doc_clip);
-                buf.fill_rect_clipped(sheet_x, mt_y, sheet_w, 1, margin_guide, doc_clip);
-                buf.fill_rect_clipped(sheet_x, mb_y, sheet_w, 1, margin_guide, doc_clip);
+                buf.fill_rect_clipped(ml_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
+                buf.fill_rect_clipped(mr_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
+                if !is_draft {
+                    let mt_y = wpu_to_screen_y(page.margin_top_wpu);
+                    let mb_y = wpu_to_screen_y(page.page_height_wpu - page.margin_bottom_wpu);
+                    buf.fill_rect_clipped(sheet_x, mt_y, sheet_w, 1, margin_guide, doc_clip);
+                    buf.fill_rect_clipped(sheet_x, mb_y, sheet_w, 1, margin_guide, doc_clip);
 
-                if let Some(sep_y_wpu) = page.header_separator_y_wpu {
-                    let sy = wpu_to_screen_y(sep_y_wpu);
-                    buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
-                }
-                if let Some(sep_y_wpu) = page.footer_separator_y_wpu {
-                    let sy = wpu_to_screen_y(sep_y_wpu);
-                    buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
+                    if let Some(sep_y_wpu) = page.header_separator_y_wpu {
+                        let sy = wpu_to_screen_y(sep_y_wpu);
+                        buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
+                    }
+                    if let Some(sep_y_wpu) = page.footer_separator_y_wpu {
+                        let sy = wpu_to_screen_y(sep_y_wpu);
+                        buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
+                    }
                 }
             }
 
@@ -1119,13 +1163,14 @@ impl PageRenderer {
                 }
             }
 
-            // Draw body lines (selection-aware), then non-editable header/footer/page-number lines.
+            // Draw body lines (selection-aware), then non-editable header/footer/page-number lines (omitted in Draft View).
             self.draw_layout_lines(
                 buf,
                 &page.lines,
                 sel,
                 sheet_x,
                 sheet_y,
+                y_off_wpu,
                 scale,
                 config.dpi,
                 render_dpi,
@@ -1135,56 +1180,61 @@ impl PageRenderer {
                 paper,
                 redline_ink,
             );
-            if !page.header_lines.is_empty() {
-                self.draw_layout_lines(
-                    buf,
-                    &page.header_lines,
-                    None,
-                    sheet_x,
-                    sheet_y,
-                    scale,
-                    config.dpi,
-                    render_dpi,
-                    config.raster_mode,
-                    doc_clip,
-                    ink,
-                    paper,
-                    redline_ink,
-                );
-            }
-            if !page.footer_lines.is_empty() {
-                self.draw_layout_lines(
-                    buf,
-                    &page.footer_lines,
-                    None,
-                    sheet_x,
-                    sheet_y,
-                    scale,
-                    config.dpi,
-                    render_dpi,
-                    config.raster_mode,
-                    doc_clip,
-                    ink,
-                    paper,
-                    redline_ink,
-                );
-            }
-            if let Some(ref pn_line) = page.page_number_line {
-                self.draw_layout_lines(
-                    buf,
-                    std::slice::from_ref(pn_line),
-                    None,
-                    sheet_x,
-                    sheet_y,
-                    scale,
-                    config.dpi,
-                    render_dpi,
-                    config.raster_mode,
-                    doc_clip,
-                    ink,
-                    paper,
-                    redline_ink,
-                );
+            if !is_draft {
+                if !page.header_lines.is_empty() {
+                    self.draw_layout_lines(
+                        buf,
+                        &page.header_lines,
+                        None,
+                        sheet_x,
+                        sheet_y,
+                        y_off_wpu,
+                        scale,
+                        config.dpi,
+                        render_dpi,
+                        config.raster_mode,
+                        doc_clip,
+                        ink,
+                        paper,
+                        redline_ink,
+                    );
+                }
+                if !page.footer_lines.is_empty() {
+                    self.draw_layout_lines(
+                        buf,
+                        &page.footer_lines,
+                        None,
+                        sheet_x,
+                        sheet_y,
+                        y_off_wpu,
+                        scale,
+                        config.dpi,
+                        render_dpi,
+                        config.raster_mode,
+                        doc_clip,
+                        ink,
+                        paper,
+                        redline_ink,
+                    );
+                }
+                if let Some(ref pn_line) = page.page_number_line {
+                    self.draw_layout_lines(
+                        buf,
+                        std::slice::from_ref(pn_line),
+                        None,
+                        sheet_x,
+                        sheet_y,
+                        y_off_wpu,
+                        scale,
+                        config.dpi,
+                        render_dpi,
+                        config.raster_mode,
+                        doc_clip,
+                        ink,
+                        paper,
+                        redline_ink,
+                    );
+                }
             }
         }
     }
@@ -1197,6 +1247,7 @@ impl PageRenderer {
         sel: Option<(usize, usize)>,
         sheet_x: i32,
         sheet_y: i32,
+        content_y_offset_wpu: i32,
         scale: ScaleRatio,
         dpi: u32,
         render_dpi: u32,
@@ -1210,7 +1261,7 @@ impl PageRenderer {
             sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(dpi))
         };
         let wpu_to_screen_y = |wpu: i32| -> i32 {
-            sheet_y + scale.scale_i32(Wpu(wpu).to_pixels(dpi))
+            sheet_y + scale.scale_i32(Wpu(wpu - content_y_offset_wpu).to_pixels(dpi))
         };
         for line in lines {
             let line_top_px = wpu_to_screen_y(line.y_top_wpu);
@@ -1830,6 +1881,42 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
         && a.zoom_percent == b.zoom_percent
 }
 
+fn draft_page_bounds_wpu(p: &PageLayout) -> (i32, i32) {
+    let mut y_start = p.body_top_wpu.max(0);
+    let mut y_end = y_start;
+    let mut saw_content = false;
+    for line in &p.lines {
+        if !saw_content {
+            y_start = y_start.min(line.y_top_wpu.max(0));
+            saw_content = true;
+        }
+        y_end = y_end.max(line.y_top_wpu + line.line_height_wpu.max(0));
+    }
+    for fill in &p.table_fills {
+        if !saw_content {
+            y_start = y_start.min(fill.y_wpu.max(0));
+            saw_content = true;
+        }
+        y_end = y_end.max(fill.y_wpu + fill.height_wpu.max(0));
+    }
+    for rule in &p.table_rules {
+        let ry0 = rule.y0_wpu.min(rule.y1_wpu).max(0);
+        let ry1 = rule.y0_wpu.max(rule.y1_wpu) + rule.thickness_wpu.max(12);
+        if !saw_content {
+            y_start = y_start.min(ry0);
+            saw_content = true;
+        }
+        y_end = y_end.max(ry1);
+    }
+    if !saw_content {
+        y_end = y_start + 400;
+    } else {
+        y_end = y_end.max(y_start + 400) + 120;
+    }
+    y_end = y_end.min(p.page_height_wpu.max(y_start + 200));
+    (y_start, y_end)
+}
+
 fn compute_page_geometry(
     doc_layout: &DocumentLayout,
     config: &RenderConfig,
@@ -1839,7 +1926,7 @@ fn compute_page_geometry(
     let target_idx = config
         .page_index
         .or_else(|| {
-            if config.view_mode == ViewMode::FitPage {
+            if matches!(config.view_mode, ViewMode::FitPage | ViewMode::TwoPage) {
                 doc_layout.cursor.map(|c| c.page_index)
             } else {
                 None
@@ -1848,7 +1935,9 @@ fn compute_page_geometry(
         .unwrap_or(0)
         .min(page_count.saturating_sub(1));
 
-    let zoom_scale = if config.view_mode == ViewMode::PageDirect && config.zoom_percent != 100 {
+    let zoom_scale = if matches!(config.view_mode, ViewMode::PageDirect | ViewMode::Draft)
+        && config.zoom_percent != 100
+    {
         ScaleRatio::from_percent(config.zoom_percent)
     } else {
         ScaleRatio::ONE
@@ -1905,6 +1994,58 @@ fn compute_page_geometry(
                     y: sy,
                     w: pw,
                     h: ph,
+                    content_y_offset_wpu: 0,
+                });
+            }
+            let p_idx = config.page_index.unwrap_or(0).min(page_count - 1);
+            let primary = rects[p_idx];
+            (rects, primary, zoom_scale, p_idx)
+        }
+        ViewMode::Draft => {
+            let mut draft_w_px = 0i32;
+            let mut draft_h_px = 0i32;
+            let mut draft_stack_y: Vec<i32> = Vec::with_capacity(page_count);
+            let mut draft_strips: Vec<(i32, i32, i32)> = Vec::with_capacity(page_count);
+            for (i, p) in doc_layout.pages.iter().enumerate() {
+                if i > 0 {
+                    draft_h_px += DRAFT_BREAK_GAP_PX;
+                }
+                draft_stack_y.push(draft_h_px);
+                let (y_start_wpu, y_end_wpu) = draft_page_bounds_wpu(p);
+                let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
+                let sh_raw = Wpu(y_end_wpu - y_start_wpu).to_pixels(config.dpi).max(24);
+                let (pw, sh) = if zoom_scale.is_one() {
+                    (pw_raw, sh_raw)
+                } else {
+                    (
+                        zoom_scale.scale_i32(pw_raw).max(1),
+                        zoom_scale.scale_i32(sh_raw).max(24),
+                    )
+                };
+                draft_w_px = draft_w_px.max(pw);
+                draft_h_px += sh;
+                draft_strips.push((y_start_wpu, pw, sh));
+            }
+            total_content_w_px = draft_w_px;
+            total_content_h_px = draft_h_px;
+            let target_origin_offset = config
+                .page_index
+                .map(|idx| draft_stack_y[idx.min(page_count.saturating_sub(1))])
+                .unwrap_or(0);
+            let mut rects = Vec::with_capacity(page_count);
+            for (i, &(y_start_wpu, pw, sh)) in draft_strips.iter().enumerate() {
+                let default_x = ((config.width_px as i32) - pw) / 2;
+                let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px;
+                let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px
+                    + draft_stack_y[i]
+                    - target_origin_offset;
+                rects.push(PageScreenRect {
+                    page_index: i,
+                    x: sx,
+                    y: sy,
+                    w: pw,
+                    h: sh,
+                    content_y_offset_wpu: y_start_wpu,
                 });
             }
             let p_idx = config.page_index.unwrap_or(0).min(page_count - 1);
@@ -1929,8 +2070,80 @@ fn compute_page_geometry(
                 y: sy,
                 w: sw,
                 h: sh,
+                content_y_offset_wpu: 0,
             };
             (vec![rect], rect, sc, target_idx)
+        }
+        ViewMode::TwoPage => {
+            let left_idx = (target_idx & !1).min(page_count.saturating_sub(1));
+            let right_idx = (left_idx + 1 < page_count).then_some(left_idx + 1);
+            let pad = 12u32;
+            let gutter = 12u32;
+            let avail_h = split_y.saturating_sub(pad * 2).max(1);
+            let pl = &doc_layout.pages[left_idx];
+            let pw_l = Wpu(pl.page_width_wpu).to_pixels(config.dpi).max(1) as u32;
+            let ph_l = Wpu(pl.page_height_wpu).to_pixels(config.dpi).max(1) as u32;
+            if let Some(r_idx) = right_idx {
+                let pr = &doc_layout.pages[r_idx];
+                let pw_r = Wpu(pr.page_width_wpu).to_pixels(config.dpi).max(1) as u32;
+                let ph_r = Wpu(pr.page_height_wpu).to_pixels(config.dpi).max(1) as u32;
+                let avail_w = config.width_px.saturating_sub(pad * 2 + gutter).max(1);
+                let sc = ScaleRatio::fit(avail_w, avail_h, pw_l.saturating_add(pw_r), ph_l.max(ph_r));
+                let sw_l = sc.scale_u32(pw_l).max(1) as i32;
+                let sh_l = sc.scale_u32(ph_l).max(1) as i32;
+                let sw_r = sc.scale_u32(pw_r).max(1) as i32;
+                let sh_r = sc.scale_u32(ph_r).max(1) as i32;
+                let total_w = sw_l + gutter as i32 + sw_r;
+                let sx_l = ((config.width_px as i32) - total_w) / 2;
+                let sy = pad as i32;
+                let rl = PageScreenRect {
+                    page_index: left_idx,
+                    x: sx_l,
+                    y: sy,
+                    w: sw_l,
+                    h: sh_l,
+                    content_y_offset_wpu: 0,
+                };
+                let rr = PageScreenRect {
+                    page_index: r_idx,
+                    x: sx_l + sw_l + gutter as i32,
+                    y: sy,
+                    w: sw_r,
+                    h: sh_r,
+                    content_y_offset_wpu: 0,
+                };
+                let primary = if target_idx == r_idx { rr } else { rl };
+                (vec![rl, rr], primary, sc, primary.page_index)
+            } else {
+                let avail_w = if page_count > 1 {
+                    config.width_px.saturating_sub(pad * 2 + gutter).max(1)
+                } else {
+                    config.width_px.saturating_sub(pad * 2).max(1)
+                };
+                let fit_w = if page_count > 1 {
+                    pw_l.saturating_mul(2)
+                } else {
+                    pw_l
+                };
+                let sc = ScaleRatio::fit(avail_w, avail_h, fit_w, ph_l);
+                let sw = sc.scale_u32(pw_l).max(1) as i32;
+                let sh = sc.scale_u32(ph_l).max(1) as i32;
+                let sx = if page_count > 1 {
+                    let total_w = sw.saturating_mul(2) + gutter as i32;
+                    ((config.width_px as i32) - total_w) / 2
+                } else {
+                    ((config.width_px as i32) - sw) / 2
+                };
+                let rect = PageScreenRect {
+                    page_index: left_idx,
+                    x: sx,
+                    y: pad as i32,
+                    w: sw,
+                    h: sh,
+                    content_y_offset_wpu: 0,
+                };
+                (vec![rect], rect, sc, left_idx)
+            }
         }
     };
     (
@@ -1964,6 +2177,7 @@ fn page_diff_vertical_band(
         }
     };
     if selection_changed
+        || old_p.ended_by_hard_page != new_p.ended_by_hard_page
         || old_p.page_width_wpu != new_p.page_width_wpu
         || old_p.page_height_wpu != new_p.page_height_wpu
         || old_p.margin_left_wpu != new_p.margin_left_wpu
@@ -1991,7 +2205,8 @@ fn page_diff_vertical_band(
     let mut max_lh = 0i32;
     let common = old_p.lines.len().min(new_p.lines.len());
     let mut record = |line: &LayoutLine| {
-        let ly0 = rect.y + scale.scale_i32(Wpu(line.y_top_wpu).to_pixels(dpi));
+        let ly0 = rect.y
+            + scale.scale_i32(Wpu(line.y_top_wpu - rect.content_y_offset_wpu).to_pixels(dpi));
         let lh = scale.scale_i32(Wpu(line.line_height_wpu).to_pixels(dpi));
         min_y = min_y.min(ly0);
         max_y = max_y.max(ly0 + lh);
@@ -2037,7 +2252,8 @@ fn build_caret_overlay(
     let page_rect = page_rects.iter().find(|r| r.page_index == dc.page_index)?;
     let cur = dc.cursor;
     let cx = page_rect.x + scale.scale_i32(Wpu(cur.x_wpu).to_pixels(config.dpi));
-    let cy = page_rect.y + scale.scale_i32(Wpu(cur.y_top_wpu).to_pixels(config.dpi));
+    let cy = page_rect.y
+        + scale.scale_i32(Wpu(cur.y_top_wpu - page_rect.content_y_offset_wpu).to_pixels(config.dpi));
     let ch = scale
         .scale_i32(Wpu(cur.line_height_wpu).to_pixels(config.dpi))
         .max(8);
@@ -2073,7 +2289,9 @@ fn build_caret_overlay(
 
 fn is_reveal_hard_break(tok: &Token) -> bool {
     match tok {
-        Token::HardReturn | Token::SoftReturn | Token::HardPage => true,
+        Token::HardReturn | Token::SoftReturn | Token::HardPage | Token::RawSingleByte(0x86) => {
+            true
+        }
         Token::RawVariable(v) => {
             v.is_hard_page()
                 || v.is_hard_eol_soft_page()
@@ -2143,7 +2361,10 @@ fn unpaired_reveal_label(doc: &Document, tok: &Token) -> (String, bool) {
                 (format!("WP:{set},{char_num}"), false)
             }
         }
+        Token::RawSingleByte(0x82) => ("- Soft Hyphen".to_string(), false),
         Token::RawSingleByte(0x84) => ("- Hyphen".to_string(), false),
+        Token::RawSingleByte(0x86) => ("Hyph SRt".to_string(), true),
+        Token::RawSingleByte(0x90) => ("Cancel Hyph".to_string(), false),
         Token::RawVariable(v) => {
             if v.is_open_style_on() {
                 ("Open Style: InitialStyle".to_string(), false)

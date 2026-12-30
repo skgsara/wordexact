@@ -389,6 +389,8 @@ pub struct FontCatalog {
     entries: BTreeMap<(String, bool, bool), usize>,
     /// Keyed by lowercased `FontName` -> `slot_id`.
     by_font_name: BTreeMap<String, usize>,
+    /// Deterministically sorted Corel `WP-*` / `Symbol` fallback slot IDs for missing non-ASCII glyphs.
+    fallback_slots: Vec<usize>,
     default_family: Option<String>,
     /// Single-entry MRU lookup cache for consecutive identical `FontStyle` queries.
     last_resolve: RefCell<Option<(String, bool, bool, Option<usize>)>>,
@@ -413,6 +415,7 @@ impl FontCatalog {
             slots: Vec::new(),
             entries: BTreeMap::new(),
             by_font_name: BTreeMap::new(),
+            fallback_slots: Vec::new(),
             default_family: None,
             last_resolve: RefCell::new(None),
             resolve_cache: RefCell::new(HashMap::new()),
@@ -438,6 +441,7 @@ impl FontCatalog {
             catalog.scan_dir(dir);
         }
         catalog.choose_default_family();
+        catalog.build_fallback_slots();
         catalog
     }
 
@@ -636,6 +640,31 @@ impl FontCatalog {
         self.default_family = self.entries.keys().next().map(|(f, _, _)| f.clone());
     }
 
+    fn build_fallback_slots(&mut self) {
+        let mut cands: Vec<(String, usize)> = Vec::new();
+        for (slot_id, slot) in self.slots.iter().enumerate() {
+            let fam = slot.header.family_name.to_ascii_lowercase();
+            let fname = slot.header.font_name.to_ascii_lowercase();
+            let is_wp_fallback = fam.starts_with("wp ")
+                || fam.starts_with("wp-")
+                || fname.starts_with("wp ")
+                || fname.starts_with("wp-")
+                || fam == "symbol-wp"
+                || fam == "symbol"
+                || fname == "symbol-wp"
+                || fname == "symbol"
+                || fname.contains("boxdrawing")
+                || fname.contains("iconic")
+                || fname.contains("math")
+                || fname.contains("greek");
+            if is_wp_fallback {
+                cands.push((fname, slot_id));
+            }
+        }
+        cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        self.fallback_slots = cands.into_iter().map(|(_, id)| id).collect();
+    }
+
     fn resolve_slot(&self, style: &FontStyle) -> Option<usize> {
         if let Some((ref fam, b, it, res)) = *self.last_resolve.borrow() {
             if b == style.bold && it == style.italic && fam == &style.family {
@@ -730,9 +759,14 @@ impl FontCatalog {
         ch: char,
         f: impl FnOnce(&CachedGlyph) -> R,
     ) -> Option<R> {
-        let slot_id = self.resolve_slot(style)?;
+        let primary_slot = self.resolve_slot(style);
+        let cache_slot_id = match primary_slot {
+            Some(slot_id) => u32::try_from(slot_id).ok()?,
+            None if !ch.is_ascii() => u32::MAX,
+            None => return None,
+        };
         let key = GlyphCacheKey {
-            slot_id: u32::try_from(slot_id).ok()?,
+            slot_id: cache_slot_id,
             size_50pt: style.size_50pt,
             dpi: dpi.min(u16::MAX as u32) as u16,
             mode,
@@ -745,7 +779,10 @@ impl FontCatalog {
             }
         }
 
-        let rendered = self.rasterize_uncached_compact(slot_id, style, dpi, mode, ch);
+        let rendered = match primary_slot {
+            Some(slot_id) => self.rasterize_uncached_compact(slot_id, style, dpi, mode, ch),
+            None => procedural_to_cached(ch, style.size_50pt, dpi, mode),
+        };
         let result = rendered.as_ref().map(f);
         self.glyph_cache.borrow_mut().insert(key, rendered);
         result
@@ -762,18 +799,17 @@ impl FontCatalog {
         self.with_cached_glyph(style, dpi, mode, ch, CachedGlyph::to_rasterized)
     }
 
-    fn rasterize_uncached_compact(
-        &self,
+    fn rasterize_from_slot_compact(
+        engine: &FontEngine,
+        slots: &[FontSlot],
+        faces: &mut Vec<(usize, FtFace)>,
         slot_id: usize,
-        style: &FontStyle,
+        size_50pt: u32,
         dpi: u32,
         mode: RasterMode,
         ch: char,
     ) -> Option<CachedGlyph> {
-        let engine = self.engine.as_ref()?;
-        let slot_entry = &self.slots[slot_id];
-
-        let mut faces = self.face_cache.borrow_mut();
+        let slot_entry = &slots[slot_id];
         let face_pos = faces.iter().position(|(id, _)| *id == slot_id);
         let idx = if let Some(pos) = face_pos {
             if pos != 0 {
@@ -794,7 +830,7 @@ impl FontCatalog {
         let face = &faces[idx].1;
 
         // Convert WP 1/50pt to FreeType 26.6 fixed-point points safely across LP64/LLP64/ILP32.
-        let size_26_6 = FtFace::clamp_size_26_6(style.size_50pt);
+        let size_26_6 = FtFace::clamp_size_26_6(size_50pt);
         face.set_char_size(size_26_6, 0, dpi, dpi).ok()?;
 
         // Prefer Unicode cmap lookup, then fall back to Adobe glyph name lookup (Type 1 safe).
@@ -890,6 +926,94 @@ impl FontCatalog {
             pixels,
         })
     }
+
+    fn rasterize_uncached_compact(
+        &self,
+        slot_id: usize,
+        style: &FontStyle,
+        dpi: u32,
+        mode: RasterMode,
+        ch: char,
+    ) -> Option<CachedGlyph> {
+        if let Some(engine) = self.engine.as_ref() {
+            let mut faces = self.face_cache.borrow_mut();
+            if let Some(bmp) = Self::rasterize_from_slot_compact(
+                engine,
+                &self.slots,
+                &mut faces,
+                slot_id,
+                style.size_50pt,
+                dpi,
+                mode,
+                ch,
+            ) {
+                return Some(bmp);
+            }
+            if !ch.is_ascii() {
+                for &fb_slot in &self.fallback_slots {
+                    if fb_slot == slot_id {
+                        continue;
+                    }
+                    if let Some(bmp) = Self::rasterize_from_slot_compact(
+                        engine,
+                        &self.slots,
+                        &mut faces,
+                        fb_slot,
+                        style.size_50pt,
+                        dpi,
+                        mode,
+                        ch,
+                    ) {
+                        return Some(bmp);
+                    }
+                }
+            }
+        }
+        if !ch.is_ascii() {
+            return procedural_to_cached(ch, style.size_50pt, dpi, mode);
+        }
+        None
+    }
+}
+
+/// Convert a pure-integer procedural fallback glyph into the compact LRU bitmap representation.
+fn procedural_to_cached(
+    ch: char,
+    size_50pt: u32,
+    dpi: u32,
+    mode: RasterMode,
+) -> Option<CachedGlyph> {
+    let pg = crate::fallback_glyphs::rasterize_fallback_glyph(ch, size_50pt, dpi)?;
+    let wu = usize::try_from(pg.width).ok()?;
+    let hu = usize::try_from(pg.height).ok()?;
+    let pixels = match mode {
+        RasterMode::Monochrome => {
+            let row_stride = wu.div_ceil(8);
+            let total = row_stride.checked_mul(hu)?;
+            let mut bits = vec![0u8; total];
+            for row in 0..hu {
+                let src_row = row.checked_mul(wu)?;
+                let dst_row = row.checked_mul(row_stride)?;
+                for col in 0..wu {
+                    if pg.coverage.get(src_row + col).copied().unwrap_or(0) >= 128 {
+                        bits[dst_row + (col >> 3)] |= 0x80u8 >> (col & 7);
+                    }
+                }
+            }
+            GlyphPixels::Mono1Bit {
+                row_stride: u16::try_from(row_stride).ok()?,
+                bits: bits.into_boxed_slice(),
+            }
+        }
+        RasterMode::Grayscale => GlyphPixels::Gray8(pg.coverage.into_boxed_slice()),
+    };
+    Some(CachedGlyph {
+        width: pg.width.min(u16::MAX as u32) as u16,
+        height: pg.height.min(u16::MAX as u32) as u16,
+        bitmap_left: pg.bitmap_left.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        bitmap_top: pg.bitmap_top.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        pixels,
+    })
 }
 
 impl FontMetricsProvider for FontCatalog {

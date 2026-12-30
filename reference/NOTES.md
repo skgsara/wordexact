@@ -197,4 +197,19 @@ python3 scripts/bench_phase7_vs_xwp.py --cpu-cap 0.10 --mem-cap-mb 24 --trials 3
 
 Note: `bench_phase7_vs_xwp.py` stages `wp-gui`, optional `wp-cli`, host `ldd`-discovered shared libraries, and `ld-linux-x86-64.so.2` into a temporary bind mount (`/opt/we:ro`) inside `debian:bookworm-slim` (cleaned up on exit) and writes `results.json` and `summary.md` under gitignored `reference/phase7_bench/`. For `xwp`, the script filters for `WIDTH >= 600` on `"phase5_multipage"`/`"Document"` titles to skip the transient `"WordPerfect"` splash screen, and uses real pointer focus (`mousemove --window ... click 1`) rather than `XSendEvent --window` so Xt/Motif receives typing, scrolling, `Alt+F3`, and `Ctrl+S`. See `docs/re/12-performance-mdi-benchmark.md` for full numbers and analysis.
 
+## 13. Phase 9 Milestone 1 Typography, Layout & Charset Verification Harness (Local Only)
+
+Reproduce the Phase 9 M1 verification suite (`tests/fixtures/phase9_m1_typography.wpd`, offline Page/Draft/Two-Page PNG digests, Box Drawing vector + conditional Base-14 `Symbol`/`/WESymbolToUnicode` PS/PDF export, Ghostscript 0-px parity, `pdftotext` check, live WP 8.1 cross-open, and `wp-gui` `--draft`/`--two-page`/`Ctrl+W` Xvfb smoke tests):
+
+```bash
+cargo build --workspace
+python3 scripts/diff_phase9_m1.py --build-fixture --live-oracle --gui-xvfb \
+  --font-dir reference/wp81/usr/X11R6/lib/X11/fonts/Type1
+python3 scripts/diff_phase9_m1.py --wp-cli-only \
+  --font-dir reference/wp81/usr/X11R6/lib/X11/fonts/Type1
+```
+
+All generated screenshots, live oracle captures, Ghostscript glyph grids (`charset_probe/`), CI font staging (`ci_fonts/`), and JSON parity reports stay strictly under gitignored `reference/phase9_m1_diff/`. See `docs/re/14-typography-layout-charsets.md` for M2/M3 root-cause fixes, verified `0xE0`/`0xD1`/`0xD3`/`0xD4` wire formats, `EncodingScheme WP 6 Full 1 238 1` PFB slot offset notes, and full verification numbers.
+
+
 

@@ -1,11 +1,13 @@
 //! Pure-Rust software rendering and FreeType Type 1 font loading for `wordexact`.
 
 pub mod buffer;
+pub mod fallback_glyphs;
 pub mod font;
 mod ft_ffi;
 pub mod renderer;
 
 pub use buffer::PixelBuffer;
+pub use fallback_glyphs::is_box_drawing_char;
 pub use font::{
     FontCatalog, FontEngine, GlyphCacheStats, RasterMode, RasterizedGlyph,
     DEFAULT_GLYPH_CACHE_MAX_BYTES, DEFAULT_GLYPH_CACHE_MAX_ENTRIES, DETERMINISTIC_LOAD_FLAGS,
@@ -718,5 +720,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn phase9_m1_draft_twopage_and_procedural_box_glyphs() {
+        // Box Drawing procedural fallback must produce crisp 1-bit ink pixels with zero fonts.
+        let empty_cat = FontCatalog::empty();
+        let style = FontStyle {
+            family: "Courier-WP".to_string(),
+            bold: false,
+            italic: false,
+            size_50pt: 600,
+        };
+        assert!(empty_cat
+            .rasterize_glyph(&style, 100, RasterMode::Monochrome, 'A')
+            .is_none());
+        let corner = empty_cat
+            .rasterize_glyph(&style, 100, RasterMode::Monochrome, '┌')
+            .expect("procedural Box Drawing glyph");
+        assert!(corner.coverage.iter().any(|&v| v == 255));
+        assert!(corner.coverage.iter().all(|&v| v == 0 || v == 255));
+
+        let mut doc = Document::new();
+        let hdr: Vec<Token> = "HEADER-OMIT-DRAFT".chars().map(Token::Char).collect();
+        doc.insert_header_footer(
+            HeaderFooterKind::HeaderA,
+            HeaderFooterOccurrence::Every,
+            &hdr,
+        );
+        doc.insert_str("Page one text ┌─┐");
+        doc.insert_token(Token::HardPage);
+        doc.insert_str("Page two text π∑≤∞");
+
+        let renderer = PageRenderer::new();
+        let draft_cfg = RenderConfig {
+            width_px: 850,
+            height_px: 600,
+            view_mode: ViewMode::Draft,
+            show_reveal_codes: false,
+            ..RenderConfig::default()
+        };
+        let draft_view = renderer.render_with_metrics(&doc, &draft_cfg);
+        assert_eq!(draft_view.page_rects.len(), 2);
+        assert!(draft_view.document_layout.pages[0].ended_by_hard_page);
+        assert!(draft_view.page_rects[0].content_y_offset_wpu > 0);
+        // Hard-page break in Draft View draws double horizontal rules in [64, 64, 64, 255].
+        let gy = draft_view.page_rects[0].y + draft_view.page_rects[0].h;
+        assert!(draft_view
+            .buffer
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|px| px == [64, 64, 64, 255]));
+        let row2 = ((gy + 2) as usize * 850 + (draft_view.page_rects[0].x + 20) as usize) * 4;
+        let row5 = ((gy + 5) as usize * 850 + (draft_view.page_rects[0].x + 20) as usize) * 4;
+        assert_eq!(&draft_view.buffer.as_bytes()[row2..row2 + 4], &[64, 64, 64, 255]);
+        assert_eq!(&draft_view.buffer.as_bytes()[row5..row5 + 4], &[64, 64, 64, 255]);
+
+        let two_cfg = RenderConfig {
+            width_px: 900,
+            height_px: 600,
+            view_mode: ViewMode::TwoPage,
+            show_reveal_codes: false,
+            page_index: Some(0),
+            ..RenderConfig::default()
+        };
+        let two_view = renderer.render_with_metrics(&doc, &two_cfg);
+        assert_eq!(two_view.page_rects.len(), 2);
+        assert!(two_view.page_rects[1].x > two_view.page_rects[0].x + two_view.page_rects[0].w);
+        assert_eq!(
+            two_view
+                .page_rect_for_point(two_view.page_rects[0].x + 5, two_view.page_rects[0].y + 5)
+                .map(|r| r.page_index),
+            Some(0)
+        );
+        assert_eq!(
+            two_view
+                .page_rect_for_point(two_view.page_rects[1].x + 5, two_view.page_rects[1].y + 5)
+                .map(|r| r.page_index),
+            Some(1)
+        );
     }
 }

@@ -32,6 +32,11 @@ pub struct VolatileCounts {
     pub d4_18_deletable_stripped: usize,
     pub d1_11_deletable_stripped: usize,
     pub d4_1a_1b_deletable_stripped: usize,
+    pub d3_04_deletable_stripped: usize,
+    pub d4_04_05_deletable_stripped: usize,
+    pub d4_26_27_deletable_stripped: usize,
+    pub d1_15_opaque_id_normalized: usize,
+    pub e0_tab_action_stripped: usize,
 }
 
 /// Strip accounted-for WP 8.1 runtime/formatter volatile codes and normalize equivalent EOL/formatting tokens.
@@ -149,15 +154,18 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                 }
                 out.push(tok.clone());
             }
-            Token::RawVariable(v)
-                if v.group == 0xE0 && v.subgroup == 0x30 && v.flags() == Some(0) =>
-            {
-                if let Some((non_del, del)) = v.non_deletable_and_deletable() {
-                    if non_del.is_empty() {
+            Token::RawVariable(v) if v.group == 0xE0 && v.flags() == Some(0) => {
+                if let Some(action) = v.tab_action() {
+                    if let Some((_, del)) = v.non_deletable_and_deletable() {
                         if !del.is_empty() {
-                            counts.e0_30_deletable_stripped += 1;
+                            counts.e0_tab_action_stripped += 1;
+                            if v.subgroup == 0x30 {
+                                counts.e0_30_deletable_stripped += 1;
+                            }
                         }
-                        out.push(Token::RawVariable(RawVariableFunction::hard_left_indent()));
+                        out.push(Token::RawVariable(RawVariableFunction::tab_action_code(
+                            action,
+                        )));
                         continue;
                     }
                 }
@@ -329,6 +337,60 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                 if let Some(sz) = v.font_size_50pt() {
                     counts.d4_1a_1b_deletable_stripped += 1;
                     out.push(Token::RawVariable(RawVariableFunction::font_size(sz)));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v) if v.group == 0xD3 && v.subgroup == 0x04 => {
+                if let Some(def) = v.tab_set_def() {
+                    if let Some((_, del)) = v.non_deletable_and_deletable() {
+                        if !del.is_empty() {
+                            counts.d3_04_deletable_stripped += 1;
+                        }
+                    }
+                    out.push(Token::RawVariable(RawVariableFunction::tab_set(&def)));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v) if v.group == 0xD4 && matches!(v.subgroup, 0x04 | 0x05) => {
+                if let Some((kind, amt)) = v.advance_spec() {
+                    if let Some((_, del)) = v.non_deletable_and_deletable() {
+                        if !del.is_empty() {
+                            counts.d4_04_05_deletable_stripped += 1;
+                        }
+                    }
+                    out.push(Token::RawVariable(RawVariableFunction::advance_code(
+                        kind, amt,
+                    )));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v) if v.group == 0xD4 && matches!(v.subgroup, 0x26 | 0x27) => {
+                if let Some(on) = v.block_protect() {
+                    if let Some((_, del)) = v.non_deletable_and_deletable() {
+                        if !del.is_empty() {
+                            counts.d4_26_27_deletable_stripped += 1;
+                        }
+                    }
+                    out.push(Token::RawVariable(RawVariableFunction::block_protect_code(
+                        on,
+                    )));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v) if v.group == 0xD1 && v.subgroup == 0x15 => {
+                if let Some(spec) = v.delay_codes_spec() {
+                    let [p0, p1] = spec.subdoc_pid.to_le_bytes();
+                    let [d0, d1] = spec.pages_to_delay.max(1).to_le_bytes();
+                    counts.d1_15_opaque_id_normalized += 1;
+                    out.push(Token::RawVariable(RawVariableFunction {
+                        group: 0xD1,
+                        subgroup: 0x15,
+                        body: vec![0x80, 0x01, p0, p1, 0x04, 0x00, 0x00, 0x00, d0, d1],
+                    }));
                     continue;
                 }
                 out.push(tok.clone());

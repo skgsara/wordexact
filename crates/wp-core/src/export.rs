@@ -284,13 +284,13 @@ pub fn base14_font_name(style: &FontStyle) -> &'static str {
     }
 }
 
-/// Encode a Unicode character into a single WinAnsi (CP1252 / Latin-1) byte.
-pub fn char_to_winansi(ch: char) -> u8 {
+/// Encode a Unicode character into a WinAnsi (CP1252 / Latin-1) byte if representable.
+pub fn unicode_to_winansi_opt(ch: char) -> Option<u8> {
     let code = ch as u32;
     if (0x20..=0x7E).contains(&code) || (0xA0..=0xFF).contains(&code) {
-        return code as u8;
+        return Some(code as u8);
     }
-    match ch {
+    Some(match ch {
         '€' => 0x80,
         '‚' => 0x82,
         'ƒ' => 0x83,
@@ -318,8 +318,164 @@ pub fn char_to_winansi(ch: char) -> u8 {
         'œ' => 0x9C,
         'ž' => 0x9E,
         'Ÿ' => 0x9F,
-        _ => b'?',
+        _ => return None,
+    })
+}
+
+/// Encode a Unicode character into a single WinAnsi (CP1252 / Latin-1) byte.
+pub fn char_to_winansi(ch: char) -> u8 {
+    unicode_to_winansi_opt(ch).unwrap_or(b'?')
+}
+
+/// Returns `true` for Unicode Box Drawing & Block Elements (`U+2500..=U+259F`).
+#[inline]
+pub fn is_box_drawing_char(ch: char) -> bool {
+    ('\u{2500}'..='\u{259F}').contains(&ch)
+}
+
+/// Map non-WinAnsi Greek/Math/Iconic Unicode scalars to Adobe Base-14 `Symbol` encoding.
+const ADOBE_SYMBOL_MAP: &[(u8, char)] = &[
+    (0x22, '∀'),
+    (0x24, '∃'),
+    (0x27, '∋'),
+    (0x2A, '∗'),
+    (0x2D, '−'),
+    (0x40, '≅'),
+    (0x41, 'Α'),
+    (0x42, 'Β'),
+    (0x43, 'Χ'),
+    (0x44, 'Δ'),
+    (0x45, 'Ε'),
+    (0x46, 'Φ'),
+    (0x47, 'Γ'),
+    (0x48, 'Η'),
+    (0x49, 'Ι'),
+    (0x4A, 'ϑ'),
+    (0x4B, 'Κ'),
+    (0x4C, 'Λ'),
+    (0x4D, 'Μ'),
+    (0x4E, 'Ν'),
+    (0x4F, 'Ο'),
+    (0x50, 'Π'),
+    (0x51, 'Θ'),
+    (0x52, 'Ρ'),
+    (0x53, 'Σ'),
+    (0x54, 'Τ'),
+    (0x55, 'Υ'),
+    (0x56, 'ς'),
+    (0x57, 'Ω'),
+    (0x58, 'Ξ'),
+    (0x59, 'Ψ'),
+    (0x5A, 'Ζ'),
+    (0x5C, '∴'),
+    (0x5E, '⊥'),
+    (0x61, 'α'),
+    (0x62, 'β'),
+    (0x63, 'χ'),
+    (0x64, 'δ'),
+    (0x65, 'ε'),
+    (0x66, 'φ'),
+    (0x67, 'γ'),
+    (0x68, 'η'),
+    (0x69, 'ι'),
+    (0x6A, 'ϕ'),
+    (0x6B, 'κ'),
+    (0x6C, 'λ'),
+    (0x6D, 'μ'),
+    (0x6E, 'ν'),
+    (0x6F, 'ο'),
+    (0x70, 'π'),
+    (0x71, 'θ'),
+    (0x72, 'ρ'),
+    (0x73, 'σ'),
+    (0x74, 'τ'),
+    (0x75, 'υ'),
+    (0x76, 'ϖ'),
+    (0x77, 'ω'),
+    (0x78, 'ξ'),
+    (0x79, 'ψ'),
+    (0x7A, 'ζ'),
+    (0xA1, 'ϒ'),
+    (0xA2, '′'),
+    (0xA3, '≤'),
+    (0xA4, '⁄'),
+    (0xA5, '∞'),
+    (0xA6, 'ƒ'),
+    (0xA7, '♣'),
+    (0xA8, '♦'),
+    (0xA9, '♥'),
+    (0xAA, '♠'),
+    (0xAB, '↔'),
+    (0xAC, '←'),
+    (0xAD, '↑'),
+    (0xAE, '→'),
+    (0xAF, '↓'),
+    (0xB0, '°'),
+    (0xB1, '±'),
+    (0xB2, '″'),
+    (0xB3, '≥'),
+    (0xB4, '×'),
+    (0xB5, '∝'),
+    (0xB6, '∂'),
+    (0xB7, '•'),
+    (0xB8, '÷'),
+    (0xB9, '≠'),
+    (0xBA, '≡'),
+    (0xBB, '≈'),
+    (0xBC, '…'),
+    (0xC0, 'ℵ'),
+    (0xC1, 'ℑ'),
+    (0xC2, 'ℜ'),
+    (0xC3, '℘'),
+    (0xC4, '⊗'),
+    (0xC5, '⊕'),
+    (0xC6, '∅'),
+    (0xC7, '∩'),
+    (0xC8, '∪'),
+    (0xC9, '⊃'),
+    (0xCA, '⊇'),
+    (0xCB, '⊄'),
+    (0xCC, '⊂'),
+    (0xCD, '⊆'),
+    (0xCE, '∈'),
+    (0xCF, '∉'),
+    (0xD0, '∠'),
+    (0xD1, '∇'),
+    (0xD5, '∏'),
+    (0xD6, '√'),
+    (0xD7, '⋅'),
+    (0xD8, '¬'),
+    (0xD9, '∧'),
+    (0xDA, '∨'),
+    (0xDB, '⇔'),
+    (0xDC, '⇐'),
+    (0xDD, '⇑'),
+    (0xDE, '⇒'),
+    (0xDF, '⇓'),
+    (0xE0, '◊'),
+    (0xE5, '∑'),
+    (0xF2, '∫'),
+];
+
+/// Return the Adobe Base-14 `Symbol` encoding byte for `ch`, if present.
+pub fn unicode_to_adobe_symbol(ch: char) -> Option<u8> {
+    ADOBE_SYMBOL_MAP
+        .iter()
+        .find_map(|&(byte, mapped)| (mapped == ch).then_some(byte))
+}
+
+/// Return the Unicode scalar corresponding to an Adobe Base-14 `Symbol` byte.
+pub fn adobe_symbol_to_unicode(byte: u8) -> Option<char> {
+    ADOBE_SYMBOL_MAP
+        .iter()
+        .find_map(|&(b, mapped)| (b == byte).then_some(mapped))
+}
+
+fn should_route_to_symbol(ch: char) -> Option<u8> {
+    if is_box_drawing_char(ch) || unicode_to_winansi_opt(ch).is_some() {
+        return None;
     }
+    unicode_to_adobe_symbol(ch)
 }
 
 /// Decode a single WinAnsi (CP1252 / Latin-1) byte into its Unicode scalar value.
@@ -571,13 +727,180 @@ fn format_pdf_literal_str(s: &str) -> String {
     out
 }
 
-/// Format a literal PostScript/PDF string for a single character.
-fn format_glyph_string(ch: char) -> String {
+/// Format a literal PostScript/PDF string for a single encoded byte.
+fn format_byte_literal(byte: u8) -> String {
     let mut s = String::with_capacity(6);
     s.push('(');
-    push_escaped_winansi(&mut s, char_to_winansi(ch));
+    push_escaped_winansi(&mut s, byte);
     s.push(')');
     s
+}
+
+/// Format a literal PostScript/PDF string for a single character.
+fn format_glyph_string(ch: char) -> String {
+    format_byte_literal(char_to_winansi(ch))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoxArm {
+    None,
+    Single,
+    Double,
+    Heavy,
+}
+
+fn box_drawing_arms(ch: char) -> Option<(BoxArm, BoxArm, BoxArm, BoxArm)> {
+    use BoxArm::{Double as D, Heavy as H, None as N, Single as S};
+    Some(match ch {
+        '─' | '╌' | '╴' | '╶' => (S, S, N, N),
+        '│' | '╎' | '╵' | '╷' => (N, N, S, S),
+        '┌' | '╭' => (N, S, N, S),
+        '┐' | '╮' => (S, N, N, S),
+        '└' | '╰' => (N, S, S, N),
+        '┘' | '╯' => (S, N, S, N),
+        '├' => (N, S, S, S),
+        '┤' => (S, N, S, S),
+        '┬' => (S, S, N, S),
+        '┴' => (S, S, S, N),
+        '┼' => (S, S, S, S),
+        '═' => (D, D, N, N),
+        '║' => (N, N, D, D),
+        '╔' => (N, D, N, D),
+        '╗' => (D, N, N, D),
+        '╚' => (N, D, D, N),
+        '╝' => (D, N, D, N),
+        '╠' => (N, D, D, D),
+        '╣' => (D, N, D, D),
+        '╦' => (D, D, N, D),
+        '╩' => (D, D, D, N),
+        '╬' => (D, D, D, D),
+        '╒' => (N, D, N, S),
+        '╓' => (N, S, N, D),
+        '╕' => (D, N, N, S),
+        '╖' => (S, N, N, D),
+        '╘' => (N, D, S, N),
+        '╙' => (N, S, D, N),
+        '╛' => (D, N, S, N),
+        '╜' => (S, N, D, N),
+        '╞' => (N, D, S, S),
+        '╟' => (N, S, D, D),
+        '╡' => (D, N, S, S),
+        '╢' => (S, N, D, D),
+        '╤' => (D, D, N, S),
+        '╥' => (S, S, N, D),
+        '╧' => (D, D, S, N),
+        '╨' => (S, S, D, N),
+        '╪' => (D, D, S, S),
+        '╫' => (S, S, D, D),
+        '━' | '╍' | '╸' | '╺' => (H, H, N, N),
+        '┃' | '╏' | '╹' | '╻' => (N, N, H, H),
+        '┏' => (N, H, N, H),
+        '┓' => (H, N, N, H),
+        '┗' => (N, H, H, N),
+        '┛' => (H, N, H, N),
+        '┣' => (N, H, H, H),
+        '┫' => (H, N, H, H),
+        '┳' => (H, H, N, H),
+        '┻' => (H, H, H, N),
+        '╋' => (H, H, H, H),
+        _ => return Option::None,
+    })
+}
+
+/// Emit exact bottom-up centipt `(x_c, y_c, w_c, h_c)` rectangles for a Box Drawing glyph.
+fn box_drawing_rects_centipt(
+    page_height_wpu: i32,
+    g: &PositionedGlyph,
+) -> Vec<(i64, i64, i64, i64)> {
+    let x0 = wpu_to_centipt(g.x_wpu);
+    let w_c = wpu_to_centipt(g.advance_wpu.max(1));
+    let h_c = size_50pt_to_centipt(g.style.size_50pt).max(100);
+    let y0 = page_y_centipt(page_height_wpu, g.baseline_y_wpu) - (h_c * 20) / 100;
+    let cx = x0 + w_c / 2;
+    let cy = y0 + h_c / 2;
+    let thin = (h_c / 14).max(40);
+    let thick = thin * 2;
+    let dbl_gap = thin + thin / 2 + 20;
+
+    let mut out = Vec::new();
+    let mut rect = |ax0: i64, ay0: i64, ax1: i64, ay1: i64| {
+        let rw = ax1 - ax0;
+        let rh = ay1 - ay0;
+        if rw > 0 && rh > 0 {
+            out.push((ax0, ay0, rw, rh));
+        }
+    };
+
+    if let Some((left, right, up, down)) = box_drawing_arms(g.ch) {
+        let lx1 = if left == BoxArm::None { cx } else { cx + thin / 2 };
+        let rx0 = if right == BoxArm::None { cx } else { cx - thin / 2 };
+        let by1 = if down == BoxArm::None { cy } else { cy + thin / 2 };
+        let ty0 = if up == BoxArm::None { cy } else { cy - thin / 2 };
+        let mut draw_h = |arm: BoxArm, ax0: i64, ax1: i64| match arm {
+            BoxArm::None => {}
+            BoxArm::Single => rect(ax0, cy - thin / 2, ax1, cy + (thin + 1) / 2),
+            BoxArm::Heavy => rect(ax0, cy - thick / 2, ax1, cy + (thick + 1) / 2),
+            BoxArm::Double => {
+                rect(ax0, cy + dbl_gap - thin / 2, ax1, cy + dbl_gap + (thin + 1) / 2);
+                rect(ax0, cy - dbl_gap - thin / 2, ax1, cy - dbl_gap + (thin + 1) / 2);
+            }
+        };
+        draw_h(left, x0, lx1);
+        draw_h(right, rx0, x0 + w_c);
+        let mut draw_v = |arm: BoxArm, ay0: i64, ay1: i64| match arm {
+            BoxArm::None => {}
+            BoxArm::Single => rect(cx - thin / 2, ay0, cx + (thin + 1) / 2, ay1),
+            BoxArm::Heavy => rect(cx - thick / 2, ay0, cx + (thick + 1) / 2, ay1),
+            BoxArm::Double => {
+                rect(cx - dbl_gap - thin / 2, ay0, cx - dbl_gap + (thin + 1) / 2, ay1);
+                rect(cx + dbl_gap - thin / 2, ay0, cx + dbl_gap + (thin + 1) / 2, ay1);
+            }
+        };
+        draw_v(down, y0, by1);
+        draw_v(up, ty0, y0 + h_c);
+        return out;
+    }
+
+    match g.ch {
+        '█' => rect(x0, y0, x0 + w_c, y0 + h_c),
+        '▀' => rect(x0, cy, x0 + w_c, y0 + h_c),
+        '▄' => rect(x0, y0, x0 + w_c, cy),
+        '▌' => rect(x0, y0, cx, y0 + h_c),
+        '▐' => rect(cx, y0, x0 + w_c, y0 + h_c),
+        '■' | '▪' => rect(x0 + w_c / 5, y0 + h_c / 4, x0 + (w_c * 4) / 5, y0 + (h_c * 3) / 4),
+        '□' | '▫' => {
+            let (bx0, by0, bx1, by1) =
+                (x0 + w_c / 5, y0 + h_c / 4, x0 + (w_c * 4) / 5, y0 + (h_c * 3) / 4);
+            rect(bx0, by0, bx1, by0 + thin);
+            rect(bx0, by1 - thin, bx1, by1);
+            rect(bx0, by0, bx0 + thin, by1);
+            rect(bx1 - thin, by0, bx1, by1);
+        }
+        '░' | '▒' | '▓' => {
+            // Deterministic horizontal stipple bars matching PS/PDF fill rasterization 1:1.
+            let step = match g.ch {
+                '░' => 4,
+                '▒' => 2,
+                _ => 1,
+            };
+            let stripe = (h_c / 8).max(40);
+            let mut sy = y0;
+            let mut idx = 0;
+            while sy < y0 + h_c {
+                if g.ch == '▓' {
+                    if idx % 3 != 2 {
+                        rect(x0, sy, x0 + w_c, (sy + stripe).min(y0 + h_c));
+                    }
+                } else if idx % step == 0 {
+                    rect(x0, sy, x0 + w_c, (sy + stripe).min(y0 + h_c));
+                }
+                sy += stripe;
+                idx += 1;
+            }
+        }
+        _ => rect(x0 + w_c / 4, y0 + h_c / 3, x0 + (w_c * 3) / 4, y0 + (h_c * 2) / 3),
+    }
+    out
 }
 
 /// Compute bottom-up page-space Y coordinate in centipt from top-down WPU `y_wpu`.
@@ -686,6 +1009,7 @@ fn rule_rect_centipt(page_height_wpu: i32, r: &crate::layout::LayoutRule) -> (i6
 
 enum ResolvedFont {
     Base14(&'static str),
+    Base14Symbol,
     Embedded {
         ps_name: String,
         afm: AfmMetrics,
@@ -709,6 +1033,15 @@ impl FontRegistry {
         for page in pages {
             for line in page.all_drawable_lines() {
                 for g in &line.glyphs {
+                    if is_box_drawing_char(g.ch) {
+                        continue;
+                    }
+                    if should_route_to_symbol(g.ch).is_some() {
+                        fonts
+                            .entry("Symbol".to_string())
+                            .or_insert(ResolvedFont::Base14Symbol);
+                        continue;
+                    }
                     let key = (g.style.family.clone(), g.style.bold, g.style.italic);
                     if by_style.contains_key(&key) {
                         continue;
@@ -818,7 +1151,7 @@ fn export_postscript_pages(
     for (name, rf) in &registry.fonts {
         match rf {
             ResolvedFont::Embedded { .. } => supplied.push(name.as_str()),
-            ResolvedFont::Base14(_) => needed.push(name.as_str()),
+            ResolvedFont::Base14(_) | ResolvedFont::Base14Symbol => needed.push(name.as_str()),
         }
     }
 
@@ -916,8 +1249,10 @@ fn export_postscript_pages(
         }
     }
     ps.push_str("WE_Dict begin\n");
-    for name in registry.fonts.keys() {
-        let _ = writeln!(ps, "/{name} /WE_{name} WE_MakeWinAnsi");
+    for (name, rf) in &registry.fonts {
+        if !matches!(rf, ResolvedFont::Base14Symbol) {
+            let _ = writeln!(ps, "/{name} /WE_{name} WE_MakeWinAnsi");
+        }
     }
     ps.push_str("end\n");
     ps.push_str("%%EndSetup\n");
@@ -1032,20 +1367,38 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
             if g.is_space {
                 continue;
             }
+            let fg_rgb = glyph_fg_rgb(g);
+            if is_box_drawing_char(g.ch) {
+                emit_ps_rgb(ps, &mut cur_rgb, fg_rgb);
+                for (bx, by, bw, bh) in box_drawing_rects_centipt(layout.page_height_wpu, g) {
+                    let _ = writeln!(
+                        ps,
+                        "{} {} {} {} TF",
+                        fmt_centipt(bx),
+                        fmt_centipt(by),
+                        fmt_centipt(bw),
+                        fmt_centipt(bh)
+                    );
+                }
+                continue;
+            }
             let x_c = wpu_to_centipt(g.x_wpu);
             let y_c = page_y_centipt(layout.page_height_wpu, g.baseline_y_wpu);
-            let font_name = registry.font_name_for(&g.style);
             let size_c = size_50pt_to_centipt(g.style.size_50pt);
-            let fg_rgb = glyph_fg_rgb(g);
+            let (ps_font_id, lit) = if let Some(sym_byte) = should_route_to_symbol(g.ch) {
+                ("/Symbol".to_string(), format_byte_literal(sym_byte))
+            } else {
+                let font_name = registry.font_name_for(&g.style);
+                (format!("/WE_{font_name}"), format_glyph_string(g.ch))
+            };
 
             if cur_font
                 .as_ref()
-                .is_none_or(|(fnm, sc)| fnm != font_name || *sc != size_c)
+                .is_none_or(|(fnm, sc)| fnm != &ps_font_id || *sc != size_c)
             {
-                let _ = writeln!(ps, "{} /WE_{font_name} SF", fmt_centipt(size_c));
-                cur_font = Some((font_name.to_string(), size_c));
+                let _ = writeln!(ps, "{} {ps_font_id} SF", fmt_centipt(size_c));
+                cur_font = Some((ps_font_id, size_c));
             }
-            let lit = format_glyph_string(g.ch);
             if g.shadow {
                 emit_ps_rgb(ps, &mut cur_rgb, (128, 128, 128));
                 let _ = writeln!(
@@ -1194,15 +1547,37 @@ fn render_pdf_page_stream(
             if g.is_space {
                 continue;
             }
+            let fg_rgb = glyph_fg_rgb(g);
+            if is_box_drawing_char(g.ch) {
+                if in_text {
+                    content.push_str("ET\n");
+                    in_text = false;
+                }
+                emit_pdf_rgb(&mut content, &mut cur_rgb, fg_rgb);
+                for (bx, by, bw, bh) in box_drawing_rects_centipt(layout.page_height_wpu, g) {
+                    let _ = writeln!(
+                        content,
+                        "{} {} {} {} re f",
+                        fmt_centipt(bx),
+                        fmt_centipt(by),
+                        fmt_centipt(bw),
+                        fmt_centipt(bh)
+                    );
+                }
+                continue;
+            }
             if !in_text {
                 content.push_str("BT\n");
                 in_text = true;
             }
             let x_c = wpu_to_centipt(g.x_wpu);
             let y_c = page_y_centipt(layout.page_height_wpu, g.baseline_y_wpu);
-            let font_name = registry.font_name_for(&g.style);
             let size_c = size_50pt_to_centipt(g.style.size_50pt);
-            let fg_rgb = glyph_fg_rgb(g);
+            let (font_name, lit) = if let Some(sym_byte) = should_route_to_symbol(g.ch) {
+                ("Symbol", format_byte_literal(sym_byte))
+            } else {
+                (registry.font_name_for(&g.style), format_glyph_string(g.ch))
+            };
 
             if cur_font
                 .as_ref()
@@ -1212,7 +1587,6 @@ fn render_pdf_page_stream(
                 let _ = writeln!(content, "/{res_name} {} Tf", fmt_centipt(size_c));
                 cur_font = Some((font_name.to_string(), size_c));
             }
-            let lit = format_glyph_string(g.ch);
             if g.shadow {
                 if cur_tr != 0 {
                     content.push_str("0 Tr\n");
@@ -1333,6 +1707,36 @@ fn build_tounicode_cmap() -> Vec<u8> {
     cmap.into_bytes()
 }
 
+fn build_symbol_tounicode_cmap() -> Vec<u8> {
+    let mut entries: Vec<(u8, u32)> = ADOBE_SYMBOL_MAP
+        .iter()
+        .map(|&(byte, ch)| (byte, ch as u32))
+        .collect();
+    entries.sort_by_key(|&(b, _)| b);
+    let mut cmap = String::new();
+    cmap.push_str("/CIDInit /ProcSet findresource begin\n");
+    cmap.push_str("12 dict begin\n");
+    cmap.push_str("begincmap\n");
+    cmap.push_str("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n");
+    cmap.push_str("/CMapName /WESymbolToUnicode def\n");
+    cmap.push_str("/CMapType 2 def\n");
+    cmap.push_str("1 begincodespacerange\n");
+    cmap.push_str("<20> <FF>\n");
+    cmap.push_str("endcodespacerange\n");
+    for chunk in entries.chunks(100) {
+        let _ = writeln!(cmap, "{} beginbfchar", chunk.len());
+        for &(byte, cp) in chunk {
+            let _ = writeln!(cmap, "<{byte:02X}> <{cp:04X}>");
+        }
+        cmap.push_str("endbfchar\n");
+    }
+    cmap.push_str("endcmap\n");
+    cmap.push_str("CMapName currentdict /CMap defineresource pop\n");
+    cmap.push_str("end\n");
+    cmap.push_str("end\n");
+    cmap.into_bytes()
+}
+
 fn export_pdf_pages(
     pages: &[&PageLayout],
     options: &ExportOptions,
@@ -1352,6 +1756,10 @@ fn export_pdf_pages(
             ResolvedFont::Base14(_) => {
                 font_ids.insert(name.clone(), (next_id, None));
                 next_id += 1;
+            }
+            ResolvedFont::Base14Symbol => {
+                font_ids.insert(name.clone(), (next_id, Some((next_id + 1, 0, 0))));
+                next_id += 2;
             }
             ResolvedFont::Embedded { .. } => {
                 font_ids.insert(name.clone(), (next_id, Some((next_id + 1, next_id + 2, next_id + 3))));
@@ -1430,6 +1838,19 @@ fn export_pdf_pages(
                     "<< /Type /Font /Subtype /Type1 /BaseFont /{b14} /Encoding /WinAnsiEncoding >>"
                 );
                 push_obj(&mut pdf, &mut offsets, obj_id, font_dict.as_bytes());
+            }
+            (ResolvedFont::Base14Symbol, Some((sym_tu_id, _, _))) => {
+                let font_dict = format!(
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol /ToUnicode {sym_tu_id} 0 R >>"
+                );
+                push_obj(&mut pdf, &mut offsets, obj_id, font_dict.as_bytes());
+
+                let cmap_bytes = build_symbol_tounicode_cmap();
+                let mut cmap_obj =
+                    format!("<< /Length {} >>\nstream\n", cmap_bytes.len()).into_bytes();
+                cmap_obj.extend_from_slice(&cmap_bytes);
+                cmap_obj.extend_from_slice(b"endstream");
+                push_obj(&mut pdf, &mut offsets, sym_tu_id, &cmap_obj);
             }
             (
                 ResolvedFont::Embedded {
@@ -1828,5 +2249,39 @@ mod tests {
         assert!(pdf_text.contains("/Producer (wordexact) /Creator (wordexact) /Title (Phase 5 \\(M3\\) Test) /Author (wordexact) /Subject (Export) /Keywords (PS PDF)"));
         assert!(!pdf_text.contains("/CreationDate"));
         assert!(pdf_text.contains("0 0.20 0.60 rg 0 0.20 0.60 RG\n"));
+    }
+
+    #[test]
+    fn box_drawing_vector_and_conditional_symbol_export() {
+        // Plain ASCII doc must NOT include Base-14 Symbol resource.
+        let mut ascii_doc = Document::new();
+        ascii_doc.insert_str("Plain ASCII ° ± ×");
+        let ascii_layout = layout_document(&ascii_doc, &FallbackMetrics, &LayoutOptions::default());
+        let ascii_ps = String::from_utf8(export_postscript(&ascii_layout)).unwrap();
+        let ascii_pdf = export_pdf(&ascii_layout);
+        let ascii_pdf_text = String::from_utf8_lossy(&ascii_pdf);
+        assert!(!ascii_ps.contains("/Symbol"));
+        assert!(!ascii_pdf_text.contains("/BaseFont /Symbol"));
+        assert_valid_pdf_xref(&ascii_pdf);
+
+        // Doc with Box Drawing + Greek/Math emits vector rects and conditional Symbol + ToUnicode.
+        let mut sym_doc = Document::new();
+        sym_doc.insert_str("┌─┐ π∑≤∞");
+        let sym_layout = layout_document(&sym_doc, &FallbackMetrics, &LayoutOptions::default());
+        let sym_ps = String::from_utf8(export_postscript(&sym_layout)).unwrap();
+        let sym_pdf = export_pdf(&sym_layout);
+        let sym_pdf_text = String::from_utf8_lossy(&sym_pdf);
+
+        assert!(sym_ps.contains("%%DocumentNeededResources: font Symbol"));
+        assert!(!sym_ps.contains("/WE_Symbol"));
+        assert!(sym_ps.contains("/Symbol SF"));
+        assert!(sym_ps.contains(" TF\n"));
+
+        assert_valid_pdf_xref(&sym_pdf);
+        assert!(sym_pdf_text.contains("/BaseFont /Symbol /ToUnicode"));
+        assert!(sym_pdf_text.contains("/CMapName /WESymbolToUnicode"));
+        assert!(sym_pdf_text.contains(" re f\n"));
+        assert_eq!(unicode_to_adobe_symbol('π'), Some(0x70));
+        assert_eq!(adobe_symbol_to_unicode(0xE5), Some('∑'));
     }
 }

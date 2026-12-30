@@ -9,12 +9,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wp_core::{
-    decode_wcm_source, encode_wcm_bytes, execute_macro, Attribute, CaseMode, ColumnType, Document,
-    DocumentSummary, ExportOptions, FindOptions, FontEmbedMode, HeaderFooterKind,
-    HeaderFooterOccurrence, IncrementalLayoutCache, InlineNumberKind, Justification, LayoutOptions,
-    MacroHost, MacroRecorder, MacroRunResult, PageGeometry, PageNumberMethod, PageNumberPosition,
-    Preferences, RawVariableFunction, RecordedAction, StyleKind, Token, UndoLog, Wpu,
-    DEFAULT_MAX_MACRO_STEPS,
+    decode_wcm_source, encode_wcm_bytes, execute_macro, AdvanceKind, Attribute, CaseMode,
+    CenterPageMode, ColumnType, Document, DocumentSummary, ExportOptions, FindOptions,
+    FontEmbedMode, HeaderFooterKind, HeaderFooterOccurrence, IncrementalLayoutCache,
+    InlineNumberKind, Justification, LayoutOptions, MacroHost, MacroRecorder, MacroRunResult,
+    PageGeometry, PageNumberMethod, PageNumberPosition, Preferences, RawVariableFunction,
+    RecordedAction, StyleKind, TabAction, TabSetDef, Token, UndoLog, Wpu, DEFAULT_MAX_MACRO_STEPS,
 };
 use wp_render::{
     CanvasHit, DirtyRect, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode,
@@ -986,6 +986,151 @@ impl AppState {
         self.set_status_message("Columns discontinued");
         self.re_render();
         self.ensure_cursor_visible();
+    }
+
+    pub fn active_tab_set_at_cursor(&self) -> TabSetDef {
+        self.document().active_tab_set_at_cursor()
+    }
+
+    fn apply_m1_edit(&mut self, msg: impl Into<String>, f: impl FnOnce(&mut Document, &mut Option<usize>)) {
+        self.edit_with_undo(f);
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
+        self.note_activity();
+        self.set_status_message(msg.into());
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn insert_wp_char(&mut self, set: u8, char_num: u8) {
+        self.apply_m1_edit(format!("Inserted WP char ({set},{char_num})"), |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_wp_char(set, char_num);
+        });
+    }
+
+    pub fn insert_tab_set(&mut self, def: &TabSetDef) {
+        let def = def.clone();
+        self.apply_m1_edit("Updated Tab Set", |doc, sel| {
+            *sel = None;
+            doc.insert_tab_set(&def);
+        });
+    }
+
+    pub fn insert_tab_action(&mut self, action: TabAction) {
+        self.apply_m1_edit(action.reveal_label(), |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_tab_action(action);
+        });
+    }
+
+    pub fn insert_hanging_indent(&mut self) {
+        self.apply_m1_edit("Inserted Hanging Indent", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_hanging_indent();
+        });
+    }
+
+    pub fn insert_decimal_align_char(&mut self, ch: char) {
+        self.apply_m1_edit(format!("Decimal align char: {ch}"), |doc, sel| {
+            *sel = None;
+            doc.insert_decimal_align_char(ch);
+        });
+    }
+
+    pub fn insert_dot_leader(&mut self, ch: char, spaces: u8) {
+        self.apply_m1_edit("Updated dot leader", |doc, sel| {
+            *sel = None;
+            doc.insert_dot_leader(ch, spaces);
+        });
+    }
+
+    pub fn insert_hyphenation(&mut self, enabled: bool) {
+        let label = if enabled { "Hyphenation On" } else { "Hyphenation Off" };
+        self.apply_m1_edit(label, |doc, sel| {
+            *sel = None;
+            doc.insert_hyphenation(enabled);
+        });
+    }
+
+    pub fn insert_hzone(&mut self, left_pct: u8, right_pct: u8) {
+        self.apply_m1_edit(format!("H-Zone: {left_pct}% / {right_pct}%"), |doc, sel| {
+            *sel = None;
+            doc.insert_hzone(left_pct, right_pct);
+        });
+    }
+
+    pub fn insert_soft_hyphen(&mut self) {
+        self.apply_m1_edit("Inserted Soft Hyphen", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_soft_hyphen();
+        });
+    }
+
+    pub fn insert_hard_hyphen(&mut self) {
+        self.apply_m1_edit("Inserted Hyphen", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_hard_hyphen();
+        });
+    }
+
+    pub fn insert_hyphenation_soft_return(&mut self) {
+        self.apply_m1_edit("Inserted Hyph SRt", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_hyphenation_soft_return();
+        });
+    }
+
+    pub fn insert_cancel_hyphenation(&mut self) {
+        self.apply_m1_edit("Inserted Cancel Hyph", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_cancel_hyphenation();
+        });
+    }
+
+    pub fn insert_widow_orphan(&mut self, enabled: bool) {
+        let label = if enabled { "Widow/Orphan On" } else { "Widow/Orphan Off" };
+        self.apply_m1_edit(label, |doc, sel| {
+            *sel = None;
+            doc.insert_widow_orphan(enabled);
+        });
+    }
+
+    pub fn insert_cond_eop(&mut self, lines: u8) {
+        self.apply_m1_edit(format!("Conditional EOP: {lines} lines"), |doc, sel| {
+            *sel = None;
+            doc.insert_cond_eop(lines);
+        });
+    }
+
+    pub fn insert_block_protect(&mut self, on: bool) {
+        let label = if on { "Block Protect On" } else { "Block Protect Off" };
+        self.apply_m1_edit(label, |doc, sel| {
+            *sel = None;
+            doc.insert_block_protect(on);
+        });
+    }
+
+    pub fn insert_center_page(&mut self, mode: CenterPageMode) {
+        self.apply_m1_edit(mode.reveal_label(), |doc, sel| {
+            *sel = None;
+            doc.insert_center_page(mode);
+        });
+    }
+
+    pub fn insert_advance(&mut self, kind: AdvanceKind, amount_wpu: i32) {
+        self.apply_m1_edit(format!("Advance {} {amount_wpu} WPU", kind.reveal_short()), |doc, sel| {
+            *sel = None;
+            doc.insert_advance(kind, amount_wpu);
+        });
+    }
+
+    pub fn insert_delay_codes(&mut self, pages: u16, deferred: &[Token]) {
+        let deferred = deferred.to_vec();
+        self.apply_m1_edit(format!("Delayed codes ({pages} pg)"), |doc, sel| {
+            *sel = None;
+            doc.insert_delay_codes(pages, &deferred);
+        });
     }
 
     fn style_target_range(&self) -> (usize, usize) {
@@ -2466,9 +2611,9 @@ impl DefaultViewExt for wp_core::DefaultViewPref {
     fn apply_to_render_view(&self, mode: &mut ViewMode) {
         *mode = match self {
             wp_core::DefaultViewPref::FitPage => ViewMode::FitPage,
-            wp_core::DefaultViewPref::Page | wp_core::DefaultViewPref::Draft => {
-                ViewMode::PageDirect
-            }
+            wp_core::DefaultViewPref::Page => ViewMode::PageDirect,
+            wp_core::DefaultViewPref::Draft => ViewMode::Draft,
+            wp_core::DefaultViewPref::TwoPage => ViewMode::TwoPage,
         };
     }
 }

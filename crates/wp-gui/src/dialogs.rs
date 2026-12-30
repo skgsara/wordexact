@@ -3,11 +3,12 @@
 use crate::icons::{apply_icon, IconId};
 use crate::state::DocumentStats;
 use fltk::app;
-use fltk::button::{Button, CheckButton, ReturnButton};
+use fltk::browser::HoldBrowser;
+use fltk::button::{Button, CheckButton, RadioRoundButton, ReturnButton};
 use fltk::dialog::{self, FileDialog, FileDialogOptions, FileDialogType};
 use fltk::enums::{Align, FrameType};
 use fltk::frame::Frame;
-use fltk::group::{Group, Tabs};
+use fltk::group::{Group, Scroll, Tabs};
 use fltk::input::{FloatInput, Input, IntInput, MultilineInput};
 use fltk::menu::Choice;
 use fltk::prelude::*;
@@ -17,12 +18,14 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wp_core::{
-    parse_macro, Attribute, ColorScheme, ColumnType, DefaultViewPref, DefaultZoomPref,
+    parse_macro, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode, AdvanceKind,
+    Attribute, CenterPageMode, ColorScheme, ColumnType, DefaultViewPref, DefaultZoomPref,
     DocumentSummary, FindOptions, HeaderFooterKind, HeaderFooterOccurrence, Justification,
-    KeyboardProfile, MeasureUnit, PageNumberMethod, PageNumberPosition, Preferences, RedlineMethod,
-    SaveWorkspacePref, StyleDefinition, StyleKind, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
-    SUPPRESS_HEADER_A, SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
-    SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B,
+    KeyboardProfile, MeasureUnit, PageNumberMethod, PageNumberPosition, Preferences,
+    RawVariableFunction, RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabAlign,
+    TabSetDef, TabStop, Token, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B, SUPPRESS_HEADER_A,
+    SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER, SUPPRESS_WATERMARK_A,
+    SUPPRESS_WATERMARK_B, WP_CHARSET_COUNT,
 };
 
 /// Result returned from the Header/Footer modal dialog.
@@ -1743,11 +1746,12 @@ fn show_pref_display_dialog(cur: &Preferences) -> Option<Preferences> {
     // View/Zoom tab
     let g_view = Group::new(12, 36, 376, 200, "View/Zoom");
     let mut view_ch = Choice::new(160, 68, 190, 24, "Default view:");
-    view_ch.add_choice("Page|Draft|Fit Page");
+    view_ch.add_choice("Page|Draft|Fit Page|Two Page");
     view_ch.set_value(match cur.display.default_view {
         DefaultViewPref::Page => 0,
         DefaultViewPref::Draft => 1,
         DefaultViewPref::FitPage => 2,
+        DefaultViewPref::TwoPage => 3,
     });
     let mut zoom_ch = Choice::new(160, 106, 190, 24, "Default zoom:");
     zoom_ch.add_choice("50%|75%|100%|150%|200%|Full Page");
@@ -1793,6 +1797,7 @@ fn show_pref_display_dialog(cur: &Preferences) -> Option<Preferences> {
             next.display.default_view = match view_ch.value() {
                 1 => DefaultViewPref::Draft,
                 2 => DefaultViewPref::FitPage,
+                3 => DefaultViewPref::TwoPage,
                 _ => DefaultViewPref::Page,
             };
             next.display.default_zoom = match zoom_ch.value() {
@@ -2296,6 +2301,634 @@ fn show_pref_print_dialog(cur: &Preferences) -> Option<Preferences> {
             next.print.default_emit_page_labels = c_lbl.is_checked();
             next.print.default_reverse_order = c_rev.is_checked();
             *res.borrow_mut() = Some(next);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+// ---- Phase 9 M1 Motif Dialogs ----
+
+/// Result returned from the Tab Set dialog.
+#[derive(Debug, Clone)]
+pub struct TabSetDialogResult {
+    pub tab_set: TabSetDef,
+    pub decimal_char: Option<char>,
+    pub dot_leader: Option<(char, u8)>,
+}
+
+/// Result returned from the Hyphenation dialog.
+#[derive(Debug, Clone, Copy)]
+pub struct HyphenationDialogResult {
+    pub enabled: bool,
+    pub left_pct: u8,
+    pub right_pct: u8,
+}
+
+/// Result returned from the Keep Text Together dialog.
+#[derive(Debug, Clone, Copy)]
+pub struct KeepTogetherDialogResult {
+    pub widow_orphan: Option<bool>,
+    pub cond_eop_lines: Option<u8>,
+    pub block_protect: Option<bool>,
+}
+
+/// Result returned from the Advance dialog.
+#[derive(Debug, Clone, Copy)]
+pub struct AdvanceDialogResult {
+    pub kind: AdvanceKind,
+    pub amount_wpu: i32,
+}
+
+/// Result returned from the Delay Codes dialog.
+#[derive(Debug, Clone)]
+pub struct DelayCodesDialogResult {
+    pub pages: u16,
+    pub deferred_tokens: Vec<Token>,
+}
+
+/// WordPerfect 8.1 Symbols (`Ctrl+W`) dialog with all 15 character sets and a 16-column grid.
+///
+/// Clicking `Insert` invokes `on_insert(set, char_num)` without closing the dialog, or
+/// `Insert & Close` inserts and closes.
+pub fn show_wp_chars_dialog(on_insert: Rc<dyn Fn(u8, u8)>) {
+    let cur_set = Rc::new(RefCell::new(4u8)); // Default Set 4: Typographic Symbols (classic WP 8.1)
+    let cur_char = Rc::new(RefCell::new(34u8)); // Default em-dash (4,34)
+
+    let mut win = Window::default()
+        .with_size(468, 390)
+        .with_label("Symbols (WordPerfect Characters)");
+    win.make_modal(true);
+
+    let mut set_ch = Choice::new(105, 12, 230, 24, "Character Set:");
+    for id in 0..WP_CHARSET_COUNT {
+        if let Some(info) = wp_charset_info(id as u8) {
+            set_ch.add_choice(&format!("{}: {}", info.id, info.name.replace('/', "\\/")));
+        }
+    }
+    set_ch.set_value(4);
+
+    let mut preview = Frame::new(344, 10, 112, 28, "4,34  —");
+    preview.set_frame(FrameType::DownBox);
+    preview.set_color(fltk::enums::Color::White);
+    preview.set_align(Align::Center | Align::Inside);
+
+    let mut scroll = Scroll::new(12, 46, 444, 244, "");
+    scroll.set_frame(FrameType::DownBox);
+    scroll.set_color(fltk::enums::Color::White);
+    scroll.end();
+
+    let mut num_in = Input::new(82, 302, 92, 24, "Number:");
+    num_in.set_value("4,34");
+
+    let mut info_lbl = Frame::new(184, 302, 272, 24, "U+2014");
+    info_lbl.set_align(Align::Left | Align::Inside);
+
+    let mut btn_insert = ReturnButton::new(152, 344, 88, 28, "Insert");
+    let mut btn_ins_close = Button::new(248, 344, 118, 28, "Insert & Close");
+    let mut btn_close = Button::new(374, 344, 82, 28, "Close");
+
+    let update_preview = {
+        let preview = preview.clone();
+        let num_in = num_in.clone();
+        let info_lbl = info_lbl.clone();
+        Rc::new(move |set: u8, ch_num: u8| {
+            let mut p = preview.clone();
+            let mut n = num_in.clone();
+            let mut il = info_lbl.clone();
+            n.set_value(&format!("{set},{ch_num}"));
+            if let Some(ch) = wp_extended_char_to_unicode(set, ch_num) {
+                p.set_label(&format!("{set},{ch_num}  {ch}"));
+                il.set_label(&format!("U+{:04X}", ch as u32));
+            } else {
+                p.set_label(&format!("{set},{ch_num}"));
+                il.set_label("(unmapped)");
+            }
+            p.redraw();
+            il.redraw();
+        })
+    };
+
+    let rebuild_grid = {
+        let scroll = scroll.clone();
+        let cur_set = Rc::clone(&cur_set);
+        let cur_char = Rc::clone(&cur_char);
+        let upd = Rc::clone(&update_preview);
+        Rc::new(move |set_id: u8| {
+            let mut sc = scroll.clone();
+            sc.clear();
+            sc.begin();
+            let entries = wp_charset_entries(set_id);
+            let cell = 26i32;
+            let gx0 = sc.x() + 4;
+            let gy0 = sc.y() + 4;
+            for (idx, &(code, ch)) in entries.iter().enumerate() {
+                let col = (idx % 16) as i32;
+                let row = (idx / 16) as i32;
+                let mut b = Button::new(gx0 + col * cell, gy0 + row * cell, cell - 1, cell - 1, "");
+                let lbl = ch.to_string();
+                b.set_label(&lbl);
+                b.set_label_size(13);
+                b.set_tooltip(&format!("{set_id},{code} (U+{:04X})", ch as u32));
+                let cs = Rc::clone(&cur_set);
+                let cc = Rc::clone(&cur_char);
+                let u = Rc::clone(&upd);
+                b.set_callback(move |_| {
+                    *cs.borrow_mut() = set_id;
+                    *cc.borrow_mut() = code;
+                    u(set_id, code);
+                });
+            }
+            sc.end();
+            if let Some(&(first_code, _)) = entries.first() {
+                *cur_set.borrow_mut() = set_id;
+                *cur_char.borrow_mut() = first_code;
+                upd(set_id, first_code);
+            }
+            sc.redraw();
+        })
+    };
+
+    rebuild_grid(4);
+    update_preview(4, 34);
+    *cur_set.borrow_mut() = 4;
+    *cur_char.borrow_mut() = 34;
+
+    {
+        let rg = Rc::clone(&rebuild_grid);
+        set_ch.set_callback(move |ch| {
+            let id = ch.value().max(0) as u8;
+            rg(id);
+        });
+    }
+
+    let parse_input = {
+        let num_in = num_in.clone();
+        let cur_set = Rc::clone(&cur_set);
+        let cur_char = Rc::clone(&cur_char);
+        Rc::new(move || -> (u8, u8) {
+            let raw = num_in.value();
+            if let Some((a, b)) = raw.trim().split_once(',') {
+                if let (Ok(s), Ok(c)) = (a.trim().parse::<u8>(), b.trim().parse::<u8>()) {
+                    if (s as usize) < WP_CHARSET_COUNT {
+                        *cur_set.borrow_mut() = s;
+                        *cur_char.borrow_mut() = c;
+                        return (s, c);
+                    }
+                }
+            }
+            (*cur_set.borrow(), *cur_char.borrow())
+        })
+    };
+
+    {
+        let pi = Rc::clone(&parse_input);
+        let oi = Rc::clone(&on_insert);
+        let upd = Rc::clone(&update_preview);
+        btn_insert.set_callback(move |_| {
+            let (s, c) = pi();
+            upd(s, c);
+            oi(s, c);
+        });
+    }
+    {
+        let pi = Rc::clone(&parse_input);
+        let oi = Rc::clone(&on_insert);
+        let mut w = win.clone();
+        btn_ins_close.set_callback(move |_| {
+            let (s, c) = pi();
+            oi(s, c);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        btn_close.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+}
+
+/// Format -> Line -> Tab Set dialog (stops, alignment, dot leaders, decimal char).
+pub fn show_tab_set_dialog(initial: &TabSetDef) -> Option<TabSetDialogResult> {
+    let result: Rc<RefCell<Option<TabSetDialogResult>>> = Rc::new(RefCell::new(None));
+    let draft = Rc::new(RefCell::new(initial.clone()));
+
+    let mut win = Window::default().with_size(430, 326).with_label("Tab Set");
+    win.make_modal(true);
+
+    let mut r_rel = RadioRoundButton::new(16, 12, 195, 22, "Position from left margin");
+    let mut r_abs = RadioRoundButton::new(220, 12, 195, 22, "Position from left edge");
+    if initial.relative {
+        r_rel.set_value(true);
+    } else {
+        r_abs.set_value(true);
+    }
+
+    let list = HoldBrowser::new(16, 42, 195, 178, "");
+    let refresh_list = {
+        let list = list.clone();
+        let draft = Rc::clone(&draft);
+        Rc::new(move || {
+            let mut l = list.clone();
+            l.clear();
+            let d = draft.borrow();
+            for s in &d.stops {
+                let inches = s.pos_wpu as f64 / 1200.0;
+                let ty = match s.align {
+                    TabAlign::Left => "Left",
+                    TabAlign::Center => "Center",
+                    TabAlign::Right => "Right",
+                    TabAlign::Decimal => "Decimal",
+                };
+                let dot = if s.dot_leader { " (Dot)" } else { "" };
+                l.add(&format!("{inches:.3}\"  {ty}{dot}"));
+            }
+        })
+    };
+    refresh_list();
+
+    let mut pos_in = FloatInput::new(300, 48, 110, 24, "Position (in):");
+    pos_in.set_value("1.000");
+
+    let mut type_ch = Choice::new(300, 82, 110, 24, "Type:");
+    type_ch.add_choice("Left|Center|Right|Decimal");
+    type_ch.set_value(0);
+
+    let dot_chk = CheckButton::new(226, 114, 180, 22, "Dot leader");
+
+    let mut btn_add = Button::new(226, 146, 86, 26, "Add / Set");
+    let mut btn_del = Button::new(324, 146, 86, 26, "Delete");
+    let mut btn_clear = Button::new(226, 182, 86, 26, "Clear All");
+    let mut btn_def = Button::new(324, 182, 86, 26, "Default 0.5\"");
+
+    let mut dec_in = Input::new(138, 232, 42, 24, "Decimal align char:");
+    dec_in.set_value(".");
+    let mut ldr_in = Input::new(294, 232, 42, 24, "Dot leader char:");
+    ldr_in.set_value(".");
+    let mut sp_in = IntInput::new(386, 232, 30, 24, "Sp:");
+    sp_in.set_value("0");
+
+    let mut ok = ReturnButton::new(248, 282, 78, 26, "OK");
+    let mut cancel = Button::new(334, 282, 78, 26, "Cancel");
+
+    {
+        let draft = Rc::clone(&draft);
+        let rf = Rc::clone(&refresh_list);
+        let pos_in = pos_in.clone();
+        let type_ch = type_ch.clone();
+        let dot_chk = dot_chk.clone();
+        btn_add.set_callback(move |_| {
+            let inches = pos_in.value().trim().parse::<f64>().unwrap_or(0.0);
+            if inches <= 0.0 || inches > 20.0 {
+                return;
+            }
+            let pos_wpu = Wpu::from_inches(inches).0.clamp(1, u16::MAX as i32) as u16;
+            let align = match type_ch.value() {
+                1 => TabAlign::Center,
+                2 => TabAlign::Right,
+                3 => TabAlign::Decimal,
+                _ => TabAlign::Left,
+            };
+            let dot_leader = dot_chk.is_checked();
+            {
+                let mut d = draft.borrow_mut();
+                d.stops.retain(|s| s.pos_wpu != pos_wpu);
+                d.stops.push(TabStop {
+                    pos_wpu,
+                    align,
+                    dot_leader,
+                });
+                d.stops.sort_by_key(|s| s.pos_wpu);
+            }
+            rf();
+        });
+    }
+    {
+        let draft = Rc::clone(&draft);
+        let rf = Rc::clone(&refresh_list);
+        let list_c = list.clone();
+        btn_del.set_callback(move |_| {
+            let sel = list_c.value();
+            if sel > 0 {
+                let idx = (sel - 1) as usize;
+                let mut d = draft.borrow_mut();
+                if idx < d.stops.len() {
+                    d.stops.remove(idx);
+                }
+            }
+            rf();
+        });
+    }
+    {
+        let draft = Rc::clone(&draft);
+        let rf = Rc::clone(&refresh_list);
+        btn_clear.set_callback(move |_| {
+            draft.borrow_mut().stops.clear();
+            rf();
+        });
+    }
+    {
+        let draft = Rc::clone(&draft);
+        let rf = Rc::clone(&refresh_list);
+        btn_def.set_callback(move |_| {
+            let mut d = draft.borrow_mut();
+            d.stops = (1u16..=16)
+                .map(|i| TabStop {
+                    pos_wpu: i * 600,
+                    align: TabAlign::Left,
+                    dot_leader: false,
+                })
+                .collect();
+            rf();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let draft = Rc::clone(&draft);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let mut ts = draft.borrow().clone();
+            ts.relative = r_rel.value();
+            let decimal_char = dec_in.value().chars().next();
+            let dot_leader = ldr_in.value().chars().next().map(|ch| {
+                let spaces = sp_in.value().trim().parse::<u8>().unwrap_or(0);
+                (ch, spaces)
+            });
+            *res.borrow_mut() = Some(TabSetDialogResult {
+                tab_set: ts,
+                decimal_char,
+                dot_leader,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Format -> Line -> Hyphenation dialog.
+pub fn show_hyphenation_dialog() -> Option<HyphenationDialogResult> {
+    let result: Rc<RefCell<Option<HyphenationDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(300, 174)
+        .with_label("Line Hyphenation");
+    win.make_modal(true);
+
+    let chk_on = CheckButton::new(20, 16, 250, 24, "Turn hyphenation on");
+    chk_on.set_checked(true);
+    let mut left_in = IntInput::new(190, 52, 80, 24, "Percent left H-Zone:");
+    left_in.set_value("10");
+    let mut right_in = IntInput::new(190, 84, 80, 24, "Percent right H-Zone:");
+    right_in.set_value("4");
+
+    let mut ok = ReturnButton::new(122, 128, 74, 26, "OK");
+    let mut cancel = Button::new(206, 128, 74, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let left_pct = left_in.value().trim().parse::<u8>().unwrap_or(10).min(100);
+            let right_pct = right_in.value().trim().parse::<u8>().unwrap_or(4).min(100);
+            *res.borrow_mut() = Some(HyphenationDialogResult {
+                enabled: chk_on.is_checked(),
+                left_pct,
+                right_pct,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *result.borrow();
+    out
+}
+
+/// Format -> Keep Text Together dialog (`Ctrl+F5`).
+pub fn show_keep_together_dialog() -> Option<KeepTogetherDialogResult> {
+    let result: Rc<RefCell<Option<KeepTogetherDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(340, 206)
+        .with_label("Keep Text Together");
+    win.make_modal(true);
+
+    let chk_wo = CheckButton::new(20, 16, 290, 24, "Widow/Orphan: Prevent first/last lines");
+    let chk_cond = CheckButton::new(20, 52, 210, 24, "Conditional end of page:");
+    let mut lines_in = IntInput::new(236, 52, 56, 24, "");
+    lines_in.set_value("3");
+    let mut bp_ch = Choice::new(150, 96, 160, 24, "Block protect:");
+    bp_ch.add_choice("Unchanged|Turn On|Turn Off");
+    bp_ch.set_value(0);
+
+    let mut ok = ReturnButton::new(162, 156, 74, 26, "OK");
+    let mut cancel = Button::new(246, 156, 74, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let widow_orphan = chk_wo.is_checked().then_some(true);
+            let cond_eop_lines = if chk_cond.is_checked() {
+                Some(lines_in.value().trim().parse::<u8>().unwrap_or(3).max(1))
+            } else {
+                None
+            };
+            let block_protect = match bp_ch.value() {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            };
+            *res.borrow_mut() = Some(KeepTogetherDialogResult {
+                widow_orphan,
+                cond_eop_lines,
+                block_protect,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *result.borrow();
+    out
+}
+
+/// Format -> Page -> Center dialog (`Alt+F5`).
+pub fn show_center_page_dialog() -> Option<CenterPageMode> {
+    let result: Rc<RefCell<Option<CenterPageMode>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(310, 178)
+        .with_label("Center Page(s)");
+    win.make_modal(true);
+
+    let mut r_cur_on = RadioRoundButton::new(24, 18, 250, 22, "Current page (On)");
+    let r_pages_on = RadioRoundButton::new(24, 44, 250, 22, "Current and subsequent pages (On)");
+    let r_cur_off = RadioRoundButton::new(24, 70, 250, 22, "Current page (Off)");
+    let r_pages_off = RadioRoundButton::new(24, 96, 250, 22, "No centering (Off)");
+    r_cur_on.set_value(true);
+
+    let mut ok = ReturnButton::new(134, 134, 74, 26, "OK");
+    let mut cancel = Button::new(218, 134, 74, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let mode = if r_pages_on.value() {
+                CenterPageMode::PagesOn
+            } else if r_cur_off.value() {
+                CenterPageMode::CurrentOff
+            } else if r_pages_off.value() {
+                CenterPageMode::PagesOff
+            } else {
+                CenterPageMode::CurrentOn
+            };
+            *res.borrow_mut() = Some(mode);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *result.borrow();
+    out
+}
+
+/// Format -> Typesetting -> Advance dialog (all 6 modes).
+pub fn show_advance_dialog() -> Option<AdvanceDialogResult> {
+    let result: Rc<RefCell<Option<AdvanceDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(320, 160).with_label("Advance");
+    win.make_modal(true);
+
+    let mut mode_ch = Choice::new(136, 20, 160, 24, "Direction / Mode:");
+    mode_ch.add_choice(
+        "Left from insertion|Right from insertion|From left edge|Up from insertion|Down from insertion|From top edge",
+    );
+    mode_ch.set_value(4); // Down from insertion
+
+    let mut dist_in = FloatInput::new(136, 58, 110, 24, "Distance (in):");
+    dist_in.set_value("0.50");
+
+    let mut ok = ReturnButton::new(142, 112, 74, 26, "OK");
+    let mut cancel = Button::new(226, 112, 74, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let kind = match mode_ch.value() {
+                0 => AdvanceKind::Left,
+                1 => AdvanceKind::Right,
+                2 => AdvanceKind::FromLeftEdge,
+                3 => AdvanceKind::Up,
+                4 => AdvanceKind::Down,
+                _ => AdvanceKind::FromTopEdge,
+            };
+            let inches = dist_in.value().trim().parse::<f64>().unwrap_or(0.5);
+            let amount_wpu = Wpu::from_inches(inches.max(0.0)).0;
+            *res.borrow_mut() = Some(AdvanceDialogResult { kind, amount_wpu });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *result.borrow();
+    out
+}
+
+/// Format -> Page -> Delay Codes dialog (`0xD1 0x15` + `0x08` subdocument).
+pub fn show_delay_codes_dialog() -> Option<DelayCodesDialogResult> {
+    let result: Rc<RefCell<Option<DelayCodesDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(350, 200)
+        .with_label("Delay Codes");
+    win.make_modal(true);
+
+    let mut pages_in = IntInput::new(178, 18, 70, 24, "Number of pages to delay:");
+    pages_in.set_value("1");
+
+    let mut code_ch = Choice::new(178, 56, 150, 24, "Deferred code:");
+    code_ch.add_choice("Center Page On|Hyphenation On|Justification: Full|Justification: Center|Left Margin 1.5\"|Right Margin 1.5\"");
+    code_ch.set_value(0);
+
+    let mut ok = ReturnButton::new(172, 148, 74, 26, "OK");
+    let mut cancel = Button::new(256, 148, 74, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let pages = pages_in.value().trim().parse::<u16>().unwrap_or(1).max(1);
+            let tok = match code_ch.value() {
+                0 => Token::RawVariable(RawVariableFunction::center_page_code(
+                    CenterPageMode::PagesOn,
+                )),
+                1 => Token::RawVariable(RawVariableFunction::hyphenation_code(true)),
+                2 => Token::RawVariable(RawVariableFunction::justification(1)),
+                3 => Token::RawVariable(RawVariableFunction::justification(2)),
+                4 => Token::MarginLeft(Wpu::from_inches(1.5)),
+                _ => Token::MarginRight(Wpu::from_inches(1.5)),
+            };
+            *res.borrow_mut() = Some(DelayCodesDialogResult {
+                pages,
+                deferred_tokens: vec![tok],
+            });
             w.hide();
         });
     }

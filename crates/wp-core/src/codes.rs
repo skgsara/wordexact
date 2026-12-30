@@ -772,6 +772,49 @@ impl RawVariableFunction {
         if self.is_soft_column() {
             return Some("SCol".to_string());
         }
+        if let Some(ts) = self.tab_set_def() {
+            return Some(format!(
+                "Tab Set:{} ({})",
+                if ts.relative { "Rel" } else { "Abs" },
+                ts.stops.len()
+            ));
+        }
+        if let Some(ta) = self.tab_action() {
+            return Some(ta.reveal_label().to_string());
+        }
+        if let Some(ch) = self.decimal_align_char() {
+            return Some(format!("Dec/Align Char:{ch}"));
+        }
+        if let Some((ch, spaces)) = self.dot_leader_spec() {
+            return Some(format!("Dot Lead:{ch},{spaces}"));
+        }
+        if let Some(on) = self.hyphenation_enabled() {
+            return Some(if on { "Hyph:On" } else { "Hyph:Off" }.to_string());
+        }
+        if let Some(pct) = self.hzone_left_pct() {
+            return Some(format!("Hyph Zone L:{pct}%"));
+        }
+        if let Some(pct) = self.hzone_right_pct() {
+            return Some(format!("Hyph Zone R:{pct}%"));
+        }
+        if let Some(on) = self.widow_orphan() {
+            return Some(if on { "Wid/Orph:On" } else { "Wid/Orph:Off" }.to_string());
+        }
+        if let Some(lines) = self.cond_eop_lines() {
+            return Some(format!("Condl EOP:{lines}"));
+        }
+        if let Some(on) = self.block_protect() {
+            return Some(if on { "Block Prot" } else { "Block Prot" }.to_string());
+        }
+        if let Some(mode) = self.center_page_mode() {
+            return Some(mode.reveal_label().to_string());
+        }
+        if let Some((kind, amt)) = self.advance_spec() {
+            return Some(format!("Adv {}:{amt}", kind.reveal_short()));
+        }
+        if let Some(dc) = self.delay_codes_spec() {
+            return Some(format!("Delay:{}", dc.pages_to_delay));
+        }
         if self.is_center_on_margins() {
             return Some("Hd Center on Marg".to_string());
         }
@@ -1170,11 +1213,11 @@ impl RawVariableFunction {
     }
 
     pub fn is_center_on_margins(&self) -> bool {
-        self.group == 0xE0 && self.subgroup == 0x40
+        self.group == 0xE0 && matches!(self.subgroup, 0x40 | 0x42)
     }
 
     pub fn is_flush_right(&self) -> bool {
-        self.group == 0xE0 && self.subgroup == 0x50
+        self.group == 0xE0 && matches!(self.subgroup, 0x80 | 0x82)
     }
 
     pub fn center_on_margins() -> Self {
@@ -1185,12 +1228,461 @@ impl RawVariableFunction {
         }
     }
 
+    pub fn center_on_margins_dot() -> Self {
+        Self {
+            group: 0xE0,
+            subgroup: 0x42,
+            body: vec![0x00, 0x00, 0x00],
+        }
+    }
+
     pub fn flush_right() -> Self {
         Self {
             group: 0xE0,
-            subgroup: 0x50,
+            subgroup: 0x80,
             body: vec![0x00, 0x00, 0x00],
         }
+    }
+
+    pub fn flush_right_dot() -> Self {
+        Self {
+            group: 0xE0,
+            subgroup: 0x82,
+            body: vec![0x00, 0x00, 0x00],
+        }
+    }
+
+    // ---- Phase 9 M1: Tabs (0xD3 0x04 / 0xE0), Hyphenation, Keep Together, Center Page, Advance, Delay ----
+
+    /// Build a live-verified Tab Set (`0xD3 0x04`) variable function.
+    ///
+    /// Wire format verified against WP 8.1 (`p_tabtypes.wpd`):
+    /// `flags=0x00`, `nd = [rel: u8, origin_wpu: u16 LE, count: u16 LE, pos_0: u16 LE, (type: u8, pos: u16 LE) * (count - 1)]`,
+    /// followed by WP 8.1's standard 10-byte deletable trailer.
+    pub fn tab_set(def: &TabSetDef) -> Self {
+        let mut sorted = def.stops.clone();
+        sorted.sort_by_key(|s| s.pos_wpu);
+        sorted.dedup_by_key(|s| s.pos_wpu);
+
+        let mut nd = Vec::with_capacity(7 + sorted.len() * 3);
+        nd.push(if def.relative { 1 } else { 0 });
+        nd.extend_from_slice(&def.origin_wpu.to_le_bytes());
+        // WP 8.1 writes an implicit pos_0 = 0 slot followed by explicit `(type, pos)` triples.
+        let count = (sorted.len() + 1).min(u16::MAX as usize) as u16;
+        nd.extend_from_slice(&count.to_le_bytes());
+        nd.extend_from_slice(&0u16.to_le_bytes());
+        for stop in &sorted {
+            nd.push(stop.to_wpd_type_byte());
+            nd.extend_from_slice(&stop.pos_wpu.to_le_bytes());
+        }
+        let nd_len = nd.len() as u16;
+        let mut body = Vec::with_capacity(3 + nd.len() + 10);
+        body.push(0x00);
+        body.extend_from_slice(&nd_len.to_le_bytes());
+        body.extend_from_slice(&nd);
+        // Verified 10-byte WP 8.1 deletable trailer.
+        body.extend_from_slice(&[0x01, 0xB0, 0x04, 0x02, 0x00, 0x00, 0x00, 0x9C, 0x58, 0x02]);
+        Self {
+            group: 0xD3,
+            subgroup: 0x04,
+            body,
+        }
+    }
+
+    /// Decode a Tab Set (`0xD3 0x04`) variable function (including RLE `0x80 | N` repeats).
+    pub fn tab_set_def(&self) -> Option<TabSetDef> {
+        if self.group != 0xD3 || self.subgroup != 0x04 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() < 7 {
+            return None;
+        }
+        let relative = nd[0] != 0;
+        let origin_wpu = u16::from_le_bytes([nd[1], nd[2]]);
+        let count = u16::from_le_bytes([nd[3], nd[4]]) as usize;
+        let first_pos = u16::from_le_bytes([nd[5], nd[6]]);
+        let mut stops = Vec::new();
+        let mut cur_pos = first_pos;
+        let mut last_type = 0x00u8;
+        let mut off = 7usize;
+        // Skip implicit zero-origin stop if non-empty stops follow; otherwise record it if > 0.
+        if first_pos > 0 && count == 1 {
+            stops.push(TabStop::from_wpd(first_pos, 0x00));
+        }
+        while off + 3 <= nd.len() {
+            let ty = nd[off];
+            let val = u16::from_le_bytes([nd[off + 1], nd[off + 2]]);
+            off += 3;
+            if ty & 0x80 != 0 {
+                let repeat = (ty & 0x7F) as usize;
+                let step = val;
+                if step == 0 {
+                    continue;
+                }
+                for _ in 0..repeat {
+                    if let Some(next) = cur_pos.checked_add(step) {
+                        cur_pos = next;
+                        if cur_pos > 0 {
+                            stops.push(TabStop::from_wpd(cur_pos, last_type));
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                last_type = ty;
+                cur_pos = val;
+                if val > 0 {
+                    stops.push(TabStop::from_wpd(val, ty));
+                }
+            }
+        }
+        stops.sort_by_key(|s| s.pos_wpu);
+        // Keep last-written alignment when WP 8.1 duplicates an exact position (e.g. TabAdd).
+        let mut deduped: Vec<TabStop> = Vec::with_capacity(stops.len());
+        for s in stops {
+            if let Some(prev) = deduped.last_mut() {
+                if prev.pos_wpu == s.pos_wpu {
+                    // Prefer non-default alignment/leader over plain Left.
+                    if (s.align != TabAlign::Left || s.dot_leader)
+                        && (prev.align == TabAlign::Left && !prev.dot_leader)
+                    {
+                        *prev = s;
+                    }
+                    continue;
+                }
+            }
+            deduped.push(s);
+        }
+        Some(TabSetDef {
+            relative,
+            origin_wpu,
+            stops: deduped,
+        })
+    }
+
+    /// Build a `0xE0` Tab / Indent / Alignment action code.
+    pub fn tab_action_code(action: TabAction) -> Self {
+        Self {
+            group: 0xE0,
+            subgroup: action.to_subgroup(),
+            body: vec![0x00, 0x00, 0x00],
+        }
+    }
+
+    /// Decode a `0xE0` Tab / Indent / Alignment action code (live-verified subgroups).
+    pub fn tab_action(&self) -> Option<TabAction> {
+        if self.group != 0xE0 {
+            return None;
+        }
+        TabAction::from_subgroup(self.subgroup)
+    }
+
+    /// Build a Decimal/Align Character (`0xD4 0x00`) variable function.
+    pub fn decimal_align_char_code(ch: char) -> Self {
+        let code = (ch as u32).min(u16::MAX as u32) as u16;
+        let [c0, c1] = code.to_le_bytes();
+        Self {
+            group: 0xD4,
+            subgroup: 0x00,
+            body: vec![0x00, 0x02, 0x00, c0, c1, b'.', 0x00],
+        }
+    }
+
+    /// Decode Decimal/Align Character (`0xD4 0x00`).
+    pub fn decimal_align_char(&self) -> Option<char> {
+        if self.group != 0xD4 || self.subgroup != 0x00 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() >= 2 {
+            let code = u16::from_le_bytes([nd[0], nd[1]]) as u32;
+            char::from_u32(code)
+        } else {
+            None
+        }
+    }
+
+    /// Build a Dot Leader specification (`0xD4 0x1E`) variable function.
+    pub fn dot_leader_code(ch: char, spaces: u8) -> Self {
+        let code = (ch as u32).min(u16::MAX as u32) as u16;
+        let [c0, c1] = code.to_le_bytes();
+        Self {
+            group: 0xD4,
+            subgroup: 0x1E,
+            body: vec![0x00, 0x03, 0x00, c0, c1, spaces, b'.', 0x00, 0x01],
+        }
+    }
+
+    /// Decode Dot Leader specification (`0xD4 0x1E`) returning `(char, spaces)`.
+    pub fn dot_leader_spec(&self) -> Option<(char, u8)> {
+        if self.group != 0xD4 || self.subgroup != 0x1E {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() >= 3 {
+            let ch = char::from_u32(u16::from_le_bytes([nd[0], nd[1]]) as u32)?;
+            Some((ch, nd[2]))
+        } else {
+            None
+        }
+    }
+
+    /// Build a Hyphenation On/Off (`0xD3 0x06`) variable function.
+    pub fn hyphenation_code(enabled: bool) -> Self {
+        let on = u8::from(enabled);
+        let prev = u8::from(!enabled);
+        Self {
+            group: 0xD3,
+            subgroup: 0x06,
+            body: vec![0x00, 0x01, 0x00, on, prev],
+        }
+    }
+
+    /// Decode Hyphenation On/Off (`0xD3 0x06`).
+    pub fn hyphenation_enabled(&self) -> Option<bool> {
+        if self.group != 0xD3 || self.subgroup != 0x06 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        nd.first().map(|&v| v != 0)
+    }
+
+    /// Build Left H-Zone (`0xD3 0x02`) stored in 1/256ths of page width (verified `12% -> 0x1F`).
+    pub fn hzone_left_code(pct: u8) -> Self {
+        let val = (((pct.min(100) as u32) * 256 + 50) / 100).min(255) as u8;
+        Self {
+            group: 0xD3,
+            subgroup: 0x02,
+            body: vec![0x00, 0x01, 0x00, val, 0x19],
+        }
+    }
+
+    /// Decode Left H-Zone (`0xD3 0x02`) as an integer percentage (`0..=100`).
+    pub fn hzone_left_pct(&self) -> Option<u8> {
+        if self.group != 0xD3 || self.subgroup != 0x02 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        nd.first()
+            .map(|&v| (((v as u32) * 100 + 128) / 256).min(100) as u8)
+    }
+
+    /// Build Right H-Zone (`0xD3 0x03`) stored in 1/256ths of page width (verified `5% -> 0x0D`).
+    pub fn hzone_right_code(pct: u8) -> Self {
+        let val = (((pct.min(100) as u32) * 256 + 50) / 100).min(255) as u8;
+        Self {
+            group: 0xD3,
+            subgroup: 0x03,
+            body: vec![0x00, 0x01, 0x00, val, 0x0A],
+        }
+    }
+
+    /// Decode Right H-Zone (`0xD3 0x03`) as an integer percentage (`0..=100`).
+    pub fn hzone_right_pct(&self) -> Option<u8> {
+        if self.group != 0xD3 || self.subgroup != 0x03 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        nd.first()
+            .map(|&v| (((v as u32) * 100 + 128) / 256).min(100) as u8)
+    }
+
+    /// Build Widow/Orphan On/Off (`0xD1 0x06`, verified live in `p_tags3.wpd`).
+    pub fn widow_orphan_code(enabled: bool) -> Self {
+        let on = u8::from(enabled);
+        let prev = u8::from(!enabled);
+        Self {
+            group: 0xD1,
+            subgroup: 0x06,
+            body: vec![0x00, 0x01, 0x00, on, prev],
+        }
+    }
+
+    /// Decode Widow/Orphan On/Off (`0xD1 0x06`).
+    pub fn widow_orphan(&self) -> Option<bool> {
+        if self.group != 0xD1 || self.subgroup != 0x06 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        nd.first().map(|&v| v != 0)
+    }
+
+    /// Build Center Current Page (`0xD1 0x04`) or Center Pages (`0xD1 0x05`) variable function.
+    pub fn center_page_code(mode: CenterPageMode) -> Self {
+        let (sg, on) = match mode {
+            CenterPageMode::CurrentOn => (0x04, 1u8),
+            CenterPageMode::CurrentOff => (0x04, 0u8),
+            CenterPageMode::PagesOn => (0x05, 1u8),
+            CenterPageMode::PagesOff => (0x05, 0u8),
+        };
+        let prev = u8::from(on == 0);
+        Self {
+            group: 0xD1,
+            subgroup: sg,
+            body: vec![0x00, 0x01, 0x00, on, prev],
+        }
+    }
+
+    /// Decode Center Current Page (`0xD1 0x04`) / Center Pages (`0xD1 0x05`).
+    pub fn center_page_mode(&self) -> Option<CenterPageMode> {
+        if self.group != 0xD1 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let on = nd.first().copied()? != 0;
+        match (self.subgroup, on) {
+            (0x04, true) => Some(CenterPageMode::CurrentOn),
+            (0x04, false) => Some(CenterPageMode::CurrentOff),
+            (0x05, true) => Some(CenterPageMode::PagesOn),
+            (0x05, false) => Some(CenterPageMode::PagesOff),
+            _ => None,
+        }
+    }
+
+    /// Build Conditional End of Page (`0xD4 0x1F`, verified live in `p_hyph3.wpd`).
+    pub fn cond_eop_code(lines: u8) -> Self {
+        Self {
+            group: 0xD4,
+            subgroup: 0x1F,
+            body: vec![0x00, 0x01, 0x00, lines.max(1)],
+        }
+    }
+
+    /// Decode Conditional End of Page (`0xD4 0x1F`).
+    pub fn cond_eop_lines(&self) -> Option<u8> {
+        if self.group != 0xD4 || self.subgroup != 0x1F {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        nd.first().copied().filter(|&n| n > 0)
+    }
+
+    /// Build Block Protect On (`0xD4 0x26`) or Off (`0xD4 0x27`) (verified live in `p_tags3.wpd`).
+    pub fn block_protect_code(on: bool) -> Self {
+        if on {
+            Self {
+                group: 0xD4,
+                subgroup: 0x26,
+                body: vec![0x01, 0x02, 0x00, 0xE0, 0x00],
+            }
+        } else {
+            Self {
+                group: 0xD4,
+                subgroup: 0x27,
+                body: vec![
+                    0x01, 0x02, 0x00, 0xE0, 0x00, 0x03, 0x90, 0x05, 0xE8, 0x00, 0x00, 0x00,
+                ],
+            }
+        }
+    }
+
+    /// Decode Block Protect On (`Some(true)`) / Off (`Some(false)`) (`0xD4 0x26`/`0x27`).
+    pub fn block_protect(&self) -> Option<bool> {
+        if self.group != 0xD4 {
+            return None;
+        }
+        match self.subgroup {
+            0x26 => Some(true),
+            0x27 => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Build Horizontal (`0xD4 0x04`) or Vertical (`0xD4 0x05`) Advance (all 6 modes live-verified).
+    pub fn advance_code(kind: AdvanceKind, amount_wpu: i32) -> Self {
+        let (sg, mode, raw_amt) = match kind {
+            AdvanceKind::Left => (0x04, 0x00u8, -(amount_wpu.abs().min(i16::MAX as i32) as i16)),
+            AdvanceKind::Right => (0x04, 0x00u8, amount_wpu.abs().min(i16::MAX as i32) as i16),
+            AdvanceKind::FromLeftEdge => {
+                (0x04, 0x01u8, amount_wpu.clamp(0, u16::MAX as i32) as i16)
+            }
+            AdvanceKind::Up => (0x05, 0x00u8, -(amount_wpu.abs().min(i16::MAX as i32) as i16)),
+            AdvanceKind::Down => (0x05, 0x00u8, amount_wpu.abs().min(i16::MAX as i32) as i16),
+            AdvanceKind::FromTopEdge => {
+                (0x05, 0x01u8, amount_wpu.clamp(0, u16::MAX as i32) as i16)
+            }
+        };
+        let [a0, a1] = raw_amt.to_le_bytes();
+        Self {
+            group: 0xD4,
+            subgroup: sg,
+            body: vec![
+                0x00, 0x03, 0x00, mode, a0, a1, // non-deletable
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // deletable placeholder
+            ],
+        }
+    }
+
+    /// Decode Horizontal (`0xD4 0x04`) / Vertical (`0xD4 0x05`) Advance returning `(kind, magnitude_wpu)`.
+    pub fn advance_spec(&self) -> Option<(AdvanceKind, i32)> {
+        if self.group != 0xD4 || !matches!(self.subgroup, 0x04 | 0x05) {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() < 3 {
+            return None;
+        }
+        let mode = nd[0];
+        match (self.subgroup, mode) {
+            (0x04, 0x00) => {
+                let s = i16::from_le_bytes([nd[1], nd[2]]) as i32;
+                if s < 0 {
+                    Some((AdvanceKind::Left, -s))
+                } else {
+                    Some((AdvanceKind::Right, s))
+                }
+            }
+            (0x04, 0x01) => {
+                let u = u16::from_le_bytes([nd[1], nd[2]]) as i32;
+                Some((AdvanceKind::FromLeftEdge, u))
+            }
+            (0x05, 0x00) => {
+                let s = i16::from_le_bytes([nd[1], nd[2]]) as i32;
+                if s < 0 {
+                    Some((AdvanceKind::Up, -s))
+                } else {
+                    Some((AdvanceKind::Down, s))
+                }
+            }
+            (0x05, 0x01) => {
+                let u = u16::from_le_bytes([nd[1], nd[2]]) as i32;
+                Some((AdvanceKind::FromTopEdge, u))
+            }
+            _ => None,
+        }
+    }
+
+    /// Build a Delay Codes (`0xD1 0x15`, `sz=17`) variable function referencing a `0x08` subdoc PID.
+    pub fn delay_codes_code(pid: u16, pages_to_delay: u16) -> Self {
+        let [p0, p1] = pid.to_le_bytes();
+        // Deterministic instance tag (WP 8.1 stores an opaque 16-bit ID in bytes 0..2).
+        let tag = pid.wrapping_mul(0x9E37) ^ pages_to_delay;
+        let [t0, t1] = tag.to_le_bytes();
+        let [d0, d1] = pages_to_delay.max(1).to_le_bytes();
+        Self {
+            group: 0xD1,
+            subgroup: 0x15,
+            body: vec![0x80, 0x01, p0, p1, 0x04, 0x00, t0, t1, d0, d1],
+        }
+    }
+
+    /// Decode a Delay Codes (`0xD1 0x15`) variable function.
+    pub fn delay_codes_spec(&self) -> Option<DelayCodesSpec> {
+        if self.group != 0xD1 || self.subgroup != 0x15 {
+            return None;
+        }
+        let pid = self.prefix_ids().first().copied()?;
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() < 4 {
+            return None;
+        }
+        let pages_to_delay = u16::from_le_bytes([nd[2], nd[3]]).max(1);
+        Some(DelayCodesSpec {
+            subdoc_pid: pid,
+            pages_to_delay,
+        })
     }
 
     fn style_on_marker(subgroup: u8, flags: u8, pid: u16, hash: u16, tail: &[u8]) -> Self {
@@ -1817,105 +2309,233 @@ pub const WP_INTL_SHORTHANDS: [char; 32] = [
     'ß', // 0x20 (1,23)
 ];
 
-/// Map a common WP extended character `(set, char_num)` to Unicode when known.
-pub fn wp_extended_char_to_unicode(set: u8, char_num: u8) -> Option<char> {
-    match (set, char_num) {
-        // Set 1: Multinational (common Latin-1 accented letters)
-        (1, 23) => Some('ß'),
-        (1, 27) => Some('á'),
-        (1, 29) => Some('â'),
-        (1, 30) => Some('Ä'),
-        (1, 31) => Some('ä'),
-        (1, 33) => Some('à'),
-        (1, 34) => Some('Å'),
-        (1, 35) => Some('å'),
-        (1, 36) => Some('Æ'),
-        (1, 37) => Some('æ'),
-        (1, 38) => Some('Ç'),
-        (1, 39) => Some('ç'),
-        (1, 40) => Some('É'),
-        (1, 41) => Some('é'),
-        (1, 43) => Some('ê'),
-        (1, 45) => Some('ë'),
-        (1, 47) => Some('è'),
-        (1, 49) => Some('í'),
-        (1, 56) => Some('Ñ'),
-        (1, 57) => Some('ñ'),
-        (1, 62) => Some('Ö'),
-        (1, 63) => Some('ö'),
-        (1, 67) => Some('ú'),
-        (1, 70) => Some('Ü'),
-        (1, 71) => Some('ü'),
-        (1, 73) => Some('ù'),
-        (1, 76) => Some('Ã'),
-        (1, 77) => Some('ã'),
-        (1, 80) => Some('Ø'),
-        (1, 81) => Some('ø'),
-        (1, 82) => Some('Õ'),
-        (1, 83) => Some('õ'),
-        // Set 4: Typographic Symbols
-        (4, 0) => Some('•'),
-        (4, 1) => Some('◦'),
-        (4, 2) => Some('▪'),
-        (4, 3) => Some('·'),
-        (4, 5) => Some('¶'),
-        (4, 6) => Some('§'),
-        (4, 7) => Some('¡'),
-        (4, 8) => Some('¿'),
-        (4, 9) => Some('«'),
-        (4, 10) => Some('»'),
-        (4, 11) => Some('£'),
-        (4, 12) => Some('¥'),
-        (4, 19) => Some('¢'),
-        (4, 22) => Some('®'),
-        (4, 23) => Some('©'),
-        (4, 27) => Some('‘'),
-        (4, 28) => Some('’'),
-        (4, 29) => Some('“'),
-        (4, 30) => Some('”'),
-        (4, 31) => Some('‚'),
-        (4, 32) => Some('„'),
-        (4, 33) => Some('–'),
-        (4, 34) => Some('—'),
-        (4, 41) => Some('™'),
-        (4, 56) => Some('…'),
-        (4, 72) => Some('€'),
-        _ => None,
+/// Live-verified single-byte hyphenation control codes (`p_hyph3.wpd` & `wpmcce.hlp`).
+pub const HYPH_SOFT: u8 = 0x82;
+pub const HYPH_HARD: u8 = 0x84;
+pub const HYPH_SOFT_RETURN: u8 = 0x86;
+pub const HYPH_CANCEL: u8 = 0x90;
+
+/// Tab stop alignment type (`0xD3 0x04`, live-verified in `p_tabtypes.wpd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Decimal,
+}
+
+/// A single tab stop inside a `TabSetDef`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabStop {
+    pub pos_wpu: u16,
+    pub align: TabAlign,
+    pub dot_leader: bool,
+}
+
+impl TabStop {
+    pub fn from_wpd(pos_wpu: u16, type_byte: u8) -> Self {
+        let dot_leader = (type_byte & 0x10) != 0;
+        let align = match type_byte & 0x03 {
+            1 => TabAlign::Center,
+            2 => TabAlign::Right,
+            3 => TabAlign::Decimal,
+            _ => TabAlign::Left,
+        };
+        Self {
+            pos_wpu,
+            align,
+            dot_leader,
+        }
+    }
+
+    pub fn to_wpd_type_byte(self) -> u8 {
+        let base = match self.align {
+            TabAlign::Left => 0x00,
+            TabAlign::Center => 0x01,
+            TabAlign::Right => 0x02,
+            TabAlign::Decimal => 0x03,
+        };
+        if self.dot_leader {
+            base | 0x10
+        } else {
+            base
+        }
     }
 }
 
-/// Map a Unicode character to a WP extended character `(set, char_num)` when supported.
-pub fn unicode_to_wp_extended_char(ch: char) -> Option<(u8, u8)> {
-    match ch {
-        '•' => Some((4, 0)),
-        '◦' => Some((4, 1)),
-        '▪' => Some((4, 2)),
-        '·' => Some((4, 3)),
-        '¶' => Some((4, 5)),
-        '§' => Some((4, 6)),
-        '¡' => Some((4, 7)),
-        '¿' => Some((4, 8)),
-        '«' => Some((4, 9)),
-        '»' => Some((4, 10)),
-        '£' => Some((4, 11)),
-        '¥' => Some((4, 12)),
-        '¢' => Some((4, 19)),
-        '®' => Some((4, 22)),
-        '©' => Some((4, 23)),
-        '‘' => Some((4, 27)),
-        '’' => Some((4, 28)),
-        '“' => Some((4, 29)),
-        '”' => Some((4, 30)),
-        '‚' => Some((4, 31)),
-        '„' => Some((4, 32)),
-        '–' => Some((4, 33)),
-        '—' => Some((4, 34)),
-        '™' => Some((4, 41)),
-        '…' => Some((4, 56)),
-        '€' => Some((4, 72)),
-        _ => None,
+/// Complete tab stop ruler definition (`0xD3 0x04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabSetDef {
+    pub relative: bool,
+    pub origin_wpu: u16,
+    pub stops: Vec<TabStop>,
+}
+
+impl Default for TabSetDef {
+    fn default() -> Self {
+        // Default WP 8.1 tab stops every 0.5" (600 WPU) up to 10.0".
+        let mut stops = Vec::with_capacity(20);
+        for i in 1u16..=20 {
+            stops.push(TabStop {
+                pos_wpu: i * 600,
+                align: TabAlign::Left,
+                dot_leader: false,
+            });
+        }
+        Self {
+            relative: true,
+            origin_wpu: 0,
+            stops,
+        }
     }
 }
+
+/// Live-verified `0xE0` Tab / Indent / Alignment action codes (`p_tabs6.wpd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabAction {
+    BackTab,
+    LeftTab { dot_leader: bool },
+    CenterTab { dot_leader: bool },
+    RightTab { dot_leader: bool },
+    DecimalTab { dot_leader: bool },
+    LeftIndent,
+    DoubleIndent,
+    CenterOnMargins { dot_leader: bool },
+    FlushRight { dot_leader: bool },
+}
+
+impl TabAction {
+    pub fn from_subgroup(sg: u8) -> Option<Self> {
+        match sg {
+            0x00 => Some(Self::BackTab),
+            0x10 | 0x11 => Some(Self::LeftTab { dot_leader: false }),
+            0x12 | 0x13 => Some(Self::LeftTab { dot_leader: true }),
+            0x30 => Some(Self::LeftIndent),
+            0x38 => Some(Self::DoubleIndent),
+            0x40 => Some(Self::CenterOnMargins { dot_leader: false }),
+            0x42 => Some(Self::CenterOnMargins { dot_leader: true }),
+            0x50 | 0x51 => Some(Self::CenterTab { dot_leader: false }),
+            0x52 | 0x53 => Some(Self::CenterTab { dot_leader: true }),
+            0x80 => Some(Self::FlushRight { dot_leader: false }),
+            0x82 => Some(Self::FlushRight { dot_leader: true }),
+            0x90 | 0x91 => Some(Self::RightTab { dot_leader: false }),
+            0x92 | 0x93 => Some(Self::RightTab { dot_leader: true }),
+            0xD0 | 0xD1 => Some(Self::DecimalTab { dot_leader: false }),
+            0xD2 | 0xD3 => Some(Self::DecimalTab { dot_leader: true }),
+            _ => None,
+        }
+    }
+
+    pub fn to_subgroup(self) -> u8 {
+        match self {
+            Self::BackTab => 0x00,
+            Self::LeftTab { dot_leader: false } => 0x11,
+            Self::LeftTab { dot_leader: true } => 0x12,
+            Self::LeftIndent => 0x30,
+            Self::DoubleIndent => 0x38,
+            Self::CenterOnMargins { dot_leader: false } => 0x40,
+            Self::CenterOnMargins { dot_leader: true } => 0x42,
+            Self::CenterTab { dot_leader: false } => 0x50,
+            Self::CenterTab { dot_leader: true } => 0x52,
+            Self::FlushRight { dot_leader: false } => 0x80,
+            Self::FlushRight { dot_leader: true } => 0x82,
+            Self::RightTab { dot_leader: false } => 0x90,
+            Self::RightTab { dot_leader: true } => 0x92,
+            Self::DecimalTab { dot_leader: false } => 0xD0,
+            Self::DecimalTab { dot_leader: true } => 0xD2,
+        }
+    }
+
+    pub fn reveal_label(self) -> &'static str {
+        match self {
+            Self::BackTab => "Hd Back Tab",
+            Self::LeftTab { dot_leader: false } => "LTab",
+            Self::LeftTab { dot_leader: true } => "...LTab",
+            Self::CenterTab { dot_leader: false } => "CTab",
+            Self::CenterTab { dot_leader: true } => "...CTab",
+            Self::RightTab { dot_leader: false } => "RTab",
+            Self::RightTab { dot_leader: true } => "...RTab",
+            Self::DecimalTab { dot_leader: false } => "DTab",
+            Self::DecimalTab { dot_leader: true } => "...DTab",
+            Self::LeftIndent => "Hd Left Ind",
+            Self::DoubleIndent => "Hd Left/Right Ind",
+            Self::CenterOnMargins { dot_leader: false } => "Hd Center on Marg",
+            Self::CenterOnMargins { dot_leader: true } => "...Center",
+            Self::FlushRight { dot_leader: false } => "Hd Flush Right",
+            Self::FlushRight { dot_leader: true } => "...Flush Right",
+        }
+    }
+}
+
+/// All 6 live-verified Advance modes (`0xD4 0x04` / `0xD4 0x05`, `p_adv3.wpd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvanceKind {
+    Left,
+    Right,
+    FromLeftEdge,
+    Up,
+    Down,
+    FromTopEdge,
+}
+
+impl AdvanceKind {
+    pub fn reveal_short(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::FromLeftEdge => "HPos",
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::FromTopEdge => "VPos",
+        }
+    }
+}
+
+/// Center Page vertical alignment codes (`0xD1 0x04` / `0xD1 0x05`, `p_tags3.wpd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CenterPageMode {
+    CurrentOn,
+    CurrentOff,
+    PagesOn,
+    PagesOff,
+}
+
+impl CenterPageMode {
+    pub fn reveal_label(self) -> &'static str {
+        match self {
+            Self::CurrentOn => "Cntr Cur Pg:On",
+            Self::CurrentOff => "Cntr Cur Pg:Off",
+            Self::PagesOn => "Cntr Pgs:On",
+            Self::PagesOff => "Cntr Pgs:Off",
+        }
+    }
+}
+
+/// Keep Text Together directive categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepTogetherKind {
+    WidowOrphan(bool),
+    ConditionalEop(u8),
+    BlockProtect(bool),
+}
+
+/// Decoded Delay Codes directive (`0xD1 0x15` referencing a `0x08` subdocument packet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelayCodesSpec {
+    pub subdoc_pid: u16,
+    pub pages_to_delay: u16,
+}
+
+pub use crate::wp_charsets::{
+    unicode_to_wp_extended_char, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode,
+    WpCharsetInfo, WP_CHARSET_COUNT,
+};
 
 /// A single element in WordPerfect's linear document token stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1994,7 +2614,10 @@ impl fmt::Display for Token {
                     write!(f, "[WPChar:{set},{char_num}]")
                 }
             }
-            Token::RawSingleByte(0x84) => write!(f, "[- Hyphen]"),
+            Token::RawSingleByte(HYPH_SOFT) => write!(f, "[- Soft Hyphen]"),
+            Token::RawSingleByte(HYPH_HARD) => write!(f, "[- Hyphen]"),
+            Token::RawSingleByte(HYPH_SOFT_RETURN) => write!(f, "[Hyph SRt]"),
+            Token::RawSingleByte(HYPH_CANCEL) => write!(f, "[Cancel Hyph]"),
             Token::RawSingleByte(b) => write!(f, "[0x{b:02X}]"),
             Token::RawFixed { code, .. } => write!(f, "[Fixed:0x{code:02X}]"),
             Token::RawVariable(v) => {

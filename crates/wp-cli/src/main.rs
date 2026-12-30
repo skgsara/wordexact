@@ -1801,4 +1801,56 @@ mod tests {
         assert!(report["export_ps_pdf"]["ps_bytes"].as_u64().unwrap() > 0);
         assert!(report["export_ps_pdf"]["pdf_bytes"].as_u64().unwrap() > 0);
     }
+
+    #[test]
+    fn phase9_m1_json_commands_and_diff_canonicalizers() {
+        let mut sess = test_session();
+        let cmds = vec![
+            r#"{"cmd":"set_tab_set","relative":true,"origin_wpu":0,"stops":[{"pos_wpu":1800,"align":"center"},{"pos_wpu":3600,"align":"right","dot_leader":true}]}"#,
+            r#"{"cmd":"insert_tab_action","action":"center_tab"}"#,
+            r#"{"cmd":"insert_hanging_indent"}"#,
+            r#"{"cmd":"set_decimal_align_char","ch":","}"#,
+            r#"{"cmd":"set_dot_leader","ch":".","spaces":1}"#,
+            r#"{"cmd":"set_hyphenation","enabled":true}"#,
+            r#"{"cmd":"set_hzone","left_pct":12,"right_pct":5}"#,
+            r#"{"cmd":"insert_soft_hyphen"}"#,
+            r#"{"cmd":"insert_cancel_hyphenation"}"#,
+            r#"{"cmd":"set_widow_orphan","enabled":true}"#,
+            r#"{"cmd":"insert_cond_eop","lines":3}"#,
+            r#"{"cmd":"set_block_protect","on":true}"#,
+            r#"{"cmd":"set_block_protect","on":false}"#,
+            r#"{"cmd":"set_center_page","mode":"current_on"}"#,
+            r#"{"cmd":"insert_advance","kind":"down","amount_wpu":600}"#,
+            r#"{"cmd":"insert_delay_codes","pages":1,"margin_left_wpu":1800}"#,
+            r#"{"cmd":"insert_wp_char","set":3,"char_num":0}"#,
+            r#"{"cmd":"set_render_config","view_mode":"draft"}"#,
+            r#"{"cmd":"set_render_config","view_mode":"two_page"}"#,
+        ];
+        for line in cmds {
+            let cmd: Command = serde_json::from_str(line).unwrap();
+            let resp = sess.execute(cmd).unwrap();
+            assert_eq!(resp["ok"], true, "failed cmd {line}: {resp}");
+        }
+        assert_eq!(sess.config.view_mode, ViewMode::TwoPage);
+
+        // Verify canonicalizer strips deletable caches and normalizes 0xD1 0x15 opaque ID.
+        let mut delay_a = wp_core::RawVariableFunction::delay_codes_code(5, 2);
+        let mut delay_b = wp_core::RawVariableFunction::delay_codes_code(5, 2);
+        delay_b.body[6] = 0xAA;
+        delay_b.body[7] = 0xBB;
+        let mut tab_a = wp_core::RawVariableFunction::tab_action_code(wp_core::TabAction::CenterTab { dot_leader: false });
+        tab_a.body = vec![0x00, 0x00, 0x00, 0x12, 0x34];
+        let (ca, counts_a) = diff::canonicalize_tokens(&[Token::RawVariable(delay_a.clone()), Token::RawVariable(tab_a)]);
+        let (cb, counts_b) = diff::canonicalize_tokens(&[
+            Token::RawVariable(delay_b),
+            Token::RawVariable(wp_core::RawVariableFunction::tab_action_code(wp_core::TabAction::CenterTab { dot_leader: false })),
+        ]);
+        delay_a.body[6] = 0;
+        delay_a.body[7] = 0;
+        assert_eq!(ca, cb);
+        assert_eq!(ca[0], Token::RawVariable(delay_a));
+        assert_eq!(counts_a.d1_15_opaque_id_normalized, 1);
+        assert_eq!(counts_a.e0_tab_action_stripped, 1);
+        assert_eq!(counts_b.d1_15_opaque_id_normalized, 1);
+    }
 }

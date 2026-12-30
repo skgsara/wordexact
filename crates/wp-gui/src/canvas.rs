@@ -8,7 +8,7 @@ use fltk::prelude::*;
 use fltk::widget::Widget;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use wp_core::{Attribute, CaseMode, Justification, KeyboardProfile};
+use wp_core::{Attribute, CaseMode, Justification, KeyboardProfile, TabAction, TabSetDef};
 use wp_render::CanvasHit;
 
 /// Motif sunken bevel width around the RGBA pixel canvas (used identically in draw and hit-test).
@@ -60,6 +60,8 @@ pub enum UiAction {
     ToggleDocTabs,
     SetPageDirectView,
     SetFitPageView,
+    SetDraftView,
+    SetTwoPageView,
     SetZoomPercent(u16),
     ResetView,
 
@@ -67,6 +69,13 @@ pub enum UiAction {
     InsertText(String),
     InsertHardReturn,
     InsertTab,
+    InsertTabAction(TabAction),
+    InsertHangingIndent,
+    InsertSoftHyphen,
+    InsertHardHyphen,
+    InsertHyphSoftReturn,
+    InsertCancelHyph,
+    ApplyTabSet(TabSetDef),
     InsertHardSpace,
     InsertHardPage,
     DeleteBackward,
@@ -105,6 +114,13 @@ pub enum UiAction {
     ShowCreateTableDialog,
     ShowColumnsDialog,
     ShowStylesDialog,
+    ShowWpCharsDialog,
+    ShowTabSetDialog,
+    ShowHyphenationDialog,
+    ShowKeepTogetherDialog,
+    ShowCenterPageDialog,
+    ShowAdvanceDialog,
+    ShowDelayCodesDialog,
     ShowMacroPlayDialog,
     ShowMacroRecordDialog,
     ToggleMacroPause,
@@ -579,12 +595,41 @@ fn translate_keydown(
         return Some(UiAction::ShowFindReplaceDialog);
     }
 
+    // Phase 9 M1 classic WP 8.1 function-key bindings (plain F7 stays Italic).
+    if key == Key::F7 && !meta {
+        if accel && shift && !alt {
+            return Some(UiAction::InsertTabAction(TabAction::DoubleIndent));
+        }
+        if accel && !alt && !shift {
+            return Some(UiAction::InsertHangingIndent);
+        }
+        if alt && !accel && !shift {
+            return Some(UiAction::InsertTabAction(TabAction::FlushRight {
+                dot_leader: false,
+            }));
+        }
+        if shift && !accel && !alt {
+            return Some(UiAction::InsertTabAction(TabAction::CenterOnMargins {
+                dot_leader: false,
+            }));
+        }
+    }
+    if key == Key::F5 && !meta && !shift {
+        if accel && !alt {
+            return Some(UiAction::ShowKeepTogetherDialog);
+        }
+        if alt && !accel {
+            return Some(UiAction::ShowCenterPageDialog);
+        }
+    }
+
     // Classic WordPerfect 8.1 function keys.
-    if !accel && !alt && !meta {
+    if !accel && !alt && !meta && !shift {
         match key {
             Key::F2 if profile == KeyboardProfile::Wp60Dos => {
                 return Some(UiAction::ShowFindReplaceDialog);
             }
+            Key::F4 => return Some(UiAction::InsertTabAction(TabAction::LeftIndent)),
             Key::F6 => return Some(UiAction::ToggleAttr(Attribute::Bold)),
             Key::F7 => return Some(UiAction::ToggleAttr(Attribute::Italic)),
             Key::F8 => return Some(UiAction::ToggleAttr(Attribute::Underline)),
@@ -597,6 +642,9 @@ fn translate_keydown(
     if accel && !alt {
         if key == Key::from_char(' ') {
             return Some(UiAction::InsertHardSpace);
+        }
+        if shift && matches!(key_ascii_lower(key), Some('-' | '_')) {
+            return Some(UiAction::InsertSoftHyphen);
         }
         if matches!(key, Key::Enter | Key::KPEnter) {
             return Some(UiAction::InsertHardPage);
@@ -617,7 +665,7 @@ fn translate_keydown(
             return match ch {
                 'n' => Some(UiAction::NewDoc),
                 'o' => Some(UiAction::OpenDoc),
-                'w' => Some(UiAction::CloseDoc),
+                'w' => Some(UiAction::ShowWpCharsDialog),
                 'p' => Some(UiAction::ShowPrintExportDialog),
                 's' if shift => Some(UiAction::SaveDocAs),
                 's' => Some(UiAction::SaveDoc),
@@ -654,6 +702,7 @@ fn translate_keydown(
             Key::BackSpace => return Some(UiAction::DeleteBackward),
             Key::Delete => return Some(UiAction::DeleteForward),
             Key::Enter | Key::KPEnter => return Some(UiAction::InsertHardReturn),
+            Key::Tab if shift => return Some(UiAction::InsertTabAction(TabAction::BackTab)),
             Key::Tab => return Some(UiAction::InsertTab),
             Key::Insert if !shift => return Some(UiAction::ToggleTypeover),
             Key::Escape => return Some(UiAction::ClearSelection),

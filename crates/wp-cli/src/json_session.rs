@@ -6,14 +6,28 @@ use std::path::{Path, PathBuf};
 use wp_core::layout::FontStyle;
 use wp_core::{
     decode_wcm_source, encode_wcm_bytes, execute_macro, export_pdf_with_options,
-    export_postscript_with_options, sha256_hex, Attribute, CaseMode, ColumnType, Document,
-    DocumentSummary, ExportMetadata, ExportOptions, FindOptions, FontEmbedMode, HeaderFooterKind,
-    HeaderFooterOccurrence, InlineNumberKind, Justification, LayoutOptions, MacroHost,
-    MacroRecorder, PageNumberMethod, PageNumberPosition, PageSubset, Preferences,
-    RawVariableFunction, RecordedAction, StyleKind, SummaryDate, TableCellSpan, Token, Wpu,
-    DEFAULT_MAX_MACRO_STEPS,
+    export_postscript_with_options, sha256_hex, AdvanceKind, Attribute, CaseMode, CenterPageMode,
+    ColumnType, Document, DocumentSummary, ExportMetadata, ExportOptions, FindOptions,
+    FontEmbedMode, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, Justification,
+    LayoutOptions, MacroHost, MacroRecorder, PageNumberMethod, PageNumberPosition, PageSubset,
+    Preferences, RawVariableFunction, RecordedAction, StyleKind, SummaryDate, TabAction, TabAlign,
+    TabSetDef, TabStop, TableCellSpan, Token, Wpu, DEFAULT_MAX_MACRO_STEPS,
 };
 use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
+
+/// Tab stop descriptor accepted by `set_tab_set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabStopArg {
+    pub pos_wpu: u16,
+    #[serde(default = "default_tab_align")]
+    pub align: String,
+    #[serde(default)]
+    pub dot_leader: bool,
+}
+
+fn default_tab_align() -> String {
+    "left".to_string()
+}
 
 fn default_span_one() -> u8 {
     1
@@ -222,6 +236,8 @@ pub enum Command {
         #[serde(default)]
         fit_page: Option<bool>,
         #[serde(default)]
+        view_mode: Option<String>,
+        #[serde(default)]
         raster_mode: Option<String>,
         #[serde(default)]
         page_origin_x: Option<Option<i32>>,
@@ -349,6 +365,76 @@ pub enum Command {
     },
     LoadPreferences {
         path: PathBuf,
+    },
+    SetTabSet {
+        #[serde(default)]
+        relative: bool,
+        #[serde(default)]
+        origin_wpu: u16,
+        #[serde(default)]
+        stops: Vec<TabStopArg>,
+        #[serde(default)]
+        repeat_every_wpu: Option<u16>,
+    },
+    InsertTabAction {
+        action: String,
+    },
+    InsertHangingIndent,
+    SetDecimalAlignChar {
+        ch: String,
+    },
+    SetDotLeader {
+        ch: String,
+        #[serde(default)]
+        spaces: u8,
+    },
+    SetHyphenation {
+        enabled: bool,
+    },
+    SetHzone {
+        #[serde(default)]
+        left_pct: Option<u8>,
+        #[serde(default)]
+        right_pct: Option<u8>,
+    },
+    InsertSoftHyphen,
+    InsertHardHyphen,
+    InsertHyphenationSoftReturn,
+    InsertCancelHyphenation,
+    SetWidowOrphan {
+        enabled: bool,
+    },
+    InsertCondEop {
+        lines: u8,
+    },
+    SetBlockProtect {
+        on: bool,
+    },
+    SetCenterPage {
+        mode: String,
+    },
+    InsertAdvance {
+        kind: String,
+        amount_wpu: i32,
+    },
+    InsertDelayCodes {
+        pages: u16,
+        #[serde(default)]
+        margin_left_wpu: Option<i32>,
+        #[serde(default)]
+        margin_right_wpu: Option<i32>,
+        #[serde(default)]
+        justification: Option<String>,
+        #[serde(default)]
+        center_page: Option<String>,
+        #[serde(default)]
+        hyphenation: Option<bool>,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    InsertWpChar {
+        set: u8,
+        char_num: u8,
     },
     DumpRevealCodes,
     DumpLayout,
@@ -1729,6 +1815,7 @@ impl JsonSession {
                 show_margin_guides,
                 show_cursor,
                 fit_page,
+                view_mode,
                 raster_mode,
                 page_origin_x,
                 page_origin_y,
@@ -1764,6 +1851,15 @@ impl JsonSession {
                         ViewMode::FitPage
                     } else {
                         ViewMode::PageDirect
+                    };
+                }
+                if let Some(vm) = view_mode {
+                    self.config.view_mode = match vm.to_ascii_lowercase().as_str() {
+                        "page" | "page_direct" => ViewMode::PageDirect,
+                        "fit_page" | "fit" => ViewMode::FitPage,
+                        "draft" => ViewMode::Draft,
+                        "two_page" | "twopage" => ViewMode::TwoPage,
+                        other => return Err(format!("unknown view_mode '{other}'").into()),
                     };
                 }
                 if let Some(rm) = raster_mode {
@@ -2232,6 +2328,223 @@ impl JsonSession {
                     "ok": true,
                     "path": path,
                     "preferences": self.preferences,
+                }))
+            }
+            Command::SetTabSet {
+                relative,
+                origin_wpu,
+                stops,
+                repeat_every_wpu,
+            } => {
+                let mut parsed_stops = Vec::new();
+                for s in stops {
+                    let align = match s.align.to_ascii_lowercase().as_str() {
+                        "left" | "l" => TabAlign::Left,
+                        "center" | "c" => TabAlign::Center,
+                        "right" | "r" => TabAlign::Right,
+                        "decimal" | "d" => TabAlign::Decimal,
+                        other => return Err(format!("unknown tab align '{other}'").into()),
+                    };
+                    parsed_stops.push(TabStop {
+                        pos_wpu: s.pos_wpu,
+                        align,
+                        dot_leader: s.dot_leader,
+                    });
+                }
+                if let Some(step) = repeat_every_wpu.filter(|&v| v > 0) {
+                    let mut p = step;
+                    while p <= 14_400 {
+                        if !parsed_stops.iter().any(|s| s.pos_wpu == p) {
+                            parsed_stops.push(TabStop {
+                                pos_wpu: p,
+                                align: TabAlign::Left,
+                                dot_leader: false,
+                            });
+                        }
+                        match p.checked_add(step) {
+                            Some(n) => p = n,
+                            None => break,
+                        }
+                    }
+                }
+                parsed_stops.sort_by_key(|s| s.pos_wpu);
+                let def = TabSetDef {
+                    relative,
+                    origin_wpu,
+                    stops: parsed_stops,
+                };
+                self.doc.insert_tab_set(&def);
+                Ok(serde_json::json!({ "ok": true, "tab_set": def }))
+            }
+            Command::InsertTabAction { action } => {
+                let act = match action.to_ascii_lowercase().as_str() {
+                    "back_tab" | "backtab" => TabAction::BackTab,
+                    "left_tab" | "left" => TabAction::LeftTab { dot_leader: false },
+                    "left_tab_dot" | "left_dot" => TabAction::LeftTab { dot_leader: true },
+                    "center_tab" => TabAction::CenterTab { dot_leader: false },
+                    "center_tab_dot" => TabAction::CenterTab { dot_leader: true },
+                    "right_tab" => TabAction::RightTab { dot_leader: false },
+                    "right_tab_dot" => TabAction::RightTab { dot_leader: true },
+                    "decimal_tab" | "decimal" => TabAction::DecimalTab { dot_leader: false },
+                    "decimal_tab_dot" | "decimal_dot" => {
+                        TabAction::DecimalTab { dot_leader: true }
+                    }
+                    "left_indent" | "indent" => TabAction::LeftIndent,
+                    "double_indent" => TabAction::DoubleIndent,
+                    "center_on_margins" | "center" => TabAction::CenterOnMargins {
+                        dot_leader: false,
+                    },
+                    "center_on_margins_dot" | "center_dot" => TabAction::CenterOnMargins {
+                        dot_leader: true,
+                    },
+                    "flush_right" | "right" => TabAction::FlushRight { dot_leader: false },
+                    "flush_right_dot" | "right_dot" => TabAction::FlushRight { dot_leader: true },
+                    other => return Err(format!("unknown tab action '{other}'").into()),
+                };
+                self.doc.insert_tab_action(act);
+                Ok(serde_json::json!({ "ok": true, "action": action }))
+            }
+            Command::InsertHangingIndent => {
+                self.doc.insert_hanging_indent();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::SetDecimalAlignChar { ch } => {
+                let c = ch
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "decimal align char must be non-empty".to_string())?;
+                self.doc.insert_decimal_align_char(c);
+                Ok(serde_json::json!({ "ok": true, "ch": c.to_string() }))
+            }
+            Command::SetDotLeader { ch, spaces } => {
+                let c = ch
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "dot leader char must be non-empty".to_string())?;
+                self.doc.insert_dot_leader(c, spaces);
+                Ok(serde_json::json!({ "ok": true, "ch": c.to_string(), "spaces": spaces }))
+            }
+            Command::SetHyphenation { enabled } => {
+                self.doc.insert_hyphenation(enabled);
+                Ok(serde_json::json!({ "ok": true, "enabled": enabled }))
+            }
+            Command::SetHzone {
+                left_pct,
+                right_pct,
+            } => {
+                let lp = left_pct.unwrap_or(10);
+                let rp = right_pct.unwrap_or(4);
+                self.doc.insert_hzone(lp, rp);
+                Ok(serde_json::json!({ "ok": true, "left_pct": lp, "right_pct": rp }))
+            }
+            Command::InsertSoftHyphen => {
+                self.doc.insert_soft_hyphen();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertHardHyphen => {
+                self.doc.insert_hard_hyphen();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertHyphenationSoftReturn => {
+                self.doc.insert_hyphenation_soft_return();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertCancelHyphenation => {
+                self.doc.insert_cancel_hyphenation();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::SetWidowOrphan { enabled } => {
+                self.doc.insert_widow_orphan(enabled);
+                Ok(serde_json::json!({ "ok": true, "enabled": enabled }))
+            }
+            Command::InsertCondEop { lines } => {
+                self.doc.insert_cond_eop(lines);
+                Ok(serde_json::json!({ "ok": true, "lines": lines }))
+            }
+            Command::SetBlockProtect { on } => {
+                self.doc.insert_block_protect(on);
+                Ok(serde_json::json!({ "ok": true, "on": on }))
+            }
+            Command::SetCenterPage { mode } => {
+                let m = match mode.to_ascii_lowercase().as_str() {
+                    "current_on" | "current" => CenterPageMode::CurrentOn,
+                    "current_off" => CenterPageMode::CurrentOff,
+                    "pages_on" | "pages" => CenterPageMode::PagesOn,
+                    "pages_off" | "off" => CenterPageMode::PagesOff,
+                    other => return Err(format!("unknown center_page mode '{other}'").into()),
+                };
+                self.doc.insert_center_page(m);
+                Ok(serde_json::json!({ "ok": true, "mode": mode }))
+            }
+            Command::InsertAdvance { kind, amount_wpu } => {
+                let k = match kind.to_ascii_lowercase().as_str() {
+                    "left" => AdvanceKind::Left,
+                    "right" => AdvanceKind::Right,
+                    "from_left_edge" | "hpos" => AdvanceKind::FromLeftEdge,
+                    "up" => AdvanceKind::Up,
+                    "down" => AdvanceKind::Down,
+                    "from_top_edge" | "vpos" => AdvanceKind::FromTopEdge,
+                    other => return Err(format!("unknown advance kind '{other}'").into()),
+                };
+                self.doc.insert_advance(k, amount_wpu);
+                Ok(serde_json::json!({ "ok": true, "kind": kind, "amount_wpu": amount_wpu }))
+            }
+            Command::InsertDelayCodes {
+                pages,
+                margin_left_wpu,
+                margin_right_wpu,
+                justification,
+                center_page,
+                hyphenation,
+                text,
+            } => {
+                let mut deferred = Vec::new();
+                if let Some(ml) = margin_left_wpu {
+                    deferred.push(Token::MarginLeft(Wpu(ml)));
+                }
+                if let Some(mr) = margin_right_wpu {
+                    deferred.push(Token::MarginRight(Wpu(mr)));
+                }
+                if let Some(j) = justification {
+                    let jcode = match j.to_ascii_lowercase().as_str() {
+                        "left" => 0,
+                        "full" => 1,
+                        "center" => 2,
+                        "right" => 3,
+                        "all" => 4,
+                        other => return Err(format!("unknown justification '{other}'").into()),
+                    };
+                    deferred.push(Token::RawVariable(RawVariableFunction::justification(jcode)));
+                }
+                if let Some(cp) = center_page {
+                    let m = match cp.to_ascii_lowercase().as_str() {
+                        "current_on" | "current" => CenterPageMode::CurrentOn,
+                        "current_off" => CenterPageMode::CurrentOff,
+                        "pages_on" | "pages" => CenterPageMode::PagesOn,
+                        "pages_off" | "off" => CenterPageMode::PagesOff,
+                        other => return Err(format!("unknown center_page mode '{other}'").into()),
+                    };
+                    deferred.push(Token::RawVariable(RawVariableFunction::center_page_code(m)));
+                }
+                if let Some(h) = hyphenation {
+                    deferred.push(Token::RawVariable(RawVariableFunction::hyphenation_code(h)));
+                }
+                if let Some(t) = text {
+                    for ch in t.chars() {
+                        deferred.push(Token::Char(ch));
+                    }
+                }
+                let pid = self.doc.insert_delay_codes(pages, &deferred);
+                Ok(serde_json::json!({ "ok": true, "pages": pages, "pid": pid }))
+            }
+            Command::InsertWpChar { set, char_num } => {
+                self.doc.insert_wp_char(set, char_num);
+                let ch = wp_core::wp_extended_char_to_unicode(set, char_num);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "set": set,
+                    "char_num": char_num,
+                    "unicode": ch.map(|c| c.to_string()),
                 }))
             }
             Command::DumpRevealCodes => {

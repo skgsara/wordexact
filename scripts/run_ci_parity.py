@@ -375,6 +375,43 @@ def main() -> int:
         f"sumwpd={p5m4_digests['summary_wpd_sha256'][:12]}"
     )
 
+    # 9. Phase 9 Milestone 1 (typography, tabs, hyphenation, keep/center/advance/delay, views, WP charsets).
+    phase9_m1_dir = out_dir / "phase9_m1"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/diff_phase9_m1.py",
+            "--wp-cli-only",
+            "--wp-cli",
+            str(cli),
+            "--font-dir",
+            font_dir,
+            "--out-dir",
+            str(phase9_m1_dir),
+        ],
+        check=True,
+    )
+    p9m1_summary = json.loads((phase9_m1_dir / "summary.json").read_text(encoding="utf-8"))
+    if p9m1_summary.get("all_passed") is not True:
+        raise AssertionError(f"Phase 9 M1 offline verification failed: {p9m1_summary}")
+    p9m1_fix = p9m1_summary["fixture"]
+    p9m1_digests = {
+        "wpd_sha256": p9m1_fix["wpd_sha256"],
+        "page1_png_sha256": p9m1_fix["page1_png_sha256"],
+        "draft_png_sha256": p9m1_fix["draft_png_sha256"],
+        "twopage_png_sha256": p9m1_fix["twopage_png_sha256"],
+        "ps_sha256": p9m1_fix["ps_sha256"],
+        "pdf_sha256": p9m1_fix["pdf_sha256"],
+    }
+    print(
+        f"phase9_m1: wpd={p9m1_digests['wpd_sha256'][:12]} "
+        f"p1={p9m1_digests['page1_png_sha256'][:12]} "
+        f"draft={p9m1_digests['draft_png_sha256'][:12]} "
+        f"two={p9m1_digests['twopage_png_sha256'][:12]} "
+        f"ps={p9m1_digests['ps_sha256'][:12]} "
+        f"pdf={p9m1_digests['pdf_sha256'][:12]}"
+    )
+
     report = {
         "platform": args.platform,
         "target": args.target,
@@ -387,6 +424,7 @@ def main() -> int:
         "phase5_m2": p5m2_digests,
         "phase5_m3": p5m3_digests,
         "phase5_m4": p5m4_digests,
+        "phase9_m1": p9m1_digests,
     }
     out_file = out_dir / f"parity-{args.platform}.json"
     out_file.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

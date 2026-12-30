@@ -1839,6 +1839,147 @@ impl Document {
         self.insert_token(Token::RawVariable(RawVariableFunction::line_spacing(fp16)));
     }
 
+    // ---- Phase 9 M1: WP Charsets, Tabs, Indents, Hyphenation, Keep Together, Center Page, Advance, Delay ----
+
+    /// Insert a WordPerfect extended character `(set, char_num)` (`0xF0` token; ASCII for printable set 0).
+    pub fn insert_wp_char(&mut self, set: u8, char_num: u8) {
+        if set == 0 && (32..=126).contains(&char_num) {
+            self.insert_token(Token::Char(char_num as char));
+        } else {
+            self.insert_token(Token::ExtendedChar { set, char_num });
+        }
+    }
+
+    /// Insert a Tab Set (`0xD3 0x04`) definition at the cursor.
+    pub fn insert_tab_set(&mut self, def: &crate::codes::TabSetDef) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::tab_set(def)));
+    }
+
+    /// Insert a `0xE0` Tab, Indent, Back Tab, Center on Margins, or Flush Right action code.
+    pub fn insert_tab_action(&mut self, action: crate::codes::TabAction) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::tab_action_code(
+            action,
+        )));
+    }
+
+    /// Insert a Hanging Indent (`[Hd Left Ind]` followed by `[Hd Back Tab]`) at the cursor.
+    pub fn insert_hanging_indent(&mut self) {
+        self.insert_tab_action(crate::codes::TabAction::LeftIndent);
+        self.insert_tab_action(crate::codes::TabAction::BackTab);
+    }
+
+    /// Insert a Decimal/Align Character (`0xD4 0x00`) token at the cursor.
+    pub fn insert_decimal_align_char(&mut self, ch: char) {
+        self.insert_token(Token::RawVariable(
+            RawVariableFunction::decimal_align_char_code(ch),
+        ));
+    }
+
+    /// Insert a Dot Leader specification (`0xD4 0x1E`) token at the cursor.
+    pub fn insert_dot_leader(&mut self, ch: char, spaces: u8) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::dot_leader_code(
+            ch, spaces,
+        )));
+    }
+
+    /// Insert a Hyphenation On/Off (`0xD3 0x06`) token at the cursor.
+    pub fn insert_hyphenation(&mut self, enabled: bool) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::hyphenation_code(
+            enabled,
+        )));
+    }
+
+    /// Insert Left (`0xD3 0x02`) and Right (`0xD3 0x03`) H-Zone percentage tokens at the cursor.
+    pub fn insert_hzone(&mut self, left_pct: u8, right_pct: u8) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::hzone_left_code(
+            left_pct,
+        )));
+        self.insert_token(Token::RawVariable(RawVariableFunction::hzone_right_code(
+            right_pct,
+        )));
+    }
+
+    /// Insert a Soft Hyphen (`0x82`) at the cursor.
+    pub fn insert_soft_hyphen(&mut self) {
+        self.insert_token(Token::RawSingleByte(crate::codes::HYPH_SOFT));
+    }
+
+    /// Insert a non-breaking Hard Hyphen (`0x84`) at the cursor.
+    pub fn insert_hard_hyphen(&mut self) {
+        self.insert_token(Token::RawSingleByte(crate::codes::HYPH_HARD));
+    }
+
+    /// Insert a Hyphenation Soft Return (`0x86`) at the cursor.
+    pub fn insert_hyphenation_soft_return(&mut self) {
+        self.insert_token(Token::RawSingleByte(crate::codes::HYPH_SOFT_RETURN));
+    }
+
+    /// Insert a Cancel Hyphenation (`0x90`) token at the cursor.
+    pub fn insert_cancel_hyphenation(&mut self) {
+        self.insert_token(Token::RawSingleByte(crate::codes::HYPH_CANCEL));
+    }
+
+    /// Insert a Widow/Orphan On/Off (`0xD1 0x06`) token at the cursor.
+    pub fn insert_widow_orphan(&mut self, enabled: bool) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::widow_orphan_code(
+            enabled,
+        )));
+    }
+
+    /// Insert a Conditional End of Page (`0xD4 0x1F`) token at the cursor.
+    pub fn insert_cond_eop(&mut self, lines: u8) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::cond_eop_code(
+            lines,
+        )));
+    }
+
+    /// Insert a Block Protect On (`0xD4 0x26`) or Off (`0xD4 0x27`) token at the cursor.
+    pub fn insert_block_protect(&mut self, on: bool) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::block_protect_code(
+            on,
+        )));
+    }
+
+    /// Insert a Center Current Page (`0xD1 0x04`) or Center Pages (`0xD1 0x05`) token at the cursor.
+    pub fn insert_center_page(&mut self, mode: crate::codes::CenterPageMode) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::center_page_code(
+            mode,
+        )));
+    }
+
+    /// Insert a Horizontal (`0xD4 0x04`) or Vertical (`0xD4 0x05`) Advance token at the cursor.
+    pub fn insert_advance(&mut self, kind: crate::codes::AdvanceKind, amount_wpu: i32) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::advance_code(
+            kind, amount_wpu,
+        )));
+    }
+
+    /// Append a type-`0x08` subdocument packet containing `deferred_tokens` and insert its
+    /// Delay Codes (`0xD1 0x15`) reference at the cursor.
+    pub fn insert_delay_codes(&mut self, pages_to_delay: u16, deferred_tokens: &[Token]) -> u16 {
+        let pid = self
+            .ensure_wpd_prefix_mut()
+            .add_subdocument_packet(deferred_tokens);
+        self.insert_token(Token::RawVariable(RawVariableFunction::delay_codes_code(
+            pid,
+            pages_to_delay,
+        )));
+        pid
+    }
+
+    /// Return the active `TabSetDef` governing the current cursor position (or default `0.5"` stops).
+    pub fn active_tab_set_at_cursor(&self) -> crate::codes::TabSetDef {
+        let end = self.cursor.min(self.tokens.len());
+        for i in (0..end).rev() {
+            if let Token::RawVariable(rv) = &self.tokens[i] {
+                if let Some(ts) = rv.tab_set_def() {
+                    return ts;
+                }
+            }
+        }
+        crate::codes::TabSetDef::default()
+    }
+
     // ---- Find, Replace & Case Conversion (Phase 5 M4) ----
 
     /// Search visible document text across formatting tokens starting from `start_pos`.
