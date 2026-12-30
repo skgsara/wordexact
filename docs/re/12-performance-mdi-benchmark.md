@@ -90,6 +90,16 @@ Run via `python3 scripts/bench_phase7_vs_xwp.py --cpu-cap 0.10 --mem-cap-mb 24 -
 - **Speed:** `wordexact` beats `xwp` 8.1 by **2.8×** on cold startup, **3.1×** on opening `phase5_multipage.wpd`, and **1.7×** on 5-doc MDI open+cycle, while matching `xwp` to the 10 ms kernel tick across sustained typing, scrolling, Reveal Codes toggling, and `.wpd` saving.
 - **Memory & MDI scaling:** `wordexact` completes every workload cleanly with **0 OOMs** inside the `24 MiB` budget (`19.50–20.11 MiB` `VmHWM`), and holding 4 extra open documents adds only **`+0.43 MiB` (`+444 KiB`)** vs `xwp`'s `+0.96 MiB` (`+976 KiB`). Because `RssFile` from FLTK's default Pango/Cairo/HarfBuzz stack is `~12.6 MiB`, the `16 MiB` sub-envelope test is deferred to Phase 8 (`no-pango` FLTK option).
 
+### Work kept between pages (`crates/wp-core/src/layout/reuse.rs`)
+Layout time must grow with the document, not with its square:
+- Table rows are laid out as pages fill, and cells (also parallel columns) that continue on the next
+  page are laid out once per pass. `slice_region` looks only at the lines near its segment.
+- The end of the line being filled is kept up to date item by item (`PendingLine`).
+- Pages with the same watermark share its lines, and PDF/PostScript files hold it once.
+
+Not covered: long headers and footers are still laid out and written for every page, and balanced
+newspaper columns still lay out the rest of the region for every page.
+
 ## 5. Verification Summary
 - **Unit & integration tests:** `cargo test --workspace` **83/83** passing (0 warnings) and `cargo test --workspace --release` **83/83** passing (0 warnings, `0.60 s`).
 - **Live Xvfb GUI checks:**

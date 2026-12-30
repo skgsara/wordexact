@@ -1091,10 +1091,14 @@ impl FontRegistry {
                 by_style.insert(key, name);
             }
         };
+        // Pages share the lines of a watermark they all show.
+        let mut watermarks_seen = BTreeSet::new();
         for page in pages {
+            let new_watermark = watermarks_seen.insert(std::sync::Arc::as_ptr(&page.watermark_lines));
             for line in page
                 .watermark_lines
                 .iter()
+                .filter(|_| new_watermark)
                 .chain(page.all_drawable_lines().into_iter())
             {
                 for g in &line.glyphs {
@@ -1354,6 +1358,13 @@ fn export_postscript_pages(
             ps.push_str("\ndef\n");
         }
     }
+    let watermarks = SharedWatermarks::collect(pages);
+    let watermark_calls: Vec<String> = watermarks
+        .first_pages
+        .iter()
+        .enumerate()
+        .map(|(index, page)| define_ps_watermark(&mut ps, index, page, &registry))
+        .collect();
     ps.push_str("end\n");
     ps.push_str("%%EndSetup\n");
 
@@ -1383,7 +1394,8 @@ fn export_postscript_pages(
         }
         ps.push_str("gsave\n");
         ps.push_str("WE_Dict begin\n");
-        render_ps_page_body(&mut ps, layout, &registry, &mut images);
+        let watermark = watermarks.of_page[i].map(|w| watermark_calls[w].as_str());
+        render_ps_page_body(&mut ps, layout, &registry, &mut images, watermark);
         ps.push_str("end\n");
         ps.push_str("grestore\n");
         ps.push_str("showpage\n");
@@ -1564,6 +1576,85 @@ impl ExportImages {
         }
         (w, h, out)
     }
+}
+
+/// Watermarks shown on more than one page. Like pictures, each is written to the file once.
+struct SharedWatermarks<'a> {
+    /// The first page each one is shown on.
+    first_pages: Vec<&'a PageLayout>,
+    /// Index into `first_pages` for every page that shows one of them.
+    of_page: Vec<Option<usize>>,
+}
+
+impl<'a> SharedWatermarks<'a> {
+    fn collect(pages: &[&'a PageLayout]) -> Self {
+        let mut found: Vec<(&PageLayout, usize)> = Vec::new();
+        let mut of_page = Vec::with_capacity(pages.len());
+        for &page in pages {
+            if page.watermark_lines.is_empty() {
+                of_page.push(None);
+                continue;
+            }
+            // A watermark with the page number in it differs on every page: compare a few only.
+            let index = (found.len().saturating_sub(8)..found.len()).rev().find(|&i| {
+                let first = found[i].0;
+                first.page_height_wpu == page.page_height_wpu
+                    && first.watermark_lines == page.watermark_lines
+            });
+            let index = index.unwrap_or_else(|| {
+                found.push((page, 0));
+                found.len() - 1
+            });
+            found[index].1 += 1;
+            of_page.push(Some(index));
+        }
+        let mut first_pages = Vec::new();
+        let shared: Vec<Option<usize>> = found
+            .into_iter()
+            .map(|(page, uses)| {
+                (uses > 1).then(|| {
+                    first_pages.push(page);
+                    first_pages.len() - 1
+                })
+            })
+            .collect();
+        for index in &mut of_page {
+            *index = index.and_then(|i| shared[i]);
+        }
+        Self { first_pages, of_page }
+    }
+}
+
+/// Define procedures that draw the watermark of `page`, and return the code that runs them.
+fn define_ps_watermark(
+    ps: &mut String,
+    index: usize,
+    page: &PageLayout,
+    registry: &FontRegistry,
+) -> String {
+    let mut body = String::from("0 0 0 setrgbcolor\n");
+    render_ps_lines(
+        &mut body,
+        page.watermark_lines.iter(),
+        page.page_height_wpu,
+        registry,
+        &mut None,
+        &mut (0, 0, 0),
+    );
+    let mut calls = String::from("gsave\n");
+    // A procedure is an array, which older interpreters limit to 65535 elements.
+    let lines: Vec<&str> = body.lines().collect();
+    for (part, chunk) in lines.chunks(4096).enumerate() {
+        let _ = writeln!(ps, "/WE_Wm{index}_{part} {{");
+        for line in chunk {
+            ps.push_str(line);
+            ps.push('\n');
+        }
+        ps.push_str("} bind def\n");
+        let _ = writeln!(calls, "WE_Wm{index}_{part}");
+    }
+    calls.push_str("grestore\n");
+    calls
 }
 
 fn ps_image_name(index: usize) -> String {
@@ -2219,13 +2310,16 @@ fn render_ps_page_body(
     layout: &PageLayout,
     registry: &FontRegistry,
     images: &mut ExportImages,
+    shared_watermark: Option<&str>,
 ) {
     let mut cur_font: Option<(String, i64)> = None;
     let mut cur_rgb: (u8, u8, u8) = (0, 0, 0);
     ps.push_str("0 0 0 setrgbcolor\n");
 
     // 0. Centered watermark underlay strictly beneath table fills, rules, and foreground text.
-    if !layout.watermark_lines.is_empty() {
+    if let Some(calls) = shared_watermark {
+        ps.push_str(calls);
+    } else if !layout.watermark_lines.is_empty() {
         render_ps_lines(
             ps,
             layout.watermark_lines.iter(),
@@ -3007,11 +3101,38 @@ fn for_each_box_in_zorder<'a>(
     }
 }
 
+/// Content stream with only the watermark of `layout`, which leaves the graphics state as it was.
+fn render_pdf_watermark_stream(
+    layout: &PageLayout,
+    registry: &FontRegistry,
+    res_map: &BTreeMap<String, String>,
+) -> String {
+    let mut content = String::from("q\n0 0 0 rg 0 0 0 RG\n");
+    let mut in_text = false;
+    render_pdf_lines(
+        &mut content,
+        layout.watermark_lines.iter(),
+        layout.page_height_wpu,
+        registry,
+        res_map,
+        &mut in_text,
+        &mut None,
+        &mut (0, 0, 0),
+        &mut 0,
+    );
+    if in_text {
+        content.push_str("ET\n");
+    }
+    content.push_str("Q\n");
+    content
+}
+
 fn render_pdf_page_stream(
     layout: &PageLayout,
     registry: &FontRegistry,
     res_map: &BTreeMap<String, String>,
     page_images: &[usize],
+    watermark_is_shared: bool,
 ) -> String {
     let mut content = String::new();
     let mut in_text = false;
@@ -3021,7 +3142,7 @@ fn render_pdf_page_stream(
     let mut img_cursor = 0usize;
 
     content.push_str("0 0 0 rg 0 0 0 RG\n");
-    if !layout.watermark_lines.is_empty() {
+    if !watermark_is_shared && !layout.watermark_lines.is_empty() {
         render_pdf_lines(
             &mut content,
             layout.watermark_lines.iter(),
@@ -3462,6 +3583,8 @@ fn export_pdf_pages(
     // A picture shown more than once is one object.
     let images = ExportImages::collect(pages, MAX_EXPORT_PIXELS);
     let first_img_id = info_id + 1 + annot_objects.len();
+    let watermarks = SharedWatermarks::collect(pages);
+    let first_watermark_id = first_img_id + images.images.len();
     let page_images = |i: usize| -> &[usize] {
         let end = images.page_start.get(i + 1).copied().unwrap_or(images.drawn.len());
         &images.drawn[images.page_start[i]..end]
@@ -3530,14 +3653,24 @@ fn export_pdf_pages(
             s.push_str(" >>");
             s
         };
+        let contents = match watermarks.of_page[i] {
+            Some(w) => format!("[{} 0 R {content_obj_id} 0 R]", first_watermark_id + w),
+            None => format!("{content_obj_id} 0 R"),
+        };
         let page_dict = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font <<{font_res} >>{xobj_part} >> /Contents {content_obj_id} 0 R{annots_part} >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font <<{font_res} >>{xobj_part} >> /Contents {contents}{annots_part} >>",
             fmt_centipt(pw_c),
             fmt_centipt(ph_c)
         );
         push_obj(&mut pdf, &mut offsets, page_obj_id, page_dict.as_bytes());
 
-        let content = render_pdf_page_stream(layout, &registry, &res_map, page_images(i));
+        let content = render_pdf_page_stream(
+            layout,
+            &registry,
+            &res_map,
+            page_images(i),
+            watermarks.of_page[i].is_some(),
+        );
         let content_bytes = content.as_bytes();
         let mut stream_obj =
             format!("<< /Length {} >>\nstream\n", content_bytes.len()).into_bytes();
@@ -3685,6 +3818,11 @@ fn export_pdf_pages(
         );
         pdf.extend_from_slice(hex.as_bytes());
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    for (index, page) in watermarks.first_pages.iter().enumerate() {
+        let content = render_pdf_watermark_stream(page, &registry, &res_map);
+        let body = format!("<< /Length {} >>\nstream\n{content}endstream", content.len());
+        push_obj(&mut pdf, &mut offsets, first_watermark_id + index, body.as_bytes());
     }
 
     let xref_offset = pdf.len();
@@ -4120,6 +4258,44 @@ mod tests {
         assert!(pdf.contains("/Subtype /Link"));
         assert!(pdf.contains("/URI (https://example.org/spec)"));
         assert!(pdf.contains("/Dest [5 0 R /XYZ null "));
+    }
+
+    #[test]
+    fn a_watermark_on_many_pages_is_written_once() {
+        let mut doc = Document::new();
+        let text: Vec<Token> = "Draft (only)".chars().map(Token::Char).collect();
+        doc.insert_watermark(
+            crate::codes::WatermarkKind::WatermarkA,
+            crate::codes::HeaderFooterOccurrence::Every,
+            &text,
+            None,
+        );
+        for _ in 0..19 {
+            doc.insert_str("Body");
+            doc.insert_token(Token::HardPage);
+        }
+        let layout = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(layout.pages.len(), 20);
+        let pdf = export_pdf_document(&layout);
+        assert_valid_pdf_xref(&pdf);
+        let pdf = String::from_utf8_lossy(&pdf);
+        assert_eq!(pdf.matches("(D) Tj").count(), 1);
+        let shared = pdf.split("/Contents [").nth(1).unwrap().split(' ').next().unwrap();
+        assert_eq!(pdf.matches(&format!("/Contents [{shared} 0 R ")).count(), 20);
+        assert!(pdf.contains(&format!("\n{shared} 0 obj\n<< /Length ")));
+        let ps = String::from_utf8(export_postscript_document(&layout)).unwrap();
+        assert_eq!(ps.matches("(D) ").count(), 1);
+        assert_eq!(ps.matches("gsave\nWE_Wm0_0\ngrestore\n").count(), 20);
+
+        // On one page only it stays part of that page.
+        let one = export_pdf_with_options(
+            &layout,
+            &ExportOptions { page_subset: PageSubset::parse("3").unwrap(), ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let one = String::from_utf8_lossy(&one);
+        assert!(!one.contains("/Contents [") && one.contains("(D) Tj"));
     }
 
     #[test]
