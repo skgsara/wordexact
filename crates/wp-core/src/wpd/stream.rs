@@ -7,21 +7,33 @@ use crate::codes::{
 use crate::units::Wpu;
 
 /// Indices of expansion codes ([`RawVariableFunction::expansion_pair`]) without their other half,
-/// in ascending order. WP 8.1 hangs on such codes, so they must not be written. Text that WP
-/// keeps for its own undo (between `0xF1 0x00` and `0xF1 0x01`) is legitimately incomplete.
+/// in ascending order. WP 8.1 hangs on such codes, so they must not be written. Numbers and note
+/// references never contain a paragraph end; WP would drop all text between halves that do, so
+/// those count as unpaired too. Text that WP keeps for its own undo (between `0xF1 0x00` and
+/// `0xF1 0x01`) is legitimately incomplete.
 pub fn unpaired_expansion_codes<'a>(tokens: impl Iterator<Item = &'a Token>) -> Vec<usize> {
     let mut open = std::collections::BTreeMap::new();
     let mut unpaired = Vec::new();
     let mut undo_depth = 0usize;
     for (i, tok) in tokens.enumerate() {
         let v = match tok {
-            Token::RawVariable(v) if undo_depth == 0 => v,
+            Token::RawVariable(v) if undo_depth == 0 && !tok.is_paragraph_end() => v,
             Token::RawFixed { code: 0xF1, payload } => {
                 match payload.first() {
                     Some(0) => undo_depth += 1,
                     Some(1) => undo_depth = undo_depth.saturating_sub(1),
                     _ => {}
                 }
+                continue;
+            }
+            tok if undo_depth == 0 && tok.is_paragraph_end() => {
+                open.retain(|&(group, _), &mut i| {
+                    let keep = group == 0xDD;
+                    if !keep {
+                        unpaired.push(i);
+                    }
+                    keep
+                });
                 continue;
             }
             _ => continue,
@@ -37,15 +49,89 @@ pub fn unpaired_expansion_codes<'a>(tokens: impl Iterator<Item = &'a Token>) -> 
     unpaired
 }
 
-/// Encode `tokens` without expansion codes that lost their other half through editing.
+/// Give every paragraph its own copy of a paragraph style (`0xDD 0x04`..`0x09`) that editing has
+/// stretched over several, e.g. by pressing Enter inside a heading. WP 8.1 hangs on such a style or
+/// drops text. A style that starts with visible text (a bullet) ends with its first paragraph.
+fn split_paragraph_styles(tokens: Vec<&Token>) -> Vec<&Token> {
+    let marker = |i: usize| match tokens.get(i) {
+        Some(Token::RawVariable(v)) if v.group == 0xDD => Some(v.subgroup),
+        _ => None,
+    };
+    let unit_end = |start: usize, off: u8| {
+        (start..tokens.len())
+            .find(|&i| marker(i) == Some(off))
+            .map_or(tokens.len(), |i| i + 1)
+    };
+    let mut out: Vec<&Token> = Vec::with_capacity(tokens.len());
+    // Begin codes of the current style and the paragraph ends since then.
+    let mut open: Option<(std::ops::Range<usize>, Vec<usize>)> = None;
+    let mut copied = 0usize;
+    let mut undo_depth = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let mut next = i + 1;
+        match tokens[i] {
+            Token::RawFixed { code: 0xF1, payload } => match payload.first() {
+                Some(0) => undo_depth += 1,
+                Some(1) => undo_depth = undo_depth.saturating_sub(1),
+                _ => {}
+            },
+            _ if undo_depth > 0 => {}
+            tok if tok.is_paragraph_end() => {
+                if let Some((_, breaks)) = &mut open {
+                    breaks.push(i);
+                }
+            }
+            _ if marker(i) == Some(0x04) => {
+                next = unit_end(i, 0x05);
+                if marker(next) == Some(0x06) {
+                    next = unit_end(next, 0x07);
+                }
+                open = Some((i..next, Vec::new()));
+            }
+            _ if marker(i) == Some(0x08) => {
+                next = unit_end(i, 0x09);
+                if let Some((begin, breaks)) = open.take().filter(|(_, breaks)| !breaks.is_empty()) {
+                    let has_text = |t: &[&Token]| t.iter().any(|t| t.to_plain_text().is_some());
+                    let (begin, end) = (&tokens[begin], &tokens[i..next]);
+                    // WP puts the last paragraph's own end between these codes.
+                    let (par_end, close): (Vec<_>, Vec<_>) =
+                        end.iter().partition(|t| t.is_paragraph_end());
+                    out.extend(&tokens[copied..breaks[0]]);
+                    out.extend(&close);
+                    for (k, &from) in breaks.iter().enumerate() {
+                        let last = k + 1 == breaks.len();
+                        let to = if last { i } else { breaks[k + 1] };
+                        let text = &tokens[from + 1..to];
+                        out.push(tokens[from]);
+                        if has_text(text) && !has_text(begin) {
+                            out.extend(begin.iter().chain(text));
+                            out.extend(if last { end } else { &close });
+                        } else {
+                            out.extend(text.iter().chain(par_end.iter().filter(|_| last)));
+                        }
+                    }
+                    copied = next;
+                }
+            }
+            _ => {}
+        }
+        i = next;
+    }
+    out.extend(&tokens[copied..]);
+    out
+}
+
+/// Encode `tokens` for a file: without expansion codes that lost their other half through
+/// editing, and with paragraph styles that stay within their paragraph.
 pub fn encode_paired_document_area<'a>(tokens: impl Iterator<Item = &'a Token> + Clone) -> Vec<u8> {
     let mut unpaired = unpaired_expansion_codes(tokens.clone()).into_iter().peekable();
-    encode_document_area_iter(
-        tokens
-            .enumerate()
-            .filter(|(i, _)| unpaired.next_if_eq(i).is_none())
-            .map(|(_, t)| t),
-    )
+    let paired = tokens
+        .enumerate()
+        .filter(|(i, _)| unpaired.next_if_eq(i).is_none())
+        .map(|(_, t)| t)
+        .collect();
+    encode_document_area_iter(split_paragraph_styles(paired))
 }
 
 /// Return the total byte length of a fixed-length multi-byte function (`0xF0..=0xFE`).

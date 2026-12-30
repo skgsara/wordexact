@@ -2165,9 +2165,11 @@ impl JsonSession {
                 start,
                 end,
             } => {
+                let mut shift = 0;
                 let target_pid = if let Some(p) = pid {
                     p
                 } else if let Some(lvl) = heading_level {
+                    shift = self.doc.ensure_initial_codes();
                     self.doc.ensure_builtin_heading_style(lvl)
                 } else if let Some(ref nm) = name {
                     self.doc
@@ -2180,10 +2182,11 @@ impl JsonSession {
                     return Err("apply_style requires pid, name, or heading_level".into());
                 };
                 let (lo, hi) = match (start, end) {
-                    (Some(s), Some(e)) => (s, e),
-                    _ => self
-                        .normalized_selection()
-                        .unwrap_or((self.doc.cursor(), self.doc.cursor())),
+                    (Some(s), Some(e)) => (s.saturating_add(shift), e.saturating_add(shift)),
+                    _ => match self.selection_anchor {
+                        Some(anchor) => (anchor + shift, self.doc.cursor()),
+                        None => (self.doc.cursor(), self.doc.cursor()),
+                    },
                 };
                 let applied = self.doc.apply_style_to_range(target_pid, lo, hi);
                 if !applied {

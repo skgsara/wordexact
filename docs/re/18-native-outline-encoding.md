@@ -127,6 +127,27 @@ file. It also regenerates the contents of numbers and note references, dropping 
   (`unpaired_expansion_codes`). None of the 1154 WP files read from the corpus and the WP 8.1
   installation contains such a half outside WP's own undo text (`0xF1`), so files from WP are
   written back unchanged. The check covers the main text, not subdocument packets.
+- A block that covers part of such a unit covers all of it, for cutting, copying and deleting. Half
+  a counter display pasted further down made WP treat all text between as the number and drop it.
+  Saving also rejects number and note pairs with a paragraph end inside; no WP file has one.
+- Codes refer to prefix packets by number, so text pasted from another document (or after an undo)
+  brings its packets along: a bullet that pointed at a note packet crashed `xwp`. Packets already
+  present under the same number stay shared; styles and counters are matched by name, and the
+  document's own definition wins.
+- Find and Replace skip generated numbers and bullets, and never match across a shown number.
+
+### Paragraph styles belong to one paragraph
+
+In 1154 WP files no `DD 04`..`DD 08` pair has a paragraph end in the text between, and no paragraph
+has two styles. WP puts the paragraph's own Hard Return between `DD 08` and `DD 09`. One style around
+several paragraphs made `xwp` hang (when it runs to the end of the document) or drop the last
+character. Therefore:
+
+- applying a paragraph style gives each selected paragraph its own codes and replaces a style that is
+  already there, including a bullet (WP dropped a bullet nested in a heading);
+- paragraph, page and outline setting codes at the start of the paragraph stay before the style. With
+  an outline definition (`D3 0E`, `D8 06`) inside, WP dropped the last character or hung;
+- saving splits a style that was stretched by editing, e.g. by Enter inside a heading.
 
 ## 8. Live verification
 

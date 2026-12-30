@@ -2078,9 +2078,10 @@ pub fn import_html(bytes: &[u8]) -> Document {
                     }
                     (true, "h1" | "h2" | "h3" | "h4" | "h5") => {
                         if let Some(lvl) = heading_level.take() {
+                            let start = heading_start + doc.ensure_initial_codes();
                             let end = doc.cursor();
                             let pid = doc.ensure_builtin_heading_style(lvl);
-                            doc.apply_style_to_range(pid, heading_start, end);
+                            doc.apply_style_to_range(pid, start, end);
                             doc.move_cursor_doc_end();
                         }
                         doc.insert_token(Token::HardReturn);

@@ -4507,6 +4507,18 @@ impl Token {
         }
     }
 
+    /// Returns `true` if a paragraph (or the text of a table cell) ends here. Unlike
+    /// `is_line_break`, soft returns do not count.
+    pub fn is_paragraph_end(&self) -> bool {
+        match self {
+            Token::HardReturn | Token::HardPage => true,
+            // Single-byte table row/cell ends, hard column and hard end-of-line codes.
+            Token::RawSingleByte(b) => matches!(b, 0xBD..=0xCC),
+            Token::RawVariable(v) => v.group == 0xD0 && !v.is_soft_eol(),
+            _ => false,
+        }
+    }
+
     /// Extract the plain-text character represented by this token, if any.
     pub fn to_plain_text(&self) -> Option<char> {
         match self {

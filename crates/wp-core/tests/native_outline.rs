@@ -3,9 +3,10 @@
 
 use wp_core::wpd::unpaired_expansion_codes;
 use wp_core::{
-    collect_layout_index, generate_document, layout_document_pages, CounterAction,
-    CounterPacketDef, CrossRefKind, Document, FallbackMetrics, FootnoteOptions, LayoutOptions,
-    NoteKind, OutlinePreset, PageNumberMethod, RawVariableFunction, Token,
+    collect_layout_index, execute_macro, generate_document, layout_document_pages, CounterAction,
+    CounterPacketDef, CrossRefKind, Document, FallbackMetrics, FindOptions, FootnoteOptions,
+    HeadlessMacroHost, LayoutOptions, MacroHost, NoteKind, OutlinePreset, PageNumberMethod,
+    RawVariableFunction, StyleKind, Token, UndoLog, DEFAULT_MAX_MACRO_STEPS,
 };
 
 fn reload(doc: &Document) -> Document {
@@ -386,4 +387,376 @@ fn tok(c: char) -> Token {
     } else {
         Token::Char(c)
     }
+}
+
+fn find(doc: &Document, text: &str) -> (usize, usize) {
+    let opts = FindOptions { case_sensitive: true, ..Default::default() };
+    doc.find_text(text, 0, opts).unwrap_or_else(|| panic!("{text:?} not found"))
+}
+
+/// Cutting half of a counter display and pasting it further down used to turn everything between
+/// into a "number", which WP 8.1 throws away.
+#[test]
+fn a_block_never_splits_a_unit() {
+    let mut doc = Document::new();
+    doc.insert_str("Figure ");
+    doc.insert_counter_op("Fig", 1, CounterAction::IncreaseAndDisplay);
+    doc.insert_str("after words\nplain line");
+    let (lo, hi) = find(&doc, "after");
+    let clip = doc.tokens_range(lo - 1, hi);
+    assert_eq!(doc.delete_range(lo - 1, hi), clip);
+    assert!(unpaired_expansion_codes(clip.iter()).is_empty());
+    assert!(unpaired_expansion_codes(doc.tokens().iter()).is_empty());
+    doc.set_cursor(doc.tokens().len());
+    doc.insert_tokens(&clip);
+    assert_eq!(lines(&reload(&doc)), ["Figure  words", "plain line2after"]);
+
+    let doc = sample();
+    for lo in doc.min_cursor()..doc.tokens().len() {
+        for hi in lo + 1..=doc.tokens().len() {
+            let (mut cut, clip) = (doc.clone(), doc.tokens_range(lo, hi));
+            cut.delete_range(lo, hi);
+            for t in [&cut.tokens().to_vec(), &clip] {
+                assert!(unpaired_expansion_codes(t.iter()).is_empty(), "{lo}..{hi}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_number_stretched_over_paragraphs_is_not_saved() {
+    let mut t = RawVariableFunction::counter_display_tokens(1, 1, "2");
+    t.splice(2..2, " words\nplain".chars().map(tok));
+    let last = t.len() - 1;
+    assert_eq!(unpaired_expansion_codes(t.iter()), [0, last]);
+    let mut doc = Document::new();
+    doc.insert_tokens(&t);
+    assert_eq!(lines(&reload(&doc)), ["2 words", "plain"]);
+}
+
+fn note_texts(doc: &Document) -> Vec<String> {
+    let text = |pid| {
+        let toks = doc.subdocument_tokens(pid)?;
+        Some(toks.iter().filter_map(Token::to_plain_text).collect::<String>())
+    };
+    doc.tokens()
+        .iter()
+        .filter_map(|t| match t {
+            Token::RawVariable(v) if (v.group, v.subgroup) == (0xD7, 0) => {
+                Some(text(v.prefix_ids()[0]).expect("note packet"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn chars(s: &str) -> Vec<Token> {
+    s.chars().map(tok).collect()
+}
+
+/// Every style and note reference must point at a packet of its own type, with its hash.
+fn assert_references_match(doc: &Document) {
+    let prefix = doc.wpd_prefix().unwrap();
+    for t in doc.tokens().iter() {
+        let Token::RawVariable(v) = t else { continue };
+        let want = match v.group {
+            0xDD => 0x30,
+            0xD7 => 0x08,
+            0xDA | 0xDB => 0x11,
+            _ => continue,
+        };
+        for pid in v.prefix_ids() {
+            let pkt = prefix.packet_by_id(pid).expect("dangling reference");
+            assert_eq!(pkt.packet_type, want, "{t:?}");
+            if let (0xDD, 0 | 4 | 6 | 8) = (v.group, v.subgroup) {
+                assert_eq!(v.body[6..8], pkt.data[28..30], "style hash");
+            }
+        }
+    }
+}
+
+/// Pasted codes used to keep the source document's packet numbers: a bullet then pointed at a
+/// note (WP 8.1 crashes) and a note at some other note.
+#[test]
+fn pasting_brings_the_packets_along() {
+    let mut src = Document::new();
+    src.insert_bullet_item(1);
+    src.insert_str("Clause");
+    src.insert_counter_op("Fig", 1, CounterAction::IncreaseAndDisplay);
+    src.insert_footnote(&chars("citation"));
+    let clip = src.tokens_range(0, src.tokens().len());
+
+    let mut dst = Document::new();
+    dst.insert_str("hello");
+    dst.insert_footnote(&chars("own note"));
+    dst.insert_str("\n");
+    let before = dst.to_wpd_bytes();
+    dst.begin_undo_capture();
+    dst.insert_tokens_from(src.wpd_prefix(), &clip);
+    let entry = dst.finish_undo_capture(None, None).unwrap();
+    let pasted = dst.to_wpd_bytes();
+    let mut rt = reload(&dst);
+    assert_eq!(note_texts(&rt), [" own note", " citation"]);
+    assert_eq!(lines(&rt), ["hello1", "•Clause22"]);
+    assert_references_match(&rt);
+
+    // Pasting again reuses the style and counter instead of adding a second one of that name.
+    rt.insert_str("\n");
+    rt.insert_tokens_from(src.wpd_prefix(), &clip);
+    assert_references_match(&rt);
+    let names = |d: &Document| {
+        let mut n: Vec<_> = d.styles().into_iter().map(|s| s.name).collect();
+        n.sort();
+        n
+    };
+    let mut unique = names(&rt);
+    unique.dedup();
+    assert_eq!(names(&rt), unique);
+
+    let (mut log, mut sel) = (UndoLog::new(10, 1 << 20), None);
+    log.push(entry);
+    assert!(log.undo(&mut dst, &mut sel));
+    assert!(dst.to_wpd_bytes() == before);
+    assert!(log.redo(&mut dst, &mut sel));
+    assert!(dst.to_wpd_bytes() == pasted);
+
+    // Within the same document nothing is copied.
+    let packets = src.wpd_prefix().unwrap().packets.clone();
+    let own = src.wpd_prefix().cloned();
+    src.insert_tokens_from(own.as_ref(), &clip);
+    assert_eq!(src.wpd_prefix().unwrap().packets, packets);
+}
+
+#[test]
+fn pasting_after_undo_does_not_reuse_a_recycled_packet_number() {
+    let mut src = Document::new();
+    src.insert_bullet_item(1);
+    src.insert_str("Beta");
+    let clip = src.tokens_range(0, src.tokens().len());
+    let copied_prefix = src.wpd_prefix().cloned();
+    let mut doc = Document::new();
+    doc.insert_footnote(&chars("own note"));
+    doc.insert_str("\n");
+    doc.insert_tokens_from(copied_prefix.as_ref(), &clip);
+    assert_references_match(&reload(&doc));
+    assert_eq!(lines(&reload(&doc)), ["1", "•Beta"]);
+}
+
+/// Packets inside packets: a note whose text has a style with its own font.
+#[test]
+fn nested_packet_references_are_remapped() {
+    let mut src = Document::new();
+    let font = src.ensure_wpd_prefix_mut().add_desired_font_packet("Courier");
+    let on = raw(0xD4, 0x1A, &[0x80, 1, font as u8, (font >> 8) as u8, 0, 0]);
+    let style = src.create_style("Code", StyleKind::Character, &[on], &[Token::Char('.')]);
+    let mut inner = Document::new();
+    *inner.ensure_wpd_prefix_mut() = src.wpd_prefix().unwrap().clone();
+    inner.insert_str("text");
+    inner.apply_style_to_range(style, 0, 100);
+    let body = inner.tokens_range(0, inner.tokens().len());
+    src.insert_footnote(&body);
+
+    let mut dst = Document::new();
+    dst.insert_footnote(&chars("a"));
+    dst.insert_footnote(&chars("b"));
+    dst.insert_tokens_from(src.wpd_prefix(), &src.tokens_range(0, src.tokens().len()));
+    let rt = reload(&dst);
+    let prefix = rt.wpd_prefix().unwrap();
+    let style = rt.styles().into_iter().find(|s| s.name == "Code").unwrap();
+    let refs = |t: &[Token]| -> Vec<u16> {
+        t.iter()
+            .filter_map(|t| match t {
+                Token::RawVariable(v) if matches!((v.group, v.subgroup), (0xDD, 0) | (0xD4, 0x1A)) => {
+                    v.prefix_ids().first().copied()
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let font = refs(&style.on_part1)[0];
+    assert_eq!(prefix.packet_by_id(font).unwrap().desired_font_name().as_deref(), Some("Courier"));
+    let note = prefix.packets.iter().filter(|p| p.packet_type == 0x08).last().unwrap().id;
+    assert_eq!(refs(&rt.subdocument_tokens(note).unwrap()), [style.pid, font]);
+}
+
+/// Paragraphs as `(style name, visible text)`; panics unless style codes stay in one paragraph.
+fn styled(doc: &Document) -> Vec<(String, String)> {
+    let mut out = vec![Default::default()];
+    let mut open = 0;
+    for t in doc.tokens().iter() {
+        let para: &mut (String, String) = out.last_mut().unwrap();
+        if t.is_paragraph_end() {
+            assert_eq!(open, 0, "style runs over a paragraph end");
+            out.push(Default::default());
+            continue;
+        }
+        if let Token::RawVariable(v) = t {
+            match (v.group, v.subgroup) {
+                (0xDD, 4) => {
+                    assert!(para.0.is_empty() && para.1.is_empty(), "nested or late style");
+                    para.0 = doc.style_name_by_pid(v.prefix_ids()[0]).unwrap();
+                    open += 1;
+                }
+                (0xDD, 9) => open -= 1,
+                _ => {}
+            }
+        }
+        para.1.extend(t.to_plain_text());
+    }
+    out
+}
+
+/// WP 8.1 hung on files where one Heading 1 enclosed several paragraphs.
+#[test]
+fn a_heading_over_a_selection_styles_each_paragraph() {
+    let mut doc = Document::new();
+    doc.insert_bullet_item(1);
+    doc.insert_str("Alpha\n\nBeta two\nGamma\nlast");
+    let pid = doc.ensure_builtin_heading_style(1);
+    // From inside the bullet's paragraph up to the very start of "Gamma".
+    let (lo, hi) = (find(&doc, "pha").0, find(&doc, "Gamma").0);
+    doc.set_cursor(find(&doc, "two").0);
+    assert!(doc.apply_style_to_range(pid, lo, hi));
+    let (h, p) = ("Heading 1", "");
+    let want = [(h, "Alpha"), (p, ""), (h, "Beta two"), (p, "Gamma"), (p, "last")];
+    let want: Vec<_> = want.iter().map(|(s, t)| (s.to_string(), t.to_string())).collect();
+    assert_eq!(styled(&doc), want);
+    assert_eq!(doc.cursor(), find(&doc, "two").0, "cursor stays at its character");
+    // Applying it again replaces the style instead of nesting it.
+    let tokens = doc.tokens().to_vec();
+    let (lo, hi) = (find(&doc, "Alpha").0, find(&doc, "Gamma").0);
+    doc.apply_style_to_range(pid, lo, hi);
+    assert_eq!(doc.tokens().to_vec(), tokens);
+    assert_eq!(styled(&reload(&doc)), want);
+
+    // An outline definition stays in front of the style; WP 8.1 loses text otherwise.
+    let mut doc = Document::new();
+    doc.insert_token(Token::AttrOn(wp_core::Attribute::Italic));
+    doc.insert_outline_item(1, false, "");
+    doc.insert_str("Gamma");
+    let pid = doc.ensure_builtin_heading_style(1);
+    doc.apply_style_to_range(pid, 0, 99);
+    assert_eq!(codes(&doc)[2..5], [(0xD3, 0x0E), (0xD8, 0x06), (0xDD, 0x04)]);
+}
+
+/// WP 8.1 itself stores the paragraph's Hard Return between the two style end codes.
+#[test]
+fn a_heading_replaces_a_style_as_wp_writes_it() {
+    let mut doc = Document::new();
+    doc.insert_bullet_item(1);
+    doc.insert_str("Alpha\nBeta");
+    let bullet = doc.wpd_prefix().unwrap().clone().ensure_bullet_style(1);
+    let hrt = doc.tokens().iter().position(Token::is_paragraph_end).unwrap();
+    doc.set_cursor(hrt);
+    doc.insert_token(Token::RawVariable(RawVariableFunction::style_para_end_on(bullet.pid, bullet.hash)));
+    doc.set_cursor(hrt + 2);
+    doc.insert_token(Token::RawVariable(RawVariableFunction::style_para_end_off()));
+    let wp_like = doc.clone();
+    let pid = doc.ensure_builtin_heading_style(1);
+
+    doc.set_cursor(find(&doc, "Beta").0);
+    let (a, b) = (find(&doc, "Alpha"), find(&doc, "Beta"));
+    doc.apply_style_to_range(pid, a.0, b.1);
+    assert_eq!(doc.cursor(), find(&doc, "Beta").0);
+    let want = [("Heading 1", "Alpha"), ("Heading 1", "Beta")];
+    assert_eq!(styled(&doc), want.map(|(s, t)| (s.to_string(), t.to_string())));
+    let ends = doc.tokens().iter().filter(|t| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 9)));
+    assert_eq!(ends.count(), 2);
+
+    // Such a file is written back unchanged, and Enter inside the item splits it once.
+    assert!(reload(&wp_like).to_wpd_bytes() == wp_like.to_wpd_bytes());
+    assert_eq!(reload(&wp_like).tokens().len(), wp_like.tokens().len());
+    let mut split = wp_like;
+    split.set_cursor(find(&split, "pha").0);
+    split.insert_str("\n");
+    assert_eq!(lines(&reload(&split)), ["•Al", "pha", "Beta"]);
+}
+
+/// Paragraph ends in text that WP keeps for its own undo do not split a paragraph.
+#[test]
+fn a_heading_leaves_wp_undo_text_alone() {
+    let undo = |sub: u8| Token::RawFixed { code: 0xF1, payload: vec![sub, 1, 0, 0xF1] };
+    let mut doc = Document::new();
+    doc.insert_str("Alpha");
+    let deleted: Vec<Token> = [undo(0)].into_iter().chain(chars("old\ntext")).chain([undo(1)]).collect();
+    doc.insert_tokens(&deleted);
+    doc.insert_str(" words\nplain");
+    let pid = doc.ensure_builtin_heading_style(1);
+    let at = find(&doc, "Alpha").0;
+    doc.apply_style_to_range(pid, at, at);
+    let t = doc.tokens().to_vec();
+    assert!(t.windows(deleted.len()).any(|w| w == deleted));
+    let pos = |g, s| t.iter().position(|t| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (g, s)));
+    let end = pos(0xDD, 9).unwrap();
+    assert!(pos(0xDD, 4).unwrap() < at + 1);
+    assert_eq!(t[end + 1], Token::HardReturn);
+    assert_eq!(doc.plain_text_range(end + 1, t.len()), "\nplain");
+}
+
+/// Pressing Enter inside a heading made WP 8.1 hang on the saved file.
+#[test]
+fn a_style_stretched_by_enter_is_saved_per_paragraph() {
+    let mut doc = Document::new();
+    doc.insert_str("One two\nplain");
+    let pid = doc.ensure_builtin_heading_style(1);
+    let (lo, hi) = find(&doc, "One two");
+    doc.apply_style_to_range(pid, lo, hi);
+    let split = |at: usize, text: &str| {
+        let mut d = doc.clone();
+        d.set_cursor(at);
+        d.insert_str(text);
+        styled(&reload(&d)).into_iter().map(|(s, t)| format!("{s}:{t}")).collect::<Vec<_>>()
+    };
+    let (_, one) = find(&doc, "One");
+    let (_, two) = find(&doc, "two");
+    assert_eq!(split(one, "\n\n"), ["Heading 1:One", ":", "Heading 1: two", ":plain"]);
+    assert_eq!(split(two, "\n"), ["Heading 1:One two", ":", ":plain"]);
+
+    let mut doc = Document::new();
+    let bullet = doc.ensure_wpd_prefix_mut().ensure_bullet_style(1);
+    doc.insert_str("One two");
+    doc.apply_style_to_range(bullet.pid, 0, 9);
+    doc.set_cursor(find(&doc, "One").1);
+    doc.insert_str("\n");
+    let rt = reload(&doc);
+    assert_eq!(lines(&rt), ["•One", " two"]);
+    assert_eq!(styled(&rt)[1].0, "");
+}
+
+/// The first heading of a new document was placed two tokens too early.
+#[test]
+fn a_heading_in_a_new_document_covers_its_own_line() {
+    let mut doc = Document::new();
+    let mut host = HeadlessMacroHost::new(&mut doc);
+    let src = "Application (A1; \"WordPerfect\"; Default; \"US\")\nType (\"Alpha\")\nHardReturn\nType (\"closing title\")\nHeading (Level: 1)\n";
+    execute_macro(src, &mut host, DEFAULT_MAX_MACRO_STEPS).unwrap();
+    let want = [("", "Alpha"), ("Heading 1", "closing title")];
+    assert_eq!(styled(host.document()), want.map(|(s, t)| (s.to_string(), t.to_string())));
+
+    let mut doc = Document::new();
+    doc.insert_str("one two three");
+    doc.insert_selected_bookmark("b", 4, 7);
+    let marks: Vec<usize> = doc.bookmarks().iter().map(|b| b.0).collect();
+    assert_eq!(doc.plain_text_range(marks[0], marks[1]), "two");
+}
+
+#[test]
+fn find_and_replace_skips_generated_numbers() {
+    let mut doc = Document::new();
+    for text in ["First item\n", "Second item, 1 page\n"] {
+        doc.insert_outline_item(1, false, "");
+        doc.insert_str(text);
+    }
+    doc.insert_str("see");
+    doc.insert_counter_op("Fig", 1, CounterAction::IncreaseAndDisplay);
+    doc.insert_str("below");
+    let opts = FindOptions::default();
+    for needle in ["seebelow", "1.", "e2b"] {
+        assert_eq!(doc.find_text(needle, 0, opts), None, "{needle}");
+    }
+    assert_eq!(doc.replace_all("1", "one", opts), 1);
+    assert_eq!(
+        lines(&reload(&doc)),
+        ["1.First item", "2.Second item, one page", "see2below"]
+    );
 }
