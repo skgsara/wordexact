@@ -488,7 +488,23 @@ fn run_json_stream<R: BufRead>(
     Ok(had_error)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
+    let handle = std::thread::Builder::new()
+        .name("wp-cli-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| run_main().map_err(|e| format!("{e:?}")))
+        .expect("failed to spawn wp-cli main thread");
+    match handle.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(msg)) => {
+            eprintln!("Error: {msg}");
+            std::process::exit(1);
+        }
+        Err(panic_payload) => std::panic::resume_unwind(panic_payload),
+    }
+}
+
+fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Subcommands::Info { wpd } => {
