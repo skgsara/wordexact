@@ -567,7 +567,11 @@ impl WpdPrefix {
             });
         }
 
-        let index_start = header.index_area_ptr as usize;
+        // WP 8.1's `cvt` writes 0 here: no extended header, index table straight after the header.
+        let index_start = match header.index_area_ptr {
+            0 => WPD_HEADER_LEN,
+            ptr => usize::from(ptr),
+        };
         if index_start < WPD_HEADER_LEN
             || index_start
                 .checked_add(WPD_INDEX_ENTRY_LEN)
@@ -795,8 +799,10 @@ impl WpdPrefix {
             .expect("WPD total file size overflow");
 
         let mut header = self.header;
-        header.index_area_ptr =
-            u16::try_from(index_area_ptr).expect("WPD index_area_ptr exceeds u16::MAX");
+        if header.index_area_ptr != 0 || !self.extended_header.is_empty() {
+            header.index_area_ptr =
+                u16::try_from(index_area_ptr).expect("WPD index_area_ptr exceeds u16::MAX");
+        }
         header.doc_area_ptr =
             u32::try_from(doc_area_ptr).expect("WPD doc_area_ptr exceeds u32::MAX");
         let total_file_size_u32 =
