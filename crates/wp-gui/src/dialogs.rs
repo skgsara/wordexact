@@ -4195,7 +4195,7 @@ pub struct FloatingCellDialogResult {
     pub num_format: wp_core::CellNumberFormat,
 }
 
-fn parse_rgb_hex(s: &str) -> Option<[u8; 3]> {
+pub(crate) fn parse_rgb_hex(s: &str) -> Option<[u8; 3]> {
     let t = s.trim().trim_start_matches('#');
     if t.len() != 6 {
         return None;
@@ -5023,8 +5023,7 @@ pub fn show_table_borders_shading_dialog() -> Option<TableBordersShadingDialogRe
     let mut win = Window::default().with_size(400, 290).with_label("Table Borders & Fill");
     win.make_modal(true);
 
-    let mut name_in = Input::new(135, 16, 240, 24, "Table Name:");
-    name_in.set_value("Table1");
+    let name_in = Input::new(135, 16, 240, 24, "Table Name:");
     let mut hdr_rows_in = IntInput::new(135, 50, 60, 24, "Header Rows:");
     hdr_rows_in.set_value("1");
 
@@ -5110,8 +5109,8 @@ pub fn show_table_formula_dialog() -> Option<TableFormulaDialogResult> {
     for (lbl, snip) in [
         ("SUM", "SUM(A1:A5)"),
         ("AVE", "AVE(A1:A5)"),
-        ("IF", "IF(A1>0, \"Yes\", \"No\")"),
-        ("PMT", "PMT(0.05/12, 12, -1000)"),
+        ("IF", "IF(A1>0, 1, 0)"),
+        ("PMT", "PMT(0.05/12, 1000, 12, 0)"),
     ] {
         let mut b = Button::new(bx, 52, 72, 24, lbl);
         let mut fi = form_in.clone();
@@ -5120,7 +5119,7 @@ pub fn show_table_formula_dialog() -> Option<TableFormulaDialogResult> {
     }
 
     let mut fmt_ch = Choice::new(90, 92, 160, 24, "Format:");
-    fmt_ch.add_choice("General|Fixed|Currency|Commas|Percent|Integer|Accounting");
+    fmt_ch.add_choice("General|Fixed|Currency|Commas|Percent|Integer|Accounting|Scientific");
     fmt_ch.set_value(2);
     let mut dec_in = IntInput::new(342, 92, 60, 24, "Decimals:");
     dec_in.set_value("2");
@@ -5157,7 +5156,7 @@ pub fn show_table_formula_dialog() -> Option<TableFormulaDialogResult> {
     out
 }
 
-/// Insert Inline Floating Cell dialog (`0xDB 0x85` / `0x86`).
+/// Insert Floating Cell dialog.
 pub fn show_floating_cell_dialog() -> Option<FloatingCellDialogResult> {
     let mut win = Window::default().with_size(400, 190).with_label("Insert Floating Cell");
     win.make_modal(true);
@@ -5165,10 +5164,10 @@ pub fn show_floating_cell_dialog() -> Option<FloatingCellDialogResult> {
     let mut name_in = Input::new(95, 18, 284, 24, "Name:");
     name_in.set_value("TotalCell");
     let mut form_in = Input::new(95, 52, 284, 24, "Formula:");
-    form_in.set_value("Table1.D5");
+    form_in.set_value("TABLE_A.D5");
 
     let mut fmt_ch = Choice::new(95, 86, 150, 24, "Format:");
-    fmt_ch.add_choice("General|Fixed|Currency|Commas|Percent|Integer|Accounting");
+    fmt_ch.add_choice("General|Fixed|Currency|Commas|Percent|Integer|Accounting|Scientific");
     fmt_ch.set_value(2);
     let mut dec_in = IntInput::new(320, 86, 59, 24, "Dec:");
     dec_in.set_value("2");

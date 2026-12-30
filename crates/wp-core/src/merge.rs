@@ -6,7 +6,7 @@
 use crate::chart::{VectorScene, VectorShape};
 use crate::codes::{
     AdvanceKind, BorderEdgeStyle, BoxAnchor, BoxHorizAlign, BoxVertAlign, BoxWrapType,
-    GraphicsBoxDef, GraphicsBoxKind, RawVariableFunction, TableProMeta, Token,
+    GraphicsBoxDef, GraphicsBoxKind, RawVariableFunction, Token,
 };
 use crate::document::Document;
 use crate::prefs::ConvertPrefs;
@@ -1125,16 +1125,14 @@ pub fn build_labels_document(
             }
             cells.push(toks);
         }
-        let meta = TableProMeta {
-            name: format!("Labels{}", page_idx + 1),
-            header_rows: 0,
-            default_border: BorderEdgeStyle::none(),
-            ..TableProMeta::default()
-        };
-        doc.insert_token(Token::RawVariable(RawVariableFunction::table_pro_meta_code(
-            &meta,
-        )));
         doc.insert_table(spec.cols, rows_needed, Some(&widths), &cells, None);
+        // Labels have no lines.
+        doc.move_cursor_left();
+        doc.set_table_format(&crate::native_table::TableFormat {
+            default_line: Some(BorderEdgeStyle::none()),
+            ..crate::native_table::TableFormat::default()
+        });
+        doc.move_cursor_doc_end();
     }
 
     doc.move_cursor_doc_start();
@@ -1517,7 +1515,7 @@ fn eval_sort_select(expr: &str, fields: &[String], keys: &[SortKey], opts: &Sort
 
 // ---- Helpers ----
 
-fn char_to_token(ch: char) -> Token {
+pub(crate) fn char_to_token(ch: char) -> Token {
     match ch {
         '\n' => Token::HardReturn,
         '\t' => Token::Tab,

@@ -2438,10 +2438,8 @@ impl PageRenderer {
                         Some(("Subdoc".to_string(), false, true))
                     } else if v.subdoc_expanded_end().is_some() {
                         Some(("Subdoc".to_string(), true, false))
-                    } else if let Some(fc) = v.floating_cell_begin() {
-                        Some((format!("Flt Cell:{}", fc.name), false, true))
-                    } else if v.is_floating_cell_end() {
-                        Some(("Flt Cell".to_string(), true, false))
+                    } else if v.group == 0xD4 && matches!(v.subgroup, 0x44 | 0x45) {
+                        Some(("Flt Cell".to_string(), v.subgroup == 0x45, v.subgroup == 0x44))
                     } else if let Some(pid) = v.bookmark_pid() {
                         doc.wpd_prefix()
                             .and_then(|p| p.bookmark_by_pid(pid))

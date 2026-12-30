@@ -6,6 +6,7 @@
 pub mod header;
 pub(crate) mod complete;
 mod legacy;
+mod legacy_tables;
 pub mod prefix;
 pub mod stream;
 

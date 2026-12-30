@@ -1316,19 +1316,7 @@ impl WpdPrefix {
 
     /// Append the default WP 8.1 single-line grid border packet (`0x42`) from live T1 probe.
     pub fn add_default_table_border_packet(&mut self) -> u16 {
-        if let Some(existing) = self
-            .packets
-            .iter()
-            .find(|p| p.packet_type == PACKET_BORDER_STYLE)
-        {
-            return existing.id;
-        }
-        let border_bytes = vec![
-            0x00, 0x00, 0x19, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x11, 0x00, 0x00, 0x10,
-            0x00, 0x01, 0x0B, 0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00,
-            0x00,
-        ];
-        self.append_packet(0x09, PACKET_BORDER_STYLE, 2, border_bytes)
+        self.add_line_style_packet(crate::codes::BorderEdgeStyle::default())
     }
 
     /// Append a Graphics Data (`0x6F`) packet (WPG/BMP/PNG/JPEG/TIFF/EPS or equation UTF-8 bytes),
@@ -1779,7 +1767,7 @@ impl WpdPrefix {
     }
 
     /// Return the PID of the packet holding exactly `data`, appending it if absent.
-    fn ensure_packet(&mut self, flags: u8, packet_type: u8, data: Vec<u8>) -> u16 {
+    pub(crate) fn ensure_packet(&mut self, flags: u8, packet_type: u8, data: Vec<u8>) -> u16 {
         match self
             .packets
             .iter()
@@ -1976,7 +1964,7 @@ impl WpdPrefix {
                         .is_some_and(|n| n.eq_ignore_ascii_case(&name))
                 })
             }
-            PACKET_BORDER_STYLE => candidates.find(|p| p.data == pkt.data),
+            PACKET_BORDER_STYLE | PACKET_FILL_STYLE => candidates.find(|p| p.data == pkt.data),
             PACKET_STYLE_DATA => {
                 let def = pkt.parse_style_data()?;
                 candidates.find(|p| {

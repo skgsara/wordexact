@@ -330,7 +330,7 @@ mod tests {
                 ..RenderConfig::default()
             },
         );
-        // Check black vertical table borders at x = 100, 317, 533, 750 px (1200, 3800, 6400, 9000 WPU).
+        // Black vertical table borders; the outer right one lies inside the last cell, as in WP.
         let top_y = view
             .layout
             .table_rules
@@ -339,7 +339,7 @@ mod tests {
             .min()
             .unwrap();
         let top_py = wp_core::Wpu(top_y).to_pixels(100) as u32;
-        for wpu_x in [1200, 3800, 6400, 9000] {
+        for wpu_x in [1200, 3800, 6400, 9000 - 16] {
             let px_x = wp_core::Wpu(wpu_x).to_pixels(100) as u32;
             assert_eq!(
                 view.buffer.get_pixel(px_x, top_py + 10),
@@ -351,7 +351,7 @@ mod tests {
         // Horizontal top border spans continuously across table width (including corners).
         assert_eq!(view.buffer.get_pixel(100, top_py), [0, 0, 0, 255]);
         assert_eq!(view.buffer.get_pixel(400, top_py), [0, 0, 0, 255]);
-        assert_eq!(view.buffer.get_pixel(750, top_py), [0, 0, 0, 255]);
+        assert_eq!(view.buffer.get_pixel(749, top_py), [0, 0, 0, 255]);
 
         // Reveal Codes must NOT emit hitboxes for internal 0xD4 0x2C/2B or 0xDD off/sub tokens.
         for hb in &view.reveal_hits {

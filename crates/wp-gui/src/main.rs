@@ -12,6 +12,7 @@ mod icons;
 mod mdi;
 mod ruler;
 mod state;
+mod table_dialogs;
 
 use canvas::{DocumentCanvas, UiAction, CANVAS_BEZEL_PX};
 use fltk::app;
@@ -2104,6 +2105,13 @@ fn main() {
                     st_rc.borrow_mut().table_toggle_header_row();
                     need_full_redraw = true;
                 }
+                UiAction::ShowTableFormatDialog => {
+                    let current = st_rc.borrow_mut().table_formats();
+                    if let Some(new) = current.as_ref().and_then(table_dialogs::show_table_format_dialog) {
+                        st_rc.borrow_mut().table_set_formats(&new);
+                    }
+                    need_full_redraw = true;
+                }
                 UiAction::ShowTableBordersShadingDialog => {
                     if let Some(res) = dialogs::show_table_borders_shading_dialog() {
                         st_rc
@@ -3764,6 +3772,13 @@ fn main() {
         Shortcut::None,
         MenuFlag::MenuDivider,
         UiAction::TableToggleHeaderRow,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Ta&ble/F&ormat...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowTableFormatDialog,
     );
     add_item(
         &mut menu,

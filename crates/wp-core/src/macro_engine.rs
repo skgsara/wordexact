@@ -11,7 +11,7 @@ use crate::codes::{
     Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefToa, DefToc,
     GraphicsBoxDef, HeaderFooterKind, HeaderFooterOccurrence, HyperlinkDef, NoteKind,
     PageNumberMethod, PageNumberPosition, RawVariableFunction, TabAlign, TabSetDef, TabStop,
-    TableCellStyle, TocPageFormat, Token, WatermarkKind,
+    TocPageFormat, Token, WatermarkKind,
 };
 use crate::compare::{compare_documents, remove_compare_markings, CompareOptions, RemoveMarkingsMode};
 use crate::convert::{detect_format, export_document, import_document, DocumentFormat};
@@ -2233,6 +2233,9 @@ impl Interpreter {
     ) -> Result<(), MacroError> {
         let lower = name.to_ascii_lowercase();
         let args = self.eval_args(raw_args, host)?;
+        if crate::macro_tables::run(&lower, &args, host.document_mut(), Self::parse_attr_enum) {
+            return Ok(());
+        }
 
         match lower.as_str() {
             "application" | "comment" | "macrocommandinserter" | "local" | "global" => {}
@@ -3533,14 +3536,9 @@ impl Interpreter {
                 let fmt = Self::arg(&args, &["format"], 0)
                     .map(|v| parse_cell_format(&v.as_string()))
                     .unwrap_or(CellNumberFormat::General);
-                host.document_mut().set_table_cell_style(
-                    None,
-                    None,
-                    TableCellStyle {
-                        num_format: fmt,
-                        ..TableCellStyle::default()
-                    },
-                );
+                let mut style = host.document().table_cell_style(None, None).unwrap_or_default();
+                style.num_format = fmt;
+                host.document_mut().set_table_cell_style(None, None, style);
             }
             "tablerecalculate" | "tablecalculateall" => {
                 let _ = host.document_mut().recalculate_tables();
@@ -3548,10 +3546,10 @@ impl Interpreter {
             "floatingcellcreate" => {
                 let fc_name = Self::arg(&args, &["name"], 0)
                     .map(MacroValue::as_string)
-                    .unwrap_or_else(|| "Total".to_string());
+                    .unwrap_or_default();
                 let formula = Self::arg(&args, &["formula"], 1)
                     .map(MacroValue::as_string)
-                    .unwrap_or_else(|| "0".to_string());
+                    .unwrap_or_default();
                 let num_format = Self::arg(&args, &["format"], 2)
                     .map(|v| parse_cell_format(&v.as_string()))
                     .unwrap_or(CellNumberFormat::General);
@@ -4021,9 +4019,8 @@ fn parse_cell_format(s: &str) -> CellNumberFormat {
         "percent2" => CellNumberFormat::Percent(2),
         "fixed" | "fixed2" => CellNumberFormat::Fixed(2),
         "commas" | "commas2" => CellNumberFormat::Commas(2),
-        "integer" | "int" => CellNumberFormat::Integer,
-        "accounting" => CellNumberFormat::Accounting(2),
-        _ => CellNumberFormat::General,
+        "int" => CellNumberFormat::Integer,
+        other => crate::macro_tables::number_format(other).unwrap_or_default(),
     }
 }
 

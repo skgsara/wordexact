@@ -1370,6 +1370,40 @@ impl AppState {
         );
     }
 
+    /// Formats at the cursor for the Table Format dialog.
+    pub fn table_formats(&mut self) -> Option<crate::table_dialogs::TableFormats> {
+        let doc = self.document();
+        let formats = doc.table_cell_style(None, None).map(|cell| crate::table_dialogs::TableFormats {
+            cell,
+            column: doc.table_column_format(None).unwrap_or_default(),
+            row: doc.table_row_format(None).unwrap_or_default(),
+            table: wp_core::TableFormat::default(),
+        });
+        if formats.is_none() {
+            self.set_status_message("Cursor is not inside a table");
+        }
+        formats
+    }
+
+    pub fn table_set_formats(&mut self, new: &crate::table_dialogs::TableFormats) {
+        let Some(old) = self.table_formats() else { return };
+        self.apply_m1_edit("Changed table format", |doc, sel| {
+            *sel = None;
+            if new.table != old.table {
+                doc.set_table_format(&new.table);
+            }
+            if new.column != old.column {
+                doc.set_table_column_format(None, &new.column);
+            }
+            if new.row != old.row {
+                doc.set_table_row_format(None, &new.row);
+            }
+            if new.cell != old.cell {
+                doc.set_table_cell_style(None, None, new.cell.clone());
+            }
+        });
+    }
+
     pub fn table_set_borders_shading(
         &mut self,
         meta: wp_core::TableProMeta,
@@ -1382,8 +1416,10 @@ impl AppState {
         self.apply_m1_edit("Updated table borders & shading", |doc, sel| {
             *sel = None;
             doc.set_table_pro_meta(meta);
-            if let Some(cs) = cell_style {
-                doc.set_table_cell_style(None, None, cs);
+            if let (Some(new), Some(mut style)) = (cell_style, doc.table_cell_style(None, None)) {
+                (style.fill_rgb, style.shading_pct) = (new.fill_rgb, new.shading_pct);
+                style.vert_align = new.vert_align;
+                doc.set_table_cell_style(None, None, style);
             }
         });
     }
