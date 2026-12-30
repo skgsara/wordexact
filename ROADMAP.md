@@ -39,4 +39,4 @@
 - [x] Multi-page pagination, headers/footers, and page numbering.
 - [x] Tables, columns, and styles.
 - [x] PostScript / PDF export engine matching WP 8.1's exact page layout.
-- [ ] Macro engine & remaining preference dialogs.
+- [x] Macro engine & remaining preference dialogs.

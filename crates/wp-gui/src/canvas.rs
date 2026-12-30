@@ -8,7 +8,7 @@ use fltk::prelude::*;
 use fltk::widget::Widget;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use wp_core::Attribute;
+use wp_core::{Attribute, CaseMode, Justification, KeyboardProfile};
 use wp_render::CanvasHit;
 
 /// Motif sunken bevel width around the RGBA pixel canvas (used identically in draw and hit-test).
@@ -24,6 +24,8 @@ pub enum UiAction {
     ShowPrintExportDialog,
     ExportPostScript,
     ExportPdf,
+    ShowDocumentSummaryDialog,
+    ShowPreferencesDialog,
     ExitApp,
 
     Undo,
@@ -34,6 +36,9 @@ pub enum UiAction {
     PasteText(String),
     SelectAll,
     ClearSelection,
+    ShowFindReplaceDialog,
+    ShowGoToDialog,
+    ConvertCase(CaseMode),
 
     ToggleRevealCodes,
     ToggleMarginGuides,
@@ -66,12 +71,18 @@ pub enum UiAction {
     ShowFontDialog,
     ShowMarginsDialog,
     ShowPageSizeDialog,
+    ShowLineSpacingDialog,
+    InsertJustification(Justification),
     ShowHeaderFooterDialog,
     ShowPageNumberingDialog,
     ShowSuppressDialog,
     ShowCreateTableDialog,
     ShowColumnsDialog,
     ShowStylesDialog,
+    ShowMacroPlayDialog,
+    ShowMacroRecordDialog,
+    ToggleMacroPause,
+    ShowMacroEditorDialog,
     ShowWordCount,
     ShowDocumentInfo,
     ShowShortcutsDialog,
@@ -294,9 +305,16 @@ impl DocumentCanvas {
                         true
                     }
                     Event::KeyDown => {
-                        if let Some(action) =
-                            translate_keydown(app::event_key(), app::event_state(), &app::event_text())
-                        {
+                        let profile = ev_state
+                            .try_borrow()
+                            .map(|st| st.preferences().keyboard.profile)
+                            .unwrap_or_default();
+                        if let Some(action) = translate_keydown(
+                            app::event_key(),
+                            app::event_state(),
+                            &app::event_text(),
+                            profile,
+                        ) {
                             dispatch(action);
                             return true;
                         }
@@ -311,7 +329,12 @@ impl DocumentCanvas {
     }
 }
 
-fn translate_keydown(key: Key, mods: Shortcut, text: &str) -> Option<UiAction> {
+fn translate_keydown(
+    key: Key,
+    mods: Shortcut,
+    text: &str,
+    profile: KeyboardProfile,
+) -> Option<UiAction> {
     let shift = mods.contains(Shortcut::Shift);
     let alt = mods.contains(Shortcut::Alt);
     let ctrl = mods.contains(Shortcut::Ctrl);
@@ -322,14 +345,32 @@ fn translate_keydown(key: Key, mods: Shortcut, text: &str) -> Option<UiAction> {
         ctrl
     };
 
-    // Reveal Codes toggle (WP 8.1 classic Alt+F3).
-    if key == Key::F3 && alt {
+    // Reveal Codes toggle (WP 8.1 Alt+F3 or Shift+Ctrl+F3).
+    if key == Key::F3 && (alt || (accel && shift)) {
         return Some(UiAction::ToggleRevealCodes);
+    }
+
+    // Macro Play (Alt+F10 or Shift+Ctrl+F10).
+    if key == Key::F10 && (alt || (accel && shift)) {
+        return Some(UiAction::ShowMacroPlayDialog);
+    }
+
+    // Macro Record (Ctrl+F10).
+    if key == Key::F10 && accel && !alt && !shift {
+        return Some(UiAction::ShowMacroRecordDialog);
+    }
+
+    // Find & Replace (Ctrl+F2; WP60DOS also supports F2).
+    if key == Key::F2 && accel && !alt {
+        return Some(UiAction::ShowFindReplaceDialog);
     }
 
     // Classic WordPerfect 8.1 function keys.
     if !accel && !alt && !meta {
         match key {
+            Key::F2 if profile == KeyboardProfile::Wp60Dos => {
+                return Some(UiAction::ShowFindReplaceDialog);
+            }
             Key::F6 => return Some(UiAction::ToggleAttr(Attribute::Bold)),
             Key::F7 => return Some(UiAction::ToggleAttr(Attribute::Italic)),
             Key::F8 => return Some(UiAction::ToggleAttr(Attribute::Underline)),
@@ -373,6 +414,8 @@ fn translate_keydown(key: Key, mods: Shortcut, text: &str) -> Option<UiAction> {
                 'c' => Some(UiAction::Copy),
                 'v' => Some(UiAction::RequestPaste),
                 'a' => Some(UiAction::SelectAll),
+                'f' => Some(UiAction::ShowFindReplaceDialog),
+                'g' => Some(UiAction::ShowGoToDialog),
                 'b' => Some(UiAction::ToggleAttr(Attribute::Bold)),
                 'i' => Some(UiAction::ToggleAttr(Attribute::Italic)),
                 'u' => Some(UiAction::ToggleAttr(Attribute::Underline)),

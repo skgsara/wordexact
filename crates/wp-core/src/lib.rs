@@ -10,6 +10,8 @@ pub mod document;
 pub mod export;
 pub mod hash;
 pub mod layout;
+pub mod macro_engine;
+pub mod prefs;
 pub mod units;
 pub mod wpd;
 
@@ -25,7 +27,7 @@ pub use codes::{
     SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER, SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B,
     WP_INTL_SHORTHANDS,
 };
-pub use document::{Document, PageGeometry};
+pub use document::{CaseMode, Document, FindOptions, PageGeometry};
 pub use export::{
     base14_font_name, char_to_winansi, export_pdf, export_pdf_document, export_pdf_with_options,
     export_postscript, export_postscript_document, export_postscript_with_options, fmt_centipt,
@@ -40,19 +42,30 @@ pub use layout::{
     SelectionRectWpu, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
     DEFAULT_HEADER_FOOTER_DISTANCE_WPU, DEFAULT_TAB_INTERVAL_WPU,
 };
+pub use macro_engine::{
+    decode_wcm_source, encode_wcm_bytes, execute_macro, parse_macro, HeadlessMacroHost, MacroError,
+    MacroHost, MacroProgram, MacroRecorder, MacroRunResult, MacroValue, RecordedAction,
+    DEFAULT_MAX_MACRO_STEPS, MAX_MACRO_CALL_DEPTH,
+};
+pub use prefs::{
+    AppBarPrefs, ColorScheme, ColorsPrefs, ConvertPrefs, DefaultViewPref, DefaultZoomPref,
+    DisplayPrefs, EnvironmentPrefs, FilesPrefs, FontPrefs, KeyboardPrefs, KeyboardProfile,
+    MeasureUnit, Preferences, PrefsError, PrintPrefs, RedlineMethod, SaveWorkspacePref,
+    SizeAttributeRatios, SummaryPrefs,
+};
 pub use units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU, WPU_PER_INCH,
 };
 pub use wpd::{
     compute_style_hash, decode_document_area, encode_document_area, fixed_function_len,
     parse_header, parse_wpd, system_style_id_for_name, system_style_name, write_header, write_wpd,
-    PrefixPacket, StyleDefinition, StyleKind, WpdError, WpdFile, WpdHeader, WpdPrefix,
-    OLE_COMPOUND_MAGIC, PACKET_BORDER_STYLE, PACKET_DESIRED_FONT, PACKET_DOCUMENT_DATES,
-    PACKET_DOCUMENT_SETTINGS, PACKET_EXTENDED_DOC_SUMMARY, PACKET_FILL_STYLE,
-    PACKET_FORMATTER_UNDO_STATE, PACKET_INITIAL_FONT, PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT,
-    PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION, PACKET_STYLE_DATA, PACKET_SUBDOCUMENT,
-    WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET, WPD_HEADER_LEN, WPD_INDEX_ENTRY_LEN,
-    WPD_MAGIC,
+    DocumentSummary, PrefixPacket, StyleDefinition, StyleKind, SummaryDate, WpdError, WpdFile,
+    WpdHeader, WpdPrefix, OLE_COMPOUND_MAGIC, PACKET_BORDER_STYLE, PACKET_DESIRED_FONT,
+    PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS, PACKET_EXTENDED_DOC_SUMMARY,
+    PACKET_FILL_STYLE, PACKET_FORMATTER_UNDO_STATE, PACKET_INITIAL_FONT, PACKET_PAGE_COUNT,
+    PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION, PACKET_STYLE_DATA,
+    PACKET_SUBDOCUMENT, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET, WPD_HEADER_LEN,
+    WPD_INDEX_ENTRY_LEN, WPD_MAGIC,
 };
 
 #[cfg(test)]
@@ -1270,5 +1283,152 @@ EndFontMetrics
         let emph_line = &edl.pages[0].lines[1];
         assert!(emph_line.glyphs[0].underline);
         assert!(!emph_line.glyphs[0].style.bold);
+    }
+
+    #[test]
+    fn phase5_m4_document_summary_and_strip_macro_packets() {
+        let mut doc = Document::new();
+        doc.insert_str("Summary test body");
+        let sum = DocumentSummary {
+            descriptive_name: "Quarterly Plan".to_string(),
+            descriptive_type: "Report".to_string(),
+            creation_date: Some(SummaryDate {
+                year: 2026,
+                month: 12,
+                day: 29,
+                hour: 14,
+                minute: 30,
+                second: 5,
+            }),
+            revision_date: None,
+            author: "Jane Doe".to_string(),
+            typist: "JD".to_string(),
+            subject: "RE: Q4".to_string(),
+            account: "ACC-42".to_string(),
+            keywords: "rust, wp81".to_string(),
+            abstract_text: "Clean-room summary packet test.".to_string(),
+        };
+        let pid = doc.set_document_summary(&sum);
+        assert!(pid >= 1);
+
+        // Verify 0x0011 occupies WP 8.1's fixed 520-byte slot (8B header + 512B UTF-16LE).
+        let raw_pkt = doc.wpd_prefix().unwrap().packet_by_id(pid).unwrap();
+        assert_eq!(raw_pkt.packet_type, PACKET_EXTENDED_DOC_SUMMARY);
+        assert_eq!(u16::from_le_bytes([raw_pkt.data[0], raw_pkt.data[1]]), 520);
+        assert_eq!(u16::from_le_bytes([raw_pkt.data[2], raw_pkt.data[3]]), 0x0011);
+
+        let bytes = doc.to_wpd_bytes();
+        let reloaded = Document::from_wpd_bytes(&bytes).expect("reload with 0x12");
+        assert_eq!(reloaded.document_summary(), Some(sum.clone()));
+
+        // Updating overwrites the same 0x12 PID instead of duplicating.
+        let mut updated = sum;
+        updated.author = "John Smith".to_string();
+        let mut doc2 = reloaded;
+        assert_eq!(doc2.set_document_summary(&updated), pid);
+        assert_eq!(doc2.document_summary(), Some(updated));
+
+        // strip_compiled_macro_packets clears 0x0A, 0x13, 0x15 while preserving other packets.
+        let prefix = doc2.ensure_wpd_prefix_mut();
+        let p0a = prefix.append_packet(0x00, 0x0A, 1, vec![0x55, 0x58, 0x01, 0x01]);
+        let p13 = prefix.append_packet(0x00, 0x13, 1, vec![b'T', 0, b'S', 0]);
+        let p15 = prefix.append_packet(0x00, 0x15, 1, vec![0x01, 0x02]);
+        prefix.strip_compiled_macro_packets();
+        for id in [p0a, p13, p15] {
+            let p = prefix.packet_by_id(id).unwrap();
+            assert_eq!(p.packet_type, 0x00);
+            assert!(p.data.is_empty());
+        }
+        assert!(prefix.document_summary().is_some());
+    }
+
+    #[test]
+    fn phase5_m4_find_replace_case_and_size_ratios() {
+        let mut doc = Document::new();
+        doc.insert_str("Hello ");
+        doc.toggle_attribute(Attribute::Bold);
+        doc.insert_str("World");
+        doc.toggle_attribute(Attribute::Bold);
+        doc.insert_str(" worldly world");
+
+        // Case-insensitive find crosses paired [Bold On]/[Bold Off] cleanly.
+        let opts_ci = FindOptions::default();
+        assert_eq!(doc.find_text("hello world", doc.min_cursor(), opts_ci), Some((0, 12)));
+
+        // Whole-word skips "worldly" and finds trailing "world".
+        let opts_ww = FindOptions {
+            whole_word: true,
+            ..FindOptions::default()
+        };
+        let m1 = doc.find_text("world", doc.min_cursor(), opts_ww).unwrap();
+        assert_eq!(doc.plain_text_range(m1.0, m1.1), "World");
+        let m2 = doc.find_text("world", m1.1, opts_ww).unwrap();
+        assert_eq!(doc.plain_text_range(m2.0, m2.1), "world");
+        assert!(m2.0 > m1.1);
+
+        // Backward + wrap search.
+        let back = doc
+            .find_text(
+                "world",
+                m2.0,
+                FindOptions {
+                    backward: true,
+                    whole_word: true,
+                    ..FindOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(back, m1);
+        let wrapped = doc
+            .find_text(
+                "world",
+                doc.min_cursor(),
+                FindOptions {
+                    backward: true,
+                    whole_word: true,
+                    wrap: true,
+                    ..FindOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(wrapped, m2);
+
+        // Replace range keeps surrounding Bold attributes balanced.
+        doc.replace_range_with_text(m1.0, m1.1, "Earth");
+        assert!(doc.reveal_codes_string().contains("[Bold On]Earth[Bold Off]"));
+        assert_eq!(
+            doc.replace_all(
+                "world",
+                "globe",
+                FindOptions {
+                    whole_word: true,
+                    ..FindOptions::default()
+                },
+            ),
+            1
+        );
+        assert_eq!(doc.plain_text(), "Hello Earth worldly globe");
+
+        // Case conversion modes.
+        let len = doc.tokens().len();
+        assert!(doc.convert_case_range(0, len, CaseMode::Upper));
+        assert_eq!(doc.plain_text(), "HELLO EARTH WORLDLY GLOBE");
+        assert!(doc.convert_case_range(0, len, CaseMode::Lower));
+        assert_eq!(doc.plain_text(), "hello earth worldly globe");
+        assert!(doc.convert_case_range(0, len, CaseMode::InitialCap));
+        assert_eq!(doc.plain_text(), "Hello Earth Worldly Globe");
+
+        // Configurable SizeAttributeRatios scale glyph size & line height.
+        let mut sdoc = Document::new();
+        sdoc.toggle_attribute(Attribute::Large);
+        sdoc.insert_str("Scaled");
+        sdoc.toggle_attribute(Attribute::Large);
+        let def_layout = layout_document(&sdoc, &FallbackMetrics, &LayoutOptions::default());
+        let mut custom_opts = LayoutOptions::default();
+        custom_opts.size_ratios.large_pct = 150;
+        let big_layout = layout_document(&sdoc, &FallbackMetrics, &custom_opts);
+        assert_eq!(def_layout.lines[0].glyphs[0].style.size_50pt, 720);
+        assert_eq!(big_layout.lines[0].glyphs[0].style.size_50pt, 900);
+        assert!(big_layout.lines[0].line_height_wpu > def_layout.lines[0].line_height_wpu);
     }
 }

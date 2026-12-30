@@ -5,10 +5,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use wp_core::layout::FontStyle;
 use wp_core::{
-    export_pdf_with_options, export_postscript_with_options, sha256_hex, Attribute, ColumnType,
-    Document, ExportMetadata, ExportOptions, FontEmbedMode, HeaderFooterKind,
-    HeaderFooterOccurrence, InlineNumberKind, Justification, PageNumberMethod, PageNumberPosition,
-    PageSubset, RawVariableFunction, StyleKind, TableCellSpan, Token, Wpu,
+    decode_wcm_source, encode_wcm_bytes, execute_macro, export_pdf_with_options,
+    export_postscript_with_options, sha256_hex, Attribute, CaseMode, ColumnType, Document,
+    DocumentSummary, ExportMetadata, ExportOptions, FindOptions, FontEmbedMode, HeaderFooterKind,
+    HeaderFooterOccurrence, InlineNumberKind, Justification, LayoutOptions, MacroHost,
+    MacroRecorder, PageNumberMethod, PageNumberPosition, PageSubset, Preferences,
+    RawVariableFunction, RecordedAction, StyleKind, SummaryDate, TableCellSpan, Token, Wpu,
+    DEFAULT_MAX_MACRO_STEPS,
 };
 use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
 
@@ -280,9 +283,122 @@ pub enum Command {
         #[serde(default)]
         author: Option<String>,
     },
+    RecordMacroStart,
+    RecordMacroPause,
+    RecordMacroStop {
+        #[serde(default)]
+        out_wcm: Option<PathBuf>,
+    },
+    PlayMacro {
+        #[serde(default)]
+        path: Option<PathBuf>,
+        #[serde(default)]
+        source: Option<String>,
+    },
+    FindReplace {
+        find: String,
+        #[serde(default)]
+        replace: Option<String>,
+        #[serde(default)]
+        replace_all: bool,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default)]
+        whole_word: bool,
+        #[serde(default)]
+        backward: bool,
+        #[serde(default)]
+        wrap: bool,
+    },
+    ConvertCase {
+        mode: String,
+        #[serde(default)]
+        start: Option<usize>,
+        #[serde(default)]
+        end: Option<usize>,
+    },
+    SetDocumentSummary {
+        #[serde(default)]
+        descriptive_name: Option<String>,
+        #[serde(default)]
+        descriptive_type: Option<String>,
+        #[serde(default)]
+        creation_date: Option<SummaryDate>,
+        #[serde(default)]
+        revision_date: Option<SummaryDate>,
+        #[serde(default)]
+        author: Option<String>,
+        #[serde(default)]
+        typist: Option<String>,
+        #[serde(default)]
+        subject: Option<String>,
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default)]
+        keywords: Option<String>,
+        #[serde(default)]
+        abstract_text: Option<String>,
+    },
+    GetDocumentSummary,
+    SetPreferences {
+        prefs: Preferences,
+    },
+    GetPreferences,
+    SavePreferences {
+        path: PathBuf,
+    },
+    LoadPreferences {
+        path: PathBuf,
+    },
     DumpRevealCodes,
     DumpLayout,
     GetState,
+}
+
+struct SessionMacroHost<'a> {
+    doc: &'a mut Document,
+    selection_anchor: &'a mut Option<usize>,
+    show_reveal_codes: &'a mut bool,
+    prefs: &'a Preferences,
+    doc_path: Option<&'a str>,
+    clipboard: &'a mut String,
+    messages: &'a mut Vec<String>,
+}
+
+impl MacroHost for SessionMacroHost<'_> {
+    fn document(&self) -> &Document {
+        self.doc
+    }
+    fn document_mut(&mut self) -> &mut Document {
+        self.doc
+    }
+    fn selection_anchor(&self) -> Option<usize> {
+        *self.selection_anchor
+    }
+    fn set_selection_anchor(&mut self, anchor: Option<usize>) {
+        *self.selection_anchor = anchor;
+    }
+    fn show_reveal_codes(&self) -> bool {
+        *self.show_reveal_codes
+    }
+    fn set_show_reveal_codes(&mut self, show: bool) {
+        *self.show_reveal_codes = show;
+    }
+    fn preferences(&self) -> &Preferences {
+        self.prefs
+    }
+    fn doc_path(&self) -> Option<&str> {
+        self.doc_path
+    }
+    fn clipboard_get(&self) -> String {
+        self.clipboard.clone()
+    }
+    fn clipboard_set(&mut self, text: &str) {
+        *self.clipboard = text.to_string();
+    }
+    fn log_message(&mut self, msg: &str) {
+        self.messages.push(msg.to_string());
+    }
 }
 
 /// Stateful headless editing/rendering/export session driven by `Command`s.
@@ -292,6 +408,11 @@ pub struct JsonSession {
     pub preferred_x_wpu: Option<i32>,
     pub config: RenderConfig,
     pub renderer: PageRenderer,
+    pub preferences: Preferences,
+    pub macro_recorder: MacroRecorder,
+    pub clipboard: String,
+    pub macro_messages: Vec<String>,
+    pub doc_path: Option<String>,
 }
 
 impl JsonSession {
@@ -302,6 +423,11 @@ impl JsonSession {
             preferred_x_wpu: None,
             config,
             renderer,
+            preferences: Preferences::default(),
+            macro_recorder: MacroRecorder::new(),
+            clipboard: String::new(),
+            macro_messages: Vec::new(),
+            doc_path: None,
         }
     }
 
@@ -525,6 +651,22 @@ impl JsonSession {
             }
         } else {
             self.selection_anchor = None;
+            let cmd = match direction {
+                "left" => Some("PosCharPrevious"),
+                "right" => Some("PosCharNext"),
+                "up" => Some("PosLineUp"),
+                "down" => Some("PosLineDown"),
+                "home" => Some("PosLineBeg"),
+                "end" => Some("PosLineEnd"),
+                "doc_start" => Some("PosDocTop"),
+                "doc_end" => Some("PosDocBottom"),
+                "word_left" => Some("PosWordPrevious"),
+                "word_right" => Some("PosWordNext"),
+                _ => None,
+            };
+            if let Some(c) = cmd {
+                self.macro_recorder.record(RecordedAction::CursorMove(c));
+            }
         }
         Ok(moved)
     }
@@ -535,6 +677,7 @@ impl JsonSession {
             "return" | "enter" => {
                 self.delete_active_selection();
                 self.doc.insert_token(Token::HardReturn);
+                self.macro_recorder.record(RecordedAction::HardReturn);
                 self.preferred_x_wpu = None;
                 return Ok(self.state_json());
             }
@@ -562,6 +705,7 @@ impl JsonSession {
                 } else {
                     self.doc.insert_token(Token::Tab);
                 }
+                self.macro_recorder.record(RecordedAction::Tab);
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 return Ok(self.state_json());
@@ -670,9 +814,14 @@ impl JsonSession {
     }
 
     pub fn layout_json(&self) -> serde_json::Value {
-        let doc_layout = self
-            .renderer
-            .layout_document(&self.doc, self.config.enable_kerning);
+        let doc_layout = self.renderer.layout_document_with_options(
+            &self.doc,
+            &LayoutOptions {
+                enable_kerning: self.config.enable_kerning,
+                size_ratios: self.config.size_ratios,
+                ..LayoutOptions::default()
+            },
+        );
         let page = doc_layout.first_page();
         let init_style = FontStyle {
             family: page.initial_font_family.clone(),
@@ -748,9 +897,14 @@ impl JsonSession {
 
     pub fn state_json(&self) -> serde_json::Value {
         let sel = self.normalized_selection().map(|(lo, hi)| [lo, hi]);
-        let dl = self
-            .renderer
-            .layout_document(&self.doc, self.config.enable_kerning);
+        let dl = self.renderer.layout_document_with_options(
+            &self.doc,
+            &LayoutOptions {
+                enable_kerning: self.config.enable_kerning,
+                size_ratios: self.config.size_ratios,
+                ..LayoutOptions::default()
+            },
+        );
         let current_page = dl.cursor.map(|c| c.displayed_page_number).unwrap_or(1);
         let styles: Vec<serde_json::Value> = self
             .doc
@@ -780,6 +934,8 @@ impl JsonSession {
             "active_attributes": self.doc.active_attributes(),
             "show_reveal_codes": self.config.show_reveal_codes,
             "styles": styles,
+            "macro_recording": self.macro_recorder.is_recording(),
+            "macro_paused": self.macro_recorder.is_paused(),
         })
     }
 
@@ -870,6 +1026,7 @@ impl JsonSession {
             Command::OpenWpd { path } => {
                 let bytes = fs::read(&path)?;
                 self.doc = Document::from_wpd_bytes(&bytes)?;
+                self.doc_path = Some(path.to_string_lossy().into_owned());
                 self.selection_anchor = None;
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -886,6 +1043,7 @@ impl JsonSession {
                 let bytes = self.doc.to_wpd_bytes();
                 Self::ensure_parent_dir(&path)?;
                 fs::write(&path, &bytes)?;
+                self.doc_path = Some(path.to_string_lossy().into_owned());
                 let packet_count = self.doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
                 Ok(serde_json::json!({
                     "ok": true,
@@ -899,6 +1057,16 @@ impl JsonSession {
             Command::InsertText { text } => {
                 self.delete_active_selection();
                 self.doc.insert_str(&text);
+                for seg in text.split_inclusive('\n') {
+                    if let Some(body) = seg.strip_suffix('\n') {
+                        if !body.is_empty() {
+                            self.macro_recorder.record(RecordedAction::Type(body.to_string()));
+                        }
+                        self.macro_recorder.record(RecordedAction::HardReturn);
+                    } else if !seg.is_empty() {
+                        self.macro_recorder.record(RecordedAction::Type(seg.to_string()));
+                    }
+                }
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
@@ -909,6 +1077,16 @@ impl JsonSession {
             }
             Command::TypeText { text } => {
                 self.insert_typed_text(&text);
+                for seg in text.split_inclusive('\n') {
+                    if let Some(body) = seg.strip_suffix('\n') {
+                        if !body.is_empty() {
+                            self.macro_recorder.record(RecordedAction::Type(body.to_string()));
+                        }
+                        self.macro_recorder.record(RecordedAction::HardReturn);
+                    } else if !seg.is_empty() {
+                        self.macro_recorder.record(RecordedAction::Type(seg.to_string()));
+                    }
+                }
                 self.sync_render_selection();
                 Ok(serde_json::json!({
                     "ok": true,
@@ -919,6 +1097,7 @@ impl JsonSession {
             Command::InsertTab => {
                 self.delete_active_selection();
                 self.doc.insert_token(Token::Tab);
+                self.macro_recorder.record(RecordedAction::Tab);
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
@@ -930,6 +1109,7 @@ impl JsonSession {
             Command::InsertHardSpace => {
                 self.delete_active_selection();
                 self.doc.insert_token(Token::HardSpace);
+                self.macro_recorder.record(RecordedAction::HardSpace);
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
@@ -941,6 +1121,7 @@ impl JsonSession {
             Command::InsertHardPage => {
                 self.delete_active_selection();
                 self.doc.insert_token(Token::HardPage);
+                self.macro_recorder.record(RecordedAction::HardPageBreak);
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
@@ -952,6 +1133,7 @@ impl JsonSession {
             Command::ToggleAttr { attr } => {
                 if let Some((lo, hi)) = self.normalized_selection() {
                     self.doc.apply_attribute_to_range(attr, lo, hi);
+                    self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
                     self.selection_anchor = None;
                     self.sync_render_selection();
                     Ok(serde_json::json!({
@@ -964,6 +1146,7 @@ impl JsonSession {
                     }))
                 } else {
                     self.doc.toggle_attribute(attr);
+                    self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
                     Ok(serde_json::json!({
                         "ok": true,
                         "attr": attr,
@@ -989,14 +1172,16 @@ impl JsonSession {
             Command::InsertMargin { side, inches } => {
                 self.delete_active_selection();
                 let wpu = Wpu::from_inches(inches);
-                let token = match side.as_str() {
-                    "left" => Token::MarginLeft(wpu),
-                    "right" => Token::MarginRight(wpu),
-                    "top" => Token::MarginTop(wpu),
-                    "bottom" => Token::MarginBottom(wpu),
+                let (token, sc) = match side.as_str() {
+                    "left" => (Token::MarginLeft(wpu), 'l'),
+                    "right" => (Token::MarginRight(wpu), 'r'),
+                    "top" => (Token::MarginTop(wpu), 't'),
+                    "bottom" => (Token::MarginBottom(wpu), 'b'),
                     other => return Err(format!("unknown margin side '{other}'").into()),
                 };
                 self.doc.insert_token(token);
+                self.macro_recorder
+                    .record(RecordedAction::Margin { side: sc, inches });
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
@@ -1013,6 +1198,7 @@ impl JsonSession {
                 let code = just.to_wpd_code();
                 self.doc
                     .insert_token(Token::RawVariable(RawVariableFunction::justification(code)));
+                self.macro_recorder.record(RecordedAction::Justification(just));
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
@@ -1031,6 +1217,7 @@ impl JsonSession {
                 let fp16 = ((spacing * 65_536.0).round() as i64).clamp(1, u32::MAX as i64) as u32;
                 self.doc
                     .insert_token(Token::RawVariable(RawVariableFunction::line_spacing(fp16)));
+                self.macro_recorder.record(RecordedAction::LineSpacing(spacing));
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
@@ -1207,6 +1394,8 @@ impl JsonSession {
             Command::InsertTextColor { r, g, b } => {
                 self.delete_active_selection();
                 self.doc.insert_text_color(r, g, b);
+                self.macro_recorder
+                    .record(RecordedAction::TextColor { r, g, b });
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
@@ -1220,6 +1409,10 @@ impl JsonSession {
                 self.delete_active_selection();
                 let size_50pt = size_pt.map(|pt| (pt * 50.0).round().max(50.0) as u32);
                 let pid = self.doc.insert_font_face(&family, size_50pt);
+                self.macro_recorder.record(RecordedAction::FontFace {
+                    family: family.clone(),
+                    size_pt,
+                });
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
@@ -1235,6 +1428,7 @@ impl JsonSession {
                 self.delete_active_selection();
                 let size_50pt = (size_pt * 50.0).round().max(50.0) as u32;
                 self.doc.insert_font_size(size_50pt);
+                self.macro_recorder.record(RecordedAction::FontSize(size_pt));
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
@@ -1474,6 +1668,7 @@ impl JsonSession {
             }
             Command::DeleteBackward => {
                 if let Some(count) = self.delete_active_selection() {
+                    self.macro_recorder.record(RecordedAction::DeleteBackward);
                     self.sync_render_selection();
                     Ok(serde_json::json!({
                         "ok": true,
@@ -1483,6 +1678,7 @@ impl JsonSession {
                     }))
                 } else {
                     let deleted = self.doc.delete_backward().map(|t| t.to_string());
+                    self.macro_recorder.record(RecordedAction::DeleteBackward);
                     self.preferred_x_wpu = None;
                     Ok(serde_json::json!({
                         "ok": true,
@@ -1494,6 +1690,7 @@ impl JsonSession {
             }
             Command::DeleteForward => {
                 if let Some(count) = self.delete_active_selection() {
+                    self.macro_recorder.record(RecordedAction::DeleteForward);
                     self.sync_render_selection();
                     Ok(serde_json::json!({
                         "ok": true,
@@ -1503,6 +1700,7 @@ impl JsonSession {
                     }))
                 } else {
                     let deleted = self.doc.delete_forward().map(|t| t.to_string());
+                    self.macro_recorder.record(RecordedAction::DeleteForward);
                     self.preferred_x_wpu = None;
                     Ok(serde_json::json!({
                         "ok": true,
@@ -1515,6 +1713,8 @@ impl JsonSession {
             Command::PressKey { key } => self.press_key(&key),
             Command::ToggleRevealCodes => {
                 self.config.show_reveal_codes = !self.config.show_reveal_codes;
+                self.macro_recorder
+                    .record(RecordedAction::RevealCodes(self.config.show_reveal_codes));
                 Ok(serde_json::json!({
                     "ok": true,
                     "show_reveal_codes": self.config.show_reveal_codes,
@@ -1673,9 +1873,14 @@ impl JsonSession {
                 title,
                 author,
             } => {
-                let doc_layout = self
-                    .renderer
-                    .layout_document(&self.doc, self.config.enable_kerning);
+                let doc_layout = self.renderer.layout_document_with_options(
+                    &self.doc,
+                    &LayoutOptions {
+                        enable_kerning: self.config.enable_kerning,
+                        size_ratios: self.config.size_ratios,
+                        ..LayoutOptions::default()
+                    },
+                );
                 let page_subset = match pages.as_deref() {
                     Some(spec) => PageSubset::parse(spec)?,
                     None => PageSubset::All,
@@ -1725,9 +1930,14 @@ impl JsonSession {
                 title,
                 author,
             } => {
-                let doc_layout = self
-                    .renderer
-                    .layout_document(&self.doc, self.config.enable_kerning);
+                let doc_layout = self.renderer.layout_document_with_options(
+                    &self.doc,
+                    &LayoutOptions {
+                        enable_kerning: self.config.enable_kerning,
+                        size_ratios: self.config.size_ratios,
+                        ..LayoutOptions::default()
+                    },
+                );
                 let page_subset = match pages.as_deref() {
                     Some(spec) => PageSubset::parse(spec)?,
                     None => PageSubset::All,
@@ -1767,6 +1977,254 @@ impl JsonSession {
                     "pages": doc_layout.page_count(),
                     "exported_pages": exported_pages,
                     "embed_fonts": embed_fonts,
+                }))
+            }
+            Command::RecordMacroStart => {
+                self.macro_recorder.start();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "recording": true,
+                    "paused": false,
+                }))
+            }
+            Command::RecordMacroPause => {
+                self.macro_recorder.toggle_pause();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "recording": self.macro_recorder.is_recording(),
+                    "paused": self.macro_recorder.is_paused(),
+                }))
+            }
+            Command::RecordMacroStop { out_wcm } => {
+                let source = self.macro_recorder.stop();
+                let bytes = encode_wcm_bytes(&source);
+                let sha = sha256_hex(&bytes);
+                if let Some(ref path) = out_wcm {
+                    Self::ensure_parent_dir(path)?;
+                    fs::write(path, &bytes)?;
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "recording": false,
+                    "source": source,
+                    "out_wcm": out_wcm,
+                    "bytes": bytes.len(),
+                    "sha256": sha,
+                }))
+            }
+            Command::PlayMacro { path, source } => {
+                let src = match (path, source) {
+                    (Some(p), _) => {
+                        let bytes = fs::read(&p)?;
+                        decode_wcm_source(&bytes)?
+                    }
+                    (None, Some(s)) => s,
+                    (None, None) => {
+                        return Err("play_macro requires either 'path' or 'source'".into());
+                    }
+                };
+                self.macro_messages.clear();
+                let mut host = SessionMacroHost {
+                    doc: &mut self.doc,
+                    selection_anchor: &mut self.selection_anchor,
+                    show_reveal_codes: &mut self.config.show_reveal_codes,
+                    prefs: &self.preferences,
+                    doc_path: self.doc_path.as_deref(),
+                    clipboard: &mut self.clipboard,
+                    messages: &mut self.macro_messages,
+                };
+                let run = execute_macro(&src, &mut host, DEFAULT_MAX_MACRO_STEPS)?;
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "steps_executed": run.steps_executed,
+                    "commands_executed": run.commands_executed,
+                    "messages": run.messages,
+                    "search_matches": run.search_matches,
+                    "replacements": run.replacements,
+                    "quit_early": run.quit_early,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::FindReplace {
+                find,
+                replace,
+                replace_all,
+                case_sensitive,
+                whole_word,
+                backward,
+                wrap,
+            } => {
+                let opts = FindOptions {
+                    case_sensitive,
+                    whole_word,
+                    backward,
+                    wrap,
+                };
+                if replace_all {
+                    let rep = replace.unwrap_or_default();
+                    let count = self.doc.replace_all(&find, &rep, opts);
+                    self.selection_anchor = None;
+                    self.preferred_x_wpu = None;
+                    self.sync_render_selection();
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "replacements": count,
+                        "cursor": self.doc.cursor(),
+                        "token_count": self.doc.tokens().len(),
+                    }))
+                } else {
+                    let start = if let Some((lo, hi)) = self.normalized_selection() {
+                        if backward { lo } else { hi }
+                    } else {
+                        self.doc.cursor()
+                    };
+                    if let Some((lo, hi)) = self.doc.find_text(&find, start, opts) {
+                        if let Some(rep) = replace {
+                            let (ns, ne) = self.doc.replace_range_with_text(lo, hi, &rep);
+                            self.selection_anchor = None;
+                            self.preferred_x_wpu = None;
+                            self.sync_render_selection();
+                            Ok(serde_json::json!({
+                                "ok": true,
+                                "found": true,
+                                "replaced": true,
+                                "span": [ns, ne],
+                                "cursor": self.doc.cursor(),
+                            }))
+                        } else {
+                            self.selection_anchor = Some(lo);
+                            self.doc.set_cursor(hi);
+                            self.preferred_x_wpu = None;
+                            self.sync_render_selection();
+                            Ok(serde_json::json!({
+                                "ok": true,
+                                "found": true,
+                                "replaced": false,
+                                "span": [lo, hi],
+                                "cursor": self.doc.cursor(),
+                            }))
+                        }
+                    } else {
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "found": false,
+                            "replaced": false,
+                        }))
+                    }
+                }
+            }
+            Command::ConvertCase { mode, start, end } => {
+                let cm = match mode.to_ascii_lowercase().as_str() {
+                    "upper" | "uppercase" => CaseMode::Upper,
+                    "lower" | "lowercase" => CaseMode::Lower,
+                    "initial" | "initial_cap" | "title" => CaseMode::InitialCap,
+                    other => return Err(format!("unknown case mode '{other}'").into()),
+                };
+                let (lo, hi) = match (start, end) {
+                    (Some(s), Some(e)) => (s, e),
+                    _ => self
+                        .normalized_selection()
+                        .unwrap_or_else(|| self.doc.word_bounds_at(self.doc.cursor())),
+                };
+                let changed = self.doc.convert_case_range(lo, hi, cm);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "changed": changed,
+                    "span": [lo, hi],
+                }))
+            }
+            Command::SetDocumentSummary {
+                descriptive_name,
+                descriptive_type,
+                creation_date,
+                revision_date,
+                author,
+                typist,
+                subject,
+                account,
+                keywords,
+                abstract_text,
+            } => {
+                let mut sum = self.doc.document_summary().unwrap_or_default();
+                if let Some(v) = descriptive_name {
+                    sum.descriptive_name = v;
+                }
+                if let Some(v) = descriptive_type {
+                    sum.descriptive_type = v;
+                }
+                if let Some(v) = creation_date {
+                    sum.creation_date = Some(v);
+                }
+                if let Some(v) = revision_date {
+                    sum.revision_date = Some(v);
+                }
+                if let Some(v) = author {
+                    sum.author = v;
+                }
+                if let Some(v) = typist {
+                    sum.typist = v;
+                }
+                if let Some(v) = subject {
+                    sum.subject = v;
+                }
+                if let Some(v) = account {
+                    sum.account = v;
+                }
+                if let Some(v) = keywords {
+                    sum.keywords = v;
+                }
+                if let Some(v) = abstract_text {
+                    sum.abstract_text = v;
+                }
+                let pid = self.doc.set_document_summary(&sum);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "pid": pid,
+                    "summary": sum,
+                }))
+            }
+            Command::GetDocumentSummary => {
+                let sum: Option<DocumentSummary> = self.doc.document_summary();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "summary": sum,
+                }))
+            }
+            Command::SetPreferences { prefs } => {
+                self.preferences = prefs;
+                self.config.apply_preferences(&self.preferences);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "preferences": self.preferences,
+                }))
+            }
+            Command::GetPreferences => Ok(serde_json::json!({
+                "ok": true,
+                "preferences": self.preferences,
+            })),
+            Command::SavePreferences { path } => {
+                let ini = self.preferences.to_ini_string();
+                Self::ensure_parent_dir(&path)?;
+                fs::write(&path, ini.as_bytes())?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "path": path,
+                    "bytes": ini.len(),
+                    "sha256": sha256_hex(ini.as_bytes()),
+                }))
+            }
+            Command::LoadPreferences { path } => {
+                let raw = fs::read_to_string(&path)?;
+                let prefs = Preferences::from_ini_str(&raw)?;
+                self.preferences = prefs;
+                self.config.apply_preferences(&self.preferences);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "path": path,
+                    "preferences": self.preferences,
                 }))
             }
             Command::DumpRevealCodes => {

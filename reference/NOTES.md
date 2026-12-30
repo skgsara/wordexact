@@ -169,3 +169,16 @@ python3 scripts/diff_phase5_m3.py --cross-open-check --out-dir reference/phase5_
 ```
 
 Host packages required for full checks: `ghostscript` and `poppler-utils`. Note: in `1280x960` `Xvfb`, `--cross-open-check` clicks body line 1 (`108, 248`) to avoid Header A subdocument focus (`y=203..218`) and Shadow Cursor `[Hd Left Ind]` whitespace artifacts, presses `Ctrl+End` then double `Ctrl+Home` to force WP 8.1 lazy pagination (`Page 1 of 3`), and advances Pages 2–3 via the vertical scrollbar Next Page (`▼`) button at `(871, 784)`. All outputs stay strictly under gitignored `reference/phase5_m3_diff/`. See `docs/re/09-postscript-pdf-export.md` for native `xwppmgr` triage, binary quirks (including `0xD4 0x1A`/`0x1B`), architecture, and verified results.
+
+## 11. Phase 5 Milestone 4 Macro & Preferences Verification Harness (Local Only)
+
+Reproduce the Phase 5 Milestone 4 verification suite (`tests/macros/01_formatting_and_layout.wcm`, `02_variables_loops_and_editing.wcm`, record→pause→resume→stop→replay parity, deterministic `LF`-only INI preferences round-trip & `WpBlue`/ratio/diamond render diff, `0x12` Extended Document Summary + Find/Replace + ConvertCase, live `xwp -macro` auto-compilation cross-play, shipped `transpos.wcm`/`capital.wcm`, and `summary.wpd` cross-open):
+
+```bash
+cargo build -p wp-cli -p wp-gui
+python3 scripts/diff_phase5_m4.py --wp-cli-only --font-dir /usr/share/fonts/X11/Type1 --out-dir reference/phase5_m4_diff/charter
+python3 scripts/diff_phase5_m4.py --live-cross-play --out-dir reference/phase5_m4_diff/live
+```
+
+Note: `docker cp` does not read `--tmpfs /work` inside Docker, so `scripts/diff_phase5_m4.py` bind-mounts `live/` at `/out` and extracts auto-compiled `.wcm` and saved `.wpd` files via `docker exec cp /work/... /out/...`. In live `xwp`, Save As focuses `Name Search:` initially (clear `Filename/Current Selection:` at `(300, 224)` with `End` + repeated `BackSpace`, then click `OK` at `(225, 657)`), and `File -> Properties -> Document Summary...` opens cleanly by focusing the doc on text, clicking `File` `(22, 16)`, clicking `Properties` `(55, 211)`, and clicking `Document Summary...` `(215, 217)`. All probe captures, auto-compiled `.wcm` copies, and diffs stay strictly under gitignored `reference/phase5_m4_probes/` and `reference/phase5_m4_diff/`. See `docs/re/10-macros-and-preferences.md` for live WP 8.1 quirks (including plural `Italics!` and `Tab ()` → `[Hd Left Ind]`), `0x12` schema, and verified results.
+

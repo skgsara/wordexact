@@ -46,6 +46,16 @@ pub struct RenderConfig {
     pub enable_kerning: bool,
     /// Optional active token selection `(anchor_token, active_cursor_token)`.
     pub selection: Option<(usize, usize)>,
+    pub show_table_gridlines: bool,
+    pub reveal_wrap_lines: bool,
+    pub reveal_show_spaces_as_diamonds: bool,
+    pub doc_bg_rgb: [u8; 3],
+    pub doc_fg_rgb: [u8; 3],
+    pub reveal_bg_rgb: [u8; 3],
+    pub reveal_fg_rgb: [u8; 3],
+    pub margin_guide_rgb: [u8; 3],
+    pub size_ratios: wp_core::SizeAttributeRatios,
+    pub zoom_percent: u16,
 }
 
 impl Default for RenderConfig {
@@ -67,7 +77,39 @@ impl Default for RenderConfig {
             page_index: None,
             enable_kerning: true,
             selection: None,
+            show_table_gridlines: true,
+            reveal_wrap_lines: true,
+            reveal_show_spaces_as_diamonds: true,
+            doc_bg_rgb: [255, 255, 255],
+            doc_fg_rgb: [0, 0, 0],
+            reveal_bg_rgb: [255, 255, 255],
+            reveal_fg_rgb: [0, 0, 0],
+            margin_guide_rgb: [204, 204, 204],
+            size_ratios: wp_core::SizeAttributeRatios::default(),
+            zoom_percent: 100,
         }
+    }
+}
+
+impl RenderConfig {
+    /// Apply user preferences from `wp_core::Preferences` to this render config.
+    pub fn apply_preferences(&mut self, prefs: &wp_core::Preferences) {
+        self.show_margin_guides = prefs.display.show_margin_guides;
+        self.show_table_gridlines = prefs.display.show_table_gridlines;
+        self.reveal_codes_ratio = (prefs.display.reveal_codes_ratio_pct.clamp(12, 70) as f32) / 100.0;
+        self.reveal_wrap_lines = prefs.display.reveal_wrap_lines;
+        self.reveal_show_spaces_as_diamonds = prefs.display.reveal_show_spaces_as_diamonds;
+        self.doc_bg_rgb = prefs.colors.doc_bg_rgb;
+        self.doc_fg_rgb = prefs.colors.doc_fg_rgb;
+        self.reveal_bg_rgb = prefs.colors.reveal_bg_rgb;
+        self.reveal_fg_rgb = prefs.colors.reveal_fg_rgb;
+        self.margin_guide_rgb = prefs.colors.margin_guide_rgb;
+        self.size_ratios = prefs.font.size_ratios;
+        self.zoom_percent = prefs.display.default_zoom.percent();
+        self.view_mode = match prefs.display.default_view {
+            wp_core::DefaultViewPref::FitPage => ViewMode::FitPage,
+            wp_core::DefaultViewPref::Page | wp_core::DefaultViewPref::Draft => ViewMode::PageDirect,
+        };
     }
 }
 
@@ -279,11 +321,19 @@ impl PageRenderer {
         &self.catalog
     }
 
+    /// Compute headless multi-page WPU layout using explicit `LayoutOptions`.
+    pub fn layout_document_with_options(
+        &self,
+        doc: &Document,
+        options: &LayoutOptions,
+    ) -> DocumentLayout {
+        layout_document_pages(doc, &self.catalog, options)
+    }
+
     /// Compute headless multi-page WPU layout using this renderer's active font catalog.
     pub fn layout_document(&self, doc: &Document, enable_kerning: bool) -> DocumentLayout {
-        layout_document_pages(
+        self.layout_document_with_options(
             doc,
-            &self.catalog,
             &LayoutOptions {
                 enable_kerning,
                 ..LayoutOptions::default()
@@ -348,11 +398,26 @@ impl PageRenderer {
 
         // Exact Motif palette sampled from live WordPerfect 8.1 (`xwp` under Xvfb).
         let workspace_bg = [211, 211, 211, 255];
-        let paper = [255, 255, 255, 255];
+        let paper = [
+            config.doc_bg_rgb[0],
+            config.doc_bg_rgb[1],
+            config.doc_bg_rgb[2],
+            255,
+        ];
         let paper_border = [116, 116, 116, 255];
-        let margin_guide = [204, 204, 204, 255];
+        let margin_guide = [
+            config.margin_guide_rgb[0],
+            config.margin_guide_rgb[1],
+            config.margin_guide_rgb[2],
+            255,
+        ];
         let gap_mid = [193, 193, 193, 255];
-        let ink = [0, 0, 0, 255];
+        let ink = [
+            config.doc_fg_rgb[0],
+            config.doc_fg_rgb[1],
+            config.doc_fg_rgb[2],
+            255,
+        ];
         let redline_ink = [192, 0, 0, 255];
 
         buf.clear(workspace_bg);
@@ -364,7 +429,14 @@ impl PageRenderer {
             config.height_px
         };
 
-        let doc_layout = self.layout_document(doc, config.enable_kerning);
+        let doc_layout = self.layout_document_with_options(
+            doc,
+            &LayoutOptions {
+                enable_kerning: config.enable_kerning,
+                size_ratios: config.size_ratios,
+                ..LayoutOptions::default()
+            },
+        );
         let page_count = doc_layout.pages.len();
         let target_idx = config
             .page_index
@@ -387,6 +459,12 @@ impl PageRenderer {
             }
         });
 
+        let zoom_scale = if config.view_mode == ViewMode::PageDirect && config.zoom_percent != 100 {
+            (config.zoom_percent.clamp(25, 400) as f32) / 100.0
+        } else {
+            1.0f32
+        };
+
         let mut total_content_w_px = 0i32;
         let mut total_content_h_px = 0i32;
         let mut stack_y: Vec<i32> = Vec::with_capacity(page_count);
@@ -395,8 +473,16 @@ impl PageRenderer {
                 total_content_h_px += INTER_PAGE_GAP_PX;
             }
             stack_y.push(total_content_h_px);
-            let pw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
-            let ph = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
+            let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
+            let ph_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
+            let (pw, ph) = if zoom_scale == 1.0 {
+                (pw_raw, ph_raw)
+            } else {
+                (
+                    ((pw_raw as f32) * zoom_scale).round().max(1.0) as i32,
+                    ((ph_raw as f32) * zoom_scale).round().max(1.0) as i32,
+                )
+            };
             total_content_w_px = total_content_w_px.max(pw);
             total_content_h_px += ph;
         }
@@ -409,8 +495,16 @@ impl PageRenderer {
                     .unwrap_or(0);
                 let mut rects = Vec::with_capacity(page_count);
                 for (i, p) in doc_layout.pages.iter().enumerate() {
-                    let pw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
-                    let ph = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
+                    let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
+                    let ph_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
+                    let (pw, ph) = if zoom_scale == 1.0 {
+                        (pw_raw, ph_raw)
+                    } else {
+                        (
+                            ((pw_raw as f32) * zoom_scale).round().max(1.0) as i32,
+                            ((ph_raw as f32) * zoom_scale).round().max(1.0) as i32,
+                        )
+                    };
                     let default_x = ((config.width_px as i32) - pw) / 2;
                     let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px;
                     let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px
@@ -426,7 +520,7 @@ impl PageRenderer {
                 }
                 let p_idx = config.page_index.unwrap_or(0).min(page_count - 1);
                 let primary = rects[p_idx];
-                (rects, primary, 1.0f32, p_idx)
+                (rects, primary, zoom_scale, p_idx)
             }
             ViewMode::FitPage => {
                 let p = &doc_layout.pages[target_idx];
@@ -561,21 +655,23 @@ impl PageRenderer {
                     doc_clip,
                 );
             }
-            for rule in &page.table_rules {
-                let thick = ((Wpu(rule.thickness_wpu.max(12)).to_pixels(config.dpi) as f32) * scale)
-                    .round()
-                    .max(1.0) as i32;
-                let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
-                if rule.y0_wpu == rule.y1_wpu {
-                    let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
-                    let x1 = wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu));
-                    let y0 = wpu_to_screen_y(rule.y0_wpu);
-                    buf.fill_rect_clipped(x0, y0, (x1 - x0) + thick, thick, rgba, doc_clip);
-                } else {
-                    let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
-                    let y0 = wpu_to_screen_y(rule.y0_wpu.min(rule.y1_wpu));
-                    let y1 = wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu));
-                    buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+            if config.show_table_gridlines {
+                for rule in &page.table_rules {
+                    let thick = ((Wpu(rule.thickness_wpu.max(12)).to_pixels(config.dpi) as f32) * scale)
+                        .round()
+                        .max(1.0) as i32;
+                    let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
+                    if rule.y0_wpu == rule.y1_wpu {
+                        let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
+                        let x1 = wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu));
+                        let y0 = wpu_to_screen_y(rule.y0_wpu);
+                        buf.fill_rect_clipped(x0, y0, (x1 - x0) + thick, thick, rgba, doc_clip);
+                    } else {
+                        let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
+                        let y0 = wpu_to_screen_y(rule.y0_wpu.min(rule.y1_wpu));
+                        let y1 = wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu));
+                        buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+                    }
                 }
             }
 
@@ -852,7 +948,13 @@ impl PageRenderer {
 
         let pane_top = dy;
         let pane_clip = [0, pane_top, w, h];
-        buf.fill_rect_clipped(0, pane_top, w, h - pane_top, [255, 255, 255, 255], pane_clip);
+        let reveal_bg = [
+            config.reveal_bg_rgb[0],
+            config.reveal_bg_rgb[1],
+            config.reveal_bg_rgb[2],
+            255,
+        ];
+        buf.fill_rect_clipped(0, pane_top, w, h - pane_top, reveal_bg, pane_clip);
 
         let text_style = self.catalog.reveal_codes_style();
         let chip_style = self.catalog.chip_label_style();
@@ -860,7 +962,13 @@ impl PageRenderer {
         let row_h = 20i32;
         let chip_h = 18i32;
         let pad_x = 4i32;
-        let ink = [0, 0, 0, 255];
+        let ink = [
+            config.reveal_fg_rgb[0],
+            config.reveal_fg_rgb[1],
+            config.reveal_fg_rgb[2],
+            255,
+        ];
+        let chip_ink = [0, 0, 0, 255];
         let cursor_red = [255, 0, 0, 255];
         let select_red = [176, 0, 0, 255];
         let reveal_sel_bg = [184, 204, 228, 255];
@@ -924,7 +1032,7 @@ impl PageRenderer {
             if let Some((anchor, _)) = sel_pair {
                 if idx == anchor {
                     let iw = measure_text_px(&chip_style, "Select") + 8;
-                    if cx + iw + pad_x >= w && !cur_row.is_empty() {
+                    if config.reveal_wrap_lines && cx + iw + pad_x >= w && !cur_row.is_empty() {
                         push_row(&mut rows, &mut cur_row, &mut cx);
                     }
                     cur_row.push(PlacedRevealItem {
@@ -939,7 +1047,7 @@ impl PageRenderer {
             }
             if idx == cursor_tok {
                 let cw = 5i32;
-                if cx + cw + 2 >= w && !cur_row.is_empty() {
+                if config.reveal_wrap_lines && cx + cw + 2 >= w && !cur_row.is_empty() {
                     push_row(&mut rows, &mut cur_row, &mut cx);
                 }
                 cursor_row_idx = rows.len();
@@ -1017,8 +1125,15 @@ impl PageRenderer {
             } else {
                 match tok {
                     Token::Char(' ') => {
-                        let iw = 12;
-                        (iw, RevealItem::SpaceDiamond, false)
+                        if config.reveal_show_spaces_as_diamonds {
+                            let iw = 12;
+                            (iw, RevealItem::SpaceDiamond, false)
+                        } else {
+                            let iw = Wpu(self.catalog.char_advance_wpu(&text_style, ' '))
+                                .to_pixels(dpi)
+                                .max(4);
+                            (iw, RevealItem::Char(' '), false)
+                        }
                     }
                     Token::HardSpace => {
                         let label = "HSpace".to_string();
@@ -1102,7 +1217,7 @@ impl PageRenderer {
             };
 
             let (iw, rev_item, breaks_after) = item;
-            if cx + iw + pad_x >= w && !cur_row.is_empty() {
+            if config.reveal_wrap_lines && cx + iw + pad_x >= w && !cur_row.is_empty() {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
             let selected = sel_range.is_some_and(|(lo, hi)| idx >= lo && idx < hi);
@@ -1157,6 +1272,7 @@ impl PageRenderer {
                 }
 
                 match &placed.item {
+                    RevealItem::Char(' ') => {}
                     RevealItem::Char(ch) => {
                         if let Some(bmp) =
                             self.catalog
@@ -1209,7 +1325,7 @@ impl PageRenderer {
                                     lx + bmp.bitmap_left,
                                     chip_baseline - bmp.bitmap_top,
                                     &bmp,
-                                    ink,
+                                    chip_ink,
                                     Some(pane_clip),
                                 );
                             }

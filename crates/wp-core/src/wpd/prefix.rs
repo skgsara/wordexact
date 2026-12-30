@@ -113,6 +113,115 @@ pub fn system_style_id_for_name(name: &str) -> Option<u32> {
     }
 }
 
+/// Date/time stored inside a WP 6/7/8 Extended Document Summary (`0x12`) record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryDate {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+impl SummaryDate {
+    /// Format as `YYYY-MM-DD HH:MM:SS` (deterministic, locale-independent).
+    pub fn format_iso(&self) -> String {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+}
+
+/// Decoded WP 6/7/8 Extended Document Summary (`0x12`) packet fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentSummary {
+    pub descriptive_name: String,
+    pub descriptive_type: String,
+    pub creation_date: Option<SummaryDate>,
+    pub revision_date: Option<SummaryDate>,
+    pub author: String,
+    pub typist: String,
+    pub subject: String,
+    pub account: String,
+    pub keywords: String,
+    pub abstract_text: String,
+}
+
+fn decode_utf16le_nul_terminated(bytes: &[u8]) -> String {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn push_summary_utf16_record(out: &mut Vec<u8>, tag: u16, rtype: u16, text: &str, fixed_payload_len: Option<usize>) {
+    let mut payload = Vec::new();
+    for unit in text.encode_utf16() {
+        payload.extend_from_slice(&unit.to_le_bytes());
+    }
+    if let Some(fixed_len) = fixed_payload_len {
+        let max_bytes = fixed_len.saturating_sub(2);
+        if payload.len() > max_bytes {
+            // Keep UTF-16 code-unit boundary aligned.
+            payload.truncate(max_bytes & !1);
+        }
+        payload.resize(fixed_len, 0);
+    } else {
+        payload.extend_from_slice(&[0u8, 0u8]);
+    }
+    let rec_len = (8 + payload.len()) as u16;
+    out.extend_from_slice(&rec_len.to_le_bytes());
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&rtype.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&payload);
+}
+
+fn push_summary_date_record(out: &mut Vec<u8>, tag: u16, rtype: u16, date: Option<SummaryDate>) {
+    if let Some(d) = date {
+        let [y0, y1] = d.year.to_le_bytes();
+        let payload = [y0, y1, d.month, d.day, d.hour, d.minute, d.second, 0x00, 0x00, 0xFF];
+        let rec_len = (8 + payload.len()) as u16;
+        out.extend_from_slice(&rec_len.to_le_bytes());
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&rtype.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&payload);
+    } else {
+        let rec_len = 10u16;
+        out.extend_from_slice(&rec_len.to_le_bytes());
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&rtype.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&[0u8, 0u8]);
+    }
+}
+
+fn parse_summary_date_payload(payload: &[u8]) -> Option<SummaryDate> {
+    if payload.len() < 7 {
+        return None;
+    }
+    let year = u16::from_le_bytes([payload[0], payload[1]]);
+    if year == 0 {
+        return None;
+    }
+    Some(SummaryDate {
+        year,
+        month: payload[2],
+        day: payload[3],
+        hour: payload[4],
+        minute: payload[5],
+        second: payload[6],
+    })
+}
+
 /// A single entry in the WP prefix index table together with its raw payload bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefixPacket {
@@ -907,5 +1016,97 @@ impl WpdPrefix {
             0x00,
         ];
         self.append_packet(0x09, PACKET_BORDER_STYLE, 2, border_bytes)
+    }
+
+    /// Return the decoded Extended Document Summary (`0x12`) packet, if present.
+    pub fn document_summary(&self) -> Option<DocumentSummary> {
+        self.packets
+            .iter()
+            .find(|p| p.packet_type == PACKET_EXTENDED_DOC_SUMMARY && !p.data.is_empty())
+            .and_then(PrefixPacket::parse_document_summary)
+    }
+
+    /// Update an existing Extended Document Summary (`0x12`) packet or append a new one,
+    /// returning its 1-based prefix ID.
+    pub fn set_document_summary(&mut self, summary: &DocumentSummary) -> u16 {
+        let data = PrefixPacket::make_document_summary_data(summary);
+        if let Some(pkt) = self
+            .packets
+            .iter_mut()
+            .find(|p| p.packet_type == PACKET_EXTENDED_DOC_SUMMARY)
+        {
+            pkt.flags = 0x08;
+            pkt.use_count = pkt.use_count.max(1);
+            pkt.data = data;
+            return pkt.id;
+        }
+        self.append_packet(0x08, PACKET_EXTENDED_DOC_SUMMARY, 1, data)
+    }
+
+    /// Empty any compiled macro bytecode/metadata packets (`0x0A`, `0x13`, `0x15`) so live
+    /// WordPerfect 8.1 recompiles edited `.wcm` source cleanly on play.
+    pub fn strip_compiled_macro_packets(&mut self) {
+        for pkt in &mut self.packets {
+            if matches!(pkt.packet_type, 0x0A | 0x13 | 0x15) {
+                pkt.data.clear();
+                pkt.packet_type = 0x00;
+                pkt.flags = 0x00;
+                pkt.use_count = 0;
+                pkt.hidden_count = 0;
+            }
+        }
+    }
+}
+
+impl PrefixPacket {
+    /// Decode a WP 6/7/8 Extended Document Summary (`0x12`) packet payload.
+    pub fn parse_document_summary(&self) -> Option<DocumentSummary> {
+        if self.packet_type != PACKET_EXTENDED_DOC_SUMMARY || self.data.len() < 8 {
+            return None;
+        }
+        let mut out = DocumentSummary::default();
+        let mut pos = 0usize;
+        let mut saw_any = false;
+        while pos + 8 <= self.data.len() {
+            let rec_len = u16::from_le_bytes([self.data[pos], self.data[pos + 1]]) as usize;
+            let tag = u16::from_le_bytes([self.data[pos + 2], self.data[pos + 3]]);
+            if rec_len < 8 || pos + rec_len > self.data.len() {
+                break;
+            }
+            let payload = &self.data[pos + 8..pos + rec_len];
+            match tag {
+                0x0011 => out.descriptive_name = decode_utf16le_nul_terminated(payload),
+                0x0012 => out.descriptive_type = decode_utf16le_nul_terminated(payload),
+                0x000E => out.creation_date = parse_summary_date_payload(payload),
+                0x0027 => out.revision_date = parse_summary_date_payload(payload),
+                0x0005 => out.author = decode_utf16le_nul_terminated(payload),
+                0x0030 => out.typist = decode_utf16le_nul_terminated(payload),
+                0x002E => out.subject = decode_utf16le_nul_terminated(payload),
+                0x0002 => out.account = decode_utf16le_nul_terminated(payload),
+                0x001A => out.keywords = decode_utf16le_nul_terminated(payload),
+                0x0001 => out.abstract_text = decode_utf16le_nul_terminated(payload),
+                _ => {}
+            }
+            saw_any = true;
+            pos += rec_len;
+        }
+        saw_any.then_some(out)
+    }
+
+    /// Encode a `DocumentSummary` into WP 8.1's canonical 10-record type-`0x12` payload.
+    pub fn make_document_summary_data(summary: &DocumentSummary) -> Vec<u8> {
+        let mut out = Vec::with_capacity(768);
+        // 0x0011 Descriptive Name uses WP 8.1's fixed 520-byte slot (8B header + 512B UTF-16LE).
+        push_summary_utf16_record(&mut out, 0x0011, 0x0001, &summary.descriptive_name, Some(512));
+        push_summary_utf16_record(&mut out, 0x0012, 0x0001, &summary.descriptive_type, None);
+        push_summary_date_record(&mut out, 0x000E, 0x0004, summary.creation_date);
+        push_summary_date_record(&mut out, 0x0027, 0x000C, summary.revision_date);
+        push_summary_utf16_record(&mut out, 0x0005, 0x0001, &summary.author, None);
+        push_summary_utf16_record(&mut out, 0x0030, 0x0001, &summary.typist, None);
+        push_summary_utf16_record(&mut out, 0x002E, 0x0001, &summary.subject, None);
+        push_summary_utf16_record(&mut out, 0x0002, 0x0001, &summary.account, None);
+        push_summary_utf16_record(&mut out, 0x001A, 0x0001, &summary.keywords, None);
+        push_summary_utf16_record(&mut out, 0x0001, 0x0002, &summary.abstract_text, None);
+        out
     }
 }

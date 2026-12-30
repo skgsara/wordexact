@@ -1373,6 +1373,239 @@ impl Document {
         self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
         true
     }
+
+    // ---- Extended Document Summary (0x12) (Phase 5 M4) ----
+
+    /// Return the decoded Extended Document Summary (`0x12`) packet, if present.
+    pub fn document_summary(&self) -> Option<crate::wpd::DocumentSummary> {
+        self.wpd_prefix.as_ref().and_then(|p| p.document_summary())
+    }
+
+    /// Store or update the Extended Document Summary (`0x12`) packet and return its PID.
+    pub fn set_document_summary(&mut self, summary: &crate::wpd::DocumentSummary) -> u16 {
+        self.ensure_wpd_prefix_mut().set_document_summary(summary)
+    }
+
+    /// Insert a Justification (`0xD3 0x05`) token at the cursor.
+    pub fn insert_justification(&mut self, just: crate::layout::Justification) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::justification(
+            just.to_wpd_code(),
+        )));
+    }
+
+    /// Insert a Line Spacing (`0xD3 0x01`) token at the cursor (clamped to `0.5..=8.0`).
+    pub fn insert_line_spacing(&mut self, spacing: f64) {
+        let clamped = spacing.clamp(0.5, 8.0);
+        let fp16 = (clamped * 65_536.0).round() as u32;
+        self.insert_token(Token::RawVariable(RawVariableFunction::line_spacing(fp16)));
+    }
+
+    // ---- Find, Replace & Case Conversion (Phase 5 M4) ----
+
+    /// Search visible document text across formatting tokens starting from `start_pos`.
+    /// Returns exact `(start_tok, end_tok)` token bounds covering the match.
+    pub fn find_text(
+        &self,
+        needle: &str,
+        start_pos: usize,
+        opts: FindOptions,
+    ) -> Option<(usize, usize)> {
+        if needle.is_empty() {
+            return None;
+        }
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        let mut visible: Vec<(usize, char)> = Vec::new();
+        for idx in min..len {
+            if let Some(ch) = self.tokens[idx].to_plain_text() {
+                visible.push((idx, ch));
+            }
+        }
+        if visible.is_empty() {
+            return None;
+        }
+
+        let needle_chars: Vec<char> = if opts.case_sensitive {
+            needle.chars().collect()
+        } else {
+            needle
+                .chars()
+                .map(|c| c.to_lowercase().next().unwrap_or(c))
+                .collect()
+        };
+        let n_len = needle_chars.len();
+        if n_len == 0 || n_len > visible.len() {
+            return None;
+        }
+
+        let vis_chars: Vec<char> = if opts.case_sensitive {
+            visible.iter().map(|&(_, c)| c).collect()
+        } else {
+            visible
+                .iter()
+                .map(|&(_, c)| c.to_lowercase().next().unwrap_or(c))
+                .collect()
+        };
+
+        let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
+        let match_at = |i: usize| -> Option<(usize, usize)> {
+            if i + n_len > vis_chars.len() {
+                return None;
+            }
+            if vis_chars[i..i + n_len] != needle_chars[..] {
+                return None;
+            }
+            if opts.whole_word {
+                if i > 0 && is_word_char(visible[i - 1].1) {
+                    return None;
+                }
+                if i + n_len < visible.len() && is_word_char(visible[i + n_len].1) {
+                    return None;
+                }
+            }
+            let start_tok = visible[i].0;
+            let end_tok = visible[i + n_len - 1].0 + 1;
+            Some((start_tok, end_tok))
+        };
+
+        if opts.backward {
+            let max_vis = visible
+                .iter()
+                .rposition(|&(tok_idx, _)| tok_idx < start_pos)
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            for i in (0..max_vis).rev() {
+                if let Some(span) = match_at(i) {
+                    return Some(span);
+                }
+            }
+            if opts.wrap {
+                for i in (max_vis..visible.len()).rev() {
+                    if let Some(span) = match_at(i) {
+                        return Some(span);
+                    }
+                }
+            }
+        } else {
+            let first_vis = visible
+                .iter()
+                .position(|&(tok_idx, _)| tok_idx >= start_pos)
+                .unwrap_or(visible.len());
+            for i in first_vis..visible.len() {
+                if let Some(span) = match_at(i) {
+                    return Some(span);
+                }
+            }
+            if opts.wrap {
+                for i in 0..first_vis {
+                    if let Some(span) = match_at(i) {
+                        return Some(span);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Replace `[start, end)` with plain text while keeping surrounding paired attributes balanced.
+    /// Returns the new `(inserted_start, inserted_end)` token bounds.
+    pub fn replace_range_with_text(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: &str,
+    ) -> (usize, usize) {
+        self.delete_range(start, end);
+        let ins_start = self.cursor;
+        self.insert_str(replacement);
+        (ins_start, self.cursor)
+    }
+
+    /// Replace every occurrence matching `needle` according to `opts`, returning replacement count.
+    pub fn replace_all(&mut self, needle: &str, replacement: &str, opts: FindOptions) -> usize {
+        if needle.is_empty() {
+            return 0;
+        }
+        let fwd_opts = FindOptions {
+            case_sensitive: opts.case_sensitive,
+            whole_word: opts.whole_word,
+            backward: false,
+            wrap: false,
+        };
+        let mut count = 0usize;
+        let mut pos = self.min_cursor();
+        while let Some((lo, hi)) = self.find_text(needle, pos, fwd_opts) {
+            let (_, new_end) = self.replace_range_with_text(lo, hi, replacement);
+            count += 1;
+            pos = new_end;
+            if pos >= self.tokens.len() {
+                break;
+            }
+        }
+        count
+    }
+
+    /// Convert visible text characters within `[start, end)` to Uppercase, Lowercase, or Initial Caps.
+    /// Returns `true` if any token changed.
+    pub fn convert_case_range(&mut self, start: usize, end: usize, mode: CaseMode) -> bool {
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        let lo = start.min(end).clamp(min, len);
+        let hi = start.max(end).clamp(min, len);
+        if lo == hi {
+            return false;
+        }
+        let mut changed = false;
+        let mut at_word_start = true;
+        for tok in &mut self.tokens[lo..hi] {
+            if let Token::Char(ch) = tok {
+                let new_ch = match mode {
+                    CaseMode::Upper => ch.to_uppercase().next().unwrap_or(*ch),
+                    CaseMode::Lower => ch.to_lowercase().next().unwrap_or(*ch),
+                    CaseMode::InitialCap => {
+                        if at_word_start && ch.is_alphabetic() {
+                            at_word_start = false;
+                            ch.to_uppercase().next().unwrap_or(*ch)
+                        } else if ch.is_alphabetic() || *ch == '\'' {
+                            at_word_start = false;
+                            ch.to_lowercase().next().unwrap_or(*ch)
+                        } else {
+                            at_word_start = true;
+                            *ch
+                        }
+                    }
+                };
+                if mode != CaseMode::InitialCap {
+                    at_word_start = !ch.is_alphanumeric();
+                }
+                if new_ch != *ch {
+                    *ch = new_ch;
+                    changed = true;
+                }
+            } else if tok.is_line_break() || matches!(tok, Token::Tab | Token::HardSpace) {
+                at_word_start = true;
+            }
+        }
+        changed
+    }
+}
+
+/// Options controlling `Document::find_text` and `Document::replace_all`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub backward: bool,
+    pub wrap: bool,
+}
+
+/// Case conversion mode for `Document::convert_case_range`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseMode {
+    Upper,
+    Lower,
+    InitialCap,
 }
 
 fn equal_widths(total_wpu: i32, cols: usize) -> Vec<i32> {

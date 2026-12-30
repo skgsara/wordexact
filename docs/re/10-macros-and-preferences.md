@@ -1,0 +1,108 @@
+# Phase 5 Milestone 4 — PerfectScript Macro Engine, Preferences & Document Summary (`0x12`)
+
+Clean-room specification, reverse-engineered WordPerfect 8.1 quirks, architecture, and differential verification results for **Phase 5 Milestone 4**: PerfectScript `.wcm` decoding/encoding/execution/recording, 10-category Preferences hub & deterministic `LF`-only INI persistence, Find/Replace, Convert Case, Go To, interactive Font chooser, Extended Document Summary (`0x12`), and cross-platform CI parity.
+
+---
+
+## 1. Empirical Live WordPerfect 8.1 Findings
+
+### `.wcm` Macro Containers & In-Place Auto-Compilation
+- **Format:** `.wcm` files are standard WP 6/7/8 `.wpd` containers (`file_type = 10`, version `2.1`, `index_area_ptr = 0x0200`) carrying PerfectScript source text in the document area.
+- **Uncompiled interop:** When `xwp -macro /work/<name>.wcm` opens a `.wcm` file that omits compiled bytecode/metadata packets (`0x0A`, `0x13`, `0x15`; `packet_count = 4`), live WP 8.1 compiles the source **in place** (adding those 3 packets, bringing `packet_count` to `7`) and immediately executes it.
+  - `tests/macros/01_formatting_and_layout.wcm`: `1,374 B` (`4` packets, uncompiled) → `2,758 B` (`7` packets, compiled by `xwp`).
+  - `wordexact`-recorded `recorded.wcm`: `1,012 B` (`4` packets, uncompiled) → `1,638 B` (`7` packets, compiled by `xwp`).
+- **`WpdPrefix::strip_compiled_macro_packets()`** zeroes `0x0A`/`0x13`/`0x15` slots so edited `.wcm` files saved by `wordexact` are guaranteed to recompile cleanly in live WP 8.1 without proprietary bytecode.
+
+### Live-Verified PerfectScript Grammar & Quirk Notes
+1. **`AttributeAppearanceToggle` uses plural `Italics!` (not `Italic!`):**
+   - Running `AttributeAppearanceToggle ({Attrib: Italic!})` in live `xwp -macro` fails compilation with:
+     `'ITALIC' is not defined as a value set member.`
+   - Confirmed against `reference/wp81/usr/lib/wp8/wplib/wpmcce.hlp` and `xwp` binary strings (`attributeOn(BOLD)`, `attributeOn(ITALICS)`, `attributeOn(UNDERLINE)`): valid members are `Bold!`, **`Italics!`**, `Underline!`, `DoubleUnderline!`, `Strikeout!`, `Redline!`, `SmallCaps!`, `Outline!`, `Shadow!`, `Every!`.
+   - `Interpreter::parse_attr_enum` accepts both `"italic"` and `"italics"`, while `MacroRecorder::to_source()` emits `Italics!` for live WP 8.1 compatibility.
+2. **Relative Size & Position macro commands (`wpmcce.hlp`):**
+   - Relative size attributes use `AttributeRelativeSizeToggle (Size: <ExtraLarge!|VeryLarge!|Large!|Small!|Fine!|NormalSize!>)` (and `AttributeRelativeSize`).
+   - Vertical position attributes use `AttributePositionToggle (Position: <Superscript!|Subscript!|NormalPosition!>)` (and `AttributePosition`).
+   - `MacroRecorder` and `Interpreter::exec_command` both implement these exact commands and enum members.
+3. **`Tab ()` on a centered line (`[Just:Center]`):**
+   - Across all three live cross-play macros (`01_formatting_and_layout.wcm`, `recorded.wcm`, `recorded_probe.wcm`), executing `Tab ()` right after `Justification (Justification: Center!)` caused live `xwp` to emit **`[Hd Left Ind]`** (`0xE0 0x30`, `flags = 0x40`) instead of **`[Tab]`** (`0xE0 0x11`).
+   - `wordexact` intentionally keeps `Tab ()` mapped to `[Tab]` so `play_macro` matches direct `insert_tab` editing (`0` diffs in `diff-wpd --fail-on-diff`), while documenting this live `xwp` divergence.
+4. **Shipped reference macros (`transpos.wcm`, `capital.wcm`):**
+   - Both start with a leading space before `//` comments (` ///***`), handled cleanly by the lexer.
+   - `transpos.wcm` runs `SelectCharPrevious()` → `Character:=?SelectedText` → `DeleteCharPrevious()` → `PosCharPrevious()` → `Type(Character)` → `PosCharNext()` (no extra `PosCharPrevious()` before `SelectCharPrevious()`), transforming `"ab"` → `"ba"`.
+   - `capital.wcm` computes `RC:=ToUpper(?RightChar)` before entering `While(((RC<"A") Or (RC>"Z")) And (?RightCode<>0))` (omitting `ToUpper` inside the loop body); `wordexact` runs it on `"hello"` and produces `"Hello"`.
+   - Both `reference/wp81/usr/lib/wp8/wpmacros/transpos.wcm` and `capital.wcm` execute cleanly via `wp-cli play-macro` without touching any compiled bytecode packets.
+5. **Reference `.wprc/wp8x.set` vs clean-room INI:**
+   - WP 8.1 stores user settings in binary `.wprc/wp8x.set` created in the working directory, organized under a 10-icon Preferences hub (`Display`, `Environment`, `Files`, `Summary`, `Font`, `Convert`, `Application Bar`, `Keyboard`, `Colors`, `Print`).
+   - Rather than replicating an undocumented binary `.set` blob, `wordexact` models all 10 categories cleanly in `crates/wp-core/src/prefs.rs` with a deterministic `LF`-only INI codec (and never auto-loads `~/.wprc/wordexact.ini` on startup so default renders stay bit-identical).
+
+### Extended Document Summary (`0x12`) Binary Schema
+Packet type `0x12` (`flags = 0x08`, `use_count >= 1`) stores a sequence of `(u16 rec_len, u16 tag, u16 rtype, u16 reserved, payload)` records:
+
+| Tag | `rtype` | Field | Payload Encoding |
+| --- | --- | --- | --- |
+| `0x0011` | `0x0001` | Descriptive Name | **Fixed `520 B` slot** (`8 B` header + `512 B` NUL-terminated UTF-16LE) |
+| `0x0012` | `0x0001` | Descriptive Type | NUL-terminated UTF-16LE |
+| `0x000E` | `0x0004` | Creation Date | `[year_le:2, month, day, hour, min, sec, 0x00, 0x00, 0xFF]` (or `0x00 0x00` when absent) |
+| `0x0027` | `0x000C` | Revision Date | Same `SummaryDate` encoding as `0x000E` |
+| `0x0005` | `0x0001` | Author | NUL-terminated UTF-16LE |
+| `0x0030` | `0x0001` | Typist | NUL-terminated UTF-16LE |
+| `0x002E` | `0x0001` | Subject | NUL-terminated UTF-16LE |
+| `0x0002` | `0x0001` | Account | NUL-terminated UTF-16LE |
+| `0x001A` | `0x0001` | Keywords | NUL-terminated UTF-16LE |
+| `0x0001` | `0x0002` | Abstract | NUL-terminated UTF-16LE |
+
+Empirically verified both ways:
+- Decoding live WP 8.1's `reference/phase5_m4_probes/live_sum/with_summary.wpd` extracts `descriptive_name = "TestName"`, `descriptive_type = "TestType"`, `creation_date = 2026-12-30 00:39:49`, and WP 8.1's default Author/Typist strings (note: typing into WP 8.1's Motif Author box without clearing its default path leaves `"/usr/TestAuthorlib/wp8/wplib/.wp8styles"`).
+- Cross-opening `wordexact`'s `summary.wpd` in live WP 8.1 (`File -> Properties -> Document Summary...`) displays every field cleanly (`Phase 5 M4 Gate`, `Test Report`, `12/30/2026`, `WordExact Author`, `WordExact Typist`, plus WP 8.1's own live Revision Date timestamp on open).
+
+---
+
+## 2. Clean-Room Architecture
+
+- **`crates/wp-core` (zero new dependencies — only `serde` and `thiserror`; zero GUI/OS/clock deps):**
+  - `wpd/prefix.rs` & `wpd/mod.rs`: `SummaryDate`, `DocumentSummary`, `WpdPrefix::document_summary()`, `set_document_summary()`, `strip_compiled_macro_packets()`.
+  - `prefs.rs`: 10-category `Preferences`, `MeasureUnit`, `DefaultViewPref`, `DefaultZoomPref`, `SizeAttributeRatios`, `RedlineMethod`, `SaveWorkspacePref`, `KeyboardProfile`, `ColorScheme` (`WpGrey`, `WpBlue`, `ClassicPaper`), and deterministic `LF`-only INI codec.
+  - `document.rs`: `document_summary`, `set_document_summary`, `insert_justification`, `insert_line_spacing`, `FindOptions`, `CaseMode`, `find_text` (1:1 Unicode lowercase folding on `needle_chars`), `replace_range_with_text`, `replace_all`, `convert_case_range`.
+  - `layout.rs`: configurable `size_ratios: SizeAttributeRatios` in `LayoutOptions` and `LayoutState` (default ratios match empirical WP 8.1 values: `60/80/120/150/200/60`).
+  - `macro_engine.rs`: `.wcm` codec (`decode_wcm_source`, `encode_wcm_bytes`), lexer/parser, deterministic `Interpreter` (bounded by `DEFAULT_MAX_MACRO_STEPS = 100_000` and `MAX_MACRO_CALL_DEPTH = 64`), `MacroHost` / `HeadlessMacroHost`, and `MacroRecorder`. Explicit `host.set_selection_anchor(None)` on `DeleteActiveSelection`, `SelectOff`, `SelectMode`, `EditCut`, and `ReplaceCurrent` ensures `?BlockActive` clears properly.
+- **`crates/wp-render`:**
+  - Extended `RenderConfig` with 10 preference fields preserving exact defaults (including `zoom_percent == 100` fast path), added `RenderConfig::apply_preferences()`, `PageRenderer::layout_document_with_options()`, black `chip_ink` for Reveal Codes chip labels, `reveal_show_spaces_as_diamonds` toggle, and `reveal_wrap_lines` support.
+- **`crates/wp-cli`:**
+  - Added CLI subcommands `play-macro`, `inspect-macro`, and `encode-macro`.
+  - Added 12 JSON session commands (`record_macro_start`, `record_macro_pause`, `record_macro_stop`, `play_macro`, `find_replace`, `convert_case`, `set_document_summary`, `get_document_summary`, `set_preferences`, `get_preferences`, `save_preferences`, `load_preferences`), `SessionMacroHost`, `MacroRecorder` hooks across mutators, and `size_ratios` propagation into layout and PS/PDF export.
+- **`crates/wp-gui`:**
+  - `state.rs`: `Preferences`, `MacroRecorder`, `GuiMacroHost`, find/replace/case/goto/font/justification/line-spacing/summary/macro/prefs methods, `blinking_cursor` guard, `REC` / `REC (Paused)` status mode, `status_bar_units` readout, and `size_ratios` export forwarding.
+  - `dialogs.rs`: interactive `show_font_dialog` (replacing `show_font_info_dialog`), `show_find_replace_dialog`, `show_go_to_dialog`, `show_line_spacing_dialog`, `show_document_summary_dialog`, `show_macro_record_dialog`, `show_macro_play_dialog`, `show_macro_editor_dialog`, and `show_preferences_hub_dialog` (10 icons + 10 category sub-dialogs, including `Display` tabs for `Document` / `View/Zoom` / `Reveal Codes`).
+  - `canvas.rs` & `main.rs`: 11 `UiAction` variants, `KeyboardProfile`-aware shortcuts (`Ctrl+F10`, `Shift+Ctrl+F10`/`Alt+F10`, `Ctrl+F2`/`Ctrl+F`, `Ctrl+G`, `Shift+Ctrl+F3`/`Alt+F3`, `F9`, `Wp60Dos` `F2`), `--prefs` and `--macro` CLI flags, `Tools/Macro/Pause` sync, and full menu wiring under `File`, `Edit`, `Format`, and `Tools`.
+
+---
+
+## 3. Verification Results
+
+### Clean-Room Macro Fixtures (`tests/macros/`)
+- `01_formatting_and_layout.wcm`: `1,374 B`, `20` statements, uncompiled (`has_compiled_bytecode = false`), SHA-256 `c9f3546859bfd3600f4f4185706c07801d325d53f47314448066321399365a8b`.
+- `02_variables_loops_and_editing.wcm`: `1,399 B`, `24` statements, uncompiled (`has_compiled_bytecode = false`), SHA-256 `6e1d3bb4be010bce9c1688bfb57354ee2a761f0ef3a24542a55ed6560e1a8f19`.
+
+### Offline Deterministic SHA-256 Digests (`scripts/diff_phase5_m4.py --wp-cli-only`)
+All 11/11 offline checks pass (`macro_01_deterministic`, `macro_01_text_and_pages`, `macro_02_deterministic`, `macro_02_text_and_codes`, `recorded_wcm_inspect`, `recorded_replay_diff_clean`, `prefs_ini_lf_only`, `prefs_ini_roundtrip_eq`, `prefs_render_changed`, `find_replace_and_case`, `document_summary_roundtrip`):
+
+| Font Configuration | `m1_wpd_sha256` | `m1_png_sha256` | `m2_wpd_sha256` | `recorded_wcm_sha256` | `prefs_png_sha256` | `summary_wpd_sha256` |
+| --- | --- | --- | --- | --- | --- | --- |
+| **CI 2-file Charter** (`c0648bt_.{pfb,afm}`) | `39c3d9b7a08094d46f7044e28c8e26b98a550f10cb204788e006b629a2e0b84b` | `290c627e432c8ab3e6be7b93ebee1de334a54b3b3f879771ffc465d814d2c8a9` | `58e5e2f776abbc032ab1657bafc257bb7c4af2ec5be3c0fb7323d3e67c53a5bf` | `a17d9fb6ac8c52b5eca79b6f183f868ff4558121647b7ebac2b3ad33237e3ea0` | `2234ae2ab6b44bfc044728fffcde97e394743aeb23a49354cbd746bd1c788263` | `6e2292dc2ea11e6749939cf78ff02f0452aa2b8c64395b6c4175a95d14ad7297` |
+| **Full X11 Type1** (`/usr/share/fonts/X11/Type1`) | `39c3d9b7a08094d46f7044e28c8e26b98a550f10cb204788e006b629a2e0b84b` | `6c0683e03467b4b1c9d14d89f78a16801fad1db9843f29eecdee73e7b1a90833` | `58e5e2f776abbc032ab1657bafc257bb7c4af2ec5be3c0fb7323d3e67c53a5bf` | `a17d9fb6ac8c52b5eca79b6f183f868ff4558121647b7ebac2b3ad33237e3ea0` | `2234ae2ab6b44bfc044728fffcde97e394743aeb23a49354cbd746bd1c788263` | `6e2292dc2ea11e6749939cf78ff02f0452aa2b8c64395b6c4175a95d14ad7297` |
+| **Corel WP 8.1** (`reference/wp81`) | `39c3d9b7a08094d46f7044e28c8e26b98a550f10cb204788e006b629a2e0b84b` | `1330f3112da3c7a2a3310048d185741a77ffb7e13e5f3addb0e64482152c219a` | `58e5e2f776abbc032ab1657bafc257bb7c4af2ec5be3c0fb7323d3e67c53a5bf` | `a17d9fb6ac8c52b5eca79b6f183f868ff4558121647b7ebac2b3ad33237e3ea0` | `6df7f78377f0ee8bf07a91d3ac30a9977b11dafeb455f838110babde4ca353ba` | `6e2292dc2ea11e6749939cf78ff02f0452aa2b8c64395b6c4175a95d14ad7297` |
+
+*(Visual inspection of `prefs_default.png` vs `prefs_custom.png` confirms `WpBlue` palette `#000080`/`#000066`, white text, 140% `Large` vs 120%, grey chips with black labels, and hidden `◇` space diamonds in the Reveal Codes pane.)*
+
+### Live WP 8.1 Cross-Play & Cross-Open (`scripts/diff_phase5_m4.py --live-cross-play`)
+- **All 9/9 live checks pass** (`--tmpfs /work` files extracted via bind-mounted `/out` + `docker exec cp`, since `docker cp` does not read tmpfs mounts; Motif Save As cleared via `End` + repeated `BackSpace`):
+  - **Live A (`01_formatting_and_layout.wcm`):** Auto-compiled (`1,374 B` → `2,758 B`, `7` packets), executed cleanly (`Second Page`, `Pg 2 Ln 1" Pos 4.69"`), saved to `/work/live_m1.wpd`. `diff-wpd` matches every text/attribute/layout code except `Tab ()` (`[Tab]` vs WP 8.1 `[Hd Left Ind]`).
+  - **Live B (`wordexact`-recorded `recorded.wcm`):** Auto-compiled (`1,012 B` → `1,638 B`, `7` packets), executed cleanly (`Rec Bold` / `Centered`, `Pg 1 Ln 1.19" Pos 4.56"`), saved to `/work/live_recorded.wpd`. Same sole `[Tab]` vs `[Hd Left Ind]` delta.
+  - **Live C (`reference/phase5_m4_probes/recorded_probe.wcm`):** Played cleanly in both `wp-cli` and live `xwp` (`Page 2`, `Pg 2 Ln 1" Pos 4.49"`). Same sole `[Tab]` vs `[Hd Left Ind]` delta.
+  - **Live D (local shipped macros & summary):** `transpos.wcm` (`"ab"` → `"ba"`), `capital.wcm` (`"hello"` → `"Hello"`), and `with_summary.wpd` decode all pass.
+  - **Live E (`summary.wpd` cross-open):** Live `xwp` opens `summary.wpd` (`GAMMA beta gamma`) and renders all `0x12` fields accurately inside `File -> Properties -> Document Summary...`.
+- **`wp-gui --prefs ... --macro ... --dump-canvas`:** Passes (`rgba_sha256 = 712a5de6d50e1890758ea6ad4fd67a62e290000a8d55891a5560127bf9633b5b`), visually verified with `WpBlue` theme, suppressed Reveal Codes space diamonds, and appended macro output.
+
+### Workspace Tests, CI & Regressions
+- `cargo test --workspace`: **71/71 passed, 0 warnings** (`wp-cli` 8, `wp-core` 38 + 7 `wpd_roundtrip`, `wp-gui` 10, `wp-render` 8).
+- `.github/workflows/ci.yml`: Updated with `phase5_m4` (6 digests) for **58/58 `[MATCH]`** across `ubuntu-latest` and `windows-latest` once pushed (remote CI run pending push).

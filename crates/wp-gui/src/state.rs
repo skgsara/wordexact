@@ -4,9 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wp_core::{
-    Attribute, ColumnType, Document, ExportOptions, HeaderFooterKind, HeaderFooterOccurrence,
-    InlineNumberKind, Justification, PageGeometry, PageNumberMethod, PageNumberPosition,
-    RawVariableFunction, StyleKind, Token, Wpu,
+    decode_wcm_source, encode_wcm_bytes, execute_macro, Attribute, CaseMode, ColumnType, Document,
+    DocumentSummary, ExportOptions, FindOptions, FontEmbedMode, HeaderFooterKind,
+    HeaderFooterOccurrence, InlineNumberKind, Justification, LayoutOptions, MacroHost,
+    MacroRecorder, MacroRunResult, PageGeometry, PageNumberMethod, PageNumberPosition,
+    Preferences, RawVariableFunction, RecordedAction, StyleKind, Token, Wpu,
+    DEFAULT_MAX_MACRO_STEPS,
 };
 use wp_render::{CanvasHit, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode};
 
@@ -62,6 +65,11 @@ pub struct AppState {
     suppress_cursor: bool,
     last_activity: Instant,
     status_message: Option<String>,
+    preferences: Preferences,
+    macro_recorder: MacroRecorder,
+    last_find: String,
+    last_replace: String,
+    last_macro_path: Option<PathBuf>,
 }
 
 impl AppState {
@@ -95,6 +103,11 @@ impl AppState {
             suppress_cursor,
             last_activity: Instant::now(),
             status_message: None,
+            preferences: Preferences::default(),
+            macro_recorder: MacroRecorder::new(),
+            last_find: String::new(),
+            last_replace: String::new(),
+            last_macro_path: None,
         }
     }
 
@@ -218,6 +231,14 @@ impl AppState {
             }
             return changed;
         }
+        if !self.preferences.display.blinking_cursor {
+            let changed = !self.cursor_blink_on;
+            self.cursor_blink_on = true;
+            if changed {
+                self.re_render();
+            }
+            return changed;
+        }
         if self.last_activity.elapsed() < BLINK_IDLE_GRACE {
             return false;
         }
@@ -262,6 +283,18 @@ impl AppState {
         self.push_undo();
         self.delete_active_selection_inner();
         self.document.insert_str(&normalized);
+        for seg in normalized.split_inclusive('\n') {
+            if let Some(body) = seg.strip_suffix('\n') {
+                if !body.is_empty() {
+                    self.macro_recorder
+                        .record(RecordedAction::Type(body.to_string()));
+                }
+                self.macro_recorder.record(RecordedAction::HardReturn);
+            } else if !seg.is_empty() {
+                self.macro_recorder
+                    .record(RecordedAction::Type(seg.to_string()));
+            }
+        }
         self.dirty = true;
         self.preferred_x_wpu = None;
         self.note_activity();
@@ -272,6 +305,14 @@ impl AppState {
     pub fn insert_token(&mut self, token: Token) {
         self.push_undo();
         self.delete_active_selection_inner();
+        match &token {
+            Token::HardReturn => self.macro_recorder.record(RecordedAction::HardReturn),
+            Token::Tab => self.macro_recorder.record(RecordedAction::Tab),
+            Token::HardSpace => self.macro_recorder.record(RecordedAction::HardSpace),
+            Token::HardPage => self.macro_recorder.record(RecordedAction::HardPageBreak),
+            Token::Char(c) => self.macro_recorder.record(RecordedAction::Type(c.to_string())),
+            _ => {}
+        }
         self.document.insert_token(token);
         self.dirty = true;
         self.preferred_x_wpu = None;
@@ -284,6 +325,7 @@ impl AppState {
         if self.normalized_selection().is_some() {
             self.push_undo();
             self.delete_active_selection_inner();
+            self.macro_recorder.record(RecordedAction::DeleteBackward);
             self.dirty = true;
             self.preferred_x_wpu = None;
             self.note_activity();
@@ -300,6 +342,7 @@ impl AppState {
         self.push_undo();
         self.selection_anchor = None;
         self.document.delete_backward();
+        self.macro_recorder.record(RecordedAction::DeleteBackward);
         self.dirty = true;
         self.preferred_x_wpu = None;
         self.note_activity();
@@ -311,6 +354,7 @@ impl AppState {
         if self.normalized_selection().is_some() {
             self.push_undo();
             self.delete_active_selection_inner();
+            self.macro_recorder.record(RecordedAction::DeleteForward);
             self.dirty = true;
             self.preferred_x_wpu = None;
             self.note_activity();
@@ -327,6 +371,7 @@ impl AppState {
         self.push_undo();
         self.selection_anchor = None;
         self.document.delete_forward();
+        self.macro_recorder.record(RecordedAction::DeleteForward);
         self.dirty = true;
         self.preferred_x_wpu = None;
         self.note_activity();
@@ -343,6 +388,7 @@ impl AppState {
             self.selection_anchor = None;
             self.document.toggle_attribute(attr);
         }
+        self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
         self.dirty = true;
         self.preferred_x_wpu = None;
         self.note_activity();
@@ -371,15 +417,31 @@ impl AppState {
         }
         if l != old.margin_left {
             self.document.insert_token(Token::MarginLeft(l));
+            self.macro_recorder.record(RecordedAction::Margin {
+                side: 'l',
+                inches: l.to_inches(),
+            });
         }
         if r != old.margin_right {
             self.document.insert_token(Token::MarginRight(r));
+            self.macro_recorder.record(RecordedAction::Margin {
+                side: 'r',
+                inches: r.to_inches(),
+            });
         }
         if t != old.margin_top {
             self.document.insert_token(Token::MarginTop(t));
+            self.macro_recorder.record(RecordedAction::Margin {
+                side: 't',
+                inches: t.to_inches(),
+            });
         }
         if b != old.margin_bottom {
             self.document.insert_token(Token::MarginBottom(b));
+            self.macro_recorder.record(RecordedAction::Margin {
+                side: 'b',
+                inches: b.to_inches(),
+            });
         }
         self.dirty = true;
         self.preferred_x_wpu = None;
@@ -1017,6 +1079,8 @@ impl AppState {
 
     pub fn toggle_reveal_codes(&mut self) {
         self.config.show_reveal_codes = !self.config.show_reveal_codes;
+        self.macro_recorder
+            .record(RecordedAction::RevealCodes(self.config.show_reveal_codes));
         self.note_activity();
         self.clamp_scroll();
         self.re_render();
@@ -1112,9 +1176,21 @@ impl AppState {
     }
 
     pub fn export_ps_file(&self, path: &Path, options: &ExportOptions) -> Result<usize, String> {
-        let bytes = self
-            .renderer
-            .export_postscript_with_options(&self.document, self.config.enable_kerning, options)
+        let layout = self.renderer.layout_document_with_options(
+            &self.document,
+            &LayoutOptions {
+                enable_kerning: self.config.enable_kerning,
+                size_ratios: self.config.size_ratios,
+                ..LayoutOptions::default()
+            },
+        );
+        let fonts: Option<&dyn wp_core::FontEmbedProvider> =
+            if options.font_embed_mode == FontEmbedMode::EmbedType1 {
+                Some(self.renderer.catalog())
+            } else {
+                None
+            };
+        let bytes = wp_core::export_postscript_with_options(&layout, options, fonts)
             .map_err(|e| format!("Failed to export PostScript: {e}"))?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1128,9 +1204,21 @@ impl AppState {
     }
 
     pub fn export_pdf_file(&self, path: &Path, options: &ExportOptions) -> Result<usize, String> {
-        let bytes = self
-            .renderer
-            .export_pdf_with_options(&self.document, self.config.enable_kerning, options)
+        let layout = self.renderer.layout_document_with_options(
+            &self.document,
+            &LayoutOptions {
+                enable_kerning: self.config.enable_kerning,
+                size_ratios: self.config.size_ratios,
+                ..LayoutOptions::default()
+            },
+        );
+        let fonts: Option<&dyn wp_core::FontEmbedProvider> =
+            if options.font_embed_mode == FontEmbedMode::EmbedType1 {
+                Some(self.renderer.catalog())
+            } else {
+                None
+            };
+        let bytes = wp_core::export_pdf_with_options(&layout, options, fonts)
             .map_err(|e| format!("Failed to export PDF: {e}"))?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1149,6 +1237,398 @@ impl AppState {
         self.dirty = true;
         self.preferred_x_wpu = None;
         self.re_render();
+    }
+
+    // ---- Phase 5 M4: Preferences, Macros, Find/Replace, Case, Go To, Font, Summary ----
+
+    pub fn preferences(&self) -> &Preferences {
+        &self.preferences
+    }
+
+    pub fn set_preferences(&mut self, prefs: Preferences) {
+        self.preferences = prefs;
+        self.config.apply_preferences(&self.preferences);
+        self.note_activity();
+        self.clamp_scroll();
+        self.re_render();
+    }
+
+    pub fn default_prefs_path() -> PathBuf {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            PathBuf::from(home).join(".wprc").join("wordexact.ini")
+        } else {
+            PathBuf::from(".wprc").join("wordexact.ini")
+        }
+    }
+
+    pub fn load_preferences_file(&mut self, path: &Path) -> Result<(), String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        let prefs = Preferences::from_ini_str(&raw)
+            .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+        self.set_preferences(prefs);
+        self.set_status_message(format!("Loaded preferences from {}", path.display()));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn save_preferences_file(&mut self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let ini = self.preferences.to_ini_string();
+        fs::write(path, ini.as_bytes())
+            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        self.set_status_message(format!("Saved preferences to {}", path.display()));
+        Ok(())
+    }
+
+    pub fn is_macro_recording(&self) -> bool {
+        self.macro_recorder.is_recording()
+    }
+
+    pub fn is_macro_paused(&self) -> bool {
+        self.macro_recorder.is_paused()
+    }
+
+    pub fn last_find(&self) -> &str {
+        &self.last_find
+    }
+
+    pub fn last_replace(&self) -> &str {
+        &self.last_replace
+    }
+
+    pub fn last_macro_path(&self) -> Option<&Path> {
+        self.last_macro_path.as_deref()
+    }
+
+    pub fn start_macro_recording(&mut self, target_path: Option<PathBuf>) {
+        self.last_macro_path = target_path;
+        self.macro_recorder.start();
+        self.set_status_message("Recording macro...");
+    }
+
+    pub fn toggle_macro_pause(&mut self) {
+        if !self.macro_recorder.is_recording() {
+            return;
+        }
+        self.macro_recorder.toggle_pause();
+        if self.macro_recorder.is_paused() {
+            self.set_status_message("Macro recording paused");
+        } else {
+            self.set_status_message("Macro recording resumed");
+        }
+    }
+
+    pub fn stop_macro_recording(&mut self) -> Result<String, String> {
+        let src = self.macro_recorder.stop();
+        if let Some(path) = self.last_macro_path.clone() {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+                }
+            }
+            let bytes = encode_wcm_bytes(&src);
+            fs::write(&path, &bytes)
+                .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("macro.wcm");
+            self.set_status_message(format!("Saved macro {name} ({} bytes)", bytes.len()));
+        } else {
+            self.set_status_message("Macro recording stopped");
+        }
+        Ok(src)
+    }
+
+    pub fn play_macro_source(&mut self, source: &str) -> Result<MacroRunResult, String> {
+        let was_recording = self.macro_recorder.is_recording();
+        let was_paused = self.macro_recorder.is_paused();
+        if was_recording && !was_paused {
+            self.macro_recorder.pause();
+        }
+        self.push_undo();
+        let mut clip_text = self
+            .internal_clipboard
+            .as_ref()
+            .map(|(t, _)| t.clone())
+            .unwrap_or_default();
+        let mut messages = Vec::new();
+        let doc_path_str = self
+            .file_path
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let res = {
+            let mut host = GuiMacroHost {
+                doc: &mut self.document,
+                selection_anchor: &mut self.selection_anchor,
+                show_reveal_codes: &mut self.config.show_reveal_codes,
+                prefs: &self.preferences,
+                doc_path: doc_path_str.as_deref(),
+                clipboard: &mut clip_text,
+                messages: &mut messages,
+            };
+            execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS)
+        };
+        if was_recording && !was_paused {
+            self.macro_recorder.resume();
+        }
+        match res {
+            Ok(run) => {
+                if !clip_text.is_empty() {
+                    let toks: Vec<Token> = clip_text.chars().map(Token::Char).collect();
+                    self.internal_clipboard = Some((clip_text, toks));
+                }
+                self.dirty = true;
+                self.preferred_x_wpu = None;
+                self.note_activity();
+                self.set_status_message(format!(
+                    "Macro ran ({} commands)",
+                    run.commands_executed
+                ));
+                self.re_render();
+                self.ensure_cursor_visible();
+                Ok(run)
+            }
+            Err(e) => Err(format!("Macro error: {e}")),
+        }
+    }
+
+    pub fn play_macro_file(&mut self, path: &Path) -> Result<MacroRunResult, String> {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("Failed to read macro {}: {e}", path.display()))?;
+        let source = decode_wcm_source(&bytes)
+            .map_err(|e| format!("Failed to decode macro {}: {e}", path.display()))?;
+        self.last_macro_path = Some(path.to_path_buf());
+        self.play_macro_source(&source)
+    }
+
+    pub fn find_next(&mut self, needle: &str, opts: FindOptions) -> bool {
+        self.last_find = needle.to_string();
+        let start = if let Some((lo, hi)) = self.normalized_selection() {
+            if opts.backward { lo } else { hi }
+        } else {
+            self.document.cursor()
+        };
+        if let Some((lo, hi)) = self.document.find_text(needle, start, opts) {
+            self.selection_anchor = Some(lo);
+            self.document.set_cursor(hi);
+            self.preferred_x_wpu = None;
+            self.note_activity();
+            self.re_render();
+            self.ensure_cursor_visible();
+            true
+        } else {
+            self.set_status_message(format!("Not found: \"{needle}\""));
+            false
+        }
+    }
+
+    pub fn replace_current(&mut self, needle: &str, replacement: &str, opts: FindOptions) -> bool {
+        self.last_find = needle.to_string();
+        self.last_replace = replacement.to_string();
+        let span = self.normalized_selection().filter(|&(lo, hi)| {
+            let txt = self.document.plain_text_range(lo, hi);
+            if opts.case_sensitive {
+                txt == needle
+            } else {
+                txt.to_lowercase() == needle.to_lowercase()
+            }
+        });
+        let target = span.or_else(|| {
+            let cur = self.document.cursor();
+            self.document.find_text(needle, cur, opts)
+        });
+        if let Some((lo, hi)) = target {
+            self.push_undo();
+            self.document.replace_range_with_text(lo, hi, replacement);
+            self.selection_anchor = None;
+            self.dirty = true;
+            self.preferred_x_wpu = None;
+            self.note_activity();
+            self.set_status_message("Replaced occurrence");
+            self.re_render();
+            self.ensure_cursor_visible();
+            true
+        } else {
+            self.set_status_message(format!("Not found: \"{needle}\""));
+            false
+        }
+    }
+
+    pub fn replace_all(&mut self, needle: &str, replacement: &str, opts: FindOptions) -> usize {
+        self.last_find = needle.to_string();
+        self.last_replace = replacement.to_string();
+        self.push_undo();
+        let count = self.document.replace_all(needle, replacement, opts);
+        if count > 0 {
+            self.selection_anchor = None;
+            self.dirty = true;
+            self.preferred_x_wpu = None;
+            self.note_activity();
+            self.set_status_message(format!("Replaced {count} occurrence(s)"));
+            self.re_render();
+            self.ensure_cursor_visible();
+        } else {
+            self.undo_stack.pop();
+            self.set_status_message(format!("Not found: \"{needle}\""));
+        }
+        count
+    }
+
+    pub fn convert_case(&mut self, mode: CaseMode) -> bool {
+        let (lo, hi) = self
+            .normalized_selection()
+            .unwrap_or_else(|| self.document.word_bounds_at(self.document.cursor()));
+        if lo == hi {
+            return false;
+        }
+        self.push_undo();
+        let changed = self.document.convert_case_range(lo, hi, mode);
+        if changed {
+            self.dirty = true;
+            self.note_activity();
+            self.re_render();
+        } else {
+            self.undo_stack.pop();
+        }
+        changed
+    }
+
+    pub fn go_to_page(&mut self, page_num: usize) -> bool {
+        let pages = &self.rendered.document_layout.pages;
+        if pages.is_empty() {
+            return false;
+        }
+        let target = pages
+            .iter()
+            .find(|p| p.displayed_page_number as usize == page_num)
+            .or_else(|| pages.get(page_num.saturating_sub(1)));
+        let Some(pg) = target else {
+            return false;
+        };
+        let min = self.document.min_cursor();
+        let tok = pg
+            .lines
+            .first()
+            .map(|l| l.start_token)
+            .unwrap_or(min)
+            .max(min);
+        let page_idx = pg.page_index;
+        self.selection_anchor = None;
+        self.document.set_cursor(tok);
+        self.preferred_x_wpu = None;
+        if self.config.view_mode == ViewMode::FitPage {
+            self.config.page_index = Some(page_idx);
+        } else {
+            let mut target_y = 0i32;
+            for (i, p) in pages.iter().enumerate() {
+                if i == page_idx {
+                    break;
+                }
+                target_y += Wpu(p.page_height_wpu).to_pixels(self.config.dpi)
+                    + wp_render::INTER_PAGE_GAP_PX;
+            }
+            self.config.scroll_y_px = target_y;
+        }
+        self.note_activity();
+        self.re_render();
+        self.clamp_scroll();
+        self.re_render();
+        self.set_status_message(format!("Page {page_num}"));
+        true
+    }
+
+    pub fn insert_justification(&mut self, just: Justification) {
+        self.push_undo();
+        self.delete_active_selection_inner();
+        self.document.insert_justification(just);
+        self.macro_recorder
+            .record(RecordedAction::Justification(just));
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn insert_line_spacing(&mut self, spacing: f64) {
+        let sp = spacing.clamp(0.5, 8.0);
+        self.push_undo();
+        self.delete_active_selection_inner();
+        self.document.insert_line_spacing(sp);
+        self.macro_recorder.record(RecordedAction::LineSpacing(sp));
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn apply_font_selection(
+        &mut self,
+        family: &str,
+        size_pt: f64,
+        color_rgb: Option<[u8; 3]>,
+        attrs: &[Attribute],
+    ) {
+        let clamped_pt = size_pt.clamp(4.0, 144.0);
+        let size_50pt = (clamped_pt * 50.0).round() as u32;
+        self.push_undo();
+        let sel = self.normalized_selection();
+        if let Some((lo, hi)) = sel {
+            self.document.set_cursor(lo);
+            self.document.insert_font_face(family, Some(size_50pt));
+            if let Some([r, g, b]) = color_rgb {
+                self.document.insert_text_color(r, g, b);
+            }
+            let shift = self.document.cursor().saturating_sub(lo);
+            for &attr in attrs {
+                self.document.apply_attribute_to_range(attr, lo + shift, hi + shift);
+            }
+            self.selection_anchor = None;
+        } else {
+            self.document.insert_font_face(family, Some(size_50pt));
+            if let Some([r, g, b]) = color_rgb {
+                self.document.insert_text_color(r, g, b);
+            }
+            for &attr in attrs {
+                if !self.document.is_attribute_active(attr) {
+                    self.document.toggle_attribute(attr);
+                    self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
+                }
+            }
+        }
+        self.macro_recorder.record(RecordedAction::FontFace {
+            family: family.to_string(),
+            size_pt: Some(clamped_pt),
+        });
+        if let Some([r, g, b]) = color_rgb {
+            self.macro_recorder
+                .record(RecordedAction::TextColor { r, g, b });
+        }
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn document_summary(&self) -> Option<DocumentSummary> {
+        self.document.document_summary()
+    }
+
+    pub fn set_document_summary(&mut self, summary: &DocumentSummary) {
+        self.push_undo();
+        self.document.set_document_summary(summary);
+        self.dirty = true;
+        self.set_status_message("Updated Document Summary");
     }
 
     pub fn window_title(&self) -> String {
@@ -1196,8 +1676,17 @@ impl AppState {
 
     /// Center status bar well: transient message or mode + Reveal Codes state.
     pub fn status_mode_text(&self) -> String {
+        let rec_prefix = if self.macro_recorder.is_recording() && self.preferences.app_bar.show_macro_status {
+            if self.macro_recorder.is_paused() {
+                "REC (Paused)  |  "
+            } else {
+                "REC  |  "
+            }
+        } else {
+            ""
+        };
         if let Some(msg) = &self.status_message {
-            return format!(" {msg}");
+            return format!(" {rec_prefix}{msg}");
         }
         let reveal = if self.config.show_reveal_codes {
             "On"
@@ -1206,27 +1695,32 @@ impl AppState {
         };
         if let Some((lo, hi)) = self.normalized_selection() {
             let n = self.document.plain_text_range(lo, hi).chars().count();
-            format!(" Select ({n} chars)  |  Reveal Codes: {reveal}")
+            format!(" {rec_prefix}Select ({n} chars)  |  Reveal Codes: {reveal}")
         } else {
-            format!(" Insert  |  Reveal Codes: {reveal}")
+            format!(" {rec_prefix}Insert  |  Reveal Codes: {reveal}")
         }
     }
 
-    /// Right status bar well: classic WP 8.1 inch position readout.
+    /// Right status bar well: position readout in the configured status bar unit.
     pub fn status_position_text(&self) -> String {
-        let (pg, ln_in, pos_in) = match self.rendered.document_layout.cursor {
+        let unit = self.preferences.display.status_bar_units;
+        let (pg, ln_wpu, pos_wpu) = match self.rendered.document_layout.cursor {
             Some(dc) => (
                 dc.displayed_page_number,
-                Wpu(dc.cursor.y_top_wpu).to_inches(),
-                Wpu(dc.cursor.x_wpu).to_inches(),
+                Wpu(dc.cursor.y_top_wpu),
+                Wpu(dc.cursor.x_wpu),
             ),
             None => (
                 1,
-                Wpu(self.document.page().margin_top.0).to_inches(),
-                Wpu(self.document.page().margin_left.0).to_inches(),
+                Wpu(self.document.page().margin_top.0),
+                Wpu(self.document.page().margin_left.0),
             ),
         };
-        format!(" Pg {pg}  Ln {ln_in:.2}\"  Pos {pos_in:.2}\"")
+        format!(
+            " Pg {pg}  Ln {}  Pos {}",
+            unit.format_wpu(ln_wpu),
+            unit.format_wpu(pos_wpu)
+        )
     }
 
     pub fn word_count_stats(&self) -> DocumentStats {
@@ -1300,6 +1794,52 @@ pub(crate) fn parse_hf_tokens(text: &str) -> Vec<Token> {
         }
     }
     out
+}
+
+struct GuiMacroHost<'a> {
+    doc: &'a mut Document,
+    selection_anchor: &'a mut Option<usize>,
+    show_reveal_codes: &'a mut bool,
+    prefs: &'a Preferences,
+    doc_path: Option<&'a str>,
+    clipboard: &'a mut String,
+    messages: &'a mut Vec<String>,
+}
+
+impl MacroHost for GuiMacroHost<'_> {
+    fn document(&self) -> &Document {
+        self.doc
+    }
+    fn document_mut(&mut self) -> &mut Document {
+        self.doc
+    }
+    fn selection_anchor(&self) -> Option<usize> {
+        *self.selection_anchor
+    }
+    fn set_selection_anchor(&mut self, anchor: Option<usize>) {
+        *self.selection_anchor = anchor;
+    }
+    fn show_reveal_codes(&self) -> bool {
+        *self.show_reveal_codes
+    }
+    fn set_show_reveal_codes(&mut self, show: bool) {
+        *self.show_reveal_codes = show;
+    }
+    fn preferences(&self) -> &Preferences {
+        self.prefs
+    }
+    fn doc_path(&self) -> Option<&str> {
+        self.doc_path
+    }
+    fn clipboard_get(&self) -> String {
+        self.clipboard.clone()
+    }
+    fn clipboard_set(&mut self, text: &str) {
+        *self.clipboard = text.to_string();
+    }
+    fn log_message(&mut self, msg: &str) {
+        self.messages.push(msg.to_string());
+    }
 }
 
 pub use wp_core::sha256_hex;
@@ -1594,6 +2134,94 @@ mod tests {
         let ps = fs::read_to_string(&ps_path).unwrap();
         assert!(ps.contains("%%PageOrientation: Landscape\n"));
         assert!(fs::read(&pdf_path).unwrap().starts_with(b"%PDF-1.4\n"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase5_m4_gui_state_macros_prefs_find_case_summary_and_goto() {
+        let mut state = test_state("", true);
+        let default_pos = state.status_position_text();
+        assert!(default_pos.contains('"'), "default status bar uses inches: {default_pos}");
+
+        // Macro record -> pause -> resume -> stop -> replay.
+        state.start_macro_recording(None);
+        assert!(state.is_macro_recording());
+        assert!(state.status_mode_text().contains("REC"));
+        state.insert_text("alpha ");
+        state.toggle_macro_pause();
+        assert!(state.is_macro_paused());
+        assert!(state.status_mode_text().contains("Paused"));
+        state.insert_text("skip ");
+        state.toggle_macro_pause();
+        state.toggle_attribute(Attribute::Bold);
+        state.insert_text("beta");
+        state.toggle_attribute(Attribute::Bold);
+        state.insert_justification(Justification::Center);
+        state.insert_line_spacing(1.5);
+        let src = state.stop_macro_recording().unwrap();
+        assert!(!src.contains("skip"));
+        assert!(!state.is_macro_recording());
+
+        let mut replay = test_state("", true);
+        replay.play_macro_source(&src).unwrap();
+        assert_eq!(replay.document().plain_text(), "alpha beta");
+        assert!(replay
+            .document()
+            .reveal_codes_string()
+            .contains("[Bold On]beta[Bold Off]"));
+        assert!(replay.document().reveal_codes_string().contains("[Just:Center]"));
+
+        // Find/Replace & Case conversion.
+        let wrap_opts = FindOptions {
+            wrap: true,
+            ..FindOptions::default()
+        };
+        assert!(replay.find_next("beta", wrap_opts));
+        assert!(replay.replace_current("beta", "gamma", wrap_opts));
+        assert_eq!(replay.document().plain_text(), "alpha gamma");
+        assert_eq!(replay.replace_all("alpha", "omega", wrap_opts), 1);
+        assert_eq!(replay.document().plain_text(), "omega gamma");
+        replay.select_all();
+        assert!(replay.convert_case(CaseMode::InitialCap));
+        assert_eq!(replay.document().plain_text(), "Omega Gamma");
+
+        // Preferences (units, colors, size ratios) apply live & round-trip via INI.
+        let mut prefs = Preferences::default();
+        prefs.display.status_bar_units = wp_core::MeasureUnit::Centimeters;
+        prefs.font.size_ratios.large_pct = 150;
+        wp_core::ColorScheme::ClassicPaper.apply_to(&mut prefs.colors);
+        let tmp = std::env::temp_dir().join("wp_gui_phase5_m4_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ini_path = tmp.join("wordexact.ini");
+        replay.set_preferences(prefs);
+        replay.save_preferences_file(&ini_path).unwrap();
+        assert!(replay.status_position_text().contains(" cm"));
+        assert_eq!(replay.config().doc_bg_rgb, [252, 248, 234]);
+
+        let mut fresh = test_state("", true);
+        fresh.load_preferences_file(&ini_path).unwrap();
+        assert_eq!(fresh.preferences().font.size_ratios.large_pct, 150);
+
+        // Font selection & Document Summary (0x12).
+        fresh.apply_font_selection("Helve-WP", 14.0, Some([0, 0, 128]), &[Attribute::Italic]);
+        assert!(fresh.document().is_attribute_active(Attribute::Italic));
+        let sum = DocumentSummary {
+            descriptive_name: "GUI Summary".to_string(),
+            author: "Tester".to_string(),
+            ..DocumentSummary::default()
+        };
+        fresh.set_document_summary(&sum);
+        assert_eq!(fresh.document_summary().unwrap().author, "Tester");
+
+        // Go To page.
+        fresh.insert_text("P1");
+        fresh.insert_token(Token::HardPage);
+        fresh.insert_text("P2");
+        assert!(fresh.go_to_page(2));
+        assert!(fresh.status_position_text().starts_with(" Pg 2 "));
+        assert!(fresh.go_to_page(1));
+        assert!(fresh.status_position_text().starts_with(" Pg 1 "));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -12,9 +12,10 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use wp_core::layout::FontStyle;
 use wp_core::{
-    export_pdf_with_options, export_postscript_with_options, parse_header, sha256_hex, Attribute,
-    Document, ExportMetadata, ExportOptions, FontEmbedMode, PageSubset, WpdHeader, Wpu,
-    WPU_PER_INCH,
+    decode_wcm_source, encode_wcm_bytes, execute_macro, export_pdf_with_options,
+    export_postscript_with_options, parse_header, parse_macro, sha256_hex, Attribute, Document,
+    ExportMetadata, ExportOptions, FontEmbedMode, HeadlessMacroHost, PageSubset, WpdHeader, Wpu,
+    DEFAULT_MAX_MACRO_STEPS, WPU_PER_INCH,
 };
 use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
 
@@ -162,6 +163,31 @@ enum Subcommands {
         b: PathBuf,
         #[arg(long)]
         fail_on_diff: bool,
+    },
+    /// Execute a PerfectScript .wcm (or plain text) macro against a new or existing .wpd document.
+    PlayMacro {
+        #[arg(long = "macro")]
+        macro_path: PathBuf,
+        #[arg(long = "in")]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long = "font-dir")]
+        font_dirs: Vec<PathBuf>,
+        #[arg(long)]
+        dump_codes: bool,
+    },
+    /// Decode and validate a .wcm macro file and output JSON diagnostics.
+    InspectMacro {
+        #[arg(long = "macro")]
+        macro_path: PathBuf,
+    },
+    /// Parse and encode a plain-text PerfectScript source file as an uncompiled WP 8.1 .wcm.
+    EncodeMacro {
+        #[arg(long)]
+        src: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Run newline-delimited JSON commands from stdin (or --script) for differential harnesses.
     Json {
@@ -517,6 +543,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 page_index: page.map(|p| p.saturating_sub(1)),
                 enable_kerning: !no_kerning,
                 selection: None,
+                ..RenderConfig::default()
             };
             let renderer = build_renderer(&font_dirs);
             let buf = renderer.render(&doc, &config);
@@ -649,6 +676,93 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if fail_on_diff && report["canonical_doc_area_equal"] != true {
                 std::process::exit(1);
             }
+        }
+        Subcommands::PlayMacro {
+            macro_path,
+            input,
+            out,
+            font_dirs,
+            dump_codes,
+        } => {
+            let _ = build_renderer(&font_dirs);
+            let macro_bytes = fs::read(&macro_path)?;
+            let source = decode_wcm_source(&macro_bytes)?;
+            let mut doc = match input {
+                Some(ref p) => Document::from_wpd_bytes(&fs::read(p)?)?,
+                None => Document::new(),
+            };
+            let mut host = HeadlessMacroHost::new(&mut doc);
+            if let Some(ref p) = input {
+                host.doc_path = Some(p.to_string_lossy().into_owned());
+            }
+            let run = execute_macro(&source, &mut host, DEFAULT_MAX_MACRO_STEPS)?;
+            let out_bytes = doc.to_wpd_bytes();
+            write_file_with_parent(&out, &out_bytes)?;
+            let mut summary = serde_json::json!({
+                "ok": true,
+                "macro": macro_path,
+                "out": out,
+                "bytes": out_bytes.len(),
+                "sha256": sha256_hex(&out_bytes),
+                "plain_text": doc.plain_text(),
+                "steps_executed": run.steps_executed,
+                "commands_executed": run.commands_executed,
+                "messages": run.messages,
+                "search_matches": run.search_matches,
+                "replacements": run.replacements,
+                "quit_early": run.quit_early,
+            });
+            if dump_codes {
+                summary["reveal_codes"] = serde_json::json!(doc.reveal_codes_string());
+            }
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Subcommands::InspectMacro { macro_path } => {
+            let bytes = fs::read(&macro_path)?;
+            let (packet_count, has_compiled_bytecode) = match Document::from_wpd_bytes(&bytes) {
+                Ok(doc) => match doc.wpd_prefix() {
+                    Some(pref) => (
+                        Some(pref.packets.len()),
+                        pref.packets
+                            .iter()
+                            .any(|p| matches!(p.packet_type, 0x0A | 0x13 | 0x15) && !p.data.is_empty()),
+                    ),
+                    None => (None, false),
+                },
+                Err(_) => (None, false),
+            };
+            let source = decode_wcm_source(&bytes)?;
+            let (parse_ok, statement_count, parse_error) = match parse_macro(&source) {
+                Ok(prog) => (true, prog.statements.len(), None),
+                Err(e) => (false, 0, Some(e.to_string())),
+            };
+            let report = serde_json::json!({
+                "ok": true,
+                "macro": macro_path,
+                "bytes": bytes.len(),
+                "source": source,
+                "statement_count": statement_count,
+                "parse_ok": parse_ok,
+                "parse_error": parse_error,
+                "has_compiled_bytecode": has_compiled_bytecode,
+                "packet_count": packet_count,
+            });
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Subcommands::EncodeMacro { src, out } => {
+            let source = fs::read_to_string(&src)?;
+            let prog = parse_macro(&source)?;
+            let bytes = encode_wcm_bytes(&source);
+            write_file_with_parent(&out, &bytes)?;
+            let report = serde_json::json!({
+                "ok": true,
+                "src": src,
+                "out": out,
+                "bytes": bytes.len(),
+                "sha256": sha256_hex(&bytes),
+                "statement_count": prog.statements.len(),
+            });
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Subcommands::Json {
             font_dirs,
@@ -1299,6 +1413,162 @@ mod tests {
         let pdf_txt = String::from_utf8_lossy(&pdf_bytes);
         assert!(pdf_txt.contains("/Title (M3 Subset)"));
         assert!(pdf_txt.contains("/Count 2"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase5_m4_json_macros_find_case_summary_and_prefs_work() {
+        let tmp = std::env::temp_dir().join("wp_cli_phase5_m4_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let wcm_path = tmp.join("rec.wcm");
+        let sum_path = tmp.join("sum.wpd");
+        let ini_path = tmp.join("prefs.ini");
+
+        // Record -> pause -> resume -> stop -> save .wcm -> replay.
+        let mut rec = test_session();
+        rec.execute(Command::RecordMacroStart).unwrap();
+        rec.execute(Command::InsertText {
+            text: "Hello ".to_string(),
+        })
+        .unwrap();
+        rec.execute(Command::RecordMacroPause).unwrap();
+        assert_eq!(rec.state_json()["macro_paused"], true);
+        rec.execute(Command::InsertText {
+            text: "IGNORED ".to_string(),
+        })
+        .unwrap();
+        rec.execute(Command::RecordMacroPause).unwrap();
+        rec.execute(Command::ToggleAttr {
+            attr: Attribute::Bold,
+        })
+        .unwrap();
+        rec.execute(Command::InsertText {
+            text: "Macro".to_string(),
+        })
+        .unwrap();
+        rec.execute(Command::ToggleAttr {
+            attr: Attribute::Bold,
+        })
+        .unwrap();
+        rec.execute(Command::InsertJustification {
+            mode: "center".to_string(),
+        })
+        .unwrap();
+        let stop = rec
+            .execute(Command::RecordMacroStop {
+                out_wcm: Some(wcm_path.clone()),
+            })
+            .unwrap();
+        assert_eq!(stop["ok"], true);
+        assert!(!stop["source"].as_str().unwrap().contains("IGNORED"));
+
+        let mut replay = test_session();
+        let run = replay
+            .execute(Command::PlayMacro {
+                path: Some(wcm_path),
+                source: None,
+            })
+            .unwrap();
+        assert_eq!(run["ok"], true);
+        assert_eq!(replay.doc.plain_text(), "Hello Macro");
+        assert!(replay
+            .doc
+            .reveal_codes_string()
+            .contains("[Bold On]Macro[Bold Off]"));
+        assert!(replay.doc.reveal_codes_string().contains("[Just:Center]"));
+
+        // Find/Replace & ConvertCase.
+        let fr = replay
+            .execute(Command::FindReplace {
+                find: "macro".to_string(),
+                replace: Some("world".to_string()),
+                replace_all: false,
+                case_sensitive: false,
+                whole_word: true,
+                backward: true,
+                wrap: true,
+            })
+            .unwrap();
+        assert_eq!(fr["found"], true);
+        assert_eq!(fr["replaced"], true);
+        assert_eq!(replay.doc.plain_text(), "Hello world");
+
+        let len = replay.doc.tokens().len();
+        replay
+            .execute(Command::ConvertCase {
+                mode: "upper".to_string(),
+                start: Some(0),
+                end: Some(len),
+            })
+            .unwrap();
+        assert_eq!(replay.doc.plain_text(), "HELLO WORLD");
+
+        // Document Summary (0x12) round-trips through .wpd.
+        replay
+            .execute(Command::SetDocumentSummary {
+                descriptive_name: Some("Macro Report".to_string()),
+                descriptive_type: Some("Memo".to_string()),
+                creation_date: None,
+                revision_date: None,
+                author: Some("wordexact".to_string()),
+                typist: None,
+                subject: Some("RE: M4".to_string()),
+                account: None,
+                keywords: Some("macro".to_string()),
+                abstract_text: Some("Summary body".to_string()),
+            })
+            .unwrap();
+        replay
+            .execute(Command::SaveWpd {
+                path: sum_path.clone(),
+            })
+            .unwrap();
+
+        let mut loaded = test_session();
+        loaded
+            .execute(Command::OpenWpd { path: sum_path })
+            .unwrap();
+        let sum = loaded.execute(Command::GetDocumentSummary).unwrap();
+        assert_eq!(sum["summary"]["descriptive_name"], "Macro Report");
+        assert_eq!(sum["summary"]["author"], "wordexact");
+
+        // Preferences INI save/load + size_ratios affects DumpLayout line height.
+        loaded
+            .execute(Command::ToggleAttr {
+                attr: Attribute::Large,
+            })
+            .unwrap();
+        loaded
+            .execute(Command::InsertText {
+                text: "Big".to_string(),
+            })
+            .unwrap();
+        let base_h = loaded.layout_json()["lines"][0]["line_height_wpu"]
+            .as_i64()
+            .unwrap();
+        let mut prefs = wp_core::Preferences::default();
+        prefs.font.size_ratios.large_pct = 150;
+        loaded
+            .execute(Command::SetPreferences {
+                prefs: prefs.clone(),
+            })
+            .unwrap();
+        loaded
+            .execute(Command::SavePreferences {
+                path: ini_path.clone(),
+            })
+            .unwrap();
+        let mut loaded2 = test_session();
+        let lp = loaded2
+            .execute(Command::LoadPreferences { path: ini_path })
+            .unwrap();
+        assert_eq!(lp["preferences"]["font"]["size_ratios"]["large_pct"], 150);
+        loaded2.doc = loaded.doc.clone();
+        let big_h = loaded2.layout_json()["lines"][0]["line_height_wpu"]
+            .as_i64()
+            .unwrap();
+        assert!(big_h > base_h, "expected larger line height ({big_h} > {base_h})");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -40,6 +40,8 @@ const MOTIF_FG: (u8, u8, u8) = (0, 0, 0);
 #[derive(Debug)]
 struct CliOptions {
     file_path: Option<PathBuf>,
+    macro_path: Option<PathBuf>,
+    prefs_path: Option<PathBuf>,
     font_dirs: Vec<PathBuf>,
     dpi: u32,
     canvas_w: u32,
@@ -57,6 +59,8 @@ impl Default for CliOptions {
     fn default() -> Self {
         Self {
             file_path: None,
+            macro_path: None,
+            prefs_path: None,
             font_dirs: Vec::new(),
             dpi: 100,
             canvas_w: DEFAULT_CANVAS_W,
@@ -84,6 +88,8 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                     "Usage: wp-gui [OPTIONS] [FILE.wpd]\n\n\
                      Options:\n\
                        --font-dir <DIR>             Add Type 1 (.pfb/.afm) font directory (repeatable)\n\
+                       --prefs <FILE.ini>           Load preferences INI file explicitly\n\
+                       --macro <FILE.wcm>           Execute a PerfectScript .wcm macro after startup\n\
                        --dpi <DPI>                  Render DPI (default: 100)\n\
                        --canvas-size <WxH>          Inner RGBA canvas size in pixels (default: 850x568)\n\
                        --reveal-codes               Start with Reveal Codes pane shown (default)\n\
@@ -101,6 +107,16 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                 i += 1;
                 let val = args.get(i).ok_or("--font-dir requires a directory path")?;
                 opts.font_dirs.push(PathBuf::from(val));
+            }
+            "--prefs" => {
+                i += 1;
+                let val = args.get(i).ok_or("--prefs requires an INI file path")?;
+                opts.prefs_path = Some(PathBuf::from(val));
+            }
+            "--macro" => {
+                i += 1;
+                let val = args.get(i).ok_or("--macro requires a .wcm file path")?;
+                opts.macro_path = Some(PathBuf::from(val));
             }
             "--dpi" => {
                 i += 1;
@@ -229,6 +245,12 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
     if let Some(path) = &opts.file_path {
         state.set_file_path(Some(path.clone()));
     }
+    if let Some(prefs_path) = &opts.prefs_path {
+        state.load_preferences_file(prefs_path)?;
+    }
+    if let Some(macro_path) = &opts.macro_path {
+        state.play_macro_file(macro_path)?;
+    }
     Ok(state)
 }
 
@@ -327,6 +349,8 @@ impl ChromeHandles {
                 doc.is_attribute_active(Attribute::SmallCaps),
                 doc.is_attribute_active(Attribute::Superscript),
                 doc.is_attribute_active(Attribute::Subscript),
+                st.is_macro_recording(),
+                st.is_macro_paused(),
             )
         });
         let Some((
@@ -349,6 +373,8 @@ impl ChromeHandles {
             sm_caps,
             sup,
             sub,
+            macro_recording,
+            macro_paused,
         )) = snapshot
         else {
             return;
@@ -369,6 +395,8 @@ impl ChromeHandles {
 
         set_menu_active(&mut self.menu, "Edit/Undo", can_undo);
         set_menu_active(&mut self.menu, "Edit/Redo", can_redo);
+        set_menu_active(&mut self.menu, "Tools/Macro/Pause", macro_recording);
+        set_menu_checked(&mut self.menu, "Tools/Macro/Pause", macro_paused);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
         set_menu_checked(&mut self.menu, "View/Margin Guides", show_guides);
         set_menu_checked(
@@ -785,8 +813,161 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::ShowFontDialog => {
-                    let (family, size_50pt, resolved) = st_rc.borrow().active_font_info();
-                    dialogs::show_font_info_dialog(&family, size_50pt, resolved.as_deref());
+                    let (family, size_50pt, resolved, active_attrs) = {
+                        let st = st_rc.borrow();
+                        let (f, s, r) = st.active_font_info();
+                        (f, s, r, st.document().active_attributes())
+                    };
+                    if let Some(res) =
+                        dialogs::show_font_dialog(&family, size_50pt, resolved.as_deref(), &active_attrs)
+                    {
+                        st_rc.borrow_mut().apply_font_selection(
+                            &res.family,
+                            res.size_pt,
+                            res.color_rgb,
+                            &res.attrs,
+                        );
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowDocumentSummaryDialog => {
+                    let cur = st_rc.borrow().document_summary().unwrap_or_default();
+                    if let Some(next) = dialogs::show_document_summary_dialog(&cur) {
+                        st_rc.borrow_mut().set_document_summary(&next);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowPreferencesDialog => {
+                    let cur = st_rc.borrow().preferences().clone();
+                    let def_path = AppState::default_prefs_path();
+                    if let Some(next) = dialogs::show_preferences_hub_dialog(&cur, &def_path) {
+                        st_rc.borrow_mut().set_preferences(next);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowFindReplaceDialog => {
+                    let (def_f, def_r) = {
+                        let st = st_rc.borrow();
+                        (st.last_find().to_string(), st.last_replace().to_string())
+                    };
+                    if let Some(res) = dialogs::show_find_replace_dialog(&def_f, &def_r) {
+                        let mut st = st_rc.borrow_mut();
+                        match res.action {
+                            dialogs::FindReplaceAction::FindNext
+                            | dialogs::FindReplaceAction::FindPrev => {
+                                st.find_next(&res.find, res.opts);
+                            }
+                            dialogs::FindReplaceAction::Replace => {
+                                st.replace_current(&res.find, &res.replace, res.opts);
+                            }
+                            dialogs::FindReplaceAction::ReplaceAll => {
+                                st.replace_all(&res.find, &res.replace, res.opts);
+                            }
+                        }
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowGoToDialog => {
+                    let (cur_pg, total_pg) = {
+                        let st = st_rc.borrow();
+                        let dl = &st.rendered().document_layout;
+                        (
+                            dl.cursor.map(|c| c.displayed_page_number).unwrap_or(1),
+                            dl.page_count(),
+                        )
+                    };
+                    if let Some(pg) = dialogs::show_go_to_dialog(cur_pg as usize, total_pg) {
+                        if st_rc.borrow_mut().go_to_page(pg) {
+                            need_redraw = true;
+                        }
+                    }
+                }
+                UiAction::ConvertCase(mode) => {
+                    if st_rc.borrow_mut().convert_case(mode) {
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowLineSpacingDialog => {
+                    if let Some(sp) = dialogs::show_line_spacing_dialog(1.0) {
+                        st_rc.borrow_mut().insert_line_spacing(sp);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::InsertJustification(just) => {
+                    st_rc.borrow_mut().insert_justification(just);
+                    need_redraw = true;
+                }
+                UiAction::ShowMacroPlayDialog => {
+                    let dir = st_rc.borrow().preferences().files.macros_dir.clone();
+                    if let Some(path) = dialogs::show_macro_play_dialog(&dir) {
+                        if let Err(e) = st_rc.borrow_mut().play_macro_file(&path) {
+                            dialogs::show_error_dialog(&e);
+                        }
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowMacroRecordDialog => {
+                    let recording = st_rc.borrow().is_macro_recording();
+                    if recording {
+                        if let Err(e) = st_rc.borrow_mut().stop_macro_recording() {
+                            dialogs::show_error_dialog(&e);
+                        }
+                        need_redraw = true;
+                    } else {
+                        let dir = st_rc.borrow().preferences().files.macros_dir.clone();
+                        if let Some(path) = dialogs::show_macro_record_dialog(&dir) {
+                            st_rc.borrow_mut().start_macro_recording(Some(path));
+                            need_redraw = true;
+                        }
+                    }
+                }
+                UiAction::ToggleMacroPause => {
+                    st_rc.borrow_mut().toggle_macro_pause();
+                    need_redraw = true;
+                }
+                UiAction::ShowMacroEditorDialog => {
+                    let (last_path, initial_src) = {
+                        let st = st_rc.borrow();
+                        let p = st.last_macro_path().map(|x| x.to_path_buf());
+                        let src = p
+                            .as_deref()
+                            .and_then(|path| std::fs::read(path).ok())
+                            .and_then(|b| wp_core::decode_wcm_source(&b).ok())
+                            .unwrap_or_else(|| {
+                                "Application (A1; \"WordPerfect\"; Default; \"US\")\nType ({Text: \"Hello from macro\"})\n".to_string()
+                            });
+                        (p, src)
+                    };
+                    if let Some(action) =
+                        dialogs::show_macro_editor_dialog(&initial_src, last_path.as_deref())
+                    {
+                        match action {
+                            dialogs::MacroEditorAction::Play(src) => {
+                                if let Err(e) = st_rc.borrow_mut().play_macro_source(&src) {
+                                    dialogs::show_error_dialog(&e);
+                                }
+                                need_redraw = true;
+                            }
+                            dialogs::MacroEditorAction::SaveAndClose { path, source } => {
+                                let bytes = wp_core::encode_wcm_bytes(&source);
+                                if let Some(parent) = path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                match std::fs::write(&path, &bytes) {
+                                    Ok(()) => st_rc.borrow_mut().set_status_message(format!(
+                                        "Saved macro {} ({} bytes)",
+                                        path.display(),
+                                        bytes.len()
+                                    )),
+                                    Err(e) => dialogs::show_error_dialog(&format!(
+                                        "Failed to save {}: {e}",
+                                        path.display()
+                                    )),
+                                }
+                                need_redraw = true;
+                            }
+                        }
+                    }
                 }
                 UiAction::ShowMarginsDialog => {
                     let page = *st_rc.borrow().document().page();
@@ -1093,6 +1274,27 @@ fn main() {
         MenuFlag::MenuDivider,
         UiAction::ExportPostScript,
     );
+    add_item(
+        &mut menu,
+        "&File/Properties/Document &Summary...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowDocumentSummaryDialog,
+    );
+    add_item(
+        &mut menu,
+        "&File/Properties/Document &Info...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowDocumentInfo,
+    );
+    add_item(
+        &mut menu,
+        "&File/Pre&ferences...",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::ShowPreferencesDialog,
+    );
     add_item(&mut menu, "&File/&Exit", accel | 'q', MenuFlag::Normal, UiAction::ExitApp);
 
     add_item(&mut menu, "&Edit/&Undo", accel | 'z', MenuFlag::Normal, UiAction::Undo);
@@ -1105,6 +1307,41 @@ fn main() {
         accel | 'v',
         MenuFlag::MenuDivider,
         UiAction::RequestPaste,
+    );
+    add_item(
+        &mut menu,
+        "&Edit/&Find and Replace...",
+        accel | Shortcut::from_key(Key::F2),
+        MenuFlag::Normal,
+        UiAction::ShowFindReplaceDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Edit/&Go To...",
+        accel | 'g',
+        MenuFlag::Normal,
+        UiAction::ShowGoToDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Edit/Convert Case/&Uppercase",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ConvertCase(wp_core::CaseMode::Upper),
+    );
+    add_item(
+        &mut menu,
+        "&Edit/Convert Case/&Lowercase",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ConvertCase(wp_core::CaseMode::Lower),
+    );
+    add_item(
+        &mut menu,
+        "&Edit/Convert Case/&Initial Caps",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::ConvertCase(wp_core::CaseMode::InitialCap),
     );
     add_item(
         &mut menu,
@@ -1210,6 +1447,48 @@ fn main() {
     );
     add_item(
         &mut menu,
+        "&Format/Line &Spacing...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowLineSpacingDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Justification/&Left",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::InsertJustification(wp_core::Justification::Left),
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Justification/&Full",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::InsertJustification(wp_core::Justification::Full),
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Justification/&Center",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::InsertJustification(wp_core::Justification::Center),
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Justification/&Right",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::InsertJustification(wp_core::Justification::Right),
+    );
+    add_item(
+        &mut menu,
+        "&Format/&Justification/&All",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::InsertJustification(wp_core::Justification::All),
+    );
+    add_item(
+        &mut menu,
         "&Format/Colu&mns...",
         Shortcut::None,
         MenuFlag::Normal,
@@ -1300,6 +1579,34 @@ fn main() {
         UiAction::ToggleAttr(Attribute::Subscript),
     );
 
+    add_item(
+        &mut menu,
+        "&Tools/&Macro/&Play...",
+        accel | Shortcut::Shift | Shortcut::from_key(Key::F10),
+        MenuFlag::Normal,
+        UiAction::ShowMacroPlayDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/&Macro/&Record...",
+        accel | Shortcut::from_key(Key::F10),
+        MenuFlag::Normal,
+        UiAction::ShowMacroRecordDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/&Macro/Pa&use",
+        Shortcut::None,
+        MenuFlag::Inactive,
+        UiAction::ToggleMacroPause,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/&Macro/&Edit...",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::ShowMacroEditorDialog,
+    );
     add_item(
         &mut menu,
         "&Tools/&Word Count...",

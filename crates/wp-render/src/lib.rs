@@ -464,4 +464,58 @@ mod tests {
             assert!(pdf1[off..].starts_with(prefix.as_bytes()));
         }
     }
+
+    #[test]
+    fn phase5_m4_preferences_control_render_output_and_defaults_match() {
+        let mut doc = Document::new();
+        doc.toggle_attribute(wp_core::Attribute::Large);
+        doc.insert_str("Hello world");
+        doc.toggle_attribute(wp_core::Attribute::Large);
+        doc.insert_table(
+            2,
+            1,
+            None,
+            &[
+                "A".chars().map(Token::Char).collect(),
+                "B".chars().map(Token::Char).collect(),
+            ],
+            None,
+        );
+
+        let renderer = PageRenderer::new();
+        let def_cfg = RenderConfig {
+            width_px: 850,
+            height_px: 568,
+            show_reveal_codes: true,
+            ..RenderConfig::default()
+        };
+        let mut applied_default = RenderConfig {
+            width_px: 850,
+            height_px: 568,
+            show_reveal_codes: true,
+            ..RenderConfig::default()
+        };
+        applied_default.apply_preferences(&wp_core::Preferences::default());
+        assert_eq!(def_cfg, applied_default);
+        let base_buf = renderer.render(&doc, &def_cfg);
+
+        // Custom preferences alter background, reveal pane, gridlines, diamonds, and size ratio.
+        let mut prefs = wp_core::Preferences::default();
+        wp_core::ColorScheme::WpBlue.apply_to(&mut prefs.colors);
+        prefs.display.show_table_gridlines = false;
+        prefs.display.reveal_show_spaces_as_diamonds = false;
+        prefs.display.reveal_wrap_lines = false;
+        prefs.font.size_ratios.large_pct = 150;
+        let mut custom_cfg = def_cfg;
+        custom_cfg.apply_preferences(&prefs);
+        let custom_view = renderer.render_with_metrics(&doc, &custom_cfg);
+        assert_ne!(custom_view.buffer.as_bytes(), base_buf.as_bytes());
+        assert_eq!(custom_view.buffer.get_pixel(200, 10), [0, 0, 128, 255]);
+        assert_eq!(
+            custom_view.layout.lines[0].glyphs[0].style.size_50pt,
+            900
+        );
+        // Bottom Reveal Codes pane uses WpBlue reveal_bg_rgb.
+        assert_eq!(custom_view.buffer.get_pixel(10, 560), [0, 0, 102, 255]);
+    }
 }

@@ -6,16 +6,20 @@ use fltk::button::{Button, CheckButton, ReturnButton};
 use fltk::dialog::{self, FileDialog, FileDialogOptions, FileDialogType};
 use fltk::enums::{Align, FrameType};
 use fltk::frame::Frame;
-use fltk::input::{FloatInput, Input};
+use fltk::group::{Group, Tabs};
+use fltk::input::{FloatInput, Input, IntInput, MultilineInput};
 use fltk::menu::Choice;
 use fltk::prelude::*;
+use fltk::text::{TextBuffer, TextEditor};
 use fltk::window::Window;
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wp_core::{
-    ColumnType, HeaderFooterKind, HeaderFooterOccurrence, Justification, PageNumberMethod,
-    PageNumberPosition, StyleDefinition, StyleKind, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
+    parse_macro, Attribute, ColorScheme, ColumnType, DefaultViewPref, DefaultZoomPref,
+    DocumentSummary, FindOptions, HeaderFooterKind, HeaderFooterOccurrence, Justification,
+    KeyboardProfile, MeasureUnit, PageNumberMethod, PageNumberPosition, Preferences, RedlineMethod,
+    SaveWorkspacePref, StyleDefinition, StyleKind, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
     SUPPRESS_HEADER_A, SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
     SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B,
 };
@@ -658,13 +662,151 @@ fn show_create_style_subdialog() -> Option<StylesDialogResult> {
     out
 }
 
-pub fn show_font_info_dialog(family: &str, size_50pt: u32, resolved: Option<&str>) {
-    let pt = size_50pt as f32 / 50.0;
-    let res = resolved.unwrap_or("(fallback metrics — no Type 1 font loaded)");
-    let msg = format!(
-        "Document Initial Font\n\nFamily: {family}\nSize: {pt:.1} pt ({size_50pt} / 50 pt)\nResolved Type 1 face: {res}\n\nNote: Use F6 (Bold), F7 (Italic), F8 (Underline) or Format toolbar toggles for inline styling."
+/// Result returned from the interactive Font modal dialog.
+#[derive(Debug, Clone)]
+pub struct FontDialogResult {
+    pub family: String,
+    pub size_pt: f64,
+    pub color_rgb: Option<[u8; 3]>,
+    pub attrs: Vec<Attribute>,
+}
+
+/// Interactive Motif Font chooser modeled on WordPerfect 8.1 (`F9`).
+pub fn show_font_dialog(
+    family: &str,
+    size_50pt: u32,
+    resolved: Option<&str>,
+    active_attrs: &[Attribute],
+) -> Option<FontDialogResult> {
+    let result: Rc<RefCell<Option<FontDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(450, 345).with_label("Font");
+    win.make_modal(true);
+
+    let mut fam_choice = Choice::new(105, 16, 225, 24, "Font Face:");
+    let families = ["Roman-WP", "Helve-WP", "Courier-WP", "Times New Roman", "Helvetica", "Courier"];
+    let mut fam_idx = 0i32;
+    for (idx, f) in families.iter().enumerate() {
+        fam_choice.add_choice(f);
+        if family.to_ascii_lowercase().contains(&f.to_ascii_lowercase())
+            || f.eq_ignore_ascii_case(family)
+        {
+            fam_idx = idx as i32;
+        }
+    }
+    fam_choice.set_value(fam_idx);
+
+    let mut size_in = FloatInput::new(375, 16, 58, 24, "Size:");
+    size_in.set_value(&format!("{:.1}", (size_50pt as f64) / 50.0));
+
+    let res_text = format!(
+        "Resolved Type 1: {}",
+        resolved.unwrap_or("(fallback metrics)")
     );
-    show_info_window("Font", &msg, 420, 175);
+    let mut res_lbl = Frame::new(16, 46, 418, 20, "");
+    res_lbl.set_label(&res_text);
+    res_lbl.set_align(Align::Left | Align::Inside);
+    res_lbl.set_label_size(11);
+
+    let mut hdr = Frame::new(16, 72, 200, 18, "Appearance / Position / Size:");
+    hdr.set_align(Align::Left | Align::Inside);
+
+    let make_chk = |x: i32, y: i32, label: &str, attr: Attribute| {
+        let c = CheckButton::new(x, y, 138, 22, label);
+        c.set_checked(active_attrs.contains(&attr));
+        c
+    };
+    let chk_bold = make_chk(20, 96, "Bold", Attribute::Bold);
+    let chk_italic = make_chk(20, 120, "Italic", Attribute::Italic);
+    let chk_und = make_chk(20, 144, "Underline", Attribute::Underline);
+    let chk_dbl = make_chk(20, 168, "Double Und.", Attribute::DoubleUnderline);
+    let chk_strike = make_chk(20, 192, "Strikeout", Attribute::Strikeout);
+
+    let chk_redline = make_chk(165, 96, "Redline", Attribute::Redline);
+    let chk_smcaps = make_chk(165, 120, "Small Caps", Attribute::SmallCaps);
+    let chk_outline = make_chk(165, 144, "Outline", Attribute::Outline);
+    let chk_shadow = make_chk(165, 168, "Shadow", Attribute::Shadow);
+    let chk_rev = make_chk(165, 192, "Reverse Video", Attribute::ReverseVideo);
+
+    let chk_sup = make_chk(305, 96, "Superscript", Attribute::Superscript);
+    let chk_sub = make_chk(305, 120, "Subscript", Attribute::Subscript);
+    let chk_fine = make_chk(305, 144, "Fine", Attribute::FinePrint);
+    let chk_small = make_chk(305, 168, "Small", Attribute::SmallPrint);
+    let chk_large = make_chk(305, 192, "Large", Attribute::Large);
+    let chk_vlarge = make_chk(305, 216, "Very Large", Attribute::VeryLarge);
+    let chk_xlarge = make_chk(305, 240, "Extra Large", Attribute::ExtraLarge);
+
+    let chk_set_color = CheckButton::new(20, 232, 130, 24, "Set Text Color:");
+    let mut color_r = IntInput::new(150, 232, 42, 24, "R");
+    color_r.set_value("0");
+    let mut color_g = IntInput::new(208, 232, 42, 24, "G");
+    color_g.set_value("0");
+    let mut color_b = IntInput::new(266, 232, 42, 24, "B");
+    color_b.set_value("0");
+
+    let mut ok = ReturnButton::new(266, 296, 80, 26, "OK");
+    let mut cancel = Button::new(354, 296, 80, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let fam = fam_choice
+                .choice()
+                .unwrap_or_else(|| "Roman-WP".to_string());
+            let size_pt = size_in.value().trim().parse::<f64>().unwrap_or(12.0).clamp(4.0, 144.0);
+            let mut attrs = Vec::new();
+            for (chk, attr) in [
+                (&chk_bold, Attribute::Bold),
+                (&chk_italic, Attribute::Italic),
+                (&chk_und, Attribute::Underline),
+                (&chk_dbl, Attribute::DoubleUnderline),
+                (&chk_strike, Attribute::Strikeout),
+                (&chk_redline, Attribute::Redline),
+                (&chk_smcaps, Attribute::SmallCaps),
+                (&chk_outline, Attribute::Outline),
+                (&chk_shadow, Attribute::Shadow),
+                (&chk_rev, Attribute::ReverseVideo),
+                (&chk_sup, Attribute::Superscript),
+                (&chk_sub, Attribute::Subscript),
+                (&chk_fine, Attribute::FinePrint),
+                (&chk_small, Attribute::SmallPrint),
+                (&chk_large, Attribute::Large),
+                (&chk_vlarge, Attribute::VeryLarge),
+                (&chk_xlarge, Attribute::ExtraLarge),
+            ] {
+                if chk.is_checked() {
+                    attrs.push(attr);
+                }
+            }
+            let color_rgb = if chk_set_color.is_checked() {
+                let r = color_r.value().trim().parse::<i32>().unwrap_or(0).clamp(0, 255) as u8;
+                let g = color_g.value().trim().parse::<i32>().unwrap_or(0).clamp(0, 255) as u8;
+                let b = color_b.value().trim().parse::<i32>().unwrap_or(0).clamp(0, 255) as u8;
+                Some([r, g, b])
+            } else {
+                None
+            };
+            *res.borrow_mut() = Some(FontDialogResult {
+                family: fam,
+                size_pt,
+                color_rgb,
+                attrs,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
 }
 
 pub fn show_word_count_dialog(stats: DocumentStats) {
@@ -969,5 +1111,1198 @@ pub fn show_page_size_dialog(cur_w_in: f64, cur_h_in: f64) -> Option<(i32, i32)>
         app::wait();
     }
     let out = *result.borrow();
+    out
+}
+
+// ---- Phase 5 Milestone 4 Dialogs ----
+
+#[derive(Debug, Clone)]
+pub enum FindReplaceAction {
+    FindNext,
+    FindPrev,
+    Replace,
+    ReplaceAll,
+}
+
+#[derive(Debug, Clone)]
+pub struct FindReplaceDialogResult {
+    pub action: FindReplaceAction,
+    pub find: String,
+    pub replace: String,
+    pub opts: FindOptions,
+}
+
+pub fn show_find_replace_dialog(
+    default_find: &str,
+    default_replace: &str,
+) -> Option<FindReplaceDialogResult> {
+    let result: Rc<RefCell<Option<FindReplaceDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(400, 195)
+        .with_label("Find and Replace");
+    win.make_modal(true);
+
+    let mut find_in = Input::new(95, 16, 288, 24, "Find:");
+    find_in.set_value(default_find);
+    let mut rep_in = Input::new(95, 48, 288, 24, "Replace:");
+    rep_in.set_value(default_replace);
+
+    let chk_case = CheckButton::new(20, 82, 120, 22, "Match case");
+    let chk_word = CheckButton::new(145, 82, 120, 22, "Whole word");
+    let chk_wrap = CheckButton::new(270, 82, 110, 22, "Wrap around");
+    chk_wrap.set_checked(true);
+
+    let mut btn_next = ReturnButton::new(16, 120, 86, 26, "Find Next");
+    let mut btn_prev = Button::new(110, 120, 86, 26, "Find Prev");
+    let mut btn_rep = Button::new(204, 120, 86, 26, "Replace");
+    let mut btn_all = Button::new(298, 120, 86, 26, "Replace All");
+    let mut btn_close = Button::new(298, 156, 86, 26, "Close");
+
+    fn wire<W: WidgetExt>(
+        btn: &mut W,
+        action: FindReplaceAction,
+        win: &Window,
+        result: &Rc<RefCell<Option<FindReplaceDialogResult>>>,
+        find_in: &Input,
+        rep_in: &Input,
+        chk_case: &CheckButton,
+        chk_word: &CheckButton,
+        chk_wrap: &CheckButton,
+    ) {
+        let res = Rc::clone(result);
+        let mut w = win.clone();
+        let fi = find_in.clone();
+        let ri = rep_in.clone();
+        let cc = chk_case.clone();
+        let cw = chk_word.clone();
+        let cwrap = chk_wrap.clone();
+        btn.set_callback(move |_| {
+            let find = fi.value();
+            if find.is_empty() {
+                show_error_dialog("Enter text to find.");
+                return;
+            }
+            let backward = matches!(action, FindReplaceAction::FindPrev);
+            *res.borrow_mut() = Some(FindReplaceDialogResult {
+                action: action.clone(),
+                find,
+                replace: ri.value(),
+                opts: FindOptions {
+                    case_sensitive: cc.is_checked(),
+                    whole_word: cw.is_checked(),
+                    backward,
+                    wrap: cwrap.is_checked(),
+                },
+            });
+            w.hide();
+        });
+    }
+
+    wire(
+        &mut btn_next,
+        FindReplaceAction::FindNext,
+        &win,
+        &result,
+        &find_in,
+        &rep_in,
+        &chk_case,
+        &chk_word,
+        &chk_wrap,
+    );
+    wire(
+        &mut btn_prev,
+        FindReplaceAction::FindPrev,
+        &win,
+        &result,
+        &find_in,
+        &rep_in,
+        &chk_case,
+        &chk_word,
+        &chk_wrap,
+    );
+    wire(
+        &mut btn_rep,
+        FindReplaceAction::Replace,
+        &win,
+        &result,
+        &find_in,
+        &rep_in,
+        &chk_case,
+        &chk_word,
+        &chk_wrap,
+    );
+    wire(
+        &mut btn_all,
+        FindReplaceAction::ReplaceAll,
+        &win,
+        &result,
+        &find_in,
+        &rep_in,
+        &chk_case,
+        &chk_word,
+        &chk_wrap,
+    );
+    {
+        let mut w = win.clone();
+        btn_close.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+pub fn show_go_to_dialog(current_page: usize, total_pages: usize) -> Option<usize> {
+    let result: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(270, 120).with_label("Go To");
+    win.make_modal(true);
+
+    let mut lbl = Frame::new(14, 12, 240, 20, "");
+    lbl.set_label(&format!("Page number (1-{total_pages}):"));
+    lbl.set_align(Align::Left | Align::Inside);
+
+    let mut pg_in = IntInput::new(115, 38, 138, 24, "Page:");
+    pg_in.set_value(&current_page.to_string());
+
+    let mut ok = ReturnButton::new(92, 78, 76, 26, "OK");
+    let mut cancel = Button::new(176, 78, 76, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let n = pg_in.value().trim().parse::<usize>().unwrap_or(current_page);
+            *res.borrow_mut() = Some(n.max(1));
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *result.borrow();
+    out
+}
+
+pub fn show_line_spacing_dialog(current: f64) -> Option<f64> {
+    let result: Rc<RefCell<Option<f64>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(265, 115)
+        .with_label("Line Spacing");
+    win.make_modal(true);
+
+    let mut sp_in = FloatInput::new(115, 22, 130, 24, "Spacing:");
+    sp_in.set_value(&format!("{current:.2}"));
+
+    let mut ok = ReturnButton::new(87, 68, 76, 26, "OK");
+    let mut cancel = Button::new(171, 68, 76, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let v = sp_in.value().trim().parse::<f64>().unwrap_or(1.0);
+            if !v.is_finite() || !(0.5..=8.0).contains(&v) {
+                show_error_dialog("Line spacing must be between 0.5 and 8.0.");
+                return;
+            }
+            *res.borrow_mut() = Some(v);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *result.borrow();
+    out
+}
+
+pub fn show_document_summary_dialog(current: &DocumentSummary) -> Option<DocumentSummary> {
+    let result: Rc<RefCell<Option<DocumentSummary>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(450, 395)
+        .with_label("Document Summary");
+    win.make_modal(true);
+
+    let mut name_in = Input::new(145, 16, 288, 24, "Descriptive Name:");
+    name_in.set_value(&current.descriptive_name);
+    let mut type_in = Input::new(145, 46, 288, 24, "Descriptive Type:");
+    type_in.set_value(&current.descriptive_type);
+    let mut author_in = Input::new(145, 76, 288, 24, "Author:");
+    author_in.set_value(&current.author);
+    let mut typist_in = Input::new(145, 106, 288, 24, "Typist:");
+    typist_in.set_value(&current.typist);
+    let mut subj_in = Input::new(145, 136, 288, 24, "Subject:");
+    subj_in.set_value(&current.subject);
+    let mut acct_in = Input::new(145, 166, 288, 24, "Account:");
+    acct_in.set_value(&current.account);
+    let mut kw_in = Input::new(145, 196, 288, 24, "Keywords:");
+    kw_in.set_value(&current.keywords);
+    let mut abs_in = MultilineInput::new(145, 226, 288, 92, "Abstract:");
+    abs_in.set_value(&current.abstract_text);
+
+    let date_txt = format!(
+        "Created: {}   Revised: {}",
+        current
+            .creation_date
+            .map(|d| d.format_iso())
+            .unwrap_or_else(|| "(none)".to_string()),
+        current
+            .revision_date
+            .map(|d| d.format_iso())
+            .unwrap_or_else(|| "(none)".to_string())
+    );
+    let mut date_lbl = Frame::new(16, 326, 418, 20, "");
+    date_lbl.set_label(&date_txt);
+    date_lbl.set_align(Align::Left | Align::Inside);
+    date_lbl.set_label_size(11);
+
+    let mut ok = ReturnButton::new(269, 356, 78, 26, "OK");
+    let mut cancel = Button::new(355, 356, 78, 26, "Cancel");
+
+    let base = current.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            *res.borrow_mut() = Some(DocumentSummary {
+                descriptive_name: name_in.value(),
+                descriptive_type: type_in.value(),
+                creation_date: base.creation_date,
+                revision_date: base.revision_date,
+                author: author_in.value(),
+                typist: typist_in.value(),
+                subject: subj_in.value(),
+                account: acct_in.value(),
+                keywords: kw_in.value(),
+                abstract_text: abs_in.value(),
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+pub fn show_macro_record_dialog(default_dir: &str) -> Option<PathBuf> {
+    let mut dlg = FileDialog::new(FileDialogType::BrowseSaveFile);
+    dlg.set_title("Record Macro");
+    dlg.set_option(FileDialogOptions::SaveAsConfirm);
+    dlg.set_filter("WordPerfect Macros\t*.wcm\nAll Files\t*");
+    if !default_dir.is_empty() {
+        let dir = PathBuf::from(default_dir);
+        let _ = dlg.set_directory(&dir);
+    }
+    dlg.set_preset_file("recorded.wcm");
+    dlg.show();
+    let p = dlg.filename();
+    if p.as_os_str().is_empty() {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+pub fn show_macro_play_dialog(default_dir: &str) -> Option<PathBuf> {
+    let mut dlg = FileDialog::new(FileDialogType::BrowseFile);
+    dlg.set_title("Play Macro");
+    dlg.set_filter("WordPerfect Macros\t*.{wcm,WCM}\nPerfectScript Text\t*.txt\nAll Files\t*");
+    if !default_dir.is_empty() {
+        let dir = PathBuf::from(default_dir);
+        let _ = dlg.set_directory(&dir);
+    }
+    dlg.show();
+    let p = dlg.filename();
+    if p.as_os_str().is_empty() {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum MacroEditorAction {
+    Play(String),
+    SaveAndClose { path: PathBuf, source: String },
+}
+
+pub fn show_macro_editor_dialog(
+    initial_source: &str,
+    default_path: Option<&Path>,
+) -> Option<MacroEditorAction> {
+    let result: Rc<RefCell<Option<MacroEditorAction>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(560, 420)
+        .with_label("Macro Editor");
+    win.make_modal(true);
+
+    let mut path_in = Input::new(82, 12, 464, 24, "Macro File:");
+    if let Some(p) = default_path {
+        path_in.set_value(&p.display().to_string());
+    }
+
+    let mut buf = TextBuffer::default();
+    buf.set_text(initial_source);
+    let mut ed = TextEditor::new(14, 44, 532, 326, "");
+    ed.set_buffer(buf.clone());
+    ed.set_text_font(fltk::enums::Font::Courier);
+    ed.set_text_size(12);
+
+    let mut btn_val = Button::new(14, 380, 90, 26, "Validate");
+    let mut btn_save = Button::new(266, 380, 92, 26, "Save .wcm");
+    let mut btn_play = ReturnButton::new(366, 380, 88, 26, "Play Now");
+    let mut btn_close = Button::new(462, 380, 84, 26, "Close");
+
+    {
+        let b = buf.clone();
+        btn_val.set_callback(move |_| match parse_macro(&b.text()) {
+            Ok(prog) => dialog::message_default(&format!(
+                "Macro syntax OK ({} top-level statement(s)).",
+                prog.statements.len()
+            )),
+            Err(e) => show_error_dialog(&format!("Syntax error: {e}")),
+        });
+    }
+    {
+        let b = buf.clone();
+        let pi = path_in.clone();
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        btn_save.set_callback(move |_| {
+            let src = b.text();
+            if let Err(e) = parse_macro(&src) {
+                show_error_dialog(&format!("Cannot save invalid macro: {e}"));
+                return;
+            }
+            let target = if pi.value().trim().is_empty() {
+                let mut dlg = FileDialog::new(FileDialogType::BrowseSaveFile);
+                dlg.set_title("Save Macro (.wcm)");
+                dlg.set_filter("WordPerfect Macros\t*.wcm\nAll Files\t*");
+                dlg.set_preset_file("macro.wcm");
+                dlg.show();
+                let p = dlg.filename();
+                if p.as_os_str().is_empty() {
+                    return;
+                }
+                p
+            } else {
+                PathBuf::from(pi.value().trim())
+            };
+            *res.borrow_mut() = Some(MacroEditorAction::SaveAndClose {
+                path: target,
+                source: src,
+            });
+            w.hide();
+        });
+    }
+    {
+        let b = buf.clone();
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        btn_play.set_callback(move |_| {
+            let src = b.text();
+            if let Err(e) = parse_macro(&src) {
+                show_error_dialog(&format!("Macro syntax error: {e}"));
+                return;
+            }
+            *res.borrow_mut() = Some(MacroEditorAction::Play(src));
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        btn_close.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// 10-icon Motif Preferences Hub modeled on WordPerfect 8.1.
+pub fn show_preferences_hub_dialog(
+    current: &Preferences,
+    default_save_path: &Path,
+) -> Option<Preferences> {
+    let draft = Rc::new(RefCell::new(current.clone()));
+    let accepted = Rc::new(RefCell::new(false));
+
+    let mut win = Window::default()
+        .with_size(530, 265)
+        .with_label("Preferences");
+    win.make_modal(true);
+
+    let mut hdr = Frame::new(14, 10, 500, 20, "Configure WordPerfect 8.1 / wordexact Preferences:");
+    hdr.set_align(Align::Left | Align::Inside);
+
+    let labels = [
+        "Display",
+        "Environment",
+        "Files",
+        "Summary",
+        "Font",
+        "Convert",
+        "App Bar",
+        "Keyboard",
+        "Colors",
+        "Print",
+    ];
+    for (idx, lbl) in labels.iter().enumerate() {
+        let col = (idx % 5) as i32;
+        let row = (idx / 5) as i32;
+        let mut b = Button::new(16 + col * 101, 42 + row * 68, 94, 56, *lbl);
+        b.set_frame(FrameType::UpBox);
+        let d = Rc::clone(&draft);
+        b.set_callback(move |_| {
+            let cur = d.borrow().clone();
+            let updated = match idx {
+                0 => show_pref_display_dialog(&cur),
+                1 => show_pref_environment_dialog(&cur),
+                2 => show_pref_files_dialog(&cur),
+                3 => show_pref_summary_dialog(&cur),
+                4 => show_pref_font_dialog(&cur),
+                5 => show_pref_convert_dialog(&cur),
+                6 => show_pref_app_bar_dialog(&cur),
+                7 => show_pref_keyboard_dialog(&cur),
+                8 => show_pref_colors_dialog(&cur),
+                _ => show_pref_print_dialog(&cur),
+            };
+            if let Some(next) = updated {
+                *d.borrow_mut() = next;
+            }
+        });
+    }
+
+    let mut btn_load = Button::new(16, 212, 84, 28, "Load INI...");
+    let mut btn_save = Button::new(108, 212, 84, 28, "Save INI...");
+    let mut btn_reset = Button::new(200, 212, 108, 28, "Reset Defaults");
+    let mut btn_ok = ReturnButton::new(350, 212, 78, 28, "OK");
+    let mut btn_cancel = Button::new(436, 212, 78, 28, "Cancel");
+
+    {
+        let d = Rc::clone(&draft);
+        btn_load.set_callback(move |_| {
+            let mut dlg = FileDialog::new(FileDialogType::BrowseFile);
+            dlg.set_title("Load Preferences INI");
+            dlg.set_filter("INI Files\t*.ini\nAll Files\t*");
+            dlg.show();
+            let p = dlg.filename();
+            if p.as_os_str().is_empty() {
+                return;
+            }
+            match std::fs::read_to_string(&p) {
+                Ok(raw) => match Preferences::from_ini_str(&raw) {
+                    Ok(parsed) => *d.borrow_mut() = parsed,
+                    Err(e) => show_error_dialog(&format!("Invalid INI: {e}")),
+                },
+                Err(e) => show_error_dialog(&format!("Failed to read {}: {e}", p.display())),
+            }
+        });
+    }
+    {
+        let d = Rc::clone(&draft);
+        let def_path = default_save_path.to_path_buf();
+        btn_save.set_callback(move |_| {
+            let mut dlg = FileDialog::new(FileDialogType::BrowseSaveFile);
+            dlg.set_title("Save Preferences INI");
+            dlg.set_filter("INI Files\t*.ini\nAll Files\t*");
+            if let Some(name) = def_path.file_name().and_then(|s| s.to_str()) {
+                dlg.set_preset_file(name);
+            }
+            if let Some(dir) = def_path.parent() {
+                let db = dir.to_path_buf();
+                let _ = dlg.set_directory(&db);
+            }
+            dlg.show();
+            let p = dlg.filename();
+            if p.as_os_str().is_empty() {
+                return;
+            }
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let ini = d.borrow().to_ini_string();
+            if let Err(e) = std::fs::write(&p, ini.as_bytes()) {
+                show_error_dialog(&format!("Failed to write {}: {e}", p.display()));
+            }
+        });
+    }
+    {
+        let d = Rc::clone(&draft);
+        btn_reset.set_callback(move |_| {
+            *d.borrow_mut() = Preferences::default();
+        });
+    }
+    {
+        let acc = Rc::clone(&accepted);
+        let mut w = win.clone();
+        btn_ok.set_callback(move |_| {
+            *acc.borrow_mut() = true;
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        btn_cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    if *accepted.borrow() {
+        Some(draft.borrow().clone())
+    } else {
+        None
+    }
+}
+
+fn unit_to_idx(u: MeasureUnit) -> i32 {
+    match u {
+        MeasureUnit::Inches => 0,
+        MeasureUnit::Centimeters => 1,
+        MeasureUnit::Millimeters => 2,
+        MeasureUnit::Points => 3,
+        MeasureUnit::Wpu1200 => 4,
+    }
+}
+
+fn idx_to_unit(i: i32) -> MeasureUnit {
+    match i {
+        1 => MeasureUnit::Centimeters,
+        2 => MeasureUnit::Millimeters,
+        3 => MeasureUnit::Points,
+        4 => MeasureUnit::Wpu1200,
+        _ => MeasureUnit::Inches,
+    }
+}
+
+fn show_pref_display_dialog(cur: &Preferences) -> Option<Preferences> {
+    let result: Rc<RefCell<Option<Preferences>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(400, 290)
+        .with_label("Display Preferences");
+    win.make_modal(true);
+
+    let tabs = Tabs::new(12, 12, 376, 224, "");
+
+    // Document tab
+    let g_doc = Group::new(12, 36, 376, 200, "Document");
+    let chk_guides = CheckButton::new(28, 54, 240, 24, "Show margin guidelines");
+    chk_guides.set_checked(cur.display.show_margin_guides);
+    let chk_grid = CheckButton::new(28, 84, 240, 24, "Show table gridlines");
+    chk_grid.set_checked(cur.display.show_table_gridlines);
+    let chk_blink = CheckButton::new(28, 114, 240, 24, "Blinking cursor");
+    chk_blink.set_checked(cur.display.blinking_cursor);
+    let mut u_meas = Choice::new(175, 148, 175, 24, "Units of measure:");
+    u_meas.add_choice("Inches|Centimeters|Millimeters|Points|WPU (1200/in)");
+    u_meas.set_value(unit_to_idx(cur.display.units_of_measure));
+    let mut u_stat = Choice::new(175, 182, 175, 24, "Status bar units:");
+    u_stat.add_choice("Inches|Centimeters|Millimeters|Points|WPU (1200/in)");
+    u_stat.set_value(unit_to_idx(cur.display.status_bar_units));
+    g_doc.end();
+
+    // View/Zoom tab
+    let g_view = Group::new(12, 36, 376, 200, "View/Zoom");
+    let mut view_ch = Choice::new(160, 68, 190, 24, "Default view:");
+    view_ch.add_choice("Page|Draft|Fit Page");
+    view_ch.set_value(match cur.display.default_view {
+        DefaultViewPref::Page => 0,
+        DefaultViewPref::Draft => 1,
+        DefaultViewPref::FitPage => 2,
+    });
+    let mut zoom_ch = Choice::new(160, 106, 190, 24, "Default zoom:");
+    zoom_ch.add_choice("50%|75%|100%|150%|200%|Full Page");
+    zoom_ch.set_value(match cur.display.default_zoom {
+        DefaultZoomPref::Pct50 => 0,
+        DefaultZoomPref::Pct75 => 1,
+        DefaultZoomPref::Pct100 => 2,
+        DefaultZoomPref::Pct150 => 3,
+        DefaultZoomPref::Pct200 => 4,
+        DefaultZoomPref::FullPage => 5,
+        DefaultZoomPref::Custom(_) => 2,
+    });
+    g_view.end();
+
+    // Reveal Codes tab
+    let g_rev = Group::new(12, 36, 376, 200, "Reveal Codes");
+    let chk_rev_new = CheckButton::new(28, 56, 280, 24, "Show Reveal Codes on new document");
+    chk_rev_new.set_checked(cur.display.show_reveal_codes_on_new);
+    let chk_wrap = CheckButton::new(28, 86, 280, 24, "Wrap lines at window edge");
+    chk_wrap.set_checked(cur.display.reveal_wrap_lines);
+    let chk_diam = CheckButton::new(28, 116, 280, 24, "Show spaces as diamonds");
+    chk_diam.set_checked(cur.display.reveal_show_spaces_as_diamonds);
+    let mut ratio_in = IntInput::new(200, 152, 80, 24, "Window size (%):");
+    ratio_in.set_value(&cur.display.reveal_codes_ratio_pct.to_string());
+    g_rev.end();
+
+    tabs.end();
+
+    let mut ok = ReturnButton::new(226, 248, 76, 26, "OK");
+    let mut cancel = Button::new(312, 248, 76, 26, "Cancel");
+
+    let base = cur.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let mut next = base.clone();
+            next.display.show_margin_guides = chk_guides.is_checked();
+            next.display.show_table_gridlines = chk_grid.is_checked();
+            next.display.blinking_cursor = chk_blink.is_checked();
+            next.display.units_of_measure = idx_to_unit(u_meas.value());
+            next.display.status_bar_units = idx_to_unit(u_stat.value());
+            next.display.default_view = match view_ch.value() {
+                1 => DefaultViewPref::Draft,
+                2 => DefaultViewPref::FitPage,
+                _ => DefaultViewPref::Page,
+            };
+            next.display.default_zoom = match zoom_ch.value() {
+                0 => DefaultZoomPref::Pct50,
+                1 => DefaultZoomPref::Pct75,
+                3 => DefaultZoomPref::Pct150,
+                4 => DefaultZoomPref::Pct200,
+                5 => DefaultZoomPref::FullPage,
+                _ => DefaultZoomPref::Pct100,
+            };
+            next.display.show_reveal_codes_on_new = chk_rev_new.is_checked();
+            next.display.reveal_wrap_lines = chk_wrap.is_checked();
+            next.display.reveal_show_spaces_as_diamonds = chk_diam.is_checked();
+            next.display.reveal_codes_ratio_pct = ratio_in
+                .value()
+                .trim()
+                .parse::<u8>()
+                .unwrap_or(28)
+                .clamp(12, 70);
+            *res.borrow_mut() = Some(next);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+fn show_pref_environment_dialog(cur: &Preferences) -> Option<Preferences> {
+    let result: Rc<RefCell<Option<Preferences>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(370, 290)
+        .with_label("Environment Preferences");
+    win.make_modal(true);
+
+    let mut name_in = Input::new(125, 16, 225, 24, "User Name:");
+    name_in.set_value(&cur.environment.user_name);
+    let mut init_in = Input::new(125, 46, 120, 24, "Initials:");
+    init_in.set_value(&cur.environment.user_initials);
+    let chk_err = CheckButton::new(24, 82, 220, 22, "Beep on error");
+    chk_err.set_checked(cur.environment.beep_on_error);
+    let chk_find = CheckButton::new(24, 108, 220, 22, "Beep on find failure");
+    chk_find.set_checked(cur.environment.beep_on_find_failure);
+    let chk_del = CheckButton::new(24, 134, 260, 22, "Confirm deletion of codes");
+    chk_del.set_checked(cur.environment.confirm_code_delete);
+    let chk_ww = CheckButton::new(24, 160, 240, 22, "Select whole words");
+    chk_ww.set_checked(cur.environment.select_whole_words);
+    let chk_sc = CheckButton::new(24, 186, 240, 22, "Display shortcut keys");
+    chk_sc.set_checked(cur.environment.display_shortcut_keys);
+    let mut ws_ch = Choice::new(145, 214, 205, 24, "Save workspace:");
+    ws_ch.add_choice("Always|Never|Prompt on Exit");
+    ws_ch.set_value(match cur.environment.save_workspace {
+        SaveWorkspacePref::Always => 0,
+        SaveWorkspacePref::Never => 1,
+        SaveWorkspacePref::PromptOnExit => 2,
+    });
+
+    let mut ok = ReturnButton::new(190, 250, 76, 26, "OK");
+    let mut cancel = Button::new(274, 250, 76, 26, "Cancel");
+
+    let base = cur.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let mut next = base.clone();
+            next.environment.user_name = name_in.value();
+            next.environment.user_initials = init_in.value();
+            next.environment.beep_on_error = chk_err.is_checked();
+            next.environment.beep_on_find_failure = chk_find.is_checked();
+            next.environment.confirm_code_delete = chk_del.is_checked();
+            next.environment.select_whole_words = chk_ww.is_checked();
+            next.environment.display_shortcut_keys = chk_sc.is_checked();
+            next.environment.save_workspace = match ws_ch.value() {
+                0 => SaveWorkspacePref::Always,
+                2 => SaveWorkspacePref::PromptOnExit,
+                _ => SaveWorkspacePref::Never,
+            };
+            *res.borrow_mut() = Some(next);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+fn show_pref_files_dialog(cur: &Preferences) -> Option<Preferences> {
+    let result: Rc<RefCell<Option<Preferences>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(430, 285)
+        .with_label("Files Preferences");
+    win.make_modal(true);
+
+    let mut def_dir = Input::new(155, 16, 258, 24, "Documents Dir:");
+    def_dir.set_value(&cur.files.default_dir);
+    let mut def_ext = Input::new(155, 46, 100, 24, "Default Ext:");
+    def_ext.set_value(&cur.files.default_extension);
+    let mut bak_dir = Input::new(155, 76, 258, 24, "Backup Dir:");
+    bak_dir.set_value(&cur.files.backup_dir);
+    let mut timed_in = IntInput::new(155, 106, 80, 24, "Timed Backup (min):");
+    timed_in.set_value(&cur.files.timed_backup_minutes.to_string());
+    let chk_orig = CheckButton::new(250, 106, 165, 24, "Original doc backup");
+    chk_orig.set_checked(cur.files.original_doc_backup);
+    let mut mac_dir = Input::new(155, 136, 258, 24, "Macros Dir:");
+    mac_dir.set_value(&cur.files.macros_dir);
+    let mut sup_dir = Input::new(155, 166, 258, 24, "Suppl. Macros Dir:");
+    sup_dir.set_value(&cur.files.supplemental_macros_dir);
+    let mut sty_dir = Input::new(155, 196, 258, 24, "Styles Dir:");
+    sty_dir.set_value(&cur.files.styles_dir);
+
+    let mut ok = ReturnButton::new(252, 242, 76, 26, "OK");
+    let mut cancel = Button::new(337, 242, 76, 26, "Cancel");
+
+    let base = cur.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let mut next = base.clone();
+            next.files.default_dir = def_dir.value();
+            next.files.default_extension = def_ext.value();
+            next.files.backup_dir = bak_dir.value();
+            next.files.timed_backup_minutes = timed_in
+                .value()
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(10)
+                .clamp(0, 1440);
+            next.files.original_doc_backup = chk_orig.is_checked();
+            next.files.macros_dir = mac_dir.value();
+            next.files.supplemental_macros_dir = sup_dir.value();
+            next.files.styles_dir = sty_dir.value();
+            *res.borrow_mut() = Some(next);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+fn show_pref_summary_dialog(cur: &Preferences) -> Option<Preferences> {
+    let result: Rc<RefCell<Option<Preferences>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(390, 190)
+        .with_label("Summary Preferences");
+    win.make_modal(true);
+
+    let mut subj_in = Input::new(170, 18, 200, 24, "Default Subject Prefix:");
+    subj_in.set_value(&cur.summary.default_subject_text);
+    let mut type_in = Input::new(170, 48, 200, 24, "Default Desc. Type:");
+    type_in.set_value(&cur.summary.default_descriptive_type);
+    let chk_names = CheckButton::new(24, 84, 300, 22, "Use descriptive names");
+    chk_names.set_checked(cur.summary.use_descriptive_names);
+    let chk_save = CheckButton::new(24, 110, 300, 22, "Create summary on save/exit");
+    chk_save.set_checked(cur.summary.create_summary_on_save);
+
+    let mut ok = ReturnButton::new(210, 148, 76, 26, "OK");
+    let mut cancel = Button::new(294, 148, 76, 26, "Cancel");
+
+    let base = cur.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let mut next = base.clone();
+            next.summary.default_subject_text = subj_in.value();
+            next.summary.default_descriptive_type = type_in.value();
+            next.summary.use_descriptive_names = chk_names.is_checked();
+            next.summary.create_summary_on_save = chk_save.is_checked();
+            *res.borrow_mut() = Some(next);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+fn show_pref_font_dialog(cur: &Preferences) -> Option<Preferences> {
+    let result: Rc<RefCell<Option<Preferences>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(360, 290)
+        .with_label("Font Preferences");
+    win.make_modal(true);
+
+    let mut fine_in = IntInput::new(165, 16, 70, 24, "Fine (%):");
+    fine_in.set_value(&cur.font.size_ratios.fine_pct.to_string());
+    let mut small_in = IntInput::new(165, 44, 70, 24, "Small (%):");
+    small_in.set_value(&cur.font.size_ratios.small_pct.to_string());
+    let mut large_in = IntInput::new(165, 72, 70, 24, "Large (%):");
+    large_in.set_value(&cur.font.size_ratios.large_pct.to_string());
+    let mut vlarge_in = IntInput::new(165, 100, 70, 24, "Very Large (%):");
+    vlarge_in.set_value(&cur.font.size_ratios.very_large_pct.to_string());
+    let mut xlarge_in = IntInput::new(165, 128, 70, 24, "Extra Large (%):");
+    xlarge_in.set_value(&cur.font.size_ratios.extra_large_pct.to_string());
+    let mut sup_in = IntInput::new(165, 156, 70, 24, "Super/Subscript (%):");
+    sup_in.set_value(&cur.font.size_ratios.super_sub_pct.to_string());
+    let mut red_ch = Choice::new(165, 188, 175, 24, "Redline Method:");
+    red_ch.add_choice("Printer Dependent|Left Margin|Alternating|Right Margin");
+    red_ch.set_value(match cur.font.redline_method {
+        RedlineMethod::PrinterDependent => 0,
+        RedlineMethod::MarkLeftMargin => 1,
+        RedlineMethod::MarkAlternatingMargins => 2,
+        RedlineMethod::MarkRightMargin => 3,
+    });
+    let mut rchar_in = Input::new(165, 218, 50, 24, "Redline Char:");
+    rchar_in.set_value(&cur.font.redline_char.to_string());
+
+    let mut ok = ReturnButton::new(180, 252, 76, 26, "OK");
+    let mut cancel = Button::new(264, 252, 76, 26, "Cancel");
+
+    let base = cur.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let p = |f: &IntInput, def: u16| f.value().trim().parse::<u16>().unwrap_or(def).clamp(25, 400);
+            let mut next = base.clone();
+            next.font.size_ratios.fine_pct = p(&fine_in, 60);
+            next.font.size_ratios.small_pct = p(&small_in, 80);
+            next.font.size_ratios.large_pct = p(&large_in, 120);
+            next.font.size_ratios.very_large_pct = p(&vlarge_in, 150);
+            next.font.size_ratios.extra_large_pct = p(&xlarge_in, 200);
+            next.font.size_ratios.super_sub_pct = p(&sup_in, 60);
+            next.font.redline_method = match red_ch.value() {
+                1 => RedlineMethod::MarkLeftMargin,
+                2 => RedlineMethod::MarkAlternatingMargins,
+                3 => RedlineMethod::MarkRightMargin,
+                _ => RedlineMethod::PrinterDependent,
+            };
+            next.font.redline_char = rchar_in.value().chars().next().unwrap_or('|');
+            *res.borrow_mut() = Some(next);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+fn show_pref_convert_dialog(cur: &Preferences) -> Option<Preferences> {
+    let result: Rc<RefCell<Option<Preferences>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(340, 185)
+        .with_label("Convert Preferences");
+    win.make_modal(true);
+
+    let mut f_in = Input::new(150, 16, 170, 24, "Field delimiter:");
+    f_in.set_value(&cur.convert.field_delimiter);
+    let mut r_in = Input::new(150, 46, 170, 24, "Record delimiter:");
+    r_in.set_value(&cur.convert.record_delimiter);
+    let mut e_in = Input::new(150, 76, 170, 24, "Encapsulated char:");
+    e_in.set_value(&cur.convert.encapsulated_char);
+    let mut s_in = Input::new(150, 106, 170, 24, "Strip characters:");
+    s_in.set_value(&cur.convert.strip_chars);
+
+    let mut ok = ReturnButton::new(160, 144, 76, 26, "OK");
+    let mut cancel = Button::new(244, 144, 76, 26, "Cancel");
+
+    let base = cur.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let mut next = base.clone();
+            next.convert.field_delimiter = f_in.value();
+            next.convert.record_delimiter = r_in.value();
+            next.convert.encapsulated_char = e_in.value();
+            next.convert.strip_chars = s_in.value();
+            *res.borrow_mut() = Some(next);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+fn show_pref_app_bar_dialog(cur: &Preferences) -> Option<Preferences> {
+    let result: Rc<RefCell<Option<Preferences>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(300, 180)
+        .with_label("Application Bar Preferences");
+    win.make_modal(true);
+
+    let c_font = CheckButton::new(24, 18, 220, 24, "Show Font well");
+    c_font.set_checked(cur.app_bar.show_font);
+    let c_mode = CheckButton::new(24, 46, 220, 24, "Show Mode / Reveal well");
+    c_mode.set_checked(cur.app_bar.show_mode);
+    let c_pos = CheckButton::new(24, 74, 220, 24, "Show Position well");
+    c_pos.set_checked(cur.app_bar.show_position);
+    let c_mac = CheckButton::new(24, 102, 220, 24, "Show Macro REC indicator");
+    c_mac.set_checked(cur.app_bar.show_macro_status);
+
+    let mut ok = ReturnButton::new(124, 138, 76, 26, "OK");
+    let mut cancel = Button::new(208, 138, 76, 26, "Cancel");
+
+    let base = cur.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let mut next = base.clone();
+            next.app_bar.show_font = c_font.is_checked();
+            next.app_bar.show_mode = c_mode.is_checked();
+            next.app_bar.show_position = c_pos.is_checked();
+            next.app_bar.show_macro_status = c_mac.is_checked();
+            *res.borrow_mut() = Some(next);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+fn show_pref_keyboard_dialog(cur: &Preferences) -> Option<Preferences> {
+    let result: Rc<RefCell<Option<Preferences>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(320, 120)
+        .with_label("Keyboard Preferences");
+    win.make_modal(true);
+
+    let mut ch = Choice::new(105, 22, 195, 24, "Profile:");
+    ch.add_choice("_XWP8 (WP 8.1 Linux)|_WPWin8_ (Windows)|_WP60DOS_ (DOS)");
+    ch.set_value(match cur.keyboard.profile {
+        KeyboardProfile::Xwp8 => 0,
+        KeyboardProfile::WpWin8 => 1,
+        KeyboardProfile::Wp60Dos => 2,
+    });
+
+    let mut ok = ReturnButton::new(140, 72, 76, 26, "OK");
+    let mut cancel = Button::new(224, 72, 76, 26, "Cancel");
+
+    let base = cur.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let mut next = base.clone();
+            next.keyboard.profile = match ch.value() {
+                1 => KeyboardProfile::WpWin8,
+                2 => KeyboardProfile::Wp60Dos,
+                _ => KeyboardProfile::Xwp8,
+            };
+            *res.borrow_mut() = Some(next);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+fn show_pref_colors_dialog(cur: &Preferences) -> Option<Preferences> {
+    let result: Rc<RefCell<Option<Preferences>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(330, 125)
+        .with_label("Colors Preferences");
+    win.make_modal(true);
+
+    let mut ch = Choice::new(115, 24, 195, 24, "Color Scheme:");
+    ch.add_choice("WP Grey (Default)|WP Blue|Classic Paper");
+    ch.set_value(match cur.colors.scheme {
+        ColorScheme::WpGrey => 0,
+        ColorScheme::WpBlue => 1,
+        ColorScheme::ClassicPaper => 2,
+    });
+
+    let mut ok = ReturnButton::new(150, 76, 76, 26, "OK");
+    let mut cancel = Button::new(234, 76, 76, 26, "Cancel");
+
+    let base = cur.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let mut next = base.clone();
+            let scheme = match ch.value() {
+                1 => ColorScheme::WpBlue,
+                2 => ColorScheme::ClassicPaper,
+                _ => ColorScheme::WpGrey,
+            };
+            scheme.apply_to(&mut next.colors);
+            *res.borrow_mut() = Some(next);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+fn show_pref_print_dialog(cur: &Preferences) -> Option<Preferences> {
+    let result: Rc<RefCell<Option<Preferences>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(320, 160)
+        .with_label("Print Preferences");
+    win.make_modal(true);
+
+    let c_emb = CheckButton::new(24, 20, 260, 24, "Embed Type 1 fonts by default");
+    c_emb.set_checked(cur.print.default_embed_fonts);
+    let c_lbl = CheckButton::new(24, 48, 260, 24, "Emit PDF /PageLabels by default");
+    c_lbl.set_checked(cur.print.default_emit_page_labels);
+    let c_rev = CheckButton::new(24, 76, 260, 24, "Reverse page order by default");
+    c_rev.set_checked(cur.print.default_reverse_order);
+
+    let mut ok = ReturnButton::new(140, 118, 76, 26, "OK");
+    let mut cancel = Button::new(224, 118, 76, 26, "Cancel");
+
+    let base = cur.clone();
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let mut next = base.clone();
+            next.print.default_embed_fonts = c_emb.is_checked();
+            next.print.default_emit_page_labels = c_lbl.is_checked();
+            next.print.default_reverse_order = c_rev.is_checked();
+            *res.borrow_mut() = Some(next);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
     out
 }

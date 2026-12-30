@@ -297,6 +297,9 @@ pub struct LayoutOptions {
     pub tab_interval_wpu: i32,
     /// Apply AFM kerning pairs when present (`false` matches Corel `Roman-WP` default).
     pub enable_kerning: bool,
+    /// Relative size attribute ratios (`Preferences -> Font`, defaults match live WP 8.1).
+    #[serde(default)]
+    pub size_ratios: crate::prefs::SizeAttributeRatios,
 }
 
 impl Default for LayoutOptions {
@@ -306,6 +309,7 @@ impl Default for LayoutOptions {
             default_size_50pt: DEFAULT_FONT_SIZE_50PT,
             tab_interval_wpu: DEFAULT_TAB_INTERVAL_WPU,
             enable_kerning: true,
+            size_ratios: crate::prefs::SizeAttributeRatios::default(),
         }
     }
 }
@@ -857,6 +861,7 @@ struct LayoutState {
     active_columns: Option<ColumnDef>,
     table_resume: Option<TableResume>,
     text_color_rgb: [u8; 3],
+    size_ratios: crate::prefs::SizeAttributeRatios,
 }
 
 fn hf_slot(kind: HeaderFooterKind) -> usize {
@@ -924,6 +929,7 @@ impl LayoutState {
             active_columns: None,
             table_resume: None,
             text_color_rgb: [0, 0, 0],
+            size_ratios: options.size_ratios,
         }
     }
 
@@ -936,18 +942,18 @@ impl LayoutState {
         let mut pct = 100u32;
         let mut y_shift_wpu = 0i32;
 
-        // WP 8.1 empirical size ratios (verified against live xwp Probe B):
-        // ExtraLarge=200%, VeryLarge=150%, Large=120%, Small=80%, Fine=60%, Super/Sub=60%.
+        // WP 8.1 empirical size ratios (defaults: ExtraLarge=200%, VeryLarge=150%,
+        // Large=120%, Small=80%, Fine=60%, Super/Sub=60%), configurable via Preferences -> Font.
         if self.has(Attribute::ExtraLarge) {
-            pct = 200;
+            pct = self.size_ratios.extra_large_pct.clamp(25, 400) as u32;
         } else if self.has(Attribute::VeryLarge) {
-            pct = 150;
+            pct = self.size_ratios.very_large_pct.clamp(25, 400) as u32;
         } else if self.has(Attribute::Large) {
-            pct = 120;
+            pct = self.size_ratios.large_pct.clamp(25, 400) as u32;
         } else if self.has(Attribute::SmallPrint) {
-            pct = 80;
+            pct = self.size_ratios.small_pct.clamp(25, 400) as u32;
         } else if self.has(Attribute::FinePrint) {
-            pct = 60;
+            pct = self.size_ratios.fine_pct.clamp(25, 400) as u32;
         }
 
         if self.has(Attribute::SmallCaps) && ch.is_lowercase() {
@@ -957,11 +963,12 @@ impl LayoutState {
         }
 
         let base_wpu = div_round_i64(self.base_size_50pt as i64, 3) as i32;
+        let super_sub = self.size_ratios.super_sub_pct.clamp(25, 400) as u32;
         if self.has(Attribute::Superscript) {
-            pct = (pct * 60) / 100;
+            pct = (pct * super_sub) / 100;
             y_shift_wpu = -div_round_i64(base_wpu as i64 * 30, 100) as i32;
         } else if self.has(Attribute::Subscript) {
-            pct = (pct * 60) / 100;
+            pct = (pct * super_sub) / 100;
             y_shift_wpu = div_round_i64(base_wpu as i64 * 12, 100) as i32;
         }
 
@@ -1616,6 +1623,7 @@ fn layout_subdocument_lines(
         active_columns: None,
         table_resume: None,
         text_color_rgb: [0, 0, 0],
+        size_ratios: options.size_ratios,
     };
 
     let mut y_top_wpu = start_y_wpu;
@@ -1958,6 +1966,7 @@ fn build_page_number_line(
         active_columns: None,
         table_resume: None,
         text_color_rgb: [0, 0, 0],
+        size_ratios: options.size_ratios,
     };
 
     let mut items = Vec::with_capacity(expanded.len());
