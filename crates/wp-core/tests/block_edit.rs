@@ -250,7 +250,7 @@ fn backspace_and_delete_leave_tables_whole() {
 #[test]
 fn table_commands_ignore_a_table_without_rows() {
     let mut doc = Document::new();
-    let def = [RawVariableFunction::table_def_on(2, 0), RawVariableFunction::table_def_off()];
+    let def = [RawVariableFunction::table_def_on(2, [0; 4]), RawVariableFunction::table_def_off()];
     doc.insert_tokens(&def.map(Token::RawVariable));
     doc.insert_str("text");
     doc.set_cursor(3);

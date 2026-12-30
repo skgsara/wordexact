@@ -5,6 +5,7 @@
 //! after others, so they are replaced while loading and can never be written again.
 //! See `docs/re/18-native-outline-encoding.md`.
 
+use super::legacy_tables::{is_legacy_table_code, upgrade_table_codes};
 use super::prefix::{
     CounterPacketDef, OutlineStylePacket, PrefixPacket, WpdPrefix, PACKET_COUNTERS_DATA,
     PACKET_OUTLINE_STYLE, PACKET_SUBDOCUMENT,
@@ -103,7 +104,8 @@ fn utf16_name(bytes: &[u8]) -> String {
 }
 
 /// Replace every private code and packet of an opened file with WP 8.1's own encoding.
-pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
+pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, mut tokens: Vec<Token>) -> Vec<Token> {
+    crate::native_table::repair_table_positions(&mut tokens);
     let mut counters = BTreeMap::new();
     for pkt in &mut prefix.packets {
         if let Some(def) = legacy_counter(pkt) {
@@ -137,8 +139,12 @@ pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, tokens: Vec<Token>) -
     }
 }
 
+pub(crate) fn has_legacy_tables(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| matches!(t, Token::RawVariable(rv) if is_legacy_table_code(rv)))
+}
+
 fn has_legacy(tokens: &[Token]) -> bool {
-    tokens.iter().enumerate().any(|(i, t)| {
+    has_legacy_tables(tokens) || tokens.iter().enumerate().any(|(i, t)| {
         matches!(t, Token::RawVariable(rv)
             if legacy_code(rv).is_some() || bare_note_ref(&tokens[i..]).is_some())
     })
@@ -165,6 +171,11 @@ fn upgrade_stream(
     legacy_counters: &BTreeMap<u16, CounterPacketDef>,
     tokens: Vec<Token>,
 ) -> Vec<Token> {
+    let tokens = if has_legacy_tables(&tokens) {
+        upgrade_table_codes(prefix, tokens)
+    } else {
+        tokens
+    };
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
     let mut outline = OutlineState::default();
     let mut values = CounterState::new();

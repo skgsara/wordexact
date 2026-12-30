@@ -713,6 +713,24 @@ pub enum Command {
     TableSetRowHeader {
         is_header: bool,
     },
+    /// Name, position, default line, border and fill of the cursor's table.
+    TableSetFormat {
+        format: wp_core::TableFormat,
+    },
+    /// Height, margins, header and page break attributes of a row.
+    TableSetRowFormat {
+        #[serde(default)]
+        row: Option<usize>,
+        format: wp_core::RowFormat,
+    },
+    /// Width, margins, alignment, attributes and number type of a column.
+    TableSetColumnFormat {
+        #[serde(default)]
+        col: Option<usize>,
+        format: wp_core::ColumnFormat,
+    },
+    /// Formats of the cursor's row, column and cell.
+    TableGetFormat,
     TableSetCellStyle {
         #[serde(default)]
         row: Option<usize>,
@@ -3589,6 +3607,24 @@ impl JsonSession {
                 let ok = self.doc.set_table_row_header(is_header);
                 Ok(serde_json::json!({ "ok": ok }))
             }
+            Command::TableSetFormat { format } => {
+                let ok = self.doc.set_table_format(&format);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableSetRowFormat { row, format } => {
+                let ok = self.doc.set_table_row_format(row, &format);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableSetColumnFormat { col, format } => {
+                let ok = self.doc.set_table_column_format(col, &format);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableGetFormat => Ok(serde_json::json!({
+                "ok": self.doc.is_in_table(),
+                "row": self.doc.table_row_format(None),
+                "column": self.doc.table_column_format(None),
+                "cell": self.doc.table_cell_style(None, None),
+            })),
             Command::TableSetCellStyle { row, col, style } => {
                 let ok = self.doc.set_table_cell_style(row, col, style);
                 Ok(serde_json::json!({ "ok": ok }))

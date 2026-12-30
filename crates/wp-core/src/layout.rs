@@ -11,6 +11,11 @@ use crate::codes::{
 };
 use crate::document::Document;
 use crate::gap_buffer::GapBuffer;
+use crate::native_table::{
+    CellCode, CellFrame, CellJustify, CellLook, CellText, ColumnFormat, RowFormat, Side, TableLook,
+    TablePosition, UndoText, BOTTOM, DEFAULT_ROW_MARGIN_BOTTOM, DEFAULT_ROW_MARGIN_TOP, LEFT,
+    MIN_COLUMN_WPU, MIN_ROW_WPU, RIGHT, TOP,
+};
 use crate::units::Wpu;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1109,6 +1114,15 @@ struct LayoutState {
     outline: crate::outline::OutlineState,
     counters: crate::outline::CounterState,
     last_outline_marker: String,
+    /// Set while the text of a table cell is laid out.
+    table_cell: Option<TableCellFlow>,
+}
+
+/// Rules for text in a table cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TableCellFlow {
+    /// Position of the decimal point from the left of the text area, for decimal alignment.
+    decimal_wpu: Option<i32>,
 }
 
 impl LayoutState {
@@ -1233,6 +1247,7 @@ impl LayoutState {
             outline: crate::outline::OutlineState::default(),
             counters: crate::outline::CounterState::new(),
             last_outline_marker: String::new(),
+            table_cell: None,
         }
     }
 
@@ -1411,6 +1426,31 @@ impl LayoutState {
         }
     }
 
+    /// Apply the codes in table cells that stay in force after their cell.
+    fn apply_table_codes(&mut self, doc: &Document, tokens: &GapBuffer<Token>, range: std::ops::Range<usize>) {
+        let mut undo_depth = 0usize;
+        for tok in tokens.iter_range(range.start..range.end.min(tokens.len())) {
+            match tok {
+                Token::RawFixed { code: 0xF1, payload } => match payload.first() {
+                    Some(0) => undo_depth += 1,
+                    Some(1) => undo_depth = undo_depth.saturating_sub(1),
+                    _ => {}
+                },
+                Token::RawVariable(rv)
+                    if undo_depth == 0
+                        && (rv.font_face_pid().is_some()
+                            || rv.font_size_50pt().is_some()
+                            || rv.line_spacing_fp16().is_some()
+                            || rv.text_color_rgb().is_some()
+                            || rv.tab_set_def().is_some()) =>
+                {
+                    self.apply_inline_formatting_token(tok, doc);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn apply_inline_formatting_token(&mut self, token: &Token, doc: &Document) -> bool {
         match &*token.typed() {
             Token::MarginLeft(w) => {
@@ -1530,6 +1570,8 @@ impl LayoutState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabTarget {
     FixedWpu(i32),
+    /// Place of the decimal point in a decimal-aligned table cell. No code stands for this tab.
+    CellDecimal(i32),
     MarginCenter,
     MarginRight,
 }
@@ -1537,7 +1579,7 @@ enum TabTarget {
 #[inline]
 fn resolve_tab_target_sub(target: TabTarget, avail_sub: i64) -> i64 {
     match target {
-        TabTarget::FixedWpu(pos) => pos as i64 * SUB_WPU_PER_WPU,
+        TabTarget::FixedWpu(pos) | TabTarget::CellDecimal(pos) => pos as i64 * SUB_WPU_PER_WPU,
         TabTarget::MarginCenter => avail_sub / 2,
         TabTarget::MarginRight => avail_sub,
     }
@@ -1872,7 +1914,8 @@ fn finalize_line_core(
     for (i, it) in items.iter().enumerate() {
         let gx = ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32;
         if let Some(ctok) = cursor_tok {
-            if cursor_pos.is_none() && it.token_index >= ctok && it.token_index >= start_tok {
+            let is_code = !matches!(it.tab_meta, Some(TabMeta { target: TabTarget::CellDecimal(_), .. }));
+            if cursor_pos.is_none() && is_code && it.token_index >= ctok && it.token_index >= start_tok {
                 *cursor_pos = Some(LayoutCursor {
                     token_index: ctok,
                     line_index: line_idx,
@@ -2554,6 +2597,7 @@ fn layout_subdocument_lines(
         outline: crate::outline::OutlineState::default(),
         counters: crate::outline::CounterState::new(),
         last_outline_marker: String::new(),
+        table_cell: None,
     };
 
     let mut y_top_wpu = start_y_wpu;
@@ -2962,6 +3006,7 @@ fn build_page_number_line(
         outline: crate::outline::OutlineState::default(),
         counters: crate::outline::CounterState::new(),
         last_outline_marker: String::new(),
+        table_cell: None,
     };
 
     let mut items = Vec::with_capacity(expanded.len());
@@ -3201,72 +3246,53 @@ fn compute_page_chrome(
 }
 
 struct ParsedCell {
+    /// The Row or Cell code of the cell.
+    code_tok: usize,
     start_tok: usize,
     end_tok: usize,
     col_idx: usize,
     col_span: usize,
     row_span: usize,
     covered_from_above: bool,
-    style: Option<crate::codes::TableCellStyle>,
 }
 
 struct ParsedRow {
-    meta: Option<crate::codes::TableRowMeta>,
     cells: Vec<ParsedCell>,
-    breaks: RowBreaks,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct RowBreaks {
-    /// Row starts after a hard page break (`0xD0 0x10`).
     hard_page_before: bool,
-    /// "Divide row across pages" is on.
-    divide: bool,
+    format: RowFormat,
 }
 
 struct ParsedTable {
-    pro_meta: Option<crate::codes::TableProMeta>,
-    col_widths: Vec<i32>,
-    col_pads_lr: Vec<(i32, i32)>,
-    pad_top: i32,
-    pad_bottom: i32,
+    look: TableLook,
+    columns: Vec<ColumnFormat>,
     rows: Vec<ParsedRow>,
+    /// First code after the table definition.
+    rows_tok: usize,
     end_tok: usize,
 }
 
-fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w: i32) -> ParsedTable {
+fn parse_table_at(
+    doc: &Document,
+    tokens: &GapBuffer<Token>,
+    start_idx: usize,
+    default_content_w: i32,
+) -> ParsedTable {
     let mut i = start_idx;
-    // Check immediately preceding token for Table Pro metadata (`0xDB 0x82`).
-    let pro_meta = if start_idx > 0 {
-        match tokens.get(start_idx - 1) {
-            Some(Token::RawVariable(rv)) => rv.table_pro_meta(),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let mut pad_l_def = 100i32;
-    let mut pad_r_def = 100i32;
-    let mut pad_top = 100i32;
-    let mut pad_bottom = 48i32;
-    let mut col_widths = Vec::new();
-    let mut col_pads_lr = Vec::new();
-
+    let mut columns: Vec<ColumnFormat> = Vec::new();
+    let mut look = TableLook::default();
+    let mut undo = UndoText::default();
     if let Some(Token::RawVariable(r)) = tokens.get(i) {
         if r.is_table_def_on() {
-            let (l, rr, t, b) = r.table_def_cell_margins();
-            pad_l_def = l;
-            pad_r_def = rr;
-            pad_top = t;
-            pad_bottom = b;
+            look = TableLook::parse(r, doc.wpd_prefix());
             i += 1;
             while i < tokens.len() {
+                if undo.hides(&tokens[i]) {
+                    i += 1;
+                    continue;
+                }
                 match &tokens[i] {
                     Token::RawVariable(rv) if rv.is_table_col_def() => {
-                        if let Some(cdef) = rv.table_col_def() {
-                            col_widths.push(cdef.width_wpu.max(120));
-                            col_pads_lr.push((cdef.margin_left_wpu, cdef.margin_right_wpu));
-                        }
+                        columns.extend(ColumnFormat::parse(rv));
                         i += 1;
                     }
                     Token::RawVariable(rv) if rv.is_table_def_off() => {
@@ -3287,178 +3313,106 @@ fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w
             }
         }
     }
+    let rows_tok = i;
 
     let mut rows: Vec<ParsedRow> = Vec::new();
-    let mut cur_cells: Vec<ParsedCell> = Vec::new();
-    let mut cur_row_meta: Option<crate::codes::TableRowMeta> = None;
-    let mut cur_row_breaks = RowBreaks::default();
-    let mut cur_open_cell: Option<ParsedCell> = None;
+    let mut open = false;
     let mut depth = 1usize;
-    let mut undo_depth = 0usize;
     let mut end_tok = tokens.len();
-
-    while i < tokens.len() {
-        // Table codes kept for Undo (`0xF1 0x00` .. `0xF1 0x01`) are not part of the table.
-        if let Token::RawFixed { code: 0xF1, payload } = &tokens[i] {
-            match payload.first() {
-                Some(0x00) => undo_depth += 1,
-                Some(0x01) => undo_depth = undo_depth.saturating_sub(1),
-                _ => {}
+    let close = |rows: &mut Vec<ParsedRow>, open: &mut bool, end: usize| {
+        if std::mem::take(open) {
+            if let Some(c) = rows.last_mut().and_then(|r| r.cells.last_mut()) {
+                c.end_tok = end;
             }
         }
-        if undo_depth > 0 {
-            i += 1;
-            continue;
-        }
-        if let Token::RawVariable(rv) = &tokens[i] {
-            if rv.is_table_def_on() {
-                depth += 1;
+    };
+
+    while i < tokens.len() {
+        let rv = match &tokens[i] {
+            tok if undo.hides(tok) => {
                 i += 1;
                 continue;
             }
-            if rv.is_table_off() {
-                if depth > 1 {
-                    depth -= 1;
-                    i += 1;
-                    continue;
-                }
-                if let Some(mut c) = cur_open_cell.take() {
-                    c.end_tok = i;
-                    cur_cells.push(c);
-                }
-                if !cur_cells.is_empty() {
-                    rows.push(ParsedRow {
-                        meta: cur_row_meta.take(),
-                        cells: std::mem::take(&mut cur_cells),
-                        breaks: cur_row_breaks,
-                    });
-                }
+            Token::RawVariable(rv) => rv,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if rv.is_table_def_on() {
+            depth += 1;
+        } else if rv.is_table_off() {
+            depth -= 1;
+            if depth == 0 {
+                close(&mut rows, &mut open, i);
                 end_tok = i + 1;
                 break;
             }
-            if depth == 1 && rv.is_table_row() {
-                if let Some(mut c) = cur_open_cell.take() {
-                    c.end_tok = i;
-                    cur_cells.push(c);
-                }
-                if !cur_cells.is_empty() {
-                    rows.push(ParsedRow {
-                        meta: cur_row_meta.take(),
-                        cells: std::mem::take(&mut cur_cells),
-                        breaks: cur_row_breaks,
-                    });
-                }
-                let meta = rv.table_cell_meta();
-                let mut bs = i + 1;
-                let mut rm = None;
-                let mut cs = None;
-                while bs < tokens.len() {
-                    if let Token::RawVariable(mv) = &tokens[bs] {
-                        if let Some(m) = mv.table_row_meta() {
-                            rm = Some(m);
-                            bs += 1;
-                            continue;
-                        }
-                        if let Some(s) = mv.table_cell_style() {
-                            cs = Some(s);
-                            bs += 1;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                cur_row_meta = rm;
-                cur_row_breaks = RowBreaks {
+        } else if depth == 1 && (rv.is_table_row() || rv.is_table_cell()) {
+            close(&mut rows, &mut open, i);
+            if rv.is_table_row() || rows.is_empty() {
+                rows.push(ParsedRow {
+                    cells: Vec::new(),
                     hard_page_before: rv.is_table_row_hard_page(),
-                    divide: rv.table_row_divides_across_pages(),
-                };
-                cur_open_cell = Some(ParsedCell {
-                    start_tok: bs,
-                    end_tok: bs,
-                    col_idx: 0,
-                    col_span: meta.span.col_span.max(1) as usize,
-                    row_span: meta.span.row_span.max(1) as usize,
-                    covered_from_above: meta.span.covered_from_above,
-                    style: cs,
+                    format: crate::native_table::row_format(rv),
                 });
-                i = bs;
-                continue;
             }
-            if depth == 1 && rv.is_table_cell() {
-                let next_col = if let Some(mut c) = cur_open_cell.take() {
-                    c.end_tok = i;
-                    let nc = c.col_idx + c.col_span;
-                    cur_cells.push(c);
-                    nc
-                } else {
-                    0
-                };
-                let meta = rv.table_cell_meta();
-                let mut bs = i + 1;
-                let mut cs = None;
-                if let Some(Token::RawVariable(mv)) = tokens.get(bs) {
-                    if let Some(s) = mv.table_cell_style() {
-                        cs = Some(s);
-                        bs += 1;
-                    }
-                }
-                cur_open_cell = Some(ParsedCell {
-                    start_tok: bs,
-                    end_tok: bs,
-                    col_idx: next_col,
-                    col_span: meta.span.col_span.max(1) as usize,
-                    row_span: meta.span.row_span.max(1) as usize,
-                    covered_from_above: meta.span.covered_from_above,
-                    style: cs,
+            let span = rv.table_cell_meta().span;
+            if let Some(row) = rows.last_mut() {
+                row.cells.push(ParsedCell {
+                    code_tok: i,
+                    start_tok: i + 1,
+                    end_tok: tokens.len(),
+                    col_idx: row.cells.last().map_or(0, |c| c.col_idx + c.col_span),
+                    col_span: span.col_span.max(1) as usize,
+                    row_span: span.row_span.max(1) as usize,
+                    covered_from_above: span.covered_from_above,
                 });
-                i = bs;
-                continue;
+                open = true;
             }
         }
         i += 1;
     }
 
-    if let Some(mut c) = cur_open_cell.take() {
-        c.end_tok = i.min(tokens.len());
-        cur_cells.push(c);
-    }
-    if !cur_cells.is_empty() {
-        rows.push(ParsedRow {
-            meta: cur_row_meta.take(),
-            cells: cur_cells,
-            breaks: cur_row_breaks,
-        });
-    }
-
     let max_cols = rows
         .iter()
-        .flat_map(|r| r.cells.iter().map(|c| c.col_idx + c.col_span))
+        .flat_map(|r| r.cells.last().map(|c| c.col_idx + c.col_span))
         .max()
         .unwrap_or(1)
         .max(1);
-    if col_widths.is_empty() {
-        let base = (default_content_w.max(max_cols as i32 * 120) / max_cols as i32).max(120);
-        col_widths = vec![base; max_cols];
-        let used = base * (max_cols as i32 - 1);
-        col_widths[max_cols - 1] = (default_content_w - used).max(120);
-    } else if col_widths.len() < max_cols {
-        while col_widths.len() < max_cols {
-            col_widths.push(*col_widths.last().unwrap_or(&600));
-        }
+    if columns.is_empty() {
+        let width = (default_content_w / max_cols as i32).clamp(MIN_COLUMN_WPU, i32::from(u16::MAX));
+        columns.resize(max_cols, ColumnFormat { width_wpu: width as u16, ..ColumnFormat::default() });
+    } else if columns.len() < max_cols {
+        let last = columns[columns.len() - 1].clone();
+        columns.resize(max_cols, last);
     }
-    while col_pads_lr.len() < col_widths.len() {
-        col_pads_lr.push((pad_l_def, pad_r_def));
-    }
+    ParsedTable { look, columns, rows, rows_tok, end_tok }
+}
 
-    ParsedTable {
-        pro_meta,
-        col_widths,
-        col_pads_lr,
-        pad_top,
-        pad_bottom,
-        rows,
-        end_tok,
+/// Left edge of every column and the right edge of the last one.
+fn table_column_edges(tbl: &ParsedTable, state: &LayoutState) -> Vec<i32> {
+    let widths = || tbl.columns.iter().map(|c| i32::from(c.width_wpu).max(MIN_COLUMN_WPU));
+    let total: i64 = widths().map(i64::from).sum();
+    let room = i64::from(state.page_width_wpu - state.margin_left_wpu - state.margin_right_wpu);
+    let left = i64::from(state.margin_left_wpu);
+    let stretch = tbl.look.position == TablePosition::Full && room > 0;
+    let start = match tbl.look.position {
+        TablePosition::Left | TablePosition::Full => left,
+        TablePosition::Right => (left + room - total).max(0),
+        TablePosition::Center => (left + (room - total) / 2).max(0),
+        TablePosition::Absolute(at) => i64::from(at),
+    };
+    // Far beyond any page; keeps the sums of damaged files in range.
+    const LIMIT: i64 = 1 << 24;
+    let mut edges = vec![start.clamp(-LIMIT, LIMIT) as i32];
+    let mut x = edges[0];
+    for w in widths() {
+        let w = if stretch { (i64::from(w) * room / total) as i32 } else { w };
+        x = (x + w.max(MIN_COLUMN_WPU)).min(LIMIT as i32);
+        edges.push(x);
     }
+    edges
 }
 
 fn blend_tint_rgb(rgb: [u8; 3], pct: u8) -> [u8; 3] {
@@ -3765,7 +3719,12 @@ fn layout_region_lines(
     let line_margin_left = x_left_wpu;
     let line_margin_right = mr;
     let mut line_just = state.justification;
-    let mut line_spacing_fp16 = state.line_spacing_fp16;
+    // The first line of a table cell is never spaced.
+    let table_cell = state.table_cell.take();
+    let mut line_spacing_fp16 = match table_cell {
+        Some(_) => state.line_spacing_fp16.min(65_536),
+        None => state.line_spacing_fp16,
+    };
     let mut last_char: Option<(char, FontStyle)> = None;
     let mut last_break_after: Option<usize> = None;
     let mut f1_skip_depth = 0usize;
@@ -3775,6 +3734,14 @@ fn layout_region_lines(
     let mut stopped_at_tok = end_tok;
     let mut note_label: Option<String> = None;
     let mut skip_note_number = false;
+
+    let decimal_tab = |state: &LayoutState, idx: usize| {
+        let target = TabTarget::CellDecimal(table_cell?.decimal_wpu?);
+        let align = crate::codes::TabAlign::Decimal;
+        let mut tab = make_margin_align_pending_item(idx, align, target, false, state, metrics);
+        tab.can_break_after = false;
+        Some(tab)
+    };
 
     'tokens: while idx < end_tok {
         let tok = &tokens[idx];
@@ -3903,8 +3870,8 @@ fn layout_region_lines(
                 }
                 let content_w = (x_right_wpu - x_left_wpu).max(120);
                 let tbl = match notes.scratch.filter(|_| fit.is_some()) {
-                    Some(scratch) => scratch.table(tokens, idx, content_w),
-                    None => parse_table_at(tokens, idx, content_w).into(),
+                    Some(scratch) => scratch.table(doc, tokens, idx, content_w),
+                    None => parse_table_at(doc, tokens, idx, content_w).into(),
                 };
                 let tbl_end = tbl.end_tok.min(end_tok);
                 let resume = table_resume_in.take().filter(|tr| tr.table_start_tok == idx);
@@ -3952,8 +3919,11 @@ fn layout_region_lines(
                     stopped_at_tok = idx;
                     break;
                 }
+                let table_tok = idx;
                 idx = tbl_end.max(idx + 1);
+                state.apply_table_codes(doc, tokens, table_tok..idx);
                 line_start_tok = idx;
+                line_spacing_fp16 = state.line_spacing_fp16.min(65_536);
                 continue;
             }
         }
@@ -3999,7 +3969,10 @@ fn layout_region_lines(
         if state.apply_inline_formatting_token(tok, doc) {
             if current.is_empty() {
                 line_just = state.justification;
-                line_spacing_fp16 = state.line_spacing_fp16;
+                line_spacing_fp16 = match table_cell {
+                    Some(_) if lines.is_empty() => state.line_spacing_fp16.min(65_536),
+                    _ => state.line_spacing_fp16,
+                };
             }
             // Keep cell/column horizontal bounds fixed inside this region.
             state.margin_left_wpu = x_left_wpu;
@@ -4125,6 +4098,11 @@ fn layout_region_lines(
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
                     current = tail;
+                    if let (Some(tab), Some(first)) = (decimal_tab(&state, idx), current.first()) {
+                        if first.kind != PendingKind::Tab {
+                            current.insert(0, tab);
+                        }
+                    }
                     last_break_after = current.iter().rposition(|it| it.can_break_after);
                 } else {
                     let line_end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
@@ -4148,6 +4126,11 @@ fn layout_region_lines(
                     line_start_tok = line_end_tok.min(item.token_index);
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
+                }
+            }
+            if current.is_empty() && item.kind != PendingKind::Tab {
+                if let Some(tab) = decimal_tab(&state, idx) {
+                    current.push(tab);
                 }
             }
             if item.can_break_after {
@@ -4266,6 +4249,170 @@ struct TablePageOutput {
     deferred_to_next_page: bool,
 }
 
+/// The attributes a cell is laid out with: those of its own, else those of its column.
+fn table_cell_state(
+    flow: &LayoutState,
+    column: &ColumnFormat,
+    text: &CellText,
+    width_wpu: i32,
+    metrics: &dyn FontMetricsProvider,
+) -> LayoutState {
+    let mut state = flow.clone();
+    let justify = text.justify.unwrap_or(column.justify);
+    state.justification = justify.paragraph();
+    let own = text.attributes.map(crate::native_table::attribute_list);
+    for attr in own.as_ref().unwrap_or(&column.attributes) {
+        let slot = &mut state.attr_counts[attr.to_wpd_code() as usize];
+        *slot = slot.saturating_add(1);
+    }
+    let decimal_wpu = (justify == CellJustify::Decimal).then(|| {
+        let after_point = match column.decimal_distance_wpu {
+            Some(distance) => i64::from(distance),
+            None => {
+                let (_, style, _) = state.effective_style_and_offset('0');
+                let em = metrics.char_width_em(&style, '0') as i64;
+                let digit = div_round_i64(em * style.size_50pt as i64, SUB_WPU_PER_WPU);
+                (i64::from(column.decimal_digits) + 1) * digit
+            }
+        };
+        (i64::from(width_wpu) - after_point).max(0) as i32
+    });
+    state.table_cell = Some(TableCellFlow { decimal_wpu });
+    state
+}
+
+/// Keep only the lines that end above `bottom_wpu`; the first line always stays.
+fn clip_cell(cell: &mut Rc<RegionLayoutOutput>, bottom_wpu: i32) {
+    let fits = |l: &LayoutLine| l.y_top_wpu + l.line_height_wpu <= bottom_wpu;
+    let keep = cell.lines.iter().skip(1).position(|l| !fits(l)).map_or(cell.lines.len(), |n| n + 1);
+    if keep >= cell.lines.len() {
+        return;
+    }
+    // The whole cell may be kept for other pages, so the cut one is a new one.
+    let lines = cell.lines[..keep].to_vec();
+    let Some(last) = lines.last() else { return };
+    let end_y_wpu = last.y_top_wpu + last.line_height_wpu;
+    let mut cursor = cell.cursor;
+    if let Some(c) = cursor.as_mut().filter(|c| c.line_index >= keep) {
+        // The cursor stands in text that is not shown: put it at the last line that is.
+        c.line_index = keep - 1;
+        c.y_top_wpu = last.y_top_wpu;
+        c.baseline_y_wpu = last.baseline_y_wpu;
+        c.line_height_wpu = last.line_height_wpu;
+    }
+    *cell = Rc::new(RegionLayoutOutput {
+        fills: cell.fills.iter().filter(|f| f.y_wpu < end_y_wpu).cloned().collect(),
+        rules: cell.rules.iter().filter(|r| r.y1_wpu < end_y_wpu).cloned().collect(),
+        lines,
+        end_y_wpu,
+        cursor,
+        stopped_at_tok: cell.stopped_at_tok,
+        stopped_reason: cell.stopped_reason,
+        table_resume: cell.table_resume.clone(),
+        line_tops: LineTops::default(),
+    });
+}
+
+/// The cells of the rows on one page, for finding neighbours.
+struct TableGrid {
+    /// Rows from top to bottom.
+    rows: Vec<usize>,
+    /// For every cell of every row: the row and index of the cell it is part of.
+    origins: Vec<Vec<(usize, usize)>>,
+    looks: BTreeMap<(usize, usize), CellLook>,
+}
+
+impl TableGrid {
+    fn new(tbl: &ParsedTable, rows: Vec<usize>, tokens: &GapBuffer<Token>, doc: &Document) -> Self {
+        let mut grid = Self { origins: Vec::with_capacity(rows.len()), looks: BTreeMap::new(), rows };
+        for (k, &r) in grid.rows.iter().enumerate() {
+            let mut above = match k.checked_sub(1) {
+                Some(p) if grid.rows[p] + 1 == r => {
+                    tbl.rows[r - 1].cells.iter().zip(&grid.origins[p]).peekable()
+                }
+                _ => [].iter().zip(&[]).peekable(),
+            };
+            let mut origins = Vec::with_capacity(tbl.rows[r].cells.len());
+            for (ci, cell) in tbl.rows[r].cells.iter().enumerate() {
+                while above.next_if(|(c, _)| c.col_idx < cell.col_idx).is_some() {}
+                let upper = above.peek().filter(|(c, _)| c.col_idx == cell.col_idx).map(|(_, o)| **o);
+                origins.push(match (cell.covered_from_above, upper) {
+                    (false, _) => (r, ci),
+                    (true, Some(origin)) => origin,
+                    // The cell starts on an earlier page.
+                    (true, None) => span_origin(tbl, r, cell.col_idx).unwrap_or((r, ci)),
+                });
+            }
+            for &(r, ci) in &origins {
+                grid.looks.entry((r, ci)).or_insert_with(|| match &tokens[tbl.rows[r].cells[ci].code_tok] {
+                    Token::RawVariable(rv) => {
+                        CellCode::parse(rv).map(|c| c.look(doc.wpd_prefix())).unwrap_or_default()
+                    }
+                    _ => CellLook::default(),
+                });
+            }
+            grid.origins.push(origins);
+        }
+        grid
+    }
+
+    /// Last grid row of the cell that starts or continues at grid row `k`.
+    fn span_end(&self, tbl: &ParsedTable, k: usize, ci: usize) -> usize {
+        let origin = self.origins[k][ci];
+        let col = tbl.rows[self.rows[k]].cells[ci].col_idx;
+        let mut end = k;
+        while let Some(&r) = self.rows.get(end + 1) {
+            let at = tbl.rows[r].cells.partition_point(|c| c.col_idx < col);
+            if r != self.rows[end] + 1 || self.origins[end + 1].get(at) != Some(&origin) {
+                break;
+            }
+            end += 1;
+        }
+        end
+    }
+
+    /// The pieces of a horizontal side between the columns `c0..c1` next to grid row `k`.
+    fn row_sides(
+        &self,
+        tbl: &ParsedTable,
+        k: Option<usize>,
+        (c0, c1): (usize, usize),
+        x_edges: &[i32],
+        side: usize,
+    ) -> Vec<(i32, i32, Option<&Side>)> {
+        let mut out = Vec::new();
+        let mut at = c0;
+        if let Some(k) = k.filter(|&k| k < self.rows.len()) {
+            let cells = &tbl.rows[self.rows[k]].cells;
+            let first = cells.partition_point(|c| c.col_idx + c.col_span <= c0);
+            for (cell, origin) in cells.iter().zip(&self.origins[k]).skip(first) {
+                if cell.col_idx >= c1 {
+                    break;
+                }
+                let end = (cell.col_idx + cell.col_span).min(c1);
+                out.push((x_edges[at], x_edges[end], self.looks.get(origin).map(|l| &l.sides[side])));
+                at = end;
+            }
+        }
+        if at < c1 {
+            out.push((x_edges[at], x_edges[c1], None));
+        }
+        out
+    }
+}
+
+/// The cell above `row` that covers column `col`.
+fn span_origin(tbl: &ParsedTable, row: usize, col: usize) -> Option<(usize, usize)> {
+    for r in (row.saturating_sub(255)..row).rev() {
+        let ci = tbl.rows[r].cells.binary_search_by_key(&col, |c| c.col_idx).ok()?;
+        let cell = &tbl.rows[r].cells[ci];
+        if !cell.covered_from_above {
+            return (r + cell.row_span > row).then_some((r, ci));
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_table_on_page(
     doc: &Document,
@@ -4290,153 +4437,197 @@ fn layout_table_on_page(
     let page_lines_empty = fit.map_or(true, |f| f.page_is_empty);
     let stop_at_y = fit.map(|f| f.bottom_wpu());
 
-    let num_cols = tbl.col_widths.len().max(1);
-    let mut x_edges = Vec::with_capacity(num_cols + 1);
-    let mut x = base_state.margin_left_wpu;
-    x_edges.push(x);
-    for &w in &tbl.col_widths {
-        x += w.max(120);
-        x_edges.push(x);
-    }
-
+    let x_edges = table_column_edges(tbl, base_state);
+    let num_cols = tbl.columns.len();
     let fb = default_metrics_for(base_state, metrics);
-    let min_cell_h = (tbl.pad_top + fb.line_height_wpu + tbl.pad_bottom).max(120);
     let num_rows = tbl.rows.len();
-
-    // Lay out all rows >= start_row relative to y=0 to compute exact row heights (incl. row_span).
-    let has_pro = tbl.pro_meta.is_some()
-        || tbl
-            .rows
-            .iter()
-            .any(|r| r.meta.is_some() || r.cells.iter().any(|c| c.style.is_some()));
-
-    // Determine leading repeating header rows when Table Pro is active.
-    let mut header_row_count = 0usize;
-    if has_pro {
-        if let Some(pm) = &tbl.pro_meta {
-            header_row_count = (pm.header_rows as usize).min(num_rows);
-        }
-        if header_row_count == 0 {
-            for r in &tbl.rows {
-                if r.meta.is_some_and(|m| m.is_header) {
-                    header_row_count += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-    let mut repeat_headers_here =
-        has_pro && start_row > 0 && header_row_count > 0 && header_row_count <= start_row
-            && !carry_in.iter().any(|c| c.0 < header_row_count);
-
-    // Height a cell still needs, given the content height already placed on earlier pages.
-    let remaining_h = |out: &RegionLayoutOutput, from: Option<i32>| -> i32 {
-        match from {
-            Some(from) => out.end_y_wpu - from + tbl.pad_bottom,
-            None => (out.end_y_wpu + tbl.pad_bottom).max(min_cell_h),
-        }
+    let margins = |r: usize| -> (i32, i32) {
+        let f = &tbl.rows[r].format;
+        (
+            f.margin_top_wpu.map_or(DEFAULT_ROW_MARGIN_TOP, i32::from),
+            f.margin_bottom_wpu.map_or(DEFAULT_ROW_MARGIN_BOTTOM, i32::from),
+        )
     };
-    let mut cell_outs: Vec<Vec<Option<Rc<RegionLayoutOutput>>>> = vec![Vec::new(); num_rows];
-    let mut row_heights = vec![min_cell_h; num_rows];
-    let mut cursor_claimed = false;
-    let scratch = notes.scratch.filter(|_| fit.is_some());
-    let headers_repeated = repeat_headers_here;
+    let fixed_height =
+        |r: usize| tbl.rows[r].format.fixed_height_wpu.map(|h| i32::from(h).max(MIN_ROW_WPU));
 
-    // Lay out `rows`, which must hold every row that their cells span.
-    let mut lay_rows = |rows: std::ops::Range<usize>,
-                        cell_outs: &mut Vec<Vec<Option<Rc<RegionLayoutOutput>>>>,
-                        row_heights: &mut Vec<i32>| {
-        for r in rows.clone() {
-            let row = &tbl.rows[r];
-            let mut row_outs = Vec::with_capacity(row.cells.len());
-            let is_repeated_hdr = headers_repeated && r < header_row_count;
-            let row_done = r < start_row && !is_repeated_hdr;
-            if row_done && !carry_in.iter().any(|c| c.0 == r) {
+    // Every header row above the first row of this page is repeated.
+    let mut header_rows: Vec<usize> =
+        (0..start_row.min(num_rows)).filter(|&r| tbl.rows[r].format.is_header).collect();
+    if carry_in.iter().any(|c| tbl.rows[c.0].format.is_header) {
+        header_rows.clear();
+    }
+
+    // Lay out the rows relative to y=0 to compute exact row heights (incl. row_span).
+    let mut cell_outs: Vec<Vec<Option<Rc<RegionLayoutOutput>>>> = Vec::with_capacity(num_rows);
+    let mut row_heights = vec![MIN_ROW_WPU; num_rows];
+    let mut cursor_claimed = false;
+    // Fonts, line spacing, colours and tabs set in a cell stay in force in the cells after it.
+    let mut flow = base_state.clone();
+    let mut flow_tok = tbl.rows_tok;
+    // What an earlier page has laid out is not laid out again.
+    let scratch = notes.scratch.filter(|_| fit.is_some());
+    let mut earlier_flow = scratch.and_then(|s| s.table_flow(tbl.rows_tok, base_state));
+    let mut row_flows: Vec<(usize, usize, LayoutState)> = Vec::new();
+    let mut header_h = 0;
+    let mut body_h = 0;
+    let mut open_until = 0;
+    // Cells that span rows: last row, first row and index.
+    let mut open_spans: Vec<(usize, usize, usize)> = Vec::new();
+
+    for (r, row) in tbl.rows.iter().enumerate() {
+        let mut row_outs = Vec::with_capacity(row.cells.len());
+        let is_repeated_hdr = header_rows.binary_search(&r).is_ok();
+        let row_done = r < start_row && !is_repeated_hdr;
+        if row_done && !carry_in.iter().any(|c| c.0 == r) {
+            cell_outs.push(row_outs);
+            continue;
+        }
+        if let Some(f) = fit {
+            // Rows that cannot start on this page are not needed.
+            if r > start_row && body_h > f.body_height_wpu && r >= open_until {
+                break;
+            }
+            // Headers that fill the page would block all progress.
+            if is_repeated_hdr && header_h > f.body_height_wpu {
+                header_rows.clear();
+                cell_outs.push(row_outs);
                 continue;
             }
-            if let Some(rm) = &row.meta {
-                row_heights[r] = row_heights[r].max(rm.min_height_wpu);
-            }
-            if r == start_row && row_continued {
-                row_heights[r] = 120;
-            }
-            for (ci, cell) in row.cells.iter().enumerate() {
-                // Cells finished on an earlier page are not laid out again.
-                let started_earlier = row_done || (r == start_row && row_continued);
-                let from = carried_from(r, ci);
-                if cell.covered_from_above || (started_earlier && from.is_none()) {
-                    row_outs.push(None);
-                    continue;
-                }
-                let c0 = cell.col_idx.min(num_cols - 1);
-                let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
-                let (pad_l, _) = tbl.col_pads_lr.get(c0).copied().unwrap_or((100, 100));
-                let (_, pad_r) = tbl.col_pads_lr.get(c1 - 1).copied().unwrap_or((100, 100));
-                let x0 = x_edges[c0] + pad_l;
-                let x1 = (x_edges[c1] - pad_r).max(x0 + 120);
-                let cursor = if is_repeated_hdr || cursor_claimed { None } else { cursor_tok };
-                let lay = || {
-                    layout_region_lines(
-                        doc,
-                        tokens,
-                        cell.start_tok,
-                        cell.end_tok,
-                        x0,
-                        x1,
-                        tbl.pad_top,
-                        None,
-                        false,
-                        base_state,
-                        metrics,
-                        options,
-                        cursor,
-                        nest_depth,
-                        notes,
-                    )
-                };
-                let out = match scratch {
-                    Some(s) => {
-                        let key = (cell.start_tok, cell.end_tok, x0, x1, tbl.pad_top, cursor);
-                        s.region(key, base_state, notes, lay)
-                    }
-                    None => Rc::new(lay()),
-                };
-                // Only one cell owns the cursor, even when its line is placed on a later page.
-                cursor_claimed |= out.cursor.is_some();
-                let cell_h = remaining_h(&out, from);
-                if cell.row_span <= 1 {
-                    row_heights[r] = row_heights[r].max(cell_h);
-                }
-                row_outs.push(Some(out));
-            }
-            cell_outs[r] = row_outs;
         }
+        let (pad_top, pad_bottom) = margins(r);
+        let mut height = MIN_ROW_WPU;
+        let mut has_text = false;
+        for (ci, cell) in row.cells.iter().enumerate() {
+            // Cells finished on an earlier page are not laid out again.
+            let started_earlier = row_done || (r == start_row && row_continued);
+            let from = carried_from(r, ci);
+            if cell.covered_from_above || (started_earlier && from.is_none()) {
+                row_outs.push(None);
+                continue;
+            }
+            let c0 = cell.col_idx.min(num_cols - 1);
+            let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
+            let x0 = x_edges[c0] + i32::from(tbl.columns[c0].margin_left_wpu);
+            let x1 = (x_edges[c1] - i32::from(tbl.columns[c1 - 1].margin_right_wpu)).max(x0 + 12);
+            if !is_repeated_hdr {
+                if let Some((tok, state)) = earlier_flow.take().filter(|e| e.0 <= cell.start_tok) {
+                    (flow_tok, flow) = (tok, state);
+                }
+            }
+            flow.apply_table_codes(doc, tokens, flow_tok..cell.start_tok);
+            flow_tok = cell.start_tok;
+            if scratch.is_some() && row_flows.last().is_none_or(|f| f.0 != r) {
+                row_flows.push((r, flow_tok, flow.clone()));
+            }
+            let text = match &tokens[cell.code_tok] {
+                Token::RawVariable(rv) => crate::native_table::text_format(rv),
+                _ => CellText::default(),
+            };
+            let state = table_cell_state(&flow, &tbl.columns[c0], &text, x1 - x0, metrics);
+            let cursor = if is_repeated_hdr || cursor_claimed { None } else { cursor_tok };
+            let lay = || {
+                layout_region_lines(
+                    doc,
+                    tokens,
+                    cell.start_tok,
+                    cell.end_tok,
+                    x0,
+                    x1,
+                    pad_top,
+                    None,
+                    false,
+                    &state,
+                    metrics,
+                    options,
+                    cursor,
+                    nest_depth,
+                    notes,
+                )
+            };
+            let mut out = match scratch {
+                Some(s) => {
+                    let key = (cell.start_tok, cell.end_tok, x0, x1, pad_top, cursor);
+                    s.region(key, &state, notes, lay)
+                }
+                None => Rc::new(lay()),
+            };
+            // Only one cell owns the cursor, even when its line is placed on a later page.
+            cursor_claimed |= out.cursor.is_some();
+            if row.format.single_line {
+                clip_cell(&mut out, 0);
+            } else if let Some(h) = fixed_height(r).filter(|_| cell.row_span <= 1) {
+                clip_cell(&mut out, h - pad_bottom);
+            }
+            if cell.row_span <= 1 {
+                has_text = true;
+                height = height.max(out.end_y_wpu - from.unwrap_or(0) + pad_bottom);
+            }
+            row_outs.push(Some(out));
+        }
+        if !has_text && !(r == start_row && row_continued) {
+            height = height.max(pad_top + fb.line_height_wpu + pad_bottom);
+        }
+        row_heights[r] = match fixed_height(r) {
+            Some(h) if !(r == start_row && row_continued) => h,
+            _ => height,
+        };
+        cell_outs.push(row_outs);
 
-        // Apply row_span height deficits to the last row of each vertical span.
-        for r in rows {
-            let row = &tbl.rows[r];
-            let is_repeated_hdr = headers_repeated && r < header_row_count;
-            for (ci, cell) in row.cells.iter().enumerate() {
-                if !cell.covered_from_above && cell.row_span > 1 {
-                    if let Some(Some(out)) = cell_outs.get(r).and_then(|v| v.get(ci)) {
-                        let cell_h = remaining_h(out, carried_from(r, ci));
-                        let r_start = if is_repeated_hdr { r } else { r.max(start_row) };
-                        let r_end = (r + cell.row_span).min(num_rows);
-                        if r_end > r_start {
-                            let span_h: i32 = row_heights[r_start..r_end].iter().sum();
-                            if span_h < cell_h {
-                                row_heights[r_end - 1] += cell_h - span_h;
-                            }
-                        }
-                    }
+        // Apply the deficits of vertical spans that end here to the last row that can grow.
+        for (ci, c) in row.cells.iter().enumerate() {
+            open_until = open_until.max(r + c.row_span);
+            if c.row_span > 1 && !c.covered_from_above {
+                open_spans.push(((r + c.row_span).min(num_rows) - 1, r, ci));
+            }
+        }
+        let first_of_page = if is_repeated_hdr { r } else { start_row };
+        let ending: Vec<_> = open_spans.iter().filter(|s| s.0 == r).copied().collect();
+        open_spans.retain(|s| s.0 != r);
+        for (_, or, oci) in ending {
+            let Some(Some(out)) = cell_outs.get_mut(or).and_then(|v| v.get_mut(oci)) else {
+                continue;
+            };
+            let bottom_pad = margins(or).1;
+            let need = out.end_y_wpu - carried_from(or, oci).unwrap_or(0) + bottom_pad;
+            let first = or.max(first_of_page).min(r);
+            let have: i32 = row_heights[first..=r].iter().sum();
+            if have < need {
+                match (first..=r).rev().find(|&k| fixed_height(k).is_none()) {
+                    Some(k) => row_heights[k] += need - have,
+                    None => clip_cell(out, carried_from(or, oci).unwrap_or(0) + have - bottom_pad),
                 }
             }
         }
+        if is_repeated_hdr {
+            header_h += row_heights[r];
+        } else if r >= start_row {
+            body_h += row_heights[r];
+        }
+    }
+    cell_outs.resize_with(num_rows, Vec::new);
 
-    };
-    // Rows joined to `r` by a vertical span, counting at least those before `end`.
-    let group_end = |r: usize, mut end: usize| -> usize {
+    let mut cur_y = start_y_wpu;
+    let mut row_y_pos = vec![0i32; num_rows];
+    let mut end_row = start_row;
+
+    if !header_rows.is_empty() {
+        let next_h = row_heights.get(start_row).copied().unwrap_or(0);
+        let one_line = fb.line_height_wpu + DEFAULT_ROW_MARGIN_TOP + DEFAULT_ROW_MARGIN_BOTTOM;
+        if stop_at_y.is_some_and(|max_y| start_y_wpu + header_h + next_h.min(one_line) > max_y) {
+            // Headers that leave no room for a body row would block all progress.
+            header_rows.clear();
+        } else {
+            for &r in &header_rows {
+                row_y_pos[r] = cur_y;
+                cur_y += row_heights[r];
+            }
+        }
+    }
+
+    // Rows joined by a vertical span move to the next page together when they fit on one.
+    let group_end = |r: usize| -> usize {
+        let mut end = r + 1;
         let mut k = r;
         while k < end {
             for cell in tbl.rows[k].cells.iter().filter(|c| !c.covered_from_above) {
@@ -4446,33 +4637,6 @@ fn layout_table_on_page(
         }
         end
     };
-    // Rows are laid out as the page fills: a long table must not be laid out again on every page.
-    let repeated = if repeat_headers_here { header_row_count } else { 0 };
-    let mut laid_to = (start_row + 1).min(num_rows);
-    for r in (0..repeated).chain(carry_in.iter().map(|c| c.0)) {
-        laid_to = laid_to.max(group_end(r, r + 1));
-    }
-    laid_to = group_end(start_row, laid_to);
-    lay_rows(0..laid_to, &mut cell_outs, &mut row_heights);
-
-    let mut cur_y = start_y_wpu;
-    let mut row_y_pos = vec![0i32; num_rows];
-    let mut end_row = start_row;
-
-    if repeat_headers_here {
-        let hdr_h: i32 = row_heights[..header_row_count].iter().sum();
-        if stop_at_y.is_some_and(|max_y| start_y_wpu + hdr_h + min_cell_h > max_y) {
-            // Headers that leave no room for a body row would block all progress.
-            repeat_headers_here = false;
-        } else {
-            for r in 0..header_row_count {
-                row_y_pos[r] = cur_y;
-                cur_y += row_heights[r];
-            }
-        }
-    }
-
-    // Rows joined by a vertical span move to the next page together when they fit on one.
     let mut cur_group_end = start_row;
     let mut force_slice = false;
     // Footnotes referred to in the rows placed so far take their room from the rows below.
@@ -4485,24 +4649,21 @@ fn layout_table_on_page(
         notes.footnotes_in(first..last.max(first))
     };
     for r in start_row..num_rows {
-        if r >= laid_to {
-            laid_to = group_end(r, r + 1);
-            lay_rows(r..laid_to, &mut cell_outs, &mut row_heights);
-        }
         let rh = row_heights[r];
+        let pad_bottom = margins(r).1;
         if let Some(f) = fit {
             let bottom = f.max_y_wpu.saturating_sub(footnotes_h);
             let can_break = r > start_row || !page_lines_empty;
-            if tbl.rows[r].breaks.hard_page_before && r > start_row {
+            if tbl.rows[r].hard_page_before && r > start_row {
                 break;
             }
             // A row taller than a page is divided; every other row stays whole.
             let mut must_divide = rh > f.body_height_wpu;
             if r >= cur_group_end {
-                cur_group_end = group_end(r, r + 1);
+                cur_group_end = group_end(r);
                 let group_h: i32 = row_heights[r..cur_group_end].iter().sum();
                 let start_in_place =
-                    must_divide && tbl.rows[r].breaks.divide && cur_group_end == r + 1;
+                    must_divide && tbl.rows[r].format.divide_across_pages && cur_group_end == r + 1;
                 let group_fits = footnotes_allow_line(
                     footnotes_h,
                     &row_footnotes(r..cur_group_end),
@@ -4522,14 +4683,14 @@ fn layout_table_on_page(
                     for (ci, o) in cell_outs[r].iter().enumerate() {
                         let Some(o) = o else { continue };
                         let from = carried_from(r, ci).unwrap_or(0);
-                        let part = slice_region(o, from, avail - tbl.pad_bottom, false);
+                        let part = slice_region(o, from, avail - pad_bottom, false);
                         notes.add_to_page(&part.lines, &mut part_notes, &mut Vec::new(), &mut false);
                     }
                     let notes_h = footnote_block_add(footnotes_h, &part_notes, note_gap) - footnotes_h;
                     avail -= notes_h.min(avail.max(0) / 2);
                 }
                 let line_fits = |out: &RegionLayoutOutput, from: i32| {
-                    !slice_region(out, from, avail - tbl.pad_bottom, false).lines.is_empty()
+                    !slice_region(out, from, avail - pad_bottom, false).lines.is_empty()
                 };
                 let any_fits = cell_outs[r].iter().enumerate().any(|(ci, o)| {
                     o.as_ref().is_some_and(|o| line_fits(o, carried_from(r, ci).unwrap_or(0)))
@@ -4568,174 +4729,81 @@ fn layout_table_on_page(
     }
 
     let mut sink = TableSink::default();
-    let add_box_rules = |rs: &mut BTreeSet<LayoutRule>, x0: i32, y0: i32, x1: i32, y1: i32| {
-        let black = [0u8, 0u8, 0u8];
-        let t = 12;
-        rs.insert(LayoutRule {
-            x0_wpu: x0,
-            y0_wpu: y0,
-            x1_wpu: x1,
-            y1_wpu: y0,
-            thickness_wpu: t,
-            rgb: black,
-        });
-        rs.insert(LayoutRule {
-            x0_wpu: x0,
-            y0_wpu: y1,
-            x1_wpu: x1,
-            y1_wpu: y1,
-            thickness_wpu: t,
-            rgb: black,
-        });
-        rs.insert(LayoutRule {
-            x0_wpu: x0,
-            y0_wpu: y0,
-            x1_wpu: x0,
-            y1_wpu: y1,
-            thickness_wpu: t,
-            rgb: black,
-        });
-        rs.insert(LayoutRule {
-            x0_wpu: x1,
-            y0_wpu: y0,
-            x1_wpu: x1,
-            y1_wpu: y1,
-            thickness_wpu: t,
-            rgb: black,
-        });
-    };
-
-    let default_edge = tbl
-        .pro_meta
-        .as_ref()
-        .map(|pm| pm.default_border)
-        .unwrap_or_default();
-
-    let mut row_order: Vec<usize> = Vec::new();
-    if repeat_headers_here {
-        row_order.extend(0..header_row_count);
-    }
-    row_order.extend(start_row..end_row);
+    let first_body = header_rows.len();
+    let mut page_rows = header_rows;
+    page_rows.extend(start_row..end_row);
+    let grid = TableGrid::new(tbl, page_rows, tokens, doc);
 
     let mut repeated_lines = 0usize;
-    for r in row_order {
-        if r == start_row {
+    for k in 0..grid.rows.len() {
+        let r = grid.rows[k];
+        if k == first_body {
             repeated_lines = sink.lines.len();
         }
-        let row = &tbl.rows[r];
         let ry = row_y_pos[r];
-        let is_hdr_row = r < header_row_count || row.meta.is_some_and(|m| m.is_header);
-        let is_alt_row = !is_hdr_row && ((r.saturating_sub(header_row_count)) % 2 == 1);
-        for (ci, cell) in row.cells.iter().enumerate() {
-            let c0 = cell.col_idx.min(num_cols - 1);
-            let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
-            let bx0 = x_edges[c0];
-            let bx1 = x_edges[c1];
-
-            if cell.covered_from_above {
-                if r == start_row {
-                    let mut span_end_r = r;
-                    while span_end_r + 1 < end_row
-                        && tbl.rows[span_end_r + 1].cells.iter().any(|nc| {
-                            nc.col_idx == cell.col_idx
-                                && nc.col_span == cell.col_span
-                                && nc.covered_from_above
-                        })
-                    {
-                        span_end_r += 1;
-                    }
-                    let by1 = row_y_pos[span_end_r] + row_heights[span_end_r];
-                    if has_pro {
-                        emit_styled_box_rules(&mut sink.rules, bx0, ry, bx1, by1, default_edge);
-                    } else {
-                        add_box_rules(&mut sink.rules, bx0, ry, bx1, by1);
-                    }
-                    // Continue the text of the spanning cell this row is covered by.
-                    let origin = carry_in.iter().find(|&&(or, oci, _)| {
-                        let oc = &tbl.rows[or].cells[oci];
-                        or < r && or + oc.row_span > r && oc.col_idx == cell.col_idx
-                    });
-                    if let Some(&(or, oci, from)) = origin {
-                        if let Some(out) = cell_outs[or].get_mut(oci).and_then(Option::take) {
-                            sink.place(&out, (or, oci), from, by1 - ry - tbl.pad_bottom, ry, force_slice);
-                        }
-                    }
-                }
+        for (ci, cell) in tbl.rows[r].cells.iter().enumerate() {
+            let origin = grid.origins[k][ci];
+            let is_continued = k == first_body && cell.covered_from_above;
+            if cell.covered_from_above && !is_continued {
                 continue;
             }
+            let c0 = cell.col_idx.min(num_cols - 1);
+            let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
+            let end = grid.span_end(tbl, k, ci);
+            let end_r = grid.rows[end];
+            let by1 = row_y_pos[end_r] + row_heights[end_r];
+            let rect = [x_edges[c0], ry, x_edges[c1], by1];
+            let Some(look) = grid.looks.get(&origin) else { continue };
+            if let Some(rgb) = look.fill.unwrap_or(tbl.look.fill) {
+                sink.fills.push(LayoutRect {
+                    x_wpu: rect[0],
+                    y_wpu: ry,
+                    width_wpu: (rect[2] - rect[0]).max(1),
+                    height_wpu: (by1 - ry).max(1),
+                    rgb,
+                });
+            }
 
-            let span_limit = if repeat_headers_here && r < header_row_count {
-                header_row_count - 1
-            } else {
-                end_row - 1
+            let mut neighbors: [Vec<(i32, i32, Option<&Side>)>; 4] = Default::default();
+            neighbors[TOP] = grid.row_sides(tbl, k.checked_sub(1), (c0, c1), &x_edges, BOTTOM);
+            neighbors[BOTTOM] = grid.row_sides(tbl, Some(end + 1), (c0, c1), &x_edges, TOP);
+            for kk in k..=end {
+                let row = &tbl.rows[grid.rows[kk]].cells;
+                let at = row.partition_point(|c| c.col_idx < cell.col_idx);
+                let y = row_y_pos[grid.rows[kk]];
+                let y1 = y + row_heights[grid.rows[kk]];
+                let side = |i: Option<usize>, side: usize| {
+                    grid.looks.get(grid.origins[kk].get(i?)?).map(|l| &l.sides[side])
+                };
+                neighbors[LEFT].push((y, y1, side(at.checked_sub(1), RIGHT)));
+                neighbors[RIGHT].push((y, y1, side(Some(at + 1), LEFT)));
+            }
+            tbl.look.draw_lines(&CellFrame { rect, look, neighbors }, &mut sink.rules);
+
+            // A cell that started on an earlier page goes on where it stopped.
+            let from = carried_from(origin.0, origin.1);
+            if is_continued && from.is_none() {
+                continue;
+            }
+            let Some(out) = cell_outs[origin.0].get_mut(origin.1).and_then(Option::take) else {
+                continue;
             };
-            let span_end_r = (r + cell.row_span - 1).min(span_limit);
-            let by1 = row_y_pos[span_end_r] + row_heights[span_end_r];
-            let cell_h_total = (by1 - ry).max(1);
-
-            if has_pro {
-                // Cell shading: explicit cell fill -> header row fill -> alternating row fill.
-                let fill_spec = cell
-                    .style
-                    .as_ref()
-                    .and_then(|s| s.fill_rgb.map(|rgb| (rgb, if s.shading_pct > 0 { s.shading_pct } else { 100 })))
-                    .or_else(|| {
-                        if is_hdr_row {
-                            tbl.pro_meta.as_ref().and_then(|pm| {
-                                pm.header_fill_rgb.map(|rgb| {
-                                    (rgb, if pm.header_shading_pct > 0 { pm.header_shading_pct } else { 100 })
-                                })
-                            })
-                        } else if is_alt_row {
-                            tbl.pro_meta.as_ref().and_then(|pm| {
-                                pm.alt_row_fill_rgb.map(|rgb| {
-                                    (rgb, if pm.alt_row_shading_pct > 0 { pm.alt_row_shading_pct } else { 100 })
-                                })
-                            })
-                        } else {
-                            None
-                        }
-                    });
-                if let Some((rgb, pct)) = fill_spec {
-                    sink.fills.push(LayoutRect {
-                        x_wpu: bx0,
-                        y_wpu: ry,
-                        width_wpu: (bx1 - bx0).max(1),
-                        height_wpu: cell_h_total,
-                        rgb: blend_tint_rgb(rgb, pct),
-                    });
-                }
-
-                let bt = cell.style.as_ref().and_then(|s| s.border_top).unwrap_or(default_edge);
-                let bb = cell.style.as_ref().and_then(|s| s.border_bottom).unwrap_or(default_edge);
-                let bl = cell.style.as_ref().and_then(|s| s.border_left).unwrap_or(default_edge);
-                let br = cell.style.as_ref().and_then(|s| s.border_right).unwrap_or(default_edge);
-                emit_styled_border_segment(&mut sink.rules, bx0, ry, bx1, ry, bt);
-                emit_styled_border_segment(&mut sink.rules, bx0, by1, bx1, by1, bb);
-                emit_styled_border_segment(&mut sink.rules, bx0, ry, bx0, by1, bl);
-                emit_styled_border_segment(&mut sink.rules, bx1, ry, bx1, by1, br);
-            } else {
-                add_box_rules(&mut sink.rules, bx0, ry, bx1, by1);
+            let pad_bottom = margins(origin.0).1;
+            let from = from.unwrap_or(0);
+            let mut dy = ry;
+            let spare = by1 - ry - pad_bottom - out.end_y_wpu;
+            if from == 0 && spare > 0 {
+                dy += match look.text.vert_align {
+                    crate::codes::TableVertAlign::Top => 0,
+                    crate::codes::TableVertAlign::Center => spare / 2,
+                    crate::codes::TableVertAlign::Bottom => spare,
+                };
             }
-
-            if let Some(out) = cell_outs[r].get_mut(ci).and_then(Option::take) {
-                let from = carried_from(r, ci).unwrap_or(0);
-                let mut dy = ry;
-                if has_pro {
-                    let va = cell.style.as_ref().map(|s| s.vert_align).unwrap_or_default();
-                    let text_h = (out.end_y_wpu - tbl.pad_top).max(0);
-                    let inner_h = (cell_h_total - tbl.pad_top - tbl.pad_bottom).max(0);
-                    if from == 0 && inner_h > text_h {
-                        dy += match va {
-                            crate::codes::TableVertAlign::Top => 0,
-                            crate::codes::TableVertAlign::Center => (inner_h - text_h) / 2,
-                            crate::codes::TableVertAlign::Bottom => inner_h - text_h,
-                        };
-                    }
-                }
-                let avail = if fit.is_some() { by1 - dy - tbl.pad_bottom } else { i32::MAX };
-                sink.place(&out, (r, ci), from, avail, dy, force_slice);
-            }
+            let is_cut = fit.is_some() && by1 - dy < out.end_y_wpu - from + pad_bottom;
+            // The first line of a row with a fixed height is shown even if it does not fit.
+            let is_whole = fixed_height(origin.0).is_some() && row_heights[r] == fixed_height(r).unwrap_or(0);
+            let avail = if is_cut && !is_whole { by1 - dy - pad_bottom } else { i32::MAX };
+            sink.place(&out, origin, from, avail, dy, force_slice);
         }
     }
 
@@ -4752,16 +4820,21 @@ fn layout_table_on_page(
         carry: sink.carry,
     });
     if let Some(s) = scratch {
-        let first_open = tbl.rows.get(end_row).and_then(|r| r.cells.first()).map(|c| c.start_tok);
-        s.retain_regions(|tok| {
-            resume.as_ref().is_some_and(|res| {
-                first_open.is_some_and(|first| tok >= first)
-                    || res.carry.iter().any(|&(r, ci, _)| tbl.rows[r].cells[ci].start_tok == tok)
-                    || tbl.rows[..header_row_count]
-                        .iter()
-                        .any(|r| r.cells.iter().any(|c| c.start_tok == tok))
-            })
-        });
+        // Keep the cells later pages show again, and the state before the first one still open.
+        let mut keep = BTreeSet::new();
+        let mut first = usize::MAX;
+        if let Some(res) = &resume {
+            let next = res.carry.iter().map(|c| c.0).fold(res.next_row_idx, usize::min);
+            let at = row_flows.partition_point(|f| f.0 <= next);
+            if let Some((_, tok, flow)) = row_flows.drain(..at).next_back() {
+                s.keep_table_flow(tbl.rows_tok, base_state, tok, flow);
+            }
+            first = tbl.rows.get(end_row).and_then(|r| r.cells.first()).map_or(first, |c| c.start_tok);
+            let headers = tbl.rows[..end_row].iter().filter(|r| r.format.is_header);
+            keep.extend(headers.flat_map(|r| r.cells.iter()).map(|c| c.start_tok));
+            keep.extend(res.carry.iter().map(|&(r, ci, _)| tbl.rows[r].cells[ci].start_tok));
+        }
+        s.retain_regions(|tok| tok >= first || keep.contains(&tok));
     }
 
     TablePageOutput {
@@ -5722,8 +5795,6 @@ fn layout_single_page(
                         || rv.counter_op().is_some_and(|(_, op)| !matches!(op, crate::codes::CounterCode::Set(..)))
                         || rv.inline_number_on().is_some()
                         || rv.graphics_box_full().is_some()
-                        || rv.table_pro_meta().is_some()
-                        || rv.floating_cell_begin().is_some()
                         || rv.is_merge_code()
                     {
                         break;
@@ -5857,7 +5928,7 @@ fn layout_single_page(
         if let Some(tr) = page_table_resume {
             let default_cw =
                 (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu).max(120);
-            let tbl = scratch.table(tokens, tr.table_start_tok, default_cw);
+            let tbl = scratch.table(doc, tokens, tr.table_start_tok, default_cw);
             max_inspected_tok = max_inspected_tok.max(tbl.end_tok);
             let mut notes = BlockNotes::collect(
                 doc,
@@ -5931,6 +6002,8 @@ fn layout_single_page(
             } else {
                 idx = tbl.end_tok.max(tr.table_start_tok + 1);
                 walk_note_refs(doc, tokens, tr.table_start_tok..idx, &mut state, |_, _| {});
+                state.apply_table_codes(doc, tokens, tr.table_start_tok..idx);
+                line_spacing_fp16 = state.line_spacing_fp16.min(65_536);
                 line_start_tok = idx;
                 line_start_state = state.clone();
                 line_start_f1 = f1_skip_depth;
@@ -6405,15 +6478,6 @@ fn layout_single_page(
 
             // Dispatch Tables (0xD4 0x2A), Columns (0xD2 0x02), and Phase 9 M3 Graphics Boxes / Table Pro meta.
             if let Token::RawVariable(rv) = tok {
-                if rv.table_pro_meta().is_some()
-                    || rv.table_row_meta().is_some()
-                    || rv.table_cell_style().is_some()
-                    || rv.floating_cell_begin().is_some()
-                    || rv.is_floating_cell_end()
-                {
-                    idx += 1;
-                    continue;
-                }
                 if rv.is_merge_code() {
                     let placeholder = if let Some(name) = rv.merge_field_name() {
                         Some(format!("FIELD({name})"))
@@ -6663,7 +6727,7 @@ fn layout_single_page(
                     }
                     let default_cw =
                         (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu).max(120);
-                    let tbl = scratch.table(tokens, idx, default_cw);
+                    let tbl = scratch.table(doc, tokens, idx, default_cw);
                     max_inspected_tok = max_inspected_tok.max(tbl.end_tok);
                     let notes = BlockNotes::collect(
                         doc,
@@ -6740,6 +6804,7 @@ fn layout_single_page(
                     let table_tok = idx;
                     idx = tbl.end_tok.max(idx + 1);
                     walk_note_refs(doc, tokens, table_tok..idx, &mut state, |_, _| {});
+                    state.apply_table_codes(doc, tokens, table_tok..idx);
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
@@ -6750,7 +6815,7 @@ fn layout_single_page(
                     line_margin_left = state.margin_left_wpu;
                     line_margin_right = state.margin_right_wpu;
                     line_just = state.justification;
-                    line_spacing_fp16 = state.line_spacing_fp16;
+                    line_spacing_fp16 = state.line_spacing_fp16.min(65_536);
                     ended_after_block = true;
                     continue;
                 }
@@ -7864,7 +7929,7 @@ fn layout_single_page(
                 .iter()
                 .chain(&endnote_lines)
                 .map(line_bottom)
-                .chain(table_rules.iter().map(|r| r.y1_wpu))
+                .chain(table_rules.iter().map(|r| r.y1_wpu + r.thickness_wpu))
                 .fold(chrome.body_top_wpu, i32::max);
             let (placed, rest) = fit_footnotes(
                 std::mem::take(&mut page_footnotes),

@@ -205,11 +205,21 @@ impl LineTops {
 /// `(start token, end token, left, right, top, cursor)` of a region laid out without a page limit.
 type RegionKey = (usize, usize, i32, i32, i32, Option<usize>);
 
-#[derive(Default)]
-struct Regions {
-    /// The state all of `laid` were laid out with, without what cannot affect a region.
-    state: Option<LayoutState>,
-    laid: BTreeMap<RegionKey, (Vec<String>, Rc<RegionLayoutOutput>)>,
+/// A region with everything else it depends on.
+struct Region {
+    /// The state it was laid out with, without what cannot affect a region.
+    state: LayoutState,
+    note_labels: Vec<String>,
+    out: Rc<RegionLayoutOutput>,
+}
+
+/// The state in force before a cell of a table that continues on the next page.
+struct TableFlow {
+    rows_tok: usize,
+    /// The state before the table, without what cannot affect a region.
+    base: LayoutState,
+    cell_tok: usize,
+    state: LayoutState,
 }
 
 /// Watermark lines with everything they depend on.
@@ -227,20 +237,56 @@ struct Watermark {
 #[derive(Default)]
 pub(super) struct LayoutScratch {
     table: RefCell<Option<((usize, i32), Rc<ParsedTable>)>>,
-    regions: RefCell<Regions>,
+    table_flow: RefCell<Option<TableFlow>>,
+    regions: RefCell<BTreeMap<RegionKey, Region>>,
     watermarks: RefCell<Vec<Watermark>>,
 }
 
 impl LayoutScratch {
     /// `parse_table_at` for a table that may continue on the next page.
-    pub(super) fn table(&self, tokens: &GapBuffer<Token>, start: usize, content_w: i32) -> Rc<ParsedTable> {
+    pub(super) fn table(
+        &self,
+        doc: &Document,
+        tokens: &GapBuffer<Token>,
+        start: usize,
+        content_w: i32,
+    ) -> Rc<ParsedTable> {
         let key = (start, content_w);
         if let Some((_, tbl)) = self.table.borrow().as_ref().filter(|(k, _)| *k == key) {
             return tbl.clone();
         }
-        let tbl = Rc::new(parse_table_at(tokens, start, content_w));
+        let tbl = Rc::new(parse_table_at(doc, tokens, start, content_w));
         *self.table.borrow_mut() = Some((key, tbl.clone()));
         tbl
+    }
+
+    /// Remember the `state` in force before the cell at `cell_tok`, for the next page of the table
+    /// whose rows start at `rows_tok` and which `base` applies to.
+    pub(super) fn keep_table_flow(
+        &self,
+        rows_tok: usize,
+        base: &LayoutState,
+        cell_tok: usize,
+        state: LayoutState,
+    ) {
+        let base = region_state(base);
+        *self.table_flow.borrow_mut() = Some(TableFlow { rows_tok, base, cell_tok, state });
+    }
+
+    /// The cell and state remembered by `keep_table_flow`. Cells change only what
+    /// `LayoutState::apply_table_codes` applies; the rest may differ from page to page.
+    pub(super) fn table_flow(&self, rows_tok: usize, base: &LayoutState) -> Option<(usize, LayoutState)> {
+        let kept = self.table_flow.borrow();
+        let f = kept.as_ref().filter(|f| f.rows_tok == rows_tok && f.base == region_state(base))?;
+        let state = LayoutState {
+            base_family: f.state.base_family.clone(),
+            base_size_50pt: f.state.base_size_50pt,
+            line_spacing_fp16: f.state.line_spacing_fp16,
+            text_color_rgb: f.state.text_color_rgb,
+            tab_set: f.state.tab_set.clone(),
+            ..base.clone()
+        };
+        Some((f.cell_tok, state))
     }
 
     /// Region for `key`, laid out by `lay` unless an earlier page did so already.
@@ -253,26 +299,22 @@ impl LayoutScratch {
     ) -> Rc<RegionLayoutOutput> {
         // A cursor behind the region cannot be placed in it.
         key.5 = key.5.filter(|&c| c <= key.1);
-        let labels = notes.labels_in(key.0..key.1);
-        {
-            let mut regions = self.regions.borrow_mut();
-            let state = region_state(state);
-            if regions.state.as_ref() != Some(&state) {
-                regions.laid.clear();
-                regions.state = Some(state);
-            }
-            if let Some((_, out)) = regions.laid.get(&key).filter(|(l, _)| *l == labels) {
-                return out.clone();
+        let note_labels = notes.labels_in(key.0..key.1);
+        // Cells of one table differ in fonts, alignment and attributes.
+        let state = region_state(state);
+        if let Some(r) = self.regions.borrow().get(&key) {
+            if r.state == state && r.note_labels == note_labels {
+                return r.out.clone();
             }
         }
         let out = Rc::new(lay());
-        self.regions.borrow_mut().laid.insert(key, (labels, out.clone()));
+        self.regions.borrow_mut().insert(key, Region { state, note_labels, out: out.clone() });
         out
     }
 
     /// Forget the regions whose start token no later page can ask for.
     pub(super) fn retain_regions(&self, keep: impl Fn(usize) -> bool) {
-        self.regions.borrow_mut().laid.retain(|k, _| keep(k.0));
+        self.regions.borrow_mut().retain(|k, _| keep(k.0));
     }
 
     /// Lines of the watermarks `pids`, shared by all pages that show the same ones.
@@ -536,9 +578,10 @@ mod tests {
                 item.kind = PendingKind::Tab;
                 item.glyph = None;
                 item.tab_meta = (rnd(3) > 0).then(|| {
-                    let target = match rnd(4) {
+                    let target = match rnd(5) {
                         0 => TabTarget::MarginCenter,
                         1 => TabTarget::MarginRight,
+                        2 => TabTarget::CellDecimal(pos as i32),
                         _ => TabTarget::FixedWpu(pos as i32),
                     };
                     build_tab_meta(align, false, target, 60, &state, &FallbackMetrics)

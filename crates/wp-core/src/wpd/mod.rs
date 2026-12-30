@@ -6,6 +6,7 @@
 pub mod header;
 pub(crate) mod complete;
 mod legacy;
+mod legacy_tables;
 pub mod prefix;
 pub mod stream;
 
@@ -13,7 +14,7 @@ pub use header::{
     parse_header, write_header, WpdHeader, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET,
     WPD_HEADER_LEN, WPD_MAGIC,
 };
-pub(crate) use legacy::upgrade_legacy_codes;
+pub(crate) use legacy::{has_legacy_tables, upgrade_legacy_codes};
 pub use prefix::{
     bullet_style_name, compute_style_hash, system_style_id_for_name, system_style_name, BookmarkPacketData,
     CounterPacketDef, DocumentSummary, OutlineStylePacket, PrefixPacket, StyleDefinition, EmptySlotOffset, FileLeftovers,

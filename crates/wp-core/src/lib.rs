@@ -21,11 +21,15 @@ pub mod hyphen;
 pub mod layout;
 mod lexicon;
 pub mod macro_engine;
+mod macro_tables;
 pub mod merge;
+pub mod native_formula;
+pub mod native_table;
 pub mod outline;
 pub mod prefs;
 pub mod print;
 pub mod proofing;
+mod table_edit;
 pub mod table_formula;
 pub mod undo;
 pub mod units;
@@ -69,6 +73,7 @@ pub use graphics::{
     DecodedRaster, GraphicsError, ImageFormat, SharedGraphic, VectorGraphic, VectorPrimitive, MAX_GRAPHIC_DIM,
     WPG_META_MAGIC,
 };
+pub use native_table::{CellJustify, ColumnFormat, RowFormat, TableFormat, TablePosition};
 pub use table_formula::{
     eval_formula, format_cell_number, parse_numeric_cell_text, shift_formula_refs, CalcTable,
     CellNumberFormat, FormulaEnv, RecalcReport,
@@ -1172,14 +1177,14 @@ EndFontMetrics
         assert_eq!(dl.page_count(), 1);
         let p = &dl.pages[0];
         assert!(!p.table_rules.is_empty());
-        // Vertical rules should sit at 1200, 3800, 6400, 9000 WPU (sum = 7800).
+        // Columns meet at 3800 and 6400 WPU; WP draws the outer right line (16 WPU) inside 9000.
         let xs: std::collections::BTreeSet<i32> = p
             .table_rules
             .iter()
             .filter(|r| r.x0_wpu == r.x1_wpu)
             .map(|r| r.x0_wpu)
             .collect();
-        assert_eq!(xs.into_iter().collect::<Vec<_>>(), vec![1200, 3800, 6400, 9000]);
+        assert_eq!(xs.into_iter().collect::<Vec<_>>(), vec![1200, 3800, 6400, 9000 - 16]);
         // Row 1 height = 372 WPU (100 + 224 + 48). Row 2 wraps into 3 lines => 820 WPU (100 + 672 + 48).
         let ys: Vec<i32> = p
             .table_rules
@@ -1192,7 +1197,8 @@ EndFontMetrics
         assert!(ys.len() >= 4, "expected 4 horizontal borders, got {ys:?}");
         assert_eq!(ys[1] - ys[0], 372);
         assert_eq!(ys[2] - ys[1], 820);
-        assert_eq!(ys[3] - ys[2], 372);
+        // The line below the last row lies inside it as well.
+        assert_eq!(ys[3] - ys[2], 372 - 16);
 
         // Vector PS and PDF exports include filled rects and remain valid.
         let ps = String::from_utf8(export_postscript_document(&dl)).unwrap();
@@ -1221,7 +1227,7 @@ EndFontMetrics
         let m_bytes = merged.to_wpd_bytes();
         let m_parsed = Document::from_wpd_bytes(&m_bytes).expect("round-trip merged table");
         let mdl = layout_document_pages(&m_parsed, &FallbackMetrics, &LayoutOptions::default());
-        assert!(mdl.pages[0].table_rules.iter().any(|r| r.y0_wpu == r.y1_wpu && r.x0_wpu == 1200 && r.x1_wpu == 6400));
+        assert!(mdl.pages[0].table_rules.iter().any(|r| r.y0_wpu == r.y1_wpu && r.x0_wpu == 1200 && r.x1_wpu == 6400 - 16));
 
         // Multi-page split table: 43 blank lines + 5-row table splits cleanly across 2 pages.
         let mut split = Document::new();

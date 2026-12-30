@@ -191,6 +191,16 @@ pub fn decode_document_area(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
                 tokens.push(Token::SoftReturn);
                 pos += 1;
             }
+            // Cell, Row and Table Off codes that carry nothing: `0xD0` minus the subgroup of the
+            // full code. They stay one byte long as long as they have no body.
+            0xBD..=0xC6 => {
+                tokens.push(Token::RawVariable(RawVariableFunction {
+                    group: 0xD0,
+                    subgroup: 0xD0 - b,
+                    body: Vec::new(),
+                }));
+                pos += 1;
+            }
             0x82..=0xCE => {
                 tokens.push(Token::RawSingleByte(b));
                 pos += 1;
@@ -371,6 +381,11 @@ pub fn encode_document_area_iter<'a>(tokens: impl IntoIterator<Item = &'a Token>
                 out.push(*code);
                 out.extend_from_slice(payload);
                 out.push(*code);
+            }
+            Token::RawVariable(raw)
+                if raw.body.is_empty() && raw.group == 0xD0 && matches!(raw.subgroup, 0x0A..=0x13) =>
+            {
+                out.push(0xD0 - raw.subgroup);
             }
             Token::RawVariable(raw) => {
                 push_variable(&mut out, raw.group, raw.subgroup, &raw.body);

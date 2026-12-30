@@ -156,6 +156,7 @@ pub enum UiAction {
     TableMergeCells,
     TableSplitCell,
     TableToggleHeaderRow,
+    ShowTableFormatDialog,
     ShowTableBordersShadingDialog,
     ShowTableFormulaDialog,
     ShowFloatingCellDialog,

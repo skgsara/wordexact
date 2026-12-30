@@ -984,7 +984,7 @@ fn merge_horizontal_rects(
 }
 
 fn rule_rect_centipt(page_height_wpu: i32, r: &crate::layout::LayoutRule) -> (i64, i64, i64, i64) {
-    let t = r.thickness_wpu.max(12);
+    let t = r.thickness_wpu.max(4);
     if r.y0_wpu == r.y1_wpu {
         let x0 = r.x0_wpu.min(r.x1_wpu);
         let x1 = r.x0_wpu.max(r.x1_wpu);

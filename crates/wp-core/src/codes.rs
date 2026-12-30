@@ -820,23 +820,7 @@ impl RawVariableFunction {
         if let Some(bx) = self.graphics_box_def() {
             return Some(format!("Box:{}", bx.kind.reveal_name()));
         }
-        if let Some(tp) = self.table_pro_meta() {
-            return Some(format!("Tbl Pro:{}", tp.name));
-        }
-        if let Some(rm) = self.table_row_meta() {
-            return Some(if rm.is_header {
-                "Header Row".to_string()
-            } else {
-                "Row Meta".to_string()
-            });
-        }
-        if self.table_cell_style().is_some() {
-            return Some("Cell Pro".to_string());
-        }
-        if let Some(fc) = self.floating_cell_begin() {
-            return Some(format!("Flt Cell:{}", fc.name));
-        }
-        if self.is_floating_cell_end() {
+        if self.group == 0xD4 && matches!(self.subgroup, 0x44 | 0x45) {
             return Some("Flt Cell".to_string());
         }
         if let Some(name) = self.merge_field_name() {
@@ -1143,17 +1127,8 @@ impl RawVariableFunction {
     ///
     /// Verified on live WP 8.1: WP only splits a row taller than a page when this flag is set.
     pub fn table_row_divides_across_pages(&self) -> bool {
-        if !self.is_table_row() {
-            return false;
-        }
-        let Some((nd, _)) = self.non_deletable_and_deletable() else {
-            return false;
-        };
-        if nd.len() < 2 {
-            return false;
-        }
-        let tail = 2 + u16::from_le_bytes([nd[0], nd[1]]) as usize;
-        nd.get(tail) == Some(&0x80) && nd.get(tail + 1).is_some_and(|f| f & 0x08 != 0)
+        self.is_table_row()
+            && crate::native_table::row_format(self).divide_across_pages
     }
 
     /// Returns `true` for every Table Off code: `0x11` plain, `0x12` at a soft end of column and
@@ -1206,72 +1181,21 @@ impl RawVariableFunction {
 
     /// Extract cell span metadata from the embedded subfunction tail after `0x20` inside `non_del`.
     pub fn table_cell_meta(&self) -> TableCellMeta {
-        let mut meta = TableCellMeta::default();
-        if !(self.is_table_cell() || self.is_table_row()) {
-            return meta;
-        }
-        let (nd, _) = match self.non_deletable_and_deletable() {
-            Some(pair) => pair,
-            None => return meta,
-        };
-        // `nd[0..2]` is the inner block length before the subfunction tail (ending with `0x20`).
-        // Prefer that exact offset; fallback to last `0x20` only when absent.
-        let inner_end = if nd.len() >= 2 {
-            let sub_len = u16::from_le_bytes([nd[0], nd[1]]) as usize;
-            let cand = 2usize.saturating_add(sub_len);
-            // WP 6.x and WP's own converter write no inner block: the gates follow at once.
-            if sub_len == 0 || nd.get(cand - 1) == Some(&0x20) {
-                Some(cand)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let start = match inner_end.or_else(|| nd.iter().position(|&b| b == 0x20).map(|i| i + 1)) {
-            Some(i) if i < nd.len() => i,
-            _ => return meta,
-        };
-        // Inside the tail after `0x20`, paired gates `0x80..=0x8F` wrap subfunctions (skipping
-        // non-gate bytes like cached WPU heights).
-        let mut pos = start;
-        while pos < nd.len() {
-            let g = nd[pos];
-            if (0x80..=0x8F).contains(&g) {
-                if let Some(rel_end) = nd[pos + 1..].iter().position(|&b| b == g) {
-                    let payload = &nd[pos + 1..pos + 1 + rel_end];
-                    if g == 0x85 && payload.len() >= 2 {
-                        let col_byte = payload[0];
-                        let row_byte = payload[1];
-                        meta.span = TableCellSpan {
-                            covered_from_above: (col_byte & 0x80) != 0,
-                            col_span: (col_byte & 0x7F).max(1),
-                            row_span: row_byte.max(1),
-                        };
-                    }
-                    pos += rel_end + 2;
-                    continue;
-                }
-                break;
-            }
-            pos += 1;
-        }
-        meta
+        TableCellMeta { span: crate::native_table::cell_span(self), ..TableCellMeta::default() }
     }
 
     /// Build a WP 8.1-compatible Table Definition (`0xD4 0x2A`, 119 B framing) function.
-    pub fn table_def_on(num_cols: u8, border_pid: u16) -> Self {
+    pub fn table_def_on(num_cols: u8, pids: [u16; 4]) -> Self {
         let mut body = vec![0u8; 112];
         // Match verified live WP 8.1 `t1_basic_table.wpd` structure (flags=0x83, 4 PID slots).
         body[0] = 0x83;
         body[1] = 0x04;
-        // PID slot 2 holds the border style packet (`0x42`).
-        let bp = border_pid.to_le_bytes();
-        body[6] = bp[0];
-        body[7] = bp[1];
+        // Table number, border, default line and name packets.
+        for (at, pid) in body[2..10].as_chunks_mut::<2>().0.iter_mut().zip(pids) {
+            *at = pid.to_le_bytes();
+        }
         // non_del / table flags
         body[10] = 0x12;
-        body[13] = num_cols.max(1);
         body[19] = 0x64;
         body[20] = 0x02;
         body[30] = num_cols.max(1);
@@ -1290,6 +1214,19 @@ impl RawVariableFunction {
             group: 0xD4,
             subgroup: 0x2A,
             body,
+        }
+    }
+
+    /// Column count of a Table Define; WP keeps it at the start of the deletable data.
+    pub fn table_column_count(&self) -> Option<u8> {
+        self.non_deletable_and_deletable().filter(|_| self.is_table_def_on())?.1.first().copied()
+    }
+
+    pub(crate) fn set_table_column_count(&mut self, columns: u8) {
+        let Some((_, deletable)) = self.non_deletable_and_deletable() else { return };
+        let at = self.body.len() - deletable.len();
+        if let Some(b) = self.body.get_mut(at) {
+            *b = columns;
         }
     }
 
@@ -1354,43 +1291,19 @@ impl RawVariableFunction {
             out.subgroup = if starts_row { 0x0B } else { 0x0A };
         }
         let wanted = span.unwrap_or_default();
-        let same_span = self.table_cell_meta().span == wanted;
-        if same_span && (was_row == starts_row || !was_row) {
+        if self.table_cell_meta().span == wanted && (was_row == starts_row || !was_row) {
             return out;
         }
-        let Some((nd, del)) = self.non_deletable_and_deletable() else {
-            return Self::build_table_boundary(out.subgroup, span);
-        };
-        // `nd` is a sized block ending in 0x20, then blocks enclosed in a pair of equal gates.
-        let tail = 2 + nd.first_chunk().map_or(0, |n| usize::from(u16::from_le_bytes(*n)));
-        if self.flags() != Some(0) || tail > nd.len() || nd[tail - 1] != 0x20 {
-            return Self::build_table_boundary(out.subgroup, span);
-        }
-        let mut new_nd = nd[..tail].to_vec();
-        let mut rest = &nd[tail..];
-        while let [gate, inner @ ..] = rest {
-            let end = match inner.iter().position(|b| b == gate) {
-                Some(i) if (0x80..=0x8F).contains(gate) => i + 2,
-                _ => 1,
-            };
-            // 0x80 describes the row, 0x85 the span.
-            let drop = (*gate == 0x80 && end > 1 && was_row && !starts_row)
-                || (*gate == 0x85 && end > 1 && !same_span);
-            if !drop {
-                new_nd.extend_from_slice(&rest[..end]);
+        match crate::native_table::CellCode::parse(self) {
+            Some(mut cell) => {
+                cell.set_span(wanted);
+                if was_row && !starts_row {
+                    cell.drop_row_info();
+                }
+                cell.to_code(&out)
             }
-            rest = &rest[end..];
+            None => Self::build_table_boundary(out.subgroup, span),
         }
-        if !same_span && wanted != TableCellSpan::default() {
-            let above = if wanted.covered_from_above { 0x80 } else { 0 };
-            let cols = wanted.col_span.clamp(1, 0x7F) | above;
-            new_nd.extend_from_slice(&[0x85, cols, wanted.row_span.max(1), 0x85]);
-        }
-        out.body = vec![0];
-        out.body.extend_from_slice(&(new_nd.len() as u16).to_le_bytes());
-        out.body.extend_from_slice(&new_nd);
-        out.body.extend_from_slice(del);
-        out
     }
 
     /// Overwrite non-deletable bytes in place; ignored if they do not exist.
@@ -3766,7 +3679,7 @@ impl Default for GraphicsBoxDef {
     }
 }
 
-/// Table-level Table Pro metadata (`0xDB 0x82`), attached to the following `0xD4 0x2A`.
+/// Table-wide borders and shading of an editing dialog. Old wordexact files hold it as `0xDB 0x82`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableProMeta {
     #[serde(default)]
@@ -3799,7 +3712,7 @@ impl Default for TableProMeta {
     }
 }
 
-/// Row-level Table Pro metadata (`0xDB 0x83`).
+/// Row attributes in old wordexact files (`0xDB 0x83`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TableRowMeta {
     #[serde(default)]
@@ -3808,7 +3721,7 @@ pub struct TableRowMeta {
     pub min_height_wpu: i32,
 }
 
-/// Cell-level Table Pro styling, alignment, formula, and number format (`0xDB 0x84`).
+/// Cell lines, fill, alignment, formula and number type. Old wordexact files hold it as `0xDB 0x84`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TableCellStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3831,9 +3744,18 @@ pub struct TableCellStyle {
     pub num_format: crate::table_formula::CellNumberFormat,
     #[serde(default)]
     pub locked: bool,
+    /// Formulas do not see the value of this cell.
+    #[serde(default)]
+    pub ignore_calc: bool,
+    /// `None` = the alignment of the column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justify: Option<crate::native_table::CellJustify>,
+    /// Text attributes of the whole cell; empty = those of the column.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<Attribute>,
 }
 
-/// Inline Floating Cell (`0xDB 0x85` ... cached formatted text ... `0xDB 0x86`).
+/// Floating Cell in body text.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FloatingCellDef {
     pub name: String,

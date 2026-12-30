@@ -604,15 +604,18 @@ def verify_fixture(wp_cli: Path, fixture: Path, out_dir: Path, font_dirs: list[P
     for fd in font_dirs:
         font_args.extend(["--font-dir", str(fd)])
 
-    # 1. Canonical WPD round-trip.
+    # 1. Canonical WPD round-trip. The fixture holds the private table codes (0xDB 0x82..0x86) that
+    # wordexact wrote before it knew WP's own; the first save converts them, further ones change nothing.
+    native = out_dir / "native.wpd"
     rt_wpd = out_dir / "roundtrip.wpd"
-    subprocess.run(
-        [str(wp_cli), "roundtrip", "--in", str(fixture), "--out", str(rt_wpd)],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
+    for src, dst in ((fixture, native), (native, rt_wpd)):
+        subprocess.run(
+            [str(wp_cli), "roundtrip", "--in", str(src), "--out", str(dst)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
     diff_proc = subprocess.run(
-        [str(wp_cli), "diff-wpd", "--a", str(fixture), "--b", str(rt_wpd)],
+        [str(wp_cli), "diff-wpd", "--a", str(native), "--b", str(rt_wpd)],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -622,20 +625,36 @@ def verify_fixture(wp_cli: Path, fixture: Path, out_dir: Path, font_dirs: list[P
 
     # 2. Idempotent recalc check.
     recalc_wpd = out_dir / "recalc.wpd"
-    recalc_proc = subprocess.run(
-        [str(wp_cli), "recalc", "--in", str(fixture), "--out", str(recalc_wpd)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    )
+    recalc2_wpd = out_dir / "recalc2.wpd"
+    for src, dst in ((native, recalc_wpd), (recalc_wpd, recalc2_wpd)):
+        recalc_proc = subprocess.run(
+            [str(wp_cli), "recalc", "--in", str(src), "--out", str(dst)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+    # The first one adds the stored results of the formulas, without a change to the text.
+    texts = [
+        json.loads(
+            subprocess.run(
+                [str(wp_cli), "inspect", "--wpd", str(f)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            ).stdout
+        )["plain_text"]
+        for f in (fixture, recalc_wpd)
+    ]
     recalc_json = json.loads(recalc_proc.stdout.strip().splitlines()[-1])
     recalc_rep = recalc_json.get("report", {})
     recalc_ok = (
         recalc_rep.get("cells_evaluated", 0) >= 20
         and recalc_rep.get("floating_cells_evaluated", 0) >= 2
         and len(recalc_rep.get("errors", [])) == 0
-        and sha256_file(recalc_wpd) == sha256_file(fixture)
+        and sha256_file(recalc_wpd) == sha256_file(recalc2_wpd)
+        and texts[0] == texts[1]
     )
 
     # 3. Inspect all 7 supported graphic codecs via `wp-cli inspect-graphic`.

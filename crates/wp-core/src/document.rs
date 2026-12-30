@@ -7,6 +7,9 @@ use crate::codes::{
 };
 use crate::gap_buffer::GapBuffer;
 use crate::layout::DocumentLayout;
+use crate::native_table::{UndoText, MIN_COLUMN_WPU, 
+    self, row_format, CellCode, ColumnFormat, FloatingCell, NumberType, RowFormat, TableFormat,
+};
 use crate::undo::{PrefixDelta, TokenPatch, UndoEntry};
 use crate::units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU,
@@ -104,9 +107,21 @@ pub struct Document {
     edit_ring_len: usize,
     #[serde(skip, default)]
     undo_capture: Option<ActiveUndoCapture>,
+    /// Cells of the loaded file whose stored number did not match their text ([`cell_key`]); WP
+    /// keeps such cells, so they stay as they are until they are edited.
+    #[serde(skip, default)]
+    kept_numbers: std::sync::Arc<std::collections::HashSet<u64>>,
     /// Whether the text holds WP's own undo markers (`0xF1`); `None` until looked up.
     #[serde(skip, default)]
     has_undo_marks: Option<bool>,
+}
+
+/// Identifies a cell by its code and its text.
+fn cell_key(code: &RawVariableFunction, text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (&code.body, text).hash(&mut h);
+    h.finish()
 }
 
 impl Clone for Document {
@@ -124,6 +139,7 @@ impl Clone for Document {
             edit_ring_len: self.edit_ring_len,
             undo_capture: None,
             has_undo_marks: None,
+            kept_numbers: self.kept_numbers.clone(),
         }
     }
 }
@@ -179,6 +195,7 @@ impl Document {
             edit_ring_len: 0,
             undo_capture: None,
             has_undo_marks: None,
+            kept_numbers: Default::default(),
         }
     }
 
@@ -191,6 +208,7 @@ impl Document {
     /// Decode a WP 6/7/8 `.wpd` byte buffer into a `Document`, preserving its prefix packets.
     pub fn from_wpd_bytes(bytes: &[u8]) -> Result<Self, WpdError> {
         let mut file = parse_wpd(bytes)?;
+        let private_tables = crate::wpd::has_legacy_tables(&file.tokens);
         file.tokens = crate::wpd::upgrade_legacy_codes(&mut file.prefix, file.tokens);
         let mut page = PageGeometry::default();
         for tok in &file.tokens {
@@ -225,8 +243,19 @@ impl Document {
             edit_ring_len: 0,
             undo_capture: None,
             has_undo_marks: None,
+            kept_numbers: Default::default(),
         };
         doc.cursor = doc.min_cursor();
+        if private_tables {
+            // The private codes had no stored numbers, and WP calculates with nothing else.
+            for (at, tok, _) in doc.outdated_cell_numbers() {
+                if let Some(old) = doc.tokens.get_mut(at) {
+                    *old = tok;
+                }
+            }
+        }
+        let kept = doc.outdated_cell_numbers().into_iter().filter(|(_, _, key)| key.1).map(|(_, _, key)| key.0);
+        doc.kept_numbers = std::sync::Arc::new(kept.collect());
         Ok(doc)
     }
 
@@ -266,7 +295,7 @@ impl Document {
                 (&minimal.0, if has_open_style { &[][..] } else { &minimal.1[..] })
             }
         };
-        let completed = match layout {
+        let mut completed = match layout {
             Some(layout) if !self.keep_short_codes => crate::wpd::complete::complete_codes(
                 self.tokens.iter(),
                 prefix.initial_font_id_and_size(),
@@ -274,6 +303,11 @@ impl Document {
             ),
             _ => Vec::new(),
         };
+        // An unchanged file is written back as it was.
+        if self.revision > 1 && !self.keep_short_codes {
+            completed.extend(self.outdated_cell_numbers().into_iter().map(|(at, tok, _)| (at, tok)));
+            completed.sort_by_key(|(at, _)| *at);
+        }
         let mut next = completed.iter().peekable();
         let body = self
             .tokens
@@ -1787,15 +1821,16 @@ impl Document {
             equal_widths(content_w, cols)
         };
 
-        let border_pid = self
-            .ensure_wpd_prefix_mut()
-            .add_default_table_border_packet();
+        let prefix = self.ensure_wpd_prefix_mut();
+        let line_pid = prefix.add_line_style_packet(crate::codes::BorderEdgeStyle::default());
+        let (number_pid, name_pid) = prefix.add_table_identity_packets();
 
         let mut stream = Vec::new();
         stream.push(Token::RawVariable(RawVariableFunction::table_def_on(
             cols.min(u8::MAX as usize) as u8,
-            border_pid,
+            [number_pid, 0, line_pid, name_pid],
         )));
+        let first_row = 2 + widths.len();
         for &w in &widths {
             stream.push(Token::RawVariable(RawVariableFunction::table_col_def_fn(
                 w, 100, 100,
@@ -1866,6 +1901,9 @@ impl Document {
         }
 
         stream.push(Token::RawVariable(RawVariableFunction::table_off()));
+        if let Some(Token::RawVariable(code)) = stream.get_mut(first_row) {
+            crate::native_table::place_first_row(code);
+        }
         self.insert_tokens(&stream);
     }
 
@@ -3794,21 +3832,23 @@ impl Document {
 
     // ---- Table Pro Cursor Context, Navigation, Structure, Styling & Formulas ----
 
+    /// Put `replacement`, which holds everything that is to stay, in place of `[start, end)`.
+    /// Unlike `delete_range`, this keeps no codes of its own accord.
     fn replace_tok_span(&mut self, start: usize, end: usize, replacement: &[Token]) {
         let s = start.min(self.tokens.len());
         let e = end.max(s).min(self.tokens.len());
         let old_cursor = self.cursor;
-        if e > s {
-            self.delete_range(s, e);
-        }
-        self.cursor = s;
-        if !replacement.is_empty() {
-            self.insert_tokens(replacement);
-        }
+        let replacement = if self.unpaired_undo_marks(s, e).is_empty() {
+            Self::without_split_undo_text(replacement)
+        } else {
+            replacement.to_vec()
+        };
+        let inserted = replacement.len();
+        self.splice_tokens_raw(s, e, replacement);
         let next_cursor = if old_cursor >= e {
-            old_cursor.saturating_sub(e - s).saturating_add(replacement.len())
+            old_cursor.saturating_sub(e - s).saturating_add(inserted)
         } else if old_cursor > s {
-            s.saturating_add(replacement.len())
+            s.saturating_add(inserted)
         } else {
             old_cursor
         };
@@ -3859,8 +3899,8 @@ impl Document {
                 }
                 return Some(TableCursorContext {
                     table_index: ti,
-                    table_name: t.pro_meta.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| format!("Table{}", ti + 1)),
-                    table_start_tok: t.meta_tok.unwrap_or(t.table_start),
+                    table_name: self.table_name_at(t.table_start, ti),
+                    table_start_tok: t.table_start,
                     table_def_tok: t.table_start,
                     table_end_tok: t.table_end,
                     row: cur_r,
@@ -3873,6 +3913,30 @@ impl Document {
             }
         }
         None
+    }
+
+    /// Table, row and grid column of the cell that holds position `pos`.
+    pub(crate) fn table_cell_at(&self, pos: usize) -> Option<(usize, usize, usize)> {
+        scan_doc_tables(&self.tokens).iter().enumerate().find_map(|(ti, t)| {
+            t.rows.iter().enumerate().find_map(|(r, row)| {
+                let cell = row.cells.iter().find(|c| (c.body_start..=c.end_tok).contains(&pos))?;
+                Some((ti, r, cell.col_idx))
+            })
+        })
+    }
+
+    /// Start of every cell in the row (or column) of the cursor.
+    pub(crate) fn table_line(&self, row: bool) -> Option<Vec<usize>> {
+        let (table, r, col) = self.table_cell_at(self.cursor)?;
+        let tables = scan_doc_tables(&self.tokens);
+        let rows = &tables.get(table)?.rows;
+        Some(match row {
+            true => rows.get(r)?.cells.iter().map(|c| c.body_start).collect(),
+            false => {
+                let holds = |c: &&ScannedCell| (c.col_idx..c.col_idx + usize::from(c.col_span.max(1))).contains(&col);
+                rows.iter().filter_map(|r| r.cells.iter().find(holds)).map(|c| c.body_start).collect()
+            }
+        })
     }
 
     pub fn is_in_table(&self) -> bool {
@@ -3977,67 +4041,27 @@ impl Document {
         let Some(ctx) = self.table_context_at_cursor() else {
             return false;
         };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut t = tables[ctx.table_index].clone();
-        let insert_r = if above { ctx.row } else { ctx.row + 1 };
-        let cols = t.col_widths.len().max(1);
-        let mut cells = Vec::with_capacity(cols);
-        for c in 0..cols {
-            cells.push(EditableCell {
-                col_idx: c,
-                col_span: 1,
-                row_span: 1,
-                covered_from_above: false,
-                style: None,
-                content: Vec::new(),
-                code: None,
-            });
+        let at = if above { ctx.row } else { ctx.row + 1 };
+        self.edit_table_at_cursor(|t, ctx, _| {
+            shift_table_formulas(t, true, at, 1);
+            t.insert_row(at, ctx.row);
+            true
+        }) && {
+            self.restore_table_cursor(ctx.table_index, at, 0);
+            true
         }
-        shift_table_formulas(&mut t, true, insert_r, 1);
-        let row_new = EditableRow {
-            meta: None,
-            code: None,
-            cells,
-        };
-        let mut ed = t.into_editable(&self.tokens);
-        let ir = insert_r.min(ed.rows.len());
-        ed.rows.insert(ir, row_new);
-        let rebuilt = ed.to_tokens();
-        let start = ctx.table_start_tok;
-        let end = ctx.table_end_tok;
-        self.replace_tok_span(start, end, &rebuilt);
-        if let Some(nt) = scan_doc_tables(&self.tokens).get(ctx.table_index) {
-            if let Some(cell) = nt.rows.get(ir).and_then(|r| r.cells.first()) {
-                self.cursor = cell.content_start();
-            }
-        }
-        true
     }
 
     /// Delete the cursor's current row (refuses to delete the last remaining row).
     pub fn delete_table_row(&mut self) -> bool {
-        let Some(ctx) = self.table_context_at_cursor() else {
-            return false;
-        };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut t = tables[ctx.table_index].clone();
-        if t.rows.len() <= 1 {
-            return false;
-        }
-        shift_table_formulas(&mut t, true, ctx.row, -1);
-        let mut ed = t.into_editable(&self.tokens);
-        if ctx.row < ed.rows.len() {
-            ed.rows.remove(ctx.row);
-        }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        if let Some(nt) = scan_doc_tables(&self.tokens).get(ctx.table_index) {
-            let nr = ctx.row.min(nt.rows.len() - 1);
-            if let Some(cell) = nt.rows.get(nr).and_then(|r| r.cells.first()) {
-                self.cursor = cell.content_start();
+        self.edit_table_at_cursor(|t, ctx, _| {
+            if t.rows.len() <= 1 || ctx.row >= t.rows.len() {
+                return false;
             }
-        }
-        true
+            shift_table_formulas(t, true, ctx.row, -1);
+            t.delete_row(ctx.row);
+            true
+        })
     }
 
     /// Insert a column to the left or right of the cursor's column.
@@ -4045,66 +4069,26 @@ impl Document {
         let Some(ctx) = self.table_context_at_cursor() else {
             return false;
         };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut t = tables[ctx.table_index].clone();
-        let insert_c = if left { ctx.col } else { ctx.col + 1 };
-        shift_table_formulas(&mut t, false, insert_c, 1);
-        let total_w: i32 = t.col_widths.iter().sum::<i32>().max(1200);
-        let new_cols = t.col_widths.len() + 1;
-        let mut ed = t.into_editable(&self.tokens);
-        ed.col_widths = equal_widths(total_w, new_cols);
-        ed.col_codes.insert(insert_c.min(new_cols - 1), None);
-        for row in &mut ed.rows {
-            let ic = insert_c.min(row.cells.len());
-            row.cells.insert(
-                ic,
-                EditableCell {
-                    col_idx: ic,
-                    col_span: 1,
-                    row_span: 1,
-                    covered_from_above: false,
-                    style: None,
-                    content: Vec::new(),
-                    code: None,
-                },
-            );
-            for (i, cl) in row.cells.iter_mut().enumerate() {
-                cl.col_idx = i;
-            }
+        self.edit_table_at_cursor(|t, ctx, _| {
+            let Some(col) = t.grid_column(ctx.row, ctx.col, !left) else { return false };
+            shift_table_formulas(t, false, if left { col } else { col + 1 }, 1);
+            t.insert_column(col, left)
+        }) && {
+            self.restore_table_cursor(ctx.table_index, ctx.row, if left { ctx.col } else { ctx.col + 1 });
+            true
         }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        self.restore_table_cursor(ctx.table_index, ctx.row, insert_c);
-        true
     }
 
     /// Delete the cursor's current column (refuses to delete the last remaining column).
     pub fn delete_table_col(&mut self) -> bool {
-        let Some(ctx) = self.table_context_at_cursor() else {
-            return false;
-        };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut t = tables[ctx.table_index].clone();
-        if t.col_widths.len() <= 1 {
-            return false;
-        }
-        shift_table_formulas(&mut t, false, ctx.col, -1);
-        let total_w: i32 = t.col_widths.iter().sum::<i32>().max(1200);
-        let new_cols = t.col_widths.len() - 1;
-        let mut ed = t.into_editable(&self.tokens);
-        ed.col_widths = equal_widths(total_w, new_cols);
-        if ctx.col <= new_cols {
-            ed.col_codes.remove(ctx.col);
-        }
-        for row in &mut ed.rows {
-            if ctx.col < row.cells.len() {
-                row.cells.remove(ctx.col);
-            }
-        }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col.min(new_cols.saturating_sub(1)));
-        true
+        self.edit_table_at_cursor(|t, ctx, _| {
+            let Some(col) = t.grid_column(ctx.row, ctx.col, false).filter(|_| t.col_widths.len() > 1) else {
+                return false;
+            };
+            shift_table_formulas(t, false, col, -1);
+            t.delete_column(col);
+            true
+        })
     }
 
     /// Merge rectangular range `(r0..=r1, c0..=c1)` inside the current table.
@@ -4123,16 +4107,18 @@ impl Document {
         }
         let cs = (cb - ca + 1) as u8;
         let rs = (rb - ra + 1) as u8;
+        // As in WP: the cells of a row are joined as they are, those of different rows on lines
+        // of their own.
         let mut merged_content = Vec::new();
         for r in ra..=rb {
-            for cell in &ed.rows[r].cells {
-                if cell.col_idx >= ca && cell.col_idx <= cb && !cell.content.is_empty() {
-                    if !merged_content.is_empty() {
-                        merged_content.push(Token::Char(' '));
-                    }
-                    merged_content.extend(cell.content.iter().cloned());
-                }
+            let mut row_content = Vec::new();
+            for cell in ed.rows[r].cells.iter().filter(|c| (ca..=cb).contains(&c.col_idx)) {
+                row_content.extend(cell.content.iter().cloned());
             }
+            if !row_content.is_empty() && !merged_content.is_empty() {
+                merged_content.push(Token::HardReturn);
+            }
+            merged_content.extend(row_content);
         }
         for r in ra..=rb {
             let mut next_cells = Vec::new();
@@ -4144,7 +4130,7 @@ impl Document {
                             col_span: cs,
                             row_span: rs,
                             covered_from_above: false,
-                            style: cell.style,
+                            formula: cell.formula,
                             content: merged_content.clone(),
                             code: cell.code,
                         });
@@ -4154,7 +4140,7 @@ impl Document {
                             col_span: cs,
                             row_span: 1,
                             covered_from_above: true,
-                            style: None,
+                            formula: None,
                             content: Vec::new(),
                             code: None,
                         });
@@ -4174,7 +4160,7 @@ impl Document {
     }
 
     /// Split the cursor's current cell into `split_cols` x `split_rows` (unmerging spans first).
-    pub fn split_table_cell(&mut self, split_cols: usize, _split_rows: usize) -> bool {
+    pub fn split_table_cell(&mut self, split_cols: usize, split_rows: usize) -> bool {
         let Some(ctx) = self.table_context_at_cursor() else {
             return false;
         };
@@ -4198,7 +4184,7 @@ impl Document {
                             col_span: 1,
                             row_span: 1,
                             covered_from_above: false,
-                            style: if r == ctx.row { c.style.clone() } else { None },
+                            formula: if r == ctx.row { c.formula.clone() } else { None },
                             content: if r == ctx.row { c.content.clone() } else { Vec::new() },
                             code: existing.code,
                         });
@@ -4208,7 +4194,7 @@ impl Document {
                                 col_span: 1,
                                 row_span: 1,
                                 covered_from_above: false,
-                                style: None,
+                                formula: None,
                                 content: Vec::new(),
                                 code: None,
                             });
@@ -4224,67 +4210,144 @@ impl Document {
             self.restore_table_cursor(ctx.table_index, ctx.row, base_col);
             return true;
         }
-        if split_cols >= 2 {
-            return self.insert_table_col(false);
-        }
-        false
+        self.edit_table_at_cursor(|t, ctx, _| {
+            let mut changed = false;
+            if let (Some(extra), Some(col)) = (split_cols.checked_sub(1), t.grid_column(ctx.row, ctx.col, false)) {
+                if extra > 0 && t.split_column(ctx.row, ctx.col, extra) {
+                    shift_table_formulas(t, false, col + 1, extra as isize);
+                    changed = true;
+                }
+            }
+            if let Some(extra) = split_rows.checked_sub(1).filter(|n| *n > 0) {
+                shift_table_formulas(t, true, ctx.row + 1, extra as isize);
+                t.split_row(ctx.row, ctx.col, extra);
+                changed = true;
+            }
+            changed
+        })
     }
 
-    /// Set or update table-level Table Pro metadata (`0xDB 0x82`) on the cursor's table.
+    /// Change the table at the cursor and keep the cursor in its cell.
+    fn edit_table_at_cursor(
+        &mut self,
+        f: impl FnOnce(&mut EditableTable, &TableCursorContext, &mut WpdPrefix) -> bool,
+    ) -> bool {
+        let Some(ctx) = self.table_context_at_cursor() else {
+            return false;
+        };
+        let tables = scan_doc_tables(&self.tokens);
+        let mut ed = tables[ctx.table_index].clone().into_editable(&self.tokens);
+        if !f(&mut ed, &ctx, self.ensure_wpd_prefix_mut()) {
+            return false;
+        }
+        let rebuilt = ed.to_tokens();
+        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
+        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
+        true
+    }
+
+    /// Change the name, position, border, default line or fill of the cursor's table.
+    pub fn set_table_format(&mut self, format: &TableFormat) -> bool {
+        self.edit_table_at_cursor(|t, _, prefix| t.set_format(format, prefix))
+    }
+
+    /// Set the default line and name of the cursor's table, the number of header rows, and fills
+    /// for the header rows and for every other row below them.
     pub fn set_table_pro_meta(&mut self, meta: crate::codes::TableProMeta) -> bool {
-        let Some(ctx) = self.table_context_at_cursor() else {
-            return false;
-        };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut ed = tables[ctx.table_index].clone().into_editable(&self.tokens);
-        ed.pro_meta = Some(meta);
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
-        true
+        self.edit_table_at_cursor(|t, _, prefix| t.set_borders_and_shading(&meta, prefix))
     }
 
-    /// Mark or unmark the cursor's table row as a repeating header row (`0xDB 0x83`).
+    /// Format of row `row` (or the cursor's row).
+    pub fn table_row_format(&self, row: Option<usize>) -> Option<RowFormat> {
+        let ctx = self.table_context_at_cursor()?;
+        let code = self.table_code_at(ctx.table_index, row.unwrap_or(ctx.row), 0)?;
+        Some(row_format(code))
+    }
+
+    /// Set height, margins, header and page break attributes of row `row` (or the cursor's row).
+    pub fn set_table_row_format(&mut self, row: Option<usize>, format: &RowFormat) -> bool {
+        self.edit_table_at_cursor(|t, ctx, _| {
+            t.edit_cell(row.unwrap_or(ctx.row), 0, |c, _| c.set_row_format(format))
+        })
+    }
+
+    /// Mark or unmark the cursor's table row as a repeating header row.
     pub fn set_table_row_header(&mut self, is_header: bool) -> bool {
-        let Some(ctx) = self.table_context_at_cursor() else {
-            return false;
-        };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut ed = tables[ctx.table_index].clone().into_editable(&self.tokens);
-        if let Some(row) = ed.rows.get_mut(ctx.row) {
-            let mut m = row.meta.unwrap_or_default();
-            m.is_header = is_header;
-            row.meta = Some(m);
-        }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
-        true
+        let format = self.table_row_format(None).unwrap_or_default();
+        self.set_table_row_format(None, &RowFormat { is_header, ..format })
     }
 
-    /// Set cell border/shading/alignment/formula metadata (`0xDB 0x84`) on `(row, col)` (or cursor cell).
+    /// Format of column `col` (or the cursor's column).
+    pub fn table_column_format(&self, col: Option<usize>) -> Option<ColumnFormat> {
+        let ctx = self.table_context_at_cursor()?;
+        self.tokens
+            .iter_range(ctx.table_def_tok..ctx.table_end_tok)
+            .filter_map(|t| match t {
+                Token::RawVariable(v) => ColumnFormat::parse(v),
+                _ => None,
+            })
+            .nth(col.unwrap_or_else(|| self.cursor_table_column(&ctx)))
+    }
+
+    /// Set width, margins, alignment, attributes and number type of column `col` (or the
+    /// cursor's column).
+    pub fn set_table_column_format(&mut self, col: Option<usize>, format: &ColumnFormat) -> bool {
+        self.edit_table_at_cursor(|t, ctx, _| {
+            let at_cursor = || t.rows.get(ctx.row).and_then(|r| r.cells.get(ctx.col)).map(|c| c.col_idx);
+            let Some(col) = col.or_else(at_cursor) else {
+                return false;
+            };
+            let (Some(code), Some(width)) = (t.col_codes.get_mut(col), t.col_widths.get_mut(col)) else {
+                return false;
+            };
+            let code = code.get_or_insert_with(|| RawVariableFunction::table_col_def_fn(*width, 100, 100));
+            format.apply(code);
+            *width = i32::from(format.width_wpu).max(MIN_COLUMN_WPU);
+            true
+        })
+    }
+
+    fn cursor_table_column(&self, ctx: &TableCursorContext) -> usize {
+        let tables = scan_doc_tables(&self.tokens);
+        let cell = tables.get(ctx.table_index).and_then(|t| t.rows.get(ctx.row)?.cells.get(ctx.col));
+        cell.map_or(ctx.col, |c| c.col_idx)
+    }
+
+    fn table_code_at(&self, table: usize, row: usize, col: usize) -> Option<&RawVariableFunction> {
+        let tables = scan_doc_tables(&self.tokens);
+        let at = tables.get(table)?.rows.get(row)?.cells.get(col)?.marker_tok;
+        match self.tokens.get(at)? {
+            Token::RawVariable(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Attributes of cell `(row, col)` (or the cursor's cell).
+    pub fn table_cell_style(
+        &self,
+        row: Option<usize>,
+        col: Option<usize>,
+    ) -> Option<crate::codes::TableCellStyle> {
+        let ctx = self.table_context_at_cursor()?;
+        let (row, col) = (row.unwrap_or(ctx.row), col.unwrap_or(ctx.col));
+        let tables = scan_doc_tables(&self.tokens);
+        let col_idx = tables.get(ctx.table_index)?.rows.get(row)?.cells.get(col)?.col_idx;
+        let code = CellCode::parse(self.table_code_at(ctx.table_index, row, col)?)?;
+        Some(code.style(self.wpd_prefix.as_ref(), row, col_idx))
+    }
+
+    /// Set the lines, fill, alignment, formula and number type of cell `(row, col)` (or the
+    /// cursor's cell).
     pub fn set_table_cell_style(
         &mut self,
         row: Option<usize>,
         col: Option<usize>,
         style: crate::codes::TableCellStyle,
     ) -> bool {
-        let Some(ctx) = self.table_context_at_cursor() else {
-            return false;
-        };
-        let rr = row.unwrap_or(ctx.row);
-        let cc = col.unwrap_or(ctx.col);
-        let tables = scan_doc_tables(&self.tokens);
-        let mut ed = tables[ctx.table_index].clone().into_editable(&self.tokens);
-        if let Some(cl) = ed.rows.get_mut(rr).and_then(|r| r.cells.get_mut(cc)) {
-            cl.style = Some(style);
-        } else {
-            return false;
-        }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
-        true
+        self.edit_table_at_cursor(|t, ctx, prefix| {
+            let (row, index) = (row.unwrap_or(ctx.row), col.unwrap_or(ctx.col));
+            t.edit_cell(row, index, |c, col| c.set_style(&style, prefix, row, col))
+        })
     }
 
     /// Set a formula & number format on a table cell and immediately recalculate.
@@ -4298,26 +4361,22 @@ impl Document {
         let Some(ctx) = self.table_context_at_cursor() else {
             return false;
         };
-        let rr = row.unwrap_or(ctx.row);
-        let cc = col.unwrap_or(ctx.col);
-        let tables = scan_doc_tables(&self.tokens);
-        let mut ed = tables[ctx.table_index].clone().into_editable(&self.tokens);
-        if let Some(cl) = ed.rows.get_mut(rr).and_then(|r| r.cells.get_mut(cc)) {
-            let mut st = cl.style.clone().unwrap_or_default();
-            st.formula = Some(formula.to_string());
-            st.num_format = num_format;
-            cl.style = Some(st);
-        } else {
-            return false;
+        let formula = formula.trim();
+        let done = self.edit_table_at_cursor(|t, ctx, _| {
+            let (row, index) = (row.unwrap_or(ctx.row), col.unwrap_or(ctx.col));
+            t.edit_cell(row, index, |c, col| {
+                c.set_number_format(num_format);
+                c.set_formula(Some(formula).filter(|f| !f.is_empty()), row, col);
+            })
+        });
+        if done {
+            let _ = self.recalculate_tables();
+            self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
         }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        let _ = self.recalculate_tables();
-        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
-        true
+        done
     }
 
-    /// Insert an inline Floating Cell (`0xDB 0x85` + cached formatted text + `0xDB 0x86`).
+    /// Insert a Floating Cell: a formula in body text.
     pub fn insert_floating_cell(
         &mut self,
         name: &str,
@@ -4329,148 +4388,255 @@ impl Document {
             formula: formula.to_string(),
             num_format,
         };
-        let mut toks = vec![Token::RawVariable(RawVariableFunction::floating_cell_begin_code(&def))];
-        toks.push(Token::Char('0'));
-        toks.push(Token::RawVariable(RawVariableFunction::floating_cell_end_code()));
-        self.insert_tokens(&toks);
+        let begin = native_table::floating_cell_begin(&def, self.ensure_wpd_prefix_mut());
+        self.insert_tokens(&[
+            Token::RawVariable(begin),
+            Token::Char('0'),
+            Token::RawVariable(native_table::floating_cell_end()),
+        ]);
         let _ = self.recalculate_tables();
     }
 
+    /// Colour the lines of the cursor's cell.
+    pub fn set_table_cell_line_color(&mut self, rgb: [u8; 3]) -> bool {
+        self.edit_table_at_cursor(|t, ctx, _| t.edit_cell(ctx.row, ctx.col, |c, _| c.set_line_color(rgb)))
+    }
+
+    /// Change the floating cell the cursor stands in or behind, and recalculate.
+    pub fn edit_floating_cell_at_cursor(&mut self, f: impl FnOnce(&mut crate::codes::FloatingCellDef)) -> bool {
+        let begin = |t: &Token| matches!(t, Token::RawVariable(v) if FloatingCell::parse(v).is_some());
+        let Some(at) = (0..self.cursor.min(self.tokens.len())).rev().find(|&i| begin(&self.tokens[i])) else {
+            return false;
+        };
+        let Some(Token::RawVariable(rv)) = self.tokens.get(at) else { return false };
+        let mut rv = rv.clone();
+        let Some(old) = native_table::floating_cell_def(&rv, self.wpd_prefix.as_ref()) else {
+            return false;
+        };
+        let mut new = old.clone();
+        f(&mut new);
+        let cursor = self.cursor;
+        native_table::change_floating_cell(&mut rv, &old, &new, self.ensure_wpd_prefix_mut());
+        self.replace_tok_span(at, at + 1, &[Token::RawVariable(rv)]);
+        self.cursor = cursor.min(self.tokens.len());
+        let _ = self.recalculate_tables();
+        true
+    }
+
+    fn table_name_at(&self, define_tok: usize, index: usize) -> String {
+        let name = match (self.tokens.get(define_tok), &self.wpd_prefix) {
+            (Some(Token::RawVariable(v)), Some(prefix)) => prefix.table_name(v),
+            _ => None,
+        };
+        name.unwrap_or_else(|| format!("Table{}", index + 1))
+    }
+
+    /// Row and Cell codes whose stored number no longer matches the text of their cell. WP
+    /// calculates with the stored numbers. The last part is the key for `kept_numbers`, and whether
+    /// the code comes from WP itself.
+    fn outdated_cell_numbers(&self) -> Vec<(usize, Token, (u64, bool))> {
+        let mut out = Vec::new();
+        for t in scan_doc_tables(&self.tokens) {
+            let columns = &t.number_types;
+            for cell in t.rows.iter().flat_map(|r| &r.cells).filter(|c| !c.covered_from_above) {
+                let Some(Token::RawVariable(rv)) = self.tokens.get(cell.marker_tok) else { continue };
+                let Some(mut code) = CellCode::parse(rv) else { continue };
+                let text = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
+                if code.sync_number(&text, columns.get(cell.col_idx).copied().unwrap_or_default()) {
+                    let key = cell_key(rv, &text);
+                    if !self.kept_numbers.contains(&key) {
+                        out.push((cell.marker_tok, Token::RawVariable(code.to_code(rv)), (key, !code.is_from_wordexact(rv))));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Replace the text at `start..end` by `text`, keeping the codes around it.
+    fn replace_cell_text(&mut self, start: usize, end: usize, text: &str) {
+        let end = end.min(self.tokens.len());
+        if tokens_plain_text_slice(&self.tokens, start, end) == text {
+            return;
+        }
+        let mut new = Vec::new();
+        let mut placed = false;
+        for tok in self.tokens.iter_range(start..end) {
+            if tok.to_plain_text().is_none() {
+                new.push(tok.clone());
+            } else if !placed {
+                new.extend(text.chars().map(crate::merge::char_to_token));
+                placed = true;
+            }
+        }
+        if !placed {
+            new.extend(text.chars().map(crate::merge::char_to_token));
+        }
+        self.replace_tok_span(start, end, &new);
+    }
+
     /// Recalculate all table formulas and floating cells across the entire document.
+    ///
+    /// A formula that uses something wordexact cannot calculate keeps the result it has.
     pub fn recalculate_tables(&mut self) -> crate::table_formula::RecalcReport {
         use crate::table_formula::{
-            eval_formula, format_cell_number, parse_numeric_cell_text, CalcTable, FormulaEnv,
-            RecalcReport,
+            eval_formula, needs_another_pass, parse_numeric_cell_text, CalcTable, FormulaEnv,
+            RecalcReport, NOT_CALCULATED,
         };
         use std::collections::{BTreeMap, BTreeSet};
+        /// Largest table that is calculated (rows times columns).
+        const MAX_CELLS: usize = 1 << 20;
 
         let mut report = RecalcReport::default();
+        for (at, tok, _) in self.outdated_cell_numbers() {
+            self.replace_tok_span(at, at + 1, &[tok]);
+        }
         let scanned = scan_doc_tables(&self.tokens);
-        let mut calc_tables: Vec<CalcTable> = scanned
-            .iter()
-            .enumerate()
-            .map(|(ti, t)| {
-                let rows = t.rows.len();
-                let cols = t.col_widths.len().max(1);
-                let mut values = vec![vec![None; cols]; rows];
-                let mut formulas = vec![vec![None; cols]; rows];
-                for (r, row) in t.rows.iter().enumerate() {
-                    for cell in &row.cells {
-                        let c = cell.col_idx.min(cols - 1);
-                        let txt = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
-                        values[r][c] = parse_numeric_cell_text(&txt);
-                        if let Some(f) = cell.style.as_ref().and_then(|s| s.formula.clone()) {
-                            formulas[r][c] = Some(f);
-                        }
+        // Formula cells: table, row, scanned cell and number type.
+        let mut cells = Vec::new();
+        let mut calc_tables = Vec::with_capacity(scanned.len());
+        for (ti, t) in scanned.iter().enumerate() {
+            let cols = t.col_widths.len().max(1);
+            let rows = if t.rows.len() * cols > MAX_CELLS { 0 } else { t.rows.len() };
+            let mut values = vec![vec![None; cols]; rows];
+            let mut formulas = vec![vec![None; cols]; rows];
+            let columns = &t.number_types;
+            for (r, row) in t.rows.iter().enumerate().take(rows) {
+                for cell in &row.cells {
+                    let Some(Token::RawVariable(rv)) = self.tokens.get(cell.marker_tok) else { continue };
+                    let Some(code) = CellCode::parse(rv).filter(|_| cell.col_idx < cols) else { continue };
+                    let c = cell.col_idx;
+                    if !code.text_format().ignore_calc {
+                        values[r][c] = code.value().or_else(|| {
+                            let txt = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
+                            parse_numeric_cell_text(&txt)
+                        });
+                    }
+                    if code.has_formula() {
+                        // One that cannot be read counts as a function that is not known here.
+                        formulas[r][c] = Some(code.formula(r, c).unwrap_or_else(|| "\"".into()));
+                        let column = columns.get(c).copied().unwrap_or_default();
+                        cells.push((ti, r, cell.clone(), code.number_type().unwrap_or(column)));
                     }
                 }
-                CalcTable {
-                    name: t
-                        .pro_meta
-                        .as_ref()
-                        .map(|m| m.name.clone())
-                        .unwrap_or_else(|| format!("Table{}", ti + 1)),
-                    rows,
-                    cols,
-                    values,
-                    formulas,
-                }
-            })
-            .collect();
+            }
+            calc_tables.push(CalcTable { name: self.table_name_at(t.table_start, ti), rows, cols, values, formulas });
+        }
 
-        // Collect floating cell names/formulas.
         let mut floating_map: BTreeMap<String, (Option<String>, Option<f64>)> = BTreeMap::new();
-        let mut flt_spans: Vec<(usize, usize, crate::codes::FloatingCellDef)> = Vec::new();
-        let mut i = 0usize;
-        while i < self.tokens.len() {
-            if let Token::RawVariable(rv) = &self.tokens[i] {
-                if let Some(def) = rv.floating_cell_begin() {
-                    let mut end = i + 1;
-                    while end < self.tokens.len() {
-                        if let Token::RawVariable(ev) = &self.tokens[end] {
-                            if ev.is_floating_cell_end() {
-                                break;
-                            }
-                        }
-                        end += 1;
-                    }
-                    let txt = tokens_plain_text_slice(&self.tokens, i + 1, end);
-                    floating_map.insert(
-                        def.name.clone(),
-                        (Some(def.formula.clone()), parse_numeric_cell_text(&txt)),
-                    );
-                    flt_spans.push((i + 1, end, def));
-                    i = end + 1;
+        let mut floating = Vec::new();
+        let mut open = None;
+        for i in 0..self.tokens.len() {
+            let Token::RawVariable(rv) = &self.tokens[i] else { continue };
+            if let Some(cell) = FloatingCell::parse(rv) {
+                // WP writes the code twice when the cell has a formula or value.
+                open = Some((i, cell));
+            } else if native_table::is_floating_cell_end(rv) {
+                let Some((begin, cell)) = open.take() else { continue };
+                let name = cell.name(self.wpd_prefix.as_ref()).unwrap_or_default();
+                let txt = tokens_plain_text_slice(&self.tokens, begin + 1, i);
+                floating_map.insert(name.clone(), (cell.formula(), parse_numeric_cell_text(&txt)));
+                if let Some(formula) = cell.formula() {
+                    floating.push((begin, i, name, formula, cell.number()));
+                }
+            }
+        }
+
+        let mut env = FormulaEnv {
+            tables: &mut calc_tables,
+            floating: &floating_map,
+            cur_table: None,
+            cur_row: 0,
+            cur_col: 0,
+            visiting: BTreeSet::new(),
+            results: BTreeMap::new(),
+            cells_read: 0,
+        };
+        let mut results: Vec<Option<Result<f64, String>>> = vec![None; cells.len()];
+        // Long chains of cells that refer to cells further down need several passes.
+        for _ in 0..64 {
+            let mut progress = false;
+            let mut waiting = false;
+            for (slot, (ti, r, cell, _)) in results.iter_mut().zip(&cells) {
+                if slot.as_ref().is_some_and(|res| !needs_another_pass(res)) {
                     continue;
                 }
+                let key = (*ti, *r, cell.col_idx);
+                env.cur_table = Some(*ti);
+                env.cur_row = *r;
+                env.cur_col = cell.col_idx;
+                env.visiting = BTreeSet::from([key]);
+                let formula = env.tables[*ti].formulas[*r][cell.col_idx].clone().unwrap_or_default();
+                let res = eval_formula(&formula, &mut env);
+                env.remember(key, &res);
+                if let Ok(v) = res {
+                    env.tables[*ti].values[*r][cell.col_idx] = Some(v);
+                }
+                progress |= !needs_another_pass(&res);
+                waiting |= needs_another_pass(&res);
+                *slot = Some(res);
             }
-            i += 1;
+            if !waiting || !progress {
+                break;
+            }
         }
 
-        // Compute table formula replacement strings (back-to-front safe).
-        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-        for (ti, t) in scanned.iter().enumerate() {
-            let mut touched = false;
-            for (r, row) in t.rows.iter().enumerate() {
-                for cell in &row.cells {
-                    let Some(style) = &cell.style else { continue };
-                    let Some(formula) = &style.formula else { continue };
-                    touched = true;
-                    let mut visiting = BTreeSet::new();
-                    visiting.insert((ti, r, cell.col_idx));
-                    let mut env = FormulaEnv {
-                        tables: &mut calc_tables,
-                        floating: &floating_map,
-                        cur_table: Some(ti),
-                        cur_row: r,
-                        cur_col: cell.col_idx,
-                        visiting,
-                    };
-                    let text = match eval_formula(formula, &mut env) {
-                        Ok(v) => {
-                            if r < env.tables[ti].rows && cell.col_idx < env.tables[ti].cols {
-                                env.tables[ti].values[r][cell.col_idx] = Some(v);
-                            }
-                            format_cell_number(v, style.num_format)
-                        }
-                        Err(e) => {
-                            report.errors.push(format!("{}.{}{}: {e}", env.tables[ti].name, CalcTable::col_label(cell.col_idx), r + 1));
-                            e
-                        }
-                    };
-                    report.cells_evaluated += 1;
-                    replacements.push((cell.body_start, cell.end_tok, text));
-                }
-            }
-            if touched {
+        // (code, text start, text end, result, number type), changed from the back.
+        let mut changes = Vec::new();
+        let mut last_table = None;
+        for (res, (ti, r, cell, number)) in results.into_iter().zip(&cells) {
+            if last_table != Some(*ti) {
+                last_table = Some(*ti);
                 report.tables_recalculated += 1;
             }
+            report.cells_evaluated += 1;
+            let res = res.unwrap_or_else(|| Err(NOT_CALCULATED.into()));
+            if let Err(e) = &res {
+                let label = CalcTable::col_label(cell.col_idx);
+                report.errors.push(format!("{}.{label}{}: {e}", env.tables[*ti].name, r + 1));
+            }
+            changes.push((cell.marker_tok, cell.body_start, cell.end_tok, res, *number));
         }
-
-        for (start, end, def) in &flt_spans {
-            let mut env = FormulaEnv {
-                tables: &mut calc_tables,
-                floating: &floating_map,
-                cur_table: None,
-                cur_row: 0,
-                cur_col: 0,
-                visiting: BTreeSet::new(),
-            };
-            let text = match eval_formula(&def.formula, &mut env) {
-                Ok(v) => format_cell_number(v, def.num_format),
-                Err(e) => {
-                    report.errors.push(format!("Floating {}: {e}", def.name));
-                    e
-                }
-            };
+        env.cur_table = None;
+        for (begin, end, name, formula, number) in floating {
+            env.visiting = BTreeSet::new();
+            let res = eval_formula(&formula, &mut env);
+            if let Err(e) = &res {
+                report.errors.push(format!("Floating {name}: {e}"));
+            }
             report.floating_cells_evaluated += 1;
-            replacements.push((*start, *end, text));
+            changes.push((begin, begin + 1, end, res, number));
         }
 
-        replacements.sort_by(|a, b| b.0.cmp(&a.0));
-        for (start, end, text) in replacements {
-            let toks: Vec<Token> = text.chars().map(Token::Char).collect();
-            self.replace_tok_span(start, end, &toks);
+        changes.sort_by_key(|c| std::cmp::Reverse(c.0));
+        for (code_tok, start, end, res, number) in changes {
+            let (stored, text) = match res {
+                Ok(v) => (Ok(v), number.format(v)),
+                // WP's error numbers; the names are those of other spreadsheets.
+                Err(e) => match e.as_str() {
+                    "#DIV/0!" => (Err(0x01), Some("??".to_string())),
+                    "#CYCLE!" => (Err(0x19), Some("ERR".to_string())),
+                    "#VALUE!" => (Err(0x16), Some("??".to_string())),
+                    "#ERR!" => (Err(0x1D), Some("??".to_string())),
+                    "#REF!" => (Err(0x0D), Some("??".to_string())),
+                    _ => continue,
+                },
+            };
+            // A date or another currency: the text would be wrong, so the cell stays as it is.
+            let Some(text) = text else { continue };
+            self.replace_cell_text(start, end, &text);
+            let Some(Token::RawVariable(rv)) = self.tokens.get(code_tok) else { continue };
+            let mut new = rv.clone();
+            match CellCode::parse(rv) {
+                Some(mut code) => {
+                    code.set_result(stored);
+                    new = code.to_code(rv);
+                }
+                None => native_table::set_floating_result(&mut new, stored),
+            }
+            if new != *rv {
+                self.replace_tok_span(code_tok, code_tok + 1, &[Token::RawVariable(new)]);
+            }
         }
         report
     }
@@ -4522,6 +4688,7 @@ impl Document {
             edit_ring_len: 0,
             undo_capture: None,
             has_undo_marks: None,
+            kept_numbers: Default::default(),
         };
         out.cursor = out.min_cursor();
         out
@@ -4571,16 +4738,11 @@ impl Document {
         let ctx = self.table_context_at_cursor()?;
         let tables = scan_doc_tables(&self.tokens);
         let t = tables[ctx.table_index].clone();
-        let header_count = t
-            .pro_meta
-            .as_ref()
-            .map(|m| m.header_rows as usize)
-            .unwrap_or(0);
         let mut ed = t.into_editable(&self.tokens);
         let mut headers = Vec::new();
         let mut data_rows = Vec::new();
-        for (i, row) in ed.rows.into_iter().enumerate() {
-            let is_hdr = i < header_count || row.meta.as_ref().is_some_and(|m| m.is_header);
+        for row in ed.rows {
+            let is_hdr = row.code.as_ref().is_some_and(|c| row_format(c).is_header);
             if is_hdr && data_rows.is_empty() {
                 headers.push(row);
             } else {
@@ -4641,7 +4803,6 @@ struct ScannedCell {
     col_span: u8,
     row_span: u8,
     covered_from_above: bool,
-    style: Option<crate::codes::TableCellStyle>,
 }
 
 impl ScannedCell {
@@ -4652,50 +4813,48 @@ impl ScannedCell {
 
 #[derive(Debug, Clone)]
 struct ScannedRow {
-    meta: Option<crate::codes::TableRowMeta>,
     cells: Vec<ScannedCell>,
 }
 
 #[derive(Debug, Clone)]
 struct ScannedTable {
-    meta_tok: Option<usize>,
-    pro_meta: Option<crate::codes::TableProMeta>,
     table_start: usize,
     table_end: usize,
     col_widths: Vec<i32>,
+    /// Number type of each column definition.
+    number_types: Vec<NumberType>,
     rows: Vec<ScannedRow>,
 }
 
 #[derive(Debug, Clone)]
-struct EditableCell {
-    col_idx: usize,
-    col_span: u8,
-    row_span: u8,
-    covered_from_above: bool,
-    style: Option<crate::codes::TableCellStyle>,
-    content: Vec<Token>,
+pub(crate) struct EditableCell {
+    pub(crate) col_idx: usize,
+    pub(crate) col_span: u8,
+    pub(crate) row_span: u8,
+    pub(crate) covered_from_above: bool,
+    /// Formula with references to the cells of this table as they were when it was read.
+    pub(crate) formula: Option<String>,
+    pub(crate) content: Vec<Token>,
     /// The original Table Row/Cell code (`None` for a new cell).
-    code: Option<RawVariableFunction>,
+    pub(crate) code: Option<RawVariableFunction>,
 }
 
 #[derive(Debug, Clone)]
-struct EditableRow {
-    meta: Option<crate::codes::TableRowMeta>,
+pub(crate) struct EditableRow {
     /// The original Table Row code (`None` for a new row).
-    code: Option<RawVariableFunction>,
-    cells: Vec<EditableCell>,
+    pub(crate) code: Option<RawVariableFunction>,
+    pub(crate) cells: Vec<EditableCell>,
 }
 
 #[derive(Debug, Clone)]
-struct EditableTable {
-    pro_meta: Option<crate::codes::TableProMeta>,
-    col_widths: Vec<i32>,
+pub(crate) struct EditableTable {
+    pub(crate) col_widths: Vec<i32>,
     /// The original column code for each entry of `col_widths` (`None` for a new column).
-    col_codes: Vec<Option<RawVariableFunction>>,
+    pub(crate) col_codes: Vec<Option<RawVariableFunction>>,
     /// Original codes from Table Define up to the first row.
-    definition: Vec<Token>,
-    off_code: RawVariableFunction,
-    rows: Vec<EditableRow>,
+    pub(crate) definition: Vec<Token>,
+    pub(crate) off_code: RawVariableFunction,
+    pub(crate) rows: Vec<EditableRow>,
 }
 
 impl ScannedTable {
@@ -4708,8 +4867,10 @@ impl ScannedTable {
         let definition_end = first_row.map_or(self.table_end.saturating_sub(1), |c| c.marker_tok);
         let definition: Vec<Token> =
             tokens.iter_range(self.table_start..definition_end).cloned().collect();
+        let mut undo = UndoText::default();
         let mut col_codes: Vec<_> = definition
             .iter()
+            .filter(|t| !undo.hides(t))
             .filter_map(|t| match t {
                 Token::RawVariable(v) if v.table_col_def().is_some() => Some(Some(v.clone())),
                 _ => None,
@@ -4722,8 +4883,8 @@ impl ScannedTable {
         let rows = self
             .rows
             .into_iter()
-            .map(|r| EditableRow {
-                meta: r.meta,
+            .enumerate()
+            .map(|(row_idx, r)| EditableRow {
                 code: r.cells.first().and_then(|c| raw(c.marker_tok)),
                 cells: r
                     .cells
@@ -4733,21 +4894,25 @@ impl ScannedTable {
                         for i in c.body_start..c.end_tok.min(tokens.len()) {
                             content.push(tokens[i].clone());
                         }
+                        let code = raw(c.marker_tok);
+                        let formula = code
+                            .as_ref()
+                            .and_then(CellCode::parse)
+                            .and_then(|code| code.formula(row_idx, c.col_idx));
                         EditableCell {
                             col_idx: c.col_idx,
                             col_span: c.col_span,
                             row_span: c.row_span,
                             covered_from_above: c.covered_from_above,
-                            style: c.style,
+                            formula,
                             content,
-                            code: raw(c.marker_tok),
+                            code,
                         }
                     })
                     .collect(),
             })
             .collect();
         EditableTable {
-            pro_meta: self.pro_meta,
             col_widths: self.col_widths,
             col_codes,
             definition,
@@ -4760,12 +4925,9 @@ impl ScannedTable {
 impl EditableTable {
     fn to_tokens(&self) -> Vec<Token> {
         let mut out = Vec::new();
-        if let Some(m) = &self.pro_meta {
-            out.push(Token::RawVariable(RawVariableFunction::table_pro_meta_code(m)));
-        }
         let ncols = self.col_widths.len().clamp(1, usize::from(u8::MAX)) as u8;
         let mut columns = self.col_widths.iter().zip(&self.col_codes).map(|(&w, code)| {
-            let w = w.max(120);
+            let w = w.max(MIN_COLUMN_WPU);
             Token::RawVariable(match code {
                 Some(code) if code.table_col_def().is_some_and(|d| d.width_wpu == w) => code.clone(),
                 Some(code) => {
@@ -4777,11 +4939,13 @@ impl EditableTable {
                 None => RawVariableFunction::table_col_def_fn(w, 100, 100),
             })
         });
+        let mut undo = UndoText::default();
         for tok in &self.definition {
             match tok {
+                tok if undo.hides(tok) => out.push(tok.clone()),
                 Token::RawVariable(v) if v.is_table_def_on() => {
                     let mut v = v.clone();
-                    v.patch_non_deletable(1, &[ncols]);
+                    v.set_table_column_count(ncols);
                     out.push(Token::RawVariable(v));
                 }
                 Token::RawVariable(v) if v.is_table_col_def() => out.extend(columns.next()),
@@ -4792,7 +4956,7 @@ impl EditableTable {
                 _ => out.push(tok.clone()),
             }
         }
-        for row in &self.rows {
+        for (ri, row) in self.rows.iter().enumerate() {
             for (ci, cell) in row.cells.iter().enumerate() {
                 let sp = if cell.col_span > 1 || cell.row_span > 1 || cell.covered_from_above {
                     Some(TableCellSpan {
@@ -4809,40 +4973,139 @@ impl EditableTable {
                     0 => own_row_code.or(row.code.as_ref()).or(cell.code.as_ref()),
                     _ => cell.code.as_ref(),
                 };
-                out.push(Token::RawVariable(match original {
+                let mut code = match original {
                     Some(code) => code.table_boundary_with(ci == 0, sp),
                     None if ci == 0 => RawVariableFunction::table_row(sp),
                     None => RawVariableFunction::table_cell(sp),
-                }));
-                if let (0, Some(rm)) = (ci, &row.meta) {
-                    out.push(Token::RawVariable(RawVariableFunction::table_row_meta_code(rm)));
+                };
+                if let (Some(f), Some(mut c)) = (&cell.formula, CellCode::parse(&code)) {
+                    c.rewrite_formula(f, ri, cell.col_idx);
+                    code = c.to_code(&code);
                 }
-                if let Some(st) = &cell.style {
-                    out.push(Token::RawVariable(RawVariableFunction::table_cell_style_code(st)));
+                if (ri, ci) == (0, 0) {
+                    crate::native_table::place_first_row(&mut code);
                 }
+                out.push(Token::RawVariable(code));
                 out.extend(cell.content.iter().cloned());
             }
         }
         out.push(Token::RawVariable(self.off_code.clone()));
         out
     }
-}
 
-fn shift_table_formulas(t: &mut ScannedTable, is_row: bool, at_idx: usize, delta: isize) {
-    for row in &mut t.rows {
-        for cell in &mut row.cells {
-            if let Some(st) = cell.style.as_mut() {
-                if let Some(f) = st.formula.as_mut() {
-                    *f = crate::table_formula::shift_formula_refs(f, is_row, at_idx, delta);
+    fn set_format(&mut self, format: &TableFormat, prefix: &mut WpdPrefix) -> bool {
+        for tok in &mut self.definition {
+            if let Token::RawVariable(v) = tok {
+                if v.is_table_def_on() {
+                    format.apply(v, prefix);
+                    return true;
                 }
             }
+        }
+        false
+    }
+
+    /// See [`Document::set_table_pro_meta`].
+    fn set_borders_and_shading(
+        &mut self,
+        meta: &crate::codes::TableProMeta,
+        prefix: &mut WpdPrefix,
+    ) -> bool {
+        let format = TableFormat {
+            name: Some(meta.name.clone()).filter(|n| n != "Table1"),
+            default_line: Some(meta.default_border),
+            ..TableFormat::default()
+        };
+        let done = self.set_format(&format, prefix);
+        let headers = usize::from(meta.header_rows);
+        let shade = |pct: u8| if pct == 0 { 100 } else { pct };
+        for r in 0..self.rows.len() {
+            let format = self.rows[r].code.as_ref().map(row_format).unwrap_or_default();
+            self.edit_cell(r, 0, |c, _| {
+                c.set_row_format(&RowFormat { is_header: r < headers, ..format });
+            });
+            let fill = if r < headers {
+                meta.header_fill_rgb.map(|rgb| (rgb, shade(meta.header_shading_pct)))
+            } else if (r - headers) % 2 == 1 {
+                meta.alt_row_fill_rgb.map(|rgb| (rgb, shade(meta.alt_row_shading_pct)))
+            } else {
+                None
+            };
+            if fill.is_some() {
+                for i in 0..self.rows[r].cells.len() {
+                    self.edit_cell(r, i, |c, _| c.set_fill(fill, prefix));
+                }
+            }
+        }
+        done
+    }
+
+    /// Change the attributes of cell `(row, index)`.
+    fn edit_cell(&mut self, row: usize, index: usize, f: impl FnOnce(&mut CellCode, usize)) -> bool {
+        let row_code = self.rows.get(row).and_then(|r| r.code.clone());
+        let Some(cell) = self.rows.get_mut(row).and_then(|r| r.cells.get_mut(index)) else {
+            return false;
+        };
+        let code = cell.code.take().or(row_code.filter(|_| index == 0));
+        let code = code.unwrap_or_else(|| match index {
+            0 => RawVariableFunction::table_row(None),
+            _ => RawVariableFunction::table_cell(None),
+        });
+        let mut attrs = CellCode::parse(&code);
+        if let Some(c) = &mut attrs {
+            f(c, cell.col_idx);
+            cell.formula = c.formula(row, cell.col_idx);
+        }
+        let code = attrs.map_or_else(|| code.clone(), |c| c.to_code(&code));
+        if index == 0 {
+            self.rows[row].code = Some(code.clone());
+        }
+        self.rows[row].cells[index].code = Some(code);
+        // The next code describes the attributes this cell had; WP does not need that copy.
+        let next = match self.rows[row].cells.get_mut(index + 1) {
+            Some(c) => c.code.as_mut(),
+            None => match self.rows.get_mut(row + 1) {
+                Some(r) => {
+                    if let Some(code) = &mut r.code {
+                        forget_previous_cell(code);
+                    }
+                    r.cells.first_mut().and_then(|c| c.code.as_mut())
+                }
+                None => {
+                    self.off_code = RawVariableFunction::table_off();
+                    None
+                }
+            },
+        };
+        if let Some(code) = next {
+            forget_previous_cell(code);
+        }
+        true
+    }
+}
+
+fn forget_previous_cell(code: &mut RawVariableFunction) {
+    if let Some(mut c) = CellCode::parse(code) {
+        c.drop_previous_cell();
+        *code = c.to_code(code);
+    }
+}
+
+fn shift_table_formulas(t: &mut EditableTable, is_row: bool, at_idx: usize, delta: isize) {
+    for cell in t.rows.iter_mut().flat_map(|r| &mut r.cells) {
+        if let Some(f) = &mut cell.formula {
+            *f = crate::table_formula::shift_formula_refs(f, is_row, at_idx, delta);
         }
     }
 }
 
 fn tokens_plain_text_slice(tokens: &crate::gap_buffer::GapBuffer<Token>, start: usize, end: usize) -> String {
     let mut s = String::new();
+    let mut undo = UndoText::default();
     for i in start..end.min(tokens.len()) {
+        if undo.hides(&tokens[i]) {
+            continue;
+        }
         if let Some(txt) = tokens[i].to_plain_text() {
             s.push(txt);
         }
@@ -4853,27 +5116,25 @@ fn tokens_plain_text_slice(tokens: &crate::gap_buffer::GapBuffer<Token>, start: 
 fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedTable> {
     let mut tables = Vec::new();
     let mut i = 0usize;
-    let mut pending_meta: Option<(usize, crate::codes::TableProMeta)> = None;
+    let mut undo = UndoText::default();
     while i < tokens.len() {
+        if undo.hides(&tokens[i]) {
+            i += 1;
+            continue;
+        }
         if let Token::RawVariable(rv) = &tokens[i] {
-            if let Some(m) = rv.table_pro_meta() {
-                pending_meta = Some((i, m));
-                i += 1;
-                continue;
-            }
             if rv.is_table_def_on() {
                 let table_start = i;
-                let (meta_tok, pro_meta) = match pending_meta.take() {
-                    Some((mt, m)) => (Some(mt), Some(m)),
-                    None => (None, None),
-                };
                 i += 1;
                 let mut col_widths = Vec::new();
+                let mut number_types = Vec::new();
                 while i < tokens.len() {
                     match &tokens[i] {
+                        tok if undo.hides(tok) => i += 1,
                         Token::RawVariable(v) if v.is_table_col_def() => {
                             if let Some(cd) = v.table_col_def() {
-                                col_widths.push(cd.width_wpu.max(120));
+                                col_widths.push(cd.width_wpu.max(MIN_COLUMN_WPU));
+                                number_types.push(ColumnFormat::number_type(v));
                             }
                             i += 1;
                         }
@@ -4887,12 +5148,15 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                 }
                 let mut rows: Vec<ScannedRow> = Vec::new();
                 let mut cur_cells: Vec<ScannedCell> = Vec::new();
-                let mut cur_meta: Option<crate::codes::TableRowMeta> = None;
                 let mut cur_open: Option<ScannedCell> = None;
                 let mut depth = 1usize;
                 let mut table_end = tokens.len();
 
                 while i < tokens.len() {
+                    if undo.hides(&tokens[i]) {
+                        i += 1;
+                        continue;
+                    }
                     if let Token::RawVariable(v) = &tokens[i] {
                         if v.is_table_def_on() {
                             depth += 1;
@@ -4910,10 +5174,7 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                                 cur_cells.push(c);
                             }
                             if !cur_cells.is_empty() {
-                                rows.push(ScannedRow {
-                                    meta: cur_meta.take(),
-                                    cells: std::mem::take(&mut cur_cells),
-                                });
+                                rows.push(ScannedRow { cells: std::mem::take(&mut cur_cells) });
                             }
                             table_end = i + 1;
                             i += 1;
@@ -4925,31 +5186,10 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                                 cur_cells.push(c);
                             }
                             if !cur_cells.is_empty() {
-                                rows.push(ScannedRow {
-                                    meta: cur_meta.take(),
-                                    cells: std::mem::take(&mut cur_cells),
-                                });
+                                rows.push(ScannedRow { cells: std::mem::take(&mut cur_cells) });
                             }
                             let sp = v.table_cell_meta().span;
-                            let mut bs = i + 1;
-                            let mut rm = None;
-                            let mut cs = None;
-                            while bs < tokens.len() {
-                                if let Token::RawVariable(mv) = &tokens[bs] {
-                                    if let Some(m) = mv.table_row_meta() {
-                                        rm = Some(m);
-                                        bs += 1;
-                                        continue;
-                                    }
-                                    if let Some(s) = mv.table_cell_style() {
-                                        cs = Some(s);
-                                        bs += 1;
-                                        continue;
-                                    }
-                                }
-                                break;
-                            }
-                            cur_meta = rm;
+                            let bs = i + 1;
                             cur_open = Some(ScannedCell {
                                 marker_tok: i,
                                 body_start: bs,
@@ -4958,7 +5198,6 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                                 col_span: sp.col_span.max(1),
                                 row_span: sp.row_span.max(1),
                                 covered_from_above: sp.covered_from_above,
-                                style: cs,
                             });
                             i = bs;
                             continue;
@@ -4973,14 +5212,7 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                                 0
                             };
                             let sp = v.table_cell_meta().span;
-                            let mut bs = i + 1;
-                            let mut cs = None;
-                            if let Some(Token::RawVariable(mv)) = tokens.get(bs) {
-                                if let Some(s) = mv.table_cell_style() {
-                                    cs = Some(s);
-                                    bs += 1;
-                                }
-                            }
+                            let bs = i + 1;
                             cur_open = Some(ScannedCell {
                                 marker_tok: i,
                                 body_start: bs,
@@ -4989,7 +5221,6 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                                 col_span: sp.col_span.max(1),
                                 row_span: sp.row_span.max(1),
                                 covered_from_above: sp.covered_from_above,
-                                style: cs,
                             });
                             i = bs;
                             continue;
@@ -5006,20 +5237,58 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                     col_widths = equal_widths(9600, max_c);
                 }
                 tables.push(ScannedTable {
-                    meta_tok,
-                    pro_meta,
                     table_start,
                     table_end,
                     col_widths,
+                    number_types,
                     rows,
                 });
                 continue;
             }
         }
-        pending_meta = None;
         i += 1;
     }
     tables
+}
+
+/// Apply the table-wide attributes of files that old wordexact versions wrote to the tables with
+/// the given numbers.
+pub(crate) fn apply_legacy_table_meta(
+    tokens: Vec<Token>,
+    metas: &[(usize, crate::codes::TableProMeta)],
+    prefix: &mut WpdPrefix,
+) -> Vec<Token> {
+    let tokens = GapBuffer::from_vec(tokens);
+    let tables = scan_doc_tables(&tokens);
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut at = 0;
+    for (index, meta) in metas {
+        let Some(t) = tables.get(*index).filter(|t| t.table_start >= at) else { continue };
+        out.extend(tokens.iter_range(at..t.table_start).cloned());
+        at = t.table_end;
+        let mut t = t.clone().into_editable(&tokens);
+        // A fill of its own takes precedence over that of the row.
+        let own: Vec<Vec<bool>> = (t.rows.iter())
+            .map(|r| r.cells.iter().map(|c| c.code.as_ref().is_some_and(has_own_fill)).collect())
+            .collect();
+        let before = t.clone();
+        t.set_borders_and_shading(meta, prefix);
+        for (r, row) in own.iter().enumerate() {
+            for (i, _) in row.iter().enumerate().filter(|(_, own)| **own) {
+                let Some(old) = before.rows[r].cells[i].code.as_ref().and_then(CellCode::parse) else {
+                    continue;
+                };
+                t.edit_cell(r, i, |c, _| c.copy_fill(&old));
+            }
+        }
+        out.extend(t.to_tokens());
+    }
+    out.extend(tokens.iter_range(at..tokens.len()).cloned());
+    out
+}
+
+fn has_own_fill(code: &RawVariableFunction) -> bool {
+    CellCode::parse(code).is_some_and(|c| c.has_fill())
 }
 
 /// Options controlling `Document::find_text` and `Document::replace_all`.
