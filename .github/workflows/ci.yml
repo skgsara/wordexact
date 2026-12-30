@@ -238,23 +238,28 @@ jobs:
 
       - name: Test, build & run parity (Windows MSVC)
         if: matrix.mode == 'windows'
-        shell: bash
+        shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
           PLATFORM: ${{ matrix.platform }}
         run: |
-          set -euo pipefail
-          rustup target add "${TARGET}"
-          cargo test --workspace --target "${TARGET}"
-          cargo build -p wp-gui -p wp-cli --target "${TARGET}"
-          PYTHON="$(command -v python3 || command -v python)"
-          "${PYTHON}" scripts/run_ci_parity.py \
-            --platform "${PLATFORM}" \
-            --target "${TARGET}" \
-            --wp-gui "target/${TARGET}/debug/wp-gui.exe" \
-            --wp-cli "target/${TARGET}/debug/wp-cli.exe" \
-            --font-dir ci-test-font \
+          $ErrorActionPreference = "Stop"
+          (Get-Command link.exe).Source
+          rustup target add $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p wp-gui -p wp-cli --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = if (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" } else { "python" }
+          & $python scripts/run_ci_parity.py `
+            --platform $env:PLATFORM `
+            --target $env:TARGET `
+            --wp-gui "target/$($env:TARGET)/debug/wp-gui.exe" `
+            --wp-cli "target/$($env:TARGET)/debug/wp-cli.exe" `
+            --font-dir ci-test-font `
             --out-dir ci-parity-out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # --- macOS (opt-in via include_macos=true) ---
       - name: Install macOS build tools
