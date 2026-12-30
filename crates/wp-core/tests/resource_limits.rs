@@ -1,0 +1,98 @@
+//! Small documents, damaged or not, must not need unbounded time or memory and must not panic.
+
+use std::collections::BTreeSet;
+use wp_core::{
+    export_pdf_document, export_postscript_document, layout_document_pages, DecodedGraphic,
+    Document, DocumentLayout, FallbackMetrics, GraphicsBoxDef, LayoutBoxContent, LayoutOptions,
+    RawVariableFunction, TabAction, Token, Wpu,
+};
+
+fn layout(doc: &Document) -> DocumentLayout {
+    layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default())
+}
+
+/// `copies` requests, in the packet itself, to apply that same packet one page later.
+fn self_delaying(copies: usize, pages: usize) -> Document {
+    let pid = Document::new().insert_delay_codes(1, &[]);
+    let again = Token::RawVariable(RawVariableFunction::delay_codes_code(pid, 1));
+    let mut packet = vec![again; copies];
+    packet.push(Token::MarginLeft(Wpu(2400)));
+    let mut doc = Document::new();
+    assert_eq!(doc.insert_delay_codes(1, &packet), pid);
+    for _ in 1..pages {
+        doc.insert_str("x");
+        doc.insert_token(Token::HardPage);
+    }
+    doc.insert_str("x");
+    doc
+}
+
+/// 4 copies used to take 4^page steps.
+#[test]
+fn delay_codes_that_delay_themselves_do_not_multiply() {
+    let out = layout(&self_delaying(4, 40));
+    assert_eq!(out.pages.len(), 40);
+    let x = |page: usize| out.pages[page].lines[0].glyphs[0].x_wpu;
+    assert_eq!((x(0), x(1), x(39)), (1200, 2400, 2400));
+}
+
+#[test]
+fn indent_with_a_margin_wider_than_the_page_does_not_panic() {
+    for action in [TabAction::LeftIndent, TabAction::DoubleIndent] {
+        let mut doc = Document::new();
+        doc.insert_token(Token::MarginLeft(Wpu(10_800)));
+        doc.insert_tab_action(action);
+        doc.insert_str("hello");
+        let glyphs: usize =
+            layout(&doc).pages.iter().flat_map(|p| &p.lines).map(|l| l.glyphs.len()).sum();
+        assert!(glyphs >= 5, "{action:?}");
+    }
+}
+
+fn png(shade: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, 2, 2);
+    enc.set_color(png::ColorType::Grayscale);
+    let mut w = enc.write_header().unwrap();
+    w.write_image_data(&[shade; 4]).unwrap();
+    drop(w);
+    out
+}
+
+/// One picture in many boxes is decoded and exported once.
+#[test]
+fn a_repeated_picture_is_shared() {
+    let mut doc = Document::new();
+    let shown = doc.add_graphics_data_packet_public(&png(10));
+    let other = doc.add_graphics_data_packet_public(&png(200));
+    for pid in [shown, other, shown, shown] {
+        doc.insert_token(Token::RawVariable(RawVariableFunction::graphics_box_code(
+            &GraphicsBoxDef::default(),
+            pid,
+            0,
+        )));
+    }
+    let out = layout(&doc);
+    let decoded: Vec<_> = out
+        .pages
+        .iter()
+        .flat_map(|p| &p.graphics_boxes)
+        .map(|b| b.content.graphic().expect("picture"))
+        .collect();
+    assert_eq!(decoded.len(), 4);
+    let distinct: BTreeSet<*const DecodedGraphic> = decoded.iter().map(|d| &**d as *const _).collect();
+    assert_eq!(distinct.len(), 2);
+
+    let pdf = String::from_utf8_lossy(&export_pdf_document(&out)).into_owned();
+    assert_eq!(pdf.matches("/Subtype /Image").count(), 2);
+    assert_eq!((pdf.matches("/Im1 Do").count(), pdf.matches("/Im2 Do").count()), (3, 1));
+    let ps = String::from_utf8(export_postscript_document(&out)).unwrap();
+    assert_eq!(ps.matches("/ASCIIHexDecode filter").count(), 2);
+    assert_eq!(ps.matches("WE_Im1 false 3 colorimage").count(), 3);
+
+    // The JSON form is the picture itself.
+    let content = &out.pages[0].graphics_boxes[0].content;
+    let json = serde_json::to_value(content).unwrap();
+    assert_eq!(json["Raster"]["width"], 2);
+    assert_eq!(&serde_json::from_value::<LayoutBoxContent>(json).unwrap(), content);
+}

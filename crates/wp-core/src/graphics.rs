@@ -10,6 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use thiserror::Error;
 
 /// Maximum allowed raster dimension in pixels (guards against hostile/corrupt headers).
@@ -276,6 +277,175 @@ impl DecodedGraphic {
             Self::Vector(v) => (v.width_wpu.max(120), v.height_wpu.max(120)),
         }
     }
+
+    /// The bitmaps of the picture, in drawing order.
+    pub fn rasters(&self) -> impl Iterator<Item = &DecodedRaster> {
+        let (whole, primitives) = match self {
+            Self::Raster(r) => (Some(r), &[][..]),
+            Self::Vector(v) => (None, &v.primitives[..]),
+        };
+        whole.into_iter().chain(primitives.iter().filter_map(|p| match p {
+            VectorPrimitive::Raster { raster, .. } => Some(raster),
+            _ => None,
+        }))
+    }
+
+    /// Approximate memory held by the decoded data.
+    fn heap_bytes(&self) -> usize {
+        let vector = match self {
+            Self::Raster(_) => 0,
+            Self::Vector(v) => v
+                .primitives
+                .iter()
+                .map(|p| match p {
+                    VectorPrimitive::Polygon { points, .. } => std::mem::size_of_val(&points[..]),
+                    VectorPrimitive::PolyCurve { segments, .. } => {
+                        std::mem::size_of_val(&segments[..])
+                    }
+                    VectorPrimitive::Text { text, .. } => text.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+                + std::mem::size_of_val(&v.primitives[..])
+                + v.meta_json.as_ref().map_or(0, String::len),
+        };
+        vector + self.rasters().map(|r| r.rgba.len()).sum::<usize>()
+    }
+}
+
+/// Memory that decoded pictures may keep between uses, for the whole process.
+const DECODED_CACHE_BYTES: usize = 2 * MAX_RASTER_BYTES;
+
+/// Recently decoded pictures, newest last.
+static DECODED_CACHE: Mutex<Vec<CachedGraphic>> = Mutex::new(Vec::new());
+
+struct CachedGraphic {
+    encoded: Arc<[u8]>,
+    decoded: Arc<DecodedGraphic>,
+    bytes: usize,
+}
+
+/// A picture that is decoded when it is needed.
+///
+/// A layout holds one per graphics box. Keeping pixels there would let a small file that shows
+/// one picture many times, or many pictures, use any amount of memory.
+#[derive(Debug, Clone)]
+pub struct SharedGraphic(GraphicSource);
+
+#[derive(Debug, Clone)]
+enum GraphicSource {
+    /// Bytes that are known to decode.
+    Encoded(Arc<[u8]>),
+    Decoded(Arc<DecodedGraphic>),
+}
+
+impl SharedGraphic {
+    /// `None` if `bytes` cannot be decoded.
+    pub fn from_encoded(bytes: &[u8]) -> Option<Self> {
+        let encoded = match cached_graphic(bytes) {
+            Some((encoded, _)) => encoded,
+            None => {
+                let decoded = decode_graphic(bytes).ok()?;
+                let encoded: Arc<[u8]> = bytes.into();
+                cache_graphic(encoded.clone(), decoded);
+                encoded
+            }
+        };
+        Some(Self(GraphicSource::Encoded(encoded)))
+    }
+
+    /// The decoded picture. Drop it after use so that its memory can be reclaimed.
+    pub fn decoded(&self) -> Arc<DecodedGraphic> {
+        match &self.0 {
+            GraphicSource::Decoded(d) => d.clone(),
+            GraphicSource::Encoded(bytes) => match cached_graphic(bytes) {
+                Some((_, decoded)) => decoded,
+                None => {
+                    // `from_encoded` decoded the same bytes, and decoding is deterministic.
+                    let decoded = decode_graphic(bytes).expect("bytes decoded before");
+                    cache_graphic(bytes.clone(), decoded)
+                }
+            },
+        }
+    }
+
+    /// `true` if both are certainly the same picture, without decoding it.
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (GraphicSource::Encoded(a), GraphicSource::Encoded(b)) => Arc::ptr_eq(a, b) || a == b,
+            (GraphicSource::Decoded(a), GraphicSource::Decoded(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl From<DecodedGraphic> for SharedGraphic {
+    fn from(graphic: DecodedGraphic) -> Self {
+        Self(GraphicSource::Decoded(Arc::new(graphic)))
+    }
+}
+
+impl From<VectorGraphic> for SharedGraphic {
+    fn from(graphic: VectorGraphic) -> Self {
+        DecodedGraphic::Vector(graphic).into()
+    }
+}
+
+impl PartialEq for SharedGraphic {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_source(other) || self.decoded() == other.decoded()
+    }
+}
+
+impl Eq for SharedGraphic {}
+
+impl Serialize for SharedGraphic {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.decoded().as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedGraphic {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        DecodedGraphic::deserialize(deserializer).map(Self::from)
+    }
+}
+
+fn lock_decoded_cache() -> MutexGuard<'static, Vec<CachedGraphic>> {
+    DECODED_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn cached_graphic(encoded: &[u8]) -> Option<(Arc<[u8]>, Arc<DecodedGraphic>)> {
+    let mut cache = lock_decoded_cache();
+    let i = cache.iter().rposition(|c| *c.encoded == *encoded)?;
+    let hit = cache.remove(i);
+    let found = (hit.encoded.clone(), hit.decoded.clone());
+    cache.push(hit);
+    Some(found)
+}
+
+/// Remember a decoded picture and forget the least recently used ones that no longer fit.
+fn cache_graphic(encoded: Arc<[u8]>, decoded: DecodedGraphic) -> Arc<DecodedGraphic> {
+    let decoded = Arc::new(decoded);
+    let bytes = encoded.len() + decoded.heap_bytes();
+    let mut cache = lock_decoded_cache();
+    // Another thread may have decoded the same picture.
+    cache.retain(|c| *c.encoded != *encoded);
+    cache.push(CachedGraphic {
+        encoded,
+        decoded: decoded.clone(),
+        bytes,
+    });
+    let mut kept = 0usize;
+    let first = cache
+        .iter()
+        .rposition(|c| {
+            kept = kept.saturating_add(c.bytes);
+            kept > DECODED_CACHE_BYTES
+        })
+        .map_or(0, |i| i + 1);
+    cache.drain(..first);
+    decoded
 }
 
 /// Detect the graphics format strictly from magic bytes / header signatures.
@@ -3758,6 +3928,34 @@ fn decode_eps_begin_preview(text: &str) -> Option<DecodedRaster> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_picture_cache_is_bounded() {
+        let source = |n: u8| -> Arc<[u8]> { vec![n; 9].into() };
+        for n in 0..6 {
+            let raster = DecodedRaster::try_new(4000, 3000, vec![0; 48_000_000]).unwrap();
+            cache_graphic(source(n), DecodedGraphic::Raster(raster));
+            let held: usize = lock_decoded_cache().iter().map(|c| c.bytes).sum();
+            assert!(held <= DECODED_CACHE_BYTES, "{held} bytes after {n}");
+        }
+        assert!(cached_graphic(&source(0)).is_none());
+    }
+
+    #[test]
+    fn shared_graphic_decodes_again_after_it_left_the_cache() {
+        let bmp = {
+            let mut b = b"BM".to_vec();
+            b.extend([58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+            b.extend([1, 0, 24, 0]);
+            b.extend([0; 24]);
+            b.extend([1, 2, 3, 0]);
+            b
+        };
+        let shared = SharedGraphic::from_encoded(&bmp).expect("valid BMP");
+        lock_decoded_cache().retain(|c| *c.encoded != bmp[..]);
+        assert_eq!(*shared.decoded(), decode_graphic(&bmp).unwrap());
+        assert!(SharedGraphic::from_encoded(b"no picture").is_none());
+    }
 
     #[test]
     fn wpg1_and_wpg2_encode_decode_roundtrip() {
