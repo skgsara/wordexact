@@ -13,6 +13,7 @@ Behaviour observed in the live WP 8.1 reference binary (`xwp` in Xvfb) and how w
 | Timed Document Backup | On, every 10 minutes, in `/tmp/` by default. File name `wp_bk<n>.<pid>_<user>`, mode `0600`. The user's document is not written. |
 | Start after `kill -9` | `One or more backup files exist...` with **File Manager...** and **Continue**; controlled by "Show Timed Backup Files at Startup". |
 | Original Document Backup | Off by default. The previous version is kept as `<name>BK!` (`old.wp` gives `old.wpBK!`) in the document's own folder, even with a Backup Directory set. |
+| File replaced on disk while open, then `Ctrl+S` | Overwritten with no visible prompt. |
 
 The format prompt was only observed for a WP 5.1 file, not for RTF, HTML or text files.
 
@@ -24,17 +25,31 @@ The format prompt was only observed for a WP 5.1 file, not for RTF, HTML or text
   or in a folder where no file can be created, are updated in place, writing the part that grows
   first. ACLs and extended attributes are not copied.
 - **Save:** a file in any format other than WordPerfect 6/7/8 asks for the format. WP 4.2/5.x cannot
-  be written, so that choice is shown disabled. Password-protected files stay protected.
+  be written, so that choice is shown disabled. Password-protected files stay protected; Save As
+  in a format that has no password asks first.
+- **Changed files:** Save compares the file with what the document last read or wrote (SHA-256).
+  If another window or program changed it, it asks: Save As (default), Overwrite, Cancel. This is
+  on purpose stricter than WP 8.1.
+- **Preferences:** `~/.wprc/wordexact.ini` is loaded at the start unless `--prefs` names another
+  file. A damaged file is reported and the defaults are used. `--dump-canvas` and
+  `--smoke-exit-ms` runs ignore it.
 - **Timed Backup:** copies go to the Backup Directory, or to `~/.wprc/backup` when none is set or it
   cannot be used. This differs from WP's `/tmp/`, which other users can list and which is often
   cleared at boot. A record and a lock file per running instance in `~/.wprc/backup` tell crashed
   instances from live ones.
 - **Recovery:** the next start offers Open (default), Delete or Later. The document opens under
-  "... (recovered)" and is never tied to the user's file: Save asks for a name.
+  "... (recovered)" and is never tied to the user's file: Save asks for a name. A complete backup
+  that cannot be found (its drive is not connected) is reported and offered again next time.
+- **Macro files:** the Macro Editor closes only after its text is written, and asks before it
+  replaces a file it did not load. A recording that cannot be written can be saved elsewhere.
+- **Subdocuments:** condensing with "save subdocuments" keeps everything in the existing file that
+  the master does not hold (Document Summary, initial style, unknown packets).
 - **Macros:** a failing `FileOpen`, `FileSave`, `ExportPdf`, `ExportPostScript`, `MergeRun`,
   `LabelsCreate`, `DocumentCompare`, `MasterDocumentExpand`, `MasterDocumentCondense` or `Print`
   ends the macro with an error unless `OnError` handles it. In the GUI, `FileOpen` and `FileNew`
-  use a document window of their own.
+  use a document window of their own. `FileSave` makes the Original Document Backup, keeps the
+  document's password unless `Password: ""` is given, and fails if the file was changed by
+  something else.
 
 `scripts/test_safe_saving_xvfb.py` drives the real GUI through these cases, including a full
 tmpfs and `kill -9`.

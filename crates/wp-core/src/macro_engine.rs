@@ -5,7 +5,7 @@
 //! in the document area. Writing uncompiled `.wcm` files (no `0x0A`/`0x13`/`0x15` packets) allows
 //! live `xwp -macro` to auto-compile and execute them in place with zero proprietary bytecode.
 
-use crate::atomic_file::atomic_write;
+use crate::atomic_file::{atomic_write, backup_original};
 use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
     Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefToa, DefToc,
@@ -1313,6 +1313,18 @@ pub trait MacroHost {
     fn set_doc_path(&mut self, _path: Option<String>) {}
     /// Password of that file, reported just before `set_doc_path`.
     fn set_doc_password(&mut self, _password: Option<String>) {}
+    /// Password the file at `doc_path` is protected with.
+    fn doc_password(&self) -> Option<&str> {
+        None
+    }
+    /// Whether something else changed the file at `doc_path` since it was opened or saved.
+    fn doc_changed_on_disk(&self) -> bool {
+        false
+    }
+    /// A document was saved, but not everything went as asked.
+    fn on_save_warning(&mut self, msg: &str) {
+        self.log_message(msg);
+    }
 }
 
 /// Self-contained headless `MacroHost` wrapping a `&mut Document`.
@@ -1322,6 +1334,7 @@ pub struct HeadlessMacroHost<'a> {
     pub show_reveal_codes: bool,
     pub prefs: Preferences,
     pub doc_path: Option<String>,
+    pub doc_password: Option<String>,
     pub clipboard: String,
     pub messages: Vec<String>,
     pub beeps: usize,
@@ -1340,6 +1353,7 @@ impl<'a> HeadlessMacroHost<'a> {
             show_reveal_codes: false,
             prefs: Preferences::default(),
             doc_path: None,
+            doc_password: None,
             clipboard: String::new(),
             messages: Vec::new(),
             beeps: 0,
@@ -1409,6 +1423,12 @@ impl MacroHost for HeadlessMacroHost<'_> {
     }
     fn set_doc_path(&mut self, path: Option<String>) {
         self.doc_path = path;
+    }
+    fn set_doc_password(&mut self, password: Option<String>) {
+        self.doc_password = password;
+    }
+    fn doc_password(&self) -> Option<&str> {
+        self.doc_password.as_deref()
     }
 }
 
@@ -3818,6 +3838,7 @@ impl Interpreter {
             "filenew" => {
                 host.set_selection_anchor(None);
                 host.set_document(Document::new());
+                host.set_doc_password(None);
                 host.set_doc_path(None);
             }
             "fileopen" => {
@@ -3828,20 +3849,23 @@ impl Interpreter {
                     })?;
                 let pw = Self::arg(&args, &["password"], 1).map(MacroValue::as_string);
                 let bytes = read_macro_file("FileOpen", &p)?;
-                let (opened, _) =
+                let (opened, fmt) =
                     import_document(&bytes, None, Some(Path::new(&p)), pw.as_deref())
                         .map_err(|e| file_error("FileOpen", &p, e))?;
                 host.set_selection_anchor(None);
                 host.set_document(opened);
-                host.set_doc_password(pw);
+                host.set_doc_password(pw.filter(|_| fmt == DocumentFormat::WpdEncrypted));
                 host.set_doc_path(Some(p));
             }
             "filesave" => {
                 let target = Self::arg(&args, &["filename", "path"], 0)
                     .map(MacroValue::as_string)
                     .or_else(|| host.doc_path().map(str::to_string));
+                // Without a password argument the document keeps the one it has; an empty one
+                // asks for an unprotected file.
                 let pw = Self::arg(&args, &["password"], 1)
                     .map(MacroValue::as_string)
+                    .or_else(|| host.doc_password().map(str::to_string))
                     .filter(|s| !s.is_empty());
                 let p = target.ok_or_else(|| {
                     MacroError::RuntimeError("FileSave: the document has no file name".to_string())
@@ -3849,6 +3873,21 @@ impl Interpreter {
                 let fmt = macro_save_format(&p, host.doc_path(), pw.is_some())?;
                 let bytes = export_document(host.document(), fmt, pw.as_deref())
                     .map_err(|e| file_error("FileSave", &p, e))?;
+                if host.doc_path() == Some(p.as_str()) && host.doc_changed_on_disk() {
+                    return Err(file_error(
+                        "FileSave",
+                        &p,
+                        "the file was changed by something else since it was opened; \
+                         save under a new name",
+                    ));
+                }
+                if host.preferences().files.original_doc_backup {
+                    if let Err(e) = backup_original(Path::new(&p)) {
+                        host.on_save_warning(&format!(
+                            "{p} was saved, but no backup of the original could be made: {e}"
+                        ));
+                    }
+                }
                 atomic_write(&p, &bytes).map_err(|e| file_error("FileSave", &p, e))?;
                 host.set_doc_password(pw);
                 host.set_doc_path(Some(p));
@@ -3917,7 +3956,7 @@ fn read_macro_file(command: &str, path: &str) -> Result<Vec<u8>, MacroError> {
 
 /// Pick the format `FileSave` writes. Saving a document back over its own file keeps that
 /// file's format, and is refused when the format can only be read or would lose its password.
-/// Any other name selects the format by extension.
+/// Any other name selects the format by extension. A password is never dropped silently.
 fn macro_save_format(
     path: &str,
     doc_path: Option<&str>,
@@ -3952,6 +3991,13 @@ fn macro_save_format(
             "FileSave: {path} is password-protected; give its password or a new name"
         ))),
         DocumentFormat::Wpd68 if has_password => Ok(DocumentFormat::WpdEncrypted),
+        other if has_password && other != DocumentFormat::WpdEncrypted => {
+            Err(MacroError::RuntimeError(format!(
+                "FileSave: {path}: {} files cannot be password-protected; use a .wpd name, or \
+                 Password: \"\" to save without protection",
+                other.display_name()
+            )))
+        }
         other => Ok(other),
     }
 }
@@ -4617,10 +4663,43 @@ Sort (Type: \"line\"; Order: \"asc\"; KeyType: \"alpha\")
         assert_eq!(std::fs::read(&old).unwrap(), legacy);
         run(&format!("FileSave (Filename: \"{d}/new.wpd\")"), Some(format!("{d}/old.wp")))
             .unwrap();
+        // Original Document Backup is honoured, as it is for Save.
+        let new = dir.join("new.wpd");
+        let v1 = std::fs::read(&new).unwrap();
+        let mut doc = Document::new();
+        doc.insert_str("second version");
+        let mut host = HeadlessMacroHost::new(&mut doc);
+        host.prefs.files.original_doc_backup = true;
+        let save_new = format!("FileSave (Filename: \"{d}/new.wpd\")");
+        execute_macro(&save_new, &mut host, DEFAULT_MAX_MACRO_STEPS).unwrap();
+        assert_ne!(std::fs::read(&new).unwrap(), v1);
+        assert_eq!(std::fs::read(dir.join("new.wpdBK!")).unwrap(), v1);
+
         // A password is honoured, not dropped.
         run(&format!("FileSave (Filename: \"{d}/enc.wpd\"; Password: \"pw\")"), None).unwrap();
         let enc = std::fs::read(dir.join("enc.wpd")).unwrap();
         assert_eq!(detect_format(&enc, None), DocumentFormat::WpdEncrypted);
+        // Nor is the one a document was opened with, whatever the new name is.
+        let open = format!("FileOpen (Filename: \"{d}/enc.wpd\"; Password: \"pw\")\n");
+        let format_of = |name: &str| {
+            std::fs::read(dir.join(name))
+                .ok()
+                .map(|b| detect_format(&b, Some(Path::new(name))))
+        };
+        run(&format!("{open}FileSave (Filename: \"{d}/copy.wpd\")\nFileSave ()"), None).unwrap();
+        assert_eq!(format_of("copy.wpd"), Some(DocumentFormat::WpdEncrypted));
+        assert!(run(&format!("{open}FileSave (Filename: \"{d}/copy.rtf\")"), None).is_err());
+        assert_eq!(format_of("copy.rtf"), None);
+        // Dropping it takes an explicit empty password.
+        run(
+            &format!("{open}FileSave (Filename: \"{d}/clear.wpd\"; Password: \"\")"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(format_of("clear.wpd"), Some(DocumentFormat::Wpd68));
+        // It belongs to that document only.
+        run(&format!("{open}FileNew ()\nFileSave (Filename: \"{d}/other.wpd\")"), None).unwrap();
+        assert_eq!(format_of("other.wpd"), Some(DocumentFormat::Wpd68));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

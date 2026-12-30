@@ -2,7 +2,8 @@
 """Drive the real wp-gui in Xvfb through the ways a save can go wrong.
 
 Checks: Return at the unsaved-changes prompt saves; Escape keeps the document open; a full disk
-leaves the old file intact and the document open; Save on a WP 5.1 file asks for the format;
+leaves the old file intact and the document open; Save on a file that another window changed;
+preferences saved in their usual place are used at the next start; Save on a WP 5.1 file asks for the format;
 Original Document Backup; Timed Backup + `kill -9` + recovery; no recovery files after a clean
 exit. The full-disk check mounts a tiny tmpfs and is skipped when not root.
 """
@@ -327,6 +328,42 @@ class Suite:
         g.key("ctrl+q")
         assert g.exited() == 0
 
+    # ---- 5. The file was changed by another window; default preferences ----
+    def changed(self) -> None:
+        ini = self.home / ".wprc" / "wordexact.ini"
+        ini.parent.mkdir(exist_ok=True)
+        ini.write_text("[files]\noriginal_doc_backup = true\n")
+        d = self.doc("shared.wpd")
+        original = d.read_bytes()
+        a, b = self.start(d), self.start(d)
+        a.type("AAAA ")
+        a.key("ctrl+s")
+        assert (self.tmp / "shared.wpdBK!").read_bytes() == original, "preferences not loaded"
+        first = d.read_bytes()
+        b.type("BBBB ")
+        b.key("ctrl+s")
+        b.dialog("File Changed")
+        b.shot("file_changed")
+        b.key("Escape")
+        b.no_dialog()
+        assert d.read_bytes() == first and b.name(b.main).endswith("*")
+        b.key("ctrl+s")
+        b.dialog("File Changed")
+        b.key("Return")
+        b.dialog("Save Document")
+        b.key("Escape")
+        b.no_dialog()
+        assert d.read_bytes() == first
+        b.key("ctrl+s")
+        b.dialog("File Changed")
+        b.key("alt+o")
+        b.no_dialog()
+        assert "BBBB" in self.text(d)
+        b.type("CC ")
+        b.key("ctrl+s")
+        assert b.windows() == [b.main], "a file this window wrote itself is not a change"
+        ini.unlink()
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -346,7 +383,7 @@ def main() -> int:
     failed = 0
     try:
         time.sleep(1.0)
-        for name in ("prompt", "full_disk", "legacy", "recovery"):
+        for name in ("prompt", "full_disk", "legacy", "changed", "recovery"):
             if args.only and args.only != name:
                 continue
             try:

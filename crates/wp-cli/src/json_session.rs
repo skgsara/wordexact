@@ -886,6 +886,7 @@ struct SessionMacroHost<'a> {
     fixed_date: Option<&'a str>,
     prefs: &'a Preferences,
     doc_path: &'a mut Option<String>,
+    doc_password: &'a mut Option<String>,
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
 }
@@ -917,6 +918,12 @@ impl MacroHost for SessionMacroHost<'_> {
     }
     fn set_doc_path(&mut self, path: Option<String>) {
         *self.doc_path = path;
+    }
+    fn set_doc_password(&mut self, password: Option<String>) {
+        *self.doc_password = password;
+    }
+    fn doc_password(&self) -> Option<&str> {
+        self.doc_password.as_deref()
     }
     fn clipboard_get(&self) -> String {
         self.clipboard.clone()
@@ -959,6 +966,8 @@ pub struct JsonSession {
     pub clipboard: String,
     pub macro_messages: Vec<String>,
     pub doc_path: Option<String>,
+    /// Password of the file at `doc_path`, so that a macro's `FileSave` keeps it.
+    pub doc_password: Option<String>,
     pub quick_correct: wp_core::QuickCorrectEngine,
     pub thesaurus: wp_core::Thesaurus,
     pub fixed_date: Option<String>,
@@ -980,6 +989,7 @@ impl JsonSession {
             clipboard: String::new(),
             macro_messages: Vec::new(),
             doc_path: None,
+            doc_password: None,
             quick_correct,
             thesaurus: wp_core::Thesaurus::new(),
             fixed_date: None,
@@ -1603,6 +1613,7 @@ impl JsonSession {
             Command::NewDoc => {
                 self.doc = Document::new();
                 self.doc_path = None;
+                self.doc_password = None;
                 self.selection_anchor = None;
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -1612,6 +1623,7 @@ impl JsonSession {
                 let bytes = fs::read(&path)?;
                 self.doc = Document::from_wpd_bytes(&bytes)?;
                 self.doc_path = Some(path.to_string_lossy().into_owned());
+                self.doc_password = None;
                 self.selection_anchor = None;
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -1629,6 +1641,7 @@ impl JsonSession {
                 Self::ensure_parent_dir(&path)?;
                 wp_core::atomic_write(&path, &bytes)?;
                 self.doc_path = Some(path.to_string_lossy().into_owned());
+                self.doc_password = None;
                 let packet_count = self.doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
                 Ok(serde_json::json!({
                     "ok": true,
@@ -2645,6 +2658,7 @@ impl JsonSession {
                     fixed_date: self.fixed_date.as_deref(),
                     prefs: &self.preferences,
                     doc_path: &mut self.doc_path,
+                    doc_password: &mut self.doc_password,
                     clipboard: &mut self.clipboard,
                     messages: &mut self.macro_messages,
                 };
@@ -3841,6 +3855,8 @@ impl JsonSession {
                 self.doc = doc;
                 self.selection_anchor = None;
                 self.doc_path = Some(path.to_string_lossy().into_owned());
+                self.doc_password =
+                    password.filter(|_| detected == wp_core::DocumentFormat::WpdEncrypted);
                 Ok(serde_json::json!({
                     "ok": true,
                     "format": format!("{detected:?}").to_lowercase(),

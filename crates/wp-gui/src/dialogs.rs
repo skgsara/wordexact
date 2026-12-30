@@ -261,6 +261,39 @@ pub fn confirm_keep_password_dialog(doc_name: &str) -> Option<bool> {
     }
 }
 
+/// Question before a password-protected document is saved in a format that has no password.
+/// Return keeps it from being written.
+pub fn confirm_drop_password_dialog(doc_name: &str, format: wp_core::DocumentFormat) -> bool {
+    let msg = format!(
+        "{doc_name} is password-protected, but {} files cannot be.\n\
+         Save an unprotected copy that anyone can read?",
+        format.display_name()
+    );
+    button_dialog("Password Protection", &msg, ["&Cancel", "&Save"]) == Some(1)
+}
+
+/// What to do when the file of a document was changed by something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangedFileChoice {
+    SaveAs,
+    Overwrite,
+    Cancel,
+}
+
+/// Warn that saving would replace changes this document does not have. Return saves under
+/// another name.
+pub fn show_changed_file_dialog(doc_name: &str) -> ChangedFileChoice {
+    let msg = format!(
+        "The file {doc_name} was changed by another window or program since it was opened here. \
+         Overwriting it discards those changes."
+    );
+    match button_dialog("File Changed", &msg, ["&Save As...", "&Overwrite", "&Cancel"]) {
+        Some(0) => ChangedFileChoice::SaveAs,
+        Some(1) => ChangedFileChoice::Overwrite,
+        _ => ChangedFileChoice::Cancel,
+    }
+}
+
 /// Decision about one document found in the Timed Backup folder at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoverChoice {
@@ -295,6 +328,17 @@ pub fn show_recover_dialog(
         Some(1) => RecoverChoice::Delete,
         _ => RecoverChoice::Later,
     }
+}
+
+/// Tell that a timed backup cannot be reached now. True when it should not be offered again;
+/// Return keeps it.
+pub fn show_missing_backup_dialog(title: &str, data: &Path) -> bool {
+    let msg = format!(
+        "wordexact did not close properly. The timed backup of {title} cannot be found now:\n{}\n\
+         If it is on a drive that is not connected, connect it and start wordexact again.",
+        data.display()
+    );
+    button_dialog("Timed Backup", &msg, ["&Keep", "&Forget"]) == Some(1)
 }
 
 /// Second question before a recovery copy is deleted for good. Return keeps it.
@@ -1723,6 +1767,30 @@ pub fn show_macro_record_dialog(default_dir: &str) -> Option<PathBuf> {
     }
 }
 
+/// Ask what to do with a recording that could not be written; `None` throws it away.
+pub fn show_unsaved_recording_dialog(reason: &str) -> Option<PathBuf> {
+    let msg = format!("{reason}\nThe recorded macro has not been saved.");
+    loop {
+        match button_dialog("Record Macro", &msg, ["&Save As...", "&Discard"]) {
+            Some(1) => return None,
+            // Closing the question is not an answer: the recording exists only here.
+            None => {}
+            Some(_) => {
+                let mut dlg = FileDialog::new(FileDialogType::BrowseSaveFile);
+                dlg.set_title("Save Macro (.wcm)");
+                dlg.set_option(FileDialogOptions::SaveAsConfirm);
+                dlg.set_filter("WordPerfect Macros\t*.wcm\nAll Files\t*");
+                dlg.set_preset_file("recorded.wcm");
+                dlg.show();
+                let p = dlg.filename();
+                if !p.as_os_str().is_empty() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+}
+
 pub fn show_macro_play_dialog(default_dir: &str) -> Option<PathBuf> {
     let mut dlg = FileDialog::new(FileDialogType::BrowseFile);
     dlg.set_title("Play Macro");
@@ -1743,12 +1811,15 @@ pub fn show_macro_play_dialog(default_dir: &str) -> Option<PathBuf> {
 #[derive(Debug, Clone)]
 pub enum MacroEditorAction {
     Play(String),
-    SaveAndClose { path: PathBuf, source: String },
+    Saved { path: PathBuf, bytes: usize },
 }
 
+/// Edit a macro. `loaded` is the content of the file at `default_path` when `initial_source`
+/// came from it: only a file that still has this content is replaced without a question.
 pub fn show_macro_editor_dialog(
     initial_source: &str,
     default_path: Option<&Path>,
+    loaded: Option<Vec<u8>>,
 ) -> Option<MacroEditorAction> {
     let result: Rc<RefCell<Option<MacroEditorAction>>> = Rc::new(RefCell::new(None));
     let mut win = Window::default()
@@ -1808,11 +1879,23 @@ pub fn show_macro_editor_dialog(
             } else {
                 PathBuf::from(pi.value().trim())
             };
-            *res.borrow_mut() = Some(MacroEditorAction::SaveAndClose {
-                path: target,
-                source: src,
-            });
-            w.hide();
+            if target.is_file() && std::fs::read(&target).ok() != loaded {
+                let msg = format!("{} already exists. Replace it?", target.display());
+                if button_dialog("Macro Editor", &msg, ["&Cancel", "&Replace"]) != Some(1) {
+                    return;
+                }
+            }
+            // Close only once the text is safely in the file.
+            match crate::state::write_macro_file(&target, &src) {
+                Ok(bytes) => {
+                    *res.borrow_mut() = Some(MacroEditorAction::Saved {
+                        path: target,
+                        bytes,
+                    });
+                    w.hide();
+                }
+                Err(e) => show_error_dialog(&e),
+            }
         });
     }
     {

@@ -84,6 +84,33 @@ fn write_impl(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Copy the existing version of `target` aside before it is replaced ("Original Document
+/// Backup"). Returns the path of the copy, or `None` when there is no previous version.
+///
+/// As in live WP 8.1 the copy is `<name>BK!` in the document's own folder, whatever the Backup
+/// directory preference says, and each save replaces the previous copy.
+pub fn backup_original(target: &Path) -> io::Result<Option<PathBuf>> {
+    let perms = match fs::metadata(target) {
+        Ok(m) if m.is_file() => m.permissions(),
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(name) = target.file_name() else {
+        return Ok(None);
+    };
+    let mut copy_name = name.to_os_string();
+    copy_name.push("BK!");
+    let dest = target.with_file_name(copy_name);
+    let bytes = fs::read(target)?;
+    let is_new = !dest.exists();
+    atomic_write_private(&dest, &bytes)?;
+    if is_new {
+        let _ = fs::set_permissions(&dest, perms);
+    }
+    Ok(Some(dest))
+}
+
 /// Removes the temporary file unless the rename succeeded.
 struct TempPath(PathBuf);
 
@@ -309,5 +336,19 @@ mod tests {
         let e = atomic_write("/dev/full", b"x").unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::StorageFull);
         assert!(!fs::metadata("/dev/full").unwrap().is_file());
+    }
+
+    #[test]
+    fn original_backup_keeps_the_previous_version() {
+        let d = TestDir::new("orig");
+        let doc = d.0.join("letter.wpd");
+        assert_eq!(backup_original(&doc).unwrap(), None);
+        fs::write(&doc, b"v1").unwrap();
+        let bk = backup_original(&doc).unwrap().unwrap();
+        assert_eq!(bk, d.0.join("letter.wpdBK!"));
+        assert_eq!(fs::read(&bk).unwrap(), b"v1");
+        fs::write(&doc, b"v2").unwrap();
+        backup_original(&doc).unwrap();
+        assert_eq!(fs::read(&bk).unwrap(), b"v2");
     }
 }

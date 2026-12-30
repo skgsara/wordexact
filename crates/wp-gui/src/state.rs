@@ -86,6 +86,8 @@ pub struct DocumentSession {
     file_path: Option<PathBuf>,
     /// Format of the file at `file_path` (what "Save" would overwrite).
     disk_format: wp_core::DocumentFormat,
+    /// SHA-256 of the file at `file_path` as this document last read or wrote it.
+    disk_digest: Option<String>,
     /// Password of an encrypted file, so that saving it again keeps it encrypted.
     password: Option<String>,
     /// Name (and original location) of a document reopened from a Timed Backup.
@@ -115,6 +117,7 @@ impl DocumentSession {
             document,
             file_path: None,
             disk_format: wp_core::DocumentFormat::Wpd68,
+            disk_digest: None,
             password: None,
             recovered: None,
             backup_slot: None,
@@ -575,10 +578,16 @@ impl AppState {
     }
 
     /// Record which file (and format) the active document was loaded from.
-    pub fn set_opened_file(&mut self, path: PathBuf, format: wp_core::DocumentFormat) {
+    pub fn set_opened_file(
+        &mut self,
+        path: PathBuf,
+        format: wp_core::DocumentFormat,
+        digest: String,
+    ) {
         let s = self.active_mut();
         s.file_path = Some(path);
         s.disk_format = format;
+        s.disk_digest = Some(digest);
     }
 
     #[cfg(test)]
@@ -2855,6 +2864,7 @@ impl AppState {
         let s = self.active_mut();
         s.document = doc;
         s.file_path = Some(path.to_path_buf());
+        s.disk_digest = Some(sha256_hex(&bytes));
         s.dirty = false;
         s.selection_anchor = None;
         s.preferred_x_wpu = None;
@@ -2884,6 +2894,7 @@ impl AppState {
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         let s = self.active_mut();
         s.file_path = Some(path.to_path_buf());
+        s.disk_digest = Some(sha256_hex(&bytes));
         s.dirty = false;
         let name = path
             .file_name()
@@ -3015,6 +3026,7 @@ impl AppState {
             self.next_untitled_num += 1;
             session.file_path = Some(path.to_path_buf());
             session.disk_format = fmt;
+            session.disk_digest = Some(sha256_hex(&bytes));
             session.password = file_password;
             self.sessions.push(session);
             self.active_session = self.sessions.len() - 1;
@@ -3025,6 +3037,7 @@ impl AppState {
             s.document = doc;
             s.file_path = Some(path.to_path_buf());
             s.disk_format = fmt;
+            s.disk_digest = Some(sha256_hex(&bytes));
             s.password = file_password;
             s.recovered = None;
             s.dirty = false;
@@ -3057,6 +3070,17 @@ impl AppState {
             F::Wpd68 => SaveNeed::Nothing,
             F::WpdEncrypted if s.password.is_some() => SaveNeed::Nothing,
             other => SaveNeed::Format(other),
+        }
+    }
+
+    /// Whether the active document's file no longer holds what this document last read or
+    /// wrote, so that "Save" would discard somebody else's changes. A file that is gone does
+    /// not count: saving creates it again and nothing is lost.
+    pub fn file_changed_on_disk(&self) -> bool {
+        let s = self.active();
+        match (&s.file_path, &s.disk_digest) {
+            (Some(p), Some(d)) => differs_on_disk(p, d),
+            _ => false,
         }
     }
 
@@ -3265,7 +3289,7 @@ impl AppState {
             }
         }
         if self.preferences.files.original_doc_backup {
-            if let Err(e) = backup::backup_original(path) {
+            if let Err(e) = wp_core::backup_original(path) {
                 self.save_warning = Some(format!(
                     "The document was saved, but no backup of the original could be made: {e}"
                 ));
@@ -3277,6 +3301,7 @@ impl AppState {
         let s = self.active_mut();
         s.file_path = Some(path.to_path_buf());
         s.disk_format = fmt;
+        s.disk_digest = Some(sha256_hex(&bytes));
         s.password = if fmt == wp_core::DocumentFormat::WpdEncrypted {
             encrypt_password.map(str::to_string)
         } else {
@@ -3596,6 +3621,18 @@ impl AppState {
         Ok(())
     }
 
+    /// Load the preferences of the last session from their usual place, if there are any.
+    /// Returns a warning when they are there but cannot be used.
+    pub fn load_default_preferences(&mut self, path: &Path) -> Option<String> {
+        let status = self.status_message.take();
+        let problem = match fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => self.load_preferences_file(path).err(),
+        };
+        self.status_message = status;
+        problem.map(|e| format!("{e}\nThe default preferences are used (backups included)."))
+    }
+
     #[cfg(test)]
     pub fn save_preferences_file(&mut self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
@@ -3649,27 +3686,30 @@ impl AppState {
         }
     }
 
-    pub fn stop_macro_recording(&mut self) -> Result<String, String> {
-        let src = self.macro_recorder.stop();
+    /// Stop recording and write the macro to the file chosen at the start. If that fails the
+    /// recorded source comes back with the reason, to be saved with [`Self::save_macro_source`].
+    pub fn stop_macro_recording(&mut self) -> Result<String, UnsavedMacro> {
+        let source = self.macro_recorder.stop();
         if let Some(path) = self.last_macro_path.clone() {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
-                }
+            if let Err(message) = self.save_macro_source(&path, &source) {
+                return Err(UnsavedMacro { source, message });
             }
-            let bytes = encode_wcm_bytes(&src);
-            wp_core::atomic_write(&path, &bytes)
-                .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("macro.wcm");
-            self.set_status_message(format!("Saved macro {name} ({} bytes)", bytes.len()));
         } else {
             self.set_status_message("Macro recording stopped");
         }
-        Ok(src)
+        Ok(source)
+    }
+
+    /// Write macro source to `path`, which becomes the current macro file.
+    pub fn save_macro_source(&mut self, path: &Path, source: &str) -> Result<(), String> {
+        let size = write_macro_file(path, source)?;
+        self.last_macro_path = Some(path.to_path_buf());
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("macro.wcm");
+        self.set_status_message(format!("Saved macro {name} ({size} bytes)"));
+        Ok(())
     }
 
     pub fn play_macro_source(&mut self, source: &str) -> Result<MacroRunResult, String> {
@@ -3690,6 +3730,11 @@ impl AppState {
             .as_deref()
             .map(|p| p.to_string_lossy().into_owned());
         let password = self.active().password.clone();
+        let disk = {
+            let s = self.active();
+            s.disk_digest.clone().map(|d| (s.disk_format, d))
+        };
+        let mut save_warning = None;
         let mut reveal_flag = self.active().show_reveal_codes;
         let prefs = &self.preferences;
         let thesaurus = &self.thesaurus;
@@ -3713,18 +3758,21 @@ impl AppState {
                 file: MacroFileState {
                     path: doc_path_str,
                     password,
+                    disk,
                     clean_rev,
                     file_changed: false,
                 },
                 displaced: Vec::new(),
                 clipboard: &mut clip_text,
                 messages: &mut messages,
+                save_warning: &mut save_warning,
             };
             let res = execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS);
             (res, host.file, host.displaced)
         };
         self.config.show_spell_as_you_go = spell_ayg;
         s.show_reveal_codes = reveal_flag;
+        self.save_warning = save_warning;
         self.adopt_macro_documents(sel_before, last, displaced);
         if was_recording && !was_paused {
             self.macro_recorder.resume();
@@ -3822,7 +3870,10 @@ impl AppState {
             .map_err(|e| format!("Failed to read macro {}: {e}", path.display()))?;
         let source = decode_wcm_source(&bytes)
             .map_err(|e| format!("Failed to decode macro {}: {e}", path.display()))?;
-        self.last_macro_path = Some(path.to_path_buf());
+        // While recording this names the file the recording goes to.
+        if !self.macro_recorder.is_recording() {
+            self.last_macro_path = Some(path.to_path_buf());
+        }
         self.play_macro_source(&source)
     }
 
@@ -4343,10 +4394,40 @@ pub(crate) fn parse_hf_tokens(text: &str) -> Vec<Token> {
     out
 }
 
+/// A recorded macro that could not be written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsavedMacro {
+    pub source: String,
+    pub message: String,
+}
+
+/// Write macro source as a `.wcm` file, creating its folder. Returns the size of the file.
+pub fn write_macro_file(path: &Path, source: &str) -> Result<usize, String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+    }
+    let bytes = encode_wcm_bytes(source);
+    wp_core::atomic_write(path, &bytes)
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    Ok(bytes.len())
+}
+
+/// Whether the regular file at `path` has other contents than those with SHA-256 `digest`.
+/// One that cannot be read counts as different.
+fn differs_on_disk(path: &Path, digest: &str) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file())
+        && fs::read(path).map_or(true, |bytes| sha256_hex(&bytes) != digest)
+}
+
 /// File a macro's current document belongs to, and the revision that file holds.
 struct MacroFileState {
     path: Option<String>,
     password: Option<String>,
+    /// Format and SHA-256 of that file when the document was last read from it or written to it.
+    disk: Option<(wp_core::DocumentFormat, String)>,
     clean_rev: Option<(u64, u64)>,
     /// The macro opened, saved or created the document.
     file_changed: bool,
@@ -4365,12 +4446,12 @@ impl MacroFileState {
         s.recovered = None;
         s.password = self.password;
         s.file_path = self.path.map(PathBuf::from);
-        s.disk_format = match &s.file_path {
-            Some(p) => fs::read(p).map_or(wp_core::DocumentFormat::Wpd68, |bytes| {
-                wp_core::detect_format(&bytes, Some(p))
-            }),
-            None => wp_core::DocumentFormat::Wpd68,
+        let (format, digest) = match self.disk {
+            Some((f, d)) => (f, Some(d)),
+            None => (wp_core::DocumentFormat::Wpd68, None),
         };
+        s.disk_format = format;
+        s.disk_digest = digest;
     }
 }
 
@@ -4388,6 +4469,7 @@ struct GuiMacroHost<'a> {
     displaced: Vec<(Document, MacroFileState)>,
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
+    save_warning: &'a mut Option<String>,
 }
 
 impl MacroHost for GuiMacroHost<'_> {
@@ -4416,6 +4498,12 @@ impl MacroHost for GuiMacroHost<'_> {
         self.file.path.as_deref()
     }
     fn set_doc_path(&mut self, path: Option<String>) {
+        self.file.disk = path
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_file())
+            .and_then(|p| Some((p, fs::read(p).ok()?)))
+            .map(|(p, bytes)| (wp_core::detect_format(&bytes, Some(p)), sha256_hex(&bytes)));
         self.file.path = path;
         self.file.file_changed = true;
         self.file.clean_rev = Some((self.doc.doc_id(), self.doc.revision()));
@@ -4423,11 +4511,24 @@ impl MacroHost for GuiMacroHost<'_> {
     fn set_doc_password(&mut self, password: Option<String>) {
         self.file.password = password;
     }
+    fn doc_password(&self) -> Option<&str> {
+        self.file.password.as_deref()
+    }
+    fn doc_changed_on_disk(&self) -> bool {
+        match (&self.file.path, &self.file.disk) {
+            (Some(p), Some((_, digest))) => differs_on_disk(Path::new(p), digest),
+            _ => false,
+        }
+    }
+    fn on_save_warning(&mut self, msg: &str) {
+        *self.save_warning = Some(msg.to_string());
+    }
     fn set_document(&mut self, doc: Document) {
         let old = std::mem::replace(&mut *self.doc, doc);
         let untitled = MacroFileState {
             path: None,
             password: None,
+            disk: None,
             clean_rev: None,
             file_changed: true,
         };
@@ -5260,6 +5361,105 @@ mod tests {
         fs::create_dir_all(d.path("dir.rtf")).unwrap();
         assert!(state.save_document_file(&d.path("dir.rtf"), None, None).is_err());
         assert!(state.is_dirty(), "a failed save keeps the modified flag");
+    }
+
+    #[test]
+    fn a_file_changed_by_something_else_is_noticed() {
+        let d = TestDir::new("changed");
+        let (a, b) = (d.path("a.wpd"), d.path("b.wpd"));
+        let mut state = test_state("one", false);
+        assert!(!state.file_changed_on_disk(), "no file yet");
+        state.save_document_file(&a, None, None).unwrap();
+        let mut other = test_state("", false);
+        other.open_document_file(&a, false, None).unwrap();
+        state.insert_text(" mine");
+        assert!(!state.file_changed_on_disk());
+        state.save_in_place(None).unwrap();
+        assert!(!state.file_changed_on_disk(), "our own save is not somebody else's");
+        assert!(other.file_changed_on_disk());
+        // A macro has nobody to ask, so it must not save either.
+        let mine = fs::read(&a).unwrap();
+        let err = other.play_macro_source("Type (\"theirs\")\nFileSave ()\n").unwrap_err();
+        assert!(err.contains("changed"), "{err}");
+        assert_eq!(fs::read(&a).unwrap(), mine);
+        assert!(other.is_dirty());
+        other.save_in_place(None).unwrap();
+        assert!(!other.file_changed_on_disk());
+
+        // Another tab that is saved under this name.
+        state.save_in_place(None).unwrap();
+        state.new_document_tab();
+        state.insert_text("tab two");
+        state.save_document_file(&b, None, None).unwrap();
+        state.save_document_file(&a, None, None).unwrap();
+        assert!(!state.file_changed_on_disk());
+        state.switch_document(0);
+        assert!(state.file_changed_on_disk());
+        // A macro's own save counts as ours; a deleted file has nothing to lose.
+        state.save_in_place(None).unwrap();
+        state.play_macro_source("Type (\"x\")\nFileSave ()\nType (\"y\")\nFileSave ()\n").unwrap();
+        assert!(!state.file_changed_on_disk());
+        fs::remove_file(&a).unwrap();
+        assert!(!state.file_changed_on_disk());
+    }
+
+    #[test]
+    fn macro_file_save_keeps_backup_and_password() {
+        use wp_core::DocumentFormat as F;
+        let d = TestDir::new("macrosave");
+        let (p, copy) = (d.path("secret.wpd"), d.path("copy.wpd"));
+        let mut state = test_state("Secret words", false);
+        state.save_document_file(&p, Some(F::WpdEncrypted), Some("pw")).unwrap();
+        let v1 = fs::read(&p).unwrap();
+        state.preferences.files.original_doc_backup = true;
+        state.play_macro_source("Type (\"x\")\nFileSave ()\n").unwrap();
+        assert_eq!(fs::read(d.path("secret.wpdBK!")).unwrap(), v1);
+        assert_eq!(state.take_save_warning(), None);
+        let name = copy.display().to_string().replace('\\', "/");
+        state
+            .play_macro_source(&format!("FileSave (Filename: \"{name}\")\n"))
+            .unwrap();
+        assert_eq!(wp_core::detect_format(&fs::read(&copy).unwrap(), None), F::WpdEncrypted);
+        assert_eq!(state.file_password().as_deref(), Some("pw"));
+        assert_eq!(state.save_need(), SaveNeed::Nothing);
+    }
+
+    #[test]
+    fn a_recording_survives_a_failed_write() {
+        let d = TestDir::new("recording");
+        fs::write(d.path("file"), b"in the way").unwrap();
+        let mut state = test_state("", false);
+        state.start_macro_recording(Some(d.path("file").join("rec.wcm")));
+        state.insert_text("RECORDED");
+        let lost = state.stop_macro_recording().unwrap_err();
+        assert!(lost.source.contains("RECORDED"));
+        assert!(!lost.message.is_empty());
+        let good = d.path("rec.wcm");
+        state.save_macro_source(&good, &lost.source).unwrap();
+        assert_eq!(decode_wcm_source(&fs::read(&good).unwrap()).unwrap(), lost.source);
+
+        // Playing a macro while recording must not make it the target of the recording.
+        let played = fs::read(&good).unwrap();
+        let target = d.path("second.wcm");
+        state.start_macro_recording(Some(target.clone()));
+        state.play_macro_file(&good).unwrap();
+        state.insert_text("MORE");
+        state.stop_macro_recording().unwrap();
+        assert_eq!(fs::read(&good).unwrap(), played);
+        assert!(target.is_file());
+    }
+
+    #[test]
+    fn default_preferences_are_loaded_or_reported() {
+        let d = TestDir::new("prefs");
+        let ini = d.path("wordexact.ini");
+        let mut state = test_state("", false);
+        assert_eq!(state.load_default_preferences(&ini), None);
+        fs::write(&ini, "[files]\noriginal_doc_backup = true\n").unwrap();
+        assert_eq!(state.load_default_preferences(&ini), None);
+        assert!(state.preferences().files.original_doc_backup);
+        fs::write(&ini, "[files]\noriginal_doc_backup = perhaps\n").unwrap();
+        assert!(state.load_default_preferences(&ini).is_some());
     }
 
     #[test]
