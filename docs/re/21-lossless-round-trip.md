@@ -119,3 +119,26 @@ Other known differences:
    `complete_codes()`, and compare with a live WP file.
 7. Append packets; do not insert or reorder them. Prefix IDs are positions.
 8. Add a byte test to `lossless_round_trip.rs` and run `scripts/test_lossless_roundtrip.py`.
+
+## Blocks that hold part of a style or table
+
+Seen in live WP 8.1 (Reveal Codes and the re-saved bytes) and implemented in
+`crates/wp-core/src/document/block_edit.rs`:
+
+| Keys | WP 8.1 |
+|---|---|
+| delete from before a heading into it | the text goes; the style's start codes stay where the block began |
+| delete from inside a heading into the next paragraph | the paragraphs join, and the end codes `DD 08`..`DD 09` move behind the joined text |
+| copy from inside a heading, paste | attributes only (`F2 01`, `F2 0C`), no `DD` codes |
+| delete from before a table into a cell, or from a cell to behind the table | only text goes; every table code stays |
+| copy the same blocks, paste | plain text: Cell becomes a left tab, Row a hard return, the table's start a hard return if text precedes it, Tbl Off nothing |
+| Backspace at the start of a cell or behind a table | the cursor steps over the code, nothing is deleted (Tbl Def and the first Row are one step) |
+| Delete at the end of a cell | nothing |
+
+When a paragraph's Hard Return was wrapped by joining, WP stores it between `DD 08` and `DD 09`.
+
+Not implemented: a block inside one table opens a Selection/Row/Column dialog when copied (its default
+pastes the cells as a table) and a Columns/Rows/Cell Contents dialog when deleted; here it is copied as
+text and only its text is deleted. Delete in front of Tbl Def opens a Delete Table dialog; here it does
+nothing. Joining from the middle of one heading to the middle of another keeps the first heading's style;
+that case was only checked to open, edit and save cleanly in WP.
