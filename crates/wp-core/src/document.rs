@@ -737,6 +737,20 @@ impl Document {
             .last()
     }
 
+    /// Extend the clamped range `[lo, hi)` so that it covers units (see `delete_expansion_at`)
+    /// completely: in WP 8.1 each of them is one code that a block cannot split.
+    fn cover_whole_units(&self, lo: usize, hi: usize) -> (usize, usize) {
+        if lo == hi {
+            return (lo, hi);
+        }
+        let start = self.expansion_containing(lo).map_or(lo, |unit| unit.start);
+        let end = match self.expansion_containing(hi) {
+            Some(unit) if unit.start < hi => unit.end,
+            _ => hi,
+        };
+        (start, end)
+    }
+
     /// Move the cursor out of the inside of a unit: WP 8.1 regenerates the contents and would
     /// drop whatever is typed there.
     fn leave_expansion(&mut self) {
@@ -1024,16 +1038,38 @@ impl Document {
         self.cursor += count;
     }
 
+    /// Insert `tokens` copied from a document whose prefix was `source`, as `insert_tokens` does.
+    ///
+    /// Notes, styles, counters and other codes refer to prefix packets by number. Packets that
+    /// this document does not hold under the same number are copied into it, so that no code ends
+    /// up pointing at an unrelated packet.
+    pub fn insert_tokens_from(&mut self, source: Option<&WpdPrefix>, tokens: &[Token]) {
+        let mut tokens = tokens.to_vec();
+        if let Some(source) = source {
+            let has_refs = |t: &Token| {
+                matches!(t, Token::RawVariable(v) if v.prefix_ids().iter().any(|&p| p != 0))
+            };
+            let held = |p: &WpdPrefix| p.holds_packets_of(source, &tokens);
+            if tokens.iter().any(has_refs) && !self.wpd_prefix.as_ref().is_some_and(held) {
+                self.snapshot_prefix_replace_if_capturing();
+                self.ensure_wpd_prefix_mut().adopt_packets(source, &mut tokens);
+            }
+        }
+        self.insert_tokens(&tokens);
+    }
+
     /// Delete tokens within `[start, end)` while keeping paired attributes balanced across boundaries.
     ///
     /// - Paired `AttrOn`/`AttrOff` tokens with both ends inside `[lo, hi)` are removed together.
     /// - An unmatched `AttrOff` inside `[lo, hi)` matching an open `AttrOn` before `lo` is kept.
     /// - An unmatched `AttrOn` inside `[lo, hi)` matching a closing `AttrOff` at or after `hi` is kept.
+    /// - A number, counter display or note that is partly inside `[lo, hi)` is removed as a whole.
     pub fn delete_range(&mut self, start: usize, end: usize) -> Vec<Token> {
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
+        let (lo, hi) = self.cover_whole_units(lo, hi);
         if lo == hi {
             self.cursor = lo;
             return Vec::new();
@@ -1142,12 +1178,14 @@ impl Document {
         out
     }
 
-    /// Return a self-contained copy of `[start, end)` with balanced paired attributes.
+    /// Return a self-contained copy of `[start, end)` with balanced paired attributes. It covers
+    /// the same tokens that `delete_range` removes.
     pub fn tokens_range(&self, start: usize, end: usize) -> Vec<Token> {
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
+        let (lo, hi) = self.cover_whole_units(lo, hi);
         if lo == hi {
             return Vec::new();
         }
@@ -1274,6 +1312,14 @@ impl Document {
         }
         self.note_prefix_mutated();
         self.wpd_prefix.as_mut().expect("just initialized")
+    }
+
+    /// Like `ensure_wpd_prefix_mut`, but return how many tokens were inserted at the start of the
+    /// document. Token positions taken before the call must be moved by that amount.
+    pub fn ensure_initial_codes(&mut self) -> usize {
+        let before = self.tokens.len();
+        self.ensure_wpd_prefix_mut();
+        self.tokens.len() - before
     }
 
     /// Decode and return the token stream inside a referenced type-`0x08` Subdocument packet.
@@ -1804,8 +1850,187 @@ impl Document {
         pid
     }
 
-    /// Wrap `[start, end)` with a Character, Paragraph, or Open style matching live WP 8.1's
-    /// inline expanded formatting layout (`0xDD 0x00..0x0B`).
+    /// End (exclusive) of the codes that start a paragraph style at `start`, or of those that end
+    /// one. Unlike `expansion_end` this allows paragraph ends inside: WP 8.1 puts the paragraph's
+    /// own Hard Return between `0xDD 0x08` and `0xDD 0x09`.
+    fn para_style_codes_end(&self, start: usize) -> Option<usize> {
+        let marker = |i: usize| match self.tokens.get(i) {
+            Some(Token::RawVariable(v)) => v.style_marker().map(|m| m.0),
+            _ => None,
+        };
+        let after = |from: usize, kind: StyleMarkerKind| {
+            let end = (from..self.tokens.len()).find(|&i| marker(i) == Some(kind))?;
+            Some(end + 1)
+        };
+        match marker(start)? {
+            StyleMarkerKind::ParaBeginOn1 => {
+                let end = after(start, StyleMarkerKind::ParaBeginOff1)?;
+                match marker(end) {
+                    Some(StyleMarkerKind::ParaBeginOn2) => after(end, StyleMarkerKind::ParaBeginOff2),
+                    _ => Some(end),
+                }
+            }
+            StyleMarkerKind::ParaEndOn => after(start, StyleMarkerKind::ParaEndOff),
+            _ => None,
+        }
+    }
+
+    /// End (exclusive) of the deleted text that WP 8.1 keeps for its own undo from token `start`,
+    /// between `0xF1 0x00` and `0xF1 0x01`. It is not part of the document.
+    fn undo_text_end(&self, start: usize) -> Option<usize> {
+        let mark = |i: usize| match self.tokens.get(i) {
+            Some(Token::RawFixed { code: 0xF1, payload }) => payload.first().copied(),
+            _ => None,
+        };
+        if mark(start) != Some(0) {
+            return None;
+        }
+        let mut depth = 0usize;
+        for i in start..self.tokens.len() {
+            match mark(i) {
+                Some(0) => depth += 1,
+                Some(1) => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        None
+    }
+
+    /// Paragraphs touched by `[lo, hi)`: the range of each up to its end code, extended over
+    /// style end codes that reach beyond it. When there are several, only those with visible
+    /// text are returned.
+    fn paragraphs_in(&self, lo: usize, hi: usize) -> Vec<std::ops::Range<usize>> {
+        let len = self.tokens.len();
+        let mut out = Vec::new();
+        let mut start = self.min_cursor();
+        let mut i = start;
+        loop {
+            if let Some(after) = self.undo_text_end(i) {
+                i = after;
+                continue;
+            }
+            let codes = self.para_style_codes_end(i);
+            let ends = |i: usize| self.tokens.get(i).is_none_or(Token::is_paragraph_end);
+            let is_end = matches!(self.tokens.get(i), Some(Token::RawVariable(v))
+                if v.subgroup == 0x08);
+            let (end, next) = match codes {
+                Some(after) if is_end && (i..after).any(ends) => (after, after),
+                Some(after) => {
+                    i = after;
+                    continue;
+                }
+                None if ends(i) => (i, i + 1),
+                None => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if next > lo || next > len {
+                out.push(start..end);
+            }
+            if next >= hi || next > len {
+                break;
+            }
+            start = next;
+            i = next;
+        }
+        let has_text = |p: &std::ops::Range<usize>| {
+            self.tokens
+                .iter_range(p.clone())
+                .any(|t| t.to_plain_text().is_some_and(|c| c != '\n'))
+        };
+        if out.iter().any(has_text) {
+            out.retain(has_text);
+        } else {
+            out.truncate(1);
+        }
+        out
+    }
+
+    /// Put `open` .. `close` around one paragraph, replacing any paragraph style it already has.
+    /// Page, column, line and number setting codes before its text stay in front, where WP 8.1 has
+    /// them: it drops the document's last character if an outline definition is inside.
+    fn set_paragraph_style(
+        &mut self,
+        para: std::ops::Range<usize>,
+        open: &[Token],
+        close: &[Token],
+    ) {
+        let is_setting = |t: &Token| match t {
+            Token::MarginLeft(_) | Token::MarginRight(_) => true,
+            Token::MarginTop(_) | Token::MarginBottom(_) => true,
+            Token::RawVariable(v) => matches!(v.group, 0xD1 | 0xD2 | 0xD3 | 0xD6 | 0xD8),
+            _ => false,
+        };
+        // The style starts after the last setting code that precedes all text.
+        let mut style_start = para.start;
+        let mut i = para.start;
+        while i < para.end {
+            match (&self.tokens[i], self.undo_text_end(i).or(self.para_style_codes_end(i))) {
+                (_, Some(after)) => i = after,
+                (Token::RawVariable(v), None) if v.expansion_pair().is_some() => break,
+                (t, None) if t.to_plain_text().is_some() => break,
+                (t, None) => {
+                    i += 1;
+                    if is_setting(t) {
+                        style_start = i;
+                    }
+                }
+            }
+        }
+        let mut new = Vec::new();
+        let mut opened = false;
+        let mut cursor = 0;
+        let mut end_codes = Vec::new();
+        let mut i = para.start;
+        while i < para.end {
+            let undo_text = self.undo_text_end(i);
+            let old_style = self.para_style_codes_end(i);
+            let next = undo_text.or(old_style).unwrap_or(i + 1).min(para.end);
+            if !opened && i >= style_start {
+                new.extend_from_slice(open);
+                opened = true;
+                if self.cursor >= i {
+                    cursor = new.len();
+                }
+            }
+            match old_style {
+                None => new.extend(self.tokens.iter_range(i..next).cloned()),
+                Some(_) if next == para.end => {
+                    end_codes = (i..next)
+                        .map(|k| self.tokens[k].clone())
+                        .filter(Token::is_paragraph_end)
+                        .collect();
+                }
+                Some(_) => {}
+            }
+            if self.cursor >= next {
+                cursor = new.len();
+            }
+            i = next;
+        }
+        if !opened {
+            new.extend_from_slice(open);
+            cursor = new.len();
+        }
+        new.extend_from_slice(close);
+        new.append(&mut end_codes);
+        if self.cursor >= para.end {
+            self.cursor = self.cursor - para.len() + new.len();
+        } else if self.cursor >= para.start {
+            self.cursor = para.start + cursor;
+        }
+        self.splice_tokens_raw(para.start, para.end, new);
+    }
+
+    /// Apply a Character, Paragraph, or Open style to `[start, end)` using live WP 8.1's inline
+    /// expanded formatting layout (`0xDD 0x00..0x0B`).
+    ///
+    /// A Paragraph style is applied to every paragraph touched by the range, each with its own
+    /// codes: WP 8.1 hangs on or drops text from one such style around several paragraphs.
     pub fn apply_style_to_range(&mut self, pid: u16, start: usize, end: usize) -> bool {
         let Some(def) = self
             .wpd_prefix
@@ -1870,6 +2095,13 @@ impl Document {
                 ));
             }
             StyleKind::Open => unreachable!(),
+        }
+
+        if def.kind == StyleKind::Paragraph {
+            for para in self.paragraphs_in(lo, hi).into_iter().rev() {
+                self.set_paragraph_style(para, &open_seq, &close_seq);
+            }
+            return true;
         }
 
         let open_len = open_seq.len();
@@ -2170,7 +2402,8 @@ impl Document {
 
     // ---- Find, Replace & Case Conversion (Phase 5 M4) ----
 
-    /// Search visible document text across formatting tokens starting from `start_pos`.
+    /// Search visible document text across formatting tokens starting from `start_pos`. Numbers
+    /// and bullets that WP 8.1 generates are not text and never match.
     /// Returns exact `(start_tok, end_tok)` token bounds covering the match.
     pub fn find_text(
         &self,
@@ -2184,10 +2417,20 @@ impl Document {
         let min = self.min_cursor();
         let len = self.tokens.len();
         let mut visible: Vec<(usize, char)> = Vec::new();
-        for idx in min..len {
+        let mut idx = min;
+        while idx < len {
+            if let Some(end) = self.expansion_end(idx) {
+                // A shown number separates the text before it from the text after it.
+                if self.tokens.iter_range(idx..end).any(|t| t.to_plain_text().is_some()) {
+                    visible.push((idx, '\0'));
+                }
+                idx = end;
+                continue;
+            }
             if let Some(ch) = self.tokens[idx].to_plain_text() {
                 visible.push((idx, ch));
             }
+            idx += 1;
         }
         if visible.is_empty() {
             return None;
@@ -2627,10 +2870,11 @@ impl Document {
 
     /// Wrap `[start, end)` in paired Selected Bookmark start/end tokens (`0x88`/`0xC8`).
     pub fn insert_selected_bookmark(&mut self, name: &str, start: usize, end: usize) -> (u16, u16) {
+        let shift = self.ensure_initial_codes();
         let min = self.min_cursor();
         let len = self.tokens.len();
-        let lo = start.min(end).clamp(min, len);
-        let hi = start.max(end).clamp(min, len);
+        let lo = start.min(end).saturating_add(shift).clamp(min, len);
+        let hi = start.max(end).saturating_add(shift).clamp(min, len);
         let prefix = self.ensure_wpd_prefix_mut();
         let start_pid = prefix.add_bookmark_packet(&crate::wpd::BookmarkPacketData {
             name: name.to_string(),

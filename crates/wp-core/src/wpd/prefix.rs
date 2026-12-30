@@ -8,6 +8,7 @@ use super::WpdError;
 use crate::codes::{NoteKind, RawVariableFunction, Token};
 pub use crate::outline::OutlineStylePacket;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// OLE Compound Document magic bytes (`D0 CF 11 E0`).
 pub const OLE_COMPOUND_MAGIC: [u8; 4] = [0xD0, 0xCF, 0x11, 0xE0];
@@ -93,6 +94,14 @@ pub fn compute_style_hash(name: &str) -> u16 {
     } else {
         out
     }
+}
+
+/// All prefix IDs that `tokens` refer to.
+fn token_prefix_ids(tokens: &[Token]) -> impl Iterator<Item = u16> + '_ {
+    tokens.iter().flat_map(|t| match t {
+        Token::RawVariable(v) => v.prefix_ids(),
+        _ => Vec::new(),
+    })
 }
 
 /// Name of the paragraph style that carries bullets of 1-based `level`.
@@ -269,6 +278,40 @@ impl PrefixPacket {
             ids.push(u16::from_le_bytes([self.data[off], self.data[off + 1]]));
         }
         Some(ids)
+    }
+
+    /// Byte ranges of the token streams inside this packet (notes, headers, style contents).
+    fn stream_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        if let Some(stream) = self.subdocument_stream_bytes() {
+            let start = u32::from_le_bytes([self.data[2], self.data[3], self.data[4], self.data[5]]);
+            return vec![start as usize..start as usize + stream.len()];
+        }
+        if self.parse_style_data().is_none() {
+            return Vec::new();
+        }
+        let field = |o: usize| {
+            u32::from_le_bytes([self.data[o], self.data[o + 1], self.data[o + 2], self.data[o + 3]])
+                as usize
+        };
+        let mut start = field(6);
+        [10, 14, 18, 22]
+            .map(|o| {
+                let range = start..start + field(o);
+                start = range.end;
+                range
+            })
+            .to_vec()
+    }
+
+    /// Prefix IDs this packet refers to, in its child list or from codes in its token streams.
+    fn referenced_ids(&self) -> Vec<u16> {
+        let mut ids = self.child_ids().unwrap_or_default();
+        for range in self.stream_ranges() {
+            if let Ok(tokens) = super::stream::decode_document_area(&self.data[range]) {
+                ids.extend(token_prefix_ids(&tokens));
+            }
+        }
+        ids
     }
 
     /// Human-readable name for common packet types.
@@ -1626,131 +1669,172 @@ impl WpdPrefix {
             .and_then(PrefixPacket::parse_outline_style)
     }
 
-    /// Copy all packets referenced by `child_tokens` from `child` into `self` (recursively
-    /// handling child PID lists inside `0x1B` comment wrappers and `0x08` subdocuments),
-    /// remapping every PID inside `child_tokens` and returning the `old_pid -> new_pid` map.
+    /// Copy all packets referenced by `child_tokens` from `child` into `self`, with the packets
+    /// those refer to, remapping every PID inside `child_tokens` and the copies, and return the
+    /// `old_pid -> new_pid` map. A reference to a packet that `child` does not have becomes 0.
     pub fn clone_and_remap_from(
         &mut self,
         child: &WpdPrefix,
         child_tokens: &mut [Token],
-    ) -> std::collections::BTreeMap<u16, u16> {
-        let mut pid_map = std::collections::BTreeMap::<u16, u16>::new();
+    ) -> BTreeMap<u16, u16> {
+        self.copy_packets(child, child_tokens, BTreeMap::new())
+    }
 
-        fn ensure_copied(
-            dst: &mut WpdPrefix,
-            src: &WpdPrefix,
-            old_pid: u16,
-            map: &mut std::collections::BTreeMap<u16, u16>,
-            depth: usize,
-        ) -> Option<u16> {
-            if old_pid == 0 || depth > 8 {
-                return None;
-            }
-            if let Some(&mapped) = map.get(&old_pid) {
-                return Some(mapped);
-            }
-            let pkt = src.packet_by_id(old_pid)?.clone();
-            if pkt.packet_type == 0 || pkt.data.is_empty() {
-                return None;
-            }
-            // Deduplicate compatible Desired Font / Border Style packets by name/type.
-            if pkt.packet_type == PACKET_DESIRED_FONT {
-                if let Some(name) = pkt.desired_font_name() {
-                    if let Some(existing) = dst.packets.iter().find(|p| {
-                        p.packet_type == PACKET_DESIRED_FONT
-                            && p.desired_font_name()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
-                    }) {
-                        map.insert(old_pid, existing.id);
-                        return Some(existing.id);
-                    }
-                }
-            }
-            if pkt.packet_type == PACKET_BORDER_STYLE {
-                if let Some(existing) = dst
-                    .packets
-                    .iter()
-                    .find(|p| p.packet_type == PACKET_BORDER_STYLE && p.data == pkt.data)
-                {
-                    map.insert(old_pid, existing.id);
-                    return Some(existing.id);
-                }
-            }
-            if pkt.packet_type == PACKET_GRAPHICS_BOX_STYLE {
-                if let Some(children) = pkt.child_ids() {
-                    let mut new_data = pkt.data.clone();
-                    for (i, &cid) in children.iter().enumerate() {
-                        if cid != 0 {
-                            if let Some(nc) = ensure_copied(dst, src, cid, map, depth + 1) {
-                                let o = 2 + i * 2;
-                                if o + 2 <= new_data.len() {
-                                    new_data[o..o + 2].copy_from_slice(&nc.to_le_bytes());
-                                }
-                            }
-                        }
-                    }
-                    let new_pid = dst.append_packet(pkt.flags, pkt.packet_type, pkt.use_count, new_data);
-                    map.insert(old_pid, new_pid);
-                    return Some(new_pid);
-                }
-            }
-            if pkt.packet_type == PACKET_COMMENT_REF {
-                if let Some(inner_sub_pid) = pkt.comment_subdoc_pid() {
-                    let new_sub = ensure_copied(dst, src, inner_sub_pid, map, depth + 1)
-                        .unwrap_or(inner_sub_pid);
-                    let new_pid = dst.add_comment_ref_packet(new_sub);
-                    map.insert(old_pid, new_pid);
-                    return Some(new_pid);
-                }
-            }
-            if pkt.packet_type == PACKET_SUBDOCUMENT {
-                // Reserve slot first to prevent cycles, then recursively remap inner tokens.
-                let placeholder = dst.append_packet(pkt.flags, pkt.packet_type, pkt.use_count, Vec::new());
-                map.insert(old_pid, placeholder);
-                let new_data = if let Some(inner_bytes) = pkt.subdocument_stream_bytes() {
-                    if let Ok(mut inner_toks) = super::stream::decode_document_area(inner_bytes) {
-                        for tok in &mut inner_toks {
-                            if let Token::RawVariable(rv) = tok {
-                                let refs = rv.prefix_ids();
-                                for r in refs {
-                                    if r != 0 {
-                                        ensure_copied(dst, src, r, map, depth + 1);
-                                    }
-                                }
-                                rv.remap_prefix_ids(map);
-                            }
-                        }
-                        let encoded = super::stream::encode_document_area(&inner_toks);
-                        PrefixPacket::make_subdocument_data(&encoded)
-                    } else {
-                        pkt.data.clone()
-                    }
-                } else {
-                    pkt.data.clone()
-                };
-                if let Some(slot) = dst.packets.iter_mut().find(|p| p.id == placeholder) {
-                    slot.data = new_data;
-                }
-                return Some(placeholder);
-            }
-            // Copy ordinary packet (`0x09`, `0x11`, `0x30`, `0x31`, `0x42`, `0x43`, `0x55`, `0x62`, etc.).
-            let new_pid = dst.append_packet(pkt.flags, pkt.packet_type, pkt.use_count, pkt.data);
-            map.insert(old_pid, new_pid);
-            Some(new_pid)
-        }
-
-        for tok in child_tokens.iter_mut() {
-            if let Token::RawVariable(rv) = tok {
-                let refs = rv.prefix_ids();
-                for r in refs {
-                    if r != 0 {
-                        ensure_copied(self, child, r, &mut pid_map, 0);
-                    }
-                }
-                rv.remap_prefix_ids(&pid_map);
+    /// Like `clone_and_remap_from`, but packets that `self` holds under the same PID stay shared.
+    /// This is the case when tokens return to the document they were copied from.
+    pub fn adopt_packets(&mut self, source: &WpdPrefix, tokens: &mut [Token]) {
+        let mut map = BTreeMap::new();
+        for pid in token_prefix_ids(tokens) {
+            if let Some(shared) = self.shared_closure(source, pid) {
+                map.extend(shared.into_iter().map(|p| (p, p)));
             }
         }
-        pid_map
+        self.copy_packets(source, tokens, map);
+    }
+
+    /// Whether every packet `tokens` need from `source` is also in `self` under the same PID.
+    pub fn holds_packets_of(&self, source: &WpdPrefix, tokens: &[Token]) -> bool {
+        token_prefix_ids(tokens).all(|pid| self.shared_closure(source, pid).is_some())
+    }
+
+    /// `pid` and all PIDs reachable from it in `source`, if `self` has the same packet for each.
+    fn shared_closure(&self, source: &WpdPrefix, pid: u16) -> Option<BTreeSet<u16>> {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![pid];
+        while let Some(pid) = todo.pop() {
+            if pid == 0 || !seen.insert(pid) {
+                continue;
+            }
+            let (a, b) = (source.packet_by_id(pid)?, self.packet_by_id(pid)?);
+            if (a.flags, a.packet_type, &a.data) != (b.flags, b.packet_type, &b.data) {
+                return None;
+            }
+            todo.extend(a.referenced_ids());
+        }
+        Some(seen)
+    }
+
+    fn copy_packets(
+        &mut self,
+        source: &WpdPrefix,
+        tokens: &mut [Token],
+        mut map: BTreeMap<u16, u16>,
+    ) -> BTreeMap<u16, u16> {
+        for pid in token_prefix_ids(tokens) {
+            self.copy_packet(source, pid, &mut map, 0);
+        }
+        self.retarget(source, tokens, &map);
+        map
+    }
+
+    fn copy_packet(
+        &mut self,
+        source: &WpdPrefix,
+        old_pid: u16,
+        map: &mut BTreeMap<u16, u16>,
+        depth: usize,
+    ) {
+        if old_pid == 0 || map.contains_key(&old_pid) {
+            return;
+        }
+        let pkt = source
+            .packet_by_id(old_pid)
+            .filter(|p| p.packet_type != 0 && !p.data.is_empty() && depth <= 8);
+        let Some(mut pkt) = pkt.cloned() else {
+            map.insert(old_pid, 0);
+            return;
+        };
+        if let Some(existing) = self.equivalent_packet(&pkt) {
+            map.insert(old_pid, existing);
+            return;
+        }
+        // Reserve the slot first: packets can refer to each other in a cycle.
+        let new_pid = self.append_packet(pkt.flags, pkt.packet_type, pkt.use_count, Vec::new());
+        map.insert(old_pid, new_pid);
+        for child in pkt.referenced_ids() {
+            self.copy_packet(source, child, map, depth + 1);
+        }
+        if let Some(children) = pkt.child_ids() {
+            for (slot, child) in pkt.data[2..].chunks_exact_mut(2).zip(children) {
+                slot.copy_from_slice(&map.get(&child).unwrap_or(&child).to_le_bytes());
+            }
+        }
+        for range in pkt.stream_ranges() {
+            let Ok(mut toks) = super::stream::decode_document_area(&pkt.data[range.clone()]) else {
+                continue;
+            };
+            self.retarget(source, &mut toks, map);
+            let bytes = super::stream::encode_document_area(&toks);
+            if bytes.len() == range.len() {
+                pkt.data[range].copy_from_slice(&bytes);
+            }
+        }
+        self.packets[usize::from(new_pid) - 1].data = pkt.data;
+    }
+
+    /// PID of a packet that already serves the purpose of `pkt`: the same font or border, or the
+    /// style or counter of the same name (WP 8.1 keeps those names unique).
+    fn equivalent_packet(&mut self, pkt: &PrefixPacket) -> Option<u16> {
+        let same_type = |p: &&mut PrefixPacket| p.packet_type == pkt.packet_type;
+        let mut candidates = self.packets.iter_mut().filter(same_type);
+        match pkt.packet_type {
+            PACKET_DESIRED_FONT => {
+                let name = pkt.desired_font_name()?;
+                candidates.find(|p| {
+                    p.desired_font_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+                })
+            }
+            PACKET_BORDER_STYLE => candidates.find(|p| p.data == pkt.data),
+            PACKET_STYLE_DATA => {
+                let def = pkt.parse_style_data()?;
+                candidates.find(|p| {
+                    p.parse_style_data()
+                        .is_some_and(|d| d.name == def.name && d.kind == def.kind)
+                })
+            }
+            PACKET_COUNTERS_DATA => {
+                let def = pkt.parse_counter_data()?;
+                let found = candidates.find(|p| {
+                    p.parse_counter_data()
+                        .is_some_and(|c| c.name.eq_ignore_ascii_case(&def.name))
+                })?;
+                if found.parse_counter_data()?.levels < def.levels {
+                    found.data = pkt.data.clone();
+                }
+                Some(found)
+            }
+            _ => None,
+        }
+        .map(|p| p.id)
+    }
+
+    /// Point `tokens` from `source` packets to those in `map`. Style codes also repeat the hash
+    /// of their style packet.
+    fn retarget(&self, source: &WpdPrefix, tokens: &mut [Token], map: &BTreeMap<u16, u16>) {
+        let style_hash = |prefix: &WpdPrefix, pid| {
+            let pkt = prefix.packet_by_id(pid)?;
+            (pkt.packet_type == PACKET_STYLE_DATA)
+                .then(|| pkt.data.get(28..30)?.try_into().ok())
+                .flatten()
+        };
+        for tok in tokens {
+            let Token::RawVariable(rv) = tok else {
+                continue;
+            };
+            let old = rv.prefix_ids();
+            rv.remap_prefix_ids(map);
+            // `[flags, 1, pid: u16, nd length: u16, hash: u16, ..]`
+            if let (0xDD, [old]) = (rv.group, &old[..]) {
+                let old_hash: Option<[u8; 2]> = style_hash(source, *old);
+                let new_hash = map.get(old).and_then(|&p| style_hash(self, p));
+                if let (Some(old), Some(new), Some(hash)) = (old_hash, new_hash, rv.body.get_mut(6..8)) {
+                    if *hash == old {
+                        hash.copy_from_slice(&new);
+                    }
+                }
+            }
+        }
     }
 
     /// Extract a minimal standalone `(prefix, tokens)` subset containing only the prefix packets

@@ -2680,8 +2680,8 @@ impl Interpreter {
             "columnbreak" => host.document_mut().insert_column_break(),
             "heading" => {
                 let lvl = Self::arg(&args, &["level"], 0).map(|v| v.as_i64().clamp(1, 5) as u8).unwrap_or(1);
-                let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
                 let pid = host.document_mut().ensure_builtin_heading_style(lvl);
+                let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
                 host.document_mut().apply_style_to_range(pid, lo, hi);
             }
             "styleon" => {

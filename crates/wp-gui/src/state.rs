@@ -19,7 +19,7 @@ use wp_core::{
     LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport, NoteKind,
     OutlinePreset, PageGeometry, PageNumberMethod, PageNumberPosition, Preferences,
     RawVariableFunction, RecordedAction, RemoveMarkingsMode, StyleKind, TabAction, TabSetDef,
-    TocPageFormat, Token, UndoLog, WatermarkKind, Wpu, DEFAULT_MAX_MACRO_STEPS,
+    TocPageFormat, Token, UndoLog, WatermarkKind, WpdPrefix, Wpu, DEFAULT_MAX_MACRO_STEPS,
 };
 use wp_render::{
     CanvasHit, DirtyRect, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode,
@@ -229,7 +229,8 @@ pub struct AppState {
     next_untitled_num: usize,
     mdi_mode: MdiMode,
     show_tabs_override: bool,
-    internal_clipboard: Option<(String, Vec<Token>)>,
+    /// Copied plain text and tokens, with the prefix of the document they came from.
+    internal_clipboard: Option<(String, Vec<Token>, Option<WpdPrefix>)>,
     config: RenderConfig,
     renderer: PageRenderer,
     rendered_opt: Option<RenderedView>,
@@ -2145,8 +2146,9 @@ impl AppState {
     pub fn apply_builtin_heading(&mut self, level: u8) {
         let (lo, hi) = self.style_target_range();
         self.edit_with_undo(|doc, sel| {
+            let shift = doc.ensure_initial_codes();
             let pid = doc.ensure_builtin_heading_style(level);
-            doc.apply_style_to_range(pid, lo, hi);
+            doc.apply_style_to_range(pid, lo + shift, hi + shift);
             *sel = None;
         });
         self.active_mut().dirty = true;
@@ -2228,14 +2230,16 @@ impl AppState {
         let char_sel = self.normalized_selection();
         let para_range = self.style_target_range();
         let (pid, _) = self.edit_with_undo(|doc, sel| {
+            let shift = doc.ensure_initial_codes();
             let pid = doc.create_style(clean_name, kind, &on_tokens, &[]);
             if kind == StyleKind::Open {
                 doc.insert_open_style(pid);
             } else {
+                let moved = |(lo, hi)| (lo + shift, hi + shift);
                 let (lo, hi) = if kind == StyleKind::Character {
-                    char_sel.unwrap_or((doc.cursor(), doc.cursor()))
+                    char_sel.map_or((doc.cursor(), doc.cursor()), moved)
                 } else {
-                    para_range
+                    moved(para_range)
                 };
                 doc.apply_style_to_range(pid, lo, hi);
             }
@@ -2256,18 +2260,17 @@ impl AppState {
         let doc = &self.active().document;
         let plain = doc.plain_text_range(lo, hi);
         let tokens = doc.tokens_range(lo, hi);
-        self.internal_clipboard = Some((plain.clone(), tokens));
+        self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
         self.set_status_message("Copied selection");
         Some(plain)
     }
 
     pub fn cut(&mut self) -> Option<String> {
         let (lo, hi) = self.normalized_selection()?;
-        let (plain, tokens) = {
-            let doc = &self.active().document;
-            (doc.plain_text_range(lo, hi), doc.tokens_range(lo, hi))
-        };
-        self.internal_clipboard = Some((plain.clone(), tokens));
+        let doc = &self.active().document;
+        let plain = doc.plain_text_range(lo, hi);
+        let tokens = doc.tokens_range(lo, hi);
+        self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
         self.edit_with_undo(|doc, sel| {
             doc.delete_range(lo, hi);
             *sel = None;
@@ -2286,16 +2289,16 @@ impl AppState {
         let rich = self
             .internal_clipboard
             .as_ref()
-            .filter(|(plain, _)| plain == &normalized)
-            .map(|(_, toks)| toks.clone());
+            .filter(|(plain, ..)| plain == &normalized)
+            .map(|(_, toks, prefix)| (toks.clone(), prefix.clone()));
 
         if rich.is_none() && normalized.is_empty() {
             return;
         }
         self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
-            if let Some(tokens) = rich {
-                doc.insert_tokens(&tokens);
+            if let Some((tokens, prefix)) = rich {
+                doc.insert_tokens_from(prefix.as_ref(), &tokens);
             } else {
                 doc.insert_str(&normalized);
             }
@@ -3681,7 +3684,7 @@ impl AppState {
         let mut clip_text = self
             .internal_clipboard
             .as_ref()
-            .map(|(t, _)| t.clone())
+            .map(|(t, ..)| t.clone())
             .unwrap_or_default();
         let mut messages = Vec::new();
         let doc_path_str = self
@@ -3733,7 +3736,7 @@ impl AppState {
             Ok(run) => {
                 if !clip_text.is_empty() {
                     let toks: Vec<Token> = clip_text.chars().map(Token::Char).collect();
-                    self.internal_clipboard = Some((clip_text, toks));
+                    self.internal_clipboard = Some((clip_text, toks, None));
                 }
                 self.active_mut().preferred_x_wpu = None;
                 self.note_activity();
@@ -4911,6 +4914,44 @@ mod tests {
         assert_eq!(sz, 700);
         assert_eq!(just, Justification::Center);
         assert!((sp - 1.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn note_cut_into_another_document_keeps_its_text() {
+        let mut state = AppState::new(Document::new(), RenderConfig::default());
+        state.insert_text("first");
+        state.insert_footnote("own words");
+        state.new_document_tab();
+        state.insert_text("Clause");
+        state.insert_footnote("citation words");
+        state.select_all();
+        let text = state.cut().unwrap();
+        assert!(state.switch_document(0));
+        state.paste(&text);
+        let doc = state.document();
+        let notes: Vec<String> = doc
+            .tokens()
+            .iter()
+            .filter_map(|t| match t {
+                Token::RawVariable(v) if v.group == 0xD7 && v.subgroup == 0 => {
+                    let toks = doc.subdocument_tokens(v.prefix_ids()[0])?;
+                    Some(toks.iter().filter_map(Token::to_plain_text).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("own words") && notes[1].contains("citation words"));
+    }
+
+    #[test]
+    fn first_heading_of_a_new_document_covers_the_whole_line() {
+        let mut state = AppState::new(Document::new(), RenderConfig::default());
+        state.insert_text("Alpha\nclosing title");
+        state.apply_builtin_heading(1);
+        let codes = state.document().reveal_codes_string();
+        assert!(codes.contains("Alpha[HRt][Para Style]"), "{codes}");
+        assert!(codes.contains("closing title[Para Style]"), "{codes}");
     }
 
     #[test]
