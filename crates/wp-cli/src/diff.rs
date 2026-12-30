@@ -269,7 +269,7 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
             }
             Token::RawVariable(v)
                 if v.group == 0xD0
-                    && matches!(v.subgroup, 0x0A | 0x0B | 0x0C | 0x0D | 0x0E | 0x11 | 0x07 | 0x1A) =>
+                    && matches!(v.subgroup, 0x0A..=0x13 | 0x07 | 0x1A) =>
             {
                 counts.d0_boundary_canonicalized += 1;
                 let normalized = if v.is_table_cell() {
@@ -281,7 +281,12 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                     let sp = v.table_cell_meta().span;
                     let opt = (sp.col_span > 1 || sp.row_span > 1 || sp.covered_from_above)
                         .then_some(sp);
-                    RawVariableFunction::table_row(opt)
+                    let mut row = RawVariableFunction::table_row(opt);
+                    if v.is_table_row_hard_page() {
+                        // A hard page break before the row is content, not cached layout.
+                        row.subgroup = v.subgroup;
+                    }
+                    row
                 } else if v.is_table_off() {
                     RawVariableFunction::table_off()
                 } else if v.subgroup == 0x07 {
