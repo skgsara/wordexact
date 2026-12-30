@@ -306,7 +306,7 @@ jobs:
           path: parity-reports
           merge-multiple: true
 
-      - name: Assert FreeType 2.13.2 and 58/58 bit-exact digests across matrix
+      - name: Assert FreeType 2.13.2 and 76/76 bit-exact digests across matrix
         env:
           EXPECTED_PLATFORMS: ${{ needs.prepare-test-font.outputs.platforms }}
         run: |
