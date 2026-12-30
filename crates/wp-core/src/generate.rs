@@ -564,10 +564,15 @@ pub fn condense_master_document(
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            if fs::write(&dst, bytes).is_ok() {
+            if crate::atomic_file::atomic_write(&dst, &bytes).is_ok() {
                 report.saved_paths.push(path_str.clone());
             } else {
+                // The master holds the only copy of these edits: keep the text expanded.
                 report.missing_paths.push(path_str.clone());
+                let next = (j + 1).min(body.len());
+                out.extend_from_slice(&body[i..next]);
+                i = next;
+                continue;
             }
         }
         report.subdocs_processed += 1;
@@ -582,4 +587,32 @@ pub fn condense_master_document(
         doc.replace_body_tokens_preserving_prefix(out);
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn condense_keeps_text_expanded_when_its_file_cannot_be_saved() {
+        let dir = std::env::temp_dir().join(format!("wx_condense_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut child = Document::new();
+        child.insert_str("Chapter text");
+        fs::write(dir.join("sub").join("c.wpd"), child.to_wpd_bytes()).unwrap();
+        let mut master = Document::new();
+        master.insert_subdoc_link("sub/c.wpd");
+        expand_master_document(&mut master, &dir).unwrap();
+        let expanded = master.reveal_codes_string();
+        assert!(expanded.contains("Chapter text"));
+
+        // A file where the folder was: the subdocument cannot be written any more.
+        fs::remove_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub"), b"").unwrap();
+        let rep = condense_master_document(&mut master, &dir, true).unwrap();
+        assert_eq!(rep.missing_paths, ["sub/c.wpd"]);
+        assert_eq!(master.reveal_codes_string(), expanded);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -5,6 +5,7 @@
 //! in the document area. Writing uncompiled `.wcm` files (no `0x0A`/`0x13`/`0x15` packets) allows
 //! live `xwp -macro` to auto-compile and execute them in place with zero proprietary bytecode.
 
+use crate::atomic_file::atomic_write;
 use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
     Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefToa, DefToc,
@@ -13,7 +14,7 @@ use crate::codes::{
     TableCellStyle, TocPageFormat, Token, WatermarkKind,
 };
 use crate::compare::{compare_documents, remove_compare_markings, CompareOptions, RemoveMarkingsMode};
-use crate::convert::{export_document, import_document, DocumentFormat};
+use crate::convert::{detect_format, export_document, import_document, DocumentFormat};
 use crate::document::{CaseMode, Document, FindOptions};
 use crate::generate::{condense_master_document, expand_master_document, generate_document};
 use crate::layout::{layout_document_pages, FallbackMetrics, Justification, LayoutOptions};
@@ -1307,7 +1308,11 @@ pub trait MacroHost {
     fn set_document(&mut self, doc: Document) {
         *self.document_mut() = doc;
     }
+    /// The current document now is exactly the file at `path` (opened or saved), or a new
+    /// document when `None`.
     fn set_doc_path(&mut self, _path: Option<String>) {}
+    /// Password of that file, reported just before `set_doc_path`.
+    fn set_doc_password(&mut self, _password: Option<String>) {}
 }
 
 /// Self-contained headless `MacroHost` wrapping a `&mut Document`.
@@ -3401,7 +3406,7 @@ impl Interpreter {
                 let dir = Self::arg(&args, &["basedir", "dir"], 0)
                     .map(MacroValue::as_string)
                     .unwrap_or_else(|| ".".to_string());
-                let _ = expand_master_document(host.document_mut(), Path::new(&dir));
+                expand_master_document(host.document_mut(), Path::new(&dir))?;
             }
             "masterdocumentcondense" => {
                 let dir = Self::arg(&args, &["basedir", "dir"], 0)
@@ -3410,18 +3415,31 @@ impl Interpreter {
                 let save = Self::arg(&args, &["save"], 1)
                     .map(MacroValue::as_bool)
                     .unwrap_or(false);
-                let _ = condense_master_document(host.document_mut(), Path::new(&dir), save);
+                let rep = condense_master_document(host.document_mut(), Path::new(&dir), save)?;
+                if !rep.missing_paths.is_empty() {
+                    return Err(MacroError::RuntimeError(format!(
+                        "MasterDocumentCondense: cannot save {}",
+                        rep.missing_paths.join(", ")
+                    )));
+                }
             }
             "documentcompare" => {
                 if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
                     let p_str = v.as_string();
                     let p = Path::new(&p_str);
-                    if let Ok(bytes) = std::fs::read(p) {
-                        if let Ok((orig, _)) = import_document(&bytes, None, Some(p), None) {
-                            let (marked, _sum) =
-                                compare_documents(&orig, host.document(), CompareOptions::default());
-                            host.set_document(marked);
-                        }
+                    let bytes = read_macro_file("DocumentCompare", &p_str)?;
+                    let (orig, _) = import_document(&bytes, None, Some(p), None)
+                        .map_err(|e| file_error("DocumentCompare", &p_str, e))?;
+                    let (marked, _sum) =
+                        compare_documents(&orig, host.document(), CompareOptions::default());
+                    // Same document with markings added, not a new one (keeps path and undo).
+                    let prefix = marked.wpd_prefix().cloned();
+                    let body = marked.tokens().to_vec();
+                    match prefix {
+                        Some(pref) => host.document_mut().replace_wpd_prefix_and_body(pref, body),
+                        None => host
+                            .document_mut()
+                            .replace_body_tokens_preserving_prefix(body),
                     }
                 }
             }
@@ -3700,33 +3718,33 @@ impl Interpreter {
                     .unwrap_or_default();
                 let out_path = Self::arg(&args, &["out", "output"], 1)
                     .map(MacroValue::as_string);
-                if let Ok(bytes) = std::fs::read(&data_path) {
-                    let ds = if let Ok((data_doc, _)) =
-                        import_document(&bytes, None, Some(Path::new(&data_path)), None)
-                    {
-                        if data_doc.tokens().iter().any(|t| {
-                            matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
-                        }) {
-                            MergeDataSource::from_wpd_data_doc(&data_doc)
-                        } else {
-                            let text = String::from_utf8_lossy(&bytes);
-                            MergeDataSource::from_delimited_text(&text, &host.preferences().convert)
-                        }
+                let bytes = read_macro_file("MergeRun", &data_path)?;
+                let ds = if let Ok((data_doc, _)) =
+                    import_document(&bytes, None, Some(Path::new(&data_path)), None)
+                {
+                    if data_doc.tokens().iter().any(|t| {
+                        matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
+                    }) {
+                        MergeDataSource::from_wpd_data_doc(&data_doc)
                     } else {
                         let text = String::from_utf8_lossy(&bytes);
                         MergeDataSource::from_delimited_text(&text, &host.preferences().convert)
-                    };
-                    let opts = MergeOptions {
-                        fixed_date: host.fixed_date().map(str::to_string),
-                        ..MergeOptions::default()
-                    };
-                    if let Ok((merged, _rep)) = execute_mail_merge(host.document(), &ds, &opts) {
-                        if let Some(op) = out_path {
-                            let _ = std::fs::write(op, merged.to_wpd_bytes());
-                        } else {
-                            host.set_document(merged);
-                        }
                     }
+                } else {
+                    let text = String::from_utf8_lossy(&bytes);
+                    MergeDataSource::from_delimited_text(&text, &host.preferences().convert)
+                };
+                let opts = MergeOptions {
+                    fixed_date: host.fixed_date().map(str::to_string),
+                    ..MergeOptions::default()
+                };
+                let (merged, _rep) = execute_mail_merge(host.document(), &ds, &opts)
+                    .map_err(|e| MacroError::RuntimeError(format!("MergeRun: {e}")))?;
+                if let Some(op) = out_path {
+                    atomic_write(&op, &merged.to_wpd_bytes())
+                        .map_err(|e| file_error("MergeRun", &op, e))?;
+                } else {
+                    host.set_document(merged);
                 }
             }
             "envelopecreate" => {
@@ -3759,9 +3777,9 @@ impl Interpreter {
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
                 let entries: Vec<String> = text.split('|').map(|s| s.to_string()).collect();
-                if let Ok(lbl_doc) = build_labels_document(&preset.spec(), &entries) {
-                    host.set_document(lbl_doc);
-                }
+                let lbl_doc = build_labels_document(&preset.spec(), &entries)
+                    .map_err(|e| MacroError::RuntimeError(format!("LabelsCreate: {e}")))?;
+                host.set_document(lbl_doc);
             }
             "sort" => {
                 let record_type = Self::arg(&args, &["type", "recordtype"], 0)
@@ -3803,35 +3821,37 @@ impl Interpreter {
                 host.set_doc_path(None);
             }
             "fileopen" => {
-                if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
-                    let p = v.as_string();
-                    let pw = Self::arg(&args, &["password"], 1).map(MacroValue::as_string);
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        if let Ok((opened, _)) =
-                            import_document(&bytes, None, Some(Path::new(&p)), pw.as_deref())
-                        {
-                            host.set_selection_anchor(None);
-                            host.set_document(opened);
-                            host.set_doc_path(Some(p));
-                        }
-                    }
-                }
+                let p = Self::arg(&args, &["filename", "path"], 0)
+                    .map(MacroValue::as_string)
+                    .ok_or_else(|| {
+                        MacroError::RuntimeError("FileOpen: no file name given".to_string())
+                    })?;
+                let pw = Self::arg(&args, &["password"], 1).map(MacroValue::as_string);
+                let bytes = read_macro_file("FileOpen", &p)?;
+                let (opened, _) =
+                    import_document(&bytes, None, Some(Path::new(&p)), pw.as_deref())
+                        .map_err(|e| file_error("FileOpen", &p, e))?;
+                host.set_selection_anchor(None);
+                host.set_document(opened);
+                host.set_doc_password(pw);
+                host.set_doc_path(Some(p));
             }
             "filesave" => {
                 let target = Self::arg(&args, &["filename", "path"], 0)
                     .map(MacroValue::as_string)
                     .or_else(|| host.doc_path().map(str::to_string));
-                let pw = Self::arg(&args, &["password"], 1).map(MacroValue::as_string);
-                if let Some(p) = target {
-                    let fmt = DocumentFormat::from_name(
-                        Path::new(&p).extension().and_then(|e| e.to_str()).unwrap_or("wpd"),
-                    )
-                    .unwrap_or(DocumentFormat::Wpd68);
-                    if let Ok(bytes) = export_document(host.document(), fmt, pw.as_deref()) {
-                        let _ = std::fs::write(&p, bytes);
-                        host.set_doc_path(Some(p));
-                    }
-                }
+                let pw = Self::arg(&args, &["password"], 1)
+                    .map(MacroValue::as_string)
+                    .filter(|s| !s.is_empty());
+                let p = target.ok_or_else(|| {
+                    MacroError::RuntimeError("FileSave: the document has no file name".to_string())
+                })?;
+                let fmt = macro_save_format(&p, host.doc_path(), pw.is_some())?;
+                let bytes = export_document(host.document(), fmt, pw.as_deref())
+                    .map_err(|e| file_error("FileSave", &p, e))?;
+                atomic_write(&p, &bytes).map_err(|e| file_error("FileSave", &p, e))?;
+                host.set_doc_password(pw);
+                host.set_doc_path(Some(p));
             }
             "exportpdf" | "exportpostscript" => {
                 if let Some(v) = Self::arg(&args, &["filename", "path", "out"], 0) {
@@ -3846,7 +3866,7 @@ impl Interpreter {
                     } else {
                         crate::export::export_postscript_document(&dl)
                     };
-                    let _ = std::fs::write(p, bytes);
+                    atomic_write(&p, &bytes).map_err(|e| file_error(name, &p, e))?;
                 }
             }
             "print" => {
@@ -3864,7 +3884,7 @@ impl Interpreter {
                     &FallbackMetrics,
                     &LayoutOptions::default(),
                 );
-                let _ = print_document_layout(
+                print_document_layout(
                     &dl,
                     None,
                     &PrintJobOptions {
@@ -3875,7 +3895,8 @@ impl Interpreter {
                         payload_format: PrintPayloadFormat::PostScript,
                         ..PrintJobOptions::default()
                     },
-                );
+                )
+                .map_err(|e| MacroError::RuntimeError(format!("Print: {e}")))?;
             }
             _ => {
                 // Unknown UI-specific commands are safely ignored for forward compatibility
@@ -3883,6 +3904,55 @@ impl Interpreter {
             }
         }
         Ok(())
+    }
+}
+
+fn file_error(command: &str, path: &str, err: impl std::fmt::Display) -> MacroError {
+    MacroError::RuntimeError(format!("{command}: {path}: {err}"))
+}
+
+fn read_macro_file(command: &str, path: &str) -> Result<Vec<u8>, MacroError> {
+    std::fs::read(path).map_err(|e| file_error(command, path, e))
+}
+
+/// Pick the format `FileSave` writes. Saving a document back over its own file keeps that
+/// file's format, and is refused when the format can only be read or would lose its password.
+/// Any other name selects the format by extension.
+fn macro_save_format(
+    path: &str,
+    doc_path: Option<&str>,
+    has_password: bool,
+) -> Result<DocumentFormat, MacroError> {
+    let named = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(DocumentFormat::from_name);
+    let has_name = named.is_some();
+    let by_name = named.unwrap_or(DocumentFormat::Wpd68);
+    let on_disk = if doc_path == Some(path) {
+        std::fs::read(path)
+            .ok()
+            .map(|b| detect_format(&b, Some(Path::new(path))))
+    } else {
+        None
+    };
+    let fmt = match (on_disk, has_name) {
+        // Plain text is also the answer for "nothing recognised", so a known extension wins.
+        (None, _) | (Some(DocumentFormat::PlainText), true) => by_name,
+        (Some(f), _) => f,
+    };
+    match fmt {
+        DocumentFormat::Wp51 | DocumentFormat::Wp50 | DocumentFormat::Wp42 => {
+            Err(MacroError::RuntimeError(format!(
+                "FileSave: {path} is in {} format, which cannot be written; save it under a new name",
+                fmt.display_name()
+            )))
+        }
+        DocumentFormat::WpdEncrypted if !has_password => Err(MacroError::RuntimeError(format!(
+            "FileSave: {path} is password-protected; give its password or a new name"
+        ))),
+        DocumentFormat::Wpd68 if has_password => Ok(DocumentFormat::WpdEncrypted),
+        other => Ok(other),
     }
 }
 
@@ -4498,5 +4568,59 @@ Sort (Type: \"line\"; Order: \"asc\"; KeyType: \"alpha\")
         assert!(host2.show_spell_as_you_go());
         assert!(host2.spell_dict.check_word("zxqword"));
         assert_eq!(doc2.plain_text(), "apple\nbanana\ncherry");
+    }
+
+    #[test]
+    fn file_command_failures_are_errors() {
+        let dir = std::env::temp_dir().join(format!("wx_macro_files_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.display().to_string().replace('\\', "/");
+        let run = |src: &str, doc_path: Option<String>| {
+            let mut doc = Document::new();
+            doc.insert_str("text");
+            let mut host = HeadlessMacroHost::new(&mut doc);
+            host.doc_path = doc_path;
+            execute_macro(src, &mut host, DEFAULT_MAX_MACRO_STEPS)
+        };
+        for src in [
+            format!("FileSave (Filename: \"{d}/none/x.wpd\")"),
+            "FileSave ()".to_string(),
+            format!("FileOpen (Filename: \"{d}/none.wpd\")"),
+            format!("ExportPdf (Filename: \"{d}/none/x.pdf\")"),
+            format!("ExportPostScript (Filename: \"{d}/none/x.ps\")"),
+            format!("MergeRun (Data: \"{d}/none.csv\")"),
+            format!("DocumentCompare (Filename: \"{d}/none.wpd\")"),
+            format!("Print (OutFile: \"{d}/none/x.ps\")"),
+        ] {
+            let res = run(&src, None);
+            assert!(matches!(res, Err(MacroError::RuntimeError(_))), "{src}: {res:?}");
+        }
+        // OnError can still handle them.
+        let ok = run(
+            &format!(
+                "OnError (Failed@)\nFileSave (Filename: \"{d}/none/x.wpd\")\nQuit\nLabel (Failed@)\nType (\"handled\")\n"
+            ),
+            None,
+        );
+        assert!(ok.is_ok(), "{ok:?}");
+
+        // Saving over a WP 5.1 original without naming a new file is refused.
+        let old = dir.join("old.wp");
+        let legacy = [
+            &[0xFF, b'W', b'P', b'C', 16, 0, 0, 0, 1, 10, 0, 1, 0, 0, 0, 0][..],
+            b"legacy",
+        ]
+        .concat();
+        std::fs::write(&old, &legacy).unwrap();
+        assert!(run("FileSave ()", Some(format!("{d}/old.wp"))).is_err());
+        assert_eq!(std::fs::read(&old).unwrap(), legacy);
+        run(&format!("FileSave (Filename: \"{d}/new.wpd\")"), Some(format!("{d}/old.wp")))
+            .unwrap();
+        // A password is honoured, not dropped.
+        run(&format!("FileSave (Filename: \"{d}/enc.wpd\"; Password: \"pw\")"), None).unwrap();
+        let enc = std::fs::read(dir.join("enc.wpd")).unwrap();
+        assert_eq!(detect_format(&enc, None), DocumentFormat::WpdEncrypted);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
