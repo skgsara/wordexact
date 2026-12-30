@@ -105,9 +105,21 @@ pub struct Document {
     edit_ring_len: usize,
     #[serde(skip, default)]
     undo_capture: Option<ActiveUndoCapture>,
+    /// Cells of the loaded file whose stored number did not match their text ([`cell_key`]); WP
+    /// keeps such cells, so they stay as they are until they are edited.
+    #[serde(skip, default)]
+    kept_numbers: std::sync::Arc<std::collections::HashSet<u64>>,
     /// Whether the text holds WP's own undo markers (`0xF1`); `None` until looked up.
     #[serde(skip, default)]
     has_undo_marks: Option<bool>,
+}
+
+/// Identifies a cell by its code and its text.
+fn cell_key(code: &RawVariableFunction, text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (&code.body, text).hash(&mut h);
+    h.finish()
 }
 
 impl Clone for Document {
@@ -125,6 +137,7 @@ impl Clone for Document {
             edit_ring_len: self.edit_ring_len,
             undo_capture: None,
             has_undo_marks: None,
+            kept_numbers: self.kept_numbers.clone(),
         }
     }
 }
@@ -180,6 +193,7 @@ impl Document {
             edit_ring_len: 0,
             undo_capture: None,
             has_undo_marks: None,
+            kept_numbers: Default::default(),
         }
     }
 
@@ -192,6 +206,7 @@ impl Document {
     /// Decode a WP 6/7/8 `.wpd` byte buffer into a `Document`, preserving its prefix packets.
     pub fn from_wpd_bytes(bytes: &[u8]) -> Result<Self, WpdError> {
         let mut file = parse_wpd(bytes)?;
+        let private_tables = crate::wpd::has_legacy_tables(&file.tokens);
         file.tokens = crate::wpd::upgrade_legacy_codes(&mut file.prefix, file.tokens);
         let mut page = PageGeometry::default();
         for tok in &file.tokens {
@@ -226,8 +241,19 @@ impl Document {
             edit_ring_len: 0,
             undo_capture: None,
             has_undo_marks: None,
+            kept_numbers: Default::default(),
         };
         doc.cursor = doc.min_cursor();
+        if private_tables {
+            // The private codes had no stored numbers, and WP calculates with nothing else.
+            for (at, tok, _) in doc.outdated_cell_numbers() {
+                if let Some(old) = doc.tokens.get_mut(at) {
+                    *old = tok;
+                }
+            }
+        }
+        let kept = doc.outdated_cell_numbers().into_iter().filter(|(_, _, key)| key.1).map(|(_, _, key)| key.0);
+        doc.kept_numbers = std::sync::Arc::new(kept.collect());
         Ok(doc)
     }
 
@@ -277,7 +303,7 @@ impl Document {
         };
         // An unchanged file is written back as it was.
         if self.revision > 1 && !self.keep_short_codes {
-            completed.extend(self.outdated_cell_numbers());
+            completed.extend(self.outdated_cell_numbers().into_iter().map(|(at, tok, _)| (at, tok)));
             completed.sort_by_key(|(at, _)| *at);
         }
         let mut next = completed.iter().peekable();
@@ -3850,6 +3876,30 @@ impl Document {
         None
     }
 
+    /// Table, row and grid column of the cell that holds position `pos`.
+    pub(crate) fn table_cell_at(&self, pos: usize) -> Option<(usize, usize, usize)> {
+        scan_doc_tables(&self.tokens).iter().enumerate().find_map(|(ti, t)| {
+            t.rows.iter().enumerate().find_map(|(r, row)| {
+                let cell = row.cells.iter().find(|c| (c.body_start..=c.end_tok).contains(&pos))?;
+                Some((ti, r, cell.col_idx))
+            })
+        })
+    }
+
+    /// Start of every cell in the row (or column) of the cursor.
+    pub(crate) fn table_line(&self, row: bool) -> Option<Vec<usize>> {
+        let (table, r, col) = self.table_cell_at(self.cursor)?;
+        let tables = scan_doc_tables(&self.tokens);
+        let rows = &tables.get(table)?.rows;
+        Some(match row {
+            true => rows.get(r)?.cells.iter().map(|c| c.body_start).collect(),
+            false => {
+                let holds = |c: &&ScannedCell| (c.col_idx..c.col_idx + usize::from(c.col_span.max(1))).contains(&col);
+                rows.iter().filter_map(|r| r.cells.iter().find(holds)).map(|c| c.body_start).collect()
+            }
+        })
+    }
+
     pub fn is_in_table(&self) -> bool {
         self.table_context_at_cursor().is_some()
     }
@@ -4343,8 +4393,9 @@ impl Document {
     }
 
     /// Row and Cell codes whose stored number no longer matches the text of their cell. WP
-    /// calculates with the stored numbers.
-    fn outdated_cell_numbers(&self) -> Vec<(usize, Token)> {
+    /// calculates with the stored numbers. The last part is the key for `kept_numbers`, and whether
+    /// the code comes from WP itself.
+    fn outdated_cell_numbers(&self) -> Vec<(usize, Token, (u64, bool))> {
         let mut out = Vec::new();
         for t in scan_doc_tables(&self.tokens) {
             let columns = &t.number_types;
@@ -4353,7 +4404,10 @@ impl Document {
                 let Some(mut code) = CellCode::parse(rv) else { continue };
                 let text = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
                 if code.sync_number(&text, columns.get(cell.col_idx).copied().unwrap_or_default()) {
-                    out.push((cell.marker_tok, Token::RawVariable(code.to_code(rv))));
+                    let key = cell_key(rv, &text);
+                    if !self.kept_numbers.contains(&key) {
+                        out.push((cell.marker_tok, Token::RawVariable(code.to_code(rv)), (key, !code.is_from_wordexact(rv))));
+                    }
                 }
             }
         }
@@ -4395,7 +4449,7 @@ impl Document {
         const MAX_CELLS: usize = 1 << 20;
 
         let mut report = RecalcReport::default();
-        for (at, tok) in self.outdated_cell_numbers() {
+        for (at, tok, _) in self.outdated_cell_numbers() {
             self.replace_tok_span(at, at + 1, &[tok]);
         }
         let scanned = scan_doc_tables(&self.tokens);
@@ -4413,10 +4467,12 @@ impl Document {
                     let Some(Token::RawVariable(rv)) = self.tokens.get(cell.marker_tok) else { continue };
                     let Some(code) = CellCode::parse(rv).filter(|_| cell.col_idx < cols) else { continue };
                     let c = cell.col_idx;
-                    values[r][c] = code.value().or_else(|| {
-                        let txt = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
-                        parse_numeric_cell_text(&txt)
-                    });
+                    if !code.text_format().ignore_calc {
+                        values[r][c] = code.value().or_else(|| {
+                            let txt = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
+                            parse_numeric_cell_text(&txt)
+                        });
+                    }
                     if code.has_formula() {
                         // One that cannot be read counts as a function that is not known here.
                         formulas[r][c] = Some(code.formula(r, c).unwrap_or_else(|| "\"".into()));
@@ -4593,6 +4649,7 @@ impl Document {
             edit_ring_len: 0,
             undo_capture: None,
             has_undo_marks: None,
+            kept_numbers: Default::default(),
         };
         out.cursor = out.min_cursor();
         out

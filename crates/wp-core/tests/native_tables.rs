@@ -71,6 +71,10 @@ fn line(style: BorderLineStyle, thickness_wpu: u16) -> BorderEdgeStyle {
     BorderEdgeStyle { style, thickness_wpu, rgb: [0, 0, 0] }
 }
 
+fn encoded(code: &RawVariableFunction) -> Vec<u8> {
+    wp_core::wpd::encode_document_area(&[Token::RawVariable(code.clone())])
+}
+
 #[test]
 fn row_attributes_written_by_wp_are_read_and_kept() {
     // Fixed height 0.5", header row, centred and bold; the inner block describes the cell before.
@@ -307,6 +311,8 @@ fn private_codes_of_older_versions_become_native() {
     assert!(!d.tokens().iter().any(private));
     assert!(codes(&d).iter().filter_map(CellCode::parse).any(|c| c.has_formula()));
     assert!(codes(&d).iter().any(|c| row_format(c).is_header));
+    let numbers = codes(&d).iter().filter_map(CellCode::parse).filter(|c| c.value().is_some()).count();
+    assert!(numbers >= 20, "WP calculates with stored numbers only: {numbers}");
     assert!(d.tokens().iter().any(|t| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xD4, 0x44))));
 }
 
@@ -328,4 +334,62 @@ fn hostile_sizes_stay_bounded() {
     assert!(dl.pages.len() <= 200, "{}", dl.pages.len());
     d.recalculate_tables();
     assert!(start.elapsed().as_secs() < 20);
+}
+
+/// WP keeps typed text that looks like a number without storing it; only an edited cell changes.
+#[test]
+fn cells_that_were_not_edited_keep_their_stored_numbers() {
+    let mut d = Document::new();
+    d.insert_table(2, 1, None, &[chars("500"), chars("x")], None);
+    // A row code as WP writes it (it has more to say about the cell before) without a number.
+    let wp = encoded(&cell(0x0B, &[0x0A, 0, 1, 0xB0, 4, 0, 0, 0, 0, 1, 0, 0x20]));
+    let bytes = d.to_wpd_bytes();
+    let at = bytes.windows(2).position(|w| w == [0xD0, 0x0B]).unwrap();
+    let size = usize::from(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]));
+    let mut file = [&bytes[..at], &wp, &bytes[at + size..]].concat();
+    let len = file.len() as u32;
+    file[20..24].copy_from_slice(&len.to_le_bytes());
+
+    let mut d = Document::from_wpd_bytes(&file).unwrap();
+    let kept = |d: &Document| d.to_wpd_bytes().windows(wp.len()).any(|w| w == wp);
+    d.set_cursor(d.tokens().len());
+    d.insert_char('y');
+    assert!(kept(&d), "an edit elsewhere changed the row code");
+    let five = d.tokens().iter().position(|t| *t == Token::Char('5')).unwrap();
+    d.set_cursor(five);
+    d.insert_char('1');
+    assert!(!kept(&d), "the edited cell must store 1500");
+}
+
+/// The macro commands that change a table's grid, with the results WP gave for the same macros.
+#[test]
+fn grid_macros_do_what_wp_does() {
+    let run = |commands: &str| {
+        let mut d = table(3, 3);
+        let mut host = wp_core::HeadlessMacroHost::new(&mut d);
+        wp_core::execute_macro(commands, &mut host, 1000).unwrap();
+        d
+    };
+    let first = |d: &Document| codes(d)[0].table_cell_meta().span;
+    let d = run("SelectTableRow ()\nTableCellsJoin ()\nPosTableCellDown ()\nTableInsertColumn (1; After!)");
+    assert_eq!((text(&d)[0][0].as_str(), first(&d).col_span), ("A1B1C1", 4));
+    let d = run("SelectTableColumn ()\nTableCellsJoin ()");
+    assert_eq!((text(&d)[0][0].as_str(), first(&d).row_span), ("A1\nA2\nA3", 3));
+    let d = run("TableInsertRow (2; After!)");
+    assert_eq!((text(&d).len(), text(&d)[3][0].as_str()), (5, "A2"));
+    let d = run("TableInsertRow (1; Before!)");
+    assert_eq!(text(&d)[1][0], "A1");
+    assert_eq!(text(&run("TableDeleteRow (2)")).len(), 1);
+}
+
+#[test]
+fn an_ignored_cell_does_not_count() {
+    let mut d = Document::new();
+    d.insert_table(3, 1, None, &[chars("5"), chars("7"), chars("")], None);
+    d.table_move_prev_cell();
+    let style = TableCellStyle { ignore_calc: true, ..TableCellStyle::default() };
+    d.set_table_cell_style(Some(0), Some(0), style);
+    d.set_table_cell_formula(Some(0), Some(2), "SUM(A1:B1)", CellNumberFormat::General);
+    d.recalculate_tables();
+    assert_eq!(text(&reload(&d))[0][2], "7");
 }

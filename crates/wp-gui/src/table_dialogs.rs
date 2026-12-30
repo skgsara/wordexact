@@ -164,8 +164,10 @@ pub fn show_table_format_dialog(current: &TableFormats) -> Option<TableFormats> 
     let right = line(274, 206, "Right:", cell.border_right);
     let mut cell_fill = Input::new(130, 238, 90, 24, "Fill (#RRGGBB):");
     cell_fill.set_value(&hex(cell.fill_rgb));
-    let locked = CheckButton::new(28, 270, 200, 22, "Lock cell");
+    let locked = CheckButton::new(28, 270, 130, 22, "Lock cell");
     locked.set_checked(cell.locked);
+    let ignored = CheckButton::new(164, 270, 220, 22, "Ignore cell when calculating");
+    ignored.set_checked(cell.ignore_calc);
     g.end();
 
     let column = &current.column;
@@ -237,6 +239,7 @@ pub fn show_table_format_dialog(current: &TableFormats) -> Option<TableFormats> 
             c.border_right = read_line(&right, old.cell.border_right);
             c.fill_rgb = crate::dialogs::parse_rgb_hex(&cell_fill.value());
             c.locked = locked.is_checked();
+            c.ignore_calc = ignored.is_checked();
 
             let c = &mut new.column;
             // Values that were not edited keep their exact size.

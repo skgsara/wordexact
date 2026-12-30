@@ -3,7 +3,7 @@
 
 use crate::codes::{Attribute, BorderEdgeStyle, BorderLineStyle, TableCellStyle, TableVertAlign};
 use crate::document::Document;
-use crate::macro_engine::MacroValue;
+use crate::macro_engine::{MacroHost, MacroValue};
 use crate::native_table::{CellJustify, ColumnFormat, RowFormat, TableFormat, TablePosition};
 use crate::table_formula::CellNumberFormat;
 
@@ -197,6 +197,7 @@ pub(crate) fn run(
                 change_attributes(&mut s.attributes, args, on, parse_attribute);
             });
         }
+        "tablecellignorecalculation" => cell(doc, &mut |s| s.ignore_calc = is_on(args)),
         "tablecelllock" => cell(doc, &mut |s| s.locked = is_on(args)),
         "tablecellnumberformat" => {
             if let Some(f) = number_format(&word_at(args, 0)) {
@@ -298,6 +299,70 @@ pub(crate) fn run(
         "floatingcellnumberformat" => {
             if let Some(f) = number_format(&word_at(args, 0)) {
                 doc.edit_floating_cell_at_cursor(|def| def.num_format = f);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// WP's commands that change the grid of a table: `TableInsertRow (count; Before!)` and the like,
+/// and joining the cells between the selection's ends.
+pub(crate) fn run_grid(name: &str, args: Args, host: &mut dyn MacroHost) -> bool {
+    /// More rows or columns than one macro command can sensibly ask for.
+    const MAX_COUNT: i64 = 255;
+    let count = args.first().map_or(1, |(_, v)| v.as_i64()).clamp(1, MAX_COUNT);
+    let before = match word_at(args, 1).as_str() {
+        "before" => Some(true),
+        "after" => Some(false),
+        _ => None,
+    };
+    match (name, before) {
+        ("tableinsertrow", Some(before)) => {
+            let _ = (0..count).all(|_| host.document_mut().insert_table_row(before));
+        }
+        ("tableinsertcolumn", Some(before)) => {
+            let _ = (0..count).all(|_| host.document_mut().insert_table_col(before));
+        }
+        ("tabledeleterow", _) => {
+            let _ = (0..count).all(|_| host.document_mut().delete_table_row());
+        }
+        ("tabledeletecolumn", _) => {
+            let _ = (0..count).all(|_| host.document_mut().delete_table_col());
+        }
+        ("tablesplitcolumn", _) => {
+            host.document_mut().split_table_cell(count.max(2) as usize, 1);
+        }
+        ("tablesplitrow", _) => {
+            host.document_mut().split_table_cell(1, count.max(2) as usize);
+        }
+        ("selecttablerow" | "selecttablecolumn", _) => {
+            let row = name == "selecttablerow";
+            let line = host.document().table_line(row).unwrap_or_default();
+            if let (Some(&start), Some(&end)) = (line.first(), line.last()) {
+                host.set_selection_anchor(Some(start));
+                host.document_mut().set_cursor(end);
+            }
+        }
+        ("postablecelldown" | "postablecellup", _) => {
+            let doc = host.document();
+            let cursor = doc.cursor();
+            let line = doc.table_line(false).unwrap_or_default();
+            let next = match name {
+                "postablecelldown" => line.into_iter().find(|&at| at > cursor),
+                _ => line.into_iter().filter(|&at| at <= cursor).nth_back(1),
+            };
+            if let Some(at) = next {
+                host.document_mut().set_cursor(at);
+            }
+        }
+        ("tablecellsjoin", _) => {
+            let doc = host.document();
+            let from = host.selection_anchor().and_then(|a| doc.table_cell_at(a));
+            let (Some(from), Some(to)) = (from, doc.table_cell_at(doc.cursor())) else { return true };
+            if from.0 == to.0 {
+                host.set_selection_anchor(None);
+                host.document_mut().merge_table_cells(from.1, from.2, to.1, to.2);
             }
         }
         _ => return false,

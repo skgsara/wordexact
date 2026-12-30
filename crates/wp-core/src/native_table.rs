@@ -39,6 +39,7 @@ const ROW_DIVIDE: u8 = 0x08;
 const CELL_OWN_ATTRIBUTES: u8 = 0x01;
 const CELL_OWN_JUSTIFICATION: u8 = 0x02;
 const CELL_LOCKED: u8 = 0x80;
+const CELL_NOT_CALCULATED: u8 = 0x40;
 
 /// Index of a side in the prefix ID list of a cell code.
 pub const TOP: usize = 0;
@@ -314,6 +315,7 @@ fn decode_text_format(gate: Option<&[u8]>) -> CellText {
             _ => TableVertAlign::Top,
         },
         locked: flags & CELL_LOCKED != 0,
+        ignore_calc: flags & CELL_NOT_CALCULATED != 0,
     }
 }
 
@@ -338,7 +340,8 @@ pub(crate) fn place_first_row(code: &mut RawVariableFunction) {
 }
 
 /// Files wordexact wrote before it knew the format hold the column count where the position of
-/// the table belongs. Their first row has no place on the page, which WP never leaves out.
+/// the table belongs. Their first row says nothing about its place on the page (`PLAIN_INNER`),
+/// which WP's own files never leave out like that.
 pub(crate) fn repair_table_positions(tokens: &mut [Token]) {
     let mut define = None;
     for i in 0..tokens.len() {
@@ -347,12 +350,13 @@ pub(crate) fn repair_table_positions(tokens: &mut [Token]) {
             define = Some(i);
         } else if rv.is_table_row() || rv.is_table_cell() {
             let Some(at) = define.take() else { continue };
-            if first_row_is_placed(rv) {
+            if !CellCode::parse(rv).is_some_and(|c| c.is_from_wordexact(rv)) {
                 continue;
             }
             if let Token::RawVariable(def) = &mut tokens[at] {
                 let columns = def.table_column_count();
-                let position = def.non_deletable_and_deletable().and_then(|(nd, _)| nd.get(1).copied());
+                let nd = def.non_deletable_and_deletable().map_or(&[][..], |(nd, _)| nd);
+                let position = nd.get(1).copied().filter(|_| nd.len() == 18);
                 if columns.is_some() && columns == position {
                     def.patch_non_deletable(1, &[0]);
                 }
@@ -368,6 +372,11 @@ pub(crate) fn repair_table_positions(tokens: &mut [Token]) {
 const PLAIN_INNER: [u8; 11] = [9, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0x20];
 
 impl CellCode {
+    /// WP's own full codes always say more about the cell before them.
+    pub(crate) fn is_from_wordexact(&self, code: &RawVariableFunction) -> bool {
+        !code.body.is_empty() && self.inner == PLAIN_INNER
+    }
+
     pub fn parse(rv: &RawVariableFunction) -> Option<Self> {
         if !(rv.is_table_row() || rv.is_table_cell()) {
             return None;
@@ -499,7 +508,7 @@ impl CellCode {
     pub fn set_text_format(&mut self, t: &CellText) {
         let old = self.alignment();
         let mut new = old;
-        new[0] &= !(CELL_OWN_ATTRIBUTES | CELL_OWN_JUSTIFICATION | CELL_LOCKED);
+        new[0] &= !(CELL_OWN_ATTRIBUTES | CELL_OWN_JUSTIFICATION | CELL_LOCKED | CELL_NOT_CALCULATED);
         if let Some(j) = t.justify {
             new[0] |= CELL_OWN_JUSTIFICATION;
             new[1] = j.code();
@@ -509,6 +518,7 @@ impl CellCode {
             new[3..].copy_from_slice(&a.to_le_bytes());
         }
         new[0] |= if t.locked { CELL_LOCKED } else { 0 };
+        new[0] |= if t.ignore_calc { CELL_NOT_CALCULATED } else { 0 };
         new[2] = match t.vert_align {
             TableVertAlign::Top => 0,
             TableVertAlign::Bottom => 1,
@@ -696,6 +706,7 @@ impl CellCode {
             formula: self.formula(row, col).map(|f| crate::native_formula::wp_notation(&f)),
             num_format: self.number_type().unwrap_or_default().decode(),
             locked: text.locked,
+            ignore_calc: text.ignore_calc,
             justify: text.justify,
             attributes: attribute_list(text.attributes.unwrap_or(0)),
         }
@@ -727,6 +738,7 @@ impl CellCode {
             },
             vert_align: s.vert_align,
             locked: s.locked,
+            ignore_calc: s.ignore_calc,
         });
         self.set_number_format(s.num_format);
         let formula = s.formula.as_deref().filter(|f| !f.trim().is_empty());
@@ -779,6 +791,7 @@ pub struct CellText {
     pub attributes: Option<u32>,
     pub vert_align: TableVertAlign,
     pub locked: bool,
+    pub ignore_calc: bool,
 }
 
 pub fn attribute_list(bits: u32) -> Vec<Attribute> {

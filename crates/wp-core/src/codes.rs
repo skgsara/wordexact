@@ -3734,6 +3734,9 @@ pub struct TableCellStyle {
     pub num_format: crate::table_formula::CellNumberFormat,
     #[serde(default)]
     pub locked: bool,
+    /// Formulas do not see the value of this cell.
+    #[serde(default)]
+    pub ignore_calc: bool,
     /// `None` = the alignment of the column.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justify: Option<crate::native_table::CellJustify>,

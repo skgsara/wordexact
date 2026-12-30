@@ -139,7 +139,7 @@ pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, mut tokens: Vec<Token
     }
 }
 
-fn has_legacy_tables(tokens: &[Token]) -> bool {
+pub(crate) fn has_legacy_tables(tokens: &[Token]) -> bool {
     tokens.iter().any(|t| matches!(t, Token::RawVariable(rv) if is_legacy_table_code(rv)))
 }
 

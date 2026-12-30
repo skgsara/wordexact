@@ -2236,6 +2236,9 @@ impl Interpreter {
         if crate::macro_tables::run(&lower, &args, host.document_mut(), Self::parse_attr_enum) {
             return Ok(());
         }
+        if crate::macro_tables::run_grid(&lower, &args, host) {
+            return Ok(());
+        }
 
         match lower.as_str() {
             "application" | "comment" | "macrocommandinserter" | "local" | "global" => {}
