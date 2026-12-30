@@ -429,6 +429,13 @@ fn preview_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Report text that would be lost off the paper instead of exporting it silently.
+fn warn_off_page(layout: &wp_core::DocumentLayout) {
+    if let Some(w) = layout.off_page_warning() {
+        eprintln!("warning: {w}");
+    }
+}
+
 fn build_renderer(font_dirs: &[PathBuf]) -> PageRenderer {
     if font_dirs.is_empty() {
         PageRenderer::new()
@@ -784,7 +791,10 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 "pages": doc_layout.page_count(),
                 "exported_pages": exported_pages,
                 "embed_fonts": embed_fonts,
+                "off_page_glyphs": doc_layout.off_page_glyphs().0,
+                "warnings": doc_layout.off_page_warning().into_iter().collect::<Vec<_>>(),
             });
+            warn_off_page(&doc_layout);
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Subcommands::ExportPdf {
@@ -838,7 +848,10 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 "pages": doc_layout.page_count(),
                 "exported_pages": exported_pages,
                 "embed_fonts": embed_fonts,
+                "off_page_glyphs": doc_layout.off_page_glyphs().0,
+                "warnings": doc_layout.off_page_warning().into_iter().collect::<Vec<_>>(),
             });
+            warn_off_page(&doc_layout);
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Subcommands::DiffWpd { a, b, fail_on_diff } => {
@@ -1414,6 +1427,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     serde_json::to_string_pretty(&serde_json::json!({
                         "ok": true,
                         "report": report,
+                        "warnings": layout.off_page_warning().into_iter().collect::<Vec<_>>(),
                     }))?
                 );
             }

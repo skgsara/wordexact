@@ -339,6 +339,15 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
     Ok(state)
 }
 
+/// Show the result of an export or print, warning when some text lies off the paper.
+fn report_output_done(st_rc: &Rc<RefCell<AppState>>, message: String) {
+    let warning = st_rc.borrow().off_page_warning();
+    st_rc.borrow_mut().set_status_message(message);
+    if let Some(w) = warning {
+        dialogs::show_error_dialog(&w);
+    }
+}
+
 fn save_png_creating_parent(state: &AppState, out: &Path) -> Result<(), String> {
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1199,7 +1208,7 @@ fn main() {
                                 if let Some(path) = dialogs::save_pdf_file_dialog(Some(&preset)) {
                                     let res = st_rc.borrow().export_pdf_file(&path, &req.options);
                                     match res {
-                                        Ok(n) => st_rc.borrow_mut().set_status_message(format!(
+                                        Ok(n) => report_output_done(&st_rc, format!(
                                             "Exported PDF ({n} bytes)"
                                         )),
                                         Err(e) => dialogs::show_error_dialog(&e),
@@ -1212,7 +1221,7 @@ fn main() {
                                 if let Some(path) = dialogs::save_ps_file_dialog(Some(&preset)) {
                                     let res = st_rc.borrow().export_ps_file(&path, &req.options);
                                     match res {
-                                        Ok(n) => st_rc.borrow_mut().set_status_message(format!(
+                                        Ok(n) => report_output_done(&st_rc, format!(
                                             "Exported PostScript ({n} bytes)"
                                         )),
                                         Err(e) => dialogs::show_error_dialog(&e),
@@ -1234,7 +1243,7 @@ fn main() {
                                 };
                                 let res = st_rc.borrow().print_active_document(&opts);
                                 match res {
-                                    Ok(rep) => st_rc.borrow_mut().set_status_message(format!(
+                                    Ok(rep) => report_output_done(&st_rc, format!(
                                         "Printed ({} bytes, {})",
                                         rep.payload_bytes,
                                         &rep.payload_sha256[..rep.payload_sha256.len().min(8)]
@@ -1261,9 +1270,7 @@ fn main() {
                         };
                         let res = st_rc.borrow().export_pdf_file(&path, &opts);
                         match res {
-                            Ok(n) => st_rc
-                                .borrow_mut()
-                                .set_status_message(format!("Exported PDF ({n} bytes)")),
+                            Ok(n) => report_output_done(&st_rc, format!("Exported PDF ({n} bytes)")),
                             Err(e) => dialogs::show_error_dialog(&e),
                         }
                         need_redraw = true;
@@ -1284,9 +1291,7 @@ fn main() {
                         };
                         let res = st_rc.borrow().export_ps_file(&path, &opts);
                         match res {
-                            Ok(n) => st_rc
-                                .borrow_mut()
-                                .set_status_message(format!("Exported PostScript ({n} bytes)")),
+                            Ok(n) => report_output_done(&st_rc, format!("Exported PostScript ({n} bytes)")),
                             Err(e) => dialogs::show_error_dialog(&e),
                         }
                         need_redraw = true;

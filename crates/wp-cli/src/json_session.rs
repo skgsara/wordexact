@@ -2522,6 +2522,8 @@ impl JsonSession {
                     "pages": doc_layout.page_count(),
                     "exported_pages": exported_pages,
                     "embed_fonts": embed_fonts,
+                    "off_page_glyphs": doc_layout.off_page_glyphs().0,
+                    "warnings": doc_layout.off_page_warning().into_iter().collect::<Vec<_>>(),
                 }))
             }
             Command::ExportPdf {
@@ -2579,6 +2581,8 @@ impl JsonSession {
                     "pages": doc_layout.page_count(),
                     "exported_pages": exported_pages,
                     "embed_fonts": embed_fonts,
+                    "off_page_glyphs": doc_layout.off_page_glyphs().0,
+                    "warnings": doc_layout.off_page_warning().into_iter().collect::<Vec<_>>(),
                 }))
             }
             Command::RecordMacroStart => {
@@ -3890,7 +3894,11 @@ impl JsonSession {
                         ..wp_core::PrintJobOptions::default()
                     },
                 )?;
-                Ok(serde_json::json!({ "ok": true, "report": report }))
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "report": report,
+                    "warnings": dl.off_page_warning().into_iter().collect::<Vec<_>>(),
+                }))
             }
             Command::ListPrinters => {
                 let printers = wp_core::list_printers();

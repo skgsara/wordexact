@@ -1072,12 +1072,42 @@ impl RawVariableFunction {
         self.group == 0xD0 && self.subgroup == 0x0A
     }
 
+    /// Returns `true` for every Table Row code.
+    ///
+    /// WP rewrites the subgroup with the break that precedes the row: `0x0B` plain, `0x0C` at a
+    /// soft end of column, `0x0D` at a soft end of page, `0x0E`/`0x0F` at a hard end of column
+    /// (`0x0F` also at end of page) and `0x10` at a hard end of page (`docs/re/19-table-pagination.md`).
     pub fn is_table_row(&self) -> bool {
-        self.group == 0xD0 && matches!(self.subgroup, 0x0B | 0x0C | 0x0D | 0x0E | 0x13)
+        self.group == 0xD0 && matches!(self.subgroup, 0x0B..=0x10)
     }
 
+    /// Returns `true` for a Table Row that starts after a hard page break (`0xD0 0x10`).
+    pub fn is_table_row_hard_page(&self) -> bool {
+        self.group == 0xD0 && self.subgroup == 0x10
+    }
+
+    /// Returns `true` for a Table Row whose "divide row across pages" flag (`0x08` in the `0x80`
+    /// row-information block after the `0x20` marker) is set.
+    ///
+    /// Verified on live WP 8.1: WP only splits a row taller than a page when this flag is set.
+    pub fn table_row_divides_across_pages(&self) -> bool {
+        if !self.is_table_row() {
+            return false;
+        }
+        let Some((nd, _)) = self.non_deletable_and_deletable() else {
+            return false;
+        };
+        if nd.len() < 2 {
+            return false;
+        }
+        let tail = 2 + u16::from_le_bytes([nd[0], nd[1]]) as usize;
+        nd.get(tail) == Some(&0x80) && nd.get(tail + 1).is_some_and(|f| f & 0x08 != 0)
+    }
+
+    /// Returns `true` for every Table Off code: `0x11` plain, `0x12` at a soft end of column and
+    /// `0x13` at a soft end of page.
     pub fn is_table_off(&self) -> bool {
-        self.group == 0xD0 && matches!(self.subgroup, 0x10 | 0x11 | 0x12)
+        self.group == 0xD0 && matches!(self.subgroup, 0x11..=0x13)
     }
 
     /// Parse column width and horizontal cell padding from a `0xD4 0x2C` token.

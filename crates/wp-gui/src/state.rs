@@ -3235,6 +3235,20 @@ impl AppState {
         Ok(count)
     }
 
+    /// Warning to show after an export or print whose text runs off the paper.
+    pub fn off_page_warning(&self) -> Option<String> {
+        self.renderer
+            .layout_document_with_options(
+                &self.active().document,
+                &LayoutOptions {
+                    enable_kerning: self.config.enable_kerning,
+                    size_ratios: self.config.size_ratios,
+                    ..LayoutOptions::default()
+                },
+            )
+            .off_page_warning()
+    }
+
     pub fn print_active_document(
         &self,
         opts: &wp_core::PrintJobOptions,
