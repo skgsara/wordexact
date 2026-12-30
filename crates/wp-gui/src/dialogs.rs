@@ -1,5 +1,6 @@
 //! Classic Motif-style FLTK dialogs for `wordexact`.
 
+use crate::icons::{apply_icon, IconId};
 use crate::state::DocumentStats;
 use fltk::app;
 use fltk::button::{Button, CheckButton, ReturnButton};
@@ -1559,30 +1560,35 @@ pub fn show_preferences_hub_dialog(
     let accepted = Rc::new(RefCell::new(false));
 
     let mut win = Window::default()
-        .with_size(530, 265)
+        .with_size(540, 305)
         .with_label("Preferences");
     win.make_modal(true);
 
-    let mut hdr = Frame::new(14, 10, 500, 20, "Configure WordPerfect 8.1 / wordexact Preferences:");
+    let mut hdr = Frame::new(16, 10, 508, 20, "Configure WordPerfect 8.1 / wordexact Preferences:");
     hdr.set_align(Align::Left | Align::Inside);
 
-    let labels = [
-        "Display",
-        "Environment",
-        "Files",
-        "Summary",
-        "Font",
-        "Convert",
-        "App Bar",
-        "Keyboard",
-        "Colors",
-        "Print",
+    let items = [
+        ("Display", IconId::PrefDisplay, "Document, View/Zoom, Reveal Codes, and units"),
+        ("Environment", IconId::PrefEnvironment, "User info, prompts, and workspace settings"),
+        ("Files", IconId::PrefFiles, "Default document, backup, macro, and style folders"),
+        ("Summary", IconId::PrefSummary, "Document Summary defaults"),
+        ("Font", IconId::PrefFont, "Size attribute ratios and redline options"),
+        ("Convert", IconId::PrefConvert, "Delimiter settings for file conversion"),
+        ("App Bar", IconId::PrefAppBar, "Application Bar well visibility"),
+        ("Keyboard", IconId::PrefKeyboard, "Keyboard mapping profile (XWP8 / WPWin8 / DOS)"),
+        ("Colors", IconId::PrefColors, "Document and Reveal Codes color scheme"),
+        ("Print", IconId::PrefPrint, "Default PDF/PostScript export options"),
     ];
-    for (idx, lbl) in labels.iter().enumerate() {
+    for (idx, (lbl, icon_id, tip)) in items.iter().enumerate() {
         let col = (idx % 5) as i32;
         let row = (idx / 5) as i32;
-        let mut b = Button::new(16 + col * 101, 42 + row * 68, 94, 56, *lbl);
+        let mut b = Button::new(16 + col * 103, 42 + row * 94, 96, 80, *lbl);
         b.set_frame(FrameType::UpBox);
+        b.set_label_size(11);
+        b.set_align(Align::Inside);
+        b.visible_focus(false);
+        b.set_tooltip(tip);
+        apply_icon(&mut b, *icon_id);
         let d = Rc::clone(&draft);
         b.set_callback(move |_| {
             let cur = d.borrow().clone();
@@ -1604,11 +1610,11 @@ pub fn show_preferences_hub_dialog(
         });
     }
 
-    let mut btn_load = Button::new(16, 212, 84, 28, "Load INI...");
-    let mut btn_save = Button::new(108, 212, 84, 28, "Save INI...");
-    let mut btn_reset = Button::new(200, 212, 108, 28, "Reset Defaults");
-    let mut btn_ok = ReturnButton::new(350, 212, 78, 28, "OK");
-    let mut btn_cancel = Button::new(436, 212, 78, 28, "Cancel");
+    let mut btn_load = Button::new(16, 256, 84, 28, "Load INI...");
+    let mut btn_save = Button::new(108, 256, 84, 28, "Save INI...");
+    let mut btn_reset = Button::new(200, 256, 108, 28, "Reset Defaults");
+    let mut btn_ok = ReturnButton::new(360, 256, 78, 28, "OK");
+    let mut btn_cancel = Button::new(446, 256, 78, 28, "Cancel");
 
     {
         let d = Rc::clone(&draft);

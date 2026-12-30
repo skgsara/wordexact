@@ -45,7 +45,7 @@ cargo run -p wp-cli -- render --wpd tests/fixtures/phase2_gate.wpd --out /tmp/pr
 cargo run -p wp-gui -- tests/fixtures/phase2_gate.wpd
 
 # Deterministic headless canvas dump / smoke test (flags: --font-dir, --dpi, --canvas-size WxH,
-# --prefs <ini>, --macro <wcm>, --reveal-codes / --no-reveal-codes, --fit-page, --no-margin-guides,
+# --prefs <ini>, --macro <wcm>, --ruler, --reveal-codes / --no-reveal-codes, --fit-page, --no-margin-guides,
 # --hide-cursor, --dump-canvas <png>, --smoke-exit-ms <ms>, --smoke-dump-canvas <png>)
 cargo run -p wp-gui -- --canvas-size 850x568 --hide-cursor --dump-canvas /tmp/gui_canvas.png tests/fixtures/phase2_gate.wpd
 ```
@@ -97,6 +97,9 @@ python3 scripts/diff_phase5_m3.py --wp-cli-only
 # 9. Run Phase 5 Milestone 4 (macros, preferences, find/replace, case, summary 0x12) verification
 python3 scripts/diff_phase5_m4.py --live-cross-play
 python3 scripts/diff_phase5_m4.py --wp-cli-only
+
+# 10. Run Phase 6 live Xvfb GUI verification (icons, Property Bar, Ruler Bar, page jump, QuickMenu, Preferences Hub)
+python3 scripts/test_phase6_gui_xvfb.py
 ```
 
 See [reference/NOTES.md](reference/NOTES.md) for required runtime `.deb`s, the `overlayfs` + `libc5` `getcwd()` `--tmpfs` workaround, and Ghidra 12.1.4 headless analysis commands.
@@ -115,6 +118,7 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
   - **Milestone 2 (tables, columns, and styles):** Complete (`docs/re/08-tables-columns-styles.md`, CI run [`52629595633`](https://github.com/skgsara/wordexact/actions/runs/52629595633) — 46/46 `[MATCH]`).
   - **Milestone 3 (PostScript / PDF export engine):** Complete (`docs/re/09-postscript-pdf-export.md`; Type 1 `.pfb`/`.afm` embedding, 27-slot CP1252 WinAnsi parity, arbitrary RGB, mixed Portrait/Landscape/Portrait orientations, `/PageLabels`, deterministic `/Info`, `0`-px Ghostscript 100/300 DPI parity, live WP 8.1 cross-open & 49/49 corpus stress, CI run [`52642469316`](https://github.com/skgsara/wordexact/actions/runs/52642469316) — 52/52 `[MATCH]`).
   - **Milestone 4 (macro engine & remaining preference dialogs):** Complete (`docs/re/10-macros-and-preferences.md`; clean-room PerfectScript interpreter & `.wcm` codec/recorder with live-verified `Italics!` / `AttributeRelativeSizeToggle` / `AttributePositionToggle`, 10-category Motif Preferences hub & deterministic `LF`-only INI codec, Find/Replace, Convert Case, Go To, interactive Font chooser, `0x12` Extended Document Summary, 9/9 live WP 8.1 cross-play & cross-open checks, CI run [`52656902708`](https://github.com/skgsara/wordexact/actions/runs/52656902708) — 58/58 `[MATCH]`).
+- **Phase 6 — Authentic WP 8.1 FLTK GUI & Clean-Room Motif Icon Set (`wp-gui`):** Complete (`docs/re/11-motif-gui-and-icons.md`; 40 clean-room 16-color VGA/Motif icons + etched disabled variants, 22-icon Toolbar with QuickTips, context-sensitive Property Bar, toggleable `Alt+Shift+F3` / `--ruler` Ruler Bar, scrollbar `@-38|>`/`@-32|>` page-jump buttons, interactive 4-well Application Bar, static Document/Reveal Codes QuickMenus, and illustrated 10-icon Preferences Hub; 5/5 live `Xvfb` checks passing with `0` diff blit px, leaving `wp-core`/`wp-render` untouched).
 
 ## Hard Clean-Room Rules
 

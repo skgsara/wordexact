@@ -24,12 +24,13 @@ GATE_WPD = REPO_ROOT / "tests" / "fixtures" / "phase2_gate.wpd"
 
 # Must match crates/wp-gui/src/main.rs and canvas.rs.
 MENU_H = 26
-TOOLBAR_H = 28
+TOOLBAR_H = 30
+PROPBAR_H = 28
 CANVAS_BEZEL_PX = 2
 CANVAS_W = 850
 CANVAS_H = 568
 CANVAS_OFF_X = CANVAS_BEZEL_PX
-CANVAS_OFF_Y = MENU_H + TOOLBAR_H + CANVAS_BEZEL_PX
+CANVAS_OFF_Y = MENU_H + TOOLBAR_H + PROPBAR_H + CANVAS_BEZEL_PX
 
 
 def rgb_bytes(path: Path, crop: str | None = None) -> tuple[int, int, bytes]:
@@ -228,7 +229,9 @@ def main() -> int:
             wid = wait_for_window(env)
             time.sleep(0.6)
             subprocess.run(["xdotool", "windowfocus", "--sync", wid], env=env, check=False)
-            subprocess.run(["xdotool", "mousemove", "--window", wid, "200", "200", "click", "1"], env=env, check=True)
+            subprocess.run(["xdotool", "mousemove", "--window", wid, "200", "200"], env=env, check=True)
+            time.sleep(0.1)
+            subprocess.run(["xdotool", "click", "1"], env=env, check=True)
             time.sleep(0.25)
 
             shot_on = OUT_DIR / "02_reveal_on.png"
@@ -255,6 +258,8 @@ def main() -> int:
             # Toggle Reveal Codes back on via Alt+F3.
             subprocess.run(["xdotool", "key", "--window", wid, "alt+F3"], env=env, check=True)
             time.sleep(0.35)
+            subprocess.run(["xdotool", "windowfocus", "--sync", wid], env=env, check=False)
+            time.sleep(0.1)
 
             # Type formatted text with Ctrl+B bold toggle and Enter.
             subprocess.run(["xdotool", "type", "--window", wid, "--delay", "25", "Hello "], env=env, check=True)

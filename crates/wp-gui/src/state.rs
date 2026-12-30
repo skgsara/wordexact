@@ -70,6 +70,7 @@ pub struct AppState {
     last_find: String,
     last_replace: String,
     last_macro_path: Option<PathBuf>,
+    typeover_mode: bool,
 }
 
 impl AppState {
@@ -108,6 +109,7 @@ impl AppState {
             last_find: String::new(),
             last_replace: String::new(),
             last_macro_path: None,
+            typeover_mode: false,
         }
     }
 
@@ -184,9 +186,43 @@ impl AppState {
         self.re_render();
     }
 
+    /// Return `(family, size_50pt, justification, line_spacing)` active at the current cursor.
+    pub fn font_and_layout_at_cursor(&self) -> (String, u32, Justification, f64) {
+        let mut family = self.rendered.layout.initial_font_family.clone();
+        let mut size_50pt = self.rendered.layout.initial_size_50pt;
+        let mut just = Justification::Left;
+        let mut spacing = 1.0f64;
+        let end = self.document.cursor().min(self.document.tokens().len());
+        for tok in &self.document.tokens()[..end] {
+            if let Token::RawVariable(rv) = tok {
+                if let Some(pid) = rv.font_face_pid() {
+                    if let Some(name) = self
+                        .document
+                        .wpd_prefix()
+                        .and_then(|p| p.packet_by_id(pid))
+                        .and_then(|pkt| pkt.desired_font_name())
+                    {
+                        family = name;
+                    }
+                }
+                if let Some(sz) = rv.font_size_50pt() {
+                    size_50pt = sz.max(50);
+                }
+                if let Some(jcode) = rv.justification_code() {
+                    if let Some(j) = Justification::from_wpd_code(jcode) {
+                        just = j;
+                    }
+                }
+                if let Some(fp16) = rv.line_spacing_fp16() {
+                    spacing = (fp16 as f64 / 65_536.0).clamp(0.5, 8.0);
+                }
+            }
+        }
+        (family, size_50pt, just, spacing)
+    }
+
     pub fn active_font_info(&self) -> (String, u32, Option<String>) {
-        let family = self.rendered.layout.initial_font_family.clone();
-        let size_50pt = self.rendered.layout.initial_size_50pt;
+        let (family, size_50pt, _, _) = self.font_and_layout_at_cursor();
         let style = wp_core::FontStyle {
             family: family.clone(),
             bold: self.document.is_attribute_active(Attribute::Bold),
@@ -195,6 +231,22 @@ impl AppState {
         };
         let resolved = self.renderer.catalog().resolved_font_name(&style);
         (family, size_50pt, resolved)
+    }
+
+    #[cfg(test)]
+    pub fn is_typeover(&self) -> bool {
+        self.typeover_mode
+    }
+
+    pub fn toggle_typeover(&mut self) {
+        self.typeover_mode = !self.typeover_mode;
+        self.note_activity();
+        self.set_status_message(if self.typeover_mode {
+            "Typeover mode"
+        } else {
+            "Insert mode"
+        });
+        self.re_render();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -281,8 +333,20 @@ impl AppState {
             return;
         }
         self.push_undo();
-        self.delete_active_selection_inner();
-        self.document.insert_str(&normalized);
+        let had_selection = self.delete_active_selection_inner();
+        if self.typeover_mode && !had_selection && !normalized.contains('\n') {
+            for ch in normalized.chars() {
+                if matches!(
+                    self.document.tokens().get(self.document.cursor()),
+                    Some(Token::Char(_))
+                ) {
+                    self.document.delete_forward();
+                }
+                self.document.insert_char(ch);
+            }
+        } else {
+            self.document.insert_str(&normalized);
+        }
         for seg in normalized.split_inclusive('\n') {
             if let Some(body) = seg.strip_suffix('\n') {
                 if !body.is_empty() {
@@ -1104,8 +1168,104 @@ impl AppState {
         self.re_render();
     }
 
+    pub fn set_zoom_percent(&mut self, pct: u16) {
+        self.config.view_mode = ViewMode::PageDirect;
+        self.config.zoom_percent = pct.clamp(25, 400);
+        self.clamp_scroll();
+        self.re_render();
+    }
+
+    pub fn set_left_margin_wpu(&mut self, wpu: i32) {
+        let (page_w, _, _) = self.active_page_margins_wpu();
+        let max_m = (page_w / 2 - 600).max(300);
+        let clamped = wpu.clamp(300, max_m);
+        self.push_undo();
+        self.selection_anchor = None;
+        if self.document.cursor() == self.document.min_cursor() {
+            let old = *self.document.page();
+            self.document.set_page_geometry(PageGeometry {
+                margin_left: Wpu(clamped),
+                ..old
+            });
+        }
+        self.document.insert_token(Token::MarginLeft(Wpu(clamped)));
+        self.macro_recorder.record(RecordedAction::Margin {
+            side: 'l',
+            inches: Wpu(clamped).to_inches(),
+        });
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.set_status_message(format!("Left Margin: {:.2}\"", Wpu(clamped).to_inches()));
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn set_right_margin_wpu(&mut self, wpu: i32) {
+        let (page_w, _, _) = self.active_page_margins_wpu();
+        let max_m = (page_w / 2 - 600).max(300);
+        let clamped = wpu.clamp(300, max_m);
+        self.push_undo();
+        self.selection_anchor = None;
+        if self.document.cursor() == self.document.min_cursor() {
+            let old = *self.document.page();
+            self.document.set_page_geometry(PageGeometry {
+                margin_right: Wpu(clamped),
+                ..old
+            });
+        }
+        self.document.insert_token(Token::MarginRight(Wpu(clamped)));
+        self.macro_recorder.record(RecordedAction::Margin {
+            side: 'r',
+            inches: Wpu(clamped).to_inches(),
+        });
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.set_status_message(format!("Right Margin: {:.2}\"", Wpu(clamped).to_inches()));
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn active_page_margins_wpu(&self) -> (i32, i32, i32) {
+        let idx = self.current_page_index();
+        let (pw, mut ml, mut mr, page_start) =
+            if let Some(pg) = self.rendered.document_layout.pages.get(idx) {
+                let start = pg.lines.first().map(|l| l.start_token).unwrap_or(0);
+                (pg.page_width_wpu, pg.margin_left_wpu, pg.margin_right_wpu, start)
+            } else {
+                let pg = self.document.page();
+                (pg.width.0, pg.margin_left.0, pg.margin_right.0, 0)
+            };
+        let tokens = self.document.tokens();
+        let end = self.document.cursor().min(tokens.len());
+        let lo = page_start.min(end);
+        for tok in &tokens[lo..end] {
+            match tok {
+                Token::MarginLeft(w) => ml = w.0,
+                Token::MarginRight(w) => mr = w.0,
+                _ => {}
+            }
+        }
+        (pw, ml, mr)
+    }
+
+    pub fn current_page_index(&self) -> usize {
+        self.rendered
+            .document_layout
+            .cursor
+            .map(|c| c.page_index)
+            .unwrap_or(0)
+            .min(self.rendered.document_layout.page_count().saturating_sub(1))
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.rendered.document_layout.page_count()
+    }
+
     pub fn reset_view(&mut self) {
         self.config.view_mode = ViewMode::PageDirect;
+        self.config.zoom_percent = 100;
         self.config.show_margin_guides = true;
         self.config.reveal_codes_ratio = 0.28;
         self.config.scroll_x_px = 0;
@@ -1501,16 +1661,9 @@ impl AppState {
         changed
     }
 
-    pub fn go_to_page(&mut self, page_num: usize) -> bool {
+    fn go_to_page_index(&mut self, page_idx: usize) -> bool {
         let pages = &self.rendered.document_layout.pages;
-        if pages.is_empty() {
-            return false;
-        }
-        let target = pages
-            .iter()
-            .find(|p| p.displayed_page_number as usize == page_num)
-            .or_else(|| pages.get(page_num.saturating_sub(1)));
-        let Some(pg) = target else {
+        let Some(pg) = pages.get(page_idx) else {
             return false;
         };
         let min = self.document.min_cursor();
@@ -1520,29 +1673,101 @@ impl AppState {
             .map(|l| l.start_token)
             .unwrap_or(min)
             .max(min);
-        let page_idx = pg.page_index;
+        let disp_num = pg.displayed_page_number;
         self.selection_anchor = None;
         self.document.set_cursor(tok);
         self.preferred_x_wpu = None;
         if self.config.view_mode == ViewMode::FitPage {
             self.config.page_index = Some(page_idx);
         } else {
+            let zoom_scale = if self.config.zoom_percent != 100 {
+                (self.config.zoom_percent.clamp(25, 400) as f32) / 100.0
+            } else {
+                1.0
+            };
             let mut target_y = 0i32;
             for (i, p) in pages.iter().enumerate() {
                 if i == page_idx {
                     break;
                 }
-                target_y += Wpu(p.page_height_wpu).to_pixels(self.config.dpi)
-                    + wp_render::INTER_PAGE_GAP_PX;
+                let ph = ((Wpu(p.page_height_wpu).to_pixels(self.config.dpi) as f32) * zoom_scale)
+                    .round() as i32;
+                target_y += ph + wp_render::INTER_PAGE_GAP_PX;
             }
             self.config.scroll_y_px = target_y;
         }
         self.note_activity();
-        self.re_render();
         self.clamp_scroll();
         self.re_render();
-        self.set_status_message(format!("Page {page_num}"));
+        self.set_status_message(format!("Page {disp_num}"));
         true
+    }
+
+    pub fn go_to_page(&mut self, page_num: usize) -> bool {
+        let pages = &self.rendered.document_layout.pages;
+        if pages.is_empty() {
+            return false;
+        }
+        let target_idx = pages
+            .iter()
+            .position(|p| p.displayed_page_number as usize == page_num)
+            .or_else(|| {
+                let i = page_num.saturating_sub(1);
+                if i < pages.len() {
+                    Some(i)
+                } else {
+                    None
+                }
+            });
+        let Some(idx) = target_idx else {
+            return false;
+        };
+        self.go_to_page_index(idx)
+    }
+
+    pub fn go_to_prev_page(&mut self) -> bool {
+        let cur = self.current_page_index();
+        if cur == 0 {
+            return false;
+        }
+        self.go_to_page_index(cur - 1)
+    }
+
+    pub fn go_to_next_page(&mut self) -> bool {
+        let cur = self.current_page_index();
+        let total = self.page_count();
+        if cur + 1 >= total {
+            return false;
+        }
+        self.go_to_page_index(cur + 1)
+    }
+
+    pub fn set_font_face_only(&mut self, family: &str) {
+        self.push_undo();
+        self.delete_active_selection_inner();
+        self.document.insert_font_face(family, None);
+        self.macro_recorder.record(RecordedAction::FontFace {
+            family: family.to_string(),
+            size_pt: None,
+        });
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn set_font_size_only(&mut self, size_pt: f64) {
+        let clamped_pt = size_pt.clamp(4.0, 144.0);
+        let size_50pt = (clamped_pt * 50.0).round() as u32;
+        self.push_undo();
+        self.delete_active_selection_inner();
+        self.document.insert_font_size(size_50pt);
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+        self.ensure_cursor_visible();
     }
 
     pub fn insert_justification(&mut self, just: Justification) {
@@ -1674,6 +1899,15 @@ impl AppState {
         }
     }
 
+    /// Dedicated Insert/Typeover well label for the interactive Application Bar.
+    pub fn status_insert_mode_text(&self) -> &'static str {
+        if self.typeover_mode {
+            " Typeover"
+        } else {
+            " Insert"
+        }
+    }
+
     /// Center status bar well: transient message or mode + Reveal Codes state.
     pub fn status_mode_text(&self) -> String {
         let rec_prefix = if self.macro_recorder.is_recording() && self.preferences.app_bar.show_macro_status {
@@ -1697,7 +1931,12 @@ impl AppState {
             let n = self.document.plain_text_range(lo, hi).chars().count();
             format!(" {rec_prefix}Select ({n} chars)  |  Reveal Codes: {reveal}")
         } else {
-            format!(" {rec_prefix}Insert  |  Reveal Codes: {reveal}")
+            let mode = if self.typeover_mode {
+                "Typeover"
+            } else {
+                "Insert"
+            };
+            format!(" {rec_prefix}{mode}  |  Reveal Codes: {reveal}")
         }
     }
 
@@ -2223,5 +2462,70 @@ mod tests {
         assert!(fresh.go_to_page(1));
         assert!(fresh.status_position_text().starts_with(" Pg 1 "));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase6_state_typeover_zoom_margins_page_jump_and_cursor_font_work() {
+        let mut state = test_state("ab", true);
+        state.move_doc_start(false);
+        state.toggle_attribute(Attribute::Bold);
+        state.insert_text("X");
+        state.move_doc_start(false);
+        state.toggle_typeover();
+        assert!(state.is_typeover());
+        assert_eq!(state.status_insert_mode_text(), " Typeover");
+        // Typeover right before [Bold On] must NOT delete [Bold On]; it inserts before it.
+        state.insert_text("Z");
+        assert!(state.document().reveal_codes_string().contains("[Bold On]X[Bold Off]"));
+        // Moving onto 'a' overwrites 'a' with 'Q'.
+        state.move_doc_end(false);
+        state.move_left(false);
+        state.move_left(false);
+        state.insert_text("Q");
+        assert_eq!(state.document().plain_text(), "ZXQb");
+
+        // Zoom & reset_view.
+        state.set_zoom_percent(150);
+        assert_eq!(state.config().zoom_percent, 150);
+        state.reset_view();
+        assert_eq!(state.config().zoom_percent, 100);
+
+        // Margins from ruler + undo.
+        let before_tokens = state.document().tokens().len();
+        state.set_left_margin_wpu(1800);
+        assert_eq!(state.active_page_margins_wpu().1, 1800);
+        assert!(state.undo());
+        assert_eq!(state.document().tokens().len(), before_tokens);
+        state.set_right_margin_wpu(1500);
+        assert_eq!(state.active_page_margins_wpu().2, 1500);
+
+        // Multi-page prev/next navigation.
+        let mut mp = test_state("P1", false);
+        mp.insert_token(Token::HardPage);
+        mp.insert_text("P2");
+        mp.insert_token(Token::HardPage);
+        mp.insert_text("P3");
+        assert_eq!(mp.page_count(), 3);
+        mp.move_doc_start(false);
+        assert_eq!(mp.current_page_index(), 0);
+        assert!(mp.go_to_next_page());
+        assert_eq!(mp.current_page_index(), 1);
+        assert!(mp.go_to_next_page());
+        assert_eq!(mp.current_page_index(), 2);
+        assert!(!mp.go_to_next_page());
+        assert!(mp.go_to_prev_page());
+        assert_eq!(mp.current_page_index(), 1);
+
+        // Cursor-aware font & layout readout.
+        mp.move_doc_end(false);
+        mp.set_font_face_only("Helve-WP");
+        mp.set_font_size_only(14.0);
+        mp.insert_justification(Justification::Center);
+        mp.insert_line_spacing(1.5);
+        let (fam, sz, just, sp) = mp.font_and_layout_at_cursor();
+        assert_eq!(fam, "Helve-WP");
+        assert_eq!(sz, 700);
+        assert_eq!(just, Justification::Center);
+        assert!((sp - 1.5).abs() < 0.01);
     }
 }

@@ -42,10 +42,16 @@ pub enum UiAction {
 
     ToggleRevealCodes,
     ToggleMarginGuides,
+    ToggleToolbar,
+    TogglePropertyBar,
+    ToggleRulerBar,
+    ToggleAppBar,
     SetPageDirectView,
     SetFitPageView,
+    SetZoomPercent(u16),
     ResetView,
 
+    ToggleTypeover,
     InsertText(String),
     InsertHardReturn,
     InsertTab,
@@ -66,12 +72,20 @@ pub enum UiAction {
     MoveDocEnd(bool),
     MovePageUp(bool),
     MovePageDown(bool),
+    PrevPage,
+    NextPage,
 
     ToggleAttr(Attribute),
+    SetFontFace(String),
+    SetFontSizePt(f64),
+    ApplyQuickStyle(String),
+    SetLeftMarginWpu(i32),
+    SetRightMarginWpu(i32),
     ShowFontDialog,
     ShowMarginsDialog,
     ShowPageSizeDialog,
     ShowLineSpacingDialog,
+    SetLineSpacing(f64),
     InsertJustification(Justification),
     ShowHeaderFooterDialog,
     ShowPageNumberingDialog,
@@ -166,6 +180,25 @@ impl DocumentCanvas {
             let dispatch = Rc::clone(&dispatch);
             let dragging_selection: Rc<Cell<Option<(usize, bool)>>> = Rc::new(Cell::new(None));
             let dragging_divider: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+            let doc_ctx_menu = fltk::menu::MenuItem::new(&[
+                "Cut",
+                "Copy",
+                "Paste",
+                "Select All",
+                "Font...",
+                "Margins...",
+                "Page Size...",
+                "Insert Table...",
+                "Find and Replace...",
+                "Reveal Codes",
+            ]);
+            let reveal_ctx_menu = fltk::menu::MenuItem::new(&[
+                "Delete Forward",
+                "Delete Backward",
+                "Select All",
+                "Hide Reveal Codes",
+                "Preferences...",
+            ]);
 
             inner.handle(move |wid, ev| {
                 let local_x = app::event_x() - wid.x() - CANVAS_BEZEL_PX;
@@ -222,6 +255,71 @@ impl DocumentCanvas {
                     }
                     Event::Push => {
                         let _ = wid.take_focus();
+                        if app::event_button() == 3 {
+                            let (in_reveal, moved) = if let Ok(mut st) = ev_state.try_borrow_mut() {
+                                let hit = st.hit_test(local_x, local_y);
+                                match hit {
+                                    CanvasHit::RevealCodes { .. } => (true, false),
+                                    CanvasHit::Document { .. } => {
+                                        if st.selection_pair().is_none() {
+                                            st.click_at(local_x, local_y, 0, false);
+                                            (false, true)
+                                        } else {
+                                            (false, false)
+                                        }
+                                    }
+                                    CanvasHit::SplitDivider => return true,
+                                }
+                            } else {
+                                return false;
+                            };
+                            if moved {
+                                wid.redraw();
+                                dispatch(UiAction::SyncChrome);
+                            }
+                            let popup_x = app::event_x();
+                            let popup_y = app::event_y();
+                            let picked = if in_reveal {
+                                reveal_ctx_menu.popup(popup_x, popup_y)
+                            } else {
+                                doc_ctx_menu.popup(popup_x, popup_y)
+                            };
+                            if let Some(item) = picked {
+                                if let Some(lbl) = item.label() {
+                                    let action = match (in_reveal, lbl.as_str()) {
+                                        (false, "Cut") => Some(UiAction::Cut),
+                                        (false, "Copy") => Some(UiAction::Copy),
+                                        (false, "Paste") => Some(UiAction::RequestPaste),
+                                        (_, "Select All") => Some(UiAction::SelectAll),
+                                        (false, "Font...") => Some(UiAction::ShowFontDialog),
+                                        (false, "Margins...") => Some(UiAction::ShowMarginsDialog),
+                                        (false, "Page Size...") => {
+                                            Some(UiAction::ShowPageSizeDialog)
+                                        }
+                                        (false, "Insert Table...") => {
+                                            Some(UiAction::ShowCreateTableDialog)
+                                        }
+                                        (false, "Find and Replace...") => {
+                                            Some(UiAction::ShowFindReplaceDialog)
+                                        }
+                                        (false, "Reveal Codes")
+                                        | (true, "Hide Reveal Codes") => {
+                                            Some(UiAction::ToggleRevealCodes)
+                                        }
+                                        (true, "Delete Forward") => Some(UiAction::DeleteForward),
+                                        (true, "Delete Backward") => Some(UiAction::DeleteBackward),
+                                        (true, "Preferences...") => {
+                                            Some(UiAction::ShowPreferencesDialog)
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(act) = action {
+                                        dispatch(act);
+                                    }
+                                }
+                            }
+                            return true;
+                        }
                         if app::event_button() == 1 {
                             let clicks = app::event_clicks_num();
                             let shift = app::event_state().contains(Shortcut::Shift);
@@ -345,6 +443,11 @@ fn translate_keydown(
         ctrl
     };
 
+    // Ruler Bar toggle (WP 8.1 Alt+Shift+F3).
+    if key == Key::F3 && alt && shift && !accel {
+        return Some(UiAction::ToggleRulerBar);
+    }
+
     // Reveal Codes toggle (WP 8.1 Alt+F3 or Shift+Ctrl+F3).
     if key == Key::F3 && (alt || (accel && shift)) {
         return Some(UiAction::ToggleRevealCodes);
@@ -440,6 +543,7 @@ fn translate_keydown(
             Key::Delete => return Some(UiAction::DeleteForward),
             Key::Enter | Key::KPEnter => return Some(UiAction::InsertHardReturn),
             Key::Tab => return Some(UiAction::InsertTab),
+            Key::Insert if !shift => return Some(UiAction::ToggleTypeover),
             Key::Escape => return Some(UiAction::ClearSelection),
             _ => {}
         }

@@ -4,6 +4,11 @@
 - **Core Parity:** `.wpd` binary output, Reveal Codes stream, pagination, and PostScript/PDF export MUST be bit-for-bit/layout-identical across macOS, Windows, and Linux.
 - **UI Strategy:** Hybrid — `fltk-rs` for Motif-style window chrome/dialogs; custom pure-Rust pixel buffer (`wp-render`) for the document view and Reveal Codes pane.
 - **Verification:** Every feature milestone must be verified against the real WP 8.1 binary running in `Xvfb` (via `xwp8users.com` compatibility setup) or via Ghidra decompilation notes in `docs/re/`.
+- **Supported Platform Targets:**
+  - **macOS:** `x86_64`, `arm64` *(CI opt-in until GitHub restores hosted macOS runner capacity)*
+  - **Linux:** `x86` (`i686`), `x86_64`, `arm` (`armv7`), `arm64` (`aarch64`)
+  - **Windows:** `x86` (`i686`), `x86_64`, `arm64` (`aarch64`)
+- **Long-Term Performance & Memory Benchmark:** Under the hardware performance/memory envelope of WordPerfect 8.1 for Linux's minimum requirements (486/Pentium-class CPU cap, 16–24 MB RAM budget), `wordexact` must match or exceed original 32-bit `xwp` speed and stay within budget across startup, open, sustained typing, scrolling, Reveal Codes toggle, and PS/PDF export.
 
 ---
 
@@ -40,3 +45,27 @@
 - [x] Tables, columns, and styles.
 - [x] PostScript / PDF export engine matching WP 8.1's exact page layout.
 - [x] Macro engine & remaining preference dialogs.
+
+## Phase 6: Authentic WP 8.1 FLTK GUI & Clean-Room Motif Icon Set (`wp-gui`)
+- [x] Add cohesive clean-room 16-color Motif pixel-art icons (`crates/wp-gui/src/icons.rs`: 30× `16×16` toolbar/property-bar icons + 10× `24×24` Preferences Hub icons + classic etched disabled variants).
+- [x] Implement two-tier **Toolbar** (icon buttons, Motif dividers, pale-yellow QuickTips) and context-sensitive **Property Bar** (Font Face, Font Size, B/I/U, Justification, Line Spacing, QuickStyle, Zoom, Font dialog).
+- [x] Implement toggleable **Ruler Bar** (`View -> Ruler Bar` / `Alt+Shift+F3` / `--ruler`) aligned to paper geometry with inch/metric ticks, default tab markers, and draggable Left/Right margin triangles.
+- [x] Add vertical scrollbar **Page Up / Page Down** jump buttons, interactive clickable 4-well **Application Bar** (honoring `Preferences::app_bar`), **QuickMenus** (right-click context menus on Document & Reveal Codes panes), and illustrated 10-icon **Preferences Hub**.
+- [x] **Gate:** Pass `cargo test --workspace`, updated `scripts/test_phase3_gui_xvfb.py`, new `scripts/test_phase6_gui_xvfb.py` (including visual inspection), and preserve all 58/58 offline CI bit-exact parity digests.
+
+## Phase 7: Core Performance Architecture, MDI & Head-to-Head Benchmark vs `xwp`
+- [ ] Replace `Vec<Token>` edits with a **gap buffer** for `O(1)` typing locality and replace whole-document undo snapshots with a compact **delta undo log**.
+- [ ] Cache `DocumentLayout` incrementally, reuse a persistent `PixelBuffer` with dirty-rect repaint (decoupling cursor blink to a tiny caret rect), add lazy AFM indexing and a bounded 1-bit packed glyph LRU cache.
+- [ ] Implement **MDI multi-document tabs/windows** (`Window -> Cascade`, multiple open `.wpd` buffers) on top of the low-memory architecture.
+- [ ] Tune `[profile.release]` (`lto`, `codegen-units = 1`, `strip`) and build an automated speed + Peak RSS benchmark harness comparing `wordexact` directly against live 32-bit `xwp` under identical constrained CPU/RAM caps.
+
+## Phase 8: 9-Platform Build & Bit-Exact Parity Matrix
+- [ ] Convert remaining `f32` rounding in `wp-render` (`renderer.rs`, `buffer.rs`) to pure integer arithmetic to eliminate x87/FMA drift across `i686`/`armv7`/`aarch64`/`x86_64`.
+- [ ] Pin/vendor a single FreeType version across all platforms and complete a 32-bit overflow audit (`checked_mul` / `try_from`).
+- [ ] Enable optional Linux `no-pango` FLTK build and expand CI matrix to Linux (`i686`, `x86_64`, `armv7`, `aarch64`) and Windows (`i686`, `x86_64`, `aarch64`), with macOS (`x86_64`, `arm64`) ready to enable once GitHub restores hosted macOS runners.
+
+## Phase 9: Complete WordPerfect 8.1 Feature Parity (Iterative Milestones M1–M4)
+- [ ] **M1 (Typography & Layout Completeness):** Fix known M2/M3 layout deltas (`CalloutPara`→table 19 px spacer, 10pt `Courier-WP` baseline offset), custom tab stops & dot leaders, Left/Hanging/Double indents & Back Tab, hyphenation, Keep Together / Widow-Orphan / Center Page, Advance, Delay Codes, true Draft View & Two-Page View, and all 15 WP Character Sets (`Ctrl+W`).
+- [ ] **M2 (Long-Document & Legal/Academic Tools):** Footnotes & Endnotes, Watermarks A/B, Comments, Bookmarks, Hyperlinks, Outlining / Bullets & Numbering / Counters, Generated Lists (TOC, Index, Table of Authorities, Cross-References), Master/Subdocuments, and Document Compare.
+- [ ] **M3 (Graphics Boxes, Images, Full Tables & Equations):** Graphics Boxes (`bx*`) with text wrap/borders/captions, WPG (1.0/2.0) and raster (BMP/PNG/JPEG/TIFF/EPS) decoding & PS/PDF embedding, clean-room vector draw/chart tool (`xwpdraw` equivalent), WP Equation Editor, and full Table Pro (cell Tab/Shift+Tab navigation, row/col insert/delete, repeating header rows, custom borders/shading, spreadsheet formulas & floating cells).
+- [ ] **M4 (Proofing, Mail Merge, Converters & Native Printing):** Clean-room Spell-As-You-Go & Spell Checker (open-source dictionaries), QuickCorrect, Thesaurus, Mail Merge + Envelopes/Labels + Sort, converters (OLE2 WP 7/8 `.wpd`, WP 4.2/5.0/5.1, RTF, HTML, Plain Text, encrypted `.wpd`), native OS printing (CUPS/`lpr`, Win32/macOS), and full PerfectScript macro command coverage.

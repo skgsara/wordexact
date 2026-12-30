@@ -33,3 +33,7 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 ## Completed (Phase 5 — Milestone 4)
 - [10-macros-and-preferences.md](10-macros-and-preferences.md) — `.wcm` container & in-place `xwp -macro` auto-compilation (`0x0A`/`0x13`/`0x15` stripping), live-verified PerfectScript quirks (plural `Italics!`, `AttributeRelativeSizeToggle`/`AttributePositionToggle`, `Tab ()` → `[Hd Left Ind]` on centered lines, shipped `transpos.wcm`/`capital.wcm`), 10-category Preferences hub & deterministic `LF`-only INI codec, `0x12` Extended Document Summary schema (`520 B` fixed `0x0011` slot + `SummaryDate`), 9/9 live WP 8.1 cross-play & cross-open checks, and verified Linux ↔ Windows CI parity (`58/58 [MATCH]`, run [`52656902708`](https://github.com/skgsara/wordexact/actions/runs/52656902708)).
 
+## Completed (Phase 6)
+- [11-motif-gui-and-icons.md](11-motif-gui-and-icons.md) — Authentic WP 8.1 Motif desktop shell inside `wp-gui` (40 clean-room 16-color VGA/Motif icons + etched disabled variants, 22-icon Toolbar with pale-yellow QuickTips, context-sensitive Property Bar, toggleable `Alt+Shift+F3` / `--ruler` Ruler Bar with `150 WPU` snapping and draggable margins, scrollbar `@-38|>`/`@-32|>` page-jump buttons, interactive 4-well Application Bar, static Document/Reveal Codes QuickMenus, and illustrated 10-icon Preferences Hub), 5/5 live `Xvfb` checks passing (`0` diff blit px), and zero diffs in `wp-core`/`wp-render`.
+
+

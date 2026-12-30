@@ -7,6 +7,8 @@
 
 mod canvas;
 mod dialogs;
+mod icons;
+mod ruler;
 mod state;
 
 use canvas::{DocumentCanvas, UiAction, CANVAS_BEZEL_PX};
@@ -15,19 +17,24 @@ use fltk::button::{Button, ToggleButton};
 use fltk::enums::{Align, Color, Event, Font, FrameType, Key, Shortcut};
 use fltk::frame::Frame;
 use fltk::group::{Flex, Group};
-use fltk::menu::{MenuBar, MenuFlag};
+use fltk::menu::{Choice, MenuBar, MenuFlag};
+use fltk::misc::Tooltip;
 use fltk::prelude::*;
 use fltk::valuator::{Scrollbar, ScrollbarType};
 use fltk::window::DoubleWindow;
+use icons::{apply_icon, IconId};
+use ruler::RulerBar;
 use state::AppState;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use wp_core::{Attribute, Document, Token};
+use wp_core::{Attribute, Document, Justification, Token};
 use wp_render::{PageRenderer, RenderConfig, ViewMode};
 
 pub const MENU_H: i32 = 26;
-pub const TOOLBAR_H: i32 = 28;
+pub const TOOLBAR_H: i32 = 30;
+pub const PROPBAR_H: i32 = 28;
+pub const RULER_H: i32 = ruler::RULER_H;
 pub const SCROLL_W: i32 = 16;
 pub const STATUS_H: i32 = 24;
 const DEFAULT_CANVAS_W: u32 = 850;
@@ -36,6 +43,32 @@ const DEFAULT_CANVAS_H: u32 = 568;
 const MOTIF_BG: (u8, u8, u8) = (211, 211, 211);
 const MOTIF_WHITE: (u8, u8, u8) = (255, 255, 255);
 const MOTIF_FG: (u8, u8, u8) = (0, 0, 0);
+
+const PRESET_FONT_FAMILIES: [&str; 6] = [
+    "Times New Roman Regular",
+    "Roman-WP",
+    "Helve-WP",
+    "Courier-WP",
+    "Helvetica",
+    "Courier",
+];
+const PRESET_FONT_SIZES: [u32; 14] = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48, 72];
+const PRESET_SPACINGS: [(&str, f64); 5] = [
+    ("1.0", 1.0),
+    ("1.15", 1.15),
+    ("1.25", 1.25),
+    ("1.5", 1.5),
+    ("2.0", 2.0),
+];
+const PRESET_ZOOMS: [(&str, Option<u16>); 7] = [
+    ("50%", Some(50)),
+    ("75%", Some(75)),
+    ("100%", Some(100)),
+    ("125%", Some(125)),
+    ("150%", Some(150)),
+    ("200%", Some(200)),
+    ("Fit Page", None),
+];
 
 #[derive(Debug)]
 struct CliOptions {
@@ -47,6 +80,7 @@ struct CliOptions {
     canvas_w: u32,
     canvas_h: u32,
     show_reveal_codes: bool,
+    show_ruler: bool,
     fit_page: bool,
     show_margin_guides: bool,
     hide_cursor: bool,
@@ -66,6 +100,7 @@ impl Default for CliOptions {
             canvas_w: DEFAULT_CANVAS_W,
             canvas_h: DEFAULT_CANVAS_H,
             show_reveal_codes: true,
+            show_ruler: false,
             fit_page: false,
             show_margin_guides: true,
             hide_cursor: false,
@@ -94,6 +129,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                        --canvas-size <WxH>          Inner RGBA canvas size in pixels (default: 850x568)\n\
                        --reveal-codes               Start with Reveal Codes pane shown (default)\n\
                        --no-reveal-codes            Start with Reveal Codes pane hidden\n\
+                       --ruler                      Start with horizontal Ruler Bar shown\n\
                        --fit-page                   Start in Fit Page zoom mode\n\
                        --no-margin-guides           Hide #CCCCCC margin guide lines\n\
                        --hide-cursor                Suppress document caret for deterministic captures\n\
@@ -144,6 +180,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
             }
             "--reveal-codes" => opts.show_reveal_codes = true,
             "--no-reveal-codes" => opts.show_reveal_codes = false,
+            "--ruler" => opts.show_ruler = true,
             "--fit-page" => opts.fit_page = true,
             "--no-margin-guides" => opts.show_margin_guides = false,
             "--hide-cursor" => opts.hide_cursor = true,
@@ -287,41 +324,90 @@ fn set_menu_active(menu: &mut MenuBar, path: &str, active: bool) {
     }
 }
 
-fn make_toolbar_btn(x: i32, y: i32, w: i32, h: i32, label: &str) -> Button {
-    let mut b = Button::new(x, y, w, h, "");
-    b.set_label(label);
+fn make_icon_btn(x: i32, y: i32, w: i32, h: i32, icon: IconId, tip: &str) -> Button {
+    let mut b = Button::new(x, y, w, h, None);
     b.set_frame(FrameType::UpBox);
-    b.set_label_size(11);
+    b.set_align(Align::Center | Align::Inside | Align::ImageBackdrop);
     b.visible_focus(false);
+    b.set_tooltip(tip);
+    apply_icon(&mut b, icon);
     b
 }
 
-fn make_toolbar_toggle(x: i32, y: i32, w: i32, h: i32, label: &str) -> ToggleButton {
-    let mut b = ToggleButton::new(x, y, w, h, "");
-    b.set_label(label);
+fn make_icon_toggle(x: i32, y: i32, w: i32, h: i32, icon: IconId, tip: &str) -> ToggleButton {
+    let mut b = ToggleButton::new(x, y, w, h, None);
     b.set_frame(FrameType::UpBox);
     b.set_down_frame(FrameType::DownBox);
+    b.set_align(Align::Center | Align::Inside | Align::ImageBackdrop);
+    b.visible_focus(false);
+    b.set_tooltip(tip);
+    apply_icon(&mut b, icon);
+    b
+}
+
+fn make_vdiv(x: i32, y: i32, h: i32) -> Frame {
+    let mut f = Frame::new(x, y, 2, h, "");
+    f.set_frame(FrameType::EngravedFrame);
+    f
+}
+
+fn make_app_well(tip: &str) -> Button {
+    let mut b = Button::default();
+    b.set_frame(FrameType::ThinDownBox);
+    b.set_down_frame(FrameType::DownBox);
+    b.set_align(Align::Left | Align::Inside | Align::Clip);
     b.set_label_size(11);
     b.visible_focus(false);
+    b.set_tooltip(tip);
     b
+}
+
+fn escape_fltk_choice(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('/', "\\/")
 }
 
 #[derive(Clone)]
 struct ChromeHandles {
     window: DoubleWindow,
+    root_col: Flex,
     menu: MenuBar,
+    toolbar: Group,
+    propbar: Group,
+    ruler_bar: RulerBar,
     canvas: DocumentCanvas,
     vscroll: Scrollbar,
     hscroll: Scrollbar,
-    status_font: Frame,
-    status_mode: Frame,
-    status_pos: Frame,
+    btn_prev_page: Button,
+    btn_next_page: Button,
+    status_row: Flex,
+    status_font: Button,
+    status_insert: Button,
+    status_mode: Button,
+    status_pos: Button,
+    btn_cut: Button,
+    btn_copy: Button,
+    btn_undo: Button,
+    btn_redo: Button,
+    btn_page_view: ToggleButton,
+    btn_fit_view: ToggleButton,
+    btn_ruler: ToggleButton,
+    btn_reveal: ToggleButton,
+    btn_macro_rec: ToggleButton,
+    ch_font: Choice,
+    ch_size: Choice,
     btn_bold: ToggleButton,
     btn_italic: ToggleButton,
     btn_underline: ToggleButton,
-    btn_page_view: ToggleButton,
-    btn_fit_view: ToggleButton,
-    btn_reveal: ToggleButton,
+    btn_just_left: ToggleButton,
+    btn_just_center: ToggleButton,
+    btn_just_right: ToggleButton,
+    btn_just_full: ToggleButton,
+    ch_spacing: Choice,
+    ch_style: Choice,
+    ch_zoom: Choice,
+    bar_vis: Rc<Cell<(bool, bool, bool, bool)>>,
+    syncing_chrome: Rc<Cell<bool>>,
+    last_styles_sig: Rc<RefCell<Vec<String>>>,
 }
 
 impl ChromeHandles {
@@ -329,17 +415,38 @@ impl ChromeHandles {
         let snapshot = shared_state.try_borrow().ok().map(|st| {
             let doc = st.document();
             let cfg = st.config();
+            let prefs = st.preferences();
+            let (cur_fam, cur_sz, cur_just, cur_spacing) = st.font_and_layout_at_cursor();
+            let custom_styles: Vec<String> = doc
+                .styles()
+                .into_iter()
+                .filter(|s| {
+                    !matches!(
+                        s.name.as_str(),
+                        "InitialStyle" | "Heading 1" | "Heading 2" | "Heading 3" | "Heading 4" | "Heading 5"
+                    )
+                })
+                .map(|s| s.name)
+                .collect();
             (
                 st.window_title(),
                 st.status_font_text(),
+                st.status_insert_mode_text(),
                 st.status_mode_text(),
                 st.status_position_text(),
                 st.scroll_metrics(),
                 st.can_undo(),
                 st.can_redo(),
+                st.selection_pair().is_some(),
                 cfg.show_reveal_codes,
                 cfg.show_margin_guides,
                 cfg.view_mode,
+                cfg.zoom_percent,
+                cur_fam,
+                cur_sz,
+                cur_just,
+                cur_spacing,
+                custom_styles,
                 doc.is_attribute_active(Attribute::Bold),
                 doc.is_attribute_active(Attribute::Italic),
                 doc.is_attribute_active(Attribute::Underline),
@@ -351,19 +458,32 @@ impl ChromeHandles {
                 doc.is_attribute_active(Attribute::Subscript),
                 st.is_macro_recording(),
                 st.is_macro_paused(),
+                st.current_page_index(),
+                st.page_count(),
+                prefs.app_bar.show_font,
+                prefs.app_bar.show_mode,
+                prefs.app_bar.show_position,
             )
         });
         let Some((
             title,
             font_txt,
+            ins_txt,
             mode_txt,
             pos_txt,
             scroll,
             can_undo,
             can_redo,
+            has_sel,
             show_reveal,
             show_guides,
             view_mode,
+            zoom_pct,
+            cur_fam,
+            cur_sz,
+            cur_just,
+            cur_spacing,
+            custom_styles,
             bold,
             italic,
             underline,
@@ -375,28 +495,189 @@ impl ChromeHandles {
             sub,
             macro_recording,
             macro_paused,
+            cur_page,
+            total_pages,
+            ab_font,
+            ab_mode,
+            ab_pos,
         )) = snapshot
         else {
             return;
         };
 
+        let (vis_tb, vis_pb, vis_rl, vis_ab) = self.bar_vis.get();
+
         self.window.set_label(&title);
         self.status_font.set_label(&font_txt);
+        self.status_insert.set_label(ins_txt);
         self.status_mode.set_label(&mode_txt);
         self.status_pos.set_label(&pos_txt);
 
-        self.btn_bold.set_value(bold);
-        self.btn_italic.set_value(italic);
-        self.btn_underline.set_value(underline);
+        // Apply Application Bar well visibility preferences dynamically.
+        let mut status_layout_dirty = false;
+        let apply_well = |row: &mut Flex, w: &mut Button, show: bool, fixed_w: i32| -> bool {
+            let was = w.visible();
+            if show && !was {
+                w.show();
+                row.fixed(w, fixed_w);
+                true
+            } else if !show && was {
+                w.hide();
+                row.fixed(w, 0);
+                true
+            } else {
+                false
+            }
+        };
+        status_layout_dirty |= apply_well(&mut self.status_row, &mut self.status_font, ab_font, 220);
+        status_layout_dirty |= apply_well(&mut self.status_row, &mut self.status_insert, ab_mode, 74);
+        if ab_mode && !self.status_mode.visible() {
+            self.status_mode.show();
+            status_layout_dirty = true;
+        } else if !ab_mode && self.status_mode.visible() {
+            self.status_mode.hide();
+            status_layout_dirty = true;
+        }
+        status_layout_dirty |= apply_well(&mut self.status_row, &mut self.status_pos, ab_pos, 195);
+        if status_layout_dirty {
+            self.status_row.layout();
+        }
+
+        // Toolbar buttons & Motif etched disabled states.
+        if can_undo {
+            self.btn_undo.activate();
+        } else {
+            self.btn_undo.deactivate();
+        }
+        if can_redo {
+            self.btn_redo.activate();
+        } else {
+            self.btn_redo.deactivate();
+        }
+        if has_sel {
+            self.btn_cut.activate();
+            self.btn_copy.activate();
+        } else {
+            self.btn_cut.deactivate();
+            self.btn_copy.deactivate();
+        }
         self.btn_page_view
             .set_value(view_mode == ViewMode::PageDirect);
         self.btn_fit_view.set_value(view_mode == ViewMode::FitPage);
+        self.btn_ruler.set_value(vis_rl);
         self.btn_reveal.set_value(show_reveal);
+        self.btn_macro_rec.set_value(macro_recording);
+
+        // Property Bar toggles & guarded dropdown choices.
+        self.btn_bold.set_value(bold);
+        self.btn_italic.set_value(italic);
+        self.btn_underline.set_value(underline);
+        self.btn_just_left.set_value(cur_just == Justification::Left);
+        self.btn_just_center
+            .set_value(cur_just == Justification::Center);
+        self.btn_just_right
+            .set_value(cur_just == Justification::Right);
+        self.btn_just_full
+            .set_value(cur_just == Justification::Full || cur_just == Justification::All);
+
+        self.syncing_chrome.set(true);
+
+        // Font family dropdown (add dynamically if document uses an unlisted face).
+        let fam_lo = cur_fam.to_ascii_lowercase();
+        let mut found_idx: Option<i32> = None;
+        for idx in 0..self.ch_font.size() {
+            if let Some(txt) = self.ch_font.text(idx) {
+                if txt.eq_ignore_ascii_case(&cur_fam)
+                    || (fam_lo.contains("times") && txt == "Times New Roman Regular")
+                {
+                    found_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        if found_idx.is_none() && !cur_fam.trim().is_empty() {
+            self.ch_font.add_choice(&escape_fltk_choice(&cur_fam));
+            found_idx = Some(self.ch_font.size() - 1);
+        }
+        if let Some(idx) = found_idx {
+            self.ch_font.set_value(idx);
+        }
+
+        // Font size dropdown (nearest preset).
+        let pt = cur_sz as f64 / 50.0;
+        let sz_idx = PRESET_FONT_SIZES
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                ((**a as f64) - pt)
+                    .abs()
+                    .partial_cmp(&((**b as f64) - pt).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i as i32)
+            .unwrap_or(4);
+        self.ch_size.set_value(sz_idx);
+
+        // Line spacing dropdown (nearest preset).
+        let sp_idx = PRESET_SPACINGS
+            .iter()
+            .enumerate()
+            .min_by(|(_, (_, a)), (_, (_, b))| {
+                (a - cur_spacing)
+                    .abs()
+                    .partial_cmp(&(b - cur_spacing).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i as i32)
+            .unwrap_or(0);
+        self.ch_spacing.set_value(sp_idx);
+
+        // QuickStyle dropdown (rebuild only when custom styles list changes).
+        if *self.last_styles_sig.borrow() != custom_styles {
+            let prev_sel = self.ch_style.value();
+            self.ch_style.clear();
+            for built_in in [
+                "Normal",
+                "Heading 1",
+                "Heading 2",
+                "Heading 3",
+                "Heading 4",
+                "Heading 5",
+            ] {
+                self.ch_style.add_choice(built_in);
+            }
+            for cname in &custom_styles {
+                self.ch_style.add_choice(&escape_fltk_choice(cname));
+            }
+            let max_i = (self.ch_style.size() - 1).max(0);
+            self.ch_style.set_value(prev_sel.clamp(0, max_i));
+            *self.last_styles_sig.borrow_mut() = custom_styles;
+        }
+
+        // Zoom dropdown.
+        let zoom_idx = if view_mode == ViewMode::FitPage {
+            (PRESET_ZOOMS.len() - 1) as i32
+        } else {
+            PRESET_ZOOMS
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, pct))| pct.map(|p| (i, (p as i32 - zoom_pct as i32).abs())))
+                .min_by_key(|(_, d)| *d)
+                .map(|(i, _)| i as i32)
+                .unwrap_or(2)
+        };
+        self.ch_zoom.set_value(zoom_idx);
+
+        self.syncing_chrome.set(false);
 
         set_menu_active(&mut self.menu, "Edit/Undo", can_undo);
         set_menu_active(&mut self.menu, "Edit/Redo", can_redo);
         set_menu_active(&mut self.menu, "Tools/Macro/Pause", macro_recording);
         set_menu_checked(&mut self.menu, "Tools/Macro/Pause", macro_paused);
+        set_menu_checked(&mut self.menu, "View/Toolbar", vis_tb);
+        set_menu_checked(&mut self.menu, "View/Property Bar", vis_pb);
+        set_menu_checked(&mut self.menu, "View/Ruler Bar", vis_rl);
+        set_menu_checked(&mut self.menu, "View/Application Bar", vis_ab);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
         set_menu_checked(&mut self.menu, "View/Margin Guides", show_guides);
         set_menu_checked(
@@ -419,6 +700,17 @@ impl ChromeHandles {
         set_menu_checked(&mut self.menu, "Format/Superscript", sup);
         set_menu_checked(&mut self.menu, "Format/Subscript", sub);
 
+        if cur_page > 0 {
+            self.btn_prev_page.activate();
+        } else {
+            self.btn_prev_page.deactivate();
+        }
+        if cur_page + 1 < total_pages {
+            self.btn_next_page.activate();
+        } else {
+            self.btn_next_page.deactivate();
+        }
+
         if scroll.max_y > 0 {
             self.vscroll.activate();
             self.vscroll
@@ -435,6 +727,42 @@ impl ChromeHandles {
             self.hscroll.scroll_value(0, 1, 0, 1);
             self.hscroll.deactivate();
         }
+    }
+
+    fn apply_bar_visibility(&mut self) {
+        let (vis_tb, vis_pb, vis_rl, vis_ab) = self.bar_vis.get();
+        if vis_tb {
+            self.toolbar.show();
+            self.root_col.fixed(&self.toolbar, TOOLBAR_H);
+        } else {
+            self.toolbar.hide();
+            self.root_col.fixed(&self.toolbar, 0);
+        }
+        if vis_pb {
+            self.propbar.show();
+            self.root_col.fixed(&self.propbar, PROPBAR_H);
+        } else {
+            self.propbar.hide();
+            self.root_col.fixed(&self.propbar, 0);
+        }
+        if vis_rl {
+            self.ruler_bar.show();
+            self.root_col.fixed(&*self.ruler_bar, RULER_H);
+        } else {
+            self.ruler_bar.hide();
+            self.root_col.fixed(&*self.ruler_bar, 0);
+        }
+        if vis_ab {
+            self.status_row.show();
+            self.root_col.fixed(&self.status_row, STATUS_H);
+        } else {
+            self.status_row.hide();
+            self.root_col.fixed(&self.status_row, 0);
+        }
+        self.root_col.layout();
+        self.ruler_bar.redraw();
+        self.canvas.redraw();
+        self.window.redraw();
     }
 }
 
@@ -535,18 +863,36 @@ fn main() {
     app::set_font(Font::Helvetica);
     app::set_font_size(12);
 
+    // Classic WP 8.1 pale-yellow QuickTips.
+    Tooltip::set_delay(0.45);
+    Tooltip::set_font(Font::Helvetica);
+    Tooltip::set_font_size(11);
+    Tooltip::set_color(Color::from_rgb(255, 255, 224));
+    Tooltip::set_text_color(Color::Black);
+
+    let initial_ruler_h = if opts.show_ruler { RULER_H } else { 0 };
     let win_w = opts.canvas_w as i32 + CANVAS_BEZEL_PX * 2 + SCROLL_W;
-    let win_h =
-        MENU_H + TOOLBAR_H + opts.canvas_h as i32 + CANVAS_BEZEL_PX * 2 + SCROLL_W + STATUS_H;
+    let win_h = MENU_H
+        + TOOLBAR_H
+        + PROPBAR_H
+        + initial_ruler_h
+        + opts.canvas_h as i32
+        + CANVAS_BEZEL_PX * 2
+        + SCROLL_W
+        + STATUS_H;
 
     let shared_state = Rc::new(RefCell::new(initial_state));
     let draw_counter = Rc::new(Cell::new(0u64));
     let chrome_cell: Rc<RefCell<Option<ChromeHandles>>> = Rc::new(RefCell::new(None));
+    let bar_vis = Rc::new(Cell::new((true, true, opts.show_ruler, true)));
+    let syncing_chrome = Rc::new(Cell::new(false));
+    let last_styles_sig: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
 
     // Centralized UI action dispatcher (never holds a RefCell borrow across dialogs/redraws).
     let dispatch: Rc<dyn Fn(UiAction)> = {
         let st_rc = Rc::clone(&shared_state);
         let chrome_rc = Rc::clone(&chrome_cell);
+        let bar_vis_cb = Rc::clone(&bar_vis);
         Rc::new(move |action: UiAction| {
             let mut need_redraw = false;
             match action {
@@ -720,6 +1066,46 @@ fn main() {
                     st_rc.borrow_mut().toggle_margin_guides();
                     need_redraw = true;
                 }
+                UiAction::ToggleToolbar => {
+                    let (mut tb, pb, rl, ab) = bar_vis_cb.get();
+                    tb = !tb;
+                    bar_vis_cb.set((tb, pb, rl, ab));
+                    if let Some(mut handles) = chrome_rc.borrow().clone() {
+                        handles.apply_bar_visibility();
+                        handles.sync(&st_rc);
+                    }
+                    return;
+                }
+                UiAction::TogglePropertyBar => {
+                    let (tb, mut pb, rl, ab) = bar_vis_cb.get();
+                    pb = !pb;
+                    bar_vis_cb.set((tb, pb, rl, ab));
+                    if let Some(mut handles) = chrome_rc.borrow().clone() {
+                        handles.apply_bar_visibility();
+                        handles.sync(&st_rc);
+                    }
+                    return;
+                }
+                UiAction::ToggleRulerBar => {
+                    let (tb, pb, mut rl, ab) = bar_vis_cb.get();
+                    rl = !rl;
+                    bar_vis_cb.set((tb, pb, rl, ab));
+                    if let Some(mut handles) = chrome_rc.borrow().clone() {
+                        handles.apply_bar_visibility();
+                        handles.sync(&st_rc);
+                    }
+                    return;
+                }
+                UiAction::ToggleAppBar => {
+                    let (tb, pb, rl, mut ab) = bar_vis_cb.get();
+                    ab = !ab;
+                    bar_vis_cb.set((tb, pb, rl, ab));
+                    if let Some(mut handles) = chrome_rc.borrow().clone() {
+                        handles.apply_bar_visibility();
+                        handles.sync(&st_rc);
+                    }
+                    return;
+                }
                 UiAction::SetPageDirectView => {
                     st_rc.borrow_mut().set_view_mode(ViewMode::PageDirect);
                     need_redraw = true;
@@ -728,8 +1114,69 @@ fn main() {
                     st_rc.borrow_mut().set_view_mode(ViewMode::FitPage);
                     need_redraw = true;
                 }
+                UiAction::SetZoomPercent(pct) => {
+                    st_rc.borrow_mut().set_zoom_percent(pct);
+                    need_redraw = true;
+                }
                 UiAction::ResetView => {
                     st_rc.borrow_mut().reset_view();
+                    bar_vis_cb.set((true, true, false, true));
+                    if let Some(mut handles) = chrome_rc.borrow().clone() {
+                        handles.apply_bar_visibility();
+                    }
+                    need_redraw = true;
+                }
+                UiAction::ToggleTypeover => {
+                    st_rc.borrow_mut().toggle_typeover();
+                    need_redraw = true;
+                }
+                UiAction::PrevPage => {
+                    if st_rc.borrow_mut().go_to_prev_page() {
+                        need_redraw = true;
+                    }
+                }
+                UiAction::NextPage => {
+                    if st_rc.borrow_mut().go_to_next_page() {
+                        need_redraw = true;
+                    }
+                }
+                UiAction::SetFontFace(family) => {
+                    st_rc.borrow_mut().set_font_face_only(&family);
+                    need_redraw = true;
+                }
+                UiAction::SetFontSizePt(pt) => {
+                    st_rc.borrow_mut().set_font_size_only(pt);
+                    need_redraw = true;
+                }
+                UiAction::ApplyQuickStyle(name) => {
+                    match name.as_str() {
+                        "Heading 1" => st_rc.borrow_mut().apply_builtin_heading(1),
+                        "Heading 2" => st_rc.borrow_mut().apply_builtin_heading(2),
+                        "Heading 3" => st_rc.borrow_mut().apply_builtin_heading(3),
+                        "Heading 4" => st_rc.borrow_mut().apply_builtin_heading(4),
+                        "Heading 5" => st_rc.borrow_mut().apply_builtin_heading(5),
+                        "Normal" => st_rc.borrow_mut().set_status_message("Style: Normal"),
+                        other => {
+                            let pid = st_rc
+                                .borrow()
+                                .document()
+                                .styles()
+                                .into_iter()
+                                .find(|s| s.name == other)
+                                .map(|s| s.pid);
+                            if let Some(pid) = pid {
+                                st_rc.borrow_mut().apply_style(pid);
+                            }
+                        }
+                    }
+                    need_redraw = true;
+                }
+                UiAction::SetLeftMarginWpu(wpu) => {
+                    st_rc.borrow_mut().set_left_margin_wpu(wpu);
+                    need_redraw = true;
+                }
+                UiAction::SetRightMarginWpu(wpu) => {
+                    st_rc.borrow_mut().set_right_margin_wpu(wpu);
                     need_redraw = true;
                 }
                 UiAction::InsertText(text) => {
@@ -892,6 +1339,10 @@ fn main() {
                         st_rc.borrow_mut().insert_line_spacing(sp);
                         need_redraw = true;
                     }
+                }
+                UiAction::SetLineSpacing(sp) => {
+                    st_rc.borrow_mut().insert_line_spacing(sp);
+                    need_redraw = true;
                 }
                 UiAction::InsertJustification(just) => {
                     st_rc.borrow_mut().insert_justification(just);
@@ -1111,6 +1562,7 @@ fn main() {
                 handles.sync(&st_rc);
                 if need_redraw {
                     handles.canvas.redraw();
+                    handles.ruler_bar.redraw();
                 }
             }
         })
@@ -1131,45 +1583,195 @@ fn main() {
     menu.set_text_size(12);
     root_col.fixed(&menu, MENU_H);
 
-    // Classic 1990s Motif toolbar with formatting toggles.
+    // Classic WP 8.1 22-icon Motif Toolbar with etched vertical separators and QuickTips.
     let mut toolbar = Group::new(0, MENU_H, win_w, TOOLBAR_H, "");
     toolbar.set_frame(FrameType::UpBox);
     toolbar.set_color(Color::from_rgb(MOTIF_BG.0, MOTIF_BG.1, MOTIF_BG.2));
     let ty = MENU_H + 3;
     let th = TOOLBAR_H - 6;
     let mut tx = 4;
-    let mut btn_new = make_toolbar_btn(tx, ty, 42, th, "New");
-    tx += 44;
-    let mut btn_open = make_toolbar_btn(tx, ty, 44, th, "Open");
-    tx += 46;
-    let mut btn_save = make_toolbar_btn(tx, ty, 44, th, "Save");
-    tx += 46;
-    let mut btn_print = make_toolbar_btn(tx, ty, 46, th, "Print");
-    tx += 54;
-    let mut btn_cut = make_toolbar_btn(tx, ty, 38, th, "Cut");
-    tx += 40;
-    let mut btn_copy = make_toolbar_btn(tx, ty, 44, th, "Copy");
-    tx += 46;
-    let mut btn_paste = make_toolbar_btn(tx, ty, 46, th, "Paste");
-    tx += 54;
-    let mut btn_bold = make_toolbar_toggle(tx, ty, 26, th, "B");
-    btn_bold.set_label_font(Font::HelveticaBold);
+    let mut btn_new = make_icon_btn(tx, ty, 24, th, IconId::New, "New Document (Ctrl+N)");
+    tx += 26;
+    let mut btn_open = make_icon_btn(tx, ty, 24, th, IconId::Open, "Open Document (Ctrl+O)");
+    tx += 26;
+    let mut btn_save = make_icon_btn(tx, ty, 24, th, IconId::Save, "Save Document (Ctrl+S)");
+    tx += 26;
+    let mut btn_print = make_icon_btn(tx, ty, 24, th, IconId::Print, "Print / Export (Ctrl+P)");
     tx += 28;
-    let mut btn_italic = make_toolbar_toggle(tx, ty, 26, th, "I");
-    btn_italic.set_label_font(Font::HelveticaItalic);
+    let _div1 = make_vdiv(tx, ty + 1, th - 2);
+    tx += 6;
+    let mut btn_cut = make_icon_btn(tx, ty, 24, th, IconId::Cut, "Cut (Ctrl+X)");
+    tx += 26;
+    let mut btn_copy = make_icon_btn(tx, ty, 24, th, IconId::Copy, "Copy (Ctrl+C)");
+    tx += 26;
+    let mut btn_paste = make_icon_btn(tx, ty, 24, th, IconId::Paste, "Paste (Ctrl+V)");
     tx += 28;
-    let mut btn_underline = make_toolbar_toggle(tx, ty, 26, th, "U");
-    btn_underline.set_label_font(Font::HelveticaBold);
-    tx += 34;
-    let mut btn_page_view = make_toolbar_toggle(tx, ty, 44, th, "Page");
-    tx += 46;
-    let mut btn_fit_view = make_toolbar_toggle(tx, ty, 36, th, "Fit");
-    tx += 44;
-    let mut btn_reveal = make_toolbar_toggle(tx, ty, 92, th, "Reveal Codes");
+    let _div2 = make_vdiv(tx, ty + 1, th - 2);
+    tx += 6;
+    let mut btn_undo = make_icon_btn(tx, ty, 24, th, IconId::Undo, "Undo (Ctrl+Z)");
+    tx += 26;
+    let mut btn_redo = make_icon_btn(tx, ty, 24, th, IconId::Redo, "Redo (Ctrl+Y)");
+    tx += 28;
+    let _div3 = make_vdiv(tx, ty + 1, th - 2);
+    tx += 6;
+    let mut btn_find = make_icon_btn(tx, ty, 24, th, IconId::Find, "Find and Replace (Ctrl+F2)");
+    tx += 26;
+    let mut btn_summary = make_icon_btn(tx, ty, 24, th, IconId::Summary, "Document Summary...");
+    tx += 26;
+    let mut btn_prefs = make_icon_btn(tx, ty, 24, th, IconId::Preferences, "Preferences...");
+    tx += 28;
+    let _div4 = make_vdiv(tx, ty + 1, th - 2);
+    tx += 6;
+    let mut btn_table = make_icon_btn(tx, ty, 24, th, IconId::Table, "Insert Table (F12)");
+    tx += 26;
+    let mut btn_columns = make_icon_btn(tx, ty, 24, th, IconId::Columns, "Columns...");
+    tx += 26;
+    let mut btn_hf = make_icon_btn(tx, ty, 24, th, IconId::HeaderFooter, "Header / Footer...");
+    tx += 26;
+    let mut btn_pgnum = make_icon_btn(tx, ty, 24, th, IconId::PageNumber, "Page Numbering...");
+    tx += 28;
+    let _div5 = make_vdiv(tx, ty + 1, th - 2);
+    tx += 6;
+    let mut btn_page_view =
+        make_icon_toggle(tx, ty, 24, th, IconId::PageView, "Page View");
+    tx += 26;
+    let mut btn_fit_view = make_icon_toggle(tx, ty, 24, th, IconId::FitPage, "Fit Page");
+    tx += 26;
+    let mut btn_ruler =
+        make_icon_toggle(tx, ty, 24, th, IconId::Ruler, "Ruler Bar (Alt+Shift+F3)");
+    tx += 26;
+    let mut btn_reveal =
+        make_icon_toggle(tx, ty, 24, th, IconId::RevealCodes, "Reveal Codes (Alt+F3)");
+    tx += 28;
+    let _div6 = make_vdiv(tx, ty + 1, th - 2);
+    tx += 6;
+    let mut btn_macro_play =
+        make_icon_btn(tx, ty, 24, th, IconId::MacroPlay, "Play Macro (Alt+F10)");
+    tx += 26;
+    let mut btn_macro_rec = make_icon_toggle(
+        tx,
+        ty,
+        24,
+        th,
+        IconId::MacroRecord,
+        "Record / Stop Macro (Ctrl+F10)",
+    );
     toolbar.end();
     root_col.fixed(&toolbar, TOOLBAR_H);
 
-    // Center row: [DocumentCanvas + Vertical Scrollbar]
+    // Classic WP 8.1 context-sensitive Property Bar.
+    let prop_y = MENU_H + TOOLBAR_H;
+    let mut propbar = Group::new(0, prop_y, win_w, PROPBAR_H, "");
+    propbar.set_frame(FrameType::UpBox);
+    propbar.set_color(Color::from_rgb(MOTIF_BG.0, MOTIF_BG.1, MOTIF_BG.2));
+    let py = prop_y + 3;
+    let ph = PROPBAR_H - 6;
+    let mut px = 4;
+
+    let mut ch_font = Choice::new(px, py, 184, ph, "");
+    ch_font.set_text_size(11);
+    ch_font.visible_focus(false);
+    ch_font.set_tooltip("Font Face");
+    for fam in PRESET_FONT_FAMILIES {
+        ch_font.add_choice(fam);
+    }
+    ch_font.set_value(0);
+    px += 188;
+
+    let mut ch_size = Choice::new(px, py, 54, ph, "");
+    ch_size.set_text_size(11);
+    ch_size.visible_focus(false);
+    ch_size.set_tooltip("Font Size (pt)");
+    for sz in PRESET_FONT_SIZES {
+        ch_size.add_choice(&sz.to_string());
+    }
+    ch_size.set_value(4);
+    px += 60;
+
+    let mut btn_bold = make_icon_toggle(px, py, 24, ph, IconId::Bold, "Bold (F6)");
+    px += 26;
+    let mut btn_italic = make_icon_toggle(px, py, 24, ph, IconId::Italic, "Italic (F7)");
+    px += 26;
+    let mut btn_underline =
+        make_icon_toggle(px, py, 24, ph, IconId::Underline, "Underline (F8)");
+    px += 28;
+    let _pdiv1 = make_vdiv(px, py + 1, ph - 2);
+    px += 6;
+
+    let mut btn_just_left =
+        make_icon_toggle(px, py, 24, ph, IconId::AlignLeft, "Left Justification");
+    px += 26;
+    let mut btn_just_center =
+        make_icon_toggle(px, py, 24, ph, IconId::AlignCenter, "Center Justification");
+    px += 26;
+    let mut btn_just_right =
+        make_icon_toggle(px, py, 24, ph, IconId::AlignRight, "Right Justification");
+    px += 26;
+    let mut btn_just_full =
+        make_icon_toggle(px, py, 24, ph, IconId::AlignFull, "Full Justification");
+    px += 28;
+
+    let mut ch_spacing = Choice::new(px, py, 54, ph, "");
+    ch_spacing.set_text_size(11);
+    ch_spacing.visible_focus(false);
+    ch_spacing.set_tooltip("Line Spacing");
+    for (lbl, _) in PRESET_SPACINGS {
+        ch_spacing.add_choice(lbl);
+    }
+    ch_spacing.set_value(0);
+    px += 58;
+    let _pdiv2 = make_vdiv(px, py + 1, ph - 2);
+    px += 6;
+
+    let mut ch_style = Choice::new(px, py, 112, ph, "");
+    ch_style.set_text_size(11);
+    ch_style.visible_focus(false);
+    ch_style.set_tooltip("QuickStyle");
+    for built_in in [
+        "Normal",
+        "Heading 1",
+        "Heading 2",
+        "Heading 3",
+        "Heading 4",
+        "Heading 5",
+    ] {
+        ch_style.add_choice(built_in);
+    }
+    ch_style.set_value(0);
+    px += 116;
+    let _pdiv3 = make_vdiv(px, py + 1, ph - 2);
+    px += 6;
+
+    let mut ch_zoom = Choice::new(px, py, 76, ph, "");
+    ch_zoom.set_text_size(11);
+    ch_zoom.visible_focus(false);
+    ch_zoom.set_tooltip("Zoom Level");
+    for (lbl, _) in PRESET_ZOOMS {
+        ch_zoom.add_choice(lbl);
+    }
+    ch_zoom.set_value(2);
+    px += 80;
+
+    let mut btn_font_dlg =
+        make_icon_btn(px, py, 24, ph, IconId::FontDialog, "Font & Color (F9)");
+    propbar.end();
+    root_col.fixed(&propbar, PROPBAR_H);
+
+    // Optional WP 8.1 horizontal Ruler Bar (hidden by default; Alt+Shift+F3 or --ruler).
+    let mut ruler_bar = RulerBar::new(
+        0,
+        0,
+        win_w,
+        initial_ruler_h,
+        Rc::clone(&shared_state),
+        Rc::clone(&dispatch),
+    );
+    if !opts.show_ruler {
+        ruler_bar.hide();
+    }
+    root_col.fixed(&*ruler_bar, initial_ruler_h);
+
+    // Center row: [DocumentCanvas + Vertical Scrollbar w/ Page Up/Down jump buttons]
     let mid_h = opts.canvas_h as i32 + CANVAS_BEZEL_PX * 2;
     let mut mid_row = Flex::default().row();
     mid_row.set_margin(0);
@@ -1184,10 +1786,26 @@ fn main() {
         Rc::clone(&draw_counter),
         Rc::clone(&dispatch),
     );
+
+    let mut vscroll_col = Flex::default().column();
+    vscroll_col.set_margin(0);
+    vscroll_col.set_pad(0);
     let mut vscroll = Scrollbar::default().with_type(ScrollbarType::Vertical);
     vscroll.set_linesize(24);
     vscroll.visible_focus(false);
-    mid_row.fixed(&vscroll, SCROLL_W);
+    let mut btn_prev_page = Button::default().with_label("@-38|>");
+    btn_prev_page.set_frame(FrameType::UpBox);
+    btn_prev_page.visible_focus(false);
+    btn_prev_page.set_tooltip("Previous Page");
+    let mut btn_next_page = Button::default().with_label("@-32|>");
+    btn_next_page.set_frame(FrameType::UpBox);
+    btn_next_page.visible_focus(false);
+    btn_next_page.set_tooltip("Next Page");
+    vscroll_col.fixed(&btn_prev_page, SCROLL_W);
+    vscroll_col.fixed(&btn_next_page, SCROLL_W);
+    vscroll_col.end();
+
+    mid_row.fixed(&vscroll_col, SCROLL_W);
     mid_row.end();
 
     // Horizontal scrollbar row with bottom-right corner filler.
@@ -1203,26 +1821,21 @@ fn main() {
     hscroll_row.end();
     root_col.fixed(&hscroll_row, SCROLL_W);
 
-    // 3-well Motif status bar matching WordPerfect 8.1.
+    // Interactive 4-well Motif Application Bar matching WordPerfect 8.1.
     let mut status_row = Flex::default().row();
     status_row.set_margins(2, 2, 2, 2);
     status_row.set_pad(3);
-    let mut status_font = Frame::default();
-    status_font.set_frame(FrameType::ThinDownBox);
-    status_font.set_align(Align::Left | Align::Inside | Align::Clip);
-    status_font.set_label_size(11);
-    status_row.fixed(&status_font, 245);
+    let mut status_font = make_app_well("Click to open Font dialog (F9)");
+    status_row.fixed(&status_font, 220);
 
-    let mut status_mode = Frame::default();
-    status_mode.set_frame(FrameType::ThinDownBox);
-    status_mode.set_align(Align::Left | Align::Inside | Align::Clip);
-    status_mode.set_label_size(11);
+    let mut status_insert =
+        make_app_well("Click or press Insert to toggle Insert/Typeover mode");
+    status_row.fixed(&status_insert, 74);
 
-    let mut status_pos = Frame::default();
-    status_pos.set_frame(FrameType::ThinDownBox);
-    status_pos.set_align(Align::Left | Align::Inside | Align::Clip);
-    status_pos.set_label_size(11);
-    status_row.fixed(&status_pos, 200);
+    let mut status_mode = make_app_well("Click to toggle Reveal Codes (Alt+F3)");
+
+    let mut status_pos = make_app_well("Click to open Go To dialog (Ctrl+G)");
+    status_row.fixed(&status_pos, 195);
     status_row.end();
     root_col.fixed(&status_row, STATUS_H);
 
@@ -1351,6 +1964,34 @@ fn main() {
         UiAction::SelectAll,
     );
 
+    add_item(
+        &mut menu,
+        "&View/&Toolbar",
+        Shortcut::None,
+        MenuFlag::Toggle,
+        UiAction::ToggleToolbar,
+    );
+    add_item(
+        &mut menu,
+        "&View/Propert&y Bar",
+        Shortcut::None,
+        MenuFlag::Toggle,
+        UiAction::TogglePropertyBar,
+    );
+    add_item(
+        &mut menu,
+        "&View/Ruler &Bar",
+        Shortcut::Alt | Shortcut::Shift | Shortcut::from_key(Key::F3),
+        MenuFlag::Toggle,
+        UiAction::ToggleRulerBar,
+    );
+    add_item(
+        &mut menu,
+        "&View/&Application Bar",
+        Shortcut::None,
+        MenuFlag::Toggle | MenuFlag::MenuDivider,
+        UiAction::ToggleAppBar,
+    );
     add_item(
         &mut menu,
         "&View/&Reveal Codes",
@@ -1668,12 +2309,120 @@ fn main() {
     bind_btn(&mut btn_cut, UiAction::Cut);
     bind_btn(&mut btn_copy, UiAction::Copy);
     bind_btn(&mut btn_paste, UiAction::RequestPaste);
+    bind_btn(&mut btn_undo, UiAction::Undo);
+    bind_btn(&mut btn_redo, UiAction::Redo);
+    bind_btn(&mut btn_find, UiAction::ShowFindReplaceDialog);
+    bind_btn(&mut btn_summary, UiAction::ShowDocumentSummaryDialog);
+    bind_btn(&mut btn_prefs, UiAction::ShowPreferencesDialog);
+    bind_btn(&mut btn_table, UiAction::ShowCreateTableDialog);
+    bind_btn(&mut btn_columns, UiAction::ShowColumnsDialog);
+    bind_btn(&mut btn_hf, UiAction::ShowHeaderFooterDialog);
+    bind_btn(&mut btn_pgnum, UiAction::ShowPageNumberingDialog);
+    bind_toggle(&mut btn_page_view, UiAction::SetPageDirectView);
+    bind_toggle(&mut btn_fit_view, UiAction::SetFitPageView);
+    bind_toggle(&mut btn_ruler, UiAction::ToggleRulerBar);
+    bind_toggle(&mut btn_reveal, UiAction::ToggleRevealCodes);
+    bind_btn(&mut btn_macro_play, UiAction::ShowMacroPlayDialog);
+    bind_toggle(&mut btn_macro_rec, UiAction::ShowMacroRecordDialog);
+
+    // Wire Property Bar button callbacks.
     bind_toggle(&mut btn_bold, UiAction::ToggleAttr(Attribute::Bold));
     bind_toggle(&mut btn_italic, UiAction::ToggleAttr(Attribute::Italic));
     bind_toggle(&mut btn_underline, UiAction::ToggleAttr(Attribute::Underline));
-    bind_toggle(&mut btn_page_view, UiAction::SetPageDirectView);
-    bind_toggle(&mut btn_fit_view, UiAction::SetFitPageView);
-    bind_toggle(&mut btn_reveal, UiAction::ToggleRevealCodes);
+    bind_toggle(
+        &mut btn_just_left,
+        UiAction::InsertJustification(Justification::Left),
+    );
+    bind_toggle(
+        &mut btn_just_center,
+        UiAction::InsertJustification(Justification::Center),
+    );
+    bind_toggle(
+        &mut btn_just_right,
+        UiAction::InsertJustification(Justification::Right),
+    );
+    bind_toggle(
+        &mut btn_just_full,
+        UiAction::InsertJustification(Justification::Full),
+    );
+    bind_btn(&mut btn_font_dlg, UiAction::ShowFontDialog);
+
+    // Wire Property Bar choice callbacks (guarded against programmatic ChromeHandles::sync updates).
+    {
+        let d = Rc::clone(&dispatch);
+        let guard = Rc::clone(&syncing_chrome);
+        ch_font.set_callback(move |ch| {
+            if guard.get() {
+                return;
+            }
+            if let Some(fam) = ch.choice() {
+                d(UiAction::SetFontFace(fam));
+            }
+        });
+    }
+    {
+        let d = Rc::clone(&dispatch);
+        let guard = Rc::clone(&syncing_chrome);
+        ch_size.set_callback(move |ch| {
+            if guard.get() {
+                return;
+            }
+            let idx = ch.value();
+            if let Some(&sz) = usize::try_from(idx).ok().and_then(|i| PRESET_FONT_SIZES.get(i)) {
+                d(UiAction::SetFontSizePt(sz as f64));
+            }
+        });
+    }
+    {
+        let d = Rc::clone(&dispatch);
+        let guard = Rc::clone(&syncing_chrome);
+        ch_spacing.set_callback(move |ch| {
+            if guard.get() {
+                return;
+            }
+            let idx = ch.value();
+            if let Some(&(_, sp)) = usize::try_from(idx).ok().and_then(|i| PRESET_SPACINGS.get(i)) {
+                d(UiAction::SetLineSpacing(sp));
+            }
+        });
+    }
+    {
+        let d = Rc::clone(&dispatch);
+        let guard = Rc::clone(&syncing_chrome);
+        ch_style.set_callback(move |ch| {
+            if guard.get() {
+                return;
+            }
+            if let Some(name) = ch.choice() {
+                d(UiAction::ApplyQuickStyle(name));
+            }
+        });
+    }
+    {
+        let d = Rc::clone(&dispatch);
+        let guard = Rc::clone(&syncing_chrome);
+        ch_zoom.set_callback(move |ch| {
+            if guard.get() {
+                return;
+            }
+            let idx = ch.value();
+            if let Some(&(_, maybe_pct)) = usize::try_from(idx).ok().and_then(|i| PRESET_ZOOMS.get(i))
+            {
+                match maybe_pct {
+                    Some(pct) => d(UiAction::SetZoomPercent(pct)),
+                    None => d(UiAction::SetFitPageView),
+                }
+            }
+        });
+    }
+
+    // Wire vertical scrollbar Page Up / Page Down jump buttons & Application Bar wells.
+    bind_btn(&mut btn_prev_page, UiAction::PrevPage);
+    bind_btn(&mut btn_next_page, UiAction::NextPage);
+    bind_btn(&mut status_font, UiAction::ShowFontDialog);
+    bind_btn(&mut status_insert, UiAction::ToggleTypeover);
+    bind_btn(&mut status_mode, UiAction::ToggleRevealCodes);
+    bind_btn(&mut status_pos, UiAction::ShowGoToDialog);
 
     // Wire scrollbar callbacks.
     {
@@ -1690,31 +2439,59 @@ fn main() {
     {
         let st = Rc::clone(&shared_state);
         let mut c = canvas.clone();
+        let mut rb = ruler_bar.clone();
         hscroll.set_callback(move |s| {
             let val = s.value().round() as i32;
             if let Ok(mut guard) = st.try_borrow_mut() {
                 guard.set_scroll_x(val);
             }
             c.redraw();
+            rb.redraw();
         });
     }
 
     // Store handles for chrome syncing.
     let mut handles = ChromeHandles {
         window: wind.clone(),
+        root_col: root_col.clone(),
         menu,
+        toolbar,
+        propbar,
+        ruler_bar,
         canvas: canvas.clone(),
         vscroll,
         hscroll,
+        btn_prev_page,
+        btn_next_page,
+        status_row,
         status_font,
+        status_insert,
         status_mode,
         status_pos,
+        btn_cut,
+        btn_copy,
+        btn_undo,
+        btn_redo,
+        btn_page_view,
+        btn_fit_view,
+        btn_ruler,
+        btn_reveal,
+        btn_macro_rec,
+        ch_font,
+        ch_size,
         btn_bold,
         btn_italic,
         btn_underline,
-        btn_page_view,
-        btn_fit_view,
-        btn_reveal,
+        btn_just_left,
+        btn_just_center,
+        btn_just_right,
+        btn_just_full,
+        ch_spacing,
+        ch_style,
+        ch_zoom,
+        bar_vis,
+        syncing_chrome,
+        last_styles_sig,
     };
     handles.sync(&shared_state);
     *chrome_cell.borrow_mut() = Some(handles);
