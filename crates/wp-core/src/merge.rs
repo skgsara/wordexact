@@ -3,14 +3,20 @@
 //! Pure safe Rust, zero external dependencies beyond existing workspace crates, and
 //! deterministic `LF`-only output with optional `fixed_date` overrides for CI parity.
 
+use crate::sheet::LabelForm;
 use crate::chart::{VectorScene, VectorShape};
 use crate::codes::{
     AdvanceKind, BorderEdgeStyle, BoxAnchor, BoxHorizAlign, BoxVertAlign, BoxWrapType,
-    GraphicsBoxDef, GraphicsBoxKind, RawVariableFunction, TableProMeta, Token,
+    GraphicsBoxDef, GraphicsBoxKind, RawVariableFunction, Token,
 };
 use crate::document::Document;
+use crate::merge_codes::{cmd, MergeCode};
+use crate::merge_engine::{
+    is_hard_page, is_hard_return, live_tokens, run_merge, MergeHost, NoMergeHost,
+};
 use crate::prefs::ConvertPrefs;
 use crate::units::Wpu;
+use crate::wpd::prefix::WpdPrefix;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -62,6 +68,8 @@ impl MergeRecord {
 pub struct MergeDataSource {
     pub field_names: Vec<String>,
     pub records: Vec<MergeRecord>,
+    /// Fonts, styles and other packets that the codes in the records refer to.
+    pub prefix: Option<Box<WpdPrefix>>,
 }
 
 impl MergeDataSource {
@@ -100,59 +108,67 @@ impl MergeDataSource {
 
     /// Parse a WP `.wpd` data file (`FIELDNAMES` + `ENDFIELD`/`ENDRECORD`, or first WP Table).
     pub fn from_wpd_data_doc(doc: &Document) -> Self {
-        let tokens = doc.tokens();
-        let min_c = doc.min_cursor();
+        let tokens = live_tokens(doc.tokens().iter().skip(doc.min_cursor()));
+        let is = |t: Option<&Token>, c: u8| matches!(t, Some(Token::RawVariable(rv)) if rv.is_merge_single(c));
+        let prefix = doc.wpd_prefix().map(|p| Box::new(p.clone()));
         let mut field_names: Vec<String> = Vec::new();
         let mut records: Vec<MergeRecord> = Vec::new();
-        let mut cur_fields: Vec<Vec<Token>> = Vec::new();
-        let mut cur_toks: Vec<Token> = Vec::new();
-        let mut saw_merge_markers = false;
 
-        for idx in min_c..tokens.len() {
-            let Some(tok) = tokens.get(idx) else {
-                break;
-            };
-            if let Token::RawVariable(rv) = tok {
-                if let Some(names) = rv.merge_field_names() {
-                    field_names = names;
-                    saw_merge_markers = true;
-                    continue;
-                }
-                if rv.is_merge_end_field() {
-                    saw_merge_markers = true;
-                    trim_trailing_breaks(&mut cur_toks);
-                    cur_fields.push(std::mem::take(&mut cur_toks));
-                    continue;
-                }
-                if rv.is_merge_end_record() {
-                    saw_merge_markers = true;
-                    trim_trailing_breaks(&mut cur_toks);
-                    if !cur_toks.is_empty() {
-                        cur_fields.push(std::mem::take(&mut cur_toks));
+        if Self::is_wpd_data_doc(doc) {
+            let mut fields: Vec<Vec<Token>> = Vec::new();
+            let mut cur: Vec<Token> = Vec::new();
+            let mut at = 0;
+            while let Some(tok) = tokens.get(at) {
+                at += 1;
+                let code = match tok {
+                    Token::RawVariable(rv) => rv.merge_code(),
+                    _ => None,
+                };
+                match code {
+                    Some(MergeCode::On(cmd::FIELDNAMES)) => {
+                        // The names take up a record of their own, with all that is in it.
+                        let end = |t: &Token| {
+                            matches!(t, Token::RawVariable(rv) if rv.merge_code() == Some(MergeCode::Off(cmd::FIELDNAMES)))
+                        };
+                        let names: String = tokens[at..]
+                            .iter()
+                            .take_while(|t| !end(t))
+                            .filter_map(Token::to_plain_text)
+                            .collect();
+                        field_names = names.split(';').map(|n| n.trim().to_string()).collect();
+                        while at < tokens.len() && !is(tokens.get(at), cmd::ENDRECORD) {
+                            at += 1;
+                        }
+                        at += 1;
+                        fields.clear();
+                        cur.clear();
                     }
-                    if !cur_fields.is_empty() {
-                        records.push(MergeRecord {
-                            fields: std::mem::take(&mut cur_fields),
-                        });
+                    Some(MergeCode::Single(cmd::ENDFIELD)) => fields.push(std::mem::take(&mut cur)),
+                    Some(MergeCode::Single(cmd::ENDRECORD)) => {
+                        if cur.iter().any(|t| t.to_plain_text().is_some()) {
+                            fields.push(std::mem::take(&mut cur));
+                        }
+                        cur.clear();
+                        records.push(MergeRecord { fields: std::mem::take(&mut fields) });
                     }
-                    continue;
+                    _ => {
+                        cur.push(tok.clone());
+                        continue;
+                    }
+                }
+                // One hard return or page after the code only sets out the file.
+                if tokens.get(at).is_some_and(|t| is_hard_return(t) || is_hard_page(t)) {
+                    at += 1;
                 }
             }
-            cur_toks.push(tok.clone());
-        }
-
-        if saw_merge_markers {
-            trim_trailing_breaks(&mut cur_toks);
-            if !cur_toks.is_empty() {
-                cur_fields.push(cur_toks);
+            // WP also takes a last record without its end.
+            if cur.iter().filter_map(Token::to_plain_text).any(|c| !c.is_whitespace()) {
+                fields.push(cur);
             }
-            if !cur_fields.is_empty() {
-                records.push(MergeRecord { fields: cur_fields });
+            if !fields.is_empty() {
+                records.push(MergeRecord { fields });
             }
-            return Self {
-                field_names,
-                records,
-            };
+            return Self { field_names, records, prefix };
         }
 
         // Fallback: read first table in document (row 0 = headers, rows 1.. = records).
@@ -167,10 +183,25 @@ impl MergeDataSource {
             }
         }
 
-        Self {
-            field_names,
-            records,
+        Self { field_names, records, prefix: None }
+    }
+
+    /// `true` if `doc` is a merge data file with `ENDFIELD` and `ENDRECORD` codes.
+    pub fn is_wpd_data_doc(doc: &Document) -> bool {
+        doc.tokens().iter().any(|t| {
+            matches!(t, Token::RawVariable(rv)
+                if rv.is_merge_single(cmd::ENDFIELD) || rv.is_merge_single(cmd::ENDRECORD))
+        })
+    }
+
+    /// Read a data file: a WP data file, a WP document with a table, or delimited text.
+    pub fn from_file_bytes(bytes: &[u8], path: Option<&std::path::Path>, prefs: &ConvertPrefs) -> Self {
+        if let Ok((doc, _)) = crate::convert::import_document(bytes, None, path, None) {
+            if Self::is_wpd_data_doc(&doc) || doc.first_table_grid_text().is_some() {
+                return Self::from_wpd_data_doc(&doc);
+            }
         }
+        Self::from_delimited_text(&String::from_utf8_lossy(bytes), prefs)
     }
 
     /// Parse delimited text (CSV/TSV/custom) honoring `ConvertPrefs`.
@@ -199,10 +230,7 @@ impl MergeDataSource {
                 MergeRecord::from_strings(vals)
             })
             .collect();
-        Self {
-            field_names,
-            records,
-        }
+        Self { field_names, records, prefix: None }
     }
 }
 
@@ -232,13 +260,16 @@ impl Default for MergeOptions {
 }
 
 /// Summary statistics returned by `execute_mail_merge`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeReport {
     pub total_records: usize,
     pub records_merged: usize,
     pub copies_emitted: usize,
     pub blank_lines_removed: usize,
     pub fields_substituted: usize,
+    /// What the form asked for and did not get.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Execute a WP Mail Merge combining a Form `Document` with a `MergeDataSource`.
@@ -246,6 +277,16 @@ pub fn execute_mail_merge(
     form: &Document,
     data: &MergeDataSource,
     opts: &MergeOptions,
+) -> Result<(Document, MergeReport), MergeError> {
+    execute_mail_merge_with_host(form, data, opts, &mut NoMergeHost)
+}
+
+/// Like [`execute_mail_merge`], for forms that name other files or ask questions.
+pub fn execute_mail_merge_with_host(
+    form: &Document,
+    data: &MergeDataSource,
+    opts: &MergeOptions,
+    host: &mut dyn MergeHost,
 ) -> Result<(Document, MergeReport), MergeError> {
     if data.records.is_empty() {
         return Err(MergeError::EmptyDataSource);
@@ -284,209 +325,7 @@ pub fn execute_mail_merge(
         }
     }
 
-    let date_str = opts
-        .fixed_date
-        .clone()
-        .unwrap_or_else(|| "January 1, 2026".to_string());
-
-    let mut out_doc = form.clone_shell_for_output();
-    let copies = opts.copies_per_record.max(1);
-    let form_tokens: Vec<Token> = form
-        .tokens()
-        .iter()
-        .skip(form.min_cursor())
-        .cloned()
-        .collect();
-
-    let mut report = MergeReport {
-        total_records: data.records.len(),
-        records_merged: 0,
-        copies_emitted: 0,
-        blank_lines_removed: 0,
-        fields_substituted: 0,
-    };
-
-    let mut pos = 0usize;
-    let mut emitted_any = false;
-    while pos < selected.len() {
-        let rec_idx = selected[pos];
-        let mut cursor_pos = pos;
-        for _copy in 0..copies {
-            if emitted_any && opts.separate_pages {
-                out_doc.insert_token(Token::HardPage);
-            } else if emitted_any {
-                out_doc.insert_token(Token::HardReturn);
-            }
-
-            let mut cond_stack: Vec<(bool, bool)> = Vec::new(); // (parent_active, branch_active)
-            let mut line_buf: Vec<Token> = Vec::new();
-            let mut line_had_empty_field = false;
-            let mut line_had_visible_content = false;
-            let mut local_pos = pos;
-
-            let flush_line = |doc: &mut Document,
-                              buf: &mut Vec<Token>,
-                              had_empty: &mut bool,
-                              had_visible: &mut bool,
-                              removed: &mut usize,
-                              break_tok: Option<Token>| {
-                let suppress = opts.remove_blank_lines_from_empty_fields
-                    && *had_empty
-                    && !*had_visible
-                    && buf.iter().all(|t| t.is_tab() || matches!(t, Token::Char(' ')));
-                if suppress {
-                    *removed += 1;
-                    buf.clear();
-                } else {
-                    if !buf.is_empty() {
-                        doc.insert_tokens(buf);
-                        buf.clear();
-                    }
-                    if let Some(bt) = break_tok {
-                        doc.insert_token(bt);
-                    }
-                }
-                *had_empty = false;
-                *had_visible = false;
-            };
-
-            for tok in &form_tokens {
-                let active = cond_stack.iter().all(|&(_, b)| b);
-                if let Token::RawVariable(rv) = tok {
-                    if rv.is_merge_code() {
-                        if let Some(expr) = rv.merge_if_expr() {
-                            let parent = active;
-                            let cond = if parent {
-                                let rec = &data.records[selected[local_pos]];
-                                eval_merge_condition(&expr, data, rec)?
-                            } else {
-                                false
-                            };
-                            cond_stack.push((parent, cond));
-                            continue;
-                        }
-                        if let Some(fld) = rv.merge_if_blank_field() {
-                            let parent = active;
-                            let cond = if parent {
-                                let rec = &data.records[selected[local_pos]];
-                                data.get_text(rec, &fld).trim().is_empty()
-                            } else {
-                                false
-                            };
-                            cond_stack.push((parent, cond));
-                            continue;
-                        }
-                        if let Some(fld) = rv.merge_if_not_blank_field() {
-                            let parent = active;
-                            let cond = if parent {
-                                let rec = &data.records[selected[local_pos]];
-                                !data.get_text(rec, &fld).trim().is_empty()
-                            } else {
-                                false
-                            };
-                            cond_stack.push((parent, cond));
-                            continue;
-                        }
-                        if rv.is_merge_else() {
-                            if let Some((parent, branch)) = cond_stack.last_mut() {
-                                *branch = *parent && !*branch;
-                            }
-                            continue;
-                        }
-                        if rv.is_merge_endif() {
-                            cond_stack.pop();
-                            continue;
-                        }
-                        if !active {
-                            continue;
-                        }
-                        if let Some(name) = rv.merge_field_name() {
-                            let rec = &data.records[selected[local_pos]];
-                            let toks = data.get_tokens(rec, &name);
-                            if toks.is_empty()
-                                || toks
-                                    .iter()
-                                    .filter_map(Token::to_plain_text)
-                                    .all(|c| c.is_whitespace())
-                            {
-                                line_had_empty_field = true;
-                            } else {
-                                line_had_visible_content = true;
-                                line_buf.extend_from_slice(toks);
-                            }
-                            report.fields_substituted += 1;
-                            continue;
-                        }
-                        if rv.is_merge_date() {
-                            for ch in date_str.chars() {
-                                line_buf.push(Token::Char(ch));
-                            }
-                            line_had_visible_content = true;
-                            report.fields_substituted += 1;
-                            continue;
-                        }
-                        if rv.is_merge_next_record() {
-                            if local_pos + 1 < selected.len() {
-                                local_pos += 1;
-                            }
-                            continue;
-                        }
-                        // Ignore FIELDNAMES, COMMENT, ENDFIELD, ENDRECORD in form output.
-                        continue;
-                    }
-                }
-                if !active {
-                    continue;
-                }
-                match &*tok.typed() {
-                    Token::HardReturn => flush_line(
-                        &mut out_doc,
-                        &mut line_buf,
-                        &mut line_had_empty_field,
-                        &mut line_had_visible_content,
-                        &mut report.blank_lines_removed,
-                        Some(Token::HardReturn),
-                    ),
-                    Token::HardPage => flush_line(
-                        &mut out_doc,
-                        &mut line_buf,
-                        &mut line_had_empty_field,
-                        &mut line_had_visible_content,
-                        &mut report.blank_lines_removed,
-                        Some(Token::HardPage),
-                    ),
-                    _ => {
-                        if let Some(ch) = tok.to_plain_text() {
-                            if !ch.is_whitespace() {
-                                line_had_visible_content = true;
-                            }
-                        } else {
-                            // Keep formatting codes without counting as visible text on blank-field lines.
-                        }
-                        line_buf.push(tok.clone());
-                    }
-                }
-            }
-            flush_line(
-                &mut out_doc,
-                &mut line_buf,
-                &mut line_had_empty_field,
-                &mut line_had_visible_content,
-                &mut report.blank_lines_removed,
-                None,
-            );
-
-            emitted_any = true;
-            report.copies_emitted += 1;
-            cursor_pos = local_pos;
-        }
-        let _ = rec_idx;
-        report.records_merged += 1;
-        pos = cursor_pos + 1;
-    }
-
-    out_doc.move_cursor_doc_start();
-    Ok((out_doc, report))
+    run_merge(form, data, selected, opts, host)
 }
 
 /// Evaluate a boolean merge condition (`field="val"`, `num>=10`, `state!="NY"`, `city CONTAINS "San"`).
@@ -944,15 +783,17 @@ impl Default for LabelPreset {
 }
 
 impl LabelPreset {
+    /// The preset with the Avery number in `name`, such as `avery5160` or `Avery 5160 Address`.
     pub fn from_name(name: &str) -> Self {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "5161" | "avery5161" | "avery_5161" => Self::Avery5161,
-            "5162" | "avery5162" | "avery_5162" => Self::Avery5162,
-            "5163" | "avery5163" | "avery_5163" => Self::Avery5163,
-            "5164" | "avery5164" | "avery_5164" => Self::Avery5164,
-            "5167" | "avery5167" | "avery_5167" => Self::Avery5167,
-            "5371" | "avery5371" | "avery_5371" => Self::Avery5371,
-            "custom" => Self::Custom,
+        let number: String = name.chars().filter(char::is_ascii_digit).collect();
+        match number.as_str() {
+            "5161" => Self::Avery5161,
+            "5162" => Self::Avery5162,
+            "5163" => Self::Avery5163,
+            "5164" => Self::Avery5164,
+            "5167" => Self::Avery5167,
+            "5371" => Self::Avery5371,
+            _ if name.trim().eq_ignore_ascii_case("custom") => Self::Custom,
             _ => Self::Avery5160,
         }
     }
@@ -965,7 +806,7 @@ impl LabelPreset {
                 rows: 10,
                 label_width_wpu: 3150,
                 label_height_wpu: 1200,
-                margin_left_wpu: 225,
+                margin_left_wpu: 226,
                 margin_top_wpu: 600,
                 col_gap_wpu: 150,
                 row_gap_wpu: 0,
@@ -1076,7 +917,33 @@ impl Default for LabelSpec {
     }
 }
 
-/// Build a multi-page label sheet `Document` using borderless WP tables (`0xD4 0x2A`).
+impl LabelSpec {
+    /// The label form as WP stores it.
+    pub fn form(&self) -> LabelForm {
+        let name = match self.preset {
+            LabelPreset::Avery5160 => "Avery 5160 Address",
+            LabelPreset::Avery5161 => "Avery 5161 Address",
+            LabelPreset::Avery5162 => "Avery 5162 Address",
+            LabelPreset::Avery5163 => "Avery 5163 Shipping",
+            LabelPreset::Avery5164 => "Avery 5164 Shipping",
+            LabelPreset::Avery5167 => "Avery 5167 Return Address",
+            LabelPreset::Avery5371 => "Avery 5371 Business Card",
+            LabelPreset::Custom => "Custom",
+        };
+        LabelForm {
+            name: name.to_string(),
+            sheet: (self.page_width_wpu, self.page_height_wpu),
+            cols: self.cols.min(255) as u8,
+            rows: self.rows.min(255) as u8,
+            label: (self.label_width_wpu, self.label_height_wpu),
+            offset: (self.margin_left_wpu, self.margin_top_wpu),
+            between: (self.col_gap_wpu, self.row_gap_wpu),
+            margins: [0; 4],
+        }
+    }
+}
+
+/// A document of labels: one page for each label after a Labels Form code, as WP makes them.
 pub fn build_labels_document(
     spec: &LabelSpec,
     labels: &[String],
@@ -1087,56 +954,20 @@ pub fn build_labels_document(
         ));
     }
     let mut doc = Document::new();
-    doc.insert_paper_size(Wpu(spec.page_width_wpu), Wpu(spec.page_height_wpu));
-    doc.insert_token(Token::MarginLeft(Wpu(spec.margin_left_wpu)));
-    let right_m = (spec.page_width_wpu
-        - spec.margin_left_wpu
-        - (spec.cols as i32) * spec.label_width_wpu
-        - (spec.cols.saturating_sub(1) as i32) * spec.col_gap_wpu)
-        .max(120);
-    doc.insert_token(Token::MarginRight(Wpu(right_m)));
-    doc.insert_token(Token::MarginTop(Wpu(spec.margin_top_wpu)));
-    doc.insert_token(Token::MarginBottom(Wpu(300)));
-
-    let per_page = spec.cols * spec.rows;
-    let items: Vec<String> = if labels.is_empty() {
-        vec![String::new(); per_page]
-    } else {
-        labels.to_vec()
-    };
-
-    let widths: Vec<i32> = vec![spec.label_width_wpu; spec.cols];
-    for (page_idx, chunk) in items.chunks(per_page).enumerate() {
-        if page_idx > 0 {
+    doc.insert_labels(Some(&spec.form()));
+    for (i, label) in labels.iter().enumerate() {
+        if i > 0 {
             doc.insert_token(Token::HardPage);
         }
-        let rows_needed = chunk.len().div_ceil(spec.cols).min(spec.rows).max(1);
-        let mut cells = Vec::with_capacity(rows_needed * spec.cols);
-        for i in 0..(rows_needed * spec.cols) {
-            let txt = chunk.get(i).map(String::as_str).unwrap_or("");
-            let mut toks = Vec::new();
-            for (li, line) in txt.lines().enumerate() {
-                if li > 0 {
-                    toks.push(Token::HardReturn);
-                }
-                for ch in line.chars() {
-                    toks.push(char_to_token(ch));
-                }
+        for (li, line) in label.lines().enumerate() {
+            if li > 0 {
+                doc.insert_token(Token::HardReturn);
             }
-            cells.push(toks);
+            for ch in line.chars() {
+                doc.insert_token(char_to_token(ch));
+            }
         }
-        let meta = TableProMeta {
-            name: format!("Labels{}", page_idx + 1),
-            header_rows: 0,
-            default_border: BorderEdgeStyle::none(),
-            ..TableProMeta::default()
-        };
-        doc.insert_token(Token::RawVariable(RawVariableFunction::table_pro_meta_code(
-            &meta,
-        )));
-        doc.insert_table(spec.cols, rows_needed, Some(&widths), &cells, None);
     }
-
     doc.move_cursor_doc_start();
     Ok(doc)
 }
@@ -1314,19 +1145,24 @@ pub fn sort_document(doc: &mut Document, opts: &SortOptions) -> Result<usize, Me
             let mut header: Vec<Token> = Vec::new();
             let mut records: Vec<Vec<Token>> = Vec::new();
             let mut cur = Vec::new();
-            for t in toks {
-                if let Token::RawVariable(ref rv) = t {
-                    if rv.merge_field_names().is_some() {
-                        header.push(t);
-                        continue;
-                    }
-                    if rv.is_merge_end_record() {
-                        cur.push(t);
+            let mut toks = toks.into_iter().peekable();
+            let mut is_header = false;
+            while let Some(t) = toks.next() {
+                let code = match &t {
+                    Token::RawVariable(rv) => rv.merge_code(),
+                    _ => None,
+                };
+                is_header |= code == Some(MergeCode::On(cmd::FIELDNAMES));
+                cur.push(t);
+                if code == Some(MergeCode::Single(cmd::ENDRECORD)) {
+                    // The hard page after a record moves with it.
+                    cur.extend(toks.next_if(|t| is_hard_page(t) || is_hard_return(t)));
+                    if std::mem::take(&mut is_header) {
+                        header.append(&mut cur);
+                    } else {
                         records.push(std::mem::take(&mut cur));
-                        continue;
                     }
                 }
-                cur.push(t);
             }
             let tail = if !cur.is_empty() && cur.iter().any(|t| t.to_plain_text().is_some_and(|c| !c.is_whitespace())) {
                 Some(cur)
@@ -1375,15 +1211,20 @@ fn split_record_into_fields(rec: &[Token], opts: &SortOptions) -> Vec<String> {
     if opts.record_type == SortRecordType::MergeRecord {
         let mut fields = Vec::new();
         let mut cur = String::new();
+        let mut after_code = false;
         for t in rec {
             if let Token::RawVariable(rv) = t {
-                if rv.is_merge_end_field() {
+                if rv.is_merge_single(cmd::ENDFIELD) {
                     fields.push(std::mem::take(&mut cur));
+                    after_code = true;
                     continue;
                 }
-                if rv.is_merge_end_record() {
-                    continue;
-                }
+            }
+            if std::mem::take(&mut after_code) && is_hard_return(t) {
+                continue;
+            }
+            if is_hard_page(t) {
+                continue;
             }
             if let Some(ch) = t.to_plain_text() {
                 cur.push(ch);
@@ -1527,11 +1368,6 @@ fn char_to_token(ch: char) -> Token {
     }
 }
 
-fn trim_trailing_breaks(toks: &mut Vec<Token>) {
-    while matches!(toks.last(), Some(Token::HardReturn | Token::SoftReturn)) {
-        toks.pop();
-    }
-}
 
 fn decode_delim_token(raw: &str, fallback: &str) -> String {
     if raw.is_empty() {
@@ -1645,7 +1481,7 @@ mod tests {
         assert_eq!(ds.records.len(), 2);
 
         let mut form = Document::new();
-        form.insert_merge_code(RawVariableFunction::merge_date());
+        form.insert_merge_command(cmd::DATE, "");
         form.insert_str("\nDear ");
         form.toggle_attribute(Attribute::Bold);
         form.insert_merge_field("First");
@@ -1655,15 +1491,15 @@ mod tests {
         form.insert_str(",\n");
         form.insert_merge_field("Title");
         form.insert_str("\n");
-        form.insert_merge_code(RawVariableFunction::merge_if("Amount>=1000"));
+        form.insert_merge_command(cmd::IF, "Amount>=1000");
         form.insert_str("Priority Member");
-        form.insert_merge_code(RawVariableFunction::merge_else());
+        form.insert_merge_command(cmd::ELSE, "");
         form.insert_str("Standard Member");
-        form.insert_merge_code(RawVariableFunction::merge_endif());
+        form.insert_merge_command(cmd::ENDIF, "");
         form.insert_str("\n");
-        form.insert_merge_code(RawVariableFunction::merge_if_blank("Title"));
+        form.insert_merge_command(cmd::IFBLANK, "Title");
         form.insert_str("(No title)");
-        form.insert_merge_code(RawVariableFunction::merge_endif());
+        form.insert_merge_command(cmd::ENDIF, "");
 
         let (merged, rep) = execute_mail_merge(
             &form,

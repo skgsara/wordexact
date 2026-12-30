@@ -183,6 +183,8 @@ pub enum UiAction {
     ShowThesaurusDialog,
     ShowMailMergeDialog,
     ShowEnvelopeDialog,
+    ShowSubdivideDialog,
+    ShowDateDialog,
     ShowLabelsDialog,
     ShowSortDialog,
     SyncChrome,

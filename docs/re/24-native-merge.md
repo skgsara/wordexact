@@ -1,0 +1,162 @@
+# 24. Merge codes, automatic dates, labels and subdivided pages
+
+wordexact used to store merge commands as its own `0xDB 0x90`-`0x9B`, which WP shows as
+`[Unknown]`, and had no form for the rest. This file gives WP 8.1's own codes, all taken from bytes
+that WP wrote (macros run in the live program, Corel's shipped files), and how wordexact uses them.
+All numbers are little endian; lengths are in WPU (1200 to the inch).
+
+## Merge codes: `0xDE`
+
+Used 1,783 times in 89 of the 148 WP 6-8 files that were scanned.
+
+| Bytes | Meaning |
+| --- | --- |
+| `DE sub 0A 00 00 00 00 0A 00 DE` | A command without parameters (`sub` `0x00`-`0x21`) |
+| `DE 0D 0C 00 00 00 00 n16 0C 00 DE` | `ENDRECORD`; `n16` is the number of `ENDFIELD`s in the record plus one, 0 after `FIELDNAMES` |
+| `DE sub 0A 00 01 00 00 0A 00 DE` | Start of a command with parameters (`sub` even, from `0x30`) |
+| `DE sub+1 0E 00 01 00 00 pos32 0E 00 DE` | Its end; `pos32` is the offset of the start code in the document area |
+
+The parameters are ordinary text and codes between the two codes, so commands nest. WP works out
+`pos32` and `n16` again when it saves; old values do no harm. If a command is inserted while merge
+codes are hidden, both codes have flags `03`, the end code has no position, and the parameters stand
+between the bytes `8D` and `8E`.
+
+Commands without parameters, from `0x00`: BEEP, BREAK, CANCELOFF, CANCELON, CONTINUE, DATE, DEFAULT,
+DISPLAYSTOP, ELSE, ENDSWITCH, ENDFIELD, ENDFOR, ENDIF, ENDRECORD, ENDWHILE, NEXT, NEXTRECORD,
+PAGEOFF, PAGEON, PRINT, QUIT, PROCESSON, RETURN, RETURNCANCEL, RETURNERROR, REWRITE, STEPOFF, STEPON,
+STOP, PROCESSOFF, FEPOFF, FEPON, REPEATROW, REPEATROW.
+
+Pairs, from `0x30` in steps of two: ASSIGN, CALL, CAPS, SWITCH, CASEOF, CHAINMACRO, CHAINDATA,
+CHAINFORM, CHAR, CODES, COMMENT, CTON, DOCUMENT, EMBEDMACRO, FIELD, FIELDNAMES, FIRSTCAP, FORNEXT,
+FOREACH, GETSTRING, GO, IF, IFBLANK, IFEXISTS, IFNOTBLANK, INSERT, KEYBOARD, LABEL, ASSIGNLOCAL, LOOK,
+MRGCMND, NESTDATA, NESTFORM, NESTMACRO, NTOC, ONCANCEL, ONERROR, PROMPT, STATUSPROMPT, STRLEN, STRPOS,
+SUBSTDATA, SUBSTFORM, SUBSTR, SYSTEM, TOLOWER, TOUPPER, VARIABLE, WAIT, WHILE, POSTNET.
+
+WP inserts a hard return after `ENDFIELD`, a hard page after `ENDRECORD`, and writes `FIELDNAMES(a;b)`,
+`ENDRECORD` and a hard page together. `Document::insert_merge_command` does the same.
+
+**Display.** The document window shows `NAME(`parameters`)` with the name and brackets in red and
+the parameters as they are; a command without parameters is `NAME` and a space. The codes print the
+same way. Reveal Codes calls them `MRG: NAME`, with a pointed end on the chip of each half of a pair
+(`MRGCMND` is `MRG: MRGCOMMAND`). Byte 7 of the document settings packet (type `0x02`) says how they
+show: `02` as text, `06` as red markers, `00` not at all.
+
+**File type.** Packet `0x56` (2 bytes): 1 form file, 2 data in a table, 4 data as text. Packet `0x59`
+names the associated file. Both are kept; wordexact does not write them.
+
+**Not merge codes.** `0xDB 0x00` is Counter Increase. `0xDB 0x01`-`0x09` raise the numbers WP keeps
+itself: box, page, secondary page, chapter, volume, paragraph, footnote, endnote and line number
+(`Box Num Inc`, `Pg Num Inc` and so on in Reveal Codes); `0xDC 0x01`-`0x09` lower them. Earlier
+versions of wordexact read `0xDB 0x01` and `0x02` as ends of fields and records. That was wrong. No
+file seen uses any of the 18. They have names now; the numbers do not change.
+
+### What a merge does
+
+`crates/wp-core/src/merge_engine.rs` follows the results of about 60 small merges in the live program.
+
+- A form ends at `ENDFIELD`, `ENDRECORD`, `STOP` or `CONTINUE`, and so does the merge. `QUIT` copies
+  the rest of the form as it is and ends.
+- Field names ignore case. A number is the place of the field. An unknown field is empty.
+- A line with only empty fields is left out, except the first line of a page (an option in WP).
+- `IF` and `WHILE` take numbers, `"text"="text"`, `=` `!=` `<` `>` `&` `|` `!` and arithmetic.
+  Text without quotes is not a value: the test fails.
+- `IFBLANK(x)` and `IFNOTBLANK(x)` take a field name.
+- Records end with a hard page, unless `PAGEOFF`.
+- `NESTDATA` is in force until the form ends. `SUBSTDATA` and `CHAINDATA` never ended in WP; wordexact
+  does not run them.
+
+Supported: ASSIGN, ASSIGNLOCAL, BREAK, CALL, CAPS, CASEOF, CHAINFORM, CHAR, CODES, COMMENT, CTON, DATE,
+DEFAULT, DOCUMENT, FIELD, FIRSTCAP, FOREACH, FORNEXT, GETSTRING, GO, the four IFs, INSERT, KEYBOARD,
+LABEL, NESTDATA, NESTFORM, NEXT, NEXTRECORD, NTOC, PAGEOFF, PAGEON, POSTNET, QUIT, the three RETURNs,
+STOP, STRLEN, STRPOS, SUBSTFORM, SUBSTR, SWITCH, TOLOWER, TOUPPER, VARIABLE, WHILE.
+
+All other commands do nothing and add a warning to the report. Commands that run macros are left out
+on purpose. Files named by a form are only looked for in the folder of the form. Work, output and
+depth are limited, so a form that never ends stops with a warning.
+
+**Checked:** Corel's `form.ltr` merged with its address data file gives 8 records whose 187 lines of
+text equal WP's own merge. Before this change wordexact found 3 records and filled no field. WP in turn
+merges a form and a data file made by wordexact and fills every field.
+
+### Old files
+
+`crates/wp-core/src/wpd/legacy.rs` turns `0xDB 0x90`-`0x9B` into the codes above on loading, so the
+next save has the native form. Conditions such as `Tier=Gold` become `"FIELD(Tier)"="Gold"`.
+
+## Dates: `0xD4 0x20`, `0x21`, `0x22`
+
+`D4 20 .. 83 01 pid16 00 00 DD 0A` starts an automatic date, then comes the text shown last, then
+`D4 21 .. 03 00 00`. WP replaces the text when it opens the document. wordexact does this when the
+desktop program opens a document (the file changes only when it is saved) and in `wp-cli json` on
+`refresh_dates`; plain loading never changes the text.
+
+`D4 22` sets the format for the dates after it: the new and the old format, each `55 53` (the language, `US`) and
+UTF-16 text ended by 0. Characters `0xFAnn` stand for a part of the date:
+
+| `nn` | Part |
+| --- | --- |
+| `00`-`03` | weekday: full, 3 letters, both in capitals |
+| `04`-`07` | day: plain, `01`, padded with a space, Roman |
+| `08`-`0B` | month name, as the weekday |
+| `0C`-`0F` | month number, as the day |
+| `10`, `11` | year in full, Roman |
+| `12`-`15` | year in two digits, as the day |
+| `17`-`19` | hour 1-12 |
+| `1A`-`1C` | hour 0-23 |
+| `1D`-`1F` | hour 0-11 |
+| `20`-`22`, `23`-`25` | minute, second |
+| `26`-`29` | am, AM, a, A |
+
+Without a format code dates are `FA08 20 FA04 2C 20 FA10`, "December 30, 2026". WP crashed on `FA16`
+and on codes from `FA2A`: these are never written, and are left out when read.
+
+## Labels: `0xD1 0x12`
+
+The nondeletable part is a label form of 100 bytes:
+
+| Offset | Field |
+| --- | --- |
+| 0, 2 | width and height of the sheet |
+| 4, 5 | columns, rows (one byte each) |
+| 6, 8 | width and height of a label |
+| 10, 12 | left and top of the first label |
+| 14, 16 | space between columns and between rows |
+| 18-25 | left, right, top and bottom margin in a label |
+| 26 | name, UTF-16, ended by 0 |
+
+After it come the form that was in force before (100 bytes, only the margins of the page if there was
+none) and 4 bytes, `00 00 00 00` for the first form and `01 00 01 00` when a form is replaced or ended.
+A form with sheet width, columns and rows 0 ends the labels; its margins are those that come back.
+
+Every label is a page of its own. They fill the sheet from left to right, then down. A label form
+without a left margin still leaves about 0.1 inch free on the left; the reason is not known. The
+document window shows the sheet in grey (`#C8C8C8`) and in white only the labels that exist.
+
+## Subdivided pages: `0xD1 0x14`
+
+`D1 14 10 00 00 02 00 cols rows oldcols oldrows was_on 00 10 00 D1`. The page is cut into equal
+parts, each a page with the margins of the document. 1 by 1 ends it. WP then fills the old sheet with
+`0xD0 0x1C` codes (`THPg`), also when it opens a file without them.
+
+In both cases `PageLayout::sheet` holds the place on the sheet. The document window draws the pages
+of a sheet together and PostScript/PDF export prints them on one page (`crates/wp-core/src/sheet.rs`).
+
+## Columns
+
+The type of column is the first byte of `0xD2 0x02`: 0 newspaper, 1 balanced, 2 parallel, 3 parallel
+with block protect. `0xD2 0x03` is no column type but **Col Border**: with a border packet (type
+`0x44`) WP draws lines between the columns. wordexact draws thin black lines and does not read the
+style in the packet.
+
+## What remains
+
+- Commands without support in a merge: BEEP, CANCELOFF/ON, CHAINDATA, CHAINMACRO, DISPLAYSTOP,
+  EMBEDMACRO, FEPOFF/ON, LOOK, MRGCMND, NESTMACRO, ONCANCEL, ONERROR, PRINT, PROCESSOFF/ON, PROMPT,
+  REPEATROW, REWRITE, STATUSPROMPT, STEPOFF/ON, SUBSTDATA, SYSTEM, WAIT.
+- `NEXTRECORD` after the last record ends the merge; this was not compared with WP. After a loop whose
+  start is past its end, WP leaves another value in the variable than wordexact.
+- Packets `0x56` and `0x59` are not written, so WP does not show its merge bar for our new forms.
+- Page numbers after a subdivided page or labels that end early: WP counts the unused places.
+- WP's own label file (`.lab`) is not read; wordexact has seven Avery forms.
+- Other styles, and borders around columns, in the Col Border packet.
+- Draft and Two-Page view show each label as a page.

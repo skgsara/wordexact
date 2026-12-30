@@ -2,6 +2,10 @@
 
 use crate::buffer::PixelBuffer;
 use crate::font::{FontCatalog, RasterMode};
+use crate::sheet::{
+    page_offset_px, paint_sheets, same_sheet, sheet_size_wpu, SheetColors, LABEL_SHEET,
+};
+use wp_core::merge_codes::MergeCode;
 use std::path::PathBuf;
 use wp_core::layout::{
     equation_origin_wpu, layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle,
@@ -1113,15 +1117,22 @@ impl PageRenderer {
         let is_multipage_direct = config.view_mode == ViewMode::PageDirect && page_count > 1;
         let is_multipage_draft = is_draft && page_count > 1;
 
+        if config.view_mode == ViewMode::PageDirect {
+            let colors = SheetColors { paper, border: paper_border, ink, gap: gap_mid };
+            paint_sheets(buf, doc_layout, page_rects, config.dpi, scale, &colors, doc_clip);
+        }
+
         for rect in page_rects {
             let page = &doc_layout.pages[rect.page_index];
+            let shares_sheet = config.view_mode == ViewMode::PageDirect && page.sheet.is_some();
             let sheet_x = rect.x;
             let sheet_y = rect.y;
             let sheet_w = rect.w;
             let sheet_h = rect.h;
             let y_off_wpu = rect.content_y_offset_wpu;
 
-            let draw_gap_after = is_multipage_direct && rect.page_index + 1 < page_count;
+            let draw_gap_after =
+                is_multipage_direct && !shares_sheet && rect.page_index + 1 < page_count;
             let draw_draft_break = is_multipage_draft && rect.page_index + 1 < page_count;
             let gap_after_px = if draw_gap_after {
                 INTER_PAGE_GAP_PX
@@ -1143,7 +1154,7 @@ impl PageRenderer {
                 sheet_h
             };
             buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, paper_h, paper, doc_clip);
-            if sheet_w > 0 && paper_h > 0 {
+            if sheet_w > 0 && paper_h > 0 && !shares_sheet {
                 buf.fill_rect_clipped(sheet_x - 1, sheet_y, 1, paper_h, paper_border, doc_clip);
                 buf.fill_rect_clipped(
                     sheet_x + sheet_w,
@@ -1201,7 +1212,12 @@ impl PageRenderer {
             };
 
             // Subtle #CCCCCC margin guidelines (left/right only in Draft View).
-            if config.show_margin_guides {
+            let is_label = shares_sheet && page.sheet.is_some_and(|s| s.labels);
+            if is_label {
+                // Labels that touch are told apart by a line.
+                buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, 1, LABEL_SHEET, doc_clip);
+                buf.fill_rect_clipped(sheet_x, sheet_y + sheet_h - 1, sheet_w, 1, LABEL_SHEET, doc_clip);
+            } else if config.show_margin_guides {
                 let ml_x = wpu_to_screen_x(page.margin_left_wpu);
                 let mr_x = wpu_to_screen_x(page.page_width_wpu - page.margin_right_wpu);
                 buf.fill_rect_clipped(ml_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
@@ -1221,6 +1237,11 @@ impl PageRenderer {
                         buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
                     }
                 }
+            }
+
+            if shares_sheet && !is_label && config.show_margin_guides {
+                buf.fill_rect_clipped(sheet_x + sheet_w, sheet_y, 1, sheet_h, margin_guide, doc_clip);
+                buf.fill_rect_clipped(sheet_x, sheet_y + sheet_h, sheet_w, 1, margin_guide, doc_clip);
             }
 
             // Watermark underlay (centered, shaded; omitted in Draft View and before table/body layers).
@@ -2442,6 +2463,11 @@ impl PageRenderer {
                         Some((format!("Flt Cell:{}", fc.name), false, true))
                     } else if v.is_floating_cell_end() {
                         Some(("Flt Cell".to_string(), true, false))
+                    } else if let Some(MergeCode::On(_) | MergeCode::Off(_)) = v.merge_code() {
+                        let label = doc.reveal_label_for_token(tok).unwrap_or_default();
+                        let label = label.trim_matches(['[', ']']).to_string();
+                        let off = matches!(v.merge_code(), Some(MergeCode::Off(_)));
+                        Some((label, off, !off))
                     } else if let Some(pid) = v.bookmark_pid() {
                         doc.wpd_prefix()
                             .and_then(|p| p.bookmark_by_pid(pid))
@@ -2948,11 +2974,16 @@ fn compute_page_geometry(
     let mut stack_y: Vec<i32> = Vec::with_capacity(page_count);
     for (i, p) in doc_layout.pages.iter().enumerate() {
         if i > 0 {
+            if same_sheet(&doc_layout.pages[i - 1], p) {
+                stack_y.push(stack_y[i - 1]);
+                continue;
+            }
             total_content_h_px += INTER_PAGE_GAP_PX;
         }
         stack_y.push(total_content_h_px);
-        let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
-        let ph_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
+        let (sheet_w_wpu, sheet_h_wpu) = sheet_size_wpu(p);
+        let pw_raw = Wpu(sheet_w_wpu).to_pixels(config.dpi).max(1);
+        let ph_raw = Wpu(sheet_h_wpu).to_pixels(config.dpi).max(1);
         let (pw, ph) = if zoom_scale.is_one() {
             (pw_raw, ph_raw)
         } else {
@@ -2983,10 +3014,15 @@ fn compute_page_geometry(
                         zoom_scale.scale_i32(ph_raw).max(1),
                     )
                 };
-                let default_x = ((config.width_px as i32) - pw) / 2;
-                let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px;
+                let paper_w = zoom_scale
+                    .scale_i32(Wpu(sheet_size_wpu(p).0).to_pixels(config.dpi).max(1))
+                    .max(1);
+                let (dx, dy) = page_offset_px(p, config.dpi, zoom_scale);
+                let default_x = ((config.width_px as i32) - paper_w) / 2;
+                let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px + dx;
                 let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px
                     + stack_y[i]
+                    + dy
                     - target_origin_offset;
                 rects.push(PageScreenRect {
                     page_index: i,

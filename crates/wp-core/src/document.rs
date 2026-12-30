@@ -7,6 +7,8 @@ use crate::codes::{
 };
 use crate::gap_buffer::GapBuffer;
 use crate::layout::DocumentLayout;
+use crate::merge_codes;
+use crate::sheet::{LabelForm, SheetCode};
 use crate::undo::{PrefixDelta, TokenPatch, UndoEntry};
 use crate::units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU,
@@ -235,6 +237,13 @@ impl Document {
     /// Codes keep wordexact's short form; see [`Self::to_wpd_bytes_with_layout`].
     pub fn to_wpd_bytes(&self) -> Vec<u8> {
         self.encode_wpd(None)
+    }
+
+    /// [`Self::to_wpd_bytes_with_layout`] with a layout that does not depend on installed fonts.
+    pub fn to_wpd_bytes_laid_out(&self) -> Vec<u8> {
+        let options = crate::layout::LayoutOptions::default();
+        let metrics = &crate::layout::FallbackMetrics;
+        self.to_wpd_bytes_with_layout(&crate::layout::layout_document_pages(self, metrics, &options))
     }
 
     /// Serialize this document with new tabs, hard pages, margins and font changes in the form
@@ -1669,6 +1678,55 @@ impl Document {
     /// Insert a Text Color (`0xD4 0x18`) token at the cursor.
     pub fn insert_text_color(&mut self, r: u8, g: u8, b: u8) {
         self.insert_token(Token::RawVariable(RawVariableFunction::text_color(r, g, b)));
+    }
+
+    /// Label form and subdivision in force at the cursor.
+    pub fn sheet_at_cursor(&self) -> (Option<LabelForm>, (u8, u8)) {
+        let mut state = (None, (1, 1));
+        for tok in self.tokens.iter_range(0..self.cursor) {
+            let Token::RawVariable(rv) = tok else { continue };
+            state = match rv.sheet_code() {
+                Some(SheetCode::Labels(form)) => (Some(form), (1, 1)),
+                Some(SheetCode::LabelsOff) => (None, state.1),
+                Some(SheetCode::Subdivide(cols, rows)) => (None, (cols.max(1), rows.max(1))),
+                None => continue,
+            };
+        }
+        state
+    }
+
+    /// Start labels from the current page, or end them with `None`.
+    pub fn insert_labels(&mut self, form: Option<&LabelForm>) {
+        let (old, _) = self.sheet_at_cursor();
+        let page = &self.page;
+        let margins =
+            [page.margin_left.0, page.margin_right.0, page.margin_top.0, page.margin_bottom.0];
+        let code = RawVariableFunction::labels_code(form, old.as_ref(), margins);
+        self.insert_page_code(Token::RawVariable(code));
+    }
+
+    /// Divide the pages from the current one into `cols` by `rows` pages; 1 by 1 ends it.
+    pub fn insert_subdivided_page(&mut self, cols: u8, rows: u8) {
+        let (_, old) = self.sheet_at_cursor();
+        let code = RawVariableFunction::subdivide_code(cols, rows, old);
+        self.insert_page_code(Token::RawVariable(code));
+    }
+
+    /// Insert `token` after the last hard page before the cursor, where WP puts page codes.
+    fn insert_page_code(&mut self, token: Token) {
+        let cursor = self.cursor;
+        let start = (0..cursor).rev().find(|i| match self.tokens.get(*i) {
+            Some(Token::HardPage) => true,
+            Some(Token::RawVariable(rv)) => {
+                rv.is_hard_page() || rv.group == 0xD4 && rv.subgroup == 0x5F || rv.sheet_code().is_some()
+            }
+            _ => false,
+        });
+        // The cursor may be past the codes at the start, but stays behind the new one.
+        self.set_cursor(start.map_or(0, |i| i + 1));
+        let before = self.tokens.len();
+        self.insert_token(token);
+        self.set_cursor(cursor + (self.tokens.len() - before));
     }
 
     /// Insert a Paper Size/Orientation (`0xD1 0x11`) token at the cursor.
@@ -4440,32 +4498,110 @@ impl Document {
 
     // ---- Mail Merge & Sort Helpers (Phase 9 M4) ----
 
-    /// Insert a Merge `FIELD(name)` code (`0xDB 0x90`).
+    /// Insert `FIELD(name)`.
     pub fn insert_merge_field(&mut self, name: &str) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::merge_field(name)));
+        self.insert_tokens(&merge_codes::merge_field(name));
     }
 
-    /// Insert a Merge `ENDFIELD` code (`0xDB 0x91`).
+    /// Insert `ENDFIELD` and, as WP does, a hard return.
     pub fn insert_merge_end_field(&mut self) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::merge_end_field()));
+        self.insert_tokens(&[merge_codes::merge_single(merge_codes::cmd::ENDFIELD), Token::HardReturn]);
     }
 
-    /// Insert a Merge `ENDRECORD` code (`0xDB 0x92`).
+    /// Insert `ENDRECORD` and, as WP does, a hard page.
     pub fn insert_merge_end_record(&mut self) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::merge_end_record()));
+        self.insert_tokens(&[merge_codes::merge_single(merge_codes::cmd::ENDRECORD), Token::HardPage]);
     }
 
-    /// Insert a Merge `FIELDNAMES(...)` declaration (`0xDB 0x99`).
+    /// Insert the names of the fields at the start of a data file.
     pub fn insert_merge_field_names(&mut self, names: &[&str]) {
-        let owned: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-        self.insert_token(Token::RawVariable(
-            RawVariableFunction::merge_field_names_code(&owned),
-        ));
+        self.insert_tokens(&merge_codes::merge_field_names(names));
     }
 
-    /// Insert any `RawVariableFunction` merge code at the cursor.
-    pub fn insert_merge_code(&mut self, rv: RawVariableFunction) {
-        self.insert_token(Token::RawVariable(rv));
+    /// Insert any merge command. `params` may hold other commands, such as `FIELD(Name)`.
+    /// The commands of data files get the line and page ends that WP inserts with them.
+    pub fn insert_merge_command(&mut self, command: u8, params: &str) {
+        match command {
+            merge_codes::cmd::ENDFIELD => self.insert_merge_end_field(),
+            merge_codes::cmd::ENDRECORD => self.insert_merge_end_record(),
+            merge_codes::cmd::FIELDNAMES => self.insert_merge_field_names(&[params]),
+            _ => self.insert_tokens(&merge_codes::merge_command_from_text(command, params)),
+        }
+    }
+
+    /// How the merge codes of this document are displayed.
+    pub fn merge_display(&self) -> merge_codes::MergeDisplay {
+        merge_codes::merge_display(self.wpd_prefix())
+    }
+
+    pub fn set_merge_display(&mut self, display: merge_codes::MergeDisplay) {
+        if self.merge_display() != display {
+            merge_codes::set_merge_display(self.ensure_wpd_prefix_mut(), display);
+            self.mark_prefix_dirty();
+        }
+    }
+
+    /// Insert a date that WP and [`Self::refresh_dates`] bring up to date.
+    pub fn insert_date_code(&mut self, now: &crate::dates::DateTime) {
+        let text = now.format(&self.date_format_at_cursor());
+        self.insert_tokens(&crate::dates::date_code_tokens(&text));
+    }
+
+    /// The date format in force at the cursor.
+    pub fn date_format_at_cursor(&self) -> Vec<u16> {
+        let before = (0..self.cursor.min(self.tokens.len())).rev();
+        before
+            .filter_map(|i| match &self.tokens[i] {
+                Token::RawVariable(rv) => crate::dates::date_format(rv),
+                _ => None,
+            })
+            .next()
+            .unwrap_or_else(|| crate::dates::DEFAULT_DATE_FORMAT.to_vec())
+    }
+
+    /// Set the format of the dates after the cursor.
+    pub fn insert_date_format(&mut self, items: &[u16]) {
+        let old = self.date_format_at_cursor();
+        self.insert_token(Token::RawVariable(crate::dates::date_format_code(items, Some(&old))));
+    }
+
+    /// Bring the date codes of the text, headers, footers and notes up to date. Returns the
+    /// number of dates changed. This is no edit of the user's: it cannot be undone.
+    pub fn refresh_dates(&mut self, now: &crate::dates::DateTime) -> usize {
+        let capture = self.undo_capture.take();
+        let mut changed = 0;
+        for (range, text) in crate::dates::outdated_dates(self.tokens.iter(), now).into_iter().rev() {
+            let new: Vec<Token> = text.chars().map(Token::Char).collect();
+            let (len, cursor) = (new.len(), self.cursor);
+            self.splice_tokens_raw(range.start, range.end, new);
+            self.cursor = if cursor >= range.end {
+                cursor - range.len() + len
+            } else {
+                cursor.min(range.start)
+            };
+            changed += 1;
+        }
+        let mut packets = Vec::new();
+        for pkt in self.wpd_prefix.iter().flat_map(|p| &p.packets) {
+            let stream = pkt.subdocument_stream_bytes().and_then(|b| crate::wpd::stream::decode_document_area(b).ok());
+            let Some(mut tokens) = stream else { continue };
+            let dates = crate::dates::outdated_dates(tokens.iter(), now);
+            changed += dates.len();
+            for (range, text) in dates.iter().rev() {
+                tokens.splice(range.clone(), text.chars().map(Token::Char));
+            }
+            if !dates.is_empty() {
+                packets.push((pkt.id, tokens));
+            }
+        }
+        if let (Some(prefix), false) = (&mut self.wpd_prefix, packets.is_empty()) {
+            for (pid, tokens) in &packets {
+                prefix.update_subdocument_packet(*pid, tokens);
+            }
+            self.mark_prefix_dirty();
+        }
+        self.undo_capture = capture;
+        changed
     }
 
     /// Create an empty document preserving this document's prefix packets and open style prefix.

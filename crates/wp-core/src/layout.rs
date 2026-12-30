@@ -11,6 +11,8 @@ use crate::codes::{
 };
 use crate::document::Document;
 use crate::gap_buffer::GapBuffer;
+use crate::sheet::{grid_after, SheetCode, SheetGrid, SheetSlot};
+use crate::merge_codes::{MergeShown, MergeView, MERGE_CODE_RGB};
 use crate::units::Wpu;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -553,6 +555,9 @@ pub struct PageLayout {
     pub graphics_boxes: Vec<LayoutGraphicsBox>,
     #[serde(default)]
     pub ended_by_hard_page: bool,
+    /// Place on the sheet of a label or of a cell of a subdivided page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<SheetSlot>,
     pub cursor: Option<LayoutCursor>,
 }
 
@@ -595,6 +600,26 @@ pub struct LayoutGraphicsBox {
     pub border_rules: Vec<LayoutRule>,
     pub caption_lines: Vec<LayoutLine>,
     pub content: LayoutBoxContent,
+}
+
+impl LayoutGraphicsBox {
+    /// Move the box and all that is in it.
+    pub(crate) fn shift(&mut self, dx: i32, dy: i32) {
+        self.x_wpu += dx;
+        self.y_wpu += dy;
+        self.content_x_wpu += dx;
+        self.content_y_wpu += dy;
+        shift_rects_rules(self.fill_rect.as_mut_slice(), &mut self.border_rules, dx, dy);
+        let text = match &mut self.content {
+            LayoutBoxContent::TextBox { lines } => lines.as_mut_slice(),
+            _ => &mut [],
+        };
+        for lines in [&mut self.caption_lines[..], text] {
+            for (k, line) in lines.iter_mut().enumerate() {
+                shift_line_xy(line, dx, dy, k);
+            }
+        }
+    }
 }
 
 fn default_displayed_page_number() -> u32 {
@@ -1104,6 +1129,12 @@ struct LayoutState {
     outline: crate::outline::OutlineState,
     counters: crate::outline::CounterState,
     last_outline_marker: String,
+    merge: MergeView,
+    sheet: Option<SheetGrid>,
+    /// Place of the current page on its sheet.
+    sheet_index: u16,
+    /// A Col Border code draws lines between the columns.
+    column_border: bool,
 }
 
 impl LayoutState {
@@ -1156,6 +1187,7 @@ fn is_page_level_token(token: &Token) -> bool {
                 || raw.widow_orphan().is_some()
                 || raw.center_page_mode().is_some()
                 || raw.delay_codes_spec().is_some()
+                || raw.sheet_code().is_some()
         }
         _ => false,
     }
@@ -1228,6 +1260,10 @@ impl LayoutState {
             outline: crate::outline::OutlineState::default(),
             counters: crate::outline::CounterState::new(),
             last_outline_marker: String::new(),
+            merge: MergeView::new(doc.wpd_prefix()),
+            sheet: None,
+            sheet_index: 0,
+            column_border: false,
         }
     }
 
@@ -1294,6 +1330,37 @@ impl LayoutState {
             size_50pt,
         };
         (draw_ch, style, y_shift_wpu)
+    }
+
+    fn apply_sheet_code(&mut self, code: &SheetCode) {
+        let page = (self.page_width_wpu, self.page_height_wpu);
+        let margins = [
+            self.margin_left_wpu,
+            self.margin_right_wpu,
+            self.margin_top_wpu,
+            self.margin_bottom_wpu,
+        ];
+        let old = self.sheet;
+        self.sheet = grid_after(code, old.as_ref(), page, margins);
+        if self.sheet != old {
+            self.sheet_index = 0;
+        }
+        let new_margins = match code {
+            SheetCode::Labels(form) => Some(form.page_margins()),
+            _ => old.filter(|g| g.labels).map(|g| g.outer_margins),
+        };
+        if let Some([left, right, top, bottom]) = new_margins {
+            self.margin_left_wpu = left;
+            self.margin_right_wpu = right;
+            self.margin_top_wpu = top;
+            self.margin_bottom_wpu = bottom;
+        }
+        let size = match (code, &self.sheet) {
+            (SheetCode::Labels(form), _) => form.label,
+            (_, Some(grid)) => grid.step,
+            _ => old.map_or(page, |g| g.sheet),
+        };
+        (self.page_width_wpu, self.page_height_wpu) = size;
     }
 
     fn apply_page_token(&mut self, token: &Token, suppress_mask: &mut u8, doc: &Document) -> bool {
@@ -1379,6 +1446,10 @@ impl LayoutState {
                         self.page_width_wpu = w;
                         self.page_height_wpu = h;
                     }
+                    handled = true;
+                }
+                if let Some(code) = raw.sheet_code() {
+                    self.apply_sheet_code(&code);
                     handled = true;
                 }
                 if let Some(on) = raw.widow_orphan() {
@@ -2095,6 +2166,21 @@ fn finalize_line_core(
     *y_top_wpu += line_height_wpu;
 }
 
+/// One character of the name of a merge command.
+fn make_merge_pending_item(
+    token_index: usize,
+    ch: char,
+    state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+) -> PendingItem {
+    let mut item = make_char_pending_item(token_index, ch, state, metrics, options, None);
+    if let Some((_, _, dec)) = &mut item.glyph {
+        dec.color_rgb = MERGE_CODE_RGB;
+    }
+    item
+}
+
 fn make_char_pending_item(
     token_index: usize,
     ch: char,
@@ -2570,6 +2656,10 @@ fn layout_subdocument_lines(
         outline: crate::outline::OutlineState::default(),
         counters: crate::outline::CounterState::new(),
         last_outline_marker: String::new(),
+            merge: MergeView::new(doc.wpd_prefix()),
+            sheet: None,
+            sheet_index: 0,
+            column_border: false,
     };
 
     let mut y_top_wpu = start_y_wpu;
@@ -2679,6 +2769,31 @@ fn layout_subdocument_lines(
         }
         if f1_skip_depth > 0 {
             continue;
+        }
+
+        match state.merge.show(tok) {
+            MergeShown::NotMerge => {}
+            MergeShown::Nothing => continue,
+            MergeShown::Text(text) => {
+                for ch in text.chars() {
+                    push_pending(
+                        make_merge_pending_item(0, ch, &state, metrics, options),
+                        &mut current,
+                        &mut cur_sub_wpu,
+                        &mut last_char,
+                        &mut last_break_after,
+                        &mut lines,
+                        &mut y_top_wpu,
+                        &mut line_margin_left,
+                        &mut line_margin_right,
+                        &mut line_just,
+                        &mut line_spacing_fp16,
+                        &state,
+                        &mut dummy_cursor,
+                    );
+                }
+                continue;
+            }
         }
 
         if let Token::RawVariable(raw) = tok {
@@ -2978,6 +3093,10 @@ fn build_page_number_line(
         outline: crate::outline::OutlineState::default(),
         counters: crate::outline::CounterState::new(),
         last_outline_marker: String::new(),
+            merge: MergeView::default(),
+            sheet: None,
+            sheet_index: 0,
+            column_border: false,
     };
 
     let mut items = Vec::with_capacity(expanded.len());
@@ -3578,7 +3697,7 @@ fn emit_styled_box_rules(
     emit_styled_border_segment(rs, x1, y0, x1, y1, edge);
 }
 
-fn shift_line_xy(line: &mut LayoutLine, dx_wpu: i32, dy_wpu: i32, new_index: usize) {
+pub(crate) fn shift_line_xy(line: &mut LayoutLine, dx_wpu: i32, dy_wpu: i32, new_index: usize) {
     line.line_index = new_index;
     line.x_start_wpu += dx_wpu;
     line.margin_left_wpu += dx_wpu;
@@ -3591,7 +3710,7 @@ fn shift_line_xy(line: &mut LayoutLine, dx_wpu: i32, dy_wpu: i32, new_index: usi
     }
 }
 
-fn shift_rects_rules(
+pub(crate) fn shift_rects_rules(
     fills: &mut [LayoutRect],
     rules: &mut [LayoutRule],
     dx_wpu: i32,
@@ -3800,6 +3919,20 @@ fn layout_region_lines(
             idx += 1;
             continue;
         }
+
+        let merge_text = match state.merge.show(tok) {
+            MergeShown::NotMerge => None,
+            MergeShown::Nothing => {
+                idx += 1;
+                continue;
+            }
+            MergeShown::Text(text) => {
+                if text != ")" && !current.is_empty() {
+                    last_break_after = Some(current.len() - 1);
+                }
+                Some(text)
+            }
+        };
 
         // Note references show their live number instead of the text cached in the file.
         if skip_note_number {
@@ -4056,6 +4189,11 @@ fn layout_region_lines(
         let max_sub = (x_right_wpu - x_left_wpu).max(120) as i64 * SUB_WPU_PER_WPU;
         let eff_cur_sub = effective_line_end_sub(&current, None, max_sub);
         let items: Vec<PendingItem> = match note_text {
+            _ if merge_text.is_some() => merge_text
+                .iter()
+                .flat_map(|t| t.chars())
+                .map(|ch| make_merge_pending_item(idx, ch, &state, metrics, options))
+                .collect(),
             Some(text) => {
                 let mut prev = last_char.clone();
                 text.chars()
@@ -5180,6 +5318,32 @@ fn layout_columns_with_notes(
     })
 }
 
+/// `true` if one of the codes in `range` is WP's Col Border (`0xD2 0x03`) with a border packet.
+fn has_column_border(tokens: &GapBuffer<Token>, range: std::ops::Range<usize>) -> bool {
+    tokens.iter_range(range).any(|t| {
+        matches!(t, Token::RawVariable(rv)
+            if rv.group == 0xD2 && rv.subgroup == 0x03 && !rv.prefix_ids().is_empty())
+    })
+}
+
+/// Lines in the middle of the space between columns.
+fn column_border_rules(columns: &[(i32, i32)], top: i32, bottom: i32) -> Vec<LayoutRule> {
+    columns
+        .windows(2)
+        .map(|pair| {
+            let x = (pair[0].0 + pair[0].1 + pair[1].0) / 2;
+            LayoutRule {
+                x0_wpu: x,
+                y0_wpu: top,
+                x1_wpu: x,
+                y1_wpu: bottom,
+                thickness_wpu: 12,
+                rgb: [0; 3],
+            }
+        })
+        .collect()
+}
+
 struct SinglePageOutcome {
     page_layout: PageLayout,
     next_page_start_tok: usize,
@@ -5660,7 +5824,7 @@ fn layout_single_page(
                         || rv.graphics_box_full().is_some()
                         || rv.table_pro_meta().is_some()
                         || rv.floating_cell_begin().is_some()
-                        || rv.is_merge_code()
+                        || rv.merge_code().is_some()
                     {
                         break;
                     }
@@ -5716,6 +5880,7 @@ fn layout_single_page(
         let page_margin_bottom = state.margin_bottom_wpu;
         let page_width_wpu = state.page_width_wpu;
         let page_height_wpu = state.page_height_wpu;
+        let sheet_slot = state.sheet.map(|g| g.slot(state.sheet_index));
         let displayed_page_number = state.displayed_page_number;
         let page_number_method = state.page_number_method;
 
@@ -5770,6 +5935,8 @@ fn layout_single_page(
         let mut block_protect_start_tok: Option<usize> = None;
         let mut block_protect_start_line_idx: usize = 0;
         let mut cancel_next_hyphen = false;
+        // Characters of a merge command still to be placed, last one first, with its token.
+        let mut merge_text: Option<(usize, Vec<char>)> = None;
 
         if only_footnotes {
             page_ended_by_overflow = true;
@@ -5929,6 +6096,15 @@ fn layout_single_page(
                 }
                 table_fills.extend(out.fills);
                 table_rules.extend(out.rules);
+                state.column_border |= has_column_border(tokens, columns_tok..out.next_tok);
+                if state.column_border {
+                    let columns = active_col.resolve_columns(
+                        state.margin_left_wpu,
+                        state.margin_right_wpu,
+                        state.page_width_wpu,
+                    );
+                    table_rules.extend(column_border_rules(&columns, y_top_wpu, out.end_y_wpu));
+                }
                 y_top_wpu = out.end_y_wpu;
                 if out.overflowed {
                     page_ended_by_overflow = true;
@@ -5946,6 +6122,7 @@ fn layout_single_page(
                 } else {
                     if out.turn_off_columns {
                         state.active_columns = None;
+                        state.column_border = false;
                     }
                     idx = out.next_tok;
                     walk_note_refs(doc, tokens, columns_tok..idx, &mut state, |_, _| {});
@@ -6337,6 +6514,25 @@ fn layout_single_page(
             }
 
             // Dispatch Tables (0xD4 0x2A), Columns (0xD2 0x02), and Phase 9 M3 Graphics Boxes / Table Pro meta.
+            if merge_text.as_ref().is_none_or(|m| m.0 != idx) {
+                match state.merge.show(tok) {
+                    MergeShown::NotMerge => {}
+                    MergeShown::Nothing => {
+                        idx += 1;
+                        continue;
+                    }
+                    MergeShown::Text(text) => {
+                        // A line can end before the name of a command.
+                        if text != ")" && !current.is_empty() {
+                            last_break_after = Some(current.len() - 1);
+                            last_break_state = state.clone();
+                            last_break_f1 = f1_skip_depth;
+                            last_break_footnotes_len = page_footnotes.len();
+                        }
+                        merge_text = Some((idx, text.chars().rev().collect()));
+                    }
+                }
+            }
             if let Token::RawVariable(rv) = tok {
                 if rv.table_pro_meta().is_some()
                     || rv.table_row_meta().is_some()
@@ -6344,61 +6540,6 @@ fn layout_single_page(
                     || rv.floating_cell_begin().is_some()
                     || rv.is_floating_cell_end()
                 {
-                    idx += 1;
-                    continue;
-                }
-                if rv.is_merge_code() {
-                    let placeholder = if let Some(name) = rv.merge_field_name() {
-                        Some(format!("FIELD({name})"))
-                    } else if rv.is_merge_date() {
-                        Some("DATE".to_string())
-                    } else {
-                        None
-                    };
-                    if let Some(label) = placeholder {
-                        let (_, style, y_shift_wpu) = state.effective_style_and_offset('F');
-                        let lm = metrics.line_metrics_wpu(&style);
-                        let dec = Decorations {
-                            underline: false,
-                            double_underline: false,
-                            strikeout: false,
-                            redline: false,
-                            reverse_video: false,
-                            outline: false,
-                            shadow: false,
-                            color_rgb: [0x99, 0x00, 0x00],
-                        };
-                        for ch in label.chars() {
-                            let adv_sub =
-                                metrics.char_width_em(&style, ch) as i64 * style.size_50pt as i64;
-                            let adv_wpu = div_round_i64(adv_sub, SUB_WPU_PER_WPU) as i32;
-                            if current.is_empty() && !active_exclusions.is_empty() {
-                                let (cl, cr) = constrain_margins_for_exclusions(
-                                    &active_exclusions,
-                                    &mut y_top_wpu,
-                                    lm.line_height_wpu,
-                                    page_width_wpu,
-                                    state.margin_left_wpu,
-                                    state.margin_right_wpu,
-                                );
-                                line_margin_left = cl;
-                                line_margin_right = cr;
-                            }
-                            current.push(PendingItem {
-                                token_index: idx,
-                                kind: PendingKind::Glyph,
-                                sub_wpu_width: adv_sub,
-                                advance_wpu: adv_wpu,
-                                y_shift_wpu,
-                                line_metrics: lm,
-                                can_break_after: false,
-                                suppress_at_wrap: false,
-                                glyph: Some((ch, style.clone(), dec)),
-                                tab_meta: None,
-                                hyperlink_slot: None,
-                            });
-                        }
-                    }
                     idx += 1;
                     continue;
                 }
@@ -6779,6 +6920,15 @@ fn layout_single_page(
                     }
                     table_fills.extend(out.fills);
                     table_rules.extend(out.rules);
+                    state.column_border |= has_column_border(tokens, columns_tok..out.next_tok);
+                    if state.column_border {
+                        let columns = col_def.resolve_columns(
+                            state.margin_left_wpu,
+                            state.margin_right_wpu,
+                            state.page_width_wpu,
+                        );
+                        table_rules.extend(column_border_rules(&columns, y_top_wpu, out.end_y_wpu));
+                    }
                     y_top_wpu = out.end_y_wpu;
                     if out.overflowed {
                         page_ended_by_overflow = true;
@@ -6793,6 +6943,7 @@ fn layout_single_page(
                     }
                     if out.turn_off_columns {
                         state.active_columns = None;
+                        state.column_border = false;
                     }
                     idx = out.next_tok;
                     walk_note_refs(doc, tokens, columns_tok..idx, &mut state, |_, _| {});
@@ -7310,15 +7461,20 @@ fn layout_single_page(
             let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(600) as i64
                 * SUB_WPU_PER_WPU;
             let eff_cur_sub = effective_line_end_sub(&current, None, max_sub);
-            let Some(mut item) = make_token_pending_item(
-                tok,
-                idx,
-                eff_cur_sub,
-                &state,
-                metrics,
-                options,
-                last_char.as_ref(),
-            ) else {
+            let merge_char = merge_text.as_mut().filter(|m| m.0 == idx).and_then(|m| m.1.pop());
+            let item = match merge_char {
+                Some(ch) => Some(make_merge_pending_item(idx, ch, &state, metrics, options)),
+                None => make_token_pending_item(
+                    tok,
+                    idx,
+                    eff_cur_sub,
+                    &state,
+                    metrics,
+                    options,
+                    last_char.as_ref(),
+                ),
+            };
+            let Some(mut item) = item else {
                 idx += 1;
                 continue;
             };
@@ -7581,7 +7737,9 @@ fn layout_single_page(
                 last_break_footnotes_len = page_footnotes.len();
             }
             current.push(item);
-            idx += 1;
+            if merge_text.as_ref().is_none_or(|m| m.0 != idx || m.1.is_empty()) {
+                idx += 1;
+            }
         }
 
         if trigger_hoist {
@@ -7850,6 +8008,11 @@ fn layout_single_page(
 
         // Center Current Page applies strictly to the single page where it was active.
         next_page_state.center_current_page = false;
+        if let (Some(slot), Some(grid)) = (sheet_slot, next_page_state.sheet) {
+            if next_page_state.sheet == state.sheet {
+                next_page_state.sheet_index = (slot.index + 1) % grid.pages().max(1);
+            }
+        }
 
         break SinglePageOutcome {
             page_layout: PageLayout {
@@ -7858,6 +8021,7 @@ fn layout_single_page(
                 page_number_method,
                 page_width_wpu,
                 page_height_wpu,
+                sheet: sheet_slot,
                 margin_left_wpu: page_margin_left,
                 margin_right_wpu: page_margin_right,
                 margin_top_wpu: page_margin_top,
@@ -9165,28 +9329,7 @@ fn sync_inline_boxes_to_lines(lines: &[LayoutLine], boxes: &mut [LayoutGraphicsB
                 };
                 let dx = g.x_wpu - bx.x_wpu;
                 let dy = (g.baseline_y_wpu - eq_base) - bx.y_wpu;
-                bx.x_wpu += dx;
-                bx.y_wpu += dy;
-                bx.content_x_wpu += dx;
-                bx.content_y_wpu += dy;
-                if let Some(ref mut fr) = bx.fill_rect {
-                    fr.x_wpu += dx;
-                    fr.y_wpu += dy;
-                }
-                for r in &mut bx.border_rules {
-                    r.x0_wpu += dx;
-                    r.y0_wpu += dy;
-                    r.x1_wpu += dx;
-                    r.y1_wpu += dy;
-                }
-                for (k, cl) in bx.caption_lines.iter_mut().enumerate() {
-                    shift_line_xy(cl, dx, dy, k);
-                }
-                if let LayoutBoxContent::TextBox { lines: ref mut tlines } = bx.content {
-                    for (k, tl) in tlines.iter_mut().enumerate() {
-                        shift_line_xy(tl, dx, dy, k);
-                    }
-                }
+                bx.shift(dx, dy);
                 matched = true;
                 break;
             }

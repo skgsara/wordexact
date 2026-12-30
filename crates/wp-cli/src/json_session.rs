@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use wp_core::layout::FontStyle;
+use wp_core::merge_codes;
 use wp_core::{
     compare_documents, condense_master_document, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, export_pdf_with_options,
@@ -798,6 +799,24 @@ pub enum Command {
         #[serde(default)]
         append: bool,
     },
+    /// Insert an automatic date (WP's Date Code).
+    InsertDateCode,
+    /// Set the date format from the cursor on, such as `[Month] [Day], [Year(4)]`.
+    InsertDateFormat {
+        format: String,
+    },
+    /// Bring automatic dates up to date, as WP does when it opens a document.
+    RefreshDates,
+    /// Put labels on the pages from the current one; no preset ends them.
+    InsertLabels {
+        #[serde(default)]
+        preset: Option<String>,
+    },
+    /// Divide the pages from the current one; 1 by 1 ends it.
+    SubdividePage {
+        columns: u8,
+        rows: u8,
+    },
     CreateLabels {
         #[serde(default)]
         preset: Option<String>,
@@ -1379,6 +1398,12 @@ impl JsonSession {
     }
 
     /// Layout used to store positions in a saved document.
+    /// The fixed date of the session, or the present time.
+    fn now(&self) -> wp_core::dates::DateTime {
+        use wp_core::dates::DateTime;
+        self.fixed_date.as_deref().and_then(DateTime::parse).unwrap_or_else(DateTime::now)
+    }
+
     fn save_layout(&self) -> wp_core::DocumentLayout {
         self.renderer.layout_document_with_options(
             &self.doc,
@@ -3708,21 +3733,9 @@ impl JsonSession {
                 Ok(serde_json::json!({ "ok": true }))
             }
             Command::InsertMergeCode { kind, arg } => {
-                let rv = match kind.trim().to_ascii_lowercase().as_str() {
-                    "date" => RawVariableFunction::merge_date(),
-                    "if" => RawVariableFunction::merge_if(&arg),
-                    "else" => RawVariableFunction::merge_else(),
-                    "endif" => RawVariableFunction::merge_endif(),
-                    "ifblank" | "if_blank" => RawVariableFunction::merge_if_blank(&arg),
-                    "ifnotblank" | "if_not_blank" => RawVariableFunction::merge_if_not_blank(&arg),
-                    "nextrecord" | "next_record" => RawVariableFunction::merge_next_record(),
-                    "comment" => RawVariableFunction::merge_comment(&arg),
-                    "field" => RawVariableFunction::merge_field(&arg),
-                    "endfield" | "end_field" => RawVariableFunction::merge_end_field(),
-                    "endrecord" | "end_record" => RawVariableFunction::merge_end_record(),
-                    other => return Err(format!("unknown merge code kind '{other}'").into()),
-                };
-                self.doc.insert_merge_code(rv);
+                let command = merge_codes::merge_command_by_name(&kind.replace('_', ""))
+                    .ok_or_else(|| format!("unknown merge code kind '{kind}'"))?;
+                self.doc.insert_merge_command(command, &arg);
                 Ok(serde_json::json!({ "ok": true }))
             }
             Command::ExecuteMailMerge {
@@ -3737,29 +3750,14 @@ impl JsonSession {
                 if let Some(d) = delimiter {
                     conv_prefs.field_delimiter = d;
                 }
-                let ds = if let Ok((data_doc, _)) =
-                    wp_core::import_document(&bytes, None, Some(&data_path), None)
-                {
-                    if data_doc.tokens().iter().any(|t| {
-                        matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
-                    }) || data_doc.first_table_grid_text().is_some()
-                    {
-                        wp_core::MergeDataSource::from_wpd_data_doc(&data_doc)
-                    } else {
-                        let text = String::from_utf8_lossy(&bytes);
-                        wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
-                    }
-                } else {
-                    let text = String::from_utf8_lossy(&bytes);
-                    wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
-                };
+                let ds = wp_core::MergeDataSource::from_file_bytes(&bytes, Some(&data_path), &conv_prefs);
                 let opts = wp_core::MergeOptions {
                     remove_blank_lines_from_empty_fields: !keep_blank_lines,
                     fixed_date: fixed_date.or_else(|| self.fixed_date.clone()),
                     ..wp_core::MergeOptions::default()
                 };
                 let (merged, report) = wp_core::execute_mail_merge(&self.doc, &ds, &opts)?;
-                let wpd_bytes = merged.to_wpd_bytes();
+                let wpd_bytes = merged.to_wpd_bytes_laid_out();
                 let sha = sha256_hex(&wpd_bytes);
                 if let Some(op) = out_path {
                     Self::ensure_parent_dir(&op)?;
@@ -3795,6 +3793,31 @@ impl JsonSession {
                     self.doc = wp_core::build_envelope_document(&spec);
                     self.selection_anchor = None;
                 }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertDateCode => {
+                self.doc.insert_date_code(&self.now());
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertDateFormat { format } => {
+                let items = wp_core::dates::date_format_from_text(&format);
+                if items.is_empty() {
+                    return Err("empty date format".into());
+                }
+                self.doc.insert_date_format(&items);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::RefreshDates => {
+                let changed = self.doc.refresh_dates(&self.now());
+                Ok(serde_json::json!({ "ok": true, "changed": changed }))
+            }
+            Command::InsertLabels { preset } => {
+                let form = preset.map(|name| wp_core::LabelPreset::from_name(&name).spec().form());
+                self.doc.insert_labels(form.as_ref());
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::SubdividePage { columns, rows } => {
+                self.doc.insert_subdivided_page(columns, rows);
                 Ok(serde_json::json!({ "ok": true }))
             }
             Command::CreateLabels { preset, entries } => {

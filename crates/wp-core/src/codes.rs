@@ -839,41 +839,8 @@ impl RawVariableFunction {
         if self.is_floating_cell_end() {
             return Some("Flt Cell".to_string());
         }
-        if let Some(name) = self.merge_field_name() {
-            return Some(format!("MRG:FIELD({name})"));
-        }
-        if self.is_merge_end_field() {
-            return Some("ENDFIELD".to_string());
-        }
-        if self.is_merge_end_record() {
-            return Some("ENDRECORD".to_string());
-        }
-        if self.is_merge_date() {
-            return Some("MRG:DATE".to_string());
-        }
-        if let Some(expr) = self.merge_if_expr() {
-            return Some(format!("MRG:IF({expr})"));
-        }
-        if self.is_merge_else() {
-            return Some("MRG:ELSE".to_string());
-        }
-        if self.is_merge_endif() {
-            return Some("MRG:ENDIF".to_string());
-        }
-        if let Some(fld) = self.merge_if_blank_field() {
-            return Some(format!("MRG:IFBLANK({fld})"));
-        }
-        if let Some(fld) = self.merge_if_not_blank_field() {
-            return Some(format!("MRG:IFNOTBLANK({fld})"));
-        }
-        if let Some(names) = self.merge_field_names() {
-            return Some(format!("MRG:FIELDNAMES({})", names.join("; ")));
-        }
-        if self.is_merge_next_record() {
-            return Some("MRG:NEXTRECORD".to_string());
-        }
-        if let Some(txt) = self.merge_comment_text() {
-            return Some(format!("MRG:COMMENT({txt})"));
+        if let Some(label) = self.merge_reveal_label() {
+            return Some(label);
         }
         if self.column_def_info().is_some() {
             return Some("Col Def".to_string());
@@ -1084,6 +1051,24 @@ impl RawVariableFunction {
         Some(match (self.group, self.subgroup) {
             (0xD1, 0x10) => "Pg Border",
             (0xD1, 0x18) => "Pg Num Fmt",
+            // These raise and lower the numbers that WP counts by itself.
+            (0xDB | 0xDC, sub @ 0x01..=0x09) => {
+                const NAMES: [[&str; 2]; 9] = [
+                    ["Box Num Inc", "Box Num Dec"],
+                    ["Pg Num Inc", "Pg Num Dec"],
+                    ["Sec Pg Num Inc", "Sec Pg Num Dec"],
+                    ["Chap Num Inc", "Chap Num Dec"],
+                    ["Vol Num Inc", "Vol Num Dec"],
+                    ["Para Num Inc", "Para Num Dec"],
+                    ["Footnote Num Inc", "Footnote Num Dec"],
+                    ["Endnote Num Inc", "Endnote Num Dec"],
+                    ["Ln Num Inc", "Ln Num Dec"],
+                ];
+                NAMES[usize::from(sub) - 1][usize::from(self.group == 0xDC)]
+            }
+            (0xD0, 0x1C) => "THPg",
+            (0xD1, 0x12) => "Labels Form",
+            (0xD1, 0x14) => "Subdivided Pg",
             (0xD2, 0x03) => "Col Border",
             (0xD3, 0x0A) => "Para Spacing",
             (0xD3, 0x0B) => "First Ln Ind",
@@ -3004,149 +2989,6 @@ impl RawVariableFunction {
 
     pub fn is_floating_cell_end(&self) -> bool {
         self.group == 0xDB && self.subgroup == 0x86
-    }
-
-    // ---- Mail Merge Codes (Phase 9 M4, collision-free 0xDB 0x90..=0x9B) ----
-
-    /// Build Merge `FIELD(name)` (`0xDB 0x90`).
-    pub fn merge_field(name: &str) -> Self {
-        Self::from_nd(0xDB, 0x90, name.as_bytes())
-    }
-
-    /// Decode Merge `FIELD(name)` (`0xDB 0x90`). WP's own `0xDB 0x00` is Counter Increase.
-    pub fn merge_field_name(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x90 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        String::from_utf8(nd.to_vec()).ok()
-    }
-
-    /// Build Merge `ENDFIELD` (`0xDB 0x91`).
-    pub fn merge_end_field() -> Self {
-        Self::from_nd(0xDB, 0x91, &[])
-    }
-
-    /// Returns `true` for Merge `ENDFIELD` (`0xDB 0x91` or native WP 6–8 `0xDB 0x01`).
-    pub fn is_merge_end_field(&self) -> bool {
-        self.group == 0xDB && (self.subgroup == 0x91 || self.subgroup == 0x01)
-    }
-
-    /// Build Merge `ENDRECORD` (`0xDB 0x92`).
-    pub fn merge_end_record() -> Self {
-        Self::from_nd(0xDB, 0x92, &[])
-    }
-
-    /// Returns `true` for Merge `ENDRECORD` (`0xDB 0x92` or native WP 6–8 `0xDB 0x02`).
-    pub fn is_merge_end_record(&self) -> bool {
-        self.group == 0xDB && (self.subgroup == 0x92 || self.subgroup == 0x02)
-    }
-
-    /// Build Merge `DATE` (`0xDB 0x93`).
-    pub fn merge_date() -> Self {
-        Self::from_nd(0xDB, 0x93, &[])
-    }
-
-    pub fn is_merge_date(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x93
-    }
-
-    /// Build Merge `IF(expr)` (`0xDB 0x94`).
-    pub fn merge_if(expr: &str) -> Self {
-        Self::from_nd(0xDB, 0x94, expr.as_bytes())
-    }
-
-    pub fn merge_if_expr(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x94 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        String::from_utf8(nd.to_vec()).ok()
-    }
-
-    /// Build Merge `ELSE` (`0xDB 0x95`).
-    pub fn merge_else() -> Self {
-        Self::from_nd(0xDB, 0x95, &[])
-    }
-
-    pub fn is_merge_else(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x95
-    }
-
-    /// Build Merge `ENDIF` (`0xDB 0x96`).
-    pub fn merge_endif() -> Self {
-        Self::from_nd(0xDB, 0x96, &[])
-    }
-
-    pub fn is_merge_endif(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x96
-    }
-
-    /// Build Merge `IFBLANK(field)` (`0xDB 0x97`).
-    pub fn merge_if_blank(field: &str) -> Self {
-        Self::from_nd(0xDB, 0x97, field.as_bytes())
-    }
-
-    pub fn merge_if_blank_field(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x97 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        String::from_utf8(nd.to_vec()).ok()
-    }
-
-    /// Build Merge `IFNOTBLANK(field)` (`0xDB 0x98`).
-    pub fn merge_if_not_blank(field: &str) -> Self {
-        Self::from_nd(0xDB, 0x98, field.as_bytes())
-    }
-
-    pub fn merge_if_not_blank_field(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x98 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        String::from_utf8(nd.to_vec()).ok()
-    }
-
-    /// Build Merge `FIELDNAMES(a; b; ...)` (`0xDB 0x99`).
-    pub fn merge_field_names_code(names: &[String]) -> Self {
-        let json = serde_json::to_vec(names).unwrap_or_default();
-        Self::from_nd(0xDB, 0x99, &json)
-    }
-
-    pub fn merge_field_names(&self) -> Option<Vec<String>> {
-        if self.group != 0xDB || self.subgroup != 0x99 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        serde_json::from_slice(nd).ok()
-    }
-
-    /// Build Merge `NEXTRECORD` (`0xDB 0x9A`).
-    pub fn merge_next_record() -> Self {
-        Self::from_nd(0xDB, 0x9A, &[])
-    }
-
-    pub fn is_merge_next_record(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x9A
-    }
-
-    /// Build Merge `COMMENT(text)` (`0xDB 0x9B`).
-    pub fn merge_comment(text: &str) -> Self {
-        Self::from_nd(0xDB, 0x9B, text.as_bytes())
-    }
-
-    pub fn merge_comment_text(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x9B {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        String::from_utf8(nd.to_vec()).ok()
-    }
-
-    /// Returns `true` for any M4 merge code (`0xDB 0x90..=0x9B`).
-    pub fn is_merge_code(&self) -> bool {
-        self.group == 0xDB && (0x90..=0x9B).contains(&self.subgroup)
     }
 
     fn from_nd(group: u8, subgroup: u8, nd: &[u8]) -> Self {

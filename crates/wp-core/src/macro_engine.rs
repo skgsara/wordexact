@@ -18,8 +18,15 @@ use crate::convert::{detect_format, export_document, import_document, DocumentFo
 use crate::document::{CaseMode, Document, FindOptions};
 use crate::generate::{condense_master_document, expand_master_document, generate_document};
 use crate::layout::{layout_document_pages, FallbackMetrics, Justification, LayoutOptions};
+use crate::dates::{date_format_from_text, DateTime};
+use crate::merge_codes::{
+    cmd as merge_cmd, merge_command, merge_command_by_name, merge_command_name,
+    merge_params_from_text, MergeDisplay,
+};
+use crate::merge_engine::FolderMergeHost;
 use crate::merge::{
-    build_envelope_document, build_labels_document, execute_mail_merge, sort_document,
+    build_envelope_document, build_labels_document, execute_mail_merge, execute_mail_merge_with_host,
+    sort_document,
     EnvelopeSize, EnvelopeSpec, LabelPreset, MergeDataSource, MergeOptions, SortKey, SortKeyType,
     SortOptions, SortOrder, SortRecordType,
 };
@@ -1467,6 +1474,7 @@ struct Interpreter {
     search_matches: usize,
     replacements: usize,
     messages: Vec<String>,
+    keep_blank_merge_lines: bool,
 }
 
 impl Interpreter {
@@ -1488,6 +1496,7 @@ impl Interpreter {
             search_matches: 0,
             replacements: 0,
             messages: Vec::new(),
+            keep_blank_merge_lines: false,
         }
     }
 
@@ -2687,6 +2696,7 @@ impl Interpreter {
                     .map(|v| match v.as_string().to_ascii_lowercase().as_str() {
                         "balanced" | "balancednewspaper" => ColumnType::BalancedNewspaper,
                         "parallel" => ColumnType::Parallel,
+                        "parallelblockprotect" => ColumnType::ParallelBlockProtect,
                         _ => ColumnType::Newspaper,
                     })
                     .unwrap_or(ColumnType::Newspaper);
@@ -2696,6 +2706,20 @@ impl Interpreter {
                 host.document_mut()
                     .insert_columns_define(ctype, n, gutter.0, None, 0x0001_0000);
             }
+            "subdividepage" => {
+                let count = |names, at| {
+                    Self::arg(&args, names, at).map_or(1, |v| v.as_i64().clamp(1, 255) as u8)
+                };
+                let (cols, rows) = (count(&["columns"], 0), count(&["rows"], 1));
+                host.document_mut().insert_subdivided_page(cols, rows);
+            }
+            "subdividepageoff" => host.document_mut().insert_subdivided_page(1, 1),
+            "labelsselect" => {
+                let name = Self::arg(&args, &["labelname", "name"], 1).map(MacroValue::as_string);
+                let form = LabelPreset::from_name(&name.unwrap_or_default()).spec().form();
+                host.document_mut().insert_labels(Some(&form));
+            }
+            "labelsoff" => host.document_mut().insert_labels(None),
             "columnsoff" => host.document_mut().insert_columns_off(),
             "columnbreak" => host.document_mut().insert_column_break(),
             "heading" => {
@@ -3082,8 +3106,25 @@ impl Interpreter {
                 }
             }
             "datetext" => {
-                let d = host.fixed_date().unwrap_or("2026-01-01").to_string();
+                let format = host.document().date_format_at_cursor();
+                let d = match host.fixed_date() {
+                    Some(d) => d.to_string(),
+                    None => DateTime::now().format(&format),
+                };
                 host.document_mut().insert_str(&d);
+            }
+            "datecode" => {
+                let now = host.fixed_date().and_then(DateTime::parse).unwrap_or_else(DateTime::now);
+                host.document_mut().insert_date_code(&now);
+            }
+            "dateformat" => {
+                let format = Self::arg(&args, &["format", "dateformat"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let items = date_format_from_text(&format);
+                if !items.is_empty() {
+                    host.document_mut().insert_date_format(&items);
+                }
             }
             "documentsummaryset" => {
                 let mut sum = host.document().document_summary().unwrap_or_default();
@@ -3699,67 +3740,97 @@ impl Interpreter {
                 let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                 host.document_mut().insert_merge_field_names(&refs);
             }
-            "mergedate" => {
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_date());
-            }
-            "mergeif" => {
-                let expr = Self::arg(&args, &["expr", "condition"], 0)
+            "mergedate" => host.document_mut().insert_merge_command(merge_cmd::DATE, ""),
+            "mergeif" | "mergeelse" | "mergeendif" | "mergeifblank" | "mergeifnotblank" => {
+                let params = Self::arg(&args, &["expr", "condition", "field", "name"], 0)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_if(&expr));
+                if let Some(command) = merge_command_by_name(&lower["merge".len()..]) {
+                    host.document_mut().insert_merge_command(command, &params);
+                }
             }
-            "mergeelse" => {
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_else());
-            }
-            "mergeendif" => {
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_endif());
-            }
-            "mergeifblank" => {
-                let field = Self::arg(&args, &["field", "name"], 0)
+            // WP: MergeCode (Code: enumeration; Parameters: string)
+            "mergecode" => {
+                let code = Self::arg(&args, &["code", "mergecode"], 0);
+                let command = match code {
+                    Some(MacroValue::Int(n)) => u8::try_from(*n).ok(),
+                    Some(v) => merge_command_by_name(&v.as_string()),
+                    None => None,
+                }
+                .filter(|c| merge_command_name(*c).is_some())
+                .ok_or_else(|| MacroError::RuntimeError("MergeCode: unknown merge command".into()))?;
+                let params = Self::arg(&args, &["parameters", "parameter", "string"], 1)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_if_blank(&field));
+                let doc = host.document_mut();
+                match command {
+                    merge_cmd::ENDFIELD => doc.insert_merge_end_field(),
+                    merge_cmd::ENDRECORD => doc.insert_merge_end_record(),
+                    merge_cmd::FIELDNAMES => doc.insert_merge_field_names(&[&params]),
+                    _ => doc.insert_tokens(&merge_command(command, merge_params_from_text(&params))),
+                }
             }
-            "mergeifnotblank" => {
-                let field = Self::arg(&args, &["field", "name"], 0)
-                    .map(MacroValue::as_string)
+            "mergecodesdisplayedit" | "mergecodesdisplay" => {
+                let mode = Self::arg(&args, &["state", "display"], 0)
+                    .map(|v| v.as_string().to_ascii_lowercase())
                     .unwrap_or_default();
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_if_not_blank(&field));
+                host.document_mut().set_merge_display(match mode.trim_end_matches('!') {
+                    "hide" | "hidecodes" => MergeDisplay::Hide,
+                    "marker" | "markers" | "showasmarkers" => MergeDisplay::Marker,
+                    _ => MergeDisplay::Show,
+                });
             }
+            "mergeblankfield" => {
+                let leave = Self::arg(&args, &["state", "action"], 0)
+                    .is_some_and(|v| v.as_string().to_ascii_lowercase().starts_with("leave"));
+                self.keep_blank_merge_lines = leave;
+            }
+            // WP: MergeRun (FormFile!; "form"; DataFile!; "data"; ToNewDoc!)
             "mergerun" => {
-                let data_path = Self::arg(&args, &["data", "datafile"], 0)
-                    .map(MacroValue::as_string)
-                    .unwrap_or_default();
-                let out_path = Self::arg(&args, &["out", "output"], 1)
-                    .map(MacroValue::as_string);
-                let bytes = read_macro_file("MergeRun", &data_path)?;
-                let ds = if let Ok((data_doc, _)) =
-                    import_document(&bytes, None, Some(Path::new(&data_path)), None)
-                {
-                    if data_doc.tokens().iter().any(|t| {
-                        matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
-                    }) {
-                        MergeDataSource::from_wpd_data_doc(&data_doc)
-                    } else {
-                        let text = String::from_utf8_lossy(&bytes);
-                        MergeDataSource::from_delimited_text(&text, &host.preferences().convert)
-                    }
+                let native = matches!(args.first(), Some((_, MacroValue::Enum(_))));
+                let path = |v: Option<&MacroValue>| v.map(MacroValue::as_string).filter(|p| !p.is_empty());
+                let (form_path, data_path, out_path) = if native {
+                    (path(args.get(1).map(|a| &a.1)), path(args.get(3).map(|a| &a.1)), None)
                 } else {
-                    let text = String::from_utf8_lossy(&bytes);
-                    MergeDataSource::from_delimited_text(&text, &host.preferences().convert)
+                    let data = Self::arg(&args, &["data", "datafile"], 0);
+                    let out = Self::arg(&args, &["out", "output"], 1);
+                    (path(Self::arg(&args, &["form", "formfile"], 2)), path(data), path(out))
+                };
+                let data_path = data_path.unwrap_or_default();
+                let bytes = read_macro_file("MergeRun", &data_path)?;
+                let data = MergeDataSource::from_file_bytes(
+                    &bytes,
+                    Some(Path::new(&data_path)),
+                    &host.preferences().convert,
+                );
+                let form = match &form_path {
+                    Some(p) => {
+                        let bytes = read_macro_file("MergeRun", p)?;
+                        let (doc, _) = import_document(&bytes, None, Some(Path::new(p)), None)
+                            .map_err(|e| MacroError::RuntimeError(format!("MergeRun: {e}")))?;
+                        Some(doc)
+                    }
+                    None => None,
                 };
                 let opts = MergeOptions {
                     fixed_date: host.fixed_date().map(str::to_string),
+                    remove_blank_lines_from_empty_fields: !self.keep_blank_merge_lines,
                     ..MergeOptions::default()
                 };
-                let (merged, _rep) = execute_mail_merge(host.document(), &ds, &opts)
-                    .map_err(|e| MacroError::RuntimeError(format!("MergeRun: {e}")))?;
+                let folder = form_path
+                    .as_deref()
+                    .and_then(|p| Path::new(p).parent())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                let mut files = FolderMergeHost(folder);
+                let form = form.as_ref().unwrap_or(host.document());
+                let result = if form_path.is_some() {
+                    execute_mail_merge_with_host(form, &data, &opts, &mut files)
+                } else {
+                    execute_mail_merge(form, &data, &opts)
+                };
+                let (merged, _rep) =
+                    result.map_err(|e| MacroError::RuntimeError(format!("MergeRun: {e}")))?;
                 if let Some(op) = out_path {
                     atomic_write(&op, &merged.to_wpd_bytes())
                         .map_err(|e| file_error("MergeRun", &op, e))?;
@@ -4304,7 +4375,7 @@ impl MacroRecorder {
                 }
                 RecordedAction::MergeField(name) => {
                     let en = name.replace('"', "\"\"");
-                    out.push_str(&format!("MergeField (Field: \"{en}\")\n"));
+                    out.push_str(&format!("MergeCode (Field!; \"{en}\")\n"));
                 }
                 RecordedAction::QuickCorrectAdd { from, to } => {
                     let ef = from.replace('"', "\"\"");
@@ -4594,7 +4665,7 @@ Type (\" l=\" + StrLeft(\"abcd\"; 2) + \" r=\" + StrRight(\"abcd\"; 2) + \" mn=\
         assert!(codes.contains("[Footnote"), "codes={codes}");
         assert!(codes.contains("[Bookmark"), "codes={codes}");
         assert!(codes.contains("[Hyperlink"), "codes={codes}");
-        assert!(codes.contains("[MRG:FIELD(Name)]"), "codes={codes}");
+        assert!(codes.contains("[MRG: FIELD]Name[MRG: FIELD]"), "codes={codes}");
         assert!(doc.table_context_at_cursor().is_none());
 
         // Verify SpellAsYouGo + SpellAddWord + Sort commands work cleanly.

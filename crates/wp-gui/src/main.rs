@@ -1184,7 +1184,46 @@ fn confirm_exit_all(state: &Rc<RefCell<AppState>>) -> bool {
     true
 }
 
+/// Do what the Merge dialog asked for.
+fn run_merge_request(st_rc: &Rc<RefCell<AppState>>, request: dialogs::MailMergeDialogResult) {
+    use dialogs::MailMergeDialogResult as Request;
+    match request {
+        Request::InsertCommand { command, params } => {
+            st_rc.borrow_mut().insert_merge_command(command, &params);
+        }
+        Request::Display(display) => st_rc.borrow_mut().set_merge_display(display),
+        Request::RunMerge { data_path, remove_blank_lines } => {
+            let options = wp_core::MergeOptions {
+                remove_blank_lines_from_empty_fields: remove_blank_lines,
+                ..wp_core::MergeOptions::default()
+            };
+            // The merge can ask questions, so the state must not stay borrowed.
+            let form = st_rc.borrow().document().clone();
+            let folder = st_rc.borrow().file_path().and_then(|p| p.parent().map(PathBuf::from));
+            let folder = folder.or_else(|| data_path.parent().map(PathBuf::from));
+            let mut host =
+                dialogs::DialogMergeHost(wp_core::merge_engine::FolderMergeHost(folder.unwrap_or_default()));
+            let merged = std::fs::read(&data_path).map_err(|e| e.to_string()).and_then(|bytes| {
+                let prefs = st_rc.borrow().preferences().convert.clone();
+                let data = wp_core::MergeDataSource::from_file_bytes(&bytes, Some(&data_path), &prefs);
+                wp_core::execute_mail_merge_with_host(&form, &data, &options, &mut host)
+                    .map_err(|e| e.to_string())
+            });
+            match merged {
+                Ok((merged, report)) => {
+                    st_rc.borrow_mut().open_merged_document(merged, &report);
+                    if !report.warnings.is_empty() {
+                        dialogs::show_error_dialog(&report.warnings.join("\n"));
+                    }
+                }
+                Err(err) => dialogs::show_error_dialog(&err),
+            }
+        }
+    }
+}
+
 fn main() {
+    wp_render::local_time::use_local_time();
     let opts = match parse_cli_args() {
         Ok(o) => o,
         Err(e) => {
@@ -2704,30 +2743,23 @@ fn main() {
                     }
                 }
                 UiAction::ShowMailMergeDialog => {
-                    if let Some(res) = dialogs::show_mail_merge_dialog() {
-                        match res {
-                            dialogs::MailMergeDialogResult::InsertField(name) => {
-                                st_rc.borrow_mut().insert_merge_field(&name);
-                            }
-                            dialogs::MailMergeDialogResult::InsertCode(rv) => {
-                                st_rc.borrow_mut().insert_merge_code(rv);
-                            }
-                            dialogs::MailMergeDialogResult::RunMerge {
-                                data_path,
-                                remove_blank_lines,
-                            } => {
-                                let opts = wp_core::MergeOptions {
-                                    remove_blank_lines_from_empty_fields: remove_blank_lines,
-                                    ..wp_core::MergeOptions::default()
-                                };
-                                if let Err(err) = st_rc
-                                    .borrow_mut()
-                                    .execute_mail_merge_into_new_tab(&data_path, &opts)
-                                {
-                                    dialogs::show_error_dialog(&err);
-                                }
-                            }
-                        }
+                    let display = st_rc.borrow().document().merge_display();
+                    if let Some(res) = dialogs::show_mail_merge_dialog(display) {
+                        run_merge_request(&st_rc, res);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowSubdivideDialog => {
+                    let (_, old) = st_rc.borrow().document().sheet_at_cursor();
+                    if let Some((cols, rows)) = dialogs::show_subdivide_dialog(old) {
+                        st_rc.borrow_mut().subdivide_page(cols, rows);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowDateDialog => {
+                    let format = st_rc.borrow().document().date_format_at_cursor();
+                    if let Some(req) = dialogs::show_date_dialog(&format) {
+                        st_rc.borrow_mut().insert_date(&req);
                         need_full_redraw = true;
                     }
                 }
@@ -2741,8 +2773,11 @@ fn main() {
                     }
                 }
                 UiAction::ShowLabelsDialog => {
-                    if let Some(req) = dialogs::show_labels_dialog() {
-                        if let Err(err) = st_rc
+                    let req = dialogs::show_labels_dialog();
+                    if let Some(req) = &req {
+                        if !req.new_document {
+                            st_rc.borrow_mut().insert_labels(req.form.as_ref());
+                        } else if let Err(err) = st_rc
                             .borrow_mut()
                             .create_labels_into_new_tab(&req.spec, &req.entries)
                         {
@@ -3527,8 +3562,22 @@ fn main() {
         &mut menu,
         "&Format/&Labels...",
         Shortcut::None,
-        MenuFlag::MenuDivider,
+        MenuFlag::Normal,
         UiAction::ShowLabelsDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/S&ubdivide Page...",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::ShowSubdivideDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/Date &Time...",
+        Shortcut::Ctrl | 'd',
+        MenuFlag::Normal,
+        UiAction::ShowDateDialog,
     );
     add_item(
         &mut menu,

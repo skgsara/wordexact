@@ -9,6 +9,7 @@ use crate::backup::{self, BackupSlot, BackupStore, LeftoverBackup};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use wp_core::dates::DateTime;
 use wp_core::{
     compare_documents, condense_master_document, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, generate_document, remove_compare_markings, AdvanceKind,
@@ -467,8 +468,9 @@ impl AppState {
     /// Load a `.wpd` file into a brand-new MDI tab without touching existing open tabs on error.
     pub fn open_wpd_in_new_tab(&mut self, path: &Path) -> Result<usize, String> {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-        let doc = Document::from_wpd_bytes(&bytes)
+        let mut doc = Document::from_wpd_bytes(&bytes)
             .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+        doc.refresh_dates(&DateTime::now());
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
         base_cfg.scroll_y_px = 0;
@@ -3007,7 +3009,7 @@ impl AppState {
     ) -> Result<usize, OpenDocError> {
         let bytes = fs::read(path)
             .map_err(|e| OpenDocError::Message(format!("Failed to read {}: {e}", path.display())))?;
-        let (doc, fmt) = wp_core::import_document(&bytes, None, Some(path), password).map_err(|e| {
+        let (mut doc, fmt) = wp_core::import_document(&bytes, None, Some(path), password).map_err(|e| {
             match e {
                 wp_core::ConvertError::PasswordRequired(_) => {
                     OpenDocError::NeedPassword("This document is password-protected.".to_string())
@@ -3018,6 +3020,8 @@ impl AppState {
                 other => OpenDocError::Message(format!("Failed to open {}: {other}", path.display())),
             }
         })?;
+        // As WP does. The file on disk keeps its old dates until the person saves.
+        doc.refresh_dates(&DateTime::now());
         // Only given after the import asked for one, so the file is protected.
         let file_password = password.map(str::to_string);
         let target_idx = if in_new_tab {
@@ -3463,51 +3467,31 @@ impl AppState {
         self.spell_replace_span(start, end, replacement);
     }
 
-    pub fn insert_merge_field(&mut self, name: &str) {
-        self.macro_recorder
-            .record(RecordedAction::MergeField(name.to_string()));
+    pub fn insert_merge_command(&mut self, command: u8, params: &str) {
+        if command == wp_core::merge_codes::cmd::FIELD {
+            self.macro_recorder.record(RecordedAction::MergeField(params.to_string()));
+        }
         self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
-            doc.insert_merge_field(name);
+            doc.insert_merge_command(command, params);
         });
         self.active_mut().dirty = true;
         self.re_render();
     }
 
-    pub fn insert_merge_code(&mut self, rv: RawVariableFunction) {
-        self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_merge_code(rv);
-        });
+    /// Choose how merge codes show in this document.
+    pub fn set_merge_display(&mut self, display: wp_core::merge_codes::MergeDisplay) {
+        self.active_mut().document.set_merge_display(display);
         self.active_mut().dirty = true;
         self.re_render();
     }
 
-    pub fn execute_mail_merge_into_new_tab(
+    /// Show the result of a merge in a new tab.
+    pub fn open_merged_document(
         &mut self,
-        data_path: &Path,
-        opts: &wp_core::MergeOptions,
-    ) -> Result<usize, String> {
-        let bytes = fs::read(data_path)
-            .map_err(|e| format!("Failed to read {}: {e}", data_path.display()))?;
-        let ds = if let Ok((data_doc, _)) =
-            wp_core::import_document(&bytes, None, Some(data_path), None)
-        {
-            if data_doc.tokens().iter().any(|t| {
-                matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
-            }) || data_doc.first_table_grid_text().is_some()
-            {
-                wp_core::MergeDataSource::from_wpd_data_doc(&data_doc)
-            } else {
-                let text = String::from_utf8_lossy(&bytes);
-                wp_core::MergeDataSource::from_delimited_text(&text, &self.preferences.convert)
-            }
-        } else {
-            let text = String::from_utf8_lossy(&bytes);
-            wp_core::MergeDataSource::from_delimited_text(&text, &self.preferences.convert)
-        };
-        let (merged, report) = wp_core::execute_mail_merge(&self.active().document, &ds, opts)
-            .map_err(|e| format!("Mail merge failed: {e}"))?;
+        merged: Document,
+        report: &wp_core::MergeReport,
+    ) -> usize {
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
         base_cfg.scroll_y_px = 0;
@@ -3522,11 +3506,13 @@ impl AppState {
             rv.invalidate_pixel_cache();
         }
         self.set_status_message(format!(
-            "Mail Merge complete ({} record(s))",
-            report.records_merged
+            "Mail Merge complete ({} record(s)){}{}",
+            report.records_merged,
+            if report.warnings.is_empty() { "" } else { ": " },
+            report.warnings.join("; ")
         ));
         self.re_render();
-        Ok(self.active_session)
+        self.active_session
     }
 
     pub fn create_envelope(&mut self, spec: &wp_core::EnvelopeSpec, append_to_active: bool) {
@@ -3555,6 +3541,37 @@ impl AppState {
             self.set_status_message("Created envelope");
         }
         self.re_render();
+    }
+
+    /// Put labels on the pages from the current one, or end them.
+    pub fn insert_labels(&mut self, form: Option<&wp_core::sheet::LabelForm>) {
+        self.apply_m1_edit(form.map_or("Labels off", |_| "Labels"), |doc, sel| {
+            *sel = None;
+            doc.insert_labels(form);
+        });
+    }
+
+    pub fn subdivide_page(&mut self, cols: u8, rows: u8) {
+        self.apply_m1_edit(format!("Subdivided Page {cols} x {rows}"), |doc, sel| {
+            *sel = None;
+            doc.insert_subdivided_page(cols, rows);
+        });
+    }
+
+    /// Insert the present date, as text or as a code that stays up to date.
+    pub fn insert_date(&mut self, request: &crate::dialogs::DateDialogResult) {
+        let now = DateTime::now();
+        self.apply_m1_edit("Date", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            if request.format != doc.date_format_at_cursor() {
+                doc.insert_date_format(&request.format);
+            }
+            if request.automatic {
+                doc.insert_date_code(&now);
+            } else {
+                doc.insert_str(&now.format(&request.format));
+            }
+        });
     }
 
     pub fn create_labels_into_new_tab(
