@@ -872,24 +872,30 @@ impl SpellDictionary {
     }
 }
 
-/// `true` if `good` is `bad` with two neighbouring letters swapped, or one letter wrongly doubled
-/// or not doubled. Edits that touch the last letter do not count: that is how inflections differ.
-/// Other single edits too often turn a rare but correct word into another one
-/// (`epoxides` / `epoxies`, `mortalities` / `moralities`).
+/// `true` if `good` is `bad` with two neighbouring letters swapped, or one consonant wrongly
+/// doubled or not doubled. Edits that touch the last letter do not count: that is how inflections
+/// differ. Other single edits too often turn a rare but correct word into another one
+/// (`epoxides` / `epoxies`, `mortalities` / `moralities`), and so do doubled vowels
+/// (`vaccinees` / `vaccines`) and swaps in short words (`lettres` / `letters`) or in the ending
+/// `-aire` (`luminaires` / `luminaries`). `ie` for `ei` is an error at any length.
 fn is_swap_or_doubling(bad: &str, good: &str) -> bool {
     let (a, b) = (bad.as_bytes(), good.as_bytes());
     let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     if a.len() == b.len() {
-        return a[head..].len() >= 3
+        let swapped = a[head..].len() >= 3
             && a[head] == b[head + 1]
             && a[head + 1] == b[head]
             && a[head + 2..] == b[head + 2..];
+        let french = bad.ends_with("aire") || bad.ends_with("aires");
+        return swapped
+            && (matches!(&a[head..head + 2], b"ie" | b"ei") || (a.len() >= 9 && !french));
     }
     // The run of equal letters differs in length by one, so `head` is just past the shorter run.
     let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
     long.len() == short.len() + 1
         && head > 0
         && head < short.len()
+        && !is_vowel(long[head])
         && long[head] == long[head - 1]
         && long[head + 1..] == short[head..]
 }
@@ -1661,6 +1667,39 @@ impl QuickCorrectEngine {
     }
 }
 
+/// Abbreviations (lowercase, without the full stop) that are usually followed by more of the
+/// same sentence. WP 8.1 has such a list too: it leaves the word after `vs.`, `dr.`, `etc.` and
+/// `approx.` alone, although not the word after `mr.` or `vol.`.
+const ABBREVIATIONS: &[&str] = &[
+    "al", "approx", "apr", "aug", "ave", "blvd", "bros", "ca", "capt", "cf", "ch", "cir",
+    "co", "col", "corp", "ct", "dec", "dept", "dr", "ed", "eds", "est", "etc", "ext", "feb", "fig",
+    "figs", "ft", "gen", "gov", "hon", "hr", "hrs", "inc", "jan", "jr", "jul", "jun", "lb",
+    "lbs", "lt", "ltd", "messrs", "min", "misc", "mr", "mrs", "ms", "mt", "no", "nos", "nov",
+    "oct", "oz", "para", "pl", "pp", "pres", "prof", "pt", "rd", "ref", "rep", "rev", "sec", "sen",
+    "sept", "seq", "sgt", "sr", "st", "supp", "tel", "thu", "tue", "univ", "viz", "vol", "vols",
+    "vs", "yr", "yrs",
+];
+
+/// `true` if the full stop at `dot` belongs to an abbreviation: a listed one, a single letter
+/// (`v.`, `J.`) or letters with stops between them (`e.g.`, `p.m.`, also `...`).
+fn is_abbreviation_stop(doc: &Document, min_c: usize, dot: usize) -> bool {
+    use crate::codes::Token;
+    let mut letters = String::new();
+    let mut i = dot;
+    while i > min_c {
+        i -= 1;
+        match doc.tokens().get(i) {
+            Some(Token::Char('.')) => return letters.chars().count() <= 1,
+            Some(Token::Char(c)) if c.is_alphabetic() => letters.insert(0, *c),
+            Some(Token::Char(c)) if c.is_ascii_digit() => return false,
+            Some(Token::AttrOn(_)) | Some(Token::AttrOff(_)) => {}
+            _ => break,
+        }
+    }
+    let lower = letters.to_lowercase();
+    (letters.chars().count() == 1 && lower != "i") || ABBREVIATIONS.contains(&lower.as_str())
+}
+
 fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize) -> bool {
     use crate::codes::Token;
     let mut i = word_start;
@@ -1673,7 +1712,10 @@ fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize) -> bool {
             }
             Some(Token::HardReturn) | Some(Token::HardPage) => return true,
             Some(Token::AttrOn(_)) | Some(Token::AttrOff(_)) => {}
-            Some(Token::Char('.' | '!' | '?')) => return saw_space,
+            Some(Token::Char('.')) => {
+                return saw_space && !is_abbreviation_stop(doc, min_c, i);
+            }
+            Some(Token::Char('!' | '?')) => return saw_space,
             Some(_) => return false,
             None => return false,
         }
@@ -1857,6 +1899,7 @@ const COMBINING_PREFIXES: &[&str] = &[
     "re", "semi", "socio", "sub", "super", "trans", "tri", "ultra", "un",
 ];
 
+/// Entries also apply to words in capitals, so none may be an abbreviation (`NW`, `SI`, `yr`).
 const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("teh", "the"),
     ("adn", "and"),
@@ -1947,17 +1990,14 @@ const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("bakc", "back"),
     ("brign", "bring"),
     ("buisness", "business"),
-    ("cna", "can"),
     ("comapny", "company"),
     ("coudl", "could"),
     ("diffrent", "different"),
     ("docuemnt", "document"),
     ("donig", "doing"),
-    ("ehr", "her"),
     ("eror", "error"),
     ("fiel", "file"),
     ("fiels", "files"),
-    ("fo", "of"),
     ("fomr", "from"),
     ("form", "form"),
     ("frome", "from"),
@@ -1975,12 +2015,9 @@ const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("littel", "little"),
     ("mkae", "make"),
     ("moer", "more"),
-    ("nad", "and"),
     ("nmae", "name"),
     ("nto", "not"),
-    ("nw", "now"),
     ("ocde", "code"),
-    ("ot", "to"),
     ("owrk", "work"),
     ("peopel", "people"),
     ("plesae", "please"),
@@ -1988,7 +2025,6 @@ const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("progarm", "program"),
     ("saerch", "search"),
     ("shoudl", "should"),
-    ("si", "is"),
     ("sned", "send"),
     ("somethign", "something"),
     ("soem", "some"),
@@ -2005,7 +2041,6 @@ const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("usign", "using"),
     ("woudl", "would"),
     ("yuo", "you"),
-    ("yr", "your"),
     ("(c)", "©"),
     ("(r)", "®"),
     ("(tm)", "™"),
@@ -2531,6 +2566,10 @@ mod tests {
     #[test]
     fn auto_corrections_fix_only_unambiguous_errors() {
         assert_eq!(
+            auto_fixed("Their freinds were begining a corelated study of the enviromnent."),
+            "Their friends were beginning a correlated study of the environment."
+        );
+        assert_eq!(
             auto_fixed("We saw teh goverment recieved adn claculated it. THe occurences were reported."),
             "We saw the government received and calculated it. The occurrences were reported."
         );
@@ -2548,6 +2587,14 @@ mod tests {
             "Its title is La santé dans deux entreprises françaises as printed.",
             // Joined words have two readings.
             "It is inthe box.",
+            // Correct words outside the dictionary that are one slip away from a common one.
+            "The bargees and the invitees met the enshrinees, hareems and all, by the queest.",
+            "Two capillaires and the libraires were satining it with nerols and sholas.",
+            // Correct words that the dictionary used to lack.
+            "The vaccinees and releasees saw the luminaires, the delegatees and the sheepherding.",
+            "He saidst nought of belles lettres in the galant style with reagins and secretaires.",
+            // Abbreviations.
+            "The nad levels of a yr ago, the si units, the nw wind.",
             // A term used again and again is not a slip.
             "The claculation, a claculation and one more claculation.",
         ] {
@@ -2592,6 +2639,40 @@ mod tests {
         assert!(dict.check_word("gadgets"));
         assert!(dict.check_word("happy"));
         assert!(dict.check_word("unhappy"));
+    }
+
+    /// Type `text` with QuickCorrect on, as the GUI does.
+    fn quick_typed(text: &str) -> String {
+        let qc = QuickCorrectEngine::new();
+        let mut doc = Document::new();
+        for c in text.chars() {
+            doc.insert_char(c);
+            qc.apply_on_boundary(&mut doc, c);
+        }
+        doc.plain_text()
+    }
+
+    #[test]
+    fn quick_correct_leaves_abbreviations_alone() {
+        for text in [
+            // Checked in live WP 8.1, which leaves all of these unchanged.
+            "1200 NW 5 Avenue uses SI units and EHR data. A 5 yr old v. the state, vs. the two. ",
+            "X nw si ehr nad ot fo yr NAD OT FO YR CNA Nw Si Ehr Nad Ot Fo Yr cna ",
+            "X fruit, e.g. apples, i.e. the usual, etc. and so on, 5 p.m. on the corner, U.S. senator ",
+            "X Dr. van Berg, no. seven, Inc. and Co. or approx. five, J. smith ",
+            // WP 8.1 writes `Mr. De` and `vol. Ii`; that is not worth copying.
+            "X Mr. de Gaulle, vol. ii, fig. four, Ltd. entities ",
+        ] {
+            assert_eq!(quick_typed(text), text);
+        }
+        assert_eq!(quick_typed("x TEH ADN. test. the end! he said? she "), "X THE AND. Test. The end! He said? She ");
+        assert_eq!(quick_typed("X so do I. the end of 1999. the "), "X so do I. The end of 1999. The ");
+
+        let mut doc = Document::new();
+        let text = "1200 NW 5th Avenue uses SI units; the EHR data for a 5 yr old. NAD noted.";
+        doc.insert_str(text);
+        assert_eq!(QuickCorrectEngine::new().apply_to_document(&mut doc), 0);
+        assert_eq!(doc.plain_text(), text);
     }
 
     #[test]

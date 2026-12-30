@@ -100,7 +100,8 @@ def collect(lists: pathlib.Path) -> dict[str, list]:
 
 
 # Terms written for wordexact that SCOWL (sizes 10-70) lacks: product, font and computing
-# words, plus the second halves of common Latin phrases.
+# words, the second halves of common Latin phrases, and correct words that look like a typing
+# error of a more common one.
 EXTRA_WORDS = """
 WordPerfect wordperfect Wordexact wordexact PerfectScript QuickCorrect QuickMark QuickMenu QuickStyle
 QuickTip Corel Novell Arial Helvetica Ghostscript FreeType macOS LLVM ANSI WinAnsi JSON json RTF rtf
@@ -113,6 +114,9 @@ printf readme recalc repo repos scrollbar scrollbars statusbar stderr stdout str
 stylesheet stylesheets subdocument subdocuments submenu submenus textbox tokenizer tooltip tooltips
 unmerge untrusted validator validators viewport whacky wooly wordcount http html www url
 cetera facto posteriori priori situ utero vitro vivo
+dedicatee dedicatees delegatee delegatees galant interrogatee interrogatees lettres luminaire luminaires
+patrial patrials persecutee persecutees reagin reagins releasee releasees relocatee relocatees saidst
+secretaire secretaires sheepherder sheepherders sheepherding vaccinee vaccinees
 """.split()
 
 # Contractions that look like possessives but have no noun stem of their own.
