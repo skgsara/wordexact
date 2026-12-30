@@ -1,6 +1,7 @@
 //! Table Pro spreadsheet formula parser, evaluator, deterministic number formatter,
 //! and recalculation report structures.
 
+use crate::portable_math;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -603,7 +604,7 @@ impl FormulaParser {
         if matches!(self.peek(), Some(FTok::Op(op)) if op == "^") {
             self.next();
             let exp = self.parse_pow(env)?;
-            Ok(base.powf(exp))
+            Ok(portable_math::pow(base, exp))
         } else {
             Ok(base)
         }
@@ -756,7 +757,7 @@ impl FormulaParser {
             "ROUND" => {
                 let v = args.first().copied().unwrap_or(0.0);
                 let d = args.get(1).copied().unwrap_or(0.0).clamp(-6.0, 10.0);
-                let p = 10f64.powf(d);
+                let p = portable_math::pow(10.0, d);
                 Ok((v * p).round() / p)
             }
             "MOD" => {
@@ -771,7 +772,7 @@ impl FormulaParser {
             "POWER" => {
                 let a = args.first().copied().unwrap_or(0.0);
                 let b = args.get(1).copied().unwrap_or(1.0);
-                Ok(a.powf(b))
+                Ok(portable_math::pow(a, b))
             }
             "SIGN" => {
                 let v = args.first().copied().unwrap_or(0.0);
@@ -828,16 +829,16 @@ impl FormulaParser {
             "FALSE" => Ok(0.0),
             "ROW" => Ok(env.cur_row as f64 + 1.0),
             "COL" => Ok(env.cur_col as f64 + 1.0),
-            "EXP" => Ok(args.first().copied().unwrap_or(0.0).exp()),
+            "EXP" => Ok(portable_math::exp(args.first().copied().unwrap_or(0.0))),
             "LN" | "LOG" => {
                 let v = args.first().copied().unwrap_or(0.0);
                 if v <= 0.0 {
                     return Err("#ERR!".into());
                 }
                 Ok(match (name, args.get(1)) {
-                    ("LN", _) => v.ln(),
-                    (_, Some(base)) => v.ln() / base.ln(),
-                    _ => v.log10(),
+                    ("LN", _) => portable_math::ln(v),
+                    (_, Some(&base)) => portable_math::log(v, base),
+                    _ => portable_math::log(v, 10.0),
                 })
             }
             "SIN" => Ok(args.first().copied().unwrap_or(0.0).sin()),
@@ -918,7 +919,7 @@ fn loan_value(name: &str, args: &[f64]) -> Result<f64, String> {
         _ => return Err("#ERR!".into()),
     };
     let periods = if name == "FV" { c } else { b };
-    let growth = (1.0 + rate).powf(periods);
+    let growth = portable_math::pow(1.0 + rate, periods);
     let at_start = if kind.is_some_and(|k| k != 0.0) { 1.0 + rate } else { 1.0 };
     // Value at the end of all payments of 1.
     let series = at_start * if rate == 0.0 { periods } else { (growth - 1.0) / rate };

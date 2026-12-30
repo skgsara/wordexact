@@ -12,6 +12,7 @@ use crate::codes::{Token,
 };
 use crate::layout::{Justification, LayoutRule};
 use crate::native_formula::{decode_formula, encode_formula, encode_literal, literal_number};
+use crate::portable_math;
 use crate::table_formula::CellNumberFormat;
 use crate::wpd::{WpdPrefix, PACKET_BORDER_STYLE, PACKET_FILL_STYLE};
 use serde::{Deserialize, Serialize};
@@ -142,9 +143,9 @@ impl NumberType {
         let half = 0.500_001;
         let tolerance = match self.decode() {
             CellNumberFormat::General => value.abs() * 1e-11,
-            CellNumberFormat::Percent(d) => half / 10f64.powi(i32::from(d) + 2),
-            CellNumberFormat::Scientific(d) => value.abs() / 10f64.powi(i32::from(d)),
-            _ => half / 10f64.powi(i32::from(self.0[0] & 0x0F)),
+            CellNumberFormat::Percent(d) => half / portable_math::pow(10.0, f64::from(d) + 2.0),
+            CellNumberFormat::Scientific(d) => value.abs() / portable_math::pow(10.0, d.into()),
+            _ => half / portable_math::pow(10.0, (self.0[0] & 0x0F).into()),
         };
         (value - shown).abs() <= tolerance
     }
@@ -190,6 +191,11 @@ pub(crate) const MIN_COLUMN_WPU: i32 = 12;
 pub(crate) struct UndoText(usize);
 
 impl UndoText {
+    /// Start inside `depth` nested hidden texts.
+    pub(crate) fn at_depth(depth: usize) -> Self {
+        Self(depth)
+    }
+
     /// Whether `tok`, the next token of the stream, is kept for Undo.
     pub(crate) fn hides(&mut self, tok: &Token) -> bool {
         if let Token::RawFixed { code: 0xF1, payload } = tok {

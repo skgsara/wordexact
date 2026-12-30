@@ -26,6 +26,7 @@ pub mod merge;
 pub mod native_formula;
 pub mod native_table;
 pub mod outline;
+mod portable_math;
 pub mod prefs;
 pub mod print;
 pub mod proofing;
