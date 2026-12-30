@@ -1,4 +1,9 @@
 //! Headless GUI state backing the FLTK shell (zero FLTK deps; testable without X11).
+//!
+//! Uses a shared single `PageRenderer` + single `RenderedView` framebuffer across all
+//! open MDI `DocumentSession` buffers (inactive sessions own zero pixel buffers), compact
+//! delta undo (`UndoLog`), incremental layout caching (`IncrementalLayoutCache`), and
+//! dirty-rect caret blinking.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,20 +11,25 @@ use std::time::{Duration, Instant};
 use wp_core::{
     decode_wcm_source, encode_wcm_bytes, execute_macro, Attribute, CaseMode, ColumnType, Document,
     DocumentSummary, ExportOptions, FindOptions, FontEmbedMode, HeaderFooterKind,
-    HeaderFooterOccurrence, InlineNumberKind, Justification, LayoutOptions, MacroHost,
-    MacroRecorder, MacroRunResult, PageGeometry, PageNumberMethod, PageNumberPosition,
-    Preferences, RawVariableFunction, RecordedAction, StyleKind, Token, Wpu,
+    HeaderFooterOccurrence, IncrementalLayoutCache, InlineNumberKind, Justification, LayoutOptions,
+    MacroHost, MacroRecorder, MacroRunResult, PageGeometry, PageNumberMethod, PageNumberPosition,
+    Preferences, RawVariableFunction, RecordedAction, StyleKind, Token, UndoLog, Wpu,
     DEFAULT_MAX_MACRO_STEPS,
 };
-use wp_render::{CanvasHit, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode};
+use wp_render::{
+    CanvasHit, DirtyRect, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode,
+};
 
-const MAX_UNDO_HISTORY: usize = 200;
 const BLINK_IDLE_GRACE: Duration = Duration::from_millis(400);
 
-#[derive(Debug, Clone)]
-struct Snapshot {
-    document: Document,
-    selection_anchor: Option<usize>,
+/// MDI workspace presentation mode inside the desktop shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MdiMode {
+    /// Active document fills 100% of the workspace with zero extra chrome overhead.
+    #[default]
+    Maximized,
+    /// Classic Motif cascaded child frames over a `#808080` MDI backdrop.
+    Cascaded,
 }
 
 /// Summary statistics displayed in the Word Count / Document Info dialogs.
@@ -47,19 +57,90 @@ pub struct ScrollMetrics {
     pub page_h: i32,
 }
 
-/// Owns the active document, selection, undo history, render config, and latest RGBA view.
-pub struct AppState {
+/// Per-document state for an open MDI tab/window. Inactive sessions hold zero pixel buffers.
+pub struct DocumentSession {
+    pub untitled_num: usize,
     document: Document,
     file_path: Option<PathBuf>,
     dirty: bool,
     selection_anchor: Option<usize>,
     preferred_x_wpu: Option<i32>,
-    undo_stack: Vec<Snapshot>,
-    redo_stack: Vec<Snapshot>,
+    undo_log: UndoLog,
+    layout_cache: IncrementalLayoutCache,
+    view_mode: ViewMode,
+    zoom_percent: u16,
+    show_reveal_codes: bool,
+    reveal_codes_ratio: f32,
+    show_margin_guides: bool,
+    scroll_x_px: i32,
+    scroll_y_px: i32,
+    page_index: Option<usize>,
+}
+
+impl DocumentSession {
+    fn new(untitled_num: usize, document: Document, cfg: &RenderConfig) -> Self {
+        Self {
+            untitled_num,
+            document,
+            file_path: None,
+            dirty: false,
+            selection_anchor: None,
+            preferred_x_wpu: None,
+            undo_log: UndoLog::default(),
+            layout_cache: IncrementalLayoutCache::new(),
+            view_mode: cfg.view_mode,
+            zoom_percent: cfg.zoom_percent,
+            show_reveal_codes: cfg.show_reveal_codes,
+            reveal_codes_ratio: cfg.reveal_codes_ratio,
+            show_margin_guides: cfg.show_margin_guides,
+            scroll_x_px: cfg.scroll_x_px,
+            scroll_y_px: cfg.scroll_y_px,
+            page_index: cfg.page_index,
+        }
+    }
+
+    fn display_name(&self) -> String {
+        self.file_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Document{}", self.untitled_num))
+    }
+
+    fn tab_label(&self) -> String {
+        let base = self.display_name();
+        if self.dirty {
+            format!("{base} *")
+        } else {
+            base
+        }
+    }
+
+    fn apply_view_to_config(&self, cfg: &mut RenderConfig) {
+        cfg.view_mode = self.view_mode;
+        cfg.zoom_percent = self.zoom_percent;
+        cfg.show_reveal_codes = self.show_reveal_codes;
+        cfg.reveal_codes_ratio = self.reveal_codes_ratio;
+        cfg.show_margin_guides = self.show_margin_guides;
+        cfg.scroll_x_px = self.scroll_x_px;
+        cfg.scroll_y_px = self.scroll_y_px;
+        cfg.page_index = self.page_index;
+    }
+}
+
+/// Owns open MDI document sessions, shared renderer + single RGBA view, and UI chrome state.
+pub struct AppState {
+    sessions: Vec<DocumentSession>,
+    active_session: usize,
+    next_untitled_num: usize,
+    mdi_mode: MdiMode,
+    show_tabs_override: bool,
     internal_clipboard: Option<(String, Vec<Token>)>,
     config: RenderConfig,
     renderer: PageRenderer,
-    rendered: RenderedView,
+    rendered_opt: Option<RenderedView>,
+    last_dirty_rect: Option<DirtyRect>,
     has_focus: bool,
     cursor_blink_on: bool,
     suppress_cursor: bool,
@@ -86,19 +167,25 @@ impl AppState {
     ) -> Self {
         let suppress_cursor = !config.show_cursor;
         config.selection = None;
-        let rendered = renderer.render_with_metrics(&document, &config);
+        let mut initial = DocumentSession::new(1, document, &config);
+        let mut rendered_opt: Option<RenderedView> = None;
+        let initial_dirty = renderer.render_with_cache_into(
+            &initial.document,
+            &config,
+            &mut initial.layout_cache,
+            &mut rendered_opt,
+        );
         Self {
-            document,
-            file_path: None,
-            dirty: false,
-            selection_anchor: None,
-            preferred_x_wpu: None,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            sessions: vec![initial],
+            active_session: 0,
+            next_untitled_num: 2,
+            mdi_mode: MdiMode::Maximized,
+            show_tabs_override: false,
             internal_clipboard: None,
             config,
             renderer,
-            rendered,
+            rendered_opt,
+            last_dirty_rect: Some(initial_dirty),
             has_focus: true,
             cursor_blink_on: true,
             suppress_cursor,
@@ -113,8 +200,237 @@ impl AppState {
         }
     }
 
+    #[inline]
+    fn active(&self) -> &DocumentSession {
+        &self.sessions[self.active_session]
+    }
+
+    #[inline]
+    fn active_mut(&mut self) -> &mut DocumentSession {
+        &mut self.sessions[self.active_session]
+    }
+
+    fn record_dirty(&mut self, rect: DirtyRect) {
+        if rect.is_empty() {
+            return;
+        }
+        self.last_dirty_rect = Some(match self.last_dirty_rect {
+            Some(prev) => prev.union(rect),
+            None => rect,
+        });
+    }
+
+    /// Consume and return the accumulated pixel `DirtyRect` since the last draw.
+    pub fn take_last_dirty_rect(&mut self) -> Option<DirtyRect> {
+        self.last_dirty_rect.take()
+    }
+
+    /// Inspect the pending pixel `DirtyRect` without clearing it.
+    #[cfg(test)]
+    pub fn peek_last_dirty_rect(&self) -> Option<DirtyRect> {
+        self.last_dirty_rect
+    }
+
+    fn edit_with_undo<R>(
+        &mut self,
+        f: impl FnOnce(&mut Document, &mut Option<usize>) -> R,
+    ) -> (R, bool) {
+        let s = &mut self.sessions[self.active_session];
+        let sel_before = s.selection_anchor;
+        s.document.begin_undo_capture();
+        let ret = f(&mut s.document, &mut s.selection_anchor);
+        let sel_after = s.selection_anchor;
+        if let Some(entry) = s.document.finish_undo_capture(sel_before, sel_after) {
+            s.undo_log.push(entry);
+            (ret, true)
+        } else {
+            (ret, false)
+        }
+    }
+
+    fn sync_config_from_active(&mut self) {
+        self.sessions[self.active_session].apply_view_to_config(&mut self.config);
+    }
+
+    // ---- MDI Multi-Document APIs ----
+
+    pub fn document_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn active_document_index(&self) -> usize {
+        self.active_session
+    }
+
+    pub fn document_tab_labels(&self) -> Vec<String> {
+        self.sessions.iter().map(DocumentSession::tab_label).collect()
+    }
+
+    pub fn document_display_name(&self, index: usize) -> String {
+        self.sessions
+            .get(index)
+            .map(DocumentSession::display_name)
+            .unwrap_or_else(|| "Document1".to_string())
+    }
+
+    pub fn dirty_document_indices(&self) -> Vec<usize> {
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| if s.dirty { Some(i) } else { None })
+            .collect()
+    }
+
+    pub fn tab_bar_visible(&self) -> bool {
+        self.sessions.len() > 1 || self.show_tabs_override
+    }
+
+    pub fn show_tabs_override(&self) -> bool {
+        self.show_tabs_override
+    }
+
+    pub fn set_show_tabs_override(&mut self, show: bool) {
+        self.show_tabs_override = show;
+    }
+
+    pub fn mdi_mode(&self) -> MdiMode {
+        self.mdi_mode
+    }
+
+    pub fn set_mdi_mode(&mut self, mode: MdiMode) {
+        self.mdi_mode = mode;
+    }
+
+    pub fn is_single_empty_untitled(&self) -> bool {
+        if self.sessions.len() != 1 {
+            return false;
+        }
+        let s = &self.sessions[0];
+        !s.dirty
+            && s.file_path.is_none()
+            && s.document.tokens().len() <= s.document.min_cursor()
+    }
+
+    /// Open a new untitled MDI tab, switch to it, and return its 0-based index.
+    pub fn new_document_tab(&mut self) -> usize {
+        let mut base_cfg = self.config;
+        self.preferences.display.default_view.apply_to_render_view(&mut base_cfg.view_mode);
+        base_cfg.zoom_percent = self.preferences.display.default_zoom.percent();
+        base_cfg.show_margin_guides = self.preferences.display.show_margin_guides;
+        base_cfg.reveal_codes_ratio =
+            (self.preferences.display.reveal_codes_ratio_pct.clamp(12, 70) as f32) / 100.0;
+        base_cfg.scroll_x_px = 0;
+        base_cfg.scroll_y_px = 0;
+        base_cfg.page_index = None;
+
+        let untitled_num = self.next_untitled_num;
+        self.next_untitled_num += 1;
+        let session = DocumentSession::new(untitled_num, Document::new(), &base_cfg);
+        self.sessions.push(session);
+        self.active_session = self.sessions.len() - 1;
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
+        }
+        self.note_activity();
+        self.set_status_message("New document");
+        self.re_render();
+        self.active_session
+    }
+
+    /// Load a `.wpd` file into a brand-new MDI tab without touching existing open tabs on error.
+    pub fn open_wpd_in_new_tab(&mut self, path: &Path) -> Result<usize, String> {
+        let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        let doc = Document::from_wpd_bytes(&bytes)
+            .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+        let mut base_cfg = self.config;
+        base_cfg.scroll_x_px = 0;
+        base_cfg.scroll_y_px = 0;
+        base_cfg.page_index = None;
+        let mut session = DocumentSession::new(1, doc, &base_cfg);
+        session.file_path = Some(path.to_path_buf());
+        self.sessions.push(session);
+        self.active_session = self.sessions.len() - 1;
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
+        }
+        self.note_activity();
+        self.re_render();
+        Ok(self.active_session)
+    }
+
+    /// Switch the active MDI tab, reusing the single shared `PixelBuffer`.
+    pub fn switch_document(&mut self, index: usize) -> bool {
+        if index >= self.sessions.len() || index == self.active_session {
+            return false;
+        }
+        self.active_session = index;
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
+        }
+        self.note_activity();
+        self.re_render();
+        true
+    }
+
+    pub fn next_document(&mut self) -> bool {
+        if self.sessions.len() <= 1 {
+            return false;
+        }
+        let next = (self.active_session + 1) % self.sessions.len();
+        self.switch_document(next)
+    }
+
+    pub fn prev_document(&mut self) -> bool {
+        if self.sessions.len() <= 1 {
+            return false;
+        }
+        let prev = (self.active_session + self.sessions.len() - 1) % self.sessions.len();
+        self.switch_document(prev)
+    }
+
+    /// Close the tab at `index`. If closing the last tab, replaces it with a fresh `Document1`.
+    pub fn close_document_at(&mut self, index: usize) -> bool {
+        if index >= self.sessions.len() {
+            return false;
+        }
+        if self.sessions.len() == 1 {
+            let mut base_cfg = self.config;
+            base_cfg.scroll_x_px = 0;
+            base_cfg.scroll_y_px = 0;
+            base_cfg.page_index = None;
+            self.sessions[0] = DocumentSession::new(1, Document::new(), &base_cfg);
+            self.active_session = 0;
+            self.next_untitled_num = 2;
+        } else {
+            self.sessions.remove(index);
+            if self.active_session >= self.sessions.len() {
+                self.active_session = self.sessions.len() - 1;
+            } else if index < self.active_session {
+                self.active_session -= 1;
+            }
+        }
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
+        }
+        self.note_activity();
+        self.re_render();
+        true
+    }
+
+    #[cfg(test)]
+    pub fn close_active_document(&mut self) -> bool {
+        self.close_document_at(self.active_session)
+    }
+
+    #[cfg(test)]
+    pub fn undo_log_bytes(&self) -> usize {
+        self.active().undo_log.estimated_bytes()
+    }
+
+    // ---- Active Document Accessors ----
+
     pub fn document(&self) -> &Document {
-        &self.document
+        &self.active().document
     }
 
     pub fn config(&self) -> &RenderConfig {
@@ -122,15 +438,16 @@ impl AppState {
     }
 
     pub fn file_path(&self) -> Option<&Path> {
-        self.file_path.as_deref()
+        self.active().file_path.as_deref()
     }
 
     pub fn set_file_path(&mut self, path: Option<PathBuf>) {
-        self.file_path = path;
+        self.active_mut().file_path = path;
     }
 
+    #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.active().dirty
     }
 
     #[cfg(test)]
@@ -139,16 +456,19 @@ impl AppState {
     }
 
     pub fn framebuffer(&self) -> &PixelBuffer {
-        &self.rendered.buffer
+        &self.rendered().buffer
     }
 
     pub fn rendered(&self) -> &RenderedView {
-        &self.rendered
+        self.rendered_opt
+            .as_ref()
+            .expect("AppState always maintains an active RenderedView")
     }
 
     pub fn selection_pair(&self) -> Option<(usize, usize)> {
-        let anchor = self.selection_anchor?;
-        let cursor = self.document.cursor();
+        let s = self.active();
+        let anchor = s.selection_anchor?;
+        let cursor = s.document.cursor();
         if anchor == cursor {
             None
         } else {
@@ -162,7 +482,8 @@ impl AppState {
     }
 
     pub fn clear_selection(&mut self) -> bool {
-        if self.selection_anchor.take().is_some() {
+        let s = self.active_mut();
+        if s.selection_anchor.take().is_some() {
             self.note_activity();
             self.re_render();
             true
@@ -172,32 +493,33 @@ impl AppState {
     }
 
     pub fn select_all(&mut self) {
-        let min = self.document.min_cursor();
-        let len = self.document.tokens().len();
+        let s = self.active_mut();
+        let min = s.document.min_cursor();
+        let len = s.document.tokens().len();
         if len > min {
-            self.selection_anchor = Some(min);
-            self.document.set_cursor(len);
+            s.selection_anchor = Some(min);
+            s.document.set_cursor(len);
         } else {
-            self.selection_anchor = None;
-            self.document.set_cursor(min);
+            s.selection_anchor = None;
+            s.document.set_cursor(min);
         }
-        self.preferred_x_wpu = None;
+        s.preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
     }
 
     /// Return `(family, size_50pt, justification, line_spacing)` active at the current cursor.
     pub fn font_and_layout_at_cursor(&self) -> (String, u32, Justification, f64) {
-        let mut family = self.rendered.layout.initial_font_family.clone();
-        let mut size_50pt = self.rendered.layout.initial_size_50pt;
+        let mut family = self.rendered().layout.initial_font_family.clone();
+        let mut size_50pt = self.rendered().layout.initial_size_50pt;
         let mut just = Justification::Left;
         let mut spacing = 1.0f64;
-        let end = self.document.cursor().min(self.document.tokens().len());
-        for tok in &self.document.tokens()[..end] {
+        let doc = &self.active().document;
+        let end = doc.cursor().min(doc.tokens().len());
+        for tok in doc.tokens().iter_range(0..end) {
             if let Token::RawVariable(rv) = tok {
                 if let Some(pid) = rv.font_face_pid() {
-                    if let Some(name) = self
-                        .document
+                    if let Some(name) = doc
                         .wpd_prefix()
                         .and_then(|p| p.packet_by_id(pid))
                         .and_then(|pkt| pkt.desired_font_name())
@@ -223,10 +545,11 @@ impl AppState {
 
     pub fn active_font_info(&self) -> (String, u32, Option<String>) {
         let (family, size_50pt, _, _) = self.font_and_layout_at_cursor();
+        let doc = &self.active().document;
         let style = wp_core::FontStyle {
             family: family.clone(),
-            bold: self.document.is_attribute_active(Attribute::Bold),
-            italic: self.document.is_attribute_active(Attribute::Italic),
+            bold: doc.is_attribute_active(Attribute::Bold),
+            italic: doc.is_attribute_active(Attribute::Italic),
             size_50pt,
         };
         let resolved = self.renderer.catalog().resolved_font_name(&style);
@@ -250,11 +573,11 @@ impl AppState {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
+        self.active().undo_log.can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
+        self.active().undo_log.can_redo()
     }
 
     pub fn set_status_message(&mut self, msg: impl Into<String>) {
@@ -272,22 +595,34 @@ impl AppState {
         }
     }
 
-    /// Toggle cursor blink state when focused, idle, and without an active selection.
-    /// Returns `true` if the framebuffer changed and needs redrawing.
+    /// Toggle cursor blink state using saved underlay pixels without repainting the document.
+    /// Returns `true` if the framebuffer changed and needs a dirty-rect blit.
     pub fn tick_cursor_blink(&mut self) -> bool {
         if self.suppress_cursor || !self.has_focus || self.selection_pair().is_some() {
             let changed = !self.cursor_blink_on && !self.suppress_cursor && self.has_focus;
             self.cursor_blink_on = true;
-            if changed {
-                self.re_render();
+            let show = !self.suppress_cursor
+                && self.has_focus
+                && self.selection_pair().is_none();
+            self.config.show_cursor = show;
+            if let Some(ref mut rv) = self.rendered_opt {
+                if let Some(d) = rv.set_caret_visible(show) {
+                    self.record_dirty(d);
+                    return true;
+                }
             }
             return changed;
         }
         if !self.preferences.display.blinking_cursor {
             let changed = !self.cursor_blink_on;
             self.cursor_blink_on = true;
+            self.config.show_cursor = true;
             if changed {
-                self.re_render();
+                if let Some(ref mut rv) = self.rendered_opt {
+                    if let Some(d) = rv.set_caret_visible(true) {
+                        self.record_dirty(d);
+                    }
+                }
             }
             return changed;
         }
@@ -295,8 +630,15 @@ impl AppState {
             return false;
         }
         self.cursor_blink_on = !self.cursor_blink_on;
-        self.re_render();
-        true
+        let show = self.cursor_blink_on;
+        self.config.show_cursor = show;
+        if let Some(ref mut rv) = self.rendered_opt {
+            if let Some(d) = rv.set_caret_visible(show) {
+                self.record_dirty(d);
+                return true;
+            }
+        }
+        false
     }
 
     fn note_activity(&mut self) {
@@ -305,24 +647,21 @@ impl AppState {
         self.status_message = None;
     }
 
-    fn push_undo(&mut self) {
-        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(Snapshot {
-            document: self.document.clone(),
-            selection_anchor: self.selection_anchor,
+    fn delete_active_selection_in(doc: &mut Document, sel_anchor: &mut Option<usize>) -> bool {
+        let pair = sel_anchor.and_then(|a| {
+            let c = doc.cursor();
+            if a == c {
+                None
+            } else {
+                Some((a.min(c), a.max(c)))
+            }
         });
-        self.redo_stack.clear();
-    }
-
-    fn delete_active_selection_inner(&mut self) -> bool {
-        if let Some((lo, hi)) = self.normalized_selection() {
-            self.document.delete_range(lo, hi);
-            self.selection_anchor = None;
+        if let Some((lo, hi)) = pair {
+            doc.delete_range(lo, hi);
+            *sel_anchor = None;
             true
         } else {
-            self.selection_anchor = None;
+            *sel_anchor = None;
             false
         }
     }
@@ -332,21 +671,20 @@ impl AppState {
         if normalized.is_empty() && self.normalized_selection().is_none() {
             return;
         }
-        self.push_undo();
-        let had_selection = self.delete_active_selection_inner();
-        if self.typeover_mode && !had_selection && !normalized.contains('\n') {
-            for ch in normalized.chars() {
-                if matches!(
-                    self.document.tokens().get(self.document.cursor()),
-                    Some(Token::Char(_))
-                ) {
-                    self.document.delete_forward();
+        let typeover = self.typeover_mode;
+        self.edit_with_undo(|doc, sel| {
+            let had_selection = Self::delete_active_selection_in(doc, sel);
+            if typeover && !had_selection && !normalized.contains('\n') {
+                for ch in normalized.chars() {
+                    if matches!(doc.tokens().get(doc.cursor()), Some(Token::Char(_))) {
+                        doc.delete_forward();
+                    }
+                    doc.insert_char(ch);
                 }
-                self.document.insert_char(ch);
+            } else {
+                doc.insert_str(&normalized);
             }
-        } else {
-            self.document.insert_str(&normalized);
-        }
+        });
         for seg in normalized.split_inclusive('\n') {
             if let Some(body) = seg.strip_suffix('\n') {
                 if !body.is_empty() {
@@ -359,16 +697,14 @@ impl AppState {
                     .record(RecordedAction::Type(seg.to_string()));
             }
         }
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
     }
 
     pub fn insert_token(&mut self, token: Token) {
-        self.push_undo();
-        self.delete_active_selection_inner();
         match &token {
             Token::HardReturn => self.macro_recorder.record(RecordedAction::HardReturn),
             Token::Tab => self.macro_recorder.record(RecordedAction::Tab),
@@ -377,9 +713,12 @@ impl AppState {
             Token::Char(c) => self.macro_recorder.record(RecordedAction::Type(c.to_string())),
             _ => {}
         }
-        self.document.insert_token(token);
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_token(token);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
@@ -387,28 +726,30 @@ impl AppState {
 
     pub fn delete_backward(&mut self) {
         if self.normalized_selection().is_some() {
-            self.push_undo();
-            self.delete_active_selection_inner();
+            self.edit_with_undo(|doc, sel| {
+                Self::delete_active_selection_in(doc, sel);
+            });
             self.macro_recorder.record(RecordedAction::DeleteBackward);
-            self.dirty = true;
-            self.preferred_x_wpu = None;
+            self.active_mut().dirty = true;
+            self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.re_render();
             self.ensure_cursor_visible();
             return;
         }
-        if self.document.cursor() <= self.document.min_cursor() {
-            self.selection_anchor = None;
+        if self.active().document.cursor() <= self.active().document.min_cursor() {
+            self.active_mut().selection_anchor = None;
             self.note_activity();
             self.re_render();
             return;
         }
-        self.push_undo();
-        self.selection_anchor = None;
-        self.document.delete_backward();
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.delete_backward();
+        });
         self.macro_recorder.record(RecordedAction::DeleteBackward);
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
@@ -416,45 +757,49 @@ impl AppState {
 
     pub fn delete_forward(&mut self) {
         if self.normalized_selection().is_some() {
-            self.push_undo();
-            self.delete_active_selection_inner();
+            self.edit_with_undo(|doc, sel| {
+                Self::delete_active_selection_in(doc, sel);
+            });
             self.macro_recorder.record(RecordedAction::DeleteForward);
-            self.dirty = true;
-            self.preferred_x_wpu = None;
+            self.active_mut().dirty = true;
+            self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.re_render();
             self.ensure_cursor_visible();
             return;
         }
-        if self.document.cursor() >= self.document.tokens().len() {
-            self.selection_anchor = None;
+        if self.active().document.cursor() >= self.active().document.tokens().len() {
+            self.active_mut().selection_anchor = None;
             self.note_activity();
             self.re_render();
             return;
         }
-        self.push_undo();
-        self.selection_anchor = None;
-        self.document.delete_forward();
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.delete_forward();
+        });
         self.macro_recorder.record(RecordedAction::DeleteForward);
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
     }
 
     pub fn toggle_attribute(&mut self, attr: Attribute) {
-        self.push_undo();
-        if let Some((lo, hi)) = self.normalized_selection() {
-            self.document.apply_attribute_to_range(attr, lo, hi);
-            self.selection_anchor = None;
-        } else {
-            self.selection_anchor = None;
-            self.document.toggle_attribute(attr);
-        }
+        let maybe_sel = self.normalized_selection();
+        self.edit_with_undo(|doc, sel| {
+            if let Some((lo, hi)) = maybe_sel {
+                doc.apply_attribute_to_range(attr, lo, hi);
+                *sel = None;
+            } else {
+                *sel = None;
+                doc.toggle_attribute(attr);
+            }
+        });
         self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
@@ -466,49 +811,58 @@ impl AppState {
         let t = Wpu::from_inches(top_in.clamp(0.1, 4.5));
         let b = Wpu::from_inches(bottom_in.clamp(0.1, 4.5));
 
-        self.push_undo();
-        self.selection_anchor = None;
-        let old = *self.document.page();
-        if self.document.cursor() == self.document.min_cursor() {
-            self.document.set_page_geometry(PageGeometry {
-                width: old.width,
-                height: old.height,
-                margin_left: l,
-                margin_right: r,
-                margin_top: t,
-                margin_bottom: b,
-            });
-        }
+        let old = *self.active().document.page();
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            if doc.cursor() == doc.min_cursor() {
+                doc.set_page_geometry(PageGeometry {
+                    width: old.width,
+                    height: old.height,
+                    margin_left: l,
+                    margin_right: r,
+                    margin_top: t,
+                    margin_bottom: b,
+                });
+            }
+            if l != old.margin_left {
+                doc.insert_token(Token::MarginLeft(l));
+            }
+            if r != old.margin_right {
+                doc.insert_token(Token::MarginRight(r));
+            }
+            if t != old.margin_top {
+                doc.insert_token(Token::MarginTop(t));
+            }
+            if b != old.margin_bottom {
+                doc.insert_token(Token::MarginBottom(b));
+            }
+        });
         if l != old.margin_left {
-            self.document.insert_token(Token::MarginLeft(l));
             self.macro_recorder.record(RecordedAction::Margin {
                 side: 'l',
                 inches: l.to_inches(),
             });
         }
         if r != old.margin_right {
-            self.document.insert_token(Token::MarginRight(r));
             self.macro_recorder.record(RecordedAction::Margin {
                 side: 'r',
                 inches: r.to_inches(),
             });
         }
         if t != old.margin_top {
-            self.document.insert_token(Token::MarginTop(t));
             self.macro_recorder.record(RecordedAction::Margin {
                 side: 't',
                 inches: t.to_inches(),
             });
         }
         if b != old.margin_bottom {
-            self.document.insert_token(Token::MarginBottom(b));
             self.macro_recorder.record(RecordedAction::Margin {
                 side: 'b',
                 inches: b.to_inches(),
             });
         }
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
@@ -521,22 +875,24 @@ impl AppState {
         text: &str,
     ) {
         let tokens = parse_hf_tokens(text);
-        self.push_undo();
-        self.selection_anchor = None;
-        self.document.insert_header_footer(kind, occ, &tokens);
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.insert_header_footer(kind, occ, &tokens);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
     }
 
     pub fn discontinue_header_footer(&mut self, kind: HeaderFooterKind) {
-        self.push_undo();
-        self.selection_anchor = None;
-        self.document.discontinue_header_footer(kind);
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.discontinue_header_footer(kind);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
@@ -549,31 +905,33 @@ impl AppState {
         new_page_num: Option<u16>,
         fmt: Option<&str>,
     ) {
-        self.push_undo();
-        self.selection_anchor = None;
-        self.document.insert_page_number_method(method);
-        if let Some(num) = new_page_num.filter(|&v| v >= 1) {
-            self.document.insert_new_page_number(num);
-        }
-        if let Some(f) = fmt {
-            if !f.is_empty() && f != "[Pg #]" {
-                self.document.insert_page_number_format(f);
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.insert_page_number_method(method);
+            if let Some(num) = new_page_num.filter(|&v| v >= 1) {
+                doc.insert_new_page_number(num);
             }
-        }
-        self.document.insert_page_number_position(pos);
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+            if let Some(f) = fmt {
+                if !f.is_empty() && f != "[Pg #]" {
+                    doc.insert_page_number_format(f);
+                }
+            }
+            doc.insert_page_number_position(pos);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
     }
 
     pub fn suppress_current_page(&mut self, mask: u8) {
-        self.push_undo();
-        self.selection_anchor = None;
-        self.document.insert_suppress(mask);
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.insert_suppress(mask);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
@@ -582,14 +940,15 @@ impl AppState {
     pub fn insert_table(&mut self, cols: usize, rows: usize) {
         let c = cols.clamp(1, 32);
         let r = rows.clamp(1, 100);
-        self.push_undo();
-        self.delete_active_selection_inner();
-        let cells = vec![Vec::new(); c * r];
-        self.document.insert_table(c, r, None, &cells, None);
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            let cells = vec![Vec::new(); c * r];
+            doc.insert_table(c, r, None, &cells, None);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.set_status_message(&format!("Inserted {c}x{r} table"));
+        self.set_status_message(format!("Inserted {c}x{r} table"));
         self.re_render();
         self.ensure_cursor_visible();
     }
@@ -597,24 +956,25 @@ impl AppState {
     pub fn set_columns(&mut self, col_type: ColumnType, num_cols: u8, gutter_in: f64) {
         let n = num_cols.clamp(2, 16);
         let gutter_wpu = Wpu::from_inches(gutter_in.clamp(0.0, 2.0)).0;
-        self.push_undo();
-        self.selection_anchor = None;
-        self.document
-            .insert_columns_define(col_type, n, gutter_wpu, None, 0x0001_0000);
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.insert_columns_define(col_type, n, gutter_wpu, None, 0x0001_0000);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.set_status_message(&format!("Defined {n} columns"));
+        self.set_status_message(format!("Defined {n} columns"));
         self.re_render();
         self.ensure_cursor_visible();
     }
 
     pub fn discontinue_columns(&mut self) {
-        self.push_undo();
-        self.selection_anchor = None;
-        self.document.insert_columns_off();
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.insert_columns_off();
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Columns discontinued");
         self.re_render();
@@ -625,26 +985,29 @@ impl AppState {
         if let Some((lo, hi)) = self.normalized_selection() {
             (lo, hi)
         } else {
-            self.document.line_token_bounds(self.document.cursor())
+            let doc = &self.active().document;
+            doc.line_token_bounds(doc.cursor())
         }
     }
 
     pub fn apply_builtin_heading(&mut self, level: u8) {
-        self.push_undo();
         let (lo, hi) = self.style_target_range();
-        let pid = self.document.ensure_builtin_heading_style(level);
-        self.document.apply_style_to_range(pid, lo, hi);
-        self.selection_anchor = None;
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, sel| {
+            let pid = doc.ensure_builtin_heading_style(level);
+            doc.apply_style_to_range(pid, lo, hi);
+            *sel = None;
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.set_status_message(&format!("Applied Heading {}", level.clamp(1, 5)));
+        self.set_status_message(format!("Applied Heading {}", level.clamp(1, 5)));
         self.re_render();
         self.ensure_cursor_visible();
     }
 
     pub fn apply_style(&mut self, pid: u16) -> bool {
         let Some(def) = self
+            .active()
             .document
             .styles()
             .into_iter()
@@ -652,24 +1015,29 @@ impl AppState {
         else {
             return false;
         };
-        self.push_undo();
-        let ok = if def.kind == StyleKind::Open {
-            self.document.insert_open_style(pid)
-        } else {
-            let (lo, hi) = if def.kind == StyleKind::Character {
-                self.normalized_selection()
-                    .unwrap_or((self.document.cursor(), self.document.cursor()))
+        let char_sel = self.normalized_selection();
+        let para_range = self.style_target_range();
+        let (ok, _) = self.edit_with_undo(|doc, sel| {
+            let applied = if def.kind == StyleKind::Open {
+                doc.insert_open_style(pid)
             } else {
-                self.style_target_range()
+                let (lo, hi) = if def.kind == StyleKind::Character {
+                    char_sel.unwrap_or((doc.cursor(), doc.cursor()))
+                } else {
+                    para_range
+                };
+                doc.apply_style_to_range(pid, lo, hi)
             };
-            self.document.apply_style_to_range(pid, lo, hi)
-        };
+            if applied {
+                *sel = None;
+            }
+            applied
+        });
         if ok {
-            self.selection_anchor = None;
-            self.dirty = true;
-            self.preferred_x_wpu = None;
+            self.active_mut().dirty = true;
+            self.active_mut().preferred_x_wpu = None;
             self.note_activity();
-            self.set_status_message(&format!("Applied style {}", def.name));
+            self.set_status_message(format!("Applied style {}", def.name));
             self.re_render();
             self.ensure_cursor_visible();
         }
@@ -700,29 +1068,32 @@ impl AppState {
         if underline {
             on_tokens.push(Token::AttrOn(Attribute::Underline));
         }
-        self.push_undo();
         let clean_name = if name.trim().is_empty() {
             "Custom Style"
         } else {
             name.trim()
         };
-        let pid = self.document.create_style(clean_name, kind, &on_tokens, &[]);
-        if kind == StyleKind::Open {
-            self.document.insert_open_style(pid);
-        } else {
-            let (lo, hi) = if kind == StyleKind::Character {
-                self.normalized_selection()
-                    .unwrap_or((self.document.cursor(), self.document.cursor()))
+        let char_sel = self.normalized_selection();
+        let para_range = self.style_target_range();
+        let (pid, _) = self.edit_with_undo(|doc, sel| {
+            let pid = doc.create_style(clean_name, kind, &on_tokens, &[]);
+            if kind == StyleKind::Open {
+                doc.insert_open_style(pid);
             } else {
-                self.style_target_range()
-            };
-            self.document.apply_style_to_range(pid, lo, hi);
-        }
-        self.selection_anchor = None;
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+                let (lo, hi) = if kind == StyleKind::Character {
+                    char_sel.unwrap_or((doc.cursor(), doc.cursor()))
+                } else {
+                    para_range
+                };
+                doc.apply_style_to_range(pid, lo, hi);
+            }
+            *sel = None;
+            pid
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.set_status_message(&format!("Created style {clean_name}"));
+        self.set_status_message(format!("Created style {clean_name}"));
         self.re_render();
         self.ensure_cursor_visible();
         pid
@@ -730,8 +1101,9 @@ impl AppState {
 
     pub fn copy(&mut self) -> Option<String> {
         let (lo, hi) = self.normalized_selection()?;
-        let plain = self.document.plain_text_range(lo, hi);
-        let tokens = self.document.tokens_range(lo, hi);
+        let doc = &self.active().document;
+        let plain = doc.plain_text_range(lo, hi);
+        let tokens = doc.tokens_range(lo, hi);
         self.internal_clipboard = Some((plain.clone(), tokens));
         self.set_status_message("Copied selection");
         Some(plain)
@@ -739,14 +1111,17 @@ impl AppState {
 
     pub fn cut(&mut self) -> Option<String> {
         let (lo, hi) = self.normalized_selection()?;
-        let plain = self.document.plain_text_range(lo, hi);
-        let tokens = self.document.tokens_range(lo, hi);
+        let (plain, tokens) = {
+            let doc = &self.active().document;
+            (doc.plain_text_range(lo, hi), doc.tokens_range(lo, hi))
+        };
         self.internal_clipboard = Some((plain.clone(), tokens));
-        self.push_undo();
-        self.document.delete_range(lo, hi);
-        self.selection_anchor = None;
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, sel| {
+            doc.delete_range(lo, hi);
+            *sel = None;
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Cut selection");
         self.re_render();
@@ -765,32 +1140,28 @@ impl AppState {
         if rich.is_none() && normalized.is_empty() {
             return;
         }
-        self.push_undo();
-        self.delete_active_selection_inner();
-        if let Some(tokens) = rich {
-            self.document.insert_tokens(&tokens);
-        } else {
-            self.document.insert_str(&normalized);
-        }
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            if let Some(tokens) = rich {
+                doc.insert_tokens(&tokens);
+            } else {
+                doc.insert_str(&normalized);
+            }
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let s = self.active_mut();
+        if !s.undo_log.undo(&mut s.document, &mut s.selection_anchor) {
             return false;
-        };
-        self.redo_stack.push(Snapshot {
-            document: self.document.clone(),
-            selection_anchor: self.selection_anchor,
-        });
-        self.document = prev.document;
-        self.selection_anchor = prev.selection_anchor;
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        }
+        s.dirty = true;
+        s.preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Undo");
         self.re_render();
@@ -799,17 +1170,12 @@ impl AppState {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
+        let s = self.active_mut();
+        if !s.undo_log.redo(&mut s.document, &mut s.selection_anchor) {
             return false;
-        };
-        self.undo_stack.push(Snapshot {
-            document: self.document.clone(),
-            selection_anchor: self.selection_anchor,
-        });
-        self.document = next.document;
-        self.selection_anchor = next.selection_anchor;
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        }
+        s.dirty = true;
+        s.preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Redo");
         self.re_render();
@@ -818,21 +1184,23 @@ impl AppState {
     }
 
     fn prepare_cursor_move(&mut self, extend: bool) {
+        let s = self.active_mut();
         if extend {
-            if self.selection_anchor.is_none() {
-                self.selection_anchor = Some(self.document.cursor());
+            if s.selection_anchor.is_none() {
+                s.selection_anchor = Some(s.document.cursor());
             }
         } else {
-            self.selection_anchor = None;
+            s.selection_anchor = None;
         }
     }
 
     fn finish_cursor_move(&mut self, clear_pref_x: bool) {
-        if self.selection_anchor == Some(self.document.cursor()) {
-            self.selection_anchor = None;
+        let s = self.active_mut();
+        if s.selection_anchor == Some(s.document.cursor()) {
+            s.selection_anchor = None;
         }
         if clear_pref_x {
-            self.preferred_x_wpu = None;
+            s.preferred_x_wpu = None;
         }
         self.note_activity();
         self.re_render();
@@ -842,72 +1210,80 @@ impl AppState {
     pub fn move_left(&mut self, extend: bool) {
         if !extend {
             if let Some((lo, _)) = self.normalized_selection() {
-                self.selection_anchor = None;
-                self.document.set_cursor(lo);
+                let s = self.active_mut();
+                s.selection_anchor = None;
+                s.document.set_cursor(lo);
                 self.finish_cursor_move(true);
                 return;
             }
         }
         self.prepare_cursor_move(extend);
-        self.document.move_cursor_left();
+        self.active_mut().document.move_cursor_left();
         self.finish_cursor_move(true);
     }
 
     pub fn move_right(&mut self, extend: bool) {
         if !extend {
             if let Some((_, hi)) = self.normalized_selection() {
-                self.selection_anchor = None;
-                self.document.set_cursor(hi);
+                let s = self.active_mut();
+                s.selection_anchor = None;
+                s.document.set_cursor(hi);
                 self.finish_cursor_move(true);
                 return;
             }
         }
         self.prepare_cursor_move(extend);
-        self.document.move_cursor_right();
+        self.active_mut().document.move_cursor_right();
         self.finish_cursor_move(true);
     }
 
     pub fn move_word_left(&mut self, extend: bool) {
         self.prepare_cursor_move(extend);
-        self.document.move_cursor_word_left();
+        self.active_mut().document.move_cursor_word_left();
         self.finish_cursor_move(true);
     }
 
     pub fn move_word_right(&mut self, extend: bool) {
         self.prepare_cursor_move(extend);
-        self.document.move_cursor_word_right();
+        self.active_mut().document.move_cursor_word_right();
         self.finish_cursor_move(true);
     }
 
     pub fn move_line_start(&mut self, extend: bool) {
         self.prepare_cursor_move(extend);
-        let (start, _) = self
-            .rendered
-            .document_layout
-            .visual_line_bounds(self.document.cursor(), self.document.min_cursor());
-        self.document.set_cursor(start);
+        let start = {
+            let doc = &self.active().document;
+            self.rendered()
+                .document_layout
+                .visual_line_bounds(doc.cursor(), doc.min_cursor())
+                .0
+        };
+        self.active_mut().document.set_cursor(start);
         self.finish_cursor_move(true);
     }
 
     pub fn move_line_end(&mut self, extend: bool) {
         self.prepare_cursor_move(extend);
-        let (_, end) = self
-            .rendered
-            .document_layout
-            .visual_line_bounds(self.document.cursor(), self.document.min_cursor());
-        self.document.set_cursor(end);
+        let end = {
+            let doc = &self.active().document;
+            self.rendered()
+                .document_layout
+                .visual_line_bounds(doc.cursor(), doc.min_cursor())
+                .1
+        };
+        self.active_mut().document.set_cursor(end);
         self.finish_cursor_move(true);
     }
 
     pub fn move_doc_start(&mut self, extend: bool) {
         self.prepare_cursor_move(extend);
-        self.document.move_cursor_doc_start();
+        self.active_mut().document.move_cursor_doc_start();
         self.finish_cursor_move(true);
     }
 
     pub fn move_doc_end(&mut self, extend: bool) {
         self.prepare_cursor_move(extend);
-        self.document.move_cursor_doc_end();
+        self.active_mut().document.move_cursor_doc_end();
         self.finish_cursor_move(true);
     }
 
@@ -930,35 +1306,39 @@ impl AppState {
     }
 
     fn visible_lines_estimate(&self) -> usize {
-        let doc_h = self.rendered.split_y_px.max(24) as f32;
-        let line_px = (18.67f32 * (self.config.dpi as f32 / 100.0) * self.rendered.scale).max(12.0);
+        let rv = self.rendered();
+        let doc_h = rv.split_y_px.max(24) as f32;
+        let line_px = (18.67f32 * (self.config.dpi as f32 / 100.0) * rv.scale).max(12.0);
         (doc_h / line_px).floor().max(1.0) as usize
     }
 
     fn move_vertical(&mut self, delta_lines: isize, extend: bool) {
         self.prepare_cursor_move(extend);
-        let min = self.document.min_cursor();
-        let cur = self.document.cursor();
-        if let Some((new_tok, target_x)) = self
-            .rendered
-            .document_layout
-            .move_cursor_vertical(cur, delta_lines, self.preferred_x_wpu, min)
-        {
-            self.preferred_x_wpu = Some(target_x);
-            self.document.set_cursor(new_tok);
+        let moved = {
+            let s = self.active();
+            let min = s.document.min_cursor();
+            let cur = s.document.cursor();
+            self.rendered()
+                .document_layout
+                .move_cursor_vertical(cur, delta_lines, s.preferred_x_wpu, min)
+        };
+        let s = self.active_mut();
+        if let Some((new_tok, target_x)) = moved {
+            s.preferred_x_wpu = Some(target_x);
+            s.document.set_cursor(new_tok);
         } else if delta_lines < 0 {
-            self.document.move_cursor_doc_start();
-            self.preferred_x_wpu = None;
+            s.document.move_cursor_doc_start();
+            s.preferred_x_wpu = None;
         } else if delta_lines > 0 {
-            self.document.move_cursor_doc_end();
-            self.preferred_x_wpu = None;
+            s.document.move_cursor_doc_end();
+            s.preferred_x_wpu = None;
         }
         self.finish_cursor_move(false);
     }
 
     pub fn hit_test(&self, px_x: i32, px_y: i32) -> CanvasHit {
-        self.rendered
-            .hit_test_point(px_x, px_y, self.document.min_cursor())
+        self.rendered()
+            .hit_test_point(px_x, px_y, self.active().document.min_cursor())
     }
 
     pub fn click_at(&mut self, px_x: i32, px_y: i32, clicks: i32, shift: bool) -> CanvasHit {
@@ -969,54 +1349,56 @@ impl AppState {
                 token_index
             }
         };
-        let min = self.document.min_cursor();
+        let s = self.active_mut();
+        let min = s.document.min_cursor();
         if clicks == 1 {
-            let (s, e) = self.document.word_bounds_at(token_index);
-            self.selection_anchor = if s != e { Some(s) } else { None };
-            self.document.set_cursor(e);
+            let (ws, we) = s.document.word_bounds_at(token_index);
+            s.selection_anchor = if ws != we { Some(ws) } else { None };
+            s.document.set_cursor(we);
         } else if clicks >= 2 {
-            let (s, e) = self.document.line_token_bounds(token_index);
-            self.selection_anchor = if s != e { Some(s) } else { None };
-            self.document.set_cursor(e);
+            let (ls, le) = s.document.line_token_bounds(token_index);
+            s.selection_anchor = if ls != le { Some(ls) } else { None };
+            s.document.set_cursor(le);
         } else if shift {
-            if self.selection_anchor.is_none() {
-                self.selection_anchor = Some(self.document.cursor());
+            if s.selection_anchor.is_none() {
+                s.selection_anchor = Some(s.document.cursor());
             }
-            self.document.set_cursor(token_index.max(min));
-            if self.selection_anchor == Some(self.document.cursor()) {
-                self.selection_anchor = None;
+            s.document.set_cursor(token_index.max(min));
+            if s.selection_anchor == Some(s.document.cursor()) {
+                s.selection_anchor = None;
             }
         } else {
-            self.selection_anchor = None;
-            self.document.set_cursor(token_index.max(min));
+            s.selection_anchor = None;
+            s.document.set_cursor(token_index.max(min));
         }
-        self.preferred_x_wpu = None;
+        s.preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         hit
     }
 
     pub fn drag_select_to(&mut self, px_x: i32, px_y: i32, anchor: usize, in_reveal: bool) {
-        let min = self.document.min_cursor();
+        let min = self.active().document.min_cursor();
         let target = if in_reveal {
-            match self.rendered.hit_test_point(px_x, px_y, min) {
+            match self.rendered().hit_test_point(px_x, px_y, min) {
                 CanvasHit::RevealCodes { token_index } | CanvasHit::Document { token_index } => {
                     token_index
                 }
                 CanvasHit::SplitDivider => return,
             }
         } else {
-            self.rendered.hit_test_document_only(px_x, px_y, min)
+            self.rendered().hit_test_document_only(px_x, px_y, min)
         };
-        let clamped_anchor = anchor.clamp(min, self.document.tokens().len());
-        let clamped_target = target.clamp(min, self.document.tokens().len());
-        self.selection_anchor = if clamped_anchor == clamped_target {
+        let s = self.active_mut();
+        let clamped_anchor = anchor.clamp(min, s.document.tokens().len());
+        let clamped_target = target.clamp(min, s.document.tokens().len());
+        s.selection_anchor = if clamped_anchor == clamped_target {
             None
         } else {
             Some(clamped_anchor)
         };
-        self.document.set_cursor(clamped_target);
-        self.preferred_x_wpu = None;
+        s.document.set_cursor(clamped_target);
+        s.preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
     }
@@ -1024,8 +1406,8 @@ impl AppState {
     pub fn set_reveal_codes_ratio_from_y(&mut self, px_y: i32) {
         let h = self.config.height_px.max(1) as f32;
         let ratio = (1.0 - (px_y as f32 / h)).clamp(0.12, 0.70);
-        if (self.config.reveal_codes_ratio - ratio).abs() > 0.002 {
-            self.config.reveal_codes_ratio = ratio;
+        if (self.active().reveal_codes_ratio - ratio).abs() > 0.002 {
+            self.active_mut().reveal_codes_ratio = ratio;
             self.re_render();
         }
     }
@@ -1043,9 +1425,11 @@ impl AppState {
     }
 
     pub fn scroll_metrics(&self) -> ScrollMetrics {
+        let s = self.active();
+        let rv = self.rendered();
         let viewport_w = self.config.width_px as i32;
-        let viewport_h = self.rendered.split_y_px as i32;
-        if self.config.view_mode == ViewMode::FitPage {
+        let viewport_h = rv.split_y_px as i32;
+        if s.view_mode == ViewMode::FitPage {
             return ScrollMetrics {
                 scroll_x: 0,
                 max_x: 0,
@@ -1057,16 +1441,16 @@ impl AppState {
                 page_h: viewport_h,
             };
         }
-        let page_w = self.rendered.total_content_w_px;
-        let page_h = self.rendered.total_content_h_px;
+        let page_w = rv.total_content_w_px;
+        let page_h = rv.total_content_h_px;
         let max_x = (page_w - viewport_w).max(0);
         let max_y = (page_h - viewport_h).max(0);
         ScrollMetrics {
-            scroll_x: self.config.scroll_x_px.clamp(0, max_x),
+            scroll_x: s.scroll_x_px.clamp(0, max_x),
             max_x,
             viewport_w,
             page_w,
-            scroll_y: self.config.scroll_y_px.clamp(0, max_y),
+            scroll_y: s.scroll_y_px.clamp(0, max_y),
             max_y,
             viewport_h,
             page_h,
@@ -1075,56 +1459,59 @@ impl AppState {
 
     fn clamp_scroll(&mut self) {
         let m = self.scroll_metrics();
-        self.config.scroll_x_px = self.config.scroll_x_px.clamp(0, m.max_x);
-        self.config.scroll_y_px = self.config.scroll_y_px.clamp(0, m.max_y);
+        let s = self.active_mut();
+        s.scroll_x_px = s.scroll_x_px.clamp(0, m.max_x);
+        s.scroll_y_px = s.scroll_y_px.clamp(0, m.max_y);
     }
 
     pub fn scroll_by(&mut self, dx: i32, dy: i32) {
-        if self.config.view_mode == ViewMode::FitPage {
+        if self.active().view_mode == ViewMode::FitPage {
             return;
         }
         let m = self.scroll_metrics();
-        let nx = (self.config.scroll_x_px + dx).clamp(0, m.max_x);
-        let ny = (self.config.scroll_y_px + dy).clamp(0, m.max_y);
-        if nx != self.config.scroll_x_px || ny != self.config.scroll_y_px {
-            self.config.scroll_x_px = nx;
-            self.config.scroll_y_px = ny;
+        let s = self.active_mut();
+        let nx = (s.scroll_x_px + dx).clamp(0, m.max_x);
+        let ny = (s.scroll_y_px + dy).clamp(0, m.max_y);
+        if nx != s.scroll_x_px || ny != s.scroll_y_px {
+            s.scroll_x_px = nx;
+            s.scroll_y_px = ny;
             self.re_render();
         }
     }
 
     pub fn set_scroll_x(&mut self, x: i32) {
-        if self.config.view_mode == ViewMode::FitPage {
+        if self.active().view_mode == ViewMode::FitPage {
             return;
         }
         let m = self.scroll_metrics();
         let nx = x.clamp(0, m.max_x);
-        if nx != self.config.scroll_x_px {
-            self.config.scroll_x_px = nx;
+        if nx != self.active().scroll_x_px {
+            self.active_mut().scroll_x_px = nx;
             self.re_render();
         }
     }
 
     pub fn set_scroll_y(&mut self, y: i32) {
-        if self.config.view_mode == ViewMode::FitPage {
+        if self.active().view_mode == ViewMode::FitPage {
             return;
         }
         let m = self.scroll_metrics();
         let ny = y.clamp(0, m.max_y);
-        if ny != self.config.scroll_y_px {
-            self.config.scroll_y_px = ny;
+        if ny != self.active().scroll_y_px {
+            self.active_mut().scroll_y_px = ny;
             self.re_render();
         }
     }
 
     pub fn ensure_cursor_visible(&mut self) {
-        if self.config.view_mode != ViewMode::PageDirect {
+        if self.active().view_mode != ViewMode::PageDirect {
             return;
         }
-        let Some((_cx, cy, _cw, ch)) = self.rendered.cursor_screen_rect() else {
+        let rv = self.rendered();
+        let Some((_cx, cy, _cw, ch)) = rv.cursor_screen_rect() else {
             return;
         };
-        let split_y = self.rendered.split_y_px as i32;
+        let split_y = rv.split_y_px as i32;
         if split_y <= 24 {
             return;
         }
@@ -1142,9 +1529,10 @@ impl AppState {
     }
 
     pub fn toggle_reveal_codes(&mut self) {
-        self.config.show_reveal_codes = !self.config.show_reveal_codes;
+        let next = !self.active().show_reveal_codes;
+        self.active_mut().show_reveal_codes = next;
         self.macro_recorder
-            .record(RecordedAction::RevealCodes(self.config.show_reveal_codes));
+            .record(RecordedAction::RevealCodes(next));
         self.note_activity();
         self.clamp_scroll();
         self.re_render();
@@ -1152,11 +1540,12 @@ impl AppState {
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode) {
-        if self.config.view_mode != mode {
-            self.config.view_mode = mode;
+        if self.active().view_mode != mode {
+            let s = self.active_mut();
+            s.view_mode = mode;
             if mode == ViewMode::FitPage {
-                self.config.scroll_x_px = 0;
-                self.config.scroll_y_px = 0;
+                s.scroll_x_px = 0;
+                s.scroll_y_px = 0;
             }
             self.clamp_scroll();
             self.re_render();
@@ -1164,13 +1553,15 @@ impl AppState {
     }
 
     pub fn toggle_margin_guides(&mut self) {
-        self.config.show_margin_guides = !self.config.show_margin_guides;
+        let next = !self.active().show_margin_guides;
+        self.active_mut().show_margin_guides = next;
         self.re_render();
     }
 
     pub fn set_zoom_percent(&mut self, pct: u16) {
-        self.config.view_mode = ViewMode::PageDirect;
-        self.config.zoom_percent = pct.clamp(25, 400);
+        let s = self.active_mut();
+        s.view_mode = ViewMode::PageDirect;
+        s.zoom_percent = pct.clamp(25, 400);
         self.clamp_scroll();
         self.re_render();
     }
@@ -1179,22 +1570,23 @@ impl AppState {
         let (page_w, _, _) = self.active_page_margins_wpu();
         let max_m = (page_w / 2 - 600).max(300);
         let clamped = wpu.clamp(300, max_m);
-        self.push_undo();
-        self.selection_anchor = None;
-        if self.document.cursor() == self.document.min_cursor() {
-            let old = *self.document.page();
-            self.document.set_page_geometry(PageGeometry {
-                margin_left: Wpu(clamped),
-                ..old
-            });
-        }
-        self.document.insert_token(Token::MarginLeft(Wpu(clamped)));
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            if doc.cursor() == doc.min_cursor() {
+                let old = *doc.page();
+                doc.set_page_geometry(PageGeometry {
+                    margin_left: Wpu(clamped),
+                    ..old
+                });
+            }
+            doc.insert_token(Token::MarginLeft(Wpu(clamped)));
+        });
         self.macro_recorder.record(RecordedAction::Margin {
             side: 'l',
             inches: Wpu(clamped).to_inches(),
         });
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Left Margin: {:.2}\"", Wpu(clamped).to_inches()));
         self.re_render();
@@ -1205,22 +1597,23 @@ impl AppState {
         let (page_w, _, _) = self.active_page_margins_wpu();
         let max_m = (page_w / 2 - 600).max(300);
         let clamped = wpu.clamp(300, max_m);
-        self.push_undo();
-        self.selection_anchor = None;
-        if self.document.cursor() == self.document.min_cursor() {
-            let old = *self.document.page();
-            self.document.set_page_geometry(PageGeometry {
-                margin_right: Wpu(clamped),
-                ..old
-            });
-        }
-        self.document.insert_token(Token::MarginRight(Wpu(clamped)));
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            if doc.cursor() == doc.min_cursor() {
+                let old = *doc.page();
+                doc.set_page_geometry(PageGeometry {
+                    margin_right: Wpu(clamped),
+                    ..old
+                });
+            }
+            doc.insert_token(Token::MarginRight(Wpu(clamped)));
+        });
         self.macro_recorder.record(RecordedAction::Margin {
             side: 'r',
             inches: Wpu(clamped).to_inches(),
         });
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Right Margin: {:.2}\"", Wpu(clamped).to_inches()));
         self.re_render();
@@ -1229,18 +1622,19 @@ impl AppState {
 
     pub fn active_page_margins_wpu(&self) -> (i32, i32, i32) {
         let idx = self.current_page_index();
+        let doc = &self.active().document;
         let (pw, mut ml, mut mr, page_start) =
-            if let Some(pg) = self.rendered.document_layout.pages.get(idx) {
+            if let Some(pg) = self.rendered().document_layout.pages.get(idx) {
                 let start = pg.lines.first().map(|l| l.start_token).unwrap_or(0);
                 (pg.page_width_wpu, pg.margin_left_wpu, pg.margin_right_wpu, start)
             } else {
-                let pg = self.document.page();
+                let pg = doc.page();
                 (pg.width.0, pg.margin_left.0, pg.margin_right.0, 0)
             };
-        let tokens = self.document.tokens();
-        let end = self.document.cursor().min(tokens.len());
+        let tokens = doc.tokens();
+        let end = doc.cursor().min(tokens.len());
         let lo = page_start.min(end);
-        for tok in &tokens[lo..end] {
+        for tok in tokens.iter_range(lo..end) {
             match tok {
                 Token::MarginLeft(w) => ml = w.0,
                 Token::MarginRight(w) => mr = w.0,
@@ -1251,72 +1645,71 @@ impl AppState {
     }
 
     pub fn current_page_index(&self) -> usize {
-        self.rendered
-            .document_layout
-            .cursor
+        let dl = &self.rendered().document_layout;
+        dl.cursor
             .map(|c| c.page_index)
             .unwrap_or(0)
-            .min(self.rendered.document_layout.page_count().saturating_sub(1))
+            .min(dl.page_count().saturating_sub(1))
     }
 
     pub fn page_count(&self) -> usize {
-        self.rendered.document_layout.page_count()
+        self.rendered().document_layout.page_count()
     }
 
     pub fn reset_view(&mut self) {
-        self.config.view_mode = ViewMode::PageDirect;
-        self.config.zoom_percent = 100;
-        self.config.show_margin_guides = true;
-        self.config.reveal_codes_ratio = 0.28;
-        self.config.scroll_x_px = 0;
-        self.config.scroll_y_px = 0;
+        let s = self.active_mut();
+        s.view_mode = ViewMode::PageDirect;
+        s.zoom_percent = 100;
+        s.show_margin_guides = true;
+        s.reveal_codes_ratio = 0.28;
+        s.scroll_x_px = 0;
+        s.scroll_y_px = 0;
+        s.page_index = None;
+        self.mdi_mode = MdiMode::Maximized;
         self.re_render();
     }
 
     pub fn re_render(&mut self) {
-        self.config.selection = self.selection_pair();
-        self.config.show_cursor = !self.suppress_cursor
-            && self.has_focus
-            && self.cursor_blink_on
-            && self.config.selection.is_none();
-        self.rendered = self.renderer.render_with_metrics(&self.document, &self.config);
-    }
-
-    pub fn new_document(&mut self) {
-        self.document = Document::new();
-        self.file_path = None;
-        self.dirty = false;
-        self.selection_anchor = None;
-        self.preferred_x_wpu = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.config.scroll_x_px = 0;
-        self.config.scroll_y_px = 0;
-        self.note_activity();
-        self.set_status_message("New document");
-        self.re_render();
+        self.sync_config_from_active();
+        let sel = self.selection_pair();
+        self.config.selection = sel;
+        self.config.show_cursor =
+            !self.suppress_cursor && self.has_focus && self.cursor_blink_on && sel.is_none();
+        let s = &mut self.sessions[self.active_session];
+        let dirty = self.renderer.render_with_cache_into(
+            &s.document,
+            &self.config,
+            &mut s.layout_cache,
+            &mut self.rendered_opt,
+        );
+        self.record_dirty(dirty);
     }
 
     pub fn open_wpd_file(&mut self, path: &Path) -> Result<(), String> {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         let doc = Document::from_wpd_bytes(&bytes)
             .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
-        self.document = doc;
-        self.file_path = Some(path.to_path_buf());
-        self.dirty = false;
-        self.selection_anchor = None;
-        self.preferred_x_wpu = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.config.scroll_x_px = 0;
-        self.config.scroll_y_px = 0;
+        let s = self.active_mut();
+        s.document = doc;
+        s.file_path = Some(path.to_path_buf());
+        s.dirty = false;
+        s.selection_anchor = None;
+        s.preferred_x_wpu = None;
+        s.undo_log.clear();
+        s.layout_cache.invalidate();
+        s.scroll_x_px = 0;
+        s.scroll_y_px = 0;
+        s.page_index = None;
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
+        }
         self.note_activity();
         self.re_render();
         Ok(())
     }
 
     pub fn save_wpd_file(&mut self, path: &Path) -> Result<usize, String> {
-        let bytes = self.document.to_wpd_bytes();
+        let bytes = self.active().document.to_wpd_bytes();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -1325,8 +1718,9 @@ impl AppState {
         }
         fs::write(path, &bytes)
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-        self.file_path = Some(path.to_path_buf());
-        self.dirty = false;
+        let s = self.active_mut();
+        s.file_path = Some(path.to_path_buf());
+        s.dirty = false;
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1337,7 +1731,7 @@ impl AppState {
 
     pub fn export_ps_file(&self, path: &Path, options: &ExportOptions) -> Result<usize, String> {
         let layout = self.renderer.layout_document_with_options(
-            &self.document,
+            &self.active().document,
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
@@ -1365,7 +1759,7 @@ impl AppState {
 
     pub fn export_pdf_file(&self, path: &Path, options: &ExportOptions) -> Result<usize, String> {
         let layout = self.renderer.layout_document_with_options(
-            &self.document,
+            &self.active().document,
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
@@ -1392,10 +1786,11 @@ impl AppState {
     }
 
     pub fn insert_paper_size(&mut self, width: Wpu, height: Wpu) {
-        self.push_undo();
-        self.document.insert_paper_size(width, height);
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, _| {
+            doc.insert_paper_size(width, height);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.re_render();
     }
 
@@ -1408,6 +1803,15 @@ impl AppState {
     pub fn set_preferences(&mut self, prefs: Preferences) {
         self.preferences = prefs;
         self.config.apply_preferences(&self.preferences);
+        let show_guides = self.config.show_margin_guides;
+        let reveal_ratio = self.config.reveal_codes_ratio;
+        let zoom_pct = self.config.zoom_percent;
+        let view_mode = self.config.view_mode;
+        let s = self.active_mut();
+        s.show_margin_guides = show_guides;
+        s.reveal_codes_ratio = reveal_ratio;
+        s.zoom_percent = zoom_pct;
+        s.view_mode = view_mode;
         self.note_activity();
         self.clamp_scroll();
         self.re_render();
@@ -1513,7 +1917,6 @@ impl AppState {
         if was_recording && !was_paused {
             self.macro_recorder.pause();
         }
-        self.push_undo();
         let mut clip_text = self
             .internal_clipboard
             .as_ref()
@@ -1521,21 +1924,32 @@ impl AppState {
             .unwrap_or_default();
         let mut messages = Vec::new();
         let doc_path_str = self
+            .active()
             .file_path
             .as_deref()
             .map(|p| p.to_string_lossy().into_owned());
+        let mut reveal_flag = self.active().show_reveal_codes;
+        let prefs = &self.preferences;
+        let s = &mut self.sessions[self.active_session];
+        let sel_before = s.selection_anchor;
+        s.document.begin_undo_capture();
         let res = {
             let mut host = GuiMacroHost {
-                doc: &mut self.document,
-                selection_anchor: &mut self.selection_anchor,
-                show_reveal_codes: &mut self.config.show_reveal_codes,
-                prefs: &self.preferences,
+                doc: &mut s.document,
+                selection_anchor: &mut s.selection_anchor,
+                show_reveal_codes: &mut reveal_flag,
+                prefs,
                 doc_path: doc_path_str.as_deref(),
                 clipboard: &mut clip_text,
                 messages: &mut messages,
             };
             execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS)
         };
+        let sel_after = s.selection_anchor;
+        if let Some(entry) = s.document.finish_undo_capture(sel_before, sel_after) {
+            s.undo_log.push(entry);
+        }
+        s.show_reveal_codes = reveal_flag;
         if was_recording && !was_paused {
             self.macro_recorder.resume();
         }
@@ -1545,8 +1959,8 @@ impl AppState {
                     let toks: Vec<Token> = clip_text.chars().map(Token::Char).collect();
                     self.internal_clipboard = Some((clip_text, toks));
                 }
-                self.dirty = true;
-                self.preferred_x_wpu = None;
+                self.active_mut().dirty = true;
+                self.active_mut().preferred_x_wpu = None;
                 self.note_activity();
                 self.set_status_message(format!(
                     "Macro ran ({} commands)",
@@ -1572,14 +1986,20 @@ impl AppState {
     pub fn find_next(&mut self, needle: &str, opts: FindOptions) -> bool {
         self.last_find = needle.to_string();
         let start = if let Some((lo, hi)) = self.normalized_selection() {
-            if opts.backward { lo } else { hi }
+            if opts.backward {
+                lo
+            } else {
+                hi
+            }
         } else {
-            self.document.cursor()
+            self.active().document.cursor()
         };
-        if let Some((lo, hi)) = self.document.find_text(needle, start, opts) {
-            self.selection_anchor = Some(lo);
-            self.document.set_cursor(hi);
-            self.preferred_x_wpu = None;
+        let found = self.active().document.find_text(needle, start, opts);
+        if let Some((lo, hi)) = found {
+            let s = self.active_mut();
+            s.selection_anchor = Some(lo);
+            s.document.set_cursor(hi);
+            s.preferred_x_wpu = None;
             self.note_activity();
             self.re_render();
             self.ensure_cursor_visible();
@@ -1594,7 +2014,7 @@ impl AppState {
         self.last_find = needle.to_string();
         self.last_replace = replacement.to_string();
         let span = self.normalized_selection().filter(|&(lo, hi)| {
-            let txt = self.document.plain_text_range(lo, hi);
+            let txt = self.active().document.plain_text_range(lo, hi);
             if opts.case_sensitive {
                 txt == needle
             } else {
@@ -1602,15 +2022,16 @@ impl AppState {
             }
         });
         let target = span.or_else(|| {
-            let cur = self.document.cursor();
-            self.document.find_text(needle, cur, opts)
+            let doc = &self.active().document;
+            doc.find_text(needle, doc.cursor(), opts)
         });
         if let Some((lo, hi)) = target {
-            self.push_undo();
-            self.document.replace_range_with_text(lo, hi, replacement);
-            self.selection_anchor = None;
-            self.dirty = true;
-            self.preferred_x_wpu = None;
+            self.edit_with_undo(|doc, sel| {
+                doc.replace_range_with_text(lo, hi, replacement);
+                *sel = None;
+            });
+            self.active_mut().dirty = true;
+            self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message("Replaced occurrence");
             self.re_render();
@@ -1625,76 +2046,89 @@ impl AppState {
     pub fn replace_all(&mut self, needle: &str, replacement: &str, opts: FindOptions) -> usize {
         self.last_find = needle.to_string();
         self.last_replace = replacement.to_string();
-        self.push_undo();
-        let count = self.document.replace_all(needle, replacement, opts);
+        let (count, _) = self.edit_with_undo(|doc, sel| {
+            let c = doc.replace_all(needle, replacement, opts);
+            if c > 0 {
+                *sel = None;
+            }
+            c
+        });
         if count > 0 {
-            self.selection_anchor = None;
-            self.dirty = true;
-            self.preferred_x_wpu = None;
+            self.active_mut().dirty = true;
+            self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message(format!("Replaced {count} occurrence(s)"));
             self.re_render();
             self.ensure_cursor_visible();
         } else {
-            self.undo_stack.pop();
             self.set_status_message(format!("Not found: \"{needle}\""));
         }
         count
     }
 
     pub fn convert_case(&mut self, mode: CaseMode) -> bool {
-        let (lo, hi) = self
-            .normalized_selection()
-            .unwrap_or_else(|| self.document.word_bounds_at(self.document.cursor()));
+        let (lo, hi) = self.normalized_selection().unwrap_or_else(|| {
+            let doc = &self.active().document;
+            doc.word_bounds_at(doc.cursor())
+        });
         if lo == hi {
             return false;
         }
-        self.push_undo();
-        let changed = self.document.convert_case_range(lo, hi, mode);
+        let (changed, _) = self.edit_with_undo(|doc, _| doc.convert_case_range(lo, hi, mode));
         if changed {
-            self.dirty = true;
+            self.active_mut().dirty = true;
             self.note_activity();
             self.re_render();
-        } else {
-            self.undo_stack.pop();
         }
         changed
     }
 
     fn go_to_page_index(&mut self, page_idx: usize) -> bool {
-        let pages = &self.rendered.document_layout.pages;
-        let Some(pg) = pages.get(page_idx) else {
-            return false;
-        };
-        let min = self.document.min_cursor();
-        let tok = pg
-            .lines
-            .first()
-            .map(|l| l.start_token)
-            .unwrap_or(min)
-            .max(min);
-        let disp_num = pg.displayed_page_number;
-        self.selection_anchor = None;
-        self.document.set_cursor(tok);
-        self.preferred_x_wpu = None;
-        if self.config.view_mode == ViewMode::FitPage {
-            self.config.page_index = Some(page_idx);
-        } else {
-            let zoom_scale = if self.config.zoom_percent != 100 {
-                (self.config.zoom_percent.clamp(25, 400) as f32) / 100.0
-            } else {
-                1.0
+        let (tok, disp_num, target_scroll_y, is_fit) = {
+            let s = self.active();
+            let pages = &self.rendered().document_layout.pages;
+            let Some(pg) = pages.get(page_idx) else {
+                return false;
             };
-            let mut target_y = 0i32;
-            for (i, p) in pages.iter().enumerate() {
-                if i == page_idx {
-                    break;
+            let min = s.document.min_cursor();
+            let tok = pg
+                .lines
+                .first()
+                .map(|l| l.start_token)
+                .unwrap_or(min)
+                .max(min);
+            let disp_num = pg.displayed_page_number;
+            let is_fit = s.view_mode == ViewMode::FitPage;
+            let target_y = if is_fit {
+                0
+            } else {
+                let zoom_scale = if s.zoom_percent != 100 {
+                    (s.zoom_percent.clamp(25, 400) as f32) / 100.0
+                } else {
+                    1.0
+                };
+                let mut ty = 0i32;
+                for (i, p) in pages.iter().enumerate() {
+                    if i == page_idx {
+                        break;
+                    }
+                    let ph = ((Wpu(p.page_height_wpu).to_pixels(self.config.dpi) as f32)
+                        * zoom_scale)
+                        .round() as i32;
+                    ty += ph + wp_render::INTER_PAGE_GAP_PX;
                 }
-                let ph = ((Wpu(p.page_height_wpu).to_pixels(self.config.dpi) as f32) * zoom_scale)
-                    .round() as i32;
-                target_y += ph + wp_render::INTER_PAGE_GAP_PX;
-            }
-            self.config.scroll_y_px = target_y;
+                ty
+            };
+            (tok, disp_num, target_y, is_fit)
+        };
+        let s = self.active_mut();
+        s.selection_anchor = None;
+        s.document.set_cursor(tok);
+        s.preferred_x_wpu = None;
+        if is_fit {
+            s.page_index = Some(page_idx);
+        } else {
+            s.scroll_y_px = target_scroll_y;
         }
         self.note_activity();
         self.clamp_scroll();
@@ -1704,21 +2138,23 @@ impl AppState {
     }
 
     pub fn go_to_page(&mut self, page_num: usize) -> bool {
-        let pages = &self.rendered.document_layout.pages;
-        if pages.is_empty() {
-            return false;
-        }
-        let target_idx = pages
-            .iter()
-            .position(|p| p.displayed_page_number as usize == page_num)
-            .or_else(|| {
-                let i = page_num.saturating_sub(1);
-                if i < pages.len() {
-                    Some(i)
-                } else {
-                    None
-                }
-            });
+        let target_idx = {
+            let pages = &self.rendered().document_layout.pages;
+            if pages.is_empty() {
+                return false;
+            }
+            pages
+                .iter()
+                .position(|p| p.displayed_page_number as usize == page_num)
+                .or_else(|| {
+                    let i = page_num.saturating_sub(1);
+                    if i < pages.len() {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+        };
         let Some(idx) = target_idx else {
             return false;
         };
@@ -1743,15 +2179,16 @@ impl AppState {
     }
 
     pub fn set_font_face_only(&mut self, family: &str) {
-        self.push_undo();
-        self.delete_active_selection_inner();
-        self.document.insert_font_face(family, None);
+        self.edit_with_undo(|doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_font_face(family, None);
+        });
         self.macro_recorder.record(RecordedAction::FontFace {
             family: family.to_string(),
             size_pt: None,
         });
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
@@ -1760,24 +2197,26 @@ impl AppState {
     pub fn set_font_size_only(&mut self, size_pt: f64) {
         let clamped_pt = size_pt.clamp(4.0, 144.0);
         let size_50pt = (clamped_pt * 50.0).round() as u32;
-        self.push_undo();
-        self.delete_active_selection_inner();
-        self.document.insert_font_size(size_50pt);
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.edit_with_undo(|doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_font_size(size_50pt);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
     }
 
     pub fn insert_justification(&mut self, just: Justification) {
-        self.push_undo();
-        self.delete_active_selection_inner();
-        self.document.insert_justification(just);
+        self.edit_with_undo(|doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_justification(just);
+        });
         self.macro_recorder
             .record(RecordedAction::Justification(just));
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
@@ -1785,12 +2224,13 @@ impl AppState {
 
     pub fn insert_line_spacing(&mut self, spacing: f64) {
         let sp = spacing.clamp(0.5, 8.0);
-        self.push_undo();
-        self.delete_active_selection_inner();
-        self.document.insert_line_spacing(sp);
+        self.edit_with_undo(|doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_line_spacing(sp);
+        });
         self.macro_recorder.record(RecordedAction::LineSpacing(sp));
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
@@ -1805,30 +2245,35 @@ impl AppState {
     ) {
         let clamped_pt = size_pt.clamp(4.0, 144.0);
         let size_50pt = (clamped_pt * 50.0).round() as u32;
-        self.push_undo();
-        let sel = self.normalized_selection();
-        if let Some((lo, hi)) = sel {
-            self.document.set_cursor(lo);
-            self.document.insert_font_face(family, Some(size_50pt));
-            if let Some([r, g, b]) = color_rgb {
-                self.document.insert_text_color(r, g, b);
-            }
-            let shift = self.document.cursor().saturating_sub(lo);
-            for &attr in attrs {
-                self.document.apply_attribute_to_range(attr, lo + shift, hi + shift);
-            }
-            self.selection_anchor = None;
-        } else {
-            self.document.insert_font_face(family, Some(size_50pt));
-            if let Some([r, g, b]) = color_rgb {
-                self.document.insert_text_color(r, g, b);
-            }
-            for &attr in attrs {
-                if !self.document.is_attribute_active(attr) {
-                    self.document.toggle_attribute(attr);
-                    self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
+        let cur_sel = self.normalized_selection();
+        let mut toggled_attrs = Vec::new();
+        self.edit_with_undo(|doc, sel| {
+            if let Some((lo, hi)) = cur_sel {
+                doc.set_cursor(lo);
+                doc.insert_font_face(family, Some(size_50pt));
+                if let Some([r, g, b]) = color_rgb {
+                    doc.insert_text_color(r, g, b);
+                }
+                let shift = doc.cursor().saturating_sub(lo);
+                for &attr in attrs {
+                    doc.apply_attribute_to_range(attr, lo + shift, hi + shift);
+                }
+                *sel = None;
+            } else {
+                doc.insert_font_face(family, Some(size_50pt));
+                if let Some([r, g, b]) = color_rgb {
+                    doc.insert_text_color(r, g, b);
+                }
+                for &attr in attrs {
+                    if !doc.is_attribute_active(attr) {
+                        doc.toggle_attribute(attr);
+                        toggled_attrs.push(attr);
+                    }
                 }
             }
+        });
+        for attr in toggled_attrs {
+            self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
         }
         self.macro_recorder.record(RecordedAction::FontFace {
             family: family.to_string(),
@@ -1838,38 +2283,44 @@ impl AppState {
             self.macro_recorder
                 .record(RecordedAction::TextColor { r, g, b });
         }
-        self.dirty = true;
-        self.preferred_x_wpu = None;
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
     }
 
     pub fn document_summary(&self) -> Option<DocumentSummary> {
-        self.document.document_summary()
+        self.active().document.document_summary()
     }
 
     pub fn set_document_summary(&mut self, summary: &DocumentSummary) {
-        self.push_undo();
-        self.document.set_document_summary(summary);
-        self.dirty = true;
+        self.edit_with_undo(|doc, _| {
+            doc.set_document_summary(summary);
+        });
+        self.active_mut().dirty = true;
         self.set_status_message("Updated Document Summary");
     }
 
     pub fn window_title(&self) -> String {
-        let name = self
-            .file_path
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("Document1");
-        let star = if self.dirty { " *" } else { "" };
-        format!("wordexact — {name}{star}")
+        let s = self.active();
+        let name = s.display_name();
+        let star = if s.dirty { " *" } else { "" };
+        if self.sessions.len() <= 1 {
+            format!("wordexact — {name}{star}")
+        } else {
+            format!(
+                "wordexact — {name}{star} [{}/{}]",
+                self.active_session + 1,
+                self.sessions.len()
+            )
+        }
     }
 
     /// Left status bar well: active font family, size, and bold/italic/underline indicators.
     pub fn status_font_text(&self) -> String {
         let (family, size_50pt, _) = self.active_font_info();
+        let doc = &self.active().document;
         let pt = size_50pt as f32 / 50.0;
         let pt_str = if (pt - pt.round()).abs() < 0.05 {
             format!("{:.0}pt", pt.round())
@@ -1877,16 +2328,16 @@ impl AppState {
             format!("{pt:.1}pt")
         };
         let mut flags = String::new();
-        if self.document.is_attribute_active(Attribute::Bold) {
+        if doc.is_attribute_active(Attribute::Bold) {
             flags.push('B');
         }
-        if self.document.is_attribute_active(Attribute::Italic) {
+        if doc.is_attribute_active(Attribute::Italic) {
             if !flags.is_empty() {
                 flags.push(' ');
             }
             flags.push('I');
         }
-        if self.document.is_attribute_active(Attribute::Underline) {
+        if doc.is_attribute_active(Attribute::Underline) {
             if !flags.is_empty() {
                 flags.push(' ');
             }
@@ -1910,15 +2361,16 @@ impl AppState {
 
     /// Center status bar well: transient message or mode + Reveal Codes state.
     pub fn status_mode_text(&self) -> String {
-        let rec_prefix = if self.macro_recorder.is_recording() && self.preferences.app_bar.show_macro_status {
-            if self.macro_recorder.is_paused() {
-                "REC (Paused)  |  "
+        let rec_prefix =
+            if self.macro_recorder.is_recording() && self.preferences.app_bar.show_macro_status {
+                if self.macro_recorder.is_paused() {
+                    "REC (Paused)  |  "
+                } else {
+                    "REC  |  "
+                }
             } else {
-                "REC  |  "
-            }
-        } else {
-            ""
-        };
+                ""
+            };
         if let Some(msg) = &self.status_message {
             return format!(" {rec_prefix}{msg}");
         }
@@ -1928,7 +2380,7 @@ impl AppState {
             "Off"
         };
         if let Some((lo, hi)) = self.normalized_selection() {
-            let n = self.document.plain_text_range(lo, hi).chars().count();
+            let n = self.active().document.plain_text_range(lo, hi).chars().count();
             format!(" {rec_prefix}Select ({n} chars)  |  Reveal Codes: {reveal}")
         } else {
             let mode = if self.typeover_mode {
@@ -1943,7 +2395,8 @@ impl AppState {
     /// Right status bar well: position readout in the configured status bar unit.
     pub fn status_position_text(&self) -> String {
         let unit = self.preferences.display.status_bar_units;
-        let (pg, ln_wpu, pos_wpu) = match self.rendered.document_layout.cursor {
+        let doc = &self.active().document;
+        let (pg, ln_wpu, pos_wpu) = match self.rendered().document_layout.cursor {
             Some(dc) => (
                 dc.displayed_page_number,
                 Wpu(dc.cursor.y_top_wpu),
@@ -1951,8 +2404,8 @@ impl AppState {
             ),
             None => (
                 1,
-                Wpu(self.document.page().margin_top.0),
-                Wpu(self.document.page().margin_left.0),
+                Wpu(doc.page().margin_top.0),
+                Wpu(doc.page().margin_left.0),
             ),
         };
         format!(
@@ -1963,23 +2416,20 @@ impl AppState {
     }
 
     pub fn word_count_stats(&self) -> DocumentStats {
-        let plain = self.document.plain_text();
+        let doc = &self.active().document;
+        let rv = self.rendered();
+        let plain = doc.plain_text();
         let words = plain.split_whitespace().count();
         let characters = plain.chars().count();
-        let pages = self.rendered.document_layout.page_count();
-        let lines = self.rendered.document_layout.total_body_lines();
-        let tokens = self.document.tokens().len();
-        let formatting_codes = self
-            .document
+        let pages = rv.document_layout.page_count();
+        let lines = rv.document_layout.total_body_lines();
+        let tokens = doc.tokens().len();
+        let formatting_codes = doc
             .tokens()
             .iter()
             .filter(|t| !matches!(t, Token::Char(_)))
             .count();
-        let packet_count = self
-            .document
-            .wpd_prefix()
-            .map(|p| p.packets.len())
-            .unwrap_or(0);
+        let packet_count = doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
         DocumentStats {
             pages,
             words,
@@ -1993,7 +2443,22 @@ impl AppState {
 
     /// Compute the deterministic lowercase hex SHA-256 digest of the RGBA framebuffer bytes.
     pub fn rgba_sha256_hex(&self) -> String {
-        sha256_hex(self.rendered.buffer.as_bytes())
+        sha256_hex(self.rendered().buffer.as_bytes())
+    }
+}
+
+trait DefaultViewExt {
+    fn apply_to_render_view(&self, mode: &mut ViewMode);
+}
+
+impl DefaultViewExt for wp_core::DefaultViewPref {
+    fn apply_to_render_view(&self, mode: &mut ViewMode) {
+        *mode = match self {
+            wp_core::DefaultViewPref::FitPage => ViewMode::FitPage,
+            wp_core::DefaultViewPref::Page | wp_core::DefaultViewPref::Draft => {
+                ViewMode::PageDirect
+            }
+        };
     }
 }
 
@@ -2240,12 +2705,16 @@ mod tests {
         assert!(state.is_cursor_visible());
         assert!(!state.tick_cursor_blink());
 
-        // Past idle grace, focused + no selection blinks cursor off then back on.
+        // Past idle grace, focused + no selection blinks cursor off then back on with 1px dirty rect.
         state.last_activity = Instant::now() - Duration::from_millis(500);
+        let _ = state.take_last_dirty_rect();
         assert!(state.tick_cursor_blink());
         assert!(!state.is_cursor_visible());
+        assert_eq!(state.peek_last_dirty_rect().unwrap().w, 1);
+        let _ = state.take_last_dirty_rect();
         assert!(state.tick_cursor_blink());
         assert!(state.is_cursor_visible());
+        assert_eq!(state.peek_last_dirty_rect().unwrap().w, 1);
 
         // Unfocused hides cursor and pauses blink.
         state.set_focus(false);
@@ -2527,5 +2996,84 @@ mod tests {
         assert_eq!(sz, 700);
         assert_eq!(just, Justification::Center);
         assert!((sp - 1.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn phase7_mdi_sessions_delta_undo_and_doc_id_switch_work() {
+        let mut state = test_state("First tab", false);
+        assert_eq!(state.document_count(), 1);
+        assert!(!state.tab_bar_visible());
+        assert_eq!(state.window_title(), "wordexact — Document1");
+        let tab1_hash = state.rgba_sha256_hex();
+
+        // Compact delta undo across 200 char edits stays bounded and small.
+        for i in 0..200 {
+            let ch = (b'a' + (i % 26) as u8) as char;
+            state.insert_text(&ch.to_string());
+        }
+        assert!(state.undo_log_bytes() < 64 * 1024, "undo_log_bytes={}", state.undo_log_bytes());
+        assert!(state.window_title().starts_with("wordexact — Document1 *"));
+        for _ in 0..200 {
+            assert!(state.undo());
+        }
+        assert_eq!(state.document().plain_text(), "First tab");
+        assert_eq!(state.rgba_sha256_hex(), tab1_hash);
+
+        // Open a second tab — both tabs share one RenderedView and doc_id guard prevents stale blits.
+        let tab2 = state.new_document_tab();
+        assert_eq!(tab2, 1);
+        assert_eq!(state.document_count(), 2);
+        assert!(state.tab_bar_visible());
+        assert_eq!(state.window_title(), "wordexact — Document2 [2/2]");
+        state.insert_text("Second tab text");
+        let tab2_hash = state.rgba_sha256_hex();
+        assert_ne!(tab1_hash, tab2_hash);
+
+        // Switching back to tab 1 restores exact pixels.
+        assert!(state.switch_document(0));
+        assert_eq!(state.rgba_sha256_hex(), tab1_hash);
+        assert_eq!(state.window_title(), "wordexact — Document1 * [1/2]");
+
+        // Two freshly opened `.wpd` files (both rev=1, identical Letter page_rects) must repaint.
+        let mut d_a = Document::new();
+        d_a.insert_str("Alpha");
+        let mut d_b = Document::new();
+        d_b.insert_str("Beta");
+        let tmp = std::env::temp_dir().join("wp_gui_phase7_mdi_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let pa = tmp.join("a.wpd");
+        let pb = tmp.join("b.wpd");
+        fs::write(&pa, d_a.to_wpd_bytes()).unwrap();
+        fs::write(&pb, d_b.to_wpd_bytes()).unwrap();
+        let ia = state.open_wpd_in_new_tab(&pa).unwrap();
+        let ha = state.rgba_sha256_hex();
+        let ib = state.open_wpd_in_new_tab(&pb).unwrap();
+        let hb = state.rgba_sha256_hex();
+        assert_ne!(ha, hb);
+        assert!(state.switch_document(ia));
+        assert_eq!(state.rgba_sha256_hex(), ha);
+        assert!(state.next_document());
+        assert_eq!(state.active_document_index(), ib);
+        assert!(state.prev_document());
+        assert_eq!(state.active_document_index(), ia);
+        assert_eq!(state.dirty_document_indices(), vec![0, 1]);
+
+        // Cascade mode toggle.
+        state.set_mdi_mode(MdiMode::Cascaded);
+        assert_eq!(state.mdi_mode(), MdiMode::Cascaded);
+        state.set_mdi_mode(MdiMode::Maximized);
+
+        // Close tabs down to 1 -> tab bar hides again; closing last resets to fresh Document1.
+        assert!(state.close_document_at(ib));
+        assert!(state.close_document_at(ia));
+        assert!(state.close_document_at(1));
+        assert_eq!(state.document_count(), 1);
+        assert!(!state.tab_bar_visible());
+        assert!(state.close_active_document());
+        assert_eq!(state.document_count(), 1);
+        assert_eq!(state.window_title(), "wordexact — Document1");
+        assert!(state.is_single_empty_untitled());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

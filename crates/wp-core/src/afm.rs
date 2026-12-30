@@ -26,6 +26,47 @@ pub enum AfmError {
     InvalidNumber { field: &'static str, value: String },
 }
 
+/// Lightweight AFM header metadata parsed without reading character metrics or kerning pairs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AfmHeader {
+    pub font_name: String,
+    pub full_name: String,
+    pub family_name: String,
+    pub weight: String,
+    pub italic_angle: f32,
+}
+
+impl AfmHeader {
+    /// Infer bold weight identically to `AfmMetrics::is_bold`.
+    pub fn is_bold(&self) -> bool {
+        infer_is_bold(&self.weight, &self.font_name, &self.full_name)
+    }
+
+    /// Infer italic/oblique slant identically to `AfmMetrics::is_italic`.
+    pub fn is_italic(&self) -> bool {
+        infer_is_italic(self.italic_angle, &self.font_name, &self.full_name)
+    }
+}
+
+fn infer_is_bold(weight: &str, font_name: &str, full_name: &str) -> bool {
+    let w = weight.to_ascii_lowercase();
+    if w.contains("bold") || w.contains("black") || w.contains("heavy") || w.contains("demi") {
+        return true;
+    }
+    let n = font_name.to_ascii_lowercase();
+    let f = full_name.to_ascii_lowercase();
+    n.contains("bold") || f.contains("bold")
+}
+
+fn infer_is_italic(italic_angle: f32, font_name: &str, full_name: &str) -> bool {
+    if italic_angle.abs() > 0.1 {
+        return true;
+    }
+    let n = font_name.to_ascii_lowercase();
+    let f = full_name.to_ascii_lowercase();
+    n.contains("italic") || n.contains("oblique") || f.contains("italic") || f.contains("oblique")
+}
+
 /// Parsed subset of Adobe Font Metrics (AFM v2/v3/v4.1) needed for WP 8.1 layout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AfmMetrics {
@@ -47,9 +88,90 @@ pub struct AfmMetrics {
     pub widths_by_char: BTreeMap<char, i32>,
     pub widths_by_name: BTreeMap<String, i32>,
     pub kerning_pairs: BTreeMap<(char, char), i32>,
+    /// Fast `O(1)` lookup cache for ASCII codepoints (`i32::MIN` = unmapped).
+    ascii_widths: [i32; 128],
 }
 
 impl AfmMetrics {
+    /// Parse only the AFM header from a buffered reader, stopping at `StartCharMetrics`
+    /// or `EndFontMetrics` without allocating character/kerning maps.
+    ///
+    /// Performs the same header validation as `AfmMetrics::parse`.
+    pub fn parse_header_from_reader<R: std::io::BufRead>(mut reader: R) -> Result<AfmHeader, AfmError> {
+        let mut saw_header = false;
+        let mut font_name = None;
+        let mut full_name = None;
+        let mut family_name = None;
+        let mut weight = String::from("Normal");
+        let mut italic_angle = 0.0f32;
+        let mut line_buf = Vec::with_capacity(128);
+
+        loop {
+            line_buf.clear();
+            let read_n = reader.read_until(b'\n', &mut line_buf).unwrap_or(0);
+            if read_n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&line_buf);
+            let line = text.trim();
+            if line.is_empty() || line.starts_with("Comment") {
+                continue;
+            }
+            if line.starts_with("StartFontMetrics") {
+                saw_header = true;
+                continue;
+            }
+            if line.starts_with("StartCharMetrics") || line.starts_with("EndFontMetrics") {
+                break;
+            }
+            if let Some((key, rest)) = line.split_once(char::is_whitespace) {
+                let val = rest.trim();
+                match key {
+                    "FontName" => font_name = Some(val.to_string()),
+                    "FullName" => full_name = Some(val.to_string()),
+                    "FamilyName" => family_name = Some(val.to_string()),
+                    "Weight" => weight = val.to_string(),
+                    "ItalicAngle" => {
+                        italic_angle = val.parse::<f32>().unwrap_or(0.0);
+                    }
+                    "Ascender" => {
+                        let _ = parse_afm_int(val, "Ascender")?;
+                    }
+                    "Descender" => {
+                        let _ = parse_afm_int(val, "Descender")?;
+                    }
+                    "CapHeight" => {
+                        let _ = parse_afm_int(val, "CapHeight")?;
+                    }
+                    "XHeight" => {
+                        let _ = parse_afm_int(val, "XHeight")?;
+                    }
+                    "UnderlinePosition" => {
+                        let _ = parse_afm_int(val, "UnderlinePosition")?;
+                    }
+                    "UnderlineThickness" => {
+                        let _ = parse_afm_int(val, "UnderlineThickness")?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !saw_header {
+            return Err(AfmError::MissingHeader);
+        }
+        let font_name = font_name.ok_or(AfmError::MissingFontName)?;
+        let full_name = full_name.unwrap_or_else(|| font_name.clone());
+        let family_name = family_name.unwrap_or_else(|| font_name.clone());
+        Ok(AfmHeader {
+            font_name,
+            full_name,
+            family_name,
+            weight,
+            italic_angle,
+        })
+    }
+
     /// Parse an Adobe Font Metrics document from UTF-8/ASCII text.
     pub fn parse(input: &str) -> Result<Self, AfmError> {
         let mut saw_header = false;
@@ -162,6 +284,18 @@ impl AfmMetrics {
             .copied()
             .unwrap_or(500);
 
+        let mut ascii_widths = [i32::MIN; 128];
+        for b in 0..128u8 {
+            let ch = b as char;
+            if let Some(&w) = widths_by_char.get(&ch) {
+                ascii_widths[b as usize] = w;
+            } else if let Some(name) = unicode_to_adobe_glyph_name(ch) {
+                if let Some(&w) = widths_by_name.get(name) {
+                    ascii_widths[b as usize] = w;
+                }
+            }
+        }
+
         Ok(Self {
             font_name,
             full_name,
@@ -181,6 +315,7 @@ impl AfmMetrics {
             widths_by_char,
             widths_by_name,
             kerning_pairs,
+            ascii_widths,
         })
     }
 
@@ -189,29 +324,27 @@ impl AfmMetrics {
     /// Note: Corel's `GALIRDB.AFM` (`ITC-GalliardBold`) reports `Weight Normal`,
     /// so checking `FontName`/`FullName` is required.
     pub fn is_bold(&self) -> bool {
-        let w = self.weight.to_ascii_lowercase();
-        if w.contains("bold") || w.contains("black") || w.contains("heavy") || w.contains("demi") {
-            return true;
-        }
-        let n = self.font_name.to_ascii_lowercase();
-        let f = self.full_name.to_ascii_lowercase();
-        n.contains("bold") || f.contains("bold")
+        infer_is_bold(&self.weight, &self.font_name, &self.full_name)
     }
 
     /// Infer italic/oblique slant from `ItalicAngle`, `FontName`, or `FullName`.
     ///
     /// Note: Corel's `wproi___.afm` (`Roman-WP-Italic`) reports `ItalicAngle 0`.
     pub fn is_italic(&self) -> bool {
-        if self.italic_angle.abs() > 0.1 {
-            return true;
-        }
-        let n = self.font_name.to_ascii_lowercase();
-        let f = self.full_name.to_ascii_lowercase();
-        n.contains("italic") || n.contains("oblique") || f.contains("italic") || f.contains("oblique")
+        infer_is_italic(self.italic_angle, &self.font_name, &self.full_name)
     }
 
     /// Character advance width in AFM em units (1000 units per em).
+    #[inline]
     pub fn char_width_em(&self, ch: char) -> i32 {
+        if (ch as u32) < 128 {
+            let cached = self.ascii_widths[ch as usize];
+            return if cached != i32::MIN {
+                cached
+            } else {
+                self.default_width
+            };
+        }
         if let Some(&w) = self.widths_by_char.get(&ch) {
             return w;
         }
@@ -225,6 +358,9 @@ impl AfmMetrics {
 
     /// Kerning adjustment between two characters in AFM em units.
     pub fn kern_em(&self, left: char, right: char) -> i32 {
+        if self.kerning_pairs.is_empty() {
+            return 0;
+        }
         self.kerning_pairs.get(&(left, right)).copied().unwrap_or(0)
     }
 

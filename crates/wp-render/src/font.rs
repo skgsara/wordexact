@@ -1,4 +1,5 @@
-//! FreeType Type 1 (`.pfb`/`.afm`) font metric loader with deterministic flags.
+//! FreeType Type 1 (`.pfb`/`.afm`) font metric loader with lazy AFM indexing,
+//! bounded face caching, and a packed 1-bit monochrome glyph LRU cache.
 
 use crate::RenderError;
 use freetype::bitmap::PixelMode;
@@ -6,11 +7,15 @@ use freetype::face::LoadFlag;
 use freetype::{Face, Library, RenderMode};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use wp_core::afm::{unicode_to_adobe_glyph_name, AfmMetrics};
+use std::rc::Rc;
+use wp_core::afm::{unicode_to_adobe_glyph_name, AfmHeader, AfmMetrics};
 use wp_core::export::{EmbeddedType1Font, FontEmbedProvider};
-use wp_core::layout::{line_metrics_from_afm, FallbackMetrics, FontLineMetrics, FontMetricsProvider, FontStyle};
+use wp_core::layout::{
+    line_metrics_from_afm, FallbackMetrics, FontLineMetrics, FontMetricsProvider, FontStyle,
+};
 
 /// Deterministic monochrome load flags matching live WP 8.1 X11 1-bit rendering.
 pub const MONO_LOAD_FLAGS: LoadFlag = LoadFlag::from_bits_truncate(
@@ -18,13 +23,24 @@ pub const MONO_LOAD_FLAGS: LoadFlag = LoadFlag::from_bits_truncate(
 );
 
 /// Deterministic grayscale load flags (identical hinting rules across OSes).
-pub const GRAY_LOAD_FLAGS: LoadFlag = LoadFlag::from_bits_truncate(
-    LoadFlag::NO_AUTOHINT.bits() | LoadFlag::TARGET_NORMAL.bits(),
-);
+pub const GRAY_LOAD_FLAGS: LoadFlag =
+    LoadFlag::from_bits_truncate(LoadFlag::NO_AUTOHINT.bits() | LoadFlag::TARGET_NORMAL.bits());
 
 /// Locked default FreeType glyph load flags kept identical across macOS, Windows, and Linux.
 pub const DETERMINISTIC_LOAD_FLAGS: LoadFlag =
     LoadFlag::from_bits_truncate(MONO_LOAD_FLAGS.bits() | LoadFlag::RENDER.bits());
+
+/// Maximum number of live FreeType `Face` handles retained concurrently.
+const MAX_CACHED_FACES: usize = 8;
+
+/// Maximum number of entries cached in `resolve_cache`.
+const MAX_RESOLVE_CACHE: usize = 256;
+
+/// Default maximum number of entries in the glyph LRU cache.
+pub const DEFAULT_GLYPH_CACHE_MAX_ENTRIES: usize = 4096;
+
+/// Default maximum approximate bitmap bytes in the glyph LRU cache (`512 KiB`).
+pub const DEFAULT_GLYPH_CACHE_MAX_BYTES: usize = 512 * 1024;
 
 /// Rasterization mode for glyphs in `wp-render`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -36,7 +52,7 @@ pub enum RasterMode {
     Grayscale,
 }
 
-/// Owned, cached glyph bitmap ready for alpha-blending into `PixelBuffer`.
+/// Owned, expanded glyph bitmap ready for alpha-blending into `PixelBuffer`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RasterizedGlyph {
     pub width: u32,
@@ -45,6 +61,76 @@ pub struct RasterizedGlyph {
     pub bitmap_top: i32,
     /// Row-major coverage bytes (`width * height`), each `0..=255`.
     pub coverage: Vec<u8>,
+}
+
+/// Compact glyph bitmap storage avoiding `8x` expansion for monochrome glyphs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GlyphPixels {
+    /// MSB-first packed 1-bit rows (`row_stride = ceil(width / 8)`).
+    Mono1Bit { row_stride: u16, bits: Box<[u8]> },
+    /// 8-bit row-major grayscale coverage (`width * height`).
+    Gray8(Box<[u8]>),
+}
+
+/// Cached glyph bitmap stored inside the bounded LRU cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedGlyph {
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) bitmap_left: i16,
+    pub(crate) bitmap_top: i16,
+    pub(crate) pixels: GlyphPixels,
+}
+
+impl CachedGlyph {
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match &self.pixels {
+                GlyphPixels::Mono1Bit { bits, .. } => bits.len(),
+                GlyphPixels::Gray8(bytes) => bytes.len(),
+            }
+    }
+
+    fn to_rasterized(&self) -> RasterizedGlyph {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let coverage = match &self.pixels {
+            GlyphPixels::Mono1Bit { row_stride, bits } => {
+                let rs = *row_stride as usize;
+                let mut out = vec![0u8; w * h];
+                for row in 0..h {
+                    let src = row * rs;
+                    for col in 0..w {
+                        let b = bits[src + (col >> 3)];
+                        if (b >> (7 - (col & 7))) & 1 != 0 {
+                            out[row * w + col] = 255;
+                        }
+                    }
+                }
+                out
+            }
+            GlyphPixels::Gray8(bytes) => bytes.to_vec(),
+        };
+        RasterizedGlyph {
+            width: self.width as u32,
+            height: self.height as u32,
+            bitmap_left: self.bitmap_left as i32,
+            bitmap_top: self.bitmap_top as i32,
+            coverage,
+        }
+    }
+}
+
+/// Runtime telemetry snapshot for `FontCatalog`'s bounded glyph LRU cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GlyphCacheStats {
+    pub entries: usize,
+    pub bytes: usize,
+    pub max_entries: usize,
+    pub max_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
 }
 
 /// Wrapper around a FreeType library handle for loading Corel Type 1 fonts.
@@ -91,33 +177,237 @@ impl FontEngine {
     }
 }
 
-#[derive(Debug, Clone)]
-struct FontEntry {
+struct FontSlot {
+    #[allow(dead_code)]
+    header: AfmHeader,
     pfb_path: PathBuf,
     afm_path: PathBuf,
-    afm: AfmMetrics,
+    /// Lazily loaded full AFM metrics (`None` = unparsed, `Some(None)` = parse failed).
+    afm: RefCell<Option<Option<Rc<AfmMetrics>>>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+impl FontSlot {
+    fn metrics(&self) -> Option<Rc<AfmMetrics>> {
+        let mut cell = self.afm.borrow_mut();
+        if let Some(ref cached) = *cell {
+            return cached.clone();
+        }
+        let parsed = fs::read(&self.afm_path).ok().and_then(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            AfmMetrics::parse(&text).ok().map(Rc::new)
+        });
+        *cell = Some(parsed.clone());
+        parsed
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.afm.borrow().is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphCacheKey {
-    pfb_path: PathBuf,
+    slot_id: u32,
     size_50pt: u32,
-    dpi: u32,
+    dpi: u16,
     mode: RasterMode,
     ch: char,
 }
 
-/// Discovers, indexes, measures, and deterministically rasterizes Type 1 (`.pfb`/`.afm`) fonts.
+const LRU_NONE: usize = usize::MAX;
+
+struct LruNode {
+    key: GlyphCacheKey,
+    value: Option<CachedGlyph>,
+    bytes: usize,
+    prev: usize,
+    next: usize,
+}
+
+/// Pure-Rust `O(1)` intrusive doubly-linked arena LRU bounded by both entry count and bytes.
+struct BoundedGlyphLru {
+    nodes: Vec<LruNode>,
+    free: Vec<usize>,
+    index: HashMap<GlyphCacheKey, usize>,
+    head: usize,
+    tail: usize,
+    current_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl BoundedGlyphLru {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            index: HashMap::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            current_bytes: 0,
+            max_entries,
+            max_bytes,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn unlink(&mut self, id: usize) {
+        let prev = self.nodes[id].prev;
+        let next = self.nodes[id].next;
+        if prev != LRU_NONE {
+            self.nodes[prev].next = next;
+        } else if self.head == id {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.nodes[next].prev = prev;
+        } else if self.tail == id {
+            self.tail = prev;
+        }
+        self.nodes[id].prev = LRU_NONE;
+        self.nodes[id].next = LRU_NONE;
+    }
+
+    fn push_front(&mut self, id: usize) {
+        self.nodes[id].prev = LRU_NONE;
+        self.nodes[id].next = self.head;
+        if self.head != LRU_NONE {
+            self.nodes[self.head].prev = id;
+        } else {
+            self.tail = id;
+        }
+        self.head = id;
+    }
+
+    fn touch(&mut self, id: usize) {
+        if self.head != id {
+            self.unlink(id);
+            self.push_front(id);
+        }
+    }
+
+    fn pop_tail(&mut self) -> bool {
+        let id = self.tail;
+        if id == LRU_NONE {
+            return false;
+        }
+        self.unlink(id);
+        let key = self.nodes[id].key;
+        self.index.remove(&key);
+        self.current_bytes = self.current_bytes.saturating_sub(self.nodes[id].bytes);
+        self.nodes[id].value = None;
+        self.nodes[id].bytes = 0;
+        self.free.push(id);
+        self.evictions = self.evictions.saturating_add(1);
+        true
+    }
+
+    fn evict_to_limits(&mut self, incoming_bytes: usize, incoming_new_entry: bool) {
+        let needed_entries = usize::from(incoming_new_entry);
+        while !self.index.is_empty()
+            && (self.index.len() + needed_entries > self.max_entries
+                || self.current_bytes.saturating_add(incoming_bytes) > self.max_bytes)
+        {
+            if !self.pop_tail() {
+                break;
+            }
+        }
+    }
+
+    fn get_hit(&mut self, key: &GlyphCacheKey) -> Option<Option<&CachedGlyph>> {
+        let Some(&id) = self.index.get(key) else {
+            self.misses = self.misses.saturating_add(1);
+            return None;
+        };
+        self.hits = self.hits.saturating_add(1);
+        self.touch(id);
+        Some(self.nodes[id].value.as_ref())
+    }
+
+    fn insert(&mut self, key: GlyphCacheKey, value: Option<CachedGlyph>) {
+        let bytes = value.as_ref().map_or(0, CachedGlyph::approx_bytes);
+        if self.max_entries == 0 || bytes > self.max_bytes {
+            return;
+        }
+        if let Some(&id) = self.index.get(&key) {
+            let old_bytes = self.nodes[id].bytes;
+            self.current_bytes = self.current_bytes.saturating_sub(old_bytes);
+            self.nodes[id].value = value;
+            self.nodes[id].bytes = bytes;
+            self.current_bytes = self.current_bytes.saturating_add(bytes);
+            self.touch(id);
+            self.evict_to_limits(0, false);
+            return;
+        }
+
+        self.evict_to_limits(bytes, true);
+        let id = if let Some(recycled) = self.free.pop() {
+            self.nodes[recycled] = LruNode {
+                key,
+                value,
+                bytes,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+            };
+            recycled
+        } else {
+            let new_id = self.nodes.len();
+            self.nodes.push(LruNode {
+                key,
+                value,
+                bytes,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+            });
+            new_id
+        };
+        self.index.insert(key, id);
+        self.current_bytes = self.current_bytes.saturating_add(bytes);
+        self.push_front(id);
+    }
+
+    fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        self.max_entries = max_entries;
+        self.max_bytes = max_bytes;
+        self.evict_to_limits(0, false);
+    }
+
+    fn stats(&self) -> GlyphCacheStats {
+        GlyphCacheStats {
+            entries: self.index.len(),
+            bytes: self.current_bytes,
+            max_entries: self.max_entries,
+            max_bytes: self.max_bytes,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        }
+    }
+}
+
+/// Discovers, lazily measures, and deterministically rasterizes Type 1 (`.pfb`/`.afm`) fonts.
 pub struct FontCatalog {
     engine: Option<FontEngine>,
-    /// Keyed by `(lowercased_family, bold, italic)`.
-    entries: BTreeMap<(String, bool, bool), FontEntry>,
-    /// Keyed by lowercased `FontName`.
-    by_font_name: BTreeMap<String, FontEntry>,
+    /// Flat indexed font slots with lazily parsed full `AfmMetrics`.
+    slots: Vec<FontSlot>,
+    /// Keyed by `(lowercased_family, bold, italic)` -> `slot_id`.
+    entries: BTreeMap<(String, bool, bool), usize>,
+    /// Keyed by lowercased `FontName` -> `slot_id`.
+    by_font_name: BTreeMap<String, usize>,
     default_family: Option<String>,
-    face_cache: RefCell<HashMap<PathBuf, Face>>,
-    glyph_cache: RefCell<HashMap<GlyphCacheKey, Option<RasterizedGlyph>>>,
-    pfb_bytes_cache: RefCell<HashMap<PathBuf, Option<Vec<u8>>>>,
+    /// Single-entry MRU lookup cache for consecutive identical `FontStyle` queries.
+    last_resolve: RefCell<Option<(String, bool, bool, Option<usize>)>>,
+    /// Bounded `(family, bold, italic) -> Option<slot_id>` cache.
+    resolve_cache: RefCell<HashMap<(String, bool, bool), Option<usize>>>,
+    /// Bounded LRU of live FreeType `Face` handles (`MAX_CACHED_FACES`).
+    face_cache: RefCell<Vec<(usize, Face)>>,
+    /// Bounded `O(1)` packed glyph bitmap LRU cache.
+    glyph_cache: RefCell<BoundedGlyphLru>,
 }
 
 impl Default for FontCatalog {
@@ -131,16 +421,24 @@ impl FontCatalog {
     pub fn empty() -> Self {
         Self {
             engine: FontEngine::new().ok(),
+            slots: Vec::new(),
             entries: BTreeMap::new(),
             by_font_name: BTreeMap::new(),
             default_family: None,
-            face_cache: RefCell::new(HashMap::new()),
-            glyph_cache: RefCell::new(HashMap::new()),
-            pfb_bytes_cache: RefCell::new(HashMap::new()),
+            last_resolve: RefCell::new(None),
+            resolve_cache: RefCell::new(HashMap::new()),
+            face_cache: RefCell::new(Vec::with_capacity(MAX_CACHED_FACES)),
+            glyph_cache: RefCell::new(BoundedGlyphLru::new(
+                DEFAULT_GLYPH_CACHE_MAX_ENTRIES,
+                DEFAULT_GLYPH_CACHE_MAX_BYTES,
+            )),
         }
     }
 
     /// Build a font catalog by scanning the given directories for paired `.pfb`/`.afm` files.
+    ///
+    /// Parses only lightweight AFM headers during startup; full character/kerning metrics are
+    /// loaded lazily on first use of each resolved font face.
     pub fn from_dirs(dirs: &[PathBuf]) -> Self {
         let mut catalog = Self::empty();
         for dir in dirs {
@@ -186,6 +484,28 @@ impl FontCatalog {
         self.entries.len()
     }
 
+    /// Number of font slots whose full `.afm` metrics have been lazily parsed so far.
+    pub fn loaded_afm_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_loaded()).count()
+    }
+
+    /// Number of currently open FreeType `Face` handles in the bounded face LRU.
+    pub fn face_cache_len(&self) -> usize {
+        self.face_cache.borrow().len()
+    }
+
+    /// Return current statistics for the bounded glyph LRU cache.
+    pub fn glyph_cache_stats(&self) -> GlyphCacheStats {
+        self.glyph_cache.borrow().stats()
+    }
+
+    /// Override the glyph LRU cache entry and byte caps (evicting excess entries immediately).
+    pub fn set_glyph_cache_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.glyph_cache
+            .borrow_mut()
+            .set_limits(max_entries, max_bytes);
+    }
+
     /// List all indexed family names (lowercased, deduplicated).
     pub fn families(&self) -> Vec<String> {
         let mut fams: Vec<String> = self.entries.keys().map(|(f, _, _)| f.clone()).collect();
@@ -195,7 +515,8 @@ impl FontCatalog {
 
     /// Return the resolved AFM `FontName` for a `FontStyle`, if a Type 1 face matches.
     pub fn resolved_font_name(&self, style: &FontStyle) -> Option<String> {
-        self.resolve_entry(style).map(|e| e.afm.font_name.clone())
+        let slot_id = self.resolve_slot(style)?;
+        Some(self.slots[slot_id].header.font_name.clone())
     }
 
     /// Recommended Reveal Codes UI font style (small crisp sans or monospace face).
@@ -276,32 +597,44 @@ impl FontCatalog {
             let Some(pfb_path) = pfbs.get(&stem) else {
                 continue;
             };
-            let Ok(bytes) = fs::read(&afm_path) else {
+            let Ok(file) = File::open(&afm_path) else {
                 continue;
             };
-            let text = String::from_utf8_lossy(&bytes);
-            let Ok(afm) = AfmMetrics::parse(&text) else {
+            let reader = BufReader::with_capacity(1024, file);
+            let Ok(header) = AfmMetrics::parse_header_from_reader(reader) else {
                 continue;
             };
-            let bold = afm.is_bold();
-            let italic = afm.is_italic();
-            let entry = FontEntry {
+            let bold = header.is_bold();
+            let italic = header.is_italic();
+            let fn_key = header.font_name.to_ascii_lowercase();
+            let fam_key = header.family_name.to_ascii_lowercase();
+            if self.by_font_name.contains_key(&fn_key)
+                && self.entries.contains_key(&(fam_key.clone(), bold, italic))
+            {
+                continue;
+            }
+            let slot_id = self.slots.len();
+            self.slots.push(FontSlot {
+                header,
                 pfb_path: pfb_path.clone(),
                 afm_path,
-                afm,
-            };
-            let fam_key = entry.afm.family_name.to_ascii_lowercase();
-            self.by_font_name
-                .entry(entry.afm.font_name.to_ascii_lowercase())
-                .or_insert_with(|| entry.clone());
+                afm: RefCell::new(None),
+            });
+            self.by_font_name.entry(fn_key).or_insert(slot_id);
             self.entries
                 .entry((fam_key, bold, italic))
-                .or_insert(entry);
+                .or_insert(slot_id);
         }
     }
 
     fn choose_default_family(&mut self) {
-        for pref in ["roman-wp", "itc galliard", "bitstream charter", "courier-wp", "courier"] {
+        for pref in [
+            "roman-wp",
+            "itc galliard",
+            "bitstream charter",
+            "courier-wp",
+            "courier",
+        ] {
             if self.entries.keys().any(|(f, _, _)| f == pref) {
                 self.default_family = Some(pref.to_string());
                 return;
@@ -310,59 +643,122 @@ impl FontCatalog {
         self.default_family = self.entries.keys().next().map(|(f, _, _)| f.clone());
     }
 
-    fn resolve_entry(&self, style: &FontStyle) -> Option<&FontEntry> {
+    fn resolve_slot(&self, style: &FontStyle) -> Option<usize> {
+        if let Some((ref fam, b, it, res)) = *self.last_resolve.borrow() {
+            if b == style.bold && it == style.italic && fam == &style.family {
+                return res;
+            }
+        }
+        if let Some(&cached) =
+            self.resolve_cache
+                .borrow()
+                .get(&(style.family.clone(), style.bold, style.italic))
+        {
+            *self.last_resolve.borrow_mut() =
+                Some((style.family.clone(), style.bold, style.italic, cached));
+            return cached;
+        }
+
+        let resolved = self.resolve_slot_uncached(style);
+        {
+            let mut rc = self.resolve_cache.borrow_mut();
+            if rc.len() >= MAX_RESOLVE_CACHE {
+                rc.clear();
+            }
+            rc.insert(
+                (style.family.clone(), style.bold, style.italic),
+                resolved,
+            );
+        }
+        *self.last_resolve.borrow_mut() =
+            Some((style.family.clone(), style.bold, style.italic, resolved));
+        resolved
+    }
+
+    fn resolve_slot_uncached(&self, style: &FontStyle) -> Option<usize> {
         let raw = style.family.to_ascii_lowercase();
-        if let Some(entry) = self.by_font_name.get(&raw) {
+        if let Some(&slot_id) = self.by_font_name.get(&raw) {
             if !style.bold && !style.italic {
-                return Some(entry);
+                return Some(slot_id);
             }
         }
 
         for candidate in family_candidates(&raw) {
-            if let Some(entry) = self.lookup_family(candidate, style.bold, style.italic) {
-                return Some(entry);
+            if let Some(slot_id) = self.lookup_family_slot(candidate, style.bold, style.italic) {
+                return Some(slot_id);
             }
         }
 
         if let Some(def) = &self.default_family {
-            if let Some(entry) = self.lookup_family(def, style.bold, style.italic) {
-                return Some(entry);
+            if let Some(slot_id) = self.lookup_family_slot(def, style.bold, style.italic) {
+                return Some(slot_id);
             }
         }
-        self.entries.values().next()
+        self.entries.values().next().copied()
     }
 
-    fn lookup_family(&self, family: &str, bold: bool, italic: bool) -> Option<&FontEntry> {
+    fn lookup_family_slot(&self, family: &str, bold: bool, italic: bool) -> Option<usize> {
         let f = family.to_string();
-        if let Some(e) = self.entries.get(&(f.clone(), bold, italic)) {
-            return Some(e);
+        if let Some(&id) = self.entries.get(&(f.clone(), bold, italic)) {
+            return Some(id);
         }
         // Fallback chain preserving bold/italic intent as closely as possible.
         if bold && italic {
-            if let Some(e) = self.entries.get(&(f.clone(), true, false)) {
-                return Some(e);
+            if let Some(&id) = self.entries.get(&(f.clone(), true, false)) {
+                return Some(id);
             }
-            if let Some(e) = self.entries.get(&(f.clone(), false, true)) {
-                return Some(e);
+            if let Some(&id) = self.entries.get(&(f.clone(), false, true)) {
+                return Some(id);
             }
-        } else if bold {
-            if let Some(e) = self.entries.get(&(f.clone(), false, false)) {
-                return Some(e);
-            }
-        } else if italic {
-            if let Some(e) = self.entries.get(&(f.clone(), false, false)) {
-                return Some(e);
+        } else if bold || italic {
+            if let Some(&id) = self.entries.get(&(f.clone(), false, false)) {
+                return Some(id);
             }
         }
-        self.entries.get(&(f, false, false)).or_else(|| {
+        self.entries.get(&(f, false, false)).copied().or_else(|| {
             self.entries
                 .iter()
                 .find(|((k, _, _), _)| k.contains(family))
-                .map(|(_, v)| v)
+                .map(|(_, &v)| v)
         })
     }
 
-    /// Rasterize a single glyph with deterministic FreeType flags and internal caching.
+    fn metrics_for(&self, style: &FontStyle) -> Option<Rc<AfmMetrics>> {
+        let slot_id = self.resolve_slot(style)?;
+        self.slots[slot_id].metrics()
+    }
+
+    /// Borrow a cached compact glyph bitmap directly without expanding 1-bit glyphs.
+    pub(crate) fn with_cached_glyph<R>(
+        &self,
+        style: &FontStyle,
+        dpi: u32,
+        mode: RasterMode,
+        ch: char,
+        f: impl FnOnce(&CachedGlyph) -> R,
+    ) -> Option<R> {
+        let slot_id = self.resolve_slot(style)?;
+        let key = GlyphCacheKey {
+            slot_id: slot_id as u32,
+            size_50pt: style.size_50pt,
+            dpi: dpi.min(u16::MAX as u32) as u16,
+            mode,
+            ch,
+        };
+        {
+            let mut cache = self.glyph_cache.borrow_mut();
+            if let Some(hit) = cache.get_hit(&key) {
+                return hit.map(f);
+            }
+        }
+
+        let rendered = self.rasterize_uncached_compact(slot_id, style, dpi, mode, ch);
+        let result = rendered.as_ref().map(f);
+        self.glyph_cache.borrow_mut().insert(key, rendered);
+        result
+    }
+
+    /// Rasterize a single glyph with deterministic FreeType flags and bounded LRU caching.
     pub fn rasterize_glyph(
         &self,
         style: &FontStyle,
@@ -370,41 +766,39 @@ impl FontCatalog {
         mode: RasterMode,
         ch: char,
     ) -> Option<RasterizedGlyph> {
-        let entry = self.resolve_entry(style)?;
-        let key = GlyphCacheKey {
-            pfb_path: entry.pfb_path.clone(),
-            size_50pt: style.size_50pt,
-            dpi,
-            mode,
-            ch,
-        };
-        if let Some(cached) = self.glyph_cache.borrow().get(&key) {
-            return cached.clone();
-        }
-
-        let rendered = self.rasterize_uncached(entry, style, dpi, mode, ch);
-        self.glyph_cache.borrow_mut().insert(key, rendered.clone());
-        rendered
+        self.with_cached_glyph(style, dpi, mode, ch, CachedGlyph::to_rasterized)
     }
 
-    fn rasterize_uncached(
+    fn rasterize_uncached_compact(
         &self,
-        entry: &FontEntry,
+        slot_id: usize,
         style: &FontStyle,
         dpi: u32,
         mode: RasterMode,
         ch: char,
-    ) -> Option<RasterizedGlyph> {
+    ) -> Option<CachedGlyph> {
         let engine = self.engine.as_ref()?;
+        let slot_entry = &self.slots[slot_id];
+
         let mut faces = self.face_cache.borrow_mut();
-        if !faces.contains_key(&entry.pfb_path) {
+        let face_pos = faces.iter().position(|(id, _)| *id == slot_id);
+        let idx = if let Some(pos) = face_pos {
+            if pos != 0 {
+                faces[..=pos].rotate_right(1);
+            }
+            0
+        } else {
             let face = engine
-                .load_type1_face(&entry.pfb_path, Some(&entry.afm_path))
-                .or_else(|_| engine.load_type1_face(&entry.pfb_path, None))
+                .load_type1_face(&slot_entry.pfb_path, Some(&slot_entry.afm_path))
+                .or_else(|_| engine.load_type1_face(&slot_entry.pfb_path, None))
                 .ok()?;
-            faces.insert(entry.pfb_path.clone(), face);
-        }
-        let face = faces.get(&entry.pfb_path)?;
+            if faces.len() >= MAX_CACHED_FACES {
+                faces.pop();
+            }
+            faces.insert(0, (slot_id, face));
+            0
+        };
+        let face = &faces[idx].1;
 
         // Convert WP 1/50pt to FreeType 26.6 fixed-point points.
         let size_26_6 = ((style.size_50pt as i64 * 64 + 25) / 50).max(64) as isize;
@@ -431,86 +825,124 @@ impl FontCatalog {
         let bm = slot.bitmap();
         let w = bm.width().max(0) as u32;
         let h = bm.rows().max(0) as u32;
-        let left = slot.bitmap_left();
-        let top = slot.bitmap_top();
+        let left = slot.bitmap_left().clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let top = slot.bitmap_top().clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         let pitch = bm.pitch();
         let pitch_abs = pitch.unsigned_abs() as usize;
         let raw = bm.buffer();
-        let mut coverage = vec![0u8; (w * h) as usize];
 
-        if w > 0 && h > 0 && pitch_abs > 0 {
-            let pixel_mode = bm.pixel_mode().ok()?;
-            for row in 0..h as usize {
-                let src_row = if pitch >= 0 {
-                    row * pitch_abs
-                } else {
-                    (h as usize - 1 - row) * pitch_abs
-                };
-                match pixel_mode {
-                    PixelMode::Mono => {
-                        for col in 0..w as usize {
-                            let byte_idx = src_row + (col >> 3);
-                            if byte_idx < raw.len() {
-                                let bit = (raw[byte_idx] >> (7 - (col & 7))) & 1;
-                                coverage[row * w as usize + col] = if bit != 0 { 255 } else { 0 };
-                            }
-                        }
-                    }
-                    PixelMode::Gray => {
-                        for col in 0..w as usize {
-                            let byte_idx = src_row + col;
-                            if byte_idx < raw.len() {
-                                coverage[row * w as usize + col] = raw[byte_idx];
-                            }
-                        }
-                    }
-                    _ => return None,
-                }
-            }
+        if w == 0 || h == 0 || pitch_abs == 0 {
+            let pixels = match mode {
+                RasterMode::Monochrome => GlyphPixels::Mono1Bit {
+                    row_stride: 0,
+                    bits: Box::new([]),
+                },
+                RasterMode::Grayscale => GlyphPixels::Gray8(Box::new([])),
+            };
+            return Some(CachedGlyph {
+                width: w.min(u16::MAX as u32) as u16,
+                height: h.min(u16::MAX as u32) as u16,
+                bitmap_left: left,
+                bitmap_top: top,
+                pixels,
+            });
         }
 
-        Some(RasterizedGlyph {
-            width: w,
-            height: h,
+        let pixel_mode = bm.pixel_mode().ok()?;
+        let pixels = match pixel_mode {
+            PixelMode::Mono => {
+                let row_stride = (w as usize).div_ceil(8);
+                let mut bits = vec![0u8; row_stride * h as usize];
+                let trailing_bits = w & 7;
+                let tail_mask = if trailing_bits == 0 {
+                    0xFFu8
+                } else {
+                    0xFFu8 << (8 - trailing_bits)
+                };
+                for row in 0..h as usize {
+                    let src_row = if pitch >= 0 {
+                        row * pitch_abs
+                    } else {
+                        (h as usize - 1 - row) * pitch_abs
+                    };
+                    let dst_row = row * row_stride;
+                    if src_row < raw.len() {
+                        let copy_n = row_stride
+                            .min(pitch_abs)
+                            .min(raw.len() - src_row);
+                        bits[dst_row..dst_row + copy_n]
+                            .copy_from_slice(&raw[src_row..src_row + copy_n]);
+                        bits[dst_row + row_stride - 1] &= tail_mask;
+                    }
+                }
+                GlyphPixels::Mono1Bit {
+                    row_stride: row_stride.min(u16::MAX as usize) as u16,
+                    bits: bits.into_boxed_slice(),
+                }
+            }
+            PixelMode::Gray => {
+                let wu = w as usize;
+                let mut gray = vec![0u8; wu * h as usize];
+                for row in 0..h as usize {
+                    let src_row = if pitch >= 0 {
+                        row * pitch_abs
+                    } else {
+                        (h as usize - 1 - row) * pitch_abs
+                    };
+                    let dst_row = row * wu;
+                    if src_row < raw.len() {
+                        let copy_n = wu.min(pitch_abs).min(raw.len() - src_row);
+                        gray[dst_row..dst_row + copy_n]
+                            .copy_from_slice(&raw[src_row..src_row + copy_n]);
+                    }
+                }
+                GlyphPixels::Gray8(gray.into_boxed_slice())
+            }
+            _ => return None,
+        };
+
+        Some(CachedGlyph {
+            width: w.min(u16::MAX as u32) as u16,
+            height: h.min(u16::MAX as u32) as u16,
             bitmap_left: left,
             bitmap_top: top,
-            coverage,
+            pixels,
         })
     }
 }
 
 impl FontMetricsProvider for FontCatalog {
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
-        match self.resolve_entry(style) {
-            Some(entry) => entry.afm.char_width_em(ch),
+        match self.metrics_for(style) {
+            Some(afm) => afm.char_width_em(ch),
             None => FallbackMetrics.char_width_em(style, ch),
         }
     }
 
     fn kern_em(&self, style: &FontStyle, left: char, right: char) -> i32 {
-        match self.resolve_entry(style) {
-            Some(entry) => entry.afm.kern_em(left, right),
+        match self.metrics_for(style) {
+            Some(afm) => afm.kern_em(left, right),
             None => 0,
         }
     }
 
     fn char_advance_wpu(&self, style: &FontStyle, ch: char) -> i32 {
-        match self.resolve_entry(style) {
-            Some(entry) => entry.afm.char_advance_wpu(ch, style.size_50pt),
+        match self.metrics_for(style) {
+            Some(afm) => afm.char_advance_wpu(ch, style.size_50pt),
             None => FallbackMetrics.char_advance_wpu(style, ch),
         }
     }
 
     fn kern_wpu(&self, style: &FontStyle, left: char, right: char) -> i32 {
-        match self.resolve_entry(style) {
-            Some(entry) => entry.afm.kern_wpu(left, right, style.size_50pt),
+        match self.metrics_for(style) {
+            Some(afm) => afm.kern_wpu(left, right, style.size_50pt),
             None => 0,
         }
     }
 
     fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics {
-        match self.resolve_entry(style) {
-            Some(entry) => line_metrics_from_afm(&entry.afm, style.size_50pt),
+        match self.metrics_for(style) {
+            Some(afm) => line_metrics_from_afm(&afm, style.size_50pt),
             None => FallbackMetrics.line_metrics_wpu(style),
         }
     }
@@ -518,19 +950,15 @@ impl FontMetricsProvider for FontCatalog {
 
 impl FontEmbedProvider for FontCatalog {
     fn resolve_type1_font(&self, style: &FontStyle) -> Option<EmbeddedType1Font> {
-        let entry = self.resolve_entry(style)?;
-        let mut cache = self.pfb_bytes_cache.borrow_mut();
-        let bytes = if let Some(cached) = cache.get(&entry.pfb_path) {
-            cached.clone()?
-        } else {
-            let loaded = fs::read(&entry.pfb_path).ok();
-            cache.insert(entry.pfb_path.clone(), loaded.clone());
-            loaded?
-        };
+        let slot_id = self.resolve_slot(style)?;
+        let slot = &self.slots[slot_id];
+        let afm = slot.metrics()?;
+        // Read `.pfb` directly on demand so interactive editing retains zero raw outline blobs.
+        let pfb_bytes = fs::read(&slot.pfb_path).ok()?;
         Some(EmbeddedType1Font {
-            font_name: entry.afm.font_name.clone(),
-            afm: entry.afm.clone(),
-            pfb_bytes: bytes,
+            font_name: afm.font_name.clone(),
+            afm: (*afm).clone(),
+            pfb_bytes,
         })
     }
 }

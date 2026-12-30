@@ -22,3 +22,9 @@ png = "0.18"
 clap = { version = "4.5", features = ["derive"] }
 freetype-rs = "0.39"
 fltk = "1.5"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+

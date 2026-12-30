@@ -685,7 +685,7 @@ impl JsonSession {
                 self.delete_active_selection();
                 let min = self.doc.min_cursor();
                 let mut has_text_before = false;
-                for tok in self.doc.tokens()[min..self.doc.cursor()].iter().rev() {
+                for tok in self.doc.tokens().iter_range(min..self.doc.cursor()).rev() {
                     if tok.is_line_break() {
                         break;
                     }

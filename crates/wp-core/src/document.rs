@@ -5,14 +5,54 @@ use crate::codes::{
     PageNumberMethod, PageNumberPosition, RawVariableFunction, StyleMarkerKind, TableCellSpan,
     Token,
 };
+use crate::gap_buffer::GapBuffer;
+use crate::undo::{PrefixDelta, TokenPatch, UndoEntry};
 use crate::units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU,
 };
 use crate::wpd::{
-    decode_document_area, encode_document_area, parse_wpd, StyleDefinition, StyleKind, WpdError,
-    WpdPrefix,
+    decode_document_area, encode_document_area_iter, parse_wpd, StyleDefinition, StyleKind,
+    WpdError, WpdPrefix,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const EDIT_RING_CAP: usize = 64;
+const FULL_DOC_DIRTY_SENTINEL: isize = isize::MIN;
+
+static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_doc_id() -> u64 {
+    NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn default_revision() -> u64 {
+    1
+}
+
+fn default_edit_ring() -> [(u64, usize, usize, isize); EDIT_RING_CAP] {
+    [(0, 0, 0, 0); EDIT_RING_CAP]
+}
+
+/// Summary of mutations applied to a `Document` since a cached layout revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRange {
+    /// Lowest token index (in the cached revision's coordinate space) affected by edits.
+    pub min_dirty_tok: usize,
+    /// When `Some((max_dirty_old_end, net_delta))`, all edits were local token edits
+    /// (no page/prefix mutations), so suffix tokens strictly past `max_dirty_old_end`
+    /// in the old revision shift by `net_delta` to match the new revision.
+    pub exact_span: Option<(usize, isize)>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveUndoCapture {
+    token_patches: Vec<TokenPatch>,
+    cursor_before: usize,
+    page_before: PageGeometry,
+    prefix_orig_len: Option<usize>,
+    prefix_delta: PrefixDelta,
+}
 
 /// Page dimensions and margins in WPU (1200 units/inch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,15 +78,55 @@ impl Default for PageGeometry {
     }
 }
 
-/// Linear token-stream WordPerfect document with a single insertion cursor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Linear token-stream WordPerfect document backed by a gap buffer with a single insertion cursor.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Document {
-    tokens: Vec<Token>,
+    tokens: GapBuffer<Token>,
     cursor: usize,
     page: PageGeometry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wpd_prefix: Option<WpdPrefix>,
+    #[serde(skip, default = "next_doc_id")]
+    doc_id: u64,
+    #[serde(skip, default = "default_revision")]
+    revision: u64,
+    #[serde(skip, default = "default_edit_ring")]
+    edit_ring: [(u64, usize, usize, isize); EDIT_RING_CAP],
+    #[serde(skip, default)]
+    edit_ring_head: usize,
+    #[serde(skip, default)]
+    edit_ring_len: usize,
+    #[serde(skip, default)]
+    undo_capture: Option<ActiveUndoCapture>,
 }
+
+impl Clone for Document {
+    fn clone(&self) -> Self {
+        Self {
+            tokens: self.tokens.clone(),
+            cursor: self.cursor,
+            page: self.page,
+            wpd_prefix: self.wpd_prefix.clone(),
+            doc_id: next_doc_id(),
+            revision: self.revision,
+            edit_ring: self.edit_ring,
+            edit_ring_head: self.edit_ring_head,
+            edit_ring_len: self.edit_ring_len,
+            undo_capture: None,
+        }
+    }
+}
+
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        self.tokens == other.tokens
+            && self.cursor == other.cursor
+            && self.page == other.page
+            && self.wpd_prefix == other.wpd_prefix
+    }
+}
+
+impl Eq for Document {}
 
 impl Default for Document {
     fn default() -> Self {
@@ -58,11 +138,23 @@ impl Document {
     /// Create an empty document with default US Letter geometry and 1" margins.
     pub fn new() -> Self {
         Self {
-            tokens: Vec::new(),
+            tokens: GapBuffer::new(),
             cursor: 0,
             page: PageGeometry::default(),
             wpd_prefix: None,
+            doc_id: next_doc_id(),
+            revision: 1,
+            edit_ring: [(0, 0, 0, 0); EDIT_RING_CAP],
+            edit_ring_head: 0,
+            edit_ring_len: 0,
+            undo_capture: None,
         }
+    }
+
+    /// Unique runtime identity for distinguishing separate documents in render caches.
+    #[inline]
+    pub fn doc_id(&self) -> u64 {
+        self.doc_id
     }
 
     /// Decode a WP 6/7/8 `.wpd` byte buffer into a `Document`, preserving its prefix packets.
@@ -88,10 +180,16 @@ impl Document {
             }
         }
         let mut doc = Self {
-            tokens: file.tokens,
+            tokens: GapBuffer::from_vec(file.tokens),
             cursor: 0,
             page,
             wpd_prefix: Some(file.prefix),
+            doc_id: next_doc_id(),
+            revision: 1,
+            edit_ring: [(0, 0, 0, 0); EDIT_RING_CAP],
+            edit_ring_head: 0,
+            edit_ring_len: 0,
+            undo_capture: None,
         };
         doc.cursor = doc.min_cursor();
         Ok(doc)
@@ -103,7 +201,7 @@ impl Document {
     /// WP 8.1 prefix and prepends matching InitialStyle Open Style tokens if absent.
     pub fn to_wpd_bytes(&self) -> Vec<u8> {
         if let Some(prefix) = &self.wpd_prefix {
-            let doc_area = encode_document_area(&self.tokens);
+            let doc_area = encode_document_area_iter(self.tokens.iter());
             prefix.serialize_with_doc_area(&doc_area)
         } else {
             let (prefix, open_style) = WpdPrefix::minimal_wp81();
@@ -112,12 +210,9 @@ impl Document {
                 Some(Token::RawVariable(v)) if v.is_open_style_on()
             );
             let doc_area = if has_open_style {
-                encode_document_area(&self.tokens)
+                encode_document_area_iter(self.tokens.iter())
             } else {
-                let mut stream = Vec::with_capacity(open_style.len() + self.tokens.len());
-                stream.extend(open_style);
-                stream.extend(self.tokens.iter().cloned());
-                encode_document_area(&stream)
+                encode_document_area_iter(open_style.iter().chain(self.tokens.iter()))
             };
             prefix.serialize_with_doc_area(&doc_area)
         }
@@ -128,9 +223,311 @@ impl Document {
         self.wpd_prefix.as_ref()
     }
 
-    /// Borrow the full linear token stream.
-    pub fn tokens(&self) -> &[Token] {
+    /// Borrow the full linear token stream backed by a `GapBuffer`.
+    pub fn tokens(&self) -> &GapBuffer<Token> {
         &self.tokens
+    }
+
+    /// Monotonic revision counter bumped on every token, page geometry, or prefix mutation.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Compute the dirty token range covering all edits strictly after `cached_rev`.
+    /// Returns `None` if `cached_rev == self.revision()`.
+    pub fn dirty_since(&self, cached_rev: u64) -> Option<DirtyRange> {
+        if cached_rev == self.revision {
+            return None;
+        }
+        let delta_revs = self.revision.wrapping_sub(cached_rev);
+        if delta_revs == 0 || delta_revs > self.edit_ring_len as u64 {
+            return Some(DirtyRange {
+                min_dirty_tok: 0,
+                exact_span: None,
+            });
+        }
+        let count = delta_revs as usize;
+        let start = (self.edit_ring_head + EDIT_RING_CAP - count) % EDIT_RING_CAP;
+        let mut min_dirty = usize::MAX;
+        let mut max_old_end = 0usize;
+        let mut net_delta: i128 = 0;
+
+        for i in 0..count {
+            let (_, lo, hi, d) = self.edit_ring[(start + i) % EDIT_RING_CAP];
+            if d == FULL_DOC_DIRTY_SENTINEL {
+                return Some(DirtyRange {
+                    min_dirty_tok: 0,
+                    exact_span: None,
+                });
+            }
+            if i == 0 {
+                min_dirty = lo;
+                max_old_end = hi;
+                net_delta = d as i128;
+            } else {
+                if lo < min_dirty {
+                    min_dirty = lo;
+                }
+                let old_hi = (hi as i128 - net_delta).max(0) as usize;
+                if old_hi > max_old_end {
+                    max_old_end = old_hi;
+                }
+                net_delta += d as i128;
+            }
+        }
+
+        let exact_span = isize::try_from(net_delta)
+            .ok()
+            .map(|nd| (max_old_end, nd));
+        Some(DirtyRange {
+            min_dirty_tok: if min_dirty == usize::MAX { 0 } else { min_dirty },
+            exact_span,
+        })
+    }
+
+    fn record_edit(&mut self, min_tok: usize, old_end: usize, net_delta: isize) {
+        self.revision = self.revision.wrapping_add(1);
+        let slot = self.edit_ring_head;
+        self.edit_ring[slot] = (self.revision, min_tok, old_end, net_delta);
+        self.edit_ring_head = (slot + 1) % EDIT_RING_CAP;
+        if self.edit_ring_len < EDIT_RING_CAP {
+            self.edit_ring_len += 1;
+        }
+    }
+
+    fn record_full_doc_dirty(&mut self) {
+        self.record_edit(0, 0, FULL_DOC_DIRTY_SENTINEL);
+    }
+
+    /// Begin capturing minimal reversible deltas into an `UndoEntry`.
+    pub fn begin_undo_capture(&mut self) {
+        let prefix_orig_len = self.wpd_prefix.as_ref().map(|p| p.packets.len());
+        self.undo_capture = Some(ActiveUndoCapture {
+            token_patches: Vec::new(),
+            cursor_before: self.cursor,
+            page_before: self.page,
+            prefix_orig_len,
+            prefix_delta: PrefixDelta::Unchanged,
+        });
+    }
+
+    /// Cancel an active undo capture without producing an entry.
+    pub fn cancel_undo_capture(&mut self) {
+        self.undo_capture = None;
+    }
+
+    /// Complete the active undo capture, returning `None` if no mutation occurred.
+    pub fn finish_undo_capture(
+        &mut self,
+        selection_before: Option<usize>,
+        selection_after: Option<usize>,
+    ) -> Option<UndoEntry> {
+        let mut cap = self.undo_capture.take()?;
+        let prefix_delta = match cap.prefix_delta {
+            PrefixDelta::Replace { before, .. } => PrefixDelta::Replace {
+                before,
+                after: self.wpd_prefix.clone().map(Box::new),
+            },
+            PrefixDelta::Unchanged => match (cap.prefix_orig_len, self.wpd_prefix.as_ref()) {
+                (Some(orig_len), Some(p)) if p.packets.len() > orig_len => {
+                    PrefixDelta::AppendedPackets {
+                        prev_len: orig_len,
+                        added: p.packets[orig_len..].to_vec(),
+                    }
+                }
+                (None, Some(p)) => PrefixDelta::Replace {
+                    before: None,
+                    after: Some(Box::new(p.clone())),
+                },
+                (Some(_), None) => PrefixDelta::Unchanged,
+                _ => PrefixDelta::Unchanged,
+            },
+            other => other,
+        };
+        let changed = !cap.token_patches.is_empty()
+            || cap.page_before != self.page
+            || !matches!(prefix_delta, PrefixDelta::Unchanged);
+        if !changed {
+            return None;
+        }
+        // Preserve capacity only if needed; move vectors directly.
+        let token_patches = std::mem::take(&mut cap.token_patches);
+        Some(UndoEntry {
+            token_patches,
+            cursor_before: cap.cursor_before,
+            cursor_after: self.cursor,
+            selection_before,
+            selection_after,
+            page_before: cap.page_before,
+            page_after: self.page,
+            prefix_delta,
+        })
+    }
+
+    fn snapshot_prefix_replace_if_capturing(&mut self) {
+        if let Some(cap) = self.undo_capture.as_mut() {
+            if !matches!(cap.prefix_delta, PrefixDelta::Replace { .. }) {
+                cap.prefix_delta = PrefixDelta::Replace {
+                    before: self.wpd_prefix.clone().map(Box::new),
+                    after: None,
+                };
+            }
+        }
+    }
+
+    fn note_prefix_mutated(&mut self) {
+        self.record_full_doc_dirty();
+    }
+
+    fn insert_token_raw(&mut self, pos: usize, token: Token) {
+        let p = pos.min(self.tokens.len());
+        if let Some(cap) = self.undo_capture.as_mut() {
+            if let Some(last) = cap.token_patches.last_mut() {
+                if last.removed.is_empty() && last.pos + last.inserted.len() == p {
+                    last.inserted.push(token.clone());
+                } else {
+                    cap.token_patches.push(TokenPatch {
+                        pos: p,
+                        removed: Vec::new(),
+                        inserted: vec![token.clone()],
+                    });
+                }
+            } else {
+                cap.token_patches.push(TokenPatch {
+                    pos: p,
+                    removed: Vec::new(),
+                    inserted: vec![token.clone()],
+                });
+            }
+        }
+        self.tokens.insert(p, token);
+        self.record_edit(p, p, 1);
+    }
+
+    fn remove_token_raw(&mut self, pos: usize) -> Token {
+        let removed = self.tokens.remove(pos);
+        if let Some(cap) = self.undo_capture.as_mut() {
+            cap.token_patches.push(TokenPatch {
+                pos,
+                removed: vec![removed.clone()],
+                inserted: Vec::new(),
+            });
+        }
+        self.record_edit(pos, pos + 1, -1);
+        removed
+    }
+
+    fn splice_tokens_raw(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: Vec<Token>,
+    ) -> Vec<Token> {
+        let len = self.tokens.len();
+        let lo = start.min(end).min(len);
+        let hi = start.max(end).min(len);
+        let ins_len = replacement.len();
+        let rem_len = hi - lo;
+        if lo == hi && ins_len == 0 {
+            return Vec::new();
+        }
+        if let Some(cap) = self.undo_capture.as_mut() {
+            let can_coalesce = rem_len == 0
+                && cap
+                    .token_patches
+                    .last()
+                    .is_some_and(|l| l.removed.is_empty() && l.pos + l.inserted.len() == lo);
+            if can_coalesce {
+                if let Some(last) = cap.token_patches.last_mut() {
+                    last.inserted.extend(replacement.iter().cloned());
+                }
+                let removed = self.tokens.splice_range(lo, hi, replacement);
+                self.record_edit(lo, hi, ins_len as isize - rem_len as isize);
+                return removed;
+            }
+            let removed = self.tokens.splice_range(lo, hi, replacement.clone());
+            cap.token_patches.push(TokenPatch {
+                pos: lo,
+                removed: removed.clone(),
+                inserted: replacement,
+            });
+            self.record_edit(lo, hi, ins_len as isize - rem_len as isize);
+            removed
+        } else {
+            let removed = self.tokens.splice_range(lo, hi, replacement);
+            self.record_edit(lo, hi, ins_len as isize - rem_len as isize);
+            removed
+        }
+    }
+
+    /// Revert a recorded `UndoEntry` in reverse patch order.
+    pub fn apply_undo(&mut self, entry: &UndoEntry) {
+        self.undo_capture = None;
+        for patch in entry.token_patches.iter().rev() {
+            let end = patch.pos + patch.inserted.len();
+            self.tokens
+                .splice_range(patch.pos, end, patch.removed.iter().cloned());
+            let delta = patch.removed.len() as isize - patch.inserted.len() as isize;
+            self.record_edit(patch.pos, end, delta);
+        }
+        let mut full_dirty = false;
+        match &entry.prefix_delta {
+            PrefixDelta::Unchanged => {}
+            PrefixDelta::AppendedPackets { prev_len, .. } => {
+                if let Some(prefix) = self.wpd_prefix.as_mut() {
+                    prefix.packets.truncate(*prev_len);
+                }
+                full_dirty = true;
+            }
+            PrefixDelta::Replace { before, .. } => {
+                self.wpd_prefix = before.as_deref().cloned();
+                full_dirty = true;
+            }
+        }
+        if self.page != entry.page_before {
+            self.page = entry.page_before;
+            full_dirty = true;
+        }
+        if full_dirty {
+            self.record_full_doc_dirty();
+        }
+        self.cursor = entry.cursor_before.clamp(self.min_cursor(), self.tokens.len());
+    }
+
+    /// Re-apply a previously undone `UndoEntry` in forward patch order.
+    pub fn apply_redo(&mut self, entry: &UndoEntry) {
+        self.undo_capture = None;
+        for patch in &entry.token_patches {
+            let end = patch.pos + patch.removed.len();
+            self.tokens
+                .splice_range(patch.pos, end, patch.inserted.iter().cloned());
+            let delta = patch.inserted.len() as isize - patch.removed.len() as isize;
+            self.record_edit(patch.pos, end, delta);
+        }
+        let mut full_dirty = false;
+        match &entry.prefix_delta {
+            PrefixDelta::Unchanged => {}
+            PrefixDelta::AppendedPackets { prev_len, added } => {
+                if let Some(prefix) = self.wpd_prefix.as_mut() {
+                    prefix.packets.truncate(*prev_len);
+                    prefix.packets.extend(added.iter().cloned());
+                }
+                full_dirty = true;
+            }
+            PrefixDelta::Replace { after, .. } => {
+                self.wpd_prefix = after.as_deref().cloned();
+                full_dirty = true;
+            }
+        }
+        if self.page != entry.page_after {
+            self.page = entry.page_after;
+            full_dirty = true;
+        }
+        if full_dirty {
+            self.record_full_doc_dirty();
+        }
+        self.cursor = entry.cursor_after.clamp(self.min_cursor(), self.tokens.len());
     }
 
     /// Current insertion point index in `tokens()` (`min_cursor()..=tokens().len()`).
@@ -145,7 +542,10 @@ impl Document {
 
     /// Replace the document's page geometry metadata.
     pub fn set_page_geometry(&mut self, page: PageGeometry) {
-        self.page = page;
+        if self.page != page {
+            self.page = page;
+            self.record_full_doc_dirty();
+        }
     }
 
     /// Number of leading tokens belonging to an `[Open Style: InitialStyle]` pair.
@@ -189,7 +589,8 @@ impl Document {
         if self.cursor < min {
             self.cursor = min;
         }
-        self.tokens.insert(self.cursor, token);
+        let pos = self.cursor;
+        self.insert_token_raw(pos, token);
         self.cursor += 1;
     }
 
@@ -203,10 +604,35 @@ impl Document {
         self.insert_token(token);
     }
 
-    /// Insert all characters of a string at the current cursor position.
+    /// Insert all characters of a string at the current cursor position in one batched edit.
     pub fn insert_str(&mut self, text: &str) {
-        for ch in text.chars() {
-            self.insert_char(ch);
+        if text.is_empty() {
+            return;
+        }
+        let mut chars = text.chars();
+        let first = chars.next().unwrap();
+        if let Some(second) = chars.next() {
+            let min = self.min_cursor();
+            if self.cursor < min {
+                self.cursor = min;
+            }
+            let map_ch = |ch: char| match ch {
+                '\n' => Token::HardReturn,
+                '\t' => Token::Tab,
+                other => Token::Char(other),
+            };
+            let mut batch = Vec::with_capacity(text.len());
+            batch.push(map_ch(first));
+            batch.push(map_ch(second));
+            for ch in chars {
+                batch.push(map_ch(ch));
+            }
+            let count = batch.len();
+            let pos = self.cursor;
+            self.splice_tokens_raw(pos, pos, batch);
+            self.cursor += count;
+        } else {
+            self.insert_char(first);
         }
     }
 
@@ -219,7 +645,7 @@ impl Document {
             return None;
         }
         self.cursor -= 1;
-        let removed = self.tokens.remove(self.cursor);
+        let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
         Some(removed)
     }
@@ -231,7 +657,7 @@ impl Document {
         if self.cursor >= self.tokens.len() {
             return None;
         }
-        let removed = self.tokens.remove(self.cursor);
+        let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
         Some(removed)
     }
@@ -241,12 +667,13 @@ impl Document {
         match removed {
             Token::AttrOn(attr) => {
                 let mut depth = 0usize;
-                for i in removed_idx..self.tokens.len() {
-                    match &self.tokens[i] {
+                let mut target = None;
+                for (off, tok) in self.tokens.iter_range(removed_idx..self.tokens.len()).enumerate() {
+                    match tok {
                         Token::AttrOn(a) if a == attr => depth += 1,
                         Token::AttrOff(a) if a == attr => {
                             if depth == 0 {
-                                self.tokens.remove(i);
+                                target = Some(removed_idx + off);
                                 break;
                             }
                             depth -= 1;
@@ -254,23 +681,30 @@ impl Document {
                         _ => {}
                     }
                 }
+                if let Some(i) = target {
+                    self.remove_token_raw(i);
+                }
             }
             Token::AttrOff(attr) => {
                 let mut depth = 0usize;
-                for i in (min..removed_idx).rev() {
-                    match &self.tokens[i] {
+                let mut target = None;
+                for (rev_off, tok) in self.tokens.iter_range(min..removed_idx).rev().enumerate() {
+                    match tok {
                         Token::AttrOff(a) if a == attr => depth += 1,
                         Token::AttrOn(a) if a == attr => {
                             if depth == 0 {
-                                self.tokens.remove(i);
-                                if self.cursor > i {
-                                    self.cursor -= 1;
-                                }
+                                target = Some(removed_idx - 1 - rev_off);
                                 break;
                             }
                             depth -= 1;
                         }
                         _ => {}
+                    }
+                }
+                if let Some(i) = target {
+                    self.remove_token_raw(i);
+                    if self.cursor > i {
+                        self.cursor -= 1;
                     }
                 }
             }
@@ -403,7 +837,7 @@ impl Document {
     /// Return the list of character attributes currently active at the cursor.
     pub fn active_attributes(&self) -> Vec<Attribute> {
         let mut active: Vec<Attribute> = Vec::new();
-        for tok in &self.tokens[..self.cursor.min(self.tokens.len())] {
+        for tok in self.tokens.iter_range(0..self.cursor.min(self.tokens.len())) {
             match tok {
                 Token::AttrOn(attr) => {
                     if !active.contains(attr) {
@@ -434,15 +868,13 @@ impl Document {
     pub fn toggle_attribute(&mut self, attr: Attribute) {
         if !self.is_attribute_active(attr) {
             let pos = self.cursor.max(self.min_cursor());
-            self.tokens.insert(pos, Token::AttrOff(attr));
-            self.tokens.insert(pos, Token::AttrOn(attr));
+            self.splice_tokens_raw(pos, pos, vec![Token::AttrOn(attr), Token::AttrOff(attr)]);
             self.cursor = pos + 1;
         } else if self.tokens.get(self.cursor) == Some(&Token::AttrOff(attr)) {
             self.cursor += 1;
         } else {
             let pos = self.cursor.max(self.min_cursor());
-            self.tokens.insert(pos, Token::AttrOn(attr));
-            self.tokens.insert(pos, Token::AttrOff(attr));
+            self.splice_tokens_raw(pos, pos, vec![Token::AttrOff(attr), Token::AttrOn(attr)]);
             self.cursor = pos + 1;
         }
     }
@@ -453,8 +885,8 @@ impl Document {
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
-        self.tokens.insert(hi, Token::AttrOff(attr));
-        self.tokens.insert(lo, Token::AttrOn(attr));
+        self.insert_token_raw(hi, Token::AttrOff(attr));
+        self.insert_token_raw(lo, Token::AttrOn(attr));
         if self.cursor >= hi {
             self.cursor += 2;
         } else if self.cursor >= lo {
@@ -472,8 +904,8 @@ impl Document {
             self.cursor = min;
         }
         let count = tokens.len();
-        self.tokens
-            .splice(self.cursor..self.cursor, tokens.iter().cloned());
+        let pos = self.cursor;
+        self.splice_tokens_raw(pos, pos, tokens.to_vec());
         self.cursor += count;
     }
 
@@ -496,7 +928,7 @@ impl Document {
         let mut keep = vec![false; range_len];
 
         let mut open_before = [0usize; 18];
-        for tok in &self.tokens[min..lo] {
+        for tok in self.tokens.iter_range(min..lo) {
             match tok {
                 Token::AttrOn(attr) => {
                     let slot = attr.to_wpd_code() as usize;
@@ -511,15 +943,16 @@ impl Document {
         }
 
         let mut inside_on_stack: [Vec<usize>; 18] = std::array::from_fn(|_| Vec::new());
-        for i in lo..hi {
-            match &self.tokens[i] {
+        for (offset, tok) in self.tokens.iter_range(lo..hi).enumerate() {
+            let i = lo + offset;
+            match tok {
                 Token::AttrOn(attr) => {
                     inside_on_stack[attr.to_wpd_code() as usize].push(i);
                 }
                 Token::AttrOff(attr) => {
                     let slot = attr.to_wpd_code() as usize;
                     if inside_on_stack[slot].pop().is_none() && open_before[slot] > 0 {
-                        keep[i - lo] = true;
+                        keep[offset] = true;
                         open_before[slot] -= 1;
                     }
                 }
@@ -529,7 +962,7 @@ impl Document {
 
         let mut nested_on_after = [0usize; 18];
         let mut unmatched_off_after = [0usize; 18];
-        for tok in &self.tokens[hi..len] {
+        for tok in self.tokens.iter_range(hi..len) {
             match tok {
                 Token::AttrOn(attr) => {
                     let slot = attr.to_wpd_code() as usize;
@@ -561,20 +994,20 @@ impl Document {
         let mut kept_before_first_on = 0usize;
         let mut saw_kept_on = false;
 
-        for (offset, tok) in self.tokens.drain(lo..hi).enumerate() {
+        for (offset, tok) in self.tokens.iter_range(lo..hi).enumerate() {
             if keep[offset] {
                 if matches!(tok, Token::AttrOn(_)) {
                     saw_kept_on = true;
                 } else if !saw_kept_on && matches!(tok, Token::AttrOff(_)) {
                     kept_before_first_on += 1;
                 }
-                kept.push(tok);
+                kept.push(tok.clone());
             } else {
-                removed.push(tok);
+                removed.push(tok.clone());
             }
         }
 
-        self.tokens.splice(lo..lo, kept);
+        self.splice_tokens_raw(lo, hi, kept);
         self.cursor = (lo + kept_before_first_on).clamp(self.min_cursor(), self.tokens.len());
         removed
     }
@@ -586,7 +1019,7 @@ impl Document {
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
         let mut out = String::new();
-        for tok in &self.tokens[lo..hi] {
+        for tok in self.tokens.iter_range(lo..hi) {
             if let Some(ch) = tok.to_plain_text() {
                 out.push(ch);
             }
@@ -605,7 +1038,7 @@ impl Document {
         }
 
         let mut open_attrs: Vec<Attribute> = Vec::new();
-        for tok in &self.tokens[min..lo] {
+        for tok in self.tokens.iter_range(min..lo) {
             match tok {
                 Token::AttrOn(attr) => open_attrs.push(*attr),
                 Token::AttrOff(attr) => {
@@ -618,7 +1051,7 @@ impl Document {
         }
 
         let mut out: Vec<Token> = open_attrs.iter().copied().map(Token::AttrOn).collect();
-        for tok in &self.tokens[lo..hi] {
+        for tok in self.tokens.iter_range(lo..hi) {
             match tok {
                 Token::AttrOn(attr) => {
                     open_attrs.push(*attr);
@@ -711,6 +1144,7 @@ impl Document {
     /// prefix and leading `[Open Style: InitialStyle]` pair if absent.
     pub fn ensure_wpd_prefix_mut(&mut self) -> &mut WpdPrefix {
         if self.wpd_prefix.is_none() {
+            self.snapshot_prefix_replace_if_capturing();
             let (prefix, open_style) = WpdPrefix::minimal_wp81();
             let has_open_style = matches!(
                 self.tokens.first(),
@@ -718,11 +1152,12 @@ impl Document {
             );
             if !has_open_style {
                 let shift = open_style.len();
-                self.tokens.splice(0..0, open_style);
+                self.splice_tokens_raw(0, 0, open_style);
                 self.cursor = self.cursor.saturating_add(shift);
             }
             self.wpd_prefix = Some(prefix);
         }
+        self.note_prefix_mutated();
         self.wpd_prefix.as_mut().expect("just initialized")
     }
 
@@ -842,12 +1277,14 @@ impl Document {
     pub fn insert_paper_size(&mut self, width: Wpu, height: Wpu) {
         let w = width.0.clamp(1200, u16::MAX as i32);
         let h = height.0.clamp(1200, u16::MAX as i32);
-        let before_text = self.tokens[..self.cursor]
-            .iter()
+        let before_text = self
+            .tokens
+            .iter_range(0..self.cursor)
             .all(|t| t.to_plain_text().is_none());
         if before_text {
             self.page.width = Wpu(w);
             self.page.height = Wpu(h);
+            self.record_full_doc_dirty();
         }
         self.insert_token(Token::RawVariable(RawVariableFunction::paper_size(w, h)));
     }
@@ -860,7 +1297,7 @@ impl Document {
     /// to the document's initial font size or `600` = `12 pt`) without emitting `0xD4 0x1B`.
     pub fn insert_font_face(&mut self, family: &str, size_50pt: Option<u32>) -> u16 {
         let active_size = size_50pt.unwrap_or_else(|| {
-            for tok in self.tokens[..self.cursor].iter().rev() {
+            for tok in self.tokens.iter_range(0..self.cursor).rev() {
                 if let Token::RawVariable(rv) = tok {
                     if let Some(sz) = rv.font_size_50pt() {
                         return sz;
@@ -1253,8 +1690,8 @@ impl Document {
 
         let open_len = open_seq.len();
         let close_len = close_seq.len();
-        self.tokens.splice(hi..hi, close_seq);
-        self.tokens.splice(lo..lo, open_seq);
+        self.splice_tokens_raw(hi, hi, close_seq);
+        self.splice_tokens_raw(lo, lo, open_seq);
         if self.cursor >= hi {
             self.cursor += open_len + close_len;
         } else if self.cursor >= lo {
@@ -1309,6 +1746,7 @@ impl Document {
         } else {
             off_tokens.to_vec()
         };
+        self.snapshot_prefix_replace_if_capturing();
         let ok = self
             .wpd_prefix
             .as_mut()
@@ -1316,6 +1754,7 @@ impl Document {
         if !ok {
             return false;
         }
+        self.note_prefix_mutated();
         // Keep inline expanded tokens synchronized with the updated style definition.
         let mut i = 0usize;
         while i < self.tokens.len() {
@@ -1344,7 +1783,7 @@ impl Document {
                     continue;
                 }
             };
-            if let Some(rel_end) = self.tokens[i + 1..].iter().position(|t| {
+            if let Some(rel_end) = self.tokens.iter_range(i + 1..self.tokens.len()).position(|t| {
                 matches!(
                     t,
                     Token::RawVariable(v) if matches!(v.style_marker(), Some((k, _)) if k == end_kind)
@@ -1354,8 +1793,7 @@ impl Document {
                 let span_end = span_start + rel_end;
                 let old_len = rel_end;
                 let new_len = replacement.len();
-                self.tokens
-                    .splice(span_start..span_end, replacement.iter().cloned());
+                self.splice_tokens_raw(span_start, span_end, replacement.to_vec());
                 if self.cursor >= span_end {
                     if new_len >= old_len {
                         self.cursor += new_len - old_len;
@@ -1383,6 +1821,7 @@ impl Document {
 
     /// Store or update the Extended Document Summary (`0x12`) packet and return its PID.
     pub fn set_document_summary(&mut self, summary: &crate::wpd::DocumentSummary) -> u16 {
+        self.snapshot_prefix_replace_if_capturing();
         self.ensure_wpd_prefix_mut().set_document_summary(summary)
     }
 
@@ -1557,34 +1996,44 @@ impl Document {
         }
         let mut changed = false;
         let mut at_word_start = true;
-        for tok in &mut self.tokens[lo..hi] {
-            if let Token::Char(ch) = tok {
-                let new_ch = match mode {
-                    CaseMode::Upper => ch.to_uppercase().next().unwrap_or(*ch),
-                    CaseMode::Lower => ch.to_lowercase().next().unwrap_or(*ch),
-                    CaseMode::InitialCap => {
-                        if at_word_start && ch.is_alphabetic() {
-                            at_word_start = false;
-                            ch.to_uppercase().next().unwrap_or(*ch)
-                        } else if ch.is_alphabetic() || *ch == '\'' {
-                            at_word_start = false;
-                            ch.to_lowercase().next().unwrap_or(*ch)
-                        } else {
-                            at_word_start = true;
-                            *ch
+        let mut updated: Vec<Token> = Vec::with_capacity(hi - lo);
+        for tok in self.tokens.iter_range(lo..hi) {
+            match tok {
+                Token::Char(ch) => {
+                    let new_ch = match mode {
+                        CaseMode::Upper => ch.to_uppercase().next().unwrap_or(*ch),
+                        CaseMode::Lower => ch.to_lowercase().next().unwrap_or(*ch),
+                        CaseMode::InitialCap => {
+                            if at_word_start && ch.is_alphabetic() {
+                                at_word_start = false;
+                                ch.to_uppercase().next().unwrap_or(*ch)
+                            } else if ch.is_alphabetic() || *ch == '\'' {
+                                at_word_start = false;
+                                ch.to_lowercase().next().unwrap_or(*ch)
+                            } else {
+                                at_word_start = true;
+                                *ch
+                            }
                         }
+                    };
+                    if mode != CaseMode::InitialCap {
+                        at_word_start = !ch.is_alphanumeric();
                     }
-                };
-                if mode != CaseMode::InitialCap {
-                    at_word_start = !ch.is_alphanumeric();
+                    if new_ch != *ch {
+                        changed = true;
+                    }
+                    updated.push(Token::Char(new_ch));
                 }
-                if new_ch != *ch {
-                    *ch = new_ch;
-                    changed = true;
+                other => {
+                    if other.is_line_break() || matches!(other, Token::Tab | Token::HardSpace) {
+                        at_word_start = true;
+                    }
+                    updated.push(other.clone());
                 }
-            } else if tok.is_line_break() || matches!(tok, Token::Tab | Token::HardSpace) {
-                at_word_start = true;
             }
+        }
+        if changed {
+            self.splice_tokens_raw(lo, hi, updated);
         }
         changed
     }

@@ -3,7 +3,7 @@
 use crate::state::AppState;
 use fltk::app;
 use fltk::draw;
-use fltk::enums::{Color, ColorDepth, Cursor, Event, FrameType, Key, Shortcut};
+use fltk::enums::{Color, ColorDepth, Cursor, Damage, Event, FrameType, Key, Shortcut};
 use fltk::prelude::*;
 use fltk::widget::Widget;
 use std::cell::{Cell, RefCell};
@@ -19,6 +19,13 @@ pub const CANVAS_BEZEL_PX: i32 = 2;
 pub enum UiAction {
     NewDoc,
     OpenDoc,
+    CloseDoc,
+    CloseDocumentAt(usize),
+    SwitchDocument(usize),
+    NextDocument,
+    PrevDocument,
+    SetMdiCascade,
+    SetMdiMaximized,
     SaveDoc,
     SaveDocAs,
     ShowPrintExportDialog,
@@ -46,6 +53,7 @@ pub enum UiAction {
     TogglePropertyBar,
     ToggleRulerBar,
     ToggleAppBar,
+    ToggleDocTabs,
     SetPageDirectView,
     SetFitPageView,
     SetZoomPercent(u16),
@@ -128,31 +136,71 @@ impl DocumentCanvas {
         inner.set_color(Color::from_rgb(211, 211, 211));
         inner.set_visible_focus();
 
-        // Blit wp-render's RGBA8 pixel buffer directly onto the canvas via fl_draw_image().
+        // Blit wp-render's RGBA8 pixel buffer (or only its dirty sub-rect on Damage::User1).
         {
             let draw_state = Rc::clone(&state);
             let counter = Rc::clone(&draw_counter);
+            let scratch: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
             inner.draw(move |wid| {
                 let wx = wid.x();
                 let wy = wid.y();
                 let ww = wid.w();
                 let wh = wid.h();
-                draw::draw_box(
-                    FrameType::DownBox,
-                    wx,
-                    wy,
-                    ww,
-                    wh,
-                    Color::from_rgb(211, 211, 211),
-                );
                 let inner_w = (ww - CANVAS_BEZEL_PX * 2).max(1);
                 let inner_h = (wh - CANVAS_BEZEL_PX * 2).max(1);
+                let dmg = wid.damage_type();
                 if let Ok(mut st) = draw_state.try_borrow_mut() {
-                    if st.framebuffer().width() != inner_w as u32
-                        || st.framebuffer().height() != inner_h as u32
-                    {
+                    let resized = st.framebuffer().width() != inner_w as u32
+                        || st.framebuffer().height() != inner_h as u32;
+                    if resized {
                         st.resize(inner_w as u32, inner_h as u32);
                     }
+                    let dirty_opt = st.take_last_dirty_rect();
+                    if !resized && dmg == Damage::User1 {
+                        if let Some(r) = dirty_opt {
+                            let clamped = r.clamp_to(inner_w as u32, inner_h as u32);
+                            if !clamped.is_empty()
+                                && (clamped.w < inner_w || clamped.h < inner_h)
+                            {
+                                let buf = st.framebuffer();
+                                let src = buf.as_bytes();
+                                let stride = buf.width() as usize * 4;
+                                let row_bytes = clamped.w as usize * 4;
+                                let mut tmp = scratch.borrow_mut();
+                                tmp.clear();
+                                tmp.reserve(row_bytes * clamped.h as usize);
+                                for row in clamped.y..(clamped.y + clamped.h) {
+                                    let start = (row as usize) * stride + (clamped.x as usize) * 4;
+                                    tmp.extend_from_slice(&src[start..start + row_bytes]);
+                                }
+                                draw::push_clip(
+                                    wx + CANVAS_BEZEL_PX + clamped.x,
+                                    wy + CANVAS_BEZEL_PX + clamped.y,
+                                    clamped.w,
+                                    clamped.h,
+                                );
+                                let _ = draw::draw_image(
+                                    &tmp,
+                                    wx + CANVAS_BEZEL_PX + clamped.x,
+                                    wy + CANVAS_BEZEL_PX + clamped.y,
+                                    clamped.w,
+                                    clamped.h,
+                                    ColorDepth::Rgba8,
+                                );
+                                draw::pop_clip();
+                                counter.set(counter.get().saturating_add(1));
+                                return;
+                            }
+                        }
+                    }
+                    draw::draw_box(
+                        FrameType::DownBox,
+                        wx,
+                        wy,
+                        ww,
+                        wh,
+                        Color::from_rgb(211, 211, 211),
+                    );
                     let buf = st.framebuffer();
                     draw::push_clip(
                         wx + CANVAS_BEZEL_PX,
@@ -425,6 +473,11 @@ impl DocumentCanvas {
 
         Self { inner }
     }
+
+    /// Trigger an incremental dirty-rect blit (`Damage::User1`) without repainting the bezel.
+    pub fn redraw_dirty(&mut self) {
+        self.inner.set_damage_type(Damage::User1);
+    }
 }
 
 fn translate_keydown(
@@ -442,6 +495,20 @@ fn translate_keydown(
     } else {
         ctrl
     };
+
+    // MDI document switching and close (Ctrl+F6, Ctrl+Tab, Ctrl+F4).
+    if accel && !alt {
+        if key == Key::F6 || key == Key::Tab {
+            return Some(if shift {
+                UiAction::PrevDocument
+            } else {
+                UiAction::NextDocument
+            });
+        }
+        if key == Key::F4 {
+            return Some(UiAction::CloseDoc);
+        }
+    }
 
     // Ruler Bar toggle (WP 8.1 Alt+Shift+F3).
     if key == Key::F3 && alt && shift && !accel {
@@ -506,6 +573,7 @@ fn translate_keydown(
             return match ch {
                 'n' => Some(UiAction::NewDoc),
                 'o' => Some(UiAction::OpenDoc),
+                'w' => Some(UiAction::CloseDoc),
                 'p' => Some(UiAction::ShowPrintExportDialog),
                 's' if shift => Some(UiAction::SaveDocAs),
                 's' => Some(UiAction::SaveDoc),

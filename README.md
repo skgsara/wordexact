@@ -11,7 +11,7 @@ Uses a **Hybrid UI architecture**: `fltk-rs` provides the classic Motif-style wi
 | [`crates/wp-core`](crates/wp-core) | Headless document model, Reveal Codes token stream, WPU (1200 units/inch) geometry, `.wpd` binary I/O (`0x12` Document Summary), 10-category preferences INI codec, PerfectScript macro engine/recorder, deterministic PostScript/PDF 1.4 export, and SHA-256 | **None** (`serde`, `thiserror` only) |
 | [`crates/wp-render`](crates/wp-render) | FreeType Type 1 (`.pfb`/`.afm`) font loader and pure-Rust RGBA8 software renderer + PNG export | FreeType, `png` (no OS GUI) |
 | [`crates/wp-gui`](crates/wp-gui) | `fltk-rs` Motif-style desktop shell (`Scheme::Base`) blitting `wp-render`'s framebuffer | `fltk` |
-| [`crates/wp-cli`](crates/wp-cli) | Headless CLI (`info`, `inspect`, `layout`, `roundtrip`, `render`, `export-ps`, `export-pdf`, `diff-wpd`, `play-macro`, `inspect-macro`, `encode-macro`) and stateful JSON line-protocol harness (`json`) for differential testing | `clap`, `serde_json` |
+| [`crates/wp-cli`](crates/wp-cli) | Headless CLI (`info`, `inspect`, `layout`, `roundtrip`, `render`, `export-ps`, `export-pdf`, `diff-wpd`, `play-macro`, `inspect-macro`, `encode-macro`, `bench`) and stateful JSON line-protocol harness (`json`) for differential testing | `clap`, `serde_json` |
 
 ## Quick Start
 
@@ -41,12 +41,15 @@ cargo run -p wp-cli -- play-macro --macro tests/macros/01_formatting_and_layout.
 # Render a document + Reveal Codes pane headlessly to PNG
 cargo run -p wp-cli -- render --wpd tests/fixtures/phase2_gate.wpd --out /tmp/preview.png --reveal-codes
 
-# Launch the Motif-style hybrid FLTK desktop shell
+# Run Phase 7 20-page headless micro-benchmarks (gap buffer, delta undo, incremental layout, lazy AFM, glyph LRU, PS/PDF)
+cargo run --release -p wp-cli -- bench --pages 20
+
+# Launch the Motif-style hybrid FLTK desktop shell (accepts multiple .wpd files for MDI tabs)
 cargo run -p wp-gui -- tests/fixtures/phase2_gate.wpd
 
 # Deterministic headless canvas dump / smoke test (flags: --font-dir, --dpi, --canvas-size WxH,
-# --prefs <ini>, --macro <wcm>, --ruler, --reveal-codes / --no-reveal-codes, --fit-page, --no-margin-guides,
-# --hide-cursor, --dump-canvas <png>, --smoke-exit-ms <ms>, --smoke-dump-canvas <png>)
+# --prefs <ini>, --macro <wcm>, --ruler, --tabs, --cascade, --reveal-codes / --no-reveal-codes,
+# --fit-page, --no-margin-guides, --hide-cursor, --dump-canvas <png>, --smoke-exit-ms <ms>, --smoke-dump-canvas <png>)
 cargo run -p wp-gui -- --canvas-size 850x568 --hide-cursor --dump-canvas /tmp/gui_canvas.png tests/fixtures/phase2_gate.wpd
 ```
 
@@ -100,6 +103,11 @@ python3 scripts/diff_phase5_m4.py --wp-cli-only
 
 # 10. Run Phase 6 live Xvfb GUI verification (icons, Property Bar, Ruler Bar, page jump, QuickMenu, Preferences Hub)
 python3 scripts/test_phase6_gui_xvfb.py
+
+# 11. Run Phase 7 live Xvfb MDI verification & constrained Docker benchmark vs live 32-bit xwp
+cargo build --release --workspace
+python3 scripts/test_phase7_mdi_xvfb.py
+python3 scripts/bench_phase7_vs_xwp.py --cpu-cap 0.10 --mem-cap-mb 24 --trials 3
 ```
 
 See [reference/NOTES.md](reference/NOTES.md) for required runtime `.deb`s, the `overlayfs` + `libc5` `getcwd()` `--tmpfs` workaround, and Ghidra 12.1.4 headless analysis commands.
@@ -119,6 +127,7 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
   - **Milestone 3 (PostScript / PDF export engine):** Complete (`docs/re/09-postscript-pdf-export.md`; Type 1 `.pfb`/`.afm` embedding, 27-slot CP1252 WinAnsi parity, arbitrary RGB, mixed Portrait/Landscape/Portrait orientations, `/PageLabels`, deterministic `/Info`, `0`-px Ghostscript 100/300 DPI parity, live WP 8.1 cross-open & 49/49 corpus stress, CI run [`52642469316`](https://github.com/skgsara/wordexact/actions/runs/52642469316) — 52/52 `[MATCH]`).
   - **Milestone 4 (macro engine & remaining preference dialogs):** Complete (`docs/re/10-macros-and-preferences.md`; clean-room PerfectScript interpreter & `.wcm` codec/recorder with live-verified `Italics!` / `AttributeRelativeSizeToggle` / `AttributePositionToggle`, 10-category Motif Preferences hub & deterministic `LF`-only INI codec, Find/Replace, Convert Case, Go To, interactive Font chooser, `0x12` Extended Document Summary, 9/9 live WP 8.1 cross-play & cross-open checks, CI run [`52656902708`](https://github.com/skgsara/wordexact/actions/runs/52656902708) — 58/58 `[MATCH]`).
 - **Phase 6 — Authentic WP 8.1 FLTK GUI & Clean-Room Motif Icon Set (`wp-gui`):** Complete (`docs/re/11-motif-gui-and-icons.md`; 40 clean-room 16-color VGA/Motif icons + etched disabled variants, 22-icon Toolbar with QuickTips, context-sensitive Property Bar, toggleable `Alt+Shift+F3` / `--ruler` Ruler Bar, scrollbar `@-38|>`/`@-32|>` page-jump buttons, interactive 4-well Application Bar, static Document/Reveal Codes QuickMenus, and illustrated 10-icon Preferences Hub; 5/5 live `Xvfb` checks passing with `0` diff blit px, leaving `wp-core`/`wp-render` untouched).
+- **Phase 7 — Core Performance Architecture, MDI & Head-to-Head Benchmark vs `xwp`:** Complete (`docs/re/12-performance-mdi-benchmark.md`; pure-safe `GapBuffer<Token>`, bounded delta `UndoLog` `5,056×` smaller on 20-page docs, `Document::doc_id()` cache guard, `AfmHeader` lazy indexing `10.15 ms` / `0 → 3` AFMs on Corel 504-AFM corpus, `IncrementalLayoutCache` `15.3×–44.4×` speedup rebuilding `1` page, 1-bit packed glyph LRU `3,891 B` for 90 glyphs, persistent `PixelBuffer` + `1 px` caret dirty-rect repaint, single-buffer Motif MDI tabs & cascaded child windows `5/5` debug & release in `Xvfb`, stripped LTO `2.8 MiB` `wp-gui` vs `7.8 MiB` `xwp`, and constrained Docker benchmark at `0.10` CPU / `24 MiB`: **2.8× faster** cold startup, **3.1× faster** multipage open, `20.11 MiB` 5-doc MDI Peak RSS with `+0.43 MiB` delta for 4 extra docs; **83/83** debug & release tests passing with 0 warnings and all **58/58** offline CI parity checks green).
 
 ## Hard Clean-Room Rules
 

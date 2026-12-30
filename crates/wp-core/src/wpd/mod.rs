@@ -19,7 +19,9 @@ pub use prefix::{
     PACKET_INITIAL_FONT, PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP,
     PACKET_PRINTER_SELECTION, PACKET_STYLE_DATA, PACKET_SUBDOCUMENT, WPD_INDEX_ENTRY_LEN,
 };
-pub use stream::{decode_document_area, encode_document_area, fixed_function_len};
+pub use stream::{
+    decode_document_area, encode_document_area, encode_document_area_iter, fixed_function_len,
+};
 
 use crate::codes::Token;
 use thiserror::Error;

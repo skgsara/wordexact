@@ -10,6 +10,7 @@ use crate::codes::{
     SUPPRESS_PRINT_BOTTOM_CENTER,
 };
 use crate::document::Document;
+use crate::gap_buffer::GapBuffer;
 use crate::units::Wpu;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -835,7 +836,7 @@ struct TableResume {
     col_span_open_cols: Vec<(usize, usize)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LayoutState {
     page_width_wpu: i32,
     page_height_wpu: i32,
@@ -2179,7 +2180,7 @@ struct ParsedTable {
     end_tok: usize,
 }
 
-fn parse_table_at(tokens: &[Token], start_idx: usize, default_content_w: i32) -> ParsedTable {
+fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w: i32) -> ParsedTable {
     let mut i = start_idx;
     let mut pad_l_def = 100i32;
     let mut pad_r_def = 100i32;
@@ -2396,7 +2397,7 @@ enum RegionStopReason {
 #[allow(clippy::too_many_arguments)]
 fn layout_region_lines(
     doc: &Document,
-    tokens: &[Token],
+    tokens: &GapBuffer<Token>,
     start_tok: usize,
     end_tok: usize,
     x_left_wpu: i32,
@@ -2784,7 +2785,7 @@ struct TablePageOutput {
 #[allow(clippy::too_many_arguments)]
 fn layout_table_on_page(
     doc: &Document,
-    tokens: &[Token],
+    tokens: &GapBuffer<Token>,
     tbl: &ParsedTable,
     start_row: usize,
     incoming_open_spans: &[(usize, usize)],
@@ -3041,7 +3042,7 @@ struct ColumnsPageOutput {
 #[allow(clippy::too_many_arguments)]
 fn layout_columns_on_page(
     doc: &Document,
-    tokens: &[Token],
+    tokens: &GapBuffer<Token>,
     start_tok: usize,
     def: &ColumnDef,
     start_y_wpu: i32,
@@ -3346,170 +3347,238 @@ fn layout_columns_on_page(
     }
 }
 
-fn layout_all_pages_pass(
+struct SinglePageOutcome {
+    page_layout: PageLayout,
+    next_page_start_tok: usize,
+    next_page_state: LayoutState,
+    next_f1: usize,
+    ended_by_hpg: bool,
+    ended_by_overflow: bool,
+    max_inspected_tok: usize,
+    page_uses_total_pages: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedPageCheckpoint {
+    page_start_tok: usize,
+    entry_state: LayoutState,
+    entry_f1_skip_depth: usize,
+    entry_force_next_page: bool,
+    max_inspected_tok: usize,
+    page_uses_total_pages: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_single_page(
     doc: &Document,
+    tokens: &GapBuffer<Token>,
+    page_index: usize,
+    page_start_tok: usize,
+    page_entry_state: &LayoutState,
+    f1_skip_depth_at_page_start: usize,
+    initial_font_family: &str,
+    initial_size_50pt: u32,
+    estimated_total_pages: usize,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
-    estimated_total_pages: usize,
-) -> (DocumentLayout, bool) {
-    let tokens = doc.tokens();
-    let cursor_tok = doc.cursor();
-    let initial_state = LayoutState::from_document(doc, options);
-    let initial_font_family = initial_state.base_family.clone();
-    let initial_size_50pt = initial_state.base_size_50pt;
+    cursor_tok: Option<usize>,
+) -> SinglePageOutcome {
+    let mut accepted_hoists: BTreeSet<usize> = BTreeSet::new();
+    let mut reverted_hoists: BTreeSet<usize> = BTreeSet::new();
+    let mut retries = 0usize;
+    let mut max_inspected_tok = page_start_tok;
+    let mut page_uses_total_pages = false;
 
-    let mut page_entry_state = initial_state;
-    let mut page_start_tok = 0usize;
-    let mut f1_skip_depth_at_page_start = 0usize;
-    let mut force_next_page = false;
-    let mut uses_total_pages = false;
-    let mut pages: Vec<PageLayout> = Vec::new();
-    let mut doc_cursor: Option<DocumentCursor> = None;
+    loop {
+        let mut state = page_entry_state.clone();
+        let mut suppress_mask = 0u8;
+        let mut f1_skip_depth = f1_skip_depth_at_page_start;
 
-    while page_start_tok < tokens.len() || force_next_page || pages.is_empty() {
-        force_next_page = false;
-        let page_index = pages.len();
-
-        let mut accepted_hoists: BTreeSet<usize> = BTreeSet::new();
-        let mut reverted_hoists: BTreeSet<usize> = BTreeSet::new();
-        let mut retries = 0usize;
-
-        let committed = loop {
-            let mut state = page_entry_state.clone();
-            let mut suppress_mask = 0u8;
-            let mut f1_skip_depth = f1_skip_depth_at_page_start;
-
-            // Pre-scan leading non-visible formatting tokens before the first content token or break
-            // so page chrome (headers, footers, page numbers, top/bottom margins, paper size) takes
-            // effect immediately on this page without requiring a hoist retry.
-            let mut pre_idx = page_start_tok;
-            let mut pre_f1 = f1_skip_depth;
-            if state.table_resume.is_none() {
-                while pre_idx < tokens.len() {
-                    let tok = &tokens[pre_idx];
-                    if let Token::RawFixed { code: 0xF1, payload } = tok {
-                        if let Some(&sub) = payload.first() {
-                            if sub == 0x00 {
-                                pre_f1 = pre_f1.saturating_add(1);
-                            } else if sub == 0x01 {
-                                pre_f1 = pre_f1.saturating_sub(1);
-                            }
+        // Pre-scan leading non-visible formatting tokens before the first content token or break
+        // so page chrome (headers, footers, page numbers, top/bottom margins, paper size) takes
+        // effect immediately on this page without requiring a hoist retry.
+        let mut pre_idx = page_start_tok;
+        let mut pre_f1 = f1_skip_depth;
+        if state.table_resume.is_none() {
+            while pre_idx < tokens.len() {
+                max_inspected_tok = max_inspected_tok.max(pre_idx);
+                let tok = &tokens[pre_idx];
+                if let Token::RawFixed { code: 0xF1, payload } = tok {
+                    if let Some(&sub) = payload.first() {
+                        if sub == 0x00 {
+                            pre_f1 = pre_f1.saturating_add(1);
+                        } else if sub == 0x01 {
+                            pre_f1 = pre_f1.saturating_sub(1);
                         }
-                        pre_idx += 1;
-                        continue;
-                    }
-                    if pre_f1 > 0 {
-                        pre_idx += 1;
-                        continue;
-                    }
-                    if tok.is_line_break() || tok.to_plain_text().is_some() {
-                        break;
-                    }
-                    if let Token::RawVariable(rv) = tok {
-                        if rv.is_table_def_on()
-                            || rv.is_table_row()
-                            || rv.column_def_info().is_some()
-                        {
-                            break;
-                        }
-                    }
-                    if is_page_level_token(tok) {
-                        if !accepted_hoists.contains(&pre_idx) {
-                            state.apply_page_token(tok, &mut suppress_mask, doc);
-                        }
-                        pre_idx += 1;
-                        continue;
-                    }
-                    if state.apply_inline_formatting_token(tok, doc) {
-                        pre_idx += 1;
-                        continue;
                     }
                     pre_idx += 1;
+                    continue;
                 }
-            }
-
-            // Apply mid-page hoisted page-level tokens after the leading pre-scan so later
-            // tokens on the same page override earlier leading tokens before computing chrome.
-            for &h_idx in &accepted_hoists {
-                if let Some(htok) = tokens.get(h_idx) {
-                    state.apply_page_token(htok, &mut suppress_mask, doc);
+                if pre_f1 > 0 {
+                    pre_idx += 1;
+                    continue;
                 }
+                if tok.is_line_break() || tok.to_plain_text().is_some() {
+                    break;
+                }
+                if let Token::RawVariable(rv) = tok {
+                    if rv.is_table_def_on()
+                        || rv.is_table_row()
+                        || rv.column_def_info().is_some()
+                    {
+                        break;
+                    }
+                }
+                if is_page_level_token(tok) {
+                    if !accepted_hoists.contains(&pre_idx) {
+                        state.apply_page_token(tok, &mut suppress_mask, doc);
+                    }
+                    pre_idx += 1;
+                    continue;
+                }
+                if state.apply_inline_formatting_token(tok, doc) {
+                    pre_idx += 1;
+                    continue;
+                }
+                pre_idx += 1;
             }
+            if pre_idx >= tokens.len() {
+                max_inspected_tok = max_inspected_tok.max(tokens.len());
+            }
+        }
 
-            let chrome = compute_page_chrome(
+        // Apply mid-page hoisted page-level tokens after the leading pre-scan so later
+        // tokens on the same page override earlier leading tokens before computing chrome.
+        for &h_idx in &accepted_hoists {
+            max_inspected_tok = max_inspected_tok.max(h_idx);
+            if let Some(htok) = tokens.get(h_idx) {
+                state.apply_page_token(htok, &mut suppress_mask, doc);
+            }
+        }
+
+        let mut chrome_uses_total = false;
+        let chrome = compute_page_chrome(
+            doc,
+            &state,
+            suppress_mask,
+            initial_font_family,
+            initial_size_50pt,
+            estimated_total_pages,
+            metrics,
+            options,
+            &mut chrome_uses_total,
+        );
+        page_uses_total_pages |= chrome_uses_total;
+
+        let page_margin_left = state.margin_left_wpu;
+        let page_margin_right = state.margin_right_wpu;
+        let page_margin_top = state.margin_top_wpu;
+        let page_margin_bottom = state.margin_bottom_wpu;
+        let page_width_wpu = state.page_width_wpu;
+        let page_height_wpu = state.page_height_wpu;
+        let displayed_page_number = state.displayed_page_number;
+        let page_number_method = state.page_number_method;
+
+        let mut y_top_wpu = chrome.body_top_wpu;
+        let mut lines: Vec<LayoutLine> = Vec::new();
+        let mut table_fills: Vec<LayoutRect> = Vec::new();
+        let mut table_rules: Vec<LayoutRule> = Vec::new();
+        let mut current: Vec<PendingItem> = Vec::new();
+        let mut line_start_tok = page_start_tok;
+        let mut line_start_state = state.clone();
+        let mut line_start_f1 = f1_skip_depth_at_page_start;
+        let mut line_margin_left = state.margin_left_wpu;
+        let mut line_margin_right = state.margin_right_wpu;
+        let mut line_just = state.pending_line_just.unwrap_or(state.justification);
+        let mut line_spacing_fp16 = state.line_spacing_fp16;
+        let mut cur_sub_wpu = 0i64;
+        let mut last_char: Option<(char, FontStyle)> = None;
+        let mut last_break_after: Option<usize> = None;
+        let mut last_break_state = state.clone();
+        let mut last_break_f1 = f1_skip_depth_at_page_start;
+        let mut cursor_pos: Option<LayoutCursor> = None;
+        let mut idx = pre_idx;
+        f1_skip_depth = pre_f1;
+
+        let mut trigger_hoist = false;
+        let mut page_ended_by_overflow = false;
+        let mut page_ended_by_hpg = false;
+        let mut ended_after_block = false;
+        let mut next_page_start_tok = tokens.len();
+        let mut next_page_state = state.clone();
+        let mut next_page_f1 = f1_skip_depth;
+        let mut deferred_page_tokens: Vec<usize> = Vec::new();
+
+        // Resume a multi-page split table before normal token dispatch.
+        if let Some(tr) = state.table_resume.take() {
+            let default_cw =
+                (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu).max(120);
+            let tbl = parse_table_at(tokens, tr.table_start_tok, default_cw);
+            max_inspected_tok = max_inspected_tok.max(tbl.end_tok);
+            let out = layout_table_on_page(
                 doc,
+                tokens,
+                &tbl,
+                tr.next_row_idx,
+                &tr.col_span_open_cols,
+                y_top_wpu,
+                Some(chrome.body_bottom_wpu),
+                true,
                 &state,
-                suppress_mask,
-                &initial_font_family,
-                initial_size_50pt,
-                estimated_total_pages,
                 metrics,
                 options,
-                &mut uses_total_pages,
+                cursor_tok,
+                0,
             );
+            let base_li = lines.len();
+            for (k, mut l) in out.lines.into_iter().enumerate() {
+                l.line_index = base_li + k;
+                lines.push(l);
+            }
+            if cursor_pos.is_none() {
+                if let Some(mut c) = out.cursor {
+                    c.line_index += base_li;
+                    cursor_pos = Some(c);
+                }
+            }
+            table_fills.extend(out.fills);
+            table_rules.extend(out.rules);
+            y_top_wpu = out.end_y_wpu;
+            if let Some(next_row) = out.next_row_idx {
+                page_ended_by_overflow = true;
+                next_page_start_tok = tr.table_start_tok;
+                next_page_state = state.clone();
+                next_page_state.table_resume = Some(TableResume {
+                    table_start_tok: tr.table_start_tok,
+                    next_row_idx: next_row,
+                    col_span_open_cols: out.open_spans,
+                });
+                next_page_f1 = f1_skip_depth;
+                idx = tokens.len();
+            } else {
+                idx = tbl.end_tok.max(tr.table_start_tok + 1);
+                line_start_tok = idx;
+                line_start_state = state.clone();
+                line_start_f1 = f1_skip_depth;
+                ended_after_block = true;
+            }
+        }
 
-            let page_margin_left = state.margin_left_wpu;
-            let page_margin_right = state.margin_right_wpu;
-            let page_margin_top = state.margin_top_wpu;
-            let page_margin_bottom = state.margin_bottom_wpu;
-            let page_width_wpu = state.page_width_wpu;
-            let page_height_wpu = state.page_height_wpu;
-            let displayed_page_number = state.displayed_page_number;
-            let page_number_method = state.page_number_method;
-
-            let mut y_top_wpu = chrome.body_top_wpu;
-            let mut lines: Vec<LayoutLine> = Vec::new();
-            let mut table_fills: Vec<LayoutRect> = Vec::new();
-            let mut table_rules: Vec<LayoutRule> = Vec::new();
-            let mut current: Vec<PendingItem> = Vec::new();
-            let mut line_start_tok = page_start_tok;
-            let mut line_start_state = state.clone();
-            let mut line_start_f1 = f1_skip_depth_at_page_start;
-            let mut line_margin_left = state.margin_left_wpu;
-            let mut line_margin_right = state.margin_right_wpu;
-            let mut line_just = state.pending_line_just.unwrap_or(state.justification);
-            let mut line_spacing_fp16 = state.line_spacing_fp16;
-            let mut cur_sub_wpu = 0i64;
-            let mut last_char: Option<(char, FontStyle)> = None;
-            let mut last_break_after: Option<usize> = None;
-            let mut last_break_state = state.clone();
-            let mut last_break_f1 = f1_skip_depth_at_page_start;
-            let mut cursor_pos: Option<LayoutCursor> = None;
-            let mut idx = pre_idx;
-            f1_skip_depth = pre_f1;
-
-            let mut trigger_hoist = false;
-            let mut page_ended_by_overflow = false;
-            let mut page_ended_by_hpg = false;
-            let mut ended_after_block = false;
-            let mut next_page_start_tok = tokens.len();
-            let mut next_page_state = state.clone();
-            let mut next_page_f1 = f1_skip_depth;
-            let mut deferred_page_tokens: Vec<usize> = Vec::new();
-
-            // Resume a multi-page split table before normal token dispatch.
-            if let Some(tr) = state.table_resume.take() {
-                let default_cw = (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu)
-                    .max(120);
-                let tbl = parse_table_at(tokens, tr.table_start_tok, default_cw);
-                let out = layout_table_on_page(
+        // Resume active columns across page boundaries.
+        if !page_ended_by_overflow && idx < tokens.len() {
+            if let Some(active_col) = state.active_columns.clone() {
+                max_inspected_tok = tokens.len();
+                let out = layout_columns_on_page(
                     doc,
                     tokens,
-                    &tbl,
-                    tr.next_row_idx,
-                    &tr.col_span_open_cols,
+                    idx,
+                    &active_col,
                     y_top_wpu,
-                    Some(chrome.body_bottom_wpu),
-                    true,
+                    chrome.body_bottom_wpu,
                     &state,
                     metrics,
                     options,
-                    if doc_cursor.is_none() {
-                        Some(cursor_tok)
-                    } else {
-                        None
-                    },
-                    0,
+                    if cursor_pos.is_none() { cursor_tok } else { None },
                 );
                 let base_li = lines.len();
                 for (k, mut l) in out.lines.into_iter().enumerate() {
@@ -3525,44 +3594,237 @@ fn layout_all_pages_pass(
                 table_fills.extend(out.fills);
                 table_rules.extend(out.rules);
                 y_top_wpu = out.end_y_wpu;
-                if let Some(next_row) = out.next_row_idx {
+                if out.overflowed {
                     page_ended_by_overflow = true;
-                    next_page_start_tok = tr.table_start_tok;
+                    next_page_start_tok = out.next_tok.max(idx + 1).min(tokens.len());
                     next_page_state = state.clone();
-                    next_page_state.table_resume = Some(TableResume {
-                        table_start_tok: tr.table_start_tok,
-                        next_row_idx: next_row,
-                        col_span_open_cols: out.open_spans,
-                    });
+                    next_page_state.active_columns = Some(active_col);
                     next_page_f1 = f1_skip_depth;
                     idx = tokens.len();
                 } else {
-                    idx = tbl.end_tok.max(tr.table_start_tok + 1);
+                    if out.turn_off_columns {
+                        state.active_columns = None;
+                    }
+                    idx = out.next_tok;
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
                     ended_after_block = true;
                 }
             }
+        }
 
-            // Resume active columns across page boundaries.
-            if !page_ended_by_overflow && idx < tokens.len() {
-                if let Some(active_col) = state.active_columns.clone() {
+        let check_overflow = |lines_empty: bool,
+                              y_top: i32,
+                              items: &[PendingItem],
+                              spacing_fp16: u32,
+                              fb: FontLineMetrics,
+                              body_bottom: i32|
+         -> bool {
+            if lines_empty {
+                return false;
+            }
+            let (lh, _, _) = compute_line_height_and_baseline(items, spacing_fp16, fb);
+            y_top + lh > body_bottom
+        };
+
+        while idx < tokens.len() {
+            max_inspected_tok = max_inspected_tok.max(idx);
+            let tok = &tokens[idx];
+
+            if let Token::RawFixed { code: 0xF1, payload } = tok {
+                if let Some(&sub) = payload.first() {
+                    if sub == 0x00 {
+                        f1_skip_depth = f1_skip_depth.saturating_add(1);
+                    } else if sub == 0x01 {
+                        f1_skip_depth = f1_skip_depth.saturating_sub(1);
+                    }
+                }
+                idx += 1;
+                continue;
+            }
+            if f1_skip_depth > 0 {
+                idx += 1;
+                continue;
+            }
+
+            if is_page_level_token(tok) {
+                if accepted_hoists.contains(&idx) || reverted_hoists.contains(&idx) {
+                    if reverted_hoists.contains(&idx) {
+                        deferred_page_tokens.push(idx);
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if lines.is_empty() && current.is_empty() {
+                    state.apply_page_token(tok, &mut suppress_mask, doc);
+                    idx += 1;
+                    continue;
+                }
+                if retries < MAX_HOIST_RETRIES_PER_PAGE {
+                    // Batch contiguous hoistable tokens (e.g., MarginTop + MarginBottom).
+                    let mut h = idx;
+                    while h < tokens.len() && is_page_level_token(&tokens[h]) {
+                        max_inspected_tok = max_inspected_tok.max(h);
+                        if !reverted_hoists.contains(&h) {
+                            accepted_hoists.insert(h);
+                        }
+                        h += 1;
+                    }
+                    max_inspected_tok = max_inspected_tok.max(h.min(tokens.len()));
+                    retries += 1;
+                    trigger_hoist = true;
+                    break;
+                } else {
+                    deferred_page_tokens.push(idx);
+                    idx += 1;
+                    continue;
+                }
+            }
+
+            // Dispatch Tables (0xD4 0x2A) and Columns (0xD2 0x02).
+            if let Token::RawVariable(rv) = tok {
+                if rv.is_table_def_on() {
+                    if !current.is_empty() {
+                        let fb = default_metrics_for(&state, metrics);
+                        finalize_line_into(
+                            &mut lines,
+                            &mut y_top_wpu,
+                            page_width_wpu,
+                            std::mem::take(&mut current),
+                            line_start_tok,
+                            idx,
+                            line_margin_left,
+                            line_margin_right,
+                            line_just,
+                            line_spacing_fp16,
+                            LineBreakKind::HardReturn,
+                            fb,
+                            if cursor_pos.is_none() { cursor_tok } else { None },
+                            &mut cursor_pos,
+                        );
+                        cur_sub_wpu = 0;
+                        last_char = None;
+                        last_break_after = None;
+                    }
+                    let default_cw =
+                        (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu).max(120);
+                    let tbl = parse_table_at(tokens, idx, default_cw);
+                    max_inspected_tok = max_inspected_tok.max(tbl.end_tok);
+                    let out = layout_table_on_page(
+                        doc,
+                        tokens,
+                        &tbl,
+                        0,
+                        &[],
+                        y_top_wpu,
+                        Some(chrome.body_bottom_wpu),
+                        lines.is_empty(),
+                        &state,
+                        metrics,
+                        options,
+                        if cursor_pos.is_none() { cursor_tok } else { None },
+                        0,
+                    );
+                    if out.deferred_to_next_page {
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = idx;
+                        next_page_state = state.clone();
+                        next_page_f1 = f1_skip_depth;
+                        break;
+                    }
+                    let base_li = lines.len();
+                    for (k, mut l) in out.lines.into_iter().enumerate() {
+                        l.line_index = base_li + k;
+                        lines.push(l);
+                    }
+                    if cursor_pos.is_none() {
+                        if let Some(mut c) = out.cursor {
+                            c.line_index += base_li;
+                            cursor_pos = Some(c);
+                        }
+                    }
+                    table_fills.extend(out.fills);
+                    table_rules.extend(out.rules);
+                    y_top_wpu = out.end_y_wpu;
+                    if let Some(next_row) = out.next_row_idx {
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = idx;
+                        next_page_state = state.clone();
+                        next_page_state.table_resume = Some(TableResume {
+                            table_start_tok: idx,
+                            next_row_idx: next_row,
+                            col_span_open_cols: out.open_spans,
+                        });
+                        next_page_f1 = f1_skip_depth;
+                        break;
+                    }
+                    idx = tbl.end_tok.max(idx + 1);
+                    line_start_tok = idx;
+                    line_start_state = state.clone();
+                    line_start_f1 = f1_skip_depth;
+                    last_break_state = state.clone();
+                    last_break_f1 = f1_skip_depth;
+                    line_margin_left = state.margin_left_wpu;
+                    line_margin_right = state.margin_right_wpu;
+                    line_just = state.justification;
+                    state.pending_line_just = None;
+                    line_spacing_fp16 = state.line_spacing_fp16;
+                    ended_after_block = true;
+                    continue;
+                }
+                if let Some(opt_col) = rv.column_def_info() {
+                    if !current.is_empty() {
+                        let fb = default_metrics_for(&state, metrics);
+                        finalize_line_into(
+                            &mut lines,
+                            &mut y_top_wpu,
+                            page_width_wpu,
+                            std::mem::take(&mut current),
+                            line_start_tok,
+                            idx,
+                            line_margin_left,
+                            line_margin_right,
+                            line_just,
+                            line_spacing_fp16,
+                            LineBreakKind::HardReturn,
+                            fb,
+                            if cursor_pos.is_none() { cursor_tok } else { None },
+                            &mut cursor_pos,
+                        );
+                        cur_sub_wpu = 0;
+                        last_char = None;
+                        last_break_after = None;
+                    }
+                    let Some(col_def) = opt_col else {
+                        state.active_columns = None;
+                        idx += 1;
+                        line_start_tok = idx;
+                        continue;
+                    };
+                    let fb_col = default_metrics_for(&state, metrics);
+                    if !lines.is_empty()
+                        && y_top_wpu + fb_col.line_height_wpu > chrome.body_bottom_wpu
+                    {
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = idx;
+                        next_page_state = state.clone();
+                        next_page_f1 = f1_skip_depth;
+                        break;
+                    }
+                    max_inspected_tok = tokens.len();
+                    state.active_columns = Some(col_def.clone());
                     let out = layout_columns_on_page(
                         doc,
                         tokens,
-                        idx,
-                        &active_col,
+                        idx + 1,
+                        &col_def,
                         y_top_wpu,
                         chrome.body_bottom_wpu,
                         &state,
                         metrics,
                         options,
-                        if doc_cursor.is_none() {
-                            Some(cursor_tok)
-                        } else {
-                            None
-                        },
+                        if cursor_pos.is_none() { cursor_tok } else { None },
                     );
                     let base_li = lines.len();
                     for (k, mut l) in out.lines.into_iter().enumerate() {
@@ -3582,695 +3844,57 @@ fn layout_all_pages_pass(
                         page_ended_by_overflow = true;
                         next_page_start_tok = out.next_tok.max(idx + 1).min(tokens.len());
                         next_page_state = state.clone();
-                        next_page_state.active_columns = Some(active_col);
-                        next_page_f1 = f1_skip_depth;
-                        idx = tokens.len();
-                    } else {
-                        if out.turn_off_columns {
-                            state.active_columns = None;
-                        }
-                        idx = out.next_tok;
-                        line_start_tok = idx;
-                        line_start_state = state.clone();
-                        line_start_f1 = f1_skip_depth;
-                        ended_after_block = true;
-                    }
-                }
-            }
-
-            let check_overflow = |lines_empty: bool,
-                                  y_top: i32,
-                                  items: &[PendingItem],
-                                  spacing_fp16: u32,
-                                  fb: FontLineMetrics,
-                                  body_bottom: i32|
-             -> bool {
-                if lines_empty {
-                    return false;
-                }
-                let (lh, _, _) = compute_line_height_and_baseline(items, spacing_fp16, fb);
-                y_top + lh > body_bottom
-            };
-
-            while idx < tokens.len() {
-                let tok = &tokens[idx];
-
-                if let Token::RawFixed { code: 0xF1, payload } = tok {
-                    if let Some(&sub) = payload.first() {
-                        if sub == 0x00 {
-                            f1_skip_depth = f1_skip_depth.saturating_add(1);
-                        } else if sub == 0x01 {
-                            f1_skip_depth = f1_skip_depth.saturating_sub(1);
-                        }
-                    }
-                    idx += 1;
-                    continue;
-                }
-                if f1_skip_depth > 0 {
-                    idx += 1;
-                    continue;
-                }
-
-                if is_page_level_token(tok) {
-                    if accepted_hoists.contains(&idx) || reverted_hoists.contains(&idx) {
-                        if reverted_hoists.contains(&idx) {
-                            deferred_page_tokens.push(idx);
-                        }
-                        idx += 1;
-                        continue;
-                    }
-                    if lines.is_empty() && current.is_empty() {
-                        state.apply_page_token(tok, &mut suppress_mask, doc);
-                        idx += 1;
-                        continue;
-                    }
-                    if retries < MAX_HOIST_RETRIES_PER_PAGE {
-                        // Batch contiguous hoistable tokens (e.g., MarginTop + MarginBottom).
-                        let mut h = idx;
-                        while h < tokens.len() && is_page_level_token(&tokens[h]) {
-                            if !reverted_hoists.contains(&h) {
-                                accepted_hoists.insert(h);
-                            }
-                            h += 1;
-                        }
-                        retries += 1;
-                        trigger_hoist = true;
-                        break;
-                    } else {
-                        deferred_page_tokens.push(idx);
-                        idx += 1;
-                        continue;
-                    }
-                }
-
-                // Dispatch Tables (0xD4 0x2A) and Columns (0xD2 0x02).
-                if let Token::RawVariable(rv) = tok {
-                    if rv.is_table_def_on() {
-                        if !current.is_empty() {
-                            let fb = default_metrics_for(&state, metrics);
-                            finalize_line_into(
-                                &mut lines,
-                                &mut y_top_wpu,
-                                page_width_wpu,
-                                std::mem::take(&mut current),
-                                line_start_tok,
-                                idx,
-                                line_margin_left,
-                                line_margin_right,
-                                line_just,
-                                line_spacing_fp16,
-                                LineBreakKind::HardReturn,
-                                fb,
-                                if doc_cursor.is_none() {
-                                    Some(cursor_tok)
-                                } else {
-                                    None
-                                },
-                                &mut cursor_pos,
-                            );
-                            cur_sub_wpu = 0;
-                            last_char = None;
-                            last_break_after = None;
-                        }
-                        let default_cw =
-                            (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu)
-                                .max(120);
-                        let tbl = parse_table_at(tokens, idx, default_cw);
-                        let out = layout_table_on_page(
-                            doc,
-                            tokens,
-                            &tbl,
-                            0,
-                            &[],
-                            y_top_wpu,
-                            Some(chrome.body_bottom_wpu),
-                            lines.is_empty(),
-                            &state,
-                            metrics,
-                            options,
-                            if doc_cursor.is_none() {
-                                Some(cursor_tok)
-                            } else {
-                                None
-                            },
-                            0,
-                        );
-                        if out.deferred_to_next_page {
-                            page_ended_by_overflow = true;
-                            next_page_start_tok = idx;
-                            next_page_state = state.clone();
-                            next_page_f1 = f1_skip_depth;
-                            break;
-                        }
-                        let base_li = lines.len();
-                        for (k, mut l) in out.lines.into_iter().enumerate() {
-                            l.line_index = base_li + k;
-                            lines.push(l);
-                        }
-                        if cursor_pos.is_none() {
-                            if let Some(mut c) = out.cursor {
-                                c.line_index += base_li;
-                                cursor_pos = Some(c);
-                            }
-                        }
-                        table_fills.extend(out.fills);
-                        table_rules.extend(out.rules);
-                        y_top_wpu = out.end_y_wpu;
-                        if let Some(next_row) = out.next_row_idx {
-                            page_ended_by_overflow = true;
-                            next_page_start_tok = idx;
-                            next_page_state = state.clone();
-                            next_page_state.table_resume = Some(TableResume {
-                                table_start_tok: idx,
-                                next_row_idx: next_row,
-                                col_span_open_cols: out.open_spans,
-                            });
-                            next_page_f1 = f1_skip_depth;
-                            break;
-                        }
-                        idx = tbl.end_tok.max(idx + 1);
-                        line_start_tok = idx;
-                        line_start_state = state.clone();
-                        line_start_f1 = f1_skip_depth;
-                        last_break_state = state.clone();
-                        last_break_f1 = f1_skip_depth;
-                        line_margin_left = state.margin_left_wpu;
-                        line_margin_right = state.margin_right_wpu;
-                        line_just = state.justification;
-                        state.pending_line_just = None;
-                        line_spacing_fp16 = state.line_spacing_fp16;
-                        ended_after_block = true;
-                        continue;
-                    }
-                    if let Some(opt_col) = rv.column_def_info() {
-                        if !current.is_empty() {
-                            let fb = default_metrics_for(&state, metrics);
-                            finalize_line_into(
-                                &mut lines,
-                                &mut y_top_wpu,
-                                page_width_wpu,
-                                std::mem::take(&mut current),
-                                line_start_tok,
-                                idx,
-                                line_margin_left,
-                                line_margin_right,
-                                line_just,
-                                line_spacing_fp16,
-                                LineBreakKind::HardReturn,
-                                fb,
-                                if doc_cursor.is_none() {
-                                    Some(cursor_tok)
-                                } else {
-                                    None
-                                },
-                                &mut cursor_pos,
-                            );
-                            cur_sub_wpu = 0;
-                            last_char = None;
-                            last_break_after = None;
-                        }
-                        let Some(col_def) = opt_col else {
-                            state.active_columns = None;
-                            idx += 1;
-                            line_start_tok = idx;
-                            continue;
-                        };
-                        let fb_col = default_metrics_for(&state, metrics);
-                        if !lines.is_empty()
-                            && y_top_wpu + fb_col.line_height_wpu > chrome.body_bottom_wpu
-                        {
-                            page_ended_by_overflow = true;
-                            next_page_start_tok = idx;
-                            next_page_state = state.clone();
-                            next_page_f1 = f1_skip_depth;
-                            break;
-                        }
-                        state.active_columns = Some(col_def.clone());
-                        let out = layout_columns_on_page(
-                            doc,
-                            tokens,
-                            idx + 1,
-                            &col_def,
-                            y_top_wpu,
-                            chrome.body_bottom_wpu,
-                            &state,
-                            metrics,
-                            options,
-                            if doc_cursor.is_none() {
-                                Some(cursor_tok)
-                            } else {
-                                None
-                            },
-                        );
-                        let base_li = lines.len();
-                        for (k, mut l) in out.lines.into_iter().enumerate() {
-                            l.line_index = base_li + k;
-                            lines.push(l);
-                        }
-                        if cursor_pos.is_none() {
-                            if let Some(mut c) = out.cursor {
-                                c.line_index += base_li;
-                                cursor_pos = Some(c);
-                            }
-                        }
-                        table_fills.extend(out.fills);
-                        table_rules.extend(out.rules);
-                        y_top_wpu = out.end_y_wpu;
-                        if out.overflowed {
-                            page_ended_by_overflow = true;
-                            next_page_start_tok = out.next_tok.max(idx + 1).min(tokens.len());
-                            next_page_state = state.clone();
-                            next_page_state.active_columns = Some(col_def);
-                            next_page_f1 = f1_skip_depth;
-                            break;
-                        }
-                        if out.turn_off_columns {
-                            state.active_columns = None;
-                        }
-                        idx = out.next_tok;
-                        line_start_tok = idx;
-                        line_start_state = state.clone();
-                        line_start_f1 = f1_skip_depth;
-                        last_break_state = state.clone();
-                        last_break_f1 = f1_skip_depth;
-                        line_margin_left = state.margin_left_wpu;
-                        line_margin_right = state.margin_right_wpu;
-                        line_just = state.justification;
-                        state.pending_line_just = None;
-                        line_spacing_fp16 = state.line_spacing_fp16;
-                        ended_after_block = true;
-                        continue;
-                    }
-                    if rv.group == 0xD0 && rv.subgroup == 0x1A {
-                        idx += 1;
-                        continue;
-                    }
-                }
-
-                if state.apply_inline_formatting_token(tok, doc) {
-                    if let Some(ov) = state.pending_line_just {
-                        line_just = ov;
-                    } else if current.is_empty() {
-                        line_just = state.justification;
-                    }
-                    if current.is_empty() {
-                        line_margin_left = state.margin_left_wpu;
-                        line_margin_right = state.margin_right_wpu;
-                        line_spacing_fp16 = state.line_spacing_fp16;
-                    }
-                    idx += 1;
-                    continue;
-                }
-
-                if matches!(tok, Token::RawSingleByte(0x8C | 0x88)) {
-                    idx += 1;
-                    continue;
-                }
-                ended_after_block = false;
-
-                match tok {
-                    Token::HardReturn => {
-                        let fb = default_metrics_for(&state, metrics);
-                        if check_overflow(
-                            lines.is_empty(),
-                            y_top_wpu,
-                            &current,
-                            line_spacing_fp16,
-                            fb,
-                            chrome.body_bottom_wpu,
-                        ) {
-                            page_ended_by_overflow = true;
-                            next_page_start_tok = if line_start_tok <= page_start_tok {
-                                idx + 1
-                            } else {
-                                line_start_tok
-                            };
-                            next_page_state = line_start_state.clone();
-                            next_page_f1 = line_start_f1;
-                            break;
-                        }
-                        finalize_line_into(
-                            &mut lines,
-                            &mut y_top_wpu,
-                            page_width_wpu,
-                            std::mem::take(&mut current),
-                            line_start_tok,
-                            idx,
-                            line_margin_left,
-                            line_margin_right,
-                            line_just,
-                            line_spacing_fp16,
-                            LineBreakKind::HardReturn,
-                            fb,
-                            if doc_cursor.is_none() {
-                                Some(cursor_tok)
-                            } else {
-                                None
-                            },
-                            &mut cursor_pos,
-                        );
-                        cur_sub_wpu = 0;
-                        last_char = None;
-                        last_break_after = None;
-                        line_start_tok = idx + 1;
-                        line_start_state = state.clone();
-                        line_start_f1 = f1_skip_depth;
-                        last_break_state = state.clone();
-                        last_break_f1 = f1_skip_depth;
-                        line_margin_left = state.margin_left_wpu;
-                        line_margin_right = state.margin_right_wpu;
-                        line_just = state.justification;
-                        state.pending_line_just = None;
-                        line_spacing_fp16 = state.line_spacing_fp16;
-                        idx += 1;
-                        continue;
-                    }
-                    Token::RawVariable(raw)
-                        if raw.is_hard_eol() || raw.is_hard_eol_soft_page() =>
-                    {
-                        let fb = default_metrics_for(&state, metrics);
-                        if check_overflow(
-                            lines.is_empty(),
-                            y_top_wpu,
-                            &current,
-                            line_spacing_fp16,
-                            fb,
-                            chrome.body_bottom_wpu,
-                        ) {
-                            page_ended_by_overflow = true;
-                            next_page_start_tok = if line_start_tok <= page_start_tok {
-                                idx + 1
-                            } else {
-                                line_start_tok
-                            };
-                            next_page_state = line_start_state.clone();
-                            next_page_f1 = line_start_f1;
-                            break;
-                        }
-                        finalize_line_into(
-                            &mut lines,
-                            &mut y_top_wpu,
-                            page_width_wpu,
-                            std::mem::take(&mut current),
-                            line_start_tok,
-                            idx,
-                            line_margin_left,
-                            line_margin_right,
-                            line_just,
-                            line_spacing_fp16,
-                            LineBreakKind::HardReturn,
-                            fb,
-                            if doc_cursor.is_none() {
-                                Some(cursor_tok)
-                            } else {
-                                None
-                            },
-                            &mut cursor_pos,
-                        );
-                        cur_sub_wpu = 0;
-                        last_char = None;
-                        last_break_after = None;
-                        line_start_tok = idx + 1;
-                        line_start_state = state.clone();
-                        line_start_f1 = f1_skip_depth;
-                        last_break_state = state.clone();
-                        last_break_f1 = f1_skip_depth;
-                        line_margin_left = state.margin_left_wpu;
-                        line_margin_right = state.margin_right_wpu;
-                        line_just = state.justification;
-                        state.pending_line_just = None;
-                        line_spacing_fp16 = state.line_spacing_fp16;
-                        idx += 1;
-                        continue;
-                    }
-                    Token::HardPage => {
-                        let fb = default_metrics_for(&state, metrics);
-                        if check_overflow(
-                            lines.is_empty(),
-                            y_top_wpu,
-                            &current,
-                            line_spacing_fp16,
-                            fb,
-                            chrome.body_bottom_wpu,
-                        ) {
-                            page_ended_by_overflow = true;
-                            next_page_start_tok = if line_start_tok <= page_start_tok {
-                                idx + 1
-                            } else {
-                                line_start_tok
-                            };
-                            next_page_state = line_start_state.clone();
-                            next_page_f1 = line_start_f1;
-                            break;
-                        }
-                        finalize_line_into(
-                            &mut lines,
-                            &mut y_top_wpu,
-                            page_width_wpu,
-                            std::mem::take(&mut current),
-                            line_start_tok,
-                            idx,
-                            line_margin_left,
-                            line_margin_right,
-                            line_just,
-                            line_spacing_fp16,
-                            LineBreakKind::HardPage,
-                            fb,
-                            if doc_cursor.is_none() {
-                                Some(cursor_tok)
-                            } else {
-                                None
-                            },
-                            &mut cursor_pos,
-                        );
-                        page_ended_by_hpg = true;
-                        next_page_start_tok = idx + 1;
-                        next_page_state = state.clone();
-                        next_page_state.pending_line_just = None;
+                        next_page_state.active_columns = Some(col_def);
                         next_page_f1 = f1_skip_depth;
                         break;
                     }
-                    Token::RawVariable(raw) if raw.is_hard_page() => {
-                        let fb = default_metrics_for(&state, metrics);
-                        if check_overflow(
-                            lines.is_empty(),
-                            y_top_wpu,
-                            &current,
-                            line_spacing_fp16,
-                            fb,
-                            chrome.body_bottom_wpu,
-                        ) {
-                            page_ended_by_overflow = true;
-                            next_page_start_tok = if line_start_tok <= page_start_tok {
-                                idx + 1
-                            } else {
-                                line_start_tok
-                            };
-                            next_page_state = line_start_state.clone();
-                            next_page_f1 = line_start_f1;
-                            break;
-                        }
-                        finalize_line_into(
-                            &mut lines,
-                            &mut y_top_wpu,
-                            page_width_wpu,
-                            std::mem::take(&mut current),
-                            line_start_tok,
-                            idx,
-                            line_margin_left,
-                            line_margin_right,
-                            line_just,
-                            line_spacing_fp16,
-                            LineBreakKind::HardPage,
-                            fb,
-                            if doc_cursor.is_none() {
-                                Some(cursor_tok)
-                            } else {
-                                None
-                            },
-                            &mut cursor_pos,
-                        );
-                        page_ended_by_hpg = true;
-                        next_page_start_tok = idx + 1;
-                        next_page_state = state.clone();
-                        next_page_state.pending_line_just = None;
-                        next_page_f1 = f1_skip_depth;
-                        break;
+                    if out.turn_off_columns {
+                        state.active_columns = None;
                     }
-                    Token::RawSingleByte(0xBC) => {
-                        idx += 1;
-                        continue;
-                    }
-                    _ => {}
-                }
-
-                let Some(item) = make_token_pending_item(
-                    tok,
-                    idx,
-                    cur_sub_wpu,
-                    &state,
-                    metrics,
-                    options,
-                    last_char.as_ref(),
-                ) else {
-                    idx += 1;
-                    continue;
-                };
-
-                if item.kind == PendingKind::Tab {
-                    last_char = None;
-                } else if let Some((ch, ref st, _)) = item.glyph {
-                    last_char = Some((ch, st.clone()));
-                }
-
-                let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(600)
-                    as i64
-                    * SUB_WPU_PER_WPU;
-                let would_overflow = cur_sub_wpu + item.sub_wpu_width > max_sub;
-
-                // Soft spaces at the right margin stay on the current line (suppressed at wrap).
-                if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
-                    let fb = default_metrics_for(&state, metrics);
-                    if let Some(break_after) = last_break_after {
-                        let head_slice = &current[..break_after + 1];
-                        if check_overflow(
-                            lines.is_empty(),
-                            y_top_wpu,
-                            head_slice,
-                            line_spacing_fp16,
-                            fb,
-                            chrome.body_bottom_wpu,
-                        ) {
-                            page_ended_by_overflow = true;
-                            next_page_start_tok = if line_start_tok <= page_start_tok {
-                                idx + 1
-                            } else {
-                                line_start_tok
-                            };
-                            next_page_state = line_start_state.clone();
-                            next_page_f1 = line_start_f1;
-                            break;
-                        }
-                        let resume_tok = current[break_after].token_index + 1;
-                        let tail: Vec<PendingItem> = current.drain(break_after + 1..).collect();
-                        let end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
-                        finalize_line_into(
-                            &mut lines,
-                            &mut y_top_wpu,
-                            page_width_wpu,
-                            std::mem::take(&mut current),
-                            line_start_tok,
-                            end_tok,
-                            line_margin_left,
-                            line_margin_right,
-                            line_just,
-                            line_spacing_fp16,
-                            LineBreakKind::SoftReturn,
-                            fb,
-                            if doc_cursor.is_none() {
-                                Some(cursor_tok)
-                            } else {
-                                None
-                            },
-                            &mut cursor_pos,
-                        );
-                        line_start_tok = tail.first().map(|it| it.token_index).unwrap_or(idx);
-                        line_start_state = last_break_state.clone();
-                        line_start_f1 = last_break_f1;
-                        // Keep exact token resume boundary if a wrapped tail overflows on next step.
-                        if line_start_tok > resume_tok {
-                            line_start_tok = resume_tok;
-                        }
-                        line_margin_left = state.margin_left_wpu;
-                        line_margin_right = state.margin_right_wpu;
-                        line_just = state.justification;
-                        state.pending_line_just = None;
-                        line_spacing_fp16 = state.line_spacing_fp16;
-                        current = tail;
-                        cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
-                        last_break_after = current.iter().rposition(|it| it.can_break_after);
-                        // Wait: if we just pushed the previous line onto Page N and `current` (tail)
-                        // doesn't fit on Page N, let the next finalize/overflow check catch it cleanly.
-                        let _ = resume_tok;
-                    } else {
-                        if check_overflow(
-                            lines.is_empty(),
-                            y_top_wpu,
-                            &current,
-                            line_spacing_fp16,
-                            fb,
-                            chrome.body_bottom_wpu,
-                        ) {
-                            page_ended_by_overflow = true;
-                            next_page_start_tok = if line_start_tok <= page_start_tok {
-                                idx + 1
-                            } else {
-                                line_start_tok
-                            };
-                            next_page_state = line_start_state.clone();
-                            next_page_f1 = line_start_f1;
-                            break;
-                        }
-                        let end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
-                        finalize_line_into(
-                            &mut lines,
-                            &mut y_top_wpu,
-                            page_width_wpu,
-                            std::mem::take(&mut current),
-                            line_start_tok,
-                            end_tok,
-                            line_margin_left,
-                            line_margin_right,
-                            line_just,
-                            line_spacing_fp16,
-                            LineBreakKind::SoftReturn,
-                            fb,
-                            if doc_cursor.is_none() {
-                                Some(cursor_tok)
-                            } else {
-                                None
-                            },
-                            &mut cursor_pos,
-                        );
-                        cur_sub_wpu = 0;
-                        last_break_after = None;
-                        line_start_tok = item.token_index;
-                        line_start_state = state.clone();
-                        line_start_f1 = f1_skip_depth;
-                        last_break_state = state.clone();
-                        last_break_f1 = f1_skip_depth;
-                        line_margin_left = state.margin_left_wpu;
-                        line_margin_right = state.margin_right_wpu;
-                        line_just = state.justification;
-                        state.pending_line_just = None;
-                        line_spacing_fp16 = state.line_spacing_fp16;
-                    }
-                }
-
-                cur_sub_wpu += item.sub_wpu_width;
-                if item.can_break_after {
-                    last_break_after = Some(current.len());
+                    idx = out.next_tok;
+                    line_start_tok = idx;
+                    line_start_state = state.clone();
+                    line_start_f1 = f1_skip_depth;
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
+                    line_margin_left = state.margin_left_wpu;
+                    line_margin_right = state.margin_right_wpu;
+                    line_just = state.justification;
+                    state.pending_line_just = None;
+                    line_spacing_fp16 = state.line_spacing_fp16;
+                    ended_after_block = true;
+                    continue;
                 }
-                current.push(item);
-                idx += 1;
+                if rv.group == 0xD0 && rv.subgroup == 0x1A {
+                    idx += 1;
+                    continue;
+                }
             }
 
-            if trigger_hoist {
+            if state.apply_inline_formatting_token(tok, doc) {
+                if let Some(ov) = state.pending_line_just {
+                    line_just = ov;
+                } else if current.is_empty() {
+                    line_just = state.justification;
+                }
+                if current.is_empty() {
+                    line_margin_left = state.margin_left_wpu;
+                    line_margin_right = state.margin_right_wpu;
+                    line_spacing_fp16 = state.line_spacing_fp16;
+                }
+                idx += 1;
                 continue;
             }
 
-            // Flush final line at EOF (not when stopped by overflow, HardPage, or right after a table/column block).
-            if !page_ended_by_overflow && !page_ended_by_hpg {
-                let fb = default_metrics_for(&state, metrics);
-                if !current.is_empty()
-                    || (!ended_after_block
-                        && (lines.is_empty()
-                            || lines
-                                .last()
-                                .is_some_and(|l| l.ended_by == LineBreakKind::HardReturn)))
-                {
+            if matches!(tok, Token::RawSingleByte(0x8C | 0x88)) {
+                idx += 1;
+                continue;
+            }
+            ended_after_block = false;
+
+            match tok {
+                Token::HardReturn => {
+                    let fb = default_metrics_for(&state, metrics);
                     if check_overflow(
                         lines.is_empty(),
                         y_top_wpu,
@@ -4281,147 +3905,578 @@ fn layout_all_pages_pass(
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
-                            tokens.len()
+                            idx + 1
                         } else {
                             line_start_tok
                         };
                         next_page_state = line_start_state.clone();
                         next_page_f1 = line_start_f1;
-                    } else {
-                        finalize_line_into(
-                            &mut lines,
-                            &mut y_top_wpu,
-                            page_width_wpu,
-                            current,
-                            line_start_tok,
-                            tokens.len(),
-                            line_margin_left,
-                            line_margin_right,
-                            line_just,
-                            line_spacing_fp16,
-                            LineBreakKind::EndOfDocument,
-                            fb,
-                            if doc_cursor.is_none() {
-                                Some(cursor_tok)
-                            } else {
-                                None
-                            },
-                            &mut cursor_pos,
-                        );
-                        next_page_start_tok = tokens.len();
-                        next_page_state = state.clone();
-                        next_page_f1 = f1_skip_depth;
+                        break;
                     }
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        page_width_wpu,
+                        std::mem::take(&mut current),
+                        line_start_tok,
+                        idx,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::HardReturn,
+                        fb,
+                        if cursor_pos.is_none() { cursor_tok } else { None },
+                        &mut cursor_pos,
+                    );
+                    cur_sub_wpu = 0;
+                    last_char = None;
+                    last_break_after = None;
+                    line_start_tok = idx + 1;
+                    line_start_state = state.clone();
+                    line_start_f1 = f1_skip_depth;
+                    last_break_state = state.clone();
+                    last_break_f1 = f1_skip_depth;
+                    line_margin_left = state.margin_left_wpu;
+                    line_margin_right = state.margin_right_wpu;
+                    line_just = state.justification;
+                    state.pending_line_just = None;
+                    line_spacing_fp16 = state.line_spacing_fp16;
+                    idx += 1;
+                    continue;
+                }
+                Token::RawVariable(raw) if raw.is_hard_eol() || raw.is_hard_eol_soft_page() => {
+                    let fb = default_metrics_for(&state, metrics);
+                    if check_overflow(
+                        lines.is_empty(),
+                        y_top_wpu,
+                        &current,
+                        line_spacing_fp16,
+                        fb,
+                        chrome.body_bottom_wpu,
+                    ) {
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = if line_start_tok <= page_start_tok {
+                            idx + 1
+                        } else {
+                            line_start_tok
+                        };
+                        next_page_state = line_start_state.clone();
+                        next_page_f1 = line_start_f1;
+                        break;
+                    }
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        page_width_wpu,
+                        std::mem::take(&mut current),
+                        line_start_tok,
+                        idx,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::HardReturn,
+                        fb,
+                        if cursor_pos.is_none() { cursor_tok } else { None },
+                        &mut cursor_pos,
+                    );
+                    cur_sub_wpu = 0;
+                    last_char = None;
+                    last_break_after = None;
+                    line_start_tok = idx + 1;
+                    line_start_state = state.clone();
+                    line_start_f1 = f1_skip_depth;
+                    last_break_state = state.clone();
+                    last_break_f1 = f1_skip_depth;
+                    line_margin_left = state.margin_left_wpu;
+                    line_margin_right = state.margin_right_wpu;
+                    line_just = state.justification;
+                    state.pending_line_just = None;
+                    line_spacing_fp16 = state.line_spacing_fp16;
+                    idx += 1;
+                    continue;
+                }
+                Token::HardPage => {
+                    let fb = default_metrics_for(&state, metrics);
+                    if check_overflow(
+                        lines.is_empty(),
+                        y_top_wpu,
+                        &current,
+                        line_spacing_fp16,
+                        fb,
+                        chrome.body_bottom_wpu,
+                    ) {
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = if line_start_tok <= page_start_tok {
+                            idx + 1
+                        } else {
+                            line_start_tok
+                        };
+                        next_page_state = line_start_state.clone();
+                        next_page_f1 = line_start_f1;
+                        break;
+                    }
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        page_width_wpu,
+                        std::mem::take(&mut current),
+                        line_start_tok,
+                        idx,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::HardPage,
+                        fb,
+                        if cursor_pos.is_none() { cursor_tok } else { None },
+                        &mut cursor_pos,
+                    );
+                    page_ended_by_hpg = true;
+                    next_page_start_tok = idx + 1;
+                    next_page_state = state.clone();
+                    next_page_state.pending_line_just = None;
+                    next_page_f1 = f1_skip_depth;
+                    break;
+                }
+                Token::RawVariable(raw) if raw.is_hard_page() => {
+                    let fb = default_metrics_for(&state, metrics);
+                    if check_overflow(
+                        lines.is_empty(),
+                        y_top_wpu,
+                        &current,
+                        line_spacing_fp16,
+                        fb,
+                        chrome.body_bottom_wpu,
+                    ) {
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = if line_start_tok <= page_start_tok {
+                            idx + 1
+                        } else {
+                            line_start_tok
+                        };
+                        next_page_state = line_start_state.clone();
+                        next_page_f1 = line_start_f1;
+                        break;
+                    }
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        page_width_wpu,
+                        std::mem::take(&mut current),
+                        line_start_tok,
+                        idx,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::HardPage,
+                        fb,
+                        if cursor_pos.is_none() { cursor_tok } else { None },
+                        &mut cursor_pos,
+                    );
+                    page_ended_by_hpg = true;
+                    next_page_start_tok = idx + 1;
+                    next_page_state = state.clone();
+                    next_page_state.pending_line_just = None;
+                    next_page_f1 = f1_skip_depth;
+                    break;
+                }
+                Token::RawSingleByte(0xBC) => {
+                    idx += 1;
+                    continue;
+                }
+                _ => {}
+            }
+
+            let Some(item) = make_token_pending_item(
+                tok,
+                idx,
+                cur_sub_wpu,
+                &state,
+                metrics,
+                options,
+                last_char.as_ref(),
+            ) else {
+                idx += 1;
+                continue;
+            };
+
+            if item.kind == PendingKind::Tab {
+                last_char = None;
+            } else if let Some((ch, ref st, _)) = item.glyph {
+                last_char = Some((ch, st.clone()));
+            }
+
+            let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(600) as i64
+                * SUB_WPU_PER_WPU;
+            let would_overflow = cur_sub_wpu + item.sub_wpu_width > max_sub;
+
+            // Soft spaces at the right margin stay on the current line (suppressed at wrap).
+            if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
+                let fb = default_metrics_for(&state, metrics);
+                if let Some(break_after) = last_break_after {
+                    let head_slice = &current[..break_after + 1];
+                    if check_overflow(
+                        lines.is_empty(),
+                        y_top_wpu,
+                        head_slice,
+                        line_spacing_fp16,
+                        fb,
+                        chrome.body_bottom_wpu,
+                    ) {
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = if line_start_tok <= page_start_tok {
+                            idx + 1
+                        } else {
+                            line_start_tok
+                        };
+                        next_page_state = line_start_state.clone();
+                        next_page_f1 = line_start_f1;
+                        break;
+                    }
+                    let resume_tok = current[break_after].token_index + 1;
+                    let tail: Vec<PendingItem> = current.drain(break_after + 1..).collect();
+                    let end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        page_width_wpu,
+                        std::mem::take(&mut current),
+                        line_start_tok,
+                        end_tok,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::SoftReturn,
+                        fb,
+                        if cursor_pos.is_none() { cursor_tok } else { None },
+                        &mut cursor_pos,
+                    );
+                    line_start_tok = tail.first().map(|it| it.token_index).unwrap_or(idx);
+                    line_start_state = last_break_state.clone();
+                    line_start_f1 = last_break_f1;
+                    if line_start_tok > resume_tok {
+                        line_start_tok = resume_tok;
+                    }
+                    line_margin_left = state.margin_left_wpu;
+                    line_margin_right = state.margin_right_wpu;
+                    line_just = state.justification;
+                    state.pending_line_just = None;
+                    line_spacing_fp16 = state.line_spacing_fp16;
+                    current = tail;
+                    cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
+                    last_break_after = current.iter().rposition(|it| it.can_break_after);
+                    let _ = resume_tok;
                 } else {
+                    if check_overflow(
+                        lines.is_empty(),
+                        y_top_wpu,
+                        &current,
+                        line_spacing_fp16,
+                        fb,
+                        chrome.body_bottom_wpu,
+                    ) {
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = if line_start_tok <= page_start_tok {
+                            idx + 1
+                        } else {
+                            line_start_tok
+                        };
+                        next_page_state = line_start_state.clone();
+                        next_page_f1 = line_start_f1;
+                        break;
+                    }
+                    let end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        page_width_wpu,
+                        std::mem::take(&mut current),
+                        line_start_tok,
+                        end_tok,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::SoftReturn,
+                        fb,
+                        if cursor_pos.is_none() { cursor_tok } else { None },
+                        &mut cursor_pos,
+                    );
+                    cur_sub_wpu = 0;
+                    last_break_after = None;
+                    line_start_tok = item.token_index;
+                    line_start_state = state.clone();
+                    line_start_f1 = f1_skip_depth;
+                    last_break_state = state.clone();
+                    last_break_f1 = f1_skip_depth;
+                    line_margin_left = state.margin_left_wpu;
+                    line_margin_right = state.margin_right_wpu;
+                    line_just = state.justification;
+                    state.pending_line_just = None;
+                    line_spacing_fp16 = state.line_spacing_fp16;
+                }
+            }
+
+            cur_sub_wpu += item.sub_wpu_width;
+            if item.can_break_after {
+                last_break_after = Some(current.len());
+                last_break_state = state.clone();
+                last_break_f1 = f1_skip_depth;
+            }
+            current.push(item);
+            idx += 1;
+        }
+
+        if trigger_hoist {
+            continue;
+        }
+
+        if idx >= tokens.len() {
+            max_inspected_tok = max_inspected_tok.max(tokens.len());
+        }
+
+        // Flush final line at EOF (not when stopped by overflow, HardPage, or right after a table/column block).
+        if !page_ended_by_overflow && !page_ended_by_hpg {
+            max_inspected_tok = max_inspected_tok.max(tokens.len());
+            let fb = default_metrics_for(&state, metrics);
+            if !current.is_empty()
+                || (!ended_after_block
+                    && (lines.is_empty()
+                        || lines
+                            .last()
+                            .is_some_and(|l| l.ended_by == LineBreakKind::HardReturn)))
+            {
+                if check_overflow(
+                    lines.is_empty(),
+                    y_top_wpu,
+                    &current,
+                    line_spacing_fp16,
+                    fb,
+                    chrome.body_bottom_wpu,
+                ) {
+                    page_ended_by_overflow = true;
+                    next_page_start_tok = if line_start_tok <= page_start_tok {
+                        tokens.len()
+                    } else {
+                        line_start_tok
+                    };
+                    next_page_state = line_start_state.clone();
+                    next_page_f1 = line_start_f1;
+                } else {
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        page_width_wpu,
+                        current,
+                        line_start_tok,
+                        tokens.len(),
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::EndOfDocument,
+                        fb,
+                        if cursor_pos.is_none() { cursor_tok } else { None },
+                        &mut cursor_pos,
+                    );
                     next_page_start_tok = tokens.len();
                     next_page_state = state.clone();
                     next_page_f1 = f1_skip_depth;
                 }
+            } else {
+                next_page_start_tok = tokens.len();
+                next_page_state = state.clone();
+                next_page_f1 = f1_skip_depth;
             }
+        }
 
-            // Verify no hoisted token got pushed past this page's end.
-            let out_of_range: Vec<usize> = accepted_hoists
-                .iter()
-                .copied()
-                .filter(|&h| h >= next_page_start_tok)
-                .collect();
-            if !out_of_range.is_empty() && retries < MAX_HOIST_RETRIES_PER_PAGE {
-                for h in out_of_range {
-                    accepted_hoists.remove(&h);
-                    reverted_hoists.insert(h);
+        // Verify no hoisted token got pushed past this page's end.
+        let out_of_range: Vec<usize> = accepted_hoists
+            .iter()
+            .copied()
+            .filter(|&h| h >= next_page_start_tok)
+            .collect();
+        if !out_of_range.is_empty() && retries < MAX_HOIST_RETRIES_PER_PAGE {
+            for h in out_of_range {
+                accepted_hoists.remove(&h);
+                reverted_hoists.insert(h);
+            }
+            retries += 1;
+            continue;
+        }
+
+        // Apply deferred tokens that ended up inside this page so the next page sees them.
+        let mut dummy_sup = 0u8;
+        for d_idx in deferred_page_tokens {
+            if d_idx < next_page_start_tok {
+                if let Some(dtok) = tokens.get(d_idx) {
+                    next_page_state.apply_page_token(dtok, &mut dummy_sup, doc);
                 }
-                retries += 1;
-                continue;
             }
+        }
 
-            // Apply deferred tokens that ended up inside this page so the next page sees them.
-            let mut dummy_sup = 0u8;
-            for d_idx in deferred_page_tokens {
-                if d_idx < next_page_start_tok {
-                    if let Some(dtok) = tokens.get(d_idx) {
-                        next_page_state.apply_page_token(dtok, &mut dummy_sup, doc);
-                    }
-                }
-            }
-
-            break (
-                PageLayout {
-                    page_index,
-                    displayed_page_number,
-                    page_number_method,
-                    page_width_wpu,
-                    page_height_wpu,
-                    margin_left_wpu: page_margin_left,
-                    margin_right_wpu: page_margin_right,
-                    margin_top_wpu: page_margin_top,
-                    margin_bottom_wpu: page_margin_bottom,
-                    body_top_wpu: chrome.body_top_wpu,
-                    body_bottom_wpu: chrome.body_bottom_wpu,
-                    header_separator_y_wpu: chrome.header_separator_y_wpu,
-                    footer_separator_y_wpu: chrome.footer_separator_y_wpu,
-                    initial_font_family: initial_font_family.clone(),
-                    initial_size_50pt,
-                    header_lines: chrome.header_lines,
-                    footer_lines: chrome.footer_lines,
-                    page_number_line: chrome.page_number_line,
-                    lines,
-                    table_fills,
-                    table_rules,
-                    cursor: cursor_pos,
-                },
-                next_page_start_tok,
-                next_page_state,
-                next_page_f1,
-                page_ended_by_hpg,
-                page_ended_by_overflow,
-            );
+        break SinglePageOutcome {
+            page_layout: PageLayout {
+                page_index,
+                displayed_page_number,
+                page_number_method,
+                page_width_wpu,
+                page_height_wpu,
+                margin_left_wpu: page_margin_left,
+                margin_right_wpu: page_margin_right,
+                margin_top_wpu: page_margin_top,
+                margin_bottom_wpu: page_margin_bottom,
+                body_top_wpu: chrome.body_top_wpu,
+                body_bottom_wpu: chrome.body_bottom_wpu,
+                header_separator_y_wpu: chrome.header_separator_y_wpu,
+                footer_separator_y_wpu: chrome.footer_separator_y_wpu,
+                initial_font_family: initial_font_family.to_string(),
+                initial_size_50pt,
+                header_lines: chrome.header_lines,
+                footer_lines: chrome.footer_lines,
+                page_number_line: chrome.page_number_line,
+                lines,
+                table_fills,
+                table_rules,
+                cursor: cursor_pos,
+            },
+            next_page_start_tok,
+            next_page_state,
+            next_f1: next_page_f1,
+            ended_by_hpg: page_ended_by_hpg,
+            ended_by_overflow: page_ended_by_overflow,
+            max_inspected_tok,
+            page_uses_total_pages,
         };
+    }
+}
 
-        let (page_layout, next_start, mut next_state, next_f1, ended_by_hpg, ended_by_overflow) =
-            committed;
-        if let Some(c) = page_layout.cursor {
+fn apply_eof_cursor_fallback(pages: &mut [PageLayout], cursor_tok: usize) -> Option<DocumentCursor> {
+    let last_page = pages.last_mut()?;
+    let last_line = last_page.lines.last()?;
+    let c = LayoutCursor {
+        token_index: cursor_tok,
+        line_index: last_line.line_index,
+        x_wpu: last_line.x_start_wpu + last_line.width_wpu,
+        y_top_wpu: last_line.y_top_wpu,
+        baseline_y_wpu: last_line.baseline_y_wpu,
+        line_height_wpu: last_line.line_height_wpu,
+    };
+    last_page.cursor = Some(c);
+    Some(DocumentCursor {
+        page_index: last_page.page_index,
+        displayed_page_number: last_page.displayed_page_number,
+        cursor: c,
+    })
+}
+
+fn shift_page_tokens(page: &mut PageLayout, delta: isize) {
+    let shift = |idx: usize| -> usize { (idx as isize + delta).max(0) as usize };
+    for line in &mut page.lines {
+        line.start_token = shift(line.start_token);
+        line.end_token = shift(line.end_token);
+        for g in &mut line.glyphs {
+            g.token_index = shift(g.token_index);
+        }
+    }
+}
+
+fn shift_checkpoint_tokens(cp: &mut CachedPageCheckpoint, delta: isize) {
+    let shift = |idx: usize| -> usize { (idx as isize + delta).max(0) as usize };
+    cp.page_start_tok = shift(cp.page_start_tok);
+    cp.max_inspected_tok = shift(cp.max_inspected_tok);
+    if let Some(ref mut tr) = cp.entry_state.table_resume {
+        tr.table_start_tok = shift(tr.table_start_tok);
+    }
+}
+
+fn layout_all_pages_pass_with_checkpoints(
+    doc: &Document,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    estimated_total_pages: usize,
+) -> (DocumentLayout, Vec<CachedPageCheckpoint>, bool) {
+    let tokens = doc.tokens();
+    let cursor_tok = doc.cursor();
+    let initial_state = LayoutState::from_document(doc, options);
+    let initial_font_family = initial_state.base_family.clone();
+    let initial_size_50pt = initial_state.base_size_50pt;
+
+    let mut page_entry_state = initial_state;
+    let mut page_start_tok = 0usize;
+    let mut f1_skip_depth_at_page_start = 0usize;
+    let mut force_next_page = false;
+    let mut uses_total_pages = false;
+    let mut pages: Vec<PageLayout> = Vec::new();
+    let mut checkpoints: Vec<CachedPageCheckpoint> = Vec::new();
+    let mut doc_cursor: Option<DocumentCursor> = None;
+
+    while page_start_tok < tokens.len() || force_next_page || pages.is_empty() {
+        let entry_force = force_next_page;
+        force_next_page = false;
+        let page_index = pages.len();
+
+        let out = layout_single_page(
+            doc,
+            tokens,
+            page_index,
+            page_start_tok,
+            &page_entry_state,
+            f1_skip_depth_at_page_start,
+            &initial_font_family,
+            initial_size_50pt,
+            estimated_total_pages,
+            metrics,
+            options,
+            if doc_cursor.is_none() {
+                Some(cursor_tok)
+            } else {
+                None
+            },
+        );
+
+        uses_total_pages |= out.page_uses_total_pages;
+        checkpoints.push(CachedPageCheckpoint {
+            page_start_tok,
+            entry_state: page_entry_state,
+            entry_f1_skip_depth: f1_skip_depth_at_page_start,
+            entry_force_next_page: entry_force,
+            max_inspected_tok: out.max_inspected_tok,
+            page_uses_total_pages: out.page_uses_total_pages,
+        });
+
+        if let Some(c) = out.page_layout.cursor {
             if doc_cursor.is_none() {
                 doc_cursor = Some(DocumentCursor {
-                    page_index: page_layout.page_index,
-                    displayed_page_number: page_layout.displayed_page_number,
+                    page_index: out.page_layout.page_index,
+                    displayed_page_number: out.page_layout.displayed_page_number,
                     cursor: c,
                 });
             }
         }
-        next_state.displayed_page_number = page_layout.displayed_page_number.saturating_add(1);
-        pages.push(page_layout);
+        let mut next_state = out.next_page_state;
+        next_state.displayed_page_number =
+            out.page_layout.displayed_page_number.saturating_add(1);
+        pages.push(out.page_layout);
 
-        if ended_by_hpg || (ended_by_overflow && next_start >= tokens.len()) {
+        if out.ended_by_hpg || (out.ended_by_overflow && out.next_page_start_tok >= tokens.len()) {
             force_next_page = true;
         }
-        page_start_tok = next_start;
+        page_start_tok = out.next_page_start_tok;
         page_entry_state = next_state;
-        f1_skip_depth_at_page_start = next_f1;
+        f1_skip_depth_at_page_start = out.next_f1;
 
-        if !ended_by_hpg && !ended_by_overflow && page_start_tok >= tokens.len() {
+        if !out.ended_by_hpg && !out.ended_by_overflow && page_start_tok >= tokens.len() {
             break;
         }
     }
 
     if doc_cursor.is_none() {
-        if let Some(last_page) = pages.last_mut() {
-            if let Some(last_line) = last_page.lines.last() {
-                let c = LayoutCursor {
-                    token_index: cursor_tok,
-                    line_index: last_line.line_index,
-                    x_wpu: last_line.x_start_wpu + last_line.width_wpu,
-                    y_top_wpu: last_line.y_top_wpu,
-                    baseline_y_wpu: last_line.baseline_y_wpu,
-                    line_height_wpu: last_line.line_height_wpu,
-                };
-                last_page.cursor = Some(c);
-                doc_cursor = Some(DocumentCursor {
-                    page_index: last_page.page_index,
-                    displayed_page_number: last_page.displayed_page_number,
-                    cursor: c,
-                });
-            }
-        }
+        doc_cursor = apply_eof_cursor_fallback(&mut pages, cursor_tok);
     }
 
     let total_pages = pages.len();
@@ -4431,6 +4486,7 @@ fn layout_all_pages_pass(
             cursor: doc_cursor,
             total_pages,
         },
+        checkpoints,
         uses_total_pages,
     )
 }
@@ -4444,12 +4500,467 @@ pub fn layout_document_pages(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> DocumentLayout {
-    let (layout, uses_total_pages) = layout_all_pages_pass(doc, metrics, options, 1);
+    let (layout, _, uses_total_pages) =
+        layout_all_pages_pass_with_checkpoints(doc, metrics, options, 1);
     if uses_total_pages && layout.total_pages != 1 {
         let est = layout.total_pages;
-        layout_all_pages_pass(doc, metrics, options, est).0
+        layout_all_pages_pass_with_checkpoints(doc, metrics, options, est).0
     } else {
         layout
+    }
+}
+
+/// Incremental multi-page layout cache reusing untouched prefix and converged suffix pages.
+///
+/// Guarantees output identical to `layout_document_pages(doc, metrics, options)` on every call.
+#[derive(Debug, Clone)]
+pub struct IncrementalLayoutCache {
+    layout: Option<DocumentLayout>,
+    checkpoints: Vec<CachedPageCheckpoint>,
+    options: Option<LayoutOptions>,
+    initial_font_family: String,
+    initial_size_50pt: u32,
+    doc_revision: u64,
+    cached_cursor: usize,
+    estimated_total_pages: usize,
+    uses_total_pages: bool,
+    last_rebuilt_pages: usize,
+}
+
+impl Default for IncrementalLayoutCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IncrementalLayoutCache {
+    pub fn new() -> Self {
+        Self {
+            layout: None,
+            checkpoints: Vec::new(),
+            options: None,
+            initial_font_family: DEFAULT_FONT_FAMILY.to_string(),
+            initial_size_50pt: DEFAULT_FONT_SIZE_50PT,
+            doc_revision: 0,
+            cached_cursor: 0,
+            estimated_total_pages: 1,
+            uses_total_pages: false,
+            last_rebuilt_pages: 0,
+        }
+    }
+
+    /// Discard all cached pages and checkpoints.
+    pub fn invalidate(&mut self) {
+        self.layout = None;
+        self.checkpoints.clear();
+        self.options = None;
+        self.doc_revision = 0;
+        self.estimated_total_pages = 1;
+        self.uses_total_pages = false;
+        self.last_rebuilt_pages = 0;
+    }
+
+    /// Number of pages actually laid out during the most recent `update()` call.
+    pub fn last_rebuilt_pages(&self) -> usize {
+        self.last_rebuilt_pages
+    }
+
+    /// Borrow the currently cached `DocumentLayout`, if populated.
+    pub fn cached_layout(&self) -> Option<&DocumentLayout> {
+        self.layout.as_ref()
+    }
+
+    /// Incrementally update (or cold-build) the document layout and return a reference to it.
+    pub fn update(
+        &mut self,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+        options: &LayoutOptions,
+    ) -> &DocumentLayout {
+        let rev = doc.revision();
+        let cursor_tok = doc.cursor();
+        let opts_match = self.options.as_ref() == Some(options);
+
+        // 1. Exact cache hit or cursor-only move on the same revision & options.
+        if opts_match && self.doc_revision == rev && !self.checkpoints.is_empty() {
+            if self.cached_cursor == cursor_tok && self.layout.is_some() {
+                self.last_rebuilt_pages = 0;
+                return self.layout.as_ref().expect("checked is_some");
+            }
+            if self.layout.is_some() {
+                if let Some(ref mut layout) = self.layout {
+                    if let Some(old_dc) = layout.cursor.take() {
+                        if let Some(pg) = layout.pages.get_mut(old_dc.page_index) {
+                            pg.cursor = None;
+                        }
+                    }
+                }
+                let mut rebuilt = 0usize;
+                let placed = self.place_cursor_on_best_page(
+                    doc,
+                    cursor_tok,
+                    metrics,
+                    options,
+                    &mut rebuilt,
+                );
+                if let Some(ref mut l) = self.layout {
+                    l.cursor = placed;
+                }
+                self.cached_cursor = cursor_tok;
+                self.last_rebuilt_pages = rebuilt;
+                return self.layout.as_ref().expect("populated");
+            }
+        }
+
+        // 2. Check whether we can incrementally reuse prefix/suffix pages.
+        let dirty_opt = if opts_match && !self.checkpoints.is_empty() && self.layout.is_some() {
+            doc.dirty_since(self.doc_revision)
+        } else {
+            None
+        };
+
+        let can_incremental = dirty_opt.is_some_and(|d| d.min_dirty_tok > 0 || d.exact_span.is_some());
+        if !can_incremental {
+            self.cold_rebuild(doc, metrics, options);
+            return self.layout.as_ref().expect("populated");
+        }
+
+        let dirty = dirty_opt.unwrap();
+        let old_layout = self.layout.take().unwrap();
+        let mut old_pages = old_layout.pages;
+        let mut old_cps = std::mem::take(&mut self.checkpoints);
+
+        let mut keep_prefix = 0usize;
+        while keep_prefix < old_cps.len()
+            && old_cps[keep_prefix].max_inspected_tok < dirty.min_dirty_tok
+        {
+            keep_prefix += 1;
+        }
+        if keep_prefix >= old_cps.len() {
+            keep_prefix = old_cps.len().saturating_sub(1);
+        }
+
+        if keep_prefix == 0 && dirty.exact_span.is_none() {
+            self.cold_rebuild(doc, metrics, options);
+            return self.layout.as_ref().expect("populated");
+        }
+
+        let tokens = doc.tokens();
+        let mut new_pages: Vec<PageLayout> = Vec::with_capacity(old_pages.len());
+        let mut new_cps: Vec<CachedPageCheckpoint> = Vec::with_capacity(old_cps.len());
+        let mut doc_cursor: Option<DocumentCursor> = None;
+
+        // Keep untouched prefix pages (clearing stale cursor state if the cursor moved out).
+        for (p, mut pg) in old_pages.drain(..keep_prefix).enumerate() {
+            if let Some(c) = pg.cursor {
+                if cursor_tok == self.cached_cursor && doc_cursor.is_none() {
+                    doc_cursor = Some(DocumentCursor {
+                        page_index: p,
+                        displayed_page_number: pg.displayed_page_number,
+                        cursor: c,
+                    });
+                } else {
+                    pg.cursor = None;
+                }
+            }
+            new_pages.push(pg);
+        }
+        new_cps.extend(old_cps.drain(..keep_prefix));
+
+        let resume_cp = old_cps[0].clone();
+        let mut page_start_tok = resume_cp.page_start_tok;
+        let mut page_entry_state = resume_cp.entry_state;
+        let mut f1_skip_depth = resume_cp.entry_f1_skip_depth;
+        let mut force_next_page = resume_cp.entry_force_next_page;
+        let mut rebuilt = 0usize;
+        let mut converged = false;
+
+        let init_family = self.initial_font_family.clone();
+        let init_size = self.initial_size_50pt;
+        let est_total = self.estimated_total_pages;
+
+        while page_start_tok < tokens.len() || force_next_page || new_pages.is_empty() {
+            let entry_force = force_next_page;
+            force_next_page = false;
+            let page_index = new_pages.len();
+
+            let out = layout_single_page(
+                doc,
+                tokens,
+                page_index,
+                page_start_tok,
+                &page_entry_state,
+                f1_skip_depth,
+                &init_family,
+                init_size,
+                est_total,
+                metrics,
+                options,
+                if doc_cursor.is_none() {
+                    Some(cursor_tok)
+                } else {
+                    None
+                },
+            );
+            rebuilt += 1;
+
+            new_cps.push(CachedPageCheckpoint {
+                page_start_tok,
+                entry_state: page_entry_state,
+                entry_f1_skip_depth: f1_skip_depth,
+                entry_force_next_page: entry_force,
+                max_inspected_tok: out.max_inspected_tok,
+                page_uses_total_pages: out.page_uses_total_pages,
+            });
+            if let Some(c) = out.page_layout.cursor {
+                if doc_cursor.is_none() {
+                    doc_cursor = Some(DocumentCursor {
+                        page_index: out.page_layout.page_index,
+                        displayed_page_number: out.page_layout.displayed_page_number,
+                        cursor: c,
+                    });
+                }
+            }
+
+            let mut next_state = out.next_page_state;
+            next_state.displayed_page_number =
+                out.page_layout.displayed_page_number.saturating_add(1);
+            new_pages.push(out.page_layout);
+
+            if out.ended_by_hpg || (out.ended_by_overflow && out.next_page_start_tok >= tokens.len())
+            {
+                force_next_page = true;
+            }
+            page_start_tok = out.next_page_start_tok;
+            page_entry_state = next_state;
+            f1_skip_depth = out.next_f1;
+
+            if !out.ended_by_hpg && !out.ended_by_overflow && page_start_tok >= tokens.len() {
+                break;
+            }
+
+            // Attempt exact suffix convergence against remaining old checkpoints.
+            if let Some((max_dirty_old_end, net_delta)) = dirty.exact_span {
+                if let Some(match_rel) = old_cps.iter().position(|ocp| {
+                    ocp.page_start_tok > max_dirty_old_end
+                        && ocp.entry_state.table_resume.is_none()
+                        && ocp.entry_state.active_columns.is_none()
+                        && (ocp.page_start_tok as i128 + net_delta as i128)
+                            == page_start_tok as i128
+                        && ocp.entry_force_next_page == force_next_page
+                        && ocp.entry_f1_skip_depth == f1_skip_depth
+                        && ocp.entry_state == page_entry_state
+                }) {
+                    let base_pi = new_pages.len();
+                    for (off, mut pg) in old_pages.drain(match_rel..).enumerate() {
+                        pg.page_index = base_pi + off;
+                        shift_page_tokens(&mut pg, net_delta);
+                        pg.cursor = None;
+                        new_pages.push(pg);
+                    }
+                    for mut ocp in old_cps.drain(match_rel..) {
+                        shift_checkpoint_tokens(&mut ocp, net_delta);
+                        new_cps.push(ocp);
+                    }
+                    converged = true;
+                    break;
+                }
+            }
+        }
+        let _ = converged;
+
+        let new_uses_total = new_cps.iter().any(|c| c.page_uses_total_pages);
+        let new_total_pages = new_pages.len();
+
+        // If `[Total Pgs]` is referenced and page count changed from what chrome assumed,
+        // run a full pass with the exact new page count (matching `layout_document_pages`).
+        if new_uses_total && new_total_pages != self.estimated_total_pages {
+            let prev_rebuilt = rebuilt;
+            self.cold_rebuild_with_estimate(doc, metrics, options, new_total_pages);
+            self.last_rebuilt_pages = prev_rebuilt + self.last_rebuilt_pages;
+            return self.layout.as_ref().expect("populated");
+        }
+
+        // If the document previously ran with estimated_total_pages != 1 and no longer uses it,
+        // keep parity with `layout_document_pages` (which always starts at estimate = 1).
+        if !new_uses_total && self.estimated_total_pages != 1 {
+            self.estimated_total_pages = 1;
+        }
+
+        self.layout = Some(DocumentLayout {
+            pages: new_pages,
+            cursor: doc_cursor,
+            total_pages: new_total_pages,
+        });
+        self.checkpoints = new_cps;
+        self.uses_total_pages = new_uses_total;
+        self.doc_revision = rev;
+        self.options = Some(options.clone());
+
+        // If cursor sits in a kept prefix or shifted suffix page, update only the owning page.
+        if self.layout.as_ref().is_some_and(|l| l.cursor.is_none()) {
+            let placed = self.place_cursor_on_best_page(
+                doc,
+                cursor_tok,
+                metrics,
+                options,
+                &mut rebuilt,
+            );
+            if let Some(ref mut l) = self.layout {
+                l.cursor = placed;
+            }
+        }
+
+        self.cached_cursor = cursor_tok;
+        self.last_rebuilt_pages = rebuilt;
+        self.layout.as_ref().expect("populated")
+    }
+
+    fn place_cursor_on_best_page(
+        &mut self,
+        doc: &Document,
+        cursor_tok: usize,
+        metrics: &dyn FontMetricsProvider,
+        options: &LayoutOptions,
+        rebuilt: &mut usize,
+    ) -> Option<DocumentCursor> {
+        let hint_pi = self
+            .layout
+            .as_ref()?
+            .page_and_line_for_cursor(cursor_tok)
+            .0;
+        // Match full left-to-right first-page-wins semantics around page boundaries.
+        if hint_pi > 0
+            && self
+                .checkpoints
+                .get(hint_pi)
+                .is_some_and(|cp| cursor_tok <= cp.page_start_tok)
+        {
+            if let Some(dc) = self.rebuild_cursor_on_page(
+                doc,
+                hint_pi - 1,
+                cursor_tok,
+                metrics,
+                options,
+                rebuilt,
+            ) {
+                return Some(dc);
+            }
+        }
+        if let Some(dc) =
+            self.rebuild_cursor_on_page(doc, hint_pi, cursor_tok, metrics, options, rebuilt)
+        {
+            return Some(dc);
+        }
+        if hint_pi + 1 < self.checkpoints.len() {
+            if let Some(dc) = self.rebuild_cursor_on_page(
+                doc,
+                hint_pi + 1,
+                cursor_tok,
+                metrics,
+                options,
+                rebuilt,
+            ) {
+                return Some(dc);
+            }
+        }
+        if let Some(ref mut l) = self.layout {
+            apply_eof_cursor_fallback(&mut l.pages, cursor_tok)
+        } else {
+            None
+        }
+    }
+
+    fn rebuild_cursor_on_page(
+        &mut self,
+        doc: &Document,
+        target_pi: usize,
+        cursor_tok: usize,
+        metrics: &dyn FontMetricsProvider,
+        options: &LayoutOptions,
+        rebuilt: &mut usize,
+    ) -> Option<DocumentCursor> {
+        let cp = self.checkpoints.get(target_pi)?;
+        let out = layout_single_page(
+            doc,
+            doc.tokens(),
+            target_pi,
+            cp.page_start_tok,
+            &cp.entry_state,
+            cp.entry_f1_skip_depth,
+            &self.initial_font_family,
+            self.initial_size_50pt,
+            self.estimated_total_pages,
+            metrics,
+            options,
+            Some(cursor_tok),
+        );
+        *rebuilt += 1;
+        let dc = out.page_layout.cursor.map(|c| DocumentCursor {
+            page_index: target_pi,
+            displayed_page_number: out.page_layout.displayed_page_number,
+            cursor: c,
+        });
+        if let Some(ref mut l) = self.layout {
+            if let Some(slot) = l.pages.get_mut(target_pi) {
+                *slot = out.page_layout;
+            }
+        }
+        dc
+    }
+
+    fn cold_rebuild(
+        &mut self,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+        options: &LayoutOptions,
+    ) {
+        let (layout1, cps1, uses_total) =
+            layout_all_pages_pass_with_checkpoints(doc, metrics, options, 1);
+        let mut rebuilt = layout1.pages.len();
+        let (final_layout, final_cps, est) = if uses_total && layout1.total_pages != 1 {
+            let est = layout1.total_pages;
+            let (layout2, cps2, _) =
+                layout_all_pages_pass_with_checkpoints(doc, metrics, options, est);
+            rebuilt += layout2.pages.len();
+            (layout2, cps2, est)
+        } else {
+            (layout1, cps1, 1)
+        };
+        let init_state = LayoutState::from_document(doc, options);
+        self.initial_font_family = init_state.base_family;
+        self.initial_size_50pt = init_state.base_size_50pt;
+        self.layout = Some(final_layout);
+        self.checkpoints = final_cps;
+        self.options = Some(options.clone());
+        self.doc_revision = doc.revision();
+        self.cached_cursor = doc.cursor();
+        self.estimated_total_pages = est;
+        self.uses_total_pages = uses_total;
+        self.last_rebuilt_pages = rebuilt;
+    }
+
+    fn cold_rebuild_with_estimate(
+        &mut self,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+        options: &LayoutOptions,
+        est: usize,
+    ) {
+        let (layout, cps, uses_total) =
+            layout_all_pages_pass_with_checkpoints(doc, metrics, options, est);
+        let rebuilt = layout.pages.len();
+        let init_state = LayoutState::from_document(doc, options);
+        self.initial_font_family = init_state.base_family;
+        self.initial_size_50pt = init_state.base_size_50pt;
+        self.layout = Some(layout);
+        self.checkpoints = cps;
+        self.options = Some(options.clone());
+        self.doc_revision = doc.revision();
+        self.cached_cursor = doc.cursor();
+        self.estimated_total_pages = est;
+        self.uses_total_pages = uses_total;
+        self.last_rebuilt_pages = rebuilt;
     }
 }
 

@@ -4,14 +4,93 @@ use crate::buffer::PixelBuffer;
 use crate::font::{FontCatalog, RasterMode};
 use std::path::PathBuf;
 use wp_core::layout::{
-    layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle, LayoutLine,
-    LayoutOptions, PageLayout,
+    layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle, IncrementalLayoutCache,
+    LayoutLine, LayoutOptions, PageLayout,
 };
 use wp_core::{Attribute, Document, StyleMarkerKind, Token, Wpu};
 
 /// Exact WP 8.1 Page View vertical gap between stacked pages at 100 DPI:
 /// `5 px #000000` + `3 px #C1C1C1` + `1 px #000000` (`9 px` total).
 pub const INTER_PAGE_GAP_PX: i32 = 9;
+
+/// Axis-aligned pixel rectangle (`x, y, w, h`) used for incremental dirty-rect blitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl DirtyRect {
+    pub const EMPTY: Self = Self {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+
+    pub fn full(width_px: u32, height_px: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            w: width_px as i32,
+            h: height_px as i32,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.x.saturating_add(self.w).max(other.x.saturating_add(other.w));
+        let y1 = self.y.saturating_add(self.h).max(other.y.saturating_add(other.h));
+        Self {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0),
+            h: (y1 - y0).max(0),
+        }
+    }
+
+    pub fn clamp_to(self, width_px: u32, height_px: u32) -> Self {
+        if self.is_empty() {
+            return Self::EMPTY;
+        }
+        let x0 = self.x.max(0).min(width_px as i32);
+        let y0 = self.y.max(0).min(height_px as i32);
+        let x1 = self.x.saturating_add(self.w).max(0).min(width_px as i32);
+        let y1 = self.y.saturating_add(self.h).max(0).min(height_px as i32);
+        if x1 <= x0 || y1 <= y0 {
+            Self::EMPTY
+        } else {
+            Self {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            }
+        }
+    }
+}
+
+/// Saved pixels underneath the document insertion caret so blinking never repaints the document.
+#[derive(Debug, Clone)]
+pub(crate) struct CaretOverlay {
+    rect: DirtyRect,
+    saved_rgba: Vec<u8>,
+    visible: bool,
+    color: [u8; 4],
+}
 
 /// Scaling/viewport projection mode for the document pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -159,9 +238,53 @@ pub struct RenderedView {
     pub dpi: u32,
     pub show_reveal_codes: bool,
     pub reveal_hits: Vec<RevealHitBox>,
+    pub(crate) caret_overlay: Option<CaretOverlay>,
+    pub(crate) last_config: Option<RenderConfig>,
+    pub(crate) last_doc_id: u64,
+    pub(crate) last_doc_revision: u64,
 }
 
 impl RenderedView {
+    /// Drop cached identity metadata so the next `render_with_cache_into` repaints fully
+    /// while still reusing this view's `PixelBuffer` allocation.
+    pub fn invalidate_pixel_cache(&mut self) {
+        self.last_config = None;
+        self.last_doc_id = 0;
+        self.last_doc_revision = 0;
+        self.caret_overlay = None;
+    }
+
+    /// Toggle the document insertion caret using its saved underlay pixels, without re-rendering.
+    ///
+    /// Returns `Some(dirty_rect)` when visibility actually changed.
+    pub fn set_caret_visible(&mut self, visible: bool) -> Option<DirtyRect> {
+        let ov = self.caret_overlay.as_mut()?;
+        if ov.visible == visible || ov.rect.is_empty() {
+            return None;
+        }
+        if visible {
+            self.buffer.fill_rect_clipped(
+                ov.rect.x,
+                ov.rect.y,
+                ov.rect.w,
+                ov.rect.h,
+                ov.color,
+                [0, 0, self.buffer.width() as i32, self.buffer.height() as i32],
+            );
+            ov.visible = true;
+        } else {
+            self.buffer.restore_rect_rgba(
+                ov.rect.x,
+                ov.rect.y,
+                ov.rect.w,
+                ov.rect.h,
+                &ov.saved_rgba,
+            );
+            ov.visible = false;
+        }
+        Some(ov.rect)
+    }
+
     /// Map canvas-local pixel coordinates to a document token, split divider, or Reveal Codes token.
     pub fn hit_test_point(&self, px_x: i32, px_y: i32, min_cursor: usize) -> CanvasHit {
         if self.show_reveal_codes {
@@ -394,8 +517,306 @@ impl PageRenderer {
 
     /// Render the document and return both the RGBA pixel buffer and exact hit-test metadata.
     pub fn render_with_metrics(&self, doc: &Document, config: &RenderConfig) -> RenderedView {
-        let mut buf = PixelBuffer::new(config.width_px, config.height_px);
+        let mut cache = IncrementalLayoutCache::new();
+        let mut view = None;
+        let _ = self.render_with_cache_into(doc, config, &mut cache, &mut view);
+        view.expect("render_with_cache_into always populates view")
+    }
 
+    /// Incrementally render `doc` into a persistent `RenderedView` reusing `layout_cache` and
+    /// its existing `PixelBuffer`, returning the pixel `DirtyRect` that changed.
+    pub fn render_with_cache_into(
+        &self,
+        doc: &Document,
+        config: &RenderConfig,
+        layout_cache: &mut IncrementalLayoutCache,
+        view: &mut Option<RenderedView>,
+    ) -> DirtyRect {
+        let w = config.width_px as i32;
+        let h = config.height_px as i32;
+        let split_y = if config.show_reveal_codes {
+            let ratio = config.reveal_codes_ratio.clamp(0.1, 0.7);
+            ((config.height_px as f32) * (1.0 - ratio)).round() as u32
+        } else {
+            config.height_px
+        };
+        let reveal_active = config.show_reveal_codes && split_y < config.height_px;
+        let sel = config.selection.and_then(|(a, b)| {
+            if a != b {
+                Some((a.min(b), a.max(b)))
+            } else {
+                None
+            }
+        });
+        let ink = [
+            config.doc_fg_rgb[0],
+            config.doc_fg_rgb[1],
+            config.doc_fg_rgb[2],
+            255,
+        ];
+        let workspace_bg = [211, 211, 211, 255];
+
+        // Always restore any previously drawn caret overlay first so underlay stays pristine.
+        let mut old_caret_dirty = DirtyRect::EMPTY;
+        if let Some(ref mut rv) = view {
+            if let Some(d) = rv.set_caret_visible(false) {
+                old_caret_dirty = d;
+            }
+        }
+
+        let layout_opts = LayoutOptions {
+            enable_kerning: config.enable_kerning,
+            size_ratios: config.size_ratios,
+            ..LayoutOptions::default()
+        };
+        let doc_layout = layout_cache.update(doc, &self.catalog, &layout_opts);
+        let (page_rects, primary_rect, scale, primary_idx, total_content_w_px, total_content_h_px) =
+            compute_page_geometry(doc_layout, config, split_y);
+
+        let doc_id = doc.doc_id();
+        let rev = doc.revision();
+        let can_reuse_buf = view.as_ref().is_some_and(|rv| {
+            rv.last_doc_id == doc_id
+                && rv.buffer.width() == config.width_px
+                && rv.buffer.height() == config.height_px
+                && rv.split_y_px == split_y
+                && rv.show_reveal_codes == reveal_active
+                && rv.page_rects == page_rects
+                && rv
+                    .last_config
+                    .is_some_and(|pc| static_config_eq(&pc, config))
+        });
+
+        let mut dirty = old_caret_dirty;
+        let mut reveal_hits = Vec::new();
+        let mut divider_height_px = 0u32;
+
+        if can_reuse_buf {
+            let rv = view.as_mut().expect("checked is_some");
+            let prev_cfg = rv.last_config.expect("checked is_some");
+            let prev_sel = prev_cfg.selection.and_then(|(a, b)| {
+                if a != b {
+                    Some((a.min(b), a.max(b)))
+                } else {
+                    None
+                }
+            });
+            let is_cursor_only = rv.last_doc_revision == rev && prev_sel == sel;
+
+            if is_cursor_only {
+                // Fast Path A: cursor-only move on the same document revision; skip document pane.
+            } else if rv.document_layout.pages.len() == doc_layout.pages.len() {
+                // Fast Path B: diff visible pages and repaint only changed vertical bands.
+                let mut doc_dirty = DirtyRect::EMPTY;
+                let page_count = doc_layout.pages.len();
+                let is_multipage_direct =
+                    config.view_mode == ViewMode::PageDirect && page_count > 1;
+                for rect in &page_rects {
+                    let draw_gap_after = is_multipage_direct && rect.page_index + 1 < page_count;
+                    let gap_after = if draw_gap_after {
+                        INTER_PAGE_GAP_PX
+                    } else {
+                        0
+                    };
+                    if rect.y + rect.h + gap_after < -2 || rect.y > split_y as i32 + 2 {
+                        continue;
+                    }
+                    let old_p = &rv.document_layout.pages[rect.page_index];
+                    let new_p = &doc_layout.pages[rect.page_index];
+                    let band = page_diff_vertical_band(
+                        old_p,
+                        new_p,
+                        rect,
+                        gap_after,
+                        prev_sel != sel,
+                        config.dpi,
+                        scale,
+                        split_y as i32,
+                    );
+                    if let Some((y0, y1)) = band {
+                        doc_dirty = doc_dirty.union(DirtyRect {
+                            x: 0,
+                            y: y0,
+                            w,
+                            h: (y1 - y0).max(0),
+                        });
+                    }
+                }
+                if !doc_dirty.is_empty() {
+                    let clip = [0, doc_dirty.y, w, doc_dirty.y + doc_dirty.h];
+                    self.paint_document_pane_region(
+                        &mut rv.buffer,
+                        doc_layout,
+                        &page_rects,
+                        config,
+                        sel,
+                        split_y,
+                        scale,
+                        clip,
+                    );
+                    dirty = dirty.union(doc_dirty);
+                }
+            } else {
+                let clip = [0, 0, w, split_y as i32];
+                rv.buffer.fill_rect_clipped(0, 0, w, split_y as i32, workspace_bg, clip);
+                self.paint_document_pane_region(
+                    &mut rv.buffer,
+                    doc_layout,
+                    &page_rects,
+                    config,
+                    sel,
+                    split_y,
+                    scale,
+                    clip,
+                );
+                dirty = dirty.union(DirtyRect {
+                    x: 0,
+                    y: 0,
+                    w,
+                    h: split_y as i32,
+                });
+            }
+
+            if reveal_active {
+                let (dh, hits) = self.render_reveal_codes_pane(&mut rv.buffer, doc, split_y, config);
+                divider_height_px = dh;
+                reveal_hits = hits;
+                dirty = dirty.union(DirtyRect {
+                    x: 0,
+                    y: split_y as i32,
+                    w,
+                    h: (h - split_y as i32).max(0),
+                });
+            }
+
+            let new_overlay = if sel.is_none() {
+                build_caret_overlay(
+                    &mut rv.buffer,
+                    doc_layout,
+                    &page_rects,
+                    config,
+                    split_y,
+                    scale,
+                    ink,
+                    config.show_cursor,
+                )
+            } else {
+                None
+            };
+            if let Some(ref ov) = new_overlay {
+                if ov.visible {
+                    dirty = dirty.union(ov.rect);
+                }
+            }
+
+            // Update metadata on the reused view.
+            rv.layout = doc_layout.pages[primary_idx].clone();
+            rv.document_layout = doc_layout.clone();
+            rv.page_rects = page_rects;
+            rv.total_content_w_px = total_content_w_px;
+            rv.total_content_h_px = total_content_h_px;
+            rv.split_y_px = split_y;
+            rv.divider_height_px = divider_height_px;
+            rv.sheet_x_px = primary_rect.x;
+            rv.sheet_y_px = primary_rect.y;
+            rv.sheet_w_px = primary_rect.w;
+            rv.sheet_h_px = primary_rect.h;
+            rv.scale = scale;
+            rv.dpi = config.dpi;
+            rv.show_reveal_codes = reveal_active;
+            rv.reveal_hits = reveal_hits;
+            rv.caret_overlay = new_overlay;
+            rv.last_config = Some(*config);
+            rv.last_doc_id = doc_id;
+            rv.last_doc_revision = rev;
+            return dirty.clamp_to(config.width_px, config.height_px);
+        }
+
+        // Cold / resize / scroll / view-mode fallback: reuse existing PixelBuffer allocation if present.
+        let mut buf = if let Some(mut old_view) = view.take() {
+            old_view
+                .buffer
+                .resize_clear(config.width_px, config.height_px, workspace_bg);
+            old_view.buffer
+        } else {
+            let mut b = PixelBuffer::new(config.width_px, config.height_px);
+            b.clear(workspace_bg);
+            b
+        };
+
+        let doc_clip = [0, 0, w, split_y as i32];
+        self.paint_document_pane_region(
+            &mut buf,
+            doc_layout,
+            &page_rects,
+            config,
+            sel,
+            split_y,
+            scale,
+            doc_clip,
+        );
+
+        if reveal_active {
+            let (dh, hits) = self.render_reveal_codes_pane(&mut buf, doc, split_y, config);
+            divider_height_px = dh;
+            reveal_hits = hits;
+        }
+
+        let new_overlay = if sel.is_none() {
+            build_caret_overlay(
+                &mut buf,
+                doc_layout,
+                &page_rects,
+                config,
+                split_y,
+                scale,
+                ink,
+                config.show_cursor,
+            )
+        } else {
+            None
+        };
+
+        *view = Some(RenderedView {
+            buffer: buf,
+            layout: doc_layout.pages[primary_idx].clone(),
+            document_layout: doc_layout.clone(),
+            page_rects,
+            total_content_w_px,
+            total_content_h_px,
+            split_y_px: split_y,
+            divider_height_px,
+            sheet_x_px: primary_rect.x,
+            sheet_y_px: primary_rect.y,
+            sheet_w_px: primary_rect.w,
+            sheet_h_px: primary_rect.h,
+            scale,
+            dpi: config.dpi,
+            show_reveal_codes: reveal_active,
+            reveal_hits,
+            caret_overlay: new_overlay,
+            last_config: Some(*config),
+            last_doc_id: doc_id,
+            last_doc_revision: rev,
+        });
+        DirtyRect::full(config.width_px, config.height_px)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_document_pane_region(
+        &self,
+        buf: &mut PixelBuffer,
+        doc_layout: &DocumentLayout,
+        page_rects: &[PageScreenRect],
+        config: &RenderConfig,
+        sel: Option<(usize, usize)>,
+        split_y: u32,
+        scale: f32,
+        doc_clip: [i32; 4],
+    ) {
+        if doc_clip[2] <= doc_clip[0] || doc_clip[3] <= doc_clip[1] {
+            return;
+        }
         // Exact Motif palette sampled from live WordPerfect 8.1 (`xwp` under Xvfb).
         let workspace_bg = [211, 211, 211, 255];
         let paper = [
@@ -420,153 +841,39 @@ impl PageRenderer {
         ];
         let redline_ink = [192, 0, 0, 255];
 
-        buf.clear(workspace_bg);
-
-        let split_y = if config.show_reveal_codes {
-            let ratio = config.reveal_codes_ratio.clamp(0.1, 0.7);
-            ((config.height_px as f32) * (1.0 - ratio)).round() as u32
-        } else {
-            config.height_px
-        };
-
-        let doc_layout = self.layout_document_with_options(
-            doc,
-            &LayoutOptions {
-                enable_kerning: config.enable_kerning,
-                size_ratios: config.size_ratios,
-                ..LayoutOptions::default()
-            },
+        // Clear only the clipped dirty region before repainting intersecting page layers.
+        buf.fill_rect_clipped(
+            doc_clip[0],
+            doc_clip[1],
+            doc_clip[2] - doc_clip[0],
+            doc_clip[3] - doc_clip[1],
+            workspace_bg,
+            doc_clip,
         );
+
         let page_count = doc_layout.pages.len();
-        let target_idx = config
-            .page_index
-            .or_else(|| {
-                if config.view_mode == ViewMode::FitPage {
-                    doc_layout.cursor.map(|c| c.page_index)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0)
-            .min(page_count.saturating_sub(1));
-
-        let doc_clip = [0, 0, config.width_px as i32, split_y as i32];
-        let sel = config.selection.and_then(|(a, b)| {
-            if a != b {
-                Some((a.min(b), a.max(b)))
-            } else {
-                None
-            }
-        });
-
-        let zoom_scale = if config.view_mode == ViewMode::PageDirect && config.zoom_percent != 100 {
-            (config.zoom_percent.clamp(25, 400) as f32) / 100.0
-        } else {
-            1.0f32
-        };
-
-        let mut total_content_w_px = 0i32;
-        let mut total_content_h_px = 0i32;
-        let mut stack_y: Vec<i32> = Vec::with_capacity(page_count);
-        for (i, p) in doc_layout.pages.iter().enumerate() {
-            if i > 0 {
-                total_content_h_px += INTER_PAGE_GAP_PX;
-            }
-            stack_y.push(total_content_h_px);
-            let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
-            let ph_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
-            let (pw, ph) = if zoom_scale == 1.0 {
-                (pw_raw, ph_raw)
-            } else {
-                (
-                    ((pw_raw as f32) * zoom_scale).round().max(1.0) as i32,
-                    ((ph_raw as f32) * zoom_scale).round().max(1.0) as i32,
-                )
-            };
-            total_content_w_px = total_content_w_px.max(pw);
-            total_content_h_px += ph;
-        }
-
-        let (page_rects, primary_rect, scale, primary_idx) = match config.view_mode {
-            ViewMode::PageDirect => {
-                let target_origin_offset = config
-                    .page_index
-                    .map(|idx| stack_y[idx.min(page_count.saturating_sub(1))])
-                    .unwrap_or(0);
-                let mut rects = Vec::with_capacity(page_count);
-                for (i, p) in doc_layout.pages.iter().enumerate() {
-                    let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
-                    let ph_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
-                    let (pw, ph) = if zoom_scale == 1.0 {
-                        (pw_raw, ph_raw)
-                    } else {
-                        (
-                            ((pw_raw as f32) * zoom_scale).round().max(1.0) as i32,
-                            ((ph_raw as f32) * zoom_scale).round().max(1.0) as i32,
-                        )
-                    };
-                    let default_x = ((config.width_px as i32) - pw) / 2;
-                    let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px;
-                    let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px
-                        + stack_y[i]
-                        - target_origin_offset;
-                    rects.push(PageScreenRect {
-                        page_index: i,
-                        x: sx,
-                        y: sy,
-                        w: pw,
-                        h: ph,
-                    });
-                }
-                let p_idx = config.page_index.unwrap_or(0).min(page_count - 1);
-                let primary = rects[p_idx];
-                (rects, primary, zoom_scale, p_idx)
-            }
-            ViewMode::FitPage => {
-                let p = &doc_layout.pages[target_idx];
-                let page_w_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1) as f32;
-                let page_h_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1) as f32;
-                let pad = 12u32;
-                let avail_w = config.width_px.saturating_sub(pad * 2).max(1) as f32;
-                let avail_h = split_y.saturating_sub(pad * 2).max(1) as f32;
-                let sc = (avail_w / page_w_raw).min(avail_h / page_h_raw).min(1.0);
-                let sw = (page_w_raw * sc).round().max(1.0) as i32;
-                let sh = (page_h_raw * sc).round().max(1.0) as i32;
-                let sx = ((config.width_px as i32) - sw) / 2;
-                let sy = pad as i32;
-                let rect = PageScreenRect {
-                    page_index: target_idx,
-                    x: sx,
-                    y: sy,
-                    w: sw,
-                    h: sh,
-                };
-                (vec![rect], rect, sc, target_idx)
-            }
-        };
-
         let render_dpi = ((config.dpi as f32) * scale).round().max(24.0) as u32;
         let is_multipage_direct = config.view_mode == ViewMode::PageDirect && page_count > 1;
 
-        for rect in &page_rects {
+        for rect in page_rects {
             let page = &doc_layout.pages[rect.page_index];
             let sheet_x = rect.x;
             let sheet_y = rect.y;
             let sheet_w = rect.w;
             let sheet_h = rect.h;
 
-            // Draw inter-page gap directly below this sheet when stacking multiple pages.
             let draw_gap_after = is_multipage_direct && rect.page_index + 1 < page_count;
             let gap_end = if draw_gap_after {
                 sheet_y + sheet_h + INTER_PAGE_GAP_PX
             } else {
                 sheet_y + sheet_h
             };
-            if gap_end < -2 || sheet_y > split_y as i32 + 2 {
+            if gap_end < doc_clip[1] - 2 || sheet_y > doc_clip[3] + 2 || sheet_y > split_y as i32 + 2
+            {
                 continue;
             }
 
-            // White paper sheet + crisp Motif outline (clipped cleanly when scrolled).
+            // White paper sheet + crisp Motif outline (clipped cleanly when scrolled/dirty).
             buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, sheet_h, paper, doc_clip);
             if sheet_w > 0 && sheet_h > 0 {
                 buf.fill_rect_clipped(sheet_x - 1, sheet_y, 1, sheet_h, paper_border, doc_clip);
@@ -636,7 +943,7 @@ impl PageRenderer {
                 }
             }
 
-            // Table cell fills and rules (Phase 5 M2), clipped to the document pane.
+            // Table cell fills and rules (Phase 5 M2), clipped to the dirty region.
             for fill in &page.table_fills {
                 let fx = wpu_to_screen_x(fill.x_wpu);
                 let fy = wpu_to_screen_y(fill.y_wpu);
@@ -657,7 +964,8 @@ impl PageRenderer {
             }
             if config.show_table_gridlines {
                 for rule in &page.table_rules {
-                    let thick = ((Wpu(rule.thickness_wpu.max(12)).to_pixels(config.dpi) as f32) * scale)
+                    let thick = ((Wpu(rule.thickness_wpu.max(12)).to_pixels(config.dpi) as f32)
+                        * scale)
                         .round()
                         .max(1.0) as i32;
                     let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
@@ -690,7 +998,7 @@ impl PageRenderer {
 
             // Draw body lines (selection-aware), then non-editable header/footer/page-number lines.
             self.draw_layout_lines(
-                &mut buf,
+                buf,
                 &page.lines,
                 sel,
                 sheet_x,
@@ -699,7 +1007,6 @@ impl PageRenderer {
                 config.dpi,
                 render_dpi,
                 config.raster_mode,
-                split_y,
                 doc_clip,
                 ink,
                 paper,
@@ -707,7 +1014,7 @@ impl PageRenderer {
             );
             if !page.header_lines.is_empty() {
                 self.draw_layout_lines(
-                    &mut buf,
+                    buf,
                     &page.header_lines,
                     None,
                     sheet_x,
@@ -716,7 +1023,6 @@ impl PageRenderer {
                     config.dpi,
                     render_dpi,
                     config.raster_mode,
-                    split_y,
                     doc_clip,
                     ink,
                     paper,
@@ -725,7 +1031,7 @@ impl PageRenderer {
             }
             if !page.footer_lines.is_empty() {
                 self.draw_layout_lines(
-                    &mut buf,
+                    buf,
                     &page.footer_lines,
                     None,
                     sheet_x,
@@ -734,7 +1040,6 @@ impl PageRenderer {
                     config.dpi,
                     render_dpi,
                     config.raster_mode,
-                    split_y,
                     doc_clip,
                     ink,
                     paper,
@@ -743,7 +1048,7 @@ impl PageRenderer {
             }
             if let Some(ref pn_line) = page.page_number_line {
                 self.draw_layout_lines(
-                    &mut buf,
+                    buf,
                     std::slice::from_ref(pn_line),
                     None,
                     sheet_x,
@@ -752,53 +1057,12 @@ impl PageRenderer {
                     config.dpi,
                     render_dpi,
                     config.raster_mode,
-                    split_y,
                     doc_clip,
                     ink,
                     paper,
                     redline_ink,
                 );
             }
-
-            // Document insertion cursor bar on the owning page (hidden while selecting).
-            if config.show_cursor && sel.is_none() {
-                if let Some(cur) = page.cursor {
-                    let cx = wpu_to_screen_x(cur.x_wpu);
-                    let cy = wpu_to_screen_y(cur.y_top_wpu);
-                    let ch = ((Wpu(cur.line_height_wpu).to_pixels(config.dpi) as f32) * scale)
-                        .round()
-                        .max(8.0) as i32;
-                    buf.fill_rect_clipped(cx, cy, 1, ch, ink, doc_clip);
-                }
-            }
-        }
-
-        // Classic WP 8.1 bottom Reveal Codes split pane.
-        let (divider_height_px, reveal_hits) =
-            if config.show_reveal_codes && split_y < config.height_px {
-                self.render_reveal_codes_pane(&mut buf, doc, split_y, config)
-            } else {
-                (0, Vec::new())
-            };
-
-        let layout = doc_layout.pages[primary_idx].clone();
-        RenderedView {
-            buffer: buf,
-            layout,
-            document_layout: doc_layout,
-            page_rects,
-            total_content_w_px,
-            total_content_h_px,
-            split_y_px: split_y,
-            divider_height_px,
-            sheet_x_px: primary_rect.x,
-            sheet_y_px: primary_rect.y,
-            sheet_w_px: primary_rect.w,
-            sheet_h_px: primary_rect.h,
-            scale,
-            dpi: config.dpi,
-            show_reveal_codes: config.show_reveal_codes && split_y < config.height_px,
-            reveal_hits,
         }
     }
 
@@ -814,7 +1078,6 @@ impl PageRenderer {
         dpi: u32,
         render_dpi: u32,
         raster_mode: RasterMode,
-        split_y: u32,
         doc_clip: [i32; 4],
         ink: [u8; 4],
         paper: [u8; 4],
@@ -828,9 +1091,11 @@ impl PageRenderer {
         };
         for line in lines {
             let line_top_px = wpu_to_screen_y(line.y_top_wpu);
-            let line_bot_px = line_top_px
-                + ((Wpu(line.line_height_wpu).to_pixels(dpi) as f32) * scale).round() as i32;
-            if line_bot_px < 0 || line_top_px > split_y as i32 {
+            let line_h_px = ((Wpu(line.line_height_wpu).to_pixels(dpi) as f32) * scale).round()
+                as i32;
+            let line_bot_px = line_top_px + line_h_px;
+            let pad = 24.max(line_h_px);
+            if line_bot_px + pad < doc_clip[1] || line_top_px - pad > doc_clip[3] {
                 continue;
             }
             for g in &line.glyphs {
@@ -874,18 +1139,19 @@ impl PageRenderer {
                 };
 
                 if !g.is_space {
-                    if let Some(bmp) =
-                        self.catalog
-                            .rasterize_glyph(&g.style, render_dpi, raster_mode, g.ch)
-                    {
-                        buf.blit_glyph(
-                            gx + bmp.bitmap_left,
-                            gy - bmp.bitmap_top,
-                            &bmp,
-                            fg,
-                            Some(doc_clip),
-                        );
-                    } else {
+                    let drawn = self
+                        .catalog
+                        .with_cached_glyph(&g.style, render_dpi, raster_mode, g.ch, |bmp| {
+                            buf.blit_cached_glyph(
+                                gx + bmp.bitmap_left as i32,
+                                gy - bmp.bitmap_top as i32,
+                                bmp,
+                                fg,
+                                Some(doc_clip),
+                            );
+                        })
+                        .is_some();
+                    if !drawn {
                         // Minimal ink fallback when no Type 1 font exists on the machine.
                         buf.fill_rect_clipped(gx, gy - 8, (adv_px - 1).max(2), 8, fg, doc_clip);
                     }
@@ -1015,11 +1281,28 @@ impl PageRenderer {
         }
 
         let mut rows: Vec<Vec<PlacedRevealItem>> = Vec::new();
+        let visible_rows = ((h - pane_top - 4) / row_h).max(1) as usize;
         let mut cur_row: Vec<PlacedRevealItem> = Vec::new();
         let mut cx = pad_x;
         let mut cursor_row_idx = 0usize;
         let cursor_tok = doc.cursor();
         let tokens = doc.tokens();
+
+        // Scan backward to at most `visible_rows + 1` hard-breaking tokens before `cursor_tok`
+        // so Reveal Codes layout runs in O(visible_rows) even on large documents.
+        let mut win_start = 0usize;
+        let mut hard_breaks_seen = 0usize;
+        let mut scan = cursor_tok.min(tokens.len());
+        while scan > 0 {
+            scan -= 1;
+            if is_reveal_hard_break(&tokens[scan]) {
+                hard_breaks_seen += 1;
+                if hard_breaks_seen >= visible_rows.saturating_add(1) {
+                    win_start = scan + 1;
+                    break;
+                }
+            }
+        }
 
         let push_row = |rows: &mut Vec<Vec<PlacedRevealItem>>,
                         cur_row: &mut Vec<PlacedRevealItem>,
@@ -1028,7 +1311,7 @@ impl PageRenderer {
             *cx = pad_x;
         };
 
-        for idx in 0..=tokens.len() {
+        for idx in win_start..=tokens.len() {
             if let Some((anchor, _)) = sel_pair {
                 if idx == anchor {
                     let iw = measure_text_px(&chip_style, "Select") + 8;
@@ -1232,12 +1515,14 @@ impl PageRenderer {
             if breaks_after {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
+            if idx > cursor_tok && rows.len() > cursor_row_idx.max(visible_rows.saturating_sub(1)) {
+                break;
+            }
         }
         if !cur_row.is_empty() {
             rows.push(cur_row);
         }
 
-        let visible_rows = ((h - pane_top - 4) / row_h).max(1) as usize;
         let first_row = if cursor_row_idx >= visible_rows {
             cursor_row_idx + 1 - visible_rows
         } else {
@@ -1274,18 +1559,19 @@ impl PageRenderer {
                 match &placed.item {
                     RevealItem::Char(' ') => {}
                     RevealItem::Char(ch) => {
-                        if let Some(bmp) =
-                            self.catalog
-                                .rasterize_glyph(&text_style, dpi, RasterMode::Monochrome, *ch)
-                        {
-                            buf.blit_glyph(
-                                placed.x + bmp.bitmap_left,
-                                text_baseline - bmp.bitmap_top,
-                                &bmp,
-                                ink,
-                                Some(pane_clip),
-                            );
-                        } else {
+                        let drawn = self
+                            .catalog
+                            .with_cached_glyph(&text_style, dpi, RasterMode::Monochrome, *ch, |bmp| {
+                                buf.blit_cached_glyph(
+                                    placed.x + bmp.bitmap_left as i32,
+                                    text_baseline - bmp.bitmap_top as i32,
+                                    bmp,
+                                    ink,
+                                    Some(pane_clip),
+                                );
+                            })
+                            .is_some();
+                        if !drawn {
                             buf.fill_rect_clipped(
                                 placed.x,
                                 ry + 5,
@@ -1315,20 +1601,21 @@ impl PageRenderer {
                         );
                         let mut lx = placed.x + if *left_pointed { 8 } else { 4 };
                         for ch in label.chars() {
-                            if let Some(bmp) = self.catalog.rasterize_glyph(
+                            let _ = self.catalog.with_cached_glyph(
                                 &chip_style,
                                 dpi,
                                 RasterMode::Monochrome,
                                 ch,
-                            ) {
-                                buf.blit_glyph(
-                                    lx + bmp.bitmap_left,
-                                    chip_baseline - bmp.bitmap_top,
-                                    &bmp,
-                                    chip_ink,
-                                    Some(pane_clip),
-                                );
-                            }
+                                |bmp| {
+                                    buf.blit_cached_glyph(
+                                        lx + bmp.bitmap_left as i32,
+                                        chip_baseline - bmp.bitmap_top as i32,
+                                        bmp,
+                                        chip_ink,
+                                        Some(pane_clip),
+                                    );
+                                },
+                            );
                             lx += Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
                                 .to_pixels(dpi)
                                 .max(1);
@@ -1365,20 +1652,21 @@ impl PageRenderer {
                         );
                         let mut lx = placed.x + 4;
                         for ch in "Select".chars() {
-                            if let Some(bmp) = self.catalog.rasterize_glyph(
+                            let _ = self.catalog.with_cached_glyph(
                                 &chip_style,
                                 dpi,
                                 RasterMode::Monochrome,
                                 ch,
-                            ) {
-                                buf.blit_glyph(
-                                    lx + bmp.bitmap_left,
-                                    chip_baseline - bmp.bitmap_top,
-                                    &bmp,
-                                    select_red,
-                                    Some(pane_clip),
-                                );
-                            }
+                                |bmp| {
+                                    buf.blit_cached_glyph(
+                                        lx + bmp.bitmap_left as i32,
+                                        chip_baseline - bmp.bitmap_top as i32,
+                                        bmp,
+                                        select_red,
+                                        Some(pane_clip),
+                                    );
+                                },
+                            );
                             lx += Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
                                 .to_pixels(dpi)
                                 .max(1);
@@ -1392,6 +1680,289 @@ impl PageRenderer {
             }
         }
         (divider_h, hit_boxes)
+    }
+}
+
+fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
+    a.dpi == b.dpi
+        && a.width_px == b.width_px
+        && a.height_px == b.height_px
+        && a.show_reveal_codes == b.show_reveal_codes
+        && a.reveal_codes_ratio == b.reveal_codes_ratio
+        && a.view_mode == b.view_mode
+        && a.raster_mode == b.raster_mode
+        && a.show_margin_guides == b.show_margin_guides
+        && a.scroll_x_px == b.scroll_x_px
+        && a.scroll_y_px == b.scroll_y_px
+        && a.page_origin_x_px == b.page_origin_x_px
+        && a.page_origin_y_px == b.page_origin_y_px
+        && a.page_index == b.page_index
+        && a.enable_kerning == b.enable_kerning
+        && a.show_table_gridlines == b.show_table_gridlines
+        && a.reveal_wrap_lines == b.reveal_wrap_lines
+        && a.reveal_show_spaces_as_diamonds == b.reveal_show_spaces_as_diamonds
+        && a.doc_bg_rgb == b.doc_bg_rgb
+        && a.doc_fg_rgb == b.doc_fg_rgb
+        && a.reveal_bg_rgb == b.reveal_bg_rgb
+        && a.reveal_fg_rgb == b.reveal_fg_rgb
+        && a.margin_guide_rgb == b.margin_guide_rgb
+        && a.size_ratios == b.size_ratios
+        && a.zoom_percent == b.zoom_percent
+}
+
+fn compute_page_geometry(
+    doc_layout: &DocumentLayout,
+    config: &RenderConfig,
+    split_y: u32,
+) -> (Vec<PageScreenRect>, PageScreenRect, f32, usize, i32, i32) {
+    let page_count = doc_layout.pages.len();
+    let target_idx = config
+        .page_index
+        .or_else(|| {
+            if config.view_mode == ViewMode::FitPage {
+                doc_layout.cursor.map(|c| c.page_index)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+        .min(page_count.saturating_sub(1));
+
+    let zoom_scale = if config.view_mode == ViewMode::PageDirect && config.zoom_percent != 100 {
+        (config.zoom_percent.clamp(25, 400) as f32) / 100.0
+    } else {
+        1.0f32
+    };
+
+    let mut total_content_w_px = 0i32;
+    let mut total_content_h_px = 0i32;
+    let mut stack_y: Vec<i32> = Vec::with_capacity(page_count);
+    for (i, p) in doc_layout.pages.iter().enumerate() {
+        if i > 0 {
+            total_content_h_px += INTER_PAGE_GAP_PX;
+        }
+        stack_y.push(total_content_h_px);
+        let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
+        let ph_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
+        let (pw, ph) = if zoom_scale == 1.0 {
+            (pw_raw, ph_raw)
+        } else {
+            (
+                ((pw_raw as f32) * zoom_scale).round().max(1.0) as i32,
+                ((ph_raw as f32) * zoom_scale).round().max(1.0) as i32,
+            )
+        };
+        total_content_w_px = total_content_w_px.max(pw);
+        total_content_h_px += ph;
+    }
+
+    let (page_rects, primary_rect, scale, primary_idx) = match config.view_mode {
+        ViewMode::PageDirect => {
+            let target_origin_offset = config
+                .page_index
+                .map(|idx| stack_y[idx.min(page_count.saturating_sub(1))])
+                .unwrap_or(0);
+            let mut rects = Vec::with_capacity(page_count);
+            for (i, p) in doc_layout.pages.iter().enumerate() {
+                let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
+                let ph_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
+                let (pw, ph) = if zoom_scale == 1.0 {
+                    (pw_raw, ph_raw)
+                } else {
+                    (
+                        ((pw_raw as f32) * zoom_scale).round().max(1.0) as i32,
+                        ((ph_raw as f32) * zoom_scale).round().max(1.0) as i32,
+                    )
+                };
+                let default_x = ((config.width_px as i32) - pw) / 2;
+                let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px;
+                let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px
+                    + stack_y[i]
+                    - target_origin_offset;
+                rects.push(PageScreenRect {
+                    page_index: i,
+                    x: sx,
+                    y: sy,
+                    w: pw,
+                    h: ph,
+                });
+            }
+            let p_idx = config.page_index.unwrap_or(0).min(page_count - 1);
+            let primary = rects[p_idx];
+            (rects, primary, zoom_scale, p_idx)
+        }
+        ViewMode::FitPage => {
+            let p = &doc_layout.pages[target_idx];
+            let page_w_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1) as f32;
+            let page_h_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1) as f32;
+            let pad = 12u32;
+            let avail_w = config.width_px.saturating_sub(pad * 2).max(1) as f32;
+            let avail_h = split_y.saturating_sub(pad * 2).max(1) as f32;
+            let sc = (avail_w / page_w_raw).min(avail_h / page_h_raw).min(1.0);
+            let sw = (page_w_raw * sc).round().max(1.0) as i32;
+            let sh = (page_h_raw * sc).round().max(1.0) as i32;
+            let sx = ((config.width_px as i32) - sw) / 2;
+            let sy = pad as i32;
+            let rect = PageScreenRect {
+                page_index: target_idx,
+                x: sx,
+                y: sy,
+                w: sw,
+                h: sh,
+            };
+            (vec![rect], rect, sc, target_idx)
+        }
+    };
+    (
+        page_rects,
+        primary_rect,
+        scale,
+        primary_idx,
+        total_content_w_px,
+        total_content_h_px,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn page_diff_vertical_band(
+    old_p: &PageLayout,
+    new_p: &PageLayout,
+    rect: &PageScreenRect,
+    gap_after: i32,
+    selection_changed: bool,
+    dpi: u32,
+    scale: f32,
+    split_y: i32,
+) -> Option<(i32, i32)> {
+    let page_span = || {
+        let y0 = (rect.y - 2).max(0);
+        let y1 = (rect.y + rect.h + gap_after + 2).min(split_y);
+        if y1 > y0 {
+            Some((y0, y1))
+        } else {
+            None
+        }
+    };
+    if selection_changed
+        || old_p.page_width_wpu != new_p.page_width_wpu
+        || old_p.page_height_wpu != new_p.page_height_wpu
+        || old_p.margin_left_wpu != new_p.margin_left_wpu
+        || old_p.margin_right_wpu != new_p.margin_right_wpu
+        || old_p.margin_top_wpu != new_p.margin_top_wpu
+        || old_p.margin_bottom_wpu != new_p.margin_bottom_wpu
+        || old_p.body_top_wpu != new_p.body_top_wpu
+        || old_p.body_bottom_wpu != new_p.body_bottom_wpu
+        || old_p.header_separator_y_wpu != new_p.header_separator_y_wpu
+        || old_p.footer_separator_y_wpu != new_p.footer_separator_y_wpu
+        || old_p.header_lines != new_p.header_lines
+        || old_p.footer_lines != new_p.footer_lines
+        || old_p.page_number_line != new_p.page_number_line
+        || old_p.table_fills != new_p.table_fills
+        || old_p.table_rules != new_p.table_rules
+    {
+        return page_span();
+    }
+    if old_p.lines == new_p.lines {
+        return None;
+    }
+
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    let mut max_lh = 0i32;
+    let common = old_p.lines.len().min(new_p.lines.len());
+    let mut record = |line: &LayoutLine| {
+        let ly0 = rect.y + ((Wpu(line.y_top_wpu).to_pixels(dpi) as f32) * scale).round() as i32;
+        let lh = ((Wpu(line.line_height_wpu).to_pixels(dpi) as f32) * scale).round() as i32;
+        min_y = min_y.min(ly0);
+        max_y = max_y.max(ly0 + lh);
+        max_lh = max_lh.max(lh);
+    };
+    for i in 0..common {
+        if old_p.lines[i] != new_p.lines[i] {
+            record(&old_p.lines[i]);
+            record(&new_p.lines[i]);
+        }
+    }
+    for line in &old_p.lines[common..] {
+        record(line);
+    }
+    for line in &new_p.lines[common..] {
+        record(line);
+    }
+    if min_y > max_y {
+        return None;
+    }
+    let pad = 24.max(max_lh);
+    let y0 = (min_y - pad).max(0);
+    let y1 = (max_y + pad).min(split_y);
+    if y1 > y0 {
+        Some((y0, y1))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_caret_overlay(
+    buf: &mut PixelBuffer,
+    doc_layout: &DocumentLayout,
+    page_rects: &[PageScreenRect],
+    config: &RenderConfig,
+    split_y: u32,
+    scale: f32,
+    color: [u8; 4],
+    visible: bool,
+) -> Option<CaretOverlay> {
+    let dc = doc_layout.cursor?;
+    let page_rect = page_rects.iter().find(|r| r.page_index == dc.page_index)?;
+    let cur = dc.cursor;
+    let cx = page_rect.x + ((Wpu(cur.x_wpu).to_pixels(config.dpi) as f32) * scale).round() as i32;
+    let cy =
+        page_rect.y + ((Wpu(cur.y_top_wpu).to_pixels(config.dpi) as f32) * scale).round() as i32;
+    let ch = ((Wpu(cur.line_height_wpu).to_pixels(config.dpi) as f32) * scale)
+        .round()
+        .max(8.0) as i32;
+    let rect = DirtyRect {
+        x: cx,
+        y: cy,
+        w: 1,
+        h: ch,
+    }
+    .clamp_to(config.width_px, split_y);
+    if rect.is_empty() {
+        return None;
+    }
+    let mut saved_rgba = Vec::new();
+    buf.save_rect_rgba(rect.x, rect.y, rect.w, rect.h, &mut saved_rgba);
+    if visible {
+        buf.fill_rect_clipped(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            color,
+            [0, 0, config.width_px as i32, split_y as i32],
+        );
+    }
+    Some(CaretOverlay {
+        rect,
+        saved_rgba,
+        visible,
+        color,
+    })
+}
+
+fn is_reveal_hard_break(tok: &Token) -> bool {
+    match tok {
+        Token::HardReturn | Token::SoftReturn | Token::HardPage => true,
+        Token::RawVariable(v) => {
+            v.is_hard_page()
+                || v.is_hard_eol_soft_page()
+                || v.is_hard_eol()
+                || v.is_soft_eol_soft_page()
+                || v.is_soft_eol()
+        }
+        _ => false,
     }
 }
 

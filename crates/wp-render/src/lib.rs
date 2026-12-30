@@ -6,12 +6,13 @@ pub mod renderer;
 
 pub use buffer::PixelBuffer;
 pub use font::{
-    FontCatalog, FontEngine, RasterMode, RasterizedGlyph, DETERMINISTIC_LOAD_FLAGS,
+    FontCatalog, FontEngine, GlyphCacheStats, RasterMode, RasterizedGlyph,
+    DEFAULT_GLYPH_CACHE_MAX_BYTES, DEFAULT_GLYPH_CACHE_MAX_ENTRIES, DETERMINISTIC_LOAD_FLAGS,
     GRAY_LOAD_FLAGS, MONO_LOAD_FLAGS,
 };
 pub use renderer::{
-    CanvasHit, PageRenderer, PageScreenRect, RenderConfig, RenderedView, RevealHitBox, ViewMode,
-    INTER_PAGE_GAP_PX,
+    CanvasHit, DirtyRect, PageRenderer, PageScreenRect, RenderConfig, RenderedView, RevealHitBox,
+    ViewMode, INTER_PAGE_GAP_PX,
 };
 
 use thiserror::Error;
@@ -517,5 +518,149 @@ mod tests {
         );
         // Bottom Reveal Codes pane uses WpBlue reveal_bg_rgb.
         assert_eq!(custom_view.buffer.get_pixel(10, 560), [0, 0, 102, 255]);
+    }
+
+    #[test]
+    fn lazy_afm_loading_and_bounded_glyph_lru_evict_properly() {
+        let sys_type1 = PathBuf::from("/usr/share/fonts/X11/Type1");
+        if !sys_type1.is_dir() {
+            return;
+        }
+        let catalog = FontCatalog::from_dirs(&[sys_type1]);
+        assert!(catalog.face_count() > 0);
+        // Header-only startup scan must leave zero full AFMs parsed.
+        assert_eq!(catalog.loaded_afm_count(), 0);
+        assert_eq!(catalog.face_cache_len(), 0);
+
+        let style = FontStyle {
+            family: "bitstream charter".to_string(),
+            bold: false,
+            italic: false,
+            size_50pt: 600,
+        };
+        let _ = wp_core::layout::FontMetricsProvider::char_advance_wpu(&catalog, &style, 'A');
+        assert_eq!(catalog.loaded_afm_count(), 1);
+
+        // Enforce tiny LRU bounds and rasterize 26 glyphs + repeat hits.
+        catalog.set_glyph_cache_limits(8, 256);
+        for ch in 'A'..='Z' {
+            let _ = catalog.rasterize_glyph(&style, 100, RasterMode::Monochrome, ch);
+        }
+        // Repeat last glyph to register a guaranteed cache hit.
+        let _ = catalog.rasterize_glyph(&style, 100, RasterMode::Monochrome, 'Z');
+        let stats = catalog.glyph_cache_stats();
+        assert!(stats.entries <= 8, "entries {} > 8", stats.entries);
+        assert!(stats.bytes <= 256, "bytes {} > 256", stats.bytes);
+        assert!(stats.evictions > 0, "expected LRU evictions: {stats:?}");
+        assert!(stats.hits > 0, "expected LRU hit: {stats:?}");
+        assert!(stats.misses >= 26, "expected >= 26 misses: {stats:?}");
+        assert!(catalog.face_cache_len() <= 8);
+    }
+
+    #[test]
+    fn caret_blink_and_incremental_render_match_cold_render_byte_for_byte() {
+        let mut doc = Document::new();
+        for p in 0..45 {
+            doc.insert_str(&format!("Paragraph {p:02} sample text for reveal windowing.\n"));
+        }
+        doc.set_cursor(doc.min_cursor() + 10);
+
+        let renderer = PageRenderer::new();
+        let mut cache = wp_core::IncrementalLayoutCache::new();
+        let mut view: Option<RenderedView> = None;
+
+        let mut cfg = RenderConfig {
+            width_px: 850,
+            height_px: 568,
+            show_reveal_codes: true,
+            show_cursor: true,
+            ..RenderConfig::default()
+        };
+
+        let assert_matches_cold = |doc: &Document,
+                                   cfg: &RenderConfig,
+                                   cache: &mut wp_core::IncrementalLayoutCache,
+                                   view: &mut Option<RenderedView>,
+                                   step: &str|
+         -> DirtyRect {
+            let dirty = renderer.render_with_cache_into(doc, cfg, cache, view);
+            let cold = renderer.render(doc, cfg);
+            assert_eq!(
+                view.as_ref().unwrap().buffer.as_bytes(),
+                cold.as_bytes(),
+                "pixel mismatch at {step}"
+            );
+            dirty
+        };
+
+        // Initial cold paint.
+        assert_matches_cold(&doc, &cfg, &mut cache, &mut view, "initial");
+
+        // Caret-only blink hide/show matches cold render byte-for-byte with w == 1.
+        let hide_dirty = view.as_mut().unwrap().set_caret_visible(false).expect("hide");
+        assert_eq!(hide_dirty.w, 1);
+        let cold_hidden = renderer.render(
+            &doc,
+            &RenderConfig {
+                show_cursor: false,
+                ..cfg
+            },
+        );
+        assert_eq!(
+            view.as_ref().unwrap().buffer.as_bytes(),
+            cold_hidden.as_bytes(),
+            "hidden caret mismatch"
+        );
+        let show_dirty = view.as_mut().unwrap().set_caret_visible(true).expect("show");
+        assert_eq!(show_dirty.w, 1);
+        let cold_shown = renderer.render(&doc, &cfg);
+        assert_eq!(
+            view.as_ref().unwrap().buffer.as_bytes(),
+            cold_shown.as_bytes(),
+            "shown caret mismatch"
+        );
+        assert_eq!(view.as_mut().unwrap().set_caret_visible(true), None);
+
+        // Typing (Fast Path B dirty band) matches cold render.
+        for ch in "INSERTED ".chars() {
+            doc.insert_char(ch);
+            let d = assert_matches_cold(&doc, &cfg, &mut cache, &mut view, "typing");
+            assert!(!d.is_empty());
+        }
+
+        // Backspace matches cold render.
+        for _ in 0..4 {
+            doc.delete_backward();
+            let _ = assert_matches_cold(&doc, &cfg, &mut cache, &mut view, "backspace");
+        }
+
+        // Cursor move to EOF (> 40 paragraphs exercises Reveal Codes win_start > 0!).
+        doc.move_cursor_doc_end();
+        let _ = assert_matches_cold(&doc, &cfg, &mut cache, &mut view, "cursor EOF");
+
+        // Selection toggle matches cold render.
+        let cur = doc.cursor();
+        cfg.selection = Some((cur - 12, cur));
+        let _ = assert_matches_cold(&doc, &cfg, &mut cache, &mut view, "selection");
+
+        // Clear selection and move back with document pane only.
+        cfg.selection = None;
+        cfg.show_reveal_codes = false;
+        doc.move_cursor_doc_start();
+        let _ = assert_matches_cold(&doc, &cfg, &mut cache, &mut view, "no reveal start");
+
+        // Scroll change matches cold render.
+        cfg.scroll_y_px = 320;
+        let _ = assert_matches_cold(&doc, &cfg, &mut cache, &mut view, "scrolled");
+        cfg.scroll_y_px = 0;
+        let _ = assert_matches_cold(&doc, &cfg, &mut cache, &mut view, "scroll reset");
+
+        // Verify local typing dirty band without Reveal Codes is strictly smaller than full height.
+        doc.insert_char('!');
+        let d_local = assert_matches_cold(&doc, &cfg, &mut cache, &mut view, "local dirty band");
+        assert!(
+            d_local.h < cfg.height_px as i32,
+            "expected strict vertical dirty band, got {d_local:?}"
+        );
     }
 }

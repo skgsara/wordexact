@@ -204,8 +204,15 @@ fn decode_fixed_token(code: u8, payload: &[u8]) -> Token {
 
 /// Encode a linear `Token` stream into a valid WordPerfect 6/7/8 document area byte buffer.
 pub fn encode_document_area(tokens: &[Token]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(tokens.len());
-    for token in tokens {
+    encode_document_area_iter(tokens.iter())
+}
+
+/// Encode any borrowed `Token` iterator into a valid WP 6/7/8 document area byte buffer.
+pub fn encode_document_area_iter<'a>(tokens: impl IntoIterator<Item = &'a Token>) -> Vec<u8> {
+    let iter = tokens.into_iter();
+    let (hint, _) = iter.size_hint();
+    let mut out = Vec::with_capacity(hint);
+    for token in iter {
         match token {
             Token::Char(ch) => encode_char(*ch, &mut out),
             Token::HardReturn => out.push(0xCC),

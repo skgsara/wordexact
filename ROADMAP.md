@@ -54,10 +54,10 @@
 - [x] **Gate:** Pass `cargo test --workspace`, updated `scripts/test_phase3_gui_xvfb.py`, new `scripts/test_phase6_gui_xvfb.py` (including visual inspection), and preserve all 58/58 offline CI bit-exact parity digests.
 
 ## Phase 7: Core Performance Architecture, MDI & Head-to-Head Benchmark vs `xwp`
-- [ ] Replace `Vec<Token>` edits with a **gap buffer** for `O(1)` typing locality and replace whole-document undo snapshots with a compact **delta undo log**.
-- [ ] Cache `DocumentLayout` incrementally, reuse a persistent `PixelBuffer` with dirty-rect repaint (decoupling cursor blink to a tiny caret rect), add lazy AFM indexing and a bounded 1-bit packed glyph LRU cache.
-- [ ] Implement **MDI multi-document tabs/windows** (`Window -> Cascade`, multiple open `.wpd` buffers) on top of the low-memory architecture.
-- [ ] Tune `[profile.release]` (`lto`, `codegen-units = 1`, `strip`) and build an automated speed + Peak RSS benchmark harness comparing `wordexact` directly against live 32-bit `xwp` under identical constrained CPU/RAM caps.
+- [x] Replace `Vec<Token>` edits with a **gap buffer** for `O(1)` typing locality and replace whole-document undo snapshots with a compact **delta undo log**.
+- [x] Cache `DocumentLayout` incrementally, reuse a persistent `PixelBuffer` with dirty-rect repaint (decoupling cursor blink to a tiny caret rect), add lazy AFM indexing and a bounded 1-bit packed glyph LRU cache.
+- [x] Implement **MDI multi-document tabs/windows** (`Window -> Cascade`, multiple open `.wpd` buffers) on top of the low-memory architecture.
+- [x] Tune `[profile.release]` (`lto`, `codegen-units = 1`, `strip`) and build an automated speed + Peak RSS benchmark harness comparing `wordexact` directly against live 32-bit `xwp` under identical constrained CPU/RAM caps.
 
 ## Phase 8: 9-Platform Build & Bit-Exact Parity Matrix
 - [ ] Convert remaining `f32` rounding in `wp-render` (`renderer.rs`, `buffer.rs`) to pure integer arithmetic to eliminate x87/FMA drift across `i686`/`armv7`/`aarch64`/`x86_64`.

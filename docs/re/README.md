@@ -36,4 +36,8 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 ## Completed (Phase 6)
 - [11-motif-gui-and-icons.md](11-motif-gui-and-icons.md) — Authentic WP 8.1 Motif desktop shell inside `wp-gui` (40 clean-room 16-color VGA/Motif icons + etched disabled variants, 22-icon Toolbar with pale-yellow QuickTips, context-sensitive Property Bar, toggleable `Alt+Shift+F3` / `--ruler` Ruler Bar with `150 WPU` snapping and draggable margins, scrollbar `@-38|>`/`@-32|>` page-jump buttons, interactive 4-well Application Bar, static Document/Reveal Codes QuickMenus, and illustrated 10-icon Preferences Hub), 5/5 live `Xvfb` checks passing (`0` diff blit px), and zero diffs in `wp-core`/`wp-render`.
 
+## Completed (Phase 7)
+- [12-performance-mdi-benchmark.md](12-performance-mdi-benchmark.md) — Gap buffer, bounded delta undo log (`5,056×` smaller on 20-page doc), lazy AFM header indexing (`10.15 ms`, `0 → 3` AFMs on Corel 504-AFM corpus), `IncrementalLayoutCache` (`15.3×–44.4×` speedup rebuilding `1` page), 1-bit packed glyph LRU (`3,891 B` for 90 glyphs), persistent `PixelBuffer` + caret-only dirty-rect repaint + `doc_id` guard, Motif MDI tabs & cascaded child windows (`test_phase7_mdi_xvfb.py` 5/5 debug & release), stripped LTO release binaries (`2.8 MiB` `wp-gui` vs `7.8 MiB` `xwp`), and constrained Docker head-to-head benchmark vs live 32-bit `xwp` (`0.10` CPU / `24 MiB` cap: **2.8× faster** cold startup, **3.1× faster** multipage open, `20.11 MiB` 5-doc MDI Peak RSS with `+0.43 MiB` delta for 4 extra docs).
+
+
 

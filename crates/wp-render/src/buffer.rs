@@ -1,6 +1,6 @@
 //! Tightly packed RGBA8 pixel buffer with primitive drawing, Motif bevels, glyph blitting, and PNG export.
 
-use crate::font::RasterizedGlyph;
+use crate::font::{CachedGlyph, GlyphPixels, RasterizedGlyph};
 use crate::RenderError;
 use std::fs::File;
 use std::io::BufWriter;
@@ -45,6 +45,67 @@ impl PixelBuffer {
     pub fn clear(&mut self, rgba: [u8; 4]) {
         for px in self.data.chunks_exact_mut(4) {
             px.copy_from_slice(&rgba);
+        }
+    }
+
+    /// Resize (if dimensions changed) and fill with `rgba`, reusing the backing allocation when possible.
+    pub fn resize_clear(&mut self, width: u32, height: u32, rgba: [u8; 4]) {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .expect("PixelBuffer dimensions overflow usize");
+        self.width = width;
+        self.height = height;
+        if self.data.len() != len {
+            self.data.resize(len, 255);
+        }
+        self.clear(rgba);
+    }
+
+    /// Copy pixels inside `[x, y, x+w, y+h)` (clamped to buffer bounds) into `out`.
+    pub fn save_rect_rgba(&self, x: i32, y: i32, w: i32, h: i32, out: &mut Vec<u8>) {
+        out.clear();
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.max(0).min(self.width as i32) as usize;
+        let y0 = y.max(0).min(self.height as i32) as usize;
+        let x1 = x.saturating_add(w).max(0).min(self.width as i32) as usize;
+        let y1 = y.saturating_add(h).max(0).min(self.height as i32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let row_bytes = (x1 - x0) * 4;
+        let stride = self.width as usize * 4;
+        out.reserve(row_bytes * (y1 - y0));
+        for py in y0..y1 {
+            let start = py * stride + x0 * 4;
+            out.extend_from_slice(&self.data[start..start + row_bytes]);
+        }
+    }
+
+    /// Restore previously saved pixels into `[x, y, x+w, y+h)` (clamped identically to `save_rect_rgba`).
+    pub fn restore_rect_rgba(&mut self, x: i32, y: i32, w: i32, h: i32, src: &[u8]) {
+        if w <= 0 || h <= 0 || src.is_empty() {
+            return;
+        }
+        let x0 = x.max(0).min(self.width as i32) as usize;
+        let y0 = y.max(0).min(self.height as i32) as usize;
+        let x1 = x.saturating_add(w).max(0).min(self.width as i32) as usize;
+        let y1 = y.saturating_add(h).max(0).min(self.height as i32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let row_bytes = (x1 - x0) * 4;
+        let stride = self.width as usize * 4;
+        let mut off = 0usize;
+        for py in y0..y1 {
+            if off + row_bytes > src.len() {
+                break;
+            }
+            let start = py * stride + x0 * 4;
+            self.data[start..start + row_bytes].copy_from_slice(&src[off..off + row_bytes]);
+            off += row_bytes;
         }
     }
 
@@ -131,6 +192,73 @@ impl PixelBuffer {
                 let cov = glyph.coverage[src_row + col as usize];
                 if cov > 0 {
                     self.blend_pixel(px, py, rgba, cov);
+                }
+            }
+        }
+    }
+
+    /// Alpha-composite a compact cached glyph bitmap (`Mono1Bit` or `Gray8`) anchored at `(x, y)`.
+    ///
+    /// Produces output pixel-for-pixel identical to `blit_glyph`.
+    pub(crate) fn blit_cached_glyph(
+        &mut self,
+        x: i32,
+        y: i32,
+        glyph: &CachedGlyph,
+        rgba: [u8; 4],
+        clip: Option<[i32; 4]>,
+    ) {
+        let (cx0, cy0, cx1, cy1) = match clip {
+            Some([a, b, c, d]) => (
+                a.max(0),
+                b.max(0),
+                c.min(self.width as i32),
+                d.min(self.height as i32),
+            ),
+            None => (0, 0, self.width as i32, self.height as i32),
+        };
+        let gw = glyph.width as i32;
+        let gh = glyph.height as i32;
+        if gw <= 0 || gh <= 0 {
+            return;
+        }
+        let col_start = (cx0 - x).max(0).min(gw);
+        let col_end = (cx1 - x).max(0).min(gw);
+        let row_start = (cy0 - y).max(0).min(gh);
+        let row_end = (cy1 - y).max(0).min(gh);
+        if col_start >= col_end || row_start >= row_end {
+            return;
+        }
+        let stride_px = self.width as usize;
+
+        match &glyph.pixels {
+            GlyphPixels::Mono1Bit { row_stride, bits } => {
+                let rs = *row_stride as usize;
+                for row in row_start..row_end {
+                    let py = (y + row) as usize;
+                    let src_row = (row as usize) * rs;
+                    let dst_row = py * stride_px;
+                    for col in col_start..col_end {
+                        let cu = col as usize;
+                        let byte = bits[src_row + (cu >> 3)];
+                        if (byte >> (7 - (cu & 7))) & 1 != 0 {
+                            let idx = (dst_row + (x + col) as usize) * 4;
+                            self.data[idx..idx + 4].copy_from_slice(&rgba);
+                        }
+                    }
+                }
+            }
+            GlyphPixels::Gray8(gray) => {
+                let gwu = glyph.width as usize;
+                for row in row_start..row_end {
+                    let py = y + row;
+                    let src_row = (row as usize) * gwu;
+                    for col in col_start..col_end {
+                        let cov = gray[src_row + col as usize];
+                        if cov > 0 {
+                            self.blend_pixel(x + col, py, rgba, cov);
+                        }
+                    }
                 }
             }
         }

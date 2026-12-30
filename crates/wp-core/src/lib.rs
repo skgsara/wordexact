@@ -8,15 +8,17 @@ pub mod afm;
 pub mod codes;
 pub mod document;
 pub mod export;
+pub mod gap_buffer;
 pub mod hash;
 pub mod layout;
 pub mod macro_engine;
 pub mod prefs;
+pub mod undo;
 pub mod units;
 pub mod wpd;
 
 pub use afm::{
-    adobe_glyph_name_to_unicode, unicode_to_adobe_glyph_name, AfmError, AfmMetrics,
+    adobe_glyph_name_to_unicode, unicode_to_adobe_glyph_name, AfmError, AfmHeader, AfmMetrics,
     WP81_AUTO_LEADING_WPU,
 };
 pub use codes::{
@@ -27,7 +29,9 @@ pub use codes::{
     SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER, SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B,
     WP_INTL_SHORTHANDS,
 };
-pub use document::{CaseMode, Document, FindOptions, PageGeometry};
+pub use document::{CaseMode, DirtyRange, Document, FindOptions, PageGeometry};
+pub use gap_buffer::GapBuffer;
+pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{
     base14_font_name, char_to_winansi, export_pdf, export_pdf_document, export_pdf_with_options,
     export_postscript, export_postscript_document, export_postscript_with_options, fmt_centipt,
@@ -37,9 +41,9 @@ pub use export::{
 pub use hash::sha256_hex;
 pub use layout::{
     layout_document, layout_document_pages, AfmMetricsProvider, DocumentCursor, DocumentLayout,
-    FallbackMetrics, FontLineMetrics, FontMetricsProvider, FontStyle, Justification, LayoutCursor,
-    LayoutLine, LayoutOptions, LayoutRect, LayoutRule, LineBreakKind, PageLayout, PositionedGlyph,
-    SelectionRectWpu, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
+    FallbackMetrics, FontLineMetrics, FontMetricsProvider, FontStyle, IncrementalLayoutCache,
+    Justification, LayoutCursor, LayoutLine, LayoutOptions, LayoutRect, LayoutRule, LineBreakKind,
+    PageLayout, PositionedGlyph, SelectionRectWpu, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
     DEFAULT_HEADER_FOOTER_DISTANCE_WPU, DEFAULT_TAB_INTERVAL_WPU,
 };
 pub use macro_engine::{
@@ -301,8 +305,12 @@ mod tests {
         loaded.toggle_attribute(Attribute::Italic);
         loaded.insert_char('X');
         assert_eq!(
-            loaded.tokens()[loaded.tokens().len() - 7..],
-            [
+            loaded
+                .tokens()
+                .iter_range(loaded.tokens().len() - 7..loaded.tokens().len())
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![
                 Token::AttrOn(Attribute::Italic),
                 Token::Char('a'),
                 Token::AttrOff(Attribute::Italic),
@@ -1430,5 +1438,273 @@ EndFontMetrics
         assert_eq!(def_layout.lines[0].glyphs[0].style.size_50pt, 720);
         assert_eq!(big_layout.lines[0].glyphs[0].style.size_50pt, 900);
         assert!(big_layout.lines[0].line_height_wpu > def_layout.lines[0].line_height_wpu);
+    }
+
+    #[test]
+    fn afm_header_parser_matches_full_parse_and_validates() {
+        let sample = "\
+StartFontMetrics 4.1
+Comment synthetic test font
+FontName TestFont-BoldItalic
+FullName Test Font Bold Italic
+FamilyName Test Font
+Weight Normal
+ItalicAngle 0
+Ascender 710
+Descender -210
+CapHeight 690
+XHeight 460
+UnderlinePosition -120
+UnderlineThickness 48
+StartCharMetrics 2
+C 65 ; WX 650 ; N A ;
+C 66 ; WX 600 ; N B ;
+EndCharMetrics
+EndFontMetrics
+";
+        let full = AfmMetrics::parse(sample).expect("full AFM parse");
+        let header =
+            AfmMetrics::parse_header_from_reader(std::io::Cursor::new(sample.as_bytes()))
+                .expect("header parse");
+        assert_eq!(header.font_name, full.font_name);
+        assert_eq!(header.full_name, full.full_name);
+        assert_eq!(header.family_name, full.family_name);
+        assert_eq!(header.weight, full.weight);
+        assert_eq!(header.italic_angle, full.italic_angle);
+        assert_eq!(header.is_bold(), full.is_bold());
+        assert_eq!(header.is_italic(), full.is_italic());
+        assert!(header.is_bold());
+        assert!(header.is_italic());
+        assert_eq!(full.char_width_em('A'), 650);
+        assert_eq!(full.char_width_em('B'), 600);
+        assert_eq!(full.kern_em('A', 'B'), 0);
+
+        // Must stop before StartCharMetrics (corrupt tail after it is ignored).
+        let corrupt_tail = "\
+StartFontMetrics 2.0
+FontName EarlyStop
+StartCharMetrics 999
+NOT VALID AT ALL \x7f\x7f
+";
+        let early = AfmMetrics::parse_header_from_reader(std::io::Cursor::new(corrupt_tail))
+            .expect("stops before StartCharMetrics");
+        assert_eq!(early.font_name, "EarlyStop");
+        assert_eq!(early.full_name, "EarlyStop");
+        assert_eq!(early.family_name, "EarlyStop");
+
+        // Error validation cases.
+        assert_eq!(
+            AfmMetrics::parse_header_from_reader(std::io::Cursor::new("FontName NoHeader\n")),
+            Err(AfmError::MissingHeader)
+        );
+        assert_eq!(
+            AfmMetrics::parse_header_from_reader(std::io::Cursor::new(
+                "StartFontMetrics 2.0\nEndFontMetrics\n"
+            )),
+            Err(AfmError::MissingFontName)
+        );
+        assert!(matches!(
+            AfmMetrics::parse_header_from_reader(std::io::Cursor::new(
+                "StartFontMetrics 2.0\nFontName BadAsc\nAscender nope\n"
+            )),
+            Err(AfmError::InvalidNumber { field: "Ascender", .. })
+        ));
+    }
+
+    #[test]
+    fn incremental_layout_cache_matches_cold_layout_and_rebuilds_locally() {
+        let metrics = FallbackMetrics;
+        let opts = LayoutOptions::default();
+        let mut cache = IncrementalLayoutCache::new();
+        let mut doc = Document::new();
+        let mut undo = UndoLog::default();
+        let mut sel: Option<usize> = None;
+
+        // Build a 10-page document using HardPage breaks.
+        for p in 0..10 {
+            doc.insert_str(&format!("Page {p} line one.\nPage {p} line two.\n"));
+            if p < 9 {
+                doc.insert_token(Token::HardPage);
+            }
+        }
+
+        let assert_exact = |doc: &Document, cache: &mut IncrementalLayoutCache, step: &str| {
+            let inc = cache.update(doc, &metrics, &opts).clone();
+            let cold = layout_document_pages(doc, &metrics, &opts);
+            assert_eq!(inc, cold, "mismatch at step: {step}");
+        };
+
+        assert_exact(&doc, &mut cache, "initial 10-page doc");
+        assert_eq!(cache.cached_layout().unwrap().page_count(), 10);
+
+        // Helper performing an edit wrapped in delta undo capture.
+        let do_edit = |doc: &mut Document,
+                       undo: &mut UndoLog,
+                       sel: &mut Option<usize>,
+                       f: &dyn Fn(&mut Document)| {
+            let s0 = *sel;
+            doc.begin_undo_capture();
+            f(doc);
+            if let Some(e) = doc.finish_undo_capture(s0, *sel) {
+                undo.push(e);
+            }
+        };
+
+        // 1. Local typing on Page 0 (20 edits) — must rebuild <= 2 pages per edit!
+        let p0_pos = doc.min_cursor() + 6;
+        doc.set_cursor(p0_pos);
+        assert_exact(&doc, &mut cache, "cursor to page 0");
+        for i in 0..20 {
+            let ch = (b'a' + (i % 26) as u8) as char;
+            do_edit(&mut doc, &mut undo, &mut sel, &|d| d.insert_char(ch));
+            assert_exact(&doc, &mut cache, &format!("page0 type {i}"));
+            assert!(
+                cache.last_rebuilt_pages() <= 2,
+                "page 0 edit {i} rebuilt {} pages",
+                cache.last_rebuilt_pages()
+            );
+        }
+
+        // 2. Local typing on Page 5 (25 edits) — must rebuild <= 2 pages per edit!
+        let p5_start = cache.cached_layout().unwrap().pages[5].lines[0].start_token + 4;
+        doc.set_cursor(p5_start);
+        assert_exact(&doc, &mut cache, "cursor to page 5");
+        for i in 0..25 {
+            let ch = (b'A' + (i % 26) as u8) as char;
+            do_edit(&mut doc, &mut undo, &mut sel, &|d| d.insert_char(ch));
+            assert_exact(&doc, &mut cache, &format!("page5 type {i}"));
+            assert!(
+                cache.last_rebuilt_pages() <= 2,
+                "page 5 edit {i} rebuilt {} pages",
+                cache.last_rebuilt_pages()
+            );
+        }
+
+        // 3. Local typing on Page 9 (15 edits).
+        let p9_end = doc.tokens().len();
+        doc.set_cursor(p9_end);
+        assert_exact(&doc, &mut cache, "cursor to EOF page 9");
+        for i in 0..15 {
+            let ch = (b'0' + (i % 10) as u8) as char;
+            do_edit(&mut doc, &mut undo, &mut sel, &|d| d.insert_char(ch));
+            assert_exact(&doc, &mut cache, &format!("page9 type {i}"));
+        }
+
+        // 4. Cursor sweeps across every page boundary (exact page_start_tok and neighbors).
+        let boundary_toks: Vec<usize> = cache
+            .cached_layout()
+            .unwrap()
+            .pages
+            .iter()
+            .flat_map(|p| {
+                let s = p.lines.first().map_or(0, |l| l.start_token);
+                let e = p.lines.last().map_or(s, |l| l.end_token);
+                [s.saturating_sub(1), s, s + 1, e.saturating_sub(1), e]
+            })
+            .collect();
+        for (i, tok) in boundary_toks.into_iter().enumerate() {
+            doc.set_cursor(tok);
+            assert_exact(&doc, &mut cache, &format!("boundary cursor {i} -> {tok}"));
+        }
+
+        // 5. Deletes on Page 5 and deleting a HardPage break (merges pages).
+        let p5_mid = cache.cached_layout().unwrap().pages[5].lines[0].start_token + 6;
+        doc.set_cursor(p5_mid);
+        for i in 0..10 {
+            do_edit(&mut doc, &mut undo, &mut sel, &|d| {
+                let _ = d.delete_backward();
+            });
+            assert_exact(&doc, &mut cache, &format!("page5 backspace {i}"));
+        }
+        let hpg_pos = doc
+            .tokens()
+            .iter()
+            .position(|t| matches!(t, Token::HardPage))
+            .expect("has HardPage");
+        doc.set_cursor(hpg_pos + 1);
+        do_edit(&mut doc, &mut undo, &mut sel, &|d| {
+            let _ = d.delete_backward();
+        });
+        assert_exact(&doc, &mut cache, "delete HardPage");
+
+        // 6. Insert HardPage, MarginTop, [Total Pgs] header, table, and columns.
+        doc.set_cursor(doc.min_cursor());
+        do_edit(&mut doc, &mut undo, &mut sel, &|d| {
+            let hdr = vec![
+                Token::Char('P'),
+                Token::RawVariable(RawVariableFunction::inline_number_on_code(
+                    InlineNumberKind::PageNumber,
+                )),
+                Token::RawVariable(RawVariableFunction::inline_number_off_code(
+                    InlineNumberKind::PageNumber,
+                )),
+                Token::Char('/'),
+                Token::RawVariable(RawVariableFunction::inline_number_on_code(
+                    InlineNumberKind::TotalPages,
+                )),
+                Token::RawVariable(RawVariableFunction::inline_number_off_code(
+                    InlineNumberKind::TotalPages,
+                )),
+            ];
+            let _ = d.insert_header_footer(
+                HeaderFooterKind::HeaderA,
+                HeaderFooterOccurrence::Every,
+                &hdr,
+            );
+        });
+        assert_exact(&doc, &mut cache, "insert [Total Pgs] header");
+
+        let p3_start = cache.cached_layout().unwrap().pages[3].lines[0].start_token;
+        doc.set_cursor(p3_start);
+        do_edit(&mut doc, &mut undo, &mut sel, &|d| {
+            d.insert_token(Token::HardPage);
+        });
+        assert_exact(&doc, &mut cache, "insert HardPage (changes Total Pgs)");
+
+        do_edit(&mut doc, &mut undo, &mut sel, &|d| {
+            d.insert_token(Token::MarginTop(Wpu(2400)));
+        });
+        assert_exact(&doc, &mut cache, "insert MarginTop");
+
+        do_edit(&mut doc, &mut undo, &mut sel, &|d| {
+            d.insert_table(
+                2,
+                2,
+                None,
+                &[
+                    vec![Token::Char('A')],
+                    vec![Token::Char('B')],
+                    vec![Token::Char('C')],
+                    vec![Token::Char('D')],
+                ],
+                None,
+            );
+        });
+        assert_exact(&doc, &mut cache, "insert table");
+
+        do_edit(&mut doc, &mut undo, &mut sel, &|d| {
+            d.insert_columns_define(ColumnType::Newspaper, 2, 600, None, 65_536);
+            d.insert_str("Col1");
+            d.insert_column_break();
+            d.insert_str("Col2");
+            d.insert_columns_off();
+        });
+        assert_exact(&doc, &mut cache, "insert columns");
+
+        // 7. Undo everything and redo 15 steps, verifying exact parity after every step.
+        let mut step = 0usize;
+        while undo.undo(&mut doc, &mut sel) {
+            assert_exact(&doc, &mut cache, &format!("undo {step}"));
+            step += 1;
+        }
+        assert!(step >= 50, "expected >= 50 undo steps, got {step}");
+        for r in 0..15 {
+            assert!(undo.redo(&mut doc, &mut sel));
+            assert_exact(&doc, &mut cache, &format!("redo {r}"));
+        }
+
+        // 8. Exact cache hit returns 0 rebuilt pages.
+        let _ = cache.update(&doc, &metrics, &opts);
+        assert_eq!(cache.last_rebuilt_pages(), 0);
     }
 }

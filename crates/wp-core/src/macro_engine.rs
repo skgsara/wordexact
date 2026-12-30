@@ -1797,8 +1797,8 @@ impl Interpreter {
                 MacroValue::Str(String::new())
             }
             "leftchar" => {
-                let ch = tokens[min..cur]
-                    .iter()
+                let ch = tokens
+                    .iter_range(min..cur)
                     .rev()
                     .find_map(|t| match t {
                         Token::Char(c) => Some(c.to_string()),
@@ -1809,8 +1809,8 @@ impl Interpreter {
                 MacroValue::Str(ch)
             }
             "rightchar" => {
-                let ch = tokens[cur..]
-                    .iter()
+                let ch = tokens
+                    .iter_range(cur..tokens.len())
                     .find_map(|t| match t {
                         Token::Char(c) => Some(c.to_string()),
                         Token::RawSingleByte(0x84) => Some("-".to_string()),
@@ -1878,8 +1878,8 @@ impl Interpreter {
             "docblank" => MacroValue::Int(i64::from(doc.plain_text().is_empty())),
             "substructure" | "tableintable" => MacroValue::Int(0),
             "justification" => {
-                let j = tokens[min..cur]
-                    .iter()
+                let j = tokens
+                    .iter_range(min..cur)
                     .rev()
                     .find_map(|t| match t {
                         Token::RawVariable(v) => v.justification_code(),

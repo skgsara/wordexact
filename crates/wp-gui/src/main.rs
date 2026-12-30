@@ -8,6 +8,7 @@
 mod canvas;
 mod dialogs;
 mod icons;
+mod mdi;
 mod ruler;
 mod state;
 
@@ -23,8 +24,9 @@ use fltk::prelude::*;
 use fltk::valuator::{Scrollbar, ScrollbarType};
 use fltk::window::DoubleWindow;
 use icons::{apply_icon, IconId};
+use mdi::{MdiTabBar, MdiWorkspace, DOC_TAB_H};
 use ruler::RulerBar;
-use state::AppState;
+use state::{AppState, MdiMode};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -72,7 +74,7 @@ const PRESET_ZOOMS: [(&str, Option<u16>); 7] = [
 
 #[derive(Debug)]
 struct CliOptions {
-    file_path: Option<PathBuf>,
+    file_paths: Vec<PathBuf>,
     macro_path: Option<PathBuf>,
     prefs_path: Option<PathBuf>,
     font_dirs: Vec<PathBuf>,
@@ -81,6 +83,8 @@ struct CliOptions {
     canvas_h: u32,
     show_reveal_codes: bool,
     show_ruler: bool,
+    show_tabs: bool,
+    cascade: bool,
     fit_page: bool,
     show_margin_guides: bool,
     hide_cursor: bool,
@@ -92,7 +96,7 @@ struct CliOptions {
 impl Default for CliOptions {
     fn default() -> Self {
         Self {
-            file_path: None,
+            file_paths: Vec::new(),
             macro_path: None,
             prefs_path: None,
             font_dirs: Vec::new(),
@@ -101,6 +105,8 @@ impl Default for CliOptions {
             canvas_h: DEFAULT_CANVAS_H,
             show_reveal_codes: true,
             show_ruler: false,
+            show_tabs: false,
+            cascade: false,
             fit_page: false,
             show_margin_guides: true,
             hide_cursor: false,
@@ -120,7 +126,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Usage: wp-gui [OPTIONS] [FILE.wpd]\n\n\
+                    "Usage: wp-gui [OPTIONS] [FILE.wpd ...]\n\n\
                      Options:\n\
                        --font-dir <DIR>             Add Type 1 (.pfb/.afm) font directory (repeatable)\n\
                        --prefs <FILE.ini>           Load preferences INI file explicitly\n\
@@ -130,6 +136,8 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                        --reveal-codes               Start with Reveal Codes pane shown (default)\n\
                        --no-reveal-codes            Start with Reveal Codes pane hidden\n\
                        --ruler                      Start with horizontal Ruler Bar shown\n\
+                       --tabs                       Force Document Tabs bar visible with 1 document\n\
+                       --cascade                    Start in Motif Cascaded MDI window mode\n\
                        --fit-page                   Start in Fit Page zoom mode\n\
                        --no-margin-guides           Hide #CCCCCC margin guide lines\n\
                        --hide-cursor                Suppress document caret for deterministic captures\n\
@@ -181,6 +189,8 @@ fn parse_cli_args() -> Result<CliOptions, String> {
             "--reveal-codes" => opts.show_reveal_codes = true,
             "--no-reveal-codes" => opts.show_reveal_codes = false,
             "--ruler" => opts.show_ruler = true,
+            "--tabs" => opts.show_tabs = true,
+            "--cascade" => opts.cascade = true,
             "--fit-page" => opts.fit_page = true,
             "--no-margin-guides" => opts.show_margin_guides = false,
             "--hide-cursor" => opts.hide_cursor = true,
@@ -210,7 +220,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                 return Err(format!("unknown option: {other}"));
             }
             other => {
-                opts.file_path = Some(PathBuf::from(other));
+                opts.file_paths.push(PathBuf::from(other));
             }
         }
         i += 1;
@@ -255,7 +265,7 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
     } else {
         PageRenderer::with_font_dirs(&opts.font_dirs)
     };
-    let doc = match &opts.file_path {
+    let doc = match opts.file_paths.first() {
         Some(path) => {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
@@ -279,11 +289,23 @@ fn build_initial_state(opts: &CliOptions) -> Result<AppState, String> {
         ..RenderConfig::default()
     };
     let mut state = AppState::with_renderer(doc, config, renderer);
-    if let Some(path) = &opts.file_path {
-        state.set_file_path(Some(path.clone()));
+    if let Some(first_path) = opts.file_paths.first() {
+        state.set_file_path(Some(first_path.clone()));
     }
     if let Some(prefs_path) = &opts.prefs_path {
         state.load_preferences_file(prefs_path)?;
+    }
+    if opts.file_paths.len() > 1 {
+        for path in &opts.file_paths[1..] {
+            state.open_wpd_in_new_tab(path)?;
+        }
+        state.switch_document(0);
+    }
+    if opts.show_tabs {
+        state.set_show_tabs_override(true);
+    }
+    if opts.cascade {
+        state.set_mdi_mode(MdiMode::Cascaded);
     }
     if let Some(macro_path) = &opts.macro_path {
         state.play_macro_file(macro_path)?;
@@ -374,6 +396,8 @@ struct ChromeHandles {
     toolbar: Group,
     propbar: Group,
     ruler_bar: RulerBar,
+    doc_tabs: MdiTabBar,
+    workspace: MdiWorkspace,
     canvas: DocumentCanvas,
     vscroll: Scrollbar,
     hscroll: Scrollbar,
@@ -408,6 +432,10 @@ struct ChromeHandles {
     bar_vis: Rc<Cell<(bool, bool, bool, bool)>>,
     syncing_chrome: Rc<Cell<bool>>,
     last_styles_sig: Rc<RefCell<Vec<String>>>,
+    last_window_menu_sig: Rc<RefCell<Vec<String>>>,
+    last_tabs_shown: Rc<Cell<bool>>,
+    last_mdi_mode: Rc<Cell<MdiMode>>,
+    dispatch: Rc<dyn Fn(UiAction)>,
 }
 
 impl ChromeHandles {
@@ -463,6 +491,11 @@ impl ChromeHandles {
                 prefs.app_bar.show_font,
                 prefs.app_bar.show_mode,
                 prefs.app_bar.show_position,
+                st.tab_bar_visible(),
+                st.show_tabs_override(),
+                st.mdi_mode(),
+                st.document_tab_labels(),
+                st.active_document_index(),
             )
         });
         let Some((
@@ -500,6 +533,11 @@ impl ChromeHandles {
             ab_font,
             ab_mode,
             ab_pos,
+            tabs_vis,
+            tabs_override,
+            mdi_mode,
+            tab_labels,
+            active_doc_idx,
         )) = snapshot
         else {
             return;
@@ -677,6 +715,7 @@ impl ChromeHandles {
         set_menu_checked(&mut self.menu, "View/Toolbar", vis_tb);
         set_menu_checked(&mut self.menu, "View/Property Bar", vis_pb);
         set_menu_checked(&mut self.menu, "View/Ruler Bar", vis_rl);
+        set_menu_checked(&mut self.menu, "View/Document Tabs", tabs_override || tabs_vis);
         set_menu_checked(&mut self.menu, "View/Application Bar", vis_ab);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
         set_menu_checked(&mut self.menu, "View/Margin Guides", show_guides);
@@ -690,6 +729,18 @@ impl ChromeHandles {
             "View/Fit Page",
             view_mode == ViewMode::FitPage,
         );
+        set_menu_checked(&mut self.menu, "Window/Cascade", mdi_mode == MdiMode::Cascaded);
+        set_menu_checked(
+            &mut self.menu,
+            "Window/Maximize \\/ Tabs",
+            mdi_mode == MdiMode::Maximized,
+        );
+        set_menu_active(&mut self.menu, "Window/Next Document", tab_labels.len() > 1);
+        set_menu_active(
+            &mut self.menu,
+            "Window/Previous Document",
+            tab_labels.len() > 1,
+        );
         set_menu_checked(&mut self.menu, "Format/Bold", bold);
         set_menu_checked(&mut self.menu, "Format/Italic", italic);
         set_menu_checked(&mut self.menu, "Format/Underline", underline);
@@ -699,6 +750,63 @@ impl ChromeHandles {
         set_menu_checked(&mut self.menu, "Format/Small Caps", sm_caps);
         set_menu_checked(&mut self.menu, "Format/Superscript", sup);
         set_menu_checked(&mut self.menu, "Format/Subscript", sub);
+
+        // Rebuild dynamic numbered Window/1 <name> document list when labels or active doc change.
+        let mut win_sig = tab_labels.clone();
+        win_sig.push(format!("#{active_doc_idx}"));
+        let docs_changed = *self.last_window_menu_sig.borrow() != win_sig;
+        if docs_changed {
+            for old_i in 0..self.last_window_menu_sig.borrow().len() {
+                if let Some(prev) = self.last_window_menu_sig.borrow().get(old_i) {
+                    if !prev.starts_with('#') {
+                        let path = format!("Window/{} {}", old_i + 1, escape_fltk_choice(prev));
+                        let idx = self.menu.find_index(&path);
+                        if idx >= 0 {
+                            self.menu.remove(idx);
+                        }
+                    }
+                }
+            }
+            for (i, lbl) in tab_labels.iter().enumerate() {
+                let path = format!("&Window/{} {}", i + 1, escape_fltk_choice(lbl));
+                let flag = MenuFlag::Radio;
+                let d = Rc::clone(&self.dispatch);
+                self.menu.add(&path, Shortcut::None, flag, move |_| {
+                    d(UiAction::SwitchDocument(i));
+                });
+                set_menu_checked(
+                    &mut self.menu,
+                    &format!("Window/{} {}", i + 1, escape_fltk_choice(lbl)),
+                    i == active_doc_idx,
+                );
+            }
+            *self.last_window_menu_sig.borrow_mut() = win_sig;
+        }
+
+        // Toggle tab strip and workspace frame geometry when tab count, MDI mode, or active Cascade doc changes.
+        let tabs_changed = self.last_tabs_shown.get() != tabs_vis;
+        let mode_changed = self.last_mdi_mode.get() != mdi_mode;
+        if tabs_changed {
+            self.last_tabs_shown.set(tabs_vis);
+            if tabs_vis {
+                self.doc_tabs.show();
+                self.root_col.fixed(&*self.doc_tabs, DOC_TAB_H);
+            } else {
+                self.doc_tabs.hide();
+                self.root_col.fixed(&*self.doc_tabs, 0);
+            }
+            self.root_col.layout();
+        }
+        if tabs_changed || mode_changed || (mdi_mode == MdiMode::Cascaded && docs_changed) {
+            self.last_mdi_mode.set(mdi_mode);
+            if let Ok(st) = shared_state.try_borrow() {
+                self.workspace.layout_children(&st);
+            }
+            self.workspace.redraw();
+        }
+        if tabs_vis {
+            self.doc_tabs.redraw();
+        }
 
         if cur_page > 0 {
             self.btn_prev_page.activate();
@@ -729,7 +837,7 @@ impl ChromeHandles {
         }
     }
 
-    fn apply_bar_visibility(&mut self) {
+    fn apply_bar_visibility(&mut self, shared_state: &Rc<RefCell<AppState>>) {
         let (vis_tb, vis_pb, vis_rl, vis_ab) = self.bar_vis.get();
         if vis_tb {
             self.toolbar.show();
@@ -752,6 +860,18 @@ impl ChromeHandles {
             self.ruler_bar.hide();
             self.root_col.fixed(&*self.ruler_bar, 0);
         }
+        let show_tabs = shared_state
+            .try_borrow()
+            .map(|st| st.tab_bar_visible())
+            .unwrap_or(false);
+        self.last_tabs_shown.set(show_tabs);
+        if show_tabs {
+            self.doc_tabs.show();
+            self.root_col.fixed(&*self.doc_tabs, DOC_TAB_H);
+        } else {
+            self.doc_tabs.hide();
+            self.root_col.fixed(&*self.doc_tabs, 0);
+        }
         if vis_ab {
             self.status_row.show();
             self.root_col.fixed(&self.status_row, STATUS_H);
@@ -760,7 +880,12 @@ impl ChromeHandles {
             self.root_col.fixed(&self.status_row, 0);
         }
         self.root_col.layout();
+        if let Ok(st) = shared_state.try_borrow() {
+            self.workspace.layout_children(&st);
+        }
         self.ruler_bar.redraw();
+        self.doc_tabs.redraw();
+        self.workspace.redraw();
         self.canvas.redraw();
         self.window.redraw();
     }
@@ -794,25 +919,31 @@ fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool 
     }
 }
 
-fn confirm_discard_or_save(state: &Rc<RefCell<AppState>>) -> bool {
+fn confirm_close_index(state: &Rc<RefCell<AppState>>, index: usize) -> bool {
     let (dirty, title) = {
         let st = state.borrow();
-        let name = st
-            .file_path()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("Document1")
-            .to_string();
-        (st.is_dirty(), name)
+        let is_dirty = st.dirty_document_indices().contains(&index);
+        (is_dirty, st.document_display_name(index))
     };
     if !dirty {
         return true;
     }
+    state.borrow_mut().switch_document(index);
     match dialogs::confirm_unsaved_dialog(&title) {
         dialogs::UnsavedChoice::Save => try_save_current(state, false),
         dialogs::UnsavedChoice::Discard => true,
         dialogs::UnsavedChoice::Cancel => false,
     }
+}
+
+fn confirm_exit_all(state: &Rc<RefCell<AppState>>) -> bool {
+    let dirty_indices = state.borrow().dirty_document_indices();
+    for idx in dirty_indices {
+        if !confirm_close_index(state, idx) {
+            return false;
+        }
+    }
+    true
 }
 
 fn main() {
@@ -871,11 +1002,15 @@ fn main() {
     Tooltip::set_text_color(Color::Black);
 
     let initial_ruler_h = if opts.show_ruler { RULER_H } else { 0 };
+    let initial_tabs_shown = initial_state.tab_bar_visible();
+    let initial_tabs_h = if initial_tabs_shown { DOC_TAB_H } else { 0 };
+    let initial_mdi_mode = initial_state.mdi_mode();
     let win_w = opts.canvas_w as i32 + CANVAS_BEZEL_PX * 2 + SCROLL_W;
     let win_h = MENU_H
         + TOOLBAR_H
         + PROPBAR_H
         + initial_ruler_h
+        + initial_tabs_h
         + opts.canvas_h as i32
         + CANVAS_BEZEL_PX * 2
         + SCROLL_W
@@ -887,6 +1022,9 @@ fn main() {
     let bar_vis = Rc::new(Cell::new((true, true, opts.show_ruler, true)));
     let syncing_chrome = Rc::new(Cell::new(false));
     let last_styles_sig: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let last_window_menu_sig: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let last_tabs_shown = Rc::new(Cell::new(initial_tabs_shown));
+    let last_mdi_mode = Rc::new(Cell::new(initial_mdi_mode));
 
     // Centralized UI action dispatcher (never holds a RefCell borrow across dialogs/redraws).
     let dispatch: Rc<dyn Fn(UiAction)> = {
@@ -895,22 +1033,70 @@ fn main() {
         let bar_vis_cb = Rc::clone(&bar_vis);
         Rc::new(move |action: UiAction| {
             let mut need_redraw = false;
+            let mut need_full_redraw = false;
             match action {
                 UiAction::NewDoc => {
-                    if confirm_discard_or_save(&st_rc) {
-                        st_rc.borrow_mut().new_document();
-                        need_redraw = true;
-                    }
+                    st_rc.borrow_mut().new_document_tab();
+                    need_full_redraw = true;
                 }
                 UiAction::OpenDoc => {
-                    if confirm_discard_or_save(&st_rc) {
-                        if let Some(path) = dialogs::open_file_dialog() {
-                            if let Err(err) = st_rc.borrow_mut().open_wpd_file(&path) {
-                                dialogs::show_error_dialog(&err);
-                            }
-                            need_redraw = true;
+                    if let Some(path) = dialogs::open_file_dialog() {
+                        let replace_empty = st_rc.borrow().is_single_empty_untitled();
+                        let res = if replace_empty {
+                            st_rc.borrow_mut().open_wpd_file(&path)
+                        } else {
+                            st_rc.borrow_mut().open_wpd_in_new_tab(&path).map(|_| ())
+                        };
+                        if let Err(err) = res {
+                            dialogs::show_error_dialog(&err);
                         }
+                        need_full_redraw = true;
                     }
+                }
+                UiAction::CloseDoc => {
+                    let active = st_rc.borrow().active_document_index();
+                    if confirm_close_index(&st_rc, active) {
+                        st_rc.borrow_mut().close_document_at(active);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::CloseDocumentAt(idx) => {
+                    if confirm_close_index(&st_rc, idx) {
+                        st_rc.borrow_mut().close_document_at(idx);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::SwitchDocument(idx) => {
+                    if st_rc.borrow_mut().switch_document(idx) {
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::NextDocument => {
+                    if st_rc.borrow_mut().next_document() {
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::PrevDocument => {
+                    if st_rc.borrow_mut().prev_document() {
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::SetMdiCascade => {
+                    st_rc.borrow_mut().set_mdi_mode(MdiMode::Cascaded);
+                    need_full_redraw = true;
+                }
+                UiAction::SetMdiMaximized => {
+                    st_rc.borrow_mut().set_mdi_mode(MdiMode::Maximized);
+                    need_full_redraw = true;
+                }
+                UiAction::ToggleDocTabs => {
+                    let next = !st_rc.borrow().show_tabs_override();
+                    st_rc.borrow_mut().set_show_tabs_override(next);
+                    if let Some(mut handles) = chrome_rc.borrow().clone() {
+                        handles.sync(&st_rc);
+                        handles.apply_bar_visibility(&st_rc);
+                    }
+                    return;
                 }
                 UiAction::SaveDoc => {
                     let _ = try_save_current(&st_rc, false);
@@ -1016,7 +1202,7 @@ fn main() {
                     }
                 }
                 UiAction::ExitApp => {
-                    if confirm_discard_or_save(&st_rc) {
+                    if confirm_exit_all(&st_rc) {
                         app::quit();
                         return;
                     }
@@ -1071,7 +1257,7 @@ fn main() {
                     tb = !tb;
                     bar_vis_cb.set((tb, pb, rl, ab));
                     if let Some(mut handles) = chrome_rc.borrow().clone() {
-                        handles.apply_bar_visibility();
+                        handles.apply_bar_visibility(&st_rc);
                         handles.sync(&st_rc);
                     }
                     return;
@@ -1081,7 +1267,7 @@ fn main() {
                     pb = !pb;
                     bar_vis_cb.set((tb, pb, rl, ab));
                     if let Some(mut handles) = chrome_rc.borrow().clone() {
-                        handles.apply_bar_visibility();
+                        handles.apply_bar_visibility(&st_rc);
                         handles.sync(&st_rc);
                     }
                     return;
@@ -1091,7 +1277,7 @@ fn main() {
                     rl = !rl;
                     bar_vis_cb.set((tb, pb, rl, ab));
                     if let Some(mut handles) = chrome_rc.borrow().clone() {
-                        handles.apply_bar_visibility();
+                        handles.apply_bar_visibility(&st_rc);
                         handles.sync(&st_rc);
                     }
                     return;
@@ -1101,30 +1287,30 @@ fn main() {
                     ab = !ab;
                     bar_vis_cb.set((tb, pb, rl, ab));
                     if let Some(mut handles) = chrome_rc.borrow().clone() {
-                        handles.apply_bar_visibility();
+                        handles.apply_bar_visibility(&st_rc);
                         handles.sync(&st_rc);
                     }
                     return;
                 }
                 UiAction::SetPageDirectView => {
                     st_rc.borrow_mut().set_view_mode(ViewMode::PageDirect);
-                    need_redraw = true;
+                    need_full_redraw = true;
                 }
                 UiAction::SetFitPageView => {
                     st_rc.borrow_mut().set_view_mode(ViewMode::FitPage);
-                    need_redraw = true;
+                    need_full_redraw = true;
                 }
                 UiAction::SetZoomPercent(pct) => {
                     st_rc.borrow_mut().set_zoom_percent(pct);
-                    need_redraw = true;
+                    need_full_redraw = true;
                 }
                 UiAction::ResetView => {
                     st_rc.borrow_mut().reset_view();
                     bar_vis_cb.set((true, true, false, true));
                     if let Some(mut handles) = chrome_rc.borrow().clone() {
-                        handles.apply_bar_visibility();
+                        handles.apply_bar_visibility(&st_rc);
                     }
-                    need_redraw = true;
+                    need_full_redraw = true;
                 }
                 UiAction::ToggleTypeover => {
                     st_rc.borrow_mut().toggle_typeover();
@@ -1560,8 +1746,11 @@ fn main() {
             let maybe_handles = chrome_rc.borrow().clone();
             if let Some(mut handles) = maybe_handles {
                 handles.sync(&st_rc);
-                if need_redraw {
+                if need_full_redraw {
                     handles.canvas.redraw();
+                    handles.ruler_bar.redraw();
+                } else if need_redraw {
+                    handles.canvas.redraw_dirty();
                     handles.ruler_bar.redraw();
                 }
             }
@@ -1771,9 +1960,27 @@ fn main() {
     }
     root_col.fixed(&*ruler_bar, initial_ruler_h);
 
-    // Center row: [DocumentCanvas + Vertical Scrollbar w/ Page Up/Down jump buttons]
+    // Classic Motif MDI document tab bar (0 px / hidden when only one doc is open).
+    let mut doc_tabs = MdiTabBar::new(
+        0,
+        0,
+        win_w,
+        initial_tabs_h,
+        Rc::clone(&shared_state),
+        Rc::clone(&dispatch),
+    );
+    if !initial_tabs_shown {
+        doc_tabs.hide();
+    }
+    root_col.fixed(&*doc_tabs, initial_tabs_h);
+
+    // MDI workspace container (0 px overhead in Maximized; cascaded child frames in Cascaded).
     let mid_h = opts.canvas_h as i32 + CANVAS_BEZEL_PX * 2;
-    let mut mid_row = Flex::default().row();
+    let ws_h = mid_h + SCROLL_W;
+    let workspace_grp = MdiWorkspace::begin_new(0, 0, win_w, ws_h);
+
+    // Center row: [DocumentCanvas + Vertical Scrollbar w/ Page Up/Down jump buttons]
+    let mut mid_row = Flex::new(0, 0, win_w, mid_h, "").row();
     mid_row.set_margin(0);
     mid_row.set_pad(0);
 
@@ -1809,7 +2016,7 @@ fn main() {
     mid_row.end();
 
     // Horizontal scrollbar row with bottom-right corner filler.
-    let mut hscroll_row = Flex::default().row();
+    let mut hscroll_row = Flex::new(0, mid_h, win_w, SCROLL_W, "").row();
     hscroll_row.set_margin(0);
     hscroll_row.set_pad(0);
     let mut hscroll = Scrollbar::default().with_type(ScrollbarType::Horizontal);
@@ -1819,7 +2026,15 @@ fn main() {
     corner.set_frame(FrameType::UpBox);
     hscroll_row.fixed(&corner, SCROLL_W);
     hscroll_row.end();
-    root_col.fixed(&hscroll_row, SCROLL_W);
+
+    let mut workspace = MdiWorkspace::new(
+        workspace_grp.clone(),
+        mid_row,
+        hscroll_row,
+        Rc::clone(&shared_state),
+        Rc::clone(&dispatch),
+    );
+    workspace_grp.end();
 
     // Interactive 4-well Motif Application Bar matching WordPerfect 8.1.
     let mut status_row = Flex::default().row();
@@ -1858,6 +2073,13 @@ fn main() {
 
     add_item(&mut menu, "&File/&New", accel | 'n', MenuFlag::Normal, UiAction::NewDoc);
     add_item(&mut menu, "&File/&Open...", accel | 'o', MenuFlag::Normal, UiAction::OpenDoc);
+    add_item(
+        &mut menu,
+        "&File/&Close",
+        accel | Shortcut::from_key(Key::F4),
+        MenuFlag::MenuDivider,
+        UiAction::CloseDoc,
+    );
     add_item(&mut menu, "&File/&Save", accel | 's', MenuFlag::Normal, UiAction::SaveDoc);
     add_item(
         &mut menu,
@@ -1984,6 +2206,13 @@ fn main() {
         Shortcut::Alt | Shortcut::Shift | Shortcut::from_key(Key::F3),
         MenuFlag::Toggle,
         UiAction::ToggleRulerBar,
+    );
+    add_item(
+        &mut menu,
+        "&View/&Document Tabs",
+        Shortcut::None,
+        MenuFlag::Toggle,
+        UiAction::ToggleDocTabs,
     );
     add_item(
         &mut menu,
@@ -2265,17 +2494,45 @@ fn main() {
 
     add_item(
         &mut menu,
-        "&Window/&Reset Layout",
+        "&Window/&Cascade",
         Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ResetView,
+        MenuFlag::Radio,
+        UiAction::SetMdiCascade,
     );
     add_item(
         &mut menu,
-        "&Window/&Cascade",
+        "&Window/&Maximize \\/ Tabs",
         Shortcut::None,
-        MenuFlag::Inactive,
-        UiAction::SyncChrome,
+        MenuFlag::Radio | MenuFlag::MenuDivider,
+        UiAction::SetMdiMaximized,
+    );
+    add_item(
+        &mut menu,
+        "&Window/&Next Document",
+        accel | Shortcut::from_key(Key::F6),
+        MenuFlag::Normal,
+        UiAction::NextDocument,
+    );
+    add_item(
+        &mut menu,
+        "&Window/&Previous Document",
+        accel | Shortcut::Shift | Shortcut::from_key(Key::F6),
+        MenuFlag::Normal,
+        UiAction::PrevDocument,
+    );
+    add_item(
+        &mut menu,
+        "&Window/&Close Document",
+        accel | Shortcut::from_key(Key::F4),
+        MenuFlag::MenuDivider,
+        UiAction::CloseDoc,
+    );
+    add_item(
+        &mut menu,
+        "&Window/&Reset Layout",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::ResetView,
     );
 
     add_item(
@@ -2458,6 +2715,8 @@ fn main() {
         toolbar,
         propbar,
         ruler_bar,
+        doc_tabs,
+        workspace: workspace.clone(),
         canvas: canvas.clone(),
         vscroll,
         hscroll,
@@ -2492,7 +2751,16 @@ fn main() {
         bar_vis,
         syncing_chrome,
         last_styles_sig,
+        last_window_menu_sig,
+        last_tabs_shown,
+        last_mdi_mode,
+        dispatch: Rc::clone(&dispatch),
     };
+    root_col.layout();
+    {
+        let st = shared_state.borrow();
+        workspace.layout_children(&st);
+    }
     handles.sync(&shared_state);
     *chrome_cell.borrow_mut() = Some(handles);
 
@@ -2506,7 +2774,7 @@ fn main() {
         });
     }
 
-    // Blinking cursor timer (530ms classic interval).
+    // Blinking cursor timer (530ms classic interval) — blits only the 1px caret rect.
     {
         let blink_state = Rc::clone(&shared_state);
         let mut blink_canvas = canvas.clone();
@@ -2516,7 +2784,7 @@ fn main() {
                 .map(|mut st| st.tick_cursor_blink())
                 .unwrap_or(false);
             if changed {
-                blink_canvas.redraw();
+                blink_canvas.redraw_dirty();
             }
             app::repeat_timeout3(0.53, handle);
         });

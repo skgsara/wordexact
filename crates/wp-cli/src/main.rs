@@ -10,14 +10,16 @@ use serde::Serialize;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::time::Instant;
 use wp_core::layout::FontStyle;
 use wp_core::{
     decode_wcm_source, encode_wcm_bytes, execute_macro, export_pdf_with_options,
     export_postscript_with_options, parse_header, parse_macro, sha256_hex, Attribute, Document,
-    ExportMetadata, ExportOptions, FontEmbedMode, HeadlessMacroHost, PageSubset, WpdHeader, Wpu,
-    DEFAULT_MAX_MACRO_STEPS, WPU_PER_INCH,
+    ExportMetadata, ExportOptions, FontEmbedMode, HeadlessMacroHost, IncrementalLayoutCache,
+    LayoutOptions, PageSubset, Token, UndoLog, WpdHeader, Wpu, DEFAULT_MAX_MACRO_STEPS,
+    WPU_PER_INCH,
 };
-use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
+use wp_render::{FontCatalog, PageRenderer, RasterMode, RenderConfig, RenderedView, ViewMode};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliRasterMode {
@@ -211,6 +213,13 @@ enum Subcommands {
         no_kerning: bool,
         #[arg(long)]
         continue_on_error: bool,
+    },
+    /// Run Phase 7 headless micro-benchmarks and output JSON metrics.
+    Bench {
+        #[arg(long = "font-dir")]
+        font_dirs: Vec<PathBuf>,
+        #[arg(long, default_value_t = 20)]
+        pages: usize,
     },
 }
 
@@ -799,15 +808,225 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
+        Subcommands::Bench { font_dirs, pages } => {
+            let report = run_bench(&font_dirs, pages.max(1))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
     }
     let _ = Attribute::Bold;
     Ok(())
 }
 
+fn build_bench_doc(pages: usize) -> Document {
+    let mut doc = Document::new();
+    let sample_lines = [
+        "The quick brown fox jumps over the lazy dog.",
+        "WordPerfect 8.1 stores text in a token stream.",
+        "Gap buffers give constant-time caret locality.",
+        "Incremental pagination caches page checkpoints.",
+    ];
+    for p in 0..pages {
+        doc.insert_str(&format!("Page {} Benchmark Heading", p + 1));
+        doc.insert_char('\n');
+        for line_idx in 0..32 {
+            if line_idx % 7 == 0 {
+                doc.insert_token(Token::AttrOn(Attribute::Bold));
+                doc.insert_str("Sec: ");
+                doc.insert_token(Token::AttrOff(Attribute::Bold));
+            }
+            doc.insert_str(sample_lines[line_idx % sample_lines.len()]);
+            doc.insert_char('\n');
+        }
+        if p + 1 < pages {
+            doc.insert_token(Token::HardPage);
+        }
+    }
+    doc
+}
+
+fn run_bench(font_dirs: &[PathBuf], pages: usize) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    // 1. Lazy AFM catalog initialization vs first render.
+    let t_cat = Instant::now();
+    let cat_probe = if font_dirs.is_empty() {
+        FontCatalog::discover_default()
+    } else {
+        FontCatalog::from_dirs(font_dirs)
+    };
+    let catalog_init_ms = t_cat.elapsed().as_secs_f64() * 1000.0;
+    let face_count = cat_probe.face_count();
+    let loaded_afm_before = cat_probe.loaded_afm_count();
+    drop(cat_probe);
+
+    let renderer = build_renderer(font_dirs);
+    let mut base_doc = build_bench_doc(pages);
+    let base_tokens = base_doc.tokens().len();
+
+    // 2. Gap buffer mid-document insert throughput (1,000 single-char inserts).
+    let mut gb_doc = base_doc.clone();
+    let mid_pos = (gb_doc.tokens().len() / 2).max(gb_doc.min_cursor());
+    gb_doc.set_cursor(mid_pos);
+    let edits_mid = 1000usize;
+    let t_gb = Instant::now();
+    for i in 0..edits_mid {
+        let ch = (b'a' + (i % 26) as u8) as char;
+        gb_doc.insert_char(ch);
+    }
+    let gb_ms = t_gb.elapsed().as_secs_f64() * 1000.0;
+    let gb_final_tokens = gb_doc.tokens().len();
+    drop(gb_doc);
+
+    // 3. Delta undo log memory & round-trip speed (200 edits + 200 undos + 200 redos).
+    let mut undo_doc = base_doc.clone();
+    undo_doc.set_cursor((undo_doc.tokens().len() / 2).max(undo_doc.min_cursor()));
+    let mut undo_log = UndoLog::default();
+    let mut sel_anchor = None;
+    for i in 0..200usize {
+        undo_doc.begin_undo_capture();
+        undo_doc.insert_char((b'a' + (i % 26) as u8) as char);
+        if let Some(entry) = undo_doc.finish_undo_capture(sel_anchor, sel_anchor) {
+            undo_log.push(entry);
+        }
+    }
+    let undo_log_bytes = undo_log.estimated_bytes();
+    let est_single_clone_bytes = undo_doc.tokens().len() * std::mem::size_of::<Token>()
+        + undo_doc
+            .wpd_prefix()
+            .map_or(0, |p| p.extended_header.len() + p.packets.iter().map(|pk| pk.data.len()).sum::<usize>());
+    let est_200x_clone_bytes = est_single_clone_bytes.saturating_mul(200);
+    let reduction_factor = if undo_log_bytes > 0 {
+        est_200x_clone_bytes as f64 / undo_log_bytes as f64
+    } else {
+        0.0
+    };
+    let t_undo = Instant::now();
+    for _ in 0..200usize {
+        undo_log.undo(&mut undo_doc, &mut sel_anchor);
+    }
+    let undo_200_ms = t_undo.elapsed().as_secs_f64() * 1000.0;
+    let t_redo = Instant::now();
+    for _ in 0..200usize {
+        undo_log.redo(&mut undo_doc, &mut sel_anchor);
+    }
+    let redo_200_ms = t_redo.elapsed().as_secs_f64() * 1000.0;
+    drop(undo_doc);
+
+    // 4. Incremental layout cache vs cold full-document pagination.
+    let layout_opts = LayoutOptions::default();
+    let mut cache = IncrementalLayoutCache::new();
+    let t_cold = Instant::now();
+    let page_count = cache.update(&base_doc, renderer.catalog(), &layout_opts).pages.len();
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    let cold_rebuilt_pages = cache.last_rebuilt_pages();
+
+    // Choose a mid-document character position (near page `pages / 2`).
+    let edit_pos = (base_doc.tokens().len() / 2).max(base_doc.min_cursor());
+    base_doc.set_cursor(edit_pos);
+    base_doc.insert_char('X');
+    let t_inc = Instant::now();
+    let page_count_after = cache.update(&base_doc, renderer.catalog(), &layout_opts).pages.len();
+    let incremental_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
+    let edit_rebuilt_pages = cache.last_rebuilt_pages();
+    let speedup = if incremental_ms > 0.0 {
+        cold_ms / incremental_ms
+    } else {
+        0.0
+    };
+
+    // 5. First page render + lazy AFM after-count + caret blink dirty-rect + glyph LRU stats.
+    let cfg = RenderConfig {
+        width_px: 850,
+        height_px: 568,
+        dpi: 100,
+        show_reveal_codes: true,
+        show_cursor: true,
+        ..RenderConfig::default()
+    };
+    let mut render_cache = IncrementalLayoutCache::new();
+    let mut rv_opt: Option<RenderedView> = None;
+    let loaded_afm_pre_render = renderer.catalog().loaded_afm_count();
+    let t_first_render = Instant::now();
+    renderer.render_with_cache_into(&base_doc, &cfg, &mut render_cache, &mut rv_opt);
+    let first_render_ms = t_first_render.elapsed().as_secs_f64() * 1000.0;
+    let loaded_afm_after = renderer.catalog().loaded_afm_count();
+    let face_cache_len = renderer.catalog().face_cache_len();
+
+    let rv = rv_opt.as_mut().expect("rendered view populated");
+    let t_blink = Instant::now();
+    for i in 0..200usize {
+        let _ = rv.set_caret_visible(i % 2 == 0);
+    }
+    let blink_total_ms = t_blink.elapsed().as_secs_f64() * 1000.0;
+    let lru = renderer.catalog().glyph_cache_stats();
+
+    // 6. N-page PostScript and PDF 1.4 export timings.
+    let export_opts = ExportOptions::default();
+    let t_ps = Instant::now();
+    let ps_bytes = renderer.export_postscript_with_options(&base_doc, true, &export_opts)?;
+    let ps_ms = t_ps.elapsed().as_secs_f64() * 1000.0;
+    let t_pdf = Instant::now();
+    let pdf_bytes = renderer.export_pdf_with_options(&base_doc, true, &export_opts)?;
+    let pdf_ms = t_pdf.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "pages_requested": pages,
+        "page_count": page_count,
+        "page_count_after_edit": page_count_after,
+        "base_tokens": base_tokens,
+        "gap_buffer_mid_insert": {
+            "edits": edits_mid,
+            "total_ms": gb_ms,
+            "per_edit_us": (gb_ms * 1000.0) / edits_mid as f64,
+            "final_tokens": gb_final_tokens,
+        },
+        "delta_undo_200_edits": {
+            "undo_log_bytes": undo_log_bytes,
+            "estimated_200x_full_clone_bytes": est_200x_clone_bytes,
+            "reduction_factor": reduction_factor,
+            "undo_200_ms": undo_200_ms,
+            "redo_200_ms": redo_200_ms,
+        },
+        "incremental_layout": {
+            "page_count": page_count,
+            "cold_ms": cold_ms,
+            "incremental_ms": incremental_ms,
+            "speedup": speedup,
+            "cold_rebuilt_pages": cold_rebuilt_pages,
+            "edit_rebuilt_pages": edit_rebuilt_pages,
+        },
+        "lazy_afm_startup": {
+            "catalog_init_ms": catalog_init_ms,
+            "face_count": face_count,
+            "loaded_afm_before": loaded_afm_before.min(loaded_afm_pre_render),
+            "first_render_ms": first_render_ms,
+            "loaded_afm_after": loaded_afm_after,
+            "face_cache_len": face_cache_len,
+        },
+        "caret_blink_and_lru": {
+            "blinks": 200,
+            "total_ms": blink_total_ms,
+            "per_blink_us": (blink_total_ms * 1000.0) / 200.0,
+            "entries": lru.entries,
+            "bytes": lru.bytes,
+            "max_entries": lru.max_entries,
+            "max_bytes": lru.max_bytes,
+            "hits": lru.hits,
+            "misses": lru.misses,
+            "evictions": lru.evictions,
+        },
+        "export_ps_pdf": {
+            "ps_ms": ps_ms,
+            "ps_bytes": ps_bytes.len(),
+            "pdf_ms": pdf_ms,
+            "pdf_bytes": pdf_bytes.len(),
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wp_core::{RawVariableFunction, Token, WpdPrefix};
+    use wp_core::{RawVariableFunction, WpdPrefix};
 
     fn test_session() -> JsonSession {
         let config = RenderConfig {
@@ -1570,5 +1789,16 @@ mod tests {
             .unwrap();
         assert!(big_h > base_h, "expected larger line height ({big_h} > {base_h})");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bench_helper_runs_cleanly() {
+        let report = run_bench(&[], 3).expect("run_bench should succeed");
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["page_count"], 3);
+        assert!(report["incremental_layout"]["edit_rebuilt_pages"].as_u64().unwrap() <= 2);
+        assert!(report["delta_undo_200_edits"]["reduction_factor"].as_f64().unwrap() > 1.0);
+        assert!(report["export_ps_pdf"]["ps_bytes"].as_u64().unwrap() > 0);
+        assert!(report["export_ps_pdf"]["pdf_bytes"].as_u64().unwrap() > 0);
     }
 }
