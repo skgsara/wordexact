@@ -237,9 +237,17 @@ fn is_upright_func(upper: &str) -> bool {
     )
 }
 
+/// Deepest operator/brace nesting kept; deeper source is dropped instead of exhausting the stack.
+const MAX_EQ_DEPTH: usize = 32;
+/// Longest equation source laid out, in characters.
+const MAX_EQ_SOURCE_CHARS: usize = 16_384;
+
 struct EqParser {
     toks: Vec<EqTok>,
     pos: usize,
+    depth: usize,
+    /// `a OVER b OVER c ...` nests to the left, so repeated operators count against the depth too.
+    chained_fracs: usize,
 }
 
 impl EqParser {
@@ -288,10 +296,18 @@ impl EqParser {
 
     fn parse_frac(&mut self, stop_at_right: bool, stop_at_sep: bool) -> EqNode {
         let mut lhs = self.parse_scripts();
+        let mut chained = false;
         while self.peek_word_is("OVER") || self.peek_word_is("ATOP") {
             let bar = self.peek_word_is("OVER");
             self.next();
             let rhs = self.parse_scripts();
+            if chained {
+                self.chained_fracs += 1;
+                if self.chained_fracs > MAX_EQ_DEPTH {
+                    continue;
+                }
+            }
+            chained = true;
             lhs = EqNode::Frac {
                 num: Box::new(lhs),
                 den: Box::new(rhs),
@@ -360,6 +376,17 @@ impl EqParser {
     }
 
     fn parse_primary(&mut self) -> EqNode {
+        if self.depth >= MAX_EQ_DEPTH {
+            self.next();
+            return EqNode::Row(Vec::new());
+        }
+        self.depth += 1;
+        let node = self.parse_primary_inner();
+        self.depth -= 1;
+        node
+    }
+
+    fn parse_primary_inner(&mut self) -> EqNode {
         let Some(tok) = self.next() else {
             return EqNode::Row(Vec::new());
         };
@@ -587,6 +614,8 @@ pub fn parse_equation(source: &str) -> EqNode {
     let mut parser = EqParser {
         toks: tokenize_eq(source),
         pos: 0,
+        depth: 0,
+        chained_fracs: 0,
     };
     parser.parse_row(false, false)
 }
@@ -1187,6 +1216,10 @@ pub fn layout_equation_wpu(
     base_style: &FontStyle,
     metrics: &dyn FontMetricsProvider,
 ) -> LaidOutEquation {
+    let source = source
+        .char_indices()
+        .nth(MAX_EQ_SOURCE_CHARS)
+        .map_or(source, |(end, _)| &source[..end]);
     let ast = parse_equation(source);
     let b = layout_node(&ast, base_style, metrics, 0);
     let pad = 20i32;

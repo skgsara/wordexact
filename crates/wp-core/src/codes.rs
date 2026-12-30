@@ -2823,7 +2823,7 @@ impl RawVariableFunction {
         let caption_pid = pids.get(1).copied().unwrap_or(0);
         let (nd, _) = self.non_deletable_and_deletable()?;
         let def: GraphicsBoxDef = serde_json::from_slice(nd).ok()?;
-        Some((def, content_pid, caption_pid))
+        Some((def.clamp_geometry(), content_pid, caption_pid))
     }
 
     pub fn graphics_box_def(&self) -> Option<GraphicsBoxDef> {
@@ -3596,6 +3596,25 @@ pub struct GraphicsBoxDef {
     pub caption_label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub inline_source: String,
+}
+
+impl GraphicsBoxDef {
+    /// Bound file-supplied sizes and offsets (about three maximum-size pages) so layout arithmetic
+    /// on them cannot overflow `i32`.
+    fn clamp_geometry(mut self) -> Self {
+        const LIMIT: i32 = 200_000;
+        for v in [
+            &mut self.x_offset_wpu,
+            &mut self.y_offset_wpu,
+            &mut self.width_wpu,
+            &mut self.height_wpu,
+            &mut self.outside_space_wpu,
+            &mut self.inside_pad_wpu,
+        ] {
+            *v = (*v).clamp(-LIMIT, LIMIT);
+        }
+        self
+    }
 }
 
 fn default_box_pad() -> i32 {

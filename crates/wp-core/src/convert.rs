@@ -280,7 +280,8 @@ const CFBF_ENDOFCHAIN: u32 = 0xFFFF_FFFE;
 const CFBF_FREESECT: u32 = 0xFFFF_FFFF;
 const CFBF_FATSECT: u32 = 0xFFFF_FFFD;
 const CFBF_DIFSECT: u32 = 0xFFFF_FFFC;
-const CFBF_MAX_STEPS: usize = 1_000_000;
+/// Streams of unknown name whose content is read in full while looking for a WordPerfect document.
+const CFBF_MAX_CANDIDATES: usize = 64;
 
 /// Extract the WordPerfect document stream (`PerfectOffice_MAIN` / `WordPerfect` / `0xFF "WPC"`)
 /// from an OLE2 Compound File Binary Format (CFBF v3 512 B or v4 4096 B) container.
@@ -331,6 +332,9 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
         Ok(&bytes[off..end])
     };
 
+    // No chain or table can use more sectors than the file holds; this bounds every loop below.
+    let file_sectors = bytes.len() / sector_size;
+
     // 1. Collect FAT sector IDs from inline DIFAT (109 entries) + DIFAT chain.
     let mut fat_sids: Vec<u32> = Vec::with_capacity(num_fat_sectors.min(4096));
     for i in 0..109usize {
@@ -344,7 +348,7 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
     let mut difat_seen = 0usize;
     while first_difat_sector < CFBF_DIFSECT && difat_seen < num_difat_sectors.max(1) {
         difat_seen += 1;
-        if difat_seen > CFBF_MAX_STEPS {
+        if difat_seen > file_sectors {
             return Err(ConvertError::InvalidOle2("DIFAT chain cycle".to_string()));
         }
         let sec = sector_slice(first_difat_sector)?;
@@ -359,6 +363,9 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
     }
     if fat_sids.len() > num_fat_sectors && num_fat_sectors > 0 {
         fat_sids.truncate(num_fat_sectors);
+    }
+    if fat_sids.len() > file_sectors {
+        return Err(ConvertError::InvalidOle2("more FAT sectors than file sectors".to_string()));
     }
 
     // 2. Build FAT table.
@@ -377,7 +384,7 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
         let mut steps = 0usize;
         while sid != CFBF_ENDOFCHAIN && sid < CFBF_DIFSECT {
             steps += 1;
-            if steps > CFBF_MAX_STEPS || steps > fat.len() + 1 {
+            if steps > file_sectors {
                 return Err(ConvertError::InvalidOle2("FAT chain cycle".to_string()));
             }
             let sec = sector_slice(sid)?;
@@ -460,19 +467,21 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
         }
     }
 
-    let read_entry = |entry: &DirEntry| -> Result<Vec<u8>, ConvertError> {
+    // Reads at most `max` leading bytes of a stream.
+    let read_entry = |entry: &DirEntry, max: usize| -> Result<Vec<u8>, ConvertError> {
         let want = usize::try_from(entry.size)
-            .map_err(|_| ConvertError::InvalidOle2("stream size overflow".to_string()))?;
+            .map_err(|_| ConvertError::InvalidOle2("stream size overflow".to_string()))?
+            .min(max);
         if want == 0 {
             return Ok(Vec::new());
         }
         if entry.size < mini_cutoff && !mini_stream.is_empty() && !minifat.is_empty() {
-            let mut out = Vec::with_capacity(want);
+            let mut out = Vec::with_capacity(want.min(mini_stream.len()));
             let mut msid = entry.start_sector;
             let mut steps = 0usize;
             while msid != CFBF_ENDOFCHAIN && msid < CFBF_DIFSECT && out.len() < want {
                 steps += 1;
-                if steps > CFBF_MAX_STEPS || steps > minifat.len() + 1 {
+                if steps > mini_stream.len().div_ceil(mini_size) {
                     return Err(ConvertError::InvalidOle2("MiniFAT cycle".to_string()));
                 }
                 let off = (msid as usize)
@@ -503,15 +512,17 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
             .iter()
             .find(|e| e.obj_type == 2 && e.name.eq_ignore_ascii_case(target))
         {
-            return read_entry(entry);
+            return read_entry(entry, usize::MAX);
         }
     }
     // Priority 2: First stream starting with 0xFF "WPC"
-    for entry in entries.iter().filter(|e| e.obj_type == 2) {
-        if let Ok(data) = read_entry(entry) {
-            if data.starts_with(&WPD_MAGIC) {
-                return Ok(data);
-            }
+    let candidates = entries.iter().filter(|e| {
+        e.obj_type == 2
+            && read_entry(e, WPD_MAGIC.len()).is_ok_and(|head| head.starts_with(&WPD_MAGIC))
+    });
+    for entry in candidates.take(CFBF_MAX_CANDIDATES) {
+        if let Ok(data) = read_entry(entry, usize::MAX) {
+            return Ok(data);
         }
     }
     Err(ConvertError::MissingOle2Stream)
@@ -1070,6 +1081,26 @@ fn cp1252_to_char(b: u8) -> char {
     }
 }
 
+/// Whether padding a ragged table to `rows * cols` stays proportionate to the cells in the file.
+///
+/// One very wide row next to many short rows would otherwise multiply a small file into gigabytes.
+fn table_grid_is_sane(rows: usize, cols: usize, actual_cells: usize) -> bool {
+    const FREE_CELLS: usize = 1 << 18;
+    rows.checked_mul(cols)
+        .is_some_and(|grid| grid <= actual_cells.max(FREE_CELLS))
+}
+
+/// Keep the content of a table row that cannot be imported as a table: tab-separated on one line.
+fn insert_row_as_text(doc: &mut Document, cells: &[Vec<Token>]) {
+    for (i, cell) in cells.iter().enumerate() {
+        if i > 0 {
+            doc.insert_token(Token::Tab);
+        }
+        doc.insert_tokens(cell);
+    }
+    doc.insert_token(Token::HardReturn);
+}
+
 // ---- Bidirectional RTF 1.5 ----
 
 #[derive(Debug, Clone, Default)]
@@ -1140,6 +1171,12 @@ pub fn import_rtf(bytes: &[u8]) -> Result<Document, ConvertError> {
         }
         let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
         let rcnt = rows.len();
+        if !table_grid_is_sane(rcnt, cols, rows.iter().map(Vec::len).sum()) {
+            for row in rows.drain(..) {
+                insert_row_as_text(doc, &row);
+            }
+            return;
+        }
         let mut flat = Vec::with_capacity(cols * rcnt);
         for row in rows.drain(..) {
             for c in 0..cols {
@@ -1385,6 +1422,8 @@ pub fn import_rtf(bytes: &[u8]) -> Result<Document, ConvertError> {
                                 .ok()
                                 .and_then(|s| s.parse::<i64>().ok())
                                 .map(|v| if neg { -v } else { v })
+                                // RTF parameters are at most 32-bit; clamping keeps later math in range.
+                                .map(|v| v.clamp(i32::MIN.into(), i32::MAX.into()))
                         } else {
                             None
                         };
@@ -1451,7 +1490,7 @@ pub fn import_rtf(bytes: &[u8]) -> Result<Document, ConvertError> {
                             }
                             "fs" => {
                                 if let Some(half_pt) = param {
-                                    st.font_size_50pt = (half_pt.max(4) as u32) * 25;
+                                    st.font_size_50pt = (half_pt.max(4) as u32).saturating_mul(25);
                                 }
                             }
                             "f" => {
@@ -1947,6 +1986,8 @@ pub fn import_html(bytes: &[u8]) -> Document {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     let n = chars.len();
+    // A `<` after the last `>` cannot open a tag and is ordinary text.
+    let last_gt = chars.iter().rposition(|&c| c == '>').unwrap_or(0);
     let mut skip_tag: Option<String> = None;
     let mut in_title = false;
     let mut title_buf = String::new();
@@ -1971,7 +2012,7 @@ pub fn import_html(bytes: &[u8]) -> Document {
     };
 
     while i < n {
-        if chars[i] == '<' {
+        if chars[i] == '<' && i < last_gt {
             if let Some(gt_rel) = chars[i..].iter().position(|&c| c == '>') {
                 let raw_tag: String = chars[i + 1..i + gt_rel].iter().collect();
                 i += gt_rel + 1;
@@ -2233,6 +2274,13 @@ pub fn import_html(bytes: &[u8]) -> Document {
                                 .max()
                                 .unwrap_or(1)
                                 .max(1);
+                            if !table_grid_is_sane(rows, cols, tables.iter().map(Vec::len).sum()) {
+                                for row in tables.drain(..) {
+                                    let cells: Vec<_> = row.into_iter().map(|(t, _)| t).collect();
+                                    insert_row_as_text(&mut doc, &cells);
+                                }
+                                continue;
+                            }
                             let mut flat_cells = Vec::with_capacity(rows * cols);
                             let mut flat_spans = Vec::with_capacity(rows * cols);
                             for row in tables.drain(..) {
@@ -2258,7 +2306,8 @@ pub fn import_html(bytes: &[u8]) -> Document {
         }
 
         let start = i;
-        while i < n && chars[i] != '<' {
+        i += 1;
+        while i < n && (chars[i] != '<' || i >= last_gt) {
             i += 1;
         }
         let raw_txt: String = chars[start..i].iter().collect();
@@ -2336,14 +2385,14 @@ fn apply_inline_css(doc: &mut Document, style: &str) {
             "font-size" => {
                 let low = val.to_ascii_lowercase();
                 if let Some(pt_s) = low.strip_suffix("pt") {
-                    if let Ok(pt) = pt_s.trim().parse::<f64>() {
+                    if let Some(pt) = pt_s.trim().parse::<f64>().ok().filter(|p| !p.is_nan()) {
                         doc.insert_font_size((pt * 50.0).round().clamp(100.0, 7200.0) as u32);
                     }
                 }
             }
             "color" => {
                 if let Some(hex) = val.strip_prefix('#') {
-                    if hex.len() == 6 {
+                    if hex.len() == 6 && hex.is_ascii() {
                         if let (Ok(r), Ok(g), Ok(b)) = (
                             u8::from_str_radix(&hex[0..2], 16),
                             u8::from_str_radix(&hex[2..4], 16),
