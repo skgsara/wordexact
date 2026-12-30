@@ -379,6 +379,9 @@ pub struct LayoutLine {
     pub justification: Justification,
     pub ended_by: LineBreakKind,
     pub glyphs: Vec<PositionedGlyph>,
+    /// Token index and end position of each plain left tab, for saving (`wpd::complete`).
+    #[serde(skip)]
+    pub tab_ends: Vec<(usize, i32)>,
 }
 
 impl LayoutLine {
@@ -1838,6 +1841,7 @@ fn finalize_line_core(
     }
 
     let mut glyphs = Vec::with_capacity(items.len());
+    let mut tab_ends = Vec::new();
     let mut run_sub = x_offset_wpu as i64 * SUB_WPU_PER_WPU;
     let mut seen_spaces = 0i64;
     let line_idx = lines.len();
@@ -1941,6 +1945,9 @@ fn finalize_line_core(
         }
         if i < vis_end {
             run_sub += step;
+            if it.kind == PendingKind::Tab && it.tab_meta.is_none() {
+                tab_ends.push((it.token_index, ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32));
+            }
         }
     }
 
@@ -2050,6 +2057,7 @@ fn finalize_line_core(
         justification: reported_just,
         ended_by,
         glyphs,
+        tab_ends,
     });
 
     *y_top_wpu += line_height_wpu;
@@ -7340,6 +7348,9 @@ fn shift_page_tokens(page: &mut PageLayout, delta: isize) {
         line.end_token = shift(line.end_token);
         for g in &mut line.glyphs {
             g.token_index = shift(g.token_index);
+        }
+        for (token, _) in &mut line.tab_ends {
+            *token = shift(*token);
         }
     }
     for cm in &mut page.comments {

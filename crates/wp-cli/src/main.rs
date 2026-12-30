@@ -871,7 +871,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             dump_codes,
             fixed_date,
         } => {
-            let _ = build_renderer(&font_dirs);
+            let renderer = build_renderer(&font_dirs);
             let macro_bytes = fs::read(&macro_path)?;
             let source = decode_wcm_source(&macro_bytes)?;
             let mut doc = match input {
@@ -884,7 +884,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             host.fixed_date = fixed_date;
             let run = execute_macro(&source, &mut host, DEFAULT_MAX_MACRO_STEPS)?;
-            let out_bytes = doc.to_wpd_bytes();
+            let out_bytes = doc.to_wpd_bytes_with_layout(&renderer.layout_document(&doc, true));
             write_file_with_parent(&out, &out_bytes)?;
             let mut summary = serde_json::json!({
                 "ok": true,
@@ -1009,7 +1009,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 ..LayoutOptions::default()
             };
             let report = wp_core::generate_document(&mut doc, &catalog, &opts);
-            let out_bytes = doc.to_wpd_bytes();
+            let layout = wp_core::layout_document_pages(&doc, &catalog, &opts);
+            let out_bytes = doc.to_wpd_bytes_with_layout(&layout);
             if let Some(parent) = out.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
@@ -1729,7 +1730,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(resp["ok"], true);
-        assert_eq!(resp["packet_count"], 4);
+        // The four packets of a new prefix and the five that close it.
+        assert_eq!(resp["packet_count"], 9);
         assert_eq!(fresh.doc.plain_text(), "Hi");
         let _ = fs::remove_file(&tmp_path);
     }

@@ -194,6 +194,9 @@ impl RawVariableFunction {
     /// bytes than wordexact needs: left tabs (`0xE0 0x10/0x11`, which store their position) and
     /// margins (`0xD1`/`0xD2 0x00/0x01`, which store the previous value). See [`Token::typed`].
     pub fn typed_equivalent(&self) -> Option<Token> {
+        if self.is_hard_page() {
+            return Some(Token::HardPage);
+        }
         if !matches!(self.group, 0xD1 | 0xD2 | 0xE0) || self.flags() != Some(0) {
             return None;
         }

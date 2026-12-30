@@ -1368,15 +1368,20 @@ impl JsonSession {
         self.execute(cmd)
     }
 
-    pub fn layout_json(&self) -> serde_json::Value {
-        let doc_layout = self.renderer.layout_document_with_options(
+    /// Layout used to store positions in a saved document.
+    fn save_layout(&self) -> wp_core::DocumentLayout {
+        self.renderer.layout_document_with_options(
             &self.doc,
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
                 ..LayoutOptions::default()
             },
-        );
+        )
+    }
+
+    pub fn layout_json(&self) -> serde_json::Value {
+        let doc_layout = self.save_layout();
         let page = doc_layout.first_page();
         let init_style = FontStyle {
             family: page.initial_font_family.clone(),
@@ -1625,7 +1630,11 @@ impl JsonSession {
                 }))
             }
             Command::SaveWpd { path } => {
-                let bytes = self.doc.to_wpd_bytes();
+                let bytes = if self.doc.save_needs_layout() {
+                    self.doc.to_wpd_bytes_with_layout(&self.save_layout())
+                } else {
+                    self.doc.to_wpd_bytes()
+                };
                 Self::ensure_parent_dir(&path)?;
                 wp_core::atomic_write(&path, &bytes)?;
                 self.doc_path = Some(path.to_string_lossy().into_owned());

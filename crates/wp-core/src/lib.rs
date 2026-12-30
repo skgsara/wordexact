@@ -54,7 +54,7 @@ pub use codes::{
     SUPPRESS_WATERMARK_B, WP_INTL_SHORTHANDS,
 };
 pub use convert::{
-    decrypt_wpd_bytes, detect_format, encrypt_wpd_bytes, export_document, export_html,
+    decrypt_wpd_bytes, detect_format, encrypt_wpd_bytes, export_document, export_document_with_layout, export_html,
     export_plain_text, export_rtf, extract_ole2_wpd_stream, import_document, import_html,
     import_plain_text, import_rtf, import_wp42, import_wp5, wp_password_checksum, wp_xor_crypt,
     wrap_ole2_wpd_stream, ConvertError, DocumentFormat, WP42_ENCRYPTED_MAGIC,
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(&bytes[14..16], &[0x00, 0x02]);
 
         let reparsed = parse_wpd(&bytes).expect("reparsing should succeed");
-        assert_eq!(reparsed.prefix.packets.len(), 5);
+        assert_eq!(reparsed.prefix.packets.len(), 5 + 5);
         assert!(reparsed.prefix.packet_by_id(3).unwrap().data.is_empty());
         assert_eq!(reparsed.prefix.packet_by_id(4).unwrap().packet_type, PACKET_STYLE_DATA);
         assert_eq!(reparsed.tokens, open_style);

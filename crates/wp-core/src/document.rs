@@ -6,6 +6,7 @@ use crate::codes::{
     Token,
 };
 use crate::gap_buffer::GapBuffer;
+use crate::layout::DocumentLayout;
 use crate::undo::{PrefixDelta, TokenPatch, UndoEntry};
 use crate::units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU,
@@ -86,6 +87,9 @@ pub struct Document {
     page: PageGeometry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wpd_prefix: Option<WpdPrefix>,
+    /// The loaded file holds codes in wordexact's short form, so saving leaves all of them alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep_short_codes: bool,
     #[serde(skip, default = "next_doc_id")]
     doc_id: u64,
     #[serde(skip, default = "default_revision")]
@@ -107,6 +111,7 @@ impl Clone for Document {
             cursor: self.cursor,
             page: self.page,
             wpd_prefix: self.wpd_prefix.clone(),
+            keep_short_codes: self.keep_short_codes,
             doc_id: next_doc_id(),
             revision: self.revision,
             edit_ring: self.edit_ring,
@@ -142,6 +147,7 @@ impl Document {
             cursor: 0,
             page: PageGeometry::default(),
             wpd_prefix: None,
+            keep_short_codes: false,
             doc_id: next_doc_id(),
             revision: 1,
             edit_ring: [(0, 0, 0, 0); EDIT_RING_CAP],
@@ -180,11 +186,13 @@ impl Document {
                 _ => {}
             }
         }
+        let keep_short_codes = file.tokens.iter().any(crate::wpd::complete::is_short_code);
         let mut doc = Self {
             tokens: GapBuffer::from_vec(file.tokens),
             cursor: 0,
             page,
             wpd_prefix: Some(file.prefix),
+            keep_short_codes,
             doc_id: next_doc_id(),
             revision: 1,
             edit_ring: [(0, 0, 0, 0); EDIT_RING_CAP],
@@ -200,23 +208,54 @@ impl Document {
     ///
     /// Preserves the loaded `WpdPrefix` when present; otherwise generates a minimal
     /// WP 8.1 prefix and prepends matching InitialStyle Open Style tokens if absent.
+    /// Codes keep wordexact's short form; see [`Self::to_wpd_bytes_with_layout`].
     pub fn to_wpd_bytes(&self) -> Vec<u8> {
-        if let Some(prefix) = &self.wpd_prefix {
-            let doc_area = encode_paired_document_area(self.tokens.iter());
-            prefix.serialize_with_doc_area(&doc_area)
-        } else {
-            let (prefix, open_style) = WpdPrefix::minimal_wp81();
-            let has_open_style = matches!(
-                self.tokens.first(),
-                Some(Token::RawVariable(v)) if v.is_open_style_on()
-            );
-            let doc_area = if has_open_style {
-                encode_paired_document_area(self.tokens.iter())
-            } else {
-                encode_paired_document_area(open_style.iter().chain(self.tokens.iter()))
-            };
-            prefix.serialize_with_doc_area(&doc_area)
-        }
+        self.encode_wpd(None)
+    }
+
+    /// Serialize this document with new tabs, hard pages, margins and font changes in the form
+    /// that WP 8.1 writes, which includes their position in `layout` (the layout of this
+    /// document). Codes that came from a file are never changed.
+    pub fn to_wpd_bytes_with_layout(&self, layout: &DocumentLayout) -> Vec<u8> {
+        self.encode_wpd(Some(layout))
+    }
+
+    /// Returns `true` if saving in WP format benefits from a layout: for a new document (page
+    /// count) or when codes were added since the document was loaded.
+    pub fn save_needs_layout(&self) -> bool {
+        self.wpd_prefix.as_ref().is_none_or(|p| p.new_document)
+            || (!self.keep_short_codes && self.tokens.iter().any(crate::wpd::complete::is_short_code))
+    }
+
+    fn encode_wpd(&self, layout: Option<&DocumentLayout>) -> Vec<u8> {
+        let minimal;
+        let (prefix, open_style) = match &self.wpd_prefix {
+            Some(prefix) => (prefix, &[][..]),
+            None => {
+                minimal = WpdPrefix::minimal_wp81();
+                let has_open_style = matches!(
+                    self.tokens.first(),
+                    Some(Token::RawVariable(v)) if v.is_open_style_on()
+                );
+                (&minimal.0, if has_open_style { &[][..] } else { &minimal.1[..] })
+            }
+        };
+        let completed = match layout {
+            Some(layout) if !self.keep_short_codes => crate::wpd::complete::complete_codes(
+                self.tokens.iter(),
+                prefix.initial_font_id_and_size(),
+                layout,
+            ),
+            _ => Vec::new(),
+        };
+        let mut next = completed.iter().peekable();
+        let body = self
+            .tokens
+            .iter()
+            .enumerate()
+            .map(move |(i, tok)| next.next_if(|(at, _)| *at == i).map_or(tok, |(_, t)| t));
+        let doc_area = encode_paired_document_area(open_style.iter().chain(body));
+        prefix.serialize_with_page_count(&doc_area, layout.map(|l| l.pages.len()))
     }
 
     /// Load a bare, OLE2-wrapped, or XOR-encrypted WP 6/7/8 `.wpd` buffer.
@@ -3993,6 +4032,7 @@ impl Document {
             cursor: min_c,
             page: self.page,
             wpd_prefix: self.wpd_prefix.clone(),
+            keep_short_codes: self.keep_short_codes,
             doc_id: next_doc_id(),
             revision: 1,
             edit_ring: [(0, 0, 0, 0); EDIT_RING_CAP],

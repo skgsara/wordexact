@@ -119,9 +119,10 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
         }
 
         // Tabs and margins: compare the meaning, not the stored position or previous value.
-        if let std::borrow::Cow::Owned(typed) = tok.typed() {
+        let typed = tok.typed();
+        if let (Token::RawVariable(_), Token::Tab | Token::MarginLeft(_) | Token::MarginRight(_) | Token::MarginTop(_) | Token::MarginBottom(_)) = (tok, &*typed) {
             counts.tab_margin_tail_stripped += 1;
-            out.push(typed);
+            out.push(typed.into_owned());
             continue;
         }
         match tok {

@@ -4,6 +4,7 @@
 //! and prefix packets, and the linear document-area token stream.
 
 pub mod header;
+pub(crate) mod complete;
 mod legacy;
 pub mod prefix;
 pub mod stream;

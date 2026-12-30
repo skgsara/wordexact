@@ -1462,6 +1462,7 @@ fn equation_as_layout_line(
         g.baseline_y_wpu += oy;
     }
     crate::layout::LayoutLine {
+        tab_ends: Vec::new(),
         line_index: 0,
         start_token: 0,
         end_token: 0,

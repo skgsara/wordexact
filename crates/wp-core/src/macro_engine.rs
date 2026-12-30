@@ -2975,7 +2975,7 @@ impl Interpreter {
                 if i > min {
                     i -= 1;
                 }
-                while i > min && !matches!(doc.tokens().get(i - 1), Some(Token::HardReturn | Token::HardPage)) {
+                while i > min && !matches!(doc.tokens().get(i - 1).map(Token::typed).as_deref(), Some(Token::HardReturn | Token::HardPage)) {
                     i -= 1;
                 }
                 doc.set_cursor(i);
@@ -2986,7 +2986,7 @@ impl Interpreter {
                 let len = doc.tokens().len();
                 let mut i = doc.cursor();
                 while i < len {
-                    let is_brk = matches!(doc.tokens().get(i), Some(Token::HardReturn | Token::HardPage));
+                    let is_brk = matches!(doc.tokens().get(i).map(Token::typed).as_deref(), Some(Token::HardReturn | Token::HardPage));
                     i += 1;
                     if is_brk {
                         break;
@@ -3021,7 +3021,7 @@ impl Interpreter {
                 let cur = doc.cursor();
                 let mut s = cur;
                 while s > min {
-                    match doc.tokens().get(s - 1) {
+                    match doc.tokens().get(s - 1).map(Token::typed).as_deref() {
                         Some(Token::HardReturn | Token::HardPage) => break,
                         Some(Token::Char('.' | '!' | '?')) => break,
                         _ => s -= 1,
@@ -3032,7 +3032,7 @@ impl Interpreter {
                 }
                 let mut e = cur;
                 while e < len {
-                    match doc.tokens().get(e) {
+                    match doc.tokens().get(e).map(Token::typed).as_deref() {
                         Some(Token::HardReturn | Token::HardPage) => break,
                         Some(Token::Char('.' | '!' | '?')) => {
                             e += 1;
