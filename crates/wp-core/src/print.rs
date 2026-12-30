@@ -364,7 +364,7 @@ pub fn print_document_layout(
     let plan = plan_print_command(PrintTargetOs::current(), opts, &hint);
 
     if let Some(ref path) = opts.spool_to_file {
-        fs::write(path, &payload)?;
+        crate::atomic_file::atomic_write(path, &payload)?;
         return Ok(PrintJobReport {
             payload_format: opts.payload_format,
             payload_bytes,

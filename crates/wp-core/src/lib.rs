@@ -5,6 +5,7 @@
 //! Strictly free of GUI, FreeType, X11, and OS-specific rendering dependencies.
 
 pub mod afm;
+pub mod atomic_file;
 pub mod chart;
 pub mod codes;
 pub mod compare;
@@ -34,6 +35,7 @@ pub use afm::{
     adobe_glyph_name_to_unicode, unicode_to_adobe_glyph_name, AfmError, AfmHeader, AfmMetrics,
     WP81_AUTO_LEADING_WPU,
 };
+pub use atomic_file::{atomic_write, atomic_write_private};
 pub use chart::{
     ChartSeries, ChartSpec, ChartType, VectorScene, VectorShape, DEFAULT_CHART_PALETTE,
 };
