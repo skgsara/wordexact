@@ -105,4 +105,4 @@ All 11/11 offline checks pass (`macro_01_deterministic`, `macro_01_text_and_page
 
 ### Workspace Tests, CI & Regressions
 - `cargo test --workspace`: **71/71 passed, 0 warnings** (`wp-cli` 8, `wp-core` 38 + 7 `wpd_roundtrip`, `wp-gui` 10, `wp-render` 8).
-- `.github/workflows/ci.yml`: Updated with `phase5_m4` (6 digests) for **58/58 `[MATCH]`** across `ubuntu-latest` and `windows-latest` once pushed (remote CI run pending push).
+- **Cross-platform CI (`.github/workflows/ci.yml`):** Verified green on GitHub Actions run [`52656902708`](https://github.com/skgsara/wordexact/actions/runs/52656902708) (`0121828`): **58/58 `[MATCH]`**, `0` `[MISMATCH]` bit-for-bit across `ubuntu-latest` and `windows-latest` (5 Phase 3 + 29 Phase 4 + 6 Phase 5 M1 + 6 Phase 5 M2 + 6 Phase 5 M3 + 6 Phase 5 M4 digests).
