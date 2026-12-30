@@ -1513,11 +1513,79 @@ impl Document {
             .map(|d| d.name)
     }
 
-    /// Format a Reveal Codes label for `tok` using document prefix metadata (such as style names).
+    /// Format a Reveal Codes label for `tok` using document prefix metadata (such as style names,
+    /// bookmark names, comment previews, note previews, counter names, and outline styles).
     pub fn reveal_label_for_token(&self, tok: &Token) -> Option<String> {
         let Token::RawVariable(v) = tok else {
             return None;
         };
+        if let Some(pid) = v.bookmark_pid() {
+            if let Some(bm) = self.wpd_prefix.as_ref().and_then(|p| p.bookmark_by_pid(pid)) {
+                return Some(if bm.is_quickmark {
+                    "[QuickMark]".to_string()
+                } else if bm.is_selected && bm.is_selected_end {
+                    format!("[Bookmark End: {}]", bm.name)
+                } else if bm.is_selected {
+                    format!("[Bookmark Start: {}]", bm.name)
+                } else {
+                    format!("[Bookmark: {}]", bm.name)
+                });
+            }
+            return Some("[Bookmark]".to_string());
+        }
+        if let Some(pid) = v.comment_pid() {
+            let preview = self.comment_text(pid).unwrap_or_default();
+            let trimmed: String = preview.trim().chars().take(24).collect();
+            return Some(if trimmed.is_empty() {
+                "[Comment]".to_string()
+            } else {
+                format!("[Comment: {trimmed}]")
+            });
+        }
+        if let Some((kind, pid)) = v.note_on() {
+            let preview = self
+                .subdocument_tokens(pid)
+                .map(|toks| {
+                    toks.iter()
+                        .filter_map(|t| t.to_plain_text())
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            let trimmed: String = preview.trim().chars().take(20).collect();
+            return Some(if trimmed.is_empty() {
+                format!("[{}]", kind.reveal_name())
+            } else {
+                format!("[{}: {trimmed}]", kind.reveal_name())
+            });
+        }
+        if let Some((preset, pid_opt)) = v.outline_define() {
+            if let Some(style) = pid_opt
+                .and_then(|pid| self.wpd_prefix.as_ref().and_then(|p| p.outline_style_by_pid(pid)))
+            {
+                return Some(format!("[Outline: {}]", style.name));
+            }
+            return Some(format!("[Outline: {}]", preset.display_name()));
+        }
+        if let Some((pid, levels)) = v.counter_define() {
+            if let Some(def) = self.wpd_prefix.as_ref().and_then(|p| p.counter_by_pid(pid)) {
+                return Some(format!("[Count Def: {} ({levels} lvl)]", def.name));
+            }
+            return Some(format!("[Count Def:{levels} lvl]"));
+        }
+        if let Some(hl) = v.hyperlink_begin() {
+            let label = if hl.is_button {
+                "Hyperlink Btn"
+            } else {
+                "Hyperlink"
+            };
+            return Some(if !hl.target.is_empty() {
+                format!("[{label}:{}]", hl.target)
+            } else if !hl.bookmark.is_empty() {
+                format!("[{label}:#{}]", hl.bookmark)
+            } else {
+                format!("[{label}]")
+            });
+        }
         let (kind, pid) = v.style_marker()?;
         let label = match kind {
             StyleMarkerKind::CharBeginOn | StyleMarkerKind::CharEndOn => "Char Style",
@@ -2177,6 +2245,650 @@ impl Document {
             self.splice_tokens_raw(lo, hi, updated);
         }
         changed
+    }
+
+    // ---- Phase 9 M2: Notes, Watermarks, Comments, Bookmarks, Hyperlinks, Outlines, Counters, Lists, Subdocs ----
+
+    /// Replace all editable body tokens (strictly after `min_cursor()`) while preserving
+    /// any leading `[Open Style: InitialStyle]` prefix and recording undo/dirty tracking.
+    pub fn replace_body_tokens_preserving_prefix(&mut self, new_body: Vec<Token>) {
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        self.splice_tokens_raw(min, len, new_body);
+        self.cursor = self.cursor.clamp(min, self.tokens.len());
+    }
+
+    /// Atomically replace the document's `WpdPrefix` and editable body tokens (used by Master
+    /// Document expand with undo capture).
+    pub fn replace_wpd_prefix_and_body(&mut self, new_prefix: WpdPrefix, new_body: Vec<Token>) {
+        self.snapshot_prefix_replace_if_capturing();
+        self.wpd_prefix = Some(new_prefix);
+        self.note_prefix_mutated();
+        self.replace_body_tokens_preserving_prefix(new_body);
+    }
+
+    fn insert_note_internal(&mut self, kind: crate::codes::NoteKind, body_tokens: &[Token]) -> u16 {
+        let num_kind = match kind {
+            crate::codes::NoteKind::Footnote => crate::codes::InlineNumberKind::FootnoteNumber,
+            crate::codes::NoteKind::Endnote => crate::codes::InlineNumberKind::EndnoteNumber,
+        };
+        let has_inline_num = body_tokens.iter().any(|t| {
+            matches!(t, Token::RawVariable(rv) if rv.inline_number_on() == Some(num_kind))
+        });
+        let mut sub_toks = Vec::with_capacity(body_tokens.len() + 6);
+        if !has_inline_num {
+            sub_toks.push(Token::AttrOn(Attribute::Superscript));
+            sub_toks.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(num_kind)));
+            sub_toks.push(Token::RawVariable(RawVariableFunction::inline_number_off_code(num_kind)));
+            sub_toks.push(Token::AttrOff(Attribute::Superscript));
+            sub_toks.push(Token::Char(' '));
+        }
+        sub_toks.extend(body_tokens.iter().cloned());
+        let pid = self
+            .ensure_wpd_prefix_mut()
+            .add_subdocument_packet(&sub_toks);
+        let seq = [
+            Token::RawVariable(RawVariableFunction::note_on_code(kind, pid)),
+            Token::AttrOn(Attribute::Superscript),
+            Token::RawVariable(RawVariableFunction::inline_number_on_code(num_kind)),
+            Token::RawVariable(RawVariableFunction::inline_number_off_code(num_kind)),
+            Token::AttrOff(Attribute::Superscript),
+            Token::RawVariable(RawVariableFunction::note_off_code(kind)),
+        ];
+        self.insert_tokens(&seq);
+        pid
+    }
+
+    /// Insert a Footnote (`0xD7 0x00/0x01`) with a `0x08` subdocument packet and inline number.
+    pub fn insert_footnote(&mut self, body_tokens: &[Token]) -> u16 {
+        self.insert_note_internal(crate::codes::NoteKind::Footnote, body_tokens)
+    }
+
+    /// Insert an Endnote (`0xD7 0x02/0x03`) with a `0x08` subdocument packet and inline number.
+    pub fn insert_endnote(&mut self, body_tokens: &[Token]) -> u16 {
+        self.insert_note_internal(crate::codes::NoteKind::Endnote, body_tokens)
+    }
+
+    /// Insert an Endnote Placement (`0xD3 0x14/0x15`) marker at the cursor.
+    pub fn insert_endnote_placement(&mut self, restart_numbering: bool) {
+        self.insert_tokens(&[
+            Token::RawVariable(RawVariableFunction::endnote_placement_on(restart_numbering)),
+            Token::RawVariable(RawVariableFunction::endnote_placement_off()),
+        ]);
+    }
+
+    /// Insert a Footnote (`0xD8 0x03`) or Endnote (`0xD8 0x04`) Set Number token at the cursor.
+    pub fn set_note_number(&mut self, kind: crate::codes::NoteKind, value: u16) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::note_set_number_code(
+            kind, value,
+        )));
+    }
+
+    /// Insert a Footnote (`0xD9 0x03`) or Endnote (`0xD9 0x04`) Numbering Method token at the cursor.
+    pub fn set_note_method(&mut self, kind: crate::codes::NoteKind, method: PageNumberMethod) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::note_method_code(
+            kind, method,
+        )));
+    }
+
+    /// Insert Footnote Options (`0xD4 0x60`) at the cursor.
+    pub fn set_footnote_options(&mut self, opts: crate::codes::FootnoteOptions) {
+        self.insert_token(Token::RawVariable(
+            RawVariableFunction::footnote_options_code(opts),
+        ));
+    }
+
+    /// Enumerate all Footnotes/Endnotes in document order as `(token_idx, kind, subdoc_pid, plain_text)`.
+    pub fn list_notes(
+        &self,
+        filter: Option<crate::codes::NoteKind>,
+    ) -> Vec<(usize, crate::codes::NoteKind, u16, String)> {
+        let mut out = Vec::new();
+        for (idx, tok) in self.tokens.iter().enumerate() {
+            if let Token::RawVariable(rv) = tok {
+                if let Some((kind, pid)) = rv.note_on() {
+                    if filter.is_none_or(|f| f == kind) {
+                        let text = self
+                            .subdocument_tokens(pid)
+                            .map(|toks| toks.iter().filter_map(|t| t.to_plain_text()).collect())
+                            .unwrap_or_default();
+                        out.push((idx, kind, pid, text));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Replace the contents of an existing Footnote or Endnote `0x08` subdocument packet.
+    pub fn edit_note_subdoc(&mut self, pid: u16, body_tokens: &[Token]) -> bool {
+        self.snapshot_prefix_replace_if_capturing();
+        let Some(prefix) = self.wpd_prefix.as_mut() else {
+            return false;
+        };
+        let ok = prefix.update_subdocument_packet(pid, body_tokens);
+        if ok {
+            self.note_prefix_mutated();
+        }
+        ok
+    }
+
+    /// Append a Watermark A/B (`0xD6 0x04/0x05`) subdocument packet (defaulting to 25% shading
+    /// if `shading_pct` is provided and no shading token is already present) and insert its code.
+    pub fn insert_watermark(
+        &mut self,
+        kind: crate::codes::WatermarkKind,
+        occurrence: HeaderFooterOccurrence,
+        content_tokens: &[Token],
+        shading_pct: Option<u8>,
+    ) -> u16 {
+        let mut sub_toks = Vec::with_capacity(content_tokens.len() + 1);
+        let has_shading = content_tokens.iter().any(|t| {
+            matches!(t, Token::RawVariable(rv) if rv.text_shading_pct().is_some())
+        });
+        if let Some(pct) = shading_pct {
+            if !has_shading {
+                sub_toks.push(Token::RawVariable(RawVariableFunction::text_shading(pct)));
+            }
+        }
+        sub_toks.extend(content_tokens.iter().cloned());
+        let pid = self
+            .ensure_wpd_prefix_mut()
+            .add_subdocument_packet(&sub_toks);
+        self.insert_token(Token::RawVariable(RawVariableFunction::watermark(
+            kind,
+            occurrence,
+            Some(pid),
+        )));
+        pid
+    }
+
+    /// Insert a Watermark A/B discontinue token (`0xD6 0x04/0x05`, `occ=0`, `pid=0`).
+    pub fn discontinue_watermark(&mut self, kind: crate::codes::WatermarkKind) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::watermark(
+            kind,
+            HeaderFooterOccurrence::Discontinue,
+            None,
+        )));
+    }
+
+    /// Insert a non-printing Comment (`0xD4 0x1D` -> `0x1B` wrapper -> `0x08` subdocument).
+    pub fn insert_comment(&mut self, content_tokens: &[Token]) -> u16 {
+        let prefix = self.ensure_wpd_prefix_mut();
+        let sub_pid = prefix.add_subdocument_packet(content_tokens);
+        let wrapper_pid = prefix.add_comment_ref_packet(sub_pid);
+        self.insert_token(Token::RawVariable(RawVariableFunction::comment_ref(
+            wrapper_pid,
+        )));
+        wrapper_pid
+    }
+
+    /// Resolve plain text inside a Comment packet (`0x1B` wrapper or direct `0x08` subdoc PID).
+    pub fn comment_text(&self, comment_pid: u16) -> Option<String> {
+        let sub_pid = self
+            .wpd_prefix
+            .as_ref()?
+            .resolve_comment_subdoc_pid(comment_pid)?;
+        let toks = self.subdocument_tokens(sub_pid)?;
+        Some(toks.iter().filter_map(|t| t.to_plain_text()).collect())
+    }
+
+    /// Enumerate all Comments in document order as `(token_idx, comment_pid, plain_text)`.
+    pub fn comments(&self) -> Vec<(usize, u16, String)> {
+        let mut out = Vec::new();
+        for (idx, tok) in self.tokens.iter().enumerate() {
+            if let Token::RawVariable(rv) = tok {
+                if let Some(pid) = rv.comment_pid() {
+                    out.push((idx, pid, self.comment_text(pid).unwrap_or_default()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Update the subdocument contents of an existing Comment (`0x1B` or direct `0x08`).
+    pub fn edit_comment(&mut self, comment_pid: u16, content_tokens: &[Token]) -> bool {
+        let Some(sub_pid) = self
+            .wpd_prefix
+            .as_ref()
+            .and_then(|p| p.resolve_comment_subdoc_pid(comment_pid))
+        else {
+            return false;
+        };
+        self.snapshot_prefix_replace_if_capturing();
+        let ok = self
+            .wpd_prefix
+            .as_mut()
+            .is_some_and(|p| p.update_subdocument_packet(sub_pid, content_tokens));
+        if ok {
+            self.note_prefix_mutated();
+        }
+        ok
+    }
+
+    /// Replace the Comment token at `tok_idx` with its decoded subdocument tokens inline.
+    pub fn convert_comment_to_text(&mut self, tok_idx: usize) -> bool {
+        let Some(Token::RawVariable(rv)) = self.tokens.get(tok_idx) else {
+            return false;
+        };
+        let Some(comment_pid) = rv.comment_pid() else {
+            return false;
+        };
+        let Some(sub_pid) = self
+            .wpd_prefix
+            .as_ref()
+            .and_then(|p| p.resolve_comment_subdoc_pid(comment_pid))
+        else {
+            return false;
+        };
+        let Some(inner) = self.subdocument_tokens(sub_pid) else {
+            return false;
+        };
+        let ins_len = inner.len();
+        self.splice_tokens_raw(tok_idx, tok_idx + 1, inner);
+        self.cursor = (tok_idx + ins_len).clamp(self.min_cursor(), self.tokens.len());
+        true
+    }
+
+    /// Insert a point Bookmark (`0xD4 0x25` -> Packet `0x09` flags `0x08`) at the cursor.
+    pub fn insert_bookmark(&mut self, name: &str) -> u16 {
+        let pid = self
+            .ensure_wpd_prefix_mut()
+            .add_bookmark_packet(&crate::wpd::BookmarkPacketData {
+                name: name.to_string(),
+                is_quickmark: false,
+                is_selected: false,
+                is_selected_end: false,
+            });
+        self.insert_token(Token::RawVariable(RawVariableFunction::bookmark_ref(pid)));
+        pid
+    }
+
+    /// Wrap `[start, end)` in paired Selected Bookmark start/end tokens (`0x88`/`0xC8`).
+    pub fn insert_selected_bookmark(&mut self, name: &str, start: usize, end: usize) -> (u16, u16) {
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        let lo = start.min(end).clamp(min, len);
+        let hi = start.max(end).clamp(min, len);
+        let prefix = self.ensure_wpd_prefix_mut();
+        let start_pid = prefix.add_bookmark_packet(&crate::wpd::BookmarkPacketData {
+            name: name.to_string(),
+            is_quickmark: false,
+            is_selected: true,
+            is_selected_end: false,
+        });
+        let end_pid = prefix.add_bookmark_packet(&crate::wpd::BookmarkPacketData {
+            name: name.to_string(),
+            is_quickmark: false,
+            is_selected: true,
+            is_selected_end: true,
+        });
+        self.insert_token_raw(hi, Token::RawVariable(RawVariableFunction::bookmark_ref(end_pid)));
+        self.insert_token_raw(lo, Token::RawVariable(RawVariableFunction::bookmark_ref(start_pid)));
+        if self.cursor >= hi {
+            self.cursor += 2;
+        } else if self.cursor >= lo {
+            self.cursor += 1;
+        }
+        (start_pid, end_pid)
+    }
+
+    /// Set or move the unique QuickMark (`0x09` flag `0x48`) to the current cursor position.
+    pub fn set_quickmark(&mut self) -> u16 {
+        let existing: Vec<usize> = self
+            .bookmarks()
+            .into_iter()
+            .filter(|(_, _, data)| data.is_quickmark)
+            .map(|(idx, _, _)| idx)
+            .collect();
+        for idx in existing.into_iter().rev() {
+            self.remove_token_raw(idx);
+            if self.cursor > idx {
+                self.cursor -= 1;
+            }
+        }
+        let pid = self
+            .ensure_wpd_prefix_mut()
+            .add_bookmark_packet(&crate::wpd::BookmarkPacketData {
+                name: String::new(),
+                is_quickmark: true,
+                is_selected: false,
+                is_selected_end: false,
+            });
+        self.insert_token(Token::RawVariable(RawVariableFunction::bookmark_ref(pid)));
+        pid
+    }
+
+    /// Enumerate all Bookmark and QuickMark tokens in document order.
+    pub fn bookmarks(&self) -> Vec<(usize, u16, crate::wpd::BookmarkPacketData)> {
+        let Some(prefix) = &self.wpd_prefix else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (idx, tok) in self.tokens.iter().enumerate() {
+            if let Token::RawVariable(rv) = tok {
+                if let Some(pid) = rv.bookmark_pid() {
+                    if let Some(data) = prefix.bookmark_by_pid(pid) {
+                        out.push((idx, pid, data));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Find the token index of a named Bookmark (point or selected start), case-insensitive.
+    pub fn find_bookmark(&self, name: &str) -> Option<usize> {
+        self.bookmarks()
+            .into_iter()
+            .find(|(_, _, d)| {
+                !d.is_quickmark && !d.is_selected_end && d.name.eq_ignore_ascii_case(name)
+            })
+            .map(|(idx, _, _)| idx)
+    }
+
+    /// Find the token index of the document's QuickMark, if set.
+    pub fn find_quickmark(&self) -> Option<usize> {
+        self.bookmarks()
+            .into_iter()
+            .find(|(_, _, d)| d.is_quickmark)
+            .map(|(idx, _, _)| idx)
+    }
+
+    /// Delete all tokens belonging to the named Bookmark (both ends for selected bookmarks).
+    pub fn delete_bookmark(&mut self, name: &str) -> bool {
+        let targets: Vec<usize> = self
+            .bookmarks()
+            .into_iter()
+            .filter(|(_, _, d)| !d.is_quickmark && d.name.eq_ignore_ascii_case(name))
+            .map(|(idx, _, _)| idx)
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        for idx in targets.into_iter().rev() {
+            self.remove_token_raw(idx);
+            if self.cursor > idx {
+                self.cursor -= 1;
+            }
+        }
+        self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
+        true
+    }
+
+    /// Insert a Hyperlink (`0xDB 0x40..0x41`) with visible `label` text at the cursor.
+    pub fn insert_hyperlink(&mut self, def: &crate::codes::HyperlinkDef, label: &str) {
+        let mut seq = Vec::with_capacity(label.len() + 2);
+        seq.push(Token::RawVariable(RawVariableFunction::hyperlink_begin_code(def)));
+        for ch in label.chars() {
+            seq.push(Token::Char(ch));
+        }
+        seq.push(Token::RawVariable(RawVariableFunction::hyperlink_end_code()));
+        self.insert_tokens(&seq);
+    }
+
+    /// Wrap `[start, end)` in a Hyperlink (`0xDB 0x40..0x41`) pair.
+    pub fn apply_hyperlink_to_range(
+        &mut self,
+        def: &crate::codes::HyperlinkDef,
+        start: usize,
+        end: usize,
+    ) {
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        let lo = start.min(end).clamp(min, len);
+        let hi = start.max(end).clamp(min, len);
+        self.insert_token_raw(
+            hi,
+            Token::RawVariable(RawVariableFunction::hyperlink_end_code()),
+        );
+        self.insert_token_raw(
+            lo,
+            Token::RawVariable(RawVariableFunction::hyperlink_begin_code(def)),
+        );
+        if self.cursor >= hi {
+            self.cursor += 2;
+        } else if self.cursor >= lo {
+            self.cursor += 1;
+        }
+    }
+
+    /// Enumerate all Hyperlink spans as `(begin_idx, end_idx, def, label)`.
+    pub fn hyperlinks(&self) -> Vec<(usize, usize, crate::codes::HyperlinkDef, String)> {
+        let mut out = Vec::new();
+        let len = self.tokens.len();
+        let mut i = 0usize;
+        while i < len {
+            if let Token::RawVariable(rv) = &self.tokens[i] {
+                if let Some(def) = rv.hyperlink_begin() {
+                    let mut end = i + 1;
+                    let mut label = String::new();
+                    while end < len {
+                        if matches!(
+                            &self.tokens[end],
+                            Token::RawVariable(r) if r.is_hyperlink_end()
+                        ) {
+                            break;
+                        }
+                        if let Some(ch) = self.tokens[end].to_plain_text() {
+                            label.push(ch);
+                        }
+                        end += 1;
+                    }
+                    out.push((i, end, def, label));
+                    i = (end + 1).min(len);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Remove the Hyperlink wrapper surrounding token index `pos`, preserving visible label text.
+    pub fn remove_hyperlink_at(&mut self, pos: usize) -> bool {
+        let found = self
+            .hyperlinks()
+            .into_iter()
+            .find(|&(b, e, _, _)| pos >= b && pos <= e);
+        let Some((b, e, _, _)) = found else {
+            return false;
+        };
+        if e < self.tokens.len() {
+            self.remove_token_raw(e);
+        }
+        self.remove_token_raw(b);
+        self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
+        true
+    }
+
+    /// Insert an Outline Definition (`0xDC 0x50` referencing a `0x31` Outline Style packet).
+    pub fn insert_outline_define(
+        &mut self,
+        preset: crate::outline::OutlinePreset,
+        style_name: Option<&str>,
+    ) -> u16 {
+        let name = style_name.unwrap_or_else(|| preset.display_name());
+        let pid = self
+            .ensure_wpd_prefix_mut()
+            .add_outline_style_packet(&crate::wpd::OutlineStylePacket {
+                name: name.to_string(),
+                preset,
+            });
+        self.insert_token(Token::RawVariable(RawVariableFunction::outline_define_code(
+            pid, preset,
+        )));
+        pid
+    }
+
+    /// Insert an Outline or Bullet item marker (`0xDC 0x51 .. cached .. 0xDC 0x52 [Tab]`).
+    pub fn insert_outline_item(&mut self, level: u8, is_bullet: bool, cached_marker: &str) {
+        let lvl = level.clamp(1, 8);
+        let mut seq = Vec::with_capacity(cached_marker.len() + 3);
+        seq.push(Token::RawVariable(RawVariableFunction::outline_item_on_code(
+            lvl, is_bullet,
+        )));
+        for ch in cached_marker.chars() {
+            seq.push(Token::Char(ch));
+        }
+        seq.push(Token::RawVariable(RawVariableFunction::outline_item_off_code()));
+        seq.push(Token::Tab);
+        self.insert_tokens(&seq);
+    }
+
+    /// Insert a Bullet item marker at `level` (`1..=8`).
+    pub fn insert_bullet_item(&mut self, level: u8) {
+        let ch = crate::outline::OutlinePreset::bullet_for_level(level);
+        self.insert_outline_item(level, true, &ch.to_string());
+    }
+
+    fn shift_outline_level_at_cursor(&mut self, delta: i8) -> bool {
+        let (line_start, line_end) = self.line_bounds(self.cursor);
+        let scan_end = (line_end + 1).min(self.tokens.len());
+        for idx in line_start..scan_end {
+            if let Some(Token::RawVariable(rv)) = self.tokens.get(idx) {
+                if let Some((lvl, is_bullet)) = rv.outline_item_on() {
+                    let next_lvl = (lvl as i8 + delta).clamp(1, 8) as u8;
+                    if next_lvl == lvl {
+                        return false;
+                    }
+                    let new_tok = Token::RawVariable(RawVariableFunction::outline_item_on_code(
+                        next_lvl, is_bullet,
+                    ));
+                    self.splice_tokens_raw(idx, idx + 1, vec![new_tok]);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Promote the Outline/Bullet item on the current line (decrement level toward 1).
+    pub fn promote_outline_at_cursor(&mut self) -> bool {
+        self.shift_outline_level_at_cursor(-1)
+    }
+
+    /// Demote the Outline/Bullet item on the current line (increment level toward 8).
+    pub fn demote_outline_at_cursor(&mut self) -> bool {
+        self.shift_outline_level_at_cursor(1)
+    }
+
+    /// Define a named multi-level Counter (`0x11` packet + `0xDC 0x53` token).
+    pub fn define_counter(&mut self, def: &crate::wpd::CounterPacketDef) -> u16 {
+        let pid = self.ensure_wpd_prefix_mut().add_counter_packet(def);
+        self.insert_token(Token::RawVariable(RawVariableFunction::counter_define_code(
+            pid, def.levels,
+        )));
+        pid
+    }
+
+    /// Insert a Counter Action (`0xDC 0x54`), wrapping a cached `'0'` between Begin/End for
+    /// displaying actions.
+    pub fn insert_counter_op(
+        &mut self,
+        name: &str,
+        level: u8,
+        action: crate::outline::CounterAction,
+    ) {
+        let code = Token::RawVariable(RawVariableFunction::counter_action_code(
+            name, level, action,
+        ));
+        if matches!(
+            action,
+            crate::outline::CounterAction::Display
+                | crate::outline::CounterAction::IncreaseAndDisplay
+        ) {
+            self.insert_tokens(&[
+                code,
+                Token::Char('0'),
+                Token::RawVariable(RawVariableFunction::counter_display_off_code()),
+            ]);
+        } else {
+            self.insert_token(code);
+        }
+    }
+
+    /// Wrap `[start, end)` in Table of Contents mark tokens (`0xDB 0x50..0x51`).
+    pub fn mark_toc_range(&mut self, level: u8, start: usize, end: usize) {
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        let lo = start.min(end).clamp(min, len);
+        let hi = start.max(end).clamp(min, len);
+        self.insert_token_raw(hi, Token::RawVariable(RawVariableFunction::mark_toc_end_code()));
+        self.insert_token_raw(
+            lo,
+            Token::RawVariable(RawVariableFunction::mark_toc_begin_code(level)),
+        );
+        if self.cursor >= hi {
+            self.cursor += 2;
+        } else if self.cursor >= lo {
+            self.cursor += 1;
+        }
+    }
+
+    /// Insert an Index mark (`0xDB 0x52`) at the cursor.
+    pub fn insert_index_mark(&mut self, heading: &str, subheading: &str) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::mark_index_code(
+            heading, subheading,
+        )));
+    }
+
+    /// Insert a Table of Authorities Full Form mark (`0xDB 0x53`) backed by a `0x08` subdocument.
+    pub fn insert_toa_full(&mut self, section: u8, short_form: &str, full_tokens: &[Token]) -> u16 {
+        let pid = self
+            .ensure_wpd_prefix_mut()
+            .add_subdocument_packet(full_tokens);
+        self.insert_token(Token::RawVariable(RawVariableFunction::mark_toa_full_code(
+            section, short_form, pid,
+        )));
+        pid
+    }
+
+    /// Insert a Table of Authorities Short Form mark (`0xDB 0x54`).
+    pub fn insert_toa_short(&mut self, short_form: &str) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::mark_toa_short_code(
+            short_form,
+        )));
+    }
+
+    /// Insert a Cross-Reference Target (`0xDB 0x58`) at the cursor.
+    pub fn insert_cross_ref_target(&mut self, name: &str) {
+        self.insert_token(Token::RawVariable(
+            RawVariableFunction::cross_ref_target_code(name),
+        ));
+    }
+
+    /// Insert a Cross-Reference field (`0xDB 0x59 '?' 0xDB 0x5A`) at the cursor.
+    pub fn insert_cross_ref(&mut self, kind: &crate::codes::CrossRefKind, target: &str) {
+        self.insert_tokens(&[
+            Token::RawVariable(RawVariableFunction::cross_ref_begin_code(kind, target)),
+            Token::Char('?'),
+            Token::RawVariable(RawVariableFunction::cross_ref_end_code()),
+        ]);
+    }
+
+    /// Insert a Table of Contents definition (`0xDB 0x60`).
+    pub fn insert_def_toc(&mut self, def: &crate::codes::DefToc) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::def_toc_code(def)));
+    }
+
+    /// Insert an Index definition (`0xDB 0x61`).
+    pub fn insert_def_index(&mut self, format: crate::codes::TocPageFormat) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::def_index_code(
+            format,
+        )));
+    }
+
+    /// Insert a Table of Authorities section definition (`0xDB 0x62`).
+    pub fn insert_def_toa(&mut self, def: &crate::codes::DefToa) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::def_toa_code(def)));
+    }
+
+    /// Insert a Master Document subdocument link (`0xDB 0x70`).
+    pub fn insert_subdoc_link(&mut self, path: &str) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::subdoc_link_code(
+            path,
+        )));
     }
 }
 

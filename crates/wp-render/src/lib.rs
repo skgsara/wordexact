@@ -800,4 +800,90 @@ mod tests {
             Some(1)
         );
     }
+
+    #[test]
+    fn phase9_m2_render_watermark_footnote_comment_hyperlink_and_chips() {
+        let mut doc = Document::new();
+        doc.insert_watermark(
+            wp_core::WatermarkKind::WatermarkA,
+            HeaderFooterOccurrence::Every,
+            &[Token::Char('W'), Token::Char('M'), Token::Char('K')],
+            Some(25),
+        );
+        doc.insert_comment(&[Token::Char('H'), Token::Char('i')]);
+        doc.insert_str("Lead ");
+        doc.insert_footnote(&[Token::Char('F'), Token::Char('N')]);
+        doc.insert_str(" ");
+        doc.insert_hyperlink(
+            &wp_core::HyperlinkDef {
+                target: "https://example.org".to_string(),
+                bookmark: String::new(),
+                is_button: true,
+            },
+            "Link",
+        );
+        let b_start = doc.min_cursor();
+        doc.insert_selected_bookmark("bm", b_start, b_start + 4);
+
+        let renderer = PageRenderer::new();
+        let cfg = RenderConfig {
+            width_px: 850,
+            height_px: 1120,
+            show_reveal_codes: false,
+            show_comments: true,
+            ..RenderConfig::default()
+        };
+        let view = renderer.render_with_metrics(&doc, &cfg);
+        assert_eq!(view.layout.watermark_lines.len(), 1);
+        assert_eq!(view.layout.footnote_rules.len(), 1);
+        assert_eq!(view.layout.comments.len(), 1);
+        assert_eq!(view.layout.hyperlinks.len(), 1);
+
+        // Verify #FFFFC8 Motif comment bubble pixel exists and comment_at_px hits it.
+        assert!(view
+            .buffer
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|px| px == [255, 255, 200, 255]));
+        let cm = &view.layout.comments[0];
+        let rect = &view.page_rects[0];
+        let ml_x = rect.x + wp_core::Wpu(view.layout.margin_left_wpu).to_pixels(100);
+        let bx = (ml_x - 24).max(rect.x + 2) + 4;
+        let by = rect.y + wp_core::Wpu(cm.y_top_wpu).to_pixels(100) + 4;
+        let hit_cm = view.comment_at_px(bx, by).expect("expected comment bubble hit");
+        assert_eq!(hit_cm.comment_pid, cm.comment_pid);
+
+        // Hiding comments omits the bubble and disables hit-testing.
+        let cfg_nocm = RenderConfig {
+            show_comments: false,
+            ..cfg
+        };
+        let view_nocm = renderer.render_with_metrics(&doc, &cfg_nocm);
+        assert!(!view_nocm
+            .buffer
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|px| px == [255, 255, 200, 255]));
+        assert!(view_nocm.comment_at_px(bx, by).is_none());
+
+        // Verify hyperlink button hit-testing and raised bevel presence.
+        let hl = &view.layout.hyperlinks[0];
+        let hx = rect.x + wp_core::Wpu((hl.x0_wpu + hl.x1_wpu) / 2).to_pixels(100);
+        let hy = rect.y + wp_core::Wpu((hl.y0_wpu + hl.y1_wpu) / 2).to_pixels(100);
+        let hit_hl = view.hyperlink_at_px(hx, hy).expect("expected hyperlink hit");
+        assert_eq!(hit_hl.target, "https://example.org");
+        assert!(hit_hl.is_button);
+
+        // Verify Reveal Codes renders paired chips without crashing on M2 off/end tokens.
+        let rv = renderer.render_with_metrics(
+            &doc,
+            &RenderConfig {
+                show_reveal_codes: true,
+                height_px: 600,
+                ..cfg
+            },
+        );
+        assert!(rv.show_reveal_codes);
+        assert!(!rv.reveal_hits.is_empty());
+    }
 }

@@ -140,7 +140,7 @@ def run_export(
         cmd.extend(["--font-dir", str(fd)])
     if extra:
         cmd.extend(extra)
-    raw = subprocess.check_output(cmd, text=True)
+    raw = subprocess.check_output(cmd, text=True, encoding="utf-8")
     return json.loads(raw)
 
 
@@ -210,6 +210,7 @@ def parse_pdfinfo_sizes(pdfinfo_exe: str, pdf_path: Path, first: int, last: int)
     txt = subprocess.check_output(
         [pdfinfo_exe, "-f", str(first), "-l", str(last), str(pdf_path)],
         text=True,
+        encoding="utf-8",
     )
     sizes: list[tuple[float, float]] = []
     for line in txt.splitlines():
@@ -336,14 +337,18 @@ def verify_offline(wp_cli: Path, fixture: Path, out_dir: Path, font_dirs: list[P
     if pdfinfo_exe and pdffonts_exe and pdftotext_exe:
         info_txt, emb_sizes = parse_pdfinfo_sizes(pdfinfo_exe, out_dir / "embed.pdf", 1, 3)
         _, sub_sizes = parse_pdfinfo_sizes(pdfinfo_exe, out_dir / "subset.pdf", 1, 2)
-        fonts_txt = subprocess.check_output([pdffonts_exe, str(out_dir / "embed.pdf")], text=True)
+        fonts_txt = subprocess.check_output(
+            [pdffonts_exe, str(out_dir / "embed.pdf")], text=True, encoding="utf-8"
+        )
         font_rows = []
         for line in fonts_txt.splitlines()[2:]:
             toks = line.split()
             if len(toks) >= 8:
                 # Format: name Type 1 encoding emb sub uni obj gen
                 font_rows.append({"name": toks[0], "emb": toks[-5], "uni": toks[-3]})
-        extracted = subprocess.check_output([pdftotext_exe, str(out_dir / "embed.pdf"), "-"], text=True)
+        extracted = subprocess.check_output(
+            [pdftotext_exe, str(out_dir / "embed.pdf"), "-"], text=True, encoding="utf-8"
+        )
         expected_strs = [
             "WordExact PostScript & PDF Export Gate",
             "wordexact Phase 5 M3",

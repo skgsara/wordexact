@@ -2,7 +2,7 @@
 """Cross-platform parity digest generator for CI and local multi-arch verification.
 
 Runs the 5 Phase 3 wp-gui canvas parity checks (including native FLTK smoke launch),
-plus the Phase 4 (6 scenarios) and Phase 5 (M1–M4) offline deterministic wp-cli suites,
+plus the Phase 4 (6 scenarios), Phase 5 (M1–M4), and Phase 9 (M1–M2) offline deterministic wp-cli suites,
 asserts the exact bundled FreeType version, and writes parity-<platform>.json.
 """
 
@@ -28,7 +28,7 @@ def run_case(
     cmd = [str(exe), *args]
     if use_xvfb:
         cmd = ["xvfb-run", "-a", "-s", "-screen 0 1024x768x24", *cmd]
-    proc = subprocess.run(cmd, env=env, text=True, capture_output=True)
+    proc = subprocess.run(cmd, env=env, text=True, encoding="utf-8", capture_output=True)
     if proc.returncode != 0:
         raise RuntimeError(
             f"{name} failed (rc={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
@@ -412,6 +412,43 @@ def main() -> int:
         f"pdf={p9m1_digests['pdf_sha256'][:12]}"
     )
 
+    # 10. Phase 9 Milestone 2 (footnotes/endnotes, watermarks, comments, bookmarks, hyperlinks, outlines/counters, generate, master/subdocs, compare).
+    phase9_m2_dir = out_dir / "phase9_m2"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/diff_phase9_m2.py",
+            "--wp-cli-only",
+            "--wp-cli",
+            str(cli),
+            "--font-dir",
+            font_dir,
+            "--out-dir",
+            str(phase9_m2_dir),
+        ],
+        check=True,
+    )
+    p9m2_summary = json.loads((phase9_m2_dir / "summary.json").read_text(encoding="utf-8"))
+    if p9m2_summary.get("all_passed") is not True:
+        raise AssertionError(f"Phase 9 M2 offline verification failed: {p9m2_summary}")
+    p9m2_fix = p9m2_summary["fixture"]
+    p9m2_digests = {
+        "wpd_sha256": p9m2_fix["wpd_sha256"],
+        "page1_png_sha256": p9m2_fix["page1_png_sha256"],
+        "page2_png_sha256": p9m2_fix["page2_png_sha256"],
+        "compare_wpd_sha256": p9m2_fix["compare_wpd_sha256"],
+        "ps_sha256": p9m2_fix["ps_sha256"],
+        "pdf_sha256": p9m2_fix["pdf_sha256"],
+    }
+    print(
+        f"phase9_m2: wpd={p9m2_digests['wpd_sha256'][:12]} "
+        f"p1={p9m2_digests['page1_png_sha256'][:12]} "
+        f"p2={p9m2_digests['page2_png_sha256'][:12]} "
+        f"cmp={p9m2_digests['compare_wpd_sha256'][:12]} "
+        f"ps={p9m2_digests['ps_sha256'][:12]} "
+        f"pdf={p9m2_digests['pdf_sha256'][:12]}"
+    )
+
     report = {
         "platform": args.platform,
         "target": args.target,
@@ -425,6 +462,7 @@ def main() -> int:
         "phase5_m3": p5m3_digests,
         "phase5_m4": p5m4_digests,
         "phase9_m1": p9m1_digests,
+        "phase9_m2": p9m2_digests,
     }
     out_file = out_dir / f"parity-{args.platform}.json"
     out_file.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

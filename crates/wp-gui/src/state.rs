@@ -9,12 +9,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wp_core::{
-    decode_wcm_source, encode_wcm_bytes, execute_macro, AdvanceKind, Attribute, CaseMode,
-    CenterPageMode, ColumnType, Document, DocumentSummary, ExportOptions, FindOptions,
-    FontEmbedMode, HeaderFooterKind, HeaderFooterOccurrence, IncrementalLayoutCache,
-    InlineNumberKind, Justification, LayoutOptions, MacroHost, MacroRecorder, MacroRunResult,
-    PageGeometry, PageNumberMethod, PageNumberPosition, Preferences, RawVariableFunction,
-    RecordedAction, StyleKind, TabAction, TabSetDef, Token, UndoLog, Wpu, DEFAULT_MAX_MACRO_STEPS,
+    compare_documents, condense_master_document, decode_wcm_source, encode_wcm_bytes,
+    execute_macro, expand_master_document, generate_document, remove_compare_markings, AdvanceKind,
+    Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
+    CounterPacketDef, CrossRefKind, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
+    FindOptions, FontEmbedMode, FootnoteOptions, GenerateReport, HeaderFooterKind,
+    HeaderFooterOccurrence, HyperlinkDef, IncrementalLayoutCache, InlineNumberKind, Justification,
+    LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport, NoteKind,
+    OutlinePreset, PageGeometry, PageNumberMethod, PageNumberPosition, Preferences,
+    RawVariableFunction, RecordedAction, RemoveMarkingsMode, StyleKind, TabAction, TabSetDef,
+    TocPageFormat, Token, UndoLog, WatermarkKind, Wpu, DEFAULT_MAX_MACRO_STEPS,
 };
 use wp_render::{
     CanvasHit, DirtyRect, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode,
@@ -72,6 +76,7 @@ pub struct DocumentSession {
     show_reveal_codes: bool,
     reveal_codes_ratio_bps: u16,
     show_margin_guides: bool,
+    show_comments: bool,
     scroll_x_px: i32,
     scroll_y_px: i32,
     page_index: Option<usize>,
@@ -93,6 +98,7 @@ impl DocumentSession {
             show_reveal_codes: cfg.show_reveal_codes,
             reveal_codes_ratio_bps: cfg.reveal_codes_ratio_bps,
             show_margin_guides: cfg.show_margin_guides,
+            show_comments: cfg.show_comments,
             scroll_x_px: cfg.scroll_x_px,
             scroll_y_px: cfg.scroll_y_px,
             page_index: cfg.page_index,
@@ -123,6 +129,7 @@ impl DocumentSession {
         cfg.show_reveal_codes = self.show_reveal_codes;
         cfg.reveal_codes_ratio_bps = self.reveal_codes_ratio_bps;
         cfg.show_margin_guides = self.show_margin_guides;
+        cfg.show_comments = self.show_comments;
         cfg.scroll_x_px = self.scroll_x_px;
         cfg.scroll_y_px = self.scroll_y_px;
         cfg.page_index = self.page_index;
@@ -1133,6 +1140,542 @@ impl AppState {
         });
     }
 
+    pub fn insert_footnote(&mut self, body_text: &str) {
+        let toks = parse_hf_tokens(body_text);
+        self.apply_m1_edit("Inserted Footnote", move |doc, sel| {
+            *sel = None;
+            doc.insert_footnote(&toks);
+        });
+    }
+
+    pub fn insert_endnote(&mut self, body_text: &str) {
+        let toks = parse_hf_tokens(body_text);
+        self.apply_m1_edit("Inserted Endnote", move |doc, sel| {
+            *sel = None;
+            doc.insert_endnote(&toks);
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn edit_note_subdoc(&mut self, pid: u16, body_text: &str) -> bool {
+        let toks = parse_hf_tokens(body_text);
+        let (ok, _) = self.edit_with_undo(|doc, _| doc.edit_note_subdoc(pid, &toks));
+        if ok {
+            self.active_mut().dirty = true;
+            self.active_mut().preferred_x_wpu = None;
+            self.note_activity();
+            self.set_status_message("Updated note text");
+            self.re_render();
+        }
+        ok
+    }
+
+    pub fn set_note_number(&mut self, kind: NoteKind, value: u16) {
+        let lbl = match kind {
+            NoteKind::Footnote => "Footnote",
+            NoteKind::Endnote => "Endnote",
+        };
+        self.apply_m1_edit(format!("Set {lbl} number to {value}"), move |doc, sel| {
+            *sel = None;
+            doc.set_note_number(kind, value);
+        });
+    }
+
+    pub fn set_note_method(&mut self, kind: NoteKind, method: PageNumberMethod) {
+        let lbl = match kind {
+            NoteKind::Footnote => "Footnote",
+            NoteKind::Endnote => "Endnote",
+        };
+        self.apply_m1_edit(format!("Set {lbl} numbering method"), move |doc, sel| {
+            *sel = None;
+            doc.set_note_method(kind, method);
+        });
+    }
+
+    pub fn set_footnote_options(&mut self, opts: FootnoteOptions) {
+        self.apply_m1_edit("Updated Footnote Options", move |doc, sel| {
+            *sel = None;
+            doc.set_footnote_options(opts);
+        });
+    }
+
+    pub fn insert_endnote_placement(&mut self, restart_numbering: bool) {
+        self.apply_m1_edit("Inserted Endnote Placement", move |doc, sel| {
+            *sel = None;
+            doc.insert_endnote_placement(restart_numbering);
+        });
+    }
+
+    pub fn insert_watermark(
+        &mut self,
+        kind: WatermarkKind,
+        occurrence: HeaderFooterOccurrence,
+        text: &str,
+        shading_pct: Option<u8>,
+    ) {
+        let lbl = match kind {
+            WatermarkKind::WatermarkA => "Watermark A",
+            WatermarkKind::WatermarkB => "Watermark B",
+        };
+        let toks = parse_hf_tokens(text);
+        self.apply_m1_edit(format!("Inserted {lbl}"), move |doc, sel| {
+            *sel = None;
+            doc.insert_watermark(kind, occurrence, &toks, shading_pct);
+        });
+    }
+
+    pub fn discontinue_watermark(&mut self, kind: WatermarkKind) {
+        let lbl = match kind {
+            WatermarkKind::WatermarkA => "Watermark A",
+            WatermarkKind::WatermarkB => "Watermark B",
+        };
+        self.apply_m1_edit(format!("Discontinued {lbl}"), move |doc, sel| {
+            *sel = None;
+            doc.discontinue_watermark(kind);
+        });
+    }
+
+    pub fn insert_comment(&mut self, text: &str) {
+        let toks = parse_hf_tokens(text);
+        self.apply_m1_edit("Inserted Comment", move |doc, sel| {
+            *sel = None;
+            doc.insert_comment(&toks);
+        });
+    }
+
+    pub fn edit_comment(&mut self, comment_pid: u16, text: &str) -> bool {
+        let toks = parse_hf_tokens(text);
+        let (ok, _) = self.edit_with_undo(|doc, _| doc.edit_comment(comment_pid, &toks));
+        if ok {
+            self.active_mut().dirty = true;
+            self.active_mut().preferred_x_wpu = None;
+            self.note_activity();
+            self.set_status_message("Updated Comment");
+            self.re_render();
+        }
+        ok
+    }
+
+    pub fn convert_comment_to_text(&mut self, tok_idx: usize) -> bool {
+        let (ok, _) = self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.convert_comment_to_text(tok_idx)
+        });
+        if ok {
+            self.active_mut().dirty = true;
+            self.active_mut().preferred_x_wpu = None;
+            self.note_activity();
+            self.set_status_message("Converted Comment to Text");
+            self.re_render();
+            self.ensure_cursor_visible();
+        }
+        ok
+    }
+
+    pub fn insert_bookmark(&mut self, name: &str) {
+        let sel_range = self.normalized_selection();
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.apply_m1_edit(format!("Inserted Bookmark: {name}"), move |doc, sel| {
+            if let Some((lo, hi)) = sel_range {
+                doc.insert_selected_bookmark(&name, lo, hi);
+            } else {
+                doc.insert_bookmark(&name);
+            }
+            *sel = None;
+        });
+    }
+
+    pub fn delete_bookmark(&mut self, name: &str) -> bool {
+        let (ok, _) = self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.delete_bookmark(name)
+        });
+        if ok {
+            self.active_mut().dirty = true;
+            self.note_activity();
+            self.set_status_message(format!("Deleted Bookmark: {name}"));
+            self.re_render();
+        }
+        ok
+    }
+
+    pub fn goto_bookmark(&mut self, name: &str) -> bool {
+        let pos = self.active().document.find_bookmark(name);
+        if let Some(p) = pos {
+            let s = self.active_mut();
+            s.selection_anchor = None;
+            s.document.set_cursor(p);
+            s.preferred_x_wpu = None;
+            self.note_activity();
+            self.set_status_message(format!("Bookmark: {name}"));
+            self.re_render();
+            self.ensure_cursor_visible();
+            true
+        } else {
+            self.set_status_message(format!("Bookmark not found: {name}"));
+            false
+        }
+    }
+
+    pub fn set_quickmark(&mut self) {
+        self.apply_m1_edit("QuickMark set", |doc, sel| {
+            *sel = None;
+            doc.set_quickmark();
+        });
+    }
+
+    pub fn find_quickmark(&mut self) -> bool {
+        let pos = self.active().document.find_quickmark();
+        if let Some(p) = pos {
+            let s = self.active_mut();
+            s.selection_anchor = None;
+            s.document.set_cursor(p);
+            s.preferred_x_wpu = None;
+            self.note_activity();
+            self.set_status_message("Moved to QuickMark");
+            self.re_render();
+            self.ensure_cursor_visible();
+            true
+        } else {
+            self.set_status_message("No QuickMark set");
+            false
+        }
+    }
+
+    pub fn insert_or_apply_hyperlink(&mut self, def: &HyperlinkDef, label: &str) {
+        let sel_range = self.normalized_selection();
+        let def = def.clone();
+        let label = label.to_string();
+        self.apply_m1_edit("Inserted Hyperlink", move |doc, sel| {
+            if let Some((lo, hi)) = sel_range {
+                doc.apply_hyperlink_to_range(&def, lo, hi);
+            } else {
+                let text = if label.is_empty() {
+                    if !def.target.is_empty() {
+                        def.target.as_str()
+                    } else {
+                        def.bookmark.as_str()
+                    }
+                } else {
+                    label.as_str()
+                };
+                doc.insert_hyperlink(&def, text);
+            }
+            *sel = None;
+        });
+    }
+
+    pub fn remove_hyperlink_at_cursor(&mut self) -> bool {
+        let pos = self.active().document.cursor();
+        let (ok, _) = self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.remove_hyperlink_at(pos)
+        });
+        if ok {
+            self.active_mut().dirty = true;
+            self.note_activity();
+            self.set_status_message("Removed Hyperlink");
+            self.re_render();
+        }
+        ok
+    }
+
+    pub fn insert_outline_define(&mut self, preset: OutlinePreset, style_name: Option<&str>) {
+        let name = style_name.map(|s| s.to_string());
+        self.apply_m1_edit(
+            format!("Outline: {}", preset.display_name()),
+            move |doc, sel| {
+                *sel = None;
+                doc.insert_outline_define(preset, name.as_deref());
+            },
+        );
+    }
+
+    pub fn insert_outline_item(&mut self, level: u8, is_bullet: bool, marker: &str) {
+        let marker = marker.to_string();
+        self.apply_m1_edit(
+            if is_bullet {
+                format!("Inserted Bullet (L{level})")
+            } else {
+                format!("Inserted Outline Item (L{level})")
+            },
+            move |doc, sel| {
+                *sel = None;
+                if is_bullet {
+                    doc.insert_bullet_item(level);
+                } else {
+                    doc.insert_outline_item(level, false, &marker);
+                }
+            },
+        );
+    }
+
+    pub fn promote_outline(&mut self) -> bool {
+        let (ok, _) = self.edit_with_undo(|doc, _| doc.promote_outline_at_cursor());
+        if ok {
+            self.active_mut().dirty = true;
+            self.note_activity();
+            self.set_status_message("Promoted Outline item");
+            self.re_render();
+        }
+        ok
+    }
+
+    pub fn demote_outline(&mut self) -> bool {
+        let (ok, _) = self.edit_with_undo(|doc, _| doc.demote_outline_at_cursor());
+        if ok {
+            self.active_mut().dirty = true;
+            self.note_activity();
+            self.set_status_message("Demoted Outline item");
+            self.re_render();
+        }
+        ok
+    }
+
+    pub fn define_counter(&mut self, def: &CounterPacketDef) {
+        let def = def.clone();
+        self.apply_m1_edit(format!("Defined Counter: {}", def.name), move |doc, sel| {
+            *sel = None;
+            doc.define_counter(&def);
+        });
+    }
+
+    pub fn insert_counter_op(&mut self, name: &str, level: u8, action: CounterAction) {
+        let name = name.to_string();
+        self.apply_m1_edit(format!("Counter {name} L{level}"), move |doc, sel| {
+            *sel = None;
+            doc.insert_counter_op(&name, level, action);
+        });
+    }
+
+    pub fn mark_toc_selection(&mut self, level: u8) -> bool {
+        let Some((lo, hi)) = self.normalized_selection() else {
+            self.set_status_message("Select text before marking a Table of Contents entry");
+            return false;
+        };
+        self.apply_m1_edit(format!("Marked TOC Level {level}"), move |doc, sel| {
+            doc.mark_toc_range(level, lo, hi);
+            *sel = None;
+        });
+        true
+    }
+
+    pub fn insert_index_mark(&mut self, heading: &str, subheading: &str) {
+        let h = heading.to_string();
+        let s = subheading.to_string();
+        self.apply_m1_edit(format!("Marked Index: {h}"), move |doc, sel| {
+            *sel = None;
+            doc.insert_index_mark(&h, &s);
+        });
+    }
+
+    pub fn insert_toa_full(&mut self, section: u8, short_form: &str, full_text: &str) {
+        let sf = short_form.to_string();
+        let toks = parse_hf_tokens(full_text);
+        self.apply_m1_edit(format!("Marked TOA Full: {sf}"), move |doc, sel| {
+            *sel = None;
+            doc.insert_toa_full(section, &sf, &toks);
+        });
+    }
+
+    pub fn insert_toa_short(&mut self, short_form: &str) {
+        let sf = short_form.to_string();
+        self.apply_m1_edit(format!("Marked TOA Short: {sf}"), move |doc, sel| {
+            *sel = None;
+            doc.insert_toa_short(&sf);
+        });
+    }
+
+    pub fn insert_cross_ref_target(&mut self, name: &str) {
+        let name = name.to_string();
+        self.apply_m1_edit(format!("Cross-Ref Target: {name}"), move |doc, sel| {
+            *sel = None;
+            doc.insert_cross_ref_target(&name);
+        });
+    }
+
+    pub fn insert_cross_ref(&mut self, kind: &CrossRefKind, target: &str) {
+        let kind = kind.clone();
+        let target = target.to_string();
+        self.apply_m1_edit(format!("Cross-Ref: {target}"), move |doc, sel| {
+            *sel = None;
+            doc.insert_cross_ref(&kind, &target);
+        });
+    }
+
+    pub fn insert_def_toc(&mut self, def: &DefToc) {
+        let def = def.clone();
+        self.apply_m1_edit("Inserted TOC Definition", move |doc, sel| {
+            *sel = None;
+            doc.insert_def_toc(&def);
+        });
+    }
+
+    pub fn insert_def_index(&mut self, format: TocPageFormat) {
+        self.apply_m1_edit("Inserted Index Definition", move |doc, sel| {
+            *sel = None;
+            doc.insert_def_index(format);
+        });
+    }
+
+    pub fn insert_def_toa(&mut self, def: &DefToa) {
+        let def = def.clone();
+        self.apply_m1_edit(format!("Inserted TOA Def (Sec {})", def.section), move |doc, sel| {
+            *sel = None;
+            doc.insert_def_toa(&def);
+        });
+    }
+
+    pub fn generate_all(&mut self) -> GenerateReport {
+        let layout_opts = LayoutOptions {
+            enable_kerning: self.config.enable_kerning,
+            size_ratios: self.config.size_ratios,
+            ..LayoutOptions::default()
+        };
+        let idx = self.active_session;
+        let report = {
+            let s = &mut self.sessions[idx];
+            let catalog = self.renderer.catalog();
+            let sel_before = s.selection_anchor;
+            s.document.begin_undo_capture();
+            s.selection_anchor = None;
+            let rep = generate_document(&mut s.document, catalog, &layout_opts);
+            if let Some(entry) = s.document.finish_undo_capture(sel_before, None) {
+                s.undo_log.push(entry);
+            }
+            rep
+        };
+        let s = self.active_mut();
+        s.dirty = true;
+        s.preferred_x_wpu = None;
+        s.layout_cache.invalidate();
+        self.note_activity();
+        self.set_status_message(format!(
+            "Generated ({} pass): TOC={} Idx={} TOA={} XRef={}/{}",
+            report.passes,
+            report.toc_entries,
+            report.index_entries,
+            report.toa_entries,
+            report.xrefs_resolved,
+            report.xrefs_resolved + report.xrefs_unresolved
+        ));
+        self.re_render();
+        self.ensure_cursor_visible();
+        report
+    }
+
+    pub fn insert_subdoc_link(&mut self, path: &str) {
+        let path = path.to_string();
+        self.apply_m1_edit(format!("Subdocument link: {path}"), move |doc, sel| {
+            *sel = None;
+            doc.insert_subdoc_link(&path);
+        });
+    }
+
+    pub fn expand_master(&mut self) -> Result<MasterDocReport, String> {
+        let base_dir = self
+            .file_path()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let (res, _) = self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            expand_master_document(doc, &base_dir)
+        });
+        match res {
+            Ok(rep) => {
+                let s = self.active_mut();
+                s.dirty = true;
+                s.preferred_x_wpu = None;
+                s.layout_cache.invalidate();
+                self.note_activity();
+                self.set_status_message(format!(
+                    "Expanded {} subdocument(s) ({} missing)",
+                    rep.subdocs_processed,
+                    rep.missing_paths.len()
+                ));
+                self.re_render();
+                self.ensure_cursor_visible();
+                Ok(rep)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn condense_master(&mut self, save_subdocs: bool) -> Result<MasterDocReport, String> {
+        let base_dir = self
+            .file_path()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let (res, _) = self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            condense_master_document(doc, &base_dir, save_subdocs)
+        });
+        match res {
+            Ok(rep) => {
+                let s = self.active_mut();
+                s.dirty = true;
+                s.preferred_x_wpu = None;
+                s.layout_cache.invalidate();
+                self.note_activity();
+                self.set_status_message(format!(
+                    "Condensed {} subdocument(s) ({} saved)",
+                    rep.subdocs_processed,
+                    rep.saved_paths.len()
+                ));
+                self.re_render();
+                self.ensure_cursor_visible();
+                Ok(rep)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn compare_with_file(
+        &mut self,
+        original_path: &Path,
+        opts: CompareOptions,
+    ) -> Result<CompareSummary, String> {
+        let bytes = fs::read(original_path)
+            .map_err(|e| format!("Failed to read {}: {e}", original_path.display()))?;
+        let orig = Document::from_wpd_bytes(&bytes)
+            .map_err(|e| format!("Failed to parse {}: {e}", original_path.display()))?;
+        let (marked, summary) = compare_documents(&orig, self.document(), opts);
+        let new_prefix = marked.wpd_prefix().cloned();
+        let new_body = marked.tokens().to_vec();
+        let _ = self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            if let Some(p) = new_prefix {
+                doc.replace_wpd_prefix_and_body(p, new_body);
+            } else {
+                doc.replace_body_tokens_preserving_prefix(new_body);
+            }
+        });
+        let s = self.active_mut();
+        s.dirty = true;
+        s.preferred_x_wpu = None;
+        s.layout_cache.invalidate();
+        self.note_activity();
+        self.set_status_message(format!(
+            "Compare: +{} ins, -{} del, {} moved",
+            summary.insertions, summary.deletions, summary.moved_blocks
+        ));
+        self.re_render();
+        self.ensure_cursor_visible();
+        Ok(summary)
+    }
+
+    pub fn remove_compare_markings(&mut self, mode: RemoveMarkingsMode) {
+        self.apply_m1_edit("Removed compare markings", move |doc, sel| {
+            *sel = None;
+            remove_compare_markings(doc, mode);
+        });
+    }
+
     fn style_target_range(&self) -> (usize, usize) {
         if let Some((lo, hi)) = self.normalized_selection() {
             (lo, hi)
@@ -1714,6 +2257,12 @@ impl AppState {
         self.re_render();
     }
 
+    pub fn toggle_show_comments(&mut self) {
+        let next = !self.active().show_comments;
+        self.active_mut().show_comments = next;
+        self.re_render();
+    }
+
     pub fn set_zoom_percent(&mut self, pct: u16) {
         let s = self.active_mut();
         s.view_mode = ViewMode::PageDirect;
@@ -1817,6 +2366,7 @@ impl AppState {
         s.view_mode = ViewMode::PageDirect;
         s.zoom_percent = 100;
         s.show_margin_guides = true;
+        s.show_comments = true;
         s.reveal_codes_ratio_bps = 2800;
         s.scroll_x_px = 0;
         s.scroll_y_px = 0;
@@ -3231,5 +3781,47 @@ mod tests {
         assert_eq!(state.window_title(), "wordexact — Document1");
         assert!(state.is_single_empty_untitled());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase9_m2_gui_state_mutators_work() {
+        let mut state = test_state("", false);
+        assert!(state.config().show_comments);
+        state.toggle_show_comments();
+        assert!(!state.config().show_comments);
+        state.toggle_show_comments();
+        assert!(state.config().show_comments);
+
+        state.insert_watermark(
+            WatermarkKind::WatermarkA,
+            HeaderFooterOccurrence::Every,
+            "DRAFT",
+            Some(25),
+        );
+        state.insert_comment("Reviewer note");
+        assert_eq!(state.document().comments().len(), 1);
+        state.insert_footnote("Footnote body");
+        state.insert_bookmark("sec_a");
+        state.insert_text("Hello ");
+        state.insert_or_apply_hyperlink(
+            &HyperlinkDef {
+                target: "https://example.org".to_string(),
+                bookmark: String::new(),
+                is_button: true,
+            },
+            "Spec",
+        );
+        state.insert_outline_define(OutlinePreset::Legal, None);
+        state.insert_outline_item(1, false, "1.");
+        state.insert_text("Heading");
+        state.insert_token(Token::HardReturn);
+        state.insert_def_toc(&DefToc::default());
+        state.insert_cross_ref_target("sec_a");
+        state.insert_cross_ref(&CrossRefKind::Page, "sec_a");
+        assert!(state.goto_bookmark("sec_a"));
+        let rep = state.generate_all();
+        assert!(rep.xrefs_resolved >= 1);
+        assert!(state.undo());
+        assert!(state.redo());
     }
 }

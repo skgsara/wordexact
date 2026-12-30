@@ -5,13 +5,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use wp_core::layout::FontStyle;
 use wp_core::{
-    decode_wcm_source, encode_wcm_bytes, execute_macro, export_pdf_with_options,
-    export_postscript_with_options, sha256_hex, AdvanceKind, Attribute, CaseMode, CenterPageMode,
-    ColumnType, Document, DocumentSummary, ExportMetadata, ExportOptions, FindOptions,
-    FontEmbedMode, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, Justification,
-    LayoutOptions, MacroHost, MacroRecorder, PageNumberMethod, PageNumberPosition, PageSubset,
-    Preferences, RawVariableFunction, RecordedAction, StyleKind, SummaryDate, TabAction, TabAlign,
-    TabSetDef, TabStop, TableCellSpan, Token, Wpu, DEFAULT_MAX_MACRO_STEPS,
+    compare_documents, condense_master_document, decode_wcm_source, encode_wcm_bytes,
+    execute_macro, expand_master_document, export_pdf_with_options,
+    export_postscript_with_options, generate_document, remove_compare_markings, sha256_hex,
+    AdvanceKind, Attribute, CaseMode, CenterPageMode, ColumnType, CompareGranularity,
+    CompareOptions, CounterAction, CounterPacketDef, CrossRefKind, DefToa, DefToc, Document,
+    DocumentSummary, ExportMetadata, ExportOptions, FindOptions, FontEmbedMode, FootnoteOptions,
+    HeaderFooterKind, HeaderFooterOccurrence, HyperlinkDef, InlineNumberKind, Justification,
+    LayoutOptions, MacroHost, MacroRecorder, NoteKind, OutlinePreset, PageNumberMethod,
+    PageNumberPosition, PageSubset, Preferences, RawVariableFunction, RecordedAction,
+    RemoveMarkingsMode, StyleKind, SummaryDate, TabAction, TabAlign, TabSetDef, TabStop,
+    TableCellSpan, TocPageFormat, Token, WatermarkKind, Wpu, DEFAULT_MAX_MACRO_STEPS,
 };
 use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
 
@@ -232,6 +236,8 @@ pub enum Command {
         #[serde(default)]
         show_margin_guides: Option<bool>,
         #[serde(default)]
+        show_comments: Option<bool>,
+        #[serde(default)]
         show_cursor: Option<bool>,
         #[serde(default)]
         fit_page: Option<bool>,
@@ -436,9 +442,214 @@ pub enum Command {
         set: u8,
         char_num: u8,
     },
+    // Phase 9 M2: Notes, Watermarks, Comments, Bookmarks, Hyperlinks, Outlines/Counters, Generated Lists, Master/Subdocs, Compare.
+    InsertFootnote {
+        text: String,
+    },
+    InsertEndnote {
+        text: String,
+    },
+    EditNoteSubdoc {
+        pid: u16,
+        text: String,
+    },
+    InsertEndnotePlacement {
+        #[serde(default)]
+        restart_numbering: bool,
+    },
+    SetNoteNumber {
+        kind: String,
+        value: u16,
+    },
+    SetNoteMethod {
+        kind: String,
+        method: String,
+    },
+    SetFootnoteOptions {
+        #[serde(default)]
+        restart_each_page: bool,
+        #[serde(default = "default_fn_sep")]
+        separator_width_wpu: i32,
+        #[serde(default = "default_fn_gap")]
+        space_between_notes_wpu: i32,
+    },
+    InsertWatermark {
+        kind: String,
+        occurrence: String,
+        text: String,
+        #[serde(default)]
+        shading_pct: Option<u8>,
+    },
+    DiscontinueWatermark {
+        kind: String,
+    },
+    InsertComment {
+        text: String,
+    },
+    EditComment {
+        pid: u16,
+        text: String,
+    },
+    ConvertCommentToText {
+        token_index: usize,
+    },
+    InsertBookmark {
+        name: String,
+    },
+    InsertSelectedBookmark {
+        name: String,
+        start: usize,
+        end: usize,
+    },
+    SetQuickmark,
+    GotoBookmark {
+        name: String,
+    },
+    FindQuickmark,
+    DeleteBookmark {
+        name: String,
+    },
+    InsertHyperlink {
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        bookmark: String,
+        #[serde(default)]
+        is_button: bool,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        start: Option<usize>,
+        #[serde(default)]
+        end: Option<usize>,
+    },
+    RemoveHyperlink {
+        #[serde(default)]
+        pos: Option<usize>,
+    },
+    InsertOutlineDefine {
+        preset: String,
+        #[serde(default)]
+        style_name: Option<String>,
+    },
+    InsertOutlineItem {
+        level: u8,
+        #[serde(default)]
+        is_bullet: bool,
+        #[serde(default)]
+        marker: String,
+    },
+    InsertBulletItem {
+        level: u8,
+    },
+    PromoteOutline,
+    DemoteOutline,
+    DefineCounter {
+        name: String,
+        levels: u8,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        initial: Option<Vec<u32>>,
+    },
+    InsertCounterOp {
+        name: String,
+        level: u8,
+        action: String,
+        #[serde(default)]
+        value: Option<u32>,
+    },
+    MarkToc {
+        level: u8,
+        start: usize,
+        end: usize,
+    },
+    InsertIndexMark {
+        heading: String,
+        #[serde(default)]
+        subheading: String,
+    },
+    InsertToaFull {
+        section: u8,
+        short_form: String,
+        full_text: String,
+    },
+    InsertToaShort {
+        short_form: String,
+    },
+    InsertCrossRefTarget {
+        name: String,
+    },
+    InsertCrossRef {
+        kind: String,
+        #[serde(default)]
+        counter_name: Option<String>,
+        target: String,
+    },
+    InsertDefToc {
+        #[serde(default = "default_toc_levels")]
+        num_levels: u8,
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        wrap_last_level: bool,
+    },
+    InsertDefIndex {
+        #[serde(default)]
+        format: Option<String>,
+    },
+    InsertDefToa {
+        section: u8,
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default = "default_true")]
+        use_passim: bool,
+        #[serde(default = "default_true")]
+        underlining_allowed: bool,
+        #[serde(default)]
+        blank_line_between: bool,
+    },
+    Generate,
+    InsertSubdocLink {
+        path: String,
+    },
+    ExpandMaster {
+        #[serde(default)]
+        base_dir: Option<PathBuf>,
+    },
+    CondenseMaster {
+        #[serde(default)]
+        base_dir: Option<PathBuf>,
+        #[serde(default)]
+        save_subdocs: bool,
+    },
+    CompareWith {
+        original: PathBuf,
+        #[serde(default)]
+        granularity: Option<String>,
+        #[serde(default)]
+        mark_moved_text: bool,
+    },
+    RemoveCompareMarkings {
+        #[serde(default)]
+        mode: Option<String>,
+    },
     DumpRevealCodes,
     DumpLayout,
     GetState,
+}
+
+fn default_fn_sep() -> i32 {
+    2400
+}
+fn default_fn_gap() -> i32 {
+    100
+}
+fn default_toc_levels() -> u8 {
+    3
+}
+fn default_true() -> bool {
+    true
 }
 
 struct SessionMacroHost<'a> {
@@ -937,7 +1148,7 @@ impl JsonSession {
             .pages
             .iter()
             .map(|pg| {
-                serde_json::json!({
+                let mut obj = serde_json::json!({
                     "page_index": pg.page_index,
                     "displayed_page_number": pg.displayed_page_number,
                     "page_width_wpu": pg.page_width_wpu,
@@ -957,7 +1168,33 @@ impl JsonSession {
                     "table_fill_count": pg.table_fills.len(),
                     "line_count": pg.lines.len(),
                     "lines": pg.lines.iter().map(serialize_line).collect::<Vec<_>>(),
-                })
+                });
+                if let Some(map) = obj.as_object_mut() {
+                    if !pg.watermark_lines.is_empty() {
+                        map.insert("watermark_line_count".into(), pg.watermark_lines.len().into());
+                    }
+                    if !pg.footnote_lines.is_empty() {
+                        map.insert("footnote_line_count".into(), pg.footnote_lines.len().into());
+                    }
+                    if !pg.footnote_rules.is_empty() {
+                        map.insert("footnote_rule_count".into(), pg.footnote_rules.len().into());
+                    }
+                    if !pg.endnote_lines.is_empty() {
+                        map.insert("endnote_line_count".into(), pg.endnote_lines.len().into());
+                    }
+                    if !pg.comments.is_empty() {
+                        map.insert("comment_count".into(), pg.comments.len().into());
+                        map.insert("comments".into(), serde_json::json!(pg.comments));
+                    }
+                    if !pg.hyperlinks.is_empty() {
+                        map.insert("hyperlink_count".into(), pg.hyperlinks.len().into());
+                        map.insert("hyperlinks".into(), serde_json::json!(pg.hyperlinks));
+                    }
+                    if !pg.bookmark_targets.is_empty() {
+                        map.insert("bookmark_targets".into(), serde_json::json!(pg.bookmark_targets));
+                    }
+                }
+                obj
             })
             .collect();
         serde_json::json!({
@@ -1813,6 +2050,7 @@ impl JsonSession {
                 show_reveal_codes,
                 reveal_codes_ratio,
                 show_margin_guides,
+                show_comments,
                 show_cursor,
                 fit_page,
                 view_mode,
@@ -1842,6 +2080,9 @@ impl JsonSession {
                 }
                 if let Some(guides) = show_margin_guides {
                     self.config.show_margin_guides = guides;
+                }
+                if let Some(sc) = show_comments {
+                    self.config.show_comments = sc;
                 }
                 if let Some(sc) = show_cursor {
                     self.config.show_cursor = sc;
@@ -2547,6 +2788,388 @@ impl JsonSession {
                     "unicode": ch.map(|c| c.to_string()),
                 }))
             }
+            Command::InsertFootnote { text } => {
+                let toks = Self::parse_hf_tokens(&text);
+                let pid = self.doc.insert_footnote(&toks);
+                Ok(serde_json::json!({ "ok": true, "pid": pid }))
+            }
+            Command::InsertEndnote { text } => {
+                let toks = Self::parse_hf_tokens(&text);
+                let pid = self.doc.insert_endnote(&toks);
+                Ok(serde_json::json!({ "ok": true, "pid": pid }))
+            }
+            Command::EditNoteSubdoc { pid, text } => {
+                let toks = Self::parse_hf_tokens(&text);
+                let ok = self.doc.edit_note_subdoc(pid, &toks);
+                Ok(serde_json::json!({ "ok": ok, "pid": pid }))
+            }
+            Command::InsertEndnotePlacement { restart_numbering } => {
+                self.doc.insert_endnote_placement(restart_numbering);
+                Ok(serde_json::json!({ "ok": true, "restart_numbering": restart_numbering }))
+            }
+            Command::SetNoteNumber { kind, value } => {
+                let k = parse_note_kind(&kind)?;
+                self.doc.set_note_number(k, value);
+                Ok(serde_json::json!({ "ok": true, "value": value }))
+            }
+            Command::SetNoteMethod { kind, method } => {
+                let k = parse_note_kind(&kind)?;
+                let m = parse_page_method(&method)?;
+                self.doc.set_note_method(k, m);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::SetFootnoteOptions {
+                restart_each_page,
+                separator_width_wpu,
+                space_between_notes_wpu,
+            } => {
+                self.doc.set_footnote_options(FootnoteOptions {
+                    restart_each_page,
+                    separator_width_wpu,
+                    space_between_notes_wpu,
+                });
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertWatermark {
+                kind,
+                occurrence,
+                text,
+                shading_pct,
+            } => {
+                let k = parse_wmk_kind(&kind)?;
+                let occ = parse_occ(&occurrence)?;
+                let toks = Self::parse_hf_tokens(&text);
+                let pid = self.doc.insert_watermark(k, occ, &toks, shading_pct);
+                Ok(serde_json::json!({ "ok": true, "pid": pid }))
+            }
+            Command::DiscontinueWatermark { kind } => {
+                let k = parse_wmk_kind(&kind)?;
+                self.doc.discontinue_watermark(k);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertComment { text } => {
+                let toks = Self::parse_hf_tokens(&text);
+                let pid = self.doc.insert_comment(&toks);
+                Ok(serde_json::json!({ "ok": true, "pid": pid }))
+            }
+            Command::EditComment { pid, text } => {
+                let toks = Self::parse_hf_tokens(&text);
+                let ok = self.doc.edit_comment(pid, &toks);
+                Ok(serde_json::json!({ "ok": ok, "pid": pid }))
+            }
+            Command::ConvertCommentToText { token_index } => {
+                let ok = self.doc.convert_comment_to_text(token_index);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::InsertBookmark { name } => {
+                let pid = self.doc.insert_bookmark(&name);
+                Ok(serde_json::json!({ "ok": true, "pid": pid, "name": name }))
+            }
+            Command::InsertSelectedBookmark { name, start, end } => {
+                let (p_start, p_end) = self.doc.insert_selected_bookmark(&name, start, end);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "start_pid": p_start,
+                    "end_pid": p_end,
+                    "name": name,
+                }))
+            }
+            Command::SetQuickmark => {
+                let pid = self.doc.set_quickmark();
+                Ok(serde_json::json!({ "ok": true, "pid": pid }))
+            }
+            Command::GotoBookmark { name } => {
+                let found = self.doc.find_bookmark(&name);
+                if let Some(p) = found {
+                    self.selection_anchor = None;
+                    self.doc.set_cursor(p);
+                }
+                Ok(serde_json::json!({ "ok": found.is_some(), "cursor": self.doc.cursor() }))
+            }
+            Command::FindQuickmark => {
+                let found = self.doc.find_quickmark();
+                if let Some(p) = found {
+                    self.selection_anchor = None;
+                    self.doc.set_cursor(p);
+                }
+                Ok(serde_json::json!({ "ok": found.is_some(), "cursor": self.doc.cursor() }))
+            }
+            Command::DeleteBookmark { name } => {
+                let ok = self.doc.delete_bookmark(&name);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::InsertHyperlink {
+                target,
+                bookmark,
+                is_button,
+                label,
+                start,
+                end,
+            } => {
+                let def = HyperlinkDef {
+                    target,
+                    bookmark,
+                    is_button,
+                };
+                if let (Some(s), Some(e)) = (start, end) {
+                    self.doc.apply_hyperlink_to_range(&def, s, e);
+                } else {
+                    let lbl = if label.is_empty() {
+                        if !def.target.is_empty() {
+                            def.target.as_str()
+                        } else {
+                            def.bookmark.as_str()
+                        }
+                    } else {
+                        label.as_str()
+                    };
+                    self.doc.insert_hyperlink(&def, lbl);
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::RemoveHyperlink { pos } => {
+                let p = pos.unwrap_or_else(|| self.doc.cursor());
+                let ok = self.doc.remove_hyperlink_at(p);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::InsertOutlineDefine { preset, style_name } => {
+                let p = OutlinePreset::from_name(&preset)
+                    .ok_or_else(|| format!("unknown outline preset '{preset}'"))?;
+                let pid = self.doc.insert_outline_define(p, style_name.as_deref());
+                Ok(serde_json::json!({ "ok": true, "pid": pid }))
+            }
+            Command::InsertOutlineItem {
+                level,
+                is_bullet,
+                marker,
+            } => {
+                let m = if marker.is_empty() {
+                    if is_bullet {
+                        OutlinePreset::bullet_for_level(level).to_string()
+                    } else {
+                        "1.".to_string()
+                    }
+                } else {
+                    marker
+                };
+                self.doc.insert_outline_item(level, is_bullet, &m);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertBulletItem { level } => {
+                self.doc.insert_bullet_item(level);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::PromoteOutline => {
+                let ok = self.doc.promote_outline_at_cursor();
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::DemoteOutline => {
+                let ok = self.doc.demote_outline_at_cursor();
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::DefineCounter {
+                name,
+                levels,
+                method,
+                initial,
+            } => {
+                let m = match method {
+                    Some(ms) => parse_page_method(&ms)?,
+                    None => PageNumberMethod::Arabic,
+                };
+                let mut init = [1u32; 5];
+                if let Some(vals) = initial {
+                    for (i, v) in vals.into_iter().take(5).enumerate() {
+                        init[i] = v;
+                    }
+                }
+                let pid = self.doc.define_counter(&CounterPacketDef {
+                    name,
+                    levels: levels.clamp(1, 5),
+                    methods: [m; 5],
+                    initial_values: init,
+                });
+                Ok(serde_json::json!({ "ok": true, "pid": pid }))
+            }
+            Command::InsertCounterOp {
+                name,
+                level,
+                action,
+                value,
+            } => {
+                let act = match action.trim().to_ascii_lowercase().as_str() {
+                    "set" => CounterAction::Set {
+                        value: value.unwrap_or(1),
+                    },
+                    "increase" | "inc" => CounterAction::Increase,
+                    "decrease" | "dec" => CounterAction::Decrease,
+                    "display" | "disp" => CounterAction::Display,
+                    "increase_and_display" | "inc_disp" | "inc+disp" => {
+                        CounterAction::IncreaseAndDisplay
+                    }
+                    other => return Err(format!("unknown counter action '{other}'").into()),
+                };
+                self.doc.insert_counter_op(&name, level.clamp(1, 5), act);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::MarkToc { level, start, end } => {
+                self.doc.mark_toc_range(level.clamp(1, 5), start, end);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertIndexMark {
+                heading,
+                subheading,
+            } => {
+                self.doc.insert_index_mark(&heading, &subheading);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertToaFull {
+                section,
+                short_form,
+                full_text,
+            } => {
+                let toks = Self::parse_hf_tokens(&full_text);
+                let pid = self.doc.insert_toa_full(section, &short_form, &toks);
+                Ok(serde_json::json!({ "ok": true, "pid": pid }))
+            }
+            Command::InsertToaShort { short_form } => {
+                self.doc.insert_toa_short(&short_form);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertCrossRefTarget { name } => {
+                self.doc.insert_cross_ref_target(&name);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertCrossRef {
+                kind,
+                counter_name,
+                target,
+            } => {
+                let ck = match kind.trim().to_ascii_lowercase().as_str() {
+                    "page" => CrossRefKind::Page,
+                    "secondary_page" => CrossRefKind::SecondaryPage,
+                    "chapter" => CrossRefKind::Chapter,
+                    "volume" => CrossRefKind::Volume,
+                    "paragraph" | "paragraph_number" => CrossRefKind::ParagraphNumber,
+                    "footnote" | "footnote_number" => CrossRefKind::FootnoteNumber,
+                    "endnote" | "endnote_number" => CrossRefKind::EndnoteNumber,
+                    "counter" => CrossRefKind::Counter(counter_name.unwrap_or_default()),
+                    other => return Err(format!("unknown cross-ref kind '{other}'").into()),
+                };
+                self.doc.insert_cross_ref(&ck, &target);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertDefToc {
+                num_levels,
+                format,
+                wrap_last_level,
+            } => {
+                let fmt = parse_toc_fmt(format.as_deref())?;
+                self.doc.insert_def_toc(&DefToc {
+                    num_levels: num_levels.clamp(1, 5),
+                    formats: [fmt; 5],
+                    wrap_last_level,
+                });
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertDefIndex { format } => {
+                let fmt = parse_toc_fmt(format.as_deref())?;
+                self.doc.insert_def_index(fmt);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertDefToa {
+                section,
+                format,
+                use_passim,
+                underlining_allowed,
+                blank_line_between,
+            } => {
+                let fmt = parse_toc_fmt(format.as_deref())?;
+                self.doc.insert_def_toa(&DefToa {
+                    section,
+                    format: fmt,
+                    use_passim,
+                    underlining_allowed,
+                    blank_line_between,
+                });
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::Generate => {
+                let opts = LayoutOptions {
+                    enable_kerning: self.config.enable_kerning,
+                    size_ratios: self.config.size_ratios,
+                    ..LayoutOptions::default()
+                };
+                let report = generate_document(&mut self.doc, self.renderer.catalog(), &opts);
+                Ok(serde_json::json!({ "ok": true, "report": report }))
+            }
+            Command::InsertSubdocLink { path } => {
+                self.doc.insert_subdoc_link(&path);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::ExpandMaster { base_dir } => {
+                let dir = base_dir
+                    .or_else(|| {
+                        self.doc_path
+                            .as_deref()
+                            .and_then(|s| Path::new(s).parent().map(Path::to_path_buf))
+                    })
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let rep = expand_master_document(&mut self.doc, &dir)?;
+                Ok(serde_json::json!({ "ok": true, "report": rep }))
+            }
+            Command::CondenseMaster {
+                base_dir,
+                save_subdocs,
+            } => {
+                let dir = base_dir
+                    .or_else(|| {
+                        self.doc_path
+                            .as_deref()
+                            .and_then(|s| Path::new(s).parent().map(Path::to_path_buf))
+                    })
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let rep = condense_master_document(&mut self.doc, &dir, save_subdocs)?;
+                Ok(serde_json::json!({ "ok": true, "report": rep }))
+            }
+            Command::CompareWith {
+                original,
+                granularity,
+                mark_moved_text,
+            } => {
+                let bytes = fs::read(&original)?;
+                let orig = Document::from_wpd_bytes(&bytes)?;
+                let gran = match granularity {
+                    Some(g) => CompareGranularity::from_name(&g)
+                        .ok_or_else(|| format!("unknown granularity '{g}'"))?,
+                    None => CompareGranularity::Word,
+                };
+                let (marked, summary) = compare_documents(
+                    &orig,
+                    &self.doc,
+                    CompareOptions {
+                        granularity: gran,
+                        mark_moved_text,
+                    },
+                );
+                let new_prefix = marked.wpd_prefix().cloned();
+                let new_body = marked.tokens().to_vec();
+                if let Some(p) = new_prefix {
+                    self.doc.replace_wpd_prefix_and_body(p, new_body);
+                } else {
+                    self.doc.replace_body_tokens_preserving_prefix(new_body);
+                }
+                Ok(serde_json::json!({ "ok": true, "summary": summary }))
+            }
+            Command::RemoveCompareMarkings { mode } => {
+                let m = match mode {
+                    Some(s) => RemoveMarkingsMode::from_name(&s)
+                        .ok_or_else(|| format!("unknown remove_compare_markings mode '{s}'"))?,
+                    None => RemoveMarkingsMode::RemoveRedlineAndStrikeout,
+                };
+                remove_compare_markings(&mut self.doc, m);
+                Ok(serde_json::json!({ "ok": true }))
+            }
             Command::DumpRevealCodes => {
                 let sel = self.normalized_selection().map(|(lo, hi)| [lo, hi]);
                 Ok(serde_json::json!({
@@ -2562,5 +3185,55 @@ impl JsonSession {
             Command::DumpLayout => Ok(self.layout_json()),
             Command::GetState => Ok(self.state_json()),
         }
+    }
+}
+
+fn parse_note_kind(s: &str) -> Result<NoteKind, Box<dyn std::error::Error>> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "footnote" | "fn" => Ok(NoteKind::Footnote),
+        "endnote" | "en" => Ok(NoteKind::Endnote),
+        other => Err(format!("unknown note kind '{other}'").into()),
+    }
+}
+
+fn parse_wmk_kind(s: &str) -> Result<WatermarkKind, Box<dyn std::error::Error>> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "a" | "watermark_a" => Ok(WatermarkKind::WatermarkA),
+        "b" | "watermark_b" => Ok(WatermarkKind::WatermarkB),
+        other => Err(format!("unknown watermark kind '{other}'").into()),
+    }
+}
+
+fn parse_occ(s: &str) -> Result<HeaderFooterOccurrence, Box<dyn std::error::Error>> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "every" | "all" => Ok(HeaderFooterOccurrence::Every),
+        "odd" => Ok(HeaderFooterOccurrence::Odd),
+        "even" => Ok(HeaderFooterOccurrence::Even),
+        "discontinue" | "off" => Ok(HeaderFooterOccurrence::Discontinue),
+        other => Err(format!("unknown occurrence '{other}'").into()),
+    }
+}
+
+fn parse_page_method(s: &str) -> Result<PageNumberMethod, Box<dyn std::error::Error>> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "arabic" | "numbers" | "1" => Ok(PageNumberMethod::Arabic),
+        "lower_alpha" | "lower_letters" | "a" => Ok(PageNumberMethod::LowerAlpha),
+        "upper_alpha" | "upper_letters" | "A" => Ok(PageNumberMethod::UpperAlpha),
+        "lower_roman" | "i" => Ok(PageNumberMethod::LowerRoman),
+        "upper_roman" | "I" => Ok(PageNumberMethod::UpperRoman),
+        other => Err(format!("unknown numbering method '{other}'").into()),
+    }
+}
+
+fn parse_toc_fmt(s: Option<&str>) -> Result<TocPageFormat, Box<dyn std::error::Error>> {
+    match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("flush_right_dot_leader" | "dot_leader" | "dots") => {
+            Ok(TocPageFormat::FlushRightDotLeader)
+        }
+        Some("flush_right" | "right") => Ok(TocPageFormat::FlushRight),
+        Some("follows_entry" | "follows") => Ok(TocPageFormat::FollowsEntry),
+        Some("follows_entry_parens" | "parens") => Ok(TocPageFormat::FollowsEntryParens),
+        Some("none") => Ok(TocPageFormat::None),
+        Some(other) => Err(format!("unknown toc/index/toa format '{other}'").into()),
     }
 }

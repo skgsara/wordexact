@@ -221,6 +221,30 @@ enum Subcommands {
         #[arg(long, default_value_t = 20)]
         pages: usize,
     },
+    /// Generate TOC, Index, TOA, and Cross-References in a .wpd file to fixed-point convergence.
+    Generate {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long = "font-dir")]
+        font_dirs: Vec<PathBuf>,
+        #[arg(long)]
+        no_kerning: bool,
+    },
+    /// Compare original and revised .wpd files and write a marked-up ([Redln]/[Stkout]) .wpd output.
+    Compare {
+        #[arg(long)]
+        original: PathBuf,
+        #[arg(long)]
+        revised: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "word")]
+        granularity: String,
+        #[arg(long)]
+        mark_moved: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -811,6 +835,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Subcommands::Bench { font_dirs, pages } => {
             let report = run_bench(&font_dirs, pages.max(1))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Subcommands::Generate {
+            input,
+            out,
+            font_dirs,
+            no_kerning,
+        } => {
+            let bytes = fs::read(&input)?;
+            let mut doc = Document::from_wpd_bytes(&bytes)?;
+            let catalog = if font_dirs.is_empty() {
+                FontCatalog::discover_default()
+            } else {
+                FontCatalog::from_dirs(&font_dirs)
+            };
+            let opts = LayoutOptions {
+                enable_kerning: !no_kerning,
+                ..LayoutOptions::default()
+            };
+            let report = wp_core::generate_document(&mut doc, &catalog, &opts);
+            let out_bytes = doc.to_wpd_bytes();
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&out, &out_bytes)?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "out": out.display().to_string(),
+                    "bytes": out_bytes.len(),
+                    "sha256": sha256_hex(&out_bytes),
+                    "report": report,
+                }))?
+            );
+        }
+        Subcommands::Compare {
+            original,
+            revised,
+            out,
+            granularity,
+            mark_moved,
+        } => {
+            let orig_bytes = fs::read(&original)?;
+            let rev_bytes = fs::read(&revised)?;
+            let orig = Document::from_wpd_bytes(&orig_bytes)?;
+            let rev = Document::from_wpd_bytes(&rev_bytes)?;
+            let gran = wp_core::CompareGranularity::from_name(&granularity)
+                .ok_or_else(|| format!("unknown granularity '{granularity}'"))?;
+            let (marked, summary) = wp_core::compare_documents(
+                &orig,
+                &rev,
+                wp_core::CompareOptions {
+                    granularity: gran,
+                    mark_moved_text: mark_moved,
+                },
+            );
+            let out_bytes = marked.to_wpd_bytes();
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&out, &out_bytes)?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "out": out.display().to_string(),
+                    "bytes": out_bytes.len(),
+                    "sha256": sha256_hex(&out_bytes),
+                    "summary": summary,
+                }))?
+            );
         }
     }
     let _ = Attribute::Bold;

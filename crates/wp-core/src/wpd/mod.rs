@@ -12,12 +12,14 @@ pub use header::{
     WPD_HEADER_LEN, WPD_MAGIC,
 };
 pub use prefix::{
-    compute_style_hash, system_style_id_for_name, system_style_name, DocumentSummary, PrefixPacket,
-    StyleDefinition, StyleKind, SummaryDate, WpdPrefix, OLE_COMPOUND_MAGIC, PACKET_BORDER_STYLE,
-    PACKET_DESIRED_FONT, PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS,
-    PACKET_EXTENDED_DOC_SUMMARY, PACKET_FILL_STYLE, PACKET_FORMATTER_UNDO_STATE,
-    PACKET_INITIAL_FONT, PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP,
-    PACKET_PRINTER_SELECTION, PACKET_STYLE_DATA, PACKET_SUBDOCUMENT, WPD_INDEX_ENTRY_LEN,
+    compute_style_hash, system_style_id_for_name, system_style_name, BookmarkPacketData,
+    CounterPacketDef, DocumentSummary, OutlineStylePacket, PrefixPacket, StyleDefinition,
+    StyleKind, SummaryDate, WpdPrefix, OLE_COMPOUND_MAGIC, PACKET_BOOKMARK_DATA,
+    PACKET_BORDER_STYLE, PACKET_COMMENT_REF, PACKET_COUNTERS_DATA, PACKET_DESIRED_FONT,
+    PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS, PACKET_EXTENDED_DOC_SUMMARY,
+    PACKET_FILL_STYLE, PACKET_FORMATTER_UNDO_STATE, PACKET_INITIAL_FONT, PACKET_OUTLINE_STYLE,
+    PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION,
+    PACKET_STYLE_DATA, PACKET_SUBDOCUMENT, WPD_INDEX_ENTRY_LEN,
 };
 pub use stream::{
     decode_document_area, encode_document_area, encode_document_area_iter, fixed_function_len,

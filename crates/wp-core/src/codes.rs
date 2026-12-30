@@ -141,6 +141,32 @@ impl RawVariableFunction {
         pids
     }
 
+    /// Rewrite any non-zero prefix IDs referenced by this function using `map`.
+    pub fn remap_prefix_ids(&mut self, map: &std::collections::BTreeMap<u16, u16>) {
+        let Some(flags) = self.flags() else {
+            return;
+        };
+        if flags & 0x80 == 0 || self.body.len() < 2 {
+            return;
+        }
+        let count = self.body[1] as usize;
+        let pid_end = 2usize.saturating_add(count.saturating_mul(2));
+        if pid_end > self.body.len() {
+            return;
+        }
+        for i in 0..count {
+            let off = 2 + i * 2;
+            let old = u16::from_le_bytes([self.body[off], self.body[off + 1]]);
+            if old != 0 {
+                if let Some(&new_pid) = map.get(&old) {
+                    let [lo, hi] = new_pid.to_le_bytes();
+                    self.body[off] = lo;
+                    self.body[off + 1] = hi;
+                }
+            }
+        }
+    }
+
     /// Split the body after flags (and optional prefix IDs) into `(non_deletable, deletable)`.
     pub fn non_deletable_and_deletable(&self) -> Option<(&[u8], &[u8])> {
         let flags = self.flags()?;
@@ -513,18 +539,22 @@ impl RawVariableFunction {
         }
         match self.subgroup {
             0x04 => Some(InlineNumberKind::PageNumber),
+            0x0E => Some(InlineNumberKind::FootnoteNumber),
+            0x10 => Some(InlineNumberKind::EndnoteNumber),
             0x14 => Some(InlineNumberKind::TotalPages),
             _ => None,
         }
     }
 
-    /// Decode an inline Display Number Off token (`0xDA 0x05` Page Number, `0xDA 0x15` Total Pages).
+    /// Decode an inline Display Number Off token (`0xDA 0x05/0x0F/0x11/0x15`).
     pub fn inline_number_off(&self) -> Option<InlineNumberKind> {
         if self.group != 0xDA {
             return None;
         }
         match self.subgroup {
             0x05 => Some(InlineNumberKind::PageNumber),
+            0x0F => Some(InlineNumberKind::FootnoteNumber),
+            0x11 => Some(InlineNumberKind::EndnoteNumber),
             0x15 => Some(InlineNumberKind::TotalPages),
             _ => None,
         }
@@ -857,6 +887,108 @@ impl RawVariableFunction {
             } else {
                 Some(format!("Font Size:{}.{:02}pt", pt_h / 100, pt_h % 100))
             };
+        }
+        if let Some((kind, occ, _pid)) = self.watermark_def() {
+            return if occ == HeaderFooterOccurrence::Discontinue {
+                Some(format!("{}:Off", kind.reveal_name()))
+            } else {
+                Some(kind.reveal_name().to_string())
+            };
+        }
+        if let Some(pct) = self.text_shading_pct() {
+            return Some(format!("Shading:{pct}%"));
+        }
+        if self.comment_pid().is_some() {
+            return Some("Comment".to_string());
+        }
+        if let Some((kind, _pid)) = self.note_on() {
+            return Some(kind.reveal_name().to_string());
+        }
+        if self.endnote_placement().is_some() {
+            return Some("Endnote Place".to_string());
+        }
+        if let Some((kind, val)) = self.note_set_number() {
+            return Some(format!("{} Num Set:{val}", kind.short_name()));
+        }
+        if let Some((kind, method)) = self.note_method() {
+            return Some(format!("{} Num Meth:{}", kind.short_name(), method.reveal_name()));
+        }
+        if self.footnote_options().is_some() {
+            return Some("Ftn Opt".to_string());
+        }
+        if self.bookmark_pid().is_some() {
+            return Some("Bookmark".to_string());
+        }
+        if let Some(hl) = self.hyperlink_begin() {
+            return Some(if !hl.target.is_empty() {
+                format!("Hyperlink:{}", hl.target)
+            } else if !hl.bookmark.is_empty() {
+                format!("Hyperlink:#{}", hl.bookmark)
+            } else {
+                "Hyperlink".to_string()
+            });
+        }
+        if self.is_hyperlink_end() {
+            return Some("Hyperlink End".to_string());
+        }
+        if let Some((preset, _pid)) = self.outline_define() {
+            return Some(format!("Outline:{}", preset.display_name()));
+        }
+        if let Some((lvl, is_bullet)) = self.outline_item_on() {
+            return Some(if is_bullet {
+                format!("Bullet:Lvl {lvl}")
+            } else {
+                format!("Para Num:Lvl {lvl}")
+            });
+        }
+        if let Some((_pid, levels)) = self.counter_define() {
+            return Some(format!("Count Def:{levels} lvl"));
+        }
+        if let Some((name, lvl, action)) = self.counter_action() {
+            return Some(format!("Count {}:{} L{lvl}", action.label(), name));
+        }
+        if let Some(lvl) = self.mark_toc_begin() {
+            return Some(format!("Mrk Txt ToC:{lvl}"));
+        }
+        if let Some((h, s)) = self.mark_index() {
+            return Some(if s.is_empty() {
+                format!("Index:{h}")
+            } else {
+                format!("Index:{h}; {s}")
+            });
+        }
+        if let Some((sec, short, _pid)) = self.mark_toa_full() {
+            return Some(format!("ToA Full S{sec}:{short}"));
+        }
+        if let Some(short) = self.mark_toa_short() {
+            return Some(format!("ToA Short:{short}"));
+        }
+        if let Some(name) = self.cross_ref_target() {
+            return Some(format!("Target:{name}"));
+        }
+        if let Some((kind, target)) = self.cross_ref_begin() {
+            return Some(format!("Ref {}:{target}", kind.short_label()));
+        }
+        if let Some(def) = self.def_toc() {
+            return Some(format!("Def Mark:ToC,{}", def.num_levels));
+        }
+        if self.def_index().is_some() {
+            return Some("Def Mark:Index".to_string());
+        }
+        if let Some(def) = self.def_toa() {
+            return Some(format!("Def Mark:ToA,{}", def.section));
+        }
+        if self.is_gen_txt_begin() || self.is_gen_txt_end() {
+            return Some("Gen Txt".to_string());
+        }
+        if let Some(path) = self.subdoc_link() {
+            return Some(format!("Subdoc:{path}"));
+        }
+        if let Some(path) = self.subdoc_expanded_begin() {
+            return Some(format!("Subdoc Begin:{path}"));
+        }
+        if let Some(path) = self.subdoc_expanded_end() {
+            return Some(format!("Subdoc End:{path}"));
         }
         None
     }
@@ -1764,6 +1896,971 @@ impl RawVariableFunction {
             body: vec![0x03, 0x00, 0x00, 0x04],
         }
     }
+
+    // ---- Phase 9 M2: Watermarks, Text Shading, Comments, Notes, Bookmarks, Hyperlinks, Outlines, Counters, Lists, Subdocs ----
+
+    /// Decode a Watermark definition or discontinuation (`0xD6 0x04` A / `0xD6 0x05` B, live-verified `p_wmk2.wpd`).
+    pub fn watermark_def(&self) -> Option<(WatermarkKind, HeaderFooterOccurrence, Option<u16>)> {
+        if self.group != 0xD6 {
+            return None;
+        }
+        let kind = WatermarkKind::from_wpd_subgroup(self.subgroup)?;
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let occ = HeaderFooterOccurrence::from_wpd_code(*nd.first()?)?;
+        let pid = self.prefix_ids().first().copied().filter(|&p| p != 0);
+        Some((kind, occ, pid))
+    }
+
+    /// Build a Watermark A/B definition or discontinuation (`0xD6 0x04/0x05`, 21 B matching live WP 8.1).
+    pub fn watermark(
+        kind: WatermarkKind,
+        occurrence: HeaderFooterOccurrence,
+        subdoc_pid: Option<u16>,
+    ) -> Self {
+        let pid = if occurrence == HeaderFooterOccurrence::Discontinue {
+            0u16
+        } else {
+            subdoc_pid.unwrap_or(0)
+        };
+        let [p0, p1] = pid.to_le_bytes();
+        let occ = occurrence.to_wpd_code();
+        let tail = if occurrence == HeaderFooterOccurrence::Discontinue {
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        } else {
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF]
+        };
+        let mut body = Vec::with_capacity(14);
+        body.extend_from_slice(&[0x80, 0x01, p0, p1, 0x01, 0x00, occ]);
+        body.extend_from_slice(&tail);
+        Self {
+            group: 0xD6,
+            subgroup: kind.to_wpd_subgroup(),
+            body,
+        }
+    }
+
+    /// Decode Text Shading percent (`0xD4 0x19`, live-verified `p_wmk2.wpd`: `0x19` = 25%).
+    pub fn text_shading_pct(&self) -> Option<u8> {
+        if self.group != 0xD4 || self.subgroup != 0x19 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        nd.first().copied().map(|v| v.min(100))
+    }
+
+    /// Build Text Shading percent (`0xD4 0x19`, 12 B matching live WP 8.1).
+    pub fn text_shading(pct: u8) -> Self {
+        Self {
+            group: 0xD4,
+            subgroup: 0x19,
+            body: vec![0x00, 0x01, 0x00, pct.min(100), 0x64],
+        }
+    }
+
+    /// Decode Comment reference PID (`0xD4 0x1D`, live-verified `p_wmk2.wpd` referencing `0x1B` -> `0x08`).
+    pub fn comment_pid(&self) -> Option<u16> {
+        if self.group != 0xD4 || self.subgroup != 0x1D {
+            return None;
+        }
+        self.prefix_ids().first().copied().filter(|&p| p != 0)
+    }
+
+    /// Build Comment marker (`0xD4 0x1D`, 27 B matching live WP 8.1 `p_wmk2.wpd`).
+    pub fn comment_ref(pid: u16) -> Self {
+        let [p0, p1] = pid.to_le_bytes();
+        Self {
+            group: 0xD4,
+            subgroup: 0x1D,
+            body: vec![
+                0x80, 0x01, p0, p1, 0x04, 0x00, 0x80, 0x00, 0x00, 0x00, 0x02, 0x00, 0xE0, 0x00,
+                0xB0, 0x04, 0x78, 0x1E, 0xC0, 0x01,
+            ],
+        }
+    }
+
+    /// Decode Footnote On (`0xD7 0x00`) or Endnote On (`0xD7 0x02`) returning `(kind, subdoc_pid)`.
+    pub fn note_on(&self) -> Option<(NoteKind, u16)> {
+        if self.group != 0xD7 {
+            return None;
+        }
+        let kind = match self.subgroup {
+            0x00 => NoteKind::Footnote,
+            0x02 => NoteKind::Endnote,
+            _ => return None,
+        };
+        let pid = self.prefix_ids().first().copied().filter(|&p| p != 0)?;
+        Some((kind, pid))
+    }
+
+    /// Decode Footnote Off (`0xD7 0x01`) or Endnote Off (`0xD7 0x03`).
+    pub fn note_off(&self) -> Option<NoteKind> {
+        if self.group != 0xD7 {
+            return None;
+        }
+        match self.subgroup {
+            0x01 => Some(NoteKind::Footnote),
+            0x03 => Some(NoteKind::Endnote),
+            _ => None,
+        }
+    }
+
+    /// Build Footnote On (`0xD7 0x00`, 18 B) or Endnote On (`0xD7 0x02`, 13 B) matching live `p_ftn2.wpd`.
+    pub fn note_on_code(kind: NoteKind, subdoc_pid: u16) -> Self {
+        let [p0, p1] = subdoc_pid.to_le_bytes();
+        match kind {
+            NoteKind::Footnote => Self {
+                group: 0xD7,
+                subgroup: 0x00,
+                body: vec![0x83, 0x01, p0, p1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            },
+            NoteKind::Endnote => Self {
+                group: 0xD7,
+                subgroup: 0x02,
+                body: vec![0x83, 0x01, p0, p1, 0x00, 0x00],
+            },
+        }
+    }
+
+    /// Build Footnote Off (`0xD7 0x01`) or Endnote Off (`0xD7 0x03`) matching live `p_ftn2.wpd`.
+    pub fn note_off_code(kind: NoteKind) -> Self {
+        Self {
+            group: 0xD7,
+            subgroup: match kind {
+                NoteKind::Footnote => 0x01,
+                NoteKind::Endnote => 0x03,
+            },
+            body: vec![0x03, 0x00, 0x00],
+        }
+    }
+
+    /// Decode Endnote Placement On (`0xD3 0x14`, live-verified `p_ftn2.wpd`), returning `restart_numbering`.
+    pub fn endnote_placement(&self) -> Option<bool> {
+        if self.group == 0xD3 && self.subgroup == 0x14 {
+            let restart = self.body.get(4).copied().unwrap_or(0) != 0;
+            Some(restart)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` for Endnote Placement Off (`0xD3 0x15`).
+    pub fn is_endnote_placement_off(&self) -> bool {
+        self.group == 0xD3 && self.subgroup == 0x15
+    }
+
+    /// Build Endnote Placement On (`0xD3 0x14`, 22 B matching live `p_ftn2.wpd`).
+    pub fn endnote_placement_on(restart_numbering: bool) -> Self {
+        let r = u8::from(restart_numbering);
+        Self {
+            group: 0xD3,
+            subgroup: 0x14,
+            body: vec![
+                0x03, 0x00, 0x00, 0x01, r, 0x00, 0x00, 0xE0, 0x00, 0x00, 0x00, 0xC0, 0x01, 0xE0,
+                0x00,
+            ],
+        }
+    }
+
+    /// Build Endnote Placement Off (`0xD3 0x15`, 14 B matching live `p_ftn2.wpd`).
+    pub fn endnote_placement_off() -> Self {
+        Self {
+            group: 0xD3,
+            subgroup: 0x15,
+            body: vec![0x03, 0x00, 0x00, 0x20, 0x06, 0x00, 0x07],
+        }
+    }
+
+    /// Decode Footnote (`0xD8 0x03`) or Endnote (`0xD8 0x04`) Set Number (corpus-verified `fa6029404819`).
+    pub fn note_set_number(&self) -> Option<(NoteKind, u32)> {
+        if self.group != 0xD8 {
+            return None;
+        }
+        let kind = match self.subgroup {
+            0x03 => NoteKind::Footnote,
+            0x04 => NoteKind::Endnote,
+            _ => return None,
+        };
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() >= 4 && nd[0] == 0x01 && nd[1] == 0x00 {
+            let val = u16::from_le_bytes([nd[2], nd[3]]) as u32;
+            (val > 0).then_some((kind, val))
+        } else {
+            None
+        }
+    }
+
+    /// Build Footnote (`0xD8 0x03`) or Endnote (`0xD8 0x04`) Set Number.
+    pub fn note_set_number_code(kind: NoteKind, val: u16) -> Self {
+        let [lo, hi] = val.max(1).to_le_bytes();
+        Self {
+            group: 0xD8,
+            subgroup: match kind {
+                NoteKind::Footnote => 0x03,
+                NoteKind::Endnote => 0x04,
+            },
+            body: vec![0x00, 0x04, 0x00, 0x01, 0x00, lo, hi],
+        }
+    }
+
+    /// Decode Footnote (`0xD9 0x03`) or Endnote (`0xD9 0x04`) Numbering Method (corpus-verified `fa6029404819`).
+    pub fn note_method(&self) -> Option<(NoteKind, PageNumberMethod)> {
+        if self.group != 0xD9 {
+            return None;
+        }
+        let kind = match self.subgroup {
+            0x03 => NoteKind::Footnote,
+            0x04 => NoteKind::Endnote,
+            _ => return None,
+        };
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() >= 2 && nd[0] == 0x00 {
+            Some((kind, PageNumberMethod::from_wpd_code(nd[1])?))
+        } else {
+            None
+        }
+    }
+
+    /// Build Footnote (`0xD9 0x03`) or Endnote (`0xD9 0x04`) Numbering Method.
+    pub fn note_method_code(kind: NoteKind, method: PageNumberMethod) -> Self {
+        Self {
+            group: 0xD9,
+            subgroup: match kind {
+                NoteKind::Footnote => 0x03,
+                NoteKind::Endnote => 0x04,
+            },
+            body: vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()],
+        }
+    }
+
+    /// Decode Footnote Options (`0xD4 0x60`).
+    pub fn footnote_options(&self) -> Option<FootnoteOptions> {
+        if self.group != 0xD4 || self.subgroup != 0x60 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() < 5 {
+            return None;
+        }
+        Some(FootnoteOptions {
+            restart_each_page: nd[0] != 0,
+            separator_width_wpu: u16::from_le_bytes([nd[1], nd[2]]) as i32,
+            space_between_notes_wpu: u16::from_le_bytes([nd[3], nd[4]]) as i32,
+        })
+    }
+
+    /// Build Footnote Options (`0xD4 0x60`).
+    pub fn footnote_options_code(opts: FootnoteOptions) -> Self {
+        let [sw0, sw1] = (opts.separator_width_wpu.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
+        let [sb0, sb1] =
+            (opts.space_between_notes_wpu.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
+        Self {
+            group: 0xD4,
+            subgroup: 0x60,
+            body: vec![0x00, 0x05, 0x00, u8::from(opts.restart_each_page), sw0, sw1, sb0, sb1],
+        }
+    }
+
+    /// Decode Bookmark / QuickMark packet PID (`0xD4 0x25`, live-verified `p_bmk.wpd`).
+    pub fn bookmark_pid(&self) -> Option<u16> {
+        if self.group != 0xD4 || self.subgroup != 0x25 {
+            return None;
+        }
+        self.prefix_ids().first().copied().filter(|&p| p != 0)
+    }
+
+    /// Build Bookmark / QuickMark marker (`0xD4 0x25`, 13 B matching live `p_bmk.wpd`).
+    pub fn bookmark_ref(pid: u16) -> Self {
+        let [p0, p1] = pid.to_le_bytes();
+        Self {
+            group: 0xD4,
+            subgroup: 0x25,
+            body: vec![0x80, 0x01, p0, p1, 0x00, 0x00],
+        }
+    }
+
+    /// Build Hyperlink Begin (`0xDB 0x40`).
+    pub fn hyperlink_begin_code(def: &HyperlinkDef) -> Self {
+        let mut nd = Vec::with_capacity(5 + def.target.len() + def.bookmark.len());
+        nd.push(u8::from(def.is_button));
+        push_len_utf8(&mut nd, &def.target);
+        push_len_utf8(&mut nd, &def.bookmark);
+        Self::from_nd(0xDB, 0x40, &nd)
+    }
+
+    /// Decode Hyperlink Begin (`0xDB 0x40`).
+    pub fn hyperlink_begin(&self) -> Option<HyperlinkDef> {
+        if self.group != 0xDB || self.subgroup != 0x40 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.is_empty() {
+            return None;
+        }
+        let is_button = nd[0] != 0;
+        let mut off = 1usize;
+        let target = read_len_utf8(nd, &mut off)?;
+        let bookmark = read_len_utf8(nd, &mut off)?;
+        Some(HyperlinkDef {
+            target,
+            bookmark,
+            is_button,
+        })
+    }
+
+    /// Build Hyperlink End (`0xDB 0x41`).
+    pub fn hyperlink_end_code() -> Self {
+        Self::from_nd(0xDB, 0x41, &[])
+    }
+
+    /// Returns `true` for Hyperlink End (`0xDB 0x41`).
+    pub fn is_hyperlink_end(&self) -> bool {
+        self.group == 0xDB && self.subgroup == 0x41
+    }
+
+    /// Build Outline Define (`0xDC 0x50`, referencing a `0x31` Outline Style packet PID).
+    pub fn outline_define_code(pid: u16, preset: crate::outline::OutlinePreset) -> Self {
+        let [p0, p1] = pid.to_le_bytes();
+        Self {
+            group: 0xDC,
+            subgroup: 0x50,
+            body: vec![0x80, 0x01, p0, p1, 0x01, 0x00, preset.to_u8()],
+        }
+    }
+
+    /// Decode Outline Define (`0xDC 0x50`).
+    pub fn outline_define(&self) -> Option<(crate::outline::OutlinePreset, Option<u16>)> {
+        if self.group != 0xDC || self.subgroup != 0x50 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let preset = crate::outline::OutlinePreset::from_u8(*nd.first()?)?;
+        let pid = self.prefix_ids().first().copied().filter(|&p| p != 0);
+        Some((preset, pid))
+    }
+
+    /// Build Outline / Bullet Item On (`0xDC 0x51`).
+    pub fn outline_item_on_code(level: u8, is_bullet: bool) -> Self {
+        Self::from_nd(0xDC, 0x51, &[level.clamp(1, 8), u8::from(is_bullet)])
+    }
+
+    /// Decode Outline / Bullet Item On (`0xDC 0x51`), returning `(level_1_to_8, is_bullet)`.
+    pub fn outline_item_on(&self) -> Option<(u8, bool)> {
+        if self.group != 0xDC || self.subgroup != 0x51 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() < 2 {
+            return None;
+        }
+        Some((nd[0].clamp(1, 8), nd[1] != 0))
+    }
+
+    /// Build Outline / Bullet Item Off (`0xDC 0x52`).
+    pub fn outline_item_off_code() -> Self {
+        Self {
+            group: 0xDC,
+            subgroup: 0x52,
+            body: vec![0x03, 0x00, 0x00],
+        }
+    }
+
+    pub fn is_outline_item_off(&self) -> bool {
+        self.group == 0xDC && self.subgroup == 0x52
+    }
+
+    /// Build Counter Define (`0xDC 0x53`, referencing a `0x11` Counters Data packet).
+    pub fn counter_define_code(pid: u16, levels: u8) -> Self {
+        let [p0, p1] = pid.to_le_bytes();
+        Self {
+            group: 0xDC,
+            subgroup: 0x53,
+            body: vec![0x80, 0x01, p0, p1, 0x01, 0x00, levels.clamp(1, 5)],
+        }
+    }
+
+    /// Decode Counter Define (`0xDC 0x53`) returning `(pid, levels)`.
+    pub fn counter_define(&self) -> Option<(u16, u8)> {
+        if self.group != 0xDC || self.subgroup != 0x53 {
+            return None;
+        }
+        let pid = self.prefix_ids().first().copied().filter(|&p| p != 0)?;
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let levels = nd.first().copied().unwrap_or(1).clamp(1, 5);
+        Some((pid, levels))
+    }
+
+    /// Build Counter Action (`0xDC 0x54`, collision-free vs WP 6–8 `0xDC 0x11` Decrement Counter).
+    pub fn counter_action_code(
+        name: &str,
+        level: u8,
+        action: crate::outline::CounterAction,
+    ) -> Self {
+        let (code, val) = action.to_code_and_value();
+        let mut nd = Vec::with_capacity(8 + name.len());
+        nd.push(code);
+        nd.push(level.clamp(1, 5));
+        nd.extend_from_slice(&val.to_le_bytes());
+        push_len_utf8(&mut nd, name);
+        Self::from_nd(0xDC, 0x54, &nd)
+    }
+
+    /// Decode Counter Action (`0xDC 0x54`) returning `(name, level, action)`.
+    pub fn counter_action(&self) -> Option<(String, u8, crate::outline::CounterAction)> {
+        if self.group != 0xDC || self.subgroup != 0x54 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() < 8 {
+            return None;
+        }
+        let code = nd[0];
+        let level = nd[1].clamp(1, 5);
+        let val = u32::from_le_bytes([nd[2], nd[3], nd[4], nd[5]]);
+        let action = crate::outline::CounterAction::from_code_and_value(code, val)?;
+        let mut off = 6usize;
+        let name = read_len_utf8(nd, &mut off)?;
+        Some((name, level, action))
+    }
+
+    /// Build Counter Display End (`0xDC 0x55`).
+    pub fn counter_display_off_code() -> Self {
+        Self {
+            group: 0xDC,
+            subgroup: 0x55,
+            body: vec![0x03, 0x00, 0x00],
+        }
+    }
+
+    pub fn is_counter_display_off(&self) -> bool {
+        self.group == 0xDC && self.subgroup == 0x55
+    }
+
+    // ---- Generated Lists, Cross-References & Master/Subdocuments (0xDB 0x50..=0x72) ----
+
+    pub fn mark_toc_begin_code(level: u8) -> Self {
+        Self::from_nd(0xDB, 0x50, &[level.clamp(1, 5)])
+    }
+    pub fn mark_toc_begin(&self) -> Option<u8> {
+        if self.group != 0xDB || self.subgroup != 0x50 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        Some(nd.first().copied()?.clamp(1, 5))
+    }
+    pub fn mark_toc_end_code() -> Self {
+        Self::from_nd(0xDB, 0x51, &[])
+    }
+    pub fn is_mark_toc_end(&self) -> bool {
+        self.group == 0xDB && self.subgroup == 0x51
+    }
+
+    pub fn mark_index_code(heading: &str, subheading: &str) -> Self {
+        let mut nd = Vec::with_capacity(4 + heading.len() + subheading.len());
+        push_len_utf8(&mut nd, heading);
+        push_len_utf8(&mut nd, subheading);
+        Self::from_nd(0xDB, 0x52, &nd)
+    }
+    pub fn mark_index(&self) -> Option<(String, String)> {
+        if self.group != 0xDB || self.subgroup != 0x52 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let mut off = 0usize;
+        let h = read_len_utf8(nd, &mut off)?;
+        let s = read_len_utf8(nd, &mut off)?;
+        Some((h, s))
+    }
+
+    pub fn mark_toa_full_code(section: u8, short_form: &str, subdoc_pid: u16) -> Self {
+        let [p0, p1] = subdoc_pid.to_le_bytes();
+        let mut nd = Vec::with_capacity(3 + short_form.len());
+        nd.push(section.clamp(1, 16));
+        push_len_utf8(&mut nd, short_form);
+        let [nl0, nl1] = (nd.len() as u16).to_le_bytes();
+        let mut body = Vec::with_capacity(6 + nd.len());
+        body.extend_from_slice(&[0x80, 0x01, p0, p1, nl0, nl1]);
+        body.extend_from_slice(&nd);
+        Self {
+            group: 0xDB,
+            subgroup: 0x53,
+            body,
+        }
+    }
+    pub fn mark_toa_full(&self) -> Option<(u8, String, u16)> {
+        if self.group != 0xDB || self.subgroup != 0x53 {
+            return None;
+        }
+        let pid = self.prefix_ids().first().copied().filter(|&p| p != 0)?;
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let sec = nd.first().copied()?.clamp(1, 16);
+        let mut off = 1usize;
+        let short = read_len_utf8(nd, &mut off)?;
+        Some((sec, short, pid))
+    }
+
+    pub fn mark_toa_short_code(short_form: &str) -> Self {
+        let mut nd = Vec::with_capacity(2 + short_form.len());
+        push_len_utf8(&mut nd, short_form);
+        Self::from_nd(0xDB, 0x54, &nd)
+    }
+    pub fn mark_toa_short(&self) -> Option<String> {
+        if self.group != 0xDB || self.subgroup != 0x54 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let mut off = 0usize;
+        read_len_utf8(nd, &mut off)
+    }
+
+    pub fn cross_ref_target_code(name: &str) -> Self {
+        let mut nd = Vec::with_capacity(2 + name.len());
+        push_len_utf8(&mut nd, name);
+        Self::from_nd(0xDB, 0x58, &nd)
+    }
+    pub fn cross_ref_target(&self) -> Option<String> {
+        if self.group != 0xDB || self.subgroup != 0x58 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let mut off = 0usize;
+        read_len_utf8(nd, &mut off)
+    }
+
+    pub fn cross_ref_begin_code(kind: &CrossRefKind, target: &str) -> Self {
+        let (kcode, cname) = kind.encode();
+        let mut nd = Vec::with_capacity(5 + target.len() + cname.len());
+        nd.push(kcode);
+        push_len_utf8(&mut nd, target);
+        push_len_utf8(&mut nd, cname);
+        Self::from_nd(0xDB, 0x59, &nd)
+    }
+    pub fn cross_ref_begin(&self) -> Option<(CrossRefKind, String)> {
+        if self.group != 0xDB || self.subgroup != 0x59 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.is_empty() {
+            return None;
+        }
+        let kcode = nd[0];
+        let mut off = 1usize;
+        let target = read_len_utf8(nd, &mut off)?;
+        let cname = read_len_utf8(nd, &mut off)?;
+        let kind = CrossRefKind::decode(kcode, cname)?;
+        Some((kind, target))
+    }
+    pub fn cross_ref_end_code() -> Self {
+        Self::from_nd(0xDB, 0x5A, &[])
+    }
+    pub fn is_cross_ref_end(&self) -> bool {
+        self.group == 0xDB && self.subgroup == 0x5A
+    }
+
+    pub fn def_toc_code(def: &DefToc) -> Self {
+        let mut nd = Vec::with_capacity(7);
+        nd.push(def.num_levels.clamp(1, 5));
+        for f in &def.formats {
+            nd.push(f.to_u8());
+        }
+        nd.push(u8::from(def.wrap_last_level));
+        Self::from_nd(0xDB, 0x60, &nd)
+    }
+    pub fn def_toc(&self) -> Option<DefToc> {
+        if self.group != 0xDB || self.subgroup != 0x60 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() < 7 {
+            return None;
+        }
+        let mut formats = [TocPageFormat::FlushRightDotLeader; 5];
+        for i in 0..5 {
+            formats[i] = TocPageFormat::from_u8(nd[1 + i]).unwrap_or_default();
+        }
+        Some(DefToc {
+            num_levels: nd[0].clamp(1, 5),
+            formats,
+            wrap_last_level: nd[6] != 0,
+        })
+    }
+
+    pub fn def_index_code(format: TocPageFormat) -> Self {
+        Self::from_nd(0xDB, 0x61, &[format.to_u8()])
+    }
+    pub fn def_index(&self) -> Option<TocPageFormat> {
+        if self.group != 0xDB || self.subgroup != 0x61 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        TocPageFormat::from_u8(*nd.first()?)
+    }
+
+    pub fn def_toa_code(def: &DefToa) -> Self {
+        Self::from_nd(
+            0xDB,
+            0x62,
+            &[
+                def.section.clamp(1, 16),
+                def.format.to_u8(),
+                u8::from(def.use_passim),
+                u8::from(def.underlining_allowed),
+                u8::from(def.blank_line_between),
+            ],
+        )
+    }
+    pub fn def_toa(&self) -> Option<DefToa> {
+        if self.group != 0xDB || self.subgroup != 0x62 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        if nd.len() < 5 {
+            return None;
+        }
+        Some(DefToa {
+            section: nd[0].clamp(1, 16),
+            format: TocPageFormat::from_u8(nd[1]).unwrap_or_default(),
+            use_passim: nd[2] != 0,
+            underlining_allowed: nd[3] != 0,
+            blank_line_between: nd[4] != 0,
+        })
+    }
+
+    pub fn gen_txt_begin_code() -> Self {
+        Self::from_nd(0xDB, 0x68, &[])
+    }
+    pub fn is_gen_txt_begin(&self) -> bool {
+        self.group == 0xDB && self.subgroup == 0x68
+    }
+    pub fn gen_txt_end_code() -> Self {
+        Self::from_nd(0xDB, 0x69, &[])
+    }
+    pub fn is_gen_txt_end(&self) -> bool {
+        self.group == 0xDB && self.subgroup == 0x69
+    }
+
+    pub fn subdoc_link_code(path: &str) -> Self {
+        let mut nd = Vec::with_capacity(2 + path.len());
+        push_len_utf8(&mut nd, path);
+        Self::from_nd(0xDB, 0x70, &nd)
+    }
+    pub fn subdoc_link(&self) -> Option<String> {
+        if self.group != 0xDB || self.subgroup != 0x70 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let mut off = 0usize;
+        read_len_utf8(nd, &mut off)
+    }
+
+    pub fn subdoc_expanded_begin_code(path: &str) -> Self {
+        let mut nd = Vec::with_capacity(2 + path.len());
+        push_len_utf8(&mut nd, path);
+        Self::from_nd(0xDB, 0x71, &nd)
+    }
+    pub fn subdoc_expanded_begin(&self) -> Option<String> {
+        if self.group != 0xDB || self.subgroup != 0x71 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let mut off = 0usize;
+        read_len_utf8(nd, &mut off)
+    }
+
+    pub fn subdoc_expanded_end_code(path: &str) -> Self {
+        let mut nd = Vec::with_capacity(2 + path.len());
+        push_len_utf8(&mut nd, path);
+        Self::from_nd(0xDB, 0x72, &nd)
+    }
+    pub fn subdoc_expanded_end(&self) -> Option<String> {
+        if self.group != 0xDB || self.subgroup != 0x72 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let mut off = 0usize;
+        read_len_utf8(nd, &mut off)
+    }
+
+    fn from_nd(group: u8, subgroup: u8, nd: &[u8]) -> Self {
+        let len = (nd.len().min(u16::MAX as usize)) as u16;
+        let [l0, l1] = len.to_le_bytes();
+        let mut body = Vec::with_capacity(3 + nd.len());
+        body.push(0x00);
+        body.push(l0);
+        body.push(l1);
+        body.extend_from_slice(&nd[..len as usize]);
+        Self {
+            group,
+            subgroup,
+            body,
+        }
+    }
+}
+
+fn push_len_utf8(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(u16::MAX as usize) as u16;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&bytes[..len as usize]);
+}
+
+fn read_len_utf8(src: &[u8], off: &mut usize) -> Option<String> {
+    if off.checked_add(2)? > src.len() {
+        return None;
+    }
+    let len = u16::from_le_bytes([src[*off], src[*off + 1]]) as usize;
+    *off += 2;
+    let end = off.checked_add(len)?;
+    if end > src.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&src[*off..end]).ok()?.to_string();
+    *off = end;
+    Some(s)
+}
+
+/// WordPerfect Watermark slot (`0xD6 0x04` A / `0xD6 0x05` B, live-verified `p_wmk2.wpd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatermarkKind {
+    WatermarkA,
+    WatermarkB,
+}
+
+impl WatermarkKind {
+    pub fn from_wpd_subgroup(sub: u8) -> Option<Self> {
+        match sub {
+            0x04 => Some(Self::WatermarkA),
+            0x05 => Some(Self::WatermarkB),
+            _ => None,
+        }
+    }
+
+    pub fn to_wpd_subgroup(self) -> u8 {
+        match self {
+            Self::WatermarkA => 0x04,
+            Self::WatermarkB => 0x05,
+        }
+    }
+
+    pub fn reveal_name(self) -> &'static str {
+        match self {
+            Self::WatermarkA => "Watermark A",
+            Self::WatermarkB => "Watermark B",
+        }
+    }
+
+    pub fn suppress_bit(self) -> u8 {
+        match self {
+            Self::WatermarkA => SUPPRESS_WATERMARK_A,
+            Self::WatermarkB => SUPPRESS_WATERMARK_B,
+        }
+    }
+}
+
+/// WordPerfect Note kind (`0xD7 0x00/0x01` Footnote, `0xD7 0x02/0x03` Endnote).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteKind {
+    Footnote,
+    Endnote,
+}
+
+impl NoteKind {
+    pub fn reveal_name(self) -> &'static str {
+        match self {
+            Self::Footnote => "Footnote",
+            Self::Endnote => "Endnote",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Footnote => "Ftn",
+            Self::Endnote => "End",
+        }
+    }
+}
+
+/// Footnote formatting & numbering options (`0xD4 0x60`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FootnoteOptions {
+    pub restart_each_page: bool,
+    pub separator_width_wpu: i32,
+    pub space_between_notes_wpu: i32,
+}
+
+impl Default for FootnoteOptions {
+    fn default() -> Self {
+        Self {
+            restart_each_page: false,
+            separator_width_wpu: 2400, // 2.0" WP 8.1 default footnote separator line
+            space_between_notes_wpu: 100,
+        }
+    }
+}
+
+/// Hyperlink target metadata stored in `0xDB 0x40`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HyperlinkDef {
+    pub target: String,
+    pub bookmark: String,
+    pub is_button: bool,
+}
+
+/// Page-number placement format for generated TOC, Index, and TOA entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TocPageFormat {
+    None,
+    FollowsEntry,
+    FollowsEntryParens,
+    FlushRight,
+    #[default]
+    FlushRightDotLeader,
+}
+
+impl TocPageFormat {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::FollowsEntry),
+            2 => Some(Self::FollowsEntryParens),
+            3 => Some(Self::FlushRight),
+            4 => Some(Self::FlushRightDotLeader),
+            _ => None,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::FollowsEntry => 1,
+            Self::FollowsEntryParens => 2,
+            Self::FlushRight => 3,
+            Self::FlushRightDotLeader => 4,
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "follows" | "follows_entry" => Some(Self::FollowsEntry),
+            "follows_parens" | "follows_entry_parens" => Some(Self::FollowsEntryParens),
+            "flush_right" | "right" => Some(Self::FlushRight),
+            "flush_right_dot_leader" | "dot_leader" | "dots" => Some(Self::FlushRightDotLeader),
+            _ => None,
+        }
+    }
+}
+
+/// Cross-reference target value kind (`0xDB 0x59`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossRefKind {
+    Page,
+    SecondaryPage,
+    Chapter,
+    Volume,
+    ParagraphNumber,
+    FootnoteNumber,
+    EndnoteNumber,
+    Counter(String),
+}
+
+impl CrossRefKind {
+    fn encode(&self) -> (u8, &str) {
+        match self {
+            Self::Page => (0, ""),
+            Self::SecondaryPage => (1, ""),
+            Self::Chapter => (2, ""),
+            Self::Volume => (3, ""),
+            Self::ParagraphNumber => (4, ""),
+            Self::FootnoteNumber => (5, ""),
+            Self::EndnoteNumber => (6, ""),
+            Self::Counter(name) => (7, name.as_str()),
+        }
+    }
+
+    fn decode(code: u8, counter_name: String) -> Option<Self> {
+        match code {
+            0 => Some(Self::Page),
+            1 => Some(Self::SecondaryPage),
+            2 => Some(Self::Chapter),
+            3 => Some(Self::Volume),
+            4 => Some(Self::ParagraphNumber),
+            5 => Some(Self::FootnoteNumber),
+            6 => Some(Self::EndnoteNumber),
+            7 => Some(Self::Counter(counter_name)),
+            _ => None,
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Page => "Pg",
+            Self::SecondaryPage => "SecPg",
+            Self::Chapter => "Ch",
+            Self::Volume => "Vol",
+            Self::ParagraphNumber => "Para",
+            Self::FootnoteNumber => "Ftn",
+            Self::EndnoteNumber => "End",
+            Self::Counter(_) => "Cnt",
+        }
+    }
+
+    pub fn from_name(name: &str, counter_name: Option<String>) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "page" | "pg" => Some(Self::Page),
+            "secondary_page" | "secpg" => Some(Self::SecondaryPage),
+            "chapter" | "ch" => Some(Self::Chapter),
+            "volume" | "vol" => Some(Self::Volume),
+            "paragraph" | "paragraph_number" | "para" => Some(Self::ParagraphNumber),
+            "footnote" | "footnote_number" | "ftn" => Some(Self::FootnoteNumber),
+            "endnote" | "endnote_number" | "end" => Some(Self::EndnoteNumber),
+            "counter" | "cnt" => Some(Self::Counter(counter_name.unwrap_or_default())),
+            _ => None,
+        }
+    }
+}
+
+/// Table of Contents definition (`0xDB 0x60`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefToc {
+    pub num_levels: u8,
+    pub formats: [TocPageFormat; 5],
+    pub wrap_last_level: bool,
+}
+
+impl Default for DefToc {
+    fn default() -> Self {
+        Self {
+            num_levels: 3,
+            formats: [TocPageFormat::FlushRightDotLeader; 5],
+            wrap_last_level: false,
+        }
+    }
+}
+
+/// Table of Authorities section definition (`0xDB 0x62`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefToa {
+    pub section: u8,
+    pub format: TocPageFormat,
+    pub use_passim: bool,
+    pub underlining_allowed: bool,
+    pub blank_line_between: bool,
+}
+
+impl Default for DefToa {
+    fn default() -> Self {
+        Self {
+            section: 1,
+            format: TocPageFormat::FlushRightDotLeader,
+            use_passim: true,
+            underlining_allowed: true,
+            blank_line_between: true,
+        }
+    }
 }
 
 /// Table cell merge span parsed from `0x85 <col_byte> <row_byte> 0x85` inside `0xD0 0x0A/0B`.
@@ -2243,10 +3340,13 @@ fn format_roman(n: u32, upper: bool) -> String {
     out
 }
 
-/// Inline display number reference pair (`0xDA 0x04/0x05` Page Number, `0xDA 0x14/0x15` Total Pages).
+/// Inline display number reference pair (`0xDA 0x04/0x05` Page Number, `0xDA 0x0E/0x0F` Footnote,
+/// `0xDA 0x10/0x11` Endnote, `0xDA 0x14/0x15` Total Pages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InlineNumberKind {
     PageNumber,
+    FootnoteNumber,
+    EndnoteNumber,
     TotalPages,
 }
 
@@ -2254,6 +3354,8 @@ impl InlineNumberKind {
     pub fn on_subgroup(self) -> u8 {
         match self {
             Self::PageNumber => 0x04,
+            Self::FootnoteNumber => 0x0E,
+            Self::EndnoteNumber => 0x10,
             Self::TotalPages => 0x14,
         }
     }
@@ -2261,6 +3363,8 @@ impl InlineNumberKind {
     pub fn off_subgroup(self) -> u8 {
         match self {
             Self::PageNumber => 0x05,
+            Self::FootnoteNumber => 0x0F,
+            Self::EndnoteNumber => 0x11,
             Self::TotalPages => 0x15,
         }
     }
@@ -2268,6 +3372,8 @@ impl InlineNumberKind {
     pub fn reveal_name(self) -> &'static str {
         match self {
             Self::PageNumber => "Pg Num",
+            Self::FootnoteNumber => "Ftn Num",
+            Self::EndnoteNumber => "End Num",
             Self::TotalPages => "Total Pgs",
         }
     }
@@ -2629,6 +3735,12 @@ impl fmt::Display for Token {
                     }
                 } else if v.is_open_style_off()
                     || v.inline_number_off().is_some()
+                    || v.note_off().is_some()
+                    || v.is_endnote_placement_off()
+                    || v.is_outline_item_off()
+                    || v.is_counter_display_off()
+                    || v.is_mark_toc_end()
+                    || v.is_cross_ref_end()
                     || v.is_table_col_def()
                     || v.is_table_def_off()
                     || matches!(

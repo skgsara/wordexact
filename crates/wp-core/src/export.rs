@@ -1031,7 +1031,11 @@ impl FontRegistry {
         let mut by_style: BTreeMap<(String, bool, bool), String> = BTreeMap::new();
         let mut fonts: BTreeMap<String, ResolvedFont> = BTreeMap::new();
         for page in pages {
-            for line in page.all_drawable_lines() {
+            for line in page
+                .watermark_lines
+                .iter()
+                .chain(page.all_drawable_lines().into_iter())
+            {
                 for g in &line.glyphs {
                     if is_box_drawing_char(g.ch) {
                         continue;
@@ -1311,6 +1315,18 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
     let mut cur_rgb: (u8, u8, u8) = (0, 0, 0);
     ps.push_str("0 0 0 setrgbcolor\n");
 
+    // 0. Centered watermark underlay strictly beneath table fills, rules, and foreground text.
+    if !layout.watermark_lines.is_empty() {
+        render_ps_lines(
+            ps,
+            layout.watermark_lines.iter(),
+            layout.page_height_wpu,
+            registry,
+            &mut cur_font,
+            &mut cur_rgb,
+        );
+    }
+
     for fill in &layout.table_fills {
         let rgb = (fill.rgb[0], fill.rgb[1], fill.rgb[2]);
         emit_ps_rgb(ps, &mut cur_rgb, rgb);
@@ -1327,7 +1343,7 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
             fmt_centipt(h_c)
         );
     }
-    for rule in &layout.table_rules {
+    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()) {
         let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
         emit_ps_rgb(ps, &mut cur_rgb, rgb);
         let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
@@ -1341,17 +1357,35 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
         );
     }
 
-    for line in layout.all_drawable_lines() {
+    render_ps_lines(
+        ps,
+        layout.all_drawable_lines().into_iter(),
+        layout.page_height_wpu,
+        registry,
+        &mut cur_font,
+        &mut cur_rgb,
+    );
+}
+
+fn render_ps_lines<'a>(
+    ps: &mut String,
+    lines: impl IntoIterator<Item = &'a crate::layout::LayoutLine>,
+    page_height_wpu: i32,
+    registry: &FontRegistry,
+    cur_font: &mut Option<(String, i64)>,
+    cur_rgb: &mut (u8, u8, u8),
+) {
+    for line in lines {
         // 1. Merged reverse-video background boxes.
         let mut rev_boxes = Vec::new();
         for g in &line.glyphs {
             if g.reverse_video {
-                let (bx, by, bw, bh) = reverse_box_centipt(layout.page_height_wpu, g);
+                let (bx, by, bw, bh) = reverse_box_centipt(page_height_wpu, g);
                 rev_boxes.push((bx, by, bw, bh, (0, 0, 0)));
             }
         }
         for (bx, by, bw, bh, rgb) in merge_horizontal_rects(rev_boxes) {
-            emit_ps_rgb(ps, &mut cur_rgb, rgb);
+            emit_ps_rgb(ps, cur_rgb, rgb);
             let _ = writeln!(
                 ps,
                 "{} {} {} {} TF",
@@ -1369,8 +1403,8 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
             }
             let fg_rgb = glyph_fg_rgb(g);
             if is_box_drawing_char(g.ch) {
-                emit_ps_rgb(ps, &mut cur_rgb, fg_rgb);
-                for (bx, by, bw, bh) in box_drawing_rects_centipt(layout.page_height_wpu, g) {
+                emit_ps_rgb(ps, cur_rgb, fg_rgb);
+                for (bx, by, bw, bh) in box_drawing_rects_centipt(page_height_wpu, g) {
                     let _ = writeln!(
                         ps,
                         "{} {} {} {} TF",
@@ -1383,7 +1417,7 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
                 continue;
             }
             let x_c = wpu_to_centipt(g.x_wpu);
-            let y_c = page_y_centipt(layout.page_height_wpu, g.baseline_y_wpu);
+            let y_c = page_y_centipt(page_height_wpu, g.baseline_y_wpu);
             let size_c = size_50pt_to_centipt(g.style.size_50pt);
             let (ps_font_id, lit) = if let Some(sym_byte) = should_route_to_symbol(g.ch) {
                 ("/Symbol".to_string(), format_byte_literal(sym_byte))
@@ -1397,10 +1431,10 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
                 .is_none_or(|(fnm, sc)| fnm != &ps_font_id || *sc != size_c)
             {
                 let _ = writeln!(ps, "{} {ps_font_id} SF", fmt_centipt(size_c));
-                cur_font = Some((ps_font_id, size_c));
+                *cur_font = Some((ps_font_id, size_c));
             }
             if g.shadow {
-                emit_ps_rgb(ps, &mut cur_rgb, (128, 128, 128));
+                emit_ps_rgb(ps, cur_rgb, (128, 128, 128));
                 let _ = writeln!(
                     ps,
                     "{lit} {} {} T",
@@ -1408,7 +1442,7 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
                     fmt_centipt(y_c - 60)
                 );
             }
-            emit_ps_rgb(ps, &mut cur_rgb, fg_rgb);
+            emit_ps_rgb(ps, cur_rgb, fg_rgb);
             if g.outline {
                 let _ = writeln!(ps, "{lit} {} {} TO", fmt_centipt(x_c), fmt_centipt(y_c));
             } else {
@@ -1420,12 +1454,12 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
         let mut dec_runs = Vec::new();
         for g in &line.glyphs {
             let fg_rgb = glyph_fg_rgb(g);
-            for (rx, ry, rw, rh) in decoration_rules_centipt(layout.page_height_wpu, g) {
+            for (rx, ry, rw, rh) in decoration_rules_centipt(page_height_wpu, g) {
                 dec_runs.push((rx, ry, rw, rh, fg_rgb));
             }
         }
         for (rx, ry, rw, rh, rgb) in merge_horizontal_rects(dec_runs) {
-            emit_ps_rgb(ps, &mut cur_rgb, rgb);
+            emit_ps_rgb(ps, cur_rgb, rgb);
             let _ = writeln!(
                 ps,
                 "{} {} {} {} TF",
@@ -1484,6 +1518,23 @@ fn render_pdf_page_stream(
     let mut cur_tr: u8 = 0;
 
     content.push_str("0 0 0 rg 0 0 0 RG\n");
+    if !layout.watermark_lines.is_empty() {
+        render_pdf_lines(
+            &mut content,
+            layout.watermark_lines.iter(),
+            layout.page_height_wpu,
+            registry,
+            res_map,
+            &mut in_text,
+            &mut cur_font,
+            &mut cur_rgb,
+            &mut cur_tr,
+        );
+        if in_text {
+            content.push_str("ET\n");
+            in_text = false;
+        }
+    }
     for fill in &layout.table_fills {
         let rgb = (fill.rgb[0], fill.rgb[1], fill.rgb[2]);
         emit_pdf_rgb(&mut content, &mut cur_rgb, rgb);
@@ -1500,7 +1551,7 @@ fn render_pdf_page_stream(
             fmt_centipt(h_c)
         );
     }
-    for rule in &layout.table_rules {
+    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()) {
         let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
         emit_pdf_rgb(&mut content, &mut cur_rgb, rgb);
         let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
@@ -1514,23 +1565,52 @@ fn render_pdf_page_stream(
         );
     }
 
-    for line in layout.all_drawable_lines() {
+    render_pdf_lines(
+        &mut content,
+        layout.all_drawable_lines().into_iter(),
+        layout.page_height_wpu,
+        registry,
+        res_map,
+        &mut in_text,
+        &mut cur_font,
+        &mut cur_rgb,
+        &mut cur_tr,
+    );
+    if in_text {
+        content.push_str("ET\n");
+    }
+    content
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pdf_lines<'a>(
+    content: &mut String,
+    lines: impl IntoIterator<Item = &'a crate::layout::LayoutLine>,
+    page_height_wpu: i32,
+    registry: &FontRegistry,
+    res_map: &BTreeMap<String, String>,
+    in_text: &mut bool,
+    cur_font: &mut Option<(String, i64)>,
+    cur_rgb: &mut (u8, u8, u8),
+    cur_tr: &mut u8,
+) {
+    for line in lines {
         // 1. Merged reverse-video background boxes.
         let mut rev_boxes = Vec::new();
         for g in &line.glyphs {
             if g.reverse_video {
-                let (bx, by, bw, bh) = reverse_box_centipt(layout.page_height_wpu, g);
+                let (bx, by, bw, bh) = reverse_box_centipt(page_height_wpu, g);
                 rev_boxes.push((bx, by, bw, bh, (0, 0, 0)));
             }
         }
         let rev_merged = merge_horizontal_rects(rev_boxes);
         if !rev_merged.is_empty() {
-            if in_text {
+            if *in_text {
                 content.push_str("ET\n");
-                in_text = false;
+                *in_text = false;
             }
             for (bx, by, bw, bh, rgb) in rev_merged {
-                emit_pdf_rgb(&mut content, &mut cur_rgb, rgb);
+                emit_pdf_rgb(content, cur_rgb, rgb);
                 let _ = writeln!(
                     content,
                     "{} {} {} {} re f",
@@ -1549,12 +1629,12 @@ fn render_pdf_page_stream(
             }
             let fg_rgb = glyph_fg_rgb(g);
             if is_box_drawing_char(g.ch) {
-                if in_text {
+                if *in_text {
                     content.push_str("ET\n");
-                    in_text = false;
+                    *in_text = false;
                 }
-                emit_pdf_rgb(&mut content, &mut cur_rgb, fg_rgb);
-                for (bx, by, bw, bh) in box_drawing_rects_centipt(layout.page_height_wpu, g) {
+                emit_pdf_rgb(content, cur_rgb, fg_rgb);
+                for (bx, by, bw, bh) in box_drawing_rects_centipt(page_height_wpu, g) {
                     let _ = writeln!(
                         content,
                         "{} {} {} {} re f",
@@ -1566,12 +1646,12 @@ fn render_pdf_page_stream(
                 }
                 continue;
             }
-            if !in_text {
+            if !*in_text {
                 content.push_str("BT\n");
-                in_text = true;
+                *in_text = true;
             }
             let x_c = wpu_to_centipt(g.x_wpu);
-            let y_c = page_y_centipt(layout.page_height_wpu, g.baseline_y_wpu);
+            let y_c = page_y_centipt(page_height_wpu, g.baseline_y_wpu);
             let size_c = size_50pt_to_centipt(g.style.size_50pt);
             let (font_name, lit) = if let Some(sym_byte) = should_route_to_symbol(g.ch) {
                 ("Symbol", format_byte_literal(sym_byte))
@@ -1585,14 +1665,14 @@ fn render_pdf_page_stream(
             {
                 let res_name = &res_map[font_name];
                 let _ = writeln!(content, "/{res_name} {} Tf", fmt_centipt(size_c));
-                cur_font = Some((font_name.to_string(), size_c));
+                *cur_font = Some((font_name.to_string(), size_c));
             }
             if g.shadow {
-                if cur_tr != 0 {
+                if *cur_tr != 0 {
                     content.push_str("0 Tr\n");
-                    cur_tr = 0;
+                    *cur_tr = 0;
                 }
-                emit_pdf_rgb(&mut content, &mut cur_rgb, (128, 128, 128));
+                emit_pdf_rgb(content, cur_rgb, (128, 128, 128));
                 let _ = writeln!(
                     content,
                     "1 0 0 1 {} {} Tm {lit} Tj",
@@ -1601,14 +1681,14 @@ fn render_pdf_page_stream(
                 );
             }
             let want_tr = if g.outline { 1 } else { 0 };
-            if cur_tr != want_tr {
+            if *cur_tr != want_tr {
                 if want_tr == 1 {
                     content.push_str("0.30 w\n");
                 }
                 let _ = writeln!(content, "{want_tr} Tr");
-                cur_tr = want_tr;
+                *cur_tr = want_tr;
             }
-            emit_pdf_rgb(&mut content, &mut cur_rgb, fg_rgb);
+            emit_pdf_rgb(content, cur_rgb, fg_rgb);
             let _ = writeln!(
                 content,
                 "1 0 0 1 {} {} Tm {lit} Tj",
@@ -1621,18 +1701,18 @@ fn render_pdf_page_stream(
         let mut dec_runs = Vec::new();
         for g in &line.glyphs {
             let fg_rgb = glyph_fg_rgb(g);
-            for (rx, ry, rw, rh) in decoration_rules_centipt(layout.page_height_wpu, g) {
+            for (rx, ry, rw, rh) in decoration_rules_centipt(page_height_wpu, g) {
                 dec_runs.push((rx, ry, rw, rh, fg_rgb));
             }
         }
         let dec_merged = merge_horizontal_rects(dec_runs);
         if !dec_merged.is_empty() {
-            if in_text {
+            if *in_text {
                 content.push_str("ET\n");
-                in_text = false;
+                *in_text = false;
             }
             for (rx, ry, rw, rh, rgb) in dec_merged {
-                emit_pdf_rgb(&mut content, &mut cur_rgb, rgb);
+                emit_pdf_rgb(content, cur_rgb, rgb);
                 let _ = writeln!(
                     content,
                     "{} {} {} {} re f",
@@ -1644,10 +1724,6 @@ fn render_pdf_page_stream(
             }
         }
     }
-    if in_text {
-        content.push_str("ET\n");
-    }
-    content
 }
 
 fn build_pdf_page_labels(pages: &[&PageLayout]) -> String {
@@ -1769,6 +1845,57 @@ fn export_pdf_pages(
     }
     let info_id = next_id;
 
+    // Pre-allocate PDF Link annotation objects strictly AFTER info_id so non-hyperlink PDFs stay byte-identical.
+    let has_any_links = pages.iter().any(|p| !p.hyperlinks.is_empty());
+    let mut bookmark_dests: BTreeMap<String, (usize, i64)> = BTreeMap::new();
+    let mut page_annot_ids: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut annot_objects: Vec<(usize, String)> = Vec::new();
+    if has_any_links {
+        for (i, layout) in pages.iter().enumerate() {
+            let page_obj_id = 3 + 2 * i;
+            for (bm_name, &y_wpu) in &layout.bookmark_targets {
+                let y_c = page_y_centipt(layout.page_height_wpu, y_wpu);
+                bookmark_dests
+                    .entry(bm_name.to_ascii_lowercase())
+                    .or_insert((page_obj_id, y_c));
+            }
+        }
+        let mut next_annot_id = info_id + 1;
+        for (i, layout) in pages.iter().enumerate() {
+            for hl in &layout.hyperlinks {
+                let aid = next_annot_id;
+                next_annot_id += 1;
+                page_annot_ids[i].push(aid);
+                let x0 = fmt_centipt(wpu_to_centipt(hl.x0_wpu));
+                let x1 = fmt_centipt(wpu_to_centipt(hl.x1_wpu));
+                let y_bot = fmt_centipt(page_y_centipt(layout.page_height_wpu, hl.y1_wpu));
+                let y_top = fmt_centipt(page_y_centipt(layout.page_height_wpu, hl.y0_wpu));
+                let action_or_dest = if !hl.target.is_empty() {
+                    format!(
+                        "/A << /S /URI /URI {} >>",
+                        format_pdf_literal_str(&hl.target)
+                    )
+                } else {
+                    let key = hl.bookmark.to_ascii_lowercase();
+                    if let Some(&(tgt_obj, y_c)) = bookmark_dests.get(&key) {
+                        format!(
+                            "/Dest [{tgt_obj} 0 R /XYZ null {} null]",
+                            fmt_centipt(y_c)
+                        )
+                    } else {
+                        "/Dest [3 0 R /Fit]".to_string()
+                    }
+                };
+                annot_objects.push((
+                    aid,
+                    format!(
+                        "<< /Type /Annot /Subtype /Link /Rect [{x0} {y_bot} {x1} {y_top}] /Border [0 0 0] {action_or_dest} >>"
+                    ),
+                ));
+            }
+        }
+    }
+
     // Assemble PDF 1.4 binary with exact byte-offset xref table.
     let mut pdf = Vec::<u8>::new();
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
@@ -1813,8 +1940,17 @@ fn export_pdf_pages(
         let content_obj_id = 4 + 2 * i;
         let pw_c = wpu_to_centipt(layout.page_width_wpu);
         let ph_c = wpu_to_centipt(layout.page_height_wpu);
+        let annots_part = if page_annot_ids[i].is_empty() {
+            String::new()
+        } else {
+            let refs: Vec<String> = page_annot_ids[i]
+                .iter()
+                .map(|id| format!("{id} 0 R"))
+                .collect();
+            format!(" /Annots [{}]", refs.join(" "))
+        };
         let page_dict = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font <<{font_res} >> >> /Contents {content_obj_id} 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font <<{font_res} >> >> /Contents {content_obj_id} 0 R{annots_part} >>",
             fmt_centipt(pw_c),
             fmt_centipt(ph_c)
         );
@@ -1933,6 +2069,10 @@ fn export_pdf_pages(
     }
     info.push_str(" >>");
     push_obj(&mut pdf, &mut offsets, info_id, info.as_bytes());
+
+    for (aid, body) in annot_objects {
+        push_obj(&mut pdf, &mut offsets, aid, body.as_bytes());
+    }
 
     let xref_offset = pdf.len();
     let total_objs = offsets.len() + 1;
@@ -2283,5 +2423,89 @@ mod tests {
         assert!(sym_pdf_text.contains(" re f\n"));
         assert_eq!(unicode_to_adobe_symbol('π'), Some(0x70));
         assert_eq!(adobe_symbol_to_unicode(0xE5), Some('∑'));
+    }
+
+    #[test]
+    fn phase9_m2_export_watermarks_footnotes_comments_and_pdf_annots() {
+        // Non-hyperlink PDF stays byte-identical with no /Annots or /Dest.
+        let mut plain = Document::new();
+        plain.insert_str("Plain doc without links");
+        let pl = layout_document_pages(&plain, &FallbackMetrics, &LayoutOptions::default());
+        let pdf_plain_a = export_pdf_document(&pl);
+        let pdf_plain_b = export_pdf_document(&pl);
+        assert_eq!(pdf_plain_a, pdf_plain_b);
+        assert_valid_pdf_xref(&pdf_plain_a);
+        let plain_s = String::from_utf8_lossy(&pdf_plain_a);
+        assert!(!plain_s.contains("/Annots"));
+        assert!(!plain_s.contains("/Subtype /Link"));
+
+        // M2 doc: watermark, footnote rule, non-printing comment, external & internal hyperlinks.
+        let mut doc = Document::new();
+        doc.insert_watermark(
+            crate::codes::WatermarkKind::WatermarkA,
+            crate::codes::HeaderFooterOccurrence::Every,
+            &[
+                Token::Char('W'),
+                Token::Char('M'),
+                Token::Char('K'),
+            ],
+            Some(25),
+        );
+        doc.insert_comment(&[
+            Token::Char('S'),
+            Token::Char('E'),
+            Token::Char('C'),
+            Token::Char('R'),
+            Token::Char('E'),
+            Token::Char('T'),
+        ]);
+        doc.insert_str("Body ");
+        doc.insert_footnote(&[Token::Char('F'), Token::Char('N'), Token::Char('1')]);
+        doc.insert_str(" ");
+        doc.insert_hyperlink(
+            &crate::codes::HyperlinkDef {
+                target: "https://example.org/spec".to_string(),
+                bookmark: String::new(),
+                is_button: false,
+            },
+            "SpecLink",
+        );
+        doc.insert_str(" ");
+        doc.insert_hyperlink(
+            &crate::codes::HyperlinkDef {
+                target: String::new(),
+                bookmark: "TargetBm".to_string(),
+                is_button: true,
+            },
+            "Jump",
+        );
+        doc.insert_token(Token::HardPage);
+        doc.insert_bookmark("TargetBm");
+        doc.insert_str("Page two bookmark target");
+
+        let dl = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl.page_count(), 2);
+        assert!(!dl.pages[0].watermark_lines.is_empty());
+        assert!(!dl.pages[0].footnote_rules.is_empty());
+        assert_eq!(dl.pages[0].comments.len(), 1);
+        assert_eq!(dl.pages[0].hyperlinks.len(), 2);
+        assert!(dl.pages[1].bookmark_targets.contains_key("targetbm"));
+
+        let ps_bytes = export_postscript_document(&dl);
+        let ps = String::from_utf8(ps_bytes).expect("PS ASCII");
+        // Watermark shading color (191/255 = 0.75) emitted strictly before body "B" glyph.
+        let pos_wmk = ps.find("(W)").expect("watermark W in PS");
+        let pos_body = ps.find("(B)").expect("body B in PS");
+        assert!(pos_wmk < pos_body, "watermark must emit before foreground body");
+        assert!(!ps.contains("SECRET"), "non-printing comment leaked into PS");
+
+        let pdf_bytes = export_pdf_document(&dl);
+        assert_valid_pdf_xref(&pdf_bytes);
+        let pdf = String::from_utf8_lossy(&pdf_bytes);
+        assert!(!pdf.contains("SECRET"), "non-printing comment leaked into PDF");
+        assert!(pdf.contains("/Annots ["));
+        assert!(pdf.contains("/Subtype /Link"));
+        assert!(pdf.contains("/URI (https://example.org/spec)"));
+        assert!(pdf.contains("/Dest [5 0 R /XYZ null "));
     }
 }

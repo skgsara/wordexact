@@ -6,13 +6,16 @@
 
 pub mod afm;
 pub mod codes;
+pub mod compare;
 pub mod document;
 pub mod export;
 pub mod gap_buffer;
+pub mod generate;
 pub mod hash;
 pub mod hyphen;
 pub mod layout;
 pub mod macro_engine;
+pub mod outline;
 pub mod prefs;
 pub mod undo;
 pub mod units;
@@ -24,15 +27,28 @@ pub use afm::{
     WP81_AUTO_LEADING_WPU,
 };
 pub use codes::{
-    AdvanceKind, Attribute, CenterPageMode, ColumnDef, ColumnType, ColumnWidthSpec,
-    DelayCodesSpec, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, KeepTogetherKind,
-    PageNumberMethod, PageNumberPosition, RawVariableFunction, StyleMarkerKind, TabAction,
-    TabAlign, TabSetDef, TabStop, TableCellMeta, TableCellSpan, TableColDef, Token, HYPH_CANCEL,
-    HYPH_HARD, HYPH_SOFT, HYPH_SOFT_RETURN, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
+    AdvanceKind, Attribute, CenterPageMode, ColumnDef, ColumnType, ColumnWidthSpec, CrossRefKind,
+    DefToa, DefToc, DelayCodesSpec, FootnoteOptions, HeaderFooterKind, HeaderFooterOccurrence,
+    HyperlinkDef, InlineNumberKind, KeepTogetherKind, NoteKind, PageNumberMethod,
+    PageNumberPosition, RawVariableFunction, StyleMarkerKind, TabAction, TabAlign, TabSetDef,
+    TabStop, TableCellMeta, TableCellSpan, TableColDef, TocPageFormat, Token, WatermarkKind,
+    HYPH_CANCEL, HYPH_HARD, HYPH_SOFT, HYPH_SOFT_RETURN, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
     SUPPRESS_HEADER_A, SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
     SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B, WP_INTL_SHORTHANDS,
 };
+pub use compare::{
+    compare_documents, remove_compare_markings, CompareGranularity, CompareOptions, CompareSummary,
+    RemoveMarkingsMode,
+};
+pub use generate::{
+    collapse_page_ranges, condense_master_document, expand_master_document, generate_document,
+    GenerateReport, MasterDocReport,
+};
 pub use hyphen::hyphenate_word;
+pub use outline::{
+    advance_outline_counts, format_outline_marker, CounterAction, CounterState, CounterValue,
+    OutlinePreset, MAX_COUNTER_LEVELS,
+};
 pub use wp_charsets::{
     unicode_to_wp_extended_char, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode,
     WpCharsetInfo, WP_CHARSET_COUNT,
@@ -48,10 +64,12 @@ pub use export::{
 };
 pub use hash::sha256_hex;
 pub use layout::{
-    layout_document, layout_document_pages, AfmMetricsProvider, DocumentCursor, DocumentLayout,
-    FallbackMetrics, FontLineMetrics, FontMetricsProvider, FontStyle, IncrementalLayoutCache,
-    Justification, LayoutCursor, LayoutLine, LayoutOptions, LayoutRect, LayoutRule, LineBreakKind,
-    PageLayout, PositionedGlyph, SelectionRectWpu, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
+    collect_layout_index, layout_document, layout_document_pages, AfmMetricsProvider,
+    CrossRefTargetValue, DocumentCursor, DocumentLayout, FallbackMetrics, FontLineMetrics,
+    FontMetricsProvider, FontStyle, IncrementalLayoutCache, IndexMarkEntry, Justification,
+    LayoutComment, LayoutCursor, LayoutHyperlink, LayoutIndexData, LayoutLine, LayoutOptions,
+    LayoutRect, LayoutRule, LineBreakKind, PageLayout, PositionedGlyph, SelectionRectWpu,
+    ToaMarkEntry, TocIndexEntry, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
     DEFAULT_HEADER_FOOTER_DISTANCE_WPU, DEFAULT_TAB_INTERVAL_WPU,
 };
 pub use macro_engine::{
@@ -71,13 +89,15 @@ pub use units::{
 pub use wpd::{
     compute_style_hash, decode_document_area, encode_document_area, fixed_function_len,
     parse_header, parse_wpd, system_style_id_for_name, system_style_name, write_header, write_wpd,
-    DocumentSummary, PrefixPacket, StyleDefinition, StyleKind, SummaryDate, WpdError, WpdFile,
-    WpdHeader, WpdPrefix, OLE_COMPOUND_MAGIC, PACKET_BORDER_STYLE, PACKET_DESIRED_FONT,
-    PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS, PACKET_EXTENDED_DOC_SUMMARY,
-    PACKET_FILL_STYLE, PACKET_FORMATTER_UNDO_STATE, PACKET_INITIAL_FONT, PACKET_PAGE_COUNT,
-    PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION, PACKET_STYLE_DATA,
-    PACKET_SUBDOCUMENT, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET, WPD_HEADER_LEN,
-    WPD_INDEX_ENTRY_LEN, WPD_MAGIC,
+    BookmarkPacketData, CounterPacketDef, DocumentSummary, OutlineStylePacket, PrefixPacket,
+    StyleDefinition, StyleKind, SummaryDate, WpdError, WpdFile, WpdHeader, WpdPrefix,
+    OLE_COMPOUND_MAGIC, PACKET_BOOKMARK_DATA, PACKET_BORDER_STYLE, PACKET_COMMENT_REF,
+    PACKET_COUNTERS_DATA, PACKET_DESIRED_FONT, PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS,
+    PACKET_EXTENDED_DOC_SUMMARY, PACKET_FILL_STYLE, PACKET_FORMATTER_UNDO_STATE,
+    PACKET_INITIAL_FONT, PACKET_OUTLINE_STYLE, PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT,
+    PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION, PACKET_STYLE_DATA, PACKET_SUBDOCUMENT,
+    WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET, WPD_HEADER_LEN, WPD_INDEX_ENTRY_LEN,
+    WPD_MAGIC,
 };
 
 #[cfg(test)]
@@ -1948,5 +1968,271 @@ NOT VALID AT ALL \x7f\x7f
             "expected hyphenated break, got {:?}",
             hyplay.pages[0].lines.iter().map(|l| l.text()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn phase9_m2_longdoc_legal_academic_suite() {
+        // 1. Footnotes (options, restart each page, numbering method, overflow) & Endnotes + Endnote Placement
+        let mut fdoc = Document::new();
+        fdoc.set_footnote_options(FootnoteOptions {
+            restart_each_page: true,
+            separator_width_wpu: 2400,
+            space_between_notes_wpu: 120,
+        });
+        fdoc.set_note_method(NoteKind::Footnote, PageNumberMethod::LowerRoman);
+        fdoc.insert_str("Body1");
+        fdoc.insert_footnote(&[Token::Char('F'), Token::Char('N'), Token::Char('1')]);
+        fdoc.insert_endnote(&[Token::Char('E'), Token::Char('N'), Token::Char('1')]);
+        fdoc.insert_token(Token::HardPage);
+        fdoc.insert_str("Body2");
+        fdoc.insert_footnote(&[Token::Char('F'), Token::Char('N'), Token::Char('2')]);
+        fdoc.insert_endnote(&[Token::Char('E'), Token::Char('N'), Token::Char('2')]);
+        fdoc.insert_token(Token::HardReturn);
+        fdoc.insert_endnote_placement(false);
+        fdoc.insert_token(Token::HardReturn);
+        fdoc.insert_str("AfterPlacement");
+        fdoc.insert_endnote(&[Token::Char('T'), Token::Char('r'), Token::Char('a'), Token::Char('i'), Token::Char('l')]);
+
+        let f_rt = Document::from_wpd_bytes(&fdoc.to_wpd_bytes()).expect("ftn roundtrip");
+        let flay = layout_document_pages(&f_rt, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(flay.pages.len(), 2);
+        assert_eq!(flay.pages[0].footnote_rules.len(), 1);
+        assert_eq!(flay.pages[1].footnote_rules.len(), 1);
+        let p0_fn: String = flay.pages[0].footnote_lines.iter().map(|l| l.text()).collect();
+        let p1_fn: String = flay.pages[1].footnote_lines.iter().map(|l| l.text()).collect();
+        assert!(p0_fn.contains("i") && p0_fn.contains("FN1"), "got {p0_fn:?}");
+        assert!(p1_fn.contains("i") && p1_fn.contains("FN2"), "got {p1_fn:?}");
+        let all_en: String = flay.pages.iter().flat_map(|p| p.endnote_lines.iter()).map(|l| l.text()).collect();
+        assert!(all_en.contains("EN1") && all_en.contains("EN2") && all_en.contains("Trail"), "got {all_en:?}");
+
+        // Endnote-only trailing continuation page must not emit a blank body line.
+        let mut tdoc = Document::new();
+        tdoc.insert_token(Token::MarginTop(Wpu(1200)));
+        tdoc.insert_token(Token::MarginBottom(Wpu(1200)));
+        for i in 0..40 {
+            tdoc.insert_str(&format!("Line {i}\n"));
+        }
+        for i in 0..35 {
+            tdoc.insert_endnote(&[Token::Char('E'), Token::Char((b'0' + (i % 10)) as char)]);
+        }
+        let tlay = layout_document_pages(&tdoc, &FallbackMetrics, &LayoutOptions::default());
+        assert!(tlay.pages.len() >= 2, "expected trailing endnote spill");
+        let last_p = tlay.pages.last().unwrap();
+        assert!(
+            last_p.lines.is_empty(),
+            "trailing endnote page should have no blank body line: pages={} last_lines={:?} last_en={}",
+            tlay.pages.len(),
+            last_p.lines.iter().map(|l| l.text()).collect::<Vec<_>>(),
+            last_p.endnote_lines.len()
+        );
+        assert!(!last_p.endnote_lines.is_empty());
+
+        // 2. Watermarks A/B (centered underlay, 25% default shading, suppression)
+        let mut wdoc = Document::new();
+        wdoc.insert_watermark(
+            WatermarkKind::WatermarkA,
+            HeaderFooterOccurrence::Every,
+            &[Token::Char('D'), Token::Char('R'), Token::Char('A'), Token::Char('F'), Token::Char('T')],
+            Some(25),
+        );
+        wdoc.insert_str("P1");
+        wdoc.insert_token(Token::HardPage);
+        wdoc.insert_token(Token::RawVariable(RawVariableFunction::suppress(SUPPRESS_WATERMARK_A)));
+        wdoc.insert_str("P2");
+        let w_rt = Document::from_wpd_bytes(&wdoc.to_wpd_bytes()).expect("wmk roundtrip");
+        let wlay = layout_document_pages(&w_rt, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(wlay.pages[0].watermark_lines.len(), 1);
+        assert_eq!(wlay.pages[0].watermark_lines[0].glyphs[0].color_rgb, [191, 191, 191]);
+        assert!(wlay.pages[1].watermark_lines.is_empty(), "suppressed watermark A on page 2");
+
+        // 3. Comments (0xD4 0x1D -> 0x1B -> 0x08), edit, convert to text
+        let mut cdoc = Document::new();
+        cdoc.insert_str("Lead ");
+        let c_pid = cdoc.insert_comment(&[Token::Char('N'), Token::Char('o'), Token::Char('t'), Token::Char('e')]);
+        cdoc.insert_str("End");
+        assert_eq!(cdoc.comment_text(c_pid).as_deref(), Some("Note"));
+        assert!(cdoc.edit_comment(c_pid, &[Token::Char('E'), Token::Char('d'), Token::Char('i'), Token::Char('t')]));
+        let c_rt = Document::from_wpd_bytes(&cdoc.to_wpd_bytes()).expect("comment roundtrip");
+        let clay = layout_document_pages(&c_rt, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(clay.pages[0].comments.len(), 1);
+        assert_eq!(clay.pages[0].comments[0].preview, "Edit");
+        let mut c_conv = c_rt.clone();
+        let c_idx = c_conv.comments()[0].0;
+        assert!(c_conv.convert_comment_to_text(c_idx));
+        assert!(c_conv.comments().is_empty());
+        assert!(c_conv.plain_text().contains("Edit"));
+
+        // 4. Bookmarks, Selected Bookmark & QuickMark
+        let mut bdoc = Document::new();
+        bdoc.insert_str("Alpha Beta Gamma");
+        let min = bdoc.min_cursor();
+        bdoc.set_cursor(min);
+        bdoc.insert_bookmark("pt_mark");
+        let s_start = bdoc.cursor();
+        bdoc.insert_selected_bookmark("sel_mark", s_start, s_start + 5);
+        bdoc.set_cursor(bdoc.tokens().len());
+        bdoc.set_quickmark();
+        let b_rt = Document::from_wpd_bytes(&bdoc.to_wpd_bytes()).expect("bmk roundtrip");
+        assert!(b_rt.find_bookmark("pt_mark").is_some());
+        assert!(b_rt.find_bookmark("sel_mark").is_some());
+        assert!(b_rt.find_quickmark().is_some());
+        let blay = layout_document_pages(&b_rt, &FallbackMetrics, &LayoutOptions::default());
+        assert!(blay.pages[0].bookmark_targets.contains_key("pt_mark"));
+        assert!(blay.pages[0].bookmark_targets.contains_key("sel_mark"));
+
+        // 5. Hyperlinks (external & internal, wrapped across lines -> per-line boxes)
+        let mut hdoc = Document::new();
+        hdoc.insert_token(Token::MarginLeft(Wpu(1200)));
+        hdoc.insert_token(Token::MarginRight(Wpu(7200)));
+        hdoc.insert_hyperlink(
+            &HyperlinkDef {
+                target: "https://example.org".to_string(),
+                bookmark: String::new(),
+                is_button: true,
+            },
+            "VeryLongClickableHyperlinkLabel TextHere",
+        );
+        let h_rt = Document::from_wpd_bytes(&hdoc.to_wpd_bytes()).expect("hl roundtrip");
+        let hlay = layout_document_pages(&h_rt, &FallbackMetrics, &LayoutOptions::default());
+        assert!(hlay.pages[0].hyperlinks.len() >= 1);
+        assert!(hlay.pages[0].hyperlinks.iter().all(|h| h.target == "https://example.org" && h.is_button));
+
+        // 6. Outlines, promote/demote, Bullets & multi-level Counters
+        let mut odoc = Document::new();
+        odoc.insert_outline_define(OutlinePreset::Legal, None);
+        odoc.insert_outline_item(1, false, "1.");
+        odoc.insert_str("Top\n");
+        odoc.insert_outline_item(1, false, "2.");
+        assert!(odoc.demote_outline_at_cursor());
+        odoc.insert_str("Sub");
+        assert!(odoc.promote_outline_at_cursor());
+        odoc.insert_str("\n");
+        odoc.insert_bullet_item(1);
+        odoc.insert_str("Bul\n");
+        odoc.define_counter(&CounterPacketDef {
+            name: "Fig".to_string(),
+            levels: 2,
+            methods: [PageNumberMethod::Arabic; 5],
+            initial_values: [1, 1, 1, 1, 1],
+        });
+        odoc.insert_counter_op("Fig", 1, CounterAction::IncreaseAndDisplay);
+        odoc.insert_str(".");
+        odoc.insert_counter_op("Fig", 2, CounterAction::Display);
+        let o_rt = Document::from_wpd_bytes(&odoc.to_wpd_bytes()).expect("outline roundtrip");
+        let olay = layout_document_pages(&o_rt, &FallbackMetrics, &LayoutOptions::default());
+        let otext: Vec<String> = olay.pages[0].lines.iter().map(|l| l.text()).collect();
+        assert!(otext.iter().any(|t| t.contains("1.") && t.contains("Top")), "got {otext:?}");
+        assert!(otext.iter().any(|t| t.contains("2.") && t.contains("Sub")), "got {otext:?}");
+        assert!(otext.iter().any(|t| t.contains("•")), "got {otext:?}");
+        assert!(otext.iter().any(|t| t.contains("2.0")), "got {otext:?}");
+
+        // 7. Generated Lists (TOC, Index w/ range collapsing 2-4, TOA w/ passim, Cross-Ref) + idempotency
+        assert_eq!(
+            collapse_page_ranges(&[2u32, 3, 4, 7].into_iter().collect()),
+            "2-4, 7"
+        );
+        let mut gdoc = Document::new();
+        gdoc.insert_str("TOC:\n");
+        gdoc.insert_def_toc(&DefToc::default());
+        gdoc.insert_str("\nIDX:\n");
+        gdoc.insert_def_index(TocPageFormat::FollowsEntry);
+        gdoc.insert_str("\nTOA:\n");
+        gdoc.insert_def_toa(&DefToa {
+            section: 1,
+            format: TocPageFormat::FollowsEntry,
+            use_passim: true,
+            underlining_allowed: true,
+            blank_line_between: false,
+        });
+        gdoc.insert_str("\nREF: ");
+        gdoc.insert_cross_ref(&CrossRefKind::Page, "sec_one");
+        gdoc.insert_token(Token::HardPage); // page 2
+        let h_start = gdoc.cursor();
+        gdoc.insert_str("Heading One");
+        let h_end = gdoc.cursor();
+        gdoc.mark_toc_range(1, h_start, h_end);
+        gdoc.insert_cross_ref_target("sec_one");
+        gdoc.insert_index_mark("Topic", "");
+        gdoc.insert_toa_full(1, "Smith", &[Token::Char('S'), Token::Char('m'), Token::Char('i'), Token::Char('t'), Token::Char('h'), Token::Char(' '), Token::Char('v'), Token::Char('.'), Token::Char(' '), Token::Char('D'), Token::Char('o'), Token::Char('e')]);
+        for p in 3..=7u32 {
+            gdoc.insert_token(Token::HardPage);
+            if p <= 4 {
+                gdoc.insert_index_mark("Topic", "");
+            }
+            gdoc.insert_toa_short("Smith");
+            gdoc.insert_str(&format!("Page {p}"));
+        }
+        let rep1 = generate_document(&mut gdoc, &FallbackMetrics, &LayoutOptions::default());
+        assert!(rep1.toc_entries >= 1 && rep1.index_entries >= 1 && rep1.toa_entries >= 1 && rep1.xrefs_resolved >= 1);
+        let snap1 = gdoc.plain_text();
+        assert!(snap1.contains("Heading One"), "missing TOC entry in {snap1}");
+        assert!(snap1.contains("2-4"), "missing collapsed index range in {snap1}");
+        assert!(snap1.contains("passim"), "missing passim in {snap1}");
+        assert!(snap1.contains("REF: 2"), "missing xref page 2 in {snap1}");
+        let _rep2 = generate_document(&mut gdoc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(gdoc.plain_text(), snap1, "generate_document must be idempotent");
+
+        // 8. Master / Subdocuments (expand w/ PID remapping, condense, cycle guard)
+        let tmp_dir = std::env::temp_dir().join(format!("we_m2_subdoc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let child_path = tmp_dir.join("child.wpd");
+        let cyc_path = tmp_dir.join("cycle.wpd");
+        let mut child = Document::new();
+        child.insert_str("ChildBody");
+        child.insert_comment(&[Token::Char('C'), Token::Char('1')]);
+        std::fs::write(&child_path, child.to_wpd_bytes()).unwrap();
+        let mut cyc = Document::new();
+        cyc.insert_subdoc_link(&cyc_path.to_string_lossy());
+        std::fs::write(&cyc_path, cyc.to_wpd_bytes()).unwrap();
+
+        let mut master = Document::new();
+        master.insert_comment(&[Token::Char('M'), Token::Char('1')]);
+        master.insert_subdoc_link(&child_path.to_string_lossy());
+        let exp_rep = expand_master_document(&mut master, &tmp_dir).expect("expand master");
+        assert_eq!(exp_rep.subdocs_processed, 1);
+        assert!(master.plain_text().contains("ChildBody"));
+        assert_eq!(master.comments().len(), 2, "PID remap must preserve both comments");
+        let cond_rep = condense_master_document(&mut master, &tmp_dir, false).expect("condense master");
+        assert_eq!(cond_rep.subdocs_processed, 1);
+        assert!(!master.plain_text().contains("ChildBody"));
+
+        let mut cyc_master = Document::new();
+        cyc_master.insert_subdoc_link(&cyc_path.to_string_lossy());
+        let _ = expand_master_document(&mut cyc_master, &tmp_dir).expect("cycle guard must terminate");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 9. Document Compare (Word/Sentence/Paragraph, moved-text banners, Accept/Reject)
+        let mut orig = Document::new();
+        orig.insert_str("First sentence stays. Alpha beta gamma delta epsilon. Old tail.\n");
+        let mut rev = Document::new();
+        rev.insert_str("First sentence stays. New tail. Alpha beta gamma delta epsilon.\n");
+        let (cmp_doc, summary) = compare_documents(
+            &orig,
+            &rev,
+            CompareOptions {
+                granularity: CompareGranularity::Word,
+                mark_moved_text: true,
+            },
+        );
+        assert!(summary.insertions > 0 && summary.deletions > 0);
+        let mut accepted = cmp_doc.clone();
+        remove_compare_markings(&mut accepted, RemoveMarkingsMode::RemoveRedlineAndStrikeout);
+        assert!(!accepted.reveal_codes_string().contains("[Redln"));
+        assert!(!accepted.reveal_codes_string().contains("[Stkout"));
+        let mut rejected = cmp_doc.clone();
+        remove_compare_markings(&mut rejected, RemoveMarkingsMode::RejectChanges);
+        assert!(rejected.plain_text().contains("Old"));
+        for gran in [CompareGranularity::Sentence, CompareGranularity::Paragraph] {
+            let (d, _) = compare_documents(
+                &orig,
+                &rev,
+                CompareOptions {
+                    granularity: gran,
+                    mark_moved_text: false,
+                },
+            );
+            assert!(!d.tokens().is_empty());
+        }
     }
 }

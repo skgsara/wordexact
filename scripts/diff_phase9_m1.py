@@ -214,6 +214,7 @@ def verify_offline(
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     diff_json = json.loads(diff_proc.stdout)
 
@@ -276,6 +277,7 @@ def verify_offline(
             ["pdftotext", str(pdf_path), "-"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
         )
         extracted = pt.stdout
@@ -409,7 +411,7 @@ def run_gui_xvfb(wp_gui: Path, fixture: Path, out_dir: Path, font_dirs: list[Pat
             "--smoke-dump-canvas", str(out_png),
             str(fixture),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
         ok_run = proc.returncode == 0
         payload = json.loads(proc.stdout.strip().splitlines()[-1]) if ok_run and proc.stdout.strip() else {}
         results[label] = {

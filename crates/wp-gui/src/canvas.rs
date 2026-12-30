@@ -121,6 +121,27 @@ pub enum UiAction {
     ShowCenterPageDialog,
     ShowAdvanceDialog,
     ShowDelayCodesDialog,
+    ShowFootnoteDialog,
+    ShowEndnoteDialog,
+    InsertEndnotePlacement,
+    ShowWatermarkDialog,
+    ShowCommentDialog,
+    EditCommentAt(usize),
+    ShowBookmarkDialog,
+    SetQuickMark,
+    FindQuickMark,
+    ShowHyperlinkDialog,
+    FollowHyperlink(wp_core::LayoutHyperlink),
+    ShowOutlineBulletsDialog,
+    PromoteOutline,
+    DemoteOutline,
+    ShowCounterDialog,
+    ShowMarkTextDialog,
+    RunGenerate,
+    ShowMasterDocDialog,
+    ShowCompareDialog,
+    RemoveCompareMarkings(wp_core::RemoveMarkingsMode),
+    ToggleShowComments,
     ShowMacroPlayDialog,
     ShowMacroRecordDialog,
     ToggleMacroPause,
@@ -330,11 +351,17 @@ impl DocumentCanvas {
                         true
                     }
                     Event::Enter | Event::Move => {
+                        let ctrl = app::event_state().contains(Shortcut::Ctrl);
                         let cursor = ev_state.try_borrow().ok().map(|st| {
                             match st.hit_test(local_x, local_y) {
                                 CanvasHit::SplitDivider => Cursor::NS,
                                 CanvasHit::Document { .. } => {
                                     let rv = st.rendered();
+                                    if rv.comment_at_px(local_x, local_y).is_some()
+                                        || (ctrl && rv.hyperlink_at_px(local_x, local_y).is_some())
+                                    {
+                                        return Cursor::Hand;
+                                    }
                                     let on_paper = rv.page_rects.iter().any(|r| {
                                         local_x >= r.x
                                             && local_x < r.x + r.w
@@ -431,6 +458,27 @@ impl DocumentCanvas {
                         if app::event_button() == 1 {
                             let clicks = app::event_clicks_num();
                             let shift = app::event_state().contains(Shortcut::Shift);
+                            let ctrl = app::event_state().contains(Shortcut::Ctrl);
+                            if ctrl {
+                                let hl = ev_state
+                                    .try_borrow()
+                                    .ok()
+                                    .and_then(|st| st.rendered().hyperlink_at_px(local_x, local_y));
+                                if let Some(target) = hl {
+                                    dispatch(UiAction::FollowHyperlink(target));
+                                    return true;
+                                }
+                            }
+                            if !shift && clicks == 0 {
+                                let cm = ev_state
+                                    .try_borrow()
+                                    .ok()
+                                    .and_then(|st| st.rendered().comment_at_px(local_x, local_y));
+                                if let Some(comment) = cm {
+                                    dispatch(UiAction::EditCommentAt(comment.token_index));
+                                    return true;
+                                }
+                            }
                             let mut start_sel_drag = None;
                             let mut start_div_drag = false;
                             if let Ok(mut st) = ev_state.try_borrow_mut() {

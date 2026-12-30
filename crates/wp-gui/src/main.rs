@@ -731,6 +731,12 @@ impl ChromeHandles {
         set_menu_checked(&mut self.menu, "View/Application Bar", vis_ab);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
         set_menu_checked(&mut self.menu, "View/Margin Guides", show_guides);
+        let show_comments = shared_state
+            .try_borrow()
+            .ok()
+            .map(|s| s.config().show_comments)
+            .unwrap_or(true);
+        set_menu_checked(&mut self.menu, "View/Show Comments", show_comments);
         set_menu_checked(
             &mut self.menu,
             "View/Page View",
@@ -1434,6 +1440,318 @@ fn main() {
                         need_redraw = true;
                     }
                 }
+                UiAction::ShowFootnoteDialog => {
+                    if let Some(res) = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Footnote) {
+                        let mut st = st_rc.borrow_mut();
+                        if let Some(opts) = res.footnote_options {
+                            st.set_footnote_options(opts);
+                        }
+                        if let Some(method) = res.method {
+                            st.set_note_method(wp_core::NoteKind::Footnote, method);
+                        }
+                        if let Some(val) = res.set_number {
+                            st.set_note_number(wp_core::NoteKind::Footnote, val);
+                        }
+                        if let Some(body) = res.body_text {
+                            st.insert_footnote(&body);
+                        }
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowEndnoteDialog => {
+                    if let Some(res) = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Endnote) {
+                        let mut st = st_rc.borrow_mut();
+                        if let Some(method) = res.method {
+                            st.set_note_method(wp_core::NoteKind::Endnote, method);
+                        }
+                        if let Some(val) = res.set_number {
+                            st.set_note_number(wp_core::NoteKind::Endnote, val);
+                        }
+                        if let Some(body) = res.body_text {
+                            st.insert_endnote(&body);
+                        }
+                        need_redraw = true;
+                    }
+                }
+                UiAction::InsertEndnotePlacement => {
+                    st_rc.borrow_mut().insert_endnote_placement(false);
+                    need_redraw = true;
+                }
+                UiAction::ShowWatermarkDialog => {
+                    if let Some(res) = dialogs::show_watermark_dialog() {
+                        let mut st = st_rc.borrow_mut();
+                        if res.occurrence == wp_core::HeaderFooterOccurrence::Discontinue {
+                            st.discontinue_watermark(res.kind);
+                        } else {
+                            st.insert_watermark(
+                                res.kind,
+                                res.occurrence,
+                                &res.text,
+                                Some(res.shading_pct),
+                            );
+                        }
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowCommentDialog => {
+                    if let Some(dialogs::CommentDialogResult::Save(txt)) =
+                        dialogs::show_comment_dialog(None)
+                    {
+                        st_rc.borrow_mut().insert_comment(&txt);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::EditCommentAt(tok_idx) => {
+                    let info = {
+                        let st = st_rc.borrow();
+                        st.document()
+                            .comments()
+                            .into_iter()
+                            .find(|(idx, _, _)| *idx == tok_idx)
+                    };
+                    if let Some((idx, pid, text)) = info {
+                        match dialogs::show_comment_dialog(Some(&text)) {
+                            Some(dialogs::CommentDialogResult::Save(new_txt)) => {
+                                st_rc.borrow_mut().edit_comment(pid, &new_txt);
+                                need_redraw = true;
+                            }
+                            Some(dialogs::CommentDialogResult::ConvertToText) => {
+                                st_rc.borrow_mut().convert_comment_to_text(idx);
+                                need_redraw = true;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                UiAction::ShowBookmarkDialog => {
+                    let existing: Vec<String> = st_rc
+                        .borrow()
+                        .document()
+                        .bookmarks()
+                        .into_iter()
+                        .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
+                        .map(|(_, _, bm)| bm.name)
+                        .collect();
+                    match dialogs::show_bookmark_dialog(&existing) {
+                        Some(dialogs::BookmarkDialogResult::Create(name)) => {
+                            st_rc.borrow_mut().insert_bookmark(&name);
+                            need_redraw = true;
+                        }
+                        Some(dialogs::BookmarkDialogResult::GoTo(name)) => {
+                            st_rc.borrow_mut().goto_bookmark(&name);
+                            need_redraw = true;
+                        }
+                        Some(dialogs::BookmarkDialogResult::Delete(name)) => {
+                            st_rc.borrow_mut().delete_bookmark(&name);
+                            need_redraw = true;
+                        }
+                        None => {}
+                    }
+                }
+                UiAction::SetQuickMark => {
+                    st_rc.borrow_mut().set_quickmark();
+                    need_redraw = true;
+                }
+                UiAction::FindQuickMark => {
+                    if st_rc.borrow_mut().find_quickmark() {
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowHyperlinkDialog => {
+                    let existing: Vec<String> = st_rc
+                        .borrow()
+                        .document()
+                        .bookmarks()
+                        .into_iter()
+                        .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
+                        .map(|(_, _, bm)| bm.name)
+                        .collect();
+                    match dialogs::show_hyperlink_dialog(&existing) {
+                        Some(dialogs::HyperlinkDialogResult::Apply { def, label }) => {
+                            st_rc.borrow_mut().insert_or_apply_hyperlink(&def, &label);
+                            need_redraw = true;
+                        }
+                        Some(dialogs::HyperlinkDialogResult::Remove) => {
+                            st_rc.borrow_mut().remove_hyperlink_at_cursor();
+                            need_redraw = true;
+                        }
+                        None => {}
+                    }
+                }
+                UiAction::FollowHyperlink(hl) => {
+                    if hl.target.is_empty() && !hl.bookmark.is_empty() {
+                        st_rc.borrow_mut().goto_bookmark(&hl.bookmark);
+                        need_redraw = true;
+                    } else if hl.target.to_ascii_lowercase().ends_with(".wpd") {
+                        let resolved = {
+                            let direct = std::path::PathBuf::from(&hl.target);
+                            if direct.is_file() {
+                                Some(direct)
+                            } else {
+                                st_rc
+                                    .borrow()
+                                    .file_path()
+                                    .and_then(|p| p.parent())
+                                    .map(|d| d.join(&hl.target))
+                                    .filter(|p| p.is_file())
+                            }
+                        };
+                        if let Some(p) = resolved {
+                            let res = st_rc.borrow_mut().open_wpd_in_new_tab(&p);
+                            match res {
+                                Ok(_) => {
+                                    if !hl.bookmark.is_empty() {
+                                        st_rc.borrow_mut().goto_bookmark(&hl.bookmark);
+                                    }
+                                    need_full_redraw = true;
+                                }
+                                Err(err) => dialogs::show_error_dialog(&err),
+                            }
+                        } else {
+                            st_rc
+                                .borrow_mut()
+                                .set_status_message(format!("Hyperlink: {}", hl.target));
+                        }
+                    } else {
+                        let msg = if hl.bookmark.is_empty() {
+                            format!("Hyperlink: {}", hl.target)
+                        } else {
+                            format!("Hyperlink: {}#{}", hl.target, hl.bookmark)
+                        };
+                        st_rc.borrow_mut().set_status_message(msg);
+                    }
+                }
+                UiAction::ShowOutlineBulletsDialog => {
+                    match dialogs::show_outline_bullets_dialog() {
+                        Some(dialogs::OutlineBulletsDialogResult::Define(preset)) => {
+                            st_rc.borrow_mut().insert_outline_define(preset, None);
+                            need_redraw = true;
+                        }
+                        Some(dialogs::OutlineBulletsDialogResult::InsertItem {
+                            level,
+                            is_bullet,
+                        }) => {
+                            let marker = if is_bullet {
+                                wp_core::OutlinePreset::bullet_for_level(level).to_string()
+                            } else {
+                                "1.".to_string()
+                            };
+                            st_rc
+                                .borrow_mut()
+                                .insert_outline_item(level, is_bullet, &marker);
+                            need_redraw = true;
+                        }
+                        None => {}
+                    }
+                }
+                UiAction::PromoteOutline => {
+                    if st_rc.borrow_mut().promote_outline() {
+                        need_redraw = true;
+                    }
+                }
+                UiAction::DemoteOutline => {
+                    if st_rc.borrow_mut().demote_outline() {
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowCounterDialog => match dialogs::show_counter_dialog() {
+                    Some(dialogs::CounterDialogResult::Define(def)) => {
+                        st_rc.borrow_mut().define_counter(&def);
+                        need_redraw = true;
+                    }
+                    Some(dialogs::CounterDialogResult::Op {
+                        name,
+                        level,
+                        action,
+                    }) => {
+                        st_rc.borrow_mut().insert_counter_op(&name, level, action);
+                        need_redraw = true;
+                    }
+                    None => {}
+                },
+                UiAction::ShowMarkTextDialog => {
+                    if let Some(res) = dialogs::show_mark_text_dialog() {
+                        let mut st = st_rc.borrow_mut();
+                        match res {
+                            dialogs::MarkTextDialogResult::MarkToc { level } => {
+                                st.mark_toc_selection(level);
+                            }
+                            dialogs::MarkTextDialogResult::MarkIndex {
+                                heading,
+                                subheading,
+                            } => st.insert_index_mark(&heading, &subheading),
+                            dialogs::MarkTextDialogResult::MarkToaFull {
+                                section,
+                                short_form,
+                                full_text,
+                            } => st.insert_toa_full(section, &short_form, &full_text),
+                            dialogs::MarkTextDialogResult::MarkToaShort { short_form } => {
+                                st.insert_toa_short(&short_form);
+                            }
+                            dialogs::MarkTextDialogResult::CrossRefTarget(name) => {
+                                st.insert_cross_ref_target(&name);
+                            }
+                            dialogs::MarkTextDialogResult::CrossRef { kind, target } => {
+                                st.insert_cross_ref(&kind, &target);
+                            }
+                            dialogs::MarkTextDialogResult::DefToc(def) => st.insert_def_toc(&def),
+                            dialogs::MarkTextDialogResult::DefIndex(fmt) => {
+                                st.insert_def_index(fmt);
+                            }
+                            dialogs::MarkTextDialogResult::DefToa(def) => st.insert_def_toa(&def),
+                        }
+                        need_redraw = true;
+                    }
+                }
+                UiAction::RunGenerate => {
+                    st_rc.borrow_mut().generate_all();
+                    need_full_redraw = true;
+                }
+                UiAction::ShowMasterDocDialog => {
+                    if let Some(res) = dialogs::show_master_doc_dialog() {
+                        match res {
+                            dialogs::MasterDocDialogResult::InsertLink(path) => {
+                                st_rc.borrow_mut().insert_subdoc_link(&path);
+                                need_redraw = true;
+                            }
+                            dialogs::MasterDocDialogResult::Expand => {
+                                if let Err(err) = st_rc.borrow_mut().expand_master() {
+                                    dialogs::show_error_dialog(&err);
+                                } else {
+                                    need_full_redraw = true;
+                                }
+                            }
+                            dialogs::MasterDocDialogResult::Condense { save_subdocs } => {
+                                if let Err(err) =
+                                    st_rc.borrow_mut().condense_master(save_subdocs)
+                                {
+                                    dialogs::show_error_dialog(&err);
+                                } else {
+                                    need_full_redraw = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                UiAction::ShowCompareDialog => {
+                    if let Some(res) = dialogs::show_document_compare_dialog() {
+                        match st_rc
+                            .borrow_mut()
+                            .compare_with_file(&res.original_path, res.options)
+                        {
+                            Ok(_) => need_full_redraw = true,
+                            Err(err) => dialogs::show_error_dialog(&err),
+                        }
+                    }
+                }
+                UiAction::RemoveCompareMarkings(mode) => {
+                    st_rc.borrow_mut().remove_compare_markings(mode);
+                    need_full_redraw = true;
+                }
+                UiAction::ToggleShowComments => {
+                    st_rc.borrow_mut().toggle_show_comments();
+                    need_redraw = true;
+                }
                 UiAction::SetZoomPercent(pct) => {
                     st_rc.borrow_mut().set_zoom_percent(pct);
                     need_full_redraw = true;
@@ -1635,18 +1953,34 @@ fn main() {
                     }
                 }
                 UiAction::ShowGoToDialog => {
-                    let (cur_pg, total_pg) = {
+                    let (cur_pg, total_pg, bookmarks) = {
                         let st = st_rc.borrow();
                         let dl = &st.rendered().document_layout;
+                        let bms: Vec<String> = st
+                            .document()
+                            .bookmarks()
+                            .into_iter()
+                            .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
+                            .map(|(_, _, bm)| bm.name)
+                            .collect();
                         (
                             dl.cursor.map(|c| c.displayed_page_number).unwrap_or(1),
                             dl.page_count(),
+                            bms,
                         )
                     };
-                    if let Some(pg) = dialogs::show_go_to_dialog(cur_pg as usize, total_pg) {
-                        if st_rc.borrow_mut().go_to_page(pg) {
-                            need_redraw = true;
+                    match dialogs::show_go_to_dialog(cur_pg as usize, total_pg, &bookmarks) {
+                        Some(dialogs::GoToDialogResult::Page(pg)) => {
+                            if st_rc.borrow_mut().go_to_page(pg) {
+                                need_redraw = true;
+                            }
                         }
+                        Some(dialogs::GoToDialogResult::Bookmark(name)) => {
+                            if st_rc.borrow_mut().goto_bookmark(&name) {
+                                need_redraw = true;
+                            }
+                        }
+                        None => {}
                     }
                 }
                 UiAction::ConvertCase(mode) => {
@@ -2259,6 +2593,34 @@ fn main() {
     );
     add_item(
         &mut menu,
+        "&File/&Document/Add Compare &Markings...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowCompareDialog,
+    );
+    add_item(
+        &mut menu,
+        "&File/&Document/&Remove Compare Markings (Accept All)",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::RemoveCompareMarkings(wp_core::RemoveMarkingsMode::RemoveRedlineAndStrikeout),
+    );
+    add_item(
+        &mut menu,
+        "&File/&Document/Remove &Strikeout Only",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::RemoveCompareMarkings(wp_core::RemoveMarkingsMode::RemoveStrikeoutOnly),
+    );
+    add_item(
+        &mut menu,
+        "&File/&Document/Re&ject Compare Changes",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::RemoveCompareMarkings(wp_core::RemoveMarkingsMode::RejectChanges),
+    );
+    add_item(
+        &mut menu,
         "&File/Pre&ferences...",
         Shortcut::None,
         MenuFlag::MenuDivider,
@@ -2366,8 +2728,15 @@ fn main() {
         &mut menu,
         "&View/&Margin Guides",
         Shortcut::None,
-        MenuFlag::Toggle | MenuFlag::MenuDivider,
+        MenuFlag::Toggle,
         UiAction::ToggleMarginGuides,
+    );
+    add_item(
+        &mut menu,
+        "&View/Show &Comments",
+        Shortcut::None,
+        MenuFlag::Toggle | MenuFlag::MenuDivider,
+        UiAction::ToggleShowComments,
     );
     add_item(
         &mut menu,
@@ -2445,8 +2814,85 @@ fn main() {
         &mut menu,
         "&Insert/&Table...",
         Shortcut::from_key(Key::F12),
-        MenuFlag::Normal,
+        MenuFlag::MenuDivider,
         UiAction::ShowCreateTableDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/Foot&note...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowFootnoteDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Endnote...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowEndnoteDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/Endnote &Placement",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::InsertEndnotePlacement,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Watermark...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowWatermarkDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Comment...",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::ShowCommentDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Bookmark...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowBookmarkDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/Set &QuickMark",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::SetQuickMark,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/Find Q&uickMark",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::FindQuickMark,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/Hyper&link...",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::ShowHyperlinkDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Outline \\/ Bullets...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowOutlineBulletsDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/Cou&nter...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowCounterDialog,
     );
 
     add_item(
@@ -2747,6 +3193,41 @@ fn main() {
         Shortcut::None,
         MenuFlag::MenuDivider,
         UiAction::ShowMacroEditorDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/Outline &Promote",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::PromoteOutline,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/Outline &Demote",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::DemoteOutline,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/&Reference \\/ Mark Text...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowMarkTextDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/&Generate",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::RunGenerate,
+    );
+    add_item(
+        &mut menu,
+        "&Tools/Master &Document...",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::ShowMasterDocDialog,
     );
     add_item(
         &mut menu,

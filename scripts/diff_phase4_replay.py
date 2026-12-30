@@ -628,6 +628,7 @@ def run_scenario(
         diff_raw = subprocess.check_output(
             [str(wp_cli), "diff-wpd", "--a", str(wp81_wpd), "--b", str(we_wpd)],
             text=True,
+            encoding="utf-8",
         )
         diff_json = json.loads(diff_raw)
         (out_dir / "wpd_diff.json").write_text(json.dumps(diff_json, indent=2) + "\n")

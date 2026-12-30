@@ -19,13 +19,15 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wp_core::{
     parse_macro, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode, AdvanceKind,
-    Attribute, CenterPageMode, ColorScheme, ColumnType, DefaultViewPref, DefaultZoomPref,
-    DocumentSummary, FindOptions, HeaderFooterKind, HeaderFooterOccurrence, Justification,
-    KeyboardProfile, MeasureUnit, PageNumberMethod, PageNumberPosition, Preferences,
-    RawVariableFunction, RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabAlign,
-    TabSetDef, TabStop, Token, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B, SUPPRESS_HEADER_A,
-    SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER, SUPPRESS_WATERMARK_A,
-    SUPPRESS_WATERMARK_B, WP_CHARSET_COUNT,
+    Attribute, CenterPageMode, ColorScheme, ColumnType, CompareGranularity, CompareOptions,
+    CounterAction, CounterPacketDef, CrossRefKind, DefToa, DefToc, DefaultViewPref,
+    DefaultZoomPref, DocumentSummary, FindOptions, FootnoteOptions, HeaderFooterKind,
+    HeaderFooterOccurrence, HyperlinkDef, Justification, KeyboardProfile, MeasureUnit, NoteKind,
+    OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences, RawVariableFunction,
+    RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabAlign, TabSetDef, TabStop,
+    TocPageFormat, Token, WatermarkKind, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
+    SUPPRESS_HEADER_A, SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
+    SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B, WP_CHARSET_COUNT,
 };
 
 /// Result returned from the Header/Footer modal dialog.
@@ -1260,27 +1262,55 @@ pub fn show_find_replace_dialog(
     out
 }
 
-pub fn show_go_to_dialog(current_page: usize, total_pages: usize) -> Option<usize> {
-    let result: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(270, 120).with_label("Go To");
+/// Result returned from the Go To modal dialog (Page number or Bookmark jump).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoToDialogResult {
+    Page(usize),
+    Bookmark(String),
+}
+
+pub fn show_go_to_dialog(
+    current_page: usize,
+    total_pages: usize,
+    bookmarks: &[String],
+) -> Option<GoToDialogResult> {
+    let result: Rc<RefCell<Option<GoToDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(300, 168).with_label("Go To");
     win.make_modal(true);
 
-    let mut lbl = Frame::new(14, 12, 240, 20, "");
+    let mut lbl = Frame::new(14, 12, 270, 20, "");
     lbl.set_label(&format!("Page number (1-{total_pages}):"));
     lbl.set_align(Align::Left | Align::Inside);
 
-    let mut pg_in = IntInput::new(115, 38, 138, 24, "Page:");
+    let mut pg_in = IntInput::new(115, 36, 168, 24, "Page:");
     pg_in.set_value(&current_page.to_string());
 
-    let mut ok = ReturnButton::new(92, 78, 76, 26, "OK");
-    let mut cancel = Button::new(176, 78, 76, 26, "Cancel");
+    let mut bm_ch = Choice::new(115, 72, 168, 24, "Bookmark:");
+    bm_ch.add_choice("(Use page number)");
+    for b in bookmarks {
+        let escaped = b.replace('/', "\\/");
+        bm_ch.add_choice(&escaped);
+    }
+    bm_ch.set_value(0);
+    let bm_list = bookmarks.to_vec();
+
+    let mut ok = ReturnButton::new(122, 120, 76, 26, "OK");
+    let mut cancel = Button::new(206, 120, 76, 26, "Cancel");
 
     {
         let res = Rc::clone(&result);
         let mut w = win.clone();
         ok.set_callback(move |_| {
+            let idx = bm_ch.value();
+            if idx > 0 {
+                if let Some(name) = bm_list.get((idx - 1) as usize) {
+                    *res.borrow_mut() = Some(GoToDialogResult::Bookmark(name.clone()));
+                    w.hide();
+                    return;
+                }
+            }
             let n = pg_in.value().trim().parse::<usize>().unwrap_or(current_page);
-            *res.borrow_mut() = Some(n.max(1));
+            *res.borrow_mut() = Some(GoToDialogResult::Page(n.max(1)));
             w.hide();
         });
     }
@@ -1294,7 +1324,7 @@ pub fn show_go_to_dialog(current_page: usize, total_pages: usize) -> Option<usiz
     while win.shown() {
         app::wait();
     }
-    let out = *result.borrow();
+    let out = result.borrow().clone();
     out
 }
 
@@ -2928,6 +2958,802 @@ pub fn show_delay_codes_dialog() -> Option<DelayCodesDialogResult> {
             *res.borrow_mut() = Some(DelayCodesDialogResult {
                 pages,
                 deferred_tokens: vec![tok],
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from `show_footnote_endnote_dialog`.
+#[derive(Debug, Clone)]
+pub struct NoteDialogResult {
+    pub body_text: Option<String>,
+    pub set_number: Option<u16>,
+    pub method: Option<PageNumberMethod>,
+    pub footnote_options: Option<FootnoteOptions>,
+}
+
+/// Insert -> Footnote / Endnote modal dialog.
+pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> {
+    let title = match kind {
+        NoteKind::Footnote => "Footnote",
+        NoteKind::Endnote => "Endnote",
+    };
+    let result: Rc<RefCell<Option<NoteDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(400, 315).with_label(title);
+    win.make_modal(true);
+
+    let mut lbl = Frame::new(14, 10, 370, 20, "Note text (supports [Pg #] and [Total Pgs]):");
+    lbl.set_align(Align::Left | Align::Inside);
+    let text_in = MultilineInput::new(14, 32, 372, 92, "");
+
+    let num_in = IntInput::new(165, 134, 80, 24, "Set number (opt):");
+    let mut method_ch = Choice::new(165, 166, 200, 24, "Numbering method:");
+    method_ch.add_choice("(Unchanged)|Numbers (1, 2, 3)|Lowercase Letters (a, b, c)|Uppercase Letters (A, B, C)|Lowercase Roman (i, ii)|Uppercase Roman (I, II)");
+    method_ch.set_value(0);
+
+    let mut opt_restart = CheckButton::new(14, 200, 200, 22, "Restart footnotes each page");
+    let mut opt_sep = FloatInput::new(165, 226, 80, 24, "Separator width (in):");
+    opt_sep.set_value("2.00");
+    let mut opt_gap = IntInput::new(315, 226, 70, 24, "Gap (WPU):");
+    opt_gap.set_value("100");
+    if kind == NoteKind::Endnote {
+        opt_restart.deactivate();
+        opt_sep.deactivate();
+        opt_gap.deactivate();
+    }
+
+    let mut ok = ReturnButton::new(222, 270, 76, 26, "OK");
+    let mut cancel = Button::new(308, 270, 76, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let txt = text_in.value();
+            let body_text = if txt.is_empty() { None } else { Some(txt) };
+            let set_number = num_in.value().trim().parse::<u16>().ok().filter(|&v| v > 0);
+            let method = match method_ch.value() {
+                1 => Some(PageNumberMethod::Arabic),
+                2 => Some(PageNumberMethod::LowerAlpha),
+                3 => Some(PageNumberMethod::UpperAlpha),
+                4 => Some(PageNumberMethod::LowerRoman),
+                5 => Some(PageNumberMethod::UpperRoman),
+                _ => None,
+            };
+            let footnote_options = if kind == NoteKind::Footnote && opt_restart.is_checked() {
+                let sep_in = opt_sep.value().trim().parse::<f64>().unwrap_or(2.0).max(0.0);
+                let gap = opt_gap.value().trim().parse::<i32>().unwrap_or(100).max(0);
+                Some(FootnoteOptions {
+                    restart_each_page: true,
+                    separator_width_wpu: Wpu::from_inches(sep_in).0,
+                    space_between_notes_wpu: gap,
+                })
+            } else if kind == NoteKind::Footnote {
+                let sep_in = opt_sep.value().trim().parse::<f64>().unwrap_or(2.0).max(0.0);
+                let gap = opt_gap.value().trim().parse::<i32>().unwrap_or(100).max(0);
+                if (sep_in - 2.0).abs() > 0.01 || gap != 100 {
+                    Some(FootnoteOptions {
+                        restart_each_page: false,
+                        separator_width_wpu: Wpu::from_inches(sep_in).0,
+                        space_between_notes_wpu: gap,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            *res.borrow_mut() = Some(NoteDialogResult {
+                body_text,
+                set_number,
+                method,
+                footnote_options,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from `show_watermark_dialog`.
+#[derive(Debug, Clone)]
+pub struct WatermarkDialogResult {
+    pub kind: WatermarkKind,
+    pub occurrence: HeaderFooterOccurrence,
+    pub text: String,
+    pub shading_pct: u8,
+}
+
+/// Insert -> Watermark dialog (Watermark A/B, occurrence, shading %).
+pub fn show_watermark_dialog() -> Option<WatermarkDialogResult> {
+    let result: Rc<RefCell<Option<WatermarkDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(360, 235).with_label("Watermark");
+    win.make_modal(true);
+
+    let mut slot_ch = Choice::new(135, 16, 200, 24, "Watermark:");
+    slot_ch.add_choice("Watermark A|Watermark B");
+    slot_ch.set_value(0);
+
+    let mut occ_ch = Choice::new(135, 48, 200, 24, "Placement:");
+    occ_ch.add_choice("Every Page|Odd Pages|Even Pages|Discontinue");
+    occ_ch.set_value(0);
+
+    let mut shade_in = IntInput::new(135, 80, 70, 24, "Text shading (%):");
+    shade_in.set_value("25");
+
+    let mut text_in = Input::new(135, 114, 200, 24, "Watermark text:");
+    text_in.set_value("DRAFT");
+
+    let mut ok = ReturnButton::new(182, 182, 76, 26, "OK");
+    let mut cancel = Button::new(268, 182, 76, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let kind = if slot_ch.value() == 1 {
+                WatermarkKind::WatermarkB
+            } else {
+                WatermarkKind::WatermarkA
+            };
+            let occurrence = match occ_ch.value() {
+                1 => HeaderFooterOccurrence::Odd,
+                2 => HeaderFooterOccurrence::Even,
+                3 => HeaderFooterOccurrence::Discontinue,
+                _ => HeaderFooterOccurrence::Every,
+            };
+            let shading_pct = shade_in.value().trim().parse::<u8>().unwrap_or(25).clamp(1, 100);
+            *res.borrow_mut() = Some(WatermarkDialogResult {
+                kind,
+                occurrence,
+                text: text_in.value(),
+                shading_pct,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from `show_comment_dialog`.
+#[derive(Debug, Clone)]
+pub enum CommentDialogResult {
+    Save(String),
+    ConvertToText,
+}
+
+/// Insert/Edit non-printing Comment dialog.
+pub fn show_comment_dialog(existing_text: Option<&str>) -> Option<CommentDialogResult> {
+    let is_edit = existing_text.is_some();
+    let result: Rc<RefCell<Option<CommentDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(380, 210)
+        .with_label(if is_edit { "Edit Comment" } else { "Insert Comment" });
+    win.make_modal(true);
+
+    let mut lbl = Frame::new(14, 10, 350, 20, "Comment text (non-printing):");
+    lbl.set_align(Align::Left | Align::Inside);
+    let mut text_in = MultilineInput::new(14, 32, 352, 118, "");
+    if let Some(txt) = existing_text {
+        text_in.set_value(txt);
+    }
+
+    let mut conv_btn = Button::new(14, 166, 130, 26, "Convert to Text");
+    if !is_edit {
+        conv_btn.deactivate();
+    }
+    let mut ok = ReturnButton::new(204, 166, 76, 26, "OK");
+    let mut cancel = Button::new(290, 166, 76, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        conv_btn.set_callback(move |_| {
+            *res.borrow_mut() = Some(CommentDialogResult::ConvertToText);
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            *res.borrow_mut() = Some(CommentDialogResult::Save(text_in.value()));
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from `show_bookmark_dialog`.
+#[derive(Debug, Clone)]
+pub enum BookmarkDialogResult {
+    Create(String),
+    GoTo(String),
+    Delete(String),
+}
+
+/// Insert -> Bookmark dialog (create point/selected, jump to, or delete).
+pub fn show_bookmark_dialog(existing: &[String]) -> Option<BookmarkDialogResult> {
+    let result: Rc<RefCell<Option<BookmarkDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(360, 260).with_label("Bookmark");
+    win.make_modal(true);
+
+    let name_in = Input::new(112, 16, 232, 24, "Bookmark name:");
+    let mut browser = HoldBrowser::new(14, 52, 332, 140, "");
+    for b in existing {
+        browser.add(b);
+    }
+
+    let mut create_btn = ReturnButton::new(14, 210, 78, 26, "Create");
+    let mut goto_btn = Button::new(98, 210, 72, 26, "Go To");
+    let mut del_btn = Button::new(176, 210, 72, 26, "Delete");
+    let mut close_btn = Button::new(268, 210, 76, 26, "Close");
+
+    let list_goto = existing.to_vec();
+    let list_del = existing.to_vec();
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let ni = name_in.clone();
+        create_btn.set_callback(move |_| {
+            let n = ni.value().trim().to_string();
+            if !n.is_empty() {
+                *res.borrow_mut() = Some(BookmarkDialogResult::Create(n));
+                w.hide();
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let br = browser.clone();
+        goto_btn.set_callback(move |_| {
+            let idx = br.value();
+            if idx > 0 {
+                if let Some(n) = list_goto.get((idx - 1) as usize) {
+                    *res.borrow_mut() = Some(BookmarkDialogResult::GoTo(n.clone()));
+                    w.hide();
+                }
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let br = browser.clone();
+        del_btn.set_callback(move |_| {
+            let idx = br.value();
+            if idx > 0 {
+                if let Some(n) = list_del.get((idx - 1) as usize) {
+                    *res.borrow_mut() = Some(BookmarkDialogResult::Delete(n.clone()));
+                    w.hide();
+                }
+            }
+        });
+    }
+    {
+        let mut w = win.clone();
+        close_btn.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from `show_hyperlink_dialog`.
+#[derive(Debug, Clone)]
+pub enum HyperlinkDialogResult {
+    Apply { def: HyperlinkDef, label: String },
+    Remove,
+}
+
+/// Insert -> Hyperlink dialog (external URL/file or internal `#bookmark`, text vs button).
+pub fn show_hyperlink_dialog(bookmarks: &[String]) -> Option<HyperlinkDialogResult> {
+    let result: Rc<RefCell<Option<HyperlinkDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(390, 235).with_label("Hyperlink");
+    win.make_modal(true);
+
+    let target_in = Input::new(130, 18, 242, 24, "Document / URL:");
+    let mut bm_in = Input::new(130, 50, 242, 24, "Bookmark (opt):");
+    if let Some(first) = bookmarks.first() {
+        bm_in.set_value(first);
+    }
+    let label_in = Input::new(130, 82, 242, 24, "Link text (opt):");
+    let btn_chk = CheckButton::new(130, 118, 210, 22, "Make text appear as a button");
+
+    let mut rem_btn = Button::new(14, 182, 112, 26, "Remove Link");
+    let mut ok = ReturnButton::new(212, 182, 76, 26, "OK");
+    let mut cancel = Button::new(296, 182, 76, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        rem_btn.set_callback(move |_| {
+            *res.borrow_mut() = Some(HyperlinkDialogResult::Remove);
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let def = HyperlinkDef {
+                target: target_in.value().trim().to_string(),
+                bookmark: bm_in.value().trim().to_string(),
+                is_button: btn_chk.is_checked(),
+            };
+            if !def.target.is_empty() || !def.bookmark.is_empty() {
+                *res.borrow_mut() = Some(HyperlinkDialogResult::Apply {
+                    def,
+                    label: label_in.value(),
+                });
+                w.hide();
+            }
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from `show_outline_bullets_dialog`.
+#[derive(Debug, Clone)]
+pub enum OutlineBulletsDialogResult {
+    Define(OutlinePreset),
+    InsertItem { level: u8, is_bullet: bool },
+}
+
+/// Insert -> Outline / Bullets dialog.
+pub fn show_outline_bullets_dialog() -> Option<OutlineBulletsDialogResult> {
+    let result: Rc<RefCell<Option<OutlineBulletsDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(340, 200)
+        .with_label("Outline / Bullets");
+    win.make_modal(true);
+
+    let mut preset_ch = Choice::new(125, 18, 195, 24, "Outline style:");
+    preset_ch.add_choice("Paragraph|Outline|Legal|Legal 2|Numbers|Bullets|Headings");
+    preset_ch.set_value(2); // Legal
+
+    let mut lvl_in = IntInput::new(125, 54, 70, 24, "Item level (1-8):");
+    lvl_in.set_value("1");
+
+    let bullet_chk = CheckButton::new(125, 86, 170, 22, "Insert bullet item");
+
+    let mut def_btn = Button::new(14, 146, 118, 26, "Define Outline");
+    let mut ins_btn = ReturnButton::new(146, 146, 98, 26, "Insert Item");
+    let mut cancel = Button::new(252, 146, 74, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let pch = preset_ch.clone();
+        def_btn.set_callback(move |_| {
+            let preset = OutlinePreset::from_u8(pch.value().max(0) as u8)
+                .unwrap_or(OutlinePreset::Legal);
+            *res.borrow_mut() = Some(OutlineBulletsDialogResult::Define(preset));
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ins_btn.set_callback(move |_| {
+            let level = lvl_in.value().trim().parse::<u8>().unwrap_or(1).clamp(1, 8);
+            *res.borrow_mut() = Some(OutlineBulletsDialogResult::InsertItem {
+                level,
+                is_bullet: bullet_chk.is_checked(),
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from `show_counter_dialog`.
+#[derive(Debug, Clone)]
+pub enum CounterDialogResult {
+    Define(CounterPacketDef),
+    Op {
+        name: String,
+        level: u8,
+        action: CounterAction,
+    },
+}
+
+/// Insert -> Counter dialog.
+pub fn show_counter_dialog() -> Option<CounterDialogResult> {
+    let result: Rc<RefCell<Option<CounterDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(360, 240).with_label("Counters");
+    win.make_modal(true);
+
+    let mut name_in = Input::new(132, 16, 208, 24, "Counter name:");
+    name_in.set_value("Figure");
+    let mut levels_in = IntInput::new(132, 48, 70, 24, "Levels (1-5):");
+    levels_in.set_value("2");
+    let mut op_lvl_in = IntInput::new(132, 80, 70, 24, "Target level:");
+    op_lvl_in.set_value("1");
+    let mut action_ch = Choice::new(132, 112, 208, 24, "Action:");
+    action_ch.add_choice("Increase & Display|Display Only|Increase Only|Decrease Only|Set Value");
+    action_ch.set_value(0);
+    let mut val_in = IntInput::new(132, 144, 90, 24, "Set value:");
+    val_in.set_value("1");
+
+    let mut def_btn = Button::new(14, 192, 112, 26, "Define New");
+    let mut ins_btn = ReturnButton::new(136, 192, 124, 26, "Insert Action");
+    let mut cancel = Button::new(268, 192, 76, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let ni = name_in.clone();
+        let li = levels_in.clone();
+        def_btn.set_callback(move |_| {
+            let name = ni.value().trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            let levels = li.value().trim().parse::<u8>().unwrap_or(1).clamp(1, 5);
+            *res.borrow_mut() = Some(CounterDialogResult::Define(CounterPacketDef {
+                name,
+                levels,
+                methods: [PageNumberMethod::Arabic; 5],
+                initial_values: [1; 5],
+            }));
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ins_btn.set_callback(move |_| {
+            let name = name_in.value().trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            let level = op_lvl_in.value().trim().parse::<u8>().unwrap_or(1).clamp(1, 5);
+            let value = val_in.value().trim().parse::<u32>().unwrap_or(1);
+            let action = match action_ch.value() {
+                1 => CounterAction::Display,
+                2 => CounterAction::Increase,
+                3 => CounterAction::Decrease,
+                4 => CounterAction::Set { value },
+                _ => CounterAction::IncreaseAndDisplay,
+            };
+            *res.borrow_mut() = Some(CounterDialogResult::Op {
+                name,
+                level,
+                action,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from `show_mark_text_dialog`.
+#[derive(Debug, Clone)]
+pub enum MarkTextDialogResult {
+    MarkToc { level: u8 },
+    MarkIndex { heading: String, subheading: String },
+    MarkToaFull { section: u8, short_form: String, full_text: String },
+    MarkToaShort { short_form: String },
+    CrossRefTarget(String),
+    CrossRef { kind: CrossRefKind, target: String },
+    DefToc(DefToc),
+    DefIndex(TocPageFormat),
+    DefToa(DefToa),
+}
+
+/// Tools -> Reference / Mark Text dialog (TOC, Index, TOA, Cross-References & Definitions).
+pub fn show_mark_text_dialog() -> Option<MarkTextDialogResult> {
+    let result: Rc<RefCell<Option<MarkTextDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(400, 270)
+        .with_label("Reference / Mark Text");
+    win.make_modal(true);
+
+    let mut kind_ch = Choice::new(130, 16, 250, 24, "Action:");
+    kind_ch.add_choice(
+        "Mark TOC (Selection)|Mark Index Entry|Mark TOA Full Form|Mark TOA Short Form|Cross-Ref Target|Insert Cross-Ref|Define Table of Contents|Define Index|Define Table of Authorities",
+    );
+    kind_ch.set_value(0);
+
+    let f1 = Input::new(130, 54, 250, 24, "Text / Target:");
+    let f2 = Input::new(130, 86, 250, 24, "Sub / Full Form:");
+    let mut num_in = IntInput::new(130, 118, 90, 24, "Level / Section:");
+    num_in.set_value("1");
+
+    let mut fmt_ch = Choice::new(130, 150, 250, 24, "Page Format:");
+    fmt_ch.add_choice("Flush Right ... #|Flush Right #|Follows Entry|Follows ( # )|None");
+    fmt_ch.set_value(0);
+
+    let passim_chk = CheckButton::new(130, 182, 200, 22, "Use passim (TOA)");
+    passim_chk.set_checked(true);
+
+    let mut ok = ReturnButton::new(222, 224, 76, 26, "OK");
+    let mut cancel = Button::new(308, 224, 76, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let fmt = match fmt_ch.value() {
+                1 => TocPageFormat::FlushRight,
+                2 => TocPageFormat::FollowsEntry,
+                3 => TocPageFormat::FollowsEntryParens,
+                4 => TocPageFormat::None,
+                _ => TocPageFormat::FlushRightDotLeader,
+            };
+            let lvl = num_in.value().trim().parse::<u8>().unwrap_or(1).clamp(1, 5);
+            let s1 = f1.value().trim().to_string();
+            let s2 = f2.value().trim().to_string();
+            let picked = match kind_ch.value() {
+                0 => Some(MarkTextDialogResult::MarkToc { level: lvl }),
+                1 if !s1.is_empty() => Some(MarkTextDialogResult::MarkIndex {
+                    heading: s1,
+                    subheading: s2,
+                }),
+                2 if !s1.is_empty() => Some(MarkTextDialogResult::MarkToaFull {
+                    section: lvl,
+                    short_form: s1,
+                    full_text: s2,
+                }),
+                3 if !s1.is_empty() => Some(MarkTextDialogResult::MarkToaShort { short_form: s1 }),
+                4 if !s1.is_empty() => Some(MarkTextDialogResult::CrossRefTarget(s1)),
+                5 if !s1.is_empty() => Some(MarkTextDialogResult::CrossRef {
+                    kind: CrossRefKind::Page,
+                    target: s1,
+                }),
+                6 => Some(MarkTextDialogResult::DefToc(DefToc {
+                    num_levels: lvl,
+                    formats: [fmt; 5],
+                    wrap_last_level: false,
+                })),
+                7 => Some(MarkTextDialogResult::DefIndex(fmt)),
+                8 => Some(MarkTextDialogResult::DefToa(DefToa {
+                    section: lvl,
+                    format: fmt,
+                    use_passim: passim_chk.is_checked(),
+                    underlining_allowed: true,
+                    blank_line_between: false,
+                })),
+                _ => None,
+            };
+            if let Some(p) = picked {
+                *res.borrow_mut() = Some(p);
+                w.hide();
+            }
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from `show_master_doc_dialog`.
+#[derive(Debug, Clone)]
+pub enum MasterDocDialogResult {
+    InsertLink(String),
+    Expand,
+    Condense { save_subdocs: bool },
+}
+
+/// Tools -> Master Document dialog.
+pub fn show_master_doc_dialog() -> Option<MasterDocDialogResult> {
+    let result: Rc<RefCell<Option<MasterDocDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(400, 195)
+        .with_label("Master Document");
+    win.make_modal(true);
+
+    let path_in = Input::new(110, 20, 202, 24, "Subdoc path:");
+    let mut browse = Button::new(318, 20, 68, 24, "Browse");
+    let save_chk = CheckButton::new(110, 56, 250, 22, "Save subdocuments when condensing");
+
+    let mut ins_btn = Button::new(14, 102, 118, 26, "Insert Subdoc");
+    let mut exp_btn = Button::new(140, 102, 118, 26, "Expand Master");
+    let mut cond_btn = Button::new(266, 102, 120, 26, "Condense Master");
+    let mut cancel = Button::new(310, 150, 76, 26, "Close");
+
+    {
+        let mut pi = path_in.clone();
+        browse.set_callback(move |_| {
+            if let Some(p) = open_file_dialog() {
+                pi.set_value(&p.to_string_lossy());
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ins_btn.set_callback(move |_| {
+            let p = path_in.value().trim().to_string();
+            if !p.is_empty() {
+                *res.borrow_mut() = Some(MasterDocDialogResult::InsertLink(p));
+                w.hide();
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        exp_btn.set_callback(move |_| {
+            *res.borrow_mut() = Some(MasterDocDialogResult::Expand);
+            w.hide();
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        cond_btn.set_callback(move |_| {
+            *res.borrow_mut() = Some(MasterDocDialogResult::Condense {
+                save_subdocs: save_chk.is_checked(),
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Result returned from `show_document_compare_dialog`.
+#[derive(Debug, Clone)]
+pub struct CompareDialogResult {
+    pub original_path: PathBuf,
+    pub options: CompareOptions,
+}
+
+/// File -> Document -> Add Compare Markings dialog.
+pub fn show_document_compare_dialog() -> Option<CompareDialogResult> {
+    let result: Rc<RefCell<Option<CompareDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default()
+        .with_size(400, 185)
+        .with_label("Add Compare Markings");
+    win.make_modal(true);
+
+    let path_in = Input::new(118, 20, 194, 24, "Original .wpd:");
+    let mut browse = Button::new(318, 20, 68, 24, "Browse");
+
+    let mut gran_ch = Choice::new(118, 56, 194, 24, "Compare by:");
+    gran_ch.add_choice("Word|Phrase|Sentence|Paragraph");
+    gran_ch.set_value(0);
+
+    let moved_chk = CheckButton::new(118, 90, 210, 22, "Mark moved text blocks");
+
+    let mut ok = ReturnButton::new(222, 138, 76, 26, "OK");
+    let mut cancel = Button::new(308, 138, 76, 26, "Cancel");
+
+    {
+        let mut pi = path_in.clone();
+        browse.set_callback(move |_| {
+            if let Some(p) = open_file_dialog() {
+                pi.set_value(&p.to_string_lossy());
+            }
+        });
+    }
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let p = path_in.value().trim().to_string();
+            if p.is_empty() {
+                return;
+            }
+            let granularity = match gran_ch.value() {
+                1 => CompareGranularity::Phrase,
+                2 => CompareGranularity::Sentence,
+                3 => CompareGranularity::Paragraph,
+                _ => CompareGranularity::Word,
+            };
+            *res.borrow_mut() = Some(CompareDialogResult {
+                original_path: PathBuf::from(p),
+                options: CompareOptions {
+                    granularity,
+                    mark_moved_text: moved_chk.is_checked(),
+                },
             });
             w.hide();
         });

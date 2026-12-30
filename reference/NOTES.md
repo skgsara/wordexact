@@ -211,5 +211,16 @@ python3 scripts/diff_phase9_m1.py --wp-cli-only \
 
 All generated screenshots, live oracle captures, Ghostscript glyph grids (`charset_probe/`), CI font staging (`ci_fonts/`), and JSON parity reports stay strictly under gitignored `reference/phase9_m1_diff/`. See `docs/re/14-typography-layout-charsets.md` for M2/M3 root-cause fixes, verified `0xE0`/`0xD1`/`0xD3`/`0xD4` wire formats, `EncodingScheme WP 6 Full 1 238 1` PFB slot offset notes, and full verification numbers.
 
+## 14. Phase 9 Milestone 2 Long-Document & Legal/Academic Harness (Local Only)
 
+Reproduce the Phase 9 M2 verification suite (`tests/fixtures/phase9_m2_longdoc.wpd` + `phase9_m2_subdoc.wpd`, 12 offline checks including idempotent 2-pass generation, watermark suppression, footnote rule/body, master expand/condense, compare accept/reject, PDF `/Annots` `/URI`/`/Dest`, comment exclusion from `pdftotext`, 7-page `0`-px Ghostscript PS↔PDF parity, live WP 8.1 cross-open, and `wp-gui` Xvfb smoke):
 
+```bash
+cargo build --release --workspace
+python3 scripts/diff_phase9_m2.py --build-fixture --live-oracle --gui-xvfb \
+  --font-dir /usr/share/fonts/X11/Type1
+python3 scripts/diff_phase9_m2.py --wp-cli-only \
+  --wp-cli target/release/wp-cli --font-dir /usr/share/fonts/X11/Type1
+```
+
+All generated PDFs, Ghostscript renders, live oracle captures (`live_oracle/`), bisect probes (`reference/phase9_m2_probes/`), staged CI Charter fonts (`reference/ci_stage_fonts/`), and parity reports (`reference/ci_parity_m2/`) stay strictly under gitignored `reference/`. See `docs/re/15-longdoc-legal-academic.md` for empirical wire formats, the `0xDC 0x11` collision bisect/fix, live WP 8.1 cross-open quirks, and full verification counts.

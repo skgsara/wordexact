@@ -17,11 +17,15 @@ pub const WPD_INDEX_ENTRY_LEN: usize = 14;
 /// Common WP 6/7/8 prefix packet type identifiers.
 pub const PACKET_DOCUMENT_SETTINGS: u8 = 0x02;
 pub const PACKET_SUBDOCUMENT: u8 = 0x08;
+pub const PACKET_BOOKMARK_DATA: u8 = 0x09;
 pub const PACKET_PAGE_COUNT: u8 = 0x10;
+pub const PACKET_COUNTERS_DATA: u8 = 0x11;
 pub const PACKET_EXTENDED_DOC_SUMMARY: u8 = 0x12;
+pub const PACKET_COMMENT_REF: u8 = 0x1B;
 pub const PACKET_PRINTER_SELECTION: u8 = 0x23;
 pub const PACKET_INITIAL_FONT: u8 = 0x25;
 pub const PACKET_STYLE_DATA: u8 = 0x30;
+pub const PACKET_OUTLINE_STYLE: u8 = 0x31;
 pub const PACKET_DOCUMENT_DATES: u8 = 0x34;
 pub const PACKET_BORDER_STYLE: u8 = 0x42;
 pub const PACKET_FILL_STYLE: u8 = 0x43;
@@ -265,17 +269,18 @@ impl PrefixPacket {
             0x01 => "Document Flags/General",
             PACKET_DOCUMENT_SETTINGS => "Document Settings",
             PACKET_SUBDOCUMENT => "Subdocument",
-            0x09 => "Margin/Page Options",
+            PACKET_BOOKMARK_DATA => "Bookmark Data",
             PACKET_PAGE_COUNT => "Page Count",
-            0x11 => "Counters Data",
+            PACKET_COUNTERS_DATA => "Counters Data",
             PACKET_EXTENDED_DOC_SUMMARY => "Extended Document Summary",
+            PACKET_COMMENT_REF => "Comment Reference",
             0x20 => "Matched Font Descriptor",
             0x21 => "Printer Font Table",
             0x22 => "Typeface Selection",
             PACKET_PRINTER_SELECTION => "Printer Selection",
             PACKET_INITIAL_FONT => "Initial Font",
             PACKET_STYLE_DATA => "Style Data",
-            0x31 => "Outline Style",
+            PACKET_OUTLINE_STYLE => "Outline Style",
             PACKET_DOCUMENT_DATES => "Shared/Personal File Dates",
             0x40 => "Graphics Data Reference",
             0x42 => "Line/Border Style",
@@ -973,6 +978,20 @@ impl WpdPrefix {
         self.append_packet(0x02, PACKET_SUBDOCUMENT, 1, data)
     }
 
+    /// Replace the encoded token stream inside an existing type-`0x08` Subdocument packet.
+    pub fn update_subdocument_packet(&mut self, pid: u16, tokens: &[Token]) -> bool {
+        let Some(pkt) = self
+            .packets
+            .iter_mut()
+            .find(|p| p.id == pid && p.packet_type == PACKET_SUBDOCUMENT)
+        else {
+            return false;
+        };
+        let inner = super::stream::encode_document_area(tokens);
+        pkt.data = PrefixPacket::make_subdocument_data(&inner);
+        true
+    }
+
     /// Store a UTF-16LE Page Number Format string in a type-`0x62` packet and return its PID.
     pub fn add_page_num_format_packet(&mut self, fmt: &str) -> u16 {
         let data = PrefixPacket::make_page_num_format_data(fmt);
@@ -1188,5 +1207,412 @@ impl PrefixPacket {
         push_summary_utf16_record(&mut out, 0x001A, 0x0001, &summary.keywords, None);
         push_summary_utf16_record(&mut out, 0x0001, 0x0002, &summary.abstract_text, None);
         out
+    }
+
+    /// Decode a WP 6/7/8 Bookmark (`0x09`) packet (live-verified `p_bmk.wpd` & corpus).
+    ///
+    /// Byte 2 flags: `0x48` = QuickMark, `0x08` = Point Bookmark, `0x88` = Paired Start, `0xC8` = Paired End.
+    pub fn parse_bookmark_data(&self) -> Option<BookmarkPacketData> {
+        if self.packet_type != PACKET_BOOKMARK_DATA || self.data.len() < 4 {
+            return None;
+        }
+        let flag = self.data[2];
+        let is_quickmark = (flag & 0x40) != 0 && (flag & 0x80) == 0;
+        let is_selected = (flag & 0x80) != 0;
+        let is_selected_end = (flag & 0xC0) == 0xC0;
+        if is_quickmark {
+            return Some(BookmarkPacketData {
+                name: String::new(),
+                is_quickmark: true,
+                is_selected: false,
+                is_selected_end: false,
+            });
+        }
+        if is_selected_end {
+            return Some(BookmarkPacketData {
+                name: String::new(),
+                is_quickmark: false,
+                is_selected: true,
+                is_selected_end: true,
+            });
+        }
+        let units = self.data[3] as usize;
+        let byte_len = units.checked_mul(2)?;
+        let avail = &self.data[4..];
+        let slice = if byte_len <= avail.len() {
+            &avail[..byte_len]
+        } else {
+            avail
+        };
+        let name = decode_utf16le_nul_terminated(slice);
+        if name.is_empty() && flag != 0x08 && !is_selected {
+            return None;
+        }
+        Some(BookmarkPacketData {
+            name,
+            is_quickmark: false,
+            is_selected,
+            is_selected_end: false,
+        })
+    }
+
+    /// Encode a Bookmark (`0x09`) packet matching live WP 8.1 `p_bmk.wpd`.
+    pub fn make_bookmark_data(data: &BookmarkPacketData) -> Vec<u8> {
+        if data.is_quickmark {
+            return vec![0x00, 0x00, 0x48, 0x00, 0x00, 0x00];
+        }
+        if data.is_selected_end {
+            return vec![0x00, 0x00, 0xC8, 0x00, 0x00, 0x00];
+        }
+        let mut out = Vec::new();
+        out.push(0x00);
+        out.push(0x00);
+        out.push(if data.is_selected { 0x88 } else { 0x08 });
+        let units: Vec<u16> = data.name.encode_utf16().collect();
+        let count = (units.len() + 1).min(u8::MAX as usize) as u8;
+        out.push(count);
+        for u in units.iter().take(u8::MAX as usize - 1) {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out.extend_from_slice(&[0x00, 0x00]);
+        out
+    }
+
+    /// Return the wrapped `0x08` subdocument PID inside a Comment Reference (`0x1B`) packet.
+    pub fn comment_subdoc_pid(&self) -> Option<u16> {
+        if self.packet_type == PACKET_COMMENT_REF && self.data.len() >= 4 {
+            let count = u16::from_le_bytes([self.data[0], self.data[1]]);
+            if count >= 1 {
+                let pid = u16::from_le_bytes([self.data[2], self.data[3]]);
+                return (pid != 0).then_some(pid);
+            }
+        }
+        None
+    }
+
+    /// Build a Comment Reference (`0x1B`, live-verified `p_wmk2.wpd`: `01 00 <pid_le> 00`).
+    pub fn make_comment_ref_data(subdoc_pid: u16) -> Vec<u8> {
+        let [p0, p1] = subdoc_pid.to_le_bytes();
+        vec![0x01, 0x00, p0, p1, 0x00]
+    }
+
+    /// Decode a clean-room or WP 6/7/8 Counters Data (`0x11`) packet.
+    pub fn parse_counter_data(&self) -> Option<CounterPacketDef> {
+        if self.packet_type != PACKET_COUNTERS_DATA {
+            return None;
+        }
+        // Clean-room tagged layout (`WEC1` magic at 0..4) for unambiguous round-trip.
+        if self.data.len() >= 32 && &self.data[0..4] == b"WEC1" {
+            let levels = self.data[4].clamp(1, 5);
+            let mut methods = [crate::codes::PageNumberMethod::Arabic; 5];
+            let mut initial_values = [0u32; 5];
+            for i in 0..5 {
+                methods[i] = crate::codes::PageNumberMethod::from_wpd_code(self.data[5 + i])
+                    .unwrap_or(crate::codes::PageNumberMethod::Arabic);
+                let off = 10 + i * 4;
+                initial_values[i] = u32::from_le_bytes([
+                    self.data[off],
+                    self.data[off + 1],
+                    self.data[off + 2],
+                    self.data[off + 3],
+                ]);
+            }
+            let name = decode_utf16le_nul_terminated(&self.data[30..]);
+            return Some(CounterPacketDef {
+                name,
+                levels,
+                methods,
+                initial_values,
+            });
+        }
+        if self.data.len() < 42 {
+            return None;
+        }
+        let levels = self.data[32].clamp(1, 5);
+        let name = decode_utf16le_nul_terminated(&self.data[42..]);
+        Some(CounterPacketDef {
+            name: if name.is_empty() {
+                format!("Counter{}", self.id)
+            } else {
+                name
+            },
+            levels,
+            methods: [crate::codes::PageNumberMethod::Arabic; 5],
+            initial_values: [0u32; 5],
+        })
+    }
+
+    /// Encode a Counters Data (`0x11`) packet payload.
+    pub fn make_counter_data(def: &CounterPacketDef) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(b"WEC1");
+        out.push(def.levels.clamp(1, 5));
+        for m in &def.methods {
+            out.push(m.to_wpd_code());
+        }
+        for v in &def.initial_values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for u in def.name.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out.extend_from_slice(&[0x00, 0x00]);
+        out
+    }
+
+    /// Decode an Outline Style (`0x31`) packet.
+    pub fn parse_outline_style(&self) -> Option<OutlineStylePacket> {
+        if self.packet_type != PACKET_OUTLINE_STYLE || self.data.len() < 8 {
+            return None;
+        }
+        if &self.data[0..4] == b"WEO1" {
+            let preset = crate::outline::OutlinePreset::from_u8(self.data[4])?;
+            let name = decode_utf16le_nul_terminated(&self.data[6..]);
+            return Some(OutlineStylePacket {
+                name: if name.is_empty() {
+                    preset.display_name().to_string()
+                } else {
+                    name
+                },
+                preset,
+            });
+        }
+        // Best-effort extraction from native WP 6/7/8 0x31 packets.
+        let name = if self.data.len() > 48 {
+            decode_utf16le_nul_terminated(&self.data[46..])
+        } else {
+            String::new()
+        };
+        let preset = crate::outline::OutlinePreset::from_name(&name)
+            .unwrap_or(crate::outline::OutlinePreset::Outline);
+        Some(OutlineStylePacket {
+            name: if name.is_empty() {
+                preset.display_name().to_string()
+            } else {
+                name
+            },
+            preset,
+        })
+    }
+
+    /// Encode an Outline Style (`0x31`) packet payload.
+    pub fn make_outline_style(def: &OutlineStylePacket) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(b"WEO1");
+        out.push(def.preset.to_u8());
+        out.push(0x00);
+        for u in def.name.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out.extend_from_slice(&[0x00, 0x00]);
+        out
+    }
+}
+
+/// Decoded WP 6/7/8 Bookmark (`0x09`) packet payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkPacketData {
+    pub name: String,
+    pub is_quickmark: bool,
+    pub is_selected: bool,
+    pub is_selected_end: bool,
+}
+
+/// Decoded Counters Data (`0x11`) packet definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterPacketDef {
+    pub name: String,
+    pub levels: u8,
+    pub methods: [crate::codes::PageNumberMethod; 5],
+    pub initial_values: [u32; 5],
+}
+
+/// Decoded Outline Style (`0x31`) packet definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineStylePacket {
+    pub name: String,
+    pub preset: crate::outline::OutlinePreset,
+}
+
+impl WpdPrefix {
+    /// Append a Bookmark (`0x09`) packet and return its 1-based prefix ID.
+    pub fn add_bookmark_packet(&mut self, data: &BookmarkPacketData) -> u16 {
+        let payload = PrefixPacket::make_bookmark_data(data);
+        self.append_packet(0x00, PACKET_BOOKMARK_DATA, 1, payload)
+    }
+
+    /// Look up and decode a Bookmark (`0x09`) packet by PID.
+    pub fn bookmark_by_pid(&self, pid: u16) -> Option<BookmarkPacketData> {
+        self.packet_by_id(pid)
+            .and_then(PrefixPacket::parse_bookmark_data)
+    }
+
+    /// Append a Comment Reference (`0x1B`) packet wrapping a `0x08` subdocument PID.
+    pub fn add_comment_ref_packet(&mut self, subdoc_pid: u16) -> u16 {
+        let payload = PrefixPacket::make_comment_ref_data(subdoc_pid);
+        self.append_packet(0x01, PACKET_COMMENT_REF, 1, payload)
+    }
+
+    /// Resolve a comment's `0x08` subdocument PID from either a `0x1B` wrapper PID or a direct `0x08` PID.
+    pub fn resolve_comment_subdoc_pid(&self, pid: u16) -> Option<u16> {
+        let pkt = self.packet_by_id(pid)?;
+        if pkt.packet_type == PACKET_COMMENT_REF {
+            pkt.comment_subdoc_pid()
+        } else if pkt.packet_type == PACKET_SUBDOCUMENT {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    /// Append or update a Counters Data (`0x11`) packet and return its PID.
+    pub fn add_counter_packet(&mut self, def: &CounterPacketDef) -> u16 {
+        let payload = PrefixPacket::make_counter_data(def);
+        if let Some(pkt) = self.packets.iter_mut().find(|p| {
+            p.packet_type == PACKET_COUNTERS_DATA
+                && p.parse_counter_data()
+                    .is_some_and(|c| c.name.eq_ignore_ascii_case(&def.name))
+        }) {
+            pkt.data = payload;
+            return pkt.id;
+        }
+        self.append_packet(0x08, PACKET_COUNTERS_DATA, 1, payload)
+    }
+
+    /// Look up and decode a Counters Data (`0x11`) packet by PID.
+    pub fn counter_by_pid(&self, pid: u16) -> Option<CounterPacketDef> {
+        self.packet_by_id(pid)
+            .and_then(PrefixPacket::parse_counter_data)
+    }
+
+    /// Append an Outline Style (`0x31`) packet and return its PID.
+    pub fn add_outline_style_packet(&mut self, def: &OutlineStylePacket) -> u16 {
+        let payload = PrefixPacket::make_outline_style(def);
+        self.append_packet(0x08, PACKET_OUTLINE_STYLE, 1, payload)
+    }
+
+    /// Look up and decode an Outline Style (`0x31`) packet by PID.
+    pub fn outline_style_by_pid(&self, pid: u16) -> Option<OutlineStylePacket> {
+        self.packet_by_id(pid)
+            .and_then(PrefixPacket::parse_outline_style)
+    }
+
+    /// Copy all packets referenced by `child_tokens` from `child` into `self` (recursively
+    /// handling child PID lists inside `0x1B` comment wrappers and `0x08` subdocuments),
+    /// remapping every PID inside `child_tokens` and returning the `old_pid -> new_pid` map.
+    pub fn clone_and_remap_from(
+        &mut self,
+        child: &WpdPrefix,
+        child_tokens: &mut [Token],
+    ) -> std::collections::BTreeMap<u16, u16> {
+        let mut pid_map = std::collections::BTreeMap::<u16, u16>::new();
+
+        fn ensure_copied(
+            dst: &mut WpdPrefix,
+            src: &WpdPrefix,
+            old_pid: u16,
+            map: &mut std::collections::BTreeMap<u16, u16>,
+            depth: usize,
+        ) -> Option<u16> {
+            if old_pid == 0 || depth > 8 {
+                return None;
+            }
+            if let Some(&mapped) = map.get(&old_pid) {
+                return Some(mapped);
+            }
+            let pkt = src.packet_by_id(old_pid)?.clone();
+            if pkt.packet_type == 0 || pkt.data.is_empty() {
+                return None;
+            }
+            // Deduplicate compatible Desired Font / Border Style packets by name/type.
+            if pkt.packet_type == PACKET_DESIRED_FONT {
+                if let Some(name) = pkt.desired_font_name() {
+                    if let Some(existing) = dst.packets.iter().find(|p| {
+                        p.packet_type == PACKET_DESIRED_FONT
+                            && p.desired_font_name()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+                    }) {
+                        map.insert(old_pid, existing.id);
+                        return Some(existing.id);
+                    }
+                }
+            }
+            if pkt.packet_type == PACKET_BORDER_STYLE {
+                if let Some(existing) = dst
+                    .packets
+                    .iter()
+                    .find(|p| p.packet_type == PACKET_BORDER_STYLE && p.data == pkt.data)
+                {
+                    map.insert(old_pid, existing.id);
+                    return Some(existing.id);
+                }
+            }
+            if pkt.packet_type == PACKET_COMMENT_REF {
+                if let Some(inner_sub_pid) = pkt.comment_subdoc_pid() {
+                    let new_sub = ensure_copied(dst, src, inner_sub_pid, map, depth + 1)
+                        .unwrap_or(inner_sub_pid);
+                    let new_pid = dst.add_comment_ref_packet(new_sub);
+                    map.insert(old_pid, new_pid);
+                    return Some(new_pid);
+                }
+            }
+            if pkt.packet_type == PACKET_SUBDOCUMENT {
+                // Reserve slot first to prevent cycles, then recursively remap inner tokens.
+                let placeholder = dst.append_packet(pkt.flags, pkt.packet_type, pkt.use_count, Vec::new());
+                map.insert(old_pid, placeholder);
+                let new_data = if let Some(inner_bytes) = pkt.subdocument_stream_bytes() {
+                    if let Ok(mut inner_toks) = super::stream::decode_document_area(inner_bytes) {
+                        for tok in &mut inner_toks {
+                            if let Token::RawVariable(rv) = tok {
+                                let refs = rv.prefix_ids();
+                                for r in refs {
+                                    if r != 0 {
+                                        ensure_copied(dst, src, r, map, depth + 1);
+                                    }
+                                }
+                                rv.remap_prefix_ids(map);
+                            }
+                        }
+                        let encoded = super::stream::encode_document_area(&inner_toks);
+                        PrefixPacket::make_subdocument_data(&encoded)
+                    } else {
+                        pkt.data.clone()
+                    }
+                } else {
+                    pkt.data.clone()
+                };
+                if let Some(slot) = dst.packets.iter_mut().find(|p| p.id == placeholder) {
+                    slot.data = new_data;
+                }
+                return Some(placeholder);
+            }
+            // Copy ordinary packet (`0x09`, `0x11`, `0x30`, `0x31`, `0x42`, `0x43`, `0x55`, `0x62`, etc.).
+            let new_pid = dst.append_packet(pkt.flags, pkt.packet_type, pkt.use_count, pkt.data);
+            map.insert(old_pid, new_pid);
+            Some(new_pid)
+        }
+
+        for tok in child_tokens.iter_mut() {
+            if let Token::RawVariable(rv) = tok {
+                let refs = rv.prefix_ids();
+                for r in refs {
+                    if r != 0 {
+                        ensure_copied(self, child, r, &mut pid_map, 0);
+                    }
+                }
+                rv.remap_prefix_ids(&pid_map);
+            }
+        }
+        pid_map
+    }
+
+    /// Extract a minimal standalone `(prefix, tokens)` subset containing only the prefix packets
+    /// referenced by `tokens` (used when condensing a Master Document back to subdoc files).
+    pub fn extract_subset_for_tokens(&self, tokens: &[Token]) -> (WpdPrefix, Vec<Token>) {
+        let (mut sub_prefix, mut open_style) = WpdPrefix::minimal_wp81();
+        let mut body_tokens = tokens.to_vec();
+        sub_prefix.clone_and_remap_from(self, &mut body_tokens);
+        open_style.extend(body_tokens);
+        (sub_prefix, open_style)
     }
 }

@@ -264,6 +264,7 @@ pub struct RenderConfig {
     pub margin_guide_rgb: [u8; 3],
     pub size_ratios: wp_core::SizeAttributeRatios,
     pub zoom_percent: u16,
+    pub show_comments: bool,
 }
 
 impl Default for RenderConfig {
@@ -295,6 +296,7 @@ impl Default for RenderConfig {
             margin_guide_rgb: [204, 204, 204],
             size_ratios: wp_core::SizeAttributeRatios::default(),
             zoom_percent: 100,
+            show_comments: true,
         }
     }
 }
@@ -549,6 +551,66 @@ impl RenderedView {
         }
         (row_boxes.last().unwrap().token_index + 1).max(min_cursor)
     }
+
+    /// Return the `LayoutHyperlink` under canvas-local pixel coordinates `(px_x, px_y)`, if any.
+    pub fn hyperlink_at_px(&self, px_x: i32, px_y: i32) -> Option<wp_core::LayoutHyperlink> {
+        if self.show_reveal_codes && px_y >= self.split_y_px as i32 {
+            return None;
+        }
+        let rect = self.page_rect_for_point(px_x, px_y)?;
+        let page = self.document_layout.pages.get(rect.page_index)?;
+        for hl in &page.hyperlinks {
+            let x0 = rect.x + self.scale.scale_i32(Wpu(hl.x0_wpu).to_pixels(self.dpi));
+            let x1 = rect.x + self.scale.scale_i32(Wpu(hl.x1_wpu).to_pixels(self.dpi));
+            let y0 = rect.y
+                + self
+                    .scale
+                    .scale_i32(Wpu(hl.y0_wpu - rect.content_y_offset_wpu).to_pixels(self.dpi));
+            let y1 = rect.y
+                + self
+                    .scale
+                    .scale_i32(Wpu(hl.y1_wpu - rect.content_y_offset_wpu).to_pixels(self.dpi));
+            if px_x >= x0 && px_x <= x1 && px_y >= y0 && px_y <= y1 {
+                return Some(hl.clone());
+            }
+        }
+        None
+    }
+
+    /// Return the `LayoutComment` whose left-margin Motif bubble contains `(px_x, px_y)`, if any.
+    pub fn comment_at_px(&self, px_x: i32, px_y: i32) -> Option<wp_core::LayoutComment> {
+        if self.show_reveal_codes && px_y >= self.split_y_px as i32 {
+            return None;
+        }
+        let cfg = self.last_config.as_ref()?;
+        if !cfg.show_comments || cfg.view_mode == ViewMode::Draft {
+            return None;
+        }
+        let rect = self.page_rect_for_point(px_x, px_y)?;
+        let page = self.document_layout.pages.get(rect.page_index)?;
+        for cm in &page.comments {
+            let (bx, by, bw, bh) =
+                comment_bubble_rect(&rect, cm, page.margin_left_wpu, self.dpi, self.scale);
+            if px_x >= bx && px_x < bx + bw && px_y >= by && px_y < by + bh {
+                return Some(cm.clone());
+            }
+        }
+        None
+    }
+}
+
+fn comment_bubble_rect(
+    rect: &PageScreenRect,
+    cm: &wp_core::LayoutComment,
+    margin_left_wpu: i32,
+    dpi: u32,
+    scale: ScaleRatio,
+) -> (i32, i32, i32, i32) {
+    let ml_x = rect.x + scale.scale_i32(Wpu(margin_left_wpu).to_pixels(dpi));
+    let bx = (ml_x - 24).max(rect.x + 2);
+    let by = rect.y
+        + scale.scale_i32(Wpu(cm.y_top_wpu - rect.content_y_offset_wpu).to_pixels(dpi));
+    (bx, by, 20, 14)
 }
 
 /// Renders a `Document` into an RGBA8 `PixelBuffer` without OS GUI dependencies.
@@ -1111,6 +1173,26 @@ impl PageRenderer {
                 }
             }
 
+            // Watermark underlay (centered, shaded; omitted in Draft View and before table/body layers).
+            if !is_draft && !page.watermark_lines.is_empty() {
+                self.draw_layout_lines(
+                    buf,
+                    &page.watermark_lines,
+                    None,
+                    sheet_x,
+                    sheet_y,
+                    y_off_wpu,
+                    scale,
+                    config.dpi,
+                    render_dpi,
+                    config.raster_mode,
+                    doc_clip,
+                    ink,
+                    paper,
+                    redline_ink,
+                );
+            }
+
             // Table cell fills and rules (Phase 5 M2), clipped to the dirty region.
             for fill in &page.table_fills {
                 let fx = wpu_to_screen_x(fill.x_wpu);
@@ -1149,6 +1231,24 @@ impl PageRenderer {
                     }
                 }
             }
+            // Footnote separator rules (always drawn when present).
+            for rule in &page.footnote_rules {
+                let thick = scale
+                    .scale_i32(Wpu(rule.thickness_wpu.max(12)).to_pixels(config.dpi))
+                    .max(1);
+                let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
+                if rule.y0_wpu == rule.y1_wpu {
+                    let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
+                    let x1 = wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu));
+                    let y0 = wpu_to_screen_y(rule.y0_wpu);
+                    buf.fill_rect_clipped(x0, y0, (x1 - x0) + thick, thick, rgba, doc_clip);
+                } else {
+                    let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
+                    let y0 = wpu_to_screen_y(rule.y0_wpu.min(rule.y1_wpu));
+                    let y1 = wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu));
+                    buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+                }
+            }
 
             // Crisp WP 8.1 black selection highlight behind selected body tokens.
             if let Some((sel_lo, sel_hi)) = sel {
@@ -1163,7 +1263,7 @@ impl PageRenderer {
                 }
             }
 
-            // Draw body lines (selection-aware), then non-editable header/footer/page-number lines (omitted in Draft View).
+            // Draw body lines (selection-aware), footnotes/endnotes, then non-editable header/footer/page-number lines (omitted in Draft View).
             self.draw_layout_lines(
                 buf,
                 &page.lines,
@@ -1180,6 +1280,42 @@ impl PageRenderer {
                 paper,
                 redline_ink,
             );
+            if !page.footnote_lines.is_empty() {
+                self.draw_layout_lines(
+                    buf,
+                    &page.footnote_lines,
+                    None,
+                    sheet_x,
+                    sheet_y,
+                    y_off_wpu,
+                    scale,
+                    config.dpi,
+                    render_dpi,
+                    config.raster_mode,
+                    doc_clip,
+                    ink,
+                    paper,
+                    redline_ink,
+                );
+            }
+            if !page.endnote_lines.is_empty() {
+                self.draw_layout_lines(
+                    buf,
+                    &page.endnote_lines,
+                    None,
+                    sheet_x,
+                    sheet_y,
+                    y_off_wpu,
+                    scale,
+                    config.dpi,
+                    render_dpi,
+                    config.raster_mode,
+                    doc_clip,
+                    ink,
+                    paper,
+                    redline_ink,
+                );
+            }
             if !is_draft {
                 if !page.header_lines.is_empty() {
                     self.draw_layout_lines(
@@ -1234,6 +1370,43 @@ impl PageRenderer {
                         paper,
                         redline_ink,
                     );
+                }
+                // Non-printing Motif comment bubbles in the left margin (20x14 px #FFFFC8).
+                if config.show_comments && !page.comments.is_empty() {
+                    let bubble_bg = [255, 255, 200, 255];
+                    let bubble_border = [80, 80, 80, 255];
+                    for cm in &page.comments {
+                        let (bx, by, bw, bh) =
+                            comment_bubble_rect(rect, cm, page.margin_left_wpu, config.dpi, scale);
+                        buf.fill_rect_clipped(bx, by, bw, bh, bubble_bg, doc_clip);
+                        buf.fill_rect_clipped(bx, by, bw, 1, bubble_border, doc_clip);
+                        buf.fill_rect_clipped(bx, by + bh - 1, bw, 1, bubble_border, doc_clip);
+                        buf.fill_rect_clipped(bx, by, 1, bh, bubble_border, doc_clip);
+                        buf.fill_rect_clipped(bx + bw - 1, by, 1, bh, bubble_border, doc_clip);
+                        buf.fill_rect_clipped(bx + 3, by + 4, bw - 6, 1, bubble_border, doc_clip);
+                        buf.fill_rect_clipped(bx + 3, by + 8, bw - 9, 1, bubble_border, doc_clip);
+                    }
+                }
+            }
+
+            // Subtle 1px raised Motif bevel around button-style hyperlinks.
+            if !page.hyperlinks.is_empty() {
+                let hi_bevel = [224, 224, 224, 255];
+                let lo_bevel = [112, 112, 112, 255];
+                for hl in &page.hyperlinks {
+                    if !hl.is_button {
+                        continue;
+                    }
+                    let x0 = wpu_to_screen_x(hl.x0_wpu) - 2;
+                    let x1 = wpu_to_screen_x(hl.x1_wpu) + 2;
+                    let y0 = wpu_to_screen_y(hl.y0_wpu) - 1;
+                    let y1 = wpu_to_screen_y(hl.y1_wpu) + 1;
+                    let bw = (x1 - x0).max(4);
+                    let bh = (y1 - y0).max(4);
+                    buf.fill_rect_clipped(x0, y0, bw, 1, hi_bevel, doc_clip);
+                    buf.fill_rect_clipped(x0, y0, 1, bh, hi_bevel, doc_clip);
+                    buf.fill_rect_clipped(x0, y0 + bh - 1, bw, 1, lo_bevel, doc_clip);
+                    buf.fill_rect_clipped(x0 + bw - 1, y0, 1, bh, lo_bevel, doc_clip);
                 }
             }
         }
@@ -1525,6 +1698,12 @@ impl PageRenderer {
                         || v.inline_number_off().is_some()
                         || v.is_table_col_def()
                         || v.is_table_def_off()
+                        || v.note_off().is_some()
+                        || v.is_endnote_placement_off()
+                        || v.is_outline_item_off()
+                        || v.is_counter_display_off()
+                        || v.is_mark_toc_end()
+                        || v.is_cross_ref_end()
                         || matches!(
                             v.style_marker(),
                             Some((
@@ -1543,25 +1722,55 @@ impl PageRenderer {
             }
 
             let style_chip = match tok {
-                Token::RawVariable(v) => match v.style_marker() {
-                    Some((StyleMarkerKind::CharBeginOn | StyleMarkerKind::ParaBeginOn1, _)) => {
+                Token::RawVariable(v) => {
+                    if let Some((StyleMarkerKind::CharBeginOn | StyleMarkerKind::ParaBeginOn1, _)) =
+                        v.style_marker()
+                    {
                         let lbl = doc
                             .reveal_label_for_token(tok)
                             .unwrap_or_else(|| "[Style]".to_string())
                             .trim_matches(|c| c == '[' || c == ']')
                             .to_string();
                         Some((lbl, false, true))
-                    }
-                    Some((StyleMarkerKind::CharEndOn | StyleMarkerKind::ParaEndOn, _)) => {
+                    } else if let Some((StyleMarkerKind::CharEndOn | StyleMarkerKind::ParaEndOn, _)) =
+                        v.style_marker()
+                    {
                         let lbl = doc
                             .reveal_label_for_token(tok)
                             .unwrap_or_else(|| "[Style]".to_string())
                             .trim_matches(|c| c == '[' || c == ']')
                             .to_string();
                         Some((lbl, true, false))
+                    } else if v.hyperlink_begin().is_some() {
+                        Some(("Hyperlink".to_string(), false, true))
+                    } else if v.is_hyperlink_end() {
+                        Some(("Hyperlink".to_string(), true, false))
+                    } else if v.is_gen_txt_begin() {
+                        Some(("Gen Txt".to_string(), false, true))
+                    } else if v.is_gen_txt_end() {
+                        Some(("Gen Txt".to_string(), true, false))
+                    } else if v.subdoc_expanded_begin().is_some() {
+                        Some(("Subdoc".to_string(), false, true))
+                    } else if v.subdoc_expanded_end().is_some() {
+                        Some(("Subdoc".to_string(), true, false))
+                    } else if let Some(pid) = v.bookmark_pid() {
+                        doc.wpd_prefix()
+                            .and_then(|p| p.bookmark_by_pid(pid))
+                            .and_then(|bm| {
+                                if bm.is_selected {
+                                    Some((
+                                        format!("Bookmark:{}", bm.name),
+                                        bm.is_selected_end,
+                                        !bm.is_selected_end,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                    } else {
+                        None
                     }
-                    _ => None,
-                },
+                }
                 _ => None,
             };
 
@@ -1879,13 +2088,19 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
         && a.margin_guide_rgb == b.margin_guide_rgb
         && a.size_ratios == b.size_ratios
         && a.zoom_percent == b.zoom_percent
+        && a.show_comments == b.show_comments
 }
 
 fn draft_page_bounds_wpu(p: &PageLayout) -> (i32, i32) {
     let mut y_start = p.body_top_wpu.max(0);
     let mut y_end = y_start;
     let mut saw_content = false;
-    for line in &p.lines {
+    for line in p
+        .lines
+        .iter()
+        .chain(p.footnote_lines.iter())
+        .chain(p.endnote_lines.iter())
+    {
         if !saw_content {
             y_start = y_start.min(line.y_top_wpu.max(0));
             saw_content = true;
@@ -2193,6 +2408,12 @@ fn page_diff_vertical_band(
         || old_p.page_number_line != new_p.page_number_line
         || old_p.table_fills != new_p.table_fills
         || old_p.table_rules != new_p.table_rules
+        || old_p.watermark_lines != new_p.watermark_lines
+        || old_p.footnote_lines != new_p.footnote_lines
+        || old_p.footnote_rules != new_p.footnote_rules
+        || old_p.endnote_lines != new_p.endnote_lines
+        || old_p.comments != new_p.comments
+        || old_p.hyperlinks != new_p.hyperlinks
     {
         return page_span();
     }

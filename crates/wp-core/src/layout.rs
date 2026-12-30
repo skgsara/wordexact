@@ -430,6 +430,73 @@ pub struct LayoutRule {
     pub rgb: [u8; 3],
 }
 
+/// Non-printing Comment marker positioned in the page's left margin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutComment {
+    pub token_index: usize,
+    pub comment_pid: u16,
+    pub y_top_wpu: i32,
+    pub preview: String,
+}
+
+/// Hyperlink hit-box and PDF annotation rectangle in WPU coordinates (top-left origin).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutHyperlink {
+    pub x0_wpu: i32,
+    pub y0_wpu: i32,
+    pub x1_wpu: i32,
+    pub y1_wpu: i32,
+    pub target: String,
+    pub bookmark: String,
+    pub is_button: bool,
+}
+
+/// Collected TOC mark emitted during `collect_layout_index()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TocIndexEntry {
+    pub level: u8,
+    pub text: String,
+    pub page_number: u32,
+    pub page_method: PageNumberMethod,
+}
+
+/// Collected Index mark emitted during `collect_layout_index()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexMarkEntry {
+    pub heading: String,
+    pub subheading: String,
+    pub page_number: u32,
+}
+
+/// Collected Table of Authorities mark emitted during `collect_layout_index()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToaMarkEntry {
+    pub section: u8,
+    pub short_form: String,
+    pub full_text: String,
+    pub page_number: u32,
+}
+
+/// Resolved snapshot captured at a `[Target: name]` (`0xDB 0x58`) token.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossRefTargetValue {
+    pub page: u32,
+    pub page_method: PageNumberMethod,
+    pub footnote_number: u32,
+    pub endnote_number: u32,
+    pub paragraph_number: String,
+    pub counter_values: BTreeMap<String, String>,
+}
+
+/// Aggregate index data collected during `collect_layout_index()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutIndexData {
+    pub toc_entries: Vec<TocIndexEntry>,
+    pub index_entries: Vec<IndexMarkEntry>,
+    pub toa_entries: Vec<ToaMarkEntry>,
+    pub targets: BTreeMap<String, CrossRefTargetValue>,
+}
+
 /// Complete layout for a single page (Phase 2 / Phase 5 multi-page).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageLayout {
@@ -461,6 +528,20 @@ pub struct PageLayout {
     #[serde(default)]
     pub page_number_line: Option<LayoutLine>,
     pub lines: Vec<LayoutLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watermark_lines: Vec<LayoutLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub footnote_lines: Vec<LayoutLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub footnote_rules: Vec<LayoutRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endnote_lines: Vec<LayoutLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<LayoutComment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperlinks: Vec<LayoutHyperlink>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bookmark_targets: BTreeMap<String, i32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_fills: Vec<LayoutRect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -615,16 +696,21 @@ impl DocumentLayout {
 }
 
 impl PageLayout {
-    /// Return all drawable lines on this page (headers, body, footers, page number).
+    /// Return all drawable foreground lines on this page (headers, body, footnotes, endnotes, footers, page number).
+    /// Note: `watermark_lines` are intentionally excluded so callers render them underneath rules/fills/text.
     pub fn all_drawable_lines(&self) -> Vec<&LayoutLine> {
         let mut out = Vec::with_capacity(
             self.header_lines.len()
                 + self.lines.len()
+                + self.footnote_lines.len()
+                + self.endnote_lines.len()
                 + self.footer_lines.len()
                 + usize::from(self.page_number_line.is_some()),
         );
         out.extend(self.header_lines.iter());
         out.extend(self.lines.iter());
+        out.extend(self.footnote_lines.iter());
+        out.extend(self.endnote_lines.iter());
         out.extend(self.footer_lines.iter());
         if let Some(ref pn) = self.page_number_line {
             out.push(pn);
@@ -889,6 +975,20 @@ struct LayoutState {
     temp_right_indent_wpu: i32,
     first_line_hang_wpu: i32,
     in_block_protect: bool,
+    // Phase 9 M2 state:
+    watermarks: [Option<(HeaderFooterOccurrence, u16)>; 2],
+    text_shading_pct: u8,
+    footnote_seq: u32,
+    endnote_seq: u32,
+    footnote_method: PageNumberMethod,
+    endnote_method: PageNumberMethod,
+    footnote_options: crate::codes::FootnoteOptions,
+    pending_endnotes: Vec<(u32, u16)>,
+    active_hyperlink: Option<crate::codes::HyperlinkDef>,
+    active_outline_preset: crate::outline::OutlinePreset,
+    outline_counts: [u32; 8],
+    counters: crate::outline::CounterState,
+    last_outline_marker: String,
 }
 
 fn hf_slot(kind: HeaderFooterKind) -> usize {
@@ -900,11 +1000,19 @@ fn hf_slot(kind: HeaderFooterKind) -> usize {
     }
 }
 
+fn wmk_slot(kind: crate::codes::WatermarkKind) -> usize {
+    match kind {
+        crate::codes::WatermarkKind::WatermarkA => 0,
+        crate::codes::WatermarkKind::WatermarkB => 1,
+    }
+}
+
 fn is_page_level_token(token: &Token) -> bool {
     match token {
         Token::MarginTop(_) | Token::MarginBottom(_) => true,
         Token::RawVariable(raw) => {
             raw.header_footer_def().is_some()
+                || raw.watermark_def().is_some()
                 || raw.header_distance_wpu().is_some()
                 || raw.footer_distance_wpu().is_some()
                 || raw.suppress_mask().is_some()
@@ -974,7 +1082,36 @@ impl LayoutState {
             temp_right_indent_wpu: 0,
             first_line_hang_wpu: 0,
             in_block_protect: false,
+            watermarks: [None; 2],
+            text_shading_pct: 100,
+            footnote_seq: 1,
+            endnote_seq: 1,
+            footnote_method: PageNumberMethod::Arabic,
+            endnote_method: PageNumberMethod::Arabic,
+            footnote_options: crate::codes::FootnoteOptions::default(),
+            pending_endnotes: Vec::new(),
+            active_hyperlink: None,
+            active_outline_preset: crate::outline::OutlinePreset::Outline,
+            outline_counts: [0u32; 8],
+            counters: crate::outline::CounterState::new(),
+            last_outline_marker: String::new(),
         }
+    }
+
+    fn effective_text_color(&self) -> [u8; 3] {
+        if self.active_hyperlink.is_some() {
+            return [0, 0, 255];
+        }
+        if self.text_shading_pct < 100 {
+            let pct = self.text_shading_pct.clamp(0, 100) as u32;
+            let blend = |c: u8| -> u8 { ((c as u32 * pct + 255 * (100 - pct) + 50) / 100).min(255) as u8 };
+            return [
+                blend(self.text_color_rgb[0]),
+                blend(self.text_color_rgb[1]),
+                blend(self.text_color_rgb[2]),
+            ];
+        }
+        self.text_color_rgb
     }
 
     fn has(&self, attr: Attribute) -> bool {
@@ -1046,6 +1183,17 @@ impl LayoutState {
                         self.headers_footers[slot] = Some((occ, p));
                     } else {
                         self.headers_footers[slot] = None;
+                    }
+                    handled = true;
+                }
+                if let Some((kind, occ, pid)) = raw.watermark_def() {
+                    let slot = wmk_slot(kind);
+                    if occ == HeaderFooterOccurrence::Discontinue {
+                        self.watermarks[slot] = None;
+                    } else if let Some(p) = pid {
+                        self.watermarks[slot] = Some((occ, p));
+                    } else {
+                        self.watermarks[slot] = None;
                     }
                     handled = true;
                 }
@@ -1204,6 +1352,43 @@ impl LayoutState {
                     self.in_block_protect = on;
                     handled = true;
                 }
+                if let Some(pct) = raw.text_shading_pct() {
+                    self.text_shading_pct = pct.min(100);
+                    handled = true;
+                }
+                if let Some((kind, val)) = raw.note_set_number() {
+                    match kind {
+                        crate::codes::NoteKind::Footnote => self.footnote_seq = val.max(1),
+                        crate::codes::NoteKind::Endnote => self.endnote_seq = val.max(1),
+                    }
+                    handled = true;
+                }
+                if let Some((kind, method)) = raw.note_method() {
+                    match kind {
+                        crate::codes::NoteKind::Footnote => self.footnote_method = method,
+                        crate::codes::NoteKind::Endnote => self.endnote_method = method,
+                    }
+                    handled = true;
+                }
+                if let Some(opts) = raw.footnote_options() {
+                    self.footnote_options = opts;
+                    handled = true;
+                }
+                if let Some((preset, pid_opt)) = raw.outline_define() {
+                    self.active_outline_preset = pid_opt
+                        .and_then(|pid| doc.wpd_prefix().and_then(|p| p.outline_style_by_pid(pid)))
+                        .map(|s| s.preset)
+                        .unwrap_or(preset);
+                    self.outline_counts = [0u32; 8];
+                    handled = true;
+                }
+                if let Some((pid, _levels)) = raw.counter_define() {
+                    if let Some(def) = doc.wpd_prefix().and_then(|p| p.counter_by_pid(pid)) {
+                        self.counters
+                            .define(&def.name, def.levels, def.methods, def.initial_values);
+                    }
+                    handled = true;
+                }
                 handled
             }
             _ => false,
@@ -1254,6 +1439,7 @@ struct PendingItem {
     /// When `kind == Glyph`, holds styled glyph info.
     glyph: Option<(char, FontStyle, Decorations)>,
     tab_meta: Option<TabMeta>,
+    hyperlink_slot: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1279,14 +1465,14 @@ struct Decorations {
 impl Decorations {
     fn from_state(state: &LayoutState) -> Self {
         Self {
-            underline: state.has(Attribute::Underline),
+            underline: state.has(Attribute::Underline) || state.active_hyperlink.is_some(),
             double_underline: state.has(Attribute::DoubleUnderline),
             strikeout: state.has(Attribute::Strikeout),
             redline: state.has(Attribute::Redline),
             reverse_video: state.has(Attribute::ReverseVideo),
             outline: state.has(Attribute::Outline),
             shadow: state.has(Attribute::Shadow),
-            color_rgb: state.text_color_rgb,
+            color_rgb: state.effective_text_color(),
         }
     }
 }
@@ -1448,6 +1634,43 @@ fn finalize_line_into(
     fallback_metrics: FontLineMetrics,
     cursor_tok: Option<usize>,
     cursor_pos: &mut Option<LayoutCursor>,
+) {
+    finalize_line_core(
+        lines,
+        y_top_wpu,
+        page_width_wpu,
+        items,
+        start_tok,
+        end_tok,
+        ml,
+        mr,
+        just,
+        spacing_fp16,
+        ended_by,
+        fallback_metrics,
+        cursor_tok,
+        cursor_pos,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_line_core(
+    lines: &mut Vec<LayoutLine>,
+    y_top_wpu: &mut i32,
+    page_width_wpu: i32,
+    items: Vec<PendingItem>,
+    start_tok: usize,
+    end_tok: usize,
+    ml: i32,
+    mr: i32,
+    just: Justification,
+    spacing_fp16: u32,
+    ended_by: LineBreakKind,
+    fallback_metrics: FontLineMetrics,
+    cursor_tok: Option<usize>,
+    cursor_pos: &mut Option<LayoutCursor>,
+    mut hyperlinks_out: Option<(&mut Vec<LayoutHyperlink>, &[crate::codes::HyperlinkDef])>,
 ) {
     let (line_height_wpu, baseline_rel_wpu, _) =
         compute_line_height_and_baseline(&items, spacing_fp16, fallback_metrics);
@@ -1655,12 +1878,79 @@ fn finalize_line_into(
         vis_w_wpu
     };
 
+    let line_y_top = *y_top_wpu;
+    if let Some((out_links, defs)) = hyperlinks_out.as_mut() {
+        let mut active_slot: Option<(usize, i32, i32)> = None;
+        let mut hx_sub = x_offset_wpu as i64 * SUB_WPU_PER_WPU;
+        let mut hseen = 0i64;
+        for (i, it) in items.iter().enumerate() {
+            if i >= vis_end {
+                break;
+            }
+            let gx0 = ml + div_round_i64(hx_sub, SUB_WPU_PER_WPU) as i32;
+            let mut step = if i < tab_widths_override.len() {
+                tab_widths_override[i].unwrap_or(it.sub_wpu_width)
+            } else {
+                it.sub_wpu_width
+            };
+            if it.kind == PendingKind::Space && extra_per_space_sub > 0 {
+                step += extra_per_space_sub;
+                if hseen < extra_space_rem {
+                    step += 1;
+                }
+                hseen += 1;
+            }
+            let gx1 = ml + div_round_i64(hx_sub + step, SUB_WPU_PER_WPU) as i32;
+            hx_sub += step;
+            match (active_slot, it.hyperlink_slot) {
+                (Some((s, x0, _)), Some(ns)) if s == ns => {
+                    active_slot = Some((s, x0, gx1.max(x0)));
+                }
+                (Some((s, x0, x1)), other) => {
+                    if let Some(def) = defs.get(s) {
+                        if x1 > x0 {
+                            out_links.push(LayoutHyperlink {
+                                x0_wpu: x0,
+                                y0_wpu: line_y_top,
+                                x1_wpu: x1,
+                                y1_wpu: line_y_top + line_height_wpu,
+                                target: def.target.clone(),
+                                bookmark: def.bookmark.clone(),
+                                is_button: def.is_button,
+                            });
+                        }
+                    }
+                    active_slot = other.map(|ns| (ns, gx0, gx1.max(gx0)));
+                }
+                (None, Some(ns)) => {
+                    active_slot = Some((ns, gx0, gx1.max(gx0)));
+                }
+                (None, None) => {}
+            }
+        }
+        if let Some((s, x0, x1)) = active_slot {
+            if let Some(def) = defs.get(s) {
+                if x1 > x0 {
+                    out_links.push(LayoutHyperlink {
+                        x0_wpu: x0,
+                        y0_wpu: line_y_top,
+                        x1_wpu: x1,
+                        y1_wpu: line_y_top + line_height_wpu,
+                        target: def.target.clone(),
+                        bookmark: def.bookmark.clone(),
+                        is_button: def.is_button,
+                    });
+                }
+            }
+        }
+    }
+
     lines.push(LayoutLine {
         line_index: line_idx,
         start_token: start_tok,
         end_token: end_tok,
         x_start_wpu: ml + x_offset_wpu,
-        y_top_wpu: *y_top_wpu,
+        y_top_wpu: line_y_top,
         baseline_y_wpu,
         line_height_wpu,
         width_wpu: final_w_wpu,
@@ -1720,6 +2010,7 @@ fn make_char_pending_item(
         suppress_at_wrap: is_space,
         glyph: Some((draw_ch, style, dec)),
         tab_meta: None,
+        hyperlink_slot: None,
     }
 }
 
@@ -1803,6 +2094,7 @@ fn make_margin_align_pending_item(
         suppress_at_wrap: false,
         glyph: None,
         tab_meta: Some(build_tab_meta(align, dot_leader, target, sp_wpu, state, metrics)),
+        hyperlink_slot: None,
     }
 }
 
@@ -1852,6 +2144,7 @@ fn make_tab_pending_item_with_action(
         suppress_at_wrap: false,
         glyph: None,
         tab_meta,
+        hyperlink_slot: None,
     }
 }
 
@@ -1975,6 +2268,7 @@ fn make_token_pending_item(
                 suppress_at_wrap: false,
                 glyph: Some((draw_ch, style, dec)),
                 tab_meta: None,
+                hyperlink_slot: None,
             })
         }
         Token::SoftReturn => {
@@ -1998,6 +2292,7 @@ fn make_token_pending_item(
                 suppress_at_wrap: true,
                 glyph: Some((draw_ch, style, dec)),
                 tab_meta: None,
+                hyperlink_slot: None,
             })
         }
         Token::RawVariable(raw) if raw.is_soft_eol() || raw.is_soft_eol_soft_page() => {
@@ -2021,6 +2316,7 @@ fn make_token_pending_item(
                 suppress_at_wrap: true,
                 glyph: Some((draw_ch, style, dec)),
                 tab_meta: None,
+                hyperlink_slot: None,
             })
         }
         Token::RawSingleByte(crate::codes::HYPH_HARD) => {
@@ -2048,6 +2344,7 @@ fn make_token_pending_item(
                 suppress_at_wrap: false,
                 glyph: Some((draw_ch, style, dec)),
                 tab_meta: None,
+                hyperlink_slot: None,
             })
         }
         Token::RawSingleByte(crate::codes::HYPH_SOFT | crate::codes::HYPH_SOFT_RETURN) => {
@@ -2063,6 +2360,7 @@ fn make_token_pending_item(
                 suppress_at_wrap: false,
                 glyph: None,
                 tab_meta: None,
+                hyperlink_slot: None,
             })
         }
         _ => tok
@@ -2084,6 +2382,8 @@ fn layout_subdocument_lines(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     uses_total_pages: &mut bool,
+    default_shading_pct: u8,
+    note_num_override: Option<(crate::codes::NoteKind, u32, PageNumberMethod)>,
 ) -> Vec<LayoutLine> {
     let mut state = LayoutState {
         page_width_wpu: page_state.page_width_wpu,
@@ -2125,6 +2425,19 @@ fn layout_subdocument_lines(
         temp_right_indent_wpu: 0,
         first_line_hang_wpu: 0,
         in_block_protect: false,
+        watermarks: [None; 2],
+        text_shading_pct: default_shading_pct.min(100),
+        footnote_seq: 1,
+        endnote_seq: 1,
+        footnote_method: page_state.footnote_method,
+        endnote_method: page_state.endnote_method,
+        footnote_options: page_state.footnote_options,
+        pending_endnotes: Vec::new(),
+        active_hyperlink: None,
+        active_outline_preset: crate::outline::OutlinePreset::Outline,
+        outline_counts: [0u32; 8],
+        counters: crate::outline::CounterState::new(),
+        last_outline_marker: String::new(),
     };
 
     let mut y_top_wpu = start_y_wpu;
@@ -2253,6 +2566,14 @@ fn layout_subdocument_lines(
                         *uses_total_pages = true;
                         total_pages.to_string()
                     }
+                    InlineNumberKind::FootnoteNumber => match note_num_override {
+                        Some((crate::codes::NoteKind::Footnote, n, m)) => m.format_number(n),
+                        _ => "1".to_string(),
+                    },
+                    InlineNumberKind::EndnoteNumber => match note_num_override {
+                        Some((crate::codes::NoteKind::Endnote, n, m)) => m.format_number(n),
+                        _ => "1".to_string(),
+                    },
                 };
                 for ch in expanded.chars() {
                     let it = make_char_pending_item(
@@ -2511,6 +2832,19 @@ fn build_page_number_line(
         temp_right_indent_wpu: 0,
         first_line_hang_wpu: 0,
         in_block_protect: false,
+        watermarks: [None; 2],
+        text_shading_pct: 100,
+        footnote_seq: 1,
+        endnote_seq: 1,
+        footnote_method: PageNumberMethod::Arabic,
+        endnote_method: PageNumberMethod::Arabic,
+        footnote_options: crate::codes::FootnoteOptions::default(),
+        pending_endnotes: Vec::new(),
+        active_hyperlink: None,
+        active_outline_preset: crate::outline::OutlinePreset::Outline,
+        outline_counts: [0u32; 8],
+        counters: crate::outline::CounterState::new(),
+        last_outline_marker: String::new(),
     };
 
     let mut items = Vec::with_capacity(expanded.len());
@@ -2553,6 +2887,7 @@ struct PageChrome {
     header_lines: Vec<LayoutLine>,
     footer_lines: Vec<LayoutLine>,
     page_number_line: Option<LayoutLine>,
+    watermark_lines: Vec<LayoutLine>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2595,6 +2930,8 @@ fn compute_page_chrome(
                         metrics,
                         options,
                         uses_total_pages,
+                        100,
+                        None,
                     );
                     if let Some(last) = hlines.last() {
                         hdr_y = last.y_top_wpu + last.line_height_wpu;
@@ -2632,6 +2969,8 @@ fn compute_page_chrome(
                         metrics,
                         options,
                         uses_total_pages,
+                        100,
+                        None,
                     );
                     if let Some(last) = flines.last() {
                         ftr_h = last.y_top_wpu + last.line_height_wpu;
@@ -2690,6 +3029,46 @@ fn compute_page_chrome(
         body_bottom_wpu = body_bottom_wpu.min(sep_y);
     }
 
+    // Active watermarks (Watermark A, Watermark B), centered vertically without altering body bounds.
+    let mut watermark_lines = Vec::new();
+    for kind in [
+        crate::codes::WatermarkKind::WatermarkA,
+        crate::codes::WatermarkKind::WatermarkB,
+    ] {
+        if (suppress_mask & kind.suppress_bit()) != 0 {
+            continue;
+        }
+        if let Some((occ, pid)) = state.watermarks[wmk_slot(kind)] {
+            if occ.matches_page(disp_num) {
+                if let Some(sub_toks) = doc.subdocument_tokens(pid) {
+                    let mut wlines = layout_subdocument_lines(
+                        doc,
+                        &sub_toks,
+                        state,
+                        initial_font_family,
+                        initial_size_50pt,
+                        disp_num,
+                        total_pages,
+                        0,
+                        metrics,
+                        options,
+                        uses_total_pages,
+                        25,
+                        None,
+                    );
+                    if let Some(last) = wlines.last() {
+                        let block_h = (last.y_top_wpu + last.line_height_wpu).max(0);
+                        let avail_top = state.margin_top_wpu;
+                        let avail_bot = (state.page_height_wpu - state.margin_bottom_wpu).max(avail_top);
+                        let dy = avail_top + ((avail_bot - avail_top - block_h).max(0)) / 2;
+                        shift_lines_y(&mut wlines, dy);
+                    }
+                    watermark_lines.append(&mut wlines);
+                }
+            }
+        }
+    }
+
     PageChrome {
         body_top_wpu,
         body_bottom_wpu,
@@ -2698,6 +3077,7 @@ fn compute_page_chrome(
         header_lines,
         footer_lines,
         page_number_line,
+        watermark_lines,
     }
 }
 
@@ -3935,6 +4315,82 @@ struct CachedPageCheckpoint {
     page_uses_total_pages: bool,
 }
 
+const FOOTNOTE_SEP_HEADER_WPU: i32 = 312; // 200 gap above rule + 12 rule + 100 gap below rule
+
+fn footnote_block_height_wpu(notes: &[Vec<LayoutLine>], space_between_wpu: i32) -> i32 {
+    if notes.is_empty() {
+        return 0;
+    }
+    let gap = space_between_wpu.max(0);
+    let mut sum = FOOTNOTE_SEP_HEADER_WPU;
+    for (i, nlines) in notes.iter().enumerate() {
+        if i > 0 {
+            sum = sum.saturating_add(gap);
+        }
+        let nh = nlines
+            .last()
+            .map(|l| (l.y_top_wpu + l.line_height_wpu).max(0))
+            .unwrap_or(0);
+        sum = sum.saturating_add(nh);
+    }
+    sum
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_pending_endnotes_into(
+    doc: &Document,
+    pending: &mut Vec<(u32, u16)>,
+    out_lines: &mut Vec<LayoutLine>,
+    y_top_wpu: &mut i32,
+    eff_body_bottom_wpu: i32,
+    allow_first_overflow: bool,
+    state: &LayoutState,
+    initial_font_family: &str,
+    initial_size_50pt: u32,
+    estimated_total_pages: usize,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    uses_total_pages: &mut bool,
+) -> bool {
+    let mut placed_any = !allow_first_overflow;
+    let gap = state.footnote_options.space_between_notes_wpu.max(60);
+    while !pending.is_empty() {
+        let (num, pid) = pending[0];
+        let Some(sub_toks) = doc.subdocument_tokens(pid) else {
+            pending.remove(0);
+            continue;
+        };
+        let mut elines = layout_subdocument_lines(
+            doc,
+            &sub_toks,
+            state,
+            initial_font_family,
+            initial_size_50pt,
+            state.displayed_page_number,
+            estimated_total_pages,
+            0,
+            metrics,
+            options,
+            uses_total_pages,
+            100,
+            Some((crate::codes::NoteKind::Endnote, num, state.endnote_method)),
+        );
+        let eh = elines
+            .last()
+            .map(|l| (l.y_top_wpu + l.line_height_wpu).max(0))
+            .unwrap_or(0);
+        if placed_any && *y_top_wpu + eh > eff_body_bottom_wpu {
+            return true; // overflowed; caller continues remaining pending endnotes on next page
+        }
+        shift_lines_y(&mut elines, *y_top_wpu);
+        out_lines.append(&mut elines);
+        *y_top_wpu = y_top_wpu.saturating_add(eh).saturating_add(gap);
+        pending.remove(0);
+        placed_any = true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_single_page(
     doc: &Document,
@@ -4008,6 +4464,14 @@ fn layout_single_page(
                         || rv.advance_spec().is_some()
                         || rv.cond_eop_lines().is_some()
                         || rv.block_protect().is_some()
+                        || rv.note_on().is_some()
+                        || rv.endnote_placement().is_some()
+                        || rv.comment_pid().is_some()
+                        || rv.bookmark_pid().is_some()
+                        || rv.hyperlink_begin().is_some()
+                        || rv.outline_item_on().is_some()
+                        || rv.counter_action().is_some()
+                        || rv.inline_number_on().is_some()
                     {
                         break;
                     }
@@ -4039,6 +4503,10 @@ fn layout_single_page(
             }
         }
 
+        if state.footnote_options.restart_each_page {
+            state.footnote_seq = 1;
+        }
+
         let mut chrome_uses_total = false;
         let chrome = compute_page_chrome(
             doc,
@@ -4066,10 +4534,28 @@ fn layout_single_page(
         let mut lines: Vec<LayoutLine> = Vec::new();
         let mut table_fills: Vec<LayoutRect> = Vec::new();
         let mut table_rules: Vec<LayoutRule> = Vec::new();
+        let mut page_footnotes: Vec<Vec<LayoutLine>> = Vec::new();
+        let mut endnote_lines: Vec<LayoutLine> = Vec::new();
+        let mut comments: Vec<LayoutComment> = Vec::new();
+        let mut hyperlinks: Vec<LayoutHyperlink> = Vec::new();
+        let mut hyperlink_defs: Vec<crate::codes::HyperlinkDef> = Vec::new();
+        let mut active_hyperlink_slot: Option<usize> = state.active_hyperlink.as_ref().map(|d| {
+            hyperlink_defs.push(d.clone());
+            hyperlink_defs.len() - 1
+        });
+        let mut bookmark_log: Vec<(usize, String, i32)> = Vec::new();
+        let mut current_note_ref: Option<(crate::codes::NoteKind, u32)> = None;
+        let mut skip_inline_number: Option<InlineNumberKind> = None;
+        let mut skip_outline_off = false;
+        let mut skip_counter_off = false;
+        let mut skip_endnote_place_off = false;
+
         let mut current: Vec<PendingItem> = Vec::new();
         let mut line_start_tok = page_start_tok;
         let mut line_start_state = state.clone();
         let mut line_start_f1 = f1_skip_depth_at_page_start;
+        let mut line_start_footnotes_len = 0usize;
+        let mut last_break_footnotes_len = 0usize;
         let mut line_margin_left = state.margin_left_wpu;
         let mut line_margin_right = state.margin_right_wpu;
         let mut line_just = state.justification;
@@ -4234,16 +4720,371 @@ fn layout_single_page(
                 continue;
             }
 
+            // Phase 9 M2 skip-cached-expansion guards (cleared defensively at any line break).
+            let is_hard_brk = tok.is_line_break();
+            if is_hard_brk {
+                skip_inline_number = None;
+                skip_outline_off = false;
+                skip_counter_off = false;
+                skip_endnote_place_off = false;
+            }
+            if let Token::RawVariable(rv) = tok {
+                if skip_outline_off {
+                    if rv.is_outline_item_off() {
+                        skip_outline_off = false;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if skip_counter_off {
+                    if rv.is_counter_display_off() {
+                        skip_counter_off = false;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if skip_endnote_place_off {
+                    if rv.is_endnote_placement_off() {
+                        skip_endnote_place_off = false;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if let Some(sk) = skip_inline_number {
+                    if rv.inline_number_off() == Some(sk) || rv.note_off().is_some() {
+                        skip_inline_number = None;
+                        if rv.note_off().is_some() {
+                            current_note_ref = None;
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+            } else if skip_outline_off || skip_counter_off || skip_endnote_place_off || skip_inline_number.is_some() {
+                idx += 1;
+                continue;
+            }
+
+            // Phase 9 M2 inline token handlers.
+            if let Token::RawVariable(rv) = tok {
+                if let Some(pid) = rv.comment_pid() {
+                    let preview = doc
+                        .comment_text(pid)
+                        .unwrap_or_default()
+                        .trim()
+                        .chars()
+                        .take(48)
+                        .collect();
+                    comments.push(LayoutComment {
+                        token_index: idx,
+                        comment_pid: pid,
+                        y_top_wpu,
+                        preview,
+                    });
+                    idx += 1;
+                    continue;
+                }
+                if let Some(pid) = rv.bookmark_pid() {
+                    if let Some(bm) = doc.wpd_prefix().and_then(|p| p.bookmark_by_pid(pid)) {
+                        if !bm.is_quickmark && !bm.is_selected_end && !bm.name.is_empty() {
+                            bookmark_log.push((idx, bm.name.to_ascii_lowercase(), y_top_wpu));
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if let Some(def) = rv.hyperlink_begin() {
+                    let slot = hyperlink_defs.len();
+                    hyperlink_defs.push(def.clone());
+                    state.active_hyperlink = Some(def);
+                    active_hyperlink_slot = Some(slot);
+                    idx += 1;
+                    continue;
+                }
+                if rv.is_hyperlink_end() {
+                    state.active_hyperlink = None;
+                    active_hyperlink_slot = None;
+                    idx += 1;
+                    continue;
+                }
+                if let Some((kind, pid)) = rv.note_on() {
+                    match kind {
+                        crate::codes::NoteKind::Footnote => {
+                            let num = state.footnote_seq;
+                            if let Some(sub_toks) = doc.subdocument_tokens(pid) {
+                                let flines = layout_subdocument_lines(
+                                    doc,
+                                    &sub_toks,
+                                    &state,
+                                    initial_font_family,
+                                    initial_size_50pt,
+                                    displayed_page_number,
+                                    estimated_total_pages,
+                                    0,
+                                    metrics,
+                                    options,
+                                    &mut page_uses_total_pages,
+                                    100,
+                                    Some((crate::codes::NoteKind::Footnote, num, state.footnote_method)),
+                                );
+                                // Check whether adding this footnote would exceed available space.
+                                let mut prov_h = footnote_block_height_wpu(
+                                    &page_footnotes,
+                                    state.footnote_options.space_between_notes_wpu,
+                                );
+                                let this_h = flines
+                                    .last()
+                                    .map(|l| (l.y_top_wpu + l.line_height_wpu).max(0))
+                                    .unwrap_or(0);
+                                if page_footnotes.is_empty() {
+                                    prov_h = prov_h.saturating_add(FOOTNOTE_SEP_HEADER_WPU);
+                                } else {
+                                    prov_h = prov_h.saturating_add(
+                                        state.footnote_options.space_between_notes_wpu.max(0),
+                                    );
+                                }
+                                prov_h = prov_h.saturating_add(this_h);
+                                let fb = default_metrics_for(&state, metrics);
+                                let (lh, _, _) =
+                                    compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
+                                if !lines.is_empty()
+                                    && y_top_wpu + lh > chrome.body_bottom_wpu - prov_h
+                                {
+                                    page_footnotes.truncate(line_start_footnotes_len);
+                                    page_ended_by_overflow = true;
+                                    next_page_start_tok = if line_start_tok <= page_start_tok {
+                                        idx + 1
+                                    } else {
+                                        line_start_tok
+                                    };
+                                    next_page_state = line_start_state.clone();
+                                    next_page_f1 = line_start_f1;
+                                    break;
+                                }
+                                page_footnotes.push(flines);
+                            }
+                            state.footnote_seq = state.footnote_seq.saturating_add(1);
+                            current_note_ref = Some((crate::codes::NoteKind::Footnote, num));
+                        }
+                        crate::codes::NoteKind::Endnote => {
+                            let num = state.endnote_seq;
+                            state.endnote_seq = state.endnote_seq.saturating_add(1);
+                            state.pending_endnotes.push((num, pid));
+                            current_note_ref = Some((crate::codes::NoteKind::Endnote, num));
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if rv.note_off().is_some() {
+                    current_note_ref = None;
+                    idx += 1;
+                    continue;
+                }
+                if let Some(on_kind) = rv.inline_number_on() {
+                    let expanded = match on_kind {
+                        InlineNumberKind::PageNumber => {
+                            state.page_number_method.format_number(displayed_page_number)
+                        }
+                        InlineNumberKind::TotalPages => {
+                            page_uses_total_pages = true;
+                            estimated_total_pages.to_string()
+                        }
+                        InlineNumberKind::FootnoteNumber => {
+                            let n = match current_note_ref {
+                                Some((crate::codes::NoteKind::Footnote, v)) => v,
+                                _ => state.footnote_seq.saturating_sub(1).max(1),
+                            };
+                            state.footnote_method.format_number(n)
+                        }
+                        InlineNumberKind::EndnoteNumber => {
+                            let n = match current_note_ref {
+                                Some((crate::codes::NoteKind::Endnote, v)) => v,
+                                _ => state.endnote_seq.saturating_sub(1).max(1),
+                            };
+                            state.endnote_method.format_number(n)
+                        }
+                    };
+                    for ch in expanded.chars() {
+                        let mut it = make_char_pending_item(
+                            idx,
+                            ch,
+                            &state,
+                            metrics,
+                            options,
+                            last_char.as_ref(),
+                        );
+                        it.hyperlink_slot = active_hyperlink_slot;
+                        if let Some((c, ref st, _)) = it.glyph {
+                            last_char = Some((c, st.clone()));
+                        }
+                        cur_sub_wpu += it.sub_wpu_width;
+                        current.push(it);
+                    }
+                    skip_inline_number = Some(on_kind);
+                    idx += 1;
+                    continue;
+                }
+                if let Some(restart) = rv.endnote_placement() {
+                    if !current.is_empty() {
+                        let fb = default_metrics_for(&state, metrics);
+                        finalize_line_core(
+                            &mut lines,
+                            &mut y_top_wpu,
+                            page_width_wpu,
+                            std::mem::take(&mut current),
+                            line_start_tok,
+                            idx,
+                            line_margin_left,
+                            line_margin_right,
+                            line_just,
+                            line_spacing_fp16,
+                            LineBreakKind::HardReturn,
+                            fb,
+                            if cursor_pos.is_none() { cursor_tok } else { None },
+                            &mut cursor_pos,
+                            Some((&mut hyperlinks, &hyperlink_defs)),
+                        );
+                        cur_sub_wpu = 0;
+                        last_char = None;
+                        last_break_after = None;
+                        line_start_tok = idx;
+                        line_start_state = state.clone();
+                        line_start_f1 = f1_skip_depth;
+                        line_start_footnotes_len = page_footnotes.len();
+                    }
+                    let eff_bot = (chrome.body_bottom_wpu
+                        - footnote_block_height_wpu(
+                            &page_footnotes,
+                            state.footnote_options.space_between_notes_wpu,
+                        ))
+                    .max(chrome.body_top_wpu);
+                    let mut pending_tmp = std::mem::take(&mut state.pending_endnotes);
+                    let overflowed_en = layout_pending_endnotes_into(
+                        doc,
+                        &mut pending_tmp,
+                        &mut endnote_lines,
+                        &mut y_top_wpu,
+                        eff_bot,
+                        !lines.is_empty(),
+                        &state,
+                        initial_font_family,
+                        initial_size_50pt,
+                        estimated_total_pages,
+                        metrics,
+                        options,
+                        &mut page_uses_total_pages,
+                    );
+                    state.pending_endnotes = pending_tmp;
+                    if restart {
+                        state.endnote_seq = 1;
+                    }
+                    skip_endnote_place_off = true;
+                    if overflowed_en {
+                        page_ended_by_overflow = true;
+                        // Advance past Endnote Place On/Off so next page flushes remaining endnotes.
+                        let mut resume_idx = idx + 1;
+                        while resume_idx < tokens.len() {
+                            if matches!(
+                                &tokens[resume_idx],
+                                Token::RawVariable(r) if r.is_endnote_placement_off()
+                            ) {
+                                resume_idx += 1;
+                                break;
+                            }
+                            resume_idx += 1;
+                        }
+                        next_page_start_tok = resume_idx.min(tokens.len());
+                        next_page_state = state.clone();
+                        next_page_f1 = f1_skip_depth;
+                        break;
+                    }
+                    ended_after_block = true;
+                    idx += 1;
+                    continue;
+                }
+                if let Some((lvl, is_bullet)) = rv.outline_item_on() {
+                    let marker = if is_bullet {
+                        crate::outline::OutlinePreset::bullet_for_level(lvl).to_string()
+                    } else {
+                        crate::outline::advance_outline_counts(&mut state.outline_counts, lvl);
+                        crate::outline::format_outline_marker(
+                            state.active_outline_preset,
+                            lvl,
+                            &state.outline_counts,
+                        )
+                    };
+                    state.last_outline_marker = marker.clone();
+                    for ch in marker.chars() {
+                        let mut it = make_char_pending_item(
+                            idx,
+                            ch,
+                            &state,
+                            metrics,
+                            options,
+                            last_char.as_ref(),
+                        );
+                        it.hyperlink_slot = active_hyperlink_slot;
+                        if let Some((c, ref st, _)) = it.glyph {
+                            last_char = Some((c, st.clone()));
+                        }
+                        cur_sub_wpu += it.sub_wpu_width;
+                        current.push(it);
+                    }
+                    skip_outline_off = true;
+                    idx += 1;
+                    continue;
+                }
+                if let Some((name, lvl, action)) = rv.counter_action() {
+                    let emit = match action {
+                        crate::outline::CounterAction::Set { value } => {
+                            state.counters.set(&name, lvl, value);
+                            None
+                        }
+                        crate::outline::CounterAction::Increase => {
+                            state.counters.increment(&name, lvl);
+                            None
+                        }
+                        crate::outline::CounterAction::Decrease => {
+                            state.counters.decrement(&name, lvl);
+                            None
+                        }
+                        crate::outline::CounterAction::Display => {
+                            Some(state.counters.display(&name, lvl))
+                        }
+                        crate::outline::CounterAction::IncreaseAndDisplay => {
+                            Some(state.counters.increment_and_display(&name, lvl))
+                        }
+                    };
+                    if let Some(txt) = emit {
+                        for ch in txt.chars() {
+                            let mut it = make_char_pending_item(
+                                idx,
+                                ch,
+                                &state,
+                                metrics,
+                                options,
+                                last_char.as_ref(),
+                            );
+                            it.hyperlink_slot = active_hyperlink_slot;
+                            if let Some((c, ref st, _)) = it.glyph {
+                                last_char = Some((c, st.clone()));
+                            }
+                            cur_sub_wpu += it.sub_wpu_width;
+                            current.push(it);
+                        }
+                        skip_counter_off = true;
+                    }
+                    idx += 1;
+                    continue;
+                }
+            }
+
             if is_page_level_token(tok) {
                 if accepted_hoists.contains(&idx) || reverted_hoists.contains(&idx) {
                     if reverted_hoists.contains(&idx) {
                         deferred_page_tokens.push(idx);
                     }
-                    idx += 1;
-                    continue;
-                }
-                if lines.is_empty() && current.is_empty() {
-                    state.apply_page_token(tok, &mut suppress_mask, doc);
                     idx += 1;
                     continue;
                 }
@@ -4273,7 +5114,7 @@ fn layout_single_page(
                 if rv.is_table_def_on() {
                     if !current.is_empty() {
                         let fb = default_metrics_for(&state, metrics);
-                        finalize_line_into(
+                        finalize_line_core(
                             &mut lines,
                             &mut y_top_wpu,
                             page_width_wpu,
@@ -4288,6 +5129,7 @@ fn layout_single_page(
                             fb,
                             if cursor_pos.is_none() { cursor_tok } else { None },
                             &mut cursor_pos,
+                        Some((&mut hyperlinks, &hyperlink_defs)),
                         );
                         cur_sub_wpu = 0;
                         last_char = None;
@@ -4349,8 +5191,10 @@ fn layout_single_page(
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
+                    line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
                     line_margin_left = state.margin_left_wpu;
                     line_margin_right = state.margin_right_wpu;
                     line_just = state.justification;
@@ -4361,7 +5205,7 @@ fn layout_single_page(
                 if let Some(opt_col) = rv.column_def_info() {
                     if !current.is_empty() {
                         let fb = default_metrics_for(&state, metrics);
-                        finalize_line_into(
+                        finalize_line_core(
                             &mut lines,
                             &mut y_top_wpu,
                             page_width_wpu,
@@ -4376,6 +5220,7 @@ fn layout_single_page(
                             fb,
                             if cursor_pos.is_none() { cursor_tok } else { None },
                             &mut cursor_pos,
+                        Some((&mut hyperlinks, &hyperlink_defs)),
                         );
                         cur_sub_wpu = 0;
                         last_char = None;
@@ -4440,8 +5285,10 @@ fn layout_single_page(
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
+                    line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
                     line_margin_left = state.margin_left_wpu;
                     line_margin_right = state.margin_right_wpu;
                     line_just = state.justification;
@@ -4465,7 +5312,12 @@ fn layout_single_page(
                             &current,
                             line_spacing_fp16,
                             fb,
-                            chrome.body_bottom_wpu,
+                            (chrome.body_bottom_wpu
+                                - footnote_block_height_wpu(
+                                    &page_footnotes,
+                                    state.footnote_options.space_between_notes_wpu,
+                                ))
+                            .max(chrome.body_top_wpu),
                         ) {
                             page_ended_by_overflow = true;
                             next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -4473,11 +5325,12 @@ fn layout_single_page(
                             } else {
                                 line_start_tok
                             };
+                            page_footnotes.truncate(line_start_footnotes_len);
                             next_page_state = line_start_state.clone();
                             next_page_f1 = line_start_f1;
                             break;
                         }
-                        finalize_line_into(
+                        finalize_line_core(
                             &mut lines,
                             &mut y_top_wpu,
                             page_width_wpu,
@@ -4492,6 +5345,7 @@ fn layout_single_page(
                             fb,
                             if cursor_pos.is_none() { cursor_tok } else { None },
                             &mut cursor_pos,
+                        Some((&mut hyperlinks, &hyperlink_defs)),
                         );
                         cur_sub_wpu = 0;
                         last_char = None;
@@ -4499,8 +5353,10 @@ fn layout_single_page(
                         line_start_tok = idx;
                         line_start_state = state.clone();
                         line_start_f1 = f1_skip_depth;
+                    line_start_footnotes_len = page_footnotes.len();
                         last_break_state = state.clone();
                         last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
                         line_spacing_fp16 = state.line_spacing_fp16;
                     }
                 }
@@ -4595,6 +5451,7 @@ fn layout_single_page(
                                 suppress_at_wrap: false,
                                 glyph: None,
                                 tab_meta: None,
+                                hyperlink_slot: None,
                             });
                             cur_sub_wpu += delta_sub;
                         }
@@ -4603,7 +5460,7 @@ fn layout_single_page(
                         | crate::codes::AdvanceKind::FromTopEdge => {
                             if !current.is_empty() {
                                 let fb = default_metrics_for(&state, metrics);
-                                finalize_line_into(
+                                finalize_line_core(
                                     &mut lines,
                                     &mut y_top_wpu,
                                     page_width_wpu,
@@ -4618,6 +5475,7 @@ fn layout_single_page(
                                     fb,
                                     if cursor_pos.is_none() { cursor_tok } else { None },
                                     &mut cursor_pos,
+                        Some((&mut hyperlinks, &hyperlink_defs)),
                                 );
                                 cur_sub_wpu = 0;
                                 last_char = None;
@@ -4625,8 +5483,10 @@ fn layout_single_page(
                                 line_start_tok = idx + 1;
                                 line_start_state = state.clone();
                                 line_start_f1 = f1_skip_depth;
+                    line_start_footnotes_len = page_footnotes.len();
                                 last_break_state = state.clone();
                                 last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
                             }
                             y_top_wpu = match adv_kind {
                                 crate::codes::AdvanceKind::Up => {
@@ -4710,7 +5570,12 @@ fn layout_single_page(
                         &current,
                         line_spacing_fp16,
                         fb,
-                        chrome.body_bottom_wpu,
+                        (chrome.body_bottom_wpu
+                            - footnote_block_height_wpu(
+                                &page_footnotes,
+                                state.footnote_options.space_between_notes_wpu,
+                            ))
+                        .max(chrome.body_top_wpu),
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -4718,11 +5583,12 @@ fn layout_single_page(
                         } else {
                             line_start_tok
                         };
+                        page_footnotes.truncate(line_start_footnotes_len);
                         next_page_state = line_start_state.clone();
                         next_page_f1 = line_start_f1;
                         break;
                     }
-                    finalize_line_into(
+                    finalize_line_core(
                         &mut lines,
                         &mut y_top_wpu,
                         page_width_wpu,
@@ -4737,6 +5603,7 @@ fn layout_single_page(
                         fb,
                         if cursor_pos.is_none() { cursor_tok } else { None },
                         &mut cursor_pos,
+                        Some((&mut hyperlinks, &hyperlink_defs)),
                     );
                     cur_sub_wpu = 0;
                     last_char = None;
@@ -4748,8 +5615,10 @@ fn layout_single_page(
                     line_start_tok = idx + 1;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
+                    line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
                     line_margin_left = state.margin_left_wpu;
                     line_margin_right = state.margin_right_wpu;
                     line_just = state.justification;
@@ -4765,7 +5634,12 @@ fn layout_single_page(
                         &current,
                         line_spacing_fp16,
                         fb,
-                        chrome.body_bottom_wpu,
+                        (chrome.body_bottom_wpu
+                            - footnote_block_height_wpu(
+                                &page_footnotes,
+                                state.footnote_options.space_between_notes_wpu,
+                            ))
+                        .max(chrome.body_top_wpu),
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -4773,11 +5647,12 @@ fn layout_single_page(
                         } else {
                             line_start_tok
                         };
+                        page_footnotes.truncate(line_start_footnotes_len);
                         next_page_state = line_start_state.clone();
                         next_page_f1 = line_start_f1;
                         break;
                     }
-                    finalize_line_into(
+                    finalize_line_core(
                         &mut lines,
                         &mut y_top_wpu,
                         page_width_wpu,
@@ -4792,6 +5667,7 @@ fn layout_single_page(
                         fb,
                         if cursor_pos.is_none() { cursor_tok } else { None },
                         &mut cursor_pos,
+                        Some((&mut hyperlinks, &hyperlink_defs)),
                     );
                     cur_sub_wpu = 0;
                     last_char = None;
@@ -4803,8 +5679,10 @@ fn layout_single_page(
                     line_start_tok = idx + 1;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
+                    line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
                     line_margin_left = state.margin_left_wpu;
                     line_margin_right = state.margin_right_wpu;
                     line_just = state.justification;
@@ -4820,7 +5698,12 @@ fn layout_single_page(
                         &current,
                         line_spacing_fp16,
                         fb,
-                        chrome.body_bottom_wpu,
+                        (chrome.body_bottom_wpu
+                            - footnote_block_height_wpu(
+                                &page_footnotes,
+                                state.footnote_options.space_between_notes_wpu,
+                            ))
+                        .max(chrome.body_top_wpu),
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -4828,11 +5711,12 @@ fn layout_single_page(
                         } else {
                             line_start_tok
                         };
+                        page_footnotes.truncate(line_start_footnotes_len);
                         next_page_state = line_start_state.clone();
                         next_page_f1 = line_start_f1;
                         break;
                     }
-                    finalize_line_into(
+                    finalize_line_core(
                         &mut lines,
                         &mut y_top_wpu,
                         page_width_wpu,
@@ -4847,6 +5731,7 @@ fn layout_single_page(
                         fb,
                         if cursor_pos.is_none() { cursor_tok } else { None },
                         &mut cursor_pos,
+                        Some((&mut hyperlinks, &hyperlink_defs)),
                     );
                     page_ended_by_hpg = true;
                     next_page_start_tok = idx + 1;
@@ -4862,7 +5747,12 @@ fn layout_single_page(
                         &current,
                         line_spacing_fp16,
                         fb,
-                        chrome.body_bottom_wpu,
+                        (chrome.body_bottom_wpu
+                            - footnote_block_height_wpu(
+                                &page_footnotes,
+                                state.footnote_options.space_between_notes_wpu,
+                            ))
+                        .max(chrome.body_top_wpu),
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -4870,11 +5760,12 @@ fn layout_single_page(
                         } else {
                             line_start_tok
                         };
+                        page_footnotes.truncate(line_start_footnotes_len);
                         next_page_state = line_start_state.clone();
                         next_page_f1 = line_start_f1;
                         break;
                     }
-                    finalize_line_into(
+                    finalize_line_core(
                         &mut lines,
                         &mut y_top_wpu,
                         page_width_wpu,
@@ -4889,6 +5780,7 @@ fn layout_single_page(
                         fb,
                         if cursor_pos.is_none() { cursor_tok } else { None },
                         &mut cursor_pos,
+                        Some((&mut hyperlinks, &hyperlink_defs)),
                     );
                     page_ended_by_hpg = true;
                     next_page_start_tok = idx + 1;
@@ -4906,7 +5798,7 @@ fn layout_single_page(
             let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(600) as i64
                 * SUB_WPU_PER_WPU;
             let eff_cur_sub = effective_line_end_sub(&current, None, max_sub);
-            let Some(item) = make_token_pending_item(
+            let Some(mut item) = make_token_pending_item(
                 tok,
                 idx,
                 eff_cur_sub,
@@ -4918,6 +5810,7 @@ fn layout_single_page(
                 idx += 1;
                 continue;
             };
+            item.hyperlink_slot = active_hyperlink_slot;
 
             if item.kind == PendingKind::Tab {
                 last_char = None;
@@ -5005,6 +5898,7 @@ fn layout_single_page(
                                         last_break_after = Some(insert_at);
                                         last_break_state = state.clone();
                                         last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
                                     }
                                 }
                             }
@@ -5019,7 +5913,12 @@ fn layout_single_page(
                         head_slice,
                         line_spacing_fp16,
                         fb,
-                        chrome.body_bottom_wpu,
+                        (chrome.body_bottom_wpu
+                            - footnote_block_height_wpu(
+                                &page_footnotes,
+                                state.footnote_options.space_between_notes_wpu,
+                            ))
+                        .max(chrome.body_top_wpu),
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -5027,6 +5926,7 @@ fn layout_single_page(
                         } else {
                             line_start_tok
                         };
+                        page_footnotes.truncate(line_start_footnotes_len);
                         next_page_state = line_start_state.clone();
                         next_page_f1 = line_start_f1;
                         break;
@@ -5049,7 +5949,7 @@ fn layout_single_page(
                         current.push(h);
                     }
                     let end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
-                    finalize_line_into(
+                    finalize_line_core(
                         &mut lines,
                         &mut y_top_wpu,
                         page_width_wpu,
@@ -5064,10 +5964,12 @@ fn layout_single_page(
                         fb,
                         if cursor_pos.is_none() { cursor_tok } else { None },
                         &mut cursor_pos,
+                        Some((&mut hyperlinks, &hyperlink_defs)),
                     );
                     line_start_tok = tail.first().map(|it| it.token_index).unwrap_or(idx);
                     line_start_state = last_break_state.clone();
                     line_start_f1 = last_break_f1;
+                    line_start_footnotes_len = last_break_footnotes_len;
                     if line_start_tok > resume_tok {
                         line_start_tok = resume_tok;
                     }
@@ -5086,7 +5988,12 @@ fn layout_single_page(
                         &current,
                         line_spacing_fp16,
                         fb,
-                        chrome.body_bottom_wpu,
+                        (chrome.body_bottom_wpu
+                            - footnote_block_height_wpu(
+                                &page_footnotes,
+                                state.footnote_options.space_between_notes_wpu,
+                            ))
+                        .max(chrome.body_top_wpu),
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -5094,12 +6001,13 @@ fn layout_single_page(
                         } else {
                             line_start_tok
                         };
+                        page_footnotes.truncate(line_start_footnotes_len);
                         next_page_state = line_start_state.clone();
                         next_page_f1 = line_start_f1;
                         break;
                     }
                     let end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
-                    finalize_line_into(
+                    finalize_line_core(
                         &mut lines,
                         &mut y_top_wpu,
                         page_width_wpu,
@@ -5114,14 +6022,17 @@ fn layout_single_page(
                         fb,
                         if cursor_pos.is_none() { cursor_tok } else { None },
                         &mut cursor_pos,
+                        Some((&mut hyperlinks, &hyperlink_defs)),
                     );
                     cur_sub_wpu = 0;
                     last_break_after = None;
                     line_start_tok = item.token_index;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
+                    line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
                     line_margin_left = state.margin_left_wpu + state.temp_left_indent_wpu;
                     line_margin_right = state.margin_right_wpu + state.temp_right_indent_wpu;
                     line_just = state.justification;
@@ -5137,6 +6048,7 @@ fn layout_single_page(
                 last_break_after = Some(current.len());
                 last_break_state = state.clone();
                 last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
             }
             current.push(item);
             idx += 1;
@@ -5148,6 +6060,10 @@ fn layout_single_page(
 
         if idx >= tokens.len() {
             max_inspected_tok = max_inspected_tok.max(tokens.len());
+        }
+
+        if page_start_tok >= tokens.len() && !state.pending_endnotes.is_empty() {
+            ended_after_block = true;
         }
 
         // Flush final line at EOF (not when stopped by overflow, HardPage, or right after a table/column block).
@@ -5167,7 +6083,12 @@ fn layout_single_page(
                     &current,
                     line_spacing_fp16,
                     fb,
-                    chrome.body_bottom_wpu,
+                    (chrome.body_bottom_wpu
+                        - footnote_block_height_wpu(
+                            &page_footnotes,
+                            state.footnote_options.space_between_notes_wpu,
+                        ))
+                    .max(chrome.body_top_wpu),
                 ) {
                     page_ended_by_overflow = true;
                     next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -5175,10 +6096,11 @@ fn layout_single_page(
                     } else {
                         line_start_tok
                     };
+                    page_footnotes.truncate(line_start_footnotes_len);
                     next_page_state = line_start_state.clone();
                     next_page_f1 = line_start_f1;
                 } else {
-                    finalize_line_into(
+                    finalize_line_core(
                         &mut lines,
                         &mut y_top_wpu,
                         page_width_wpu,
@@ -5193,6 +6115,7 @@ fn layout_single_page(
                         fb,
                         if cursor_pos.is_none() { cursor_tok } else { None },
                         &mut cursor_pos,
+                        Some((&mut hyperlinks, &hyperlink_defs)),
                     );
                     next_page_start_tok = tokens.len();
                     next_page_state = state.clone();
@@ -5277,11 +6200,111 @@ fn layout_single_page(
                     r.y0_wpu += shift_y;
                     r.y1_wpu += shift_y;
                 }
+                for hl in &mut hyperlinks {
+                    hl.y0_wpu += shift_y;
+                    hl.y1_wpu += shift_y;
+                }
+                for cm in &mut comments {
+                    cm.y_top_wpu += shift_y;
+                }
+                for (_, _, by) in &mut bookmark_log {
+                    *by += shift_y;
+                }
                 if let Some(ref mut c) = cursor_pos {
                     c.y_top_wpu += shift_y;
                     c.baseline_y_wpu += shift_y;
                 }
             }
+        }
+
+        // Flush any remaining endnotes at EOF (after the final body page, spilling onto extra trailing pages if needed).
+        if !page_ended_by_overflow
+            && !page_ended_by_hpg
+            && next_page_start_tok >= tokens.len()
+            && !next_page_state.pending_endnotes.is_empty()
+        {
+            let eff_bot = (chrome.body_bottom_wpu
+                - footnote_block_height_wpu(
+                    &page_footnotes,
+                    state.footnote_options.space_between_notes_wpu,
+                ))
+            .max(chrome.body_top_wpu);
+            let allow_first_overflow = !lines.is_empty() || !page_footnotes.is_empty();
+            if allow_first_overflow {
+                y_top_wpu = y_top_wpu.saturating_add(200);
+            }
+            let mut pending_tmp = std::mem::take(&mut next_page_state.pending_endnotes);
+            let overflowed_en = layout_pending_endnotes_into(
+                doc,
+                &mut pending_tmp,
+                &mut endnote_lines,
+                &mut y_top_wpu,
+                eff_bot,
+                allow_first_overflow,
+                &next_page_state,
+                initial_font_family,
+                initial_size_50pt,
+                estimated_total_pages,
+                metrics,
+                options,
+                &mut page_uses_total_pages,
+            );
+            next_page_state.pending_endnotes = pending_tmp;
+            if overflowed_en {
+                page_ended_by_overflow = true;
+            }
+        }
+
+        // Position collected footnotes flush above chrome.body_bottom_wpu (clamped below body end on line-0 overflow).
+        let mut footnote_lines: Vec<LayoutLine> = Vec::new();
+        let mut footnote_rules: Vec<LayoutRule> = Vec::new();
+        if !page_footnotes.is_empty() {
+            let gap = state.footnote_options.space_between_notes_wpu.max(0);
+            let fn_block_h = footnote_block_height_wpu(&page_footnotes, gap);
+            let body_end_y = lines
+                .last()
+                .map(|l| l.y_top_wpu + l.line_height_wpu)
+                .unwrap_or(chrome.body_top_wpu);
+            let endnote_end_y = endnote_lines
+                .last()
+                .map(|l| l.y_top_wpu + l.line_height_wpu)
+                .unwrap_or(body_end_y);
+            let min_fn_block_top = body_end_y.max(endnote_end_y);
+            let fn_block_top = (chrome.body_bottom_wpu - fn_block_h).max(min_fn_block_top);
+            let sep_y = fn_block_top + 200;
+            if state.footnote_options.separator_width_wpu > 0 {
+                footnote_rules.push(LayoutRule {
+                    x0_wpu: page_margin_left,
+                    y0_wpu: sep_y,
+                    x1_wpu: page_margin_left + state.footnote_options.separator_width_wpu,
+                    y1_wpu: sep_y,
+                    thickness_wpu: 12,
+                    rgb: [0, 0, 0],
+                });
+            }
+            let mut fn_y = fn_block_top + FOOTNOTE_SEP_HEADER_WPU;
+            for (i, mut nlines) in page_footnotes.into_iter().enumerate() {
+                if i > 0 {
+                    fn_y = fn_y.saturating_add(gap);
+                }
+                let nh = nlines
+                    .last()
+                    .map(|l| (l.y_top_wpu + l.line_height_wpu).max(0))
+                    .unwrap_or(0);
+                shift_lines_y(&mut nlines, fn_y);
+                footnote_lines.append(&mut nlines);
+                fn_y = fn_y.saturating_add(nh);
+            }
+        }
+
+        // Discard comments and bookmarks belonging to tokens pushed onto the next page.
+        if page_ended_by_overflow || page_ended_by_hpg {
+            comments.retain(|c| c.token_index < next_page_start_tok);
+            bookmark_log.retain(|(ti, _, _)| *ti < next_page_start_tok);
+        }
+        let mut bookmark_targets: BTreeMap<String, i32> = BTreeMap::new();
+        for (_, name, by) in bookmark_log {
+            bookmark_targets.entry(name).or_insert(by);
         }
 
         // Center Current Page applies strictly to the single page where it was active.
@@ -5308,6 +6331,13 @@ fn layout_single_page(
                 footer_lines: chrome.footer_lines,
                 page_number_line: chrome.page_number_line,
                 lines,
+                watermark_lines: chrome.watermark_lines,
+                footnote_lines,
+                footnote_rules,
+                endnote_lines,
+                comments,
+                hyperlinks,
+                bookmark_targets,
                 table_fills,
                 table_rules,
                 ended_by_hard_page: page_ended_by_hpg,
@@ -5325,7 +6355,7 @@ fn layout_single_page(
 }
 
 fn apply_eof_cursor_fallback(pages: &mut [PageLayout], cursor_tok: usize) -> Option<DocumentCursor> {
-    let last_page = pages.last_mut()?;
+    let last_page = pages.iter_mut().rev().find(|p| !p.lines.is_empty())?;
     let last_line = last_page.lines.last()?;
     let c = LayoutCursor {
         token_index: cursor_tok,
@@ -5351,6 +6381,9 @@ fn shift_page_tokens(page: &mut PageLayout, delta: isize) {
         for g in &mut line.glyphs {
             g.token_index = shift(g.token_index);
         }
+    }
+    for cm in &mut page.comments {
+        cm.token_index = shift(cm.token_index);
     }
 }
 
@@ -5454,14 +6487,17 @@ fn layout_all_pages_pass_with_checkpoints(
         }
         pages.push(out.page_layout);
 
-        if out.ended_by_hpg || (out.ended_by_overflow && out.next_page_start_tok >= tokens.len()) {
+        if out.ended_by_hpg
+            || (out.ended_by_overflow && out.next_page_start_tok >= tokens.len())
+            || (!next_state.pending_endnotes.is_empty() && out.next_page_start_tok >= tokens.len())
+        {
             force_next_page = true;
         }
         page_start_tok = out.next_page_start_tok;
         page_entry_state = next_state;
         f1_skip_depth_at_page_start = out.next_f1;
 
-        if !out.ended_by_hpg && !out.ended_by_overflow && page_start_tok >= tokens.len() {
+        if !out.ended_by_hpg && !out.ended_by_overflow && !force_next_page && page_start_tok >= tokens.len() {
             break;
         }
     }
@@ -5499,6 +6535,220 @@ pub fn layout_document_pages(
     } else {
         layout
     }
+}
+
+/// Collect TOC, Index, Table of Authorities, and Cross-Reference target metadata mapped onto
+/// the exact displayed page numbers produced by `layout_document_pages()`.
+pub fn collect_layout_index(
+    doc: &Document,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+) -> LayoutIndexData {
+    let layout = layout_document_pages(doc, metrics, options);
+    let tokens = doc.tokens();
+    let tok_len = tokens.len();
+
+    let default_pg = layout
+        .pages
+        .first()
+        .map(|p| (p.displayed_page_number, p.page_number_method))
+        .unwrap_or((1, PageNumberMethod::Arabic));
+    let mut page_for_tok = vec![default_pg; tok_len + 1];
+    let mut assigned = vec![false; tok_len + 1];
+    for p in &layout.pages {
+        let info = (p.displayed_page_number, p.page_number_method);
+        for line in &p.lines {
+            let lo = line.start_token.min(tok_len);
+            let hi = line.end_token.min(tok_len);
+            for ti in lo..=hi {
+                if !assigned[ti] {
+                    page_for_tok[ti] = info;
+                    assigned[ti] = true;
+                }
+            }
+        }
+    }
+    let mut last_pg = default_pg;
+    for ti in 0..=tok_len {
+        if assigned[ti] {
+            last_pg = page_for_tok[ti];
+        } else {
+            page_for_tok[ti] = last_pg;
+        }
+    }
+
+    // Pre-scan Full Form TOA marks so Short Form references map to the right section.
+    let mut toa_sections: BTreeMap<String, u8> = BTreeMap::new();
+    let mut gen_depth = 0usize;
+    for tok in tokens.iter() {
+        if let Token::RawVariable(rv) = tok {
+            if rv.is_gen_txt_begin() {
+                gen_depth = gen_depth.saturating_add(1);
+                continue;
+            }
+            if rv.is_gen_txt_end() {
+                gen_depth = gen_depth.saturating_sub(1);
+                continue;
+            }
+            if gen_depth == 0 {
+                if let Some((sec, short, _)) = rv.mark_toa_full() {
+                    if !short.trim().is_empty() {
+                        toa_sections.insert(short.trim().to_ascii_lowercase(), sec);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut data = LayoutIndexData::default();
+    let mut footnote_seq = 0u32;
+    let mut endnote_seq = 0u32;
+    let mut active_outline_preset = crate::outline::OutlinePreset::Outline;
+    let mut outline_counts = [0u32; 8];
+    let mut last_outline_marker = String::new();
+    let mut counters = crate::outline::CounterState::new();
+    let mut active_toc: Option<(u8, String, (u32, PageNumberMethod))> = None;
+    gen_depth = 0;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let Token::RawVariable(rv) = tok {
+            if rv.is_gen_txt_begin() {
+                gen_depth = gen_depth.saturating_add(1);
+                continue;
+            }
+            if rv.is_gen_txt_end() {
+                gen_depth = gen_depth.saturating_sub(1);
+                continue;
+            }
+            if gen_depth > 0 {
+                continue;
+            }
+            if let Some((kind, val)) = rv.note_set_number() {
+                match kind {
+                    crate::codes::NoteKind::Footnote => footnote_seq = val.saturating_sub(1),
+                    crate::codes::NoteKind::Endnote => endnote_seq = val.saturating_sub(1),
+                }
+            } else if let Some((kind, _)) = rv.note_on() {
+                match kind {
+                    crate::codes::NoteKind::Footnote => footnote_seq = footnote_seq.saturating_add(1),
+                    crate::codes::NoteKind::Endnote => endnote_seq = endnote_seq.saturating_add(1),
+                }
+            } else if let Some((preset, pid_opt)) = rv.outline_define() {
+                active_outline_preset = pid_opt
+                    .and_then(|pid| doc.wpd_prefix().and_then(|p| p.outline_style_by_pid(pid)))
+                    .map(|s| s.preset)
+                    .unwrap_or(preset);
+                outline_counts = [0u32; 8];
+            } else if let Some((lvl, is_bullet)) = rv.outline_item_on() {
+                if is_bullet {
+                    last_outline_marker =
+                        crate::outline::OutlinePreset::bullet_for_level(lvl).to_string();
+                } else {
+                    crate::outline::advance_outline_counts(&mut outline_counts, lvl);
+                    last_outline_marker = crate::outline::format_outline_marker(
+                        active_outline_preset,
+                        lvl,
+                        &outline_counts,
+                    );
+                }
+            } else if let Some((pid, _)) = rv.counter_define() {
+                if let Some(def) = doc.wpd_prefix().and_then(|p| p.counter_by_pid(pid)) {
+                    counters.define(&def.name, def.levels, def.methods, def.initial_values);
+                }
+            } else if let Some((name, lvl, action)) = rv.counter_action() {
+                match action {
+                    crate::outline::CounterAction::Set { value } => counters.set(&name, lvl, value),
+                    crate::outline::CounterAction::Increase
+                    | crate::outline::CounterAction::IncreaseAndDisplay => {
+                        counters.increment(&name, lvl)
+                    }
+                    crate::outline::CounterAction::Decrease => counters.decrement(&name, lvl),
+                    crate::outline::CounterAction::Display => {}
+                }
+            } else if let Some(lvl) = rv.mark_toc_begin() {
+                active_toc = Some((lvl, String::new(), page_for_tok[idx]));
+            } else if rv.is_mark_toc_end() {
+                if let Some((lvl, text, (pg, method))) = active_toc.take() {
+                    let trimmed = text.trim().to_string();
+                    if !trimmed.is_empty() {
+                        data.toc_entries.push(TocIndexEntry {
+                            level: lvl,
+                            text: trimmed,
+                            page_number: pg,
+                            page_method: method,
+                        });
+                    }
+                }
+            } else if let Some((heading, subheading)) = rv.mark_index() {
+                data.index_entries.push(IndexMarkEntry {
+                    heading,
+                    subheading,
+                    page_number: page_for_tok[idx].0,
+                });
+            } else if let Some((sec, short, pid)) = rv.mark_toa_full() {
+                let full_text = doc
+                    .subdocument_tokens(pid)
+                    .map(|toks| toks.iter().filter_map(|t| t.to_plain_text()).collect())
+                    .unwrap_or_default();
+                data.toa_entries.push(ToaMarkEntry {
+                    section: sec,
+                    short_form: short,
+                    full_text,
+                    page_number: page_for_tok[idx].0,
+                });
+            } else if let Some(short) = rv.mark_toa_short() {
+                let sec = toa_sections
+                    .get(&short.trim().to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(1);
+                data.toa_entries.push(ToaMarkEntry {
+                    section: sec,
+                    short_form: short,
+                    full_text: String::new(),
+                    page_number: page_for_tok[idx].0,
+                });
+            } else if let Some(name) = rv.cross_ref_target() {
+                let (pg, method) = page_for_tok[idx];
+                let mut fn_num = footnote_seq;
+                let mut en_num = endnote_seq;
+                if let Some(Token::RawVariable(nxt)) = tokens.get(idx + 1) {
+                    if let Some((k, _)) = nxt.note_on() {
+                        if k == crate::codes::NoteKind::Footnote && fn_num == 0 {
+                            fn_num = 1;
+                        } else if k == crate::codes::NoteKind::Endnote && en_num == 0 {
+                            en_num = 1;
+                        }
+                    }
+                }
+                let mut counter_values = BTreeMap::new();
+                for (cname, cval) in &counters.entries {
+                    counter_values.insert(cname.clone(), cval.format_level(1));
+                }
+                data.targets.insert(
+                    name,
+                    CrossRefTargetValue {
+                        page: pg,
+                        page_method: method,
+                        footnote_number: fn_num,
+                        endnote_number: en_num,
+                        paragraph_number: last_outline_marker.clone(),
+                        counter_values,
+                    },
+                );
+            }
+            continue;
+        }
+        if gen_depth > 0 {
+            continue;
+        }
+        if let Some((_, ref mut buf, _)) = active_toc {
+            if let Some(ch) = tok.to_plain_text() {
+                buf.push(ch);
+            }
+        }
+    }
+
+    data
 }
 
 /// Incremental multi-page layout cache reusing untouched prefix and converged suffix pages.
@@ -5610,7 +6860,27 @@ impl IncrementalLayoutCache {
             None
         };
 
-        let can_incremental = dirty_opt.is_some_and(|d| d.min_dirty_tok > 0 || d.exact_span.is_some());
+        let has_cross_page_notes = self.layout.as_ref().is_some_and(|l| {
+            l.pages
+                .iter()
+                .any(|p| !p.footnote_lines.is_empty() || !p.endnote_lines.is_empty())
+        }) || self
+            .checkpoints
+            .iter()
+            .any(|cp| !cp.entry_state.pending_endnotes.is_empty())
+            || doc.tokens().iter().any(|t| {
+                matches!(
+                    t,
+                    Token::RawVariable(rv)
+                        if rv.note_on().is_some()
+                            || rv.endnote_placement().is_some()
+                            || rv.note_set_number().is_some()
+                            || rv.footnote_options().is_some()
+                )
+            });
+
+        let can_incremental = !has_cross_page_notes
+            && dirty_opt.is_some_and(|d| d.min_dirty_tok > 0 || d.exact_span.is_some());
         if !can_incremental {
             self.cold_rebuild(doc, metrics, options);
             return self.layout.as_ref().expect("populated");
