@@ -122,4 +122,4 @@ All export logic lives strictly inside `crates/wp-core/src/export.rs` (zero GUI,
   - `diff_phase5_m2.py --wp-cli-only`: PASS.
   - `test_phase3_gui_xvfb.py`: `diff_pixels = 0`, ALL PASSED.
   - `test_wpd_corpus.py`: `wp60` `6/6`, `wp61_81_bare` `43/43`, `0` fail, `0` panic.
-- **Cross-platform CI (`.github/workflows/ci.yml`):** Pending verification on push (`52/52 [MATCH]` expected across `ubuntu-latest` and `windows-latest`: 5 Phase 3 + 29 Phase 4 + 6 Phase 5 M1 + 6 Phase 5 M2 + 6 Phase 5 M3 digests).
+- **Cross-platform CI (`.github/workflows/ci.yml`):** Verified green on GitHub Actions run [`52642469316`](https://github.com/skgsara/wordexact/actions/runs/52642469316) (`a9524be`): **52/52 `[MATCH]`**, `0` `[MISMATCH]` bit-for-bit across `ubuntu-latest` and `windows-latest` (5 Phase 3 + 29 Phase 4 + 6 Phase 5 M1 + 6 Phase 5 M2 + 6 Phase 5 M3 digests).

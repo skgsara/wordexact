@@ -105,7 +105,7 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
 - **Phase 5 — Feature Parity Expansion (Iterative):**
   - **Milestone 1 (multi-page pagination, headers/footers, page numbering):** Complete (`docs/re/07-multipage-headers-pagenum.md`, CI run [`52618653850`](https://github.com/skgsara/wordexact/actions/runs/52618653850) — 40/40 `[MATCH]`).
   - **Milestone 2 (tables, columns, and styles):** Complete (`docs/re/08-tables-columns-styles.md`, CI run [`52629595633`](https://github.com/skgsara/wordexact/actions/runs/52629595633) — 46/46 `[MATCH]`).
-  - **Milestone 3 (PostScript / PDF export engine):** Complete (`docs/re/09-postscript-pdf-export.md`; Type 1 `.pfb`/`.afm` embedding, 27-slot CP1252 WinAnsi parity, arbitrary RGB, mixed Portrait/Landscape/Portrait orientations, `/PageLabels`, deterministic `/Info`, `0`-px Ghostscript 100/300 DPI parity, live WP 8.1 cross-open & 49/49 corpus stress; CI verification pending push — 52/52 `[MATCH]`).
+  - **Milestone 3 (PostScript / PDF export engine):** Complete (`docs/re/09-postscript-pdf-export.md`; Type 1 `.pfb`/`.afm` embedding, 27-slot CP1252 WinAnsi parity, arbitrary RGB, mixed Portrait/Landscape/Portrait orientations, `/PageLabels`, deterministic `/Info`, `0`-px Ghostscript 100/300 DPI parity, live WP 8.1 cross-open & 49/49 corpus stress, CI run [`52642469316`](https://github.com/skgsara/wordexact/actions/runs/52642469316) — 52/52 `[MATCH]`).
   - **Next:** Milestone 4 (Macro engine & remaining preference dialogs).
 
 ## Hard Clean-Room Rules
