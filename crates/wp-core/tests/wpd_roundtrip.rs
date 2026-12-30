@@ -219,3 +219,50 @@ fn phase5_m2_fixture_round_trips_and_layouts() {
     assert!(pdf.starts_with(b"%PDF-1.4\n"));
     assert!(pdf.ends_with(b"%%EOF\n"));
 }
+
+#[test]
+fn phase5_m3_fixture_round_trips_layouts_and_exports() {
+    let bytes = std::fs::read(fixture_path("phase5_m3_export_layout.wpd"))
+        .expect("read phase5_m3_export_layout.wpd");
+    let doc = Document::from_wpd_bytes(&bytes).expect("parse phase5_m3_export_layout.wpd");
+    assert_eq!(doc.to_wpd_bytes(), bytes);
+    let rc = doc.reveal_codes_string();
+    assert!(rc.contains("[Font Size:18pt]"), "missing 18pt font size code: {rc}");
+    assert!(rc.contains("[Font Size:10pt]"), "missing 10pt font size code: {rc}");
+    assert!(rc.contains("[Font Size:14pt]"), "missing 14pt font size code: {rc}");
+
+    let dl = wp_core::layout_document_pages(
+        &doc,
+        &wp_core::FallbackMetrics,
+        &wp_core::LayoutOptions::default(),
+    );
+    assert_eq!(dl.page_count(), 3);
+    assert_eq!((dl.pages[0].page_width_wpu, dl.pages[0].page_height_wpu), (10_200, 13_200));
+    assert_eq!((dl.pages[1].page_width_wpu, dl.pages[1].page_height_wpu), (13_200, 10_200));
+    assert_eq!((dl.pages[2].page_width_wpu, dl.pages[2].page_height_wpu), (10_200, 13_200));
+    assert!(!dl.pages[0].table_rules.is_empty());
+    assert!(dl.pages[0].page_number_line.is_none());
+    assert_eq!(dl.pages[1].page_number_line.as_ref().unwrap().text(), "2");
+    assert_eq!(dl.pages[2].page_number_line.as_ref().unwrap().text(), "3");
+    assert!(dl.pages[0]
+        .lines
+        .iter()
+        .flat_map(|l| &l.glyphs)
+        .any(|g| g.color_rgb == [0x00, 0x33, 0x99]));
+    assert!(dl.pages[0]
+        .lines
+        .iter()
+        .flat_map(|l| &l.glyphs)
+        .any(|g| g.underline && g.is_space && g.advance_wpu > 50));
+
+    let ps = String::from_utf8(wp_core::export_postscript_document(&dl)).expect("PS UTF-8");
+    assert!(ps.starts_with("%!PS-Adobe-3.0\n"));
+    assert!(ps.contains("%%PageOrientation: Landscape\n"));
+    assert!(ps.contains("<< /PageSize [792.00 612.00] >> setpagedevice\n"));
+    let pdf = wp_core::export_pdf_document(&dl);
+    assert!(pdf.starts_with(b"%PDF-1.4\n"));
+    assert!(pdf.ends_with(b"%%EOF\n"));
+    let pdf_txt = String::from_utf8_lossy(&pdf);
+    assert!(pdf_txt.contains("/MediaBox [0 0 792.00 612.00]"));
+    assert!(pdf_txt.contains("/PageLabels "));
+}

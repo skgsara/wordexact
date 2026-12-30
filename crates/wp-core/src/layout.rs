@@ -341,6 +341,12 @@ pub struct PositionedGlyph {
     pub underline_offset_wpu: i32,
     pub underline_thickness_wpu: i32,
     pub strikeout_offset_wpu: i32,
+    #[serde(default, skip_serializing_if = "is_black_rgb")]
+    pub color_rgb: [u8; 3],
+}
+
+fn is_black_rgb(rgb: &[u8; 3]) -> bool {
+    *rgb == [0, 0, 0]
 }
 
 /// A single laid-out visual line in WPU coordinates (relative to page top-left `(0, 0)`).
@@ -416,6 +422,8 @@ pub struct PageLayout {
     pub page_index: usize,
     #[serde(default = "default_displayed_page_number")]
     pub displayed_page_number: u32,
+    #[serde(default)]
+    pub page_number_method: PageNumberMethod,
     pub page_width_wpu: i32,
     pub page_height_wpu: i32,
     pub margin_left_wpu: i32,
@@ -848,6 +856,7 @@ struct LayoutState {
     displayed_page_number: u32,
     active_columns: Option<ColumnDef>,
     table_resume: Option<TableResume>,
+    text_color_rgb: [u8; 3],
 }
 
 fn hf_slot(kind: HeaderFooterKind) -> usize {
@@ -914,6 +923,7 @@ impl LayoutState {
             displayed_page_number: 1,
             active_columns: None,
             table_resume: None,
+            text_color_rgb: [0, 0, 0],
         }
     }
 
@@ -1099,6 +1109,10 @@ impl LayoutState {
                     self.pending_line_just = Some(Justification::Right);
                     handled = true;
                 }
+                if let Some(rgb) = raw.text_color_rgb() {
+                    self.text_color_rgb = rgb;
+                    handled = true;
+                }
                 handled
             }
             _ => false,
@@ -1137,6 +1151,7 @@ struct Decorations {
     reverse_video: bool,
     outline: bool,
     shadow: bool,
+    color_rgb: [u8; 3],
 }
 
 impl Decorations {
@@ -1149,6 +1164,7 @@ impl Decorations {
             reverse_video: state.has(Attribute::ReverseVideo),
             outline: state.has(Attribute::Outline),
             shadow: state.has(Attribute::Shadow),
+            color_rgb: state.text_color_rgb,
         }
     }
 }
@@ -1274,23 +1290,31 @@ fn finalize_line_into(
         }
 
         let mut step = it.sub_wpu_width;
+        let mut stretched = false;
         if i < vis_end && it.kind == PendingKind::Space && extra_per_space_sub > 0 {
             step += extra_per_space_sub;
             if seen_spaces < extra_space_rem {
                 step += 1;
             }
             seen_spaces += 1;
+            stretched = true;
         }
 
         if i < vis_end {
             if let Some((ch, ref style, dec)) = it.glyph {
+                let advance_wpu = if stretched {
+                    let next_gx = ml + div_round_i64(run_sub + step, SUB_WPU_PER_WPU) as i32;
+                    (next_gx - gx).max(it.advance_wpu)
+                } else {
+                    it.advance_wpu
+                };
                 glyphs.push(PositionedGlyph {
                     token_index: it.token_index,
                     ch,
                     style: style.clone(),
                     x_wpu: gx,
                     baseline_y_wpu: baseline_y_wpu + it.y_shift_wpu,
-                    advance_wpu: it.advance_wpu,
+                    advance_wpu,
                     is_space: matches!(it.kind, PendingKind::Space | PendingKind::HardSpace),
                     underline: dec.underline,
                     double_underline: dec.double_underline,
@@ -1302,6 +1326,7 @@ fn finalize_line_into(
                     underline_offset_wpu: it.line_metrics.underline_offset_wpu,
                     underline_thickness_wpu: it.line_metrics.underline_thickness_wpu,
                     strikeout_offset_wpu: it.line_metrics.strikeout_offset_wpu,
+                    color_rgb: dec.color_rgb,
                 });
             }
         }
@@ -1590,6 +1615,7 @@ fn layout_subdocument_lines(
         displayed_page_number: displayed_page_num,
         active_columns: None,
         table_resume: None,
+        text_color_rgb: [0, 0, 0],
     };
 
     let mut y_top_wpu = start_y_wpu;
@@ -1931,6 +1957,7 @@ fn build_page_number_line(
         pending_line_just: None,
         active_columns: None,
         table_resume: None,
+        text_color_rgb: [0, 0, 0],
     };
 
     let mut items = Vec::with_capacity(expanded.len());
@@ -3419,6 +3446,7 @@ fn layout_all_pages_pass(
             let page_width_wpu = state.page_width_wpu;
             let page_height_wpu = state.page_height_wpu;
             let displayed_page_number = state.displayed_page_number;
+            let page_number_method = state.page_number_method;
 
             let mut y_top_wpu = chrome.body_top_wpu;
             let mut lines: Vec<LayoutLine> = Vec::new();
@@ -4311,6 +4339,7 @@ fn layout_all_pages_pass(
                 PageLayout {
                     page_index,
                     displayed_page_number,
+                    page_number_method,
                     page_width_wpu,
                     page_height_wpu,
                     margin_left_wpu: page_margin_left,

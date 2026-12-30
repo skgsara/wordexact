@@ -26,3 +26,6 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 
 ## Completed (Phase 5 — Milestone 2)
 - [08-tables-columns-styles.md](08-tables-columns-styles.md) — Tables (`0xD4 0x2A/2C/2B`, `0xD0 0x0A/0B/11`, `0x42`, merged-cell `0x85` spans), columns (`0xD2 0x02` Newspaper/Balanced/Parallel, `[SCol]` soft-space quirk), styles (`0x30`, `0xDD 0x00..=0x0B`, empirically verified `0xDD 0x02` `tail = 0xFF` fix), conditional PS `/TF` vs PDF `re f` `0`-px Ghostscript parity, 7/7 live + 6/6 visual probes (`f1_1px = 0.9038–0.9917`), live cross-open verification, and 49/49 filtered corpus layout+PDF stress test.
+
+## Completed (Phase 5 — Milestone 3)
+- [09-postscript-pdf-export.md](09-postscript-pdf-export.md) — Native WP 8.1 print pipeline triage (`xwppmgr` SIGSEGV), `0xD4 0x1A` face-only + required `0xD4 0x1B` font-size quirk, DSC 3.0 PS & PDF 1.4 export engine (Type 1 `.pfb`/`.afm` embedding, EOF padding truncation, 27-slot CP1252 WinAnsi + `ISOLatin1Encoding` `39`/`45`/`96` parity, arbitrary RGB, stretched-space underlines, merged `/TF` fills, per-page orientation/`setpagedevice`, `/PageLabels`, deterministic `/Info`, chunked `/ToUnicode`), `0`-px Ghostscript 100/300 DPI parity across Corel/Charter/CI fonts, live WP 8.1 cross-open & `f1_1px`, and 49/49 filtered corpus embedded-font export stress test (`1310` pages).

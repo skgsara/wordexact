@@ -29,9 +29,9 @@ cargo run -p wp-cli -- layout --wpd tests/fixtures/phase2_gate.wpd
 # Round-trip a .wpd file and verify token/text equality
 cargo run -p wp-cli -- roundtrip --in tests/fixtures/minimal_hello.wpd --out /tmp/out.wpd
 
-# Export deterministic PostScript (DSC 3.0) or PDF 1.4, or canonically diff two .wpd files
-cargo run -p wp-cli -- export-ps --wpd tests/fixtures/phase2_gate.wpd --out /tmp/out.ps
-cargo run -p wp-cli -- export-pdf --wpd tests/fixtures/phase2_gate.wpd --out /tmp/out.pdf
+# Export deterministic PostScript (DSC 3.0) or PDF 1.4 (optional Type 1 embedding, page subsets, metadata), or canonically diff two .wpd files
+cargo run -p wp-cli -- export-ps --wpd tests/fixtures/phase5_m3_export_layout.wpd --out /tmp/out.ps --embed-fonts
+cargo run -p wp-cli -- export-pdf --wpd tests/fixtures/phase5_m3_export_layout.wpd --out /tmp/out.pdf --embed-fonts --pages 2-3 --reverse --title "Export Gate" --author "wordexact"
 cargo run -p wp-cli -- diff-wpd --a tests/fixtures/minimal_hello.wpd --b /tmp/out.wpd
 
 # Render a document + Reveal Codes pane headlessly to PNG
@@ -85,6 +85,10 @@ python3 scripts/diff_phase5_multipage.py --wp-cli-only
 # 7. Run Phase 5 Milestone 2 (tables, columns, styles) verification
 python3 scripts/diff_phase5_m2.py
 python3 scripts/diff_phase5_m2.py --wp-cli-only
+
+# 8. Run Phase 5 Milestone 3 (PostScript/PDF export engine & Type 1 embedding) verification
+python3 scripts/diff_phase5_m3.py --cross-open-check
+python3 scripts/diff_phase5_m3.py --wp-cli-only
 ```
 
 See [reference/NOTES.md](reference/NOTES.md) for required runtime `.deb`s, the `overlayfs` + `libc5` `getcwd()` `--tmpfs` workaround, and Ghidra 12.1.4 headless analysis commands.
@@ -101,7 +105,8 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
 - **Phase 5 — Feature Parity Expansion (Iterative):**
   - **Milestone 1 (multi-page pagination, headers/footers, page numbering):** Complete (`docs/re/07-multipage-headers-pagenum.md`, CI run [`52618653850`](https://github.com/skgsara/wordexact/actions/runs/52618653850) — 40/40 `[MATCH]`).
   - **Milestone 2 (tables, columns, and styles):** Complete (`docs/re/08-tables-columns-styles.md`, CI run [`52629595633`](https://github.com/skgsara/wordexact/actions/runs/52629595633) — 46/46 `[MATCH]`).
-  - **Next:** Milestone 3 (PostScript / PDF export engine matching WP 8.1's exact page layout), followed by macros & remaining preference dialogs.
+  - **Milestone 3 (PostScript / PDF export engine):** Complete (`docs/re/09-postscript-pdf-export.md`; Type 1 `.pfb`/`.afm` embedding, 27-slot CP1252 WinAnsi parity, arbitrary RGB, mixed Portrait/Landscape/Portrait orientations, `/PageLabels`, deterministic `/Info`, `0`-px Ghostscript 100/300 DPI parity, live WP 8.1 cross-open & 49/49 corpus stress; CI verification pending push — 52/52 `[MATCH]`).
+  - **Next:** Milestone 4 (Macro engine & remaining preference dialogs).
 
 ## Hard Clean-Room Rules
 

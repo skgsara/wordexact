@@ -156,3 +156,16 @@ python3 scripts/diff_phase5_m2.py --cross-open-check
 ```
 
 Note: omit `--font-dir` for local live-probe runs so `wp-cli` resolves Corel Type 1 `Roman-WP`. In `1024x768` `Xvfb`, WP 8.1 opens `phase5_m2_tables_cols_styles.wpd` scrolled to the Page 1→2 split table; `--cross-open-check` captures `p2_top.png` first and drags the vertical scrollbar thumb at `x=871` to the top for `p1_top.png` and `p1_reveal.png`. All probe captures, visual diffs, cross-open screenshots, exported `.ps`/`.pdf` files, and JSON summaries stay strictly under gitignored `reference/phase5_m2_probes/` and `reference/phase5_m2_diff/`. See `docs/re/08-tables-columns-styles.md` for schemas, quirks (including the `0xDD 0x02` `tail = 0xFF` fix), and verified results.
+
+## 10. Phase 5 Milestone 3 PostScript/PDF Export Verification Harness (Local Only)
+
+Reproduce the Phase 5 Milestone 3 verification suite (`tests/fixtures/phase5_m3_export_layout.wpd` across Base-14 PS/PDF, embedded Type 1 PS/PDF, and reversed subset PDF; Ghostscript 100/300 DPI PS↔PDF parity; Poppler `pdfinfo`/`pdffonts`/`pdftotext` checks; and live WP 8.1 `--cross-open-check` under Docker `--tmpfs` + `Xvfb`):
+
+```bash
+cargo build -p wp-cli -p wp-gui
+python3 scripts/diff_phase5_m3.py --wp-cli-only --out-dir reference/phase5_m3_diff/corel
+python3 scripts/diff_phase5_m3.py --wp-cli-only --font-dir /usr/share/fonts/X11/Type1 --out-dir reference/phase5_m3_diff/charter
+python3 scripts/diff_phase5_m3.py --cross-open-check --out-dir reference/phase5_m3_diff/live
+```
+
+Host packages required for full checks: `ghostscript` and `poppler-utils`. Note: in `1280x960` `Xvfb`, `--cross-open-check` clicks body line 1 (`108, 248`) to avoid Header A subdocument focus (`y=203..218`) and Shadow Cursor `[Hd Left Ind]` whitespace artifacts, presses `Ctrl+End` then double `Ctrl+Home` to force WP 8.1 lazy pagination (`Page 1 of 3`), and advances Pages 2–3 via the vertical scrollbar Next Page (`▼`) button at `(871, 784)`. All outputs stay strictly under gitignored `reference/phase5_m3_diff/`. See `docs/re/09-postscript-pdf-export.md` for native `xwppmgr` triage, binary quirks (including `0xD4 0x1A`/`0x1B`), architecture, and verified results.

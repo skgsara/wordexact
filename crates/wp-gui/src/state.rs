@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wp_core::{
-    Attribute, ColumnType, Document, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind,
-    Justification, PageGeometry, PageNumberMethod, PageNumberPosition, RawVariableFunction,
-    StyleKind, Token, Wpu,
+    Attribute, ColumnType, Document, ExportOptions, HeaderFooterKind, HeaderFooterOccurrence,
+    InlineNumberKind, Justification, PageGeometry, PageNumberMethod, PageNumberPosition,
+    RawVariableFunction, StyleKind, Token, Wpu,
 };
 use wp_render::{CanvasHit, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode};
 
@@ -1111,6 +1111,46 @@ impl AppState {
         Ok(bytes.len())
     }
 
+    pub fn export_ps_file(&self, path: &Path, options: &ExportOptions) -> Result<usize, String> {
+        let bytes = self
+            .renderer
+            .export_postscript_with_options(&self.document, self.config.enable_kerning, options)
+            .map_err(|e| format!("Failed to export PostScript: {e}"))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        fs::write(path, &bytes)
+            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        Ok(bytes.len())
+    }
+
+    pub fn export_pdf_file(&self, path: &Path, options: &ExportOptions) -> Result<usize, String> {
+        let bytes = self
+            .renderer
+            .export_pdf_with_options(&self.document, self.config.enable_kerning, options)
+            .map_err(|e| format!("Failed to export PDF: {e}"))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        fs::write(path, &bytes)
+            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        Ok(bytes.len())
+    }
+
+    pub fn insert_paper_size(&mut self, width: Wpu, height: Wpu) {
+        self.push_undo();
+        self.document.insert_paper_size(width, height);
+        self.dirty = true;
+        self.preferred_x_wpu = None;
+        self.re_render();
+    }
+
     pub fn window_title(&self) -> String {
         let name = self
             .file_path
@@ -1532,5 +1572,28 @@ mod tests {
         );
         assert!(state.document().style_name_by_pid(pid).as_deref() == Some("NoteStyle"));
         assert!(state.apply_style(pid));
+    }
+
+    #[test]
+    fn phase5_m3_export_and_paper_size_work() {
+        let mut state = test_state("Portrait page", false);
+        state.insert_token(Token::HardPage);
+        state.insert_paper_size(Wpu(13_200), Wpu(10_200));
+        state.insert_text("Landscape page");
+        assert_eq!(state.rendered().document_layout.page_count(), 2);
+        let p2 = &state.rendered().document_layout.pages[1];
+        assert_eq!((p2.page_width_wpu, p2.page_height_wpu), (13_200, 10_200));
+
+        let tmp = std::env::temp_dir().join("wp_gui_phase5_m3_test");
+        let ps_path = tmp.join("out.ps");
+        let pdf_path = tmp.join("out.pdf");
+        let opts = ExportOptions::default();
+        let ps_n = state.export_ps_file(&ps_path, &opts).unwrap();
+        let pdf_n = state.export_pdf_file(&pdf_path, &opts).unwrap();
+        assert!(ps_n > 100 && pdf_n > 100);
+        let ps = fs::read_to_string(&ps_path).unwrap();
+        assert!(ps.contains("%%PageOrientation: Landscape\n"));
+        assert!(fs::read(&pdf_path).unwrap().starts_with(b"%PDF-1.4\n"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -300,6 +300,42 @@ impl PageRenderer {
             .expect("document layout always has at least one page")
     }
 
+    /// Export `doc` to deterministic PostScript (DSC 3.0), using this renderer's catalog for
+    /// metrics and optional Type 1 font embedding.
+    pub fn export_postscript_with_options(
+        &self,
+        doc: &Document,
+        enable_kerning: bool,
+        options: &wp_core::ExportOptions,
+    ) -> Result<Vec<u8>, wp_core::ExportError> {
+        let layout = self.layout_document(doc, enable_kerning);
+        let fonts: Option<&dyn wp_core::FontEmbedProvider> =
+            if options.font_embed_mode == wp_core::FontEmbedMode::EmbedType1 {
+                Some(&self.catalog)
+            } else {
+                None
+            };
+        wp_core::export_postscript_with_options(&layout, options, fonts)
+    }
+
+    /// Export `doc` to deterministic PDF 1.4, using this renderer's catalog for
+    /// metrics and optional Type 1 font embedding.
+    pub fn export_pdf_with_options(
+        &self,
+        doc: &Document,
+        enable_kerning: bool,
+        options: &wp_core::ExportOptions,
+    ) -> Result<Vec<u8>, wp_core::ExportError> {
+        let layout = self.layout_document(doc, enable_kerning);
+        let fonts: Option<&dyn wp_core::FontEmbedProvider> =
+            if options.font_embed_mode == wp_core::FontEmbedMode::EmbedType1 {
+                Some(&self.catalog)
+            } else {
+                None
+            };
+        wp_core::export_pdf_with_options(&layout, options, fonts)
+    }
+
     /// Render the workspace backdrop, WPU-laid-out page sheet(s) with FreeType Type 1 glyphs,
     /// margin guides, header/footer separators, and (optionally) the Reveal Codes split pane.
     pub fn render(&self, doc: &Document, config: &RenderConfig) -> PixelBuffer {
@@ -735,6 +771,8 @@ impl PageRenderer {
                     paper
                 } else if g.redline {
                     redline_ink
+                } else if g.color_rgb != [0, 0, 0] {
+                    [g.color_rgb[0], g.color_rgb[1], g.color_rgb[2], 255]
                 } else {
                     ink
                 };

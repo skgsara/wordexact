@@ -386,4 +386,82 @@ mod tests {
         assert!(hit_labels.iter().any(|s| s == "[Tbl Def]"), "{hit_labels:?}");
         assert!(hit_labels.iter().any(|s| s == "[Col Def]"), "{hit_labels:?}");
     }
+
+    #[test]
+    fn phase5_m3_type1_embedding_ps_and_pdf_export() {
+        let renderer = PageRenderer::new();
+        if renderer.catalog().face_count() == 0 {
+            return;
+        }
+        let mut doc = Document::new();
+        doc.insert_str("Embedded Type 1 test — € ™ © œ é ß");
+        doc.insert_token(Token::HardPage);
+        doc.insert_text_color(0x00, 0x66, 0x33);
+        doc.insert_str("Page two color text");
+
+        let opts = wp_core::ExportOptions {
+            font_embed_mode: wp_core::FontEmbedMode::EmbedType1,
+            page_subset: wp_core::PageSubset::All,
+            reverse_order: false,
+            emit_page_labels: true,
+            metadata: wp_core::ExportMetadata {
+                title: Some("Embed Test".to_string()),
+                author: Some("wordexact".to_string()),
+                ..wp_core::ExportMetadata::default()
+            },
+        };
+        let ps1 = renderer
+            .export_postscript_with_options(&doc, true, &opts)
+            .expect("embedded PS");
+        let ps2 = renderer
+            .export_postscript_with_options(&doc, true, &opts)
+            .expect("embedded PS repeat");
+        assert_eq!(ps1, ps2);
+        let ps_text = String::from_utf8(ps1).expect("PS is ASCII");
+        assert!(ps_text.contains("%%DocumentSuppliedResources: font "));
+        assert!(ps_text.contains("%%BeginResource: font "));
+        assert!(ps_text.contains("%%EndResource\n"));
+        assert!(ps_text.contains("0 0.40 0.20 setrgbcolor\n"));
+
+        let pdf1 = renderer
+            .export_pdf_with_options(&doc, true, &opts)
+            .expect("embedded PDF");
+        let pdf2 = renderer
+            .export_pdf_with_options(&doc, true, &opts)
+            .expect("embedded PDF repeat");
+        assert_eq!(pdf1, pdf2);
+        let pdf_text = String::from_utf8_lossy(&pdf1);
+        assert!(pdf_text.contains("/FontDescriptor "));
+        assert!(pdf_text.contains("/FontFile "));
+        assert!(pdf_text.contains("/Length1 "));
+        assert!(pdf_text.contains("/Length2 "));
+        assert!(pdf_text.contains("/Length3 "));
+        assert!(pdf_text.contains("/ToUnicode "));
+        assert!(pdf_text.contains("/PageLabels "));
+        assert!(pdf_text.contains("/Title (Embed Test)"));
+        assert!(pdf_text.contains("0 0.40 0.20 rg 0 0.40 0.20 RG\n"));
+
+        // Verify strict xref table byte offsets.
+        let sx = pdf1
+            .windows(b"startxref\n".len())
+            .rposition(|w| w == b"startxref\n")
+            .expect("startxref");
+        let xref_off: usize = std::str::from_utf8(&pdf1[sx + 10..])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let xref_lines: Vec<&str> = std::str::from_utf8(&pdf1[xref_off..sx])
+            .unwrap()
+            .lines()
+            .collect();
+        let count: usize = xref_lines[1].split_whitespace().nth(1).unwrap().parse().unwrap();
+        for obj_id in 1..count {
+            let off: usize = xref_lines[2 + obj_id][..10].parse().unwrap();
+            let prefix = format!("{obj_id} 0 obj\n");
+            assert!(pdf1[off..].starts_with(prefix.as_bytes()));
+        }
+    }
 }

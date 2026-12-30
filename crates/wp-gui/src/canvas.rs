@@ -21,6 +21,9 @@ pub enum UiAction {
     OpenDoc,
     SaveDoc,
     SaveDocAs,
+    ShowPrintExportDialog,
+    ExportPostScript,
+    ExportPdf,
     ExitApp,
 
     Undo,
@@ -62,6 +65,7 @@ pub enum UiAction {
     ToggleAttr(Attribute),
     ShowFontDialog,
     ShowMarginsDialog,
+    ShowPageSizeDialog,
     ShowHeaderFooterDialog,
     ShowPageNumberingDialog,
     ShowSuppressDialog,
@@ -358,6 +362,7 @@ fn translate_keydown(key: Key, mods: Shortcut, text: &str) -> Option<UiAction> {
             return match ch {
                 'n' => Some(UiAction::NewDoc),
                 'o' => Some(UiAction::OpenDoc),
+                'p' => Some(UiAction::ShowPrintExportDialog),
                 's' if shift => Some(UiAction::SaveDocAs),
                 's' => Some(UiAction::SaveDoc),
                 'q' => Some(UiAction::ExitApp),

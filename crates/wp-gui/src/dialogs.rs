@@ -740,3 +740,234 @@ fn show_info_window(title: &str, body: &str, w: i32, h: i32) {
         app::wait();
     }
 }
+
+/// Format chosen in the Print / Export modal dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormatChoice {
+    Pdf,
+    PostScript,
+}
+
+/// Result returned from the Motif Print / Export dialog.
+#[derive(Debug, Clone)]
+pub struct PrintExportDialogResult {
+    pub format: ExportFormatChoice,
+    pub options: wp_core::ExportOptions,
+}
+
+/// Prompt to choose a destination `.pdf` path.
+pub fn save_pdf_file_dialog(default_name: Option<&str>) -> Option<PathBuf> {
+    let mut dlg = FileDialog::new(FileDialogType::BrowseSaveFile);
+    dlg.set_title("Export PDF 1.4");
+    dlg.set_option(FileDialogOptions::SaveAsConfirm);
+    dlg.set_filter("PDF Documents\t*.pdf\nAll Files\t*");
+    if let Some(name) = default_name {
+        dlg.set_preset_file(name);
+    }
+    dlg.show();
+    let path = dlg.filename();
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+/// Prompt to choose a destination `.ps` path.
+pub fn save_ps_file_dialog(default_name: Option<&str>) -> Option<PathBuf> {
+    let mut dlg = FileDialog::new(FileDialogType::BrowseSaveFile);
+    dlg.set_title("Export PostScript (DSC 3.0)");
+    dlg.set_option(FileDialogOptions::SaveAsConfirm);
+    dlg.set_filter("PostScript Documents\t*.ps\nAll Files\t*");
+    if let Some(name) = default_name {
+        dlg.set_preset_file(name);
+    }
+    dlg.show();
+    let path = dlg.filename();
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+/// Show classic Motif Print / Export dialog (PDF 1.4 & PostScript DSC 3.0).
+pub fn show_print_export_dialog(current_page: usize, total_pages: usize) -> Option<PrintExportDialogResult> {
+    let result: Rc<RefCell<Option<PrintExportDialogResult>>> = Rc::new(RefCell::new(None));
+
+    let mut win = Window::default()
+        .with_size(390, 325)
+        .with_label("Print / Export Document");
+    win.make_modal(true);
+
+    let mut fmt_choice = Choice::new(115, 16, 255, 24, "Format:");
+    fmt_choice.add_choice("PDF 1.4 (.pdf)");
+    fmt_choice.add_choice("PostScript DSC 3.0 (.ps)");
+    fmt_choice.set_value(0);
+
+    let mut range_choice = Choice::new(115, 50, 255, 24, "Pages:");
+    range_choice.add_choice(&format!("All Pages (1-{})", total_pages.max(1)));
+    range_choice.add_choice(&format!("Current Page ({current_page})"));
+    range_choice.add_choice("Custom Range");
+    range_choice.add_choice("Odd Pages Only");
+    range_choice.add_choice("Even Pages Only");
+    range_choice.set_value(0);
+
+    let mut range_input = Input::new(115, 82, 255, 24, "Custom:");
+    range_input.set_value(&format!("1-{}", total_pages.max(1)));
+
+    let chk_embed = CheckButton::new(115, 114, 255, 22, "Embed Type 1 Fonts");
+    chk_embed.set_checked(true);
+    let chk_reverse = CheckButton::new(115, 138, 255, 22, "Reverse Page Order");
+    let chk_labels = CheckButton::new(115, 162, 255, 22, "Emit PDF Page Labels");
+    chk_labels.set_checked(true);
+
+    let title_input = Input::new(115, 194, 255, 24, "Title:");
+    let author_input = Input::new(115, 226, 255, 24, "Author:");
+
+    let mut ok = ReturnButton::new(206, 274, 78, 26, "Export...");
+    let mut cancel = Button::new(292, 274, 78, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w_close = win.clone();
+        ok.set_callback(move |_| {
+            let format = if fmt_choice.value() == 1 {
+                ExportFormatChoice::PostScript
+            } else {
+                ExportFormatChoice::Pdf
+            };
+            let page_subset = match range_choice.value() {
+                1 => wp_core::PageSubset::Pages(vec![current_page.max(1)]),
+                2 => match wp_core::PageSubset::parse(&range_input.value()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        show_error_dialog(&e.to_string());
+                        return;
+                    }
+                },
+                3 => wp_core::PageSubset::OddOnly,
+                4 => wp_core::PageSubset::EvenOnly,
+                _ => wp_core::PageSubset::All,
+            };
+            let title = {
+                let s = title_input.value();
+                let t = s.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            };
+            let author = {
+                let s = author_input.value();
+                let t = s.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            };
+            *res.borrow_mut() = Some(PrintExportDialogResult {
+                format,
+                options: wp_core::ExportOptions {
+                    font_embed_mode: if chk_embed.is_checked() {
+                        wp_core::FontEmbedMode::EmbedType1
+                    } else {
+                        wp_core::FontEmbedMode::Base14
+                    },
+                    page_subset,
+                    reverse_order: chk_reverse.is_checked(),
+                    emit_page_labels: chk_labels.is_checked(),
+                    metadata: wp_core::ExportMetadata {
+                        title,
+                        author,
+                        ..wp_core::ExportMetadata::default()
+                    },
+                },
+            });
+            w_close.hide();
+        });
+    }
+    {
+        let mut w_close = win.clone();
+        cancel.set_callback(move |_| w_close.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Show classic Motif Page Size / Orientation dialog. Returns `Some((width_wpu, height_wpu))`.
+pub fn show_page_size_dialog(cur_w_in: f64, cur_h_in: f64) -> Option<(i32, i32)> {
+    let result: Rc<RefCell<Option<(i32, i32)>>> = Rc::new(RefCell::new(None));
+
+    let mut win = Window::default()
+        .with_size(340, 195)
+        .with_label("Page Size");
+    win.make_modal(true);
+
+    let mut preset = Choice::new(105, 18, 215, 24, "Preset:");
+    preset.add_choice("US Letter Portrait (8.5\" x 11\")");
+    preset.add_choice("US Letter Landscape (11\" x 8.5\")");
+    preset.add_choice("US Legal Portrait (8.5\" x 14\")");
+    preset.add_choice("A4 Portrait (8.27\" x 11.69\")");
+    preset.add_choice("A4 Landscape (11.69\" x 8.27\")");
+    preset.add_choice("Custom");
+    preset.set_value(0);
+
+    let mut w_in = FloatInput::new(105, 58, 215, 24, "Width (in):");
+    w_in.set_value(&format!("{cur_w_in:.2}"));
+    let mut h_in = FloatInput::new(105, 90, 215, 24, "Height (in):");
+    h_in.set_value(&format!("{cur_h_in:.2}"));
+
+    {
+        let mut wi = w_in.clone();
+        let mut hi = h_in.clone();
+        preset.set_callback(move |ch| match ch.value() {
+            0 => { wi.set_value("8.50"); hi.set_value("11.00"); }
+            1 => { wi.set_value("11.00"); hi.set_value("8.50"); }
+            2 => { wi.set_value("8.50"); hi.set_value("14.00"); }
+            3 => { wi.set_value("8.27"); hi.set_value("11.69"); }
+            4 => { wi.set_value("11.69"); hi.set_value("8.27"); }
+            _ => {}
+        });
+    }
+
+    let mut ok = ReturnButton::new(158, 146, 76, 26, "OK");
+    let mut cancel = Button::new(244, 146, 76, 26, "Cancel");
+
+    {
+        let res = Rc::clone(&result);
+        let mut w_close = win.clone();
+        ok.set_callback(move |_| {
+            let (wv, hv) = match preset.value() {
+                0 => (10_200, 13_200),
+                1 => (13_200, 10_200),
+                2 => (10_200, 16_800),
+                3 => (9_921, 14_031),
+                4 => (14_031, 9_921),
+                _ => {
+                    let wf = w_in.value().trim().parse::<f64>().unwrap_or(0.0);
+                    let hf = h_in.value().trim().parse::<f64>().unwrap_or(0.0);
+                    if wf < 1.0 || hf < 1.0 || wf > 40.0 || hf > 40.0 {
+                        show_error_dialog("Page width and height must be between 1.0 and 40.0 inches.");
+                        return;
+                    }
+                    (wp_core::Wpu::from_inches(wf).0, wp_core::Wpu::from_inches(hf).0)
+                }
+            };
+            *res.borrow_mut() = Some((wv, hv));
+            w_close.hide();
+        });
+    }
+    {
+        let mut w_close = win.clone();
+        cancel.set_callback(move |_| w_close.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *result.borrow();
+    out
+}

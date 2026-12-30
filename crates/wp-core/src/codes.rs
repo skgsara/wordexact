@@ -430,6 +430,82 @@ impl RawVariableFunction {
         }
     }
 
+    /// Build a Paper Size/Orientation (`0xD1 0x11`, 340 bytes matching WP 6/7/8) function.
+    ///
+    /// Automatically sets the landscape flag and signature bytes when `width_wpu > height_wpu`.
+    pub fn paper_size(width_wpu: i32, height_wpu: i32) -> Self {
+        let w = width_wpu.clamp(1200, u16::MAX as i32) as u16;
+        let h = height_wpu.clamp(1200, u16::MAX as i32) as u16;
+        let is_landscape = w > h;
+        let [h_lo, h_hi] = h.to_le_bytes();
+        let [w_lo, w_hi] = w.to_le_bytes();
+        let mut nd = vec![0u8; 82];
+        nd[0] = if is_landscape { 0x01 } else { 0x00 };
+        if is_landscape {
+            nd[1] = 0x4F;
+            nd[2] = 0xE4;
+            nd[7] = 0x01;
+            nd[8] = 0x01;
+        } else {
+            nd[1] = 0x58;
+            nd[2] = 0xE0;
+        }
+        nd[3] = h_lo;
+        nd[4] = h_hi;
+        nd[5] = w_lo;
+        nd[6] = w_hi;
+
+        let name = match (w.min(h), w.max(h)) {
+            (10200, 13200) => "Letter",
+            (10200, 16800) => "Legal",
+            (9910..=9935, 14020..=14045) => "A4",
+            _ => "Custom",
+        };
+        let mut del = vec![0u8; 248];
+        del[1] = nd[1];
+        del[2] = nd[2];
+        del[3] = h_lo;
+        del[4] = h_hi;
+        del[5] = w_lo;
+        del[6] = w_hi;
+        del[7] = 0x01;
+        let name_u16: Vec<u16> = name.encode_utf16().collect();
+        del[9] = (name_u16.len() * 2) as u8;
+        for (i, u) in name_u16.iter().enumerate() {
+            let [lo, hi] = u.to_le_bytes();
+            del[10 + i * 2] = lo;
+            del[10 + i * 2 + 1] = hi;
+        }
+        del[84] = h_lo;
+        del[85] = h_hi;
+        del[86] = w_lo;
+        del[87] = w_hi;
+        del[88] = 0x01;
+        del[90] = (name_u16.len() * 2) as u8;
+        for (i, u) in name_u16.iter().enumerate() {
+            let [lo, hi] = u.to_le_bytes();
+            del[91 + i * 2] = lo;
+            del[91 + i * 2 + 1] = hi;
+        }
+        del[163] = 0xFF;
+        del[165] = h_lo;
+        del[166] = h_hi;
+        del[167] = w_lo;
+        del[168] = w_hi;
+        del[169] = 0x01;
+
+        let mut body = Vec::with_capacity(3 + nd.len() + del.len());
+        body.push(0x00);
+        body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
+        body.extend_from_slice(&nd);
+        body.extend_from_slice(&del);
+        Self {
+            group: 0xD1,
+            subgroup: 0x11,
+            body,
+        }
+    }
+
     /// Decode an inline Display Number On token (`0xDA 0x04` Page Number, `0xDA 0x14` Total Pages).
     pub fn inline_number_on(&self) -> Option<InlineNumberKind> {
         if self.group != 0xDA {
@@ -540,6 +616,59 @@ impl RawVariableFunction {
             }
         }
         None
+    }
+
+    /// Build a Font Face (`0xD4 0x1A`, 31 bytes matching live WP 8.1) variable function.
+    pub fn font_face(pid: u16, size_50pt: u32) -> Self {
+        let [p0, p1] = pid.to_le_bytes();
+        let [s0, s1] = (size_50pt.clamp(50, u16::MAX as u32) as u16).to_le_bytes();
+        Self {
+            group: 0xD4,
+            subgroup: 0x1A,
+            body: vec![
+                0x80, 0x01, p0, p1, // flags=0x80, 1 child PID
+                0x08, 0x00, // non_del_len = 8
+                s0, s1, 0xB2, 0x3C, 0x02, 0x00, s0, s1, // non-deletable
+                0x00, 0x00, s0, s1, 0x02, 0x00, s0, s1, 0x00, 0x00, // deletable
+            ],
+        }
+    }
+
+    /// Build a Font Size (`0xD4 0x1B`, 31 bytes matching live WP 8.1) variable function.
+    pub fn font_size(size_50pt: u32) -> Self {
+        let [s0, s1] = (size_50pt.clamp(50, u16::MAX as u32) as u16).to_le_bytes();
+        Self {
+            group: 0xD4,
+            subgroup: 0x1B,
+            body: vec![
+                0x80, 0x01, 0x00, 0x00, // flags=0x80, 1 PID = 0 (preserve font family)
+                0x08, 0x00, // non_del_len = 8
+                s0, s1, 0xC6, 0x3D, 0x03, 0x00, s0, s1, // non-deletable
+                0x02, 0x00, 0x58, 0x02, 0x09, 0x00, 0x58, 0x02, 0x00, 0x00, // deletable
+            ],
+        }
+    }
+
+    /// Decode Text Color (`0xD4 0x18`) returning `[R, G, B]`.
+    pub fn text_color_rgb(&self) -> Option<[u8; 3]> {
+        if self.group != 0xD4 || self.subgroup != 0x18 {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        if non_del.len() >= 3 {
+            Some([non_del[0], non_del[1], non_del[2]])
+        } else {
+            None
+        }
+    }
+
+    /// Build a non-deletable Text Color (`0xD4 0x18`, 16 bytes matching live WP 8.1) function.
+    pub fn text_color(r: u8, g: u8, b: u8) -> Self {
+        Self {
+            group: 0xD4,
+            subgroup: 0x18,
+            body: vec![0x00, 0x03, 0x00, r, g, b, 0x00, 0x00, 0x00],
+        }
     }
 
     /// Returns the raw WP 6/7/8 justification code from `0xD3 0x05` (`0=Left, 1=Full, 2=Center, 3=Right, 4=All`).
@@ -659,6 +788,31 @@ impl RawVariableFunction {
                 }
                 StyleMarkerKind::OpenOn => Some("Open Style".to_string()),
                 _ => None,
+            };
+        }
+        if let Some([r, g, b]) = self.text_color_rgb() {
+            return Some(format!("Color:#{r:02X}{g:02X}{b:02X}"));
+        }
+        if let Some((w, h)) = self.paper_size_wpu() {
+            let wh = ((w as u64) * 100 + 600) / 1200;
+            let hh = ((h as u64) * 100 + 600) / 1200;
+            return Some(format!(
+                "Paper:{}.{:02}\"x{}.{:02}\"",
+                wh / 100,
+                wh % 100,
+                hh / 100,
+                hh % 100
+            ));
+        }
+        if self.font_face_pid().is_some() {
+            return Some("Font".to_string());
+        }
+        if let Some(sz) = self.font_size_50pt() {
+            let pt_h = ((sz as u64) * 2).min(99_999);
+            return if pt_h % 100 == 0 {
+                Some(format!("Font Size:{}pt", pt_h / 100))
+            } else {
+                Some(format!("Font Size:{}.{:02}pt", pt_h / 100, pt_h % 100))
             };
         }
         None

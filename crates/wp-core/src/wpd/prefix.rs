@@ -793,6 +793,54 @@ impl WpdPrefix {
         self.append_packet(0x00, PACKET_PAGE_NUM_FORMAT, 1, data)
     }
 
+    /// Find an existing Desired Font (`0x55`) packet matching `font_name` (case-insensitive),
+    /// or append a new one using verified WP 8.1 24-byte metrics headers and return its PID.
+    pub fn add_desired_font_packet(&mut self, font_name: &str) -> u16 {
+        if let Some(existing) = self.packets.iter().find(|p| {
+            p.packet_type == PACKET_DESIRED_FONT
+                && p.desired_font_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(font_name))
+        }) {
+            return existing.id;
+        }
+
+        let mut tail = Vec::new();
+        for unit in font_name.encode_utf16() {
+            tail.extend_from_slice(&unit.to_le_bytes());
+        }
+        tail.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // null + pad
+        for unit in "Type 1".encode_utf16() {
+            tail.extend_from_slice(&unit.to_le_bytes());
+        }
+        tail.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // null + pad
+
+        let lower = font_name.to_ascii_lowercase();
+        let mut header: [u8; 24] = if lower.contains("helve") || lower.contains("arial") {
+            [
+                0x30, 0x00, 0x0C, 0x1C, 0x6E, 0x14, 0x16, 0x08, 0x00, 0x00, 0x16, 0x41, 0x01, 0x00,
+                0x70, 0x60, 0x00, 0x10, 0x00, 0x00, 0x8A, 0x14, 0x24, 0x00,
+            ]
+        } else if lower.contains("courier") || lower.contains("mono") {
+            [
+                0x3C, 0x00, 0xFE, 0x15, 0x36, 0x10, 0x58, 0x07, 0x00, 0x00, 0x01, 0x39, 0x01, 0x00,
+                0x00, 0x60, 0x00, 0x10, 0x00, 0x00, 0x8A, 0x14, 0x24, 0x00,
+            ]
+        } else {
+            [
+                0x2E, 0x00, 0xEA, 0x1A, 0x62, 0x11, 0x34, 0x08, 0x00, 0x00, 0x11, 0x09, 0x01, 0x00,
+                0x70, 0x68, 0x00, 0x10, 0x00, 0x00, 0x8A, 0x14, 0x24, 0x00,
+            ]
+        };
+        let tail_len = (tail.len() as u16).to_le_bytes();
+        header[22] = tail_len[0];
+        header[23] = tail_len[1];
+
+        let mut data = Vec::with_capacity(24 + tail.len());
+        data.extend_from_slice(&header);
+        data.extend_from_slice(&tail);
+        self.append_packet(0x00, PACKET_DESIRED_FONT, 1, data)
+    }
+
     /// Append a Style Data (`0x30`) packet and return `(pid, hash)`.
     pub fn add_style_data_packet(
         &mut self,

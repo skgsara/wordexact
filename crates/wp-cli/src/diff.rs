@@ -29,6 +29,9 @@ pub struct VolatileCounts {
     pub d9_02_deletable_stripped: usize,
     pub d0_boundary_canonicalized: usize,
     pub d2_02_deletable_stripped: usize,
+    pub d4_18_deletable_stripped: usize,
+    pub d1_11_deletable_stripped: usize,
+    pub d4_1a_1b_deletable_stripped: usize,
 }
 
 /// Strip accounted-for WP 8.1 runtime/formatter volatile codes and normalize equivalent EOL/formatting tokens.
@@ -290,6 +293,42 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                         None => RawVariableFunction::column_off(),
                     };
                     out.push(Token::RawVariable(normalized));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v) if v.group == 0xD4 && v.subgroup == 0x18 => {
+                if let (Some([r, g, b]), Some((_, del))) =
+                    (v.text_color_rgb(), v.non_deletable_and_deletable())
+                {
+                    if !del.is_empty() || v.flags() == Some(0) {
+                        counts.d4_18_deletable_stripped += 1;
+                    }
+                    out.push(Token::RawVariable(RawVariableFunction::text_color(r, g, b)));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v) if v.group == 0xD1 && v.subgroup == 0x11 => {
+                if let Some((w, h)) = v.paper_size_wpu() {
+                    counts.d1_11_deletable_stripped += 1;
+                    out.push(Token::RawVariable(RawVariableFunction::paper_size(w, h)));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v) if v.group == 0xD4 && v.subgroup == 0x1A => {
+                if let (Some(pid), Some(sz)) = (v.font_face_pid(), v.font_size_50pt()) {
+                    counts.d4_1a_1b_deletable_stripped += 1;
+                    out.push(Token::RawVariable(RawVariableFunction::font_face(pid, sz)));
+                    continue;
+                }
+                out.push(tok.clone());
+            }
+            Token::RawVariable(v) if v.group == 0xD4 && v.subgroup == 0x1B => {
+                if let Some(sz) = v.font_size_50pt() {
+                    counts.d4_1a_1b_deletable_stripped += 1;
+                    out.push(Token::RawVariable(RawVariableFunction::font_size(sz)));
                     continue;
                 }
                 out.push(tok.clone());

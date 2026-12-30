@@ -12,8 +12,9 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use wp_core::layout::FontStyle;
 use wp_core::{
-    export_pdf_document, export_postscript_document, parse_header, sha256_hex, Attribute,
-    Document, WpdHeader, Wpu, WPU_PER_INCH,
+    export_pdf_with_options, export_postscript_with_options, parse_header, sha256_hex, Attribute,
+    Document, ExportMetadata, ExportOptions, FontEmbedMode, PageSubset, WpdHeader, Wpu,
+    WPU_PER_INCH,
 };
 use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
 
@@ -121,6 +122,16 @@ enum Subcommands {
         font_dirs: Vec<PathBuf>,
         #[arg(long)]
         no_kerning: bool,
+        #[arg(long)]
+        embed_fonts: bool,
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(long)]
+        reverse: bool,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        author: Option<String>,
     },
     /// Export a .wpd document to deterministic PDF 1.4.
     ExportPdf {
@@ -132,6 +143,16 @@ enum Subcommands {
         font_dirs: Vec<PathBuf>,
         #[arg(long)]
         no_kerning: bool,
+        #[arg(long)]
+        embed_fonts: bool,
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(long)]
+        reverse: bool,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        author: Option<String>,
     },
     /// Structurally and canonically compare two .wpd files as JSON.
     DiffWpd {
@@ -519,12 +540,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out,
             font_dirs,
             no_kerning,
+            embed_fonts,
+            pages,
+            reverse,
+            title,
+            author,
         } => {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
             let doc_layout = renderer.layout_document(&doc, !no_kerning);
-            let ps_bytes = export_postscript_document(&doc_layout);
+            let page_subset = match pages.as_deref() {
+                Some(spec) => PageSubset::parse(spec)?,
+                None => PageSubset::All,
+            };
+            let opts = ExportOptions {
+                font_embed_mode: if embed_fonts {
+                    FontEmbedMode::EmbedType1
+                } else {
+                    FontEmbedMode::Base14
+                },
+                page_subset,
+                reverse_order: reverse,
+                emit_page_labels: true,
+                metadata: ExportMetadata {
+                    title,
+                    author,
+                    ..ExportMetadata::default()
+                },
+            };
+            let exported_pages = opts
+                .page_subset
+                .select_indices(doc_layout.page_count(), opts.reverse_order)?
+                .len();
+            let provider: Option<&dyn wp_core::FontEmbedProvider> =
+                if embed_fonts { Some(renderer.catalog()) } else { None };
+            let ps_bytes = export_postscript_with_options(&doc_layout, &opts, provider)?;
             write_file_with_parent(&out, &ps_bytes)?;
             let summary = serde_json::json!({
                 "ok": true,
@@ -533,6 +584,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "bytes": ps_bytes.len(),
                 "sha256": sha256_hex(&ps_bytes),
                 "pages": doc_layout.page_count(),
+                "exported_pages": exported_pages,
+                "embed_fonts": embed_fonts,
             });
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
@@ -541,12 +594,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out,
             font_dirs,
             no_kerning,
+            embed_fonts,
+            pages,
+            reverse,
+            title,
+            author,
         } => {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
             let doc_layout = renderer.layout_document(&doc, !no_kerning);
-            let pdf_bytes = export_pdf_document(&doc_layout);
+            let page_subset = match pages.as_deref() {
+                Some(spec) => PageSubset::parse(spec)?,
+                None => PageSubset::All,
+            };
+            let opts = ExportOptions {
+                font_embed_mode: if embed_fonts {
+                    FontEmbedMode::EmbedType1
+                } else {
+                    FontEmbedMode::Base14
+                },
+                page_subset,
+                reverse_order: reverse,
+                emit_page_labels: true,
+                metadata: ExportMetadata {
+                    title,
+                    author,
+                    ..ExportMetadata::default()
+                },
+            };
+            let exported_pages = opts
+                .page_subset
+                .select_indices(doc_layout.page_count(), opts.reverse_order)?
+                .len();
+            let provider: Option<&dyn wp_core::FontEmbedProvider> =
+                if embed_fonts { Some(renderer.catalog()) } else { None };
+            let pdf_bytes = export_pdf_with_options(&doc_layout, &opts, provider)?;
             write_file_with_parent(&out, &pdf_bytes)?;
             let summary = serde_json::json!({
                 "ok": true,
@@ -555,6 +638,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "bytes": pdf_bytes.len(),
                 "sha256": sha256_hex(&pdf_bytes),
                 "pages": doc_layout.page_count(),
+                "exported_pages": exported_pages,
+                "embed_fonts": embed_fonts,
             });
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
@@ -765,6 +850,11 @@ mod tests {
         let ps_resp = s
             .execute(Command::ExportPs {
                 out: ps_path.clone(),
+                embed_fonts: false,
+                pages: None,
+                reverse: false,
+                title: None,
+                author: None,
             })
             .unwrap();
         assert_eq!(ps_resp["ok"], true);
@@ -773,6 +863,11 @@ mod tests {
         let pdf_resp = s
             .execute(Command::ExportPdf {
                 out: pdf_path.clone(),
+                embed_fonts: false,
+                pages: None,
+                reverse: false,
+                title: None,
+                author: None,
             })
             .unwrap();
         assert_eq!(pdf_resp["ok"], true);
@@ -844,11 +939,21 @@ mod tests {
         let ps_resp = s
             .execute(Command::ExportPs {
                 out: tmp.join("p5.ps"),
+                embed_fonts: false,
+                pages: None,
+                reverse: false,
+                title: None,
+                author: None,
             })
             .unwrap();
         let pdf_resp = s
             .execute(Command::ExportPdf {
                 out: tmp.join("p5.pdf"),
+                embed_fonts: false,
+                pages: None,
+                reverse: false,
+                title: None,
+                author: None,
             })
             .unwrap();
         let png_resp = s
@@ -1081,17 +1186,119 @@ mod tests {
         let r_ps = session
             .execute(Command::ExportPs {
                 out: ps_path.clone(),
+                embed_fonts: false,
+                pages: None,
+                reverse: false,
+                title: None,
+                author: None,
             })
             .unwrap();
         let r_pdf = session
             .execute(Command::ExportPdf {
                 out: pdf_path.clone(),
+                embed_fonts: false,
+                pages: None,
+                reverse: false,
+                title: None,
+                author: None,
             })
             .unwrap();
         assert_eq!(r_ps["ok"], true);
         assert_eq!(r_pdf["ok"], true);
         assert!(fs::read_to_string(&ps_path).unwrap().contains(" TF\n"));
         assert!(fs::read(&pdf_path).unwrap().starts_with(b"%PDF-1.4\n"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase5_m3_json_export_and_format_commands_work() {
+        let mut session = JsonSession::new(RenderConfig::default(), PageRenderer::new());
+        session
+            .execute(Command::InsertFontFace {
+                family: "Helve-WP".to_string(),
+                size_pt: Some(18.0),
+            })
+            .unwrap();
+        session
+            .execute(Command::InsertTextColor {
+                r: 0x00,
+                g: 0x33,
+                b: 0x99,
+            })
+            .unwrap();
+        session
+            .execute(Command::InsertText {
+                text: "Page one".to_string(),
+            })
+            .unwrap();
+        session
+            .execute(Command::InsertFontSize { size_pt: 12.0 })
+            .unwrap();
+        session.execute(Command::InsertHardPage).unwrap();
+        session
+            .execute(Command::InsertPaperSize {
+                width_in: Some(11.0),
+                height_in: Some(8.5),
+                width_wpu: None,
+                height_wpu: None,
+            })
+            .unwrap();
+        session
+            .execute(Command::InsertText {
+                text: "Page two landscape".to_string(),
+            })
+            .unwrap();
+        session.execute(Command::InsertHardPage).unwrap();
+        session
+            .execute(Command::InsertPaperSize {
+                width_in: None,
+                height_in: None,
+                width_wpu: Some(10_200),
+                height_wpu: Some(13_200),
+            })
+            .unwrap();
+        session
+            .execute(Command::InsertText {
+                text: "Page three".to_string(),
+            })
+            .unwrap();
+
+        let tmp = std::env::temp_dir().join("wp_cli_phase5_m3_test");
+        let ps_path = tmp.join("m3.ps");
+        let pdf_path = tmp.join("m3_subset.pdf");
+        let r_ps = session
+            .execute(Command::ExportPs {
+                out: ps_path.clone(),
+                embed_fonts: true,
+                pages: None,
+                reverse: false,
+                title: Some("M3 Test".to_string()),
+                author: Some("wordexact".to_string()),
+            })
+            .unwrap();
+        assert_eq!(r_ps["pages"], 3);
+        assert_eq!(r_ps["exported_pages"], 3);
+        assert_eq!(r_ps["embed_fonts"], true);
+        let ps = fs::read_to_string(&ps_path).unwrap();
+        assert!(ps.contains("%%PageOrientation: Landscape\n"));
+        assert!(ps.contains("0 0.20 0.60 setrgbcolor\n"));
+
+        let r_pdf = session
+            .execute(Command::ExportPdf {
+                out: pdf_path.clone(),
+                embed_fonts: true,
+                pages: Some("2-3".to_string()),
+                reverse: true,
+                title: Some("M3 Subset".to_string()),
+                author: Some("wordexact".to_string()),
+            })
+            .unwrap();
+        assert_eq!(r_pdf["pages"], 3);
+        assert_eq!(r_pdf["exported_pages"], 2);
+        let pdf_bytes = fs::read(&pdf_path).unwrap();
+        let pdf_txt = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_txt.contains("/Title (M3 Subset)"));
+        assert!(pdf_txt.contains("/Count 2"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

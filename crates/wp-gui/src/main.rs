@@ -546,6 +546,101 @@ fn main() {
                     let _ = try_save_current(&st_rc, true);
                     need_redraw = true;
                 }
+                UiAction::ShowPrintExportDialog => {
+                    let (cur_pg, total_pg, base_name) = {
+                        let st = st_rc.borrow();
+                        let total = st.rendered().document_layout.page_count();
+                        let cur = st
+                            .rendered()
+                            .document_layout
+                            .cursor
+                            .map(|c| c.page_index + 1)
+                            .unwrap_or(1);
+                        let stem = st
+                            .file_path()
+                            .and_then(|p| p.file_stem())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("document")
+                            .to_string();
+                        (cur, total, stem)
+                    };
+                    if let Some(req) = dialogs::show_print_export_dialog(cur_pg, total_pg) {
+                        match req.format {
+                            dialogs::ExportFormatChoice::Pdf => {
+                                let preset = format!("{base_name}.pdf");
+                                if let Some(path) = dialogs::save_pdf_file_dialog(Some(&preset)) {
+                                    let res = st_rc.borrow().export_pdf_file(&path, &req.options);
+                                    match res {
+                                        Ok(n) => st_rc.borrow_mut().set_status_message(format!(
+                                            "Exported PDF ({n} bytes)"
+                                        )),
+                                        Err(e) => dialogs::show_error_dialog(&e),
+                                    }
+                                    need_redraw = true;
+                                }
+                            }
+                            dialogs::ExportFormatChoice::PostScript => {
+                                let preset = format!("{base_name}.ps");
+                                if let Some(path) = dialogs::save_ps_file_dialog(Some(&preset)) {
+                                    let res = st_rc.borrow().export_ps_file(&path, &req.options);
+                                    match res {
+                                        Ok(n) => st_rc.borrow_mut().set_status_message(format!(
+                                            "Exported PostScript ({n} bytes)"
+                                        )),
+                                        Err(e) => dialogs::show_error_dialog(&e),
+                                    }
+                                    need_redraw = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                UiAction::ExportPdf => {
+                    let preset = st_rc
+                        .borrow()
+                        .file_path()
+                        .and_then(|p| p.file_stem())
+                        .and_then(|n| n.to_str())
+                        .map(|s| format!("{s}.pdf"))
+                        .unwrap_or_else(|| "document.pdf".to_string());
+                    if let Some(path) = dialogs::save_pdf_file_dialog(Some(&preset)) {
+                        let opts = wp_core::ExportOptions {
+                            font_embed_mode: wp_core::FontEmbedMode::EmbedType1,
+                            ..wp_core::ExportOptions::default()
+                        };
+                        let res = st_rc.borrow().export_pdf_file(&path, &opts);
+                        match res {
+                            Ok(n) => st_rc
+                                .borrow_mut()
+                                .set_status_message(format!("Exported PDF ({n} bytes)")),
+                            Err(e) => dialogs::show_error_dialog(&e),
+                        }
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ExportPostScript => {
+                    let preset = st_rc
+                        .borrow()
+                        .file_path()
+                        .and_then(|p| p.file_stem())
+                        .and_then(|n| n.to_str())
+                        .map(|s| format!("{s}.ps"))
+                        .unwrap_or_else(|| "document.ps".to_string());
+                    if let Some(path) = dialogs::save_ps_file_dialog(Some(&preset)) {
+                        let opts = wp_core::ExportOptions {
+                            font_embed_mode: wp_core::FontEmbedMode::EmbedType1,
+                            ..wp_core::ExportOptions::default()
+                        };
+                        let res = st_rc.borrow().export_ps_file(&path, &opts);
+                        match res {
+                            Ok(n) => st_rc
+                                .borrow_mut()
+                                .set_status_message(format!("Exported PostScript ({n} bytes)")),
+                            Err(e) => dialogs::show_error_dialog(&e),
+                        }
+                        need_redraw = true;
+                    }
+                }
                 UiAction::ExitApp => {
                     if confirm_discard_or_save(&st_rc) {
                         app::quit();
@@ -705,6 +800,18 @@ fn main() {
                         need_redraw = true;
                     }
                 }
+                UiAction::ShowPageSizeDialog => {
+                    let page = *st_rc.borrow().document().page();
+                    if let Some((w_wpu, h_wpu)) = dialogs::show_page_size_dialog(
+                        page.width.to_inches(),
+                        page.height.to_inches(),
+                    ) {
+                        st_rc
+                            .borrow_mut()
+                            .insert_paper_size(wp_core::Wpu(w_wpu), wp_core::Wpu(h_wpu));
+                        need_redraw = true;
+                    }
+                }
                 UiAction::ShowHeaderFooterDialog => {
                     if let Some(res) = dialogs::show_header_footer_dialog() {
                         if res.occurrence == wp_core::HeaderFooterOccurrence::Discontinue {
@@ -855,7 +962,9 @@ fn main() {
     let mut btn_open = make_toolbar_btn(tx, ty, 44, th, "Open");
     tx += 46;
     let mut btn_save = make_toolbar_btn(tx, ty, 44, th, "Save");
-    tx += 52;
+    tx += 46;
+    let mut btn_print = make_toolbar_btn(tx, ty, 46, th, "Print");
+    tx += 54;
     let mut btn_cut = make_toolbar_btn(tx, ty, 38, th, "Cut");
     tx += 40;
     let mut btn_copy = make_toolbar_btn(tx, ty, 44, th, "Copy");
@@ -962,6 +1071,27 @@ fn main() {
         accel | Shortcut::Shift | 's',
         MenuFlag::MenuDivider,
         UiAction::SaveDocAs,
+    );
+    add_item(
+        &mut menu,
+        "&File/&Print \\/ Export...",
+        accel | 'p',
+        MenuFlag::Normal,
+        UiAction::ShowPrintExportDialog,
+    );
+    add_item(
+        &mut menu,
+        "&File/Export &PDF...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ExportPdf,
+    );
+    add_item(
+        &mut menu,
+        "&File/Export Post&Script...",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::ExportPostScript,
     );
     add_item(&mut menu, "&File/&Exit", accel | 'q', MenuFlag::Normal, UiAction::ExitApp);
 
@@ -1070,6 +1200,13 @@ fn main() {
         Shortcut::None,
         MenuFlag::Normal,
         UiAction::ShowMarginsDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Page Si&ze...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowPageSizeDialog,
     );
     add_item(
         &mut menu,
@@ -1220,6 +1357,7 @@ fn main() {
     bind_btn(&mut btn_new, UiAction::NewDoc);
     bind_btn(&mut btn_open, UiAction::OpenDoc);
     bind_btn(&mut btn_save, UiAction::SaveDoc);
+    bind_btn(&mut btn_print, UiAction::ShowPrintExportDialog);
     bind_btn(&mut btn_cut, UiAction::Cut);
     bind_btn(&mut btn_copy, UiAction::Copy);
     bind_btn(&mut btn_paste, UiAction::RequestPaste);

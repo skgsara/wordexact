@@ -831,6 +831,68 @@ impl Document {
         )));
     }
 
+    /// Insert a Text Color (`0xD4 0x18`) token at the cursor.
+    pub fn insert_text_color(&mut self, r: u8, g: u8, b: u8) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::text_color(r, g, b)));
+    }
+
+    /// Insert a Paper Size/Orientation (`0xD1 0x11`) token at the cursor.
+    ///
+    /// Also updates `self.page` when inserted before the first printable text token.
+    pub fn insert_paper_size(&mut self, width: Wpu, height: Wpu) {
+        let w = width.0.clamp(1200, u16::MAX as i32);
+        let h = height.0.clamp(1200, u16::MAX as i32);
+        let before_text = self.tokens[..self.cursor]
+            .iter()
+            .all(|t| t.to_plain_text().is_none());
+        if before_text {
+            self.page.width = Wpu(w);
+            self.page.height = Wpu(h);
+        }
+        self.insert_token(Token::RawVariable(RawVariableFunction::paper_size(w, h)));
+    }
+
+    /// Ensure a Desired Font (`0x55`) packet exists for `family` and insert `0xD4 0x1A` at the cursor.
+    ///
+    /// Empirically verified on live WP 8.1 (`xwp`): `0xD4 0x1A` changes font face only, so when an
+    /// explicit `size_50pt` is supplied, `0xD4 0x1B` is emitted immediately after it. When
+    /// `size_50pt` is `None`, preserves the latest font size active before the cursor (falling back
+    /// to the document's initial font size or `600` = `12 pt`) without emitting `0xD4 0x1B`.
+    pub fn insert_font_face(&mut self, family: &str, size_50pt: Option<u32>) -> u16 {
+        let active_size = size_50pt.unwrap_or_else(|| {
+            for tok in self.tokens[..self.cursor].iter().rev() {
+                if let Token::RawVariable(rv) = tok {
+                    if let Some(sz) = rv.font_size_50pt() {
+                        return sz;
+                    }
+                }
+            }
+            self.wpd_prefix
+                .as_ref()
+                .and_then(|p| p.initial_font())
+                .map(|(_, sz)| sz)
+                .unwrap_or(600)
+        });
+        let pid = self
+            .ensure_wpd_prefix_mut()
+            .add_desired_font_packet(family);
+        self.insert_token(Token::RawVariable(RawVariableFunction::font_face(
+            pid,
+            active_size,
+        )));
+        if let Some(sz) = size_50pt {
+            self.insert_token(Token::RawVariable(RawVariableFunction::font_size(sz)));
+        }
+        pid
+    }
+
+    /// Insert a Font Size (`0xD4 0x1B`) token at the cursor (in 1/50th points; `600` = `12 pt`).
+    pub fn insert_font_size(&mut self, size_50pt: u32) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::font_size(
+            size_50pt,
+        )));
+    }
+
     // ---- Tables (Phase 5 M2) ----
 
     /// Insert a WP 8.1-compatible table (`0xD4 0x2A..0x2B`, `0xD0 0x0B`/`0x0A`, `0xD0 0x11`).

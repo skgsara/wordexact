@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use wp_core::afm::{unicode_to_adobe_glyph_name, AfmMetrics};
+use wp_core::export::{EmbeddedType1Font, FontEmbedProvider};
 use wp_core::layout::{line_metrics_from_afm, FallbackMetrics, FontLineMetrics, FontMetricsProvider, FontStyle};
 
 /// Deterministic monochrome load flags matching live WP 8.1 X11 1-bit rendering.
@@ -116,6 +117,7 @@ pub struct FontCatalog {
     default_family: Option<String>,
     face_cache: RefCell<HashMap<PathBuf, Face>>,
     glyph_cache: RefCell<HashMap<GlyphCacheKey, Option<RasterizedGlyph>>>,
+    pfb_bytes_cache: RefCell<HashMap<PathBuf, Option<Vec<u8>>>>,
 }
 
 impl Default for FontCatalog {
@@ -134,6 +136,7 @@ impl FontCatalog {
             default_family: None,
             face_cache: RefCell::new(HashMap::new()),
             glyph_cache: RefCell::new(HashMap::new()),
+            pfb_bytes_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -510,6 +513,25 @@ impl FontMetricsProvider for FontCatalog {
             Some(entry) => line_metrics_from_afm(&entry.afm, style.size_50pt),
             None => FallbackMetrics.line_metrics_wpu(style),
         }
+    }
+}
+
+impl FontEmbedProvider for FontCatalog {
+    fn resolve_type1_font(&self, style: &FontStyle) -> Option<EmbeddedType1Font> {
+        let entry = self.resolve_entry(style)?;
+        let mut cache = self.pfb_bytes_cache.borrow_mut();
+        let bytes = if let Some(cached) = cache.get(&entry.pfb_path) {
+            cached.clone()?
+        } else {
+            let loaded = fs::read(&entry.pfb_path).ok();
+            cache.insert(entry.pfb_path.clone(), loaded.clone());
+            loaded?
+        };
+        Some(EmbeddedType1Font {
+            font_name: entry.afm.font_name.clone(),
+            afm: entry.afm.clone(),
+            pfb_bytes: bytes,
+        })
     }
 }
 

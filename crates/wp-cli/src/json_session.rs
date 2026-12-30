@@ -5,9 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use wp_core::layout::FontStyle;
 use wp_core::{
-    export_pdf_document, export_postscript_document, sha256_hex, Attribute, ColumnType, Document,
-    HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind, Justification, PageNumberMethod,
-    PageNumberPosition, RawVariableFunction, StyleKind, TableCellSpan, Token, Wpu,
+    export_pdf_with_options, export_postscript_with_options, sha256_hex, Attribute, ColumnType,
+    Document, ExportMetadata, ExportOptions, FontEmbedMode, HeaderFooterKind,
+    HeaderFooterOccurrence, InlineNumberKind, Justification, PageNumberMethod, PageNumberPosition,
+    PageSubset, RawVariableFunction, StyleKind, TableCellSpan, Token, Wpu,
 };
 use wp_render::{PageRenderer, RasterMode, RenderConfig, ViewMode};
 
@@ -104,6 +105,29 @@ pub enum Command {
     },
     InsertSuppress {
         mask: u8,
+    },
+    InsertPaperSize {
+        #[serde(default)]
+        width_in: Option<f64>,
+        #[serde(default)]
+        height_in: Option<f64>,
+        #[serde(default)]
+        width_wpu: Option<i32>,
+        #[serde(default)]
+        height_wpu: Option<i32>,
+    },
+    InsertTextColor {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
+    InsertFontFace {
+        family: String,
+        #[serde(default)]
+        size_pt: Option<f64>,
+    },
+    InsertFontSize {
+        size_pt: f64,
     },
     InsertTable {
         cols: usize,
@@ -232,9 +256,29 @@ pub enum Command {
     },
     ExportPs {
         out: PathBuf,
+        #[serde(default)]
+        embed_fonts: bool,
+        #[serde(default)]
+        pages: Option<String>,
+        #[serde(default)]
+        reverse: bool,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        author: Option<String>,
     },
     ExportPdf {
         out: PathBuf,
+        #[serde(default)]
+        embed_fonts: bool,
+        #[serde(default)]
+        pages: Option<String>,
+        #[serde(default)]
+        reverse: bool,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        author: Option<String>,
     },
     DumpRevealCodes,
     DumpLayout,
@@ -1132,6 +1176,74 @@ impl JsonSession {
                     "token_count": self.doc.tokens().len(),
                 }))
             }
+            Command::InsertPaperSize {
+                width_in,
+                height_in,
+                width_wpu,
+                height_wpu,
+            } => {
+                self.delete_active_selection();
+                let w = match (width_wpu, width_in) {
+                    (Some(wu), _) => Wpu(wu),
+                    (None, Some(wi)) => Wpu::from_inches(wi),
+                    _ => return Err("insert_paper_size requires width_wpu or width_in".into()),
+                };
+                let h = match (height_wpu, height_in) {
+                    (Some(hu), _) => Wpu(hu),
+                    (None, Some(hi)) => Wpu::from_inches(hi),
+                    _ => return Err("insert_paper_size requires height_wpu or height_in".into()),
+                };
+                self.doc.insert_paper_size(w, h);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "width_wpu": w.0,
+                    "height_wpu": h.0,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertTextColor { r, g, b } => {
+                self.delete_active_selection();
+                self.doc.insert_text_color(r, g, b);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "rgb": [r, g, b],
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertFontFace { family, size_pt } => {
+                self.delete_active_selection();
+                let size_50pt = size_pt.map(|pt| (pt * 50.0).round().max(50.0) as u32);
+                let pid = self.doc.insert_font_face(&family, size_50pt);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "family": family,
+                    "pid": pid,
+                    "size_50pt": size_50pt,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
+            Command::InsertFontSize { size_pt } => {
+                self.delete_active_selection();
+                let size_50pt = (size_pt * 50.0).round().max(50.0) as u32;
+                self.doc.insert_font_size(size_50pt);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "size_50pt": size_50pt,
+                    "cursor": self.doc.cursor(),
+                    "token_count": self.doc.tokens().len(),
+                }))
+            }
             Command::InsertTable {
                 cols,
                 rows,
@@ -1553,11 +1665,46 @@ impl JsonSession {
                     "resolved_font": resolved_font,
                 }))
             }
-            Command::ExportPs { out } => {
+            Command::ExportPs {
+                out,
+                embed_fonts,
+                pages,
+                reverse,
+                title,
+                author,
+            } => {
                 let doc_layout = self
                     .renderer
                     .layout_document(&self.doc, self.config.enable_kerning);
-                let bytes = export_postscript_document(&doc_layout);
+                let page_subset = match pages.as_deref() {
+                    Some(spec) => PageSubset::parse(spec)?,
+                    None => PageSubset::All,
+                };
+                let opts = ExportOptions {
+                    font_embed_mode: if embed_fonts {
+                        FontEmbedMode::EmbedType1
+                    } else {
+                        FontEmbedMode::Base14
+                    },
+                    page_subset,
+                    reverse_order: reverse,
+                    emit_page_labels: true,
+                    metadata: ExportMetadata {
+                        title,
+                        author,
+                        ..ExportMetadata::default()
+                    },
+                };
+                let exported_pages = opts
+                    .page_subset
+                    .select_indices(doc_layout.page_count(), opts.reverse_order)?
+                    .len();
+                let provider: Option<&dyn wp_core::FontEmbedProvider> = if embed_fonts {
+                    Some(self.renderer.catalog())
+                } else {
+                    None
+                };
+                let bytes = export_postscript_with_options(&doc_layout, &opts, provider)?;
                 Self::ensure_parent_dir(&out)?;
                 fs::write(&out, &bytes)?;
                 Ok(serde_json::json!({
@@ -1566,13 +1713,50 @@ impl JsonSession {
                     "bytes": bytes.len(),
                     "sha256": sha256_hex(&bytes),
                     "pages": doc_layout.page_count(),
+                    "exported_pages": exported_pages,
+                    "embed_fonts": embed_fonts,
                 }))
             }
-            Command::ExportPdf { out } => {
+            Command::ExportPdf {
+                out,
+                embed_fonts,
+                pages,
+                reverse,
+                title,
+                author,
+            } => {
                 let doc_layout = self
                     .renderer
                     .layout_document(&self.doc, self.config.enable_kerning);
-                let bytes = export_pdf_document(&doc_layout);
+                let page_subset = match pages.as_deref() {
+                    Some(spec) => PageSubset::parse(spec)?,
+                    None => PageSubset::All,
+                };
+                let opts = ExportOptions {
+                    font_embed_mode: if embed_fonts {
+                        FontEmbedMode::EmbedType1
+                    } else {
+                        FontEmbedMode::Base14
+                    },
+                    page_subset,
+                    reverse_order: reverse,
+                    emit_page_labels: true,
+                    metadata: ExportMetadata {
+                        title,
+                        author,
+                        ..ExportMetadata::default()
+                    },
+                };
+                let exported_pages = opts
+                    .page_subset
+                    .select_indices(doc_layout.page_count(), opts.reverse_order)?
+                    .len();
+                let provider: Option<&dyn wp_core::FontEmbedProvider> = if embed_fonts {
+                    Some(self.renderer.catalog())
+                } else {
+                    None
+                };
+                let bytes = export_pdf_with_options(&doc_layout, &opts, provider)?;
                 Self::ensure_parent_dir(&out)?;
                 fs::write(&out, &bytes)?;
                 Ok(serde_json::json!({
@@ -1581,6 +1765,8 @@ impl JsonSession {
                     "bytes": bytes.len(),
                     "sha256": sha256_hex(&bytes),
                     "pages": doc_layout.page_count(),
+                    "exported_pages": exported_pages,
+                    "embed_fonts": embed_fonts,
                 }))
             }
             Command::DumpRevealCodes => {

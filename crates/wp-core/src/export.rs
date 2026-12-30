@@ -1,13 +1,210 @@
-//! Deterministic pure-Rust PostScript (Level 3 DSC) and PDF 1.4 exporters.
+//! Deterministic pure-Rust PostScript (Level 3 DSC 3.0) and PDF 1.4 exporters.
 //!
 //! Uses strictly exact integer math (`1 WPU = 0.06 pt = 6 centipt`;
 //! `1/50 pt = 0.02 pt = 2 centipt`) with zero floating-point formatting,
 //! zero timestamps, and zero random IDs so output bytes are bit-for-bit
 //! identical across Linux, macOS, and Windows.
 
+use crate::afm::AfmMetrics;
+use crate::codes::PageNumberMethod;
 use crate::layout::{DocumentLayout, FontStyle, PageLayout, PositionedGlyph};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use thiserror::Error;
+
+/// Errors returned by configurable PostScript / PDF export APIs.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ExportError {
+    #[error("invalid PFB Type 1 font data: {0}")]
+    InvalidPfb(String),
+    #[error("invalid page subset specification '{0}'")]
+    InvalidPageSpec(String),
+    #[error("page subset matched zero pages")]
+    EmptyPageSelection,
+}
+
+/// Owned Type 1 font payload supplied by a `FontEmbedProvider` for embedding in PS/PDF.
+#[derive(Debug, Clone)]
+pub struct EmbeddedType1Font {
+    pub font_name: String,
+    pub afm: AfmMetrics,
+    pub pfb_bytes: Vec<u8>,
+}
+
+/// Parsed Adobe PFB segments normalized for PostScript PFA and PDF `/FontFile` embedding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PfbSegments {
+    pub ascii_header: Vec<u8>,
+    pub binary_eexec: Vec<u8>,
+    pub ascii_trailer: Vec<u8>,
+}
+
+/// Decoupled font embedding source so `wp-core` remains free of filesystem/GUI/FreeType deps.
+pub trait FontEmbedProvider {
+    fn resolve_type1_font(&self, style: &FontStyle) -> Option<EmbeddedType1Font>;
+}
+
+/// Whether exported PS/PDF documents reference Base-14 fonts or embed Type 1 outlines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FontEmbedMode {
+    #[default]
+    Base14,
+    EmbedType1,
+}
+
+/// Subset of document pages to include in an export (1-based page numbers in specs/variants).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PageSubset {
+    #[default]
+    All,
+    Range(usize, usize),
+    Pages(Vec<usize>),
+    OddOnly,
+    EvenOnly,
+}
+
+impl PageSubset {
+    /// Parse a human-friendly page specification (`"all"`, `"odd"`, `"even"`, `"2"`, `"1-3"`, `"1,3-5"`).
+    pub fn parse(spec: &str) -> Result<Self, ExportError> {
+        let trimmed = spec.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.is_empty() || lower == "all" {
+            return Ok(Self::All);
+        }
+        if lower == "odd" {
+            return Ok(Self::OddOnly);
+        }
+        if lower == "even" {
+            return Ok(Self::EvenOnly);
+        }
+        let mut pages = BTreeSet::new();
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        let single_range = if parts.len() == 1 {
+            parts[0].trim().split_once('-')
+        } else {
+            None
+        };
+        if let Some((a_s, b_s)) = single_range {
+            let a = a_s
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| ExportError::InvalidPageSpec(spec.to_string()))?;
+            let b = b_s
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| ExportError::InvalidPageSpec(spec.to_string()))?;
+            if a == 0 || b == 0 || a > b {
+                return Err(ExportError::InvalidPageSpec(spec.to_string()));
+            }
+            return Ok(Self::Range(a, b));
+        }
+        for raw_part in parts {
+            let part = raw_part.trim();
+            if part.is_empty() {
+                return Err(ExportError::InvalidPageSpec(spec.to_string()));
+            }
+            if let Some((a_s, b_s)) = part.split_once('-') {
+                let a = a_s
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| ExportError::InvalidPageSpec(spec.to_string()))?;
+                let b = b_s
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| ExportError::InvalidPageSpec(spec.to_string()))?;
+                if a == 0 || b == 0 || a > b {
+                    return Err(ExportError::InvalidPageSpec(spec.to_string()));
+                }
+                for p in a..=b {
+                    pages.insert(p);
+                }
+            } else {
+                let p = part
+                    .parse::<usize>()
+                    .map_err(|_| ExportError::InvalidPageSpec(spec.to_string()))?;
+                if p == 0 {
+                    return Err(ExportError::InvalidPageSpec(spec.to_string()));
+                }
+                pages.insert(p);
+            }
+        }
+        if pages.is_empty() {
+            return Err(ExportError::InvalidPageSpec(spec.to_string()));
+        }
+        Ok(Self::Pages(pages.into_iter().collect()))
+    }
+
+    /// Resolve this subset into ordered 0-based page indices into `0..total_pages`.
+    pub fn select_indices(
+        &self,
+        total_pages: usize,
+        reverse: bool,
+    ) -> Result<Vec<usize>, ExportError> {
+        let mut out: Vec<usize> = match self {
+            Self::All => (0..total_pages).collect(),
+            Self::Range(start, end) => {
+                if *start == 0 || *end == 0 || start > end {
+                    return Err(ExportError::InvalidPageSpec(format!("{start}-{end}")));
+                }
+                (*start..=*end)
+                    .filter_map(|p| (p <= total_pages).then_some(p - 1))
+                    .collect()
+            }
+            Self::Pages(list) => {
+                let mut set = BTreeSet::new();
+                for &p in list {
+                    if p == 0 {
+                        return Err(ExportError::InvalidPageSpec(p.to_string()));
+                    }
+                    if p <= total_pages {
+                        set.insert(p - 1);
+                    }
+                }
+                set.into_iter().collect()
+            }
+            Self::OddOnly => (0..total_pages).filter(|i| (i + 1) % 2 == 1).collect(),
+            Self::EvenOnly => (0..total_pages).filter(|i| (i + 1) % 2 == 0).collect(),
+        };
+        if out.is_empty() {
+            return Err(ExportError::EmptyPageSelection);
+        }
+        if reverse {
+            out.reverse();
+        }
+        Ok(out)
+    }
+}
+
+/// Optional deterministic document metadata written to DSC comments and PDF `/Info`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportMetadata {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub subject: Option<String>,
+    pub keywords: Option<String>,
+}
+
+/// Options controlling deterministic PostScript and PDF 1.4 export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportOptions {
+    pub font_embed_mode: FontEmbedMode,
+    pub page_subset: PageSubset,
+    pub reverse_order: bool,
+    pub emit_page_labels: bool,
+    pub metadata: ExportMetadata,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            font_embed_mode: FontEmbedMode::Base14,
+            page_subset: PageSubset::All,
+            reverse_order: false,
+            emit_page_labels: true,
+            metadata: ExportMetadata::default(),
+        }
+    }
+}
 
 /// Map a WP 1/50th-point font size (`600` = `12.00 pt`) to exact hundredths of a point.
 #[inline]
@@ -30,6 +227,28 @@ pub fn fmt_centipt(c: i64) -> String {
         format!("-{}.{:02}", abs / 100, abs % 100)
     } else {
         format!("{}.{:02}", c / 100, c % 100)
+    }
+}
+
+fn fmt_rgb_unit(v: u8) -> String {
+    if v == 0 {
+        "0".to_string()
+    } else if v == 255 {
+        "1".to_string()
+    } else {
+        let hundredths = ((v as i64) * 100 + 127) / 255;
+        fmt_centipt(hundredths)
+    }
+}
+
+fn fmt_angle_centideg(italic_angle: f32) -> String {
+    let centi = (italic_angle as f64 * 100.0).round() as i64;
+    if centi == 0 {
+        "0".to_string()
+    } else if centi % 100 == 0 {
+        (centi / 100).to_string()
+    } else {
+        fmt_centipt(centi)
     }
 }
 
@@ -74,8 +293,17 @@ pub fn char_to_winansi(ch: char) -> u8 {
     match ch {
         '€' => 0x80,
         '‚' => 0x82,
+        'ƒ' => 0x83,
         '„' => 0x84,
         '…' => 0x85,
+        '†' => 0x86,
+        '‡' => 0x87,
+        'ˆ' => 0x88,
+        '‰' => 0x89,
+        'Š' => 0x8A,
+        '‹' => 0x8B,
+        'Œ' => 0x8C,
+        'Ž' => 0x8E,
         '‘' => 0x91,
         '’' => 0x92,
         '“' => 0x93,
@@ -83,9 +311,240 @@ pub fn char_to_winansi(ch: char) -> u8 {
         '•' => 0x95,
         '–' => 0x96,
         '—' => 0x97,
+        '˜' => 0x98,
         '™' => 0x99,
+        'š' => 0x9A,
+        '›' => 0x9B,
+        'œ' => 0x9C,
+        'ž' => 0x9E,
+        'Ÿ' => 0x9F,
         _ => b'?',
     }
+}
+
+/// Decode a single WinAnsi (CP1252 / Latin-1) byte into its Unicode scalar value.
+///
+/// Returns `None` for control bytes `< 0x20` and the 5 undefined CP1252 slots
+/// (`0x81`, `0x8D`, `0x8F`, `0x90`, `0x9D`).
+pub fn winansi_to_unicode(byte: u8) -> Option<char> {
+    match byte {
+        0x20..=0x7E | 0xA0..=0xFF => char::from_u32(byte as u32),
+        0x80 => Some('€'),
+        0x82 => Some('‚'),
+        0x83 => Some('ƒ'),
+        0x84 => Some('„'),
+        0x85 => Some('…'),
+        0x86 => Some('†'),
+        0x87 => Some('‡'),
+        0x88 => Some('ˆ'),
+        0x89 => Some('‰'),
+        0x8A => Some('Š'),
+        0x8B => Some('‹'),
+        0x8C => Some('Œ'),
+        0x8E => Some('Ž'),
+        0x91 => Some('‘'),
+        0x92 => Some('’'),
+        0x93 => Some('“'),
+        0x94 => Some('”'),
+        0x95 => Some('•'),
+        0x96 => Some('–'),
+        0x97 => Some('—'),
+        0x98 => Some('˜'),
+        0x99 => Some('™'),
+        0x9A => Some('š'),
+        0x9B => Some('›'),
+        0x9C => Some('œ'),
+        0x9E => Some('ž'),
+        0x9F => Some('Ÿ'),
+        _ => None,
+    }
+}
+
+/// Normalize CRLF/CR line endings in an ASCII Type 1 segment to LF-only.
+fn normalize_ascii_lf(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'\r' {
+            out.push(b'\n');
+            if i + 1 < src.len() && src[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            out.push(src[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Parse an Adobe Type 1 `.pfb` binary into normalized ASCII header, binary eexec, and ASCII trailer.
+///
+/// Stops cleanly at the `0x80 0x03` EOF marker (ignoring any trailing padding bytes seen in
+/// a small number of Corel Type 1 `.pfb` files such as `futurmci.pfb`, `kabelbn.pfb`, `monalren.pfb`).
+pub fn parse_pfb_segments(pfb: &[u8]) -> Result<PfbSegments, ExportError> {
+    if pfb.len() < 8 {
+        return Err(ExportError::InvalidPfb("buffer shorter than 8 bytes".to_string()));
+    }
+    let mut pos = 0usize;
+    let mut seen_binary = false;
+    let mut header_raw = Vec::new();
+    let mut binary_eexec = Vec::new();
+    let mut trailer_raw = Vec::new();
+
+    while pos < pfb.len() {
+        if pfb[pos] != 0x80 {
+            return Err(ExportError::InvalidPfb(format!(
+                "expected marker 0x80 at offset {pos}, found 0x{:02X}",
+                pfb[pos]
+            )));
+        }
+        if pos + 1 >= pfb.len() {
+            return Err(ExportError::InvalidPfb(format!(
+                "truncated segment header at offset {pos}"
+            )));
+        }
+        let seg_type = pfb[pos + 1];
+        if seg_type == 3 {
+            break;
+        }
+        if pos + 6 > pfb.len() {
+            return Err(ExportError::InvalidPfb(format!(
+                "truncated segment length at offset {pos}"
+            )));
+        }
+        let seg_len = u32::from_le_bytes([
+            pfb[pos + 2],
+            pfb[pos + 3],
+            pfb[pos + 4],
+            pfb[pos + 5],
+        ]) as usize;
+        let data_start = pos + 6;
+        let data_end = data_start
+            .checked_add(seg_len)
+            .ok_or_else(|| ExportError::InvalidPfb("segment length overflow".to_string()))?;
+        if data_end > pfb.len() {
+            return Err(ExportError::InvalidPfb(format!(
+                "segment at offset {pos} extends past EOF ({data_end} > {})",
+                pfb.len()
+            )));
+        }
+        let slice = &pfb[data_start..data_end];
+        match seg_type {
+            1 => {
+                if !seen_binary {
+                    header_raw.extend_from_slice(slice);
+                } else {
+                    trailer_raw.extend_from_slice(slice);
+                }
+            }
+            2 => {
+                seen_binary = true;
+                binary_eexec.extend_from_slice(slice);
+            }
+            other => {
+                return Err(ExportError::InvalidPfb(format!(
+                    "unknown PFB segment type 0x{other:02X} at offset {pos}"
+                )));
+            }
+        }
+        pos = data_end;
+    }
+
+    let mut ascii_header = normalize_ascii_lf(&header_raw);
+    let mut ascii_trailer = normalize_ascii_lf(&trailer_raw);
+    if ascii_header.is_empty() {
+        return Err(ExportError::InvalidPfb("missing ASCII header segment".to_string()));
+    }
+    if binary_eexec.is_empty() {
+        return Err(ExportError::InvalidPfb("missing binary eexec segment".to_string()));
+    }
+    // Guarantee `currentfile eexec` ends with a single LF boundary byte.
+    while ascii_header.ends_with(b"\n") {
+        ascii_header.pop();
+    }
+    ascii_header.push(b'\n');
+    if !ascii_trailer.is_empty() && !ascii_trailer.ends_with(b"\n") {
+        ascii_trailer.push(b'\n');
+    }
+
+    Ok(PfbSegments {
+        ascii_header,
+        binary_eexec,
+        ascii_trailer,
+    })
+}
+
+/// Convert parsed PFB segments into an ASCII PostScript Type 1 (PFA) font program.
+///
+/// Formats the binary `eexec` body as 64 uppercase hexadecimal characters (32 bytes) per LF line.
+pub fn pfb_to_pfa(segments: &PfbSegments) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let hex_lines = (segments.binary_eexec.len() + 31) / 32;
+    let cap = segments.ascii_header.len()
+        + segments.binary_eexec.len() * 2
+        + hex_lines
+        + segments.ascii_trailer.len()
+        + 4;
+    let mut out = String::with_capacity(cap);
+    out.push_str(&String::from_utf8_lossy(&segments.ascii_header));
+    for chunk in segments.binary_eexec.chunks(32) {
+        for &b in chunk {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+        out.push('\n');
+    }
+    out.push_str(&String::from_utf8_lossy(&segments.ascii_trailer));
+    out
+}
+
+fn sanitize_ps_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+        .collect();
+    if cleaned.is_empty() {
+        "EmbeddedFont".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Extract the actual PostScript `/FontName` from a Type 1 ASCII header.
+fn extract_pfb_font_name(ascii_header: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(ascii_header).ok()?;
+    let bytes = text.as_bytes();
+    let needle = b"/FontName";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b'{' | b'[' | b'\n');
+            if prev_ok {
+                let mut j = i + needle.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'/' {
+                    j += 1;
+                    let start = j;
+                    while j < bytes.len()
+                        && !bytes[j].is_ascii_whitespace()
+                        && !matches!(bytes[j], b'/' | b'[' | b']' | b'(' | b')' | b'<' | b'>' | b'{' | b'}')
+                    {
+                        j += 1;
+                    }
+                    if j > start {
+                        return Some(sanitize_ps_name(&text[start..j]));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Append a single WinAnsi byte escaped for a PostScript/PDF literal string `(...)`.
@@ -101,6 +560,17 @@ fn push_escaped_winansi(out: &mut String, byte: u8) {
     }
 }
 
+/// Format a Unicode metadata string as a deterministic PDF literal string `(...)` in WinAnsi.
+fn format_pdf_literal_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    out.push('(');
+    for ch in s.chars() {
+        push_escaped_winansi(&mut out, char_to_winansi(ch));
+    }
+    out.push(')');
+    out
+}
+
 /// Format a literal PostScript/PDF string for a single character.
 fn format_glyph_string(ch: char) -> String {
     let mut s = String::with_capacity(6);
@@ -114,6 +584,17 @@ fn format_glyph_string(ch: char) -> String {
 #[inline]
 fn page_y_centipt(page_height_wpu: i32, y_wpu: i32) -> i64 {
     wpu_to_centipt(page_height_wpu - y_wpu)
+}
+
+#[inline]
+fn glyph_fg_rgb(g: &PositionedGlyph) -> (u8, u8, u8) {
+    if g.reverse_video {
+        (255, 255, 255)
+    } else if g.redline {
+        (191, 0, 0)
+    } else {
+        (g.color_rgb[0], g.color_rgb[1], g.color_rgb[2])
+    }
 }
 
 /// Compute bounding-box bottom/height in centipt for a glyph's reverse-video background rect.
@@ -153,153 +634,29 @@ fn decoration_rules_centipt(
     rules
 }
 
-/// Export a single laid-out page as deterministic PostScript (DSC 3.0) bytes.
-pub fn export_postscript(layout: &PageLayout) -> Vec<u8> {
-    export_postscript_pages(&[layout])
-}
-
-/// Export all pages of a `DocumentLayout` as deterministic PostScript (DSC 3.0) bytes.
-pub fn export_postscript_document(layout: &DocumentLayout) -> Vec<u8> {
-    let refs: Vec<&PageLayout> = layout.pages.iter().collect();
-    export_postscript_pages(&refs)
-}
-
-fn export_postscript_pages(pages: &[&PageLayout]) -> Vec<u8> {
-    let first_w = pages.first().map(|p| p.page_width_wpu).unwrap_or(10_200);
-    let first_h = pages.first().map(|p| p.page_height_wpu).unwrap_or(13_200);
-    let max_w = pages
-        .iter()
-        .map(|p| p.page_width_wpu)
-        .max()
-        .unwrap_or(first_w);
-    let max_h = pages
-        .iter()
-        .map(|p| p.page_height_wpu)
-        .max()
-        .unwrap_or(first_h);
-    let pw_c = wpu_to_centipt(max_w);
-    let ph_c = wpu_to_centipt(max_h);
-    let bb_w = (pw_c + 99) / 100;
-    let bb_h = (ph_c + 99) / 100;
-    let setup_pw_c = wpu_to_centipt(first_w);
-    let setup_ph_c = wpu_to_centipt(first_h);
-
-    // Collect deterministic sorted list of used Base-14 font names across all pages.
-    let mut fonts: BTreeMap<&'static str, ()> = BTreeMap::new();
-    for page in pages {
-        for line in page.all_drawable_lines() {
-            for g in &line.glyphs {
-                fonts.insert(base14_font_name(&g.style), ());
+/// Merge contiguous or overlapping horizontal rectangles sharing `(y_c, h_c, rgb)` within 2 WPU (`12 centipt`).
+fn merge_horizontal_rects(
+    mut rects: Vec<(i64, i64, i64, i64, (u8, u8, u8))>,
+) -> Vec<(i64, i64, i64, i64, (u8, u8, u8))> {
+    if rects.len() <= 1 {
+        return rects;
+    }
+    rects.sort_by_key(|&(x_c, y_c, _w_c, h_c, rgb)| (y_c, h_c, rgb, x_c));
+    let mut merged: Vec<(i64, i64, i64, i64, (u8, u8, u8))> = Vec::with_capacity(rects.len());
+    for (x, y, w, h, rgb) in rects {
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if last.1 == y && last.3 == h && last.4 == rgb && x <= last.0 + last.2 + 12 {
+                let new_end = (last.0 + last.2).max(x + w);
+                last.2 = new_end - last.0;
+                continue;
             }
         }
+        merged.push((x, y, w, h, rgb));
     }
-
-    let mut ps = String::new();
-    ps.push_str("%!PS-Adobe-3.0\n");
-    ps.push_str("%%Creator: wordexact\n");
-    ps.push_str("%%LanguageLevel: 3\n");
-    let _ = writeln!(ps, "%%BoundingBox: 0 0 {bb_w} {bb_h}");
-    let _ = writeln!(
-        ps,
-        "%%HiResBoundingBox: 0 0 {} {}",
-        fmt_centipt(pw_c),
-        fmt_centipt(ph_c)
-    );
-    let _ = writeln!(ps, "%%Pages: {}", pages.len());
-    if !fonts.is_empty() {
-        let names: Vec<&str> = fonts.keys().copied().collect();
-        let _ = writeln!(ps, "%%DocumentNeededResources: font {}", names.join(" "));
-    }
-    ps.push_str("%%EndComments\n");
-
-    ps.push_str("%%BeginProlog\n");
-    ps.push_str("/WE_Dict 16 dict def\n");
-    ps.push_str("WE_Dict begin\n");
-    // Re-encode a Base-14 font using WinAnsiEncoding (ISOLatin1 + CP1252 punctuation).
-    ps.push_str("/WE_MakeWinAnsi {\n");
-    ps.push_str("  exch findfont dup length dict begin\n");
-    ps.push_str("    { 1 index /FID ne { def } { pop pop } ifelse } forall\n");
-    ps.push_str("    ISOLatin1Encoding dup length array copy\n");
-    ps.push_str("    dup 45 /hyphen put\n");
-    ps.push_str("    dup 128 /Euro put\n");
-    ps.push_str("    dup 130 /quotesinglbase put\n");
-    ps.push_str("    dup 132 /quotedblbase put\n");
-    ps.push_str("    dup 133 /ellipsis put\n");
-    ps.push_str("    dup 145 /quoteleft put\n");
-    ps.push_str("    dup 146 /quoteright put\n");
-    ps.push_str("    dup 147 /quotedblleft put\n");
-    ps.push_str("    dup 148 /quotedblright put\n");
-    ps.push_str("    dup 149 /bullet put\n");
-    ps.push_str("    dup 150 /endash put\n");
-    ps.push_str("    dup 151 /emdash put\n");
-    ps.push_str("    dup 153 /trademark put\n");
-    ps.push_str("    /Encoding exch def\n");
-    ps.push_str("    currentdict\n");
-    ps.push_str("  end definefont pop\n");
-    ps.push_str("} bind def\n");
-    ps.push_str("/SF { findfont exch scalefont setfont } bind def\n");
-    ps.push_str("/T { moveto show } bind def\n");
-    ps.push_str("/TO { moveto false charpath 0.30 setlinewidth stroke } bind def\n");
-    let has_tables = pages
-        .iter()
-        .any(|p| !p.table_fills.is_empty() || !p.table_rules.is_empty());
-    ps.push_str("/RF { rectfill } bind def\n");
-    if has_tables {
-        // Match PDF `re f` closed-path fill rasterization on 0.72 pt (1 px) table rules in Ghostscript.
-        ps.push_str("/TF { 4 2 roll moveto 1 index 0 rlineto 0 exch rlineto neg 0 rlineto closepath fill } bind def\n");
-    }
-    ps.push_str("end\n");
-    ps.push_str("%%EndProlog\n");
-
-    ps.push_str("%%BeginSetup\n");
-    let _ = writeln!(
-        ps,
-        "<< /PageSize [{} {}] >> setpagedevice",
-        fmt_centipt(setup_pw_c),
-        fmt_centipt(setup_ph_c)
-    );
-    ps.push_str("WE_Dict begin\n");
-    for name in fonts.keys() {
-        let _ = writeln!(ps, "/{name} /WE_{name} WE_MakeWinAnsi");
-    }
-    ps.push_str("end\n");
-    ps.push_str("%%EndSetup\n");
-
-    let mut prev_size = (first_w, first_h);
-    for (i, layout) in pages.iter().enumerate() {
-        let num = i + 1;
-        let _ = writeln!(ps, "%%Page: {num} {num}");
-        let cur_size = (layout.page_width_wpu, layout.page_height_wpu);
-        if cur_size != prev_size {
-            let _ = writeln!(
-                ps,
-                "<< /PageSize [{} {}] >> setpagedevice",
-                fmt_centipt(wpu_to_centipt(cur_size.0)),
-                fmt_centipt(wpu_to_centipt(cur_size.1))
-            );
-            prev_size = cur_size;
-        }
-        ps.push_str("gsave\n");
-        ps.push_str("WE_Dict begin\n");
-        render_ps_page_body(&mut ps, layout);
-        ps.push_str("end\n");
-        ps.push_str("grestore\n");
-        ps.push_str("showpage\n");
-    }
-    ps.push_str("%%Trailer\n");
-    ps.push_str("%%EOF\n");
-    ps.into_bytes()
-}
-
-fn fmt_rgb_unit(v: u8) -> String {
-    if v == 0 {
-        "0".to_string()
-    } else if v == 255 {
-        "1".to_string()
-    } else {
-        let hundredths = ((v as i64) * 100 + 127) / 255;
-        fmt_centipt(hundredths)
-    }
+    merged
 }
 
 fn rule_rect_centipt(page_height_wpu: i32, r: &crate::layout::LayoutRule) -> (i64, i64, i64, i64) {
@@ -327,23 +684,301 @@ fn rule_rect_centipt(page_height_wpu: i32, r: &crate::layout::LayoutRule) -> (i6
     }
 }
 
-fn render_ps_page_body(ps: &mut String, layout: &PageLayout) {
-    let mut cur_font: Option<(&'static str, i64)> = None;
+enum ResolvedFont {
+    Base14(&'static str),
+    Embedded {
+        ps_name: String,
+        afm: AfmMetrics,
+        segments: PfbSegments,
+    },
+}
+
+struct FontRegistry {
+    by_style: BTreeMap<(String, bool, bool), String>,
+    fonts: BTreeMap<String, ResolvedFont>,
+}
+
+impl FontRegistry {
+    fn collect(
+        pages: &[&PageLayout],
+        options: &ExportOptions,
+        provider: Option<&dyn FontEmbedProvider>,
+    ) -> Self {
+        let mut by_style: BTreeMap<(String, bool, bool), String> = BTreeMap::new();
+        let mut fonts: BTreeMap<String, ResolvedFont> = BTreeMap::new();
+        for page in pages {
+            for line in page.all_drawable_lines() {
+                for g in &line.glyphs {
+                    let key = (g.style.family.clone(), g.style.bold, g.style.italic);
+                    if by_style.contains_key(&key) {
+                        continue;
+                    }
+                    let resolved = if options.font_embed_mode == FontEmbedMode::EmbedType1 {
+                        provider
+                            .and_then(|p| p.resolve_type1_font(&g.style))
+                            .and_then(|emb| {
+                                let segments = parse_pfb_segments(&emb.pfb_bytes).ok()?;
+                                let ps_name = extract_pfb_font_name(&segments.ascii_header)
+                                    .unwrap_or_else(|| sanitize_ps_name(&emb.font_name));
+                                Some((ps_name, emb.afm, segments))
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some((ps_name, afm, segments)) = resolved {
+                        fonts
+                            .entry(ps_name.clone())
+                            .or_insert_with(|| ResolvedFont::Embedded {
+                                ps_name: ps_name.clone(),
+                                afm,
+                                segments,
+                            });
+                        by_style.insert(key, ps_name);
+                    } else {
+                        let b14 = base14_font_name(&g.style);
+                        let name = b14.to_string();
+                        fonts
+                            .entry(name.clone())
+                            .or_insert(ResolvedFont::Base14(b14));
+                        by_style.insert(key, name);
+                    }
+                }
+            }
+        }
+        Self { by_style, fonts }
+    }
+
+    fn font_name_for(&self, style: &FontStyle) -> &str {
+        self.by_style
+            .get(&(style.family.clone(), style.bold, style.italic))
+            .map(String::as_str)
+            .unwrap_or_else(|| base14_font_name(style))
+    }
+}
+
+fn page_orientation_label(w_wpu: i32, h_wpu: i32) -> &'static str {
+    if w_wpu > h_wpu {
+        "Landscape"
+    } else {
+        "Portrait"
+    }
+}
+
+/// Export a single laid-out page as deterministic PostScript (DSC 3.0) bytes (Base-14).
+pub fn export_postscript(layout: &PageLayout) -> Vec<u8> {
+    export_postscript_pages(&[layout], &ExportOptions::default(), None)
+}
+
+/// Export all pages of a `DocumentLayout` as deterministic PostScript (DSC 3.0) bytes (Base-14).
+pub fn export_postscript_document(layout: &DocumentLayout) -> Vec<u8> {
+    let refs: Vec<&PageLayout> = layout.pages.iter().collect();
+    export_postscript_pages(&refs, &ExportOptions::default(), None)
+}
+
+/// Export selected pages of a `DocumentLayout` as deterministic PostScript (DSC 3.0) bytes.
+pub fn export_postscript_with_options(
+    layout: &DocumentLayout,
+    options: &ExportOptions,
+    fonts: Option<&dyn FontEmbedProvider>,
+) -> Result<Vec<u8>, ExportError> {
+    let indices = options
+        .page_subset
+        .select_indices(layout.pages.len(), options.reverse_order)?;
+    let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &layout.pages[i]).collect();
+    Ok(export_postscript_pages(&refs, options, fonts))
+}
+
+fn export_postscript_pages(
+    pages: &[&PageLayout],
+    options: &ExportOptions,
+    provider: Option<&dyn FontEmbedProvider>,
+) -> Vec<u8> {
+    let first_w = pages.first().map(|p| p.page_width_wpu).unwrap_or(10_200);
+    let first_h = pages.first().map(|p| p.page_height_wpu).unwrap_or(13_200);
+    let max_w = pages
+        .iter()
+        .map(|p| p.page_width_wpu)
+        .max()
+        .unwrap_or(first_w);
+    let max_h = pages
+        .iter()
+        .map(|p| p.page_height_wpu)
+        .max()
+        .unwrap_or(first_h);
+    let pw_c = wpu_to_centipt(max_w);
+    let ph_c = wpu_to_centipt(max_h);
+    let bb_w = (pw_c + 99) / 100;
+    let bb_h = (ph_c + 99) / 100;
+    let setup_pw_c = wpu_to_centipt(first_w);
+    let setup_ph_c = wpu_to_centipt(first_h);
+
+    let registry = FontRegistry::collect(pages, options, provider);
+    let mut supplied: Vec<&str> = Vec::new();
+    let mut needed: Vec<&str> = Vec::new();
+    for (name, rf) in &registry.fonts {
+        match rf {
+            ResolvedFont::Embedded { .. } => supplied.push(name.as_str()),
+            ResolvedFont::Base14(_) => needed.push(name.as_str()),
+        }
+    }
+
+    let mut ps = String::new();
+    ps.push_str("%!PS-Adobe-3.0\n");
+    ps.push_str("%%Creator: wordexact\n");
+    if let Some(title) = options.metadata.title.as_deref().filter(|s| !s.is_empty()) {
+        let clean: String = title.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let _ = writeln!(ps, "%%Title: {clean}");
+    }
+    ps.push_str("%%LanguageLevel: 3\n");
+    let _ = writeln!(ps, "%%Orientation: {}", page_orientation_label(first_w, first_h));
+    let _ = writeln!(ps, "%%BoundingBox: 0 0 {bb_w} {bb_h}");
+    let _ = writeln!(
+        ps,
+        "%%HiResBoundingBox: 0 0 {} {}",
+        fmt_centipt(pw_c),
+        fmt_centipt(ph_c)
+    );
+    let _ = writeln!(ps, "%%Pages: {}", pages.len());
+    if !supplied.is_empty() {
+        let _ = writeln!(ps, "%%DocumentSuppliedResources: font {}", supplied.join(" "));
+    }
+    if !needed.is_empty() {
+        let _ = writeln!(ps, "%%DocumentNeededResources: font {}", needed.join(" "));
+    }
+    ps.push_str("%%EndComments\n");
+
+    ps.push_str("%%BeginProlog\n");
+    ps.push_str("/WE_Dict 16 dict def\n");
+    ps.push_str("WE_Dict begin\n");
+    // Re-encode any Base-14 or embedded Type 1 font to exact PDF WinAnsiEncoding parity.
+    ps.push_str("/WE_MakeWinAnsi {\n");
+    ps.push_str("  exch findfont dup length dict begin\n");
+    ps.push_str("    { 1 index /FID ne { def } { pop pop } ifelse } forall\n");
+    ps.push_str("    ISOLatin1Encoding dup length array copy\n");
+    ps.push_str("    dup 39 /quotesingle put\n");
+    ps.push_str("    dup 45 /hyphen put\n");
+    ps.push_str("    dup 96 /grave put\n");
+    ps.push_str("    dup 128 /Euro put\n");
+    ps.push_str("    dup 130 /quotesinglbase put\n");
+    ps.push_str("    dup 131 /florin put\n");
+    ps.push_str("    dup 132 /quotedblbase put\n");
+    ps.push_str("    dup 133 /ellipsis put\n");
+    ps.push_str("    dup 134 /dagger put\n");
+    ps.push_str("    dup 135 /daggerdbl put\n");
+    ps.push_str("    dup 136 /circumflex put\n");
+    ps.push_str("    dup 137 /perthousand put\n");
+    ps.push_str("    dup 138 /Scaron put\n");
+    ps.push_str("    dup 139 /guilsinglleft put\n");
+    ps.push_str("    dup 140 /OE put\n");
+    ps.push_str("    dup 142 /Zcaron put\n");
+    ps.push_str("    dup 145 /quoteleft put\n");
+    ps.push_str("    dup 146 /quoteright put\n");
+    ps.push_str("    dup 147 /quotedblleft put\n");
+    ps.push_str("    dup 148 /quotedblright put\n");
+    ps.push_str("    dup 149 /bullet put\n");
+    ps.push_str("    dup 150 /endash put\n");
+    ps.push_str("    dup 151 /emdash put\n");
+    ps.push_str("    dup 152 /tilde put\n");
+    ps.push_str("    dup 153 /trademark put\n");
+    ps.push_str("    dup 154 /scaron put\n");
+    ps.push_str("    dup 155 /guilsinglright put\n");
+    ps.push_str("    dup 156 /oe put\n");
+    ps.push_str("    dup 158 /zcaron put\n");
+    ps.push_str("    dup 159 /Ydieresis put\n");
+    ps.push_str("    /Encoding exch def\n");
+    ps.push_str("    currentdict\n");
+    ps.push_str("  end definefont pop\n");
+    ps.push_str("} bind def\n");
+    ps.push_str("/SF { findfont exch scalefont setfont } bind def\n");
+    ps.push_str("/T { moveto show } bind def\n");
+    ps.push_str("/TO { moveto false charpath 0.30 setlinewidth stroke } bind def\n");
+    // Match PDF `re f` closed-path fill rasterization identically in Ghostscript at 100 & 300 DPI.
+    ps.push_str("/TF { 4 2 roll moveto 1 index 0 rlineto 0 exch rlineto neg 0 rlineto closepath fill } bind def\n");
+    ps.push_str("end\n");
+    ps.push_str("%%EndProlog\n");
+
+    ps.push_str("%%BeginSetup\n");
+    let _ = writeln!(
+        ps,
+        "<< /PageSize [{} {}] >> setpagedevice",
+        fmt_centipt(setup_pw_c),
+        fmt_centipt(setup_ph_c)
+    );
+    for (name, rf) in &registry.fonts {
+        if let ResolvedFont::Embedded { segments, .. } = rf {
+            let _ = writeln!(ps, "%%BeginResource: font {name}");
+            let pfa = pfb_to_pfa(segments);
+            ps.push_str(&pfa);
+            if !pfa.ends_with('\n') {
+                ps.push('\n');
+            }
+            ps.push_str("%%EndResource\n");
+        }
+    }
+    ps.push_str("WE_Dict begin\n");
+    for name in registry.fonts.keys() {
+        let _ = writeln!(ps, "/{name} /WE_{name} WE_MakeWinAnsi");
+    }
+    ps.push_str("end\n");
+    ps.push_str("%%EndSetup\n");
+
+    let mut prev_size = (first_w, first_h);
+    for (i, layout) in pages.iter().enumerate() {
+        let num = i + 1;
+        let cur_w_c = wpu_to_centipt(layout.page_width_wpu);
+        let cur_h_c = wpu_to_centipt(layout.page_height_wpu);
+        let p_bb_w = (cur_w_c + 99) / 100;
+        let p_bb_h = (cur_h_c + 99) / 100;
+        let _ = writeln!(ps, "%%Page: {num} {num}");
+        let _ = writeln!(ps, "%%PageBoundingBox: 0 0 {p_bb_w} {p_bb_h}");
+        let _ = writeln!(
+            ps,
+            "%%PageOrientation: {}",
+            page_orientation_label(layout.page_width_wpu, layout.page_height_wpu)
+        );
+        let cur_size = (layout.page_width_wpu, layout.page_height_wpu);
+        if cur_size != prev_size {
+            let _ = writeln!(
+                ps,
+                "<< /PageSize [{} {}] >> setpagedevice",
+                fmt_centipt(cur_w_c),
+                fmt_centipt(cur_h_c)
+            );
+            prev_size = cur_size;
+        }
+        ps.push_str("gsave\n");
+        ps.push_str("WE_Dict begin\n");
+        render_ps_page_body(&mut ps, layout, &registry);
+        ps.push_str("end\n");
+        ps.push_str("grestore\n");
+        ps.push_str("showpage\n");
+    }
+    ps.push_str("%%Trailer\n");
+    ps.push_str("%%EOF\n");
+    ps.into_bytes()
+}
+
+fn emit_ps_rgb(ps: &mut String, cur_rgb: &mut (u8, u8, u8), rgb: (u8, u8, u8)) {
+    if *cur_rgb != rgb {
+        let _ = writeln!(
+            ps,
+            "{} {} {} setrgbcolor",
+            fmt_rgb_unit(rgb.0),
+            fmt_rgb_unit(rgb.1),
+            fmt_rgb_unit(rgb.2)
+        );
+        *cur_rgb = rgb;
+    }
+}
+
+fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegistry) {
+    let mut cur_font: Option<(String, i64)> = None;
     let mut cur_rgb: (u8, u8, u8) = (0, 0, 0);
     ps.push_str("0 0 0 setrgbcolor\n");
 
     for fill in &layout.table_fills {
         let rgb = (fill.rgb[0], fill.rgb[1], fill.rgb[2]);
-        if cur_rgb != rgb {
-            let _ = writeln!(
-                ps,
-                "{} {} {} setrgbcolor",
-                fmt_rgb_unit(rgb.0),
-                fmt_rgb_unit(rgb.1),
-                fmt_rgb_unit(rgb.2)
-            );
-            cur_rgb = rgb;
-        }
+        emit_ps_rgb(ps, &mut cur_rgb, rgb);
         let x_c = wpu_to_centipt(fill.x_wpu);
         let y_c = page_y_centipt(layout.page_height_wpu, fill.y_wpu + fill.height_wpu);
         let w_c = wpu_to_centipt(fill.width_wpu.max(0));
@@ -359,16 +994,7 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout) {
     }
     for rule in &layout.table_rules {
         let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
-        if cur_rgb != rgb {
-            let _ = writeln!(
-                ps,
-                "{} {} {} setrgbcolor",
-                fmt_rgb_unit(rgb.0),
-                fmt_rgb_unit(rgb.1),
-                fmt_rgb_unit(rgb.2)
-            );
-            cur_rgb = rgb;
-        }
+        emit_ps_rgb(ps, &mut cur_rgb, rgb);
         let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
         let _ = writeln!(
             ps,
@@ -381,143 +1007,133 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout) {
     }
 
     for line in layout.all_drawable_lines() {
+        // 1. Merged reverse-video background boxes.
+        let mut rev_boxes = Vec::new();
         for g in &line.glyphs {
-            let x_c = wpu_to_centipt(g.x_wpu);
-            let y_c = page_y_centipt(layout.page_height_wpu, g.baseline_y_wpu);
-            let font_name = base14_font_name(&g.style);
-            let size_c = size_50pt_to_centipt(g.style.size_50pt);
-
-            // Background reverse-video box.
             if g.reverse_video {
                 let (bx, by, bw, bh) = reverse_box_centipt(layout.page_height_wpu, g);
-                if cur_rgb != (0, 0, 0) {
-                    ps.push_str("0 0 0 setrgbcolor\n");
-                    cur_rgb = (0, 0, 0);
-                }
+                rev_boxes.push((bx, by, bw, bh, (0, 0, 0)));
+            }
+        }
+        for (bx, by, bw, bh, rgb) in merge_horizontal_rects(rev_boxes) {
+            emit_ps_rgb(ps, &mut cur_rgb, rgb);
+            let _ = writeln!(
+                ps,
+                "{} {} {} {} TF",
+                fmt_centipt(bx),
+                fmt_centipt(by),
+                fmt_centipt(bw),
+                fmt_centipt(bh)
+            );
+        }
+
+        // 2. Non-space glyphs.
+        for g in &line.glyphs {
+            if g.is_space {
+                continue;
+            }
+            let x_c = wpu_to_centipt(g.x_wpu);
+            let y_c = page_y_centipt(layout.page_height_wpu, g.baseline_y_wpu);
+            let font_name = registry.font_name_for(&g.style);
+            let size_c = size_50pt_to_centipt(g.style.size_50pt);
+            let fg_rgb = glyph_fg_rgb(g);
+
+            if cur_font
+                .as_ref()
+                .is_none_or(|(fnm, sc)| fnm != font_name || *sc != size_c)
+            {
+                let _ = writeln!(ps, "{} /WE_{font_name} SF", fmt_centipt(size_c));
+                cur_font = Some((font_name.to_string(), size_c));
+            }
+            let lit = format_glyph_string(g.ch);
+            if g.shadow {
+                emit_ps_rgb(ps, &mut cur_rgb, (128, 128, 128));
                 let _ = writeln!(
                     ps,
-                    "{} {} {} {} RF",
-                    fmt_centipt(bx),
-                    fmt_centipt(by),
-                    fmt_centipt(bw),
-                    fmt_centipt(bh)
+                    "{lit} {} {} T",
+                    fmt_centipt(x_c + 60),
+                    fmt_centipt(y_c - 60)
                 );
             }
-
-            let fg_rgb = if g.reverse_video {
-                (255, 255, 255)
-            } else if g.redline {
-                (191, 0, 0)
+            emit_ps_rgb(ps, &mut cur_rgb, fg_rgb);
+            if g.outline {
+                let _ = writeln!(ps, "{lit} {} {} TO", fmt_centipt(x_c), fmt_centipt(y_c));
             } else {
-                (0, 0, 0)
-            };
-
-            // Draw glyph text (skip spaces unless reverse_video already painted backdrop).
-            if !g.is_space {
-                if cur_font != Some((font_name, size_c)) {
-                    let _ = writeln!(ps, "{} /WE_{font_name} SF", fmt_centipt(size_c));
-                    cur_font = Some((font_name, size_c));
-                }
-                let lit = format_glyph_string(g.ch);
-                if g.shadow {
-                    if cur_rgb != (128, 128, 128) {
-                        ps.push_str("0.50 0.50 0.50 setrgbcolor\n");
-                        cur_rgb = (128, 128, 128);
-                    }
-                    let _ = writeln!(
-                        ps,
-                        "{lit} {} {} T",
-                        fmt_centipt(x_c + 60),
-                        fmt_centipt(y_c - 60)
-                    );
-                }
-                if cur_rgb != fg_rgb {
-                    match fg_rgb {
-                        (0, 0, 0) => ps.push_str("0 0 0 setrgbcolor\n"),
-                        (255, 255, 255) => ps.push_str("1 1 1 setrgbcolor\n"),
-                        _ => ps.push_str("0.75 0 0 setrgbcolor\n"),
-                    }
-                    cur_rgb = fg_rgb;
-                }
-                if g.outline {
-                    let _ = writeln!(ps, "{lit} {} {} TO", fmt_centipt(x_c), fmt_centipt(y_c));
-                } else {
-                    let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(x_c), fmt_centipt(y_c));
-                }
+                let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(x_c), fmt_centipt(y_c));
             }
+        }
 
-            // Decorations (underline / double underline / strikeout).
-            let rules = decoration_rules_centipt(layout.page_height_wpu, g);
-            if !rules.is_empty() {
-                if cur_rgb != fg_rgb {
-                    match fg_rgb {
-                        (0, 0, 0) => ps.push_str("0 0 0 setrgbcolor\n"),
-                        (255, 255, 255) => ps.push_str("1 1 1 setrgbcolor\n"),
-                        _ => ps.push_str("0.75 0 0 setrgbcolor\n"),
-                    }
-                    cur_rgb = fg_rgb;
-                }
-                for (rx, ry, rw, rh) in rules {
-                    let _ = writeln!(
-                        ps,
-                        "{} {} {} {} RF",
-                        fmt_centipt(rx),
-                        fmt_centipt(ry),
-                        fmt_centipt(rw),
-                        fmt_centipt(rh)
-                    );
-                }
+        // 3. Merged underline / double-underline / strikeout runs.
+        let mut dec_runs = Vec::new();
+        for g in &line.glyphs {
+            let fg_rgb = glyph_fg_rgb(g);
+            for (rx, ry, rw, rh) in decoration_rules_centipt(layout.page_height_wpu, g) {
+                dec_runs.push((rx, ry, rw, rh, fg_rgb));
             }
+        }
+        for (rx, ry, rw, rh, rgb) in merge_horizontal_rects(dec_runs) {
+            emit_ps_rgb(ps, &mut cur_rgb, rgb);
+            let _ = writeln!(
+                ps,
+                "{} {} {} {} TF",
+                fmt_centipt(rx),
+                fmt_centipt(ry),
+                fmt_centipt(rw),
+                fmt_centipt(rh)
+            );
         }
     }
 }
 
-/// Export a single laid-out page as deterministic PDF 1.4 bytes.
+/// Export a single laid-out page as deterministic PDF 1.4 bytes (Base-14).
 pub fn export_pdf(layout: &PageLayout) -> Vec<u8> {
-    export_pdf_pages(&[layout])
+    export_pdf_pages(&[layout], &ExportOptions::default(), None)
 }
 
-/// Export all pages of a `DocumentLayout` as deterministic PDF 1.4 bytes.
+/// Export all pages of a `DocumentLayout` as deterministic PDF 1.4 bytes (Base-14).
 pub fn export_pdf_document(layout: &DocumentLayout) -> Vec<u8> {
     let refs: Vec<&PageLayout> = layout.pages.iter().collect();
-    export_pdf_pages(&refs)
+    export_pdf_pages(&refs, &ExportOptions::default(), None)
 }
 
-fn render_pdf_page_stream(layout: &PageLayout, font_map: &BTreeMap<&'static str, String>) -> String {
+/// Export selected pages of a `DocumentLayout` as deterministic PDF 1.4 bytes.
+pub fn export_pdf_with_options(
+    layout: &DocumentLayout,
+    options: &ExportOptions,
+    fonts: Option<&dyn FontEmbedProvider>,
+) -> Result<Vec<u8>, ExportError> {
+    let indices = options
+        .page_subset
+        .select_indices(layout.pages.len(), options.reverse_order)?;
+    let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &layout.pages[i]).collect();
+    Ok(export_pdf_pages(&refs, options, fonts))
+}
+
+fn emit_pdf_rgb(content: &mut String, cur_rgb: &mut (u8, u8, u8), rgb: (u8, u8, u8)) {
+    if *cur_rgb != rgb {
+        let r = fmt_rgb_unit(rgb.0);
+        let g = fmt_rgb_unit(rgb.1);
+        let b = fmt_rgb_unit(rgb.2);
+        let _ = writeln!(content, "{r} {g} {b} rg {r} {g} {b} RG");
+        *cur_rgb = rgb;
+    }
+}
+
+fn render_pdf_page_stream(
+    layout: &PageLayout,
+    registry: &FontRegistry,
+    res_map: &BTreeMap<String, String>,
+) -> String {
     let mut content = String::new();
     let mut in_text = false;
-    let mut cur_font: Option<(&'static str, i64)> = None;
+    let mut cur_font: Option<(String, i64)> = None;
     let mut cur_rgb: (u8, u8, u8) = (0, 0, 0);
     let mut cur_tr: u8 = 0;
-
-    let set_rgb = |out: &mut String, cur: &mut (u8, u8, u8), rgb: (u8, u8, u8)| {
-        if *cur != rgb {
-            match rgb {
-                (0, 0, 0) => out.push_str("0 0 0 rg 0 0 0 RG\n"),
-                (255, 255, 255) => out.push_str("1 1 1 rg 1 1 1 RG\n"),
-                (128, 128, 128) => out.push_str("0.50 0.50 0.50 rg 0.50 0.50 0.50 RG\n"),
-                _ => out.push_str("0.75 0 0 rg 0.75 0 0 RG\n"),
-            }
-            *cur = rgb;
-        }
-    };
 
     content.push_str("0 0 0 rg 0 0 0 RG\n");
     for fill in &layout.table_fills {
         let rgb = (fill.rgb[0], fill.rgb[1], fill.rgb[2]);
-        if cur_rgb != rgb {
-            let _ = writeln!(
-                content,
-                "{} {} {} rg {} {} {} RG",
-                fmt_rgb_unit(rgb.0),
-                fmt_rgb_unit(rgb.1),
-                fmt_rgb_unit(rgb.2),
-                fmt_rgb_unit(rgb.0),
-                fmt_rgb_unit(rgb.1),
-                fmt_rgb_unit(rgb.2)
-            );
-            cur_rgb = rgb;
-        }
+        emit_pdf_rgb(&mut content, &mut cur_rgb, rgb);
         let x_c = wpu_to_centipt(fill.x_wpu);
         let y_c = page_y_centipt(layout.page_height_wpu, fill.y_wpu + fill.height_wpu);
         let w_c = wpu_to_centipt(fill.width_wpu.max(0));
@@ -533,19 +1149,7 @@ fn render_pdf_page_stream(layout: &PageLayout, font_map: &BTreeMap<&'static str,
     }
     for rule in &layout.table_rules {
         let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
-        if cur_rgb != rgb {
-            let _ = writeln!(
-                content,
-                "{} {} {} rg {} {} {} RG",
-                fmt_rgb_unit(rgb.0),
-                fmt_rgb_unit(rgb.1),
-                fmt_rgb_unit(rgb.2),
-                fmt_rgb_unit(rgb.0),
-                fmt_rgb_unit(rgb.1),
-                fmt_rgb_unit(rgb.2)
-            );
-            cur_rgb = rgb;
-        }
+        emit_pdf_rgb(&mut content, &mut cur_rgb, rgb);
         let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
         let _ = writeln!(
             content,
@@ -556,27 +1160,24 @@ fn render_pdf_page_stream(layout: &PageLayout, font_map: &BTreeMap<&'static str,
             fmt_centipt(rh)
         );
     }
-    for line in layout.all_drawable_lines() {
-        for g in &line.glyphs {
-            let x_c = wpu_to_centipt(g.x_wpu);
-            let y_c = page_y_centipt(layout.page_height_wpu, g.baseline_y_wpu);
-            let font_name = base14_font_name(&g.style);
-            let size_c = size_50pt_to_centipt(g.style.size_50pt);
-            let fg_rgb = if g.reverse_video {
-                (255, 255, 255)
-            } else if g.redline {
-                (191, 0, 0)
-            } else {
-                (0, 0, 0)
-            };
 
+    for line in layout.all_drawable_lines() {
+        // 1. Merged reverse-video background boxes.
+        let mut rev_boxes = Vec::new();
+        for g in &line.glyphs {
             if g.reverse_video {
-                if in_text {
-                    content.push_str("ET\n");
-                    in_text = false;
-                }
-                set_rgb(&mut content, &mut cur_rgb, (0, 0, 0));
                 let (bx, by, bw, bh) = reverse_box_centipt(layout.page_height_wpu, g);
+                rev_boxes.push((bx, by, bw, bh, (0, 0, 0)));
+            }
+        }
+        let rev_merged = merge_horizontal_rects(rev_boxes);
+        if !rev_merged.is_empty() {
+            if in_text {
+                content.push_str("ET\n");
+                in_text = false;
+            }
+            for (bx, by, bw, bh, rgb) in rev_merged {
+                emit_pdf_rgb(&mut content, &mut cur_rgb, rgb);
                 let _ = writeln!(
                     content,
                     "{} {} {} {} re f",
@@ -586,65 +1187,86 @@ fn render_pdf_page_stream(layout: &PageLayout, font_map: &BTreeMap<&'static str,
                     fmt_centipt(bh)
                 );
             }
+        }
 
-            if !g.is_space {
-                if !in_text {
-                    content.push_str("BT\n");
-                    in_text = true;
+        // 2. Non-space glyphs.
+        for g in &line.glyphs {
+            if g.is_space {
+                continue;
+            }
+            if !in_text {
+                content.push_str("BT\n");
+                in_text = true;
+            }
+            let x_c = wpu_to_centipt(g.x_wpu);
+            let y_c = page_y_centipt(layout.page_height_wpu, g.baseline_y_wpu);
+            let font_name = registry.font_name_for(&g.style);
+            let size_c = size_50pt_to_centipt(g.style.size_50pt);
+            let fg_rgb = glyph_fg_rgb(g);
+
+            if cur_font
+                .as_ref()
+                .is_none_or(|(fnm, sc)| fnm != font_name || *sc != size_c)
+            {
+                let res_name = &res_map[font_name];
+                let _ = writeln!(content, "/{res_name} {} Tf", fmt_centipt(size_c));
+                cur_font = Some((font_name.to_string(), size_c));
+            }
+            let lit = format_glyph_string(g.ch);
+            if g.shadow {
+                if cur_tr != 0 {
+                    content.push_str("0 Tr\n");
+                    cur_tr = 0;
                 }
-                if cur_font != Some((font_name, size_c)) {
-                    let res_name = &font_map[font_name];
-                    let _ = writeln!(content, "/{res_name} {} Tf", fmt_centipt(size_c));
-                    cur_font = Some((font_name, size_c));
-                }
-                let lit = format_glyph_string(g.ch);
-                if g.shadow {
-                    if cur_tr != 0 {
-                        content.push_str("0 Tr\n");
-                        cur_tr = 0;
-                    }
-                    set_rgb(&mut content, &mut cur_rgb, (128, 128, 128));
-                    let _ = writeln!(
-                        content,
-                        "1 0 0 1 {} {} Tm {lit} Tj",
-                        fmt_centipt(x_c + 60),
-                        fmt_centipt(y_c - 60)
-                    );
-                }
-                let want_tr = if g.outline { 1 } else { 0 };
-                if cur_tr != want_tr {
-                    if want_tr == 1 {
-                        content.push_str("0.30 w\n");
-                    }
-                    let _ = writeln!(content, "{want_tr} Tr");
-                    cur_tr = want_tr;
-                }
-                set_rgb(&mut content, &mut cur_rgb, fg_rgb);
+                emit_pdf_rgb(&mut content, &mut cur_rgb, (128, 128, 128));
                 let _ = writeln!(
                     content,
                     "1 0 0 1 {} {} Tm {lit} Tj",
-                    fmt_centipt(x_c),
-                    fmt_centipt(y_c)
+                    fmt_centipt(x_c + 60),
+                    fmt_centipt(y_c - 60)
                 );
             }
+            let want_tr = if g.outline { 1 } else { 0 };
+            if cur_tr != want_tr {
+                if want_tr == 1 {
+                    content.push_str("0.30 w\n");
+                }
+                let _ = writeln!(content, "{want_tr} Tr");
+                cur_tr = want_tr;
+            }
+            emit_pdf_rgb(&mut content, &mut cur_rgb, fg_rgb);
+            let _ = writeln!(
+                content,
+                "1 0 0 1 {} {} Tm {lit} Tj",
+                fmt_centipt(x_c),
+                fmt_centipt(y_c)
+            );
+        }
 
-            let rules = decoration_rules_centipt(layout.page_height_wpu, g);
-            if !rules.is_empty() {
-                if in_text {
-                    content.push_str("ET\n");
-                    in_text = false;
-                }
-                set_rgb(&mut content, &mut cur_rgb, fg_rgb);
-                for (rx, ry, rw, rh) in rules {
-                    let _ = writeln!(
-                        content,
-                        "{} {} {} {} re f",
-                        fmt_centipt(rx),
-                        fmt_centipt(ry),
-                        fmt_centipt(rw),
-                        fmt_centipt(rh)
-                    );
-                }
+        // 3. Merged underline / double-underline / strikeout runs.
+        let mut dec_runs = Vec::new();
+        for g in &line.glyphs {
+            let fg_rgb = glyph_fg_rgb(g);
+            for (rx, ry, rw, rh) in decoration_rules_centipt(layout.page_height_wpu, g) {
+                dec_runs.push((rx, ry, rw, rh, fg_rgb));
+            }
+        }
+        let dec_merged = merge_horizontal_rects(dec_runs);
+        if !dec_merged.is_empty() {
+            if in_text {
+                content.push_str("ET\n");
+                in_text = false;
+            }
+            for (rx, ry, rw, rh, rgb) in dec_merged {
+                emit_pdf_rgb(&mut content, &mut cur_rgb, rgb);
+                let _ = writeln!(
+                    content,
+                    "{} {} {} {} re f",
+                    fmt_centipt(rx),
+                    fmt_centipt(ry),
+                    fmt_centipt(rw),
+                    fmt_centipt(rh)
+                );
             }
         }
     }
@@ -654,23 +1276,90 @@ fn render_pdf_page_stream(layout: &PageLayout, font_map: &BTreeMap<&'static str,
     content
 }
 
-fn export_pdf_pages(pages: &[&PageLayout]) -> Vec<u8> {
-    // Deterministic sorted Base-14 fonts -> /F1, /F2, ... across all pages.
-    let mut font_map: BTreeMap<&'static str, String> = BTreeMap::new();
-    for page in pages {
-        for line in page.all_drawable_lines() {
-            for g in &line.glyphs {
-                font_map.entry(base14_font_name(&g.style)).or_default();
-            }
+fn build_pdf_page_labels(pages: &[&PageLayout]) -> String {
+    let mut nums = Vec::new();
+    let mut prev: Option<(PageNumberMethod, u32)> = None;
+    for (i, page) in pages.iter().enumerate() {
+        let method = page.page_number_method;
+        let disp = page.displayed_page_number.max(1);
+        let need_entry = match prev {
+            None => true,
+            Some((pm, pd)) => pm != method || disp != pd.saturating_add(1),
+        };
+        if need_entry {
+            let style_code = match method {
+                PageNumberMethod::Arabic => "D",
+                PageNumberMethod::LowerRoman => "r",
+                PageNumberMethod::UpperRoman => "R",
+                PageNumberMethod::LowerAlpha => "a",
+                PageNumberMethod::UpperAlpha => "A",
+            };
+            nums.push(format!("{i} << /S /{style_code} /St {disp} >>"));
+        }
+        prev = Some((method, disp));
+    }
+    format!("<< /Nums [{}] >>", nums.join(" "))
+}
+
+fn build_tounicode_cmap() -> Vec<u8> {
+    let mut entries = Vec::with_capacity(224);
+    for b in 0x20u8..=0xFFu8 {
+        if let Some(ch) = winansi_to_unicode(b) {
+            entries.push((b, ch as u32));
         }
     }
-    let font_list: Vec<&'static str> = font_map.keys().copied().collect();
-    for (idx, name) in font_list.iter().enumerate() {
-        font_map.insert(*name, format!("F{}", idx + 1));
+    let mut cmap = String::new();
+    cmap.push_str("/CIDInit /ProcSet findresource begin\n");
+    cmap.push_str("12 dict begin\n");
+    cmap.push_str("begincmap\n");
+    cmap.push_str("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n");
+    cmap.push_str("/CMapName /WEWinAnsiToUnicode def\n");
+    cmap.push_str("/CMapType 2 def\n");
+    cmap.push_str("1 begincodespacerange\n");
+    cmap.push_str("<20> <FF>\n");
+    cmap.push_str("endcodespacerange\n");
+    // PDF specification limits each beginbfchar block to at most 100 entries.
+    for chunk in entries.chunks(100) {
+        let _ = writeln!(cmap, "{} beginbfchar", chunk.len());
+        for &(byte, cp) in chunk {
+            let _ = writeln!(cmap, "<{byte:02X}> <{cp:04X}>");
+        }
+        cmap.push_str("endbfchar\n");
+    }
+    cmap.push_str("endcmap\n");
+    cmap.push_str("CMapName currentdict /CMap defineresource pop\n");
+    cmap.push_str("end\n");
+    cmap.push_str("end\n");
+    cmap.into_bytes()
+}
+
+fn export_pdf_pages(
+    pages: &[&PageLayout],
+    options: &ExportOptions,
+    provider: Option<&dyn FontEmbedProvider>,
+) -> Vec<u8> {
+    let registry = FontRegistry::collect(pages, options, provider);
+    let mut res_map: BTreeMap<String, String> = BTreeMap::new();
+    for (idx, name) in registry.fonts.keys().enumerate() {
+        res_map.insert(name.clone(), format!("F{}", idx + 1));
     }
 
     let n = pages.len();
-    let font_base_id = 3 + 2 * n;
+    let mut next_id = 3 + 2 * n;
+    let mut font_ids: BTreeMap<String, (usize, Option<(usize, usize, usize)>)> = BTreeMap::new();
+    for (name, rf) in &registry.fonts {
+        match rf {
+            ResolvedFont::Base14(_) => {
+                font_ids.insert(name.clone(), (next_id, None));
+                next_id += 1;
+            }
+            ResolvedFont::Embedded { .. } => {
+                font_ids.insert(name.clone(), (next_id, Some((next_id + 1, next_id + 2, next_id + 3))));
+                next_id += 4;
+            }
+        }
+    }
+    let info_id = next_id;
 
     // Assemble PDF 1.4 binary with exact byte-offset xref table.
     let mut pdf = Vec::<u8>::new();
@@ -688,21 +1377,25 @@ fn export_pdf_pages(pages: &[&PageLayout]) -> Vec<u8> {
     };
 
     // 1: Catalog
-    push_obj(
-        &mut pdf,
-        &mut offsets,
-        1,
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-    );
+    let catalog_dict = if options.emit_page_labels && !pages.is_empty() {
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R /PageLabels {} >>",
+            build_pdf_page_labels(pages)
+        )
+    } else {
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string()
+    };
+    push_obj(&mut pdf, &mut offsets, 1, catalog_dict.as_bytes());
+
     // 2: Pages (Kids: 3, 5, ..., 3 + 2*(N-1))
     let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + 2 * i)).collect();
     let pages_dict = format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" "));
     push_obj(&mut pdf, &mut offsets, 2, pages_dict.as_bytes());
 
     let mut font_res = String::new();
-    for (idx, name) in font_list.iter().enumerate() {
-        let obj_id = font_base_id + idx;
-        let res_name = &font_map[name];
+    for name in registry.fonts.keys() {
+        let obj_id = font_ids[name].0;
+        let res_name = &res_map[name];
         let _ = write!(font_res, " /{res_name} {obj_id} 0 R");
     }
 
@@ -719,7 +1412,7 @@ fn export_pdf_pages(pages: &[&PageLayout]) -> Vec<u8> {
         );
         push_obj(&mut pdf, &mut offsets, page_obj_id, page_dict.as_bytes());
 
-        let content = render_pdf_page_stream(layout, &font_map);
+        let content = render_pdf_page_stream(layout, &registry, &res_map);
         let content_bytes = content.as_bytes();
         let mut stream_obj =
             format!("<< /Length {} >>\nstream\n", content_bytes.len()).into_bytes();
@@ -728,14 +1421,97 @@ fn export_pdf_pages(pages: &[&PageLayout]) -> Vec<u8> {
         push_obj(&mut pdf, &mut offsets, content_obj_id, &stream_obj);
     }
 
-    // (3 + 2*N)..: Base-14 Type1 Font dictionaries
-    for (idx, name) in font_list.iter().enumerate() {
-        let obj_id = font_base_id + idx;
-        let font_dict = format!(
-            "<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >>"
-        );
-        push_obj(&mut pdf, &mut offsets, obj_id, font_dict.as_bytes());
+    // Font dictionaries (plus FontDescriptor, FontFile, and ToUnicode for embedded Type 1 faces).
+    for (name, rf) in &registry.fonts {
+        let (obj_id, extra) = font_ids[name];
+        match (rf, extra) {
+            (ResolvedFont::Base14(b14), None) => {
+                let font_dict = format!(
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /{b14} /Encoding /WinAnsiEncoding >>"
+                );
+                push_obj(&mut pdf, &mut offsets, obj_id, font_dict.as_bytes());
+            }
+            (
+                ResolvedFont::Embedded {
+                    ps_name,
+                    afm,
+                    segments,
+                },
+                Some((desc_id, fontfile_id, tounicode_id)),
+            ) => {
+                let widths: Vec<String> = (32u8..=255u8)
+                    .map(|b| {
+                        let w = winansi_to_unicode(b)
+                            .map(|ch| afm.char_width_em(ch))
+                            .unwrap_or(afm.default_width);
+                        w.to_string()
+                    })
+                    .collect();
+                let font_dict = format!(
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /{ps_name} /FirstChar 32 /LastChar 255 /Widths [{}] /Encoding /WinAnsiEncoding /FontDescriptor {desc_id} 0 R /ToUnicode {tounicode_id} 0 R >>",
+                    widths.join(" ")
+                );
+                push_obj(&mut pdf, &mut offsets, obj_id, font_dict.as_bytes());
+
+                let mut flags: u32 = 32; // Nonsymbolic (WinAnsiEncoding)
+                if afm.is_fixed_pitch {
+                    flags |= 1;
+                }
+                if afm.is_italic() {
+                    flags |= 64;
+                }
+                let stem_v = if afm.is_bold() { 120 } else { 80 };
+                let [llx, lly, urx, ury] = afm.font_bbox;
+                let desc_dict = format!(
+                    "<< /Type /FontDescriptor /FontName /{ps_name} /Flags {flags} /FontBBox [{llx} {lly} {urx} {ury}] /ItalicAngle {} /Ascent {} /Descent {} /CapHeight {} /StemV {stem_v} /FontFile {fontfile_id} 0 R >>",
+                    fmt_angle_centideg(afm.italic_angle),
+                    afm.ascender,
+                    afm.descender,
+                    afm.cap_height
+                );
+                push_obj(&mut pdf, &mut offsets, desc_id, desc_dict.as_bytes());
+
+                let l1 = segments.ascii_header.len();
+                let l2 = segments.binary_eexec.len();
+                let l3 = segments.ascii_trailer.len();
+                let total = l1 + l2 + l3;
+                let mut ff_obj = format!(
+                    "<< /Length {total} /Length1 {l1} /Length2 {l2} /Length3 {l3} >>\nstream\n"
+                )
+                .into_bytes();
+                ff_obj.extend_from_slice(&segments.ascii_header);
+                ff_obj.extend_from_slice(&segments.binary_eexec);
+                ff_obj.extend_from_slice(&segments.ascii_trailer);
+                ff_obj.extend_from_slice(b"\nendstream");
+                push_obj(&mut pdf, &mut offsets, fontfile_id, &ff_obj);
+
+                let cmap_bytes = build_tounicode_cmap();
+                let mut cmap_obj =
+                    format!("<< /Length {} >>\nstream\n", cmap_bytes.len()).into_bytes();
+                cmap_obj.extend_from_slice(&cmap_bytes);
+                cmap_obj.extend_from_slice(b"endstream");
+                push_obj(&mut pdf, &mut offsets, tounicode_id, &cmap_obj);
+            }
+            _ => unreachable!("font ID allocation matches resolved variant"),
+        }
     }
+
+    // Deterministic /Info dictionary (zero timestamps, zero random IDs).
+    let mut info = String::from("<< /Producer (wordexact) /Creator (wordexact)");
+    if let Some(title) = options.metadata.title.as_deref().filter(|s| !s.is_empty()) {
+        let _ = write!(info, " /Title {}", format_pdf_literal_str(title));
+    }
+    if let Some(author) = options.metadata.author.as_deref().filter(|s| !s.is_empty()) {
+        let _ = write!(info, " /Author {}", format_pdf_literal_str(author));
+    }
+    if let Some(subject) = options.metadata.subject.as_deref().filter(|s| !s.is_empty()) {
+        let _ = write!(info, " /Subject {}", format_pdf_literal_str(subject));
+    }
+    if let Some(keywords) = options.metadata.keywords.as_deref().filter(|s| !s.is_empty()) {
+        let _ = write!(info, " /Keywords {}", format_pdf_literal_str(keywords));
+    }
+    info.push_str(" >>");
+    push_obj(&mut pdf, &mut offsets, info_id, info.as_bytes());
 
     let xref_offset = pdf.len();
     let total_objs = offsets.len() + 1;
@@ -745,7 +1521,7 @@ fn export_pdf_pages(pages: &[&PageLayout]) -> Vec<u8> {
         pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     let trailer = format!(
-        "trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+        "trailer\n<< /Size {total_objs} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
     );
     pdf.extend_from_slice(trailer.as_bytes());
     pdf
@@ -754,9 +1530,41 @@ fn export_pdf_pages(pages: &[&PageLayout]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codes::{Attribute, Token};
+    use crate::codes::{Attribute, PageNumberMethod, Token};
     use crate::document::Document;
-    use crate::layout::{layout_document, FallbackMetrics, LayoutOptions};
+    use crate::layout::{layout_document, layout_document_pages, FallbackMetrics, LayoutOptions};
+    use crate::units::Wpu;
+
+    fn assert_valid_pdf_xref(pdf: &[u8]) {
+        let startxref_pos = pdf
+            .windows(b"startxref\n".len())
+            .rposition(|w| w == b"startxref\n")
+            .expect("startxref");
+        let after_startxref = std::str::from_utf8(&pdf[startxref_pos + 10..]).unwrap();
+        let xref_off: usize = after_startxref
+            .lines()
+            .next()
+            .unwrap()
+            .parse()
+            .expect("valid startxref offset");
+        assert!(pdf[xref_off..].starts_with(b"xref\n"));
+
+        let xref_section = std::str::from_utf8(&pdf[xref_off..startxref_pos]).unwrap();
+        let xref_lines: Vec<&str> = xref_section.lines().collect();
+        assert_eq!(xref_lines[0], "xref");
+        let count: usize = xref_lines[1].split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert_eq!(xref_lines[2], "0000000000 65535 f ");
+        for obj_id in 1..count {
+            let entry = xref_lines[2 + obj_id];
+            assert_eq!(entry.len(), 19, "xref entry must be 19 bytes (before LF)");
+            let off: usize = entry[..10].parse().unwrap();
+            let prefix = format!("{obj_id} 0 obj\n");
+            assert!(
+                pdf[off..].starts_with(prefix.as_bytes()),
+                "xref obj {obj_id} offset {off} mismatch"
+            );
+        }
+    }
 
     #[test]
     fn centipt_and_winansi_formatting_are_exact() {
@@ -773,6 +1581,113 @@ mod tests {
         assert_eq!(format_glyph_string('('), "(\\()");
         assert_eq!(format_glyph_string('\\'), "(\\\\)");
         assert_eq!(format_glyph_string('é'), "(\\351)");
+
+        // All 27 defined CP1252 slots in 0x80..=0x9F round-trip exactly.
+        let cp1252_defined: &[(u8, char)] = &[
+            (0x80, '€'),
+            (0x82, '‚'),
+            (0x83, 'ƒ'),
+            (0x84, '„'),
+            (0x85, '…'),
+            (0x86, '†'),
+            (0x87, '‡'),
+            (0x88, 'ˆ'),
+            (0x89, '‰'),
+            (0x8A, 'Š'),
+            (0x8B, '‹'),
+            (0x8C, 'Œ'),
+            (0x8E, 'Ž'),
+            (0x91, '‘'),
+            (0x92, '’'),
+            (0x93, '“'),
+            (0x94, '”'),
+            (0x95, '•'),
+            (0x96, '–'),
+            (0x97, '—'),
+            (0x98, '˜'),
+            (0x99, '™'),
+            (0x9A, 'š'),
+            (0x9B, '›'),
+            (0x9C, 'œ'),
+            (0x9E, 'ž'),
+            (0x9F, 'Ÿ'),
+        ];
+        assert_eq!(cp1252_defined.len(), 27);
+        for &(byte, ch) in cp1252_defined {
+            assert_eq!(winansi_to_unicode(byte), Some(ch));
+            assert_eq!(char_to_winansi(ch), byte);
+        }
+        for undef in [0x81u8, 0x8D, 0x8F, 0x90, 0x9D] {
+            assert_eq!(winansi_to_unicode(undef), None);
+        }
+    }
+
+    #[test]
+    fn pfb_parser_and_pfa_conversion_handle_padding_and_errors() {
+        let mut pfb = Vec::new();
+        let hdr = b"%!PS-AdobeFont-1.0\r\n/FontName /Demo-Roman def\rcurrentfile eexec\r";
+        pfb.extend_from_slice(&[0x80, 0x01]);
+        pfb.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        pfb.extend_from_slice(hdr);
+
+        let bin = vec![0xABu8; 40];
+        pfb.extend_from_slice(&[0x80, 0x02]);
+        pfb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        pfb.extend_from_slice(&bin);
+
+        let trl = b"00000000\r\ncleartomark\r";
+        pfb.extend_from_slice(&[0x80, 0x01]);
+        pfb.extend_from_slice(&(trl.len() as u32).to_le_bytes());
+        pfb.extend_from_slice(trl);
+
+        pfb.extend_from_slice(&[0x80, 0x03]);
+        // Simulate trailing 4-byte padding seen in 6 Corel .pfb files.
+        pfb.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+
+        let segs = parse_pfb_segments(&pfb).expect("valid PFB with EOF padding");
+        assert!(segs.ascii_header.ends_with(b"currentfile eexec\n"));
+        assert!(!segs.ascii_header.contains(&b'\r'));
+        assert_eq!(segs.binary_eexec.len(), 40);
+        assert!(segs.ascii_trailer.ends_with(b"cleartomark\n"));
+        assert_eq!(
+            extract_pfb_font_name(&segs.ascii_header).as_deref(),
+            Some("Demo-Roman")
+        );
+
+        let pfa = pfb_to_pfa(&segs);
+        let hex_lines: Vec<&str> = pfa
+            .lines()
+            .filter(|l| !l.is_empty() && l.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')))
+            .collect();
+        assert_eq!(hex_lines[0].len(), 64);
+        assert_eq!(hex_lines[1].len(), 16);
+
+        assert!(parse_pfb_segments(b"bad").is_err());
+        assert!(parse_pfb_segments(b"NO_MAGIC_HERE").is_err());
+        assert!(parse_pfb_segments(&[0x80, 0x01, 0xFF, 0x00, 0x00, 0x00, b'A']).is_err());
+    }
+
+    #[test]
+    fn page_subset_parse_and_selection_work() {
+        assert_eq!(PageSubset::parse("").unwrap(), PageSubset::All);
+        assert_eq!(PageSubset::parse("all").unwrap(), PageSubset::All);
+        assert_eq!(PageSubset::parse("odd").unwrap(), PageSubset::OddOnly);
+        assert_eq!(PageSubset::parse("even").unwrap(), PageSubset::EvenOnly);
+        assert_eq!(PageSubset::parse("2-4").unwrap(), PageSubset::Range(2, 4));
+        assert_eq!(
+            PageSubset::parse("1,3-4,3").unwrap(),
+            PageSubset::Pages(vec![1, 3, 4])
+        );
+
+        assert_eq!(PageSubset::All.select_indices(4, false).unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(PageSubset::All.select_indices(4, true).unwrap(), vec![3, 2, 1, 0]);
+        assert_eq!(PageSubset::OddOnly.select_indices(5, false).unwrap(), vec![0, 2, 4]);
+        assert_eq!(PageSubset::EvenOnly.select_indices(5, false).unwrap(), vec![1, 3]);
+        assert_eq!(PageSubset::Range(2, 3).select_indices(4, true).unwrap(), vec![2, 1]);
+        assert_eq!(PageSubset::Range(9, 10).select_indices(3, false), Err(ExportError::EmptyPageSelection));
+        assert!(PageSubset::parse("0").is_err());
+        assert!(PageSubset::parse("4-2").is_err());
+        assert!(PageSubset::parse("abc").is_err());
     }
 
     #[test]
@@ -824,14 +1739,19 @@ mod tests {
         let ps_text = String::from_utf8(ps1).expect("PS is ASCII");
         assert!(ps_text.starts_with("%!PS-Adobe-3.0\n"));
         assert!(ps_text.contains("%%BeginProlog\n"));
+        assert!(ps_text.contains("dup 39 /quotesingle put\n"));
         assert!(ps_text.contains("dup 45 /hyphen put\n"));
+        assert!(ps_text.contains("dup 96 /grave put\n"));
+        assert!(ps_text.contains("dup 156 /oe put\n"));
         assert!(ps_text.contains("%%Page: 1 1\n"));
+        assert!(ps_text.contains("%%PageOrientation: Portrait\n"));
         assert!(ps_text.contains("WE_Times-Roman"));
         assert!(ps_text.contains("WE_Times-BoldItalic"));
         assert!(ps_text.contains("(\\()"));
         assert!(ps_text.contains("(\\\\)"));
         assert!(ps_text.contains("(\\227)")); // emdash
         assert!(ps_text.contains("(\\251)")); // copyright
+        assert!(ps_text.contains(" TF\n"));
         assert!(ps_text.ends_with("showpage\n%%Trailer\n%%EOF\n"));
 
         let pdf1 = export_pdf(&layout);
@@ -839,35 +1759,74 @@ mod tests {
         assert_eq!(pdf1, pdf2);
         assert!(pdf1.starts_with(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n"));
         assert!(pdf1.ends_with(b"%%EOF\n"));
+        assert_valid_pdf_xref(&pdf1);
+    }
 
-        // Verify every xref byte offset points directly to its matching "<id> 0 obj\n".
-        let startxref_pos = pdf1
-            .windows(b"startxref\n".len())
-            .rposition(|w| w == b"startxref\n")
-            .expect("startxref");
-        let after_startxref = std::str::from_utf8(&pdf1[startxref_pos + 10..]).unwrap();
-        let xref_off: usize = after_startxref
-            .lines()
-            .next()
-            .unwrap()
-            .parse()
-            .expect("valid startxref offset");
-        assert!(pdf1[xref_off..].starts_with(b"xref\n"));
+    #[test]
+    fn mixed_orientation_color_stretched_underline_metadata_and_page_labels() {
+        let mut doc = Document::new();
+        doc.insert_page_number_method(PageNumberMethod::LowerRoman);
+        doc.insert_token(Token::RawVariable(crate::codes::RawVariableFunction::justification(1)));
+        doc.insert_text_color(0x00, 0x33, 0x99);
+        doc.toggle_attribute(Attribute::Underline);
+        doc.insert_str("Stretched full justified underlined span crossing multiple words to force soft wrap across line boundary.");
+        doc.toggle_attribute(Attribute::Underline);
+        doc.insert_text_color(0x00, 0x00, 0x00);
+        doc.insert_token(Token::HardPage);
 
-        let xref_section = std::str::from_utf8(&pdf1[xref_off..startxref_pos]).unwrap();
-        let xref_lines: Vec<&str> = xref_section.lines().collect();
-        assert_eq!(xref_lines[0], "xref");
-        let count: usize = xref_lines[1].split_whitespace().nth(1).unwrap().parse().unwrap();
-        assert_eq!(xref_lines[2], "0000000000 65535 f ");
-        for obj_id in 1..count {
-            let entry = xref_lines[2 + obj_id];
-            assert_eq!(entry.len(), 19, "xref entry must be 19 bytes (before LF)");
-            let off: usize = entry[..10].parse().unwrap();
-            let prefix = format!("{obj_id} 0 obj\n");
-            assert!(
-                pdf1[off..].starts_with(prefix.as_bytes()),
-                "xref obj {obj_id} offset {off} mismatch"
-            );
-        }
+        // Page 2: US Letter Landscape (11.0" x 8.5"), Arabic starting at 1.
+        doc.insert_paper_size(Wpu(13_200), Wpu(10_200));
+        doc.insert_page_number_method(PageNumberMethod::Arabic);
+        doc.insert_new_page_number(1);
+        doc.insert_str("Landscape page two");
+        doc.insert_token(Token::HardPage);
+
+        // Page 3: Back to US Letter Portrait (8.5" x 11.0").
+        doc.insert_paper_size(Wpu(10_200), Wpu(13_200));
+        doc.insert_str("Portrait page three");
+
+        let dl = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl.page_count(), 3);
+        assert_eq!((dl.pages[0].page_width_wpu, dl.pages[0].page_height_wpu), (10_200, 13_200));
+        assert_eq!((dl.pages[1].page_width_wpu, dl.pages[1].page_height_wpu), (13_200, 10_200));
+        assert_eq!((dl.pages[2].page_width_wpu, dl.pages[2].page_height_wpu), (10_200, 13_200));
+
+        // Verify stretched space advance_wpu on line 0 exceeds unstretched space.
+        let p0l0 = &dl.pages[0].lines[0];
+        let stretched_space = p0l0.glyphs.iter().find(|g| g.is_space).expect("space on wrapped line");
+        assert!(stretched_space.advance_wpu > 50, "expected stretched space, got {}", stretched_space.advance_wpu);
+        assert_eq!(p0l0.glyphs[0].color_rgb, [0x00, 0x33, 0x99]);
+
+        let opts = ExportOptions {
+            font_embed_mode: FontEmbedMode::Base14,
+            page_subset: PageSubset::All,
+            reverse_order: false,
+            emit_page_labels: true,
+            metadata: ExportMetadata {
+                title: Some("Phase 5 (M3) Test".to_string()),
+                author: Some("wordexact".to_string()),
+                subject: Some("Export".to_string()),
+                keywords: Some("PS PDF".to_string()),
+            },
+        };
+        let ps = String::from_utf8(export_postscript_with_options(&dl, &opts, None).unwrap()).unwrap();
+        assert!(ps.contains("%%Title: Phase 5 (M3) Test\n"));
+        assert!(ps.contains("%%PageBoundingBox: 0 0 612 792\n"));
+        assert!(ps.contains("%%PageOrientation: Portrait\n"));
+        assert!(ps.contains("%%PageBoundingBox: 0 0 792 612\n"));
+        assert!(ps.contains("%%PageOrientation: Landscape\n"));
+        assert!(ps.contains("<< /PageSize [792.00 612.00] >> setpagedevice\n"));
+        assert!(ps.contains("<< /PageSize [612.00 792.00] >> setpagedevice\n"));
+        assert!(ps.contains("0 0.20 0.60 setrgbcolor\n"));
+
+        let pdf = export_pdf_with_options(&dl, &opts, None).unwrap();
+        assert_valid_pdf_xref(&pdf);
+        let pdf_text = String::from_utf8_lossy(&pdf);
+        assert!(pdf_text.contains("/PageLabels << /Nums [0 << /S /r /St 1 >> 1 << /S /D /St 1 >>] >>"));
+        assert!(pdf_text.contains("/MediaBox [0 0 612.00 792.00]"));
+        assert!(pdf_text.contains("/MediaBox [0 0 792.00 612.00]"));
+        assert!(pdf_text.contains("/Producer (wordexact) /Creator (wordexact) /Title (Phase 5 \\(M3\\) Test) /Author (wordexact) /Subject (Export) /Keywords (PS PDF)"));
+        assert!(!pdf_text.contains("/CreationDate"));
+        assert!(pdf_text.contains("0 0.20 0.60 rg 0 0.20 0.60 RG\n"));
     }
 }

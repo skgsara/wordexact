@@ -27,8 +27,10 @@ pub use codes::{
 };
 pub use document::{Document, PageGeometry};
 pub use export::{
-    base14_font_name, char_to_winansi, export_pdf, export_pdf_document, export_postscript,
-    export_postscript_document, fmt_centipt,
+    base14_font_name, char_to_winansi, export_pdf, export_pdf_document, export_pdf_with_options,
+    export_postscript, export_postscript_document, export_postscript_with_options, fmt_centipt,
+    parse_pfb_segments, pfb_to_pfa, winansi_to_unicode, EmbeddedType1Font, ExportError,
+    ExportMetadata, ExportOptions, FontEmbedMode, FontEmbedProvider, PageSubset, PfbSegments,
 };
 pub use hash::sha256_hex;
 pub use layout::{
