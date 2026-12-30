@@ -29,3 +29,7 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 
 ## Completed (Phase 5 — Milestone 3)
 - [09-postscript-pdf-export.md](09-postscript-pdf-export.md) — Native WP 8.1 print pipeline triage (`xwppmgr` SIGSEGV), `0xD4 0x1A` face-only + required `0xD4 0x1B` font-size quirk, DSC 3.0 PS & PDF 1.4 export engine (Type 1 `.pfb`/`.afm` embedding, EOF padding truncation, 27-slot CP1252 WinAnsi + `ISOLatin1Encoding` `39`/`45`/`96` parity, arbitrary RGB, stretched-space underlines, merged `/TF` fills, per-page orientation/`setpagedevice`, `/PageLabels`, deterministic `/Info`, chunked `/ToUnicode`), `0`-px Ghostscript 100/300 DPI parity across Corel/Charter/CI fonts, live WP 8.1 cross-open & `f1_1px`, and 49/49 filtered corpus embedded-font export stress test (`1310` pages).
+
+## Completed (Phase 5 — Milestone 4)
+- [10-macros-and-preferences.md](10-macros-and-preferences.md) — `.wcm` container & in-place `xwp -macro` auto-compilation (`0x0A`/`0x13`/`0x15` stripping), live-verified PerfectScript quirks (plural `Italics!`, `AttributeRelativeSizeToggle`/`AttributePositionToggle`, `Tab ()` → `[Hd Left Ind]` on centered lines, shipped `transpos.wcm`/`capital.wcm`), 10-category Preferences hub & deterministic `LF`-only INI codec, `0x12` Extended Document Summary schema (`520 B` fixed `0x0011` slot + `SummaryDate`), 9/9 live WP 8.1 cross-play & cross-open checks, and verified Linux ↔ Windows CI parity (`58/58 [MATCH]`, run [`52656902708`](https://github.com/skgsara/wordexact/actions/runs/52656902708)).
+

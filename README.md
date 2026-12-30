@@ -8,10 +8,10 @@ Uses a **Hybrid UI architecture**: `fltk-rs` provides the classic Motif-style wi
 
 | Crate | Role | Rendering / GUI Deps |
 | --- | --- | --- |
-| [`crates/wp-core`](crates/wp-core) | Headless document model, Reveal Codes token stream, WPU (1200 units/inch) geometry, `.wpd` binary I/O, deterministic PostScript/PDF 1.4 export, and SHA-256 | **None** (`serde`, `thiserror` only) |
+| [`crates/wp-core`](crates/wp-core) | Headless document model, Reveal Codes token stream, WPU (1200 units/inch) geometry, `.wpd` binary I/O (`0x12` Document Summary), 10-category preferences INI codec, PerfectScript macro engine/recorder, deterministic PostScript/PDF 1.4 export, and SHA-256 | **None** (`serde`, `thiserror` only) |
 | [`crates/wp-render`](crates/wp-render) | FreeType Type 1 (`.pfb`/`.afm`) font loader and pure-Rust RGBA8 software renderer + PNG export | FreeType, `png` (no OS GUI) |
 | [`crates/wp-gui`](crates/wp-gui) | `fltk-rs` Motif-style desktop shell (`Scheme::Base`) blitting `wp-render`'s framebuffer | `fltk` |
-| [`crates/wp-cli`](crates/wp-cli) | Headless CLI (`info`, `inspect`, `layout`, `roundtrip`, `render`, `export-ps`, `export-pdf`, `diff-wpd`) and stateful JSON line-protocol harness (`json`) for differential testing | `clap`, `serde_json` |
+| [`crates/wp-cli`](crates/wp-cli) | Headless CLI (`info`, `inspect`, `layout`, `roundtrip`, `render`, `export-ps`, `export-pdf`, `diff-wpd`, `play-macro`, `inspect-macro`, `encode-macro`) and stateful JSON line-protocol harness (`json`) for differential testing | `clap`, `serde_json` |
 
 ## Quick Start
 
@@ -34,6 +34,10 @@ cargo run -p wp-cli -- export-ps --wpd tests/fixtures/phase5_m3_export_layout.wp
 cargo run -p wp-cli -- export-pdf --wpd tests/fixtures/phase5_m3_export_layout.wpd --out /tmp/out.pdf --embed-fonts --pages 2-3 --reverse --title "Export Gate" --author "wordexact"
 cargo run -p wp-cli -- diff-wpd --a tests/fixtures/minimal_hello.wpd --b /tmp/out.wpd
 
+# Inspect or replay a clean-room PerfectScript .wcm macro
+cargo run -p wp-cli -- inspect-macro --macro tests/macros/01_formatting_and_layout.wcm
+cargo run -p wp-cli -- play-macro --macro tests/macros/01_formatting_and_layout.wcm --out /tmp/macro_out.wpd
+
 # Render a document + Reveal Codes pane headlessly to PNG
 cargo run -p wp-cli -- render --wpd tests/fixtures/phase2_gate.wpd --out /tmp/preview.png --reveal-codes
 
@@ -41,8 +45,8 @@ cargo run -p wp-cli -- render --wpd tests/fixtures/phase2_gate.wpd --out /tmp/pr
 cargo run -p wp-gui -- tests/fixtures/phase2_gate.wpd
 
 # Deterministic headless canvas dump / smoke test (flags: --font-dir, --dpi, --canvas-size WxH,
-# --reveal-codes / --no-reveal-codes, --fit-page, --no-margin-guides, --hide-cursor,
-# --dump-canvas <png>, --smoke-exit-ms <ms>, --smoke-dump-canvas <png>)
+# --prefs <ini>, --macro <wcm>, --reveal-codes / --no-reveal-codes, --fit-page, --no-margin-guides,
+# --hide-cursor, --dump-canvas <png>, --smoke-exit-ms <ms>, --smoke-dump-canvas <png>)
 cargo run -p wp-gui -- --canvas-size 850x568 --hide-cursor --dump-canvas /tmp/gui_canvas.png tests/fixtures/phase2_gate.wpd
 ```
 
@@ -89,6 +93,10 @@ python3 scripts/diff_phase5_m2.py --wp-cli-only
 # 8. Run Phase 5 Milestone 3 (PostScript/PDF export engine & Type 1 embedding) verification
 python3 scripts/diff_phase5_m3.py --cross-open-check
 python3 scripts/diff_phase5_m3.py --wp-cli-only
+
+# 9. Run Phase 5 Milestone 4 (macros, preferences, find/replace, case, summary 0x12) verification
+python3 scripts/diff_phase5_m4.py --live-cross-play
+python3 scripts/diff_phase5_m4.py --wp-cli-only
 ```
 
 See [reference/NOTES.md](reference/NOTES.md) for required runtime `.deb`s, the `overlayfs` + `libc5` `getcwd()` `--tmpfs` workaround, and Ghidra 12.1.4 headless analysis commands.
@@ -106,11 +114,11 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
   - **Milestone 1 (multi-page pagination, headers/footers, page numbering):** Complete (`docs/re/07-multipage-headers-pagenum.md`, CI run [`52618653850`](https://github.com/skgsara/wordexact/actions/runs/52618653850) — 40/40 `[MATCH]`).
   - **Milestone 2 (tables, columns, and styles):** Complete (`docs/re/08-tables-columns-styles.md`, CI run [`52629595633`](https://github.com/skgsara/wordexact/actions/runs/52629595633) — 46/46 `[MATCH]`).
   - **Milestone 3 (PostScript / PDF export engine):** Complete (`docs/re/09-postscript-pdf-export.md`; Type 1 `.pfb`/`.afm` embedding, 27-slot CP1252 WinAnsi parity, arbitrary RGB, mixed Portrait/Landscape/Portrait orientations, `/PageLabels`, deterministic `/Info`, `0`-px Ghostscript 100/300 DPI parity, live WP 8.1 cross-open & 49/49 corpus stress, CI run [`52642469316`](https://github.com/skgsara/wordexact/actions/runs/52642469316) — 52/52 `[MATCH]`).
-  - **Next:** Milestone 4 (Macro engine & remaining preference dialogs).
+  - **Milestone 4 (macro engine & remaining preference dialogs):** Complete (`docs/re/10-macros-and-preferences.md`; clean-room PerfectScript interpreter & `.wcm` codec/recorder with live-verified `Italics!` / `AttributeRelativeSizeToggle` / `AttributePositionToggle`, 10-category Motif Preferences hub & deterministic `LF`-only INI codec, Find/Replace, Convert Case, Go To, interactive Font chooser, `0x12` Extended Document Summary, 9/9 live WP 8.1 cross-play & cross-open checks, CI run [`52656902708`](https://github.com/skgsara/wordexact/actions/runs/52656902708) — 58/58 `[MATCH]`).
 
 ## Hard Clean-Room Rules
 
-- **Never commit** Corel Linux ISOs, `.deb` packages, `xwp` binaries, Corel Type 1 fonts (`.pfb`/`.afm`), Ghidra project databases (`*.rep`, `*.gpr`), or non-fixture `.wpd` files.
-- Only small synthetic clean-room `.wpd` fixtures are allowed in [tests/fixtures/](tests/fixtures/README.md).
+- **Never commit** Corel Linux ISOs, `.deb` packages, `xwp` binaries, Corel Type 1 fonts (`.pfb`/`.afm`), Ghidra project databases (`*.rep`, `*.gpr`), `.wprc/` state, proprietary Corel `.wcm` files, or non-fixture `.wpd` files.
+- Only small synthetic clean-room `.wpd` fixtures are allowed in [tests/fixtures/](tests/fixtures/README.md), and clean-room uncompiled `.wcm` fixtures in [tests/macros/](tests/macros/README.md).
 - Keep `crates/wp-core` strictly free of GUI and OS-specific rendering dependencies.
 - Run `cargo test --workspace` after every code change. See [AGENTS.md](AGENTS.md) for full agent instructions.
