@@ -546,9 +546,41 @@ pub struct PageLayout {
     pub table_fills: Vec<LayoutRect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_rules: Vec<LayoutRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graphics_boxes: Vec<LayoutGraphicsBox>,
     #[serde(default)]
     pub ended_by_hard_page: bool,
     pub cursor: Option<LayoutCursor>,
+}
+
+/// Content rendered inside a laid-out Graphics Box (`0xDB 0x80`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayoutBoxContent {
+    Raster(crate::graphics::DecodedRaster),
+    Vector(crate::graphics::VectorGraphic),
+    TextBox { lines: Vec<LayoutLine> },
+    Equation(crate::equation::LaidOutEquation),
+}
+
+/// Positioned Graphics Box ready for `wp-render` and `wp-core::export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutGraphicsBox {
+    pub token_index: usize,
+    pub kind: crate::codes::GraphicsBoxKind,
+    pub wrap: crate::codes::BoxWrapType,
+    pub anchor: crate::codes::BoxAnchor,
+    pub x_wpu: i32,
+    pub y_wpu: i32,
+    pub width_wpu: i32,
+    pub height_wpu: i32,
+    pub content_x_wpu: i32,
+    pub content_y_wpu: i32,
+    pub content_w_wpu: i32,
+    pub content_h_wpu: i32,
+    pub fill_rect: Option<LayoutRect>,
+    pub border_rules: Vec<LayoutRule>,
+    pub caption_lines: Vec<LayoutLine>,
+    pub content: LayoutBoxContent,
 }
 
 fn default_displayed_page_number() -> u32 {
@@ -3088,13 +3120,16 @@ struct ParsedCell {
     col_span: usize,
     row_span: usize,
     covered_from_above: bool,
+    style: Option<crate::codes::TableCellStyle>,
 }
 
 struct ParsedRow {
+    meta: Option<crate::codes::TableRowMeta>,
     cells: Vec<ParsedCell>,
 }
 
 struct ParsedTable {
+    pro_meta: Option<crate::codes::TableProMeta>,
     col_widths: Vec<i32>,
     col_pads_lr: Vec<(i32, i32)>,
     pad_top: i32,
@@ -3105,6 +3140,15 @@ struct ParsedTable {
 
 fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w: i32) -> ParsedTable {
     let mut i = start_idx;
+    // Check immediately preceding token for Table Pro metadata (`0xDB 0x82`).
+    let pro_meta = if start_idx > 0 {
+        match tokens.get(start_idx - 1) {
+            Some(Token::RawVariable(rv)) => rv.table_pro_meta(),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut pad_l_def = 100i32;
     let mut pad_r_def = 100i32;
     let mut pad_top = 100i32;
@@ -3150,6 +3194,7 @@ fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w
 
     let mut rows: Vec<ParsedRow> = Vec::new();
     let mut cur_cells: Vec<ParsedCell> = Vec::new();
+    let mut cur_row_meta: Option<crate::codes::TableRowMeta> = None;
     let mut cur_open_cell: Option<ParsedCell> = None;
     let mut depth = 1usize;
     let mut end_tok = tokens.len();
@@ -3173,6 +3218,7 @@ fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w
                 }
                 if !cur_cells.is_empty() {
                     rows.push(ParsedRow {
+                        meta: cur_row_meta.take(),
                         cells: std::mem::take(&mut cur_cells),
                     });
                 }
@@ -3186,19 +3232,40 @@ fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w
                 }
                 if !cur_cells.is_empty() {
                     rows.push(ParsedRow {
+                        meta: cur_row_meta.take(),
                         cells: std::mem::take(&mut cur_cells),
                     });
                 }
                 let meta = rv.table_cell_meta();
+                let mut bs = i + 1;
+                let mut rm = None;
+                let mut cs = None;
+                while bs < tokens.len() {
+                    if let Token::RawVariable(mv) = &tokens[bs] {
+                        if let Some(m) = mv.table_row_meta() {
+                            rm = Some(m);
+                            bs += 1;
+                            continue;
+                        }
+                        if let Some(s) = mv.table_cell_style() {
+                            cs = Some(s);
+                            bs += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                cur_row_meta = rm;
                 cur_open_cell = Some(ParsedCell {
-                    start_tok: i + 1,
-                    end_tok: i + 1,
+                    start_tok: bs,
+                    end_tok: bs,
                     col_idx: 0,
                     col_span: meta.span.col_span.max(1) as usize,
                     row_span: meta.span.row_span.max(1) as usize,
                     covered_from_above: meta.span.covered_from_above,
+                    style: cs,
                 });
-                i += 1;
+                i = bs;
                 continue;
             }
             if depth == 1 && rv.is_table_cell() {
@@ -3211,15 +3278,24 @@ fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w
                     0
                 };
                 let meta = rv.table_cell_meta();
+                let mut bs = i + 1;
+                let mut cs = None;
+                if let Some(Token::RawVariable(mv)) = tokens.get(bs) {
+                    if let Some(s) = mv.table_cell_style() {
+                        cs = Some(s);
+                        bs += 1;
+                    }
+                }
                 cur_open_cell = Some(ParsedCell {
-                    start_tok: i + 1,
-                    end_tok: i + 1,
+                    start_tok: bs,
+                    end_tok: bs,
                     col_idx: next_col,
                     col_span: meta.span.col_span.max(1) as usize,
                     row_span: meta.span.row_span.max(1) as usize,
                     covered_from_above: meta.span.covered_from_above,
+                    style: cs,
                 });
-                i += 1;
+                i = bs;
                 continue;
             }
         }
@@ -3231,7 +3307,10 @@ fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w
         cur_cells.push(c);
     }
     if !cur_cells.is_empty() {
-        rows.push(ParsedRow { cells: cur_cells });
+        rows.push(ParsedRow {
+            meta: cur_row_meta.take(),
+            cells: cur_cells,
+        });
     }
 
     let max_cols = rows
@@ -3255,6 +3334,7 @@ fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w
     }
 
     ParsedTable {
+        pro_meta,
         col_widths,
         col_pads_lr,
         pad_top,
@@ -3262,6 +3342,109 @@ fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w
         rows,
         end_tok,
     }
+}
+
+fn blend_tint_rgb(rgb: [u8; 3], pct: u8) -> [u8; 3] {
+    let p = pct.min(100) as u32;
+    let inv = 100 - p;
+    [
+        ((rgb[0] as u32 * p + 255 * inv + 50) / 100) as u8,
+        ((rgb[1] as u32 * p + 255 * inv + 50) / 100) as u8,
+        ((rgb[2] as u32 * p + 255 * inv + 50) / 100) as u8,
+    ]
+}
+
+fn emit_styled_border_segment(
+    rs: &mut BTreeSet<LayoutRule>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    edge: crate::codes::BorderEdgeStyle,
+) {
+    use crate::codes::BorderLineStyle;
+    let t = (edge.thickness_wpu as i32).max(12);
+    let rgb = edge.rgb;
+    let horiz = y0 == y1;
+    let add_seg = |set: &mut BTreeSet<LayoutRule>, ax0: i32, ay0: i32, ax1: i32, ay1: i32, th: i32| {
+        set.insert(LayoutRule {
+            x0_wpu: ax0,
+            y0_wpu: ay0,
+            x1_wpu: ax1,
+            y1_wpu: ay1,
+            thickness_wpu: th,
+            rgb,
+        });
+    };
+    match edge.style {
+        BorderLineStyle::None => {}
+        BorderLineStyle::Single => add_seg(rs, x0, y0, x1, y1, t),
+        BorderLineStyle::Thick => add_seg(rs, x0, y0, x1, y1, (t * 2).max(24)),
+        BorderLineStyle::Double => {
+            let off = (t * 2).max(24);
+            if horiz {
+                add_seg(rs, x0, y0 - off / 2, x1, y1 - off / 2, t);
+                add_seg(rs, x0, y0 + off / 2, x1, y1 + off / 2, t);
+            } else {
+                add_seg(rs, x0 - off / 2, y0, x1 - off / 2, y1, t);
+                add_seg(rs, x0 + off / 2, y0, x1 + off / 2, y1, t);
+            }
+        }
+        BorderLineStyle::ThinThick => {
+            let off = (t * 2).max(24);
+            if horiz {
+                add_seg(rs, x0, y0 - off / 2, x1, y1 - off / 2, t);
+                add_seg(rs, x0, y0 + off / 2, x1, y1 + off / 2, t * 2);
+            } else {
+                add_seg(rs, x0 - off / 2, y0, x1 - off / 2, y1, t);
+                add_seg(rs, x0 + off / 2, y0, x1 + off / 2, y1, t * 2);
+            }
+        }
+        BorderLineStyle::ThickThin => {
+            let off = (t * 2).max(24);
+            if horiz {
+                add_seg(rs, x0, y0 - off / 2, x1, y1 - off / 2, t * 2);
+                add_seg(rs, x0, y0 + off / 2, x1, y1 + off / 2, t);
+            } else {
+                add_seg(rs, x0 - off / 2, y0, x1 - off / 2, y1, t * 2);
+                add_seg(rs, x0 + off / 2, y0, x1 + off / 2, y1, t);
+            }
+        }
+        BorderLineStyle::Dashed | BorderLineStyle::Dotted => {
+            let dash = if edge.style == BorderLineStyle::Dashed { 96 } else { 24 };
+            let gap = if edge.style == BorderLineStyle::Dashed { 60 } else { 48 };
+            let step = dash + gap;
+            if horiz {
+                let mut cx = x0.min(x1);
+                let ex = x0.max(x1);
+                while cx < ex {
+                    add_seg(rs, cx, y0, (cx + dash).min(ex), y0, t);
+                    cx += step;
+                }
+            } else {
+                let mut cy = y0.min(y1);
+                let ey = y0.max(y1);
+                while cy < ey {
+                    add_seg(rs, x0, cy, x0, (cy + dash).min(ey), t);
+                    cy += step;
+                }
+            }
+        }
+    }
+}
+
+fn emit_styled_box_rules(
+    rs: &mut BTreeSet<LayoutRule>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    edge: crate::codes::BorderEdgeStyle,
+) {
+    emit_styled_border_segment(rs, x0, y0, x1, y0, edge);
+    emit_styled_border_segment(rs, x0, y1, x1, y1, edge);
+    emit_styled_border_segment(rs, x0, y0, x0, y1, edge);
+    emit_styled_border_segment(rs, x1, y0, x1, y1, edge);
 }
 
 fn shift_line_xy(line: &mut LayoutLine, dx_wpu: i32, dy_wpu: i32, new_index: usize) {
@@ -3759,14 +3942,42 @@ fn layout_table_on_page(
     let num_rows = tbl.rows.len();
 
     // Lay out all rows >= start_row relative to y=0 to compute exact row heights (incl. row_span).
+    let has_pro = tbl.pro_meta.is_some()
+        || tbl
+            .rows
+            .iter()
+            .any(|r| r.meta.is_some() || r.cells.iter().any(|c| c.style.is_some()));
+
+    // Determine leading repeating header rows when Table Pro is active.
+    let mut header_row_count = 0usize;
+    if has_pro {
+        if let Some(pm) = &tbl.pro_meta {
+            header_row_count = (pm.header_rows as usize).min(num_rows);
+        }
+        if header_row_count == 0 {
+            for r in &tbl.rows {
+                if r.meta.is_some_and(|m| m.is_header) {
+                    header_row_count += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    let repeat_headers_here = has_pro && start_row > 0 && header_row_count > 0 && header_row_count <= start_row;
+
     let mut cell_outs: Vec<Vec<Option<RegionLayoutOutput>>> = Vec::with_capacity(num_rows);
     let mut row_heights = vec![min_cell_h; num_rows];
 
     for (r, row) in tbl.rows.iter().enumerate() {
         let mut row_outs = Vec::with_capacity(row.cells.len());
-        if r < start_row {
+        let is_repeated_hdr = repeat_headers_here && r < header_row_count;
+        if r < start_row && !is_repeated_hdr {
             cell_outs.push(row_outs);
             continue;
+        }
+        if let Some(rm) = &row.meta {
+            row_heights[r] = row_heights[r].max(rm.min_height_wpu);
         }
         for cell in &row.cells {
             if cell.covered_from_above {
@@ -3792,7 +4003,7 @@ fn layout_table_on_page(
                 base_state,
                 metrics,
                 options,
-                cursor_tok,
+                if is_repeated_hdr { None } else { cursor_tok },
                 nest_depth,
             );
             let cell_h = (out.end_y_wpu + tbl.pad_bottom).max(min_cell_h);
@@ -3805,7 +4016,11 @@ fn layout_table_on_page(
     }
 
     // Apply row_span height deficits to the last row of each vertical span.
-    for (r, row) in tbl.rows.iter().enumerate().skip(start_row) {
+    for (r, row) in tbl.rows.iter().enumerate() {
+        let is_repeated_hdr = repeat_headers_here && r < header_row_count;
+        if r < start_row && !is_repeated_hdr {
+            continue;
+        }
         for (ci, cell) in row.cells.iter().enumerate() {
             if !cell.covered_from_above && cell.row_span > 1 {
                 if let Some(Some(out)) = cell_outs.get(r).and_then(|v| v.get(ci)) {
@@ -3825,6 +4040,20 @@ fn layout_table_on_page(
     let mut end_row = start_row;
     let mut deferred_to_next_page = false;
 
+    let repeated_hdr_h: i32 = if repeat_headers_here {
+        row_heights[..header_row_count].iter().sum()
+    } else {
+        0
+    };
+    if repeat_headers_here {
+        let mut hy = start_y_wpu;
+        for r in 0..header_row_count {
+            row_y_pos[r] = hy;
+            hy += row_heights[r];
+        }
+        cur_y = hy;
+    }
+
     for r in start_row..num_rows {
         let rh = row_heights[r];
         if let Some(max_y) = stop_at_y {
@@ -3840,6 +4069,12 @@ fn layout_table_on_page(
         cur_y += rh;
         end_row = r + 1;
     }
+
+    // If continuation page cannot fit repeated header + at least one body row when body already has lines, defer.
+    if repeat_headers_here && end_row == start_row && !page_lines_empty && num_rows > start_row {
+        deferred_to_next_page = true;
+    }
+    let _ = repeated_hdr_h;
 
     if deferred_to_next_page || end_row == start_row && num_rows > start_row {
         return TablePageOutput {
@@ -3895,9 +4130,23 @@ fn layout_table_on_page(
         });
     };
 
-    for r in start_row..end_row {
+    let default_edge = tbl
+        .pro_meta
+        .as_ref()
+        .map(|pm| pm.default_border)
+        .unwrap_or_default();
+
+    let mut row_order: Vec<usize> = Vec::new();
+    if repeat_headers_here {
+        row_order.extend(0..header_row_count);
+    }
+    row_order.extend(start_row..end_row);
+
+    for r in row_order {
         let row = &tbl.rows[r];
         let ry = row_y_pos[r];
+        let is_hdr_row = r < header_row_count || row.meta.is_some_and(|m| m.is_header);
+        let is_alt_row = !is_hdr_row && ((r.saturating_sub(header_row_count)) % 2 == 1);
         let row_outs = &mut cell_outs[r];
         for (ci, cell) in row.cells.iter().enumerate() {
             let c0 = cell.col_idx.min(num_cols - 1);
@@ -3907,7 +4156,6 @@ fn layout_table_on_page(
 
             if cell.covered_from_above {
                 if r == start_row {
-                    // Close vertically split row-span cell cleanly on the continuation page.
                     let mut span_end_r = r;
                     while span_end_r + 1 < end_row
                         && tbl.rows[span_end_r + 1].cells.iter().any(|nc| {
@@ -3919,22 +4167,89 @@ fn layout_table_on_page(
                         span_end_r += 1;
                     }
                     let by1 = row_y_pos[span_end_r] + row_heights[span_end_r];
-                    add_box_rules(&mut rule_set, bx0, ry, bx1, by1);
+                    if has_pro {
+                        emit_styled_box_rules(&mut rule_set, bx0, ry, bx1, by1, default_edge);
+                    } else {
+                        add_box_rules(&mut rule_set, bx0, ry, bx1, by1);
+                    }
                 }
                 continue;
             }
 
-            let span_end_r = (r + cell.row_span - 1).min(end_row - 1);
+            let span_limit = if repeat_headers_here && r < header_row_count {
+                header_row_count - 1
+            } else {
+                end_row - 1
+            };
+            let span_end_r = (r + cell.row_span - 1).min(span_limit);
             let by1 = row_y_pos[span_end_r] + row_heights[span_end_r];
-            add_box_rules(&mut rule_set, bx0, ry, bx1, by1);
+            let cell_h_total = (by1 - ry).max(1);
+
+            if has_pro {
+                // Cell shading: explicit cell fill -> header row fill -> alternating row fill.
+                let fill_spec = cell
+                    .style
+                    .as_ref()
+                    .and_then(|s| s.fill_rgb.map(|rgb| (rgb, if s.shading_pct > 0 { s.shading_pct } else { 100 })))
+                    .or_else(|| {
+                        if is_hdr_row {
+                            tbl.pro_meta.as_ref().and_then(|pm| {
+                                pm.header_fill_rgb.map(|rgb| {
+                                    (rgb, if pm.header_shading_pct > 0 { pm.header_shading_pct } else { 100 })
+                                })
+                            })
+                        } else if is_alt_row {
+                            tbl.pro_meta.as_ref().and_then(|pm| {
+                                pm.alt_row_fill_rgb.map(|rgb| {
+                                    (rgb, if pm.alt_row_shading_pct > 0 { pm.alt_row_shading_pct } else { 100 })
+                                })
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((rgb, pct)) = fill_spec {
+                    fills.push(LayoutRect {
+                        x_wpu: bx0,
+                        y_wpu: ry,
+                        width_wpu: (bx1 - bx0).max(1),
+                        height_wpu: cell_h_total,
+                        rgb: blend_tint_rgb(rgb, pct),
+                    });
+                }
+
+                let bt = cell.style.as_ref().and_then(|s| s.border_top).unwrap_or(default_edge);
+                let bb = cell.style.as_ref().and_then(|s| s.border_bottom).unwrap_or(default_edge);
+                let bl = cell.style.as_ref().and_then(|s| s.border_left).unwrap_or(default_edge);
+                let br = cell.style.as_ref().and_then(|s| s.border_right).unwrap_or(default_edge);
+                emit_styled_border_segment(&mut rule_set, bx0, ry, bx1, ry, bt);
+                emit_styled_border_segment(&mut rule_set, bx0, by1, bx1, by1, bb);
+                emit_styled_border_segment(&mut rule_set, bx0, ry, bx0, by1, bl);
+                emit_styled_border_segment(&mut rule_set, bx1, ry, bx1, by1, br);
+            } else {
+                add_box_rules(&mut rule_set, bx0, ry, bx1, by1);
+            }
 
             if let Some(mut out) = row_outs.get_mut(ci).and_then(Option::take) {
+                let mut dy = ry;
+                if has_pro {
+                    let va = cell.style.as_ref().map(|s| s.vert_align).unwrap_or_default();
+                    let text_h = (out.end_y_wpu - tbl.pad_top).max(0);
+                    let inner_h = (cell_h_total - tbl.pad_top - tbl.pad_bottom).max(0);
+                    if inner_h > text_h {
+                        dy += match va {
+                            crate::codes::TableVertAlign::Top => 0,
+                            crate::codes::TableVertAlign::Center => (inner_h - text_h) / 2,
+                            crate::codes::TableVertAlign::Bottom => inner_h - text_h,
+                        };
+                    }
+                }
                 let base_li = lines.len();
                 for (k, mut l) in out.lines.into_iter().enumerate() {
-                    shift_line_xy(&mut l, 0, ry, base_li + k);
+                    shift_line_xy(&mut l, 0, dy, base_li + k);
                     lines.push(l);
                 }
-                shift_rects_rules(&mut out.fills, &mut out.rules, 0, ry);
+                shift_rects_rules(&mut out.fills, &mut out.rules, 0, dy);
                 fills.extend(out.fills);
                 for rule in out.rules {
                     rule_set.insert(rule);
@@ -3942,8 +4257,8 @@ fn layout_table_on_page(
                 if cursor_pos.is_none() {
                     if let Some(mut c) = out.cursor {
                         c.line_index += base_li;
-                        c.y_top_wpu += ry;
-                        c.baseline_y_wpu += ry;
+                        c.y_top_wpu += dy;
+                        c.baseline_y_wpu += dy;
                         cursor_pos = Some(c);
                     }
                 }
@@ -4472,6 +4787,9 @@ fn layout_single_page(
                         || rv.outline_item_on().is_some()
                         || rv.counter_action().is_some()
                         || rv.inline_number_on().is_some()
+                        || rv.graphics_box_full().is_some()
+                        || rv.table_pro_meta().is_some()
+                        || rv.floating_cell_begin().is_some()
                     {
                         break;
                     }
@@ -4534,6 +4852,8 @@ fn layout_single_page(
         let mut lines: Vec<LayoutLine> = Vec::new();
         let mut table_fills: Vec<LayoutRect> = Vec::new();
         let mut table_rules: Vec<LayoutRule> = Vec::new();
+        let mut graphics_boxes: Vec<LayoutGraphicsBox> = Vec::new();
+        let mut active_exclusions: Vec<BoxExclusion> = Vec::new();
         let mut page_footnotes: Vec<Vec<LayoutLine>> = Vec::new();
         let mut endnote_lines: Vec<LayoutLine> = Vec::new();
         let mut comments: Vec<LayoutComment> = Vec::new();
@@ -5109,8 +5429,185 @@ fn layout_single_page(
                 }
             }
 
-            // Dispatch Tables (0xD4 0x2A) and Columns (0xD2 0x02).
+            // Dispatch Tables (0xD4 0x2A), Columns (0xD2 0x02), and Phase 9 M3 Graphics Boxes / Table Pro meta.
             if let Token::RawVariable(rv) = tok {
+                if rv.table_pro_meta().is_some()
+                    || rv.table_row_meta().is_some()
+                    || rv.table_cell_style().is_some()
+                    || rv.floating_cell_begin().is_some()
+                    || rv.is_floating_cell_end()
+                {
+                    idx += 1;
+                    continue;
+                }
+                if let Some((bdef, cpid, cap_pid)) = rv.graphics_box_full() {
+                    let cur_style = state.effective_style_and_offset(' ').1;
+                    let is_inline = bdef.anchor == crate::codes::BoxAnchor::Character
+                        || bdef.kind == crate::codes::GraphicsBoxKind::InlineEquation;
+                    if !is_inline && !current.is_empty() && bdef.anchor == crate::codes::BoxAnchor::Paragraph {
+                        let fb = default_metrics_for(&state, metrics);
+                        finalize_line_core(
+                            &mut lines,
+                            &mut y_top_wpu,
+                            page_width_wpu,
+                            std::mem::take(&mut current),
+                            line_start_tok,
+                            idx,
+                            line_margin_left,
+                            line_margin_right,
+                            line_just,
+                            line_spacing_fp16,
+                            LineBreakKind::HardReturn,
+                            fb,
+                            if cursor_pos.is_none() { cursor_tok } else { None },
+                            &mut cursor_pos,
+                            Some((&mut hyperlinks, &hyperlink_defs)),
+                        );
+                        cur_sub_wpu = 0;
+                        last_char = None;
+                        last_break_after = None;
+                        line_start_tok = idx;
+                        line_start_state = state.clone();
+                        line_start_f1 = f1_skip_depth;
+                        line_margin_left = state.margin_left_wpu;
+                        line_margin_right = state.margin_right_wpu;
+                    }
+                    let (mut gbox, inline_lm) = build_graphics_box_layout(
+                        doc,
+                        idx,
+                        &bdef,
+                        cpid,
+                        cap_pid,
+                        y_top_wpu,
+                        chrome.body_top_wpu,
+                        chrome.body_bottom_wpu,
+                        page_width_wpu,
+                        page_height_wpu,
+                        state.margin_left_wpu,
+                        state.margin_right_wpu,
+                        &cur_style,
+                        &state,
+                        metrics,
+                        options,
+                    );
+                    if !is_inline
+                        && bdef.anchor == crate::codes::BoxAnchor::Paragraph
+                        && !matches!(
+                            bdef.wrap,
+                            crate::codes::BoxWrapType::NoWrapBehind
+                                | crate::codes::BoxWrapType::NoWrapInFront
+                        )
+                        && !active_exclusions.is_empty()
+                    {
+                        let g_x0 = gbox.x_wpu;
+                        let g_x1 = gbox.x_wpu + gbox.width_wpu;
+                        let g_y1 = gbox
+                            .caption_lines
+                            .iter()
+                            .map(|l| l.y_top_wpu + l.line_height_wpu)
+                            .fold(gbox.y_wpu + gbox.height_wpu, i32::max);
+                        let push_y = active_exclusions
+                            .iter()
+                            .filter(|ex| {
+                                ex.y1_wpu > y_top_wpu
+                                    && ex.y0_wpu < g_y1
+                                    && (bdef.wrap == crate::codes::BoxWrapType::NeitherSide
+                                        || (ex.x0_wpu < g_x1 && ex.x1_wpu > g_x0))
+                            })
+                            .map(|ex| ex.y1_wpu)
+                            .max();
+                        if let Some(ny) = push_y {
+                            if ny > y_top_wpu {
+                                y_top_wpu = ny;
+                                gbox = build_graphics_box_layout(
+                                    doc,
+                                    idx,
+                                    &bdef,
+                                    cpid,
+                                    cap_pid,
+                                    y_top_wpu,
+                                    chrome.body_top_wpu,
+                                    chrome.body_bottom_wpu,
+                                    page_width_wpu,
+                                    page_height_wpu,
+                                    state.margin_left_wpu,
+                                    state.margin_right_wpu,
+                                    &cur_style,
+                                    &state,
+                                    metrics,
+                                    options,
+                                )
+                                .0;
+                            }
+                        }
+                    }
+                    if is_inline {
+                        let lm = inline_lm.unwrap_or_else(|| default_metrics_for(&state, metrics));
+                        let adv = gbox.width_wpu.max(60);
+                        current.push(PendingItem {
+                            token_index: idx,
+                            kind: PendingKind::HardSpace,
+                            sub_wpu_width: adv as i64 * SUB_WPU_PER_WPU,
+                            advance_wpu: adv,
+                            y_shift_wpu: 0,
+                            line_metrics: lm,
+                            can_break_after: true,
+                            suppress_at_wrap: false,
+                            glyph: Some((' ', cur_style, Decorations::default())),
+                            tab_meta: None,
+                            hyperlink_slot: active_hyperlink_slot,
+                        });
+                        cur_sub_wpu += adv as i64 * SUB_WPU_PER_WPU;
+                        graphics_boxes.push(gbox);
+                        idx += 1;
+                        continue;
+                    }
+                    // Paragraph-anchored box overflow check.
+                    let full_bottom = gbox.caption_lines
+                        .iter()
+                        .map(|l| l.y_top_wpu + l.line_height_wpu)
+                        .fold(gbox.y_wpu + gbox.height_wpu, i32::max);
+                    if bdef.anchor == crate::codes::BoxAnchor::Paragraph
+                        && !lines.is_empty()
+                        && full_bottom > chrome.body_bottom_wpu
+                    {
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = idx;
+                        next_page_state = state.clone();
+                        next_page_f1 = f1_skip_depth;
+                        break;
+                    }
+                    if !matches!(
+                        bdef.wrap,
+                        crate::codes::BoxWrapType::NoWrapBehind
+                            | crate::codes::BoxWrapType::NoWrapInFront
+                    ) {
+                        let pad = bdef.outside_space_wpu.max(0);
+                        active_exclusions.push(BoxExclusion {
+                            x0_wpu: gbox.x_wpu - pad,
+                            y0_wpu: gbox.y_wpu - pad,
+                            x1_wpu: gbox.x_wpu + gbox.width_wpu + pad,
+                            y1_wpu: full_bottom + pad,
+                            wrap: bdef.wrap,
+                        });
+                    }
+                    graphics_boxes.push(gbox);
+                    if !active_exclusions.is_empty() {
+                        let fb = default_metrics_for(&state, metrics);
+                        let (eml, emr) = constrain_margins_for_exclusions(
+                            &active_exclusions,
+                            &mut y_top_wpu,
+                            fb.line_height_wpu,
+                            page_width_wpu,
+                            state.margin_left_wpu,
+                            state.margin_right_wpu,
+                        );
+                        line_margin_left = eml;
+                        line_margin_right = emr;
+                    }
+                    idx += 1;
+                    continue;
+                }
                 if rv.is_table_def_on() {
                     if !current.is_empty() {
                         let fb = default_metrics_for(&state, metrics);
@@ -5795,6 +6292,19 @@ fn layout_single_page(
                 _ => {}
             }
 
+            if current.is_empty() && !active_exclusions.is_empty() {
+                let fb = default_metrics_for(&state, metrics);
+                let (eml, emr) = constrain_margins_for_exclusions(
+                    &active_exclusions,
+                    &mut y_top_wpu,
+                    fb.line_height_wpu,
+                    page_width_wpu,
+                    state.margin_left_wpu + state.temp_left_indent_wpu,
+                    state.margin_right_wpu + state.temp_right_indent_wpu,
+                );
+                line_margin_left = eml;
+                line_margin_right = emr;
+            }
             let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(600) as i64
                 * SUB_WPU_PER_WPU;
             let eff_cur_sub = effective_line_end_sub(&current, None, max_sub);
@@ -5975,6 +6485,18 @@ fn layout_single_page(
                     }
                     line_margin_left = state.margin_left_wpu + state.temp_left_indent_wpu;
                     line_margin_right = state.margin_right_wpu + state.temp_right_indent_wpu;
+                    if !active_exclusions.is_empty() {
+                        let (eml, emr) = constrain_margins_for_exclusions(
+                            &active_exclusions,
+                            &mut y_top_wpu,
+                            fb.line_height_wpu,
+                            page_width_wpu,
+                            line_margin_left,
+                            line_margin_right,
+                        );
+                        line_margin_left = eml;
+                        line_margin_right = emr;
+                    }
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
                     current = tail;
@@ -6035,6 +6557,18 @@ fn layout_single_page(
                 last_break_footnotes_len = page_footnotes.len();
                     line_margin_left = state.margin_left_wpu + state.temp_left_indent_wpu;
                     line_margin_right = state.margin_right_wpu + state.temp_right_indent_wpu;
+                    if !active_exclusions.is_empty() {
+                        let (eml, emr) = constrain_margins_for_exclusions(
+                            &active_exclusions,
+                            &mut y_top_wpu,
+                            fb.line_height_wpu,
+                            page_width_wpu,
+                            line_margin_left,
+                            line_margin_right,
+                        );
+                        line_margin_left = eml;
+                        line_margin_right = emr;
+                    }
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
                 }
@@ -6297,11 +6831,13 @@ fn layout_single_page(
             }
         }
 
-        // Discard comments and bookmarks belonging to tokens pushed onto the next page.
+        // Discard comments, bookmarks, and graphics boxes belonging to tokens pushed onto the next page.
         if page_ended_by_overflow || page_ended_by_hpg {
             comments.retain(|c| c.token_index < next_page_start_tok);
             bookmark_log.retain(|(ti, _, _)| *ti < next_page_start_tok);
+            graphics_boxes.retain(|b| b.token_index < next_page_start_tok);
         }
+        sync_inline_boxes_to_lines(&lines, &mut graphics_boxes);
         let mut bookmark_targets: BTreeMap<String, i32> = BTreeMap::new();
         for (_, name, by) in bookmark_log {
             bookmark_targets.entry(name).or_insert(by);
@@ -6340,6 +6876,7 @@ fn layout_single_page(
                 bookmark_targets,
                 table_fills,
                 table_rules,
+                graphics_boxes,
                 ended_by_hard_page: page_ended_by_hpg,
                 cursor: cursor_pos,
             },
@@ -7241,6 +7778,428 @@ pub fn layout_document(
 /// Helper converting WPU value to pixels at `dpi`.
 pub fn wpu_to_px(wpu: i32, dpi: u32) -> i32 {
     Wpu(wpu).to_pixels(dpi)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BoxExclusion {
+    x0_wpu: i32,
+    y0_wpu: i32,
+    x1_wpu: i32,
+    y1_wpu: i32,
+    wrap: crate::codes::BoxWrapType,
+}
+
+fn constrain_margins_for_exclusions(
+    exclusions: &[BoxExclusion],
+    y_top_wpu: &mut i32,
+    line_h_wpu: i32,
+    page_w_wpu: i32,
+    base_ml: i32,
+    base_mr: i32,
+) -> (i32, i32) {
+    use crate::codes::BoxWrapType;
+    if exclusions.is_empty() {
+        return (base_ml, base_mr);
+    }
+    let lh = line_h_wpu.max(120);
+    for _ in 0..8 {
+        let y0 = *y_top_wpu;
+        let y1 = y0 + lh;
+        let mut ml = base_ml;
+        let mut mr = base_mr;
+        let mut jumped_to: Option<i32> = None;
+
+        for ex in exclusions {
+            if ex.y1_wpu <= y0 || ex.y0_wpu >= y1 {
+                continue;
+            }
+            match ex.wrap {
+                BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront => continue,
+                BoxWrapType::NeitherSide => {
+                    jumped_to = Some(jumped_to.unwrap_or(ex.y1_wpu).max(ex.y1_wpu));
+                }
+                BoxWrapType::SquareLeft => {
+                    // Wrap text on the left side of the box.
+                    mr = mr.max(page_w_wpu - ex.x0_wpu);
+                }
+                BoxWrapType::SquareRight => {
+                    // Wrap text on the right side of the box.
+                    ml = ml.max(ex.x1_wpu);
+                }
+                BoxWrapType::SquareBoth
+                | BoxWrapType::SquareLargest
+                | BoxWrapType::ContourBoth => {
+                    let left_space = (ex.x0_wpu - ml).max(0);
+                    let right_space = (page_w_wpu - mr - ex.x1_wpu).max(0);
+                    if left_space >= right_space {
+                        mr = mr.max(page_w_wpu - ex.x0_wpu);
+                    } else {
+                        ml = ml.max(ex.x1_wpu);
+                    }
+                }
+            }
+        }
+        if let Some(ny) = jumped_to {
+            if ny > *y_top_wpu {
+                *y_top_wpu = ny;
+                continue;
+            }
+        }
+        if page_w_wpu - ml - mr < 600 {
+            let next_y = exclusions
+                .iter()
+                .filter(|ex| {
+                    ex.y1_wpu > y0
+                        && ex.y0_wpu < y1
+                        && !matches!(
+                            ex.wrap,
+                            BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront
+                        )
+                })
+                .map(|ex| ex.y1_wpu)
+                .min();
+            if let Some(ny) = next_y {
+                if ny > *y_top_wpu {
+                    *y_top_wpu = ny;
+                    continue;
+                }
+            }
+        }
+        return (ml, mr);
+    }
+    (base_ml, base_mr)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_graphics_box_layout(
+    doc: &Document,
+    token_index: usize,
+    def: &crate::codes::GraphicsBoxDef,
+    content_pid: u16,
+    caption_pid: u16,
+    anchor_y_wpu: i32,
+    body_top_wpu: i32,
+    body_bottom_wpu: i32,
+    page_width_wpu: i32,
+    page_height_wpu: i32,
+    margin_left_wpu: i32,
+    margin_right_wpu: i32,
+    cur_style: &FontStyle,
+    state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+) -> (LayoutGraphicsBox, Option<FontLineMetrics>) {
+    use crate::codes::{BoxAnchor, BoxHorizAlign, BoxVertAlign, CaptionPosition, GraphicsBoxKind};
+    let inside_pad = def.inside_pad_wpu.max(0);
+    let mut box_w = def.width_wpu.max(120);
+    let mut box_h = def.height_wpu.max(120);
+    let mut inline_lm = None;
+
+    let content = match def.kind {
+        GraphicsBoxKind::Equation | GraphicsBoxKind::InlineEquation => {
+            let src = if !def.inline_source.is_empty() {
+                def.inline_source.clone()
+            } else if let Some(b) = doc
+                .wpd_prefix()
+                .and_then(|p| p.graphics_data_bytes(content_pid))
+            {
+                String::from_utf8_lossy(b).into_owned()
+            } else {
+                String::new()
+            };
+            let eq = crate::equation::layout_equation_wpu(&src, cur_style, metrics);
+            if def.kind == GraphicsBoxKind::InlineEquation
+                || def.anchor == BoxAnchor::Character
+                || def.width_wpu <= 0
+            {
+                box_w = eq.width_wpu + inside_pad * 2;
+            }
+            if def.kind == GraphicsBoxKind::InlineEquation
+                || def.anchor == BoxAnchor::Character
+                || def.height_wpu <= 0
+            {
+                box_h = eq.height_wpu + inside_pad * 2;
+            }
+            let asc = (eq.baseline_y_wpu + inside_pad).max(120);
+            let desc = (box_h - asc).max(20);
+            inline_lm = Some(FontLineMetrics {
+                line_height_wpu: box_h.max(120),
+                ascender_wpu: asc,
+                descender_wpu: desc,
+                underline_offset_wpu: 24,
+                underline_thickness_wpu: 12,
+                strikeout_offset_wpu: asc / 2,
+            });
+            LayoutBoxContent::Equation(eq)
+        }
+        GraphicsBoxKind::TextBox => {
+            let inner_toks = doc
+                .wpd_prefix()
+                .and_then(|p| p.packet_by_id(content_pid))
+                .and_then(|pk| pk.subdocument_stream_bytes())
+                .and_then(|bs| crate::wpd::decode_document_area(bs).ok())
+                .unwrap_or_default();
+            let gb = GapBuffer::from_vec(inner_toks);
+            let inner_w = (box_w - inside_pad * 2).max(120);
+            let out = layout_region_lines(
+                doc,
+                &gb,
+                0,
+                gb.len(),
+                0,
+                inner_w,
+                0,
+                None,
+                false,
+                state,
+                metrics,
+                options,
+                None,
+                2,
+            );
+            if def.height_wpu <= 0 {
+                box_h = (out.end_y_wpu + inside_pad * 2).max(240);
+            }
+            LayoutBoxContent::TextBox { lines: out.lines }
+        }
+        _ => match doc.decode_graphics_packet(content_pid) {
+            Some(crate::graphics::DecodedGraphic::Raster(r)) => LayoutBoxContent::Raster(r),
+            Some(crate::graphics::DecodedGraphic::Vector(v)) => LayoutBoxContent::Vector(v),
+            None => LayoutBoxContent::Vector(crate::graphics::VectorGraphic {
+                width_wpu: box_w,
+                height_wpu: box_h,
+                bg_rgb: Some([244, 244, 244]),
+                primitives: Vec::new(),
+                meta_json: None,
+            }),
+        },
+    };
+
+    if def.horiz_align == BoxHorizAlign::Full && def.anchor != BoxAnchor::Character {
+        box_w = (page_width_wpu - margin_left_wpu - margin_right_wpu).max(120);
+    }
+
+    // Build caption lines if configured.
+    let mut raw_caption_lines: Vec<LayoutLine> = Vec::new();
+    let mut caption_h = 0i32;
+    if def.caption_pos != CaptionPosition::None {
+        let cap_toks = if caption_pid != 0 {
+            doc.wpd_prefix()
+                .and_then(|p| p.packet_by_id(caption_pid))
+                .and_then(|pk| pk.subdocument_stream_bytes())
+                .and_then(|bs| crate::wpd::decode_document_area(bs).ok())
+                .unwrap_or_default()
+        } else if !def.caption_label.is_empty() {
+            def.caption_label.chars().map(Token::Char).collect()
+        } else {
+            Vec::new()
+        };
+        if !cap_toks.is_empty() {
+            let gb = GapBuffer::from_vec(cap_toks);
+            let mut cap_state = state.clone();
+            cap_state.base_size_50pt = (cur_style.size_50pt * 85 / 100).max(300);
+            cap_state.justification = Justification::Center;
+            let out = layout_region_lines(
+                doc,
+                &gb,
+                0,
+                gb.len(),
+                0,
+                box_w.max(120),
+                0,
+                None,
+                false,
+                &cap_state,
+                metrics,
+                options,
+                None,
+                2,
+            );
+            caption_h = out.end_y_wpu.max(0);
+            raw_caption_lines = out.lines;
+        }
+    }
+
+    let x_wpu = if def.anchor == BoxAnchor::Character {
+        0
+    } else {
+        let avail_w = (page_width_wpu - margin_left_wpu - margin_right_wpu).max(120);
+        match def.horiz_align {
+            BoxHorizAlign::Left | BoxHorizAlign::Full => margin_left_wpu + def.x_offset_wpu,
+            BoxHorizAlign::Center => margin_left_wpu + (avail_w - box_w) / 2 + def.x_offset_wpu,
+            BoxHorizAlign::Right => (page_width_wpu - margin_right_wpu - box_w) + def.x_offset_wpu,
+            BoxHorizAlign::OffsetFromLeft => def.x_offset_wpu,
+        }
+    };
+
+    let outer_top_cap = if def.caption_pos == CaptionPosition::TopOutside && caption_h > 0 {
+        caption_h + 48
+    } else {
+        0
+    };
+    let y_wpu = match def.anchor {
+        BoxAnchor::Character => 0,
+        BoxAnchor::Paragraph => anchor_y_wpu + def.y_offset_wpu + outer_top_cap,
+        BoxAnchor::Page => match def.vert_align {
+            BoxVertAlign::Top => body_top_wpu + def.y_offset_wpu + outer_top_cap,
+            BoxVertAlign::Center => {
+                (page_height_wpu - box_h) / 2 + def.y_offset_wpu
+            }
+            BoxVertAlign::Bottom => {
+                (body_bottom_wpu - box_h) + def.y_offset_wpu
+            }
+            BoxVertAlign::OffsetFromTop => def.y_offset_wpu + outer_top_cap,
+            BoxVertAlign::Baseline => anchor_y_wpu + def.y_offset_wpu,
+        },
+    };
+
+    let inner_cap_top = if def.caption_pos == CaptionPosition::TopInside && caption_h > 0 {
+        caption_h + 36
+    } else {
+        0
+    };
+    let inner_cap_bot = if def.caption_pos == CaptionPosition::BottomInside && caption_h > 0 {
+        caption_h + 36
+    } else {
+        0
+    };
+
+    let content_x_wpu = x_wpu + inside_pad;
+    let content_y_wpu = y_wpu + inside_pad + inner_cap_top;
+    let content_w_wpu = (box_w - inside_pad * 2).max(60);
+    let content_h_wpu = (box_h - inside_pad * 2 - inner_cap_top - inner_cap_bot).max(60);
+
+    let cap_y = match def.caption_pos {
+        CaptionPosition::TopOutside => y_wpu - caption_h - 36,
+        CaptionPosition::BottomOutside => y_wpu + box_h + 36,
+        CaptionPosition::TopInside => y_wpu + inside_pad,
+        CaptionPosition::BottomInside => y_wpu + box_h - inside_pad - caption_h,
+        CaptionPosition::None => y_wpu,
+    };
+    for (k, l) in raw_caption_lines.iter_mut().enumerate() {
+        shift_line_xy(l, x_wpu, cap_y, k);
+    }
+
+    let fill_rect = def.fill_rgb.map(|rgb| LayoutRect {
+        x_wpu,
+        y_wpu,
+        width_wpu: box_w,
+        height_wpu: box_h,
+        rgb: if def.fill_shading_pct > 0 {
+            blend_tint_rgb(rgb, def.fill_shading_pct)
+        } else {
+            rgb
+        },
+    });
+    let mut br_set = BTreeSet::new();
+    emit_styled_box_rules(
+        &mut br_set,
+        x_wpu,
+        y_wpu,
+        x_wpu + box_w,
+        y_wpu + box_h,
+        def.border,
+    );
+
+    if inline_lm.is_none() {
+        inline_lm = Some(FontLineMetrics {
+            line_height_wpu: box_h.max(120),
+            ascender_wpu: box_h.max(120),
+            descender_wpu: 0,
+            underline_offset_wpu: 24,
+            underline_thickness_wpu: 12,
+            strikeout_offset_wpu: box_h / 2,
+        });
+    }
+
+    let content_final = match content {
+        LayoutBoxContent::TextBox { mut lines } => {
+            for (k, l) in lines.iter_mut().enumerate() {
+                shift_line_xy(l, content_x_wpu, content_y_wpu, k);
+            }
+            LayoutBoxContent::TextBox { lines }
+        }
+        other => other,
+    };
+
+    (
+        LayoutGraphicsBox {
+            token_index,
+            kind: def.kind,
+            wrap: def.wrap,
+            anchor: def.anchor,
+            x_wpu,
+            y_wpu,
+            width_wpu: box_w,
+            height_wpu: box_h,
+            content_x_wpu,
+            content_y_wpu,
+            content_w_wpu,
+            content_h_wpu,
+            fill_rect,
+            border_rules: br_set.into_iter().collect(),
+            caption_lines: raw_caption_lines,
+            content: content_final,
+        },
+        inline_lm,
+    )
+}
+
+/// Shared pure-integer origin `(x_wpu, y_wpu)` for an equation inside its `LayoutGraphicsBox` content rect.
+pub fn equation_origin_wpu(
+    bx: &LayoutGraphicsBox,
+    eq: &crate::equation::LaidOutEquation,
+) -> (i32, i32) {
+    (
+        bx.content_x_wpu + (bx.content_w_wpu - eq.width_wpu).max(0) / 2,
+        bx.content_y_wpu + (bx.content_h_wpu - eq.height_wpu).max(0) / 2,
+    )
+}
+
+fn sync_inline_boxes_to_lines(lines: &[LayoutLine], boxes: &mut [LayoutGraphicsBox]) {
+    for bx in boxes.iter_mut() {
+        if bx.anchor != crate::codes::BoxAnchor::Character {
+            continue;
+        }
+        let mut matched = false;
+        for line in lines {
+            if let Some(g) = line.glyphs.iter().find(|g| g.token_index == bx.token_index) {
+                let eq_base = match &bx.content {
+                    LayoutBoxContent::Equation(eq) => {
+                        eq.baseline_y_wpu + (bx.content_y_wpu - bx.y_wpu)
+                    }
+                    _ => bx.height_wpu,
+                };
+                let dx = g.x_wpu - bx.x_wpu;
+                let dy = (g.baseline_y_wpu - eq_base) - bx.y_wpu;
+                bx.x_wpu += dx;
+                bx.y_wpu += dy;
+                bx.content_x_wpu += dx;
+                bx.content_y_wpu += dy;
+                if let Some(ref mut fr) = bx.fill_rect {
+                    fr.x_wpu += dx;
+                    fr.y_wpu += dy;
+                }
+                for r in &mut bx.border_rules {
+                    r.x0_wpu += dx;
+                    r.y0_wpu += dy;
+                    r.x1_wpu += dx;
+                    r.y1_wpu += dy;
+                }
+                for (k, cl) in bx.caption_lines.iter_mut().enumerate() {
+                    shift_line_xy(cl, dx, dy, k);
+                }
+                if let LayoutBoxContent::TextBox { lines: ref mut tlines } = bx.content {
+                    for (k, tl) in tlines.iter_mut().enumerate() {
+                        shift_line_xy(tl, dx, dy, k);
+                    }
+                }
+                matched = true;
+                break;
+            }
+        }
+        let _ = matched;
+    }
 }
 
 fn div_round_i64(num: i64, den: i64) -> i64 {

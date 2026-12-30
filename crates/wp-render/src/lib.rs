@@ -886,4 +886,92 @@ mod tests {
         assert!(rv.show_reveal_codes);
         assert!(!rv.reveal_hits.is_empty());
     }
+
+    #[test]
+    fn phase9_m3_render_graphics_vector_chart_eq_and_floating_cell() {
+        let mut doc = Document::new();
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&vec![42u8, 98, 168, 255].into_iter().cycle().take(64).collect::<Vec<_>>())
+                .unwrap();
+        }
+        doc.insert_image_box(
+            &png_bytes,
+            wp_core::GraphicsBoxDef {
+                kind: wp_core::GraphicsBoxKind::Image,
+                wrap: wp_core::BoxWrapType::NeitherSide,
+                width_wpu: 1200,
+                height_wpu: 900,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let scene = wp_core::VectorScene {
+            width_wpu: 1800,
+            height_wpu: 1200,
+            bg_rgb: Some([250, 250, 250]),
+            shapes: vec![wp_core::VectorShape::Ellipse {
+                cx: 900,
+                cy: 600,
+                rx: 400,
+                ry: 300,
+                fill_rgb: Some([196, 74, 54]),
+                stroke_rgb: Some([0, 0, 0]),
+                stroke_wpu: 18,
+            }],
+        };
+        doc.insert_vector_box(
+            &scene,
+            wp_core::GraphicsBoxDef {
+                kind: wp_core::GraphicsBoxKind::VectorDrawing,
+                wrap: wp_core::BoxWrapType::NeitherSide,
+                width_wpu: 1800,
+                height_wpu: 1200,
+                ..Default::default()
+            },
+            None,
+        );
+        doc.insert_equation_box(
+            "x = {-b +- SQRT {b^2 - 4ac}} OVER {2a}",
+            wp_core::GraphicsBoxDef {
+                kind: wp_core::GraphicsBoxKind::Equation,
+                wrap: wp_core::BoxWrapType::NeitherSide,
+                width_wpu: 2400,
+                height_wpu: 900,
+                ..Default::default()
+            },
+            false,
+            None,
+        );
+        doc.insert_floating_cell("FC1", "42*2", wp_core::CellNumberFormat::Currency(2));
+
+        let renderer = PageRenderer::new();
+        let cfg = RenderConfig {
+            width_px: 850,
+            height_px: 700,
+            dpi: 100,
+            show_reveal_codes: true,
+            ..RenderConfig::default()
+        };
+        let rv = renderer.render_with_metrics(&doc, &cfg);
+        assert_eq!(rv.layout.graphics_boxes.len(), 3);
+        let has_blue = rv
+            .buffer
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|px| px[0] == 42 && px[1] == 98 && px[2] == 168);
+        let has_red = rv
+            .buffer
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|px| px[0] == 196 && px[1] == 74 && px[2] == 54);
+        assert!(has_blue, "raster PNG box should render blue pixels");
+        assert!(has_red, "WPG 2.0 ellipse should render red pixels");
+        assert!(rv.reveal_hits.len() >= 3);
+    }
 }

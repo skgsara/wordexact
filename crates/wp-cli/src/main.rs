@@ -245,6 +245,18 @@ enum Subcommands {
         #[arg(long)]
         mark_moved: bool,
     },
+    /// Recalculate all Table Pro formulas and inline Floating Cells in a .wpd file.
+    Recalc {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Detect and decode any supported WPG 1.0/2.0, BMP, PNG, JPEG, TIFF, or EPS graphic file.
+    InspectGraphic {
+        #[arg(long)]
+        file: PathBuf,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -484,7 +496,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .pages
                 .iter()
                 .map(|pg| {
-                    serde_json::json!({
+                    let mut obj = serde_json::json!({
                         "page_index": pg.page_index,
                         "displayed_page_number": pg.displayed_page_number,
                         "page_width_wpu": pg.page_width_wpu,
@@ -502,7 +514,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "page_number_line": pg.page_number_line.as_ref().map(serialize_line),
                         "line_count": pg.lines.len(),
                         "lines": pg.lines.iter().map(serialize_line).collect::<Vec<_>>(),
-                    })
+                    });
+                    if !pg.graphics_boxes.is_empty() {
+                        obj["graphics_box_count"] = serde_json::json!(pg.graphics_boxes.len());
+                    }
+                    obj
                 })
                 .collect();
             let out = serde_json::json!({
@@ -908,6 +924,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "bytes": out_bytes.len(),
                     "sha256": sha256_hex(&out_bytes),
                     "summary": summary,
+                }))?
+            );
+        }
+        Subcommands::Recalc { input, out } => {
+            let bytes = fs::read(&input)?;
+            let mut doc = Document::from_wpd_bytes(&bytes)?;
+            let report = doc.recalculate_tables();
+            let out_bytes = doc.to_wpd_bytes();
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&out, &out_bytes)?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "out": out.display().to_string(),
+                    "bytes": out_bytes.len(),
+                    "sha256": sha256_hex(&out_bytes),
+                    "report": report,
+                }))?
+            );
+        }
+        Subcommands::InspectGraphic { file } => {
+            let bytes = fs::read(&file)?;
+            let fmt = wp_core::detect_image_format(&bytes);
+            let decoded = wp_core::decode_graphic(&bytes)?;
+            let (kind, width, height, primitive_count) = match decoded {
+                wp_core::DecodedGraphic::Raster(r) => ("raster", r.width, r.height, 0usize),
+                wp_core::DecodedGraphic::Vector(v) => (
+                    "vector",
+                    v.width_wpu.max(0) as u32,
+                    v.height_wpu.max(0) as u32,
+                    v.primitives.len(),
+                ),
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "format": format!("{fmt:?}").to_lowercase(),
+                    "kind": kind,
+                    "width": width,
+                    "height": height,
+                    "primitive_count": primitive_count,
+                    "bytes": bytes.len(),
+                    "sha256": sha256_hex(&bytes),
                 }))?
             );
         }
@@ -1951,5 +2016,40 @@ mod tests {
         assert_eq!(counts_a.d1_15_opaque_id_normalized, 1);
         assert_eq!(counts_a.e0_tab_action_stripped, 1);
         assert_eq!(counts_b.d1_15_opaque_id_normalized, 1);
+    }
+
+    #[test]
+    fn phase9_m3_json_commands_and_diff_canonicalizer() {
+        let mut sess = json_session::JsonSession::new(
+            RenderConfig::default(),
+            PageRenderer::new(),
+        );
+        let cmds = [
+            r#"{"cmd":"insert_image_box","synthetic":"png_gradient","def":{"width_wpu":1800,"height_wpu":1200,"wrap":"square_left"},"caption":"Fig 1"}"#,
+            r#"{"cmd":"insert_text_box","text":"Callout","def":{"width_wpu":2400,"height_wpu":600,"fill_rgb":[240,244,250]}}"#,
+            r#"{"cmd":"insert_vector_box","scene":{"width_wpu":1800,"height_wpu":1200,"shapes":[{"type":"rect","x":100,"y":100,"w":600,"h":400,"fill_rgb":[42,98,168],"stroke_rgb":[0,0,0],"stroke_wpu":12}]}}"#,
+            r#"{"cmd":"insert_chart_box","chart":{"chart_type":"bar","title":"Q1","categories":["A","B"],"series":[{"name":"S","values_milli":[10000,25000]}]}}"#,
+            r#"{"cmd":"insert_equation_box","source":"{a+b} OVER c","inline":false}"#,
+            r#"{"cmd":"insert_table","cols":3,"rows":2,"cells":["Item","Qty","Tot","Pen","3",""]}"#,
+            r#"{"cmd":"table_move_cell","dir":"prev"}"#,
+            r#"{"cmd":"table_set_pro_meta","meta":{"name":"T1","header_rows":1}}"#,
+            r#"{"cmd":"table_set_row_header","is_header":true}"#,
+            r#"{"cmd":"table_set_cell_formula","row":1,"col":2,"formula":"B2*5","num_format":{"currency":2}}"#,
+            r#"{"cmd":"move_cursor","direction":"doc_end"}"#,
+            r#"{"cmd":"insert_floating_cell","name":"Tot","formula":"T1.C2","num_format":{"currency":2}}"#,
+            r#"{"cmd":"recalculate_tables"}"#,
+            r#"{"cmd":"dump_layout"}"#,
+        ];
+        let mut last = serde_json::Value::Null;
+        for line in cmds {
+            let cmd: json_session::Command = serde_json::from_str(line).unwrap();
+            last = sess.execute(cmd).unwrap();
+            assert_eq!(last["ok"], true, "failed cmd {line}: {last}");
+        }
+        assert!(last["pages"][0]["graphics_box_count"].as_u64().unwrap() >= 4);
+        assert!(sess.doc.plain_text().contains("$15.00"));
+        let toks = sess.doc.tokens().to_vec();
+        let (_, counts) = diff::canonicalize_tokens(&toks);
+        assert!(counts.db_80_86_canonicalized >= 5);
     }
 }

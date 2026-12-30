@@ -501,6 +501,226 @@ impl PixelBuffer {
         writer.write_image_data(&self.data)?;
         Ok(())
     }
+
+    /// Nearest-neighbor pure-integer scaled RGBA8 blit clipped to `clip` (`[x0, y0, x1, y1]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_rgba_scaled_clipped(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        dw: i32,
+        dh: i32,
+        src_w: u32,
+        src_h: u32,
+        src_rgba: &[u8],
+        clip: [i32; 4],
+    ) {
+        if dw <= 0 || dh <= 0 || src_w == 0 || src_h == 0 {
+            return;
+        }
+        let expected = (src_w as usize)
+            .checked_mul(src_h as usize)
+            .and_then(|n| n.checked_mul(4));
+        if expected.is_none_or(|e| src_rgba.len() < e) {
+            return;
+        }
+        let cx0 = clip[0].max(0).max(dx);
+        let cy0 = clip[1].max(0).max(dy);
+        let cx1 = clip[2].min(self.width as i32).min(dx.saturating_add(dw));
+        let cy1 = clip[3].min(self.height as i32).min(dy.saturating_add(dh));
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let sw = src_w as i64;
+        let sh = src_h as i64;
+        let dwi = dw as i64;
+        let dhi = dh as i64;
+        for py in cy0..cy1 {
+            let sy = ((((py - dy) as i64) * sh) / dhi).clamp(0, sh - 1) as usize;
+            let row_off = sy * (src_w as usize);
+            for px in cx0..cx1 {
+                let sx = ((((px - dx) as i64) * sw) / dwi).clamp(0, sw - 1) as usize;
+                let idx = (row_off + sx) * 4;
+                let a = src_rgba[idx + 3];
+                if a > 0 {
+                    self.blend_pixel(
+                        px,
+                        py,
+                        [src_rgba[idx], src_rgba[idx + 1], src_rgba[idx + 2], 255],
+                        a,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Pure-integer Bresenham line with square brush thickness and optional dash pattern.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_line_thick_clipped(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        thickness: i32,
+        rgba: [u8; 4],
+        dashed: bool,
+        clip: [i32; 4],
+    ) {
+        let th = thickness.max(1);
+        let half_lo = (th - 1) / 2;
+        let mut cx = x0;
+        let mut cy = y0;
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let mut step = 0i32;
+        let mut guard = (dx.saturating_add(dy.abs()).saturating_add(4)).min(65_536);
+
+        loop {
+            let draw_here = !dashed || (step % 10) < 6;
+            if draw_here {
+                if th == 1 {
+                    if cx >= clip[0] && cx < clip[2] && cy >= clip[1] && cy < clip[3] {
+                        self.blend_pixel(cx, cy, rgba, rgba[3]);
+                    }
+                } else {
+                    self.fill_rect_clipped(cx - half_lo, cy - half_lo, th, th, rgba, clip);
+                }
+            }
+            if (cx == x1 && cy == y1) || guard <= 0 {
+                break;
+            }
+            guard -= 1;
+            let e2 = err.saturating_mul(2);
+            if e2 >= dy {
+                err += dy;
+                cx += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                cy += sy;
+            }
+            step = step.wrapping_add(1);
+        }
+    }
+
+    /// Stroke an open or closed polyline using pure-integer thick Bresenham segments.
+    pub fn stroke_polyline_clipped(
+        &mut self,
+        points: &[[i32; 2]],
+        closed: bool,
+        thickness: i32,
+        rgba: [u8; 4],
+        dashed: bool,
+        clip: [i32; 4],
+    ) {
+        if points.len() < 2 {
+            return;
+        }
+        for pair in points.windows(2) {
+            self.draw_line_thick_clipped(
+                pair[0][0], pair[0][1], pair[1][0], pair[1][1], thickness, rgba, dashed, clip,
+            );
+        }
+        if closed && points.len() >= 3 {
+            let first = points[0];
+            let last = points[points.len() - 1];
+            self.draw_line_thick_clipped(
+                last[0], last[1], first[0], first[1], thickness, rgba, dashed, clip,
+            );
+        }
+    }
+
+    /// Pure-integer scanline even-odd polygon fill clipped to `clip`.
+    pub fn fill_polygon_clipped(
+        &mut self,
+        points: &[[i32; 2]],
+        rgba: [u8; 4],
+        clip: [i32; 4],
+    ) {
+        if points.len() < 3 {
+            return;
+        }
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        for p in points {
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
+        let y0 = min_y.max(clip[1]).max(0);
+        let y1 = max_y.min(clip[3].saturating_sub(1)).min(self.height as i32 - 1);
+        if y1 < y0 {
+            return;
+        }
+        let mut xs: Vec<i32> = Vec::with_capacity(points.len());
+        let n = points.len();
+        for py in y0..=y1 {
+            xs.clear();
+            let scan_y2 = py as i64 * 2 + 1;
+            for i in 0..n {
+                let p0 = points[i];
+                let p1 = points[(i + 1) % n];
+                let ay = p0[1] as i64 * 2;
+                let by = p1[1] as i64 * 2;
+                if (ay <= scan_y2 && by > scan_y2) || (by <= scan_y2 && ay > scan_y2) {
+                    let dy = by - ay;
+                    let num = (scan_y2 - ay) * (p1[0] as i64 - p0[0] as i64);
+                    let ix = p0[0] as i64 + if dy > 0 {
+                        (num + dy / 2) / dy
+                    } else {
+                        (num - dy.abs() / 2) / dy
+                    };
+                    xs.push(ix.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+                }
+            }
+            xs.sort_unstable();
+            for pair in xs.chunks_exact(2) {
+                let x_start = pair[0].max(clip[0]).max(0);
+                let x_end = pair[1].min(clip[2]).min(self.width as i32);
+                if x_end > x_start {
+                    self.fill_rect_clipped(x_start, py, x_end - x_start, 1, rgba, clip);
+                }
+            }
+        }
+    }
+
+    /// Pure-integer filled ellipse clipped to `clip`.
+    pub fn fill_ellipse_clipped(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        rx: i32,
+        ry: i32,
+        rgba: [u8; 4],
+        clip: [i32; 4],
+    ) {
+        if rx <= 0 || ry <= 0 {
+            return;
+        }
+        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 36);
+        self.fill_polygon_clipped(&pts, rgba, clip);
+    }
+
+    /// Pure-integer stroked ellipse clipped to `clip`.
+    pub fn stroke_ellipse_clipped(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        rx: i32,
+        ry: i32,
+        thickness: i32,
+        rgba: [u8; 4],
+        clip: [i32; 4],
+    ) {
+        if rx <= 0 || ry <= 0 {
+            return;
+        }
+        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 36);
+        self.stroke_polyline_clipped(&pts, true, thickness, rgba, false, clip);
+    }
 }
 
 #[inline]

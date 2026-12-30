@@ -27,11 +27,14 @@ pub const PACKET_INITIAL_FONT: u8 = 0x25;
 pub const PACKET_STYLE_DATA: u8 = 0x30;
 pub const PACKET_OUTLINE_STYLE: u8 = 0x31;
 pub const PACKET_DOCUMENT_DATES: u8 = 0x34;
+pub const PACKET_GRAPHICS_BOX_STYLE: u8 = 0x40;
 pub const PACKET_BORDER_STYLE: u8 = 0x42;
 pub const PACKET_FILL_STYLE: u8 = 0x43;
 pub const PACKET_DESIRED_FONT: u8 = 0x55;
+pub const PACKET_GRAPHICS_BOX_POS: u8 = 0x59;
 pub const PACKET_PREFIX_TIMESTAMP: u8 = 0x5E;
 pub const PACKET_PAGE_NUM_FORMAT: u8 = 0x62;
+pub const PACKET_GRAPHICS_DATA: u8 = 0x6F;
 pub const PACKET_FORMATTER_UNDO_STATE: u8 = 0x77;
 
 /// WordPerfect 6/7/8 style kind (`0x30` Style Data byte 26).
@@ -1114,6 +1117,37 @@ impl WpdPrefix {
         self.append_packet(0x09, PACKET_BORDER_STYLE, 2, border_bytes)
     }
 
+    /// Append a Graphics Data (`0x6F`) packet (WPG/BMP/PNG/JPEG/TIFF/EPS or equation UTF-8 bytes),
+    /// returning its 1-based prefix ID.
+    pub fn add_graphics_data_packet(&mut self, raw_bytes: &[u8]) -> u16 {
+        self.append_packet(0x00, PACKET_GRAPHICS_DATA, 1, raw_bytes.to_vec())
+    }
+
+    /// Return raw bytes of a Graphics Data (`0x6F`) packet by 1-based PID.
+    pub fn graphics_data_bytes(&self, pid: u16) -> Option<&[u8]> {
+        let pkt = self.packet_by_id(pid)?;
+        if pkt.packet_type == PACKET_GRAPHICS_DATA && !pkt.data.is_empty() {
+            Some(&pkt.data)
+        } else {
+            None
+        }
+    }
+
+    /// Resolve a Graphics Data Reference (`0x40`) packet's child `0x6F` Graphics Data PID, if present.
+    pub fn graphics_ref_data_pid(&self, ref_pid: u16) -> Option<u16> {
+        let pkt = self.packet_by_id(ref_pid)?;
+        if pkt.packet_type == PACKET_GRAPHICS_DATA {
+            return Some(ref_pid);
+        }
+        if pkt.packet_type != PACKET_GRAPHICS_BOX_STYLE {
+            return None;
+        }
+        let child_pids = pkt.child_ids()?;
+        child_pids
+            .into_iter()
+            .find(|&cid| self.graphics_data_bytes(cid).is_some())
+    }
+
     /// Return the decoded Extended Document Summary (`0x12`) packet, if present.
     pub fn document_summary(&self) -> Option<DocumentSummary> {
         self.packets
@@ -1545,6 +1579,24 @@ impl WpdPrefix {
                 {
                     map.insert(old_pid, existing.id);
                     return Some(existing.id);
+                }
+            }
+            if pkt.packet_type == PACKET_GRAPHICS_BOX_STYLE {
+                if let Some(children) = pkt.child_ids() {
+                    let mut new_data = pkt.data.clone();
+                    for (i, &cid) in children.iter().enumerate() {
+                        if cid != 0 {
+                            if let Some(nc) = ensure_copied(dst, src, cid, map, depth + 1) {
+                                let o = 2 + i * 2;
+                                if o + 2 <= new_data.len() {
+                                    new_data[o..o + 2].copy_from_slice(&nc.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                    let new_pid = dst.append_packet(pkt.flags, pkt.packet_type, pkt.use_count, new_data);
+                    map.insert(old_pid, new_pid);
+                    return Some(new_pid);
                 }
             }
             if pkt.packet_type == PACKET_COMMENT_REF {

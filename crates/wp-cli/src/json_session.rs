@@ -634,9 +634,115 @@ pub enum Command {
         #[serde(default)]
         mode: Option<String>,
     },
+    // Phase 9 M3: Graphics Boxes, Vector Scenes, Charts, Equations, Table Pro & Floating Cells.
+    InsertImageBox {
+        #[serde(default)]
+        path: Option<PathBuf>,
+        #[serde(default)]
+        bytes_hex: Option<String>,
+        #[serde(default)]
+        synthetic: Option<String>,
+        #[serde(default)]
+        def: wp_core::GraphicsBoxDef,
+        #[serde(default)]
+        caption: Option<String>,
+    },
+    InsertTextBox {
+        text: String,
+        #[serde(default)]
+        def: wp_core::GraphicsBoxDef,
+        #[serde(default)]
+        caption: Option<String>,
+    },
+    InsertVectorBox {
+        scene: wp_core::VectorScene,
+        #[serde(default)]
+        def: wp_core::GraphicsBoxDef,
+        #[serde(default)]
+        caption: Option<String>,
+    },
+    InsertChartBox {
+        chart: wp_core::ChartSpec,
+        #[serde(default)]
+        def: wp_core::GraphicsBoxDef,
+        #[serde(default)]
+        caption: Option<String>,
+    },
+    InsertEquationBox {
+        source: String,
+        #[serde(default)]
+        def: wp_core::GraphicsBoxDef,
+        #[serde(default)]
+        inline: bool,
+        #[serde(default)]
+        caption: Option<String>,
+    },
+    TableMoveCell {
+        dir: String,
+        #[serde(default)]
+        auto_append_row: bool,
+    },
+    TableInsertRow {
+        #[serde(default)]
+        above: bool,
+    },
+    TableDeleteRow,
+    TableInsertCol {
+        #[serde(default)]
+        left: bool,
+    },
+    TableDeleteCol,
+    TableMergeCells {
+        r0: usize,
+        c0: usize,
+        r1: usize,
+        c1: usize,
+    },
+    TableSplitCell {
+        #[serde(default = "default_split_cols")]
+        split_cols: usize,
+        #[serde(default = "default_split_rows")]
+        split_rows: usize,
+    },
+    TableSetProMeta {
+        meta: wp_core::TableProMeta,
+    },
+    TableSetRowHeader {
+        is_header: bool,
+    },
+    TableSetCellStyle {
+        #[serde(default)]
+        row: Option<usize>,
+        #[serde(default)]
+        col: Option<usize>,
+        style: wp_core::TableCellStyle,
+    },
+    TableSetCellFormula {
+        #[serde(default)]
+        row: Option<usize>,
+        #[serde(default)]
+        col: Option<usize>,
+        formula: String,
+        #[serde(default)]
+        num_format: wp_core::CellNumberFormat,
+    },
+    InsertFloatingCell {
+        name: String,
+        formula: String,
+        #[serde(default)]
+        num_format: wp_core::CellNumberFormat,
+    },
+    RecalculateTables,
     DumpRevealCodes,
     DumpLayout,
     GetState,
+}
+
+fn default_split_cols() -> usize {
+    2
+}
+fn default_split_rows() -> usize {
+    1
 }
 
 fn default_fn_sep() -> i32 {
@@ -1192,6 +1298,9 @@ impl JsonSession {
                     }
                     if !pg.bookmark_targets.is_empty() {
                         map.insert("bookmark_targets".into(), serde_json::json!(pg.bookmark_targets));
+                    }
+                    if !pg.graphics_boxes.is_empty() {
+                        map.insert("graphics_box_count".into(), pg.graphics_boxes.len().into());
                     }
                 }
                 obj
@@ -3170,6 +3279,146 @@ impl JsonSession {
                 remove_compare_markings(&mut self.doc, m);
                 Ok(serde_json::json!({ "ok": true }))
             }
+            Command::InsertImageBox {
+                path,
+                bytes_hex,
+                synthetic,
+                def,
+                caption,
+            } => {
+                let bytes = if let Some(p) = path {
+                    fs::read(&p)?
+                } else if let Some(hx) = bytes_hex {
+                    decode_hex_str(&hx)?
+                } else if let Some(kind) = synthetic {
+                    synthetic_graphic_bytes(&kind)?
+                } else {
+                    return Err("insert_image_box requires path, bytes_hex, or synthetic".into());
+                };
+                let cap_toks: Option<Vec<Token>> = caption
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().map(Token::Char).collect());
+                let pid = self
+                    .doc
+                    .insert_image_box(&bytes, def, cap_toks.as_deref())?;
+                Ok(serde_json::json!({ "ok": true, "content_pid": pid }))
+            }
+            Command::InsertTextBox { text, def, caption } => {
+                let mut body = Vec::new();
+                for (i, line) in text.split('\n').enumerate() {
+                    if i > 0 {
+                        body.push(Token::HardReturn);
+                    }
+                    for ch in line.chars().filter(|&c| c != '\r') {
+                        body.push(Token::Char(ch));
+                    }
+                }
+                let cap_toks: Option<Vec<Token>> = caption
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().map(Token::Char).collect());
+                let pid = self.doc.insert_text_box(&body, def, cap_toks.as_deref());
+                Ok(serde_json::json!({ "ok": true, "content_pid": pid }))
+            }
+            Command::InsertVectorBox { scene, def, caption } => {
+                let cap_toks: Option<Vec<Token>> = caption
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().map(Token::Char).collect());
+                let pid = self.doc.insert_vector_box(&scene, def, cap_toks.as_deref());
+                Ok(serde_json::json!({ "ok": true, "content_pid": pid }))
+            }
+            Command::InsertChartBox { chart, def, caption } => {
+                let cap_toks: Option<Vec<Token>> = caption
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().map(Token::Char).collect());
+                let pid = self.doc.insert_chart_box(&chart, def, cap_toks.as_deref());
+                Ok(serde_json::json!({ "ok": true, "content_pid": pid }))
+            }
+            Command::InsertEquationBox {
+                source,
+                def,
+                inline,
+                caption,
+            } => {
+                let cap_toks: Option<Vec<Token>> = caption
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().map(Token::Char).collect());
+                let pid = self
+                    .doc
+                    .insert_equation_box(&source, def, inline, cap_toks.as_deref());
+                Ok(serde_json::json!({ "ok": true, "content_pid": pid }))
+            }
+            Command::TableMoveCell {
+                dir,
+                auto_append_row,
+            } => {
+                let ok = match dir.trim().to_ascii_lowercase().as_str() {
+                    "prev" | "previous" | "back" => self.doc.table_move_prev_cell(),
+                    _ => self.doc.table_move_next_cell(auto_append_row),
+                };
+                Ok(serde_json::json!({ "ok": ok, "cursor": self.doc.cursor() }))
+            }
+            Command::TableInsertRow { above } => {
+                let ok = self.doc.insert_table_row(above);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableDeleteRow => {
+                let ok = self.doc.delete_table_row();
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableInsertCol { left } => {
+                let ok = self.doc.insert_table_col(left);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableDeleteCol => {
+                let ok = self.doc.delete_table_col();
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableMergeCells { r0, c0, r1, c1 } => {
+                let ok = self.doc.merge_table_cells(r0, c0, r1, c1);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableSplitCell {
+                split_cols,
+                split_rows,
+            } => {
+                let ok = self.doc.split_table_cell(split_cols, split_rows);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableSetProMeta { meta } => {
+                let ok = self.doc.set_table_pro_meta(meta);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableSetRowHeader { is_header } => {
+                let ok = self.doc.set_table_row_header(is_header);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableSetCellStyle { row, col, style } => {
+                let ok = self.doc.set_table_cell_style(row, col, style);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableSetCellFormula {
+                row,
+                col,
+                formula,
+                num_format,
+            } => {
+                let ok = self
+                    .doc
+                    .set_table_cell_formula(row, col, &formula, num_format);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::InsertFloatingCell {
+                name,
+                formula,
+                num_format,
+            } => {
+                self.doc.insert_floating_cell(&name, &formula, num_format);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::RecalculateTables => {
+                let rep = self.doc.recalculate_tables();
+                Ok(serde_json::json!({ "ok": true, "report": rep }))
+            }
             Command::DumpRevealCodes => {
                 let sel = self.normalized_selection().map(|(lo, hi)| [lo, hi]);
                 Ok(serde_json::json!({
@@ -3235,5 +3484,147 @@ fn parse_toc_fmt(s: Option<&str>) -> Result<TocPageFormat, Box<dyn std::error::E
         Some("follows_entry_parens" | "parens") => Ok(TocPageFormat::FollowsEntryParens),
         Some("none") => Ok(TocPageFormat::None),
         Some(other) => Err(format!("unknown toc/index/toa format '{other}'").into()),
+    }
+}
+
+fn decode_hex_str(s: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let clean: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.len() % 2 != 0 {
+        return Err("bytes_hex length must be even".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        out.push(u8::from_str_radix(&clean[i..i + 2], 16)?);
+    }
+    Ok(out)
+}
+
+fn synthetic_graphic_bytes(kind: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "png_gradient" => {
+            let (w, h) = (24u32, 16u32);
+            let mut pb = wp_render::PixelBuffer::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((x * 220) / (w - 1) + 25) as u8;
+                    let g = ((y * 190) / (h - 1) + 40) as u8;
+                    let b = if ((x / 4) + (y / 4)) % 2 == 0 { 180u8 } else { 70u8 };
+                    let a = if x == 0 || y == 0 || x == w - 1 || y == h - 1 { 255u8 } else { 235u8 };
+                    pb.set_pixel(x, y, [r, g, b, a]);
+                }
+            }
+            Ok(pb.encode_png()?)
+        }
+        "bmp_test" => {
+            let (w, h) = (16usize, 12usize);
+            let stride = (w * 3 + 3) & !3;
+            let px_bytes = stride * h;
+            let file_size = 54 + px_bytes;
+            let mut bmp = vec![0u8; file_size];
+            bmp[0..2].copy_from_slice(b"BM");
+            bmp[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bmp[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+            bmp[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+            bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+            bmp[34..38].copy_from_slice(&(px_bytes as u32).to_le_bytes());
+            for y in 0..h {
+                let row_off = 54 + (h - 1 - y) * stride;
+                for x in 0..w {
+                    let b = 40 + ((x * 200) / w) as u8;
+                    let g = 180u8.saturating_sub(((y * 120) / h) as u8);
+                    let r = 60 + ((y * 160) / h) as u8;
+                    bmp[row_off + x * 3..row_off + x * 3 + 3].copy_from_slice(&[b, g, r]);
+                }
+            }
+            Ok(bmp)
+        }
+        "jpeg_test" => {
+            let (w, h) = (16u32, 16u32);
+            let mut rgb = vec![0u8; (w * h * 3) as usize];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let o = (y * w as usize + x) * 3;
+                    let color = match (x >= 8, y >= 8) {
+                        (false, false) => [210, 60, 50],
+                        (true, false) => [50, 160, 80],
+                        (false, true) => [50, 95, 200],
+                        (true, true) => [215, 170, 40],
+                    };
+                    rgb[o..o + 3].copy_from_slice(&color);
+                }
+            }
+            Ok(wp_core::encode_baseline_jpeg_rgb(w, h, &rgb)?)
+        }
+        "tiff_test" => {
+            let (w, h) = (8u32, 8u32);
+            let mut tiff = Vec::new();
+            tiff.extend_from_slice(b"II*\0");
+            tiff.extend_from_slice(&8u32.to_le_bytes());
+            tiff.extend_from_slice(&7u16.to_le_bytes());
+            let px_off = 8u32 + 2 + 7 * 12 + 4;
+            let add_e = |buf: &mut Vec<u8>, tag: u16, typ: u16, cnt: u32, val: u32| {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&typ.to_le_bytes());
+                buf.extend_from_slice(&cnt.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+            };
+            add_e(&mut tiff, 256, 4, 1, w);
+            add_e(&mut tiff, 257, 4, 1, h);
+            add_e(&mut tiff, 258, 3, 1, 8);
+            add_e(&mut tiff, 259, 3, 1, 1);
+            add_e(&mut tiff, 262, 3, 1, 2);
+            add_e(&mut tiff, 273, 4, 1, px_off);
+            add_e(&mut tiff, 277, 3, 1, 3);
+            tiff.extend_from_slice(&0u32.to_le_bytes());
+            for y in 0..h {
+                for x in 0..w {
+                    tiff.push((40 + x * 28) as u8);
+                    tiff.push((60 + y * 24) as u8);
+                    tiff.push(180);
+                }
+            }
+            Ok(tiff)
+        }
+        "eps_vector" => Ok(
+            b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 180 90\n0.16 0.38 0.66 setrgbcolor\n6 6 168 78 rectfill\n0.96 0.97 0.99 setrgbcolor\n12 12 156 66 rectfill\n0.77 0.29 0.21 setrgbcolor\n24 22 44 46 rectfill\n0.12 0.12 0.12 setrgbcolor\n/Helvetica findfont 12 scalefont setfont\n78 41 moveto (EPS OK) show\n".to_vec(),
+        ),
+        "wpg1_test" | "wpg2_test" => {
+            let vg = wp_core::VectorGraphic {
+                width_wpu: 2400,
+                height_wpu: 1200,
+                bg_rgb: Some([248, 250, 254]),
+                primitives: vec![
+                    wp_core::VectorPrimitive::Rect {
+                        x: 120,
+                        y: 120,
+                        w: 960,
+                        h: 960,
+                        radius_wpu: 0,
+                        fill_rgb: Some([42, 98, 168]),
+                        stroke_rgb: Some([0, 0, 0]),
+                        stroke_wpu: 18,
+                    },
+                    wp_core::VectorPrimitive::Ellipse {
+                        cx: 1740,
+                        cy: 600,
+                        rx: 420,
+                        ry: 360,
+                        fill_rgb: Some([196, 74, 54]),
+                        stroke_rgb: Some([0, 0, 0]),
+                        stroke_wpu: 18,
+                    },
+                ],
+                meta_json: None,
+            };
+            if kind.eq_ignore_ascii_case("wpg1_test") {
+                Ok(wp_core::encode_wpg1(&vg))
+            } else {
+                Ok(wp_core::encode_wpg2(&vg))
+            }
+        }
+        other => Err(format!("unknown synthetic graphic kind '{other}'").into()),
     }
 }

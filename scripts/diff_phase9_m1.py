@@ -274,7 +274,7 @@ def verify_offline(
     extracted = ""
     if shutil.which("pdftotext"):
         pt = subprocess.run(
-            ["pdftotext", str(pdf_path), "-"],
+            ["pdftotext", "-enc", "UTF-8", str(pdf_path), "-"],
             capture_output=True,
             text=True,
             encoding="utf-8",

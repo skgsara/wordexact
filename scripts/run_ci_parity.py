@@ -449,6 +449,43 @@ def main() -> int:
         f"pdf={p9m2_digests['pdf_sha256'][:12]}"
     )
 
+    # 11. Phase 9 Milestone 3 (graphics boxes, WPG/raster/EPS, vector/chart, equations, Table Pro, floating cells).
+    phase9_m3_dir = out_dir / "phase9_m3"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/diff_phase9_m3.py",
+            "--wp-cli-only",
+            "--wp-cli",
+            str(cli),
+            "--font-dir",
+            font_dir,
+            "--out-dir",
+            str(phase9_m3_dir),
+        ],
+        check=True,
+    )
+    p9m3_summary = json.loads((phase9_m3_dir / "summary.json").read_text(encoding="utf-8"))
+    if p9m3_summary.get("all_passed") is not True:
+        raise AssertionError(f"Phase 9 M3 offline verification failed: {p9m3_summary}")
+    p9m3_fix = p9m3_summary["fixture"]
+    p9m3_digests = {
+        "wpd_sha256": p9m3_fix["wpd_sha256"],
+        "page1_png_sha256": p9m3_fix["page1_png_sha256"],
+        "page2_png_sha256": p9m3_fix["page2_png_sha256"],
+        "page3_png_sha256": p9m3_fix["page3_png_sha256"],
+        "ps_sha256": p9m3_fix["ps_sha256"],
+        "pdf_sha256": p9m3_fix["pdf_sha256"],
+    }
+    print(
+        f"phase9_m3: wpd={p9m3_digests['wpd_sha256'][:12]} "
+        f"p1={p9m3_digests['page1_png_sha256'][:12]} "
+        f"p2={p9m3_digests['page2_png_sha256'][:12]} "
+        f"p3={p9m3_digests['page3_png_sha256'][:12]} "
+        f"ps={p9m3_digests['ps_sha256'][:12]} "
+        f"pdf={p9m3_digests['pdf_sha256'][:12]}"
+    )
+
     report = {
         "platform": args.platform,
         "target": args.target,
@@ -463,6 +500,7 @@ def main() -> int:
         "phase5_m4": p5m4_digests,
         "phase9_m1": p9m1_digests,
         "phase9_m2": p9m2_digests,
+        "phase9_m3": p9m3_digests,
     }
     out_file = out_dir / f"parity-{args.platform}.json"
     out_file.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

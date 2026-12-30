@@ -37,6 +37,7 @@ pub struct VolatileCounts {
     pub d4_26_27_deletable_stripped: usize,
     pub d1_15_opaque_id_normalized: usize,
     pub e0_tab_action_stripped: usize,
+    pub db_80_86_canonicalized: usize,
 }
 
 /// Strip accounted-for WP 8.1 runtime/formatter volatile codes and normalize equivalent EOL/formatting tokens.
@@ -394,6 +395,33 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                     continue;
                 }
                 out.push(tok.clone());
+            }
+            Token::RawVariable(v) if v.group == 0xDB && (0x80..=0x86).contains(&v.subgroup) => {
+                let canon = match v.subgroup {
+                    0x80 => v
+                        .graphics_box_full()
+                        .map(|(def, cpid, cap_pid)| RawVariableFunction::graphics_box_code(&def, cpid, cap_pid)),
+                    0x82 => v
+                        .table_pro_meta()
+                        .map(|m| RawVariableFunction::table_pro_meta_code(&m)),
+                    0x83 => v
+                        .table_row_meta()
+                        .map(|m| RawVariableFunction::table_row_meta_code(&m)),
+                    0x84 => v
+                        .table_cell_style()
+                        .map(|s| RawVariableFunction::table_cell_style_code(&s)),
+                    0x85 => v
+                        .floating_cell_begin()
+                        .map(|f| RawVariableFunction::floating_cell_begin_code(&f)),
+                    0x86 => Some(RawVariableFunction::floating_cell_end_code()),
+                    _ => None,
+                };
+                if let Some(c) = canon {
+                    counts.db_80_86_canonicalized += 1;
+                    out.push(Token::RawVariable(c));
+                } else {
+                    out.push(tok.clone());
+                }
             }
             other => out.push(other.clone()),
         }

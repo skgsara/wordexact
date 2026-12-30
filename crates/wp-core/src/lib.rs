@@ -5,18 +5,22 @@
 //! Strictly free of GUI, FreeType, X11, and OS-specific rendering dependencies.
 
 pub mod afm;
+pub mod chart;
 pub mod codes;
 pub mod compare;
 pub mod document;
+pub mod equation;
 pub mod export;
 pub mod gap_buffer;
 pub mod generate;
+pub mod graphics;
 pub mod hash;
 pub mod hyphen;
 pub mod layout;
 pub mod macro_engine;
 pub mod outline;
 pub mod prefs;
+pub mod table_formula;
 pub mod undo;
 pub mod units;
 pub mod wp_charsets;
@@ -26,15 +30,34 @@ pub use afm::{
     adobe_glyph_name_to_unicode, unicode_to_adobe_glyph_name, AfmError, AfmHeader, AfmMetrics,
     WP81_AUTO_LEADING_WPU,
 };
+pub use chart::{
+    ChartSeries, ChartSpec, ChartType, VectorScene, VectorShape, DEFAULT_CHART_PALETTE,
+};
 pub use codes::{
-    AdvanceKind, Attribute, CenterPageMode, ColumnDef, ColumnType, ColumnWidthSpec, CrossRefKind,
-    DefToa, DefToc, DelayCodesSpec, FootnoteOptions, HeaderFooterKind, HeaderFooterOccurrence,
+    AdvanceKind, Attribute, BorderEdgeStyle, BorderLineStyle, BoxAnchor, BoxHorizAlign,
+    BoxVertAlign, BoxWrapType, CaptionPosition, CenterPageMode, ColumnDef, ColumnType,
+    ColumnWidthSpec, CrossRefKind, DefToa, DefToc, DelayCodesSpec, FloatingCellDef,
+    FootnoteOptions, GraphicsBoxDef, GraphicsBoxKind, HeaderFooterKind, HeaderFooterOccurrence,
     HyperlinkDef, InlineNumberKind, KeepTogetherKind, NoteKind, PageNumberMethod,
     PageNumberPosition, RawVariableFunction, StyleMarkerKind, TabAction, TabAlign, TabSetDef,
-    TabStop, TableCellMeta, TableCellSpan, TableColDef, TocPageFormat, Token, WatermarkKind,
-    HYPH_CANCEL, HYPH_HARD, HYPH_SOFT, HYPH_SOFT_RETURN, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
-    SUPPRESS_HEADER_A, SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
-    SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B, WP_INTL_SHORTHANDS,
+    TabStop, TableCellMeta, TableCellSpan, TableCellStyle, TableColDef, TableProMeta,
+    TableRowMeta, TableVertAlign, TocPageFormat, Token, WatermarkKind, HYPH_CANCEL, HYPH_HARD,
+    HYPH_SOFT, HYPH_SOFT_RETURN, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B, SUPPRESS_HEADER_A,
+    SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER, SUPPRESS_WATERMARK_A,
+    SUPPRESS_WATERMARK_B, WP_INTL_SHORTHANDS,
+};
+pub use equation::{layout_equation_wpu, parse_equation, EqLineSegment, EqNode, LaidOutEquation};
+pub use graphics::{
+    arc_polygon_points, composite_rgba_over_white_rgb888, decode_bmp, decode_eps, decode_graphic,
+    decode_jpeg, decode_png, decode_tiff, decode_wpg1, decode_wpg2, detect_image_format,
+    ellipse_polygon_points, encode_baseline_jpeg_rgb, encode_wpg1, encode_wpg2,
+    integer_sin_cos_1024, rounded_rect_polygon_points, subdivide_cubic_bezier, DecodedGraphic,
+    DecodedRaster, GraphicsError, ImageFormat, VectorGraphic, VectorPrimitive, MAX_GRAPHIC_DIM,
+    WPG_META_MAGIC,
+};
+pub use table_formula::{
+    eval_formula, format_cell_number, parse_numeric_cell_text, shift_formula_refs, CalcTable,
+    CellNumberFormat, FormulaEnv, RecalcReport,
 };
 pub use compare::{
     compare_documents, remove_compare_markings, CompareGranularity, CompareOptions, CompareSummary,
@@ -53,7 +76,7 @@ pub use wp_charsets::{
     unicode_to_wp_extended_char, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode,
     WpCharsetInfo, WP_CHARSET_COUNT,
 };
-pub use document::{CaseMode, DirtyRange, Document, FindOptions, PageGeometry};
+pub use document::{CaseMode, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext};
 pub use gap_buffer::GapBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{
@@ -67,8 +90,8 @@ pub use layout::{
     collect_layout_index, layout_document, layout_document_pages, AfmMetricsProvider,
     CrossRefTargetValue, DocumentCursor, DocumentLayout, FallbackMetrics, FontLineMetrics,
     FontMetricsProvider, FontStyle, IncrementalLayoutCache, IndexMarkEntry, Justification,
-    LayoutComment, LayoutCursor, LayoutHyperlink, LayoutIndexData, LayoutLine, LayoutOptions,
-    LayoutRect, LayoutRule, LineBreakKind, PageLayout, PositionedGlyph, SelectionRectWpu,
+    LayoutBoxContent, LayoutComment, LayoutCursor, LayoutGraphicsBox, LayoutHyperlink,
+    LayoutIndexData, LayoutLine, LayoutOptions, LayoutRect, LayoutRule, LineBreakKind, PageLayout, PositionedGlyph, SelectionRectWpu,
     ToaMarkEntry, TocIndexEntry, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
     DEFAULT_HEADER_FOOTER_DISTANCE_WPU, DEFAULT_TAB_INTERVAL_WPU,
 };
@@ -94,8 +117,8 @@ pub use wpd::{
     OLE_COMPOUND_MAGIC, PACKET_BOOKMARK_DATA, PACKET_BORDER_STYLE, PACKET_COMMENT_REF,
     PACKET_COUNTERS_DATA, PACKET_DESIRED_FONT, PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS,
     PACKET_EXTENDED_DOC_SUMMARY, PACKET_FILL_STYLE, PACKET_FORMATTER_UNDO_STATE,
-    PACKET_INITIAL_FONT, PACKET_OUTLINE_STYLE, PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT,
-    PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION, PACKET_STYLE_DATA, PACKET_SUBDOCUMENT,
+    PACKET_GRAPHICS_BOX_POS, PACKET_GRAPHICS_BOX_STYLE, PACKET_GRAPHICS_DATA, PACKET_INITIAL_FONT,
+    PACKET_OUTLINE_STYLE, PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION, PACKET_STYLE_DATA, PACKET_SUBDOCUMENT,
     WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET, WPD_HEADER_LEN, WPD_INDEX_ENTRY_LEN,
     WPD_MAGIC,
 };
@@ -2234,5 +2257,98 @@ NOT VALID AT ALL \x7f\x7f
             );
             assert!(!d.tokens().is_empty());
         }
+    }
+
+    #[test]
+    fn phase9_m3_table_pro_floating_cells_and_box_wrap() {
+        let mut doc = Document::new();
+        // Graphics box with SquareLeft wrap + body text wrapping alongside.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&vec![180u8; 4 * 4 * 4]).unwrap();
+        }
+        doc.insert_image_box(
+            &png_bytes,
+            GraphicsBoxDef {
+                kind: GraphicsBoxKind::Image,
+                anchor: BoxAnchor::Paragraph,
+                horiz_align: BoxHorizAlign::Left,
+                wrap: BoxWrapType::SquareRight,
+                width_wpu: 1800,
+                height_wpu: 1200,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        doc.insert_str("Wrapping paragraph text beside the box.");
+        doc.insert_token(Token::HardReturn);
+
+        // Table Pro: 3 cols x 2 rows, auto-append row via table_move_next_cell(true).
+        let cells: Vec<Vec<Token>> = vec![
+            "Item".chars().map(Token::Char).collect(),
+            "Qty".chars().map(Token::Char).collect(),
+            "Total".chars().map(Token::Char).collect(),
+            "Widget".chars().map(Token::Char).collect(),
+            "4".chars().map(Token::Char).collect(),
+            Vec::new(),
+        ];
+        doc.insert_table(3, 2, None, &cells, None);
+        // Move cursor into table (back past 0xD4 0x2B).
+        assert!(doc.table_move_prev_cell());
+        let ctx = doc.table_context_at_cursor().expect("inside table");
+        assert_eq!((ctx.row, ctx.col), (1, 2));
+        assert!(doc.set_table_pro_meta(TableProMeta {
+            name: "Table1".into(),
+            header_rows: 1,
+            default_border: BorderEdgeStyle {
+                style: BorderLineStyle::Double,
+                thickness_wpu: 12,
+                rgb: [0, 0, 0],
+            },
+            header_fill_rgb: Some([210, 220, 235]),
+            header_shading_pct: 0,
+            alt_row_fill_rgb: Some([242, 245, 250]),
+            alt_row_shading_pct: 0,
+        }));
+        assert!(doc.set_table_cell_formula(
+            Some(1),
+            Some(2),
+            "B2*25",
+            CellNumberFormat::Currency(2),
+        ));
+        assert!(doc.table_move_next_cell(true));
+        let ctx2 = doc.table_context_at_cursor().expect("auto-appended row");
+        assert_eq!((ctx2.row, ctx2.col), (2, 0));
+        // Insert/delete row shifts formula reference cleanly.
+        assert!(doc.insert_table_row(true));
+        assert!(doc.delete_table_row());
+        // Jump to row 0 and mark repeating header row.
+        assert!(doc.table_move_prev_cell());
+        assert!(doc.table_move_prev_cell());
+        assert!(doc.table_move_prev_cell());
+        assert!(doc.table_move_prev_cell());
+        assert!(doc.set_table_row_header(true));
+        // Append floating cell after table referencing Table1.C2.
+        doc.move_cursor_doc_end();
+        doc.insert_token(Token::HardReturn);
+        doc.insert_str("Summary: ");
+        doc.insert_floating_cell("GrandTotal", "Table1.C2", CellNumberFormat::Currency(2));
+        let rep = doc.recalculate_tables();
+        assert!(rep.cells_evaluated >= 1);
+        assert!(rep.floating_cells_evaluated >= 1);
+        assert!(rep.errors.is_empty(), "recalc errors: {:?}", rep.errors);
+        assert!(doc.plain_text().contains("$100.00"), "text={}", doc.plain_text());
+
+        // WPD binary round-trip preserves M3 packets & tokens cleanly.
+        let bytes = doc.to_wpd_bytes();
+        let reopened = Document::from_wpd_bytes(&bytes).expect("reopen M3 WPD");
+        let dl = layout_document_pages(&reopened, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl.pages[0].graphics_boxes.len(), 1);
+        assert!(dl.pages[0].lines[0].x_start_wpu > dl.pages[0].margin_left_wpu);
     }
 }

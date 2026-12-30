@@ -142,6 +142,24 @@ pub enum UiAction {
     ShowCompareDialog,
     RemoveCompareMarkings(wp_core::RemoveMarkingsMode),
     ToggleShowComments,
+    ShowInsertImageBoxDialog,
+    ShowTextBoxDialog,
+    ShowVectorDrawDialog,
+    ShowChartDialog,
+    ShowEquationDialog,
+    TableNextCell,
+    TablePrevCell,
+    TableInsertRow,
+    TableDeleteRow,
+    TableInsertCol,
+    TableDeleteCol,
+    TableMergeCells,
+    TableSplitCell,
+    TableToggleHeaderRow,
+    ShowTableBordersShadingDialog,
+    ShowTableFormulaDialog,
+    ShowFloatingCellDialog,
+    RecalculateTables,
     ShowMacroPlayDialog,
     ShowMacroRecordDialog,
     ToggleMacroPause,
@@ -559,15 +577,16 @@ impl DocumentCanvas {
                         true
                     }
                     Event::KeyDown => {
-                        let profile = ev_state
+                        let (profile, in_table) = ev_state
                             .try_borrow()
-                            .map(|st| st.preferences().keyboard.profile)
-                            .unwrap_or_default();
+                            .map(|st| (st.preferences().keyboard.profile, st.document().is_in_table()))
+                            .unwrap_or((KeyboardProfile::default(), false));
                         if let Some(action) = translate_keydown(
                             app::event_key(),
                             app::event_state(),
                             &app::event_text(),
                             profile,
+                            in_table,
                         ) {
                             dispatch(action);
                             return true;
@@ -593,6 +612,7 @@ fn translate_keydown(
     mods: Shortcut,
     text: &str,
     profile: KeyboardProfile,
+    in_table: bool,
 ) -> Option<UiAction> {
     let shift = mods.contains(Shortcut::Shift);
     let alt = mods.contains(Shortcut::Alt);
@@ -603,6 +623,11 @@ fn translate_keydown(
     } else {
         ctrl
     };
+
+    // Inside a table, Ctrl+Tab inserts a literal tab inside the cell rather than switching MDI docs.
+    if in_table && accel && !alt && !shift && key == Key::Tab {
+        return Some(UiAction::InsertTab);
+    }
 
     // MDI document switching and close (Ctrl+F6, Ctrl+Tab, Ctrl+F4).
     if accel && !alt {
@@ -750,6 +775,8 @@ fn translate_keydown(
             Key::BackSpace => return Some(UiAction::DeleteBackward),
             Key::Delete => return Some(UiAction::DeleteForward),
             Key::Enter | Key::KPEnter => return Some(UiAction::InsertHardReturn),
+            Key::Tab if in_table && shift => return Some(UiAction::TablePrevCell),
+            Key::Tab if in_table => return Some(UiAction::TableNextCell),
             Key::Tab if shift => return Some(UiAction::InsertTabAction(TabAction::BackTab)),
             Key::Tab => return Some(UiAction::InsertTab),
             Key::Insert if !shift => return Some(UiAction::ToggleTypeover),

@@ -1,0 +1,855 @@
+//! Clean-room vector scene (`xwpdraw` equivalent) and charting engine compiling to WPG 2.0.
+//!
+//! Uses pure integer arithmetic (`i64` milli-values and integer trig) so generated
+//! WPG 2.0 vector drawings and charts are bit-identical across all 9 platforms.
+
+use crate::graphics::{
+    decode_wpg2, encode_wpg2, integer_sin_cos_1024, VectorGraphic, VectorPrimitive,
+};
+use serde::{Deserialize, Serialize};
+
+/// Editable shape inside a clean-room `VectorScene`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VectorShape {
+    Line {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        stroke_rgb: [u8; 3],
+        stroke_wpu: i32,
+        #[serde(default)]
+        arrow_end: bool,
+        #[serde(default)]
+        dashed: bool,
+    },
+    Rect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        #[serde(default)]
+        radius_wpu: i32,
+        fill_rgb: Option<[u8; 3]>,
+        stroke_rgb: Option<[u8; 3]>,
+        stroke_wpu: i32,
+    },
+    Ellipse {
+        cx: i32,
+        cy: i32,
+        rx: i32,
+        ry: i32,
+        fill_rgb: Option<[u8; 3]>,
+        stroke_rgb: Option<[u8; 3]>,
+        stroke_wpu: i32,
+    },
+    Polygon {
+        points: Vec<[i32; 2]>,
+        fill_rgb: Option<[u8; 3]>,
+        stroke_rgb: Option<[u8; 3]>,
+        stroke_wpu: i32,
+    },
+    Text {
+        x: i32,
+        y: i32,
+        text: String,
+        size_50pt: u32,
+        rgb: [u8; 3],
+        #[serde(default)]
+        bold: bool,
+    },
+}
+
+/// Editable clean-room vector drawing scene (`xwpdraw` equivalent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorScene {
+    pub width_wpu: i32,
+    pub height_wpu: i32,
+    #[serde(default)]
+    pub bg_rgb: Option<[u8; 3]>,
+    pub shapes: Vec<VectorShape>,
+}
+
+impl Default for VectorScene {
+    fn default() -> Self {
+        Self {
+            width_wpu: 3000,
+            height_wpu: 2000,
+            bg_rgb: Some([255, 255, 255]),
+            shapes: Vec::new(),
+        }
+    }
+}
+
+impl VectorScene {
+    /// Convert editable shapes to a `VectorGraphic` (with lossless `WEV1` metadata).
+    pub fn to_vector_graphic(&self) -> VectorGraphic {
+        let mut primitives = Vec::new();
+        for shape in &self.shapes {
+            match shape {
+                VectorShape::Line {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    stroke_rgb,
+                    stroke_wpu,
+                    arrow_end,
+                    dashed,
+                } => {
+                    primitives.push(VectorPrimitive::Line {
+                        x0: *x0,
+                        y0: *y0,
+                        x1: *x1,
+                        y1: *y1,
+                        stroke_rgb: *stroke_rgb,
+                        stroke_wpu: (*stroke_wpu).max(1),
+                        dashed: *dashed,
+                    });
+                    if *arrow_end {
+                        let dx = (*x1 - *x0) as i64;
+                        let dy = (*y1 - *y0) as i64;
+                        let len = isqrt_i64(dx * dx + dy * dy).max(1);
+                        let head_len = ((*stroke_wpu).max(12) as i64 * 6).clamp(80, 220);
+                        let head_w = head_len * 2 / 3;
+                        let bx = *x1 as i64 - (dx * head_len) / len;
+                        let by = *y1 as i64 - (dy * head_len) / len;
+                        let px = (-dy * head_w) / (2 * len);
+                        let py = (dx * head_w) / (2 * len);
+                        primitives.push(VectorPrimitive::Polygon {
+                            points: vec![
+                                [*x1, *y1],
+                                [(bx + px) as i32, (by + py) as i32],
+                                [(bx - px) as i32, (by - py) as i32],
+                            ],
+                            closed: true,
+                            fill_rgb: Some(*stroke_rgb),
+                            stroke_rgb: Some(*stroke_rgb),
+                            stroke_wpu: 12,
+                        });
+                    }
+                }
+                VectorShape::Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius_wpu,
+                    fill_rgb,
+                    stroke_rgb,
+                    stroke_wpu,
+                } => {
+                    primitives.push(VectorPrimitive::Rect {
+                        x: *x,
+                        y: *y,
+                        w: (*w).max(1),
+                        h: (*h).max(1),
+                        radius_wpu: (*radius_wpu).max(0),
+                        fill_rgb: *fill_rgb,
+                        stroke_rgb: *stroke_rgb,
+                        stroke_wpu: (*stroke_wpu).max(1),
+                    });
+                }
+                VectorShape::Ellipse {
+                    cx,
+                    cy,
+                    rx,
+                    ry,
+                    fill_rgb,
+                    stroke_rgb,
+                    stroke_wpu,
+                } => {
+                    primitives.push(VectorPrimitive::Ellipse {
+                        cx: *cx,
+                        cy: *cy,
+                        rx: (*rx).max(1),
+                        ry: (*ry).max(1),
+                        fill_rgb: *fill_rgb,
+                        stroke_rgb: *stroke_rgb,
+                        stroke_wpu: (*stroke_wpu).max(1),
+                    });
+                }
+                VectorShape::Polygon {
+                    points,
+                    fill_rgb,
+                    stroke_rgb,
+                    stroke_wpu,
+                } => {
+                    if !points.is_empty() {
+                        primitives.push(VectorPrimitive::Polygon {
+                            points: points.clone(),
+                            closed: true,
+                            fill_rgb: *fill_rgb,
+                            stroke_rgb: *stroke_rgb,
+                            stroke_wpu: (*stroke_wpu).max(1),
+                        });
+                    }
+                }
+                VectorShape::Text {
+                    x,
+                    y,
+                    text,
+                    size_50pt,
+                    rgb,
+                    bold,
+                } => {
+                    primitives.push(VectorPrimitive::Text {
+                        x: *x,
+                        y: *y,
+                        text: text.clone(),
+                        size_50pt: (*size_50pt).max(100),
+                        rgb: *rgb,
+                        bold: *bold,
+                    });
+                }
+            }
+        }
+        let meta = serde_json::json!({ "kind": "vector_scene", "data": self }).to_string();
+        VectorGraphic {
+            width_wpu: self.width_wpu.max(120),
+            height_wpu: self.height_wpu.max(120),
+            bg_rgb: self.bg_rgb,
+            primitives,
+            meta_json: Some(meta),
+        }
+    }
+
+    pub fn to_wpg2_bytes(&self) -> Vec<u8> {
+        encode_wpg2(&self.to_vector_graphic())
+    }
+
+    pub fn from_wpg2_bytes(bytes: &[u8]) -> Option<Self> {
+        let vg = decode_wpg2(bytes).ok()?;
+        let val: serde_json::Value = serde_json::from_str(vg.meta_json.as_deref()?).ok()?;
+        if val.get("kind")?.as_str()? == "vector_scene" {
+            serde_json::from_value(val.get("data")?.clone()).ok()
+        } else {
+            None
+        }
+    }
+}
+
+/// Supported chart types compiled deterministically to WPG 2.0 vector graphics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChartType {
+    Bar,
+    StackedBar,
+    Line,
+    Pie,
+    Area,
+    Scatter,
+}
+
+impl ChartType {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Bar => "Bar",
+            Self::StackedBar => "Stacked Bar",
+            Self::Line => "Line",
+            Self::Pie => "Pie",
+            Self::Area => "Area",
+            Self::Scatter => "Scatter",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stacked_bar" | "stackedbar" | "stacked" => Self::StackedBar,
+            "line" => Self::Line,
+            "pie" => Self::Pie,
+            "area" => Self::Area,
+            "scatter" | "xy" => Self::Scatter,
+            _ => Self::Bar,
+        }
+    }
+}
+
+/// Default Motif-inspired accessible series palette.
+pub const DEFAULT_CHART_PALETTE: [[u8; 3]; 6] = [
+    [42, 98, 168],  // steel blue
+    [196, 74, 54],  // brick red
+    [60, 148, 86],  // forest green
+    [214, 154, 38], // ochre
+    [122, 82, 160], // plum
+    [68, 158, 170], // teal
+];
+
+/// Data series inside a `ChartSpec` (values stored as integer thousandths to eliminate float drift).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChartSeries {
+    pub name: String,
+    pub values_milli: Vec<i64>,
+    #[serde(default = "default_series_rgb")]
+    pub rgb: [u8; 3],
+}
+
+fn default_series_rgb() -> [u8; 3] {
+    DEFAULT_CHART_PALETTE[0]
+}
+
+/// Complete chart specification compiling to WPG 2.0 vectors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChartSpec {
+    pub chart_type: ChartType,
+    pub title: String,
+    #[serde(default)]
+    pub x_label: String,
+    #[serde(default)]
+    pub y_label: String,
+    pub categories: Vec<String>,
+    pub series: Vec<ChartSeries>,
+    #[serde(default = "default_chart_w")]
+    pub width_wpu: i32,
+    #[serde(default = "default_chart_h")]
+    pub height_wpu: i32,
+}
+
+fn default_chart_w() -> i32 {
+    4200
+}
+fn default_chart_h() -> i32 {
+    2600
+}
+
+impl ChartSpec {
+    /// Construct a `ChartSpec` from a table grid (row 0 = headers, col 0 = category labels).
+    pub fn from_table_grid(chart_type: ChartType, title: &str, grid: &[Vec<String>]) -> Self {
+        let mut categories = Vec::new();
+        let mut series = Vec::new();
+        if grid.len() >= 2 && grid[0].len() >= 2 {
+            let num_series = grid[0].len() - 1;
+            for s in 0..num_series {
+                series.push(ChartSeries {
+                    name: grid[0][s + 1].trim().to_string(),
+                    values_milli: Vec::new(),
+                    rgb: DEFAULT_CHART_PALETTE[s % DEFAULT_CHART_PALETTE.len()],
+                });
+            }
+            for row in &grid[1..] {
+                categories.push(row.first().map(|s| s.trim().to_string()).unwrap_or_default());
+                for (s, ser) in series.iter_mut().enumerate() {
+                    let cell = row.get(s + 1).map(|v| v.as_str()).unwrap_or("0");
+                    ser.values_milli.push(parse_milli_int(cell));
+                }
+            }
+        }
+        Self {
+            chart_type,
+            title: title.to_string(),
+            x_label: String::new(),
+            y_label: String::new(),
+            categories,
+            series,
+            width_wpu: default_chart_w(),
+            height_wpu: default_chart_h(),
+        }
+    }
+
+    /// Render the chart deterministically into pure-integer `VectorGraphic` primitives.
+    pub fn to_vector_graphic(&self) -> VectorGraphic {
+        let w = self.width_wpu.max(1200);
+        let h = self.height_wpu.max(900);
+        let mut prims = Vec::new();
+
+        // White background and thin outer frame.
+        prims.push(VectorPrimitive::Rect {
+            x: 0,
+            y: 0,
+            w,
+            h,
+            radius_wpu: 0,
+            fill_rgb: Some([255, 255, 255]),
+            stroke_rgb: Some([120, 120, 120]),
+            stroke_wpu: 12,
+        });
+
+        let mut top_pad = 160i32;
+        if !self.title.is_empty() {
+            let est_w = (self.title.len() as i32 * 110).min(w - 200);
+            prims.push(VectorPrimitive::Text {
+                x: ((w - est_w) / 2).max(80),
+                y: 260,
+                text: self.title.clone(),
+                size_50pt: 600,
+                rgb: [0, 0, 0],
+                bold: true,
+            });
+            top_pad = 400;
+        }
+
+        // Legend strip on top-right or below chart if multiple series.
+        let bot_pad = if !self.x_label.is_empty() { 480 } else { 360 };
+        let legend_w = if self.chart_type == ChartType::Pie || self.series.len() > 1 {
+            980
+        } else {
+            160
+        };
+        let left_pad = 580i32;
+        let plot_x = left_pad;
+        let plot_y = top_pad;
+        let plot_w = (w - left_pad - legend_w).max(400);
+        let plot_h = (h - top_pad - bot_pad).max(360);
+
+        if self.chart_type == ChartType::Pie {
+            let vals: Vec<i64> = self
+                .series
+                .first()
+                .map(|s| s.values_milli.iter().map(|v| (*v).max(0)).collect())
+                .unwrap_or_default();
+            let total: i64 = vals.iter().sum::<i64>().max(1);
+            let cx = plot_x + plot_w / 2;
+            let cy = plot_y + plot_h / 2;
+            let rad = (plot_w.min(plot_h) / 2 - 40).max(120);
+            let mut cur_deg10 = 900i32; // start at 12 o'clock
+            for (i, &val) in vals.iter().enumerate() {
+                if val <= 0 {
+                    continue;
+                }
+                let sweep = ((val * 3600 + total / 2) / total).clamp(10, 3600) as i32;
+                let end_deg10 = cur_deg10 - sweep;
+                let rgb = DEFAULT_CHART_PALETTE[i % DEFAULT_CHART_PALETTE.len()];
+                prims.push(VectorPrimitive::Arc {
+                    cx,
+                    cy,
+                    rx: rad,
+                    ry: rad,
+                    start_deg10: end_deg10,
+                    end_deg10: cur_deg10,
+                    pie: true,
+                    fill_rgb: Some(rgb),
+                    stroke_rgb: Some([255, 255, 255]),
+                    stroke_wpu: 12,
+                });
+                // Legend entry on right.
+                let lx = plot_x + plot_w + 80;
+                let ly = plot_y + 80 + i as i32 * 220;
+                if ly + 120 < h {
+                    let lbl = self
+                        .categories
+                        .get(i)
+                        .map(|s| s.as_str())
+                        .unwrap_or("Item");
+                    prims.push(VectorPrimitive::Rect {
+                        x: lx,
+                        y: ly,
+                        w: 120,
+                        h: 120,
+                        radius_wpu: 0,
+                        fill_rgb: Some(rgb),
+                        stroke_rgb: Some([0, 0, 0]),
+                        stroke_wpu: 12,
+                    });
+                    prims.push(VectorPrimitive::Text {
+                        x: lx + 160,
+                        y: ly + 100,
+                        text: format!("{lbl} ({}%)", (val * 100 + total / 2) / total),
+                        size_50pt: 400,
+                        rgb: [0, 0, 0],
+                        bold: false,
+                    });
+                }
+                cur_deg10 = end_deg10;
+            }
+        } else {
+            // Compute axis range cleanly in integer milli-units.
+            let num_cats = self
+                .categories
+                .len()
+                .max(self.series.iter().map(|s| s.values_milli.len()).max().unwrap_or(0))
+                .max(1);
+            let max_val = match self.chart_type {
+                ChartType::StackedBar => {
+                    let mut m = 1000i64;
+                    for ci in 0..num_cats {
+                        let sum: i64 = self
+                            .series
+                            .iter()
+                            .map(|s| s.values_milli.get(ci).copied().unwrap_or(0).max(0))
+                            .sum();
+                        m = m.max(sum);
+                    }
+                    m
+                }
+                _ => self
+                    .series
+                    .iter()
+                    .flat_map(|s| s.values_milli.iter().copied())
+                    .fold(1000i64, |acc, v| acc.max(v)),
+            };
+            let nice_max = nice_ceil_milli(max_val);
+
+            // Gridlines & Y-axis tick labels (4 intervals).
+            for t in 0..=4i32 {
+                let gy = plot_y + plot_h - (plot_h * t) / 4;
+                prims.push(VectorPrimitive::Line {
+                    x0: plot_x,
+                    y0: gy,
+                    x1: plot_x + plot_w,
+                    y1: gy,
+                    stroke_rgb: if t == 0 { [0, 0, 0] } else { [208, 208, 208] },
+                    stroke_wpu: 12,
+                    dashed: false,
+                });
+                let tick_v = (nice_max * t as i64) / 4;
+                prims.push(VectorPrimitive::Text {
+                    x: 80,
+                    y: gy + 48,
+                    text: fmt_milli_short(tick_v),
+                    size_50pt: 350,
+                    rgb: [64, 64, 64],
+                    bold: false,
+                });
+            }
+            // Y-axis spine.
+            prims.push(VectorPrimitive::Line {
+                x0: plot_x,
+                y0: plot_y,
+                x1: plot_x,
+                y1: plot_y + plot_h,
+                stroke_rgb: [0, 0, 0],
+                stroke_wpu: 12,
+                dashed: false,
+            });
+
+            let slot_w = (plot_w / num_cats as i32).max(40);
+            let n_ser = self.series.len().max(1) as i32;
+
+            match self.chart_type {
+                ChartType::Bar => {
+                    let group_w = (slot_w * 7) / 10;
+                    let bar_w = (group_w / n_ser).max(24);
+                    for ci in 0..num_cats {
+                        let gx = plot_x + ci as i32 * slot_w + (slot_w - bar_w * n_ser) / 2;
+                        for (si, ser) in self.series.iter().enumerate() {
+                            let val = ser.values_milli.get(ci).copied().unwrap_or(0).max(0);
+                            let bh = ((val * plot_h as i64 + nice_max / 2) / nice_max).clamp(0, plot_h as i64) as i32;
+                            if bh > 0 {
+                                prims.push(VectorPrimitive::Rect {
+                                    x: gx + si as i32 * bar_w,
+                                    y: plot_y + plot_h - bh,
+                                    w: (bar_w - 10).max(12),
+                                    h: bh,
+                                    radius_wpu: 0,
+                                    fill_rgb: Some(ser.rgb),
+                                    stroke_rgb: Some([0, 0, 0]),
+                                    stroke_wpu: 12,
+                                });
+                            }
+                        }
+                    }
+                }
+                ChartType::StackedBar => {
+                    let bar_w = ((slot_w * 6) / 10).max(32);
+                    for ci in 0..num_cats {
+                        let bx = plot_x + ci as i32 * slot_w + (slot_w - bar_w) / 2;
+                        let mut acc_h = 0i32;
+                        for ser in &self.series {
+                            let val = ser.values_milli.get(ci).copied().unwrap_or(0).max(0);
+                            let bh = ((val * plot_h as i64 + nice_max / 2) / nice_max)
+                                .clamp(0, (plot_h - acc_h) as i64) as i32;
+                            if bh > 0 {
+                                prims.push(VectorPrimitive::Rect {
+                                    x: bx,
+                                    y: plot_y + plot_h - acc_h - bh,
+                                    w: bar_w,
+                                    h: bh,
+                                    radius_wpu: 0,
+                                    fill_rgb: Some(ser.rgb),
+                                    stroke_rgb: Some([0, 0, 0]),
+                                    stroke_wpu: 12,
+                                });
+                                acc_h += bh;
+                            }
+                        }
+                    }
+                }
+                ChartType::Line | ChartType::Area => {
+                    for ser in &self.series {
+                        let mut pts = Vec::with_capacity(num_cats);
+                        for ci in 0..ser.values_milli.len() {
+                            let val = ser.values_milli[ci].max(0);
+                            let px = plot_x + ci as i32 * slot_w + slot_w / 2;
+                            let py = plot_y + plot_h
+                                - ((val * plot_h as i64 + nice_max / 2) / nice_max)
+                                    .clamp(0, plot_h as i64) as i32;
+                            pts.push([px, py]);
+                        }
+                        if self.chart_type == ChartType::Area && pts.len() >= 2 {
+                            let mut poly = Vec::with_capacity(pts.len() + 2);
+                            poly.push([pts[0][0], plot_y + plot_h]);
+                            poly.extend_from_slice(&pts);
+                            poly.push([pts[pts.len() - 1][0], plot_y + plot_h]);
+                            let tint = [
+                                ((ser.rgb[0] as u32 * 45 + 255 * 55 + 50) / 100) as u8,
+                                ((ser.rgb[1] as u32 * 45 + 255 * 55 + 50) / 100) as u8,
+                                ((ser.rgb[2] as u32 * 45 + 255 * 55 + 50) / 100) as u8,
+                            ];
+                            prims.push(VectorPrimitive::Polygon {
+                                points: poly,
+                                closed: true,
+                                fill_rgb: Some(tint),
+                                stroke_rgb: None,
+                                stroke_wpu: 12,
+                            });
+                        }
+                        if pts.len() >= 2 {
+                            prims.push(VectorPrimitive::Polygon {
+                                points: pts.clone(),
+                                closed: false,
+                                fill_rgb: None,
+                                stroke_rgb: Some(ser.rgb),
+                                stroke_wpu: 24,
+                            });
+                        }
+                        for [px, py] in pts {
+                            prims.push(VectorPrimitive::Rect {
+                                x: px - 24,
+                                y: py - 24,
+                                w: 48,
+                                h: 48,
+                                radius_wpu: 0,
+                                fill_rgb: Some(ser.rgb),
+                                stroke_rgb: Some([0, 0, 0]),
+                                stroke_wpu: 12,
+                            });
+                        }
+                    }
+                }
+                ChartType::Scatter => {
+                    for ser in &self.series {
+                        for (ci, &val) in ser.values_milli.iter().enumerate() {
+                            let px = plot_x + ci as i32 * slot_w + slot_w / 2;
+                            let py = plot_y + plot_h
+                                - ((val.max(0) * plot_h as i64 + nice_max / 2) / nice_max)
+                                    .clamp(0, plot_h as i64) as i32;
+                            prims.push(VectorPrimitive::Ellipse {
+                                cx: px,
+                                cy: py,
+                                rx: 36,
+                                ry: 36,
+                                fill_rgb: Some(ser.rgb),
+                                stroke_rgb: Some([0, 0, 0]),
+                                stroke_wpu: 12,
+                            });
+                        }
+                    }
+                }
+                ChartType::Pie => {}
+            }
+
+            // Category X labels.
+            for (ci, cat) in self.categories.iter().enumerate() {
+                let cx = plot_x + ci as i32 * slot_w + slot_w / 4;
+                prims.push(VectorPrimitive::Text {
+                    x: cx,
+                    y: plot_y + plot_h + 180,
+                    text: cat.clone(),
+                    size_50pt: 350,
+                    rgb: [0, 0, 0],
+                    bold: false,
+                });
+            }
+            if !self.x_label.is_empty() {
+                prims.push(VectorPrimitive::Text {
+                    x: plot_x + plot_w / 2 - (self.x_label.len() as i32 * 40),
+                    y: h - 110,
+                    text: self.x_label.clone(),
+                    size_50pt: 400,
+                    rgb: [32, 32, 32],
+                    bold: false,
+                });
+            }
+            // Legend when multiple series.
+            if self.series.len() > 1 {
+                for (si, ser) in self.series.iter().enumerate() {
+                    let lx = plot_x + plot_w + 80;
+                    let ly = plot_y + 80 + si as i32 * 220;
+                    prims.push(VectorPrimitive::Rect {
+                        x: lx,
+                        y: ly,
+                        w: 120,
+                        h: 120,
+                        radius_wpu: 0,
+                        fill_rgb: Some(ser.rgb),
+                        stroke_rgb: Some([0, 0, 0]),
+                        stroke_wpu: 12,
+                    });
+                    prims.push(VectorPrimitive::Text {
+                        x: lx + 160,
+                        y: ly + 100,
+                        text: ser.name.clone(),
+                        size_50pt: 380,
+                        rgb: [0, 0, 0],
+                        bold: false,
+                    });
+                }
+            }
+        }
+
+        let meta = serde_json::json!({ "kind": "chart_spec", "data": self }).to_string();
+        VectorGraphic {
+            width_wpu: w,
+            height_wpu: h,
+            bg_rgb: Some([255, 255, 255]),
+            primitives: prims,
+            meta_json: Some(meta),
+        }
+    }
+
+    pub fn to_wpg2_bytes(&self) -> Vec<u8> {
+        encode_wpg2(&self.to_vector_graphic())
+    }
+
+    pub fn from_wpg2_bytes(bytes: &[u8]) -> Option<Self> {
+        let vg = decode_wpg2(bytes).ok()?;
+        let val: serde_json::Value = serde_json::from_str(vg.meta_json.as_deref()?).ok()?;
+        if val.get("kind")?.as_str()? == "chart_spec" {
+            serde_json::from_value(val.get("data")?.clone()).ok()
+        } else {
+            None
+        }
+    }
+}
+
+fn nice_ceil_milli(v: i64) -> i64 {
+    let target = v.max(1000);
+    let mut mag = 1000i64;
+    while mag * 10 < target {
+        mag *= 10;
+    }
+    for m in [1i64, 2, 4, 5, 8, 10] {
+        let cand = m * mag;
+        if cand >= target {
+            return cand;
+        }
+    }
+    mag * 10
+}
+
+fn fmt_milli_short(milli: i64) -> String {
+    if milli % 1000 == 0 {
+        format!("{}", milli / 1000)
+    } else {
+        let neg = milli < 0;
+        let a = milli.abs();
+        let w = a / 1000;
+        let f = (a % 1000) / 100;
+        if neg {
+            format!("-{w}.{f}")
+        } else {
+            format!("{w}.{f}")
+        }
+    }
+}
+
+/// Parse a numeric string like `"$1,234.50"` into integer thousandths (`1234500`).
+pub fn parse_milli_int(s: &str) -> i64 {
+    let mut clean = String::new();
+    let mut neg = false;
+    let t = s.trim();
+    if t.starts_with('(') && t.ends_with(')') {
+        neg = true;
+    }
+    for ch in t.chars() {
+        if ch == '-' {
+            neg = true;
+        } else if ch.is_ascii_digit() || ch == '.' {
+            clean.push(ch);
+        }
+    }
+    let mut parts = clean.split('.');
+    let whole: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    let mut frac = 0i64;
+    if let Some(fs) = parts.next() {
+        let mut mul = 100i64;
+        for b in fs.bytes().take(3) {
+            frac += (b - b'0') as i64 * mul;
+            mul /= 10;
+        }
+    }
+    let out = whole.saturating_mul(1000).saturating_add(frac);
+    if neg { -out } else { out }
+}
+
+fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+/// Re-export trigger ensuring `integer_sin_cos_1024` stays visibly linked for chart geometry tests.
+pub fn pie_label_offset(deg10: i32, radius_wpu: i32) -> (i32, i32) {
+    let (s, c) = integer_sin_cos_1024(deg10);
+    (
+        ((radius_wpu as i64 * c as i64) / 1024) as i32,
+        -((radius_wpu as i64 * s as i64) / 1024) as i32,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_scene_and_charts_roundtrip_wpg2() {
+        let scene = VectorScene {
+            width_wpu: 3000,
+            height_wpu: 1800,
+            bg_rgb: Some([255, 255, 255]),
+            shapes: vec![
+                VectorShape::Rect {
+                    x: 100,
+                    y: 100,
+                    w: 800,
+                    h: 500,
+                    radius_wpu: 60,
+                    fill_rgb: Some([220, 232, 248]),
+                    stroke_rgb: Some([40, 80, 140]),
+                    stroke_wpu: 12,
+                },
+                VectorShape::Line {
+                    x0: 900,
+                    y0: 350,
+                    x1: 1800,
+                    y1: 350,
+                    stroke_rgb: [0, 0, 0],
+                    stroke_wpu: 12,
+                    arrow_end: true,
+                    dashed: false,
+                },
+            ],
+        };
+        let bytes = scene.to_wpg2_bytes();
+        let restored = VectorScene::from_wpg2_bytes(&bytes).unwrap();
+        assert_eq!(restored, scene);
+
+        let grid = vec![
+            vec!["Quarter".into(), "Revenue".into(), "Cost".into()],
+            vec!["Q1".into(), "120".into(), "80".into()],
+            vec!["Q2".into(), "150".into(), "95".into()],
+        ];
+        for ct in [
+            ChartType::Bar,
+            ChartType::StackedBar,
+            ChartType::Line,
+            ChartType::Pie,
+            ChartType::Area,
+            ChartType::Scatter,
+        ] {
+            let spec = ChartSpec::from_table_grid(ct, "Quarterly", &grid);
+            let wb = spec.to_wpg2_bytes();
+            let decoded = ChartSpec::from_wpg2_bytes(&wb).unwrap();
+            assert_eq!(decoded.chart_type, ct);
+            assert!(!spec.to_vector_graphic().primitives.is_empty());
+        }
+    }
+}

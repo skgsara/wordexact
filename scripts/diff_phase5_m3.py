@@ -347,7 +347,7 @@ def verify_offline(wp_cli: Path, fixture: Path, out_dir: Path, font_dirs: list[P
                 # Format: name Type 1 encoding emb sub uni obj gen
                 font_rows.append({"name": toks[0], "emb": toks[-5], "uni": toks[-3]})
         extracted = subprocess.check_output(
-            [pdftotext_exe, str(out_dir / "embed.pdf"), "-"], text=True, encoding="utf-8"
+            [pdftotext_exe, "-enc", "UTF-8", str(out_dir / "embed.pdf"), "-"], text=True, encoding="utf-8"
         )
         expected_strs = [
             "WordExact PostScript & PDF Export Gate",

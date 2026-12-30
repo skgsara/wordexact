@@ -1030,6 +1030,50 @@ impl FontRegistry {
     ) -> Self {
         let mut by_style: BTreeMap<(String, bool, bool), String> = BTreeMap::new();
         let mut fonts: BTreeMap<String, ResolvedFont> = BTreeMap::new();
+        let mut register_style = |ch: char, style: &FontStyle| {
+            if is_box_drawing_char(ch) {
+                return;
+            }
+            if should_route_to_symbol(ch).is_some() {
+                fonts
+                    .entry("Symbol".to_string())
+                    .or_insert(ResolvedFont::Base14Symbol);
+                return;
+            }
+            let key = (style.family.clone(), style.bold, style.italic);
+            if by_style.contains_key(&key) {
+                return;
+            }
+            let resolved = if options.font_embed_mode == FontEmbedMode::EmbedType1 {
+                provider
+                    .and_then(|p| p.resolve_type1_font(style))
+                    .and_then(|emb| {
+                        let segments = parse_pfb_segments(&emb.pfb_bytes).ok()?;
+                        let ps_name = extract_pfb_font_name(&segments.ascii_header)
+                            .unwrap_or_else(|| sanitize_ps_name(&emb.font_name));
+                        Some((ps_name, emb.afm, segments))
+                    })
+            } else {
+                None
+            };
+            if let Some((ps_name, afm, segments)) = resolved {
+                fonts
+                    .entry(ps_name.clone())
+                    .or_insert_with(|| ResolvedFont::Embedded {
+                        ps_name: ps_name.clone(),
+                        afm,
+                        segments,
+                    });
+                by_style.insert(key, ps_name);
+            } else {
+                let b14 = base14_font_name(style);
+                let name = b14.to_string();
+                fonts
+                    .entry(name.clone())
+                    .or_insert(ResolvedFont::Base14(b14));
+                by_style.insert(key, name);
+            }
+        };
         for page in pages {
             for line in page
                 .watermark_lines
@@ -1037,48 +1081,51 @@ impl FontRegistry {
                 .chain(page.all_drawable_lines().into_iter())
             {
                 for g in &line.glyphs {
-                    if is_box_drawing_char(g.ch) {
-                        continue;
+                    register_style(g.ch, &g.style);
+                }
+            }
+            for gbox in &page.graphics_boxes {
+                for cl in &gbox.caption_lines {
+                    for g in &cl.glyphs {
+                        register_style(g.ch, &g.style);
                     }
-                    if should_route_to_symbol(g.ch).is_some() {
-                        fonts
-                            .entry("Symbol".to_string())
-                            .or_insert(ResolvedFont::Base14Symbol);
-                        continue;
+                }
+                match &gbox.content {
+                    crate::layout::LayoutBoxContent::TextBox { lines } => {
+                        for tl in lines {
+                            for g in &tl.glyphs {
+                                register_style(g.ch, &g.style);
+                            }
+                        }
                     }
-                    let key = (g.style.family.clone(), g.style.bold, g.style.italic);
-                    if by_style.contains_key(&key) {
-                        continue;
+                    crate::layout::LayoutBoxContent::Equation(eq) => {
+                        for g in &eq.glyphs {
+                            register_style(g.ch, &g.style);
+                        }
                     }
-                    let resolved = if options.font_embed_mode == FontEmbedMode::EmbedType1 {
-                        provider
-                            .and_then(|p| p.resolve_type1_font(&g.style))
-                            .and_then(|emb| {
-                                let segments = parse_pfb_segments(&emb.pfb_bytes).ok()?;
-                                let ps_name = extract_pfb_font_name(&segments.ascii_header)
-                                    .unwrap_or_else(|| sanitize_ps_name(&emb.font_name));
-                                Some((ps_name, emb.afm, segments))
-                            })
-                    } else {
-                        None
-                    };
-                    if let Some((ps_name, afm, segments)) = resolved {
-                        fonts
-                            .entry(ps_name.clone())
-                            .or_insert_with(|| ResolvedFont::Embedded {
-                                ps_name: ps_name.clone(),
-                                afm,
-                                segments,
-                            });
-                        by_style.insert(key, ps_name);
-                    } else {
-                        let b14 = base14_font_name(&g.style);
-                        let name = b14.to_string();
-                        fonts
-                            .entry(name.clone())
-                            .or_insert(ResolvedFont::Base14(b14));
-                        by_style.insert(key, name);
+                    crate::layout::LayoutBoxContent::Vector(vg) => {
+                        for prim in &vg.primitives {
+                            if let crate::graphics::VectorPrimitive::Text {
+                                text,
+                                size_50pt,
+                                bold,
+                                ..
+                            } = prim
+                            {
+                                let st = FontStyle {
+                                    family: crate::layout::DEFAULT_FONT_FAMILY.to_string(),
+                                    size_50pt: *size_50pt,
+                                    bold: *bold,
+                                    italic: false,
+                                    ..FontStyle::default()
+                                };
+                                for ch in text.chars() {
+                                    register_style(ch, &st);
+                                }
+                            }
+                        }
                     }
+                    crate::layout::LayoutBoxContent::Raster(_) => {}
                 }
             }
         }
@@ -1310,6 +1357,662 @@ fn emit_ps_rgb(ps: &mut String, cur_rgb: &mut (u8, u8, u8), rgb: (u8, u8, u8)) {
     }
 }
 
+fn scale_round_i64(v: i64, num: i64, den: i64) -> i64 {
+    let d = den.max(1);
+    let prod = v.saturating_mul(num);
+    if prod >= 0 {
+        (prod + d / 2) / d
+    } else {
+        (prod - d / 2) / d
+    }
+}
+
+fn encode_ascii_hex_rgb888(rgb: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(rgb.len() * 2 + rgb.len() / 36 + 4);
+    let mut col = 0usize;
+    for &b in rgb {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+        col += 2;
+        if col >= 72 {
+            out.push('\n');
+            col = 0;
+        }
+    }
+    out.push('>');
+    out
+}
+
+fn rect_wpu_to_centipt(
+    page_height_wpu: i32,
+    x_wpu: i32,
+    y_wpu: i32,
+    w_wpu: i32,
+    h_wpu: i32,
+) -> (i64, i64, i64, i64) {
+    (
+        wpu_to_centipt(x_wpu),
+        page_y_centipt(page_height_wpu, y_wpu + h_wpu),
+        wpu_to_centipt(w_wpu.max(0)),
+        wpu_to_centipt(h_wpu.max(0)),
+    )
+}
+
+fn vec_pt_centipt(
+    gbox: &crate::layout::LayoutGraphicsBox,
+    vw: i64,
+    vh: i64,
+    page_height_wpu: i32,
+    lx: i32,
+    ly: i32,
+) -> (i64, i64) {
+    let cx_c = wpu_to_centipt(gbox.content_x_wpu);
+    let cy_top_c = page_y_centipt(page_height_wpu, gbox.content_y_wpu);
+    let cw_c = wpu_to_centipt(gbox.content_w_wpu.max(1));
+    let ch_c = wpu_to_centipt(gbox.content_h_wpu.max(1));
+    (
+        cx_c + scale_round_i64(i64::from(lx), cw_c, vw),
+        cy_top_c - scale_round_i64(i64::from(ly), ch_c, vh),
+    )
+}
+
+fn vec_stroke_centipt(gbox: &crate::layout::LayoutGraphicsBox, vw: i64, stroke_wpu: i32) -> i64 {
+    let cw_c = wpu_to_centipt(gbox.content_w_wpu.max(1));
+    scale_round_i64(i64::from(stroke_wpu.max(12)), cw_c, vw).max(6)
+}
+
+fn equation_as_layout_line(
+    gbox: &crate::layout::LayoutGraphicsBox,
+    eq: &crate::equation::LaidOutEquation,
+) -> crate::layout::LayoutLine {
+    let (ox, oy) = crate::layout::equation_origin_wpu(gbox, eq);
+    let mut glyphs = eq.glyphs.clone();
+    for g in &mut glyphs {
+        g.x_wpu += ox;
+        g.baseline_y_wpu += oy;
+    }
+    crate::layout::LayoutLine {
+        line_index: 0,
+        start_token: 0,
+        end_token: 0,
+        x_start_wpu: ox,
+        margin_left_wpu: ox,
+        margin_right_wpu: 0,
+        width_wpu: eq.width_wpu,
+        y_top_wpu: oy,
+        baseline_y_wpu: oy + eq.baseline_y_wpu,
+        line_height_wpu: eq.height_wpu,
+        justification: crate::layout::Justification::Left,
+        ended_by: crate::layout::LineBreakKind::HardReturn,
+        glyphs,
+    }
+}
+
+/// Emit contiguous WinAnsi text runs cleanly inside vector labels so `show`/`Tj` keep identical spacing
+/// across PS and PDF while routing Symbol characters through `/Symbol`.
+fn vector_text_runs(
+    gbox: &crate::layout::LayoutGraphicsBox,
+    vw: i64,
+    vh: i64,
+    page_height_wpu: i32,
+    x: i32,
+    y: i32,
+    text: &str,
+    size_50pt: u32,
+    bold: bool,
+) -> (FontStyle, i64, i64, i64, Vec<(bool, String, i64)>) {
+    let cx_c = wpu_to_centipt(gbox.content_x_wpu);
+    let cy_top_c = page_y_centipt(page_height_wpu, gbox.content_y_wpu);
+    let cw_c = wpu_to_centipt(gbox.content_w_wpu.max(1));
+    let ch_c = wpu_to_centipt(gbox.content_h_wpu.max(1));
+    let x_c = cx_c + scale_round_i64(i64::from(x), cw_c, vw);
+    let y_c = cy_top_c - scale_round_i64(i64::from(y), ch_c, vh);
+    let scaled_50pt = (scale_round_i64(
+        i64::from(size_50pt),
+        i64::from(gbox.content_h_wpu.max(1)),
+        vh,
+    ))
+    .clamp(200, 12_000) as u32;
+    let size_c = size_50pt_to_centipt(scaled_50pt);
+    let style = FontStyle {
+        family: crate::layout::DEFAULT_FONT_FAMILY.to_string(),
+        size_50pt: scaled_50pt,
+        bold,
+        italic: false,
+        ..FontStyle::default()
+    };
+    let est_adv_c = (size_c * 55 / 100).max(50);
+    let mut runs: Vec<(bool, String, i64)> = Vec::new();
+    let mut buf = String::new();
+    let mut pen_c = x_c;
+    let mut run_x_c = x_c;
+    for ch in text.chars() {
+        if let Some(sym_b) = should_route_to_symbol(ch) {
+            if !buf.is_empty() {
+                runs.push((false, std::mem::take(&mut buf), run_x_c));
+            }
+            runs.push((true, format_byte_literal(sym_b), pen_c));
+            pen_c += est_adv_c;
+            run_x_c = pen_c;
+        } else if !is_box_drawing_char(ch) {
+            if buf.is_empty() {
+                run_x_c = pen_c;
+            }
+            buf.push(ch);
+            pen_c += est_adv_c;
+        }
+    }
+    if !buf.is_empty() {
+        runs.push((false, buf, run_x_c));
+    }
+    (style, x_c, y_c, size_c, runs)
+}
+
+fn format_winansi_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('(');
+    for ch in s.chars() {
+        let b = char_to_winansi(ch);
+        match b {
+            b'(' => out.push_str("\\("),
+            b')' => out.push_str("\\)"),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7E => out.push(b as char),
+            other => {
+                let _ = write!(out, "\\{other:03o}");
+            }
+        }
+    }
+    out.push(')');
+    out
+}
+
+fn emit_ps_rect_stroke(
+    ps: &mut String,
+    x_c: i64,
+    y_bot_c: i64,
+    w_c: i64,
+    h_c: i64,
+    t_c: i64,
+) {
+    let th = t_c.max(6).min(w_c.max(6)).min(h_c.max(6));
+    for (rx, ry, rw, rh) in [
+        (x_c, y_bot_c + h_c - th, w_c, th),
+        (x_c, y_bot_c, w_c, th),
+        (x_c, y_bot_c, th, h_c),
+        (x_c + w_c - th, y_bot_c, th, h_c),
+    ] {
+        let _ = writeln!(
+            ps,
+            "{} {} {} {} TF",
+            fmt_centipt(rx),
+            fmt_centipt(ry),
+            fmt_centipt(rw),
+            fmt_centipt(rh)
+        );
+    }
+}
+
+fn emit_ps_poly_path(ps: &mut String, pts: &[(i64, i64)], closed: bool) {
+    if pts.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        ps,
+        "newpath {} {} moveto",
+        fmt_centipt(pts[0].0),
+        fmt_centipt(pts[0].1)
+    );
+    for &(px, py) in &pts[1..] {
+        let _ = writeln!(ps, "{} {} lineto", fmt_centipt(px), fmt_centipt(py));
+    }
+    if closed {
+        ps.push_str("closepath\n");
+    }
+}
+
+fn emit_ps_raster(
+    ps: &mut String,
+    x_c: i64,
+    y_bot_c: i64,
+    w_c: i64,
+    h_c: i64,
+    raster: &crate::graphics::DecodedRaster,
+) {
+    if w_c <= 0 || h_c <= 0 || raster.width == 0 || raster.height == 0 {
+        return;
+    }
+    let rgb = raster.composite_over_white_rgb888();
+    let hex = encode_ascii_hex_rgb888(&rgb);
+    let _ = writeln!(ps, "gsave");
+    let _ = writeln!(ps, "{} {} translate", fmt_centipt(x_c), fmt_centipt(y_bot_c));
+    let _ = writeln!(ps, "{} {} scale", fmt_centipt(w_c), fmt_centipt(h_c));
+    let _ = writeln!(
+        ps,
+        "{} {} 8 [{} 0 0 -{} 0 {}] currentfile /ASCIIHexDecode filter false 3 colorimage",
+        raster.width, raster.height, raster.width, raster.height, raster.height
+    );
+    ps.push_str(&hex);
+    ps.push_str("\ngrestore\n");
+}
+
+fn render_ps_graphics_box(
+    ps: &mut String,
+    gbox: &crate::layout::LayoutGraphicsBox,
+    page_height_wpu: i32,
+    registry: &FontRegistry,
+    cur_font: &mut Option<(String, i64)>,
+    cur_rgb: &mut (u8, u8, u8),
+) {
+    use crate::graphics::VectorPrimitive;
+    use crate::layout::LayoutBoxContent;
+
+    // 1. Background fill.
+    if let Some(fill) = &gbox.fill_rect {
+        emit_ps_rgb(ps, cur_rgb, (fill.rgb[0], fill.rgb[1], fill.rgb[2]));
+        let (x_c, y_c, w_c, h_c) =
+            rect_wpu_to_centipt(page_height_wpu, fill.x_wpu, fill.y_wpu, fill.width_wpu, fill.height_wpu);
+        let _ = writeln!(
+            ps,
+            "{} {} {} {} TF",
+            fmt_centipt(x_c),
+            fmt_centipt(y_c),
+            fmt_centipt(w_c),
+            fmt_centipt(h_c)
+        );
+    }
+
+    // 2. Content payload clipped to content box when Vector or Raster or TextBox.
+    let (ccx, ccy, ccw, cch) = rect_wpu_to_centipt(
+        page_height_wpu,
+        gbox.content_x_wpu,
+        gbox.content_y_wpu,
+        gbox.content_w_wpu,
+        gbox.content_h_wpu,
+    );
+    match &gbox.content {
+        LayoutBoxContent::Raster(r) => {
+            emit_ps_raster(ps, ccx, ccy, ccw, cch, r);
+        }
+        LayoutBoxContent::Vector(vg) => {
+            let saved_rgb = *cur_rgb;
+            let saved_font = cur_font.clone();
+            ps.push_str("gsave\n");
+            let _ = writeln!(
+                ps,
+                "{} {} {} {} rectclip",
+                fmt_centipt(ccx),
+                fmt_centipt(ccy),
+                fmt_centipt(ccw),
+                fmt_centipt(cch)
+            );
+            if let Some(bg) = vg.bg_rgb {
+                emit_ps_rgb(ps, cur_rgb, (bg[0], bg[1], bg[2]));
+                let _ = writeln!(
+                    ps,
+                    "{} {} {} {} TF",
+                    fmt_centipt(ccx),
+                    fmt_centipt(ccy),
+                    fmt_centipt(ccw),
+                    fmt_centipt(cch)
+                );
+            }
+            let vw = i64::from(vg.width_wpu.max(1));
+            let vh = i64::from(vg.height_wpu.max(1));
+            ps.push_str("0 setlinecap 0 setlinejoin\n");
+            for prim in &vg.primitives {
+                match prim {
+                    VectorPrimitive::Line {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        stroke_rgb,
+                        stroke_wpu,
+                        dashed,
+                    } => {
+                        emit_ps_rgb(ps, cur_rgb, (stroke_rgb[0], stroke_rgb[1], stroke_rgb[2]));
+                        let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                        let p0 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x0, *y0);
+                        let p1 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x1, *y1);
+                        let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(lw));
+                        if *dashed {
+                            ps.push_str("[4 3] 0 setdash\n");
+                        }
+                        emit_ps_poly_path(ps, &[p0, p1], false);
+                        ps.push_str("stroke\n");
+                        if *dashed {
+                            ps.push_str("[] 0 setdash\n");
+                        }
+                    }
+                    VectorPrimitive::Rect {
+                        x,
+                        y,
+                        w,
+                        h,
+                        radius_wpu,
+                        fill_rgb,
+                        stroke_rgb,
+                        stroke_wpu,
+                    } => {
+                        if *radius_wpu > 0 {
+                            let pts: Vec<(i64, i64)> =
+                                crate::graphics::rounded_rect_polygon_points(*x, *y, *w, *h, *radius_wpu)
+                                    .into_iter()
+                                    .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
+                                    .collect();
+                            if let Some(rgb) = fill_rgb {
+                                emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                emit_ps_poly_path(ps, &pts, true);
+                                ps.push_str("eofill\n");
+                            }
+                            if let Some(rgb) = stroke_rgb {
+                                emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                                let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(lw));
+                                emit_ps_poly_path(ps, &pts, true);
+                                ps.push_str("stroke\n");
+                            }
+                        } else {
+                            let p_tl = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x, *y);
+                            let p_br = vec_pt_centipt(
+                                gbox,
+                                vw,
+                                vh,
+                                page_height_wpu,
+                                x.saturating_add(*w),
+                                y.saturating_add(*h),
+                            );
+                            let rx = p_tl.0.min(p_br.0);
+                            let ry = p_tl.1.min(p_br.1);
+                            let rw = (p_br.0 - p_tl.0).abs().max(0);
+                            let rh = (p_tl.1 - p_br.1).abs().max(0);
+                            if let Some(rgb) = fill_rgb {
+                                emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                let _ = writeln!(
+                                    ps,
+                                    "{} {} {} {} TF",
+                                    fmt_centipt(rx),
+                                    fmt_centipt(ry),
+                                    fmt_centipt(rw),
+                                    fmt_centipt(rh)
+                                );
+                            }
+                            if let Some(rgb) = stroke_rgb {
+                                emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                                emit_ps_rect_stroke(ps, rx, ry, rw, rh, lw);
+                            }
+                        }
+                    }
+                    VectorPrimitive::Ellipse {
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        fill_rgb,
+                        stroke_rgb,
+                        stroke_wpu,
+                    } => {
+                        let pts: Vec<(i64, i64)> =
+                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 36)
+                                .into_iter()
+                                .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
+                                .collect();
+                        if let Some(rgb) = fill_rgb {
+                            emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            emit_ps_poly_path(ps, &pts, true);
+                            ps.push_str("eofill\n");
+                        }
+                        if let Some(rgb) = stroke_rgb {
+                            emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                            let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(lw));
+                            emit_ps_poly_path(ps, &pts, true);
+                            ps.push_str("stroke\n");
+                        }
+                    }
+                    VectorPrimitive::Polygon {
+                        points,
+                        closed,
+                        fill_rgb,
+                        stroke_rgb,
+                        stroke_wpu,
+                    } => {
+                        let pts: Vec<(i64, i64)> = points
+                            .iter()
+                            .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
+                            .collect();
+                        if *closed {
+                            if let Some(rgb) = fill_rgb {
+                                emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                emit_ps_poly_path(ps, &pts, true);
+                                ps.push_str("eofill\n");
+                            }
+                        }
+                        if let Some(rgb) = stroke_rgb {
+                            emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                            let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(lw));
+                            emit_ps_poly_path(ps, &pts, *closed);
+                            ps.push_str("stroke\n");
+                        }
+                    }
+                    VectorPrimitive::PolyCurve {
+                        start,
+                        segments,
+                        closed,
+                        fill_rgb,
+                        stroke_rgb,
+                        stroke_wpu,
+                    } => {
+                        let mut pts =
+                            vec![vec_pt_centipt(gbox, vw, vh, page_height_wpu, start[0], start[1])];
+                        let mut cur = *start;
+                        for seg in segments {
+                            let p1 = [seg[0], seg[1]];
+                            let p2 = [seg[2], seg[3]];
+                            let p3 = [seg[4], seg[5]];
+                            for p in crate::graphics::subdivide_cubic_bezier(cur, p1, p2, p3, 8) {
+                                pts.push(vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]));
+                            }
+                            cur = p3;
+                        }
+                        if *closed {
+                            if let Some(rgb) = fill_rgb {
+                                emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                emit_ps_poly_path(ps, &pts, true);
+                                ps.push_str("eofill\n");
+                            }
+                        }
+                        if let Some(rgb) = stroke_rgb {
+                            emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                            let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(lw));
+                            emit_ps_poly_path(ps, &pts, *closed);
+                            ps.push_str("stroke\n");
+                        }
+                    }
+                    VectorPrimitive::Arc {
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        start_deg10,
+                        end_deg10,
+                        pie,
+                        fill_rgb,
+                        stroke_rgb,
+                        stroke_wpu,
+                    } => {
+                        let pts: Vec<(i64, i64)> = crate::graphics::arc_polygon_points(
+                            *cx,
+                            *cy,
+                            *rx,
+                            *ry,
+                            *start_deg10,
+                            *end_deg10,
+                            *pie,
+                        )
+                        .into_iter()
+                        .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
+                        .collect();
+                        if let Some(rgb) = fill_rgb {
+                            emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            emit_ps_poly_path(ps, &pts, true);
+                            ps.push_str("eofill\n");
+                        }
+                        if let Some(rgb) = stroke_rgb {
+                            emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                            let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(lw));
+                            emit_ps_poly_path(ps, &pts, *pie);
+                            ps.push_str("stroke\n");
+                        }
+                    }
+                    VectorPrimitive::Text {
+                        x,
+                        y,
+                        text,
+                        size_50pt,
+                        rgb,
+                        bold,
+                    } => {
+                        let (style, _x_c, y_c, size_c, runs) =
+                            vector_text_runs(gbox, vw, vh, page_height_wpu, *x, *y, text, *size_50pt, *bold);
+                        emit_ps_rgb(ps, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                        for (is_sym, raw, rx_c) in runs {
+                            let (ps_font_id, lit) = if is_sym {
+                                ("/Symbol".to_string(), raw)
+                            } else {
+                                (
+                                    format!("/WE_{}", registry.font_name_for(&style)),
+                                    format_winansi_string(&raw),
+                                )
+                            };
+                            if cur_font
+                                .as_ref()
+                                .is_none_or(|(fnm, sc)| fnm != &ps_font_id || *sc != size_c)
+                            {
+                                let _ = writeln!(ps, "{} {ps_font_id} SF", fmt_centipt(size_c));
+                                *cur_font = Some((ps_font_id, size_c));
+                            }
+                            let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(rx_c), fmt_centipt(y_c));
+                        }
+                    }
+                    VectorPrimitive::Raster {
+                        x,
+                        y,
+                        w,
+                        h,
+                        raster,
+                    } => {
+                        let p_tl = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x, *y);
+                        let p_br = vec_pt_centipt(
+                            gbox,
+                            vw,
+                            vh,
+                            page_height_wpu,
+                            x.saturating_add(*w),
+                            y.saturating_add(*h),
+                        );
+                        emit_ps_raster(
+                            ps,
+                            p_tl.0.min(p_br.0),
+                            p_tl.1.min(p_br.1),
+                            (p_br.0 - p_tl.0).abs().max(0),
+                            (p_tl.1 - p_br.1).abs().max(0),
+                            raster,
+                        );
+                    }
+                }
+            }
+            ps.push_str("grestore\n");
+            *cur_rgb = saved_rgb;
+            *cur_font = saved_font;
+        }
+        LayoutBoxContent::TextBox { lines } => {
+            render_ps_lines(ps, lines.iter(), page_height_wpu, registry, cur_font, cur_rgb);
+        }
+        LayoutBoxContent::Equation(eq) => {
+            let (ox, oy) = crate::layout::equation_origin_wpu(gbox, eq);
+            for rule in &eq.rules {
+                let shifted = crate::layout::LayoutRule {
+                    x0_wpu: ox + rule.x0_wpu,
+                    y0_wpu: oy + rule.y0_wpu,
+                    x1_wpu: ox + rule.x1_wpu,
+                    y1_wpu: oy + rule.y1_wpu,
+                    thickness_wpu: rule.thickness_wpu,
+                    rgb: rule.rgb,
+                };
+                emit_ps_rgb(ps, cur_rgb, (shifted.rgb[0], shifted.rgb[1], shifted.rgb[2]));
+                let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &shifted);
+                let _ = writeln!(
+                    ps,
+                    "{} {} {} {} TF",
+                    fmt_centipt(rx),
+                    fmt_centipt(ry),
+                    fmt_centipt(rw),
+                    fmt_centipt(rh)
+                );
+            }
+            if !eq.segments.is_empty() {
+                let saved_rgb = *cur_rgb;
+                ps.push_str("gsave\n0 setlinecap 0 setlinejoin\n");
+                for seg in &eq.segments {
+                    emit_ps_rgb(ps, cur_rgb, (seg.rgb[0], seg.rgb[1], seg.rgb[2]));
+                    let lw = wpu_to_centipt(seg.thickness_wpu.max(12));
+                    let x0 = wpu_to_centipt(ox + seg.x0_wpu);
+                    let y0 = page_y_centipt(page_height_wpu, oy + seg.y0_wpu);
+                    let x1 = wpu_to_centipt(ox + seg.x1_wpu);
+                    let y1 = page_y_centipt(page_height_wpu, oy + seg.y1_wpu);
+                    let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(lw));
+                    emit_ps_poly_path(ps, &[(x0, y0), (x1, y1)], false);
+                    ps.push_str("stroke\n");
+                }
+                ps.push_str("grestore\n");
+                *cur_rgb = saved_rgb;
+            }
+            let eq_line = equation_as_layout_line(gbox, eq);
+            render_ps_lines(
+                ps,
+                std::iter::once(&eq_line),
+                page_height_wpu,
+                registry,
+                cur_font,
+                cur_rgb,
+            );
+        }
+    }
+
+    // 3. Border rules.
+    for rule in &gbox.border_rules {
+        emit_ps_rgb(ps, cur_rgb, (rule.rgb[0], rule.rgb[1], rule.rgb[2]));
+        let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, rule);
+        let _ = writeln!(
+            ps,
+            "{} {} {} {} TF",
+            fmt_centipt(rx),
+            fmt_centipt(ry),
+            fmt_centipt(rw),
+            fmt_centipt(rh)
+        );
+    }
+
+    // 4. Optional captions.
+    if !gbox.caption_lines.is_empty() {
+        render_ps_lines(
+            ps,
+            gbox.caption_lines.iter(),
+            page_height_wpu,
+            registry,
+            cur_font,
+            cur_rgb,
+        );
+    }
+}
+
 fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegistry) {
     let mut cur_font: Option<(String, i64)> = None;
     let mut cur_rgb: (u8, u8, u8) = (0, 0, 0);
@@ -1325,6 +2028,12 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
             &mut cur_font,
             &mut cur_rgb,
         );
+    }
+
+    for gbox in &layout.graphics_boxes {
+        if gbox.wrap == crate::codes::BoxWrapType::NoWrapBehind {
+            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb);
+        }
     }
 
     for fill in &layout.table_fills {
@@ -1357,6 +2066,14 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
         );
     }
 
+    for gbox in &layout.graphics_boxes {
+        if gbox.wrap != crate::codes::BoxWrapType::NoWrapBehind
+            && gbox.wrap != crate::codes::BoxWrapType::NoWrapInFront
+        {
+            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb);
+        }
+    }
+
     render_ps_lines(
         ps,
         layout.all_drawable_lines().into_iter(),
@@ -1365,6 +2082,12 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
         &mut cur_font,
         &mut cur_rgb,
     );
+
+    for gbox in &layout.graphics_boxes {
+        if gbox.wrap == crate::codes::BoxWrapType::NoWrapInFront {
+            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb);
+        }
+    }
 }
 
 fn render_ps_lines<'a>(
@@ -1506,16 +2229,591 @@ fn emit_pdf_rgb(content: &mut String, cur_rgb: &mut (u8, u8, u8), rgb: (u8, u8, 
     }
 }
 
+fn emit_pdf_rect_stroke(
+    content: &mut String,
+    x_c: i64,
+    y_bot_c: i64,
+    w_c: i64,
+    h_c: i64,
+    t_c: i64,
+) {
+    let th = t_c.max(6).min(w_c.max(6)).min(h_c.max(6));
+    for (rx, ry, rw, rh) in [
+        (x_c, y_bot_c + h_c - th, w_c, th),
+        (x_c, y_bot_c, w_c, th),
+        (x_c, y_bot_c, th, h_c),
+        (x_c + w_c - th, y_bot_c, th, h_c),
+    ] {
+        let _ = writeln!(
+            content,
+            "{} {} {} {} re f",
+            fmt_centipt(rx),
+            fmt_centipt(ry),
+            fmt_centipt(rw),
+            fmt_centipt(rh)
+        );
+    }
+}
+
+fn emit_pdf_poly_path(content: &mut String, pts: &[(i64, i64)], closed: bool) {
+    if pts.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        content,
+        "{} {} m",
+        fmt_centipt(pts[0].0),
+        fmt_centipt(pts[0].1)
+    );
+    for &(px, py) in &pts[1..] {
+        let _ = writeln!(content, "{} {} l", fmt_centipt(px), fmt_centipt(py));
+    }
+    if closed {
+        content.push_str("h\n");
+    }
+}
+
+fn emit_pdf_raster(
+    content: &mut String,
+    x_c: i64,
+    y_bot_c: i64,
+    w_c: i64,
+    h_c: i64,
+    img_name: &str,
+) {
+    if w_c <= 0 || h_c <= 0 {
+        return;
+    }
+    let _ = writeln!(
+        content,
+        "q\n{} 0 0 {} {} {} cm\n/{img_name} Do\nQ",
+        fmt_centipt(w_c),
+        fmt_centipt(h_c),
+        fmt_centipt(x_c),
+        fmt_centipt(y_bot_c)
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pdf_graphics_box(
+    content: &mut String,
+    gbox: &crate::layout::LayoutGraphicsBox,
+    page_height_wpu: i32,
+    registry: &FontRegistry,
+    res_map: &BTreeMap<String, String>,
+    page_img_names: &[String],
+    img_cursor: &mut usize,
+    in_text: &mut bool,
+    cur_font: &mut Option<(String, i64)>,
+    cur_rgb: &mut (u8, u8, u8),
+    cur_tr: &mut u8,
+) {
+    use crate::graphics::VectorPrimitive;
+    use crate::layout::LayoutBoxContent;
+
+    let close_text = |content: &mut String, in_text: &mut bool| {
+        if *in_text {
+            content.push_str("ET\n");
+            *in_text = false;
+        }
+    };
+
+    // 1. Background fill.
+    if let Some(fill) = &gbox.fill_rect {
+        close_text(content, in_text);
+        emit_pdf_rgb(content, cur_rgb, (fill.rgb[0], fill.rgb[1], fill.rgb[2]));
+        let (x_c, y_c, w_c, h_c) =
+            rect_wpu_to_centipt(page_height_wpu, fill.x_wpu, fill.y_wpu, fill.width_wpu, fill.height_wpu);
+        let _ = writeln!(
+            content,
+            "{} {} {} {} re f",
+            fmt_centipt(x_c),
+            fmt_centipt(y_c),
+            fmt_centipt(w_c),
+            fmt_centipt(h_c)
+        );
+    }
+
+    // 2. Content payload.
+    let (ccx, ccy, ccw, cch) = rect_wpu_to_centipt(
+        page_height_wpu,
+        gbox.content_x_wpu,
+        gbox.content_y_wpu,
+        gbox.content_w_wpu,
+        gbox.content_h_wpu,
+    );
+    match &gbox.content {
+        LayoutBoxContent::Raster(r) => {
+            close_text(content, in_text);
+            if r.width > 0 && r.height > 0 {
+                if let Some(name) = page_img_names.get(*img_cursor) {
+                    emit_pdf_raster(content, ccx, ccy, ccw, cch, name);
+                }
+                *img_cursor += 1;
+            }
+        }
+        LayoutBoxContent::Vector(vg) => {
+            close_text(content, in_text);
+            let saved_rgb = *cur_rgb;
+            let saved_font = cur_font.clone();
+            let saved_tr = *cur_tr;
+            content.push_str("q\n");
+            let _ = writeln!(
+                content,
+                "{} {} {} {} re W n",
+                fmt_centipt(ccx),
+                fmt_centipt(ccy),
+                fmt_centipt(ccw),
+                fmt_centipt(cch)
+            );
+            if let Some(bg) = vg.bg_rgb {
+                emit_pdf_rgb(content, cur_rgb, (bg[0], bg[1], bg[2]));
+                let _ = writeln!(
+                    content,
+                    "{} {} {} {} re f",
+                    fmt_centipt(ccx),
+                    fmt_centipt(ccy),
+                    fmt_centipt(ccw),
+                    fmt_centipt(cch)
+                );
+            }
+            let vw = i64::from(vg.width_wpu.max(1));
+            let vh = i64::from(vg.height_wpu.max(1));
+            content.push_str("0 J 0 j\n");
+            for prim in &vg.primitives {
+                match prim {
+                    VectorPrimitive::Line {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        stroke_rgb,
+                        stroke_wpu,
+                        dashed,
+                    } => {
+                        close_text(content, in_text);
+                        emit_pdf_rgb(content, cur_rgb, (stroke_rgb[0], stroke_rgb[1], stroke_rgb[2]));
+                        let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                        let p0 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x0, *y0);
+                        let p1 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x1, *y1);
+                        let _ = writeln!(content, "{} w", fmt_centipt(lw));
+                        if *dashed {
+                            content.push_str("[4 3] 0 d\n");
+                        }
+                        emit_pdf_poly_path(content, &[p0, p1], false);
+                        content.push_str("S\n");
+                        if *dashed {
+                            content.push_str("[] 0 d\n");
+                        }
+                    }
+                    VectorPrimitive::Rect {
+                        x,
+                        y,
+                        w,
+                        h,
+                        radius_wpu,
+                        fill_rgb,
+                        stroke_rgb,
+                        stroke_wpu,
+                    } => {
+                        close_text(content, in_text);
+                        if *radius_wpu > 0 {
+                            let pts: Vec<(i64, i64)> =
+                                crate::graphics::rounded_rect_polygon_points(*x, *y, *w, *h, *radius_wpu)
+                                    .into_iter()
+                                    .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
+                                    .collect();
+                            if let Some(rgb) = fill_rgb {
+                                emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                emit_pdf_poly_path(content, &pts, true);
+                                content.push_str("f*\n");
+                            }
+                            if let Some(rgb) = stroke_rgb {
+                                emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                                let _ = writeln!(content, "{} w", fmt_centipt(lw));
+                                emit_pdf_poly_path(content, &pts, true);
+                                content.push_str("S\n");
+                            }
+                        } else {
+                            let p_tl = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x, *y);
+                            let p_br = vec_pt_centipt(
+                                gbox,
+                                vw,
+                                vh,
+                                page_height_wpu,
+                                x.saturating_add(*w),
+                                y.saturating_add(*h),
+                            );
+                            let rx = p_tl.0.min(p_br.0);
+                            let ry = p_tl.1.min(p_br.1);
+                            let rw = (p_br.0 - p_tl.0).abs().max(0);
+                            let rh = (p_tl.1 - p_br.1).abs().max(0);
+                            if let Some(rgb) = fill_rgb {
+                                emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                let _ = writeln!(
+                                    content,
+                                    "{} {} {} {} re f",
+                                    fmt_centipt(rx),
+                                    fmt_centipt(ry),
+                                    fmt_centipt(rw),
+                                    fmt_centipt(rh)
+                                );
+                            }
+                            if let Some(rgb) = stroke_rgb {
+                                emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                                emit_pdf_rect_stroke(content, rx, ry, rw, rh, lw);
+                            }
+                        }
+                    }
+                    VectorPrimitive::Ellipse {
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        fill_rgb,
+                        stroke_rgb,
+                        stroke_wpu,
+                    } => {
+                        close_text(content, in_text);
+                        let pts: Vec<(i64, i64)> =
+                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 36)
+                                .into_iter()
+                                .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
+                                .collect();
+                        if let Some(rgb) = fill_rgb {
+                            emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            emit_pdf_poly_path(content, &pts, true);
+                            content.push_str("f*\n");
+                        }
+                        if let Some(rgb) = stroke_rgb {
+                            emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                            let _ = writeln!(content, "{} w", fmt_centipt(lw));
+                            emit_pdf_poly_path(content, &pts, true);
+                            content.push_str("S\n");
+                        }
+                    }
+                    VectorPrimitive::Polygon {
+                        points,
+                        closed,
+                        fill_rgb,
+                        stroke_rgb,
+                        stroke_wpu,
+                    } => {
+                        close_text(content, in_text);
+                        let pts: Vec<(i64, i64)> = points
+                            .iter()
+                            .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
+                            .collect();
+                        if *closed {
+                            if let Some(rgb) = fill_rgb {
+                                emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                emit_pdf_poly_path(content, &pts, true);
+                                content.push_str("f*\n");
+                            }
+                        }
+                        if let Some(rgb) = stroke_rgb {
+                            emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                            let _ = writeln!(content, "{} w", fmt_centipt(lw));
+                            emit_pdf_poly_path(content, &pts, *closed);
+                            content.push_str("S\n");
+                        }
+                    }
+                    VectorPrimitive::PolyCurve {
+                        start,
+                        segments,
+                        closed,
+                        fill_rgb,
+                        stroke_rgb,
+                        stroke_wpu,
+                    } => {
+                        close_text(content, in_text);
+                        let mut pts =
+                            vec![vec_pt_centipt(gbox, vw, vh, page_height_wpu, start[0], start[1])];
+                        let mut cur = *start;
+                        for seg in segments {
+                            let p1 = [seg[0], seg[1]];
+                            let p2 = [seg[2], seg[3]];
+                            let p3 = [seg[4], seg[5]];
+                            for p in crate::graphics::subdivide_cubic_bezier(cur, p1, p2, p3, 8) {
+                                pts.push(vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]));
+                            }
+                            cur = p3;
+                        }
+                        if *closed {
+                            if let Some(rgb) = fill_rgb {
+                                emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                                emit_pdf_poly_path(content, &pts, true);
+                                content.push_str("f*\n");
+                            }
+                        }
+                        if let Some(rgb) = stroke_rgb {
+                            emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                            let _ = writeln!(content, "{} w", fmt_centipt(lw));
+                            emit_pdf_poly_path(content, &pts, *closed);
+                            content.push_str("S\n");
+                        }
+                    }
+                    VectorPrimitive::Arc {
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        start_deg10,
+                        end_deg10,
+                        pie,
+                        fill_rgb,
+                        stroke_rgb,
+                        stroke_wpu,
+                    } => {
+                        close_text(content, in_text);
+                        let pts: Vec<(i64, i64)> = crate::graphics::arc_polygon_points(
+                            *cx,
+                            *cy,
+                            *rx,
+                            *ry,
+                            *start_deg10,
+                            *end_deg10,
+                            *pie,
+                        )
+                        .into_iter()
+                        .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
+                        .collect();
+                        if let Some(rgb) = fill_rgb {
+                            emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            emit_pdf_poly_path(content, &pts, true);
+                            content.push_str("f*\n");
+                        }
+                        if let Some(rgb) = stroke_rgb {
+                            emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                            let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
+                            let _ = writeln!(content, "{} w", fmt_centipt(lw));
+                            emit_pdf_poly_path(content, &pts, *pie);
+                            content.push_str("S\n");
+                        }
+                    }
+                    VectorPrimitive::Text {
+                        x,
+                        y,
+                        text,
+                        size_50pt,
+                        rgb,
+                        bold,
+                    } => {
+                        let (style, _x_c, y_c, size_c, runs) =
+                            vector_text_runs(gbox, vw, vh, page_height_wpu, *x, *y, text, *size_50pt, *bold);
+                        if !*in_text {
+                            content.push_str("BT\n");
+                            *in_text = true;
+                        }
+                        if *cur_tr != 0 {
+                            content.push_str("0 Tr\n");
+                            *cur_tr = 0;
+                        }
+                        emit_pdf_rgb(content, cur_rgb, (rgb[0], rgb[1], rgb[2]));
+                        for (is_sym, raw, rx_c) in runs {
+                            let (font_name, lit) = if is_sym {
+                                ("Symbol", raw)
+                            } else {
+                                (registry.font_name_for(&style), format_winansi_string(&raw))
+                            };
+                            if cur_font
+                                .as_ref()
+                                .is_none_or(|(fnm, sc)| fnm != font_name || *sc != size_c)
+                            {
+                                let res_name = &res_map[font_name];
+                                let _ = writeln!(content, "/{res_name} {} Tf", fmt_centipt(size_c));
+                                *cur_font = Some((font_name.to_string(), size_c));
+                            }
+                            let _ = writeln!(
+                                content,
+                                "1 0 0 1 {} {} Tm {lit} Tj",
+                                fmt_centipt(rx_c),
+                                fmt_centipt(y_c)
+                            );
+                        }
+                    }
+                    VectorPrimitive::Raster {
+                        x,
+                        y,
+                        w,
+                        h,
+                        raster,
+                    } => {
+                        close_text(content, in_text);
+                        if raster.width > 0 && raster.height > 0 {
+                            let p_tl = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x, *y);
+                            let p_br = vec_pt_centipt(
+                                gbox,
+                                vw,
+                                vh,
+                                page_height_wpu,
+                                x.saturating_add(*w),
+                                y.saturating_add(*h),
+                            );
+                            if let Some(name) = page_img_names.get(*img_cursor) {
+                                emit_pdf_raster(
+                                    content,
+                                    p_tl.0.min(p_br.0),
+                                    p_tl.1.min(p_br.1),
+                                    (p_br.0 - p_tl.0).abs().max(0),
+                                    (p_tl.1 - p_br.1).abs().max(0),
+                                    name,
+                                );
+                            }
+                            *img_cursor += 1;
+                        }
+                    }
+                }
+            }
+            close_text(content, in_text);
+            content.push_str("Q\n");
+            *cur_rgb = saved_rgb;
+            *cur_font = saved_font;
+            *cur_tr = saved_tr;
+        }
+        LayoutBoxContent::TextBox { lines } => {
+            render_pdf_lines(
+                content,
+                lines.iter(),
+                page_height_wpu,
+                registry,
+                res_map,
+                in_text,
+                cur_font,
+                cur_rgb,
+                cur_tr,
+            );
+        }
+        LayoutBoxContent::Equation(eq) => {
+            let (ox, oy) = crate::layout::equation_origin_wpu(gbox, eq);
+            if !eq.rules.is_empty() || !eq.segments.is_empty() {
+                close_text(content, in_text);
+            }
+            for rule in &eq.rules {
+                let shifted = crate::layout::LayoutRule {
+                    x0_wpu: ox + rule.x0_wpu,
+                    y0_wpu: oy + rule.y0_wpu,
+                    x1_wpu: ox + rule.x1_wpu,
+                    y1_wpu: oy + rule.y1_wpu,
+                    thickness_wpu: rule.thickness_wpu,
+                    rgb: rule.rgb,
+                };
+                emit_pdf_rgb(content, cur_rgb, (shifted.rgb[0], shifted.rgb[1], shifted.rgb[2]));
+                let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &shifted);
+                let _ = writeln!(
+                    content,
+                    "{} {} {} {} re f",
+                    fmt_centipt(rx),
+                    fmt_centipt(ry),
+                    fmt_centipt(rw),
+                    fmt_centipt(rh)
+                );
+            }
+            if !eq.segments.is_empty() {
+                let saved_rgb = *cur_rgb;
+                content.push_str("q\n0 J 0 j\n");
+                for seg in &eq.segments {
+                    emit_pdf_rgb(content, cur_rgb, (seg.rgb[0], seg.rgb[1], seg.rgb[2]));
+                    let lw = wpu_to_centipt(seg.thickness_wpu.max(12));
+                    let x0 = wpu_to_centipt(ox + seg.x0_wpu);
+                    let y0 = page_y_centipt(page_height_wpu, oy + seg.y0_wpu);
+                    let x1 = wpu_to_centipt(ox + seg.x1_wpu);
+                    let y1 = page_y_centipt(page_height_wpu, oy + seg.y1_wpu);
+                    let _ = writeln!(content, "{} w", fmt_centipt(lw));
+                    emit_pdf_poly_path(content, &[(x0, y0), (x1, y1)], false);
+                    content.push_str("S\n");
+                }
+                content.push_str("Q\n");
+                *cur_rgb = saved_rgb;
+            }
+            let eq_line = equation_as_layout_line(gbox, eq);
+            render_pdf_lines(
+                content,
+                std::iter::once(&eq_line),
+                page_height_wpu,
+                registry,
+                res_map,
+                in_text,
+                cur_font,
+                cur_rgb,
+                cur_tr,
+            );
+        }
+    }
+
+    // 3. Border rules.
+    if !gbox.border_rules.is_empty() {
+        close_text(content, in_text);
+        for rule in &gbox.border_rules {
+            emit_pdf_rgb(content, cur_rgb, (rule.rgb[0], rule.rgb[1], rule.rgb[2]));
+            let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, rule);
+            let _ = writeln!(
+                content,
+                "{} {} {} {} re f",
+                fmt_centipt(rx),
+                fmt_centipt(ry),
+                fmt_centipt(rw),
+                fmt_centipt(rh)
+            );
+        }
+    }
+
+    // 4. Optional captions.
+    if !gbox.caption_lines.is_empty() {
+        render_pdf_lines(
+            content,
+            gbox.caption_lines.iter(),
+            page_height_wpu,
+            registry,
+            res_map,
+            in_text,
+            cur_font,
+            cur_rgb,
+            cur_tr,
+        );
+    }
+}
+
+fn for_each_box_in_zorder<'a>(
+    layout: &'a PageLayout,
+    mut f: impl FnMut(&'a crate::layout::LayoutGraphicsBox),
+) {
+    for gbox in &layout.graphics_boxes {
+        if gbox.wrap == crate::codes::BoxWrapType::NoWrapBehind {
+            f(gbox);
+        }
+    }
+    for gbox in &layout.graphics_boxes {
+        if gbox.wrap != crate::codes::BoxWrapType::NoWrapBehind
+            && gbox.wrap != crate::codes::BoxWrapType::NoWrapInFront
+        {
+            f(gbox);
+        }
+    }
+    for gbox in &layout.graphics_boxes {
+        if gbox.wrap == crate::codes::BoxWrapType::NoWrapInFront {
+            f(gbox);
+        }
+    }
+}
+
 fn render_pdf_page_stream(
     layout: &PageLayout,
     registry: &FontRegistry,
     res_map: &BTreeMap<String, String>,
+    page_img_names: &[String],
 ) -> String {
     let mut content = String::new();
     let mut in_text = false;
     let mut cur_font: Option<(String, i64)> = None;
     let mut cur_rgb: (u8, u8, u8) = (0, 0, 0);
     let mut cur_tr: u8 = 0;
+    let mut img_cursor = 0usize;
 
     content.push_str("0 0 0 rg 0 0 0 RG\n");
     if !layout.watermark_lines.is_empty() {
@@ -1534,6 +2832,27 @@ fn render_pdf_page_stream(
             content.push_str("ET\n");
             in_text = false;
         }
+    }
+    for gbox in &layout.graphics_boxes {
+        if gbox.wrap == crate::codes::BoxWrapType::NoWrapBehind {
+            render_pdf_graphics_box(
+                &mut content,
+                gbox,
+                layout.page_height_wpu,
+                registry,
+                res_map,
+                page_img_names,
+                &mut img_cursor,
+                &mut in_text,
+                &mut cur_font,
+                &mut cur_rgb,
+                &mut cur_tr,
+            );
+        }
+    }
+    if in_text {
+        content.push_str("ET\n");
+        in_text = false;
     }
     for fill in &layout.table_fills {
         let rgb = (fill.rgb[0], fill.rgb[1], fill.rgb[2]);
@@ -1565,6 +2884,26 @@ fn render_pdf_page_stream(
         );
     }
 
+    for gbox in &layout.graphics_boxes {
+        if gbox.wrap != crate::codes::BoxWrapType::NoWrapBehind
+            && gbox.wrap != crate::codes::BoxWrapType::NoWrapInFront
+        {
+            render_pdf_graphics_box(
+                &mut content,
+                gbox,
+                layout.page_height_wpu,
+                registry,
+                res_map,
+                page_img_names,
+                &mut img_cursor,
+                &mut in_text,
+                &mut cur_font,
+                &mut cur_rgb,
+                &mut cur_tr,
+            );
+        }
+    }
+
     render_pdf_lines(
         &mut content,
         layout.all_drawable_lines().into_iter(),
@@ -1576,6 +2915,24 @@ fn render_pdf_page_stream(
         &mut cur_rgb,
         &mut cur_tr,
     );
+
+    for gbox in &layout.graphics_boxes {
+        if gbox.wrap == crate::codes::BoxWrapType::NoWrapInFront {
+            render_pdf_graphics_box(
+                &mut content,
+                gbox,
+                layout.page_height_wpu,
+                registry,
+                res_map,
+                page_img_names,
+                &mut img_cursor,
+                &mut in_text,
+                &mut cur_font,
+                &mut cur_rgb,
+                &mut cur_tr,
+            );
+        }
+    }
     if in_text {
         content.push_str("ET\n");
     }
@@ -1896,6 +3253,50 @@ fn export_pdf_pages(
         }
     }
 
+    // Pre-allocate PDF Image XObjects strictly AFTER info_id and annot_objects.
+    let mut page_img_names: Vec<Vec<String>> = vec![Vec::new(); n];
+    let mut page_img_objs: Vec<Vec<(String, usize)>> = vec![Vec::new(); n];
+    let mut image_objects: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut next_img_id = info_id + 1 + annot_objects.len();
+    let mut global_img_idx = 0usize;
+    let mut push_raster = |page_i: usize, r: &crate::graphics::DecodedRaster| {
+        if r.width == 0 || r.height == 0 {
+            return;
+        }
+        global_img_idx += 1;
+        let oid = next_img_id;
+        next_img_id += 1;
+        let name = format!("Im{global_img_idx}");
+        let rgb = r.composite_over_white_rgb888();
+        let hex = encode_ascii_hex_rgb888(&rgb);
+        let hex_bytes = hex.as_bytes();
+        let mut body = format!(
+            "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n",
+            r.width,
+            r.height,
+            hex_bytes.len()
+        )
+        .into_bytes();
+        body.extend_from_slice(hex_bytes);
+        body.extend_from_slice(b"\nendstream");
+        page_img_names[page_i].push(name.clone());
+        page_img_objs[page_i].push((name, oid));
+        image_objects.push((oid, body));
+    };
+    for (i, layout) in pages.iter().enumerate() {
+        for_each_box_in_zorder(layout, |gbox| match &gbox.content {
+            crate::layout::LayoutBoxContent::Raster(r) => push_raster(i, r),
+            crate::layout::LayoutBoxContent::Vector(vg) => {
+                for prim in &vg.primitives {
+                    if let crate::graphics::VectorPrimitive::Raster { raster, .. } = prim {
+                        push_raster(i, raster);
+                    }
+                }
+            }
+            _ => {}
+        });
+    }
+
     // Assemble PDF 1.4 binary with exact byte-offset xref table.
     let mut pdf = Vec::<u8>::new();
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
@@ -1949,14 +3350,24 @@ fn export_pdf_pages(
                 .collect();
             format!(" /Annots [{}]", refs.join(" "))
         };
+        let xobj_part = if page_img_objs[i].is_empty() {
+            String::new()
+        } else {
+            let mut s = String::from(" /XObject <<");
+            for (nm, oid) in &page_img_objs[i] {
+                let _ = write!(s, " /{nm} {oid} 0 R");
+            }
+            s.push_str(" >>");
+            s
+        };
         let page_dict = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font <<{font_res} >> >> /Contents {content_obj_id} 0 R{annots_part} >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font <<{font_res} >>{xobj_part} >> /Contents {content_obj_id} 0 R{annots_part} >>",
             fmt_centipt(pw_c),
             fmt_centipt(ph_c)
         );
         push_obj(&mut pdf, &mut offsets, page_obj_id, page_dict.as_bytes());
 
-        let content = render_pdf_page_stream(layout, &registry, &res_map);
+        let content = render_pdf_page_stream(layout, &registry, &res_map, &page_img_names[i]);
         let content_bytes = content.as_bytes();
         let mut stream_obj =
             format!("<< /Length {} >>\nstream\n", content_bytes.len()).into_bytes();
@@ -2072,6 +3483,9 @@ fn export_pdf_pages(
 
     for (aid, body) in annot_objects {
         push_obj(&mut pdf, &mut offsets, aid, body.as_bytes());
+    }
+    for (oid, body) in image_objects {
+        push_obj(&mut pdf, &mut offsets, oid, &body);
     }
 
     let xref_offset = pdf.len();
@@ -2507,5 +3921,90 @@ mod tests {
         assert!(pdf.contains("/Subtype /Link"));
         assert!(pdf.contains("/URI (https://example.org/spec)"));
         assert!(pdf.contains("/Dest [5 0 R /XYZ null "));
+    }
+
+    #[test]
+    fn phase9_m3_export_graphics_raster_vector_and_equation() {
+        let mut doc = Document::new();
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[
+                220, 40, 40, 255, 40, 180, 60, 255, 40, 60, 220, 255, 255, 255, 0, 128,
+            ])
+            .unwrap();
+        }
+        let img_def = crate::codes::GraphicsBoxDef {
+            kind: crate::codes::GraphicsBoxKind::Image,
+            anchor: crate::codes::BoxAnchor::Paragraph,
+            horiz_align: crate::codes::BoxHorizAlign::Left,
+            wrap: crate::codes::BoxWrapType::SquareLeft,
+            width_wpu: 1200,
+            height_wpu: 1200,
+            caption_pos: crate::codes::CaptionPosition::BottomOutside,
+            caption_label: "Fig 1".into(),
+            ..Default::default()
+        };
+        let cap_toks: Vec<Token> = "Fig 1".chars().map(Token::Char).collect();
+        doc.insert_image_box(&png_bytes, img_def, Some(&cap_toks)).unwrap();
+        let vec_def = crate::codes::GraphicsBoxDef {
+            kind: crate::codes::GraphicsBoxKind::VectorDrawing,
+            anchor: crate::codes::BoxAnchor::Paragraph,
+            horiz_align: crate::codes::BoxHorizAlign::Right,
+            wrap: crate::codes::BoxWrapType::SquareRight,
+            width_wpu: 1800,
+            height_wpu: 1200,
+            ..Default::default()
+        };
+        let scene = crate::chart::VectorScene {
+            width_wpu: 1800,
+            height_wpu: 1200,
+            bg_rgb: Some([255, 255, 255]),
+            shapes: vec![crate::chart::VectorShape::Rect {
+                x: 100,
+                y: 100,
+                w: 600,
+                h: 400,
+                radius_wpu: 80,
+                fill_rgb: Some([200, 220, 250]),
+                stroke_rgb: Some([20, 40, 100]),
+                stroke_wpu: 18,
+            }],
+        };
+        doc.insert_vector_box(&scene, vec_def, None);
+        doc.insert_equation_box(
+            "x = {-b +- SQRT {b^2 - 4ac}} OVER {2a}",
+            crate::codes::GraphicsBoxDef {
+                kind: crate::codes::GraphicsBoxKind::Equation,
+                anchor: crate::codes::BoxAnchor::Paragraph,
+                width_wpu: 2400,
+                height_wpu: 900,
+                ..Default::default()
+            },
+            false,
+            None,
+        );
+
+        let dl = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(dl.pages[0].graphics_boxes.len(), 3);
+
+        let ps_bytes = export_postscript_document(&dl);
+        let ps = String::from_utf8(ps_bytes).expect("PS UTF-8/ASCII");
+        assert!(ps.contains("colorimage"));
+        assert!(ps.contains("/ASCIIHexDecode filter"));
+        assert!(ps.contains("rectclip"));
+        assert!(ps.contains("eofill"));
+
+        let pdf_bytes = export_pdf_document(&dl);
+        assert_valid_pdf_xref(&pdf_bytes);
+        let pdf = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf.contains("/XObject << /Im1 "));
+        assert!(pdf.contains("/Subtype /Image"));
+        assert!(pdf.contains("/Filter /ASCIIHexDecode"));
+        assert!(pdf.contains("/Im1 Do"));
+        assert!(pdf.contains("re W n"));
     }
 }

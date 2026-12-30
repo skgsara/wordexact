@@ -793,6 +793,28 @@ impl RawVariableFunction {
         if self.is_table_off() {
             return Some("Tbl Off".to_string());
         }
+        if let Some(bx) = self.graphics_box_def() {
+            return Some(format!("Box:{}", bx.kind.reveal_name()));
+        }
+        if let Some(tp) = self.table_pro_meta() {
+            return Some(format!("Tbl Pro:{}", tp.name));
+        }
+        if let Some(rm) = self.table_row_meta() {
+            return Some(if rm.is_header {
+                "Header Row".to_string()
+            } else {
+                "Row Meta".to_string()
+            });
+        }
+        if self.table_cell_style().is_some() {
+            return Some("Cell Pro".to_string());
+        }
+        if let Some(fc) = self.floating_cell_begin() {
+            return Some(format!("Flt Cell:{}", fc.name));
+        }
+        if self.is_floating_cell_end() {
+            return Some("Flt Cell".to_string());
+        }
         if self.column_def_info().is_some() {
             return Some("Col Def".to_string());
         }
@@ -2580,6 +2602,107 @@ impl RawVariableFunction {
         read_len_utf8(nd, &mut off)
     }
 
+    // ---- Graphics Boxes, Table Pro & Floating Cells (Phase 9 M3, collision-free 0xDB 0x80..=0x86) ----
+
+    /// Build a Graphics Box (`0xDB 0x80`, `flags = 0x80`, PIDs `[content_pid, caption_pid]`).
+    pub fn graphics_box_code(def: &GraphicsBoxDef, content_pid: u16, caption_pid: u16) -> Self {
+        let json = serde_json::to_vec(def).unwrap_or_default();
+        let len = json.len().min(u16::MAX as usize);
+        let [nl0, nl1] = (len as u16).to_le_bytes();
+        let [p0, p1] = content_pid.to_le_bytes();
+        let [c0, c1] = caption_pid.to_le_bytes();
+        let mut body = Vec::with_capacity(8 + len);
+        body.extend_from_slice(&[0x80, 0x02, p0, p1, c0, c1, nl0, nl1]);
+        body.extend_from_slice(&json[..len]);
+        Self {
+            group: 0xDB,
+            subgroup: 0x80,
+            body,
+        }
+    }
+
+    /// Decode a Graphics Box (`0xDB 0x80`) returning `(def, content_pid, caption_pid)`.
+    pub fn graphics_box_full(&self) -> Option<(GraphicsBoxDef, u16, u16)> {
+        if self.group != 0xDB || self.subgroup != 0x80 {
+            return None;
+        }
+        let pids = self.prefix_ids();
+        let content_pid = pids.first().copied().unwrap_or(0);
+        let caption_pid = pids.get(1).copied().unwrap_or(0);
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let def: GraphicsBoxDef = serde_json::from_slice(nd).ok()?;
+        Some((def, content_pid, caption_pid))
+    }
+
+    pub fn graphics_box_def(&self) -> Option<GraphicsBoxDef> {
+        self.graphics_box_full().map(|(d, _, _)| d)
+    }
+
+    /// Build Table Pro metadata (`0xDB 0x82`) placed immediately before `0xD4 0x2A`.
+    pub fn table_pro_meta_code(meta: &TableProMeta) -> Self {
+        let json = serde_json::to_vec(meta).unwrap_or_default();
+        Self::from_nd(0xDB, 0x82, &json)
+    }
+
+    pub fn table_pro_meta(&self) -> Option<TableProMeta> {
+        if self.group != 0xDB || self.subgroup != 0x82 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        serde_json::from_slice(nd).ok()
+    }
+
+    /// Build Table Row metadata (`0xDB 0x83`) placed inside the row's first cell right after `0xD0 0x0B`.
+    pub fn table_row_meta_code(meta: &TableRowMeta) -> Self {
+        let json = serde_json::to_vec(meta).unwrap_or_default();
+        Self::from_nd(0xDB, 0x83, &json)
+    }
+
+    pub fn table_row_meta(&self) -> Option<TableRowMeta> {
+        if self.group != 0xDB || self.subgroup != 0x83 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        serde_json::from_slice(nd).ok()
+    }
+
+    /// Build Table Cell Style / Formula metadata (`0xDB 0x84`) placed inside a cell right after `0xD0 0x0A/0B`.
+    pub fn table_cell_style_code(style: &TableCellStyle) -> Self {
+        let json = serde_json::to_vec(style).unwrap_or_default();
+        Self::from_nd(0xDB, 0x84, &json)
+    }
+
+    pub fn table_cell_style(&self) -> Option<TableCellStyle> {
+        if self.group != 0xDB || self.subgroup != 0x84 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        serde_json::from_slice(nd).ok()
+    }
+
+    /// Build Floating Cell Begin (`0xDB 0x85`).
+    pub fn floating_cell_begin_code(def: &FloatingCellDef) -> Self {
+        let json = serde_json::to_vec(def).unwrap_or_default();
+        Self::from_nd(0xDB, 0x85, &json)
+    }
+
+    pub fn floating_cell_begin(&self) -> Option<FloatingCellDef> {
+        if self.group != 0xDB || self.subgroup != 0x85 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        serde_json::from_slice(nd).ok()
+    }
+
+    /// Build Floating Cell End (`0xDB 0x86`).
+    pub fn floating_cell_end_code() -> Self {
+        Self::from_nd(0xDB, 0x86, &[])
+    }
+
+    pub fn is_floating_cell_end(&self) -> bool {
+        self.group == 0xDB && self.subgroup == 0x86
+    }
+
     fn from_nd(group: u8, subgroup: u8, nd: &[u8]) -> Self {
         let len = (nd.len().min(u16::MAX as usize)) as u16;
         let [l0, l1] = len.to_le_bytes();
@@ -2886,6 +3009,291 @@ impl Default for TableCellSpan {
 pub struct TableCellMeta {
     pub span: TableCellSpan,
     pub shading_pct: u8,
+}
+
+// ---- Graphics Boxes & Table Pro Types (Phase 9 M3) ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphicsBoxKind {
+    #[default]
+    Image,
+    TextBox,
+    Equation,
+    UserBox,
+    ButtonBox,
+    InlineEquation,
+    VectorDrawing,
+    Chart,
+}
+
+impl GraphicsBoxKind {
+    pub fn reveal_name(self) -> &'static str {
+        match self {
+            Self::Image => "Image",
+            Self::TextBox => "Text",
+            Self::Equation => "Equation",
+            Self::UserBox => "User",
+            Self::ButtonBox => "Button",
+            Self::InlineEquation => "Inline Eq",
+            Self::VectorDrawing => "Drawing",
+            Self::Chart => "Chart",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxAnchor {
+    #[default]
+    Paragraph,
+    Page,
+    Character,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxHorizAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Full,
+    OffsetFromLeft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxVertAlign {
+    #[default]
+    Top,
+    Center,
+    Bottom,
+    Baseline,
+    OffsetFromTop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxWrapType {
+    #[default]
+    SquareBoth,
+    SquareLeft,
+    SquareRight,
+    SquareLargest,
+    NeitherSide,
+    NoWrapBehind,
+    NoWrapInFront,
+    ContourBoth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionPosition {
+    #[default]
+    None,
+    BottomOutside,
+    TopOutside,
+    BottomInside,
+    TopInside,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BorderLineStyle {
+    None,
+    #[default]
+    Single,
+    Double,
+    Thick,
+    Dashed,
+    Dotted,
+    ThinThick,
+    ThickThin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BorderEdgeStyle {
+    #[serde(default)]
+    pub style: BorderLineStyle,
+    #[serde(default = "default_border_thickness_wpu")]
+    pub thickness_wpu: u16,
+    #[serde(default)]
+    pub rgb: [u8; 3],
+}
+
+fn default_border_thickness_wpu() -> u16 {
+    12
+}
+
+impl Default for BorderEdgeStyle {
+    fn default() -> Self {
+        Self {
+            style: BorderLineStyle::Single,
+            thickness_wpu: 12,
+            rgb: [0, 0, 0],
+        }
+    }
+}
+
+impl BorderEdgeStyle {
+    pub fn none() -> Self {
+        Self {
+            style: BorderLineStyle::None,
+            thickness_wpu: 0,
+            rgb: [0, 0, 0],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableVertAlign {
+    #[default]
+    Top,
+    Center,
+    Bottom,
+}
+
+/// Complete specification of a Graphics Box (`0xDB 0x80`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphicsBoxDef {
+    #[serde(default)]
+    pub kind: GraphicsBoxKind,
+    #[serde(default)]
+    pub anchor: BoxAnchor,
+    #[serde(default)]
+    pub horiz_align: BoxHorizAlign,
+    #[serde(default)]
+    pub vert_align: BoxVertAlign,
+    #[serde(default)]
+    pub wrap: BoxWrapType,
+    #[serde(default)]
+    pub x_offset_wpu: i32,
+    #[serde(default)]
+    pub y_offset_wpu: i32,
+    pub width_wpu: i32,
+    pub height_wpu: i32,
+    #[serde(default = "default_box_pad")]
+    pub outside_space_wpu: i32,
+    #[serde(default = "default_box_pad")]
+    pub inside_pad_wpu: i32,
+    #[serde(default)]
+    pub border: BorderEdgeStyle,
+    #[serde(default)]
+    pub fill_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    pub fill_shading_pct: u8,
+    #[serde(default)]
+    pub caption_pos: CaptionPosition,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caption_label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub inline_source: String,
+}
+
+fn default_box_pad() -> i32 {
+    120
+}
+
+impl Default for GraphicsBoxDef {
+    fn default() -> Self {
+        Self {
+            kind: GraphicsBoxKind::Image,
+            anchor: BoxAnchor::Paragraph,
+            horiz_align: BoxHorizAlign::Left,
+            vert_align: BoxVertAlign::Top,
+            wrap: BoxWrapType::SquareBoth,
+            x_offset_wpu: 0,
+            y_offset_wpu: 0,
+            width_wpu: 2400,
+            height_wpu: 1800,
+            outside_space_wpu: 120,
+            inside_pad_wpu: 60,
+            border: BorderEdgeStyle::default(),
+            fill_rgb: None,
+            fill_shading_pct: 0,
+            caption_pos: CaptionPosition::None,
+            caption_label: String::new(),
+            inline_source: String::new(),
+        }
+    }
+}
+
+/// Table-level Table Pro metadata (`0xDB 0x82`), attached to the following `0xD4 0x2A`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableProMeta {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub header_rows: u8,
+    #[serde(default)]
+    pub default_border: BorderEdgeStyle,
+    #[serde(default)]
+    pub header_fill_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    pub header_shading_pct: u8,
+    #[serde(default)]
+    pub alt_row_fill_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    pub alt_row_shading_pct: u8,
+}
+
+impl Default for TableProMeta {
+    fn default() -> Self {
+        Self {
+            name: "Table1".into(),
+            header_rows: 0,
+            default_border: BorderEdgeStyle::default(),
+            header_fill_rgb: None,
+            header_shading_pct: 0,
+            alt_row_fill_rgb: None,
+            alt_row_shading_pct: 0,
+        }
+    }
+}
+
+/// Row-level Table Pro metadata (`0xDB 0x83`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TableRowMeta {
+    #[serde(default)]
+    pub is_header: bool,
+    #[serde(default)]
+    pub min_height_wpu: i32,
+}
+
+/// Cell-level Table Pro styling, alignment, formula, and number format (`0xDB 0x84`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TableCellStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_top: Option<BorderEdgeStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_bottom: Option<BorderEdgeStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_left: Option<BorderEdgeStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_right: Option<BorderEdgeStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    pub shading_pct: u8,
+    #[serde(default)]
+    pub vert_align: TableVertAlign,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    #[serde(default)]
+    pub num_format: crate::table_formula::CellNumberFormat,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+/// Inline Floating Cell (`0xDB 0x85` ... cached formatted text ... `0xDB 0x86`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FloatingCellDef {
+    pub name: String,
+    pub formula: String,
+    #[serde(default)]
+    pub num_format: crate::table_formula::CellNumberFormat,
 }
 
 /// Table column descriptor decoded from `0xD4 0x2C`.

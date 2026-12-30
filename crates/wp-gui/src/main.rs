@@ -1752,6 +1752,142 @@ fn main() {
                     st_rc.borrow_mut().toggle_show_comments();
                     need_redraw = true;
                 }
+                UiAction::ShowInsertImageBoxDialog => {
+                    if let Some(res) = dialogs::show_insert_image_box_dialog() {
+                        if let Err(err) = st_rc.borrow_mut().insert_image_box(
+                            &res.bytes,
+                            res.def,
+                            res.caption.as_deref(),
+                        ) {
+                            dialogs::show_error_dialog(&err);
+                        } else {
+                            need_full_redraw = true;
+                        }
+                    }
+                }
+                UiAction::ShowTextBoxDialog => {
+                    if let Some(res) = dialogs::show_text_box_dialog() {
+                        st_rc.borrow_mut().insert_text_box(
+                            &res.body,
+                            res.def,
+                            res.caption.as_deref(),
+                        );
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowVectorDrawDialog => {
+                    let st_p = st_rc.clone();
+                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
+                        let st = st_p.borrow();
+                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
+                    });
+                    if let Some(res) = dialogs::show_vector_draw_dialog(render_cb) {
+                        st_rc.borrow_mut().insert_vector_box(
+                            &res.scene,
+                            res.def,
+                            res.caption.as_deref(),
+                        );
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowChartDialog => {
+                    let table_grid = st_rc.borrow().document().current_table_grid_text();
+                    let st_p = st_rc.clone();
+                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
+                        let st = st_p.borrow();
+                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
+                    });
+                    if let Some(res) = dialogs::show_chart_dialog(render_cb, table_grid) {
+                        st_rc.borrow_mut().insert_chart_box(
+                            &res.chart,
+                            res.def,
+                            res.caption.as_deref(),
+                        );
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowEquationDialog => {
+                    let st_p = st_rc.clone();
+                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
+                        let st = st_p.borrow();
+                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
+                    });
+                    if let Some(res) = dialogs::show_equation_dialog(render_cb) {
+                        st_rc.borrow_mut().insert_equation_box(
+                            &res.source,
+                            res.def,
+                            res.inline,
+                            res.caption.as_deref(),
+                        );
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::TableNextCell => {
+                    st_rc.borrow_mut().table_next_cell();
+                    need_full_redraw = true;
+                }
+                UiAction::TablePrevCell => {
+                    st_rc.borrow_mut().table_prev_cell();
+                    need_full_redraw = true;
+                }
+                UiAction::TableInsertRow => {
+                    st_rc.borrow_mut().table_insert_row(false);
+                    need_full_redraw = true;
+                }
+                UiAction::TableDeleteRow => {
+                    st_rc.borrow_mut().table_delete_row();
+                    need_full_redraw = true;
+                }
+                UiAction::TableInsertCol => {
+                    st_rc.borrow_mut().table_insert_col(false);
+                    need_full_redraw = true;
+                }
+                UiAction::TableDeleteCol => {
+                    st_rc.borrow_mut().table_delete_col();
+                    need_full_redraw = true;
+                }
+                UiAction::TableMergeCells => {
+                    st_rc.borrow_mut().table_merge_cells();
+                    need_full_redraw = true;
+                }
+                UiAction::TableSplitCell => {
+                    st_rc.borrow_mut().table_split_cell(2, 1);
+                    need_full_redraw = true;
+                }
+                UiAction::TableToggleHeaderRow => {
+                    st_rc.borrow_mut().table_toggle_header_row();
+                    need_full_redraw = true;
+                }
+                UiAction::ShowTableBordersShadingDialog => {
+                    if let Some(res) = dialogs::show_table_borders_shading_dialog() {
+                        st_rc
+                            .borrow_mut()
+                            .table_set_borders_shading(res.meta, res.cell_style);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowTableFormulaDialog => {
+                    if let Some(res) = dialogs::show_table_formula_dialog() {
+                        st_rc
+                            .borrow_mut()
+                            .table_set_formula(&res.formula, res.num_format);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowFloatingCellDialog => {
+                    if let Some(res) = dialogs::show_floating_cell_dialog() {
+                        st_rc.borrow_mut().insert_floating_cell(
+                            &res.name,
+                            &res.formula,
+                            res.num_format,
+                        );
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::RecalculateTables => {
+                    st_rc.borrow_mut().recalculate_tables();
+                    need_full_redraw = true;
+                }
                 UiAction::SetZoomPercent(pct) => {
                     st_rc.borrow_mut().set_zoom_percent(pct);
                     need_full_redraw = true;
@@ -2891,8 +3027,50 @@ fn main() {
         &mut menu,
         "&Insert/Cou&nter...",
         Shortcut::None,
-        MenuFlag::Normal,
+        MenuFlag::MenuDivider,
         UiAction::ShowCounterDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Graphics/&Image from File...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowInsertImageBoxDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Graphics/&Text Box...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowTextBoxDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Graphics/&Draw Vector...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowVectorDrawDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Graphics/&Chart...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowChartDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/E&quation...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowEquationDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/F&loating Cell...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowFloatingCellDialog,
     );
 
     add_item(
@@ -3101,6 +3279,76 @@ fn main() {
         Shortcut::None,
         MenuFlag::MenuDivider,
         UiAction::ShowSuppressDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Ta&ble/Insert &Row",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::TableInsertRow,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Ta&ble/Delete Ro&w",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::TableDeleteRow,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Ta&ble/Insert &Column",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::TableInsertCol,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Ta&ble/Delete Co&lumn",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::TableDeleteCol,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Ta&ble/&Merge Cells",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::TableMergeCells,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Ta&ble/&Split Cell",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::TableSplitCell,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Ta&ble/Toggle &Header Row",
+        Shortcut::None,
+        MenuFlag::MenuDivider,
+        UiAction::TableToggleHeaderRow,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Ta&ble/&Borders\\/Fill...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowTableBordersShadingDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Ta&ble/&Formula...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowTableFormulaDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Format/Ta&ble/&Recalculate All",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::RecalculateTables,
     );
     add_item(
         &mut menu,

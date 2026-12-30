@@ -3771,3 +3771,1073 @@ pub fn show_document_compare_dialog() -> Option<CompareDialogResult> {
     let out = result.borrow().clone();
     out
 }
+
+// ============================================================================
+// Phase 9 M3: Graphics Boxes, Vector Draw, Chart, Equation & Table Pro Dialogs
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ImageBoxDialogResult {
+    pub bytes: Vec<u8>,
+    pub def: wp_core::GraphicsBoxDef,
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextBoxDialogResult {
+    pub body: String,
+    pub def: wp_core::GraphicsBoxDef,
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VectorDrawDialogResult {
+    pub scene: wp_core::VectorScene,
+    pub def: wp_core::GraphicsBoxDef,
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChartDialogResult {
+    pub chart: wp_core::ChartSpec,
+    pub def: wp_core::GraphicsBoxDef,
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EquationDialogResult {
+    pub source: String,
+    pub def: wp_core::GraphicsBoxDef,
+    pub inline: bool,
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableBordersShadingDialogResult {
+    pub meta: wp_core::TableProMeta,
+    pub cell_style: Option<wp_core::TableCellStyle>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableFormulaDialogResult {
+    pub formula: String,
+    pub num_format: wp_core::CellNumberFormat,
+}
+
+#[derive(Debug, Clone)]
+pub struct FloatingCellDialogResult {
+    pub name: String,
+    pub formula: String,
+    pub num_format: wp_core::CellNumberFormat,
+}
+
+fn parse_rgb_hex(s: &str) -> Option<[u8; 3]> {
+    let t = s.trim().trim_start_matches('#');
+    if t.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&t[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&t[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&t[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+fn choice_to_border_style(idx: i32) -> wp_core::BorderLineStyle {
+    match idx {
+        0 => wp_core::BorderLineStyle::None,
+        2 => wp_core::BorderLineStyle::Double,
+        3 => wp_core::BorderLineStyle::Thick,
+        4 => wp_core::BorderLineStyle::Dashed,
+        5 => wp_core::BorderLineStyle::Dotted,
+        6 => wp_core::BorderLineStyle::ThinThick,
+        7 => wp_core::BorderLineStyle::ThickThin,
+        _ => wp_core::BorderLineStyle::Single,
+    }
+}
+
+fn choice_to_wrap_type(idx: i32) -> wp_core::BoxWrapType {
+    match idx {
+        1 => wp_core::BoxWrapType::SquareLeft,
+        2 => wp_core::BoxWrapType::SquareRight,
+        3 => wp_core::BoxWrapType::SquareLargest,
+        4 => wp_core::BoxWrapType::NeitherSide,
+        5 => wp_core::BoxWrapType::NoWrapBehind,
+        6 => wp_core::BoxWrapType::NoWrapInFront,
+        7 => wp_core::BoxWrapType::ContourBoth,
+        _ => wp_core::BoxWrapType::SquareBoth,
+    }
+}
+
+fn choice_to_num_format(tag: i32, dec: u8) -> wp_core::CellNumberFormat {
+    wp_core::CellNumberFormat::from_bytes(tag.max(0) as u8, dec)
+}
+
+pub fn render_box_preview_rgba(
+    renderer: &wp_render::PageRenderer,
+    doc: &wp_core::Document,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
+    let cfg = wp_render::RenderConfig {
+        width_px: w,
+        height_px: h,
+        dpi: 72,
+        zoom_percent: 100,
+        show_reveal_codes: false,
+        show_margin_guides: false,
+        show_cursor: false,
+        show_comments: false,
+        show_table_gridlines: true,
+        ..wp_render::RenderConfig::default()
+    };
+    let rendered = renderer.render(doc, &cfg);
+    rendered.as_bytes().to_vec()
+}
+
+fn make_preview_frame(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rgba_rc: Rc<RefCell<Vec<u8>>>,
+) -> Frame {
+    let mut fr = Frame::new(x, y, w, h, "");
+    fr.set_frame(FrameType::DownBox);
+    fr.draw(move |f| {
+        let bx = f.x() + 2;
+        let by = f.y() + 2;
+        let bw = (f.w() - 4).max(1);
+        let bh = (f.h() - 4).max(1);
+        let bytes = rgba_rc.borrow();
+        let expected = (bw as usize) * (bh as usize) * 4;
+        if bytes.len() == expected {
+            let _ = fltk::draw::draw_image(&bytes, bx, by, bw, bh, fltk::enums::ColorDepth::Rgba8);
+        }
+    });
+    fr
+}
+
+fn make_preview_doc_with_wpu(w_wpu: i32, h_wpu: i32) -> wp_core::Document {
+    let mut doc = wp_core::Document::new();
+    doc.set_page_geometry(wp_core::PageGeometry {
+        width: Wpu(w_wpu.max(1200)),
+        height: Wpu(h_wpu.max(1200)),
+        margin_left: Wpu(0),
+        margin_right: Wpu(0),
+        margin_top: Wpu(0),
+        margin_bottom: Wpu(0),
+    });
+    doc
+}
+
+/// Insert Image Box (`0xDB 0x80`) from a WPG/BMP/PNG/JPEG/TIFF/EPS file.
+pub fn show_insert_image_box_dialog() -> Option<ImageBoxDialogResult> {
+    let mut win = Window::default().with_size(430, 290).with_label("Insert Image Box");
+    win.make_modal(true);
+
+    let path_in = Input::new(95, 16, 245, 24, "Image File:");
+    let mut browse_btn = Button::new(346, 16, 68, 24, "Browse...");
+    {
+        let mut p_in = path_in.clone();
+        browse_btn.set_callback(move |_| {
+            let mut fd = FileDialog::new(FileDialogType::BrowseFile);
+            fd.set_title("Select Graphic File");
+            fd.set_filter("Graphics\t*.{wpg,bmp,png,jpg,jpeg,tif,tiff,eps}");
+            fd.show();
+            let chosen = fd.filename();
+            if !chosen.as_os_str().is_empty() {
+                p_in.set_value(&chosen.to_string_lossy());
+            }
+        });
+    }
+
+    let mut anchor_ch = Choice::new(95, 50, 120, 24, "Anchor:");
+    anchor_ch.add_choice("Paragraph|Page|Character");
+    anchor_ch.set_value(0);
+
+    let mut align_ch = Choice::new(294, 50, 120, 24, "Align:");
+    align_ch.add_choice("Left|Center|Right|Full");
+    align_ch.set_value(0);
+
+    let mut wrap_ch = Choice::new(95, 84, 160, 24, "Wrap:");
+    wrap_ch.add_choice("Square Both|Square Left|Square Right|Square Largest|Neither Side|Behind Text|In Front|Contour Both");
+    wrap_ch.set_value(1);
+
+    let mut border_ch = Choice::new(320, 84, 94, 24, "Border:");
+    border_ch.add_choice("None|Single|Double|Thick|Dashed|Dotted");
+    border_ch.set_value(1);
+
+    let mut w_in = FloatInput::new(95, 118, 90, 24, "Width (in):");
+    w_in.set_value("2.5");
+    let mut h_in = FloatInput::new(294, 118, 90, 24, "Height (in):");
+    h_in.set_value("0");
+
+    let mut cap_pos_ch = Choice::new(95, 152, 130, 24, "Caption Pos:");
+    cap_pos_ch.add_choice("None|Bottom Outside|Top Outside|Bottom Inside|Top Inside");
+    cap_pos_ch.set_value(1);
+    let cap_in = Input::new(95, 186, 319, 24, "Caption:");
+
+    let mut ok = ReturnButton::new(244, 240, 80, 28, "OK");
+    let mut cancel = Button::new(334, 240, 80, 28, "Cancel");
+
+    let result: Rc<RefCell<Option<ImageBoxDialogResult>>> = Rc::new(RefCell::new(None));
+    {
+        let res = result.clone();
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let p = path_in.value();
+            if p.trim().is_empty() {
+                show_error_dialog("Please choose an image or vector graphic file.");
+                return;
+            }
+            let bytes = match std::fs::read(p.trim()) {
+                Ok(b) => b,
+                Err(e) => {
+                    show_error_dialog(&format!("Failed to read file: {e}"));
+                    return;
+                }
+            };
+            if let Err(e) = wp_core::decode_graphic(&bytes) {
+                show_error_dialog(&format!("Unsupported or invalid graphic: {e}"));
+                return;
+            }
+            let width_wpu = Wpu::from_inches(w_in.value().parse::<f64>().unwrap_or(2.5).max(0.1)).0;
+            let h_raw = h_in.value().parse::<f64>().unwrap_or(0.0);
+            let height_wpu = if h_raw > 0.05 { Wpu::from_inches(h_raw).0 } else { 0 };
+            let cap_pos = match cap_pos_ch.value() {
+                1 => wp_core::CaptionPosition::BottomOutside,
+                2 => wp_core::CaptionPosition::TopOutside,
+                3 => wp_core::CaptionPosition::BottomInside,
+                4 => wp_core::CaptionPosition::TopInside,
+                _ => wp_core::CaptionPosition::None,
+            };
+            let caption = {
+                let s = cap_in.value();
+                if s.trim().is_empty() { None } else { Some(s) }
+            };
+            let def = wp_core::GraphicsBoxDef {
+                kind: wp_core::GraphicsBoxKind::Image,
+                anchor: match anchor_ch.value() {
+                    1 => wp_core::BoxAnchor::Page,
+                    2 => wp_core::BoxAnchor::Character,
+                    _ => wp_core::BoxAnchor::Paragraph,
+                },
+                horiz_align: match align_ch.value() {
+                    1 => wp_core::BoxHorizAlign::Center,
+                    2 => wp_core::BoxHorizAlign::Right,
+                    3 => wp_core::BoxHorizAlign::Full,
+                    _ => wp_core::BoxHorizAlign::Left,
+                },
+                wrap: choice_to_wrap_type(wrap_ch.value()),
+                width_wpu,
+                height_wpu,
+                border: wp_core::BorderEdgeStyle {
+                    style: choice_to_border_style(border_ch.value()),
+                    thickness_wpu: 12,
+                    rgb: [0, 0, 0],
+                },
+                caption_pos: if caption.is_some() { cap_pos } else { wp_core::CaptionPosition::None },
+                caption_label: caption.clone().unwrap_or_default(),
+                ..wp_core::GraphicsBoxDef::default()
+            };
+            *res.borrow_mut() = Some(ImageBoxDialogResult { bytes, def, caption });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Insert a shaded/bordered Text Box (`0xDB 0x80`).
+pub fn show_text_box_dialog() -> Option<TextBoxDialogResult> {
+    let mut win = Window::default().with_size(420, 310).with_label("Insert Text Box");
+    win.make_modal(true);
+
+    let mut body_in = MultilineInput::new(90, 16, 314, 96, "Text:");
+    body_in.set_value("Callout text box");
+
+    let mut w_in = FloatInput::new(90, 124, 90, 24, "Width (in):");
+    w_in.set_value("3.0");
+    let mut h_in = FloatInput::new(284, 124, 90, 24, "Height (in):");
+    h_in.set_value("1.0");
+
+    let mut border_ch = Choice::new(90, 158, 120, 24, "Border:");
+    border_ch.add_choice("None|Single|Double|Thick|Dashed|Dotted");
+    border_ch.set_value(1);
+    let mut fill_in = Input::new(284, 158, 90, 24, "Fill RGB:");
+    fill_in.set_value("#F0F4FA");
+
+    let mut wrap_ch = Choice::new(90, 192, 160, 24, "Wrap:");
+    wrap_ch.add_choice("Square Both|Square Left|Square Right|Square Largest|Neither Side|Behind Text|In Front|Contour Both");
+    wrap_ch.set_value(0);
+    let cap_in = Input::new(90, 226, 314, 24, "Caption:");
+
+    let mut ok = ReturnButton::new(234, 266, 80, 28, "OK");
+    let mut cancel = Button::new(324, 266, 80, 28, "Cancel");
+
+    let result: Rc<RefCell<Option<TextBoxDialogResult>>> = Rc::new(RefCell::new(None));
+    {
+        let res = result.clone();
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let cap = {
+                let s = cap_in.value();
+                if s.trim().is_empty() { None } else { Some(s) }
+            };
+            let def = wp_core::GraphicsBoxDef {
+                kind: wp_core::GraphicsBoxKind::TextBox,
+                anchor: wp_core::BoxAnchor::Paragraph,
+                wrap: choice_to_wrap_type(wrap_ch.value()),
+                width_wpu: Wpu::from_inches(w_in.value().parse::<f64>().unwrap_or(3.0).max(0.5)).0,
+                height_wpu: {
+                    let h = h_in.value().parse::<f64>().unwrap_or(1.0);
+                    if h > 0.1 { Wpu::from_inches(h).0 } else { 0 }
+                },
+                border: wp_core::BorderEdgeStyle {
+                    style: choice_to_border_style(border_ch.value()),
+                    thickness_wpu: 12,
+                    rgb: [0, 0, 0],
+                },
+                fill_rgb: parse_rgb_hex(&fill_in.value()),
+                caption_pos: if cap.is_some() {
+                    wp_core::CaptionPosition::BottomOutside
+                } else {
+                    wp_core::CaptionPosition::None
+                },
+                caption_label: cap.clone().unwrap_or_default(),
+                ..wp_core::GraphicsBoxDef::default()
+            };
+            *res.borrow_mut() = Some(TextBoxDialogResult {
+                body: body_in.value(),
+                def,
+                caption: cap,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Interactive clean-room Vector Draw editor (`xwpdraw` equivalent) compiling to WPG 2.0.
+pub fn show_vector_draw_dialog(
+    render_preview: Rc<dyn Fn(&wp_core::Document, u32, u32) -> Vec<u8>>,
+) -> Option<VectorDrawDialogResult> {
+    let mut win = Window::default().with_size(520, 390).with_label("Vector Drawing Editor (WPG 2.0)");
+    win.make_modal(true);
+
+    let mut shape_ch = Choice::new(72, 16, 120, 24, "Shape:");
+    shape_ch.add_choice("Rect|Ellipse|Line|Arrow|Polygon|Text");
+    shape_ch.set_value(0);
+
+    let mut color_in = Input::new(252, 16, 86, 24, "Color:");
+    color_in.set_value("#2A62A8");
+    let mut text_in = Input::new(72, 48, 266, 24, "Label:");
+    text_in.set_value("Diagram");
+
+    let mut add_btn = Button::new(348, 16, 74, 24, "Add Shape");
+    let mut clear_btn = Button::new(430, 16, 74, 24, "Clear");
+
+    let preview_w = 488u32;
+    let preview_h = 216u32;
+    let scene_rc = Rc::new(RefCell::new(wp_core::VectorScene {
+        width_wpu: 3600,
+        height_wpu: 2000,
+        bg_rgb: Some([250, 250, 252]),
+        shapes: vec![wp_core::VectorShape::Rect {
+            x: 240,
+            y: 260,
+            w: 1200,
+            h: 820,
+            radius_wpu: 80,
+            fill_rgb: Some([205, 224, 248]),
+            stroke_rgb: Some([42, 98, 168]),
+            stroke_wpu: 24,
+        }],
+    }));
+    let rgba_rc = Rc::new(RefCell::new(Vec::<u8>::new()));
+    let refresh = {
+        let sc = scene_rc.clone();
+        let rb = rgba_rc.clone();
+        let r_fn = render_preview.clone();
+        Rc::new(move || {
+            let mut d = make_preview_doc_with_wpu(3600, 2000);
+            d.insert_vector_box(
+                &sc.borrow(),
+                wp_core::GraphicsBoxDef {
+                    kind: wp_core::GraphicsBoxKind::VectorDrawing,
+                    anchor: wp_core::BoxAnchor::Page,
+                    horiz_align: wp_core::BoxHorizAlign::Left,
+                    vert_align: wp_core::BoxVertAlign::Top,
+                    wrap: wp_core::BoxWrapType::SquareBoth,
+                    width_wpu: 3600,
+                    height_wpu: 2000,
+                    inside_pad_wpu: 0,
+                    outside_space_wpu: 0,
+                    border: wp_core::BorderEdgeStyle::none(),
+                    ..wp_core::GraphicsBoxDef::default()
+                },
+                None,
+            );
+            *rb.borrow_mut() = r_fn(&d, preview_w, preview_h);
+        })
+    };
+    refresh();
+
+    let preview = make_preview_frame(16, 82, preview_w as i32 + 4, preview_h as i32 + 4, rgba_rc.clone());
+    {
+        let sc = scene_rc.clone();
+        let rf = refresh.clone();
+        let mut pv = preview.clone();
+        let s_ch = shape_ch.clone();
+        let c_in = color_in.clone();
+        let t_in = text_in.clone();
+        add_btn.set_callback(move |_| {
+            let rgb = parse_rgb_hex(&c_in.value()).unwrap_or([42, 98, 168]);
+            let n = sc.borrow().shapes.len() as i32;
+            let ox = (n * 240) % 2000;
+            let oy = (n * 140) % 900;
+            let shape = match s_ch.value() {
+                1 => wp_core::VectorShape::Ellipse {
+                    cx: 1200 + ox / 2,
+                    cy: 1000 + oy / 2,
+                    rx: 500,
+                    ry: 320,
+                    fill_rgb: Some(rgb),
+                    stroke_rgb: Some([20, 20, 20]),
+                    stroke_wpu: 18,
+                },
+                2 => wp_core::VectorShape::Line {
+                    x0: 200 + ox,
+                    y0: 1500 - oy / 2,
+                    x1: 1400 + ox,
+                    y1: 500 + oy / 2,
+                    stroke_rgb: rgb,
+                    stroke_wpu: 24,
+                    arrow_end: false,
+                    dashed: false,
+                },
+                3 => wp_core::VectorShape::Line {
+                    x0: 400 + ox / 2,
+                    y0: 1000,
+                    x1: 1800 + ox / 2,
+                    y1: 1000,
+                    stroke_rgb: rgb,
+                    stroke_wpu: 24,
+                    arrow_end: true,
+                    dashed: false,
+                },
+                4 => wp_core::VectorShape::Polygon {
+                    points: vec![[900 + ox / 2, 300], [1400 + ox / 2, 1100], [400 + ox / 2, 1100]],
+                    fill_rgb: Some(rgb),
+                    stroke_rgb: Some([0, 0, 0]),
+                    stroke_wpu: 18,
+                },
+                5 => wp_core::VectorShape::Text {
+                    x: 400 + ox / 2,
+                    y: 1200 + oy / 3,
+                    text: t_in.value(),
+                    size_50pt: 700,
+                    rgb,
+                    bold: true,
+                },
+                _ => wp_core::VectorShape::Rect {
+                    x: 240 + ox / 2,
+                    y: 260 + oy / 2,
+                    w: 960,
+                    h: 640,
+                    radius_wpu: 60,
+                    fill_rgb: Some(rgb),
+                    stroke_rgb: Some([20, 20, 20]),
+                    stroke_wpu: 18,
+                },
+            };
+            sc.borrow_mut().shapes.push(shape);
+            rf();
+            pv.redraw();
+        });
+    }
+    {
+        let sc = scene_rc.clone();
+        let rf = refresh.clone();
+        let mut pv = preview.clone();
+        clear_btn.set_callback(move |_| {
+            sc.borrow_mut().shapes.clear();
+            rf();
+            pv.redraw();
+        });
+    }
+
+    let cap_in = Input::new(72, 312, 432, 24, "Caption:");
+    let mut ok = ReturnButton::new(334, 348, 80, 28, "Insert");
+    let mut cancel = Button::new(424, 348, 80, 28, "Cancel");
+
+    let result: Rc<RefCell<Option<VectorDrawDialogResult>>> = Rc::new(RefCell::new(None));
+    {
+        let res = result.clone();
+        let sc = scene_rc.clone();
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let cap = {
+                let s = cap_in.value();
+                if s.trim().is_empty() { None } else { Some(s) }
+            };
+            let scene = sc.borrow().clone();
+            let def = wp_core::GraphicsBoxDef {
+                kind: wp_core::GraphicsBoxKind::VectorDrawing,
+                anchor: wp_core::BoxAnchor::Paragraph,
+                wrap: wp_core::BoxWrapType::SquareBoth,
+                width_wpu: scene.width_wpu,
+                height_wpu: scene.height_wpu,
+                border: wp_core::BorderEdgeStyle::default(),
+                caption_pos: if cap.is_some() {
+                    wp_core::CaptionPosition::BottomOutside
+                } else {
+                    wp_core::CaptionPosition::None
+                },
+                caption_label: cap.clone().unwrap_or_default(),
+                ..wp_core::GraphicsBoxDef::default()
+            };
+            *res.borrow_mut() = Some(VectorDrawDialogResult { scene, def, caption: cap });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Interactive Chart editor (`Bar`, `Stacked Bar`, `Line`, `Pie`, `Area`, `Scatter`) compiling to WPG 2.0.
+pub fn show_chart_dialog(
+    render_preview: Rc<dyn Fn(&wp_core::Document, u32, u32) -> Vec<u8>>,
+    table_grid: Option<Vec<Vec<String>>>,
+) -> Option<ChartDialogResult> {
+    let mut win = Window::default().with_size(520, 420).with_label("Insert Chart (WPG 2.0)");
+    win.make_modal(true);
+
+    let mut type_ch = Choice::new(82, 16, 130, 24, "Chart Type:");
+    type_ch.add_choice("Bar|Stacked Bar|Line|Pie|Area|Scatter");
+    type_ch.set_value(0);
+    let mut title_in = Input::new(264, 16, 240, 24, "Title:");
+    title_in.set_value("Quarterly Revenue");
+
+    let mut cats_in = Input::new(82, 48, 290, 24, "Categories:");
+    cats_in.set_value("Q1,Q2,Q3,Q4");
+    let mut load_btn = Button::new(382, 48, 122, 24, "Load from Table");
+    let mut series_in = Input::new(82, 80, 422, 24, "Series 1:");
+    series_in.set_value("Sales:120,185,160,240");
+
+    let preview_w = 488u32;
+    let preview_h = 200u32;
+    let rgba_rc = Rc::new(RefCell::new(Vec::<u8>::new()));
+    let build_spec = {
+        let tch = type_ch.clone();
+        let ti = title_in.clone();
+        let ci = cats_in.clone();
+        let si = series_in.clone();
+        Rc::new(move || -> wp_core::ChartSpec {
+            let ct = match tch.value() {
+                1 => wp_core::ChartType::StackedBar,
+                2 => wp_core::ChartType::Line,
+                3 => wp_core::ChartType::Pie,
+                4 => wp_core::ChartType::Area,
+                5 => wp_core::ChartType::Scatter,
+                _ => wp_core::ChartType::Bar,
+            };
+            let cats: Vec<String> = ci
+                .value()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let raw_s = si.value();
+            let (sname, vals_str) = raw_s.split_once(':').unwrap_or(("Series 1", raw_s.as_str()));
+            let values_milli: Vec<i64> = vals_str
+                .split(',')
+                .map(|v| wp_core::chart::parse_milli_int(v.trim()))
+                .collect();
+            wp_core::ChartSpec {
+                chart_type: ct,
+                title: ti.value(),
+                x_label: String::new(),
+                y_label: String::new(),
+                categories: cats,
+                series: vec![wp_core::ChartSeries {
+                    name: sname.trim().to_string(),
+                    values_milli,
+                    rgb: wp_core::DEFAULT_CHART_PALETTE[0],
+                }],
+                width_wpu: 4200,
+                height_wpu: 2400,
+            }
+        })
+    };
+
+    let refresh = {
+        let bs = build_spec.clone();
+        let rb = rgba_rc.clone();
+        let r_fn = render_preview.clone();
+        Rc::new(move || {
+            let ch = bs();
+            let mut d = make_preview_doc_with_wpu(4200, 2400);
+            d.insert_chart_box(
+                &ch,
+                wp_core::GraphicsBoxDef {
+                    kind: wp_core::GraphicsBoxKind::Chart,
+                    anchor: wp_core::BoxAnchor::Page,
+                    width_wpu: 4200,
+                    height_wpu: 2400,
+                    inside_pad_wpu: 0,
+                    outside_space_wpu: 0,
+                    border: wp_core::BorderEdgeStyle::none(),
+                    ..wp_core::GraphicsBoxDef::default()
+                },
+                None,
+            );
+            *rb.borrow_mut() = r_fn(&d, preview_w, preview_h);
+        })
+    };
+    refresh();
+    let preview = make_preview_frame(16, 114, preview_w as i32 + 4, preview_h as i32 + 4, rgba_rc);
+    let mut prev_btn = Button::new(16, 378, 96, 28, "Preview");
+    {
+        let rf = refresh.clone();
+        let mut pv = preview.clone();
+        prev_btn.set_callback(move |_| {
+            rf();
+            pv.redraw();
+        });
+    }
+    if let Some(grid) = table_grid {
+        let mut ci = cats_in.clone();
+        let mut si = series_in.clone();
+        let rf = refresh.clone();
+        let mut pv = preview.clone();
+        load_btn.set_callback(move |_| {
+            let spec = wp_core::ChartSpec::from_table_grid(wp_core::ChartType::Bar, "Table Data", &grid);
+            if !spec.categories.is_empty() {
+                ci.set_value(&spec.categories.join(","));
+            }
+            if let Some(first) = spec.series.first() {
+                let vals: Vec<String> = first
+                    .values_milli
+                    .iter()
+                    .map(|m| format!("{}.{:03}", m / 1000, (m % 1000).abs()))
+                    .collect();
+                si.set_value(&format!("{}:{}", first.name, vals.join(",")));
+            }
+            rf();
+            pv.redraw();
+        });
+    } else {
+        load_btn.deactivate();
+    }
+
+    let cap_in = Input::new(82, 336, 422, 24, "Caption:");
+    let mut ok = ReturnButton::new(334, 378, 80, 28, "Insert");
+    let mut cancel = Button::new(424, 378, 80, 28, "Cancel");
+
+    let result: Rc<RefCell<Option<ChartDialogResult>>> = Rc::new(RefCell::new(None));
+    {
+        let res = result.clone();
+        let bs = build_spec.clone();
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let cap = {
+                let s = cap_in.value();
+                if s.trim().is_empty() { None } else { Some(s) }
+            };
+            let chart = bs();
+            let def = wp_core::GraphicsBoxDef {
+                kind: wp_core::GraphicsBoxKind::Chart,
+                anchor: wp_core::BoxAnchor::Paragraph,
+                wrap: wp_core::BoxWrapType::SquareBoth,
+                width_wpu: chart.width_wpu,
+                height_wpu: chart.height_wpu,
+                border: wp_core::BorderEdgeStyle::default(),
+                caption_pos: if cap.is_some() {
+                    wp_core::CaptionPosition::BottomOutside
+                } else {
+                    wp_core::CaptionPosition::None
+                },
+                caption_label: cap.clone().unwrap_or_default(),
+                ..wp_core::GraphicsBoxDef::default()
+            };
+            *res.borrow_mut() = Some(ChartDialogResult { chart, def, caption: cap });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Interactive WP Equation Editor dialog with command/symbol palette and live `wp-render` preview.
+pub fn show_equation_dialog(
+    render_preview: Rc<dyn Fn(&wp_core::Document, u32, u32) -> Vec<u8>>,
+) -> Option<EquationDialogResult> {
+    let mut win = Window::default().with_size(520, 390).with_label("Equation Editor");
+    win.make_modal(true);
+
+    let mut src_in = MultilineInput::new(16, 16, 488, 72, "");
+    src_in.set_value("x = {-b +- SQRT {b^2 - 4ac}} OVER {2a}");
+
+    let palette: [(&str, &str); 8] = [
+        ("OVER", " {a} OVER {b} "),
+        ("SQRT", " SQRT {x} "),
+        ("SUM", " SUM FROM {i=1} TO n "),
+        ("INT", " INT FROM a TO b "),
+        ("MATRIX", " MATRIX { 1 & 0 # 0 & 1 } "),
+        ("alpha", " alpha "),
+        ("pi", " pi "),
+        ("+-", " +- "),
+    ];
+    let rgba_rc = Rc::new(RefCell::new(Vec::<u8>::new()));
+    let preview_w = 488u32;
+    let preview_h = 132u32;
+
+    let refresh = {
+        let si = src_in.clone();
+        let rb = rgba_rc.clone();
+        let r_fn = render_preview.clone();
+        Rc::new(move || {
+            let mut d = make_preview_doc_with_wpu(5000, 1800);
+            d.insert_equation_box(
+                &si.value(),
+                wp_core::GraphicsBoxDef {
+                    kind: wp_core::GraphicsBoxKind::Equation,
+                    anchor: wp_core::BoxAnchor::Page,
+                    horiz_align: wp_core::BoxHorizAlign::Center,
+                    vert_align: wp_core::BoxVertAlign::Center,
+                    width_wpu: 4800,
+                    height_wpu: 1600,
+                    inside_pad_wpu: 60,
+                    outside_space_wpu: 0,
+                    border: wp_core::BorderEdgeStyle::none(),
+                    ..wp_core::GraphicsBoxDef::default()
+                },
+                false,
+                None,
+            );
+            *rb.borrow_mut() = r_fn(&d, preview_w, preview_h);
+        })
+    };
+    refresh();
+    let preview = make_preview_frame(16, 134, preview_w as i32 + 4, preview_h as i32 + 4, rgba_rc);
+
+    let mut bx = 16;
+    for (lbl, snippet) in palette {
+        let mut btn = Button::new(bx, 98, 58, 26, lbl);
+        let mut si = src_in.clone();
+        let rf = refresh.clone();
+        let mut pv = preview.clone();
+        btn.set_callback(move |_| {
+            let mut cur = si.value();
+            cur.push_str(snippet);
+            si.set_value(&cur);
+            rf();
+            pv.redraw();
+        });
+        bx += 61;
+    }
+
+    let inline_chk = CheckButton::new(16, 282, 160, 24, "Inline with text");
+    let cap_in = Input::new(236, 282, 268, 24, "Caption:");
+    let mut prev_btn = Button::new(16, 336, 96, 28, "Preview");
+    {
+        let rf = refresh.clone();
+        let mut pv = preview.clone();
+        prev_btn.set_callback(move |_| {
+            rf();
+            pv.redraw();
+        });
+    }
+    let mut ok = ReturnButton::new(334, 336, 80, 28, "Insert");
+    let mut cancel = Button::new(424, 336, 80, 28, "Cancel");
+
+    let result: Rc<RefCell<Option<EquationDialogResult>>> = Rc::new(RefCell::new(None));
+    {
+        let res = result.clone();
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let inline = inline_chk.is_checked();
+            let cap = {
+                let s = cap_in.value();
+                if inline || s.trim().is_empty() { None } else { Some(s) }
+            };
+            let def = wp_core::GraphicsBoxDef {
+                kind: if inline {
+                    wp_core::GraphicsBoxKind::InlineEquation
+                } else {
+                    wp_core::GraphicsBoxKind::Equation
+                },
+                anchor: if inline {
+                    wp_core::BoxAnchor::Character
+                } else {
+                    wp_core::BoxAnchor::Paragraph
+                },
+                horiz_align: wp_core::BoxHorizAlign::Center,
+                wrap: wp_core::BoxWrapType::NeitherSide,
+                width_wpu: if inline { 0 } else { 4800 },
+                height_wpu: if inline { 0 } else { 1500 },
+                border: if inline {
+                    wp_core::BorderEdgeStyle::none()
+                } else {
+                    wp_core::BorderEdgeStyle::default()
+                },
+                caption_pos: if cap.is_some() {
+                    wp_core::CaptionPosition::BottomOutside
+                } else {
+                    wp_core::CaptionPosition::None
+                },
+                caption_label: cap.clone().unwrap_or_default(),
+                ..wp_core::GraphicsBoxDef::default()
+            };
+            *res.borrow_mut() = Some(EquationDialogResult {
+                source: src_in.value(),
+                def,
+                inline,
+                caption: cap,
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Table Pro Borders, Fill & Shading dialog.
+pub fn show_table_borders_shading_dialog() -> Option<TableBordersShadingDialogResult> {
+    let mut win = Window::default().with_size(400, 290).with_label("Table Borders & Fill");
+    win.make_modal(true);
+
+    let mut name_in = Input::new(135, 16, 240, 24, "Table Name:");
+    name_in.set_value("Table1");
+    let mut hdr_rows_in = IntInput::new(135, 50, 60, 24, "Header Rows:");
+    hdr_rows_in.set_value("1");
+
+    let mut border_ch = Choice::new(135, 84, 150, 24, "Border Style:");
+    border_ch.add_choice("None|Single|Double|Thick|Dashed|Dotted|ThinThick|ThickThin");
+    border_ch.set_value(2);
+    let mut thick_in = IntInput::new(315, 84, 60, 24, "W:");
+    thick_in.set_value("18");
+
+    let mut hdr_fill_in = Input::new(135, 118, 96, 24, "Header Fill:");
+    hdr_fill_in.set_value("#D0D8E8");
+    let mut alt_fill_in = Input::new(135, 152, 96, 24, "Alt Row Fill:");
+    alt_fill_in.set_value("#F2F4F8");
+
+    let cell_fill_in = Input::new(135, 186, 96, 24, "Cell Fill:");
+    let mut valign_ch = Choice::new(295, 186, 80, 24, "VAlign:");
+    valign_ch.add_choice("Top|Center|Bottom");
+    valign_ch.set_value(0);
+
+    let mut ok = ReturnButton::new(205, 240, 80, 28, "OK");
+    let mut cancel = Button::new(295, 240, 80, 28, "Cancel");
+
+    let result: Rc<RefCell<Option<TableBordersShadingDialogResult>>> = Rc::new(RefCell::new(None));
+    {
+        let res = result.clone();
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            let meta = wp_core::TableProMeta {
+                name: name_in.value().trim().to_string(),
+                header_rows: hdr_rows_in.value().parse::<u8>().unwrap_or(0),
+                default_border: wp_core::BorderEdgeStyle {
+                    style: choice_to_border_style(border_ch.value()),
+                    thickness_wpu: thick_in.value().parse::<u16>().unwrap_or(12).max(6),
+                    rgb: [0, 0, 0],
+                },
+                header_fill_rgb: parse_rgb_hex(&hdr_fill_in.value()),
+                header_shading_pct: 0,
+                alt_row_fill_rgb: parse_rgb_hex(&alt_fill_in.value()),
+                alt_row_shading_pct: 0,
+            };
+            let cfill = parse_rgb_hex(&cell_fill_in.value());
+            let va = match valign_ch.value() {
+                1 => wp_core::TableVertAlign::Center,
+                2 => wp_core::TableVertAlign::Bottom,
+                _ => wp_core::TableVertAlign::Top,
+            };
+            let cell_style = if cfill.is_some() || va != wp_core::TableVertAlign::Top {
+                Some(wp_core::TableCellStyle {
+                    fill_rgb: cfill,
+                    vert_align: va,
+                    ..wp_core::TableCellStyle::default()
+                })
+            } else {
+                None
+            };
+            *res.borrow_mut() = Some(TableBordersShadingDialogResult { meta, cell_style });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Table Pro Formula dialog.
+pub fn show_table_formula_dialog() -> Option<TableFormulaDialogResult> {
+    let mut win = Window::default().with_size(420, 210).with_label("Table Formula");
+    win.make_modal(true);
+
+    let mut form_in = Input::new(90, 18, 312, 24, "Formula:");
+    form_in.set_value("=SUM(B2:B5)");
+
+    let mut bx = 90;
+    for (lbl, snip) in [
+        ("SUM", "SUM(A1:A5)"),
+        ("AVE", "AVE(A1:A5)"),
+        ("IF", "IF(A1>0, \"Yes\", \"No\")"),
+        ("PMT", "PMT(0.05/12, 12, -1000)"),
+    ] {
+        let mut b = Button::new(bx, 52, 72, 24, lbl);
+        let mut fi = form_in.clone();
+        b.set_callback(move |_| fi.set_value(snip));
+        bx += 78;
+    }
+
+    let mut fmt_ch = Choice::new(90, 92, 160, 24, "Format:");
+    fmt_ch.add_choice("General|Fixed|Currency|Commas|Percent|Integer|Accounting");
+    fmt_ch.set_value(2);
+    let mut dec_in = IntInput::new(342, 92, 60, 24, "Decimals:");
+    dec_in.set_value("2");
+
+    let mut ok = ReturnButton::new(232, 156, 80, 28, "Apply");
+    let mut cancel = Button::new(322, 156, 80, 28, "Cancel");
+
+    let result: Rc<RefCell<Option<TableFormulaDialogResult>>> = Rc::new(RefCell::new(None));
+    {
+        let res = result.clone();
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            *res.borrow_mut() = Some(TableFormulaDialogResult {
+                formula: form_in.value().trim().to_string(),
+                num_format: choice_to_num_format(
+                    fmt_ch.value(),
+                    dec_in.value().parse::<u8>().unwrap_or(2),
+                ),
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Insert Inline Floating Cell dialog (`0xDB 0x85` / `0x86`).
+pub fn show_floating_cell_dialog() -> Option<FloatingCellDialogResult> {
+    let mut win = Window::default().with_size(400, 190).with_label("Insert Floating Cell");
+    win.make_modal(true);
+
+    let mut name_in = Input::new(95, 18, 284, 24, "Name:");
+    name_in.set_value("TotalCell");
+    let mut form_in = Input::new(95, 52, 284, 24, "Formula:");
+    form_in.set_value("Table1.D5");
+
+    let mut fmt_ch = Choice::new(95, 86, 150, 24, "Format:");
+    fmt_ch.add_choice("General|Fixed|Currency|Commas|Percent|Integer|Accounting");
+    fmt_ch.set_value(2);
+    let mut dec_in = IntInput::new(320, 86, 59, 24, "Dec:");
+    dec_in.set_value("2");
+
+    let mut ok = ReturnButton::new(209, 138, 80, 28, "Insert");
+    let mut cancel = Button::new(299, 138, 80, 28, "Cancel");
+
+    let result: Rc<RefCell<Option<FloatingCellDialogResult>>> = Rc::new(RefCell::new(None));
+    {
+        let res = result.clone();
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            *res.borrow_mut() = Some(FloatingCellDialogResult {
+                name: name_in.value().trim().to_string(),
+                formula: form_in.value().trim().to_string(),
+                num_format: choice_to_num_format(
+                    fmt_ch.value(),
+                    dec_in.value().parse::<u8>().unwrap_or(2),
+                ),
+            });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}

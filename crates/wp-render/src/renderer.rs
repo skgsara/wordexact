@@ -4,10 +4,14 @@ use crate::buffer::PixelBuffer;
 use crate::font::{FontCatalog, RasterMode};
 use std::path::PathBuf;
 use wp_core::layout::{
-    layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle, IncrementalLayoutCache,
-    LayoutLine, LayoutOptions, PageLayout,
+    equation_origin_wpu, layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle,
+    IncrementalLayoutCache, LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions,
+    PageLayout,
 };
-use wp_core::{Attribute, Document, StyleMarkerKind, Token, Wpu};
+use wp_core::{
+    arc_polygon_points, rounded_rect_polygon_points, subdivide_cubic_bezier, Attribute,
+    BoxWrapType, Document, StyleMarkerKind, Token, VectorPrimitive, Wpu, DEFAULT_FONT_FAMILY,
+};
 
 /// Exact WP 8.1 Page View vertical gap between stacked pages at 100 DPI:
 /// `5 px #000000` + `3 px #C1C1C1` + `1 px #000000` (`9 px` total).
@@ -1193,6 +1197,27 @@ impl PageRenderer {
                 );
             }
 
+            // Graphics boxes behind text/tables (NoWrapBehind).
+            for gbox in &page.graphics_boxes {
+                if gbox.wrap == BoxWrapType::NoWrapBehind {
+                    self.draw_graphics_box(
+                        buf,
+                        gbox,
+                        sheet_x,
+                        sheet_y,
+                        y_off_wpu,
+                        scale,
+                        config.dpi,
+                        render_dpi,
+                        config.raster_mode,
+                        doc_clip,
+                        ink,
+                        paper,
+                        redline_ink,
+                    );
+                }
+            }
+
             // Table cell fills and rules (Phase 5 M2), clipped to the dirty region.
             for fill in &page.table_fills {
                 let fx = wpu_to_screen_x(fill.x_wpu);
@@ -1247,6 +1272,29 @@ impl PageRenderer {
                     let y0 = wpu_to_screen_y(rule.y0_wpu.min(rule.y1_wpu));
                     let y1 = wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu));
                     buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+                }
+            }
+
+            // Normal/wrapped graphics boxes (above table rules, below body text).
+            for gbox in &page.graphics_boxes {
+                if gbox.wrap != BoxWrapType::NoWrapBehind
+                    && gbox.wrap != BoxWrapType::NoWrapInFront
+                {
+                    self.draw_graphics_box(
+                        buf,
+                        gbox,
+                        sheet_x,
+                        sheet_y,
+                        y_off_wpu,
+                        scale,
+                        config.dpi,
+                        render_dpi,
+                        config.raster_mode,
+                        doc_clip,
+                        ink,
+                        paper,
+                        redline_ink,
+                    );
                 }
             }
 
@@ -1371,21 +1419,43 @@ impl PageRenderer {
                         redline_ink,
                     );
                 }
-                // Non-printing Motif comment bubbles in the left margin (20x14 px #FFFFC8).
-                if config.show_comments && !page.comments.is_empty() {
-                    let bubble_bg = [255, 255, 200, 255];
-                    let bubble_border = [80, 80, 80, 255];
-                    for cm in &page.comments {
-                        let (bx, by, bw, bh) =
-                            comment_bubble_rect(rect, cm, page.margin_left_wpu, config.dpi, scale);
-                        buf.fill_rect_clipped(bx, by, bw, bh, bubble_bg, doc_clip);
-                        buf.fill_rect_clipped(bx, by, bw, 1, bubble_border, doc_clip);
-                        buf.fill_rect_clipped(bx, by + bh - 1, bw, 1, bubble_border, doc_clip);
-                        buf.fill_rect_clipped(bx, by, 1, bh, bubble_border, doc_clip);
-                        buf.fill_rect_clipped(bx + bw - 1, by, 1, bh, bubble_border, doc_clip);
-                        buf.fill_rect_clipped(bx + 3, by + 4, bw - 6, 1, bubble_border, doc_clip);
-                        buf.fill_rect_clipped(bx + 3, by + 8, bw - 9, 1, bubble_border, doc_clip);
-                    }
+            }
+
+            // Graphics boxes floating in front of body text (NoWrapInFront).
+            for gbox in &page.graphics_boxes {
+                if gbox.wrap == BoxWrapType::NoWrapInFront {
+                    self.draw_graphics_box(
+                        buf,
+                        gbox,
+                        sheet_x,
+                        sheet_y,
+                        y_off_wpu,
+                        scale,
+                        config.dpi,
+                        render_dpi,
+                        config.raster_mode,
+                        doc_clip,
+                        ink,
+                        paper,
+                        redline_ink,
+                    );
+                }
+            }
+
+            // Non-printing Motif comment bubbles in the left margin (20x14 px #FFFFC8).
+            if !is_draft && config.show_comments && !page.comments.is_empty() {
+                let bubble_bg = [255, 255, 200, 255];
+                let bubble_border = [80, 80, 80, 255];
+                for cm in &page.comments {
+                    let (bx, by, bw, bh) =
+                        comment_bubble_rect(rect, cm, page.margin_left_wpu, config.dpi, scale);
+                    buf.fill_rect_clipped(bx, by, bw, bh, bubble_bg, doc_clip);
+                    buf.fill_rect_clipped(bx, by, bw, 1, bubble_border, doc_clip);
+                    buf.fill_rect_clipped(bx, by + bh - 1, bw, 1, bubble_border, doc_clip);
+                    buf.fill_rect_clipped(bx, by, 1, bh, bubble_border, doc_clip);
+                    buf.fill_rect_clipped(bx + bw - 1, by, 1, bh, bubble_border, doc_clip);
+                    buf.fill_rect_clipped(bx + 3, by + 4, bw - 6, 1, bubble_border, doc_clip);
+                    buf.fill_rect_clipped(bx + 3, by + 8, bw - 9, 1, bubble_border, doc_clip);
                 }
             }
 
@@ -1409,6 +1479,555 @@ impl PageRenderer {
                     buf.fill_rect_clipped(x0 + bw - 1, y0, 1, bh, lo_bevel, doc_clip);
                 }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_graphics_box(
+        &self,
+        buf: &mut PixelBuffer,
+        gbox: &LayoutGraphicsBox,
+        sheet_x: i32,
+        sheet_y: i32,
+        content_y_offset_wpu: i32,
+        scale: ScaleRatio,
+        dpi: u32,
+        render_dpi: u32,
+        raster_mode: RasterMode,
+        doc_clip: [i32; 4],
+        ink: [u8; 4],
+        paper: [u8; 4],
+        redline_ink: [u8; 4],
+    ) {
+        let wpu_to_screen_x = |wpu: i32| -> i32 {
+            sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(dpi))
+        };
+        let wpu_to_screen_y = |wpu: i32| -> i32 {
+            sheet_y + scale.scale_i32(Wpu(wpu - content_y_offset_wpu).to_pixels(dpi))
+        };
+
+        // Quick vertical cull against dirty clip rect.
+        let by0 = wpu_to_screen_y(gbox.y_wpu);
+        let by1 = wpu_to_screen_y(gbox.y_wpu + gbox.height_wpu);
+        let cap_pad = if gbox.caption_lines.is_empty() {
+            16
+        } else {
+            scale.scale_i32(Wpu(900).to_pixels(dpi)).max(64)
+        };
+        if by1 + cap_pad < doc_clip[1] || by0 - cap_pad > doc_clip[3] {
+            return;
+        }
+
+        // 1. Box background fill.
+        if let Some(fill) = &gbox.fill_rect {
+            let fx = wpu_to_screen_x(fill.x_wpu);
+            let fy = wpu_to_screen_y(fill.y_wpu);
+            let fw = (wpu_to_screen_x(fill.x_wpu + fill.width_wpu) - fx).max(1);
+            let fh = (wpu_to_screen_y(fill.y_wpu + fill.height_wpu) - fy).max(1);
+            buf.fill_rect_clipped(
+                fx,
+                fy,
+                fw,
+                fh,
+                [fill.rgb[0], fill.rgb[1], fill.rgb[2], 255],
+                doc_clip,
+            );
+        }
+
+        // 2. Content rectangle & clip.
+        let cx = wpu_to_screen_x(gbox.content_x_wpu);
+        let cy = wpu_to_screen_y(gbox.content_y_wpu);
+        let cw = (wpu_to_screen_x(gbox.content_x_wpu + gbox.content_w_wpu) - cx).max(1);
+        let ch = (wpu_to_screen_y(gbox.content_y_wpu + gbox.content_h_wpu) - cy).max(1);
+        let content_clip = [
+            doc_clip[0].max(cx),
+            doc_clip[1].max(cy),
+            doc_clip[2].min(cx.saturating_add(cw)),
+            doc_clip[3].min(cy.saturating_add(ch)),
+        ];
+
+        // 3. Content payload.
+        match &gbox.content {
+            LayoutBoxContent::Raster(r) => {
+                buf.blit_rgba_scaled_clipped(cx, cy, cw, ch, r.width, r.height, &r.rgba, content_clip);
+            }
+            LayoutBoxContent::Vector(vg) => {
+                if let Some(bg) = vg.bg_rgb {
+                    buf.fill_rect_clipped(cx, cy, cw, ch, [bg[0], bg[1], bg[2], 255], content_clip);
+                }
+                let vw = i64::from(vg.width_wpu.max(1));
+                let vh = i64::from(vg.height_wpu.max(1));
+                let scale_round = |v: i64, num: i64, den: i64| -> i32 {
+                    let prod = v.saturating_mul(num);
+                    let q = if prod >= 0 {
+                        (prod + den / 2) / den
+                    } else {
+                        (prod - den / 2) / den
+                    };
+                    q.clamp(i64::from(i32::MIN / 4), i64::from(i32::MAX / 4)) as i32
+                };
+                let mx = |lx: i32| cx.saturating_add(scale_round(i64::from(lx), i64::from(cw), vw));
+                let my = |ly: i32| cy.saturating_add(scale_round(i64::from(ly), i64::from(ch), vh));
+                let mw = |lw: i32| scale_round(i64::from(lw), i64::from(cw), vw);
+                let mh = |lh: i32| scale_round(i64::from(lh), i64::from(ch), vh);
+                let ms = |sw: i32| scale_round(i64::from(sw.max(12)), i64::from(cw), vw).max(1);
+                let stroke_rect = |buf: &mut PixelBuffer,
+                                   rx: i32,
+                                   ry: i32,
+                                   rw: i32,
+                                   rh: i32,
+                                   th: i32,
+                                   rgba: [u8; 4]| {
+                    buf.fill_rect_clipped(rx, ry, rw, th, rgba, content_clip);
+                    buf.fill_rect_clipped(rx, ry + rh - th, rw, th, rgba, content_clip);
+                    buf.fill_rect_clipped(rx, ry, th, rh, rgba, content_clip);
+                    buf.fill_rect_clipped(rx + rw - th, ry, th, rh, rgba, content_clip);
+                };
+
+                for prim in &vg.primitives {
+                    match prim {
+                        VectorPrimitive::Line {
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            stroke_rgb,
+                            stroke_wpu,
+                            dashed,
+                        } => {
+                            buf.draw_line_thick_clipped(
+                                mx(*x0),
+                                my(*y0),
+                                mx(*x1),
+                                my(*y1),
+                                ms(*stroke_wpu),
+                                [stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], 255],
+                                *dashed,
+                                content_clip,
+                            );
+                        }
+                        VectorPrimitive::Rect {
+                            x,
+                            y,
+                            w,
+                            h,
+                            radius_wpu,
+                            fill_rgb,
+                            stroke_rgb,
+                            stroke_wpu,
+                        } => {
+                            if *radius_wpu > 0 {
+                                let pts: Vec<[i32; 2]> =
+                                    rounded_rect_polygon_points(*x, *y, *w, *h, *radius_wpu)
+                                        .into_iter()
+                                        .map(|p| [mx(p[0]), my(p[1])])
+                                        .collect();
+                                if let Some(rgb) = fill_rgb {
+                                    buf.fill_polygon_clipped(
+                                        &pts,
+                                        [rgb[0], rgb[1], rgb[2], 255],
+                                        content_clip,
+                                    );
+                                }
+                                if let Some(rgb) = stroke_rgb {
+                                    buf.stroke_polyline_clipped(
+                                        &pts,
+                                        true,
+                                        ms(*stroke_wpu),
+                                        [rgb[0], rgb[1], rgb[2], 255],
+                                        false,
+                                        content_clip,
+                                    );
+                                }
+                            } else {
+                                let rx = mx(*x);
+                                let ry = my(*y);
+                                let rw = (mx(x.saturating_add(*w)) - rx).max(1);
+                                let rh = (my(y.saturating_add(*h)) - ry).max(1);
+                                if let Some(rgb) = fill_rgb {
+                                    buf.fill_rect_clipped(
+                                        rx,
+                                        ry,
+                                        rw,
+                                        rh,
+                                        [rgb[0], rgb[1], rgb[2], 255],
+                                        content_clip,
+                                    );
+                                }
+                                if let Some(rgb) = stroke_rgb {
+                                    stroke_rect(
+                                        buf,
+                                        rx,
+                                        ry,
+                                        rw,
+                                        rh,
+                                        ms(*stroke_wpu),
+                                        [rgb[0], rgb[1], rgb[2], 255],
+                                    );
+                                }
+                            }
+                        }
+                        VectorPrimitive::Ellipse {
+                            cx: ex,
+                            cy: ey,
+                            rx,
+                            ry,
+                            fill_rgb,
+                            stroke_rgb,
+                            stroke_wpu,
+                        } => {
+                            let sx = mx(*ex);
+                            let sy = my(*ey);
+                            let srx = mw(*rx).abs().max(1);
+                            let sry = mh(*ry).abs().max(1);
+                            if let Some(rgb) = fill_rgb {
+                                buf.fill_ellipse_clipped(
+                                    sx,
+                                    sy,
+                                    srx,
+                                    sry,
+                                    [rgb[0], rgb[1], rgb[2], 255],
+                                    content_clip,
+                                );
+                            }
+                            if let Some(rgb) = stroke_rgb {
+                                buf.stroke_ellipse_clipped(
+                                    sx,
+                                    sy,
+                                    srx,
+                                    sry,
+                                    ms(*stroke_wpu),
+                                    [rgb[0], rgb[1], rgb[2], 255],
+                                    content_clip,
+                                );
+                            }
+                        }
+                        VectorPrimitive::Polygon {
+                            points,
+                            closed,
+                            fill_rgb,
+                            stroke_rgb,
+                            stroke_wpu,
+                        } => {
+                            let pts: Vec<[i32; 2]> =
+                                points.iter().map(|p| [mx(p[0]), my(p[1])]).collect();
+                            if *closed {
+                                if let Some(rgb) = fill_rgb {
+                                    buf.fill_polygon_clipped(
+                                        &pts,
+                                        [rgb[0], rgb[1], rgb[2], 255],
+                                        content_clip,
+                                    );
+                                }
+                            }
+                            if let Some(rgb) = stroke_rgb {
+                                buf.stroke_polyline_clipped(
+                                    &pts,
+                                    *closed,
+                                    ms(*stroke_wpu),
+                                    [rgb[0], rgb[1], rgb[2], 255],
+                                    false,
+                                    content_clip,
+                                );
+                            }
+                        }
+                        VectorPrimitive::PolyCurve {
+                            start,
+                            segments,
+                            closed,
+                            fill_rgb,
+                            stroke_rgb,
+                            stroke_wpu,
+                        } => {
+                            let mut pts: Vec<[i32; 2]> = vec![[mx(start[0]), my(start[1])]];
+                            let mut cur = *start;
+                            for seg in segments {
+                                let p1 = [seg[0], seg[1]];
+                                let p2 = [seg[2], seg[3]];
+                                let p3 = [seg[4], seg[5]];
+                                for p in subdivide_cubic_bezier(cur, p1, p2, p3, 8) {
+                                    pts.push([mx(p[0]), my(p[1])]);
+                                }
+                                cur = p3;
+                            }
+                            if *closed {
+                                if let Some(rgb) = fill_rgb {
+                                    buf.fill_polygon_clipped(
+                                        &pts,
+                                        [rgb[0], rgb[1], rgb[2], 255],
+                                        content_clip,
+                                    );
+                                }
+                            }
+                            if let Some(rgb) = stroke_rgb {
+                                buf.stroke_polyline_clipped(
+                                    &pts,
+                                    *closed,
+                                    ms(*stroke_wpu),
+                                    [rgb[0], rgb[1], rgb[2], 255],
+                                    false,
+                                    content_clip,
+                                );
+                            }
+                        }
+                        VectorPrimitive::Arc {
+                            cx: ax,
+                            cy: ay,
+                            rx,
+                            ry,
+                            start_deg10,
+                            end_deg10,
+                            pie,
+                            fill_rgb,
+                            stroke_rgb,
+                            stroke_wpu,
+                        } => {
+                            let pts: Vec<[i32; 2]> = arc_polygon_points(
+                                *ax,
+                                *ay,
+                                *rx,
+                                *ry,
+                                *start_deg10,
+                                *end_deg10,
+                                *pie,
+                            )
+                            .into_iter()
+                            .map(|p| [mx(p[0]), my(p[1])])
+                            .collect();
+                            if let Some(rgb) = fill_rgb {
+                                buf.fill_polygon_clipped(
+                                    &pts,
+                                    [rgb[0], rgb[1], rgb[2], 255],
+                                    content_clip,
+                                );
+                            }
+                            if let Some(rgb) = stroke_rgb {
+                                buf.stroke_polyline_clipped(
+                                    &pts,
+                                    *pie,
+                                    ms(*stroke_wpu),
+                                    [rgb[0], rgb[1], rgb[2], 255],
+                                    false,
+                                    content_clip,
+                                );
+                            }
+                        }
+                        VectorPrimitive::Text {
+                            x,
+                            y,
+                            text,
+                            size_50pt,
+                            rgb,
+                            bold,
+                        } => {
+                            let scaled_50pt = ((i64::from(*size_50pt)
+                                .saturating_mul(i64::from(gbox.content_h_wpu.max(1))))
+                                / vh)
+                                .clamp(200, 12_000) as u32;
+                            let style = FontStyle {
+                                family: DEFAULT_FONT_FAMILY.to_string(),
+                                size_50pt: scaled_50pt,
+                                bold: *bold,
+                                italic: false,
+                                ..FontStyle::default()
+                            };
+                            let fg = [rgb[0], rgb[1], rgb[2], 255];
+                            let mut pen_x = mx(*x);
+                            let base_y = my(*y);
+                            for ch_t in text.chars() {
+                                let adv_wpu = self.catalog.char_advance_wpu(&style, ch_t);
+                                let adv_px = scale.scale_i32(Wpu(adv_wpu).to_pixels(dpi)).max(1);
+                                if ch_t != ' ' {
+                                    let drawn = self
+                                        .catalog
+                                        .with_cached_glyph(&style, render_dpi, raster_mode, ch_t, |bmp| {
+                                            buf.blit_cached_glyph(
+                                                pen_x + bmp.bitmap_left as i32,
+                                                base_y - bmp.bitmap_top as i32,
+                                                bmp,
+                                                fg,
+                                                Some(content_clip),
+                                            );
+                                        })
+                                        .is_some();
+                                    if !drawn {
+                                        buf.fill_rect_clipped(
+                                            pen_x,
+                                            base_y - 7,
+                                            (adv_px - 1).max(2),
+                                            7,
+                                            fg,
+                                            content_clip,
+                                        );
+                                    }
+                                }
+                                pen_x = pen_x.saturating_add(adv_px);
+                            }
+                        }
+                        VectorPrimitive::Raster {
+                            x,
+                            y,
+                            w,
+                            h,
+                            raster,
+                        } => {
+                            let rx = mx(*x);
+                            let ry = my(*y);
+                            let rw = (mx(x.saturating_add(*w)) - rx).max(1);
+                            let rh = (my(y.saturating_add(*h)) - ry).max(1);
+                            buf.blit_rgba_scaled_clipped(
+                                rx,
+                                ry,
+                                rw,
+                                rh,
+                                raster.width,
+                                raster.height,
+                                &raster.rgba,
+                                content_clip,
+                            );
+                        }
+                    }
+                }
+            }
+            LayoutBoxContent::TextBox { lines } => {
+                self.draw_layout_lines(
+                    buf,
+                    lines,
+                    None,
+                    sheet_x,
+                    sheet_y,
+                    content_y_offset_wpu,
+                    scale,
+                    dpi,
+                    render_dpi,
+                    raster_mode,
+                    content_clip,
+                    ink,
+                    paper,
+                    redline_ink,
+                );
+            }
+            LayoutBoxContent::Equation(eq) => {
+                let (ox, oy) = equation_origin_wpu(gbox, eq);
+                for rule in &eq.rules {
+                    let thick = scale
+                        .scale_i32(Wpu(rule.thickness_wpu.max(12)).to_pixels(dpi))
+                        .max(1);
+                    let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
+                    if rule.y0_wpu == rule.y1_wpu {
+                        let x0 = wpu_to_screen_x(ox + rule.x0_wpu.min(rule.x1_wpu));
+                        let x1 = wpu_to_screen_x(ox + rule.x0_wpu.max(rule.x1_wpu));
+                        let y0 = wpu_to_screen_y(oy + rule.y0_wpu);
+                        buf.fill_rect_clipped(x0, y0, (x1 - x0) + thick, thick, rgba, doc_clip);
+                    } else {
+                        let x0 = wpu_to_screen_x(ox + rule.x0_wpu.min(rule.x1_wpu));
+                        let y0 = wpu_to_screen_y(oy + rule.y0_wpu.min(rule.y1_wpu));
+                        let y1 = wpu_to_screen_y(oy + rule.y0_wpu.max(rule.y1_wpu));
+                        buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+                    }
+                }
+                for seg in &eq.segments {
+                    let thick = scale
+                        .scale_i32(Wpu(seg.thickness_wpu.max(12)).to_pixels(dpi))
+                        .max(1);
+                    buf.draw_line_thick_clipped(
+                        wpu_to_screen_x(ox + seg.x0_wpu),
+                        wpu_to_screen_y(oy + seg.y0_wpu),
+                        wpu_to_screen_x(ox + seg.x1_wpu),
+                        wpu_to_screen_y(oy + seg.y1_wpu),
+                        thick,
+                        [seg.rgb[0], seg.rgb[1], seg.rgb[2], 255],
+                        false,
+                        doc_clip,
+                    );
+                }
+                for g in &eq.glyphs {
+                    let gx = wpu_to_screen_x(ox + g.x_wpu);
+                    let gy = wpu_to_screen_y(oy + g.baseline_y_wpu);
+                    let adv_px = scale.scale_i32(Wpu(g.advance_wpu).to_pixels(dpi)).max(1);
+                    let fg = if g.color_rgb != [0, 0, 0] {
+                        [g.color_rgb[0], g.color_rgb[1], g.color_rgb[2], 255]
+                    } else {
+                        ink
+                    };
+                    if !g.is_space {
+                        let drawn = self
+                            .catalog
+                            .with_cached_glyph(&g.style, render_dpi, raster_mode, g.ch, |bmp| {
+                                buf.blit_cached_glyph(
+                                    gx + bmp.bitmap_left as i32,
+                                    gy - bmp.bitmap_top as i32,
+                                    bmp,
+                                    fg,
+                                    Some(doc_clip),
+                                );
+                            })
+                            .is_some();
+                        if !drawn {
+                            buf.fill_rect_clipped(gx, gy - 8, (adv_px - 1).max(2), 8, fg, doc_clip);
+                        }
+                    }
+                    if g.underline || g.double_underline {
+                        let ul_y = gy
+                            + scale
+                                .scale_i32(Wpu(g.underline_offset_wpu).to_pixels(dpi))
+                                .max(1);
+                        let thick = scale
+                            .scale_i32(Wpu(g.underline_thickness_wpu).to_pixels(dpi))
+                            .max(1);
+                        buf.fill_rect_clipped(gx, ul_y, adv_px, thick, fg, doc_clip);
+                        if g.double_underline {
+                            buf.fill_rect_clipped(gx, ul_y + thick + 1, adv_px, thick, fg, doc_clip);
+                        }
+                    }
+                    if g.strikeout {
+                        let st_y = gy
+                            - scale
+                                .scale_i32(Wpu(g.strikeout_offset_wpu).to_pixels(dpi))
+                                .max(2);
+                        buf.fill_rect_clipped(gx, st_y, adv_px, 1, fg, doc_clip);
+                    }
+                }
+            }
+        }
+
+        // 4. Box border rules.
+        for rule in &gbox.border_rules {
+            let thick = scale
+                .scale_i32(Wpu(rule.thickness_wpu.max(12)).to_pixels(dpi))
+                .max(1);
+            let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
+            if rule.y0_wpu == rule.y1_wpu {
+                let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
+                let x1 = wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu));
+                let y0 = wpu_to_screen_y(rule.y0_wpu);
+                buf.fill_rect_clipped(x0, y0, (x1 - x0) + thick, thick, rgba, doc_clip);
+            } else {
+                let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
+                let y0 = wpu_to_screen_y(rule.y0_wpu.min(rule.y1_wpu));
+                let y1 = wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu));
+                buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+            }
+        }
+
+        // 5. Optional caption lines.
+        if !gbox.caption_lines.is_empty() {
+            self.draw_layout_lines(
+                buf,
+                &gbox.caption_lines,
+                None,
+                sheet_x,
+                sheet_y,
+                content_y_offset_wpu,
+                scale,
+                dpi,
+                render_dpi,
+                raster_mode,
+                doc_clip,
+                ink,
+                paper,
+                redline_ink,
+            );
         }
     }
 
@@ -1753,6 +2372,10 @@ impl PageRenderer {
                         Some(("Subdoc".to_string(), false, true))
                     } else if v.subdoc_expanded_end().is_some() {
                         Some(("Subdoc".to_string(), true, false))
+                    } else if let Some(fc) = v.floating_cell_begin() {
+                        Some((format!("Flt Cell:{}", fc.name), false, true))
+                    } else if v.is_floating_cell_end() {
+                        Some(("Flt Cell".to_string(), true, false))
                     } else if let Some(pid) = v.bookmark_pid() {
                         doc.wpd_prefix()
                             .and_then(|p| p.bookmark_by_pid(pid))
@@ -2414,6 +3037,7 @@ fn page_diff_vertical_band(
         || old_p.endnote_lines != new_p.endnote_lines
         || old_p.comments != new_p.comments
         || old_p.hyperlinks != new_p.hyperlinks
+        || old_p.graphics_boxes != new_p.graphics_boxes
     {
         return page_span();
     }

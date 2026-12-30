@@ -444,6 +444,10 @@ impl AppState {
         &self.config
     }
 
+    pub fn renderer(&self) -> &PageRenderer {
+        &self.renderer
+    }
+
     pub fn file_path(&self) -> Option<&Path> {
         self.active().file_path.as_deref()
     }
@@ -963,6 +967,299 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Inserted {c}x{r} table"));
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn insert_image_box(
+        &mut self,
+        image_bytes: &[u8],
+        def: wp_core::GraphicsBoxDef,
+        caption: Option<&str>,
+    ) -> Result<(), String> {
+        let cap_toks: Option<Vec<Token>> = caption
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().map(Token::Char).collect());
+        let mut err_out = None;
+        self.edit_with_undo(|doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            if let Err(e) = doc.insert_image_box(image_bytes, def, cap_toks.as_deref()) {
+                err_out = Some(e.to_string());
+            }
+        });
+        if let Some(e) = err_out {
+            self.set_status_message(format!("Image error: {e}"));
+            return Err(e);
+        }
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
+        self.note_activity();
+        self.set_status_message("Inserted image box");
+        self.re_render();
+        self.ensure_cursor_visible();
+        Ok(())
+    }
+
+    pub fn insert_text_box(
+        &mut self,
+        body_text: &str,
+        def: wp_core::GraphicsBoxDef,
+        caption: Option<&str>,
+    ) {
+        let mut body_toks = Vec::new();
+        for (i, line) in body_text.split('\n').enumerate() {
+            if i > 0 {
+                body_toks.push(Token::HardReturn);
+            }
+            for ch in line.chars().filter(|&c| c != '\r') {
+                body_toks.push(Token::Char(ch));
+            }
+        }
+        let cap_toks: Option<Vec<Token>> = caption
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().map(Token::Char).collect());
+        self.apply_m1_edit("Inserted text box", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_text_box(&body_toks, def, cap_toks.as_deref());
+        });
+    }
+
+    pub fn insert_vector_box(
+        &mut self,
+        scene: &wp_core::VectorScene,
+        def: wp_core::GraphicsBoxDef,
+        caption: Option<&str>,
+    ) {
+        let cap_toks: Option<Vec<Token>> = caption
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().map(Token::Char).collect());
+        self.apply_m1_edit("Inserted vector drawing", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_vector_box(scene, def, cap_toks.as_deref());
+        });
+    }
+
+    pub fn insert_chart_box(
+        &mut self,
+        chart: &wp_core::ChartSpec,
+        def: wp_core::GraphicsBoxDef,
+        caption: Option<&str>,
+    ) {
+        let cap_toks: Option<Vec<Token>> = caption
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().map(Token::Char).collect());
+        self.apply_m1_edit("Inserted chart", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_chart_box(chart, def, cap_toks.as_deref());
+        });
+    }
+
+    pub fn insert_equation_box(
+        &mut self,
+        source: &str,
+        def: wp_core::GraphicsBoxDef,
+        inline: bool,
+        caption: Option<&str>,
+    ) {
+        let cap_toks: Option<Vec<Token>> = caption
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().map(Token::Char).collect());
+        let label = if inline {
+            "Inserted inline equation"
+        } else {
+            "Inserted equation box"
+        };
+        self.apply_m1_edit(label, |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_equation_box(source, def, inline, cap_toks.as_deref());
+        });
+    }
+
+    pub fn table_next_cell(&mut self) {
+        let before_len = self.document().tokens().len();
+        let moved = self.active_mut().document.table_move_next_cell(true);
+        if moved {
+            self.active_mut().selection_anchor = None;
+            if self.document().tokens().len() != before_len {
+                self.active_mut().dirty = true;
+                self.set_status_message("Appended table row");
+            }
+            self.active_mut().preferred_x_wpu = None;
+            self.note_activity();
+            self.re_render();
+            self.ensure_cursor_visible();
+        }
+    }
+
+    pub fn table_prev_cell(&mut self) {
+        if self.active_mut().document.table_move_prev_cell() {
+            self.active_mut().selection_anchor = None;
+            self.active_mut().preferred_x_wpu = None;
+            self.note_activity();
+            self.re_render();
+            self.ensure_cursor_visible();
+        }
+    }
+
+    pub fn table_insert_row(&mut self, above: bool) {
+        if !self.document().is_in_table() {
+            self.set_status_message("Cursor is not inside a table");
+            return;
+        }
+        self.apply_m1_edit("Inserted table row", |doc, sel| {
+            *sel = None;
+            doc.insert_table_row(above);
+        });
+    }
+
+    pub fn table_delete_row(&mut self) {
+        if !self.document().is_in_table() {
+            self.set_status_message("Cursor is not inside a table");
+            return;
+        }
+        self.apply_m1_edit("Deleted table row", |doc, sel| {
+            *sel = None;
+            doc.delete_table_row();
+        });
+    }
+
+    pub fn table_insert_col(&mut self, left: bool) {
+        if !self.document().is_in_table() {
+            self.set_status_message("Cursor is not inside a table");
+            return;
+        }
+        self.apply_m1_edit("Inserted table column", |doc, sel| {
+            *sel = None;
+            doc.insert_table_col(left);
+        });
+    }
+
+    pub fn table_delete_col(&mut self) {
+        if !self.document().is_in_table() {
+            self.set_status_message("Cursor is not inside a table");
+            return;
+        }
+        self.apply_m1_edit("Deleted table column", |doc, sel| {
+            *sel = None;
+            doc.delete_table_col();
+        });
+    }
+
+    pub fn table_merge_cells(&mut self) {
+        let Some(ctx) = self.document().table_context_at_cursor() else {
+            self.set_status_message("Cursor is not inside a table");
+            return;
+        };
+        let r1 = ctx.row;
+        let c1 = ctx.col + 1;
+        let mut ok = false;
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            ok = doc.merge_table_cells(ctx.row, ctx.col, r1, c1);
+        });
+        if ok {
+            self.active_mut().dirty = true;
+            self.set_status_message("Merged adjacent table cells");
+            self.re_render();
+            self.ensure_cursor_visible();
+        } else {
+            self.set_status_message("Cannot merge cell at end of row");
+        }
+    }
+
+    pub fn table_split_cell(&mut self, split_cols: usize, split_rows: usize) {
+        if !self.document().is_in_table() {
+            self.set_status_message("Cursor is not inside a table");
+            return;
+        }
+        let mut ok = false;
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            ok = doc.split_table_cell(split_cols, split_rows);
+        });
+        if ok {
+            self.active_mut().dirty = true;
+            self.set_status_message("Split table cell");
+            self.re_render();
+            self.ensure_cursor_visible();
+        } else {
+            self.set_status_message("Cell cannot be split further");
+        }
+    }
+
+    pub fn table_toggle_header_row(&mut self) {
+        let Some(ctx) = self.document().table_context_at_cursor() else {
+            self.set_status_message("Cursor is not inside a table");
+            return;
+        };
+        let is_hdr = ctx.row == 0;
+        self.apply_m1_edit(
+            if is_hdr {
+                "Marked repeating header row"
+            } else {
+                "Updated row header flag"
+            },
+            |doc, sel| {
+                *sel = None;
+                doc.set_table_row_header(is_hdr);
+            },
+        );
+    }
+
+    pub fn table_set_borders_shading(
+        &mut self,
+        meta: wp_core::TableProMeta,
+        cell_style: Option<wp_core::TableCellStyle>,
+    ) {
+        if !self.document().is_in_table() {
+            self.set_status_message("Cursor is not inside a table");
+            return;
+        }
+        self.apply_m1_edit("Updated table borders & shading", |doc, sel| {
+            *sel = None;
+            doc.set_table_pro_meta(meta);
+            if let Some(cs) = cell_style {
+                doc.set_table_cell_style(None, None, cs);
+            }
+        });
+    }
+
+    pub fn table_set_formula(&mut self, formula: &str, num_format: wp_core::CellNumberFormat) {
+        if !self.document().is_in_table() {
+            self.set_status_message("Cursor is not inside a table");
+            return;
+        }
+        self.apply_m1_edit("Applied table formula", |doc, sel| {
+            *sel = None;
+            doc.set_table_cell_formula(None, None, formula, num_format);
+        });
+    }
+
+    pub fn insert_floating_cell(
+        &mut self,
+        name: &str,
+        formula: &str,
+        num_format: wp_core::CellNumberFormat,
+    ) {
+        self.apply_m1_edit(format!("Inserted floating cell '{name}'"), |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_floating_cell(name, formula, num_format);
+        });
+    }
+
+    pub fn recalculate_tables(&mut self) {
+        let mut rep = wp_core::RecalcReport::default();
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            rep = doc.recalculate_tables();
+        });
+        self.active_mut().dirty = true;
+        self.set_status_message(format!(
+            "Recalculated {} cells, {} floating cells ({} errors)",
+            rep.cells_evaluated,
+            rep.floating_cells_evaluated,
+            rep.errors.len()
+        ));
         self.re_render();
         self.ensure_cursor_visible();
     }
@@ -3821,6 +4118,45 @@ mod tests {
         assert!(state.goto_bookmark("sec_a"));
         let rep = state.generate_all();
         assert!(rep.xrefs_resolved >= 1);
+        assert!(state.undo());
+        assert!(state.redo());
+    }
+
+    #[test]
+    fn phase9_m3_gui_state_graphics_equations_and_table_pro() {
+        let mut state = AppState::new(Document::new(), RenderConfig::default());
+        state.insert_equation_box(
+            "e^{i pi} + 1 = 0",
+            wp_core::GraphicsBoxDef::default(),
+            true,
+            None,
+        );
+        state.insert_chart_box(
+            &wp_core::ChartSpec {
+                chart_type: wp_core::ChartType::Bar,
+                title: "Sales".into(),
+                x_label: String::new(),
+                y_label: String::new(),
+                categories: vec!["Q1".into(), "Q2".into()],
+                series: vec![wp_core::ChartSeries {
+                    name: "Rev".into(),
+                    values_milli: vec![10_000, 20_000],
+                    rgb: wp_core::DEFAULT_CHART_PALETTE[0],
+                }],
+                width_wpu: 3600,
+                height_wpu: 2000,
+            },
+            wp_core::GraphicsBoxDef::default(),
+            None,
+        );
+        state.insert_table(2, 2);
+        state.table_prev_cell();
+        state.table_set_formula("=12*5", wp_core::CellNumberFormat::Currency(2));
+        state.table_next_cell();
+        assert!(state.document().is_in_table());
+        state.insert_floating_cell("Calc", "2+3", wp_core::CellNumberFormat::Integer);
+        state.recalculate_tables();
+        assert!(state.document().plain_text().contains("5"));
         assert!(state.undo());
         assert!(state.redo());
     }
