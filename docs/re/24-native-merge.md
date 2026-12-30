@@ -39,7 +39,8 @@ WP inserts a hard return after `ENDFIELD`, a hard page after `ENDRECORD`, and wr
 the parameters as they are; a command without parameters is `NAME` and a space. The codes print the
 same way. Reveal Codes calls them `MRG: NAME`, with a pointed end on the chip of each half of a pair
 (`MRGCMND` is `MRG: MRGCOMMAND`). Byte 7 of the document settings packet (type `0x02`) says how they
-show: `02` as text, `06` as red markers, `00` not at all.
+show: `02` as text, `06` as red markers (a star with four points), `00` not at all. In the last two
+the parameters do not show either.
 
 **File type.** Packet `0x56` (2 bytes): 1 form file, 2 data in a table, 4 data as text. Packet `0x59`
 names the associated file. Both are kept; wordexact does not write them.
@@ -61,7 +62,7 @@ file seen uses any of the 18. They have names now; the numbers do not change.
 - `IF` and `WHILE` take numbers, `"text"="text"`, `=` `!=` `<` `>` `&` `|` `!` and arithmetic.
   Text without quotes is not a value: the test fails.
 - `IFBLANK(x)` and `IFNOTBLANK(x)` take a field name.
-- Records end with a hard page, unless `PAGEOFF`.
+- Records end with a hard page, unless `PAGEOFF`. `NEXTRECORD` after the last record ends the merge.
 - `NESTDATA` is in force until the form ends. `SUBSTDATA` and `CHAINDATA` never ended in WP; wordexact
   does not run them.
 
@@ -89,6 +90,7 @@ next save has the native form. Conditions such as `Tier=Gold` become `"FIELD(Tie
 `D4 21 .. 03 00 00`. WP replaces the text when it opens the document. wordexact does this when the
 desktop program opens a document (the file changes only when it is saved) and in `wp-cli json` on
 `refresh_dates`; plain loading never changes the text.
+Reveal Codes shows the pair and its text as one `[Date]` code.
 
 `D4 22` sets the format for the dates after it: the new and the old format, each `55 53` (the language, `US`) and
 UTF-16 text ended by 0. Characters `0xFAnn` stand for a part of the date:
@@ -153,8 +155,7 @@ style in the packet.
 - Commands without support in a merge: BEEP, CANCELOFF/ON, CHAINDATA, CHAINMACRO, DISPLAYSTOP,
   EMBEDMACRO, FEPOFF/ON, LOOK, MRGCMND, NESTMACRO, ONCANCEL, ONERROR, PRINT, PROCESSOFF/ON, PROMPT,
   REPEATROW, REWRITE, STATUSPROMPT, STEPOFF/ON, SUBSTDATA, SYSTEM, WAIT.
-- `NEXTRECORD` after the last record ends the merge; this was not compared with WP. After a loop whose
-  start is past its end, WP leaves another value in the variable than wordexact.
+- After a loop whose start is past its end, WP leaves another value in the variable than wordexact.
 - Packets `0x56` and `0x59` are not written, so WP does not show its merge bar for our new forms.
 - Page numbers after a subdivided page or labels that end early: WP counts the unused places.
 - WP's own label file (`.lab`) is not read; wordexact has seven Avery forms.

@@ -128,10 +128,15 @@ fn merge_codes_show_as_in_wp() {
     assert_eq!(lines(&form), ["Dear FIELD(Name)DATE "]);
     let reveal = form.reveal_codes_string();
     assert!(reveal.contains("[MRG: FIELD]Name[MRG: FIELD][MRG: DATE]"), "{reveal}");
+    let mut long = Document::new();
+    long.insert_merge_field(&"W".repeat(60));
+    assert_eq!(lines(&long)[0], "FIELD(", "a line can end before the parameters");
     form.set_merge_display(MergeDisplay::Hide);
     let hidden = reload(&form);
     assert_eq!(hidden.merge_display(), MergeDisplay::Hide);
-    assert!(!lines(&hidden)[0].contains("FIELD"), "{:?}", lines(&hidden));
+    assert_eq!(lines(&hidden), ["Dear "]);
+    form.set_merge_display(MergeDisplay::Marker);
+    assert_eq!(lines(&reload(&form)), ["Dear \u{2726}\u{2726}"]);
 }
 
 #[test]

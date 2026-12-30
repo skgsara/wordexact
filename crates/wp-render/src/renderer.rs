@@ -2358,6 +2358,7 @@ impl PageRenderer {
             *cx = pad_x;
         };
 
+        let mut after_date = 0;
         for idx in win_start..=tokens.len() {
             if let Some((anchor, _)) = sel_pair {
                 if idx == anchor {
@@ -2394,6 +2395,13 @@ impl PageRenderer {
                 break;
             }
             let tok = &tokens[idx];
+            // An automatic date is one code in WP, without its text.
+            if idx < after_date {
+                continue;
+            }
+            if let Some(end) = wp_core::dates::date_code_end(tokens, idx) {
+                after_date = end + 1;
+            }
             if matches!(
                 tok,
                 Token::RawVariable(v)
@@ -2464,8 +2472,7 @@ impl PageRenderer {
                     } else if v.is_floating_cell_end() {
                         Some(("Flt Cell".to_string(), true, false))
                     } else if let Some(MergeCode::On(_) | MergeCode::Off(_)) = v.merge_code() {
-                        let label = doc.reveal_label_for_token(tok).unwrap_or_default();
-                        let label = label.trim_matches(['[', ']']).to_string();
+                        let label = v.merge_reveal_label().unwrap_or_default();
                         let off = matches!(v.merge_code(), Some(MergeCode::Off(_)));
                         Some((label, off, !off))
                     } else if let Some(pid) = v.bookmark_pid() {

@@ -166,14 +166,21 @@ impl MergeView {
             Token::RawVariable(rv) if rv.group == GROUP => {
                 let code = rv.merge_code();
                 self.opening = rv.merge_params_hidden() && matches!(code, Some(MergeCode::On(_)));
-                let Some(code) = code.filter(|_| self.hidden == 0) else {
-                    return MergeShown::Nothing;
-                };
+                let shown = code.filter(|_| self.hidden == 0);
+                if self.display != MergeDisplay::Show {
+                    // Without the names WP leaves out the parameters as well.
+                    match code {
+                        Some(MergeCode::On(_)) => self.hidden = self.hidden.saturating_add(1),
+                        Some(MergeCode::Off(_)) => self.hidden = self.hidden.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                let Some(code) = shown else { return MergeShown::Nothing };
                 let name = merge_command_name(code.command()).unwrap_or_default();
                 match (self.display, code) {
                     (MergeDisplay::Hide, _) => MergeShown::Nothing,
                     (MergeDisplay::Marker, MergeCode::Off(_)) => MergeShown::Nothing,
-                    (MergeDisplay::Marker, _) => MergeShown::Text("\u{25C6}".into()),
+                    (MergeDisplay::Marker, _) => MergeShown::Text("\u{2726}".into()),
                     // WP's names for these two appear in Reveal Codes only.
                     (_, MergeCode::Single(0x20 | 0x21)) => MergeShown::Nothing,
                     (_, MergeCode::Single(_)) => MergeShown::Text(format!("{name} ")),
@@ -218,7 +225,7 @@ impl RawVariableFunction {
     }
 
     /// Reveal Codes name of a merge code.
-    pub(crate) fn merge_reveal_label(&self) -> Option<String> {
+    pub fn merge_reveal_label(&self) -> Option<String> {
         if self.group != GROUP {
             return None;
         }

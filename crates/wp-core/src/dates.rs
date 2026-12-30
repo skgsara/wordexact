@@ -4,6 +4,7 @@
 //! See `docs/re/24-native-merge.md`.
 
 use crate::codes::{RawVariableFunction, Token};
+use crate::gap_buffer::GapBuffer;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 const MONTHS: [&str; 12] = [
@@ -205,6 +206,16 @@ pub fn date_format_to_text(items: &[u16]) -> String {
         }
     }
     out
+}
+
+/// Index of the code that ends the date starting at `start`, or `None` if there is no date.
+pub fn date_code_end(tokens: &GapBuffer<Token>, start: usize) -> Option<usize> {
+    if !is_code(tokens.get(start)?, 0x20) {
+        return None;
+    }
+    (start + 1..tokens.len().min(start + MAX_DATE_TOKENS))
+        .take_while(|i| !tokens[*i].is_line_break())
+        .find(|i| is_code(&tokens[*i], 0x21))
 }
 
 fn is_code(tok: &Token, subgroup: u8) -> bool {
