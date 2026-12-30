@@ -271,6 +271,7 @@ enum Subcommands {
         aff: Option<PathBuf>,
         #[arg(long)]
         wordlist: Option<PathBuf>,
+        /// Apply only unambiguous corrections; everything else is just reported.
         #[arg(long)]
         auto_fix: bool,
         #[arg(long)]
@@ -1125,16 +1126,18 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let (mut doc, _) = wp_core::import_document(&bytes, None, Some(&wpd), None)?;
             let issues = sp.check_document(&doc);
-            let mut fixed = 0usize;
+            let mut fixed: Vec<serde_json::Value> = Vec::new();
             if auto_fix {
-                let mut rev_issues = issues.clone();
-                rev_issues.sort_by(|a, b| b.start_tok.cmp(&a.start_tok));
-                for iss in rev_issues {
-                    if let Some(first) = iss.suggestions.first() {
-                        doc.replace_range_with_text(iss.start_tok, iss.end_tok, first);
-                        fixed += 1;
-                    }
+                // Back to front, so earlier token positions stay valid.
+                for (iss, text) in sp.auto_corrections(&doc).into_iter().rev() {
+                    doc.replace_range_with_text(iss.start_tok, iss.end_tok, &text);
+                    fixed.push(serde_json::json!({
+                        "start": iss.start_tok,
+                        "word": iss.word,
+                        "replacement": text,
+                    }));
                 }
+                fixed.reverse();
                 if let Some(op) = out {
                     write_file_with_parent(&op, &doc.to_wpd_bytes())?;
                 }
@@ -1157,7 +1160,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     "ok": true,
                     "loaded_extra": loaded_extra,
                     "issue_count": items.len(),
-                    "fixed": fixed,
+                    "fixed": fixed.len(),
+                    "corrections": fixed,
                     "issues": items,
                 }))?
             );
