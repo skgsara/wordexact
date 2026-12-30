@@ -60,9 +60,9 @@
 - [x] Tune `[profile.release]` (`lto`, `codegen-units = 1`, `strip`) and build an automated speed + Peak RSS benchmark harness comparing `wordexact` directly against live 32-bit `xwp` under identical constrained CPU/RAM caps.
 
 ## Phase 8: 9-Platform Build & Bit-Exact Parity Matrix
-- [ ] Convert remaining `f32` rounding in `wp-render` (`renderer.rs`, `buffer.rs`) to pure integer arithmetic to eliminate x87/FMA drift across `i686`/`armv7`/`aarch64`/`x86_64`.
-- [ ] Pin/vendor a single FreeType version across all platforms and complete a 32-bit overflow audit (`checked_mul` / `try_from`).
-- [ ] Enable optional Linux `no-pango` FLTK build and expand CI matrix to Linux (`i686`, `x86_64`, `armv7`, `aarch64`) and Windows (`i686`, `x86_64`, `aarch64`), with macOS (`x86_64`, `arm64`) ready to enable once GitHub restores hosted macOS runners.
+- [x] Convert remaining `f32` rounding in `wp-render` (`renderer.rs`, `buffer.rs`) to pure integer arithmetic to eliminate x87/FMA drift across `i686`/`armv7`/`aarch64`/`x86_64`.
+- [x] Pin/vendor a single FreeType version across all platforms and complete a 32-bit overflow audit (`checked_mul` / `try_from`).
+- [x] Enable optional Linux `no-pango` FLTK build and expand CI matrix to Linux (`i686`, `x86_64`, `armv7`, `aarch64`) and Windows (`i686`, `x86_64`, `aarch64`), with macOS (`x86_64`, `arm64`) ready to enable once GitHub restores hosted macOS runners.
 
 ## Phase 9: Complete WordPerfect 8.1 Feature Parity (Iterative Milestones M1–M4)
 - [ ] **M1 (Typography & Layout Completeness):** Fix known M2/M3 layout deltas (`CalloutPara`→table 19 px spacer, 10pt `Courier-WP` baseline offset), custom tab stops & dot leaders, Left/Hanging/Double indents & Back Tab, hyphenation, Keep Together / Widow-Orphan / Center Page, Advance, Delay Codes, true Draft View & Two-Page View, and all 15 WP Character Sets (`Ctrl+W`).
