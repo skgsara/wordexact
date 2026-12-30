@@ -1017,6 +1017,22 @@ enum ResolvedFont {
     },
 }
 
+/// WinAnsi codes of superscript digits that an embedded font (such as TeX Gyre) names
+/// `two.superior` instead of the standard `twosuperior`; empty for conventionally named fonts.
+fn superior_digit_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
+    [
+        (178, "twosuperior", "two.superior"),
+        (179, "threesuperior", "three.superior"),
+        (185, "onesuperior", "one.superior"),
+    ]
+    .into_iter()
+    .filter(|(_, standard, own)| {
+        !afm.widths_by_name.contains_key(*standard) && afm.widths_by_name.contains_key(*own)
+    })
+    .map(|(code, _, own)| (code, own))
+    .collect()
+}
+
 struct FontRegistry {
     by_style: BTreeMap<(String, bool, bool), String>,
     fonts: BTreeMap<String, ResolvedFont>,
@@ -1303,6 +1319,19 @@ fn export_postscript_pages(
     for (name, rf) in &registry.fonts {
         if !matches!(rf, ResolvedFont::Base14Symbol) {
             let _ = writeln!(ps, "/{name} /WE_{name} WE_MakeWinAnsi");
+        }
+        if let ResolvedFont::Embedded { afm, .. } = rf {
+            let overrides = superior_digit_overrides(afm);
+            if !overrides.is_empty() {
+                let _ = writeln!(ps, "/WE_{name} findfont dup length dict begin");
+                ps.push_str("  { 1 index /FID ne { def } { pop pop } ifelse } forall\n");
+                ps.push_str("  Encoding 256 array copy\n");
+                for (code, glyph) in overrides {
+                    let _ = writeln!(ps, "  dup {code} /{glyph} put");
+                }
+                ps.push_str("  /Encoding exch def currentdict end\n");
+                let _ = writeln!(ps, "/WE_{name} exch definefont pop");
+            }
         }
     }
     ps.push_str("end\n");
@@ -3415,8 +3444,21 @@ fn export_pdf_pages(
                         w.to_string()
                     })
                     .collect();
+                let overrides = superior_digit_overrides(afm);
+                let encoding = if overrides.is_empty() {
+                    "/WinAnsiEncoding".to_string()
+                } else {
+                    let diffs: Vec<String> = overrides
+                        .iter()
+                        .map(|(code, glyph)| format!("{code} /{glyph}"))
+                        .collect();
+                    format!(
+                        "<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [{}] >>",
+                        diffs.join(" ")
+                    )
+                };
                 let font_dict = format!(
-                    "<< /Type /Font /Subtype /Type1 /BaseFont /{ps_name} /FirstChar 32 /LastChar 255 /Widths [{}] /Encoding /WinAnsiEncoding /FontDescriptor {desc_id} 0 R /ToUnicode {tounicode_id} 0 R >>",
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /{ps_name} /FirstChar 32 /LastChar 255 /Widths [{}] /Encoding {encoding} /FontDescriptor {desc_id} 0 R /ToUnicode {tounicode_id} 0 R >>",
                     widths.join(" ")
                 );
                 push_obj(&mut pdf, &mut offsets, obj_id, font_dict.as_bytes());

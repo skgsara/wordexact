@@ -497,6 +497,7 @@ dependencies = [
 name = "wp-render"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "freetype-sys-nopng",
  "png",
  "thiserror",

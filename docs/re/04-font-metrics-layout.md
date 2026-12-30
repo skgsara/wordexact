@@ -125,3 +125,16 @@ Notes on remaining sub-pixel/glyph-outline deltas:
 - `phase2_gate.wpd` L0 (`Large Bold`) has `dx_right = +5 px` and `margins_and_attrs.wpd` L2 has `dx_right = +4 px` due to minor cumulative rasterization rounding between X11's 1997 Type 1 rasterizer and FreeType 2.14, plus `©` width in `Roman-WP` vs `WP TypographicSymbols`.
 - `exact_iou` is `0.284–0.467` solely from 1 px horizontal stem-hinting phase differences between the two Type 1 rasterizers; `f1_1px` (1 px dilated overlap) confirms **`0.909–0.980`** structural match.
 - `reference/phase2_probes/probe_a.wpd` (`17/17` lines, including `52` + `48` `'A'` wrap and `0x2D` non-breaking hyphenated token) also matches `probe_a_saved.wpd` 100%.
+
+## Bundled fallback fonts (wordexact behaviour, not WP 8.1)
+
+When no paired `.pfb`/`.afm` font is found in `--font-dir`, `WORDEXACT_FONT_DIR`, `reference/wp81/`
+or `/usr/share/fonts/X11/Type1`, `FontCatalog` uses twelve TeX Gyre Type 1 faces compiled into the
+binary (Termes, Heros and Cursor; licence and provenance in
+`crates/wp-render/assets/fonts/tex-gyre/README.md`). If any font is found on disk they are ignored,
+so output with fonts present does not change. The stand-in is chosen by `base14_font_name`, so the
+canvas and the Base-14 names in PS/PDF exports agree.
+
+They only approximate the Corel faces. In the Corel AFM files `Roman-WP` has the same advance width
+as Termes for most letters, but its space is 333 units wide against 250, so lines can still break
+differently from live WP 8.1. A character that no font can draw appears as a hollow box.

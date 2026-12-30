@@ -1,6 +1,7 @@
 //! FreeType Type 1 (`.pfb`/`.afm`) font metric loader with lazy AFM indexing,
 //! bounded face caching, and a packed 1-bit monochrome glyph LRU cache.
 
+use crate::bundled_fonts::{self, BundledFace};
 use crate::ft_ffi::{
     FtFace, FtLibrary, FT_LOAD_MONOCHROME, FT_LOAD_NO_AUTOHINT, FT_LOAD_RENDER,
     FT_LOAD_TARGET_MONO, FT_LOAD_TARGET_NORMAL, FT_PIXEL_MODE_GRAY_U8, FT_PIXEL_MODE_MONO_U8,
@@ -164,11 +165,44 @@ impl FontEngine {
     }
 }
 
+/// Where a font slot's outlines and metrics come from.
+enum FontSource {
+    Files { pfb: PathBuf, afm: PathBuf },
+    Bundled(&'static BundledFace),
+}
+
+impl FontSource {
+    fn load_face(&self, engine: &FontEngine) -> Result<FtFace, RenderError> {
+        match self {
+            Self::Files { pfb, afm } => engine
+                .load_type1_face(pfb, Some(afm))
+                .or_else(|_| engine.load_type1_face(pfb, None)),
+            Self::Bundled(face) => engine.library.new_static_face(face.pfb),
+        }
+    }
+
+    fn load_metrics(&self) -> Option<AfmMetrics> {
+        match self {
+            Self::Files { afm, .. } => {
+                let bytes = fs::read(afm).ok()?;
+                AfmMetrics::parse(&String::from_utf8_lossy(&bytes)).ok()
+            }
+            Self::Bundled(face) => face.metrics(),
+        }
+    }
+
+    fn pfb_bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Files { pfb, .. } => fs::read(pfb).ok(),
+            Self::Bundled(face) => Some(face.pfb.to_vec()),
+        }
+    }
+}
+
 struct FontSlot {
     #[allow(dead_code)]
     header: AfmHeader,
-    pfb_path: PathBuf,
-    afm_path: PathBuf,
+    source: FontSource,
     /// Lazily loaded full AFM metrics (`None` = unparsed, `Some(None)` = parse failed).
     afm: RefCell<Option<Option<Rc<AfmMetrics>>>>,
 }
@@ -179,10 +213,7 @@ impl FontSlot {
         if let Some(ref cached) = *cell {
             return cached.clone();
         }
-        let parsed = fs::read(&self.afm_path).ok().and_then(|bytes| {
-            let text = String::from_utf8_lossy(&bytes);
-            AfmMetrics::parse(&text).ok().map(Rc::new)
-        });
+        let parsed = self.source.load_metrics().map(Rc::new);
         *cell = Some(parsed.clone());
         parsed
     }
@@ -392,6 +423,8 @@ pub struct FontCatalog {
     /// Deterministically sorted Corel `WP-*` / `Symbol` fallback slot IDs for missing non-ASCII glyphs.
     fallback_slots: Vec<usize>,
     default_family: Option<String>,
+    /// `true` when no font was found on disk and the slots are `bundled_fonts::FACES`.
+    uses_bundled: bool,
     /// Single-entry MRU lookup cache for consecutive identical `FontStyle` queries.
     last_resolve: RefCell<Option<(String, bool, bool, Option<usize>)>>,
     /// Bounded `(family, bold, italic) -> Option<slot_id>` cache.
@@ -407,7 +440,7 @@ impl Default for FontCatalog {
 }
 
 impl FontCatalog {
-    /// Empty catalog that uses pure-Rust `FallbackMetrics` with no disk font dependencies.
+    /// Empty catalog (not even the bundled fonts) that uses pure-Rust `FallbackMetrics` with no disk font dependencies.
     pub fn empty() -> Self {
         Self {
             face_cache: RefCell::new(Vec::with_capacity(MAX_CACHED_FACES)),
@@ -417,6 +450,7 @@ impl FontCatalog {
             by_font_name: BTreeMap::new(),
             fallback_slots: Vec::new(),
             default_family: None,
+            uses_bundled: false,
             last_resolve: RefCell::new(None),
             resolve_cache: RefCell::new(HashMap::new()),
             glyph_cache: RefCell::new(BoundedGlyphLru::new(
@@ -431,7 +465,8 @@ impl FontCatalog {
         self.engine.as_ref().map(FontEngine::freetype_version)
     }
 
-    /// Build a font catalog by scanning the given directories for paired `.pfb`/`.afm` files.
+    /// Build a font catalog by scanning the given directories for paired `.pfb`/`.afm` files,
+    /// falling back to the fonts bundled in the binary when the directories hold none.
     ///
     /// Parses only lightweight AFM headers during startup; full character/kerning metrics are
     /// loaded lazily on first use of each resolved font face.
@@ -440,12 +475,30 @@ impl FontCatalog {
         for dir in dirs {
             catalog.scan_dir(dir);
         }
+        if catalog.slots.is_empty() {
+            catalog.add_bundled_faces();
+        }
         catalog.choose_default_family();
         catalog.build_fallback_slots();
         catalog
     }
 
-    /// Discover Type 1 fonts from `WORDEXACT_FONT_DIR`, local `reference/wp81/`, or system X11 Type1.
+    /// Index the bundled fallback faces, keeping slot order equal to `bundled_fonts::FACES`.
+    fn add_bundled_faces(&mut self) {
+        for face in &bundled_fonts::FACES {
+            let header = face.header().expect("bundled AFM header is valid");
+            self.add_slot(header, FontSource::Bundled(face));
+        }
+        self.uses_bundled = true;
+    }
+
+    /// Whether text is drawn with the bundled fallback fonts because none were found on disk.
+    pub fn uses_bundled_fonts(&self) -> bool {
+        self.uses_bundled
+    }
+
+    /// Discover Type 1 fonts from `WORDEXACT_FONT_DIR`, local `reference/wp81/`, or system X11
+    /// Type1, falling back to the bundled fonts.
     pub fn discover_default() -> Self {
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Ok(env_dirs) = std::env::var("WORDEXACT_FONT_DIR") {
@@ -462,10 +515,6 @@ impl FontCatalog {
         let candidates = [
             PathBuf::from("reference/wp81/usr/X11R6/lib/X11/fonts/Type1"),
             PathBuf::from("reference/wp81/usr/lib/wp8/shlib10"),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../reference/wp81/usr/X11R6/lib/X11/fonts/Type1"),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../reference/wp81/usr/lib/wp8/shlib10"),
             PathBuf::from("/usr/share/fonts/X11/Type1"),
         ];
         for cand in candidates {
@@ -518,6 +567,14 @@ impl FontCatalog {
 
     /// Recommended Reveal Codes UI font style (small crisp sans or monospace face).
     pub fn reveal_codes_style(&self) -> FontStyle {
+        if self.uses_bundled {
+            return FontStyle {
+                family: bundled_fonts::SANS_FAMILY.to_string(),
+                bold: false,
+                italic: false,
+                size_50pt: 525,
+            };
+        }
         for cand in ["helve-wp", "bitstream charter", "courier-wp", "courier"] {
             if self.entries.keys().any(|(f, _, _)| f.contains(cand)) {
                 return FontStyle {
@@ -601,27 +658,37 @@ impl FontCatalog {
             let Ok(header) = AfmMetrics::parse_header_from_reader(reader) else {
                 continue;
             };
-            let bold = header.is_bold();
-            let italic = header.is_italic();
-            let fn_key = header.font_name.to_ascii_lowercase();
-            let fam_key = header.family_name.to_ascii_lowercase();
-            if self.by_font_name.contains_key(&fn_key)
-                && self.entries.contains_key(&(fam_key.clone(), bold, italic))
-            {
-                continue;
-            }
-            let slot_id = self.slots.len();
-            self.slots.push(FontSlot {
+            self.add_slot(
                 header,
-                pfb_path: pfb_path.clone(),
-                afm_path,
-                afm: RefCell::new(None),
-            });
-            self.by_font_name.entry(fn_key).or_insert(slot_id);
-            self.entries
-                .entry((fam_key, bold, italic))
-                .or_insert(slot_id);
+                FontSource::Files {
+                    pfb: pfb_path.clone(),
+                    afm: afm_path,
+                },
+            );
         }
+    }
+
+    /// Index one font unless its name and `(family, bold, italic)` variant are already present.
+    fn add_slot(&mut self, header: AfmHeader, source: FontSource) {
+        let bold = header.is_bold();
+        let italic = header.is_italic();
+        let fn_key = header.font_name.to_ascii_lowercase();
+        let fam_key = header.family_name.to_ascii_lowercase();
+        if self.by_font_name.contains_key(&fn_key)
+            && self.entries.contains_key(&(fam_key.clone(), bold, italic))
+        {
+            return;
+        }
+        let slot_id = self.slots.len();
+        self.slots.push(FontSlot {
+            header,
+            source,
+            afm: RefCell::new(None),
+        });
+        self.by_font_name.entry(fn_key).or_insert(slot_id);
+        self.entries
+            .entry((fam_key, bold, italic))
+            .or_insert(slot_id);
     }
 
     fn choose_default_family(&mut self) {
@@ -698,6 +765,15 @@ impl FontCatalog {
     }
 
     fn resolve_slot_uncached(&self, style: &FontStyle) -> Option<usize> {
+        if self.uses_bundled {
+            // The bundled families' own names first; anything else gets the closest stand-in.
+            let own = (style.family.to_ascii_lowercase(), style.bold, style.italic);
+            return self
+                .entries
+                .get(&own)
+                .copied()
+                .or_else(|| Some(bundled_fonts::face_index(style)));
+        }
         let raw = style.family.to_ascii_lowercase();
         if let Some(&slot_id) = self.by_font_name.get(&raw) {
             if !style.bold && !style.italic {
@@ -817,10 +893,7 @@ impl FontCatalog {
             }
             0
         } else {
-            let face = engine
-                .load_type1_face(&slot_entry.pfb_path, Some(&slot_entry.afm_path))
-                .or_else(|_| engine.load_type1_face(&slot_entry.pfb_path, None))
-                .ok()?;
+            let face = slot_entry.source.load_face(engine).ok()?;
             if faces.len() >= MAX_CACHED_FACES {
                 faces.pop();
             }
@@ -836,7 +909,13 @@ impl FontCatalog {
         // Prefer Unicode cmap lookup, then fall back to Adobe glyph name lookup (Type 1 safe).
         let glyph_index = face.get_char_index(ch).or_else(|| {
             unicode_to_adobe_glyph_name(ch).and_then(|name| face.get_name_index(name))
-        })?;
+        });
+        let glyph_index = match (glyph_index, &slot_entry.source) {
+            (None, FontSource::Bundled(_)) => {
+                bundled_fonts::extra_glyph_name(ch).and_then(|name| face.get_name_index(name))
+            }
+            (found, _) => found,
+        }?;
 
         let (load_flags, render_mode) = match mode {
             RasterMode::Monochrome => (MONO_LOAD_FLAGS, FT_RENDER_MODE_MONO),
@@ -1059,7 +1138,7 @@ impl FontEmbedProvider for FontCatalog {
         let slot = &self.slots[slot_id];
         let afm = slot.metrics()?;
         // Read `.pfb` directly on demand so interactive editing retains zero raw outline blobs.
-        let pfb_bytes = fs::read(&slot.pfb_path).ok()?;
+        let pfb_bytes = slot.source.pfb_bytes()?;
         Some(EmbeddedType1Font {
             font_name: afm.font_name.clone(),
             afm: (*afm).clone(),

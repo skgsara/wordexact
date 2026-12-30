@@ -1,6 +1,7 @@
 //! Pure-Rust software rendering and FreeType Type 1 font loading for `wordexact`.
 
 pub mod buffer;
+mod bundled_fonts;
 pub mod fallback_glyphs;
 pub mod font;
 mod ft_ffi;

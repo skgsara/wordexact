@@ -15,6 +15,9 @@
 *.rep/
 *.gpr
 
+# Freely licensed fallback fonts (TeX Gyre, GUST Font License); see README.md in that directory
+!/crates/wp-render/assets/fonts/tex-gyre/*.pfb
+
 # Ignore .wpd documents except small synthetic test fixtures
 *.wpd
 !/tests/fixtures/*.wpd

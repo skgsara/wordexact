@@ -1916,10 +1916,11 @@ impl PageRenderer {
                                         })
                                         .is_some();
                                     if !drawn {
-                                        buf.fill_rect_clipped(
+                                        draw_missing_glyph_box(
+                                            buf,
                                             pen_x,
-                                            base_y - 7,
-                                            (adv_px - 1).max(2),
+                                            base_y,
+                                            adv_px - 1,
                                             7,
                                             fg,
                                             content_clip,
@@ -2029,7 +2030,7 @@ impl PageRenderer {
                             })
                             .is_some();
                         if !drawn {
-                            buf.fill_rect_clipped(gx, gy - 8, (adv_px - 1).max(2), 8, fg, doc_clip);
+                            draw_missing_glyph_box(buf, gx, gy, adv_px - 1, 8, fg, doc_clip);
                         }
                     }
                     if g.underline || g.double_underline {
@@ -2180,8 +2181,7 @@ impl PageRenderer {
                         })
                         .is_some();
                     if !drawn {
-                        // Minimal ink fallback when no Type 1 font exists on the machine.
-                        buf.fill_rect_clipped(gx, gy - 8, (adv_px - 1).max(2), 8, fg, doc_clip);
+                        draw_missing_glyph_box(buf, gx, gy, adv_px - 1, 8, fg, doc_clip);
                     }
                 }
 
@@ -2643,10 +2643,11 @@ impl PageRenderer {
                             })
                             .is_some();
                         if !drawn {
-                            buf.fill_rect_clipped(
+                            draw_missing_glyph_box(
+                                buf,
                                 placed.x,
-                                ry + 5,
-                                (placed.w - 1).max(2),
+                                ry + 14,
+                                placed.w - 1,
                                 9,
                                 ink,
                                 pane_clip,
@@ -2672,7 +2673,10 @@ impl PageRenderer {
                         );
                         let mut lx = placed.x + if *left_pointed { 8 } else { 4 };
                         for ch in label.chars() {
-                            let _ = self.catalog.with_cached_glyph(
+                            let adv_px = Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
+                                .to_pixels(dpi)
+                                .max(1);
+                            let drawn = self.catalog.with_cached_glyph(
                                 &chip_style,
                                 dpi,
                                 RasterMode::Monochrome,
@@ -2687,9 +2691,18 @@ impl PageRenderer {
                                     );
                                 },
                             );
-                            lx += Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
-                                .to_pixels(dpi)
-                                .max(1);
+                            if drawn.is_none() && ch != ' ' {
+                                draw_missing_glyph_box(
+                                    buf,
+                                    lx,
+                                    chip_baseline,
+                                    adv_px - 1,
+                                    7,
+                                    chip_ink,
+                                    pane_clip,
+                                );
+                            }
+                            lx += adv_px;
                         }
                     }
                     RevealItem::SelectChip => {
@@ -2723,7 +2736,10 @@ impl PageRenderer {
                         );
                         let mut lx = placed.x + 4;
                         for ch in "Select".chars() {
-                            let _ = self.catalog.with_cached_glyph(
+                            let adv_px = Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
+                                .to_pixels(dpi)
+                                .max(1);
+                            let drawn = self.catalog.with_cached_glyph(
                                 &chip_style,
                                 dpi,
                                 RasterMode::Monochrome,
@@ -2738,9 +2754,18 @@ impl PageRenderer {
                                     );
                                 },
                             );
-                            lx += Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
-                                .to_pixels(dpi)
-                                .max(1);
+                            if drawn.is_none() && ch != ' ' {
+                                draw_missing_glyph_box(
+                                    buf,
+                                    lx,
+                                    chip_baseline,
+                                    adv_px - 1,
+                                    7,
+                                    select_red,
+                                    pane_clip,
+                                );
+                            }
+                            lx += adv_px;
                         }
                     }
                     RevealItem::Cursor => {
@@ -2752,6 +2777,25 @@ impl PageRenderer {
         }
         (divider_h, hit_boxes)
     }
+}
+
+/// Outline a hollow box standing on `baseline` for a character no available font can draw.
+fn draw_missing_glyph_box(
+    buf: &mut PixelBuffer,
+    x: i32,
+    baseline: i32,
+    w: i32,
+    h: i32,
+    rgba: [u8; 4],
+    clip: [i32; 4],
+) {
+    // Below 3 px a 1 px outline would have no hole left.
+    let (w, h) = (w.max(3), h.max(3));
+    let y = baseline - h;
+    buf.fill_rect_clipped(x, y, w, 1, rgba, clip);
+    buf.fill_rect_clipped(x, baseline - 1, w, 1, rgba, clip);
+    buf.fill_rect_clipped(x, y, 1, h, rgba, clip);
+    buf.fill_rect_clipped(x + w - 1, y, 1, h, rgba, clip);
 }
 
 fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
@@ -3352,5 +3396,41 @@ fn unpaired_reveal_label(doc: &Document, tok: &Token) -> (String, bool) {
             }
         }
         other => (other.to_string().trim_matches(|c| c == '[' || c == ']').to_string(), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn characters_no_font_can_draw_are_hollow_boxes() {
+        let mut renderer = PageRenderer::with_font_dirs(&[]);
+        renderer.catalog = FontCatalog::empty();
+        let mut doc = Document::new();
+        doc.insert_str("HHHH");
+        doc.insert_token(Token::AttrOn(Attribute::Bold));
+        let config = RenderConfig {
+            show_reveal_codes: true,
+            ..RenderConfig::default()
+        };
+        let buffer = renderer.render(&doc, &config);
+        let w = buffer.width() as usize;
+        let px = buffer.as_bytes();
+        let black = |x: usize, y: usize| px[(y * w + x) * 4..][..4] == [0, 0, 0, 255];
+        let mut boxes = 0;
+        for y in 0..buffer.height() as usize - 5 {
+            for x in 0..w - 5 {
+                assert!(
+                    !(0..9).all(|i| black(x + i % 3, y + i / 3)),
+                    "solid black at ({x}, {y})"
+                );
+                // Top-left corner of an outline whose inside is empty.
+                let corner = (0..4).all(|i| black(x + i, y) && black(x, y + i));
+                boxes += usize::from(corner && !black(x + 1, y + 1));
+            }
+        }
+        // Four letters on the page and in the pane, plus the Bold chip label.
+        assert!(boxes >= 8, "{boxes} hollow boxes");
     }
 }
