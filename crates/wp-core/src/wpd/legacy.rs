@@ -131,7 +131,9 @@ pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, tokens: Vec<Token>) -
         prefix.update_subdocument_packet(pid, &sub);
     }
     if has_legacy(&tokens) {
-        upgrade_stream(prefix, &counters, tokens)
+        let tokens = upgrade_stream(prefix, &counters, tokens);
+        crate::native_graphics::number_captions(prefix, &tokens);
+        tokens
     } else {
         tokens
     }
@@ -140,7 +142,7 @@ pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, tokens: Vec<Token>) -
 fn has_legacy(tokens: &[Token]) -> bool {
     tokens.iter().enumerate().any(|(i, t)| {
         matches!(t, Token::RawVariable(rv)
-            if legacy_code(rv).is_some() || bare_note_ref(&tokens[i..]).is_some())
+            if legacy_code(rv).is_some() || rv.graphics_box_full().is_some() || bare_note_ref(&tokens[i..]).is_some())
     })
 }
 
@@ -184,6 +186,11 @@ fn upgrade_stream(
             out.push(Token::RawVariable(RawVariableFunction::note_ref_style_off()));
             out.push(tokens[i + 5].clone());
             i += 6;
+            continue;
+        }
+        if let Some(code) = crate::native_graphics::upgrade_box(prefix, rv) {
+            out.push(Token::RawVariable(code));
+            i += 1;
             continue;
         }
         let Some(code) = legacy_code(rv) else {

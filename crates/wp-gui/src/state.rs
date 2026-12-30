@@ -1164,6 +1164,14 @@ impl AppState {
         Ok(())
     }
 
+    pub fn insert_graphics_line(&mut self, vertical: bool) {
+        self.apply_m1_edit("Inserted graphics line", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            let line = wp_core::native_graphics::LineSpec::new(vertical, (None, None), None, None, [0; 3]);
+            doc.insert_graphics_line(&line);
+        });
+    }
+
     pub fn insert_text_box(
         &mut self,
         body_text: &str,
@@ -5338,7 +5346,10 @@ mod tests {
         let jpg = wp_core::encode_baseline_jpeg_rgb(16, 8, &[90; 16 * 8 * 3]).unwrap();
         let mut doc = Document::new();
         doc.insert_str("Text beside a damaged picture");
-        doc.insert_image_box(&jpg, wp_core::GraphicsBoxDef::default(), None).unwrap();
+        // The way older versions stored pictures. A new box has a converted copy, without this data.
+        let pid = doc.ensure_wpd_prefix_mut().append_packet(0, 0x6F, 1, jpg.clone());
+        let old = wp_core::codes::RawVariableFunction::graphics_box_code(&wp_core::GraphicsBoxDef::default(), pid, 0);
+        doc.insert_token(wp_core::Token::RawVariable(old));
         let sos = jpg.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
         let mut bytes = doc.to_wpd_bytes();
         let at = bytes.windows(jpg.len()).position(|w| w == jpg).unwrap();

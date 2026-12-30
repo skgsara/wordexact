@@ -1,0 +1,789 @@
+//! Placement of graphics boxes and graphics lines in the text, in table cells, columns, headers,
+//! footers, notes and other boxes.
+//!
+//! Positions follow what WP 8.1 stores in the `0xDF` codes it has formatted; see
+//! `docs/re/23-native-graphics.md`.
+
+use super::*;
+use crate::codes::{BoxAnchor, BoxWrapType, GraphicsBoxKind, RawVariableFunction};
+use crate::native_graphics::{BoxSpec, LineSpec, LineStyle, CONTENT_EQUATION, STYLE_EQUATION};
+
+/// Automatic space around a box with a border, and between the border and text.
+const AUTO_OUTSIDE_WPU: i32 = 200;
+const AUTO_INSIDE_WPU: i32 = 100;
+/// Space between a box and its caption.
+const CAPTION_GAP_WPU: i32 = 5;
+/// Boxes laid out inside the text of one box. A damaged file can make boxes contain each other.
+const MAX_NESTED_BOXES: usize = 8;
+/// `inline_origin` of a graphics line, which the text line only moves vertically.
+const FIXED_X: i32 = i32::MIN;
+/// Unprintable edge of the page (left, right, top, bottom) of WP's PostScript printers. A box
+/// that is fixed to the page is kept inside it.
+const PAGE_EDGE: [i32; 4] = [348, 300, 300, 264];
+/// Longest dashed line drawn as single dashes.
+const MAX_DASHES: i32 = 400;
+
+/// A graphics code met in the text.
+pub(super) enum Graphics {
+    Box(Box<BoxSpec>),
+    Line(LineSpec),
+}
+
+/// Where a graphics code stands.
+pub(super) struct Place<'a> {
+    pub doc: &'a Document,
+    pub state: &'a LayoutState,
+    pub metrics: &'a dyn FontMetricsProvider,
+    pub options: &'a LayoutOptions,
+    pub token: usize,
+    pub paragraph_top: i32,
+    /// Top and bottom of the page area.
+    pub page: (i32, i32),
+    pub depth: usize,
+}
+
+pub(super) struct Placed {
+    pub layout: LayoutGraphicsBox,
+    /// The area text stays out of.
+    pub exclusion: Option<BoxExclusion>,
+    /// Size on the text line of a box or line that stands in it.
+    inline: Option<(FontLineMetrics, i32)>,
+}
+
+impl Graphics {
+    pub(super) fn read(rv: &RawVariableFunction, doc: &Document) -> Option<Self> {
+        if let Some((def, content, caption)) = rv.graphics_box_full() {
+            let mut spec = BoxSpec::from_def(&def);
+            match def.kind {
+                GraphicsBoxKind::TextBox => spec.text_pid = content,
+                GraphicsBoxKind::Equation | GraphicsBoxKind::InlineEquation => spec.equation_pid = content,
+                _ => spec.image_pid = content,
+            }
+            spec.caption_pid = caption;
+            return Some(Self::Box(Box::new(spec)));
+        }
+        if !crate::native_graphics::is_graphics_code(rv) {
+            return None;
+        }
+        let prefix = doc.wpd_prefix()?;
+        LineSpec::read(rv, prefix)
+            .map(Self::Line)
+            .or_else(|| BoxSpec::read(rv, prefix).map(|b| Self::Box(Box::new(b))))
+    }
+
+    pub(super) fn place(&self, at: &Place) -> Placed {
+        match self {
+            Self::Box(spec) => place_box(spec, at),
+            Self::Line(spec) => place_line(spec, at),
+        }
+    }
+}
+
+impl Placed {
+    /// The item that holds the place of the box or line in the text line.
+    pub(super) fn inline_item(&self, state: &LayoutState, hyperlink_slot: Option<usize>) -> Option<PendingItem> {
+        let (line_metrics, advance) = self.inline?;
+        Some(PendingItem {
+            token_index: self.layout.token_index,
+            kind: PendingKind::HardSpace,
+            sub_wpu_width: i64::from(advance) * SUB_WPU_PER_WPU,
+            advance_wpu: advance,
+            y_shift_wpu: 0,
+            line_metrics,
+            can_break_after: advance > 0,
+            suppress_at_wrap: false,
+            glyph: Some((' ', state.effective_style_and_offset(' ').1, Decorations::default())),
+            tab_meta: None,
+            hyperlink_slot,
+        })
+    }
+
+    /// Move the box beside or below the boxes in `others` that it would cover.
+    pub(super) fn avoid(&mut self, others: &[BoxExclusion], (left, right): (i32, i32)) {
+        for _ in 0..4 {
+            let Some(own) = &self.exclusion else { return };
+            let b = &self.layout;
+            let over = others.iter().find(|o| {
+                o.y0_wpu < own.y1_wpu && o.y1_wpu > own.y0_wpu && o.x0_wpu < own.x1_wpu && o.x1_wpu > own.x0_wpu
+            });
+            let dx = over.and_then(|o| {
+                let to_left = o.x0_wpu - b.x_wpu - b.width_wpu;
+                let to_right = o.x1_wpu - b.x_wpu;
+                let fits = |dx: i32| b.x_wpu + dx >= left && b.x_wpu + b.width_wpu + dx <= right;
+                [to_left, to_right].into_iter().find(|&dx| fits(dx))
+            });
+            if let Some(dx) = dx.filter(|_| own.wrap != BoxWrapType::NeitherSide) {
+                shift_box(&mut self.layout, dx, 0);
+                if let Some(e) = &mut self.exclusion {
+                    e.x0_wpu += dx;
+                    e.x1_wpu += dx;
+                }
+                return;
+            }
+            let below = others
+                .iter()
+                .filter(|o| {
+                    o.y0_wpu < own.y1_wpu
+                        && o.y1_wpu > own.y0_wpu
+                        && (own.wrap == BoxWrapType::NeitherSide || o.x0_wpu < own.x1_wpu && o.x1_wpu > own.x0_wpu)
+                })
+                .map(|o| o.y1_wpu)
+                .max();
+            match below {
+                Some(y) => self.shift_y(y - own.y0_wpu),
+                None => return,
+            }
+        }
+    }
+
+    pub(super) fn shift_y(&mut self, dy: i32) {
+        shift_box(&mut self.layout, 0, dy);
+        if let Some(e) = &mut self.exclusion {
+            e.y0_wpu += dy;
+            e.y1_wpu += dy;
+        }
+    }
+}
+
+pub(super) fn shift_box(b: &mut LayoutGraphicsBox, dx: i32, dy: i32) {
+    b.x_wpu += dx;
+    b.y_wpu += dy;
+    b.content_x_wpu += dx;
+    b.content_y_wpu += dy;
+    if let Some(f) = &mut b.fill_rect {
+        f.x_wpu += dx;
+        f.y_wpu += dy;
+    }
+    shift_rects_rules(&mut [], &mut b.border_rules, dx, dy);
+    let text = match &mut b.content {
+        LayoutBoxContent::TextBox { lines } => lines.as_mut_slice(),
+        _ => &mut [],
+    };
+    for lines in [text, &mut b.caption_lines] {
+        for (k, l) in lines.iter_mut().enumerate() {
+            shift_line_xy(l, dx, dy, k);
+        }
+    }
+}
+
+/// Top of the paragraph that the text at `y_top` belongs to.
+pub(super) fn paragraph_top(lines: &[LayoutLine], y_top: i32) -> i32 {
+    lines
+        .iter()
+        .rev()
+        .take_while(|l| l.ended_by == LineBreakKind::SoftReturn)
+        .last()
+        .map_or(y_top, |l| l.y_top_wpu)
+}
+
+/// Move boxes in the text line to where the line put them.
+pub(super) fn sync_inline_boxes(lines: &[LayoutLine], boxes: &mut [LayoutGraphicsBox]) {
+    if !boxes.iter().any(|b| b.anchor == BoxAnchor::Character) {
+        return;
+    }
+    let mut places = BTreeMap::new();
+    for g in lines.iter().flat_map(|l| &l.glyphs).filter(|g| g.ch == ' ') {
+        places.entry(g.token_index).or_insert((g.x_wpu, g.baseline_y_wpu));
+    }
+    for b in boxes.iter_mut().filter(|b| b.anchor == BoxAnchor::Character) {
+        if let Some(&(x, baseline)) = places.get(&b.token_index) {
+            let dx = if b.inline_origin.0 == FIXED_X { 0 } else { x - b.inline_origin.0 };
+            shift_box(b, dx, baseline - b.inline_origin.1);
+            b.inline_origin.0 += dx;
+            b.inline_origin.1 = baseline;
+        }
+    }
+}
+
+/// Move the boxes that lines carry to the page, and those inside their text with them.
+pub(super) fn collect_boxes(lines: &mut [LayoutLine], out: &mut Vec<LayoutGraphicsBox>) {
+    for l in lines {
+        for b in std::mem::take(&mut l.boxes) {
+            push_box(b, out);
+        }
+    }
+}
+
+pub(super) fn push_box(mut b: LayoutGraphicsBox, out: &mut Vec<LayoutGraphicsBox>) {
+    let token = b.token_index;
+    let start = out.len();
+    let mut inner = Vec::new();
+    if let LayoutBoxContent::TextBox { lines } = &mut b.content {
+        collect_boxes(lines, &mut inner);
+    }
+    collect_boxes(&mut b.caption_lines, &mut inner);
+    out.push(b);
+    out.extend(inner);
+    out[start..].iter_mut().for_each(|b| b.token_index = token);
+}
+
+/// The boxes of a table cell, a column, a header or any other text that is laid out apart.
+#[derive(Default)]
+pub(super) struct RegionBoxes {
+    boxes: Vec<(usize, LayoutGraphicsBox)>,
+    exclusions: Vec<BoxExclusion>,
+    bottom: i32,
+}
+
+impl RegionBoxes {
+    /// Add a graphics code. Returns the item to put in the text line, if it stands in one.
+    pub(super) fn add(&mut self, g: &Graphics, at: &Place, lines: &[LayoutLine], line_is_empty: bool, y_top: i32) -> Option<PendingItem> {
+        if at.depth >= 8 || at.depth > 2 && self.boxes.len() >= MAX_NESTED_BOXES {
+            return None;
+        }
+        let mut placed = g.place(at);
+        let item = placed.inline_item(at.state, None);
+        if item.is_none() {
+            placed.avoid(&self.exclusions, page_sides(at, 2, [0; 2]));
+        }
+        let mut line = lines.len();
+        if at.paragraph_top < y_top {
+            line = lines.iter().position(|l| l.y_top_wpu >= at.paragraph_top).unwrap_or(line);
+        }
+        if let Some(e) = placed.exclusion.take() {
+            if placed.layout.anchor != BoxAnchor::Page {
+                self.bottom = self.bottom.max(e.y1_wpu);
+                self.exclusions.push(e);
+            } else if !line_is_empty || y_top > 0 {
+                self.exclusions.push(e);
+            }
+        }
+        self.boxes.push((line, placed.layout));
+        item
+    }
+
+    /// Margins of the next line beside the boxes.
+    pub(super) fn margins(&self, y_top: &mut i32, line_height: i32, page_width: i32, left: i32, right: i32) -> (i32, i32) {
+        constrain_margins_for_exclusions(&self.exclusions, y_top, line_height, page_width, left, right)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.exclusions.is_empty()
+    }
+
+    /// Attach the boxes to the lines they stand at, so that they move and split with them.
+    /// The last line grows to reach the foot of the lowest box.
+    pub(super) fn finish(self, lines: &mut [LayoutLine]) -> i32 {
+        if self.boxes.is_empty() || lines.is_empty() {
+            return 0;
+        }
+        let (places, mut boxes): (Vec<usize>, Vec<_>) = self.boxes.into_iter().unzip();
+        sync_inline_boxes(lines, &mut boxes);
+        let last = lines.len() - 1;
+        for (place, b) in places.into_iter().zip(boxes) {
+            lines[place.min(last)].boxes.push(b);
+        }
+        let l = &mut lines[last];
+        let more = (self.bottom - l.y_top_wpu - l.line_height_wpu).max(0);
+        l.line_height_wpu += more;
+        more
+    }
+}
+
+fn subdocument(doc: &Document, pid: u16) -> Vec<Token> {
+    doc.wpd_prefix()
+        .and_then(|p| p.packet_by_id(pid))
+        .and_then(|p| p.subdocument_stream_bytes())
+        .and_then(|b| crate::wpd::decode_document_area(b).ok())
+        .unwrap_or_default()
+}
+
+/// Lay out the text of a box or a caption in the document's initial font.
+fn box_text(at: &Place, tokens: Vec<Token>, width: i32) -> RegionLayoutOutput {
+    let mut state = LayoutState::from_document(at.doc, at.options);
+    state.page_width_wpu = at.state.page_width_wpu;
+    state.page_height_wpu = at.state.page_height_wpu;
+    state.text_shading_pct = at.state.text_shading_pct;
+    let tokens = GapBuffer::from_vec(tokens);
+    layout_region_lines(
+        at.doc,
+        &tokens,
+        0,
+        tokens.len(),
+        0,
+        width.max(120),
+        0,
+        None,
+        false,
+        &state,
+        at.metrics,
+        at.options,
+        None,
+        at.depth + 2,
+        &BlockNotes::none(at.doc, &state, at.metrics, at.options),
+    )
+}
+
+fn line_right(l: &LayoutLine) -> i32 {
+    l.x_start_wpu + l.width_wpu
+}
+
+/// Draw the parallel lines of a style, starting at `y0` (horizontal) or `x0` (vertical).
+fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical: bool, x: i32, y: i32, length: i32) {
+    let mut at = 0;
+    for l in &style.lines {
+        let t = i32::from(l.width).max(1);
+        let (dash, gap) = match l.dash {
+            0 => (length, 0),
+            4 => ((t * 6).max(60), (t * 4).max(40)),
+            _ => (t.max(12), (t * 2).max(24)),
+        };
+        let (dash, gap) = if length / (dash + gap).max(1) > MAX_DASHES { (length, 0) } else { (dash, gap) };
+        let mut from = 0;
+        while from < length {
+            let to = (from + dash).min(length);
+            let end = (to - t).max(from);
+            let (p0, p1) = if vertical {
+                ([x + at, y + from], [x + at, y + end])
+            } else {
+                ([x + from, y + at], [x + end, y + at])
+            };
+            out.push(LayoutRule {
+                x0_wpu: p0[0],
+                y0_wpu: p0[1],
+                x1_wpu: p1[0],
+                y1_wpu: p1[1],
+                thickness_wpu: t,
+                rgb: l.rgb,
+            });
+            from = to + gap;
+        }
+        at += t + i32::from(l.gap);
+    }
+}
+
+fn place_line(s: &LineSpec, at: &Place) -> Placed {
+    let state = at.state;
+    let (left, right) = page_sides(at, s.h_flags, [s.column, s.column.saturating_add(1)]);
+    let mut style = s.style.clone();
+    let own = style.thickness().max(1);
+    let thickness = if s.thickness == 0 { own } else { i32::from(s.thickness) };
+    for l in &mut style.lines {
+        let scale = |v: u16| (i64::from(v) * i64::from(thickness) / i64::from(own)).clamp(1, 0xFFFF) as u16;
+        (l.width, l.gap, l.rgb) = (scale(l.width), scale(l.gap), s.rgb);
+    }
+    let across = right - left;
+    let (top, bottom) = at.page;
+    let mut length = i32::from(s.length);
+    let offset = i32::from(s.h_offset);
+    let gap = i32::from(if s.space[0] > 0 { s.space[0] } else { s.space[1] });
+    let x = match (s.h_flags & 3, s.h_flags >> 2 & 3, s.vertical) {
+        (0, 0, _) => offset,
+        (_, 3, false) => {
+            length = across;
+            left
+        }
+        (_, 0, false) => left,
+        (_, 1, false) => right - length,
+        (_, _, false) => left + (across - length) / 2,
+        (2, _, true) if state.active_columns.is_some() => {
+            // Between this column and the next.
+            let end = page_sides(at, 2, [s.column; 2]).1;
+            let next = page_sides(at, 2, [s.column.saturating_add(1); 2]).0;
+            if next > end { (end + next - thickness) / 2 } else { end + gap }
+        }
+        (2, _, true) | (_, 1, true) => right + gap,
+        (_, 2, true) => left + (across - thickness) / 2,
+        (_, _, true) => left - gap - thickness,
+    };
+    if !s.vertical && x < state.page_width_wpu - PAGE_EDGE[1] {
+        length = length.min(state.page_width_wpu - PAGE_EDGE[1] - x);
+    }
+    let in_text = s.v_flags & 3 == 2;
+    let offset = i32::from(s.v_offset);
+    let size = if s.vertical { length } else { thickness };
+    let y = match (s.v_flags & 3, s.v_flags >> 2 & 3) {
+        (0, 0) => offset,
+        (2, _) => -thickness,
+        (_, 0) => top,
+        (_, 1) => bottom - size,
+        (_, 2) => top + (bottom - top - size) / 2,
+        _ => {
+            if s.vertical {
+                length = bottom - top;
+            }
+            top
+        }
+    };
+    let mut rules = Vec::new();
+    style_rules(&mut rules, &style, s.vertical, x, y, length.max(1));
+    let (w, h) = if s.vertical { (thickness, length) } else { (length, thickness) };
+    let space = |i: usize| i32::from(s.space[i]);
+    // A row with nothing but the line is as high as the line.
+    let mut lm = default_metrics_for(state, at.metrics);
+    if !s.vertical {
+        let (above, below) = (thickness + space(0), space(1));
+        (lm.ascender_wpu, lm.descender_wpu, lm.line_height_wpu) = (above, below, above + below);
+    }
+    Placed {
+        // Text runs through a line at a set position.
+        exclusion: None,
+        layout: LayoutGraphicsBox {
+            token_index: at.token,
+            kind: GraphicsBoxKind::UserBox,
+            wrap: BoxWrapType::NoWrapInFront,
+            anchor: if in_text { BoxAnchor::Character } else { BoxAnchor::Page },
+            x_wpu: x,
+            y_wpu: y,
+            width_wpu: w,
+            height_wpu: h,
+            content_x_wpu: x,
+            content_y_wpu: y,
+            content_w_wpu: w,
+            content_h_wpu: h,
+            fill_rect: None,
+            border_rules: rules,
+            caption_lines: Vec::new(),
+            content: LayoutBoxContent::TextBox { lines: Vec::new() },
+            text_turns: 0,
+            inline_origin: (FIXED_X, 0),
+        },
+        inline: in_text.then_some((lm, 0)),
+    }
+}
+
+/// Left and right limit for a position relative to the page, its margins or its columns.
+fn page_sides(at: &Place, h_flags: u8, columns: [u8; 2]) -> (i32, i32) {
+    let s = at.state;
+    let own = (s.margin_left_wpu, s.page_width_wpu - s.margin_right_wpu);
+    let margins = s.box_frame.unwrap_or(own);
+    match (h_flags & 3, &s.active_columns) {
+        (0, _) => (0, s.page_width_wpu),
+        (1, _) => margins,
+        (_, Some(def)) if columns[0] > 0 => {
+            let all = def.resolve_columns(margins.0, s.page_width_wpu - margins.1, s.page_width_wpu);
+            let get = |n: u8| all.get(usize::from(n).saturating_sub(1)).or(all.last()).copied().unwrap_or(own);
+            let (first, last) = (get(columns[0]), get(columns[1]));
+            (first.0, last.0 + last.1)
+        }
+        _ => own,
+    }
+}
+
+fn place_box(s: &BoxSpec, at: &Place) -> Placed {
+    let state = at.state;
+    let anchor = s.anchor();
+    let inline = anchor == BoxAnchor::Character;
+    let full_w = s.h_flags >> 2 & 3 == 3 && !inline;
+    let full_h = s.v_flags >> 2 & 3 == 3 && anchor == BoxAnchor::Page;
+    // A box that belongs to a paragraph stays in the column of the paragraph.
+    let (left, right) = if anchor == BoxAnchor::Page {
+        page_sides(at, s.h_flags, s.columns)
+    } else {
+        page_sides(at, 2, [0; 2])
+    };
+    let room = (right - left).max(120);
+
+    // Space between the edge of the box and its content, and around the box.
+    let empty = crate::native_graphics::Border::default();
+    let border = s.border.as_ref().unwrap_or(&empty);
+    let text = s.text_pid != 0 && s.content != CONTENT_EQUATION;
+    let auto = |given: [u16; 4], value: i32| {
+        if border.exact_spacing || s.border.is_none() || given != [0; 4] {
+            given.map(i32::from)
+        } else {
+            [value; 4]
+        }
+    };
+    let outside = auto(border.outside, AUTO_OUTSIDE_WPU);
+    let mut pad = auto(border.inside, if text { AUTO_INSIDE_WPU } else { 0 });
+    for (p, e) in pad.iter_mut().zip(&border.edges) {
+        *p += e.as_ref().map_or(0, LineStyle::thickness);
+    }
+    if s.style == STYLE_EQUATION && border.inside == [0; 4] {
+        pad[0] += AUTO_INSIDE_WPU;
+        pad[1] += AUTO_INSIDE_WPU;
+    }
+    let (pad_w, pad_h) = (pad[0] + pad[1], pad[2] + pad[3]);
+
+    let mut w = if full_w { room } else { i32::from(s.width.1).max(1) };
+    if anchor != BoxAnchor::Page {
+        w = w.min(room);
+    }
+    let page_h = (at.page.1 - at.page.0).max(120);
+    let mut h = if full_h { page_h } else { i32::from(s.height.1).max(1) };
+    let printable = (state.page_width_wpu - PAGE_EDGE[0] - PAGE_EDGE[1], state.page_height_wpu - PAGE_EDGE[2] - PAGE_EDGE[3]);
+    let edge_applies = anchor == BoxAnchor::Page && printable.0.min(printable.1) > 2400;
+    if edge_applies {
+        (w, h) = (w.min(printable.0), h.min(printable.1));
+    }
+    let auto_w = s.width.0 != 0 && !full_w;
+    let auto_h = s.height.0 != 0 && !full_h;
+    // Content size, and where it stands inside the box.
+    let mut size = None;
+    let mut ascent = None;
+    let turns = if text { s.text_turns & 3 } else { 0 };
+    let mut content = if s.content == CONTENT_EQUATION {
+        let eq = crate::equation::layout_equation_wpu(
+            &equation_source(at.doc, s),
+            &state.effective_style_and_offset(' ').1,
+            at.metrics,
+        );
+        w = if auto_w || inline { eq.width_wpu + pad_w } else { w };
+        h = if auto_h || inline { eq.height_wpu + pad_h } else { h };
+        ascent = Some(eq.baseline_y_wpu + pad[2]);
+        LayoutBoxContent::Equation(eq)
+    } else if text {
+        let tokens = subdocument(at.doc, s.text_pid);
+        let sideways = turns & 1 == 1;
+        // The text runs along the height of the box when it is turned sideways.
+        let along = match (sideways, auto_w, auto_h) {
+            (false, false, _) => w - pad_w,
+            (false, true, _) => room - pad_w,
+            (true, _, false) => h - pad_h,
+            (true, _, true) => page_h - pad_h,
+        };
+        let mut out = box_text(at, tokens, along);
+        let used_w = out.lines.iter().map(line_right).max().unwrap_or(0).max(120);
+        let (tw, th) = if sideways { (out.end_y_wpu, used_w) } else { (used_w, out.end_y_wpu) };
+        w = if auto_w { tw + pad_w } else { w };
+        h = if auto_h { th + pad_h } else { h };
+        let along = if sideways { h - pad_h } else { w - pad_w };
+        if (auto_w && !sideways) || (auto_h && sideways) {
+            out = box_text(at, subdocument(at.doc, s.text_pid), along);
+        }
+        let deep = if sideways { w - pad_w } else { h - pad_h };
+        let free = (deep - out.end_y_wpu).max(0);
+        let dy = match s.content_align >> 2 & 3 {
+            1 => free,
+            2 => free / 2,
+            _ => 0,
+        };
+        shift_lines_y(&mut out.lines, dy);
+        LayoutBoxContent::TextBox { lines: out.lines }
+    } else {
+        match at.doc.graphics_packet(s.image_pid) {
+            Some(g) => {
+                let (nw, nh) = match s.native_size {
+                    (0, _) | (_, 0) => g.decoded().natural_size_wpu(),
+                    (nw, nh) => (i32::from(nw), i32::from(nh)),
+                };
+                let (nw, nh) = (i64::from(nw.max(1)), i64::from(nh.max(1)));
+                let fit = |v: i32, num: i64, den: i64| (i64::from(v.max(1)) * num / den).clamp(1, 60_000) as i32;
+                match (auto_w, auto_h) {
+                    (true, true) => {
+                        w = (nw.min(i64::from(room)) as i32 + pad_w).min(room);
+                        h = fit(w - pad_w, nh, nw) + pad_h;
+                    }
+                    (true, false) => w = fit(h - pad_h, nw, nh) + pad_w,
+                    (false, true) => h = fit(w - pad_w, nh, nw) + pad_h,
+                    _ => {}
+                }
+                if auto_h {
+                    h = h.min(page_h);
+                }
+                let (iw, ih) = ((w - pad_w).max(1), (h - pad_h).max(1));
+                if s.content_align & 0x10 == 0 {
+                    let high = fit(iw, nh, nw);
+                    size = Some(if high <= ih { (iw, high) } else { (fit(ih, nw, nh), ih) });
+                }
+                let shade = state.text_shading_pct;
+                LayoutBoxContent::Graphic(if shade < 100 { g.tinted(shade) } else { g })
+            }
+            None => LayoutBoxContent::TextBox { lines: Vec::new() },
+        }
+    };
+    (w, h) = (w.clamp(1, 60_000), h.clamp(1, 60_000));
+
+    // The caption.
+    let mut caption = Vec::new();
+    let (mut cap_w, mut cap_h) = (0, 0);
+    let side = s.caption_flags & 3;
+    let beside = side < 2;
+    if s.caption_pid != 0 {
+        let share = i64::from(s.caption_width.1);
+        let base = if beside { room } else { w };
+        cap_w = match s.caption_width.0 & 3 {
+            0 => i32::from(s.caption_width.1),
+            _ => (i64::from(base) * share / 0xFFFF) as i32,
+        }
+        .clamp(300, room.max(300));
+        let mut out = box_text(at, subdocument(at.doc, s.caption_pid), cap_w);
+        if beside && s.caption_width.0 & 3 != 0 {
+            cap_w = out.lines.iter().map(line_right).max().unwrap_or(0).clamp(1, cap_w);
+        }
+        cap_h = out.end_y_wpu;
+        caption = std::mem::take(&mut out.lines);
+    }
+    let outer = s.caption_flags >> 2 & 3 == 0 && s.caption_pid != 0;
+    // How far the caption reaches out of the box: left, right, top, bottom.
+    let mut reach = [0; 4];
+    if outer {
+        reach[usize::from(side)] = if beside { cap_w + 100 } else { cap_h };
+    }
+
+    let (total_w, total_h) = (w + reach[0] + reach[1], h + reach[2] + reach[3]);
+    let (dx, dy) = (i32::from(s.h_offset), i32::from(s.v_offset));
+    let x = reach[0]
+        + if inline {
+            outside[0]
+        } else {
+            match (s.h_flags & 3, s.h_flags >> 2 & 3) {
+                (0, 0) => dx,
+                (_, 1) => right - total_w + dx,
+                (_, 2) => left + (room - total_w) / 2 + dx,
+                _ => left + dx,
+            }
+        };
+    let y = reach[2]
+        + match anchor {
+            BoxAnchor::Character => 0,
+            BoxAnchor::Paragraph => at.paragraph_top + dy,
+            BoxAnchor::Page => match (s.v_flags & 3, s.v_flags >> 2 & 3) {
+                (0, 0) => dy,
+                (_, 1) => at.page.1 - total_h + dy,
+                (_, 2) => at.page.0 + (page_h - total_h) / 2 + dy,
+                _ => at.page.0 + dy,
+            },
+        };
+
+    let (x, y) = if edge_applies && total_w <= printable.0 && total_h <= printable.1 {
+        (
+            x.clamp(PAGE_EDGE[0] + reach[0], PAGE_EDGE[0] + printable.0 - total_w + reach[0]),
+            y.clamp(PAGE_EDGE[2] + reach[2], PAGE_EDGE[2] + printable.1 - total_h + reach[2]),
+        )
+    } else {
+        (x, y)
+    };
+
+    let inner = (x + pad[0], y + pad[2], (w - pad_w).max(1), (h - pad_h).max(1));
+    let (cw, ch) = size.unwrap_or((inner.2, inner.3));
+    let gap = |free: i32, align: u8| match align & 3 {
+        0 => 0,
+        1 => free,
+        _ => free / 2,
+    };
+    let cx = inner.0 + gap(inner.2 - cw, s.content_align);
+    let cy = inner.1 + gap(inner.3 - ch, s.content_align >> 2);
+    if let LayoutBoxContent::TextBox { lines } = &mut content {
+        for (k, l) in lines.iter_mut().enumerate() {
+            shift_line_xy(l, cx, cy, k);
+        }
+    }
+
+    // Beside the box the caption is aligned vertically, else horizontally.
+    let align = s.caption_flags >> 4 & 3;
+    let align = if s.caption_flags & 0x40 != 0 { 0 } else { align };
+    let caption_used = caption.iter().map(line_right).max().unwrap_or(0).min(cap_w);
+    let off = i32::from(s.caption_offset);
+    let position = s.caption_flags >> 2 & 3;
+    let (cap_x, cap_y) = if beside {
+        let y = y + gap(h - cap_h, align) + off;
+        let x = match (side, position) {
+            (0, 0) => x - cap_w - 100,
+            (0, 1) => x + pad[0],
+            (0, _) => x - cap_w / 2,
+            (_, 0) => x + w + 100,
+            (_, 1) => x + w - pad[1] - cap_w,
+            _ => x + w - cap_w / 2,
+        };
+        (x, y)
+    } else {
+        let y = match (side, position) {
+            (2, 0) => y - cap_h - CAPTION_GAP_WPU,
+            (2, 1) => y + pad[2],
+            (2, _) => y - cap_h / 2,
+            (_, 0) => y + h + CAPTION_GAP_WPU,
+            (_, 1) => y + h - pad[3] - cap_h,
+            _ => y + h - cap_h / 2,
+        };
+        (x + gap(w - caption_used, align) + off, y)
+    };
+    for (k, l) in caption.iter_mut().enumerate() {
+        shift_line_xy(l, cap_x, cap_y, k);
+    }
+
+    let mut rules = Vec::new();
+    if border.shadow.0 == 3 {
+        let (d, rgb) = (i32::from(border.shadow.1).clamp(1, 1200), border.shadow.2);
+        let rule = |x0, y0, x1, y1| LayoutRule { x0_wpu: x0, y0_wpu: y0, x1_wpu: x1, y1_wpu: y1, thickness_wpu: d, rgb };
+        rules.push(rule(x + d, y + h, x + w, y + h));
+        rules.push(rule(x + w, y + d, x + w, y + h));
+    }
+    let [el, er, et, eb] = &border.edges;
+    let mut edge = |e: &Option<LineStyle>, vertical: bool, far: bool| {
+        let Some(style) = e else { return };
+        let mut style = style.clone();
+        let at = if far {
+            style.lines.reverse();
+            let gaps: Vec<u16> = style.lines.iter().map(|l| l.gap).skip(1).chain([0]).collect();
+            style.lines.iter_mut().zip(gaps).for_each(|(l, g)| l.gap = g);
+            (if vertical { w } else { h }) - style.thickness()
+        } else {
+            0
+        };
+        let (ex, ey, len) = if vertical { (x + at, y, h) } else { (x, y + at, w) };
+        style_rules(&mut rules, &style, vertical, ex, ey, len);
+    };
+    edge(et, false, false);
+    edge(eb, false, true);
+    edge(el, true, false);
+    edge(er, true, true);
+
+    let wrap = s.wrap_type();
+    let through = matches!(wrap, BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront);
+    let mut inline_size = None;
+    let mut origin = (0, 0);
+    if inline {
+        let font = default_metrics_for(state, at.metrics);
+        let up = match (ascent, s.v_flags >> 2 & 3) {
+            (Some(a), 3) => a,
+            (None, 3) => h,
+            (_, 0) => font.ascender_wpu,
+            (_, 1) => h - font.descender_wpu,
+            _ => (h + font.ascender_wpu) / 2,
+        } + reach[2] + outside[2]
+            - dy;
+        let down = total_h + outside[2] + outside[3] - up;
+        origin = (0, up - outside[2]);
+        let mut lm = font;
+        if s.v_flags & 0x20 == 0 {
+            lm.ascender_wpu = up.max(0);
+            lm.descender_wpu = down.max(0);
+            lm.line_height_wpu = (up.max(0) + down.max(0)).max(120);
+        }
+        inline_size = Some((lm, (total_w + outside[0] + outside[1]).max(60)));
+    }
+    Placed {
+        exclusion: (!inline && !through).then_some(BoxExclusion {
+            x0_wpu: x - reach[0] - outside[0],
+            y0_wpu: y - reach[2] - if anchor == BoxAnchor::Page { outside[2] } else { 0 },
+            x1_wpu: x + w + reach[1] + outside[1],
+            y1_wpu: y + h + reach[3] + outside[3],
+            wrap,
+        }),
+        layout: LayoutGraphicsBox {
+            token_index: at.token,
+            kind: s.kind(),
+            wrap,
+            anchor,
+            x_wpu: x,
+            y_wpu: y,
+            width_wpu: w,
+            height_wpu: h,
+            content_x_wpu: cx,
+            content_y_wpu: cy,
+            content_w_wpu: cw.max(1),
+            content_h_wpu: ch.max(1),
+            fill_rect: s.fill.map(|rgb| LayoutRect { x_wpu: x, y_wpu: y, width_wpu: w, height_wpu: h, rgb }),
+            border_rules: rules,
+            caption_lines: caption,
+            content,
+            text_turns: turns,
+            inline_origin: origin,
+        },
+        inline: inline_size,
+    }
+}
+
+/// Source text of an equation box.
+fn equation_source(doc: &Document, s: &BoxSpec) -> String {
+    if s.text_pid == 0 {
+        let bytes = doc.wpd_prefix().and_then(|p| p.graphics_data_bytes(s.equation_pid));
+        return bytes.map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+    }
+    subdocument(doc, s.text_pid)
+        .iter()
+        .filter_map(|t| if t.is_line_break() { Some('\n') } else { t.to_plain_text() })
+        .collect()
+}

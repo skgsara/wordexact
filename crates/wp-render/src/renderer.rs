@@ -1953,6 +1953,49 @@ impl PageRenderer {
                     }
                 }
             }
+            (LayoutBoxContent::TextBox { lines }, None) if gbox.text_turns & 3 != 0 => {
+                // Draw the text upright and copy it turned.
+                let sideways = gbox.text_turns & 1 == 1;
+                let (tw, th) = if sideways { (ch, cw) } else { (cw, ch) };
+                let size = |v: i32| u32::try_from(v).unwrap_or(0).min(16_384);
+                if u64::from(size(tw)) * u64::from(size(th)) > 1 << 25 {
+                    return;
+                }
+                let Some(mut upright) = PixelBuffer::try_new(size(tw), size(th)) else {
+                    return;
+                };
+                let bg = gbox.fill_rect.map_or(paper, |f| [f.rgb[0], f.rgb[1], f.rgb[2], 255]);
+                upright.clear(bg);
+                self.draw_layout_lines(
+                    &mut upright,
+                    lines,
+                    None,
+                    -scale.scale_i32(Wpu(gbox.content_x_wpu).to_pixels(dpi)),
+                    0,
+                    gbox.content_y_wpu,
+                    scale,
+                    dpi,
+                    render_dpi,
+                    raster_mode,
+                    [0, 0, tw, th],
+                    ink,
+                    paper,
+                    redline_ink,
+                );
+                for (v, row) in (0..th).zip(upright.as_bytes().chunks_exact(size(tw).max(1) as usize * 4)) {
+                    for (u, px) in (0..tw).zip(row.as_chunks::<4>().0) {
+                        if *px == bg {
+                            continue;
+                        }
+                        let (x, y) = match gbox.text_turns & 3 {
+                            1 => (cx + v, cy + ch - 1 - u),
+                            2 => (cx + cw - 1 - u, cy + ch - 1 - v),
+                            _ => (cx + cw - 1 - v, cy + u),
+                        };
+                        buf.fill_rect_clipped(x, y, 1, 1, *px, content_clip);
+                    }
+                }
+            }
             (LayoutBoxContent::TextBox { lines }, None) => {
                 self.draw_layout_lines(
                     buf,

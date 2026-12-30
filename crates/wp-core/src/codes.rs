@@ -817,8 +817,12 @@ impl RawVariableFunction {
         if self.is_table_off() {
             return Some("Tbl Off".to_string());
         }
-        if let Some(bx) = self.graphics_box_def() {
-            return Some(format!("Box:{}", bx.kind.reveal_name()));
+        // WP 8.1 names the kind of box only while the cursor is at the code.
+        if self.group == 0xDF && self.subgroup <= 3 {
+            return Some(if self.subgroup == 3 { "Graph Line" } else { "Box" }.to_string());
+        }
+        if self.graphics_box_def().is_some() {
+            return Some("Box".to_string());
         }
         if let Some(tp) = self.table_pro_meta() {
             return Some(format!("Tbl Pro:{}", tp.name));

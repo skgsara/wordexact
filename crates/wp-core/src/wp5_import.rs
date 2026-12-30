@@ -5,6 +5,8 @@
 //! decoder as a native one. The code table and its evidence are in
 //! `docs/re/22-real-file-comparison.md`.
 
+mod graphics;
+
 use std::collections::BTreeMap;
 
 use crate::codes::{
@@ -142,6 +144,7 @@ struct Source<'a> {
     fonts: Vec<FontEntry>,
     /// Font names of a WP 5.0 file, in order.
     names: Vec<String>,
+    pictures: Vec<&'a [u8]>,
 }
 
 impl<'a> Source<'a> {
@@ -151,6 +154,7 @@ impl<'a> Source<'a> {
         let mut fonts = Vec::new();
         let mut pool: &[u8] = &[];
         let mut lists: &[u8] = &[];
+        let mut pictures = Vec::new();
         let dword =
             |at: usize| Some(u32::from(word(file, at)?) | u32::from(word(file, at + 2)?) << 16);
         let mut pos = 16usize;
@@ -174,6 +178,7 @@ impl<'a> Source<'a> {
                     match kind {
                         0x07 => pool = d,
                         0x0F => lists = d,
+                        0x08 => pictures = graphics::pictures(file, usize::try_from(ptr).unwrap_or(usize::MAX)),
                         _ => {}
                     }
                     packets.entry(kind).or_insert(d);
@@ -200,6 +205,7 @@ impl<'a> Source<'a> {
             packets,
             fonts,
             names,
+            pictures,
         }
     }
 
@@ -297,6 +303,7 @@ struct Translator<'a> {
     initial: Format,
     /// The formatting where the last Footnote/Endnote Options code stands, if there is one.
     note_format: Option<Format>,
+    box_options: [graphics::BoxOptions; 5],
 }
 
 /// The formatting a WP 5.x subdocument inherits from the place it is attached to.
@@ -370,6 +377,7 @@ pub(crate) fn translate(file: &[u8], doc_start: usize) -> (WpdPrefix, Vec<u8>) {
             attrs: [0; 16],
         },
         note_format: None,
+        box_options: graphics::default_options(),
     };
     let mut out = encode_document_area(&open_style);
     t.initial_codes(&mut out);
@@ -907,6 +915,9 @@ impl Translator<'_> {
                     );
                 }
             }
+            // ---- Graphics ----
+            (0xD2, 0x05..=0x09) => self.box_options(sub, body),
+            (0xDA, _) => self.graphics(sub, body, st, out),
             // ---- Styles ----
             (0xDB, 0x00..=0x02) => {
                 st.style_half = sub;

@@ -1,0 +1,413 @@
+//! WP 8.1's own graphics boxes and lines (`0xDF`). The byte strings follow codes that WP 8.1
+//! wrote; see `docs/re/23-native-graphics.md`.
+
+use wp_core::native_graphics::{is_graphics_code, BoxSpec, LineSpec, STYLE_FIGURE, STYLE_TEXT};
+use wp_core::{
+    decode_wpg2, layout_document_pages, Document, DocumentLayout, FallbackMetrics, GraphicsBoxDef,
+    GraphicsBoxKind, LayoutBoxContent, LayoutOptions, RawVariableFunction, Token, VectorPrimitive,
+};
+
+fn layout(doc: &Document) -> DocumentLayout {
+    layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default())
+}
+
+fn reload(doc: &Document) -> Document {
+    Document::from_wpd_bytes(&doc.to_wpd_bytes()).expect("reload")
+}
+
+fn codes(doc: &Document) -> Vec<RawVariableFunction> {
+    let all = doc.tokens().iter().filter_map(|t| match t {
+        Token::RawVariable(r) if is_graphics_code(r) => Some(r.clone()),
+        _ => None,
+    });
+    all.collect()
+}
+
+fn code(sub: u8, pids: &[u16], nd: &[u8]) -> Token {
+    let mut body = vec![0x80, pids.len() as u8];
+    pids.iter().for_each(|p| body.extend(p.to_le_bytes()));
+    body.extend((nd.len() as u16).to_le_bytes());
+    body.extend(nd);
+    Token::RawVariable(RawVariableFunction { group: 0xDF, subgroup: sub, body })
+}
+
+fn png() -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, 40, 20);
+    enc.set_color(png::ColorType::Rgb);
+    let mut w = enc.write_header().unwrap();
+    let px: Vec<u8> = (0..800).flat_map(|i| if i < 400 { [200, 30, 30] } else { [20, 60, 200] }).collect();
+    w.write_image_data(&px).unwrap();
+    drop(w);
+    out
+}
+
+fn def(kind: GraphicsBoxKind, width: i32, height: i32) -> GraphicsBoxDef {
+    GraphicsBoxDef { kind, width_wpu: width, height_wpu: height, ..GraphicsBoxDef::default() }
+}
+
+fn chars(s: &str) -> Vec<Token> {
+    s.chars().map(Token::Char).collect()
+}
+
+/// A line as the macro command `GraphicsLineCreate` stores it, with position, length and color.
+#[test]
+fn line_fields_are_read() {
+    let mut doc = Document::new();
+    doc.ensure_wpd_prefix_mut();
+    let mut nd = vec![0; 14];
+    nd.extend([0x10, 0, 2, 0, 0x60, 9, 1, 0, 0x10, 0x0E, 60, 0, 0xB0, 4, 0, 0, 0, 0, 5, 0, 1, 255, 0, 0, 100, 0, 0]);
+    let Token::RawVariable(rv) = code(3, &[], &nd) else { unreachable!() };
+    let l = LineSpec::read(&rv, doc.wpd_prefix().unwrap()).unwrap();
+    assert_eq!((l.vertical, l.h_offset, l.v_offset), (false, 2400, 3600));
+    assert_eq!((l.thickness, l.length, l.rgb), (60, 1200, [255, 0, 0]));
+
+    // Without its flag, a thickness or color is that of the line style.
+    (nd[16], nd[34]) = (0, 0);
+    let Token::RawVariable(rv) = code(3, &[], &nd) else { unreachable!() };
+    let l = LineSpec::read(&rv, doc.wpd_prefix().unwrap()).unwrap();
+    assert_eq!((l.thickness, l.rgb), (16, [0; 3]));
+}
+
+#[test]
+fn lines_survive_saving_and_are_drawn() {
+    let mut doc = Document::new();
+    doc.insert_str("Above");
+    doc.insert_token(Token::HardReturn);
+    let at = |x, y| (Some(x), Some(y));
+    let set = LineSpec::new(false, at(2400, 3600), Some(1200), Some(60), [255, 0, 0]);
+    doc.insert_graphics_line(&set);
+    doc.insert_graphics_line(&LineSpec::new(true, at(3000, 4000), Some(2000), None, [0; 3]));
+    let doc = reload(&doc);
+    assert_eq!(LineSpec::read(&codes(&doc)[0], doc.wpd_prefix().unwrap()).unwrap(), set);
+    let out = layout(&doc);
+    let boxes = &out.pages[0].graphics_boxes;
+    let rules: Vec<_> = boxes.iter().flat_map(|b| &b.border_rules).collect();
+    assert_eq!(rules.len(), 2);
+    // The ends of a rule reach half its thickness further.
+    let size = |a: i32, b: i32, t: i32| if a == b { 0 } else { (a - b).abs() + t };
+    let sizes: Vec<_> = rules
+        .iter()
+        .map(|r| (size(r.x0_wpu, r.x1_wpu, r.thickness_wpu), size(r.y0_wpu, r.y1_wpu, r.thickness_wpu)))
+        .collect();
+    assert_eq!(sizes, [(1200, 0), (0, 2000)]);
+    assert_eq!((rules[0].thickness_wpu, rules[0].rgb), (60, [255, 0, 0]));
+}
+
+/// Text runs through lines at a set position, also those as high as the page that a header has
+/// for the rulings of legal paper. They pushed all text off the page.
+#[test]
+fn lines_at_a_set_position_do_not_move_text() {
+    let text = "words and more words ".repeat(400);
+    let mut plain = Document::new();
+    plain.insert_str(&text);
+    let mut ruled = plain.clone();
+    let prefix = ruled.ensure_wpd_prefix_mut();
+    let line = |x| LineSpec::new(false, (Some(x), Some(0)), Some(12), Some(13_200), [0; 3]);
+    let header = [1080, 1140, 5000].map(|x| Token::RawVariable(line(x).write(prefix)));
+    ruled.set_cursor(0);
+    ruled.insert_header_footer(wp_core::HeaderFooterKind::HeaderA, wp_core::HeaderFooterOccurrence::Every, &header);
+    let place = |d: &Document| layout(d).pages.iter().map(|p| p.lines.len()).collect::<Vec<_>>();
+    let (plain, ruled) = (place(&plain), layout(&ruled));
+    assert_eq!(ruled.pages.len(), plain.len());
+    assert!(ruled.pages.iter().all(|p| p.graphics_boxes.len() == 3 && p.graphics_boxes.iter().all(|b| b.y_wpu == 0)));
+}
+
+/// A text line that holds nothing but a graphics line is as high as that line.
+#[test]
+fn line_on_the_baseline_takes_only_its_own_height() {
+    let mut doc = Document::new();
+    doc.insert_str("Above");
+    doc.insert_token(Token::HardReturn);
+    doc.insert_graphics_line(&LineSpec::horizontal());
+    doc.insert_token(Token::HardReturn);
+    doc.insert_str("Below");
+    let out = layout(&doc);
+    let lines = &out.pages[0].lines;
+    assert_eq!(lines[1].line_height_wpu, 16);
+    assert_eq!(lines[2].y_top_wpu, lines[1].y_top_wpu + 16);
+}
+
+/// WP writes only what differs from the box style, in the order of the flag bits.
+#[test]
+fn box_overrides_are_read_in_flag_order() {
+    let mut doc = Document::new();
+    doc.ensure_wpd_prefix_mut();
+    // Position: centered, 600 below, 2400 wide, 1200 high; text goes through.
+    let position = [0x00, 0x3C, 9, 0, 0, 1, 1, 1, 0x58, 2, 0, 0x60, 9, 0, 0xB0, 4];
+    let wrap = [0x00, 0x40, 0xFF, 6];
+    let mut nd = vec![0; 14];
+    let len = 2 + 2 + position.len() + 2 + wrap.len();
+    nd.extend(((len + 2) as u16).to_le_bytes());
+    nd.extend((len as u16).to_le_bytes());
+    nd.extend([0x00, 0x42]);
+    nd.extend((position.len() as u16).to_le_bytes());
+    nd.extend(position);
+    nd.extend((wrap.len() as u16).to_le_bytes());
+    nd.extend(wrap);
+    let Token::RawVariable(rv) = code(1, &[], &nd) else { unreachable!() };
+    let b = BoxSpec::read(&rv, doc.wpd_prefix().unwrap()).unwrap();
+    assert_eq!((b.h_flags, b.v_flags, b.v_offset), (9, 1, 600));
+    assert_eq!((b.width, b.height, b.wrap), ((0, 2400), (0, 1200), 6));
+}
+
+#[test]
+fn boxes_survive_saving() {
+    let mut doc = Document::new();
+    doc.insert_str("Text beside");
+    let mut text = def(GraphicsBoxKind::TextBox, 1800, 700);
+    text.fill_rgb = Some([220, 230, 250]);
+    doc.insert_text_box(&chars("Inside"), text, None);
+    doc.insert_image_box(&png(), def(GraphicsBoxKind::Image, 1500, 1000), None).unwrap();
+    let before = codes(&doc);
+    let doc = reload(&doc);
+    assert_eq!(codes(&doc), before);
+    let prefix = doc.wpd_prefix().unwrap();
+    let read = |i: usize| BoxSpec::read(&before[i], prefix).unwrap();
+    let (text, image) = (read(0), read(1));
+    assert_eq!((text.style, text.fill), (STYLE_TEXT, Some([220, 230, 250])));
+    assert_eq!((text.width, text.height), ((0, 1800), (0, 700)));
+    assert_eq!((image.style, image.width), (STYLE_FIGURE, (0, 1500)));
+    assert_eq!(doc.reveal_codes_string().matches("[Box]").count(), 2);
+}
+
+/// WP looks styles up by the name field. With the length missing it read all of them as one, and
+/// every box got the fill of the last.
+#[test]
+fn custom_fills_have_different_names_with_their_length() {
+    let mut doc = Document::new();
+    for rgb in [[0, 0, 255], [255, 0, 0]] {
+        let mut d = def(GraphicsBoxKind::TextBox, 1000, 500);
+        d.fill_rgb = Some(rgb);
+        doc.insert_text_box(&chars("x"), d, None);
+    }
+    let prefix = doc.wpd_prefix().unwrap();
+    let fills: Vec<_> = prefix.packets.iter().filter(|p| p.packet_type == 0x43).collect();
+    assert_eq!(fills.len(), 2);
+    let name = |d: &[u8]| {
+        let field = &d[6..6 + usize::from(d[4])];
+        assert_eq!(usize::from(field[2]), field.len() - 4);
+        field[4..].to_vec()
+    };
+    assert_ne!(name(&fills[0].data), name(&fills[1].data));
+}
+
+/// WP keeps the layout of an equation in a packet of its own. Equations without one all showed
+/// the last formula.
+#[test]
+fn each_equation_has_its_own_layout_packet() {
+    let mut doc = Document::new();
+    for source in ["a+b", "x OVER y"] {
+        doc.insert_equation_box(source, GraphicsBoxDef::default(), false, None);
+    }
+    let pids: Vec<u16> = codes(&doc)
+        .iter()
+        .map(|c| BoxSpec::read(c, doc.wpd_prefix().unwrap()).unwrap().equation_pid)
+        .collect();
+    assert!(pids[0] != 0 && pids[1] != 0 && pids[0] != pids[1]);
+}
+
+/// WP 8.1 drew no bitmap, and filled shapes in black, without the class 3 record `0x39`.
+#[test]
+fn pictures_are_stored_the_way_wp_can_draw_them() {
+    let mut doc = Document::new();
+    doc.insert_image_box(&png(), GraphicsBoxDef::default(), None).unwrap();
+    let prefix = doc.wpd_prefix().unwrap();
+    let wpg = &prefix.packets.iter().find(|p| p.packet_type == 0x6F).unwrap().data;
+    assert_eq!(wpg[9..11], [0x16, 2]);
+    assert!(wpg.windows(9).any(|w| w == [3, 0x39, 0, 5, 6, 3, 0, 0, 1]));
+    let picture = decode_wpg2(wpg).unwrap();
+    let raster = picture.primitives.iter().find_map(|p| match p {
+        VectorPrimitive::Raster { raster, .. } => Some(raster),
+        _ => None,
+    });
+    let raster = raster.expect("bitmap");
+    let rgb = raster.composite_over_white_rgb888();
+    assert_eq!((raster.width, raster.height), (40, 20));
+    assert_eq!((&rgb[..3], &rgb[rgb.len() - 3..]), (&[200, 30, 30][..], &[20, 60, 200][..]));
+}
+
+#[test]
+fn captions_are_numbered_in_text_order() {
+    let mut doc = Document::new();
+    let figure = |doc: &mut Document, text: &str| {
+        doc.insert_image_box(&png(), def(GraphicsBoxKind::Image, 1000, 500), Some(&chars(text))).unwrap();
+    };
+    figure(&mut doc, "Second");
+    doc.set_cursor(0);
+    figure(&mut doc, "First");
+    let captions: Vec<String> = codes(&doc)
+        .iter()
+        .map(|c| {
+            let pid = BoxSpec::read(c, doc.wpd_prefix().unwrap()).unwrap().caption_pid;
+            doc.subdocument_tokens(pid).unwrap().iter().filter_map(Token::to_plain_text).collect()
+        })
+        .collect();
+    assert_eq!(captions, ["Figure 1 First", "Figure 2 Second"]);
+}
+
+/// Files of older versions hold `0xDB 0x80`, which WP shows as unknown.
+#[test]
+fn old_private_boxes_become_native_ones() {
+    let mut doc = Document::new();
+    doc.insert_str("Before");
+    let prefix = doc.ensure_wpd_prefix_mut();
+    let picture = prefix.append_packet(0, 0x6F, 1, png());
+    let text = prefix.add_subdocument_packet(&chars("Inside"));
+    for (kind, pid) in [(GraphicsBoxKind::Image, picture), (GraphicsBoxKind::TextBox, text)] {
+        let old = RawVariableFunction::graphics_box_code(&def(kind, 1500, 800), pid, 0);
+        doc.insert_token(Token::RawVariable(old));
+    }
+    doc.insert_str("After");
+    assert!(codes(&doc).is_empty());
+    let new = reload(&doc);
+    assert_eq!(new.plain_text(), doc.plain_text());
+    assert_eq!(codes(&new).len(), 2);
+    assert!(!new.tokens().iter().any(|t| matches!(t, Token::RawVariable(r) if r.group == 0xDB && r.subgroup == 0x80)));
+    let out = layout(&new);
+    let text = out.pages[0].graphics_boxes.iter().find_map(|b| match &b.content {
+        LayoutBoxContent::TextBox { lines } => Some(lines),
+        _ => None,
+    });
+    assert_eq!(text.unwrap()[0].glyphs.iter().map(|g| g.ch).collect::<String>(), "Inside");
+}
+
+/// The same with a whole file that an older version wrote: pictures, text, formulas, captions.
+#[test]
+fn file_of_an_older_version_is_converted_once() {
+    let old = include_bytes!("../../../tests/fixtures/phase9_m3_old_boxes.wpd");
+    let doc = Document::from_wpd_bytes(old).unwrap();
+    let kinds: Vec<_> =
+        codes(&doc).iter().map(|c| BoxSpec::read(c, doc.wpd_prefix().unwrap()).unwrap().kind()).collect();
+    use GraphicsBoxKind::{Equation, Image, InlineEquation, TextBox};
+    assert_eq!(kinds[..6], [Image, Image, TextBox, InlineEquation, Equation, Equation]);
+    assert!(!doc.tokens().iter().any(|t| matches!(t, Token::RawVariable(r) if r.group == 0xDB && r.subgroup == 0x80)));
+    let once = doc.to_wpd_bytes();
+    assert_eq!(Document::from_wpd_bytes(&once).unwrap().to_wpd_bytes(), once);
+}
+
+/// The code of a box may come after the text that it stands beside.
+#[test]
+fn text_before_a_box_in_its_paragraph_wraps_too() {
+    let mut doc = Document::new();
+    let words = "words and more words ".repeat(20);
+    doc.insert_str(&words);
+    let mut d = def(GraphicsBoxKind::TextBox, 3000, 600);
+    d.horiz_align = wp_core::BoxHorizAlign::Right;
+    d.wrap = wp_core::BoxWrapType::SquareLeft;
+    doc.insert_text_box(&chars("Box"), d, None);
+    let out = layout(&doc);
+    let b = &out.pages[0].graphics_boxes[0];
+    let first = &out.pages[0].lines[0];
+    assert_eq!(b.y_wpu, first.y_top_wpu);
+    assert!(first.x_start_wpu + first.width_wpu <= b.x_wpu);
+}
+
+/// A box in a header stands on every page.
+#[test]
+fn boxes_in_headers_are_laid_out() {
+    let mut doc = Document::new();
+    let mut other = Document::new();
+    other.insert_image_box(&png(), def(GraphicsBoxKind::Image, 1000, 500), None).unwrap();
+    let toks: Vec<Token> = codes(&other).into_iter().map(Token::RawVariable).collect();
+    let doc_prefix = doc.ensure_wpd_prefix_mut();
+    *doc_prefix = other.wpd_prefix().unwrap().clone();
+    let header = wp_core::HeaderFooterKind::HeaderA;
+    doc.insert_header_footer(header, wp_core::HeaderFooterOccurrence::Every, &toks);
+    doc.insert_str("One");
+    doc.insert_token(Token::HardPage);
+    doc.insert_str("Two");
+    let out = layout(&doc);
+    assert_eq!(out.pages.iter().map(|p| p.graphics_boxes.len()).collect::<Vec<_>>(), [1, 1]);
+}
+
+/// A text box whose text holds the same box again must not be laid out for ever.
+#[test]
+fn a_box_inside_itself_is_bounded() {
+    let mut doc = Document::new();
+    let pid = doc.ensure_wpd_prefix_mut().add_subdocument_packet(&chars("x"));
+    let mut spec = BoxSpec::system(STYLE_TEXT);
+    spec.text_pid = pid;
+    let again = Token::RawVariable(spec.write(doc.ensure_wpd_prefix_mut()));
+    let copies = [vec![again.clone(); 20], chars("x")].concat();
+    doc.ensure_wpd_prefix_mut().update_subdocument_packet(pid, &copies);
+    for _ in 0..20 {
+        doc.insert_token(again.clone());
+    }
+    let started = std::time::Instant::now();
+    assert!(layout(&doc).pages.len() < 200);
+    assert!(started.elapsed().as_secs() < 20);
+}
+
+/// Damaged codes are read as far as they go, and never panic.
+#[test]
+fn cut_and_damaged_codes_do_not_panic() {
+    let mut doc = Document::new();
+    doc.insert_text_box(&chars("Inside"), def(GraphicsBoxKind::TextBox, 1800, 700), Some(&chars("Caption")));
+    doc.insert_image_box(&png(), def(GraphicsBoxKind::Image, 900, 700), None).unwrap();
+    doc.insert_graphics_line(&LineSpec::horizontal());
+    for rv in codes(&doc) {
+        for at in 0..rv.body.len() {
+            for change in [None, Some(0x7F), Some(0xFF)] {
+                let mut rv = rv.clone();
+                match change {
+                    None => rv.body.truncate(at),
+                    Some(v) => rv.body[at] = v,
+                }
+                let mut d = doc.clone();
+                d.insert_token(Token::RawVariable(rv));
+                layout(&d);
+            }
+        }
+    }
+}
+
+/// WP's macro commands make the same codes as its dialogs.
+#[test]
+fn macro_commands_make_boxes_and_lines() {
+    let mut doc = Document::new();
+    let source = "\
+BoxCreate (TextBox!)
+BoxContentType (Text!)
+BoxTextEdit ()
+Type (\"Inside\")
+BoxTextEditEnd ()
+BoxEnd (Save!)
+BoxCreate (EquationBox!)
+BoxContentEdit ()
+Type (\"x OVER y\")
+SubstructureExit ()
+BoxEnd (Save!)
+HLineCreate ()
+VLineCreate ()
+Type (\"Last\")
+";
+    let mut host = wp_core::HeadlessMacroHost::new(&mut doc);
+    wp_core::execute_macro(source, &mut host, 1000).unwrap();
+    // The text of the boxes is not part of the document text.
+    assert_eq!(doc.plain_text(), "Last");
+    let made = codes(&doc);
+    assert_eq!(made.iter().map(|c| c.subgroup).collect::<Vec<_>>(), [1, 1, 3, 3]);
+    let prefix = doc.wpd_prefix().unwrap();
+    let kinds: Vec<_> = made[..2].iter().map(|c| BoxSpec::read(c, prefix).unwrap().kind()).collect();
+    assert_eq!(kinds, [GraphicsBoxKind::TextBox, GraphicsBoxKind::Equation]);
+    assert!(LineSpec::read(&made[3], prefix).unwrap().vertical);
+}
+
+/// Text turned by a quarter reads upwards; its lines are as long as the box is high.
+#[test]
+fn turned_text_is_exported_turned() {
+    let mut doc = Document::new();
+    let mut spec = BoxSpec::system(STYLE_TEXT);
+    spec.text_pid = doc.ensure_wpd_prefix_mut().add_subdocument_packet(&chars("Upwards"));
+    (spec.width, spec.height, spec.text_turns) = ((0, 700), (0, 2400), 1);
+    let code = spec.write(doc.ensure_wpd_prefix_mut());
+    doc.insert_token(Token::RawVariable(code));
+    let out = layout(&reload(&doc));
+    let b = &out.pages[0].graphics_boxes[0];
+    assert_eq!((b.width_wpu, b.height_wpu, b.text_turns), (700, 2400, 1));
+    let LayoutBoxContent::TextBox { lines } = &b.content else { panic!("no text") };
+    assert_eq!(lines[0].glyphs.len(), 7);
+    let ps = wp_core::export_postscript_document(&out);
+    assert!(String::from_utf8_lossy(ps.as_ref()).contains("gsave [0 1 -1 0 "));
+}

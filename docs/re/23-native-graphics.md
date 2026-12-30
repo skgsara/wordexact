@@ -1,0 +1,138 @@
+# 23. Native graphics boxes and lines (`0xDF`)
+
+WP 6-8 stores graphics boxes and lines in function `DF`. Earlier versions of wordexact used an
+invented code (`DB 80`), which WP 8.1 shows as unknown. This page describes WP's form. It was
+established from files made by live WP 8.1 (dialogs and macros), from single-byte changes to them,
+from WP's converter `cvt`, and from corpus and shipped files. Statements that were not proved are
+marked.
+
+Code: `native_graphics.rs` (codes and packets), `layout/boxes.rs` (placing), `wpg2.rs` (pictures),
+`wp5_import/graphics.rs` (WP 5.x), `macro_graphics.rs` (macros).
+
+## Result
+
+| Check | Before | After |
+| --- | --- | --- |
+| Native files (49): box and line codes laid out | 0 | 242 of 242 |
+| Shipped files (99): the same | 0 | 79 of 79 |
+| WP 5.x files: graphics codes that `cvt` writes and we do not | 366 | 0 |
+| WP 5.x boxes with all fields as in the output of `cvt` | 0 of 339 | 327 of 339 |
+| Files with WP's page count: native / shipped / legacy | 26 / 86 / 160 | 32 / 85 / 157 |
+| Text equal: native / shipped / legacy | 49 / 99 / 281 | 49 / 99 / 281 |
+
+Counts are for the main text, without the codes that WP keeps only for Undo (`F1 00`..`F1 01`; 4 in
+native and 23 in shipped files). Laid out does not mean at the same place: of 346 boxes and lines
+whose place WP stores in the file, 175 are within 40-60 WPU of it and 44 more have only the right
+size. Most of the others stand in text that breaks differently.
+
+In live WP 8.1, eight files written by wordexact (all box kinds, five picture formats, converted old
+files, macro output, three imported WP 5.x files) opened, took typing in four places and were saved,
+without an unknown code, a hang or lost text.
+
+## The code
+
+    DF sub size(2) 80 nPID pid(2).. ndSize(2) nd.. [deletable data] size(2) sub DF
+
+`sub` is 0 for a character box, 1 paragraph, 2 page, 3 graphics line. Unknown data stays in place.
+
+### Boxes
+
+The first PID is the box style (packet `41`). The rest follow in the order of the flag bits.
+
+| nd | Meaning |
+| --- | --- |
+| 0 | sequence number (u16), then 12 zero bytes |
+| 14 | size of what follows (u16), then the same less 4 (u16) |
+| 18 | override flags (u16), then one section (u16 size, data) for each set bit, high to low |
+
+Each section starts with its own flag word, again with fields from the high bit down.
+
+| Bit | Section | Fields |
+| --- | --- | --- |
+| 8000 | counter | PID, packet `11` |
+| 4000 | position | `4000` general (mask, data): bits 0-2 anchor, 08 page offset, 10 overlap; `2000` horizontal: flags, i16 offset, first and last column; `1000` vertical: flags, i16 offset; `0800` width and `0400` height: 0 fixed or 1 automatic, u16 |
+| 2000 | content | `4000` type: 0 empty, 1 text, 2 linked, 3 picture, 4 equation; `2000` rendering, see below; `1000` alignment (mask, data) |
+| 1000 | caption | `8000` PID, packet `08`; `4000` side and offset; `2000` width |
+| 0800 | border | `8000` PID, packet `44`; `4000` edges, see below; `1000` inside and `0800` outside space, 4 x u16 |
+| 0400 | fill | `8000` PID, packet `43`; `4000` colors: `0A 00 00 80`, then R G B shade twice |
+| 0200 | wrap | `4000` (mask, data) |
+| 0100 | hypertext | kept, not used |
+
+Horizontal flags: bits 0-1 from the page edge, margins or columns; bits 2-3 left, right, center,
+full. Vertical flags are alike; for a character box, bits 2-3 select top, bottom, center or
+baseline.
+
+Rendering begins with `8000` (mask, data), which tells what PIDs there are. Pictures: packet `40`,
+which refers to the data packet `6F`; `4000` native size, `2000` flags, `1000` scale (16.16),
+`0800` shift. Text: packet `08`; `4000` quarter turns in bits 2-3. Equations: `03 03`, packet `08`
+with the source and packet `64`.
+
+**Border edges.** Section `4000` of a border is a block with its own flags. In it `8000` (mask, data)
+has bits for left, right, top and bottom. Set in both: the edge takes the next PID of the code, a
+line style (`42`). Set only in the mask: no line at this edge.
+
+**Equation packet `64`.** WP keeps the laid out formula here. If boxes have none, WP shows the last
+formula of the document in all of them. `cvt` writes one packet for each equation with only
+`01 00 0A 00 00 00 00 00 00 00`, and WP fills it; wordexact does the same. The content of a filled
+packet is only partly understood and is not used.
+
+### Style packets
+
+Packets `42`, `43` and `44` have a name field: a flag word, then an i16 which is zero or negative
+for one of WP's own styles, or else the length in bytes of the UTF-16 name that follows. WP finds
+styles by name: when the length was missing, every box took the fill of the last one.
+
+### Graphics lines
+
+PIDs: line style, and its companion packet. nd is 14 zero bytes, `10 00`, and
+
+| At | Meaning |
+| --- | --- |
+| 16 | bit 0 vertical, bit 1 the stored thickness is used |
+| 17 | horizontal flags, i16 position, column |
+| 21 | vertical flags (low bits 2: on the baseline of the text line), i16 position |
+| 24 | thickness, length, space before, space after (u16 each) |
+| 32 | `05 00`, then 1 if the stored color is used, 0 for that of the style; R G B shade; 2 bytes |
+
+A text line that holds only a line on its baseline is as high as that line and its spacing. Text
+runs through a line at a set position: tested with six lines of different size and place.
+
+### WPG 2 pictures
+
+WP 8.1 draws no bitmap, and fills shapes in black, unless the start record is followed by the class
+3 record `39` with `06 03 00 00 01`. Brush colors in class 3 records are not used for filling. New
+pictures (PNG, BMP, TIFF, JPEG, EPS) are converted to WPG 2; the original file is not kept.
+
+## WP 5.x
+
+`DA 00`..`DA 04` are boxes (figure, table, text, user, equation), `DA 05` and `DA 06` horizontal and
+vertical lines. The options for each kind are in `D2 05`..`D2 09`: 62 old and 62 new bytes with the
+caption side (0), gray shade in percent (1), line kinds (2: top, bottom; 3: left, right; four bits
+each), outside space (6) and inside space (14). Pictures are in the prefix. `cvt` turns the first
+options of a kind into its box style; wordexact writes them as overrides in each box.
+
+Many legal forms draw the vertical rulings of their paper as horizontal lines 12 WPU long and 13200
+thick, in a header.
+
+## Reveal Codes
+
+WP shows `[Box]` and `[Graph Line]` for all kinds. Only with the cursor on the code does it show
+more, such as `Box (Char Anc.): Edit Num 4;Button`. wordexact always shows the short form.
+
+## Old files of wordexact
+
+Codes `DB 80` become `DF` when a file is opened. A box whose picture cannot be decoded keeps the old
+code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
+
+## Open
+
+- OLE objects are drawn only if their picture is WPG. The four in the native files hold a Windows
+  metafile (WMF): the box has its size and border but no picture.
+- Gradient and pattern fills are drawn in one average color.
+- The GUI has commands to insert boxes and lines, but none to edit, move or resize an existing one.
+- `fax4.wpt`: a box at the foot of the page goes to a second page.
+- Graphics were compared with WP on screen only. Our PS and PDF agree with each other but were not compared with
+  WP's own PostScript output.
+- WP shows a text box with a fixed height of 700 WPU with its second row cut off; wordexact shows
+  both rows.
+- Boxes with linked content (type 2) and hypertext on boxes are kept but have no function.

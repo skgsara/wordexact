@@ -1466,6 +1466,7 @@ struct Interpreter {
     replace_string: String,
     search_matches: usize,
     replacements: usize,
+    graphics: Option<crate::macro_graphics::Draft>,
     messages: Vec<String>,
 }
 
@@ -1487,6 +1488,7 @@ impl Interpreter {
             replace_string: String::new(),
             search_matches: 0,
             replacements: 0,
+            graphics: None,
             messages: Vec::new(),
         }
     }
@@ -2120,7 +2122,8 @@ impl Interpreter {
             "graphicsboxcount" => {
                 let n = tokens
                     .iter_range(min..tokens.len())
-                    .filter(|t| matches!(t, Token::RawVariable(rv) if rv.graphics_box_full().is_some()))
+                    .filter(|t| matches!(t, Token::RawVariable(rv) if rv.graphics_box_full().is_some()
+                        || rv.group == 0xDF && rv.subgroup <= 2))
                     .count();
                 MacroValue::Int(n as i64)
             }
@@ -2234,6 +2237,11 @@ impl Interpreter {
         let lower = name.to_ascii_lowercase();
         let args = self.eval_args(raw_args, host)?;
 
+        if !creates_box_from_file(&args)
+            && crate::macro_graphics::run(&mut self.graphics, &lower, &args, host.document_mut())
+        {
+            return Ok(());
+        }
         match lower.as_str() {
             "application" | "comment" | "macrocommandinserter" | "local" | "global" => {}
             "type" => {
@@ -3558,7 +3566,8 @@ impl Interpreter {
                 host.document_mut()
                     .insert_floating_cell(&fc_name, &formula, num_format);
             }
-            "boxcreate" => {
+            // Older wordexact macros: a file name instead of a box style.
+            "boxcreate" if creates_box_from_file(&args) => {
                 if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
                     let p_str = v.as_string();
                     let p = Path::new(&p_str);
@@ -4025,6 +4034,10 @@ fn parse_cell_format(s: &str) -> CellNumberFormat {
         "accounting" => CellNumberFormat::Accounting(2),
         _ => CellNumberFormat::General,
     }
+}
+
+fn creates_box_from_file(args: &[(Option<String>, MacroValue)]) -> bool {
+    matches!(args.first(), Some((_, MacroValue::Str(s))) if Path::new(s).extension().is_some())
 }
 
 fn val_to_wpu(v: &MacroValue) -> Wpu {

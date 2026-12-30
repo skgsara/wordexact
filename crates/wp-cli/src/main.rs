@@ -646,11 +646,28 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     if !pg.graphics_boxes.is_empty() {
                         obj["graphics_box_count"] = serde_json::json!(pg.graphics_boxes.len());
+                        obj["graphics_boxes"] = pg
+                            .graphics_boxes
+                            .iter()
+                            .map(|b| {
+                                serde_json::json!({
+                                    "token": b.token_index,
+                                    "x": b.x_wpu,
+                                    "y": b.y_wpu,
+                                    "width": b.width_wpu,
+                                    "height": b.height_wpu,
+                                })
+                            })
+                            .collect();
                     }
                     obj
                 })
                 .collect();
+            let placed: std::collections::BTreeSet<usize> =
+                doc_layout.pages.iter().flat_map(|p| &p.graphics_boxes).map(|b| b.token_index).collect();
+            let graphics = wp_core::native_graphics::graphics_codes(doc.tokens().iter());
             let out = serde_json::json!({
+                "graphics_codes_not_shown": graphics.iter().filter(|i| !placed.contains(i)).count(),
                 "wpd": wpd,
                 "dpi": dpi,
                 "loaded_faces": renderer.catalog().face_count(),

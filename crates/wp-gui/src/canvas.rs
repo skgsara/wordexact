@@ -144,6 +144,8 @@ pub enum UiAction {
     ToggleShowComments,
     ShowInsertImageBoxDialog,
     ShowTextBoxDialog,
+    /// Horizontal, or vertical if `true`.
+    InsertGraphicsLine(bool),
     ShowVectorDrawDialog,
     ShowChartDialog,
     ShowEquationDialog,

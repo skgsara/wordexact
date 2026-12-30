@@ -21,7 +21,9 @@ pub mod hyphen;
 pub mod layout;
 mod lexicon;
 pub mod macro_engine;
+mod macro_graphics;
 pub mod merge;
+pub mod native_graphics;
 pub mod outline;
 pub mod prefs;
 pub mod print;
@@ -30,6 +32,7 @@ pub mod table_formula;
 pub mod undo;
 pub mod units;
 mod wp5_import;
+mod wpg2;
 pub mod wp_charsets;
 pub mod wpd;
 

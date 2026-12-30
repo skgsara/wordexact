@@ -321,6 +321,7 @@ static DECODED_CACHE: Mutex<Vec<CachedGraphic>> = Mutex::new(Vec::new());
 
 struct CachedGraphic {
     encoded: Arc<[u8]>,
+    shade: u8,
     decoded: Arc<DecodedGraphic>,
     bytes: usize,
 }
@@ -334,36 +335,49 @@ pub struct SharedGraphic(GraphicSource);
 
 #[derive(Debug, Clone)]
 enum GraphicSource {
-    /// Bytes that are known to decode.
-    Encoded(Arc<[u8]>),
+    /// Bytes that are known to decode, and the percentage of color to show.
+    Encoded(Arc<[u8]>, u8),
     Decoded(Arc<DecodedGraphic>),
 }
 
 impl SharedGraphic {
     /// `None` if `bytes` cannot be decoded.
     pub fn from_encoded(bytes: &[u8]) -> Option<Self> {
-        let encoded = match cached_graphic(bytes) {
+        let encoded = match cached_graphic(bytes, 100) {
             Some((encoded, _)) => encoded,
             None => {
                 let decoded = decode_graphic(bytes).ok()?;
                 let encoded: Arc<[u8]> = bytes.into();
-                cache_graphic(encoded.clone(), decoded);
+                cache_graphic(encoded.clone(), 100, decoded);
                 encoded
             }
         };
-        Some(Self(GraphicSource::Encoded(encoded)))
+        Some(Self(GraphicSource::Encoded(encoded, 100)))
+    }
+
+    /// The picture mixed with white, as watermarks show it.
+    pub(crate) fn tinted(self, percent: u8) -> Self {
+        match self.0 {
+            GraphicSource::Encoded(bytes, _) => Self(GraphicSource::Encoded(bytes, percent.min(100))),
+            GraphicSource::Decoded(d) => {
+                let mut d = d.as_ref().clone();
+                tint_graphic(&mut d, percent.min(100));
+                d.into()
+            }
+        }
     }
 
     /// The decoded picture. Drop it after use so that its memory can be reclaimed.
     pub fn decoded(&self) -> Arc<DecodedGraphic> {
         match &self.0 {
             GraphicSource::Decoded(d) => d.clone(),
-            GraphicSource::Encoded(bytes) => match cached_graphic(bytes) {
+            GraphicSource::Encoded(bytes, shade) => match cached_graphic(bytes, *shade) {
                 Some((_, decoded)) => decoded,
                 None => {
                     // `from_encoded` decoded the same bytes, and decoding is deterministic.
-                    let decoded = decode_graphic(bytes).expect("bytes decoded before");
-                    cache_graphic(bytes.clone(), decoded)
+                    let mut decoded = decode_graphic(bytes).expect("bytes decoded before");
+                    tint_graphic(&mut decoded, *shade);
+                    cache_graphic(bytes.clone(), *shade, decoded)
                 }
             },
         }
@@ -372,9 +386,44 @@ impl SharedGraphic {
     /// `true` if both are certainly the same picture, without decoding it.
     pub(crate) fn same_source(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            (GraphicSource::Encoded(a), GraphicSource::Encoded(b)) => Arc::ptr_eq(a, b) || a == b,
+            (GraphicSource::Encoded(a, s), GraphicSource::Encoded(b, t)) => {
+                s == t && (Arc::ptr_eq(a, b) || a == b)
+            }
             (GraphicSource::Decoded(a), GraphicSource::Decoded(b)) => Arc::ptr_eq(a, b),
             _ => false,
+        }
+    }
+}
+
+fn tint_graphic(graphic: &mut DecodedGraphic, percent: u8) {
+    if percent >= 100 {
+        return;
+    }
+    let mix = |c: &mut u8| {
+        *c = ((u32::from(*c) * u32::from(percent) + 255 * (100 - u32::from(percent)) + 50) / 100) as u8;
+    };
+    let raster = |r: &mut DecodedRaster| {
+        r.rgba.chunks_exact_mut(4).for_each(|px| px[..3].iter_mut().for_each(mix));
+    };
+    let color = |c: &mut [u8; 3]| c.iter_mut().for_each(mix);
+    match graphic {
+        DecodedGraphic::Raster(r) => raster(r),
+        DecodedGraphic::Vector(v) => {
+            v.bg_rgb.iter_mut().for_each(color);
+            for p in &mut v.primitives {
+                match p {
+                    VectorPrimitive::Line { stroke_rgb, .. } => color(stroke_rgb),
+                    VectorPrimitive::Text { rgb, .. } => color(rgb),
+                    VectorPrimitive::Raster { raster: r, .. } => raster(r),
+                    VectorPrimitive::Rect { fill_rgb, stroke_rgb, .. }
+                    | VectorPrimitive::Ellipse { fill_rgb, stroke_rgb, .. }
+                    | VectorPrimitive::Polygon { fill_rgb, stroke_rgb, .. }
+                    | VectorPrimitive::PolyCurve { fill_rgb, stroke_rgb, .. }
+                    | VectorPrimitive::Arc { fill_rgb, stroke_rgb, .. } => {
+                        fill_rgb.iter_mut().chain(stroke_rgb).for_each(color);
+                    }
+                }
+            }
         }
     }
 }
@@ -415,9 +464,9 @@ fn lock_decoded_cache() -> MutexGuard<'static, Vec<CachedGraphic>> {
     DECODED_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn cached_graphic(encoded: &[u8]) -> Option<(Arc<[u8]>, Arc<DecodedGraphic>)> {
+fn cached_graphic(encoded: &[u8], shade: u8) -> Option<(Arc<[u8]>, Arc<DecodedGraphic>)> {
     let mut cache = lock_decoded_cache();
-    let i = cache.iter().rposition(|c| *c.encoded == *encoded)?;
+    let i = cache.iter().rposition(|c| c.shade == shade && *c.encoded == *encoded)?;
     let hit = cache.remove(i);
     let found = (hit.encoded.clone(), hit.decoded.clone());
     cache.push(hit);
@@ -425,14 +474,15 @@ fn cached_graphic(encoded: &[u8]) -> Option<(Arc<[u8]>, Arc<DecodedGraphic>)> {
 }
 
 /// Remember a decoded picture and forget the least recently used ones that no longer fit.
-fn cache_graphic(encoded: Arc<[u8]>, decoded: DecodedGraphic) -> Arc<DecodedGraphic> {
+fn cache_graphic(encoded: Arc<[u8]>, shade: u8, decoded: DecodedGraphic) -> Arc<DecodedGraphic> {
     let decoded = Arc::new(decoded);
     let bytes = encoded.len() + decoded.heap_bytes();
     let mut cache = lock_decoded_cache();
     // Another thread may have decoded the same picture.
-    cache.retain(|c| *c.encoded != *encoded);
+    cache.retain(|c| c.shade != shade || *c.encoded != *encoded);
     cache.push(CachedGraphic {
         encoded,
+        shade,
         decoded: decoded.clone(),
         bytes,
     });
@@ -769,22 +819,6 @@ fn push_wpg_var_u32(out: &mut Vec<u8>, v: u32) {
         out.push(0xFF);
         out.extend_from_slice(&(hi | 0x8000).to_le_bytes());
         out.extend_from_slice(&lo.to_le_bytes());
-    }
-}
-
-fn push_wpg2_var_u32(out: &mut Vec<u8>, v: u32) {
-    if v < 0xFF {
-        out.push(v as u8);
-    } else if v <= 0x7FFF {
-        out.push(0xFF);
-        out.extend_from_slice(&(v as u16).to_le_bytes());
-    } else {
-        // WPG 2.0 large record length: 0xFF, (hi | 0x8000) LE? Keep consistent with decoder below.
-        let low = (v & 0xFFFF) as u16;
-        let high = ((v >> 16) & 0x7FFF) as u16;
-        out.push(0xFF);
-        out.extend_from_slice(&(high | 0x8000).to_le_bytes());
-        out.extend_from_slice(&low.to_le_bytes());
     }
 }
 
@@ -1528,6 +1562,10 @@ pub fn decode_wpg2(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
     if doc_ptr >= bytes.len() {
         return Err(GraphicsError::Malformed("WPG 2.0 doc_ptr bounds"));
     }
+    if bytes[doc_ptr] != 0 {
+        return Ok(crate::wpg2::decode(bytes, doc_ptr).clamp_geometry());
+    }
+    // Everything below reads the private record numbers of early wordexact versions.
 
     let mut pos = doc_ptr;
     let mut pal = default_wpg_palette();
@@ -1946,257 +1984,7 @@ fn read_wpg2_points(rec: &[u8], double_prec: bool) -> Option<(u8, Vec<[i32; 2]>)
 
 /// Encode a `VectorGraphic` as a WPG 2.0 byte stream (`\xFFWPC`, `file_type=22`, `major=2`).
 pub fn encode_wpg2(vg: &VectorGraphic) -> Vec<u8> {
-    let w = vg.width_wpu.max(120);
-    let h = vg.height_wpu.max(120);
-    let mut body = Vec::new();
-    let push_rec = |buf: &mut Vec<u8>, rt: u8, payload: &[u8]| {
-        buf.push(0x00); // extension flag
-        buf.push(rt);
-        push_wpg2_var_u32(buf, payload.len() as u32);
-        buf.extend_from_slice(payload);
-    };
-
-    // StartWPG 2.0 (double precision i32 coords, 1200 units/inch).
-    let mut start = vec![0x04u8, 0x00u8];
-    start.extend_from_slice(&1200u16.to_le_bytes());
-    start.extend_from_slice(&1200u16.to_le_bytes());
-    start.push(1u8); // precision = i32
-    start.extend_from_slice(&0i32.to_le_bytes());
-    start.extend_from_slice(&0i32.to_le_bytes());
-    start.extend_from_slice(&w.to_le_bytes());
-    start.extend_from_slice(&h.to_le_bytes());
-    push_rec(&mut body, 0x01, &start);
-
-    if let Some(bg) = vg.bg_rgb {
-        push_rec(&mut body, 0x13, &[0xFF, bg[0], bg[1], bg[2]]);
-    }
-
-    if let Some(meta) = &vg.meta_json {
-        let mut c = Vec::with_capacity(4 + meta.len());
-        c.extend_from_slice(WPG_META_MAGIC);
-        c.extend_from_slice(meta.as_bytes());
-        push_rec(&mut body, 0x20, &c);
-    }
-
-    let set_pen = |buf: &mut Vec<u8>, stroke: Option<[u8; 3]>, sw: i32, dashed: bool| {
-        match stroke {
-            Some(rgb) => {
-                push_rec(buf, 0x0C, &[if dashed { 2 } else { 1 }]);
-                push_rec(buf, 0x0E, &[0xFF, rgb[0], rgb[1], rgb[2]]);
-                push_rec(buf, 0x0F, &(sw.max(1) as u32).to_le_bytes());
-            }
-            None => {
-                push_rec(buf, 0x0C, &[0]);
-                push_rec(buf, 0x0F, &0u32.to_le_bytes());
-            }
-        }
-    };
-    let set_brush = |buf: &mut Vec<u8>, fill: Option<[u8; 3]>| {
-        match fill {
-            Some(rgb) => {
-                push_rec(buf, 0x10, &[1]);
-                push_rec(buf, 0x12, &[0xFF, rgb[0], rgb[1], rgb[2]]);
-            }
-            None => {
-                push_rec(buf, 0x10, &[0]);
-            }
-        }
-    };
-
-    for prim in &vg.primitives {
-        match prim {
-            VectorPrimitive::Line {
-                x0,
-                y0,
-                x1,
-                y1,
-                stroke_rgb,
-                stroke_wpu,
-                dashed,
-            } => {
-                set_brush(&mut body, None);
-                set_pen(&mut body, Some(*stroke_rgb), *stroke_wpu, *dashed);
-                let mut p = Vec::with_capacity(19);
-                p.push(0);
-                p.extend_from_slice(&2u16.to_le_bytes());
-                p.extend_from_slice(&x0.to_le_bytes());
-                p.extend_from_slice(&(h - y0).to_le_bytes());
-                p.extend_from_slice(&x1.to_le_bytes());
-                p.extend_from_slice(&(h - y1).to_le_bytes());
-                push_rec(&mut body, 0x15, &p);
-            }
-            VectorPrimitive::Rect {
-                x,
-                y,
-                w: rw,
-                h: rh,
-                radius_wpu,
-                fill_rgb,
-                stroke_rgb,
-                stroke_wpu,
-            } => {
-                set_brush(&mut body, *fill_rgb);
-                set_pen(&mut body, *stroke_rgb, *stroke_wpu, false);
-                let mut p = Vec::with_capacity(21);
-                p.push(0x57);
-                p.extend_from_slice(&x.to_le_bytes());
-                p.extend_from_slice(&y.to_le_bytes());
-                p.extend_from_slice(&rw.to_le_bytes());
-                p.extend_from_slice(&rh.to_le_bytes());
-                p.extend_from_slice(&radius_wpu.to_le_bytes());
-                push_rec(&mut body, 0x17, &p);
-            }
-            VectorPrimitive::Ellipse {
-                cx,
-                cy,
-                rx,
-                ry,
-                fill_rgb,
-                stroke_rgb,
-                stroke_wpu,
-            } => {
-                set_brush(&mut body, *fill_rgb);
-                set_pen(&mut body, *stroke_rgb, *stroke_wpu, false);
-                let mut p = Vec::with_capacity(26);
-                p.push(0x57);
-                p.extend_from_slice(&cx.to_le_bytes());
-                p.extend_from_slice(&cy.to_le_bytes());
-                p.extend_from_slice(&rx.to_le_bytes());
-                p.extend_from_slice(&ry.to_le_bytes());
-                p.extend_from_slice(&0i32.to_le_bytes());
-                p.extend_from_slice(&3600i32.to_le_bytes());
-                p.push(0);
-                push_rec(&mut body, 0x18, &p);
-            }
-            VectorPrimitive::Polygon {
-                points,
-                closed,
-                fill_rgb,
-                stroke_rgb,
-                stroke_wpu,
-            } => {
-                set_brush(&mut body, *fill_rgb);
-                set_pen(&mut body, *stroke_rgb, *stroke_wpu, false);
-                let n = points.len().min(u16::MAX as usize);
-                let mut p = Vec::with_capacity(3 + n * 8);
-                p.push(u8::from(*closed));
-                p.extend_from_slice(&(n as u16).to_le_bytes());
-                for [px, py] in &points[..n] {
-                    p.extend_from_slice(&px.to_le_bytes());
-                    p.extend_from_slice(&(h - py).to_le_bytes());
-                }
-                push_rec(&mut body, if *closed { 0x16 } else { 0x15 }, &p);
-            }
-            VectorPrimitive::PolyCurve {
-                start,
-                segments,
-                closed,
-                fill_rgb,
-                stroke_rgb,
-                stroke_wpu,
-            } => {
-                set_brush(&mut body, *fill_rgb);
-                set_pen(&mut body, *stroke_rgb, *stroke_wpu, false);
-                let n = segments.len().min(u16::MAX as usize);
-                let mut p = Vec::with_capacity(12 + n * 24);
-                p.push(0x57);
-                p.push(u8::from(*closed));
-                p.extend_from_slice(&start[0].to_le_bytes());
-                p.extend_from_slice(&start[1].to_le_bytes());
-                p.extend_from_slice(&(n as u16).to_le_bytes());
-                for s in &segments[..n] {
-                    for v in s {
-                        p.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                push_rec(&mut body, 0x19, &p);
-            }
-            VectorPrimitive::Arc {
-                cx,
-                cy,
-                rx,
-                ry,
-                start_deg10,
-                end_deg10,
-                pie,
-                fill_rgb,
-                stroke_rgb,
-                stroke_wpu,
-            } => {
-                set_brush(&mut body, *fill_rgb);
-                set_pen(&mut body, *stroke_rgb, *stroke_wpu, false);
-                let mut p = Vec::with_capacity(26);
-                p.push(0x57);
-                p.extend_from_slice(&cx.to_le_bytes());
-                p.extend_from_slice(&cy.to_le_bytes());
-                p.extend_from_slice(&rx.to_le_bytes());
-                p.extend_from_slice(&ry.to_le_bytes());
-                p.extend_from_slice(&start_deg10.to_le_bytes());
-                p.extend_from_slice(&end_deg10.to_le_bytes());
-                p.push(u8::from(*pie));
-                push_rec(&mut body, 0x18, &p);
-            }
-            VectorPrimitive::Text {
-                x,
-                y,
-                text,
-                size_50pt,
-                rgb,
-                bold,
-            } => {
-                let mut st = Vec::with_capacity(9);
-                st.push(0x57);
-                st.extend_from_slice(&size_50pt.to_le_bytes());
-                st.push(u8::from(*bold));
-                st.extend_from_slice(rgb);
-                push_rec(&mut body, 0x1C, &st);
-                let tb = text.as_bytes();
-                let slen = tb.len().min(u16::MAX as usize);
-                let mut p = Vec::with_capacity(11 + slen);
-                p.push(0x57);
-                p.extend_from_slice(&x.to_le_bytes());
-                p.extend_from_slice(&y.to_le_bytes());
-                p.extend_from_slice(&(slen as u16).to_le_bytes());
-                p.extend_from_slice(&tb[..slen]);
-                push_rec(&mut body, 0x1D, &p);
-            }
-            VectorPrimitive::Raster {
-                x,
-                y,
-                w: rw,
-                h: rh,
-                raster,
-            } => {
-                let mut p = Vec::with_capacity(25 + raster.rgba.len());
-                p.push(0x57);
-                p.extend_from_slice(&x.to_le_bytes());
-                p.extend_from_slice(&y.to_le_bytes());
-                p.extend_from_slice(&rw.to_le_bytes());
-                p.extend_from_slice(&rh.to_le_bytes());
-                p.extend_from_slice(&raster.width.to_le_bytes());
-                p.extend_from_slice(&raster.height.to_le_bytes());
-                p.extend_from_slice(&raster.rgba);
-                push_rec(&mut body, 0x1A, &p);
-            }
-        }
-    }
-
-    push_rec(&mut body, 0x02, &[]); // EndWPG
-
-    let mut out = Vec::with_capacity(26 + body.len());
-    out.extend_from_slice(b"\xFFWPC");
-    out.extend_from_slice(&26u32.to_le_bytes());
-    out.push(1);
-    out.push(22); // WPG
-    out.push(2); // major 2
-    out.push(0); // minor 0
-    out.extend_from_slice(&[0u8; 2]); // encryption
-    out.extend_from_slice(&0u16.to_le_bytes()); // index_area_ptr
-    out.extend_from_slice(&3u32.to_le_bytes()); // ext hdr tag
-    out.extend_from_slice(&((26 + body.len()) as u32).to_le_bytes());
-    out.extend_from_slice(&[0u8; 2]);
-    out.extend_from_slice(&body);
-    out
+    crate::wpg2::encode(vg)
 }
 
 // ============================================================================
@@ -3934,11 +3722,11 @@ mod tests {
         let source = |n: u8| -> Arc<[u8]> { vec![n; 9].into() };
         for n in 0..6 {
             let raster = DecodedRaster::try_new(4000, 3000, vec![0; 48_000_000]).unwrap();
-            cache_graphic(source(n), DecodedGraphic::Raster(raster));
+            cache_graphic(source(n), 100, DecodedGraphic::Raster(raster));
             let held: usize = lock_decoded_cache().iter().map(|c| c.bytes).sum();
             assert!(held <= DECODED_CACHE_BYTES, "{held} bytes after {n}");
         }
-        assert!(cached_graphic(&source(0)).is_none());
+        assert!(cached_graphic(&source(0), 100).is_none());
     }
 
     #[test]
