@@ -44,6 +44,12 @@ The format prompt was only observed for a WP 5.1 file, not for RTF, HTML or text
   replaces a file it did not load. A recording that cannot be written can be saved elsewhere.
 - **Subdocuments:** condensing with "save subdocuments" keeps everything in the existing file that
   the master does not hold (Document Summary, initial style, unknown packets).
+  A subdocument stays expanded, and is reported, when its `[Subdoc End]` code is missing, when the
+  same file is linked more than once and the copies differ, or when the file is not the version
+  that was expanded. For that the private `[Subdoc Begin]` code (`0xDB 0x71`) holds, after the
+  path, the first 16 hex digits of the SHA-256 of the file; masters expanded before this was kept
+  count as changed unless the file already holds the same text. The GUI then offers to overwrite;
+  elsewhere pass `overwrite_changed` (JSON) or `Overwrite: Yes!` (`MasterDocumentCondense`).
 - **Macros:** a failing `FileOpen`, `FileSave`, `ExportPdf`, `ExportPostScript`, `MergeRun`,
   `LabelsCreate`, `DocumentCompare`, `MasterDocumentExpand`, `MasterDocumentCondense` or `Print`
   ends the macro with an error unless `OnError` handles it. In the GUI, `FileOpen` and `FileNew`

@@ -15,7 +15,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 wp-core = { path = "crates/wp-core" }
 wp-render = { path = "crates/wp-render" }
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 thiserror = "2.0"
 png = "0.18"

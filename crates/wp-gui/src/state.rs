@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wp_core::{
-    compare_documents, condense_master_document, decode_wcm_source, encode_wcm_bytes,
+    compare_documents, condense_master_document_with, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, generate_document, remove_compare_markings, AdvanceKind,
     Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
     CounterPacketDef, CrossRefKind, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
@@ -2066,7 +2066,12 @@ impl AppState {
         }
     }
 
-    pub fn condense_master(&mut self, save_subdocs: bool) -> Result<MasterDocReport, String> {
+    /// Subdocuments that had to stay expanded are listed in the report.
+    pub fn condense_master(
+        &mut self,
+        save_subdocs: bool,
+        overwrite_changed: bool,
+    ) -> Result<MasterDocReport, String> {
         let base_dir = self
             .file_path()
             .and_then(|p| p.parent())
@@ -2074,7 +2079,7 @@ impl AppState {
             .unwrap_or_else(|| PathBuf::from("."));
         let (res, _) = self.edit_with_undo(|doc, sel| {
             *sel = None;
-            condense_master_document(doc, &base_dir, save_subdocs)
+            condense_master_document_with(doc, &base_dir, save_subdocs, overwrite_changed)
         });
         match res {
             Ok(rep) => {
@@ -2090,12 +2095,6 @@ impl AppState {
                 ));
                 self.re_render();
                 self.ensure_cursor_visible();
-                if !rep.missing_paths.is_empty() {
-                    return Err(format!(
-                        "Could not save subdocument(s), left expanded: {}",
-                        rep.missing_paths.join(", ")
-                    ));
-                }
                 Ok(rep)
             }
             Err(e) => Err(e.to_string()),

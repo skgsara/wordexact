@@ -16,7 +16,7 @@ use crate::codes::{
 use crate::compare::{compare_documents, remove_compare_markings, CompareOptions, RemoveMarkingsMode};
 use crate::convert::{detect_format, export_document, import_document, DocumentFormat};
 use crate::document::{CaseMode, Document, FindOptions};
-use crate::generate::{condense_master_document, expand_master_document, generate_document};
+use crate::generate::{condense_master_document_with, expand_master_document, generate_document};
 use crate::layout::{layout_document_pages, FallbackMetrics, Justification, LayoutOptions};
 use crate::merge::{
     build_envelope_document, build_labels_document, execute_mail_merge, sort_document,
@@ -3435,11 +3435,19 @@ impl Interpreter {
                 let save = Self::arg(&args, &["save"], 1)
                     .map(MacroValue::as_bool)
                     .unwrap_or(false);
-                let rep = condense_master_document(host.document_mut(), Path::new(&dir), save)?;
+                let overwrite = Self::arg(&args, &["overwrite"], 2)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(false);
+                let rep = condense_master_document_with(
+                    host.document_mut(),
+                    Path::new(&dir),
+                    save,
+                    overwrite,
+                )?;
                 if !rep.missing_paths.is_empty() {
                     return Err(MacroError::RuntimeError(format!(
-                        "MasterDocumentCondense: cannot save {}",
-                        rep.missing_paths.join(", ")
+                        "MasterDocumentCondense: left expanded: {}",
+                        rep.problems.join("; ")
                     )));
                 }
             }

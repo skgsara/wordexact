@@ -78,7 +78,7 @@ pub use compare::{
     RemoveMarkingsMode,
 };
 pub use generate::{
-    collapse_page_ranges, condense_master_document, expand_master_document, generate_document,
+    collapse_page_ranges, condense_master_document, condense_master_document_with, expand_master_document, generate_document,
     GenerateReport, MasterDocReport,
 };
 pub use hyphen::hyphenate_word;

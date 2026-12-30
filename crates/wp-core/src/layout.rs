@@ -14,6 +14,11 @@ use crate::gap_buffer::GapBuffer;
 use crate::units::Wpu;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+mod reuse;
+use reuse::{LayoutScratch, LineTops, PendingLine};
 
 /// Sub-unit divisor for exact integer width accumulation (`3000 sub_wpu == 1 WPU`).
 const SUB_WPU_PER_WPU: i64 = 3000;
@@ -532,7 +537,7 @@ pub struct PageLayout {
     pub page_number_line: Option<LayoutLine>,
     pub lines: Vec<LayoutLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub watermark_lines: Vec<LayoutLine>,
+    pub watermark_lines: Arc<Vec<LayoutLine>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub footnote_lines: Vec<LayoutLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1723,33 +1728,12 @@ fn compute_tab_widths_override(
     overrides
 }
 
-fn effective_line_end_sub(items: &[PendingItem], extra: Option<&PendingItem>, avail_sub: i64) -> i64 {
-    let has_tab_meta =
-        items.iter().any(|it| it.tab_meta.is_some()) || extra.is_some_and(|e| e.tab_meta.is_some());
-    if !has_tab_meta {
-        let base: i64 = items.iter().map(|it| it.sub_wpu_width).sum();
-        return base + extra.map_or(0, |e| e.sub_wpu_width);
-    }
-    let total = items.len() + usize::from(extra.is_some());
-    let overrides = compute_tab_widths_override(items, extra, total, avail_sub);
-    let mut sum = 0i64;
-    for i in 0..total {
-        let raw = if i < items.len() {
-            items[i].sub_wpu_width
-        } else {
-            extra.unwrap().sub_wpu_width
-        };
-        sum += overrides[i].unwrap_or(raw);
-    }
-    sum
-}
-
 #[allow(clippy::too_many_arguments)]
 fn finalize_line_into(
     lines: &mut Vec<LayoutLine>,
     y_top_wpu: &mut i32,
     page_width_wpu: i32,
-    items: Vec<PendingItem>,
+    items: PendingLine,
     start_tok: usize,
     end_tok: usize,
     ml: i32,
@@ -1785,7 +1769,7 @@ fn finalize_line_core(
     lines: &mut Vec<LayoutLine>,
     y_top_wpu: &mut i32,
     page_width_wpu: i32,
-    items: Vec<PendingItem>,
+    items: PendingLine,
     start_tok: usize,
     end_tok: usize,
     ml: i32,
@@ -2574,7 +2558,7 @@ fn layout_subdocument_lines(
 
     let mut y_top_wpu = start_y_wpu;
     let mut lines: Vec<LayoutLine> = Vec::new();
-    let mut current: Vec<PendingItem> = Vec::new();
+    let mut current = PendingLine::default();
     let mut cur_sub_wpu = 0i64;
     let mut line_margin_left = state.margin_left_wpu;
     let mut line_margin_right = state.margin_right_wpu;
@@ -2587,7 +2571,7 @@ fn layout_subdocument_lines(
     let mut dummy_cursor = None;
 
     let push_pending = |item: PendingItem,
-                        current: &mut Vec<PendingItem>,
+                        current: &mut PendingLine,
                         cur_sub_wpu: &mut i64,
                         last_char: &mut Option<(char, FontStyle)>,
                         last_break_after: &mut Option<usize>,
@@ -2606,11 +2590,11 @@ fn layout_subdocument_lines(
         }
         let max_sub = (state.page_width_wpu - *line_margin_left - *line_margin_right).max(600) as i64
             * SUB_WPU_PER_WPU;
-        let would_overflow = effective_line_end_sub(current, Some(&item), max_sub) > max_sub;
+        let would_overflow = current.end_sub(Some(&item), max_sub) > max_sub;
         if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
             let fb = default_metrics_for(state, metrics);
             if let Some(break_after) = *last_break_after {
-                let tail: Vec<PendingItem> = current.drain(break_after + 1..).collect();
+                let tail = current.split_off(break_after + 1);
                 finalize_line_into(
                     lines,
                     y_top_wpu,
@@ -2820,7 +2804,7 @@ fn layout_subdocument_lines(
         let eff_max_sub = (state.page_width_wpu - line_margin_left - line_margin_right).max(600)
             as i64
             * SUB_WPU_PER_WPU;
-        let eff_cur_sub = effective_line_end_sub(&current, None, eff_max_sub);
+        let eff_cur_sub = current.end_sub(None, eff_max_sub);
         if let Some(it) = make_token_pending_item(
             tok,
             0,
@@ -2997,7 +2981,7 @@ fn build_page_number_line(
         &mut lines,
         &mut y,
         pn_state.page_width_wpu,
-        items,
+        items.into(),
         0,
         0,
         pn_state.margin_left_wpu,
@@ -3020,7 +3004,7 @@ struct PageChrome {
     header_lines: Vec<LayoutLine>,
     footer_lines: Vec<LayoutLine>,
     page_number_line: Option<LayoutLine>,
-    watermark_lines: Vec<LayoutLine>,
+    watermark_lines: Arc<Vec<LayoutLine>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3034,6 +3018,7 @@ fn compute_page_chrome(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     uses_total_pages: &mut bool,
+    scratch: &LayoutScratch,
 ) -> PageChrome {
     let disp_num = state.displayed_page_number;
     let mut body_top_wpu = state.margin_top_wpu;
@@ -3163,44 +3148,45 @@ fn compute_page_chrome(
     }
 
     // Active watermarks (Watermark A, Watermark B), centered vertically without altering body bounds.
-    let mut watermark_lines = Vec::new();
-    for kind in [
-        crate::codes::WatermarkKind::WatermarkA,
-        crate::codes::WatermarkKind::WatermarkB,
-    ] {
-        if (suppress_mask & kind.suppress_bit()) != 0 {
-            continue;
-        }
-        if let Some((occ, pid)) = state.watermarks[wmk_slot(kind)] {
-            if occ.matches_page(disp_num) {
-                if let Some(sub_toks) = doc.subdocument_tokens(pid) {
-                    let mut wlines = layout_subdocument_lines(
-                        doc,
-                        &sub_toks,
-                        state,
-                        initial_font_family,
-                        initial_size_50pt,
-                        disp_num,
-                        total_pages,
-                        0,
-                        metrics,
-                        options,
-                        uses_total_pages,
-                        25,
-                        None,
-                    );
-                    if let Some(last) = wlines.last() {
-                        let block_h = (last.y_top_wpu + last.line_height_wpu).max(0);
-                        let avail_top = state.margin_top_wpu;
-                        let avail_bot = (state.page_height_wpu - state.margin_bottom_wpu).max(avail_top);
-                        let dy = avail_top + ((avail_bot - avail_top - block_h).max(0)) / 2;
-                        shift_lines_y(&mut wlines, dy);
-                    }
-                    watermark_lines.append(&mut wlines);
-                }
+    let watermark_pids: Vec<u16> =
+        [crate::codes::WatermarkKind::WatermarkA, crate::codes::WatermarkKind::WatermarkB]
+            .into_iter()
+            .filter(|kind| (suppress_mask & kind.suppress_bit()) == 0)
+            .filter_map(|kind| state.watermarks[wmk_slot(kind)])
+            .filter(|(occ, _)| occ.matches_page(disp_num))
+            .map(|(_, pid)| pid)
+            .collect();
+    let lay_watermarks = |uses_total_pages: &mut bool| {
+        let mut lines = Vec::new();
+        for sub_toks in watermark_pids.iter().filter_map(|&pid| doc.subdocument_tokens(pid)) {
+            let mut wlines = layout_subdocument_lines(
+                doc,
+                &sub_toks,
+                state,
+                initial_font_family,
+                initial_size_50pt,
+                disp_num,
+                total_pages,
+                0,
+                metrics,
+                options,
+                uses_total_pages,
+                25,
+                None,
+            );
+            if let Some(last) = wlines.last() {
+                let block_h = (last.y_top_wpu + last.line_height_wpu).max(0);
+                let avail_top = state.margin_top_wpu;
+                let avail_bot = (state.page_height_wpu - state.margin_bottom_wpu).max(avail_top);
+                let dy = avail_top + ((avail_bot - avail_top - block_h).max(0)) / 2;
+                shift_lines_y(&mut wlines, dy);
             }
+            lines.append(&mut wlines);
         }
-    }
+        lines
+    };
+    let watermark_lines =
+        scratch.watermark(doc, state, &watermark_pids, total_pages, uses_total_pages, lay_watermarks);
 
     PageChrome {
         body_top_wpu,
@@ -3623,6 +3609,7 @@ struct RegionLayoutOutput {
     stopped_reason: RegionStopReason,
     /// Set when a table starting at `stopped_at_tok` must continue in the next column or page.
     table_resume: Option<TableResume>,
+    line_tops: LineTops,
 }
 
 /// Part of a region's content that fits into one page segment, shifted so the segment starts at 0.
@@ -3640,11 +3627,13 @@ struct RegionSlice {
 fn slice_region(out: &RegionLayoutOutput, from: i32, avail: i32, force: bool) -> RegionSlice {
     let bottom = |l: &LayoutLine| l.y_top_wpu + l.line_height_wpu;
     let whole = out.end_y_wpu.saturating_sub(from) <= avail;
+    // Look only at the lines around this segment: the region can run over thousands of pages.
+    let first = out.line_tops.first_from(&out.lines, from);
+    let end = |cut: i32| out.line_tops.end_before(&out.lines, cut).max(first);
     let mut cut = i32::MAX;
     if !whole {
         cut = from.saturating_add(avail.max(0));
-        while let Some(y) = out
-            .lines
+        while let Some(y) = out.lines[first..end(cut)]
             .iter()
             .filter(|l| l.y_top_wpu >= from && l.y_top_wpu < cut && bottom(l) > cut)
             .map(|l| l.y_top_wpu)
@@ -3652,19 +3641,23 @@ fn slice_region(out: &RegionLayoutOutput, from: i32, avail: i32, force: bool) ->
         {
             cut = y;
         }
-        let placed = |cut: i32| out.lines.iter().any(|l| l.y_top_wpu >= from && l.y_top_wpu < cut);
-        if force && !placed(cut) {
-            if let Some(first) = out
-                .lines
-                .iter()
-                .filter(|l| l.y_top_wpu >= from)
-                .min_by_key(|l| (l.y_top_wpu, bottom(l)))
-            {
+        let placed = out.lines[first..end(cut)]
+            .iter()
+            .any(|l| l.y_top_wpu >= from && l.y_top_wpu < cut);
+        if force && !placed {
+            // Nothing starts between `from` and `cut`: the next line down is the first one.
+            let next = out.line_tops.next_top(&out.lines, first, from);
+            if let Some(first) = next.and_then(|y| {
+                out.lines[first..end(y.saturating_add(1))]
+                    .iter()
+                    .filter(|l| l.y_top_wpu == y)
+                    .min_by_key(|l| bottom(l))
+            }) {
                 cut = bottom(first).max(from.saturating_add(avail)).max(first.y_top_wpu + 1);
             }
         }
     }
-    let next_from = out.lines.iter().any(|l| l.y_top_wpu >= cut).then_some(cut);
+    let next_from = out.line_tops.any_from(&out.lines, cut).then_some(cut);
     let last = next_from.is_none();
     if last && !whole {
         // Only trailing rules or fills are left over: clamp them to this segment.
@@ -3674,7 +3667,8 @@ fn slice_region(out: &RegionLayoutOutput, from: i32, avail: i32, force: bool) ->
 
     let mut lines = Vec::new();
     let mut cursor = None;
-    for (i, l) in out.lines.iter().enumerate() {
+    let end = if last { out.lines.len() } else { end(cut) };
+    for (i, l) in out.lines.iter().enumerate().take(end).skip(first) {
         if !keep(l.y_top_wpu) {
             continue;
         }
@@ -3766,7 +3760,7 @@ fn layout_region_lines(
     let mut lines: Vec<LayoutLine> = Vec::new();
     let mut fills: Vec<LayoutRect> = Vec::new();
     let mut rules: Vec<LayoutRule> = Vec::new();
-    let mut current: Vec<PendingItem> = Vec::new();
+    let mut current = PendingLine::default();
     let mut line_start_tok = start_tok;
     let line_margin_left = x_left_wpu;
     let line_margin_right = mr;
@@ -3907,7 +3901,11 @@ fn layout_region_lines(
                     last_char = None;
                     last_break_after = None;
                 }
-                let tbl = parse_table_at(tokens, idx, (x_right_wpu - x_left_wpu).max(120));
+                let content_w = (x_right_wpu - x_left_wpu).max(120);
+                let tbl = match notes.scratch.filter(|_| fit.is_some()) {
+                    Some(scratch) => scratch.table(tokens, idx, content_w),
+                    None => parse_table_at(tokens, idx, content_w).into(),
+                };
                 let tbl_end = tbl.end_tok.min(end_tok);
                 let resume = table_resume_in.take().filter(|tr| tr.table_start_tok == idx);
                 let out = layout_table_on_page(
@@ -4054,7 +4052,7 @@ fn layout_region_lines(
         }
 
         let max_sub = (x_right_wpu - x_left_wpu).max(120) as i64 * SUB_WPU_PER_WPU;
-        let eff_cur_sub = effective_line_end_sub(&current, None, max_sub);
+        let eff_cur_sub = current.end_sub(None, max_sub);
         let items: Vec<PendingItem> = match note_text {
             Some(text) => {
                 let mut prev = last_char.clone();
@@ -4085,7 +4083,7 @@ fn layout_region_lines(
                 last_char = Some((ch, st.clone()));
             }
 
-            let would_overflow = effective_line_end_sub(&current, Some(&item), max_sub) > max_sub;
+            let would_overflow = current.end_sub(Some(&item), max_sub) > max_sub;
             if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
                 let fb = default_metrics_for(&state, metrics);
                 let head_len = last_break_after.map(|b| b + 1).unwrap_or(current.len());
@@ -4101,7 +4099,7 @@ fn layout_region_lines(
                 }
                 if let Some(break_after) = last_break_after {
                     let resume_tok = current[break_after].token_index + 1;
-                    let tail: Vec<PendingItem> = current.drain(break_after + 1..).collect();
+                    let tail = current.split_off(break_after + 1);
                     let line_end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
                     finalize_line_into(
                         &mut lines,
@@ -4176,6 +4174,7 @@ fn layout_region_lines(
                     stopped_at_tok,
                     stopped_reason,
                     table_resume: None,
+                    line_tops: LineTops::default(),
                 };
             }
         }
@@ -4206,6 +4205,7 @@ fn layout_region_lines(
         stopped_at_tok,
         stopped_reason,
         table_resume: table_resume_out,
+        line_tops: LineTops::default(),
     }
 }
 
@@ -4337,85 +4337,123 @@ fn layout_table_on_page(
             None => (out.end_y_wpu + tbl.pad_bottom).max(min_cell_h),
         }
     };
-    let mut cell_outs: Vec<Vec<Option<RegionLayoutOutput>>> = Vec::with_capacity(num_rows);
+    let mut cell_outs: Vec<Vec<Option<Rc<RegionLayoutOutput>>>> = vec![Vec::new(); num_rows];
     let mut row_heights = vec![min_cell_h; num_rows];
     let mut cursor_claimed = false;
+    let scratch = notes.scratch.filter(|_| fit.is_some());
+    let headers_repeated = repeat_headers_here;
 
-    for (r, row) in tbl.rows.iter().enumerate() {
-        let mut row_outs = Vec::with_capacity(row.cells.len());
-        let is_repeated_hdr = repeat_headers_here && r < header_row_count;
-        let row_done = r < start_row && !is_repeated_hdr;
-        if row_done && !carry_in.iter().any(|c| c.0 == r) {
-            cell_outs.push(row_outs);
-            continue;
-        }
-        if let Some(rm) = &row.meta {
-            row_heights[r] = row_heights[r].max(rm.min_height_wpu);
-        }
-        if r == start_row && row_continued {
-            row_heights[r] = 120;
-        }
-        for (ci, cell) in row.cells.iter().enumerate() {
-            // Cells finished on an earlier page are not laid out again.
-            let started_earlier = row_done || (r == start_row && row_continued);
-            let from = carried_from(r, ci);
-            if cell.covered_from_above || (started_earlier && from.is_none()) {
-                row_outs.push(None);
+    // Lay out `rows`, which must hold every row that their cells span.
+    let mut lay_rows = |rows: std::ops::Range<usize>,
+                        cell_outs: &mut Vec<Vec<Option<Rc<RegionLayoutOutput>>>>,
+                        row_heights: &mut Vec<i32>| {
+        for r in rows.clone() {
+            let row = &tbl.rows[r];
+            let mut row_outs = Vec::with_capacity(row.cells.len());
+            let is_repeated_hdr = headers_repeated && r < header_row_count;
+            let row_done = r < start_row && !is_repeated_hdr;
+            if row_done && !carry_in.iter().any(|c| c.0 == r) {
                 continue;
             }
-            let c0 = cell.col_idx.min(num_cols - 1);
-            let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
-            let (pad_l, _) = tbl.col_pads_lr.get(c0).copied().unwrap_or((100, 100));
-            let (_, pad_r) = tbl.col_pads_lr.get(c1 - 1).copied().unwrap_or((100, 100));
-            let x0 = x_edges[c0] + pad_l;
-            let x1 = (x_edges[c1] - pad_r).max(x0 + 120);
-            let out = layout_region_lines(
-                doc,
-                tokens,
-                cell.start_tok,
-                cell.end_tok,
-                x0,
-                x1,
-                tbl.pad_top,
-                None,
-                false,
-                base_state,
-                metrics,
-                options,
-                if is_repeated_hdr || cursor_claimed { None } else { cursor_tok },
-                nest_depth,
-                notes,
-            );
-            // Only one cell owns the cursor, even when its line is placed on a later page.
-            cursor_claimed |= out.cursor.is_some();
-            let cell_h = remaining_h(&out, from);
-            if cell.row_span <= 1 {
-                row_heights[r] = row_heights[r].max(cell_h);
+            if let Some(rm) = &row.meta {
+                row_heights[r] = row_heights[r].max(rm.min_height_wpu);
             }
-            row_outs.push(Some(out));
+            if r == start_row && row_continued {
+                row_heights[r] = 120;
+            }
+            for (ci, cell) in row.cells.iter().enumerate() {
+                // Cells finished on an earlier page are not laid out again.
+                let started_earlier = row_done || (r == start_row && row_continued);
+                let from = carried_from(r, ci);
+                if cell.covered_from_above || (started_earlier && from.is_none()) {
+                    row_outs.push(None);
+                    continue;
+                }
+                let c0 = cell.col_idx.min(num_cols - 1);
+                let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
+                let (pad_l, _) = tbl.col_pads_lr.get(c0).copied().unwrap_or((100, 100));
+                let (_, pad_r) = tbl.col_pads_lr.get(c1 - 1).copied().unwrap_or((100, 100));
+                let x0 = x_edges[c0] + pad_l;
+                let x1 = (x_edges[c1] - pad_r).max(x0 + 120);
+                let cursor = if is_repeated_hdr || cursor_claimed { None } else { cursor_tok };
+                let lay = || {
+                    layout_region_lines(
+                        doc,
+                        tokens,
+                        cell.start_tok,
+                        cell.end_tok,
+                        x0,
+                        x1,
+                        tbl.pad_top,
+                        None,
+                        false,
+                        base_state,
+                        metrics,
+                        options,
+                        cursor,
+                        nest_depth,
+                        notes,
+                    )
+                };
+                let out = match scratch {
+                    Some(s) => {
+                        let key = (cell.start_tok, cell.end_tok, x0, x1, tbl.pad_top, cursor);
+                        s.region(key, base_state, notes, lay)
+                    }
+                    None => Rc::new(lay()),
+                };
+                // Only one cell owns the cursor, even when its line is placed on a later page.
+                cursor_claimed |= out.cursor.is_some();
+                let cell_h = remaining_h(&out, from);
+                if cell.row_span <= 1 {
+                    row_heights[r] = row_heights[r].max(cell_h);
+                }
+                row_outs.push(Some(out));
+            }
+            cell_outs[r] = row_outs;
         }
-        cell_outs.push(row_outs);
-    }
 
-    // Apply row_span height deficits to the last row of each vertical span.
-    for (r, row) in tbl.rows.iter().enumerate() {
-        let is_repeated_hdr = repeat_headers_here && r < header_row_count;
-        for (ci, cell) in row.cells.iter().enumerate() {
-            if !cell.covered_from_above && cell.row_span > 1 {
-                if let Some(Some(out)) = cell_outs.get(r).and_then(|v| v.get(ci)) {
-                    let cell_h = remaining_h(out, carried_from(r, ci));
-                    let r_start = if is_repeated_hdr { r } else { r.max(start_row) };
-                    let r_end = (r + cell.row_span).min(num_rows);
-                    if r_end > r_start {
-                        let span_h: i32 = row_heights[r_start..r_end].iter().sum();
-                        if span_h < cell_h {
-                            row_heights[r_end - 1] += cell_h - span_h;
+        // Apply row_span height deficits to the last row of each vertical span.
+        for r in rows {
+            let row = &tbl.rows[r];
+            let is_repeated_hdr = headers_repeated && r < header_row_count;
+            for (ci, cell) in row.cells.iter().enumerate() {
+                if !cell.covered_from_above && cell.row_span > 1 {
+                    if let Some(Some(out)) = cell_outs.get(r).and_then(|v| v.get(ci)) {
+                        let cell_h = remaining_h(out, carried_from(r, ci));
+                        let r_start = if is_repeated_hdr { r } else { r.max(start_row) };
+                        let r_end = (r + cell.row_span).min(num_rows);
+                        if r_end > r_start {
+                            let span_h: i32 = row_heights[r_start..r_end].iter().sum();
+                            if span_h < cell_h {
+                                row_heights[r_end - 1] += cell_h - span_h;
+                            }
                         }
                     }
                 }
             }
         }
+
+    };
+    // Rows joined to `r` by a vertical span, counting at least those before `end`.
+    let group_end = |r: usize, mut end: usize| -> usize {
+        let mut k = r;
+        while k < end {
+            for cell in tbl.rows[k].cells.iter().filter(|c| !c.covered_from_above) {
+                end = end.max((k + cell.row_span).min(num_rows));
+            }
+            k += 1;
+        }
+        end
+    };
+    // Rows are laid out as the page fills: a long table must not be laid out again on every page.
+    let repeated = if repeat_headers_here { header_row_count } else { 0 };
+    let mut laid_to = (start_row + 1).min(num_rows);
+    for r in (0..repeated).chain(carry_in.iter().map(|c| c.0)) {
+        laid_to = laid_to.max(group_end(r, r + 1));
     }
+    laid_to = group_end(start_row, laid_to);
+    lay_rows(0..laid_to, &mut cell_outs, &mut row_heights);
 
     let mut cur_y = start_y_wpu;
     let mut row_y_pos = vec![0i32; num_rows];
@@ -4435,17 +4473,6 @@ fn layout_table_on_page(
     }
 
     // Rows joined by a vertical span move to the next page together when they fit on one.
-    let group_end = |r: usize| -> usize {
-        let mut end = r + 1;
-        let mut k = r;
-        while k < end {
-            for cell in tbl.rows[k].cells.iter().filter(|c| !c.covered_from_above) {
-                end = end.max((k + cell.row_span).min(num_rows));
-            }
-            k += 1;
-        }
-        end
-    };
     let mut cur_group_end = start_row;
     let mut force_slice = false;
     // Footnotes referred to in the rows placed so far take their room from the rows below.
@@ -4458,6 +4485,10 @@ fn layout_table_on_page(
         notes.footnotes_in(first..last.max(first))
     };
     for r in start_row..num_rows {
+        if r >= laid_to {
+            laid_to = group_end(r, r + 1);
+            lay_rows(r..laid_to, &mut cell_outs, &mut row_heights);
+        }
         let rh = row_heights[r];
         if let Some(f) = fit {
             let bottom = f.max_y_wpu.saturating_sub(footnotes_h);
@@ -4468,7 +4499,7 @@ fn layout_table_on_page(
             // A row taller than a page is divided; every other row stays whole.
             let mut must_divide = rh > f.body_height_wpu;
             if r >= cur_group_end {
-                cur_group_end = group_end(r);
+                cur_group_end = group_end(r, r + 1);
                 let group_h: i32 = row_heights[r..cur_group_end].iter().sum();
                 let start_in_place =
                     must_divide && tbl.rows[r].breaks.divide && cur_group_end == r + 1;
@@ -4720,6 +4751,18 @@ fn layout_table_on_page(
         row_continued: last_row_open,
         carry: sink.carry,
     });
+    if let Some(s) = scratch {
+        let first_open = tbl.rows.get(end_row).and_then(|r| r.cells.first()).map(|c| c.start_tok);
+        s.retain_regions(|tok| {
+            resume.as_ref().is_some_and(|res| {
+                first_open.is_some_and(|first| tok >= first)
+                    || res.carry.iter().any(|&(r, ci, _)| tbl.rows[r].cells[ci].start_tok == tok)
+                    || tbl.rows[..header_row_count]
+                        .iter()
+                        .any(|r| r.cells.iter().any(|c| c.start_tok == tok))
+            })
+        });
+    }
 
     TablePageOutput {
         lines: sink.lines,
@@ -5039,23 +5082,30 @@ fn layout_columns_on_page(
                 let mut row_h = fb.line_height_wpu;
                 for (ci, &(s, e)) in row_slice.iter().enumerate() {
                     let (cx, cw) = cols[ci];
-                    let out = layout_region_lines(
-                        doc,
-                        tokens,
-                        s,
-                        e,
-                        cx,
-                        cx + cw,
-                        0,
-                        None,
-                        false,
-                        base_state,
-                        metrics,
-                        options,
-                        if cursor_claimed { None } else { cursor_tok },
-                        0,
-                        notes,
-                    );
+                    let cursor = if cursor_claimed { None } else { cursor_tok };
+                    let lay = || {
+                        layout_region_lines(
+                            doc,
+                            tokens,
+                            s,
+                            e,
+                            cx,
+                            cx + cw,
+                            0,
+                            None,
+                            false,
+                            base_state,
+                            metrics,
+                            options,
+                            cursor,
+                            0,
+                            notes,
+                        )
+                    };
+                    let out = match notes.scratch {
+                        Some(scr) => scr.region((s, e, cx, cx + cw, 0, cursor), base_state, notes, lay),
+                        None => Rc::new(lay()),
+                    };
                     row_h = row_h.max(out.end_y_wpu);
                     cursor_claimed |= out.cursor.is_some();
                     row_outs.push(out);
@@ -5124,6 +5174,9 @@ fn layout_columns_on_page(
                 if ri + 1 < num_rows {
                     cur_y += row_gap_wpu;
                 }
+            }
+            if let Some(scr) = notes.scratch {
+                scr.retain_regions(|tok| overflowed && tok >= next_tok);
             }
             ColumnsPageOutput {
                 lines: out_lines,
@@ -5375,6 +5428,7 @@ struct BlockNotes<'a> {
     total_pages: usize,
     metrics: &'a dyn FontMetricsProvider,
     options: &'a LayoutOptions,
+    scratch: Option<&'a LayoutScratch>,
 }
 
 /// Call `f` for every live note reference in `range`, keeping the note counters of `state`.
@@ -5424,6 +5478,7 @@ impl<'a> BlockNotes<'a> {
         total_pages: usize,
         metrics: &'a dyn FontMetricsProvider,
         options: &'a LayoutOptions,
+        scratch: &'a LayoutScratch,
     ) -> Self {
         let mut page_state = state.clone();
         let mut notes = BTreeMap::new();
@@ -5439,6 +5494,7 @@ impl<'a> BlockNotes<'a> {
             total_pages,
             metrics,
             options,
+            scratch: Some(scratch),
         }
     }
 
@@ -5458,6 +5514,7 @@ impl<'a> BlockNotes<'a> {
             total_pages: 0,
             metrics,
             options,
+            scratch: None,
         }
     }
 
@@ -5477,6 +5534,11 @@ impl<'a> BlockNotes<'a> {
     /// Reference text shown for the note whose On code is token `idx`.
     fn label(&self, idx: usize) -> Option<String> {
         self.notes.get(&idx).map(|n| n.method.format_number(n.num))
+    }
+
+    /// Reference texts of all notes in `range`.
+    fn labels_in(&self, range: std::ops::Range<usize>) -> Vec<String> {
+        self.notes.range(range).map(|(_, n)| n.method.format_number(n.num)).collect()
     }
 
     fn footnote_lines(&self, note: &BlockNote, uses_total_pages: &mut bool) -> Vec<LayoutLine> {
@@ -5562,6 +5624,7 @@ fn layout_single_page(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     cursor_tok: Option<usize>,
+    scratch: &LayoutScratch,
 ) -> SinglePageOutcome {
     let mut accepted_hoists: BTreeSet<usize> = BTreeSet::new();
     let mut reverted_hoists: BTreeSet<usize> = BTreeSet::new();
@@ -5594,6 +5657,7 @@ fn layout_single_page(
                 metrics,
                 options,
                 &mut page_uses_total_pages,
+                scratch,
             );
             let text_h = if page_start_tok < tokens.len() {
                 default_metrics_for(&state, metrics).line_height_wpu
@@ -5707,6 +5771,7 @@ fn layout_single_page(
             metrics,
             options,
             &mut chrome_uses_total,
+            scratch,
         );
         page_uses_total_pages |= chrome_uses_total;
 
@@ -5740,7 +5805,7 @@ fn layout_single_page(
         let mut skip_counter_off = false;
         let mut skip_endnote_place_off = false;
 
-        let mut current: Vec<PendingItem> = Vec::new();
+        let mut current = PendingLine::default();
         let mut line_start_tok = page_start_tok;
         let mut line_start_state = state.clone();
         let mut line_start_f1 = f1_skip_depth_at_page_start;
@@ -5792,7 +5857,7 @@ fn layout_single_page(
         if let Some(tr) = page_table_resume {
             let default_cw =
                 (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu).max(120);
-            let tbl = parse_table_at(tokens, tr.table_start_tok, default_cw);
+            let tbl = scratch.table(tokens, tr.table_start_tok, default_cw);
             max_inspected_tok = max_inspected_tok.max(tbl.end_tok);
             let mut notes = BlockNotes::collect(
                 doc,
@@ -5804,6 +5869,7 @@ fn layout_single_page(
                 estimated_total_pages,
                 metrics,
                 options,
+                scratch,
             );
             if state.footnote_options.restart_each_page {
                 let first_cell = tbl.rows.get(tr.next_row_idx).and_then(|r| r.cells.first());
@@ -5887,6 +5953,7 @@ fn layout_single_page(
                     estimated_total_pages,
                     metrics,
                     options,
+                    scratch,
                 );
                 let out = layout_columns_with_notes(
                     doc,
@@ -6596,7 +6663,7 @@ fn layout_single_page(
                     }
                     let default_cw =
                         (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu).max(120);
-                    let tbl = parse_table_at(tokens, idx, default_cw);
+                    let tbl = scratch.table(tokens, idx, default_cw);
                     max_inspected_tok = max_inspected_tok.max(tbl.end_tok);
                     let notes = BlockNotes::collect(
                         doc,
@@ -6608,6 +6675,7 @@ fn layout_single_page(
                         estimated_total_pages,
                         metrics,
                         options,
+                        scratch,
                     );
                     let out = layout_table_on_page(
                         doc,
@@ -6739,6 +6807,7 @@ fn layout_single_page(
                         estimated_total_pages,
                         metrics,
                         options,
+                        scratch,
                     );
                     let out = layout_columns_with_notes(
                         doc,
@@ -7309,7 +7378,7 @@ fn layout_single_page(
             }
             let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(600) as i64
                 * SUB_WPU_PER_WPU;
-            let eff_cur_sub = effective_line_end_sub(&current, None, max_sub);
+            let eff_cur_sub = current.end_sub(None, max_sub);
             let Some(mut item) = make_token_pending_item(
                 tok,
                 idx,
@@ -7330,7 +7399,7 @@ fn layout_single_page(
                 last_char = Some((ch, st.clone()));
             }
 
-            let would_overflow = effective_line_end_sub(&current, Some(&item), max_sub) > max_sub;
+            let would_overflow = current.end_sub(Some(&item), max_sub) > max_sub;
 
             // Soft spaces at the right margin stay on the current line (suppressed at wrap).
             if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
@@ -7445,7 +7514,7 @@ fn layout_single_page(
                         tokens.get(current[break_after].token_index),
                         Some(Token::RawSingleByte(crate::codes::HYPH_SOFT))
                     );
-                    let tail: Vec<PendingItem> = current.drain(break_after + 1..).collect();
+                    let tail = current.split_off(break_after + 1);
                     if broke_at_soft_hyph {
                         let h = make_char_pending_item(
                             current[break_after].token_index,
@@ -7956,6 +8025,7 @@ fn layout_all_pages_pass_with_checkpoints(
     let mut page_entry_state = initial_state;
     let mut page_start_tok = 0usize;
     let mut f1_skip_depth_at_page_start = 0usize;
+    let scratch = LayoutScratch::default();
     let mut force_next_page = false;
     let mut uses_total_pages = false;
     let mut pages: Vec<PageLayout> = Vec::new();
@@ -7984,6 +8054,7 @@ fn layout_all_pages_pass_with_checkpoints(
             } else {
                 None
             },
+            &scratch,
         );
 
         uses_total_pages |= out.page_uses_total_pages;
@@ -8468,6 +8539,7 @@ impl IncrementalLayoutCache {
         let init_family = self.initial_font_family.clone();
         let init_size = self.initial_size_50pt;
         let est_total = self.estimated_total_pages;
+        let scratch = LayoutScratch::default();
 
         while page_start_tok < tokens.len() || force_next_page || new_pages.is_empty() {
             let entry_force = force_next_page;
@@ -8491,6 +8563,7 @@ impl IncrementalLayoutCache {
                 } else {
                     None
                 },
+                &scratch,
             );
             rebuilt += 1;
 
@@ -8684,6 +8757,7 @@ impl IncrementalLayoutCache {
             metrics,
             options,
             Some(cursor_tok),
+            &LayoutScratch::default(),
         );
         *rebuilt += 1;
         let dc = out.page_layout.cursor.map(|c| DocumentCursor {

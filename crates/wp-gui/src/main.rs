@@ -1970,9 +1970,23 @@ fn main() {
                                 }
                             }
                             dialogs::MasterDocDialogResult::Condense { save_subdocs } => {
-                                let res = st_rc.borrow_mut().condense_master(save_subdocs);
-                                if let Err(err) = res {
-                                    dialogs::show_error_dialog(&err);
+                                let mut res =
+                                    st_rc.borrow_mut().condense_master(save_subdocs, false);
+                                let changed = res.as_ref().map_or(&[][..], |r| &r.changed_paths);
+                                if !changed.is_empty()
+                                    && dialogs::show_changed_subdocuments_dialog(changed)
+                                {
+                                    res = st_rc.borrow_mut().condense_master(save_subdocs, true);
+                                }
+                                match res {
+                                    Ok(rep) if !rep.problems.is_empty() => {
+                                        dialogs::show_error_dialog(&format!(
+                                            "Subdocument(s) left expanded:\n{}",
+                                            rep.problems.join("\n")
+                                        ));
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => dialogs::show_error_dialog(&err),
                                 }
                                 need_full_redraw = true;
                             }
