@@ -4,6 +4,8 @@ Clean-room-style Rust reimplementation of **WordPerfect 8.1 for Linux**, targeti
 
 Uses a **Hybrid UI architecture**: `fltk-rs` provides the classic Motif-style window chrome, menus, and dialogs, while `wp-render` renders the document page and Reveal Codes split pane into a pure-Rust RGBA pixel buffer blitted via `fl_draw_image()`.
 
+> **Status: in development, not ready for release.** wordexact does not yet reach WP 8.1 parity. A check against the real program found large gaps in file compatibility, display, speed and features: see [the audit](docs/AUDIT-2026-12-30.md) and [ROADMAP.md](ROADMAP.md) Phases 10-15.
+
 ## Workspace Crates
 
 | Crate | Role | Rendering / GUI Deps |
@@ -134,7 +136,7 @@ See [reference/NOTES.md](reference/NOTES.md) for required runtime `.deb`s, the `
 
 ## Roadmap Status
 
-See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
+See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates. "Complete" below means implemented and tested inside wordexact; the [2026-12-30 audit](docs/AUDIT-2026-12-30.md) lists where that does not match real WP 8.1.
 
 - **Phase 0 — Reference Lab & Binary Triage:** Complete (`docs/re/00-triage.md`, `docs/re/01-symbols.md`, live Docker + `Xvfb` oracle verified with `.wpd` open/save round-trip).
 - **Phase 1 — Minimal `.wpd` & Reveal Codes Engine (`wp-core`):** Complete (`docs/re/02-wpd-format.md`, `docs/re/03-corpus-testing.md`; live WP 8.1 Gate A–D round-trip verification and 335-file `corpus-v1` stress test passing 100% with 0 panics).
@@ -161,3 +163,7 @@ See [ROADMAP.md](ROADMAP.md) for full milestones and phase gates.
 - Only small synthetic clean-room `.wpd` fixtures are allowed in [tests/fixtures/](tests/fixtures/README.md), and clean-room uncompiled `.wcm` fixtures in [tests/macros/](tests/macros/README.md).
 - Keep `crates/wp-core` strictly free of GUI and OS-specific rendering dependencies.
 - Run `cargo test --workspace` after every code change. See [AGENTS.md](AGENTS.md) for full agent instructions.
+
+## License
+
+Licensed under either the [MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for included software.

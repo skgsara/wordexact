@@ -10,6 +10,10 @@
   - **Windows:** `x86` (`i686`), `x86_64`, `arm64` (`aarch64`)
 - **Long-Term Performance & Memory Benchmark:** Under the hardware performance/memory envelope of WordPerfect 8.1 for Linux's minimum requirements (486/Pentium-class CPU cap, 16–24 MB RAM budget), `wordexact` must match or exceed original 32-bit `xwp` speed and stay within budget across startup, open, sustained typing, scrolling, Reveal Codes toggle, and PS/PDF export.
 
+> **Status correction (2026-12-30).** An audit against the live WP 8.1 binary ([docs/AUDIT-2026-12-30.md](docs/AUDIT-2026-12-30.md)) found that several items below were marked complete without meeting the parity goal. `[~]` means: built and tested inside wordexact, but **not** compatible with, or not matching, real WP 8.1. The remaining work is Phases 10-15. No release may claim "full WP 8.1 parity" before Phase 15's gate passes.
+
+**Definition of done from here on:** a feature is `[x]` only when (1) WP 8.1 recognises wordexact's file natively, (2) wordexact reads and displays WP's own files containing it, and (3) the live check is recorded in `docs/re/`. A match with wordexact's own output on other platforms is not evidence of parity.
+
 ---
 
 ## Phase 0: Reference Lab & Binary Triage
@@ -25,7 +29,7 @@
 - [x] **Gate:** Round-trip test — open a real WP 8.1 `.wpd` file in `wp-cli`, save it back out, and verify the real WP 8.1 opens it cleanly.
 
 ## Phase 2: Font Metrics & Pixel-Exact Canvas (`wp-render`)
-- [x] Load extracted Corel Type 1 fonts (`.pfb`/`.afm`) in `wp-render` using FreeType with fixed hinting/rasterization settings across all OSes.
+- [~] Load extracted Corel Type 1 fonts (`.pfb`/`.afm`) in `wp-render` using FreeType with fixed hinting/rasterization settings across all OSes. **Correction: WP uses its own Type 1 rasterizer; exact ink match is 50.7%. See Phase 13.**
 - [x] Reverse-engineer WP 8.1's line-breaking, word-wrap, and WPU (WordPerfect Units, 1200 units/inch) coordinate math.
 - [x] Render a single-page document and the bottom **Reveal Codes** split pane to an in-memory RGBA buffer (`PNG` exportable via `wp-cli`).
 - [x] **Gate:** Visual diff of a 1-page formatted document rendered by `wp-cli` vs. a screenshot of real WP 8.1 in `Xvfb`.
@@ -42,9 +46,9 @@
 
 ## Phase 5: Feature Parity Expansion (Iterative)
 - [x] Multi-page pagination, headers/footers, and page numbering.
-- [x] Tables, columns, and styles.
-- [x] PostScript / PDF export engine matching WP 8.1's exact page layout.
-- [x] Macro engine & remaining preference dialogs.
+- [~] Tables, columns, and styles. **Correction: native line styles, fills, alignment and some column types are not read. See Phase 11.**
+- [~] PostScript / PDF export engine matching WP 8.1's exact page layout. **Correction: never compared with WP's own print; page counts differ in 19/92 templates. See Phases 10 and 13.**
+- [~] Macro engine & remaining preference dialogs. **Correction: 15 of 28 shipped US macros do not parse, and unknown commands are skipped silently. See Phase 14.**
 
 ## Phase 6: Authentic WP 8.1 FLTK GUI & Clean-Room Motif Icon Set (`wp-gui`)
 - [x] Add cohesive clean-room 16-color Motif pixel-art icons (`crates/wp-gui/src/icons.rs`: 30× `16×16` toolbar/property-bar icons + 10× `24×24` Preferences Hub icons + classic etched disabled variants).
@@ -57,7 +61,7 @@
 - [x] Replace `Vec<Token>` edits with a **gap buffer** for `O(1)` typing locality and replace whole-document undo snapshots with a compact **delta undo log**.
 - [x] Cache `DocumentLayout` incrementally, reuse a persistent `PixelBuffer` with dirty-rect repaint (decoupling cursor blink to a tiny caret rect), add lazy AFM indexing and a bounded 1-bit packed glyph LRU cache.
 - [x] Implement **MDI multi-document tabs/windows** (`Window -> Cascade`, multiple open `.wpd` buffers) on top of the low-memory architecture.
-- [x] Tune `[profile.release]` (`lto`, `codegen-units = 1`, `strip`) and build an automated speed + Peak RSS benchmark harness comparing `wordexact` directly against live 32-bit `xwp` under identical constrained CPU/RAM caps.
+- [~] Tune `[profile.release]` (`lto`, `codegen-units = 1`, `strip`) and build an automated speed + Peak RSS benchmark harness comparing `wordexact` directly against live 32-bit `xwp` under identical constrained CPU/RAM caps. **Correction: the benchmark timed its own sleeps on a 3-page file; typing and long documents miss the target. See Phase 12.**
 
 ## Phase 8: 9-Platform Build & Bit-Exact Parity Matrix
 - [x] Convert remaining `f32` rounding in `wp-render` (`renderer.rs`, `buffer.rs`) to pure integer arithmetic to eliminate x87/FMA drift across `i686`/`armv7`/`aarch64`/`x86_64`.
@@ -66,6 +70,56 @@
 
 ## Phase 9: Complete WordPerfect 8.1 Feature Parity (Iterative Milestones M1–M4)
 - [x] **M1 (Typography & Layout Completeness):** Fixed known M2/M3 layout deltas (`0xD3 0x05` mid-line flush → `f1_1px=0.8863`; fixed-pitch `0 WPU` auto-leading + truncating `size_50pt / 3` → `f1_1px=0.8765`, up from `0.7100`), custom tab stops & dot leaders (`0xD3 0x04`, `0xE0`, `0xD4 0x00`/`0x1E`, inline `TabTarget` same-line `CenterOnMargins`+`FlushRight`, multi-tab `Decimal`/`Right`/`Center` wrap math), Left/Hanging/Double indents (line-1 right margin) & Back Tab, hyphenation (`0xD3 0x02/03/06`, `0x82/84/86/90`, clean-room H-Zone engine), Keep Together / Widow-Orphan / Center Page, Advance (6 modes), Delay Codes (`0xD1 0x15` + `0x08`), Draft & Two-Page Views, all 15 WP Character Sets (`Ctrl+W`, verified Set 3/6/7/8 indices, zero-float procedural fallbacks, Box Drawing vector + conditional Base-14 `Symbol`/`/ToUnicode` export). Verified **91/91** debug & release tests (0 warnings), **64/64 `[MATCH]`** determinism digests, live WP 8.1 cross-open & M2/M3 oracles, GUI `Xvfb` suites, `no-pango` (`FT_SYMBOLS=0`), and 49/49 `--embed-fonts` corpus PDFs (`1,331` pages). *(See [`docs/re/14-typography-layout-charsets.md`](docs/re/14-typography-layout-charsets.md).)*
-- [x] **M2 (Long-Document & Legal/Academic Tools):** Footnotes & Endnotes (`0xD7 0x00..=0x03`, `0xDA 0x0E..=0x11`, Endnote Placement `0xD3 0x14/15`), Watermarks A/B (`0xD6 0x04/05`, `0xD4 0x19` 25% shading, `SUPPRESS_WATERMARK_A = 0x40`), Comments (`0xD4 0x1D` → `0x1B` → `0x08`, `#FFFFC8` bubble, excluded from `pdftotext`), Bookmarks & QuickMark (`0xD4 0x25` → `0x09`), Hyperlinks (`0xDB 0x40/41`, button bevel, PDF `/Annots` `/URI`/`/Dest`), Outlines / Bullets & Numbering / Counters (`0xDC 0x50..=0x55`, remapped off WP 6–8 `0xDC 0x11` collision), Generated Lists (TOC, Index w/ `2-4` collapsing, TOA w/ `passim`, Cross-References, idempotent fixed-point `generate_document`), Master/Subdocuments (PID remap & cycle guard), and Document Compare (LCS/Myers Word/Phrase/Sentence/Paragraph, `[Redln]`/`[Stkout]`, Accept/Reject). Verified **95/95** debug & release tests (0 warnings), **0** floats in `wp-render`, **70/70 `[MATCH]`** determinism digests (`65/65` unchanged vs M1 baseline), live WP 8.1 cross-open (`p1_ink_px=4500`), 7-page `[0,0,0,0,0,0,0]` GS parity, all 5 `Xvfb` GUI suites, `no-pango` (`FT_COUNT=0`), and 49/49 `--embed-fonts` corpus PDFs (`1,415` pages). *(See [`docs/re/15-longdoc-legal-academic.md`](docs/re/15-longdoc-legal-academic.md).)*
-- [x] **M3 (Graphics Boxes, Images, Full Tables & Equations):** Graphics Boxes (`0xDB 0x80`, anchors, authentic WP `SquareLeft`/`SquareRight` wrap, borders, shading, captions), 7 pure-Rust codecs (PNG, BMP, JPEG, TIFF, EPS, WPG 1.0/2.0) & PS/PDF `/XObject /Image` embedding, clean-room Vector Draw & Chart tool (`WEV1` in `0x6F`), WP Equation Editor (pure-integer 2D math layout), Table Pro (`0xDB 0x82..=0x84`, `Tab`/`Shift+Tab`/`Ctrl+Tab`, row/col insert/delete w/ ref shifting, repeating header rows, custom borders/shading, spreadsheet formulas w/ `#CYCLE!` detection) & inline Floating Cells (`0xDB 0x85/86`), plus Windows `pdftotext -enc UTF-8` CI fix. Verified **105/105** debug & release tests (0 warnings), **0** floats in `wp-render`, `no-pango` (`FT_COUNT=0`, `25` libs), 3-page `[0, 0, 0]` GS parity, all 8 offline diff scripts, all 6 `Xvfb` GUI suites, **49/49** `--embed-fonts` corpus PDFs (`1,416` pages), **183/183** real corpus `0x6F` WPG 2.0 packets decoded cleanly (`0` panics), and live GitHub Actions CI run [`52765625235`](https://github.com/skgsara/wordexact/actions/runs/52765625235) (`5bb5f54`): **76/76 `[MATCH]`** across all 7 Linux & Windows runners (`71/71` unchanged vs M2 CI baseline `52755813661`). *(See [`docs/re/16-graphics-equations-table-pro.md`](docs/re/16-graphics-equations-table-pro.md).)*
-- [x] **M4 (Proofing, Mail Merge, Converters & Native Printing):** Clean-room Spell-As-You-Go & Spell Checker (English lexicon + morphology + Hunspell `.dic`/`.aff`, pure-integer wavy red squiggle `[220,20,20,255]`, `spell_dict_rev` invalidation), QuickCorrect (as-you-type + batch), Thesaurus (+ custom `.ths`, recursive drill-down UI), Mail Merge (`0xDB 0x90..=0x9B`, `.wpd`/table/delimited, `IF`/`IFBLANK`/`IFNOTBLANK`/`ELSE`/`ENDIF`/`NEXTRECORD`/`DATE`, `--fixed-date`, blank-line removal), #10–DL Envelopes (pure-integer USPS POSTNET WPG 2.0 barcode), Avery 5160–5167 Labels, Multi-Key Sort, Converters (OLE2 CFBF v3/v4, WP 4.2/5.0/5.1, bidirectional RTF 1.5/HTML5/Plain Text UTF-8/UTF-16/CP1252, XOR-encrypted `.wpd`), Native OS Printing (CUPS `lp`/`lpr`/`lpstat`, Win32/PowerShell raw spooling, `--dry-run`, `--spool-file`), full M1–M4 PerfectScript macro coverage, and `wp-cli` 8 MiB main-thread stack fix (`fc23cd3`). Verified **120/120** debug & release tests (0 warnings), **0** floats in `wp-render`, `no-pango` (`5.8 MiB`, `FT_SYMBOLS=0`, `25` libs), **9/9** offline diff suites (`[0]` GS on M4 envelope, `[0,0,0]` on M3), **7/7** `Xvfb` GUI suites, `335`-file `test_wpd_corpus.py`, **284/286** legacy corpus conversions (`wp50` 10/10, `wp51` 272/272, `wp42_and_mac` 2/4, `0` panics), and live GitHub Actions CI run [`52778553250`](https://github.com/skgsara/wordexact/actions/runs/52778553250) (`fc23cd3`): **82/82 `[MATCH]`** across all 7 Linux & Windows runners (`76/76` unchanged vs M3 CI baseline `52765625235`; macOS opt-in via `include_macos=true`). *(See [`docs/re/17-proofing-merge-converters-printing.md`](docs/re/17-proofing-merge-converters-printing.md).)*
+- [~] **M2 (Long-Document & Legal/Academic Tools):** Footnotes & Endnotes (`0xD7 0x00..=0x03`, `0xDA 0x0E..=0x11`, Endnote Placement `0xD3 0x14/15`), Watermarks A/B (`0xD6 0x04/05`, `0xD4 0x19` 25% shading, `SUPPRESS_WATERMARK_A = 0x40`), Comments (`0xD4 0x1D` → `0x1B` → `0x08`, `#FFFFC8` bubble, excluded from `pdftotext`), Bookmarks & QuickMark (`0xD4 0x25` → `0x09`), Hyperlinks (`0xDB 0x40/41`, button bevel, PDF `/Annots` `/URI`/`/Dest`), Outlines / Bullets & Numbering / Counters (`0xDC 0x50..=0x55`, remapped off WP 6–8 `0xDC 0x11` collision), Generated Lists (TOC, Index w/ `2-4` collapsing, TOA w/ `passim`, Cross-References, idempotent fixed-point `generate_document`), Master/Subdocuments (PID remap & cycle guard), and Document Compare (LCS/Myers Word/Phrase/Sentence/Paragraph, `[Redln]`/`[Stkout]`, Accept/Reject). Verified **95/95** debug & release tests (0 warnings), **0** floats in `wp-render`, **70/70 `[MATCH]`** determinism digests (`65/65` unchanged vs M1 baseline), live WP 8.1 cross-open (`p1_ink_px=4500`), 7-page `[0,0,0,0,0,0,0]` GS parity, all 5 `Xvfb` GUI suites, `no-pango` (`FT_COUNT=0`), and 49/49 `--embed-fonts` corpus PDFs (`1,415` pages). *(See [`docs/re/15-longdoc-legal-academic.md`](docs/re/15-longdoc-legal-academic.md).)* **Correction: outline, counter, link, list, cross-reference and subdocument codes are not WP's. See Phase 11.**
+- [~] **M3 (Graphics Boxes, Images, Full Tables & Equations):** Graphics Boxes (`0xDB 0x80`, anchors, authentic WP `SquareLeft`/`SquareRight` wrap, borders, shading, captions), 7 pure-Rust codecs (PNG, BMP, JPEG, TIFF, EPS, WPG 1.0/2.0) & PS/PDF `/XObject /Image` embedding, clean-room Vector Draw & Chart tool (`WEV1` in `0x6F`), WP Equation Editor (pure-integer 2D math layout), Table Pro (`0xDB 0x82..=0x84`, `Tab`/`Shift+Tab`/`Ctrl+Tab`, row/col insert/delete w/ ref shifting, repeating header rows, custom borders/shading, spreadsheet formulas w/ `#CYCLE!` detection) & inline Floating Cells (`0xDB 0x85/86`), plus Windows `pdftotext -enc UTF-8` CI fix. Verified **105/105** debug & release tests (0 warnings), **0** floats in `wp-render`, `no-pango` (`FT_COUNT=0`, `25` libs), 3-page `[0, 0, 0]` GS parity, all 8 offline diff scripts, all 6 `Xvfb` GUI suites, **49/49** `--embed-fonts` corpus PDFs (`1,416` pages), **183/183** real corpus `0x6F` WPG 2.0 packets decoded cleanly (`0` panics), and live GitHub Actions CI run [`52765625235`](https://github.com/skgsara/wordexact/actions/runs/52765625235) (`5bb5f54`): **76/76 `[MATCH]`** across all 7 Linux & Windows runners (`71/71` unchanged vs M2 CI baseline `52755813661`). *(See [`docs/re/16-graphics-equations-table-pro.md`](docs/re/16-graphics-equations-table-pro.md).)* **Correction: graphics, equation and formula codes are not WP's; never checked live. See Phase 11.**
+- [~] **M4 (Proofing, Mail Merge, Converters & Native Printing):** Clean-room Spell-As-You-Go & Spell Checker (English lexicon + morphology + Hunspell `.dic`/`.aff`, pure-integer wavy red squiggle `[220,20,20,255]`, `spell_dict_rev` invalidation), QuickCorrect (as-you-type + batch), Thesaurus (+ custom `.ths`, recursive drill-down UI), Mail Merge (`0xDB 0x90..=0x9B`, `.wpd`/table/delimited, `IF`/`IFBLANK`/`IFNOTBLANK`/`ELSE`/`ENDIF`/`NEXTRECORD`/`DATE`, `--fixed-date`, blank-line removal), #10–DL Envelopes (pure-integer USPS POSTNET WPG 2.0 barcode), Avery 5160–5167 Labels, Multi-Key Sort, Converters (OLE2 CFBF v3/v4, WP 4.2/5.0/5.1, bidirectional RTF 1.5/HTML5/Plain Text UTF-8/UTF-16/CP1252, XOR-encrypted `.wpd`), Native OS Printing (CUPS `lp`/`lpr`/`lpstat`, Win32/PowerShell raw spooling, `--dry-run`, `--spool-file`), full M1–M4 PerfectScript macro coverage, and `wp-cli` 8 MiB main-thread stack fix (`fc23cd3`). Verified **120/120** debug & release tests (0 warnings), **0** floats in `wp-render`, `no-pango` (`5.8 MiB`, `FT_SYMBOLS=0`, `25` libs), **9/9** offline diff suites (`[0]` GS on M4 envelope, `[0,0,0]` on M3), **7/7** `Xvfb` GUI suites, `335`-file `test_wpd_corpus.py`, **284/286** legacy corpus conversions (`wp50` 10/10, `wp51` 272/272, `wp42_and_mac` 2/4, `0` panics), and live GitHub Actions CI run [`52778553250`](https://github.com/skgsara/wordexact/actions/runs/52778553250) (`fc23cd3`): **82/82 `[MATCH]`** across all 7 Linux & Windows runners (`76/76` unchanged vs M3 CI baseline `52765625235`; macOS opt-in via `include_macos=true`). *(See [`docs/re/17-proofing-merge-converters-printing.md`](docs/re/17-proofing-merge-converters-printing.md).)* **Correction: merge codes are not WP's. See Phases 10, 11 and 14.**
+
+## Phase 10: Data Safety (before any build is given to users)
+- [ ] Bullets, outline items and counters written by wordexact never hang WP 8.1 or lose text there; note references show the right number.
+- [ ] Tables break across pages, so canvas, PostScript and PDF never drop text off the page; exports warn if anything is off-page.
+- [ ] Atomic saves, working Timed/Original backups with crash recovery, Save as the default answer when closing, a format prompt before replacing legacy files, and reported macro file errors.
+- [ ] Readable text on machines without Type 1 fonts (bundled, freely licensed fallback fonts).
+- [ ] Spell checker with a proper, freely licensed word list and an auto-fix that never changes correct words.
+- [ ] Malformed images cannot crash the program or exhaust memory.
+- [ ] `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md`.
+- [ ] Owner decision: review `corpus-v1`. At least 3 files are International Maritime Organization circulars, not US-government works as labelled.
+- [ ] **Gate:** live WP 8.1 opens, edits and saves every fixture without a hang or lost text; full CI green.
+
+## Phase 11: Native File Compatibility
+Test inputs: Corel's shipped templates and samples (kept in gitignored `reference/`), plus the corpus. Each item means reading **and** writing WP's own encoding, and converting files that contain the old invented codes.
+- [ ] Graphics boxes and lines (`0xDF`), including images, text boxes, charts and equations.
+- [ ] Merge commands (`0xDE`); merge Corel's `form.ltr` with `address` correctly (8 records).
+- [ ] Table line styles, fills, alignment, cell attributes, fixed row heights and native formulas.
+- [ ] Hyperlinks, contents/index/authorities lists, cross-references, subdocuments and floating cells.
+- [ ] Automatic dates, labels, subdivided pages, remaining column types, curly quotes and named-font matching.
+- [ ] Lossless round trip: keep tab position bytes and margin trailing bytes (12,455 tab codes in 56 files are shortened today).
+- [ ] **Gate:** 148/148 real files byte-identical after an unedited round trip; WP 8.1 shows no `[Unknown]` code in any wordexact file.
+
+## Phase 12: Performance Envelope
+- [ ] Replace the benchmark: measure until the work is finished, include X server CPU, use 2-, 40- and 200-page documents.
+- [ ] Cut the cost per typed character (5.5 ms at 2 pages, 20 ms at 41 pages; WP is about 0.35 ms in total).
+- [ ] Bound layout memory (about 1.0-1.5 MB per page today) by keeping only nearby pages laid out in detail.
+- [ ] Owner decision: is "486/Pentium-class" an emulated limit, or real hardware? Real hardware needs an `i586` build without SSE2.
+- [ ] **Gate:** a 40-page document opens, edits and saves under 0.10 CPU / 24 MiB, no slower than WP 8.1 in any measured operation.
+
+## Phase 13: Canvas and Print Fidelity
+- [ ] Reproduce WP 8.1's own glyph rasterizer and advance rounding (FreeType's output does not match at any setting tried).
+- [ ] Fix line breaks, column positions, page counts, Outline/Shadow text and the Reveal Codes pane layout.
+- [ ] Use WP's native PostScript as the print reference. WP 8.1 for Linux has no PDF export, so the PDF goal becomes "PDF pages equal WP's PostScript pages".
+- [ ] Replace the `f1_1px >= 0.70` gates with exact-pixel, line-break and page-count checks.
+- [ ] **Gate:** exact canvas match on the fixtures; correct page counts for all 92 US templates.
+
+## Phase 14: Missing Features and Interface
+- [ ] The 87 missing and 26 shallow menu commands, including Grammatik, language modules, line numbering, drop caps, paragraph/page borders, date/time, highlight, Make It Fit, QuickFormat, Undo History, ExpressDocs-style templates, help, Internet Publisher and Version Control.
+- [ ] Editing existing graphics boxes, headers, footers, notes and watermarks from the GUI.
+- [ ] WP's default shortcuts, toolbar order, dialog controls and file dialog; correct menu check marks and Window list; blank first document.
+- [ ] Macro language coverage: all shipped macros run, and unknown commands are reported.
+- [ ] Remaining file converters, including MS Word.
+- [ ] **Gate:** every native menu command is mapped to a working equivalent, with a live comparison capture.
+
+## Phase 15: Packaging and Release
+- [ ] Release workflow building optimized binaries for the 7 Linux/Windows targets on a baseline old enough for current stable distributions (today's local build needs glibc 2.38).
+- [ ] Installers/packages, icon, desktop entry, file association, no console window on Windows, bundled crate licence texts, user documentation.
+- [ ] Interactive GUI tests on Windows and Linux in CI.
+- [ ] macOS (`x86_64`, `arm64`) once hosted runners return.
+- [ ] **Gate:** clean-machine install test on each target. An **alpha** may be published after Phase 10 plus this packaging work if its notes list the open phases.
