@@ -100,3 +100,28 @@ Verified by unpacking Corel's `.pfb` files (`WP-BoxDrawing`, `WP-Math`, `WP-Math
 | Live WP 8.1 M2 & M3 oracles (`diff_phase5_m2.py`, `diff_phase5_m3.py`) | **Both `[PASS]`**; `phase2_gate f1_1px=0.9335`, `phase5_multipage f1_1px=0.9905`, `phase5_m2 f1_1px=0.8863`, `phase5_m3 f1_1px=0.8765` (up from `0.7100`), all GS `[0,0,0]` |
 | GUI `Xvfb` suites | `test_phase3_gui_xvfb.py` (`diff_pixels=0`), `test_phase6_gui_xvfb.py` (5/5, `diff_px=0`), `test_phase7_mdi_xvfb.py` (5/5), `diff_phase9_m1.py --gui-xvfb` (`--draft` rc=0 matching `wp-cli` digest `a4a76a88c864`, `--two-page` rc=0, `Ctrl+W` dialog `diff_px=117297`, `Escape`+`Ctrl+Q` rc=0) — **all PASS** |
 | Corpus stress tests (`corpus-v1`) | `wp60` **6/6**, `wp61_81_bare` **43/43**, `0` failures, `0` panics, `286/286` pre-WP6 rejected; **49/49** WP 6.0–8.1 `--embed-fonts` PDF export (`1,331` pages, `0` failures) |
+
+## 6. Character sets 1, 4, 5 and 6 read from WP 8.1 (2026-12)
+
+The tables for sets 1, 4 and 5 had been written from memory and were wrong for many codes, both
+ways: WP's `(4,32)` `“` and `(4,31)` `”` showed as `„` and `‚`; a typed `Œ` was saved as `(1,88)`,
+which WP shows as `Þ`; a typed `°` became a small square. Codes without an entry, such as the ring
+`(1,14)` in `52° C`, were dropped.
+
+The tables now follow a chart of every code printed by the real WP 8.1 (`wprint`, "Passthru
+PostScript"): set 1 codes 0-239, set 4 codes 0-103, set 5 codes 0-254, set 6 codes 0-238.
+
+- Set 5 follows Zapf Dingbats from code 33 on.
+- `°` is saved as `(6,36)`, the degree sign. `(1,14)` from a file also shows as `°` and is saved
+  unchanged.
+- WP 8.1 has no euro sign. wordexact keeps `(4,72)`, which WP 8.1 draws as a circled U.
+- Codes with no single Unicode character, and set 6 codes above 122 except 136-139, have no entry.
+  A character without an entry shows as `□` on the page and in exported text instead of vanishing.
+  It is saved unchanged.
+- `(4,54)` and `(4,55)` (`ﬁ`, `ﬂ`) and `(1,152)` and `(1,153)` (`Ł`, `ł`) printed blank in the chart; their
+  entries are not confirmed by it.
+
+Sets 2, 7 and 9-14 were not checked. Files saved by earlier wordexact versions hold the old codes, so
+some symbols in them now show as they always did in WP.
+
+Regression tests: `crates/wp-core/tests/wp_characters.rs`.

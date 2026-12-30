@@ -4514,7 +4514,10 @@ impl Token {
             Token::HardReturn | Token::HardPage => Some('\n'),
             Token::SoftReturn | Token::HardSpace => Some(' '),
             Token::Tab => Some('\t'),
-            Token::ExtendedChar { set, char_num } => wp_extended_char_to_unicode(*set, *char_num),
+            // A WP character without a known Unicode value shows as a box instead of vanishing.
+            Token::ExtendedChar { set, char_num } => {
+                Some(wp_extended_char_to_unicode(*set, *char_num).unwrap_or('□'))
+            }
             Token::RawSingleByte(0x84) => Some('-'),
             Token::RawVariable(v) if v.is_hard_eol() || v.is_hard_page() => Some('\n'),
             Token::RawVariable(v) if v.is_soft_eol() => Some(' '),
