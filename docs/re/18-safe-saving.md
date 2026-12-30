@@ -1,0 +1,40 @@
+# 18. Safe Saving, Backups and Format Prompts
+
+Behaviour observed in the live WP 8.1 reference binary (`xwp` in Xvfb) and how wordexact follows it.
+
+## Observed in WP 8.1
+
+| Situation | Live behaviour |
+| --- | --- |
+| Close a modified document | `Save changes to /work/old.wp?` with **Yes** (default), **No**, **Cancel**. |
+| `Ctrl+S` on an opened WP 5.1 file | `File: old.wp was originally in WordPerfect 5.1/5.2 format. Save file in:` with **WordPerfect 6.x/7/8** (default), **WordPerfect 5.1/5.2**, **Other**, and OK / Cancel / Help. The file is unchanged until answered. |
+| Original format chosen, then saved again | The question is asked again on every save. |
+| WordPerfect 6.x/7/8 chosen | Same file name, WP 6-8 header; later saves do not ask. |
+| Timed Document Backup | On, every 10 minutes, in `/tmp/` by default. File name `wp_bk<n>.<pid>_<user>`, mode `0600`. The user's document is not written. |
+| Start after `kill -9` | `One or more backup files exist...` with **File Manager...** and **Continue**; controlled by "Show Timed Backup Files at Startup". |
+| Original Document Backup | Off by default. The previous version is kept as `<name>BK!` (`old.wp` gives `old.wpBK!`) in the document's own folder, even with a Backup Directory set. |
+
+The format prompt was only observed for a WP 5.1 file, not for RTF, HTML or text files.
+
+## wordexact
+
+- **Writing files:** `wp_core::atomic_write` writes a temporary file in the same folder, syncs it and
+  renames it over the target, so a failed or interrupted save leaves the old version intact. It
+  follows symbolic links and keeps the permission bits and owner. Files with several hard links,
+  or in a folder where no file can be created, are updated in place, writing the part that grows
+  first. ACLs and extended attributes are not copied.
+- **Save:** a file in any format other than WordPerfect 6/7/8 asks for the format. WP 4.2/5.x cannot
+  be written, so that choice is shown disabled. Password-protected files stay protected.
+- **Timed Backup:** copies go to the Backup Directory, or to `~/.wprc/backup` when none is set or it
+  cannot be used. This differs from WP's `/tmp/`, which other users can list and which is often
+  cleared at boot. A record and a lock file per running instance in `~/.wprc/backup` tell crashed
+  instances from live ones.
+- **Recovery:** the next start offers Open (default), Delete or Later. The document opens under
+  "... (recovered)" and is never tied to the user's file: Save asks for a name.
+- **Macros:** a failing `FileOpen`, `FileSave`, `ExportPdf`, `ExportPostScript`, `MergeRun`,
+  `LabelsCreate`, `DocumentCompare`, `MasterDocumentExpand`, `MasterDocumentCondense` or `Print`
+  ends the macro with an error unless `OnError` handles it. In the GUI, `FileOpen` and `FileNew`
+  use a document window of their own.
+
+`scripts/test_safe_saving_xvfb.py` drives the real GUI through these cases, including a full
+tmpfs and `kill -9`.
