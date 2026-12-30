@@ -2,7 +2,7 @@
 //!
 //! Pure integer math with zero GUI, FreeType, or OS dependencies.
 
-use crate::codes::PageNumberMethod;
+use crate::codes::{CounterCode, PageNumberMethod, RawVariableFunction, Token};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -135,6 +135,180 @@ pub fn format_outline_marker(preset: OutlinePreset, level: u8, counts: &[u32; 8]
     }
 }
 
+/// Format one outline level number using a WP 8.1 numbering-method byte
+/// (`0..=4` as [`PageNumberMethod`]; `6` = two-digit Arabic, used by the built-in Legal II).
+pub fn format_method_number(method: u8, n: u32) -> String {
+    match PageNumberMethod::from_wpd_code(method) {
+        Some(m) => m.format_number(n),
+        None if method == 6 => format!("{n:02}"),
+        None => PageNumberMethod::Arabic.format_number(n),
+    }
+}
+
+/// Placeholder character that stands for a number of `method` inside an outline level template.
+fn method_placeholder(method: u8) -> char {
+    match method {
+        1 => 'a',
+        2 => 'A',
+        3 => 'i',
+        4 => 'I',
+        6 => '0',
+        _ => '1',
+    }
+}
+
+/// One piece of an expanded outline level template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerPart {
+    Literal(char),
+    /// Current number of the 1-based outline level.
+    Number(u8),
+}
+
+/// WP 8.1 outline definition as stored in a `0x31` prefix packet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineStylePacket {
+    pub name: String,
+    /// Identity carried by `[Outline]` and `[Para Num]` codes.
+    pub hash: u16,
+    /// Per-level numbering-method bytes (see [`format_method_number`]).
+    pub methods: [u8; 8],
+    /// Per-level marker text with every number shown as "one", e.g. `"(a)"` or `"1.1.1"`.
+    pub templates: [String; 8],
+}
+
+impl OutlineStylePacket {
+    /// Definition whose levels print exactly what [`format_outline_marker`] prints for `preset`.
+    pub fn from_preset(preset: OutlinePreset, name: &str) -> Self {
+        let methods = match preset {
+            OutlinePreset::Paragraph => [0, 1, 3, 0, 1, 3, 0, 1],
+            OutlinePreset::Outline => [4, 2, 0, 1, 0, 1, 3, 1],
+            OutlinePreset::Headings => [4, 2, 0, 1, 3, 3, 3, 3],
+            OutlinePreset::Legal
+            | OutlinePreset::Legal2
+            | OutlinePreset::Numbers
+            | OutlinePreset::Bullets => [0; 8],
+        };
+        Self {
+            name: name.to_string(),
+            hash: crate::wpd::compute_style_hash(name),
+            methods,
+            templates: std::array::from_fn(|i| {
+                format_outline_marker(preset, i as u8 + 1, &[1; 8])
+            }),
+        }
+    }
+
+    /// Split the template of 1-based `level` into literal text and level numbers. Numbers are
+    /// matched right to left, so the last one always belongs to `level` itself.
+    pub fn marker_parts(&self, level: u8) -> Vec<MarkerPart> {
+        let lvl = level.clamp(1, 8);
+        let mut next = lvl;
+        let mut parts: Vec<MarkerPart> = self.templates[lvl as usize - 1]
+            .chars()
+            .rev()
+            .map(|c| {
+                if next > 0 && c == method_placeholder(self.methods[next as usize - 1]) {
+                    next -= 1;
+                    MarkerPart::Number(next + 1)
+                } else {
+                    MarkerPart::Literal(c)
+                }
+            })
+            .collect();
+        parts.reverse();
+        parts
+    }
+}
+
+/// Outline definition and paragraph-number counts in force at one document position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineState {
+    pub pid: Option<u16>,
+    pub methods: [u8; 8],
+    pub counts: [u32; 8],
+}
+
+impl Default for OutlineState {
+    fn default() -> Self {
+        Self {
+            pid: None,
+            // WP 8.1 numbers paragraphs with its Paragraph outline when none is defined.
+            methods: [0, 1, 3, 0, 1, 3, 0, 1],
+            counts: [0; 8],
+        }
+    }
+}
+
+impl OutlineState {
+    /// Apply an `[Outline]`, `[Para Num Set]` or `[Para Num]` code. A new definition alone
+    /// continues the running numbers, as WP 8.1 does.
+    pub fn apply(&mut self, code: &RawVariableFunction) -> bool {
+        if let Some((pid, methods)) = code.outline_define() {
+            self.pid = pid;
+            self.methods = methods;
+        } else if let Some((first, values)) = code.para_number_set() {
+            for (c, v) in self.counts.iter_mut().skip(first).zip(values) {
+                *c = u32::from(v);
+            }
+        } else if let Some(level) = code.outline_item_on() {
+            advance_outline_counts(&mut self.counts, level);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Text shown by a paragraph-number display code for 1-based `level`.
+    pub fn format_level(&self, level: u8) -> String {
+        let i = level.clamp(1, 8) as usize - 1;
+        format_method_number(self.methods[i], self.counts[i])
+    }
+
+    /// Visible marker of the item whose `[Para Num]` On code directly precedes `inner`.
+    pub fn marker_text<'a>(&self, inner: impl Iterator<Item = &'a Token>) -> String {
+        let mut out = String::new();
+        let mut in_number = false;
+        for tok in inner {
+            if let Token::RawVariable(rv) = tok {
+                if rv.is_outline_item_off() {
+                    break;
+                }
+                if let Some(level) = rv.para_number_display_on() {
+                    out.push_str(&self.format_level(level));
+                    in_number = true;
+                } else if rv.is_para_number_display_off() {
+                    in_number = false;
+                }
+            } else if tok.is_line_break() {
+                break;
+            } else if !in_number {
+                out.extend(tok.to_plain_text());
+            }
+        }
+        out
+    }
+}
+
+/// Build one complete `[Para Num]` item for 1-based `level`. `state` must already include it.
+pub fn outline_item_tokens(state: &OutlineState, style: &OutlineStylePacket, level: u8) -> Vec<Token> {
+    let mut out = vec![Token::RawVariable(RawVariableFunction::outline_item_on_code(
+        level, style.hash,
+    ))];
+    for part in style.marker_parts(level) {
+        match part {
+            MarkerPart::Literal(c) => out.push(Token::Char(c)),
+            MarkerPart::Number(l) => {
+                out.push(Token::RawVariable(RawVariableFunction::para_number_display_on_code(l)));
+                out.extend(state.format_level(l).chars().map(Token::Char));
+                out.push(Token::RawVariable(RawVariableFunction::para_number_display_off_code()));
+            }
+        }
+    }
+    out.push(Token::RawVariable(RawVariableFunction::outline_item_off_code()));
+    out
+}
+
 /// Increment `counts` at 1-based `level` (`1..=8`) and reset all deeper child levels to `0`.
 pub fn advance_outline_counts(counts: &mut [u32; 8], level: u8) {
     let lvl = level.clamp(1, 8) as usize;
@@ -142,6 +316,17 @@ pub fn advance_outline_counts(counts: &mut [u32; 8], level: u8) {
     for c in &mut counts[lvl..] {
         *c = 0;
     }
+}
+
+/// WP 8.1 stores counter names in a fixed 32-byte field: 15 UTF-16 units and a terminator.
+pub fn counter_name(name: &str) -> String {
+    let mut units = 0;
+    name.chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 15
+        })
+        .collect()
 }
 
 /// Maximum number of levels supported by a WordPerfect named Counter.
@@ -160,7 +345,8 @@ impl Default for CounterValue {
         Self {
             levels: 1,
             methods: [PageNumberMethod::Arabic; MAX_COUNTER_LEVELS],
-            values: [0; MAX_COUNTER_LEVELS],
+            // WP 8.1 counters start at 1.
+            values: [1; MAX_COUNTER_LEVELS],
         }
     }
 }
@@ -184,12 +370,12 @@ impl CounterValue {
         self.values[idx] = value;
     }
 
-    /// Increment `level` (1-based) and reset deeper child levels to `0`.
+    /// Increment `level` (1-based) and reset deeper child levels to `1`, as WP 8.1 does.
     pub fn increment_level(&mut self, level: u8) {
         let idx = (level.clamp(1, MAX_COUNTER_LEVELS as u8) - 1) as usize;
         self.values[idx] = self.values[idx].saturating_add(1);
         for v in &mut self.values[idx + 1..] {
-            *v = 0;
+            *v = 1;
         }
     }
 
@@ -221,6 +407,25 @@ impl CounterState {
             .insert(name.to_string(), CounterValue::new(levels, methods, initial));
     }
 
+    /// Apply a native Counter code to the counter defined by `def`.
+    pub fn apply(&mut self, def: &crate::wpd::CounterPacketDef, op: &CounterCode) {
+        let c = self.entries.entry(def.name.clone()).or_insert_with(|| {
+            CounterValue::new(def.levels, def.methods, [1; MAX_COUNTER_LEVELS])
+        });
+        c.levels = def.levels;
+        c.methods = def.methods;
+        match op {
+            CounterCode::Set(first, values) => {
+                for (slot, v) in c.values.iter_mut().skip(*first).zip(values) {
+                    *slot = u32::from(*v);
+                }
+            }
+            CounterCode::Increase(l) => c.increment_level(*l),
+            CounterCode::Decrease(l) => c.decrement_level(*l),
+            CounterCode::Display(_) => {}
+        }
+    }
+
     pub fn get_or_default_mut(&mut self, name: &str) -> &mut CounterValue {
         self.entries.entry(name.to_string()).or_default()
     }
@@ -244,12 +449,6 @@ impl CounterState {
             .unwrap_or_else(|| "0".to_string())
     }
 
-    pub fn increment_and_display(&mut self, name: &str, level: u8) -> String {
-        let c = self.get_or_default_mut(name);
-        c.increment_level(level);
-        c.format_level(level)
-    }
-
     pub fn format_snapshot(&self, name: &str, level: u8) -> Option<String> {
         self.entries.get(name).map(|c| c.format_level(level))
     }
@@ -267,27 +466,6 @@ pub enum CounterAction {
 }
 
 impl CounterAction {
-    pub fn to_code_and_value(self) -> (u8, u32) {
-        match self {
-            Self::Set { value } => (0, value),
-            Self::Increase => (1, 0),
-            Self::Decrease => (2, 0),
-            Self::Display => (3, 0),
-            Self::IncreaseAndDisplay => (4, 0),
-        }
-    }
-
-    pub fn from_code_and_value(code: u8, value: u32) -> Option<Self> {
-        match code {
-            0 => Some(Self::Set { value }),
-            1 => Some(Self::Increase),
-            2 => Some(Self::Decrease),
-            3 => Some(Self::Display),
-            4 => Some(Self::IncreaseAndDisplay),
-            _ => None,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Set { .. } => "Set",

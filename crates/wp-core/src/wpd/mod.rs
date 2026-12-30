@@ -4,6 +4,7 @@
 //! and prefix packets, and the linear document-area token stream.
 
 pub mod header;
+mod legacy;
 pub mod prefix;
 pub mod stream;
 
@@ -11,8 +12,9 @@ pub use header::{
     parse_header, write_header, WpdHeader, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET,
     WPD_HEADER_LEN, WPD_MAGIC,
 };
+pub(crate) use legacy::upgrade_legacy_codes;
 pub use prefix::{
-    compute_style_hash, system_style_id_for_name, system_style_name, BookmarkPacketData,
+    bullet_style_name, compute_style_hash, system_style_id_for_name, system_style_name, BookmarkPacketData,
     CounterPacketDef, DocumentSummary, OutlineStylePacket, PrefixPacket, StyleDefinition,
     StyleKind, SummaryDate, WpdPrefix, OLE_COMPOUND_MAGIC, PACKET_BOOKMARK_DATA,
     PACKET_BORDER_STYLE, PACKET_COMMENT_REF, PACKET_COUNTERS_DATA, PACKET_DESIRED_FONT,
@@ -24,6 +26,7 @@ pub use prefix::{
 };
 pub use stream::{
     decode_document_area, encode_document_area, encode_document_area_iter, fixed_function_len,
+    encode_paired_document_area, unpaired_expansion_codes,
 };
 
 use crate::codes::Token;

@@ -971,8 +971,12 @@ impl RawVariableFunction {
         if let Some((kind, method)) = self.note_method() {
             return Some(format!("{} Num Meth:{}", kind.short_name(), method.reveal_name()));
         }
-        if self.footnote_options().is_some() {
-            return Some("Ftn Opt".to_string());
+        if let Some(opt) = self.footnote_option() {
+            return Some(match opt {
+                FootnoteOption::SeparatorWidth(_) => "Footnote Sep Ln".to_string(),
+                FootnoteOption::SpaceBetween(_) => "Footnote Space".to_string(),
+                FootnoteOption::RestartEachPage(_) => "Footnote Num Each Pg".to_string(),
+            });
         }
         if self.bookmark_pid().is_some() {
             return Some("Bookmark".to_string());
@@ -989,21 +993,20 @@ impl RawVariableFunction {
         if self.is_hyperlink_end() {
             return Some("Hyperlink End".to_string());
         }
-        if let Some((preset, _pid)) = self.outline_define() {
-            return Some(format!("Outline:{}", preset.display_name()));
+        if self.outline_define().is_some() {
+            return Some("Outline".to_string());
         }
-        if let Some((lvl, is_bullet)) = self.outline_item_on() {
-            return Some(if is_bullet {
-                format!("Bullet:Lvl {lvl}")
-            } else {
-                format!("Para Num:Lvl {lvl}")
-            });
+        if self.para_number_set().is_some() {
+            return Some("Para Num Set".to_string());
         }
-        if let Some((_pid, levels)) = self.counter_define() {
-            return Some(format!("Count Def:{levels} lvl"));
+        if let Some(lvl) = self.outline_item_on() {
+            return Some(format!("Para Num:Lvl {lvl}"));
         }
-        if let Some((name, lvl, action)) = self.counter_action() {
-            return Some(format!("Count {}:{} L{lvl}", action.label(), name));
+        if self.para_number_display_on().is_some() {
+            return Some("Para Num Disp".to_string());
+        }
+        if let Some((_pid, op)) = self.counter_op() {
+            return Some(op.label());
         }
         if let Some(lvl) = self.mark_toc_begin() {
             return Some(format!("Mrk Txt ToC:{lvl}"));
@@ -1400,6 +1403,17 @@ impl RawVariableFunction {
         let kind = StyleMarkerKind::from_subgroup(self.subgroup)?;
         let pid = self.prefix_ids().first().copied();
         Some((kind, pid))
+    }
+
+    /// `(group, on subgroup, is_on)` of a code that is one half of an On/Off pair which WP 8.1
+    /// needs complete: display numbers, paragraph numbers, notes and style expansions.
+    pub fn expansion_pair(&self) -> Option<(u8, u8, bool)> {
+        match (self.group, self.subgroup) {
+            (0xDA, 0x00..=0x15) | (0xD7, 0x00..=0x03) | (0xDD, 0x00..=0x0B) | (0xD4, 0x32 | 0x33) => {
+                Some((self.group, self.subgroup & !1, self.subgroup & 1 == 0))
+            }
+            _ => None,
+        }
     }
 
     pub fn is_center_on_margins(&self) -> bool {
@@ -2091,6 +2105,25 @@ impl RawVariableFunction {
         }
     }
 
+    /// Build the Open Style On that WP 8.1 places inside a note reference
+    /// (`0xDD 0x0A`, system style `0x10` Footnote / `0x11` Endnote Number in Document).
+    ///
+    /// Without it WP 8.1 inserts its own styled number next to ours and the reference reads "11".
+    pub fn note_ref_style_on(kind: NoteKind, style_pid: u16) -> Self {
+        let [p0, p1] = style_pid.to_le_bytes();
+        let [h0, h1] = kind.ref_style_hash().to_le_bytes();
+        Self {
+            group: 0xDD,
+            subgroup: 0x0A,
+            body: vec![0x83, 0x01, p0, p1, 0x03, 0x00, h0, h1, kind.ref_style_number()],
+        }
+    }
+
+    /// Build the Open Style Off closing [`Self::note_ref_style_on`].
+    pub fn note_ref_style_off() -> Self {
+        Self::style_off_marker(0x0B)
+    }
+
     /// Decode Endnote Placement On (`0xD3 0x14`, live-verified `p_ftn2.wpd`), returning `restart_numbering`.
     pub fn endnote_placement(&self) -> Option<bool> {
         if self.group == 0xD3 && self.subgroup == 0x14 {
@@ -2190,32 +2223,38 @@ impl RawVariableFunction {
         }
     }
 
-    /// Decode Footnote Options (`0xD4 0x60`).
-    pub fn footnote_options(&self) -> Option<FootnoteOptions> {
-        if self.group != 0xD4 || self.subgroup != 0x60 {
+    /// Decode the native footnote formatting codes: Separator Line (`0xD1 0x0E`), Space Between
+    /// Notes (`0xD1 0x07`) and Restart Numbering on Each Page (`0xD1 0x0B`).
+    pub fn footnote_option(&self) -> Option<FootnoteOption> {
+        if self.group != 0xD1 || !matches!(self.subgroup, 0x07 | 0x0B | 0x0E) {
             return None;
         }
         let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 5 {
-            return None;
-        }
-        Some(FootnoteOptions {
-            restart_each_page: nd[0] != 0,
-            separator_width_wpu: u16::from_le_bytes([nd[1], nd[2]]) as i32,
-            space_between_notes_wpu: u16::from_le_bytes([nd[3], nd[4]]) as i32,
+        let word = |i: usize| Some(i32::from(u16::from_le_bytes([*nd.get(i)?, *nd.get(i + 1)?])));
+        Some(match self.subgroup {
+            0x07 => FootnoteOption::SpaceBetween(word(0)?),
+            0x0B => FootnoteOption::RestartEachPage(*nd.first()? != 0),
+            _ => FootnoteOption::SeparatorWidth(word(5)?),
         })
     }
 
-    /// Build Footnote Options (`0xD4 0x60`).
-    pub fn footnote_options_code(opts: FootnoteOptions) -> Self {
-        let [sw0, sw1] = (opts.separator_width_wpu.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
-        let [sb0, sb1] =
-            (opts.space_between_notes_wpu.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x60,
-            body: vec![0x00, 0x05, 0x00, u8::from(opts.restart_each_page), sw0, sw1, sb0, sb1],
-        }
+    /// Build the native codes for `opts`; `line_pid` is the separator's `0x42` line style packet.
+    pub fn footnote_options_codes(opts: FootnoteOptions, line_pid: u16) -> [Self; 3] {
+        let word = |v: i32| (v.clamp(0, i32::from(u16::MAX)) as u16).to_le_bytes();
+        let [w0, w1] = word(opts.separator_width_wpu);
+        let [p0, p1] = line_pid.to_le_bytes();
+        [
+            Self {
+                group: 0xD1,
+                subgroup: 0x0E,
+                // WP 8.1 defaults: 0xC0 WPU above and below, line at the left margin.
+                body: vec![
+                    0x80, 0x01, p0, p1, 0x09, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00, w0, w1, 0x00, 0x00,
+                ],
+            },
+            Self::from_nd(0xD1, 0x07, &word(opts.space_between_notes_wpu)),
+            Self::from_nd(0xD1, 0x0B, &[u8::from(opts.restart_each_page)]),
+        ]
     }
 
     /// Decode Bookmark / QuickMark packet PID (`0xD4 0x25`, live-verified `p_bmk.wpd`).
@@ -2275,122 +2314,209 @@ impl RawVariableFunction {
         self.group == 0xDB && self.subgroup == 0x41
     }
 
-    /// Build Outline Define (`0xDC 0x50`, referencing a `0x31` Outline Style packet PID).
-    pub fn outline_define_code(pid: u16, preset: crate::outline::OutlinePreset) -> Self {
-        let [p0, p1] = pid.to_le_bytes();
+    /// Build Outline Define (`0xD3 0x0E`), referencing a `0x31` Outline Style packet.
+    ///
+    /// The trailing flag byte is WP 8.1's own "Paragraph Numbers" value: items stay plain
+    /// `[Para Num]` codes instead of being rewrapped in per-level paragraph styles.
+    pub fn outline_define_code(pid: u16, hash: u16, methods: &[u8; 8]) -> Self {
+        let mut body = vec![0x80, 0x09];
+        body.extend_from_slice(&pid.to_le_bytes());
+        body.extend_from_slice(&[0; 16]); // no per-level paragraph styles
+        body.extend_from_slice(&[0x0B, 0x00]);
+        body.extend_from_slice(&hash.to_le_bytes());
+        body.extend_from_slice(methods);
+        body.push(OUTLINE_FLAGS_PLAIN_NUMBERS);
         Self {
-            group: 0xDC,
-            subgroup: 0x50,
-            body: vec![0x80, 0x01, p0, p1, 0x01, 0x00, preset.to_u8()],
+            group: 0xD3,
+            subgroup: 0x0E,
+            body,
         }
     }
 
-    /// Decode Outline Define (`0xDC 0x50`).
-    pub fn outline_define(&self) -> Option<(crate::outline::OutlinePreset, Option<u16>)> {
-        if self.group != 0xDC || self.subgroup != 0x50 {
+    /// Decode Outline Define (`0xD3 0x0E`) as `(packet PID, per-level numbering-method bytes)`.
+    pub fn outline_define(&self) -> Option<(Option<u16>, [u8; 8])> {
+        if self.group != 0xD3 || self.subgroup != 0x0E {
             return None;
         }
         let (nd, _) = self.non_deletable_and_deletable()?;
-        let preset = crate::outline::OutlinePreset::from_u8(*nd.first()?)?;
-        let pid = self.prefix_ids().first().copied().filter(|&p| p != 0);
-        Some((preset, pid))
+        let methods = nd.get(2..10)?.try_into().ok()?;
+        Some((self.prefix_ids().first().copied().filter(|&p| p != 0), methods))
     }
 
-    /// Build Outline / Bullet Item On (`0xDC 0x51`).
-    pub fn outline_item_on_code(level: u8, is_bullet: bool) -> Self {
-        Self::from_nd(0xDC, 0x51, &[level.clamp(1, 8), u8::from(is_bullet)])
+    /// Codes that start a new outline: its definition, then a reset of the running numbers
+    /// (WP 8.1 keeps counting across definitions unless told otherwise).
+    pub fn outline_start_codes(pid: u16, style: &crate::outline::OutlineStylePacket) -> [Self; 2] {
+        [
+            Self::outline_define_code(pid, style.hash, &style.methods),
+            Self::para_number_set_code(&[0; 8]),
+        ]
     }
 
-    /// Decode Outline / Bullet Item On (`0xDC 0x51`), returning `(level_1_to_8, is_bullet)`.
-    pub fn outline_item_on(&self) -> Option<(u8, bool)> {
-        if self.group != 0xDC || self.subgroup != 0x51 {
+    /// Build the expanded paragraph style that starts a bulleted paragraph.
+    pub fn bullet_tokens(style: &crate::wpd::StyleDefinition) -> Vec<Token> {
+        let mut out = vec![
+            Token::RawVariable(Self::style_para_begin_on1(style.pid, style.hash)),
+            Token::RawVariable(Self::style_para_begin_off1()),
+            Token::RawVariable(Self::style_on_marker(0x06, 0x82, style.pid, style.hash, &[])),
+        ];
+        out.extend_from_slice(&style.on_part2);
+        out.push(Token::RawVariable(Self::style_off_marker(0x07)));
+        out
+    }
+
+    /// Build Counter Display (`0xDA 0x00` .. cached number .. `0xDA 0x01`).
+    pub fn counter_display_tokens(pid: u16, level: u8, cached: &str) -> Vec<Token> {
+        let mut out = vec![Token::RawVariable(Self::counter_code(
+            pid,
+            &CounterCode::Display(level),
+        ))];
+        out.extend(cached.chars().map(Token::Char));
+        out.push(Token::RawVariable(Self::counter_display_off_code()));
+        out
+    }
+
+    /// Build Paragraph Number Set (`0xD8 0x06`) with the last number already used at each level.
+    pub fn para_number_set_code(values: &[u16; 8]) -> Self {
+        let mut nd = vec![8, 0];
+        nd.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        Self::from_nd(0xD8, 0x06, &nd)
+    }
+
+    /// Decode Paragraph Number Set (`0xD8 0x06`) as `(0-based first level, values)`.
+    pub fn para_number_set(&self) -> Option<(usize, Vec<u16>)> {
+        if self.group != 0xD8 || self.subgroup != 0x06 {
+            return None;
+        }
+        self.level_values()
+    }
+
+    /// `[count: u8, first level: u8, value: u16 * count]` payload of multi-level Set codes.
+    fn level_values(&self) -> Option<(usize, Vec<u16>)> {
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let count = usize::from(*nd.first()?);
+        let vals = nd.get(2..2 + count * 2)?;
+        let vals = vals.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c));
+        Some((usize::from(nd[1]), vals.collect()))
+    }
+
+    /// Build Paragraph Number On (`0xD4 0x32`) for 1-based `level` of the outline `hash`.
+    pub fn outline_item_on_code(level: u8, hash: u16) -> Self {
+        let [h0, h1] = hash.to_le_bytes();
+        Self {
+            group: 0xD4,
+            subgroup: 0x32,
+            body: vec![0x03, 0x04, 0x00, h0, h1, level.clamp(1, 8) - 1, 0x01],
+        }
+    }
+
+    /// Decode Paragraph Number On (`0xD4 0x32`), returning its 1-based level.
+    pub fn outline_item_on(&self) -> Option<u8> {
+        if self.group != 0xD4 || self.subgroup != 0x32 {
             return None;
         }
         let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 2 {
-            return None;
-        }
-        Some((nd[0].clamp(1, 8), nd[1] != 0))
+        Some(nd.get(2)?.min(&7) + 1)
     }
 
-    /// Build Outline / Bullet Item Off (`0xDC 0x52`).
+    /// Build Paragraph Number Off (`0xD4 0x33`).
     pub fn outline_item_off_code() -> Self {
         Self {
-            group: 0xDC,
-            subgroup: 0x52,
+            group: 0xD4,
+            subgroup: 0x33,
             body: vec![0x03, 0x00, 0x00],
         }
     }
 
     pub fn is_outline_item_off(&self) -> bool {
-        self.group == 0xDC && self.subgroup == 0x52
+        self.group == 0xD4 && self.subgroup == 0x33
     }
 
-    /// Build Counter Define (`0xDC 0x53`, referencing a `0x11` Counters Data packet).
-    pub fn counter_define_code(pid: u16, levels: u8) -> Self {
-        let [p0, p1] = pid.to_le_bytes();
+    /// Build Paragraph Number Display On (`0xDA 0x0C`) for 1-based `level`.
+    pub fn para_number_display_on_code(level: u8) -> Self {
         Self {
-            group: 0xDC,
-            subgroup: 0x53,
-            body: vec![0x80, 0x01, p0, p1, 0x01, 0x00, levels.clamp(1, 5)],
+            group: 0xDA,
+            subgroup: 0x0C,
+            body: vec![0x03, 0x01, 0x00, level.clamp(1, 8) - 1],
         }
     }
 
-    /// Decode Counter Define (`0xDC 0x53`) returning `(pid, levels)`.
-    pub fn counter_define(&self) -> Option<(u16, u8)> {
-        if self.group != 0xDC || self.subgroup != 0x53 {
+    /// Decode Paragraph Number Display On (`0xDA 0x0C`), returning its 1-based level.
+    pub fn para_number_display_on(&self) -> Option<u8> {
+        if self.group != 0xDA || self.subgroup != 0x0C {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        Some(nd.first()?.min(&7) + 1)
+    }
+
+    /// Build Paragraph Number Display Off (`0xDA 0x0D`).
+    pub fn para_number_display_off_code() -> Self {
+        Self {
+            group: 0xDA,
+            subgroup: 0x0D,
+            body: vec![0x03, 0x00, 0x00],
+        }
+    }
+
+    pub fn is_para_number_display_off(&self) -> bool {
+        self.group == 0xDA && self.subgroup == 0x0D
+    }
+
+    /// Build a Counter code (`0xD8`/`0xDB`/`0xDC`/`0xDA` subgroup `0x00`) for the counter
+    /// defined by the `0x11` packet `pid`.
+    pub fn counter_code(pid: u16, op: &CounterCode) -> Self {
+        let level_nd = |level: u8| vec![level.clamp(1, 5) - 1];
+        let (group, flags, nd) = match op {
+            CounterCode::Set(first, values) => {
+                let mut nd = vec![values.len().min(5) as u8, *first as u8];
+                nd.extend(values.iter().take(5).flat_map(|v| v.to_le_bytes()));
+                (0xD8, 0x80, nd)
+            }
+            CounterCode::Increase(level) => (0xDB, 0x80, level_nd(*level)),
+            CounterCode::Decrease(level) => (0xDC, 0x80, level_nd(*level)),
+            CounterCode::Display(level) => (0xDA, 0x83, level_nd(*level)),
+        };
+        let [p0, p1] = pid.to_le_bytes();
+        let mut body = vec![flags, 0x01, p0, p1, nd.len() as u8, 0x00];
+        body.extend_from_slice(&nd);
+        Self {
+            group,
+            subgroup: 0x00,
+            body,
+        }
+    }
+
+    /// Decode a Counter code, returning the `0x11` packet PID and the operation.
+    pub fn counter_op(&self) -> Option<(u16, CounterCode)> {
+        if self.subgroup != 0x00 || !matches!(self.group, 0xD8 | 0xDA | 0xDB | 0xDC) {
             return None;
         }
         let pid = self.prefix_ids().first().copied().filter(|&p| p != 0)?;
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let levels = nd.first().copied().unwrap_or(1).clamp(1, 5);
-        Some((pid, levels))
+        let op = if self.group == 0xD8 {
+            let (first, values) = self.level_values()?;
+            CounterCode::Set(first, values)
+        } else {
+            let level = self.non_deletable_and_deletable()?.0.first()?.min(&4) + 1;
+            match self.group {
+                0xDA => CounterCode::Display(level),
+                0xDB => CounterCode::Increase(level),
+                _ => CounterCode::Decrease(level),
+            }
+        };
+        Some((pid, op))
     }
 
-    /// Build Counter Action (`0xDC 0x54`, collision-free vs WP 6–8 `0xDC 0x11` Decrement Counter).
-    pub fn counter_action_code(
-        name: &str,
-        level: u8,
-        action: crate::outline::CounterAction,
-    ) -> Self {
-        let (code, val) = action.to_code_and_value();
-        let mut nd = Vec::with_capacity(8 + name.len());
-        nd.push(code);
-        nd.push(level.clamp(1, 5));
-        nd.extend_from_slice(&val.to_le_bytes());
-        push_len_utf8(&mut nd, name);
-        Self::from_nd(0xDC, 0x54, &nd)
-    }
-
-    /// Decode Counter Action (`0xDC 0x54`) returning `(name, level, action)`.
-    pub fn counter_action(&self) -> Option<(String, u8, crate::outline::CounterAction)> {
-        if self.group != 0xDC || self.subgroup != 0x54 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 8 {
-            return None;
-        }
-        let code = nd[0];
-        let level = nd[1].clamp(1, 5);
-        let val = u32::from_le_bytes([nd[2], nd[3], nd[4], nd[5]]);
-        let action = crate::outline::CounterAction::from_code_and_value(code, val)?;
-        let mut off = 6usize;
-        let name = read_len_utf8(nd, &mut off)?;
-        Some((name, level, action))
-    }
-
-    /// Build Counter Display End (`0xDC 0x55`).
+    /// Build Counter Display End (`0xDA 0x01`).
     pub fn counter_display_off_code() -> Self {
         Self {
-            group: 0xDC,
-            subgroup: 0x55,
+            group: 0xDA,
+            subgroup: 0x01,
             body: vec![0x03, 0x00, 0x00],
         }
     }
 
     pub fn is_counter_display_off(&self) -> bool {
-        self.group == 0xDC && self.subgroup == 0x55
+        self.group == 0xDA && self.subgroup == 0x01
     }
 
     // ---- Generated Lists, Cross-References & Master/Subdocuments (0xDB 0x50..=0x72) ----
@@ -2746,23 +2872,13 @@ impl RawVariableFunction {
         Self::from_nd(0xDB, 0x90, name.as_bytes())
     }
 
-    /// Decode Merge `FIELD(name)` (`0xDB 0x90` or native WP 6–8 `0xDB 0x00`).
+    /// Decode Merge `FIELD(name)` (`0xDB 0x90`). WP's own `0xDB 0x00` is Counter Increase.
     pub fn merge_field_name(&self) -> Option<String> {
-        if self.group != 0xDB {
+        if self.group != 0xDB || self.subgroup != 0x90 {
             return None;
         }
-        if self.subgroup == 0x90 {
-            let (nd, _) = self.non_deletable_and_deletable()?;
-            return String::from_utf8(nd.to_vec()).ok();
-        }
-        if self.subgroup == 0x00 {
-            let (nd, _) = self.non_deletable_and_deletable()?;
-            let s = String::from_utf8_lossy(nd).trim_matches('\0').trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
-            }
-        }
-        None
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        String::from_utf8(nd.to_vec()).ok()
     }
 
     /// Build Merge `ENDFIELD` (`0xDB 0x91`).
@@ -2991,9 +3107,80 @@ impl NoteKind {
             Self::Endnote => "End",
         }
     }
+
+    /// WP 8.1 system style number of the reference number in the text.
+    pub fn ref_style_number(self) -> u8 {
+        match self {
+            Self::Footnote => 0x10,
+            Self::Endnote => 0x11,
+        }
+    }
+
+    /// WP 8.1 hash of that system style.
+    pub fn ref_style_hash(self) -> u16 {
+        match self {
+            Self::Footnote => 0xC325,
+            Self::Endnote => 0xD326,
+        }
+    }
+
+    pub fn inline_number(self) -> InlineNumberKind {
+        match self {
+            Self::Footnote => InlineNumberKind::FootnoteNumber,
+            Self::Endnote => InlineNumberKind::EndnoteNumber,
+        }
+    }
 }
 
-/// Footnote formatting & numbering options (`0xD4 0x60`).
+/// `0xD3 0x0E` / `0x31` flag byte of an outline whose items are plain paragraph numbers.
+pub const OUTLINE_FLAGS_PLAIN_NUMBERS: u8 = 0x27;
+
+/// Operation carried by a native Counter code. Levels are 1-based.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CounterCode {
+    /// 0-based first level and new values for it and the following levels.
+    Set(usize, Vec<u16>),
+    Increase(u8),
+    Decrease(u8),
+    Display(u8),
+}
+
+impl CounterCode {
+    /// Set the first `levels` levels, clamped to WP's 16-bit counter range.
+    pub fn set(levels: u8, values: &[u32; 5]) -> Self {
+        let n = usize::from(levels.clamp(1, 5));
+        Self::Set(0, values[..n].iter().map(|&v| v.min(u32::from(u16::MAX)) as u16).collect())
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Set(..) => "Count Set".to_string(),
+            Self::Increase(l) => format!("Count Inc:L{l}"),
+            Self::Decrease(l) => format!("Count Dec:L{l}"),
+            Self::Display(l) => format!("Count Disp:L{l}"),
+        }
+    }
+}
+
+/// One native footnote formatting code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FootnoteOption {
+    SeparatorWidth(i32),
+    SpaceBetween(i32),
+    RestartEachPage(bool),
+}
+
+impl FootnoteOptions {
+    pub fn apply(&mut self, option: FootnoteOption) {
+        match option {
+            FootnoteOption::SeparatorWidth(w) => self.separator_width_wpu = w,
+            FootnoteOption::SpaceBetween(w) => self.space_between_notes_wpu = w,
+            FootnoteOption::RestartEachPage(r) => self.restart_each_page = r,
+        }
+    }
+}
+
+/// Footnote formatting & numbering options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FootnoteOptions {
     pub restart_each_page: bool,
@@ -4336,6 +4523,7 @@ impl fmt::Display for Token {
                     || v.is_endnote_placement_off()
                     || v.is_outline_item_off()
                     || v.is_counter_display_off()
+                    || v.is_para_number_display_off()
                     || v.is_mark_toc_end()
                     || v.is_cross_ref_end()
                     || v.is_table_col_def()

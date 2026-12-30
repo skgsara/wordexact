@@ -6,6 +6,48 @@ use crate::codes::{
 };
 use crate::units::Wpu;
 
+/// Indices of expansion codes ([`RawVariableFunction::expansion_pair`]) without their other half,
+/// in ascending order. WP 8.1 hangs on such codes, so they must not be written. Text that WP
+/// keeps for its own undo (between `0xF1 0x00` and `0xF1 0x01`) is legitimately incomplete.
+pub fn unpaired_expansion_codes<'a>(tokens: impl Iterator<Item = &'a Token>) -> Vec<usize> {
+    let mut open = std::collections::BTreeMap::new();
+    let mut unpaired = Vec::new();
+    let mut undo_depth = 0usize;
+    for (i, tok) in tokens.enumerate() {
+        let v = match tok {
+            Token::RawVariable(v) if undo_depth == 0 => v,
+            Token::RawFixed { code: 0xF1, payload } => {
+                match payload.first() {
+                    Some(0) => undo_depth += 1,
+                    Some(1) => undo_depth = undo_depth.saturating_sub(1),
+                    _ => {}
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        match v.expansion_pair() {
+            Some((g, s, true)) => unpaired.extend(open.insert((g, s), i)),
+            Some((g, s, false)) if open.remove(&(g, s)).is_none() => unpaired.push(i),
+            _ => {}
+        }
+    }
+    unpaired.extend(open.into_values());
+    unpaired.sort_unstable();
+    unpaired
+}
+
+/// Encode `tokens` without expansion codes that lost their other half through editing.
+pub fn encode_paired_document_area<'a>(tokens: impl Iterator<Item = &'a Token> + Clone) -> Vec<u8> {
+    let mut unpaired = unpaired_expansion_codes(tokens.clone()).into_iter().peekable();
+    encode_document_area_iter(
+        tokens
+            .enumerate()
+            .filter(|(i, _)| unpaired.next_if_eq(i).is_none())
+            .map(|(_, t)| t),
+    )
+}
+
 /// Return the total byte length of a fixed-length multi-byte function (`0xF0..=0xFE`).
 ///
 /// `0xFF` is invalid/reserved and returns `None`.

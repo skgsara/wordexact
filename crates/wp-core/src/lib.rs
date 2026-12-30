@@ -2173,7 +2173,8 @@ NOT VALID AT ALL \x7f\x7f
         assert!(otext.iter().any(|t| t.contains("1.") && t.contains("Top")), "got {otext:?}");
         assert!(otext.iter().any(|t| t.contains("2.") && t.contains("Sub")), "got {otext:?}");
         assert!(otext.iter().any(|t| t.contains("•")), "got {otext:?}");
-        assert!(otext.iter().any(|t| t.contains("2.0")), "got {otext:?}");
+        // WP 8.1 restarts deeper counter levels at 1, not 0.
+        assert!(otext.iter().any(|t| t.contains("2.1")), "got {otext:?}");
 
         // 7. Generated Lists (TOC, Index w/ range collapsing 2-4, TOA w/ passim, Cross-Ref) + idempotency
         assert_eq!(
