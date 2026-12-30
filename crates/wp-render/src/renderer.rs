@@ -813,11 +813,7 @@ impl PageRenderer {
         let doc_id = doc.doc_id();
         let rev = doc.revision();
         let spell_spans: Vec<(usize, usize)> = if config.show_spell_as_you_go {
-            self.spell_dict
-                .check_document(doc)
-                .into_iter()
-                .map(|iss| (iss.start_tok, iss.end_tok))
-                .collect()
+            self.spell_dict.issue_spans(doc)
         } else {
             Vec::new()
         };

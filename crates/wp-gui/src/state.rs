@@ -2996,16 +2996,17 @@ impl AppState {
         self.re_render();
     }
 
+    /// All issues in the active document; only the first one carries suggestions.
     pub fn spell_issues(&self) -> Vec<wp_core::SpellIssue> {
         self.renderer
             .spell_dictionary()
-            .check_document(&self.active().document)
+            .check_document_stepwise(&self.active().document)
     }
 
     pub fn spell_issue_at_token(&self, tok_idx: usize) -> Option<wp_core::SpellIssue> {
-        self.spell_issues()
-            .into_iter()
-            .find(|iss| tok_idx >= iss.start_tok && tok_idx <= iss.end_tok)
+        self.renderer
+            .spell_dictionary()
+            .issue_at_token(&self.active().document, tok_idx)
     }
 
     pub fn spell_replace_span(&mut self, start: usize, end: usize, replacement: &str) {

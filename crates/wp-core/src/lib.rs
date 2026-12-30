@@ -18,6 +18,7 @@ pub mod graphics;
 pub mod hash;
 pub mod hyphen;
 pub mod layout;
+mod lexicon;
 pub mod macro_engine;
 pub mod merge;
 pub mod outline;
