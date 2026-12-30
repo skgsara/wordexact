@@ -143,6 +143,24 @@ impl Default for Document {
     }
 }
 
+/// Text of a token run, without what WP keeps only for Undo (`0xF1 0x00` .. `0xF1 0x01`).
+fn visible_text<'a>(tokens: impl Iterator<Item = &'a Token>) -> String {
+    let mut out = String::new();
+    let mut undone = 0u32;
+    for tok in tokens {
+        if let Token::RawFixed { code: 0xF1, payload } = tok {
+            match payload.first() {
+                Some(0) => undone += 1,
+                Some(1) => undone = undone.saturating_sub(1),
+                _ => {}
+            }
+        } else if undone == 0 {
+            out.extend(tok.to_plain_text());
+        }
+    }
+    out
+}
+
 impl Document {
     /// Create an empty document with default US Letter geometry and 1" margins.
     pub fn new() -> Self {
@@ -1402,13 +1420,7 @@ impl Document {
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
-        let mut out = String::new();
-        for tok in self.tokens.iter_range(lo..hi) {
-            if let Some(ch) = tok.to_plain_text() {
-                out.push(ch);
-            }
-        }
-        out
+        visible_text(self.tokens.iter_range(lo..hi))
     }
 
     /// Return a self-contained copy of `[start, end)` with balanced paired attributes. It covers
@@ -1508,13 +1520,7 @@ impl Document {
 
     /// Extract plain text content without inline formatting codes.
     pub fn plain_text(&self) -> String {
-        let mut out = String::new();
-        for tok in &self.tokens {
-            if let Some(ch) = tok.to_plain_text() {
-                out.push(ch);
-            }
-        }
-        out
+        visible_text(self.tokens.iter())
     }
 
     /// Render the linear token stream as a Reveal Codes representation.

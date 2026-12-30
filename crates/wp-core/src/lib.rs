@@ -29,6 +29,7 @@ pub mod proofing;
 pub mod table_formula;
 pub mod undo;
 pub mod units;
+mod wp5_import;
 pub mod wp_charsets;
 pub mod wpd;
 

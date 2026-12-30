@@ -1075,7 +1075,35 @@ impl RawVariableFunction {
         if let Some(path) = self.subdoc_expanded_end() {
             return Some(format!("Subdoc End:{path}"));
         }
-        None
+        self.wp_code_name().map(str::to_string)
+    }
+
+    /// Names WP 8.1's Reveal Codes gives to codes wordexact keeps but does not act on. Seen live,
+    /// see `docs/re/22-real-file-comparison.md`; codes WP itself does not show are listed there.
+    fn wp_code_name(&self) -> Option<&'static str> {
+        Some(match (self.group, self.subgroup) {
+            (0xD1, 0x10) => "Pg Border",
+            (0xD1, 0x18) => "Pg Num Fmt",
+            (0xD2, 0x03) => "Col Border",
+            (0xD3, 0x0A) => "Para Spacing",
+            (0xD3, 0x0B) => "First Ln Ind",
+            (0xD3, 0x0C) => "Lft Mar Adj",
+            (0xD3, 0x0D) => "Rgt Mar Adj",
+            (0xD3, 0x0E) => "Outline",
+            (0xD3, 0x0F) => "Para Border",
+            (0xD3, 0x13) => "Force",
+            (0xD4, 0x08) => "Target",
+            (0xD4, 0x0A | 0x0B) => "Mrk Txt ToC",
+            (0xD4, 0x0C | 0x0D) => "Mrk Txt List",
+            (0xD4, 0x1C) => "Lang",
+            (0xD4, 0x20) => "Date",
+            (0xD4, 0x22) => "Date Fmt",
+            (0xD4, 0x23) => "Wrd/Ltr Spacing",
+            (0xD4, 0x2E) => "Filename",
+            (0xD5, 0x0C) => "Ref Para",
+            (0xD9, 0x03) => "Sec Pg Num Meth",
+            _ => return None,
+        })
     }
 
     // ---- Tables (0xD4 0x2A/2C/2B, 0xD0 0x0A/0B..13/10..12) ----
@@ -1191,7 +1219,8 @@ impl RawVariableFunction {
         let inner_end = if nd.len() >= 2 {
             let sub_len = u16::from_le_bytes([nd[0], nd[1]]) as usize;
             let cand = 2usize.saturating_add(sub_len);
-            if cand <= nd.len() && nd.get(cand.saturating_sub(1)) == Some(&0x20) {
+            // WP 6.x and WP's own converter write no inner block: the gates follow at once.
+            if sub_len == 0 || nd.get(cand - 1) == Some(&0x20) {
                 Some(cand)
             } else {
                 None
@@ -4691,6 +4720,8 @@ impl fmt::Display for Token {
                     || v.is_cross_ref_end()
                     || v.is_table_col_def()
                     || v.is_table_def_off()
+                    // Ends of a date, a file name and a paragraph reference.
+                    || matches!((v.group, v.subgroup), (0xD4, 0x21 | 0x2F) | (0xD5, 0x0D))
                     || matches!(
                         v.style_marker(),
                         Some((
