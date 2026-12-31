@@ -618,8 +618,9 @@ impl PagedLayout {
         let cursor = loop {
             let cursor = self.place_cursor(doc, metrics);
             let at = cursor.map_or(0, |c| c.page_index);
-            let near =
-                |i: usize| i + 1 >= at && i <= at + 1 || i + 1 >= want.start && i <= want.end;
+            // No window: only the caret's pages, and not the first page for the empty range.
+            let shown = |i: usize| !want.is_empty() && i + 1 >= want.start && i <= want.end;
+            let near = |i: usize| i + 1 >= at && i <= at + 1 || shown(i);
             let mut need = want.end.max(at + 1);
             // A page count on a page shown must be the real one: lay the document out to its end.
             if self

@@ -3570,6 +3570,32 @@ fn unpaired_reveal_label(doc: &Document, tok: &Token) -> (String, bool) {
 mod tests {
     use super::*;
 
+    /// Looking for the pages in the window began with a layout of the first page.
+    #[test]
+    fn a_frame_far_from_the_first_page_does_not_lay_it_out() {
+        let renderer = PageRenderer::new();
+        let mut doc = Document::new();
+        let sentence = "The quick brown fox jumps over the lazy dog while the committee reviews. ";
+        for i in 0..150 {
+            doc.insert_str(&format!("Paragraph {i}. {}\n\n", sentence.repeat(6)));
+        }
+        let mut config = RenderConfig::default();
+        let mut paged = PagedLayout::new();
+        renderer.visible_layout(&doc, &config, &mut paged);
+        while paged.advance(50, &doc, renderer.catalog()) {}
+        config.scroll_y_px = 6000;
+        // The first frame still has the lines of the window before.
+        renderer.visible_layout(&doc, &config, &mut paged);
+        let (layout, _) = renderer.visible_layout(&doc, &config, &mut paged);
+        assert!(layout.pages[0].lines.is_empty() && layout.cursor.unwrap().page_index > 12);
+        let before = paged.laid_out();
+        for _ in 0..5 {
+            let (layout, _) = renderer.visible_layout(&doc, &config, &mut paged);
+            assert!(layout.pages.iter().any(|p| !p.lines.is_empty()));
+        }
+        assert_eq!(paged.laid_out(), before);
+    }
+
     /// With the caret far away, every frame of a scroll laid the pages in the window out again.
     #[test]
     fn scrolling_away_from_the_caret_keeps_the_lines_of_the_pages_shown() {

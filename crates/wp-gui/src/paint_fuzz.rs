@@ -281,18 +281,14 @@ fn time_the_steps() {
             frame(st);
         }
     });
-    step("background", &mut st, &mut |st| background(st));
-    step("edit_then_end", &mut st, &mut |st| {
-        st.insert_text("h");
+    step("end_after_typing", &mut st, &mut |st| {
         st.move_doc_end(false);
         frame(st);
     });
     step("home", &mut st, &mut |st| home(st));
-    step("type_600_then_end", &mut st, &mut |st| {
-        for c in sentence.repeat(5).chars() {
-            st.insert_text(c.encode_utf8(&mut [0; 4]));
-            frame(st);
-        }
+    step("background", &mut st, &mut |st| background(st));
+    step("edit_then_end", &mut st, &mut |st| {
+        st.insert_text("h");
         st.move_doc_end(false);
         frame(st);
     });
