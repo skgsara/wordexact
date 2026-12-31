@@ -222,10 +222,16 @@ it keeps for its own undo (`F1 00` .. `F1 01`).
 | nested | `[Bold On]aaaa [Bold On]bbbb[Bold Off] cccc[Bold Off] dddd` (written by wordexact) | open, save | `cccc` is drawn bold; WP saves the inner pair as `F2 8C` .. `F3 8C` (attribute byte with bit 7 set) |
 | delete | `[Bold On]ab[Bold Off]cd[Bold On]ef[Bold Off]` | block `bcde`, `SelectDelete ()` | `[Bold On]a[Bold Off][Bold On]f[Bold Off]`: codes between stay |
 | heading | Heading 1 over `Title words` | cursor after `Ti`, toggle, type `X` | see below |
+| r2 | `[Bold On]aaa[Bold Off][Bold On]bbb[Bold Off]` | block `aaabbb`, toggle | no Bold code left |
+| r3 | `plain [Und On]bold[Und Off] more` | block `bold`, toggle Underline | no Underline code left, no empty pair |
+| r6 | `[Bold On]aaa bbb ccc[Bold Off]` | block `bbb`, toggle; block `bbb` again, toggle | the one pair again: `[Bold On]aaa bbb ccc[Bold Off]` |
 
 So: a block gets the attribute unless all of its text has it already, and then loses it; codes of
 the attribute inside the block go; a code is written at an edge of the block only where the state
-changes there. Pairs nest: an attribute stays on until every On code has had its Off code.
+changes there. A code of the attribute that stands directly at an edge of the block counts as
+inside it (r2, r3, r6: a block made with the cursor keys ends between the last letter and the Off
+code), so no pair without text stays behind. Pairs nest: an attribute stays on until every On code
+has had its Off code.
 `Document::toggle_attribute_over` and `toggle_attribute` follow this.
 
 **Inside a heading WP changes the style, not the text.** Heading 1 is an automatic style ("Para

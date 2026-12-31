@@ -1818,6 +1818,11 @@ impl Document {
                 parts.push((start, hi));
             }
         }
+        // A code of the attribute that stands directly at an edge belongs to the block: live WP
+        // leaves no pair without text behind (docs/re/18, cases r3 and r6).
+        for part in &mut parts {
+            *part = self.with_edge_codes(attr, part.0, part.1);
+        }
         let scans: Vec<AttrScan> = parts.iter().map(|&(lo, hi)| self.scan_attribute(attr, lo, hi)).collect();
         let has_text = scans.iter().any(|s| s.has_text);
         let all_on = scans.iter().filter(|s| s.has_text).all(|s| s.all_on);
@@ -1852,6 +1857,35 @@ impl Document {
             put(self, hi, inside, scan.after);
             put(self, lo, scan.before, inside);
         }
+    }
+
+    /// `[lo, hi)` widened over the codes of `attr` that stand directly in front of it or behind
+    /// it, with nothing but other attribute codes between.
+    fn with_edge_codes(&self, attr: Attribute, lo: usize, hi: usize) -> (usize, usize) {
+        if self.undo_depth_at(lo) > 0 || self.undo_depth_at(hi) > 0 {
+            return (lo, hi);
+        }
+        let code = |i: usize| match self.tokens.get(i) {
+            Some(Token::AttrOn(a) | Token::AttrOff(a)) => Some(*a == attr),
+            _ => None,
+        };
+        let min = self.min_cursor();
+        let (mut new_lo, mut i) = (lo, lo);
+        while i > min {
+            let Some(same) = code(i - 1) else { break };
+            i -= 1;
+            if same {
+                new_lo = i;
+            }
+        }
+        let (mut new_hi, mut i) = (hi, hi);
+        while let Some(same) = code(i) {
+            i += 1;
+            if same {
+                new_hi = i;
+            }
+        }
+        (new_lo, new_hi)
     }
 
     /// How `attr` stands in `[lo, hi)`, a stretch of text without style codes.
@@ -1923,7 +1957,8 @@ impl Document {
         if has_attr {
             // Copied text may switch off an attribute of the style it came from.
             self.drop_orphan_attribute_codes(pos.min(self.cursor), self.cursor);
-        }        self.settle_note_numbers();
+        }
+        self.settle_note_numbers();
     }
 
     /// Copied text may hold one half of a pair of undo markers. Drop the markers and the hidden

@@ -454,6 +454,34 @@ fn toggling_over_a_block_follows_wp() {
     assert_eq!(block_toggle("plain+bold-more", 'b', '$'), "plain+boldmore-");
 }
 
+/// Live WP 8.1, cases r2, r3 and r6 of docs/re/18: a block that reaches up to a code of the
+/// attribute, but not over it, leaves no pair without text.
+#[test]
+fn a_block_next_to_a_code_of_its_attribute_leaves_no_empty_pair() {
+    // r3: exactly the bold word, between its codes.
+    assert_eq!(block_toggle("plain+bold-more", 'b', 'd'), "plainboldmore");
+    // r2: two runs side by side, from behind the first On code to the last letter.
+    assert_eq!(block_toggle("+abc-+def-", 'a', 'f'), "abcdef");
+    // r6: taking bold from a word and giving it back leaves the one pair there was.
+    let mut doc = Document::new();
+    doc.toggle_attribute(Attribute::Bold);
+    doc.insert_str("ab cd ef");
+    for expected in ["+ab -cd+ ef-", "+ab cd ef-"] {
+        let (lo, hi) = (at(&doc, 'c'), at(&doc, 'd') + 1);
+        doc.toggle_attribute_over(Attribute::Bold, lo, hi);
+        assert_eq!(own_codes(&doc, Attribute::Bold), expected);
+    }
+    // Codes of another attribute between do not hide the code at the edge.
+    let mut doc = Document::new();
+    doc.toggle_attribute(Attribute::Bold);
+    doc.toggle_attribute(Attribute::Italic);
+    doc.insert_str("word");
+    let (lo, hi) = (at(&doc, 'w'), at(&doc, 'd') + 1);
+    doc.toggle_attribute_over(Attribute::Bold, lo, hi);
+    assert_eq!(own_codes(&doc, Attribute::Bold), "word");
+    assert_eq!(own_codes(&doc, Attribute::Italic), "+word-");
+}
+
 #[test]
 fn toggling_over_the_text_of_a_bold_heading_leaves_the_style_codes() {
     let mut doc = heading("Title");
@@ -463,7 +491,7 @@ fn toggling_over_the_text_of_a_bold_heading_leaves_the_style_codes() {
     assert_eq!(own_codes(&doc, Attribute::Bold), "-Title+");
     assert_eq!(style_codes(&doc), style);
     let (lo, hi) = (at(&doc, 'T'), at(&doc, 'e') + 1);
-    doc.toggle_attribute_over(Attribute::Bold, lo - 1, hi + 1);
+    doc.toggle_attribute_over(Attribute::Bold, lo, hi);
     assert_eq!(own_codes(&doc, Attribute::Bold), "Title");
     assert_eq!(style_codes(&doc), style);
 }
