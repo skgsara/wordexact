@@ -39,7 +39,7 @@ use indent::{Indents, ParagraphFormat};
 use page_end::LineStart;
 use style_end::OpenStyle;
 use measure::{
-    advance_sub, line_metrics, overflows, space_sub, spacing_extra, spaced, spaces_end_line, DEFAULT_HZONE_RIGHT_256,
+    advance_sub, overflows, space_sub, spacing_extra, spaced, spaces_end_line, DEFAULT_HZONE_RIGHT_256,
 };
 
 /// Sub-unit divisor for exact integer width accumulation (`3000 sub_wpu == 1 WPU`).
@@ -1181,6 +1181,8 @@ struct LayoutState {
     binding_wpu: i32,
     /// Widths of letters and spaces in percent of the normal ones.
     letter_word_spacing: (u16, u16),
+    /// Line height set by a code instead of the font's; 0 = automatic.
+    fixed_line_wpu: i32,
     widow_orphan: bool,
     center_current_page: bool,
     center_pages: bool,
@@ -1336,6 +1338,7 @@ impl LayoutState {
             hzone_right_256: DEFAULT_HZONE_RIGHT_256,
             binding_wpu: 0,
             letter_word_spacing: (100, 100),
+            fixed_line_wpu: 0,
             widow_orphan: false,
             center_current_page: false,
             center_pages: false,
@@ -1759,6 +1762,10 @@ impl LayoutState {
                     self.letter_word_spacing = percent;
                     handled = true;
                 }
+                if let Some(height) = raw.fixed_line_height() {
+                    self.fixed_line_wpu = height;
+                    handled = true;
+                }
                 if let Some(zone) = raw.hzone_right_256() {
                     self.hzone_right_256 = zone;
                     handled = true;
@@ -1912,7 +1919,7 @@ impl Decorations {
 
 fn default_metrics_for(state: &LayoutState, metrics: &dyn FontMetricsProvider) -> FontLineMetrics {
     let (_, style, _) = state.effective_style_and_offset('M');
-    line_metrics(metrics, &style)
+    state.line_metrics(metrics, &style)
 }
 
 fn compute_line_height_and_baseline(
@@ -2432,7 +2439,7 @@ fn make_char_pending_item(
     } else {
         advance_sub(em, style.size_50pt)
     };
-    let lm = line_metrics(metrics, &style);
+    let lm = state.line_metrics(metrics, &style);
     let dec = Decorations::from_state(state);
     PendingItem {
         token_index,
@@ -2518,7 +2525,7 @@ fn build_tab_meta(
     let dot_adv_wpu = div_round_i64(dot_em * dot_style.size_50pt as i64, SUB_WPU_PER_WPU) as i32;
     let dot_step_wpu =
         (dot_adv_wpu + sp_wpu as i32 * state.dot_leader_spaces as i32).max(dot_adv_wpu.max(24));
-    let dot_lm = line_metrics(metrics, &dot_style);
+    let dot_lm = state.line_metrics(metrics, &dot_style);
     let dot_dec = Decorations::from_state(state);
     TabMeta {
         align,
@@ -2762,7 +2769,7 @@ fn unspaced_token_item(
                 ..style.clone()
             };
             let sub_w = space_sub(metrics, &metric_style);
-            let lm = line_metrics(metrics, &style);
+            let lm = state.line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -2785,7 +2792,7 @@ fn unspaced_token_item(
                 ..style.clone()
             };
             let sub_w = space_sub(metrics, &metric_style);
-            let lm = line_metrics(metrics, &style);
+            let lm = state.line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -2809,7 +2816,7 @@ fn unspaced_token_item(
                 ..style.clone()
             };
             let sub_w = space_sub(metrics, &metric_style);
-            let lm = line_metrics(metrics, &style);
+            let lm = state.line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -2837,7 +2844,7 @@ fn unspaced_token_item(
                 }
             }
             let sub_w = advance_sub(em, style.size_50pt);
-            let lm = line_metrics(metrics, &style);
+            let lm = state.line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -3002,6 +3009,7 @@ fn layout_subdocument(
         hzone_right_256: DEFAULT_HZONE_RIGHT_256,
         binding_wpu: page_state.binding_wpu,
         letter_word_spacing: (100, 100),
+        fixed_line_wpu: 0,
         widow_orphan: false,
         center_current_page: false,
         center_pages: false,
@@ -3566,6 +3574,7 @@ fn build_page_number_line(
         hzone_right_256: DEFAULT_HZONE_RIGHT_256,
         binding_wpu: 0,
         letter_word_spacing: (100, 100),
+        fixed_line_wpu: 0,
         widow_orphan: false,
         center_current_page: false,
         center_pages: false,

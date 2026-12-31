@@ -1735,6 +1735,17 @@ impl RawVariableFunction {
         }
     }
 
+    /// Decode Line Height (`0xD3 0x00`) in WPU; 0 = automatic.
+    pub fn fixed_line_height(&self) -> Option<i32> {
+        if (self.group, self.subgroup) != (0xD3, 0x00) {
+            return None;
+        }
+        match *self.non_deletable_and_deletable()?.0 {
+            [a, b, ..] => Some(i32::from(u16::from_le_bytes([a, b]))),
+            _ => None,
+        }
+    }
+
     /// Decode a Binding Offset (`0xD1 0x0F`): the edge (0 = left) and its width.
     pub fn binding_offset(&self) -> Option<(u8, i32)> {
         if (self.group, self.subgroup) != (0xD1, 0x0F) {

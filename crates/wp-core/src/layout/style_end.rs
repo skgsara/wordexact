@@ -90,6 +90,9 @@ impl LayoutState {
                 if v.line_spacing_fp16().is_some() {
                     self.line_spacing_fp16 = before.line_spacing_fp16;
                 }
+                if v.fixed_line_height().is_some() {
+                    self.fixed_line_wpu = before.fixed_line_wpu;
+                }
                 if v.text_color_rgb().is_some() {
                     self.text_color_rgb = before.text_color_rgb;
                 }

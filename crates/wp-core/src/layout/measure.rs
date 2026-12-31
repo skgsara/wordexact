@@ -98,7 +98,7 @@ fn style_depth(style: &FontStyle) -> i32 {
 }
 
 /// Line metrics of a style. Bold and italic do not change the height of a line.
-pub(super) fn line_metrics(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> FontLineMetrics {
+fn line_metrics(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> FontLineMetrics {
     let mut lm = metrics.line_metrics_wpu(style);
     if style.bold || style.italic {
         let regular = FontStyle { bold: false, italic: false, ..style.clone() };
@@ -110,6 +110,21 @@ pub(super) fn line_metrics(metrics: &dyn FontMetricsProvider, style: &FontStyle)
     lm.ascender_wpu -= depth;
     lm.descender_wpu -= depth;
     lm
+}
+
+impl LayoutState {
+    /// Line metrics of a style where this state is in force. A fixed line height leaves three
+    /// quarters of it above the baseline, whatever the font.
+    pub(super) fn line_metrics(&self, metrics: &dyn FontMetricsProvider, style: &FontStyle) -> FontLineMetrics {
+        let mut lm = line_metrics(metrics, style);
+        let height = self.fixed_line_wpu;
+        if height > 0 {
+            lm.line_height_wpu = height;
+            lm.ascender_wpu = height * 3 / 4;
+            lm.descender_wpu = lm.ascender_wpu - height;
+        }
+        lm
+    }
 }
 
 /// Height of a line in line spacing `fp16` (1/65536).
