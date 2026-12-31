@@ -141,9 +141,17 @@ descriptors in the test files and a guess by kind for others.
 - WP writes the metrics of the chosen face and prints with it, so the choice decides the line breaks.
 
 The faces themselves are Corel's and cannot be shipped. So wordexact keeps the widths apart from the
-letters: `crates/wp-render/src/metrics_table.rs` reads a table of widths if there is one
-(`WORDEXACT_METRICS`, or the gitignored `reference/metrics/wp81.txt`), and any font can draw.
-Without a table the widths of the font that draws are used.
+letters (`crates/wp-render/src/metrics_table.rs`), and any font can draw.
+
+- The widths of the six printer faces (Times in four versions, Univers upright and italic) come with the project:
+  `crates/wp-render/assets/metrics/printer-faces.txt`. They were measured: test documents with every character
+  at a size of 3000 units were laid out by WP 8.1, and the distance from one character to the next in its
+  output is the width. The project owner approved shipping numbers measured in this way (2026-12-31).
+- Not measured: WP character sets 5, 6, 8 and 10 and one character of set 4 in Times Bold Italic and Univers Italic. Times Bold and Univers
+  upright stand in for them, marked by `like` in the file.
+- Widths copied from Corel's font metrics files are not measurements and must not be added. For other faces
+  that are not installed the widths of the font that draws are used.
+- A local file (`WORDEXACT_METRICS`, or the gitignored `reference/metrics/wp81.txt`) can add or replace faces.
 
 How near the free fonts come (letters and digits, 62 in all, within 1/1000 em):
 
@@ -179,10 +187,10 @@ Run without Corel's fonts, that is from a folder without `reference/`:
 | Widths from | Legacy: pages of 283, line ends of 133,383 | Native: of 49, of 20,307 | Shipped: of 99, of 406 |
 |---|---|---|---|
 | Before this work (native and shipped counted from 19,186 line ends) | 164, not counted | 33, 7,535 | 90, not counted |
-| Bundled fonts only (what a build has today) | 258, 103,613 (77.7 %) | 46, 13,787 (67.9 %) | 90, 264 |
+| Bundled fonts only | 258, 103,613 (77.7 %) | 46, 13,787 (67.9 %) | 90, 264 |
 | and groff's HP metrics (GPL, test only) | 253, 119,644 (89.7 %) | 45, 16,164 (79.6 %) | 90, 266 |
-| and measured widths of the 6 printer faces | 254, 120,999 (90.7 %) | 45, 19,574 (96.4 %) | 90, 266 |
-| and measured widths of all 39 faces | 254, 121,105 (90.8 %) | 45, 19,874 (97.9 %) | 95, 296 |
+| and measured widths of the 6 printer faces (**what a build has today**) | 255, 121,000 (90.7 %) | 45, 19,575 (96.4 %) | 90, 266 |
+| and widths of 33 Corel and Bitstream faces from their metrics files (local only) | 254, 121,105 (90.8 %) | 45, 19,874 (97.9 %) | 95, 296 |
 
 With the installed Corel faces in place of the table the last line is the same but for 96 shipped files.
 More files have the right number of pages without the table, because in some long files errors cancel.

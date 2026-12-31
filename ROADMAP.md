@@ -115,7 +115,7 @@ Fetch the corpus with `python3 scripts/fetch_wpd_corpus.py --from-release`. In i
 
 ## Phase 13: Canvas and Print Fidelity
 - [ ] Reproduce WP 8.1's own glyph rasterizer and advance rounding (FreeType's output does not match at any setting tried).
-- [~] Fix line breaks, column positions, page counts, Outline/Shadow text and the Reveal Codes pane layout. *Line breaks and page counts: rules and figures in [`docs/re/27-line-breaking.md`](docs/re/27-line-breaking.md). Open: whether measured widths of WP's printer fonts may be shipped, the other items of this line.*
+- [~] Fix line breaks, column positions, page counts, Outline/Shadow text and the Reveal Codes pane layout. *Line breaks and page counts: rules and figures in [`docs/re/27-line-breaking.md`](docs/re/27-line-breaking.md). The measured widths of WP's six printer faces are built in (approved by the owner on 2026-12-31); widths from Corel's metrics files stay out. Open: the other items of this line.*
 - [ ] Use WP's native PostScript as the print reference. WP 8.1 for Linux has no PDF export, so the PDF goal becomes "PDF pages equal WP's PostScript pages".
 - [ ] Replace the `f1_1px >= 0.70` gates with exact-pixel, line-break and page-count checks.
 - [ ] **Gate:** exact canvas match on the fixtures; correct page counts for all 92 US templates.
