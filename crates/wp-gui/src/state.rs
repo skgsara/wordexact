@@ -89,6 +89,9 @@ pub struct DocumentSession {
     disk_format: wp_core::DocumentFormat,
     /// SHA-256 of the file at `file_path` as this document last read or wrote it.
     disk_digest: Option<String>,
+    /// Size and time of that file right after it was read or written. While they are the same,
+    /// the file need not be read again to know that nobody else has changed it.
+    disk_stamp: Option<DiskStamp>,
     /// Password of an encrypted file, so that saving it again keeps it encrypted.
     password: Option<String>,
     /// Name (and original location) of a document reopened from a Timed Backup.
@@ -119,6 +122,7 @@ impl DocumentSession {
             file_path: None,
             disk_format: wp_core::DocumentFormat::Wpd68,
             disk_digest: None,
+            disk_stamp: None,
             password: None,
             recovered: None,
             backup_slot: None,
@@ -597,11 +601,13 @@ impl AppState {
         path: PathBuf,
         format: wp_core::DocumentFormat,
         digest: String,
+        stamp: Option<DiskStamp>,
     ) {
         let s = self.active_mut();
         s.file_path = Some(path);
         s.disk_format = format;
         s.disk_digest = Some(digest);
+        s.disk_stamp = stamp;
     }
 
     #[cfg(test)]
@@ -3020,6 +3026,7 @@ impl AppState {
         s.document = doc;
         s.file_path = Some(path.to_path_buf());
         s.disk_digest = Some(sha256_hex(&bytes));
+        s.disk_stamp = disk_stamp(path, bytes.len());
         s.dirty = false;
         s.selection_anchor = None;
         s.preferred_x_wpu = None;
@@ -3050,6 +3057,7 @@ impl AppState {
         let s = self.active_mut();
         s.file_path = Some(path.to_path_buf());
         s.disk_digest = Some(sha256_hex(&bytes));
+        s.disk_stamp = disk_stamp(path, bytes.len());
         s.dirty = false;
         let name = path
             .file_name()
@@ -3157,7 +3165,7 @@ impl AppState {
         in_new_tab: bool,
         password: Option<&str>,
     ) -> Result<usize, OpenDocError> {
-        let bytes = fs::read(path)
+        let (bytes, stamp) = read_stamped(path)
             .map_err(|e| OpenDocError::Message(format!("Failed to read {}: {e}", path.display())))?;
         let (mut doc, fmt) = wp_core::import_document(&bytes, None, Some(path), password).map_err(|e| {
             match e {
@@ -3185,6 +3193,7 @@ impl AppState {
             session.file_path = Some(path.to_path_buf());
             session.disk_format = fmt;
             session.disk_digest = Some(sha256_hex(&bytes));
+            session.disk_stamp = stamp;
             session.password = file_password;
             self.sessions.push(session);
             self.active_session = self.sessions.len() - 1;
@@ -3196,6 +3205,7 @@ impl AppState {
             s.file_path = Some(path.to_path_buf());
             s.disk_format = fmt;
             s.disk_digest = Some(sha256_hex(&bytes));
+            s.disk_stamp = stamp;
             s.password = file_password;
             s.recovered = None;
             s.dirty = false;
@@ -3237,7 +3247,7 @@ impl AppState {
     pub fn file_changed_on_disk(&self) -> bool {
         let s = self.active();
         match (&s.file_path, &s.disk_digest) {
-            (Some(p), Some(d)) => differs_on_disk(p, d),
+            (Some(p), Some(d)) => differs_on_disk(p, d, s.disk_stamp),
             _ => false,
         }
     }
@@ -3443,6 +3453,8 @@ impl AppState {
                 | wp_core::DocumentFormat::WpdOle2
                 | wp_core::DocumentFormat::WpdEncrypted
         );
+        // A command like any other: work put off for idle time does not start during it.
+        self.note_activity();
         let opts = PageRenderer::layout_options(&self.config);
         let session = &mut self.sessions[self.active_session];
         let layout = (is_wpd && session.document.save_needs_layout()).then(|| {
@@ -3478,6 +3490,7 @@ impl AppState {
         s.file_path = Some(path.to_path_buf());
         s.disk_format = fmt;
         s.disk_digest = Some(sha256_hex(&bytes));
+        s.disk_stamp = disk_stamp(path, bytes.len());
         s.password = if fmt == wp_core::DocumentFormat::WpdEncrypted {
             encrypt_password.map(str::to_string)
         } else {
@@ -4576,11 +4589,44 @@ pub fn write_macro_file(path: &Path, source: &str) -> Result<usize, String> {
     Ok(bytes.len())
 }
 
+/// Size and modification time of a file.
+pub type DiskStamp = (u64, std::time::SystemTime);
+
+/// Read a file, with its stamp if size and time were the same before and after reading.
+pub fn read_stamped(path: &Path) -> std::io::Result<(Vec<u8>, Option<DiskStamp>)> {
+    let before = fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let bytes = fs::read(path)?;
+    let stamp = disk_stamp(path, bytes.len()).filter(|after| before == Some(*after));
+    Ok((bytes, stamp))
+}
+
+/// The stamp of the regular file at `path` that was just read or written with `len` bytes.
+/// `None` if the file is not that long, or its time is not known.
+fn disk_stamp(path: &Path, len: usize) -> Option<DiskStamp> {
+    let meta = fs::metadata(path).ok().filter(|m| m.is_file())?;
+    (meta.len() == len as u64).then_some((meta.len(), meta.modified().ok()?))
+}
+
+/// Whether a file with this size and time is the one that `stamp` was taken of. A time in
+/// whole seconds says too little: such a clock does not show a change made a moment later.
+fn same_stamp(meta: &fs::Metadata, stamp: Option<DiskStamp>) -> bool {
+    let (Some((len, time)), Ok(now)) = (stamp, meta.modified()) else {
+        return false;
+    };
+    let fine = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|d| d.subsec_nanos() != 0);
+    fine && meta.len() == len && now == time
+}
+
 /// Whether the regular file at `path` has other contents than those with SHA-256 `digest`.
-/// One that cannot be read counts as different.
-fn differs_on_disk(path: &Path, digest: &str) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file())
-        && fs::read(path).map_or(true, |bytes| sha256_hex(&bytes) != digest)
+/// One that cannot be read counts as different. The file is read only if its size or time are
+/// not those of `stamp`.
+fn differs_on_disk(path: &Path, digest: &str, stamp: Option<DiskStamp>) -> bool {
+    let Some(meta) = fs::metadata(path).ok().filter(|m| m.is_file()) else {
+        return false;
+    };
+    !same_stamp(&meta, stamp) && fs::read(path).map_or(true, |bytes| sha256_hex(&bytes) != digest)
 }
 
 /// File a macro's current document belongs to, and the revision that file holds.
@@ -4613,6 +4659,7 @@ impl MacroFileState {
         };
         s.disk_format = format;
         s.disk_digest = digest;
+        s.disk_stamp = None;
     }
 }
 
@@ -4677,7 +4724,7 @@ impl MacroHost for GuiMacroHost<'_> {
     }
     fn doc_changed_on_disk(&self) -> bool {
         match (&self.file.path, &self.file.disk) {
-            (Some(p), Some((_, digest))) => differs_on_disk(Path::new(p), digest),
+            (Some(p), Some((_, digest))) => differs_on_disk(Path::new(p), digest, None),
             _ => false,
         }
     }
@@ -5637,6 +5684,40 @@ mod tests {
         assert!(!state.file_changed_on_disk());
         fs::remove_file(&a).unwrap();
         assert!(!state.file_changed_on_disk());
+    }
+
+    /// Every save read the whole file back and hashed it to see whether somebody had changed it.
+    #[test]
+    fn a_file_with_the_size_and_time_we_left_is_not_read_again() {
+        let d = TestDir::new("stamp");
+        let a = d.path("a.wpd");
+        let mut state = test_state("one", false);
+        state.save_document_file(&a, None, None).unwrap();
+        let meta = || fs::metadata(&a).unwrap();
+        let stamp = state.active().disk_stamp;
+        assert_eq!(stamp, Some((meta().len(), meta().modified().unwrap())));
+        let nanos = |t: std::time::SystemTime| {
+            t.duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
+        };
+        // A clock in whole seconds cannot be trusted; then the file is read as before.
+        assert_eq!(same_stamp(&meta(), stamp), nanos(stamp.unwrap().1) != 0);
+        assert!(!state.file_changed_on_disk());
+        // Other bytes of the same number: the time gives the change away, the contents decide.
+        let mine = fs::read(&a).unwrap();
+        let mut theirs = mine.clone();
+        *theirs.last_mut().unwrap() ^= 1;
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&a, &theirs).unwrap();
+        assert!(!same_stamp(&meta(), stamp) && state.file_changed_on_disk());
+        // The same bytes written again by somebody else are no change.
+        fs::write(&a, &mine).unwrap();
+        assert!(!state.file_changed_on_disk());
+        // A file opened is stamped as well, and a longer or shorter file never passes.
+        let mut other = test_state("", false);
+        other.open_document_file(&a, false, None).unwrap();
+        assert_eq!(other.active().disk_stamp, Some((meta().len(), meta().modified().unwrap())));
+        assert!(!same_stamp(&meta(), Some((meta().len() + 1, meta().modified().unwrap()))));
+        assert!(!same_stamp(&meta(), None));
     }
 
     #[test]

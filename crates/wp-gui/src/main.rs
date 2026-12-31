@@ -289,12 +289,12 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
     let mut first_file = None;
     let doc = match opts.file_paths.first() {
         Some(path) => {
-            let bytes = std::fs::read(path)
+            let (bytes, stamp) = state::read_stamped(path)
                 .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
             let (mut doc, format) = wp_core::import_document(&bytes, None, Some(path), None)
                 .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
             wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
-            first_file = Some((path.clone(), format, wp_core::sha256_hex(&bytes)));
+            first_file = Some((path.clone(), format, wp_core::sha256_hex(&bytes), stamp));
             doc
         }
         None => seed_document(),
@@ -319,8 +319,8 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
         ..RenderConfig::default()
     };
     let mut state = AppState::with_renderer(doc, config, renderer);
-    if let Some((path, format, digest)) = first_file {
-        state.set_opened_file(path, format, digest);
+    if let Some((path, format, digest, stamp)) = first_file {
+        state.set_opened_file(path, format, digest, stamp);
     }
     let mut warning = None;
     if let Some(prefs_path) = &opts.prefs_path {
