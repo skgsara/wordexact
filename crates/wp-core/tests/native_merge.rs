@@ -158,6 +158,12 @@ fn a_line_can_end_before_the_closing_bracket_of_a_command() {
         assert!(wrapped[0].ends_with(&"i".repeat(fits + 1)), "{wrapped:?}");
         assert_eq!(wrapped[1], format!("){after}"));
     }
+    // And after it (live WP 8.1: `FIELD(abcdefgh)` that ends 41 WPU before the margin, then `, tail`:
+    // the next line starts with the comma).
+    let wrapped = line(fits, "WWWW");
+    assert_eq!(wrapped.len(), 2, "{wrapped:?}");
+    assert!(wrapped[0].ends_with(&format!("{})", "i".repeat(fits))), "{wrapped:?}");
+    assert_eq!(wrapped[1], "WWWW");
 }
 
 #[test]

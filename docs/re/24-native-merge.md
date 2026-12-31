@@ -42,11 +42,13 @@ same way. Reveal Codes calls them `MRG: NAME`, with a pointed end on the chip of
 show: `02` as text, `06` as red markers (a star with four points), `00` not at all. In the last two
 the parameters do not show either.
 
-**Line ends.** A line can end before the name of a command, after its opening bracket and before its
-closing bracket. Measured with `scripts/wp_line_probe.py` (2026-12-31, right margin 9000, `FIELDNAMES(`
+**Line ends.** A line can end before the name of a command, after its opening bracket, before its
+closing bracket and after it. Measured with `scripts/wp_line_probe.py` (2026-12-31, right margin 9000, `FIELDNAMES(`
 1336 wide): after text that ends at 8334 the whole `FIELDNAMES(ab)` starts the next line; after text to
 7473 the line ends after the opening bracket; with parameters that reach 8967 or 8978, also ones with a
 space in them, the next line holds the closing bracket alone, or the bracket and the `x` typed after it.
+When the bracket still fits and the text after it does not (`FIELD(abcdefgh)` to 8959, then `, tail`),
+the line ends after the bracket and the next one starts with the comma.
 In the data file `tests/fixtures/phase9_m4_data.wpd` WP ends the first line after `Balance` and marks
 the place with `BC`. WP's window shows that file on 5 pages, as wordexact does.
 

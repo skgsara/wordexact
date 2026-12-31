@@ -2681,8 +2681,8 @@ fn make_merge_pending_item(
     if let Some((_, _, dec)) = &mut item.glyph {
         dec.color_rgb = MERGE_CODE_RGB;
     }
-    // A line can also end before the parameters.
-    item.can_break_after |= ch == '(';
+    // A line can also end before the parameters and after the closing bracket.
+    item.can_break_after |= ch == '(' || ch == ')';
     item
 }
 
