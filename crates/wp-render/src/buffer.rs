@@ -308,14 +308,38 @@ impl PixelBuffer {
             .checked_mul(4)
             .expect("buffer stride overflow");
 
-        for py in y0..y1 {
-            let row_start = (py as usize)
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        // The first row pixel by pixel, the others as copies of it.
+        let (from, to) = ((x0 as usize) * 4, (x1 as usize) * 4);
+        let first = (y0 as usize)
+            .checked_mul(stride)
+            .expect("buffer offset overflow");
+        for px in self.data[first + from..first + to].chunks_exact_mut(4) {
+            px.copy_from_slice(&rgba);
+        }
+        for py in y0 + 1..y1 {
+            let row = (py as usize)
                 .checked_mul(stride)
                 .expect("buffer offset overflow");
-            for px in x0..x1 {
-                let idx = row_start + (px as usize) * 4;
-                self.data[idx..idx + 4].copy_from_slice(&rgba);
-            }
+            self.data.copy_within(first + from..first + to, row + from);
+        }
+    }
+
+    /// Move the rows `y0..y1` down by `dy` rows (up if negative) within that band. The rows that
+    /// nothing moves into keep what they held.
+    pub fn scroll_rows(&mut self, y0: u32, y1: u32, dy: i32) {
+        let (y0, y1) = (y0.min(self.height) as usize, y1.min(self.height) as usize);
+        let by = dy.unsigned_abs() as usize;
+        if by == 0 || y1 <= y0 || by >= y1 - y0 {
+            return;
+        }
+        let stride = self.width as usize * 4;
+        if dy > 0 {
+            self.data.copy_within(y0 * stride..(y1 - by) * stride, (y0 + by) * stride);
+        } else {
+            self.data.copy_within((y0 + by) * stride..y1 * stride, y0 * stride);
         }
     }
 
@@ -736,4 +760,59 @@ pub(crate) fn reveal_chip_tip_inset(row: i32, h: i32, tip_w: i32) -> i32 {
     let clamped = d100.min(denom);
     // denom = h * 38 is always even, so (clamped * tip_w + denom / 2) / denom is exact half-away-from-zero.
     ((clamped * i64::from(tip_w) + denom / 2) / denom) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_move_within_their_band_only() {
+        let row = |b: &PixelBuffer, y: u32| b.get_pixel(1, y)[0];
+        for dy in [-9, -3, -1, 0, 1, 4, 9, 30] {
+            let mut b = PixelBuffer::new(3, 12);
+            for y in 0..12 {
+                b.fill_rect(0, y, 3, 1, [y as u8, 0, 0, 255]);
+            }
+            b.scroll_rows(2, 10, dy);
+            for y in 0..12i32 {
+                let from = y - dy;
+                let moved = (2..10).contains(&y) && (2..10).contains(&from) && dy.abs() < 8;
+                let want = if moved { from } else { y };
+                assert_eq!(i32::from(row(&b, y as u32)), want, "row {y} moved by {dy}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_filled_rectangle_is_the_same_pixels_as_one_set_pixel_by_pixel() {
+        let rects = [
+            (0, 0, 40, 30),
+            (3, 5, 9, 1),
+            (7, 2, 1, 20),
+            (38, 28, 10, 10),
+            (0, 29, 40, 1),
+            (39, 0, 1, 30),
+            (5, 5, 0, 9),
+            (5, 5, 9, 0),
+            (60, 3, 4, 4),
+            (3, 60, 4, 4),
+            (u32::MAX, u32::MAX, 2, 2),
+            (2, 2, u32::MAX, u32::MAX),
+        ];
+        for (i, (x, y, w, h)) in rects.into_iter().enumerate() {
+            let colour = [i as u8 + 1, 200, 7 * i as u8, 255];
+            let mut filled = PixelBuffer::new(40, 30);
+            let mut set = PixelBuffer::new(40, 30);
+            filled.clear([9, 9, 9, 255]);
+            set.clear([9, 9, 9, 255]);
+            filled.fill_rect(x, y, w, h, colour);
+            for py in y.min(30)..y.saturating_add(h).min(30) {
+                for px in x.min(40)..x.saturating_add(w).min(40) {
+                    set.set_pixel(px, py, colour);
+                }
+            }
+            assert!(filled.as_bytes() == set.as_bytes(), "rectangle {i}");
+        }
+    }
 }
