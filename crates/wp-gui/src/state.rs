@@ -2,7 +2,7 @@
 //!
 //! Uses a shared single `PageRenderer` + single `RenderedView` framebuffer across all
 //! open MDI `DocumentSession` buffers (inactive sessions own zero pixel buffers), compact
-//! delta undo (`UndoLog`), incremental layout caching (`IncrementalLayoutCache`), and
+//! delta undo (`UndoLog`), page-at-a-time layout (`PagedLayout`), and
 //! dirty-rect caret blinking.
 
 use crate::backup::{self, BackupSlot, BackupStore, LeftoverBackup};
@@ -16,7 +16,7 @@ use wp_core::{
     Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
     CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
     FindOptions, FontEmbedMode, FootnoteOptions, GenerateReport, HeaderFooterKind,
-    HeaderFooterOccurrence, HyperlinkDef, IncrementalLayoutCache, InlineNumberKind, Justification,
+    HeaderFooterOccurrence, HyperlinkDef, PagedLayout, InlineNumberKind, Justification,
     LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport, NoteKind,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences,
     RawVariableFunction, RecordedAction, RemoveMarkingsMode, StyleKind, TabAction, TabSetDef,
@@ -99,7 +99,7 @@ pub struct DocumentSession {
     selection_anchor: Option<usize>,
     preferred_x_wpu: Option<i32>,
     undo_log: UndoLog,
-    layout_cache: IncrementalLayoutCache,
+    layout_cache: PagedLayout,
     view_mode: ViewMode,
     zoom_percent: u16,
     show_reveal_codes: bool,
@@ -127,7 +127,7 @@ impl DocumentSession {
             selection_anchor: None,
             preferred_x_wpu: None,
             undo_log: UndoLog::default(),
-            layout_cache: IncrementalLayoutCache::new(),
+            layout_cache: PagedLayout::new(),
             view_mode: cfg.view_mode,
             zoom_percent: cfg.zoom_percent,
             show_reveal_codes: cfg.show_reveal_codes,
@@ -217,12 +217,8 @@ fn render_or_notice(
         page_index: None,
         ..*config
     };
-    let dirty = renderer.render_with_cache_into(
-        &notice,
-        &notice_config,
-        &mut IncrementalLayoutCache::new(),
-        view,
-    );
+    let dirty =
+        renderer.render_with_cache_into(&notice, &notice_config, &mut PagedLayout::new(), view);
     (dirty, Some(RENDER_FAILURE_NOTICE))
 }
 
@@ -262,6 +258,9 @@ pub struct AppState {
     backup: Option<BackupStore>,
     last_timed_backup: Instant,
     save_warning: Option<String>,
+    /// Typing only marks the view stale; the window draws it once per frame.
+    pub defer: bool,
+    pending: bool,
 }
 
 impl AppState {
@@ -314,6 +313,8 @@ impl AppState {
             backup: None,
             last_timed_backup: Instant::now(),
             save_warning: None,
+            defer: false,
+            pending: false,
         }
     }
 
@@ -666,8 +667,23 @@ impl AppState {
         self.re_render();
     }
 
+    /// Formatting at the caret; costs the tokens of one page at most.
+    pub fn caret_format(&self) -> Option<wp_core::CaretFormat> {
+        let s = self.active();
+        s.layout_cache.format_at(s.document.cursor(), &s.document)
+    }
+
     /// Return `(family, size_50pt, justification, line_spacing)` active at the current cursor.
     pub fn font_and_layout_at_cursor(&self) -> (String, u32, Justification, f64) {
+        if let Some(f) = self.caret_format() {
+            let spacing = f64::from(f.line_spacing_fp16()) / 65_536.0;
+            return (
+                f.family().to_string(),
+                f.size_50pt(),
+                f.justification(),
+                spacing.clamp(0.5, 8.0),
+            );
+        }
         let mut family = self.rendered().layout.initial_font_family.clone();
         let mut size_50pt = self.rendered().layout.initial_size_50pt;
         let mut just = Justification::Left;
@@ -711,10 +727,15 @@ impl AppState {
     pub fn active_font_info(&self) -> (String, u32, Option<String>) {
         let (family, size_50pt, _, _) = self.font_and_layout_at_cursor();
         let doc = &self.active().document;
+        let fmt = self.caret_format();
+        let has = |a| {
+            fmt.as_ref()
+                .map_or_else(|| doc.is_attribute_active(a), |f| f.has(a))
+        };
         let style = wp_core::FontStyle {
             family: family.as_str().into(),
-            bold: doc.is_attribute_active(Attribute::Bold),
-            italic: doc.is_attribute_active(Attribute::Italic),
+            bold: has(Attribute::Bold),
+            italic: has(Attribute::Italic),
             size_50pt,
         };
         let resolved = self.renderer.catalog().resolved_font_name(&style);
@@ -763,6 +784,9 @@ impl AppState {
     /// Toggle cursor blink state using saved underlay pixels without repainting the document.
     /// Returns `true` if the framebuffer changed and needs a dirty-rect blit.
     pub fn tick_cursor_blink(&mut self) -> bool {
+        if self.pending {
+            return false;
+        }
         if self.suppress_cursor || !self.has_focus || self.selection_pair().is_some() {
             let changed = !self.cursor_blink_on && !self.suppress_cursor && self.has_focus;
             self.cursor_blink_on = true;
@@ -837,11 +861,11 @@ impl AppState {
             return;
         }
         let typeover = self.typeover_mode;
-        let qc_opt = (self.preferences.proofing.quick_correct_enabled
+        let qc_on = self.preferences.proofing.quick_correct_enabled
             && self.quick_correct.options.enabled
-            && normalized.chars().count() == 1)
-            .then(|| self.quick_correct.clone());
+            && normalized.chars().count() == 1;
         let trigger_ch = normalized.chars().next();
+        let qc = std::mem::take(&mut self.quick_correct);
         self.edit_with_undo(|doc, sel| {
             let had_selection = Self::delete_active_selection_in(doc, sel);
             if typeover && !had_selection && !normalized.contains('\n') {
@@ -854,10 +878,11 @@ impl AppState {
             } else {
                 doc.insert_str(&normalized);
             }
-            if let (Some(qc), Some(ch)) = (qc_opt, trigger_ch) {
+            if let (true, Some(ch)) = (qc_on, trigger_ch) {
                 let _ = qc.apply_on_boundary(doc, ch);
             }
         });
+        self.quick_correct = qc;
         for seg in normalized.split_inclusive('\n') {
             if let Some(body) = seg.strip_suffix('\n') {
                 if !body.is_empty() {
@@ -873,8 +898,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.render_after_edit();
     }
 
     pub fn insert_token(&mut self, token: Token) {
@@ -906,21 +930,21 @@ impl AppState {
             }
             _ => None,
         };
-        let qc_opt = (self.preferences.proofing.quick_correct_enabled
-            && self.quick_correct.options.enabled)
-            .then(|| self.quick_correct.clone());
+        let qc_on =
+            self.preferences.proofing.quick_correct_enabled && self.quick_correct.options.enabled;
+        let qc = std::mem::take(&mut self.quick_correct);
         self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
             doc.insert_token(token);
-            if let (Some(qc), Some(ch)) = (qc_opt, boundary_ch) {
+            if let (true, Some(ch)) = (qc_on, boundary_ch) {
                 let _ = qc.apply_on_boundary(doc, ch);
             }
         });
+        self.quick_correct = qc;
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.render_after_edit();
     }
 
     pub fn delete_backward(&mut self) {
@@ -932,8 +956,7 @@ impl AppState {
             self.active_mut().dirty = true;
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             return;
         }
         if self.active().document.cursor() <= self.active().document.min_cursor() {
@@ -950,8 +973,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.render_after_edit();
     }
 
     pub fn delete_forward(&mut self) {
@@ -963,8 +985,7 @@ impl AppState {
             self.active_mut().dirty = true;
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             return;
         }
         if self.active().document.cursor() >= self.active().document.tokens().len() {
@@ -981,8 +1002,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.render_after_edit();
     }
 
     pub fn toggle_attribute(&mut self, attr: Attribute) {
@@ -1000,8 +1020,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     /// Highlight the selected text. Returns `false` when nothing is selected.
@@ -1082,8 +1101,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_header_footer(
@@ -1100,8 +1118,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn discontinue_header_footer(&mut self, kind: HeaderFooterKind) {
@@ -1112,8 +1129,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn set_page_numbering(
@@ -1139,8 +1155,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     /// Insert codes that change the page, chapter or volume number or how it is written.
@@ -1152,8 +1167,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     /// Show a page, chapter or volume number at the cursor.
@@ -1169,8 +1183,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_table(&mut self, cols: usize, rows: usize) {
@@ -1191,8 +1204,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Inserted {c}x{r} table"));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_image_box(
@@ -1219,8 +1231,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Inserted image box");
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         Ok(())
     }
 
@@ -1318,8 +1329,7 @@ impl AppState {
             }
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         }
     }
 
@@ -1328,8 +1338,7 @@ impl AppState {
             self.active_mut().selection_anchor = None;
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         }
     }
 
@@ -1392,8 +1401,7 @@ impl AppState {
         if ok {
             self.active_mut().dirty = true;
             self.set_status_message("Merged adjacent table cells");
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         } else {
             self.set_status_message("Cannot merge cell at end of row");
         }
@@ -1412,8 +1420,7 @@ impl AppState {
         if ok {
             self.active_mut().dirty = true;
             self.set_status_message("Split table cell");
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         } else {
             self.set_status_message("Cell cannot be split further");
         }
@@ -1528,8 +1535,7 @@ impl AppState {
             rep.floating_cells_evaluated,
             rep.errors.len()
         ));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn set_columns(&mut self, col_type: ColumnType, num_cols: u8, gutter_in: f64) {
@@ -1543,8 +1549,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Defined {n} columns"));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn discontinue_columns(&mut self) {
@@ -1556,8 +1561,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Columns discontinued");
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn active_tab_set_at_cursor(&self) -> TabSetDef {
@@ -1570,8 +1574,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(msg.into());
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_wp_char(&mut self, set: u8, char_num: u8) {
@@ -1831,8 +1834,7 @@ impl AppState {
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message("Converted Comment to Text");
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         }
         ok
     }
@@ -1876,8 +1878,7 @@ impl AppState {
             s.preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message(format!("Bookmark: {name}"));
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             true
         } else {
             self.set_status_message(format!("Bookmark not found: {name}"));
@@ -1901,8 +1902,7 @@ impl AppState {
             s.preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message("Moved to QuickMark");
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             true
         } else {
             self.set_status_message("No QuickMark set");
@@ -2149,8 +2149,7 @@ impl AppState {
             report.xrefs_resolved,
             report.xrefs_resolved + report.xrefs_unresolved
         ));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         report
     }
 
@@ -2184,8 +2183,7 @@ impl AppState {
                     rep.subdocs_processed,
                     rep.missing_paths.len()
                 ));
-                self.re_render();
-                self.ensure_cursor_visible();
+                self.re_render_at_caret();
                 Ok(rep)
             }
             Err(e) => Err(e.to_string()),
@@ -2218,8 +2216,7 @@ impl AppState {
                     rep.subdocs_processed,
                     rep.saved_paths.len()
                 ));
-                self.re_render();
-                self.ensure_cursor_visible();
+                self.re_render_at_caret();
                 Ok(rep)
             }
             Err(e) => Err(e.to_string()),
@@ -2255,8 +2252,7 @@ impl AppState {
             "Compare: +{} ins, -{} del, {} moved",
             summary.insertions, summary.deletions, summary.moved_blocks
         ));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         Ok(summary)
     }
 
@@ -2289,8 +2285,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Applied Heading {}", level.clamp(1, 5)));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn apply_style(&mut self, pid: u16) -> bool {
@@ -2328,8 +2323,7 @@ impl AppState {
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message(format!("Applied style {}", def.name));
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         }
         ok
     }
@@ -2387,8 +2381,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Created style {clean_name}"));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         pid
     }
 
@@ -2416,8 +2409,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Cut selection");
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         Some(plain)
     }
 
@@ -2443,8 +2435,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn undo(&mut self) -> bool {
@@ -2456,8 +2447,7 @@ impl AppState {
         s.preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Undo");
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         true
     }
 
@@ -2470,8 +2460,7 @@ impl AppState {
         s.preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Redo");
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         true
     }
 
@@ -2495,8 +2484,7 @@ impl AppState {
             s.preferred_x_wpu = None;
         }
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn move_left(&mut self, extend: bool) {
@@ -2609,14 +2597,15 @@ impl AppState {
 
     fn move_vertical(&mut self, delta_lines: isize, extend: bool) {
         self.prepare_cursor_move(extend);
-        let moved = {
-            let s = self.active();
-            let min = s.document.min_cursor();
-            let cur = s.document.cursor();
-            self.rendered()
-                .document_layout
-                .move_cursor_vertical(cur, delta_lines, s.preferred_x_wpu, min)
-        };
+        let opts = PageRenderer::layout_options(&self.config);
+        let s = &mut self.sessions[self.active_session];
+        let moved = s.layout_cache.move_cursor_vertical(
+            &s.document,
+            self.renderer.catalog(),
+            &opts,
+            delta_lines,
+            s.preferred_x_wpu,
+        );
         let s = self.active_mut();
         if let Some((new_tok, target_x)) = moved {
             s.preferred_x_wpu = Some(target_x);
@@ -2799,31 +2788,6 @@ impl AppState {
         }
     }
 
-    pub fn ensure_cursor_visible(&mut self) {
-        if self.active().view_mode != ViewMode::PageDirect {
-            return;
-        }
-        let rv = self.rendered();
-        let Some((_cx, cy, _cw, ch)) = rv.cursor_screen_rect() else {
-            return;
-        };
-        let split_y = rv.split_y_px as i32;
-        if split_y <= 24 {
-            return;
-        }
-        let top_pad = 8;
-        let bot_pad = 8;
-        let mut dy = 0;
-        if cy < top_pad {
-            dy = cy - top_pad;
-        } else if cy + ch > split_y - bot_pad {
-            dy = (cy + ch) - (split_y - bot_pad);
-        }
-        if dy != 0 {
-            self.scroll_by(0, dy);
-        }
-    }
-
     pub fn toggle_reveal_codes(&mut self) {
         let next = !self.active().show_reveal_codes;
         self.active_mut().show_reveal_codes = next;
@@ -2831,8 +2795,7 @@ impl AppState {
             .record(RecordedAction::RevealCodes(next));
         self.note_activity();
         self.clamp_scroll();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode) {
@@ -2884,8 +2847,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Left Margin: {:.2}\"", Wpu(clamped).to_inches()));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn set_right_margin_wpu(&mut self, wpu: i32) {
@@ -2904,8 +2866,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Right Margin: {:.2}\"", Wpu(clamped).to_inches()));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn active_page_margins_wpu(&self) -> (i32, i32, i32) {
@@ -2958,7 +2919,75 @@ impl AppState {
         self.re_render();
     }
 
+    fn render_after_edit(&mut self) {
+        self.pending = true;
+        if self.defer {
+            // Keep page positions in step with each edit; everything else waits for the frame.
+            let opts = PageRenderer::layout_options(&self.config);
+            let s = &mut self.sessions[self.active_session];
+            s.layout_cache.sync(&s.document, &opts);
+        } else {
+            self.flush_render();
+        }
+    }
+
+    /// Draw after an edit or a move of the caret, with the caret in view.
+    fn re_render_at_caret(&mut self) {
+        self.pending = true;
+        self.flush_render();
+    }
+
+    /// Draw what typing has changed since the last frame: once, with the caret in view.
+    pub fn flush_render(&mut self) -> bool {
+        if !std::mem::take(&mut self.pending) {
+            return false;
+        }
+        self.sync_config_from_active();
+        let mut moved = false;
+        if self.active().view_mode == ViewMode::PageDirect {
+            let s = &mut self.sessions[self.active_session];
+            let (_, caret) =
+                self.renderer.visible_layout(&s.document, &self.config, &mut s.layout_cache);
+            let split = self.rendered().split_y_px as i32;
+            if let (Some((top, bottom)), true) = (caret, split > 24) {
+                let dy = if top < 8 { top - 8 } else { (bottom - (split - 8)).max(0) };
+                let s = self.active_mut();
+                let y = (s.scroll_y_px + dy).max(0);
+                moved = y != s.scroll_y_px;
+                s.scroll_y_px = y;
+            }
+        }
+        self.re_render();
+        if moved && self.active().scroll_y_px > self.scroll_metrics().max_y {
+            self.clamp_scroll();
+            self.re_render();
+        }
+        true
+    }
+
+    /// Lay out a few more pages after the ones in the window. `true` while there is more.
+    pub fn layout_step(&mut self, pages: usize) -> bool {
+        let s = &mut self.sessions[self.active_session];
+        s.layout_cache
+            .advance(pages, &s.document, self.renderer.catalog())
+    }
+
+    /// Typed text waits to be drawn.
+    pub fn frame_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// Time since the last key or command.
+    pub fn idle_for(&self) -> Duration {
+        self.last_activity.elapsed()
+    }
+
+    pub fn layout_complete(&self) -> bool {
+        self.active().layout_cache.is_complete()
+    }
+
     pub fn re_render(&mut self) {
+        self.pending = false;
         self.sync_config_from_active();
         let sel = self.selection_pair();
         self.config.selection = sel;
@@ -3405,15 +3434,12 @@ impl AppState {
                 | wp_core::DocumentFormat::WpdOle2
                 | wp_core::DocumentFormat::WpdEncrypted
         );
-        let layout = (is_wpd && self.active().document.save_needs_layout()).then(|| {
-            self.renderer.layout_document_with_options(
-                &self.active().document,
-                &LayoutOptions {
-                    enable_kerning: self.config.enable_kerning,
-                    size_ratios: self.config.size_ratios,
-                    ..LayoutOptions::default()
-                },
-            )
+        let opts = PageRenderer::layout_options(&self.config);
+        let session = &mut self.sessions[self.active_session];
+        let layout = (is_wpd && session.document.save_needs_layout()).then(|| {
+            session
+                .layout_cache
+                .save_layout(&session.document, self.renderer.catalog(), &opts)
         });
         let bytes = wp_core::export_document_with_layout(
             &self.active().document,
@@ -3941,16 +3967,14 @@ impl AppState {
                     "Macro ran ({} commands)",
                     run.commands_executed
                 ));
-                self.re_render();
-                self.ensure_cursor_visible();
+                self.re_render_at_caret();
                 Ok(run)
             }
             Err(e) => {
                 // The commands before the failing one did change the document.
                 self.active_mut().preferred_x_wpu = None;
                 self.note_activity();
-                self.re_render();
-                self.ensure_cursor_visible();
+                self.re_render_at_caret();
                 Err(format!("Macro error: {e}"))
             }
         }
@@ -4047,8 +4071,7 @@ impl AppState {
             s.document.set_cursor(hi);
             s.preferred_x_wpu = None;
             self.note_activity();
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             true
         } else {
             self.set_status_message(format!("Not found: \"{needle}\""));
@@ -4080,8 +4103,7 @@ impl AppState {
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message("Replaced occurrence");
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             true
         } else {
             self.set_status_message(format!("Not found: \"{needle}\""));
@@ -4104,8 +4126,7 @@ impl AppState {
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message(format!("Replaced {count} occurrence(s)"));
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         } else {
             self.set_status_message(format!("Not found: \"{needle}\""));
         }
@@ -4130,19 +4151,22 @@ impl AppState {
     }
 
     fn go_to_page_index(&mut self, page_idx: usize) -> bool {
+        let s = &mut self.sessions[self.active_session];
+        let start = s
+            .layout_cache
+            .page_start(page_idx, &s.document, self.renderer.catalog());
+        self.sync_config_from_active();
+        let s = &mut self.sessions[self.active_session];
+        let layout =
+            self.renderer.visible_layout(&s.document, &self.config, &mut s.layout_cache).0;
         let (tok, disp_num, target_scroll_y, is_fit) = {
             let s = self.active();
-            let pages = &self.rendered().document_layout.pages;
+            let pages = &layout.pages;
             let Some(pg) = pages.get(page_idx) else {
                 return false;
             };
             let min = s.document.min_cursor();
-            let tok = pg
-                .lines
-                .first()
-                .map(|l| l.start_token)
-                .unwrap_or(min)
-                .max(min);
+            let tok = start.unwrap_or(min).max(min);
             let disp_num = pg.displayed_page_number;
             let is_fit = s.view_mode == ViewMode::FitPage;
             let target_y = if is_fit {
@@ -4183,7 +4207,19 @@ impl AppState {
         true
     }
 
+    /// Lay the document out to its end, so that page numbers and the page count are exact.
+    pub fn finish_layout(&mut self) {
+        self.flush_render();
+        if !self.layout_complete() {
+            let s = &mut self.sessions[self.active_session];
+            s.layout_cache
+                .ensure_page(usize::MAX, &s.document, self.renderer.catalog());
+            self.re_render();
+        }
+    }
+
     pub fn go_to_page(&mut self, page_num: usize) -> bool {
+        self.finish_layout();
         let target_idx = {
             let pages = &self.rendered().document_layout.pages;
             if pages.is_empty() {
@@ -4236,8 +4272,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn set_font_size_only(&mut self, size_pt: f64) {
@@ -4250,8 +4285,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_justification(&mut self, just: Justification) {
@@ -4264,8 +4298,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_line_spacing(&mut self, spacing: f64) {
@@ -4278,8 +4311,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn apply_font_selection(
@@ -4332,8 +4364,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn document_summary(&self) -> Option<DocumentSummary> {
@@ -4367,6 +4398,11 @@ impl AppState {
     pub fn status_font_text(&self) -> String {
         let (family, size_50pt, _) = self.active_font_info();
         let doc = &self.active().document;
+        let fmt = self.caret_format();
+        let has = |a| {
+            fmt.as_ref()
+                .map_or_else(|| doc.is_attribute_active(a), |f| f.has(a))
+        };
         let pt = size_50pt as f32 / 50.0;
         let pt_str = if (pt - pt.round()).abs() < 0.05 {
             format!("{:.0}pt", pt.round())
@@ -4374,16 +4410,16 @@ impl AppState {
             format!("{pt:.1}pt")
         };
         let mut flags = String::new();
-        if doc.is_attribute_active(Attribute::Bold) {
+        if has(Attribute::Bold) {
             flags.push('B');
         }
-        if doc.is_attribute_active(Attribute::Italic) {
+        if has(Attribute::Italic) {
             if !flags.is_empty() {
                 flags.push(' ');
             }
             flags.push('I');
         }
-        if doc.is_attribute_active(Attribute::Underline) {
+        if has(Attribute::Underline) {
             if !flags.is_empty() {
                 flags.push(' ');
             }
@@ -4463,12 +4499,14 @@ impl AppState {
 
     pub fn word_count_stats(&self) -> DocumentStats {
         let doc = &self.active().document;
-        let rv = self.rendered();
+        let layout = self
+            .renderer
+            .layout_document(doc, self.config.enable_kerning);
         let plain = doc.plain_text();
         let words = plain.split_whitespace().count();
         let characters = plain.chars().count();
-        let pages = rv.document_layout.page_count();
-        let lines = rv.document_layout.total_body_lines();
+        let pages = layout.page_count();
+        let lines = layout.total_body_lines();
         let tokens = doc.tokens().len();
         let formatting_codes = doc
             .tokens()

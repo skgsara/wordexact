@@ -9,8 +9,7 @@ use wp_core::merge_codes::MergeCode;
 use std::path::PathBuf;
 use wp_core::layout::{
     equation_origin_wpu, layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle,
-    IncrementalLayoutCache, LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions,
-    PageLayout,
+    LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions, PageLayout, PagedLayout,
 };
 use wp_core::{
     arc_polygon_points, rounded_rect_polygon_points, subdivide_cubic_bezier, Attribute,
@@ -370,7 +369,7 @@ pub enum CanvasHit {
 /// Rendered RGBA framebuffer bundled with layout and exact coordinate-mapping metadata.
 pub struct RenderedView {
     pub buffer: PixelBuffer,
-    pub layout: PageLayout,
+    pub layout: std::sync::Arc<PageLayout>,
     pub document_layout: DocumentLayout,
     pub page_rects: Vec<PageScreenRect>,
     pub total_content_w_px: i32,
@@ -390,6 +389,8 @@ pub struct RenderedView {
     pub(crate) last_doc_id: u64,
     pub(crate) last_doc_revision: u64,
     pub(crate) last_spell_dict_rev: u64,
+    /// The misspelled text that is underlined.
+    spell_spans: Vec<(usize, usize)>,
 }
 
 impl RenderedView {
@@ -732,6 +733,7 @@ impl PageRenderer {
             .pages
             .into_iter()
             .next()
+            .map(|p| (*p).clone())
             .expect("document layout always has at least one page")
     }
 
@@ -779,19 +781,92 @@ impl PageRenderer {
 
     /// Render the document and return both the RGBA pixel buffer and exact hit-test metadata.
     pub fn render_with_metrics(&self, doc: &Document, config: &RenderConfig) -> RenderedView {
-        let mut cache = IncrementalLayoutCache::new();
+        let layout = self.layout_document_for(doc, config);
         let mut view = None;
-        let _ = self.render_with_cache_into(doc, config, &mut cache, &mut view);
-        view.expect("render_with_cache_into always populates view")
+        self.render_layout_into(doc, config, &layout, &mut view);
+        view.expect("render_layout_into always populates view")
     }
 
-    /// Incrementally render `doc` into a persistent `RenderedView` reusing `layout_cache` and
-    /// its existing `PixelBuffer`, returning the pixel `DirtyRect` that changed.
+    fn layout_document_for(&self, doc: &Document, config: &RenderConfig) -> DocumentLayout {
+        layout_document_pages(doc, &self.catalog, &Self::layout_options(config))
+    }
+
+    /// Render `doc` into a persistent `RenderedView`, laying out only what the window shows and
+    /// painting only what changed. Returns the part of the picture that changed.
     pub fn render_with_cache_into(
         &self,
         doc: &Document,
         config: &RenderConfig,
-        layout_cache: &mut IncrementalLayoutCache,
+        paged: &mut PagedLayout,
+        view: &mut Option<RenderedView>,
+    ) -> DirtyRect {
+        let layout = self.visible_layout(doc, config, paged).0;
+        self.render_layout_into(doc, config, &layout, view)
+    }
+
+    pub fn layout_options(config: &RenderConfig) -> LayoutOptions {
+        LayoutOptions {
+            enable_kerning: config.enable_kerning,
+            size_ratios: config.size_ratios,
+            ..LayoutOptions::default()
+        }
+    }
+
+    /// Layout with lines for the pages in the window, and the caret's `(top, bottom)` in pixels.
+    pub fn visible_layout(
+        &self,
+        doc: &Document,
+        config: &RenderConfig,
+        paged: &mut PagedLayout,
+    ) -> (DocumentLayout, Option<(i32, i32)>) {
+        let opts = Self::layout_options(config);
+        let split_y = if config.show_reveal_codes {
+            reveal_codes_split_y(config.height_px, config.reveal_codes_ratio_bps)
+        } else {
+            config.height_px
+        };
+        // Which pages the window shows depends on the sizes of those above, so look again until
+        // the pages shown are among those laid out.
+        let mut want = 0..0;
+        loop {
+            let layout = paged.view(doc, &self.catalog, &opts, want.clone());
+            let (rects, _, scale, ..) = compute_page_geometry(&layout, config, split_y);
+            let shown = |r: &&PageScreenRect| r.y + r.h > -16 && r.y < split_y as i32 + 16;
+            let first = rects.iter().find(shown).map_or(0, |r| r.page_index);
+            let last = rects
+                .iter()
+                .rev()
+                .find(shown)
+                .map_or(first, |r| r.page_index);
+            // Text that is left for later can be longer than thought, and reach into the window.
+            let short = !paged.is_complete()
+                && matches!(config.view_mode, ViewMode::PageDirect | ViewMode::Draft)
+                && rects.last().is_none_or(|r| r.y + r.h < split_y as i32 + 16);
+            let last = if short { layout.pages.len() } else { last };
+            let exact = paged.is_complete() || paged.exact_pages() > last;
+            if want.start <= first && last < want.end && exact {
+                let caret = layout.cursor.and_then(|c| {
+                    let r = rects.iter().find(|r| r.page_index == c.page_index)?;
+                    let px = |wpu: i32| scale.scale_i32(Wpu(wpu).to_pixels(config.dpi));
+                    let top = r.y + px(c.cursor.y_top_wpu - r.content_y_offset_wpu);
+                    Some((top, top + px(c.cursor.line_height_wpu).max(8)))
+                });
+                return (layout, caret);
+            }
+            // Only ever more pages, so that this ends.
+            want = if want.is_empty() {
+                first..last + 1
+            } else {
+                want.start.min(first)..want.end.max(last + 1)
+            };
+        }
+    }
+
+    fn render_layout_into(
+        &self,
+        doc: &Document,
+        config: &RenderConfig,
+        doc_layout: &DocumentLayout,
         view: &mut Option<RenderedView>,
     ) -> DirtyRect {
         let w = config.width_px as i32;
@@ -825,22 +900,24 @@ impl PageRenderer {
             }
         }
 
-        let layout_opts = LayoutOptions {
-            enable_kerning: config.enable_kerning,
-            size_ratios: config.size_ratios,
-            ..LayoutOptions::default()
-        };
-        let doc_layout = layout_cache.update(doc, &self.catalog, &layout_opts);
         let (page_rects, primary_rect, scale, primary_idx, total_content_w_px, total_content_h_px) =
             compute_page_geometry(doc_layout, config, split_y);
 
         let doc_id = doc.doc_id();
         let rev = doc.revision();
-        let spell_spans: Vec<(usize, usize)> = if config.show_spell_as_you_go {
-            self.spell_dict.issue_spans(doc)
-        } else {
-            Vec::new()
-        };
+        let mut spell_spans: Vec<(usize, usize)> = Vec::new();
+        if config.show_spell_as_you_go {
+            // One page at a time: the caret can be far from the pages in the window.
+            for r in page_rects.iter().filter(|r| r.y + r.h > -2 && r.y < split_y as i32 + 2) {
+                let glyphs = || doc_layout.pages[r.page_index].lines.iter().flat_map(|l| &l.glyphs);
+                let tokens = || glyphs().map(|g| g.token_index);
+                if let (Some(a), Some(b)) = (tokens().min(), tokens().max()) {
+                    spell_spans.extend(self.spell_dict.issue_spans_in(doc, a..b + 1));
+                }
+            }
+            spell_spans.sort_unstable();
+            spell_spans.dedup();
+        }
         let spell_opt: Option<&[(usize, usize)]> = if config.show_spell_as_you_go {
             Some(&spell_spans)
         } else {
@@ -903,6 +980,7 @@ impl PageRenderer {
                         rect,
                         gap_after,
                         prev_sel != sel,
+                        [&rv.spell_spans, &spell_spans],
                         config.dpi,
                         scale,
                         split_y as i32,
@@ -1006,6 +1084,7 @@ impl PageRenderer {
             rv.last_doc_id = doc_id;
             rv.last_doc_revision = rev;
             rv.last_spell_dict_rev = self.spell_dict_rev;
+            rv.spell_spans = spell_spans;
             return dirty.clamp_to(config.width_px, config.height_px);
         }
 
@@ -1077,6 +1156,7 @@ impl PageRenderer {
             last_doc_id: doc_id,
             last_doc_revision: rev,
             last_spell_dict_rev: self.spell_dict_rev,
+            spell_spans,
         });
         DirtyRect::full(config.width_px, config.height_px)
     }
@@ -2960,47 +3040,6 @@ fn draw_spell_squiggles(
     }
 }
 
-fn draft_page_bounds_wpu(p: &PageLayout) -> (i32, i32) {
-    let mut y_start = p.body_top_wpu.max(0);
-    let mut y_end = y_start;
-    let mut saw_content = false;
-    for line in p
-        .lines
-        .iter()
-        .chain(p.footnote_lines.iter())
-        .chain(p.endnote_lines.iter())
-    {
-        if !saw_content {
-            y_start = y_start.min(line.y_top_wpu.max(0));
-            saw_content = true;
-        }
-        y_end = y_end.max(line.y_top_wpu + line.line_height_wpu.max(0));
-    }
-    for fill in &p.table_fills {
-        if !saw_content {
-            y_start = y_start.min(fill.y_wpu.max(0));
-            saw_content = true;
-        }
-        y_end = y_end.max(fill.y_wpu + fill.height_wpu.max(0));
-    }
-    for rule in &p.table_rules {
-        let ry0 = rule.y0_wpu.min(rule.y1_wpu).max(0);
-        let ry1 = rule.y0_wpu.max(rule.y1_wpu) + rule.thickness_wpu.max(12);
-        if !saw_content {
-            y_start = y_start.min(ry0);
-            saw_content = true;
-        }
-        y_end = y_end.max(ry1);
-    }
-    if !saw_content {
-        y_end = y_start + 400;
-    } else {
-        y_end = y_end.max(y_start + 400) + 120;
-    }
-    y_end = y_end.min(p.page_height_wpu.max(y_start + 200));
-    (y_start, y_end)
-}
-
 fn compute_page_geometry(
     doc_layout: &DocumentLayout,
     config: &RenderConfig,
@@ -3105,7 +3144,7 @@ fn compute_page_geometry(
                     draft_h_px += DRAFT_BREAK_GAP_PX;
                 }
                 draft_stack_y.push(draft_h_px);
-                let (y_start_wpu, y_end_wpu) = draft_page_bounds_wpu(p);
+                let (y_start_wpu, y_end_wpu) = p.draft_bounds_wpu();
                 let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
                 let sh_raw = Wpu(y_end_wpu - y_start_wpu).to_pixels(config.dpi).max(24);
                 let (pw, sh) = if zoom_scale.is_one() {
@@ -3250,6 +3289,23 @@ fn compute_page_geometry(
     )
 }
 
+/// Compare what is painted: an edit changes the token numbers of everything after it.
+fn same_but_for_token<T: Clone + PartialEq>(
+    a: &[T],
+    b: &[T],
+    token: fn(&mut T) -> &mut usize,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x == y || {
+                let (mut x, mut y) = (x.clone(), y.clone());
+                *token(&mut x) = 0;
+                *token(&mut y) = 0;
+                x == y
+            }
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn page_diff_vertical_band(
     old_p: &PageLayout,
@@ -3257,6 +3313,7 @@ fn page_diff_vertical_band(
     rect: &PageScreenRect,
     gap_after: i32,
     selection_changed: bool,
+    [old_spell, new_spell]: [&[(usize, usize)]; 2],
     dpi: u32,
     scale: ScaleRatio,
     split_y: i32,
@@ -3291,15 +3348,32 @@ fn page_diff_vertical_band(
         || old_p.footnote_lines != new_p.footnote_lines
         || old_p.footnote_rules != new_p.footnote_rules
         || old_p.endnote_lines != new_p.endnote_lines
-        || old_p.comments != new_p.comments
+        || !same_but_for_token(&old_p.comments, &new_p.comments, |c| &mut c.token_index)
         || old_p.hyperlinks != new_p.hyperlinks
-        || old_p.graphics_boxes != new_p.graphics_boxes
+        || !same_but_for_token(&old_p.graphics_boxes, &new_p.graphics_boxes, |b| {
+            &mut b.token_index
+        })
     {
         return page_span();
     }
-    if old_p.lines == new_p.lines {
-        return None;
-    }
+    // Token numbers after an edit change on every line; only what is painted matters here.
+    let marked = |spans: &[(usize, usize)], g: &wp_core::PositionedGlyph| {
+        spans
+            .iter()
+            .any(|&(lo, hi)| (lo..hi).contains(&g.token_index))
+    };
+    let same = |a: &LayoutLine, b: &LayoutLine| {
+        a.y_top_wpu == b.y_top_wpu
+            && a.line_height_wpu == b.line_height_wpu
+            && a.glyphs.len() == b.glyphs.len()
+            && a.glyphs.iter().zip(&b.glyphs).all(|(x, y)| {
+                wp_core::PositionedGlyph {
+                    token_index: y.token_index,
+                    ..x.clone()
+                } == *y
+                    && marked(old_spell, x) == marked(new_spell, y)
+            })
+    };
 
     let mut min_y = i32::MAX;
     let mut max_y = i32::MIN;
@@ -3314,7 +3388,7 @@ fn page_diff_vertical_band(
         max_lh = max_lh.max(lh);
     };
     for i in 0..common {
-        if old_p.lines[i] != new_p.lines[i] {
+        if !same(&old_p.lines[i], &new_p.lines[i]) {
             record(&old_p.lines[i]);
             record(&new_p.lines[i]);
         }

@@ -23,8 +23,7 @@ pub(super) fn wake(tok: &Token) -> &Token {
 /// first, right after a hard return, is not shown. Of all codes only WP's own marks (`E2`) may stand
 /// between the two returns; with an attribute or a justification there the line is shown.
 pub(super) fn text_start(tokens: &GapBuffer<Token>, start: usize) -> usize {
-    let is_mark = |tok: &Token| matches!(tok, Token::RawVariable(rv) if rv.group == 0xE2);
-    let before = (0..start).rev().filter_map(|at| tokens.get(at)).find(|t| !is_mark(t)).map(wake);
+    let before = token_before(tokens, start).and_then(|at| tokens.get(at)).map(wake);
     if !before.is_some_and(is_hard_return) {
         return start;
     }
@@ -32,6 +31,15 @@ pub(super) fn text_start(tokens: &GapBuffer<Token>, start: usize) -> usize {
         Some(at) if matches!(wake(&tokens[at]), Token::HardReturn) => at + 1,
         _ => start,
     }
+}
+
+fn is_mark(tok: &Token) -> bool {
+    matches!(tok, Token::RawVariable(rv) if rv.group == 0xE2)
+}
+
+/// The token before `start` that [`text_start`] looks at.
+pub(super) fn token_before(tokens: &GapBuffer<Token>, start: usize) -> Option<usize> {
+    (0..start).rev().find(|&at| tokens.get(at).is_some_and(|t| !is_mark(t)))
 }
 
 fn is_hard_return(tok: &Token) -> bool {

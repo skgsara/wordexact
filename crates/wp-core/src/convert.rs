@@ -2381,9 +2381,9 @@ pub fn export_document_with_layout(
     doc: &Document,
     format: DocumentFormat,
     password: Option<&str>,
-    layout: Option<&crate::layout::DocumentLayout>,
+    layout: Option<&crate::wpd::SaveLayout>,
 ) -> Result<Vec<u8>, ConvertError> {
-    let wpd_bytes = || layout.map_or_else(|| doc.to_wpd_bytes(), |l| doc.to_wpd_bytes_with_layout(l));
+    let wpd_bytes = || doc.encode_wpd(layout);
     match format {
         DocumentFormat::Wpd68 => Ok(wpd_bytes()),
         DocumentFormat::WpdOle2 => Ok(wrap_ole2_wpd_stream(&wpd_bytes())),

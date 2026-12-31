@@ -915,7 +915,7 @@ impl Document {
         // A highlight that starts or ends exactly here is replaced, not left empty.
         let lo = if lo > self.min_cursor() && is(lo - 1, HIGHLIGHT_ON) { lo - 1 } else { lo };
         let hi = if is(hi, HIGHLIGHT_OFF) { hi + 1 } else { hi };
-        let code = |code: u8, payload: &[u8]| Token::RawFixed { code, payload: payload.to_vec() };
+        let code = |code: u8, payload: &[u8]| Token::RawFixed { code, payload: payload.to_vec().into() };
         let around = |at: usize, pairs: &[CodePair]| {
             let pair = pairs.iter().find(|p| p.on.start < at && at <= p.off.start)?;
             match &self.tokens[pair.on.start] {

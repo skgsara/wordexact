@@ -34,11 +34,13 @@ mod column_notes;
 mod indent;
 mod measure;
 mod page_end;
+mod paged;
 mod para_border;
 mod style_end;
 use column_notes::ColumnNotes;
 use indent::{Indents, ParagraphFormat};
 use page_end::LineStart;
+pub use paged::{CaretFormat, PagedLayout};
 use style_end::OpenStyle;
 use measure::{
     advance_sub, overflows, space_sub, spacing_extra, spaced, spaces_end_line, DEFAULT_HZONE_RIGHT_256,
@@ -99,11 +101,103 @@ impl Justification {
     }
 }
 
+/// A font family name. Interned, so a glyph or a layout state copies a pointer, not the text.
+#[derive(Clone, Copy)]
+pub struct FontName(&'static str);
+
+impl FontName {
+    pub fn new(name: &str) -> Self {
+        use std::cell::RefCell;
+        use std::collections::BTreeSet;
+        use std::sync::Mutex;
+        static ALL: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+        thread_local!(static LAST: RefCell<&'static str> = const { RefCell::new("") });
+        LAST.with(|last| {
+            if *last.borrow() == name {
+                return Self(*last.borrow());
+            }
+            let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+            let found = all.get(name).copied().unwrap_or_else(|| {
+                let s: &'static str = Box::leak(name.into());
+                all.insert(s);
+                s
+            });
+            *last.borrow_mut() = found;
+            Self(found)
+        })
+    }
+    pub fn as_str(&self) -> &'static str {
+        self.0
+    }
+}
+impl std::ops::Deref for FontName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0
+    }
+}
+impl PartialEq for FontName {
+    fn eq(&self, o: &Self) -> bool {
+        // Interned: the same text is the same address.
+        std::ptr::eq(self.0, o.0) || self.0 == o.0
+    }
+}
+impl Eq for FontName {}
+impl PartialOrd for FontName {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for FontName {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.0.cmp(o.0)
+    }
+}
+impl std::hash::Hash for FontName {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.0.hash(h)
+    }
+}
+impl std::fmt::Debug for FontName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::fmt::Display for FontName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl From<&str> for FontName {
+    fn from(s: &str) -> Self {
+        Self::new(s)
+    }
+}
+impl From<String> for FontName {
+    fn from(s: String) -> Self {
+        Self::new(&s)
+    }
+}
+impl From<FontName> for String {
+    fn from(n: FontName) -> Self {
+        n.0.to_string()
+    }
+}
+impl Serialize for FontName {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.0)
+    }
+}
+impl<'de> Deserialize<'de> for FontName {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Self::new(&String::deserialize(d)?))
+    }
+}
+
 /// Resolved style key passed to `FontMetricsProvider` and `wp-render`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FontStyle {
-    /// Shared, because every glyph on a page has a style.
-    pub family: std::sync::Arc<str>,
+    pub family: FontName,
     pub bold: bool,
     pub italic: bool,
     /// Font size in 1/50th points (`600` = `12.0 pt`).
@@ -620,6 +714,8 @@ pub struct PageLayout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet: Option<SheetSlot>,
     pub cursor: Option<LayoutCursor>,
+    /// [`Self::draft_bounds_wpu`] of a page that was left without its contents to save memory.
+    pub(crate) outline_draft_bounds: Option<(i32, i32)>,
 }
 
 /// Content rendered inside a laid-out graphics box.
@@ -718,7 +814,7 @@ pub struct DocumentCursor {
 /// Complete multi-page layout for a document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentLayout {
-    pub pages: Vec<PageLayout>,
+    pub pages: Vec<Arc<PageLayout>>,
     pub cursor: Option<DocumentCursor>,
     pub total_pages: usize,
 }
@@ -771,7 +867,7 @@ impl DocumentLayout {
     }
 
     /// Return the first page layout.
-    pub fn first_page(&self) -> &PageLayout {
+    pub fn first_page(&self) -> &Arc<PageLayout> {
         &self.pages[0]
     }
 
@@ -793,6 +889,12 @@ impl DocumentLayout {
     pub fn page_and_line_for_cursor(&self, cursor_token: usize) -> (usize, usize) {
         if self.pages.is_empty() {
             return (0, 0);
+        }
+        // The caret itself is on the line where it is drawn.
+        if let Some(c) = self.cursor.filter(|c| c.cursor.token_index == cursor_token) {
+            if let Some(page) = self.pages.get(c.page_index).filter(|p| !p.lines.is_empty()) {
+                return (c.page_index, page.line_index_for_cursor(cursor_token));
+            }
         }
         for (pi, page) in self.pages.iter().enumerate() {
             for (li, line) in page.lines.iter().enumerate() {
@@ -884,6 +986,61 @@ impl DocumentLayout {
 }
 
 impl PageLayout {
+    /// Top and bottom of the part of the page that Draft view shows. A page without its contents
+    /// keeps the values it had with them.
+    pub fn draft_bounds_wpu(&self) -> (i32, i32) {
+        if let Some(bounds) = self.outline_draft_bounds {
+            return bounds;
+        }
+        let p = self;
+        let mut y_start = p.body_top_wpu.max(0);
+        let mut y_end = y_start;
+        let mut saw_content = false;
+        for line in p
+            .lines
+            .iter()
+            .chain(p.footnote_lines.iter())
+            .chain(p.endnote_lines.iter())
+        {
+            if !saw_content {
+                y_start = y_start.min(line.y_top_wpu.max(0));
+                saw_content = true;
+            }
+            y_end = y_end.max(line.y_top_wpu + line.line_height_wpu.max(0));
+        }
+        for fill in &p.table_fills {
+            if !saw_content {
+                y_start = y_start.min(fill.y_wpu.max(0));
+                saw_content = true;
+            }
+            y_end = y_end.max(fill.y_wpu + fill.height_wpu.max(0));
+        }
+        for rule in &p.table_rules {
+            let ry0 = rule.y0_wpu.min(rule.y1_wpu).max(0);
+            let ry1 = rule.y0_wpu.max(rule.y1_wpu) + rule.thickness_wpu.max(12);
+            if !saw_content {
+                y_start = y_start.min(ry0);
+                saw_content = true;
+            }
+            y_end = y_end.max(ry1);
+        }
+        if !saw_content {
+            y_end = y_start + 400;
+        } else {
+            y_end = y_end.max(y_start + 400) + 120;
+        }
+        y_end = y_end.min(p.page_height_wpu.max(y_start + 200));
+        (y_start, y_end)
+    }
+
+    fn document_cursor(&self, cursor: LayoutCursor) -> DocumentCursor {
+        DocumentCursor {
+            page_index: self.page_index,
+            displayed_page_number: self.displayed_page_number,
+            cursor,
+        }
+    }
+
     /// Return all drawable foreground lines on this page (headers, body, footnotes, endnotes, footers, page number).
     /// Note: `watermark_lines` are intentionally excluded so callers render them underneath rules/fills/text.
     pub fn all_drawable_lines(&self) -> Vec<&LayoutLine> {
@@ -1159,7 +1316,7 @@ struct LayoutState {
     margin_right_wpu: i32,
     margin_top_wpu: i32,
     margin_bottom_wpu: i32,
-    base_family: std::sync::Arc<str>,
+    base_family: FontName,
     base_size_50pt: u32,
     justification: Justification,
     line_spacing_fp16: u32,
@@ -1303,7 +1460,7 @@ fn apply_number_code(raw: &crate::codes::RawVariableFunction, page: &mut u32, pa
 }
 
 /// The number shown for "total pages": WP 8.1 shows the number of the last page.
-fn shown_total_pages(pages: &[PageLayout]) -> usize {
+fn shown_total_pages(pages: &[Arc<PageLayout>]) -> usize {
     pages.last().map_or(1, |p| p.displayed_page_number as usize)
 }
 
@@ -1435,6 +1592,19 @@ impl LayoutState {
     }
 
     fn effective_style_and_offset(&self, ch: char) -> (char, FontStyle, i32) {
+        if self.attr_counts == [0; 18] {
+            let size_50pt = self.base_size_50pt.max(50);
+            return (
+                ch,
+                FontStyle {
+                    family: self.base_family,
+                    bold: false,
+                    italic: false,
+                    size_50pt,
+                },
+                0,
+            );
+        }
         let mut draw_ch = ch;
         let mut pct = 100u32;
         let mut y_shift_wpu = 0i32;
@@ -1919,7 +2089,7 @@ struct PendingItem {
     suppress_at_wrap: bool,
     /// When `kind == Glyph`, holds styled glyph info.
     glyph: Option<(char, FontStyle, Decorations)>,
-    tab_meta: Option<TabMeta>,
+    tab_meta: Option<Box<TabMeta>>,
     hyperlink_slot: Option<usize>,
 }
 
@@ -1954,6 +2124,14 @@ struct Decorations {
 
 impl Decorations {
     fn from_state(state: &LayoutState) -> Self {
+        if state.attr_counts == [0; 18] {
+            let color_rgb = state.effective_text_color();
+            return Self {
+                color_rgb,
+                highlight_rgb: state.highlight_rgb,
+                ..Self::default()
+            };
+        }
         Self {
             underline: state.has(Attribute::Underline),
             double_underline: state.has(Attribute::DoubleUnderline),
@@ -2239,8 +2417,15 @@ fn finalize_line_core(
     for (i, it) in items.iter().enumerate() {
         let gx = ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32;
         if let Some(ctok) = cursor_tok {
-            let is_code = !matches!(it.tab_meta, Some(TabMeta { target: TabTarget::CellDecimal(_), .. }));
-            if cursor_pos.is_none() && is_code && it.token_index >= ctok && it.token_index >= start_tok {
+            let is_code = !it
+                .tab_meta
+                .as_ref()
+                .is_some_and(|t| matches!(t.target, TabTarget::CellDecimal(_)));
+            if cursor_pos.is_none()
+                && is_code
+                && it.token_index >= ctok
+                && it.token_index >= start_tok
+            {
                 *cursor_pos = Some(LayoutCursor {
                     token_index: ctok,
                     line_index: line_idx,
@@ -2630,7 +2815,9 @@ fn make_margin_align_pending_item(
         can_break_after: true,
         suppress_at_wrap: false,
         glyph: None,
-        tab_meta: Some(build_tab_meta(align, dot_leader, target, sp_wpu, state, metrics)),
+        tab_meta: Some(Box::new(build_tab_meta(
+            align, dot_leader, target, sp_wpu, state, metrics,
+        ))),
         hyperlink_slot: None,
     }
 }
@@ -2661,14 +2848,14 @@ fn make_tab_pending_item_with_action(
     let tab_sub = (next_stop_wpu * SUB_WPU_PER_WPU - cur_sub_wpu).max(0);
     let lm = default_metrics_for(state, metrics);
     let tab_meta = if align != crate::codes::TabAlign::Left || dot_leader {
-        Some(build_tab_meta(
+        Some(Box::new(build_tab_meta(
             align,
             dot_leader,
             TabTarget::FixedWpu(next_stop_wpu as i32),
             sp_wpu,
             state,
             metrics,
-        ))
+        )))
     } else {
         None
     };
@@ -2734,7 +2921,11 @@ fn unspaced_token_item(
 ) -> Option<PendingItem> {
     // A hard left tab (`0x10`, with dots `0x12`) stays one at stops of another kind. The soft ones
     // that the Tab key makes (`0x11`, `0x13`) follow the kind of their stop.
-    if let Token::RawVariable(crate::codes::RawVariableFunction { group: 0xE0, subgroup: sub @ (0x10 | 0x12), .. }) = tok {
+    let tab = match tok {
+        Token::RawVariable(v) if v.group == 0xE0 => Some(v.subgroup),
+        _ => None,
+    };
+    if let Some(sub @ (0x10 | 0x12)) = tab {
         let hard = Some((crate::codes::TabAlign::Left, sub & 2 != 0));
         return Some(make_tab_pending_item_with_action(
             token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, hard,
@@ -6227,16 +6418,6 @@ struct SinglePageOutcome {
     page_uses_total_pages: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CachedPageCheckpoint {
-    page_start_tok: usize,
-    entry_state: LayoutState,
-    entry_f1_skip_depth: usize,
-    entry_force_next_page: bool,
-    max_inspected_tok: usize,
-    page_uses_total_pages: bool,
-}
-
 /// How thick the line above the footnotes is drawn.
 const NOTE_LINE_THICKNESS_WPU: i32 = 12;
 
@@ -9014,6 +9195,7 @@ fn layout_single_page(
 
         break SinglePageOutcome {
             page_layout: PageLayout {
+                outline_draft_bounds: None,
                 page_index,
                 displayed_page_number,
                 page_number_method,
@@ -9058,205 +9240,198 @@ fn layout_single_page(
     }
 }
 
-fn apply_eof_cursor_fallback(pages: &mut [PageLayout], cursor_tok: usize) -> Option<DocumentCursor> {
-    let last_page = pages.iter_mut().rev().find(|p| !p.lines.is_empty())?;
-    let last_line = last_page.lines.last()?;
-    let c = LayoutCursor {
-        token_index: cursor_tok,
-        line_index: last_line.line_index,
-        x_wpu: last_line.x_start_wpu + last_line.width_wpu,
-        y_top_wpu: last_line.y_top_wpu,
-        baseline_y_wpu: last_line.baseline_y_wpu,
-        line_height_wpu: last_line.line_height_wpu,
+/// Take the caret from a page that placed it on text it does not show. A page can read past its
+/// own end (kept lines, columns, block protection), and the text there belongs to the next page.
+fn drop_foreign_cursor(out: &mut SinglePageOutcome, page_start: usize, doc_len: usize) {
+    let Some(tok) = out.page_layout.cursor.map(|c| c.token_index) else {
+        return;
     };
-    last_page.cursor = Some(c);
-    Some(DocumentCursor {
-        page_index: last_page.page_index,
-        displayed_page_number: last_page.displayed_page_number,
-        cursor: c,
-    })
+    let next = out.next_page_start_tok;
+    // A table or parallel columns that go on start on the next page at their first token again.
+    let continues = out.next_page_state.table_resume.is_some()
+        || !out.next_page_state.parallel_resume.is_empty();
+    let shown = || {
+        out.page_layout
+            .lines
+            .iter()
+            .any(|l| l.start_token <= tok && tok <= l.end_token)
+    };
+    let own = if tok < page_start {
+        shown()
+    } else if tok >= next {
+        next >= doc_len && !out.ended_by_hpg || continues && shown()
+    } else {
+        true
+    };
+    if !own {
+        out.page_layout.cursor = None;
+    }
 }
 
-fn shift_page_tokens(page: &mut PageLayout, delta: isize) {
-    let shift = |idx: usize| -> usize { idx.checked_add_signed(delta).unwrap_or(0) };
-    for line in &mut page.lines {
-        line.start_token = shift(line.start_token);
-        line.end_token = shift(line.end_token);
-        for g in &mut line.glyphs {
-            g.token_index = shift(g.token_index);
+/// Place the caret of a token that no page shows after the text before it, if `page` has lines.
+fn place_lost_cursor(page: &mut Arc<PageLayout>, tok: usize) -> Option<DocumentCursor> {
+    let line = page
+        .lines
+        .iter()
+        .rev()
+        .find(|l| l.start_token <= tok)
+        .or(page.lines.last())?;
+    let cursor = LayoutCursor {
+        token_index: tok,
+        line_index: line.line_index,
+        x_wpu: line.x_start_wpu + line.width_wpu,
+        y_top_wpu: line.y_top_wpu,
+        baseline_y_wpu: line.baseline_y_wpu,
+        line_height_wpu: line.line_height_wpu,
+    };
+    Arc::make_mut(page).cursor = Some(cursor);
+    Some(page.document_cursor(cursor))
+}
+
+/// The state in which the page after `out` starts. `None` if there is no such page, else whether
+/// it must exist even without text.
+fn next_page_entry(doc: &Document, out: &SinglePageOutcome) -> (LayoutState, Option<bool>) {
+    let mut state = out.next_page_state.clone();
+    state.displayed_page_number = out.page_layout.displayed_page_number.saturating_add(1);
+    state.part_numbers.add_pages(1);
+    apply_due_delayed_codes(doc, &mut state);
+    let at_end = out.next_page_start_tok >= doc.tokens().len();
+    let force = out.ended_by_hpg
+        || (at_end && (out.ended_by_overflow || !state.pending_endnotes.is_empty()));
+    (state, (force || !at_end).then_some(force))
+}
+
+/// Count delayed codes down by one page and apply those that are due.
+fn apply_due_delayed_codes(doc: &Document, next_state: &mut LayoutState) {
+    if !next_state.delayed_codes.is_empty() {
+        let mut due_pids = Vec::new();
+        let mut still_waiting = Vec::new();
+        // A packet due on one page is applied once, in place of its last request: a packet
+        // that delays itself several times would otherwise multiply on every page.
+        let mut seen = BTreeSet::new();
+        for (rem, pid) in next_state.delayed_codes.drain(..).rev() {
+            let next_rem = rem.saturating_sub(1);
+            if !seen.insert((next_rem, pid)) {
+                continue;
+            }
+            if next_rem == 0 {
+                due_pids.push(pid);
+            } else {
+                still_waiting.push((next_rem, pid));
+            }
         }
-        for (token, _) in &mut line.tab_ends {
-            *token = shift(*token);
+        due_pids.reverse();
+        still_waiting.reverse();
+        next_state.delayed_codes = still_waiting;
+        let mut dummy_sup = 0u8;
+        for pid in due_pids {
+            if let Some(sub_toks) = doc.subdocument_tokens(pid) {
+                for stok in &sub_toks {
+                    next_state.apply_page_token(stok, &mut dummy_sup, doc);
+                    next_state.apply_inline_formatting_token(stok, doc);
+                }
+            }
         }
     }
-    for cm in &mut page.comments {
-        cm.token_index = shift(cm.token_index);
-    }
-    // Boxes of headers, notes and watermarks have token 0.
-    for b in page.graphics_boxes.iter_mut().filter(|b| b.token_index > 0) {
-        b.token_index = shift(b.token_index);
-    }
 }
 
-fn shift_checkpoint_tokens(cp: &mut CachedPageCheckpoint, delta: isize) {
-    let shift = |idx: usize| -> usize { idx.checked_add_signed(delta).unwrap_or(0) };
-    cp.page_start_tok = shift(cp.page_start_tok);
-    cp.max_inspected_tok = shift(cp.max_inspected_tok);
-    if let Some(ref mut tr) = cp.entry_state.table_resume {
-        tr.table_start_tok = shift(tr.table_start_tok);
-    }
-}
+/// How often a document that prints its page count is laid out again because the count changed.
+const MAX_TOTAL_PAGE_PASSES: u8 = 3;
 
-fn layout_all_pages_pass_with_checkpoints(
+/// Lay out all pages; also returns whether one of them prints the page count.
+fn layout_all_pages_pass(
     doc: &Document,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     estimated_total_pages: usize,
-) -> (DocumentLayout, Vec<CachedPageCheckpoint>, bool) {
+) -> (DocumentLayout, bool) {
     let tokens = doc.tokens();
     let cursor_tok = doc.cursor();
-    let initial_state = LayoutState::from_document(doc, options);
-    let initial_font_family = initial_state.base_family.clone();
-    let initial_size_50pt = initial_state.base_size_50pt;
-
-    let mut page_entry_state = initial_state;
-    let mut page_start_tok = 0usize;
-    let mut f1_skip_depth_at_page_start = 0usize;
+    let mut state = LayoutState::from_document(doc, options);
+    let initial_font_family = state.base_family;
+    let initial_size_50pt = state.base_size_50pt;
     let scratch = LayoutScratch::default();
-    let mut force_next_page = false;
+    let mut start_tok = 0usize;
+    let mut f1_skip_depth = 0usize;
     let mut uses_total_pages = false;
-    let mut pages: Vec<PageLayout> = Vec::new();
-    let mut checkpoints: Vec<CachedPageCheckpoint> = Vec::new();
-    let mut doc_cursor: Option<DocumentCursor> = None;
+    let mut pages: Vec<Arc<PageLayout>> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut cursor: Option<DocumentCursor> = None;
 
-    while page_start_tok < tokens.len() || force_next_page || pages.is_empty() {
-        let entry_force = force_next_page;
-        force_next_page = false;
-        let page_index = pages.len();
-
-        let out = layout_single_page(
+    loop {
+        let mut out = layout_single_page(
             doc,
             tokens,
-            page_index,
-            page_start_tok,
-            &page_entry_state,
-            f1_skip_depth_at_page_start,
+            pages.len(),
+            start_tok,
+            &state,
+            f1_skip_depth,
             &initial_font_family,
             initial_size_50pt,
             estimated_total_pages,
             metrics,
             options,
-            if doc_cursor.is_none() {
+            if cursor.is_none() {
                 Some(cursor_tok)
             } else {
                 None
             },
             &scratch,
         );
-
+        drop_foreign_cursor(&mut out, start_tok, tokens.len());
         uses_total_pages |= out.page_uses_total_pages;
-        checkpoints.push(CachedPageCheckpoint {
-            page_start_tok,
-            entry_state: page_entry_state,
-            entry_f1_skip_depth: f1_skip_depth_at_page_start,
-            entry_force_next_page: entry_force,
-            max_inspected_tok: out.max_inspected_tok,
-            page_uses_total_pages: out.page_uses_total_pages,
-        });
-
-        if let Some(c) = out.page_layout.cursor {
-            if doc_cursor.is_none() {
-                doc_cursor = Some(DocumentCursor {
-                    page_index: out.page_layout.page_index,
-                    displayed_page_number: out.page_layout.displayed_page_number,
-                    cursor: c,
-                });
-            }
-        }
-        let mut next_state = out.next_page_state;
-        next_state.displayed_page_number =
-            out.page_layout.displayed_page_number.saturating_add(1);
-        next_state.part_numbers.add_pages(1);
-        if !next_state.delayed_codes.is_empty() {
-            let mut due_pids = Vec::new();
-            let mut still_waiting = Vec::new();
-            // A packet due on one page is applied once, in place of its last request: a packet
-            // that delays itself several times would otherwise multiply on every page.
-            let mut seen = BTreeSet::new();
-            for (rem, pid) in next_state.delayed_codes.drain(..).rev() {
-                let next_rem = rem.saturating_sub(1);
-                if !seen.insert((next_rem, pid)) {
-                    continue;
-                }
-                if next_rem == 0 {
-                    due_pids.push(pid);
-                } else {
-                    still_waiting.push((next_rem, pid));
-                }
-            }
-            due_pids.reverse();
-            still_waiting.reverse();
-            next_state.delayed_codes = still_waiting;
-            let mut dummy_sup = 0u8;
-            for pid in due_pids {
-                if let Some(sub_toks) = doc.subdocument_tokens(pid) {
-                    for stok in &sub_toks {
-                        next_state.apply_page_token(stok, &mut dummy_sup, doc);
-                        next_state.apply_inline_formatting_token(stok, doc);
-                    }
-                }
-            }
-        }
-        pages.push(out.page_layout);
-
-        if out.ended_by_hpg
-            || (out.ended_by_overflow && out.next_page_start_tok >= tokens.len())
-            || (!next_state.pending_endnotes.is_empty() && out.next_page_start_tok >= tokens.len())
-        {
-            force_next_page = true;
-        }
-        page_start_tok = out.next_page_start_tok;
-        page_entry_state = next_state;
-        f1_skip_depth_at_page_start = out.next_f1;
-
-        if !out.ended_by_hpg && !out.ended_by_overflow && !force_next_page && page_start_tok >= tokens.len() {
+        cursor = cursor.or(out
+            .page_layout
+            .cursor
+            .map(|c| out.page_layout.document_cursor(c)));
+        let (next_state, more) = next_page_entry(doc, &out);
+        starts.push(start_tok);
+        pages.push(Arc::new(out.page_layout));
+        if more.is_none() {
             break;
         }
+        start_tok = out.next_page_start_tok;
+        state = next_state;
+        f1_skip_depth = out.next_f1;
     }
 
-    if doc_cursor.is_none() {
-        doc_cursor = apply_eof_cursor_fallback(&mut pages, cursor_tok);
-    }
-
+    let holder = starts.partition_point(|&s| s <= cursor_tok);
+    let cursor = cursor.or_else(|| {
+        pages[..holder]
+            .iter_mut()
+            .rev()
+            .find_map(|p| place_lost_cursor(p, cursor_tok))
+    });
     let total_pages = pages.len();
     (
         DocumentLayout {
             pages,
-            cursor: doc_cursor,
+            cursor,
             total_pages,
         },
-        checkpoints,
         uses_total_pages,
     )
 }
 
 /// Lay out all pages of the document in WPU coordinates (1200 units/inch).
 ///
-/// Runs a bounded second pass automatically when headers, footers, or page number formats
-/// reference `[Total Pgs]` and the page count differs from 1.
+/// Lays the document out again when headers, footers, or page number formats reference
+/// `[Total Pgs]` and the page count was another one.
 pub fn layout_document_pages(
     doc: &Document,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> DocumentLayout {
-    let (layout, _, uses_total_pages) =
-        layout_all_pages_pass_with_checkpoints(doc, metrics, options, 1);
-    if uses_total_pages && layout.total_pages != 1 {
-        let est = shown_total_pages(&layout.pages);
-        layout_all_pages_pass_with_checkpoints(doc, metrics, options, est).0
-    } else {
-        layout
+    let mut printed = 1;
+    let (mut layout, uses_total_pages) = layout_all_pages_pass(doc, metrics, options, printed);
+    for _ in 0..MAX_TOTAL_PAGE_PASSES {
+        if !uses_total_pages || shown_total_pages(&layout.pages) == printed {
+            break;
+        }
+        printed = shown_total_pages(&layout.pages);
+        layout = layout_all_pages_pass(doc, metrics, options, printed).0;
     }
+    layout
 }
 
 /// Collect TOC, Index, Table of Authorities, and Cross-Reference target metadata mapped onto
@@ -9460,485 +9635,6 @@ pub fn collect_layout_index(
     data
 }
 
-/// Incremental multi-page layout cache reusing untouched prefix and converged suffix pages.
-///
-/// Guarantees output identical to `layout_document_pages(doc, metrics, options)` on every call.
-#[derive(Debug, Clone)]
-pub struct IncrementalLayoutCache {
-    layout: Option<DocumentLayout>,
-    checkpoints: Vec<CachedPageCheckpoint>,
-    options: Option<LayoutOptions>,
-    initial_font_family: String,
-    initial_size_50pt: u32,
-    doc_revision: u64,
-    cached_cursor: usize,
-    estimated_total_pages: usize,
-    uses_total_pages: bool,
-    last_rebuilt_pages: usize,
-}
-
-impl Default for IncrementalLayoutCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl IncrementalLayoutCache {
-    pub fn new() -> Self {
-        Self {
-            layout: None,
-            checkpoints: Vec::new(),
-            options: None,
-            initial_font_family: DEFAULT_FONT_FAMILY.into(),
-            initial_size_50pt: DEFAULT_FONT_SIZE_50PT,
-            doc_revision: 0,
-            cached_cursor: 0,
-            estimated_total_pages: 1,
-            uses_total_pages: false,
-            last_rebuilt_pages: 0,
-        }
-    }
-
-    /// Discard all cached pages and checkpoints.
-    pub fn invalidate(&mut self) {
-        self.layout = None;
-        self.checkpoints.clear();
-        self.options = None;
-        self.doc_revision = 0;
-        self.estimated_total_pages = 1;
-        self.uses_total_pages = false;
-        self.last_rebuilt_pages = 0;
-    }
-
-    /// Number of pages actually laid out during the most recent `update()` call.
-    pub fn last_rebuilt_pages(&self) -> usize {
-        self.last_rebuilt_pages
-    }
-
-    /// Borrow the currently cached `DocumentLayout`, if populated.
-    pub fn cached_layout(&self) -> Option<&DocumentLayout> {
-        self.layout.as_ref()
-    }
-
-    /// Incrementally update (or cold-build) the document layout and return a reference to it.
-    pub fn update(
-        &mut self,
-        doc: &Document,
-        metrics: &dyn FontMetricsProvider,
-        options: &LayoutOptions,
-    ) -> &DocumentLayout {
-        let rev = doc.revision();
-        let cursor_tok = doc.cursor();
-        let opts_match = self.options.as_ref() == Some(options);
-
-        // 1. Exact cache hit or cursor-only move on the same revision & options.
-        if opts_match && self.doc_revision == rev && !self.checkpoints.is_empty() {
-            if self.cached_cursor == cursor_tok && self.layout.is_some() {
-                self.last_rebuilt_pages = 0;
-                return self.layout.as_ref().expect("checked is_some");
-            }
-            if self.layout.is_some() {
-                if let Some(ref mut layout) = self.layout {
-                    if let Some(old_dc) = layout.cursor.take() {
-                        if let Some(pg) = layout.pages.get_mut(old_dc.page_index) {
-                            pg.cursor = None;
-                        }
-                    }
-                }
-                let mut rebuilt = 0usize;
-                let placed = self.place_cursor_on_best_page(
-                    doc,
-                    cursor_tok,
-                    metrics,
-                    options,
-                    &mut rebuilt,
-                );
-                if let Some(ref mut l) = self.layout {
-                    l.cursor = placed;
-                }
-                self.cached_cursor = cursor_tok;
-                self.last_rebuilt_pages = rebuilt;
-                return self.layout.as_ref().expect("populated");
-            }
-        }
-
-        // 2. Check whether we can incrementally reuse prefix/suffix pages.
-        let dirty_opt = if opts_match && !self.checkpoints.is_empty() && self.layout.is_some() {
-            doc.dirty_since(self.doc_revision)
-        } else {
-            None
-        };
-
-        let has_cross_page_notes = self.layout.as_ref().is_some_and(|l| {
-            l.pages
-                .iter()
-                .any(|p| !p.footnote_lines.is_empty() || !p.endnote_lines.is_empty())
-        }) || self
-            .checkpoints
-            .iter()
-            .any(|cp| !cp.entry_state.pending_endnotes.is_empty())
-            || doc.tokens().iter().any(|t| {
-                matches!(
-                    t,
-                    Token::RawVariable(rv)
-                        if rv.note_on().is_some()
-                            || rv.endnote_placement().is_some()
-                            || rv.note_set_number().is_some()
-                            || rv.footnote_option().is_some()
-                )
-            });
-
-        let can_incremental = !has_cross_page_notes
-            && dirty_opt.is_some_and(|d| d.min_dirty_tok > 0 || d.exact_span.is_some());
-        if !can_incremental {
-            self.cold_rebuild(doc, metrics, options);
-            return self.layout.as_ref().expect("populated");
-        }
-
-        let dirty = dirty_opt.unwrap();
-        let old_layout = self.layout.take().unwrap();
-        let mut old_pages = old_layout.pages;
-        let mut old_cps = std::mem::take(&mut self.checkpoints);
-
-        let mut keep_prefix = 0usize;
-        while keep_prefix < old_cps.len()
-            && old_cps[keep_prefix].max_inspected_tok < dirty.min_dirty_tok
-        {
-            keep_prefix += 1;
-        }
-        if keep_prefix >= old_cps.len() {
-            keep_prefix = old_cps.len().saturating_sub(1);
-        }
-
-        if keep_prefix == 0 && dirty.exact_span.is_none() {
-            self.cold_rebuild(doc, metrics, options);
-            return self.layout.as_ref().expect("populated");
-        }
-
-        let tokens = doc.tokens();
-        let mut new_pages: Vec<PageLayout> = Vec::with_capacity(old_pages.len());
-        let mut new_cps: Vec<CachedPageCheckpoint> = Vec::with_capacity(old_cps.len());
-        let mut doc_cursor: Option<DocumentCursor> = None;
-
-        // Keep untouched prefix pages (clearing stale cursor state if the cursor moved out).
-        for (p, mut pg) in old_pages.drain(..keep_prefix).enumerate() {
-            if let Some(c) = pg.cursor {
-                if cursor_tok == self.cached_cursor && doc_cursor.is_none() {
-                    doc_cursor = Some(DocumentCursor {
-                        page_index: p,
-                        displayed_page_number: pg.displayed_page_number,
-                        cursor: c,
-                    });
-                } else {
-                    pg.cursor = None;
-                }
-            }
-            new_pages.push(pg);
-        }
-        new_cps.extend(old_cps.drain(..keep_prefix));
-
-        let resume_cp = old_cps[0].clone();
-        let mut page_start_tok = resume_cp.page_start_tok;
-        let mut page_entry_state = resume_cp.entry_state;
-        let mut f1_skip_depth = resume_cp.entry_f1_skip_depth;
-        let mut force_next_page = resume_cp.entry_force_next_page;
-        let mut rebuilt = 0usize;
-        let mut converged = false;
-
-        let init_family = self.initial_font_family.clone();
-        let init_size = self.initial_size_50pt;
-        let est_total = self.estimated_total_pages;
-        let scratch = LayoutScratch::default();
-
-        while page_start_tok < tokens.len() || force_next_page || new_pages.is_empty() {
-            let entry_force = force_next_page;
-            force_next_page = false;
-            let page_index = new_pages.len();
-
-            let out = layout_single_page(
-                doc,
-                tokens,
-                page_index,
-                page_start_tok,
-                &page_entry_state,
-                f1_skip_depth,
-                &init_family,
-                init_size,
-                est_total,
-                metrics,
-                options,
-                if doc_cursor.is_none() {
-                    Some(cursor_tok)
-                } else {
-                    None
-                },
-                &scratch,
-            );
-            rebuilt += 1;
-
-            new_cps.push(CachedPageCheckpoint {
-                page_start_tok,
-                entry_state: page_entry_state,
-                entry_f1_skip_depth: f1_skip_depth,
-                entry_force_next_page: entry_force,
-                max_inspected_tok: out.max_inspected_tok,
-                page_uses_total_pages: out.page_uses_total_pages,
-            });
-            if let Some(c) = out.page_layout.cursor {
-                if doc_cursor.is_none() {
-                    doc_cursor = Some(DocumentCursor {
-                        page_index: out.page_layout.page_index,
-                        displayed_page_number: out.page_layout.displayed_page_number,
-                        cursor: c,
-                    });
-                }
-            }
-
-            let mut next_state = out.next_page_state;
-            next_state.displayed_page_number =
-                out.page_layout.displayed_page_number.saturating_add(1);
-            next_state.part_numbers.add_pages(1);
-            new_pages.push(out.page_layout);
-
-            if out.ended_by_hpg || (out.ended_by_overflow && out.next_page_start_tok >= tokens.len())
-            {
-                force_next_page = true;
-            }
-            page_start_tok = out.next_page_start_tok;
-            page_entry_state = next_state;
-            f1_skip_depth = out.next_f1;
-
-            if !out.ended_by_hpg && !out.ended_by_overflow && page_start_tok >= tokens.len() {
-                break;
-            }
-
-            // Attempt exact suffix convergence against remaining old checkpoints.
-            if let Some((max_dirty_old_end, net_delta)) = dirty.exact_span {
-                if let Some(match_rel) = old_cps.iter().position(|ocp| {
-                    ocp.page_start_tok > max_dirty_old_end
-                        && ocp.entry_state.table_resume.is_none()
-                        && ocp.entry_state.active_columns.is_none()
-                        && (ocp.page_start_tok as i128 + net_delta as i128)
-                            == page_start_tok as i128
-                        && ocp.entry_force_next_page == force_next_page
-                        && ocp.entry_f1_skip_depth == f1_skip_depth
-                        && ocp.entry_state == page_entry_state
-                }) {
-                    let base_pi = new_pages.len();
-                    for (off, mut pg) in old_pages.drain(match_rel..).enumerate() {
-                        pg.page_index = base_pi + off;
-                        shift_page_tokens(&mut pg, net_delta);
-                        pg.cursor = None;
-                        new_pages.push(pg);
-                    }
-                    for mut ocp in old_cps.drain(match_rel..) {
-                        shift_checkpoint_tokens(&mut ocp, net_delta);
-                        new_cps.push(ocp);
-                    }
-                    converged = true;
-                    break;
-                }
-            }
-        }
-        let _ = converged;
-
-        let new_uses_total = new_cps.iter().any(|c| c.page_uses_total_pages);
-        let new_total_pages = new_pages.len();
-
-        // If `[Total Pgs]` is referenced and page count changed from what chrome assumed,
-        // run a full pass with the exact new page count (matching `layout_document_pages`).
-        let new_shown_total = shown_total_pages(&new_pages);
-        if new_uses_total && new_shown_total != self.estimated_total_pages {
-            let prev_rebuilt = rebuilt;
-            self.cold_rebuild_with_estimate(doc, metrics, options, new_shown_total);
-            self.last_rebuilt_pages = prev_rebuilt + self.last_rebuilt_pages;
-            return self.layout.as_ref().expect("populated");
-        }
-
-        // If the document previously ran with estimated_total_pages != 1 and no longer uses it,
-        // keep parity with `layout_document_pages` (which always starts at estimate = 1).
-        if !new_uses_total && self.estimated_total_pages != 1 {
-            self.estimated_total_pages = 1;
-        }
-
-        self.layout = Some(DocumentLayout {
-            pages: new_pages,
-            cursor: doc_cursor,
-            total_pages: new_total_pages,
-        });
-        self.checkpoints = new_cps;
-        self.uses_total_pages = new_uses_total;
-        self.doc_revision = rev;
-        self.options = Some(options.clone());
-
-        // If cursor sits in a kept prefix or shifted suffix page, update only the owning page.
-        if self.layout.as_ref().is_some_and(|l| l.cursor.is_none()) {
-            let placed = self.place_cursor_on_best_page(
-                doc,
-                cursor_tok,
-                metrics,
-                options,
-                &mut rebuilt,
-            );
-            if let Some(ref mut l) = self.layout {
-                l.cursor = placed;
-            }
-        }
-
-        self.cached_cursor = cursor_tok;
-        self.last_rebuilt_pages = rebuilt;
-        self.layout.as_ref().expect("populated")
-    }
-
-    fn place_cursor_on_best_page(
-        &mut self,
-        doc: &Document,
-        cursor_tok: usize,
-        metrics: &dyn FontMetricsProvider,
-        options: &LayoutOptions,
-        rebuilt: &mut usize,
-    ) -> Option<DocumentCursor> {
-        let hint_pi = self
-            .layout
-            .as_ref()?
-            .page_and_line_for_cursor(cursor_tok)
-            .0;
-        // Match full left-to-right first-page-wins semantics around page boundaries.
-        if hint_pi > 0
-            && self
-                .checkpoints
-                .get(hint_pi)
-                .is_some_and(|cp| cursor_tok <= cp.page_start_tok)
-        {
-            if let Some(dc) = self.rebuild_cursor_on_page(
-                doc,
-                hint_pi - 1,
-                cursor_tok,
-                metrics,
-                options,
-                rebuilt,
-            ) {
-                return Some(dc);
-            }
-        }
-        if let Some(dc) =
-            self.rebuild_cursor_on_page(doc, hint_pi, cursor_tok, metrics, options, rebuilt)
-        {
-            return Some(dc);
-        }
-        if hint_pi + 1 < self.checkpoints.len() {
-            if let Some(dc) = self.rebuild_cursor_on_page(
-                doc,
-                hint_pi + 1,
-                cursor_tok,
-                metrics,
-                options,
-                rebuilt,
-            ) {
-                return Some(dc);
-            }
-        }
-        if let Some(ref mut l) = self.layout {
-            apply_eof_cursor_fallback(&mut l.pages, cursor_tok)
-        } else {
-            None
-        }
-    }
-
-    fn rebuild_cursor_on_page(
-        &mut self,
-        doc: &Document,
-        target_pi: usize,
-        cursor_tok: usize,
-        metrics: &dyn FontMetricsProvider,
-        options: &LayoutOptions,
-        rebuilt: &mut usize,
-    ) -> Option<DocumentCursor> {
-        let cp = self.checkpoints.get(target_pi)?;
-        let out = layout_single_page(
-            doc,
-            doc.tokens(),
-            target_pi,
-            cp.page_start_tok,
-            &cp.entry_state,
-            cp.entry_f1_skip_depth,
-            &self.initial_font_family,
-            self.initial_size_50pt,
-            self.estimated_total_pages,
-            metrics,
-            options,
-            Some(cursor_tok),
-            &LayoutScratch::default(),
-        );
-        *rebuilt += 1;
-        let dc = out.page_layout.cursor.map(|c| DocumentCursor {
-            page_index: target_pi,
-            displayed_page_number: out.page_layout.displayed_page_number,
-            cursor: c,
-        });
-        if let Some(ref mut l) = self.layout {
-            if let Some(slot) = l.pages.get_mut(target_pi) {
-                *slot = out.page_layout;
-            }
-        }
-        dc
-    }
-
-    fn cold_rebuild(
-        &mut self,
-        doc: &Document,
-        metrics: &dyn FontMetricsProvider,
-        options: &LayoutOptions,
-    ) {
-        let (layout1, cps1, uses_total) =
-            layout_all_pages_pass_with_checkpoints(doc, metrics, options, 1);
-        let mut rebuilt = layout1.pages.len();
-        let (final_layout, final_cps, est) = if uses_total && shown_total_pages(&layout1.pages) != 1 {
-            let est = shown_total_pages(&layout1.pages);
-            let (layout2, cps2, _) =
-                layout_all_pages_pass_with_checkpoints(doc, metrics, options, est);
-            rebuilt += layout2.pages.len();
-            (layout2, cps2, est)
-        } else {
-            (layout1, cps1, 1)
-        };
-        let init_state = LayoutState::from_document(doc, options);
-        self.initial_font_family = init_state.base_family.to_string();
-        self.initial_size_50pt = init_state.base_size_50pt;
-        self.layout = Some(final_layout);
-        self.checkpoints = final_cps;
-        self.options = Some(options.clone());
-        self.doc_revision = doc.revision();
-        self.cached_cursor = doc.cursor();
-        self.estimated_total_pages = est;
-        self.uses_total_pages = uses_total;
-        self.last_rebuilt_pages = rebuilt;
-    }
-
-    fn cold_rebuild_with_estimate(
-        &mut self,
-        doc: &Document,
-        metrics: &dyn FontMetricsProvider,
-        options: &LayoutOptions,
-        est: usize,
-    ) {
-        let (layout, cps, uses_total) =
-            layout_all_pages_pass_with_checkpoints(doc, metrics, options, est);
-        let rebuilt = layout.pages.len();
-        let init_state = LayoutState::from_document(doc, options);
-        self.initial_font_family = init_state.base_family.to_string();
-        self.initial_size_50pt = init_state.base_size_50pt;
-        self.layout = Some(layout);
-        self.checkpoints = cps;
-        self.options = Some(options.clone());
-        self.doc_revision = doc.revision();
-        self.cached_cursor = doc.cursor();
-        self.estimated_total_pages = est;
-        self.uses_total_pages = uses_total;
-        self.last_rebuilt_pages = rebuilt;
-    }
-}
-
 /// Lay out the document's first page in WPU coordinates (1200 units/inch).
 pub fn layout_document(
     doc: &Document,
@@ -9949,6 +9645,7 @@ pub fn layout_document(
         .pages
         .into_iter()
         .next()
+        .map(Arc::unwrap_or_clone)
         .expect("document layout always has at least one page")
 }
 

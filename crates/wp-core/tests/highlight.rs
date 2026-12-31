@@ -18,7 +18,7 @@ fn highlight_is_one_pair_over_several_lines_and_can_be_split() {
     doc.insert_str("ab\ncdef");
     doc.set_highlight(at(&doc, 'b'), at(&doc, 'f'), Some(DEFAULT_HIGHLIGHT));
     assert_eq!(text(&doc), "a<b[HRt]cde>f");
-    let on = Token::RawFixed { code: 0xFB, payload: vec![255, 255, 0, 100] };
+    let on = Token::RawFixed { code: 0xFB, payload: vec![255, 255, 0, 100].into() };
     assert!(doc.tokens().iter().any(|t| *t == on));
 
     // Another color in the middle, and none at all.
@@ -47,6 +47,6 @@ fn macros_highlight_with_the_commands_wp_records() {
                   HighlightColor (Red: 0; Green: 255; Blue: 255; Shade: 40)\nHighlightToggle ()\n";
     let mut doc = Document::new();
     execute_macro(source, &mut HeadlessMacroHost::new(&mut doc), DEFAULT_MAX_MACRO_STEPS).unwrap();
-    let on = Token::RawFixed { code: 0xFB, payload: vec![0, 255, 255, 40] };
+    let on = Token::RawFixed { code: 0xFB, payload: vec![0, 255, 255, 40].into() };
     assert!(doc.tokens().iter().any(|t| *t == on), "{}", text(&doc));
 }

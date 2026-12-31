@@ -20,6 +20,28 @@ pub(super) struct OpenStyle {
 }
 
 impl LayoutState {
+    /// Move the token numbers above `old_end` by `delta`. `false` if one is in the edited part.
+    pub(super) fn shift_tokens(&mut self, lo: usize, old_end: usize, delta: isize) -> bool {
+        let has_token = |s: &LayoutState| s.table_resume.is_some() || s.forced_page_at.is_some();
+        let mut exact = true;
+        let table = self.table_resume.as_mut().map(|t| &mut t.table_start_tok);
+        for tok in table.into_iter().chain(&mut self.forced_page_at) {
+            if *tok > old_end {
+                *tok = tok.wrapping_add_signed(delta);
+            } else {
+                exact &= *tok < lo;
+            }
+        }
+        for style in &mut self.open_styles {
+            for state in std::iter::once(&mut style.before).chain(&mut style.at_end) {
+                if has_token(state) {
+                    exact &= Arc::make_mut(state).shift_tokens(lo, old_end, delta);
+                }
+            }
+        }
+        exact
+    }
+
     /// Follow the beginning and end of character styles. Paragraph styles (`0xDD 0x04`..`0x07`) end
     /// with codes in the document wherever something changes.
     pub(super) fn follow_style(&mut self, code: &RawVariableFunction, doc: &Document) {
@@ -79,7 +101,7 @@ impl LayoutState {
             }
             Token::RawVariable(v) => {
                 if v.font_face_pid().is_some() {
-                    self.base_family = before.base_family.clone();
+                    self.base_family = before.base_family;
                 }
                 if v.font_size_50pt().is_some() {
                     self.base_size_50pt = before.base_size_50pt;
@@ -118,7 +140,7 @@ mod tests {
 
     fn marker(subgroup: u8, pid: u16) -> Token {
         let [lo, hi] = pid.to_le_bytes();
-        Token::RawVariable(RawVariableFunction { group: 0xDD, subgroup, body: vec![0x80, 1, lo, hi, 0, 0] })
+        Token::RawVariable(RawVariableFunction::new(0xDD, subgroup, vec![0x80, 1, lo, hi, 0, 0]))
     }
 
     /// Size and weight of `a`, before a style, `b` in it and `c` after it.

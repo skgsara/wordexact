@@ -1057,7 +1057,7 @@ fn superior_digit_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
 }
 
 struct FontRegistry {
-    by_style: BTreeMap<(std::sync::Arc<str>, bool, bool), String>,
+    by_style: BTreeMap<(crate::layout::FontName, bool, bool), String>,
     fonts: BTreeMap<String, ResolvedFont>,
 }
 
@@ -1067,7 +1067,7 @@ impl FontRegistry {
         options: &ExportOptions,
         provider: Option<&dyn FontEmbedProvider>,
     ) -> Self {
-        let mut by_style: BTreeMap<(std::sync::Arc<str>, bool, bool), String> = BTreeMap::new();
+        let mut by_style: BTreeMap<(crate::layout::FontName, bool, bool), String> = BTreeMap::new();
         let mut fonts: BTreeMap<String, ResolvedFont> = BTreeMap::new();
         let mut register_style = |ch: char, style: &FontStyle| {
             if is_box_drawing_char(ch) {
@@ -1079,7 +1079,7 @@ impl FontRegistry {
                     .or_insert(ResolvedFont::Base14Symbol);
                 return;
             }
-            let key = (style.family.clone(), style.bold, style.italic);
+            let key = (style.family, style.bold, style.italic);
             if by_style.contains_key(&key) {
                 return;
             }
@@ -1178,7 +1178,7 @@ impl FontRegistry {
 
     fn font_name_for(&self, style: &FontStyle) -> &str {
         self.by_style
-            .get(&(style.family.clone(), style.bold, style.italic))
+            .get(&(style.family, style.bold, style.italic))
             .map(String::as_str)
             .unwrap_or_else(|| base14_font_name(style))
     }
@@ -1199,7 +1199,7 @@ pub fn export_postscript(layout: &PageLayout) -> Vec<u8> {
 
 /// Export all pages of a `DocumentLayout` as deterministic PostScript (DSC 3.0) bytes (Base-14).
 pub fn export_postscript_document(layout: &DocumentLayout) -> Vec<u8> {
-    let refs: Vec<&PageLayout> = layout.pages.iter().collect();
+    let refs: Vec<&PageLayout> = layout.pages.iter().map(|p| &**p).collect();
     let sheets = compose_sheets(&refs);
     let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     export_postscript_pages(&refs, &ExportOptions::default(), None)
@@ -1214,7 +1214,7 @@ pub fn export_postscript_with_options(
     let indices = options
         .page_subset
         .select_indices(layout.pages.len(), options.reverse_order)?;
-    let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &layout.pages[i]).collect();
+    let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &*layout.pages[i]).collect();
     let sheets = compose_sheets(&refs);
     let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     Ok(export_postscript_pages(&refs, options, fonts))
@@ -2559,7 +2559,7 @@ pub fn export_pdf(layout: &PageLayout) -> Vec<u8> {
 
 /// Export all pages of a `DocumentLayout` as deterministic PDF 1.4 bytes (Base-14).
 pub fn export_pdf_document(layout: &DocumentLayout) -> Vec<u8> {
-    let refs: Vec<&PageLayout> = layout.pages.iter().collect();
+    let refs: Vec<&PageLayout> = layout.pages.iter().map(|p| &**p).collect();
     let sheets = compose_sheets(&refs);
     let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     export_pdf_pages(&refs, &ExportOptions::default(), None)
@@ -2574,7 +2574,7 @@ pub fn export_pdf_with_options(
     let indices = options
         .page_subset
         .select_indices(layout.pages.len(), options.reverse_order)?;
-    let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &layout.pages[i]).collect();
+    let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &*layout.pages[i]).collect();
     let sheets = compose_sheets(&refs);
     let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     Ok(export_pdf_pages(&refs, options, fonts))

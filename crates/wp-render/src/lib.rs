@@ -574,7 +574,7 @@ mod tests {
         doc.set_cursor(doc.min_cursor() + 10);
 
         let renderer = PageRenderer::new();
-        let mut cache = wp_core::IncrementalLayoutCache::new();
+        let mut cache = wp_core::PagedLayout::new();
         let mut view: Option<RenderedView> = None;
 
         let mut cfg = RenderConfig {
@@ -587,7 +587,7 @@ mod tests {
 
         let assert_matches_cold = |doc: &Document,
                                    cfg: &RenderConfig,
-                                   cache: &mut wp_core::IncrementalLayoutCache,
+                                   cache: &mut wp_core::PagedLayout,
                                    view: &mut Option<RenderedView>,
                                    step: &str|
          -> DirtyRect {
@@ -1000,7 +1000,7 @@ mod tests {
                 .count()
         };
 
-        let mut cache = wp_core::IncrementalLayoutCache::new();
+        let mut cache = wp_core::PagedLayout::new();
         let mut view = None;
         renderer.render_with_cache_into(&doc, &cfg, &mut cache, &mut view);
         assert_eq!(

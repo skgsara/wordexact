@@ -164,7 +164,10 @@ fn hard_return_inside_style_end_codes() {
 
 #[test]
 fn style_ends_in_deleted_text_do_not_count() {
-    let mark = |sub| Token::RawFixed { code: 0xF1, payload: vec![sub, 1, 0] };
+    let mark = |sub| Token::RawFixed {
+        code: 0xF1,
+        payload: Box::new(vec![sub, 1, 0]),
+    };
     let mut doc = styled();
     let body = doc.tokens().to_vec();
     let sub = |s: u8| {
@@ -267,7 +270,10 @@ fn table_commands_ignore_a_table_without_rows() {
 
 #[test]
 fn find_and_replace_skip_text_wp_deleted() {
-    let mark = |sub| Token::RawFixed { code: 0xF1, payload: vec![sub, 1, 0] };
+    let mark = |sub| Token::RawFixed {
+        code: 0xF1,
+        payload: Box::new(vec![sub, 1, 0]),
+    };
     let build = || {
         let mut doc = Document::new();
         doc.insert_tokens(&chars("the a"));
@@ -354,7 +360,7 @@ fn table_of_one_byte_codes() -> Document {
     let mut doc = table();
     let short = |t: &Token| match t {
         Token::RawVariable(v) if v.is_table_row() || v.is_table_cell() || v.is_table_off() => {
-            Token::RawVariable(RawVariableFunction { body: Vec::new(), ..v.clone() })
+            Token::RawVariable(RawVariableFunction::new(v.group, v.subgroup, Vec::new()))
         }
         t => t.clone(),
     };
@@ -395,7 +401,10 @@ fn one_byte_table_codes_are_kept_whole() {
 /// Rows WP keeps for its own undo are not rows of the table when a block is copied or deleted.
 #[test]
 fn old_rows_kept_for_undo_do_not_come_back() {
-    let mark = |sub| Token::RawFixed { code: 0xF1, payload: vec![sub, 1, 0] };
+    let mark = |sub| Token::RawFixed {
+        code: 0xF1,
+        payload: Box::new(vec![sub, 1, 0]),
+    };
     let mut doc = table();
     let at = find(&doc, "A2") - 1;
     let mut tokens: Vec<Token> = doc.tokens().iter().cloned().collect();
@@ -503,7 +512,7 @@ fn nested_merge_commands_and_hidden_parameters_stay_paired() {
     doc.insert_str(" b");
     let hidden = |sub: u8, tail: &[u8]| {
         let body = [&[3u8, 0, 0], tail].concat();
-        Token::RawVariable(RawVariableFunction { group: 0xDE, subgroup: sub, body })
+        Token::RawVariable(RawVariableFunction::new(0xDE, sub, body))
     };
     doc.insert_token(hidden(0x4C, &[]));
     doc.insert_token(Token::RawSingleByte(0x8D));

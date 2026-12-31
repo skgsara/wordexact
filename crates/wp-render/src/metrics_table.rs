@@ -17,8 +17,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use wp_core::layout::FontStyle;
+use wp_core::layout::{FontName, FontStyle};
 use wp_core::wp_charsets::wp_extended_char_to_unicode;
 
 /// Widths of one face.
@@ -35,7 +34,7 @@ impl FaceWidths {
     }
 }
 
-type StyleKey = (Arc<str>, bool, bool);
+type StyleKey = (FontName, bool, bool);
 
 #[derive(Default)]
 pub(crate) struct MetricsTable {
@@ -99,7 +98,7 @@ impl MetricsTable {
         }
         let found = variants(&style.family, style.bold, style.italic)
             .find_map(|name| self.faces.get(&name).cloned());
-        let key = (style.family.clone(), style.bold, style.italic);
+        let key = (style.family, style.bold, style.italic);
         *self.found.borrow_mut() = Some((key, found.clone()));
         found
     }

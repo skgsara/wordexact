@@ -171,6 +171,7 @@ def main() -> int:
         default=REPO_ROOT / "target" / "debug" / "wp-gui",
         help="Path to wp-gui binary",
     )
+    parser.add_argument("--display", type=int, default=91, help="X display number to use")
     args = parser.parse_args()
     wp_gui = args.binary.resolve()
     if not wp_gui.is_file():
@@ -181,7 +182,7 @@ def main() -> int:
         shutil.rmtree(OUT_DIR)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    display_num = 91
+    display_num = args.display
     xvfb_log = open(OUT_DIR / "xvfb.log", "w")
     xvfb = subprocess.Popen(
         ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac"],

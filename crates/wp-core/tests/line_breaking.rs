@@ -6,7 +6,7 @@ fn code(group: u8, subgroup: u8, nd: &[u8]) -> Token {
     let mut body = vec![0u8];
     body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
     body.extend_from_slice(nd);
-    Token::RawVariable(RawVariableFunction { group, subgroup, body })
+    Token::RawVariable(RawVariableFunction::new(group, subgroup, body))
 }
 
 fn chars(s: &str) -> Vec<Token> {
@@ -26,7 +26,7 @@ fn layout(d: &Document) -> DocumentLayout {
 }
 
 fn pages(d: &Document) -> Vec<Vec<String>> {
-    let texts = |p: &PageLayout| p.lines.iter().map(LayoutLine::text).filter(|t| !t.is_empty()).collect();
+    let texts = |p: &std::sync::Arc<PageLayout>| p.lines.iter().map(LayoutLine::text).filter(|t| !t.is_empty()).collect();
     layout(d).pages.iter().map(texts).collect()
 }
 
@@ -105,7 +105,7 @@ fn a_justified_line_can_be_a_little_too_long() {
 
 #[test]
 fn an_indent_without_room_starts_over_at_the_margin() {
-    let indent = || Token::RawVariable(RawVariableFunction { group: 0xE0, subgroup: 0x30, body: vec![0; 3] });
+    let indent = || Token::RawVariable(RawVariableFunction::new(0xE0, 0x30, vec![0; 3]));
     let words = "aaaa ".repeat(40);
     let d = doc(&[chars(&"0".repeat(76)), vec![indent(), indent()], chars(&words)]);
     let dl = layout(&d);

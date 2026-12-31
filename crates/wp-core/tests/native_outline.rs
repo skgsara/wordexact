@@ -44,11 +44,7 @@ fn assert_no_private_codes(doc: &Document) {
 }
 
 fn raw(group: u8, subgroup: u8, body: &[u8]) -> Token {
-    Token::RawVariable(RawVariableFunction {
-        group,
-        subgroup,
-        body: body.to_vec(),
-    })
+    Token::RawVariable(RawVariableFunction::new(group, subgroup, body.to_vec()))
 }
 
 fn utf16(s: &str) -> Vec<u8> {
@@ -98,7 +94,9 @@ fn numbering_continues_across_definitions_until_reset() {
     doc.insert_outline_item(1, false, "");
     doc.insert_str("a\n");
     // Without a definition WP's Paragraph outline is defined first.
-    let RawVariableFunction { body, .. } = RawVariableFunction::para_number_set_code(&[4, 0, 0, 0, 0, 0, 0, 0]);
+    let body = RawVariableFunction::para_number_set_code(&[4, 0, 0, 0, 0, 0, 0, 0])
+        .body
+        .clone();
     doc.insert_token(raw(0xD8, 0x06, &body));
     doc.insert_outline_item(1, false, "");
     doc.insert_str("b\n");
@@ -706,7 +704,10 @@ fn a_heading_replaces_a_style_as_wp_writes_it() {
 /// Paragraph ends in text that WP keeps for its own undo do not split a paragraph.
 #[test]
 fn a_heading_leaves_wp_undo_text_alone() {
-    let undo = |sub: u8| Token::RawFixed { code: 0xF1, payload: vec![sub, 1, 0, 0xF1] };
+    let undo = |sub: u8| Token::RawFixed {
+        code: 0xF1,
+        payload: Box::new(vec![sub, 1, 0, 0xF1]),
+    };
     let mut doc = Document::new();
     doc.insert_str("Alpha");
     let deleted: Vec<Token> = [undo(0)].into_iter().chain(chars("old\ntext")).chain([undo(1)]).collect();

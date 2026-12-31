@@ -28,7 +28,7 @@ fn code(sub: u8, pids: &[u16], nd: &[u8]) -> Token {
     pids.iter().for_each(|p| body.extend(p.to_le_bytes()));
     body.extend((nd.len() as u16).to_le_bytes());
     body.extend(nd);
-    Token::RawVariable(RawVariableFunction { group: 0xDF, subgroup: sub, body })
+    Token::RawVariable(RawVariableFunction::new(0xDF, sub, body))
 }
 
 fn png() -> Vec<u8> {
@@ -565,10 +565,10 @@ fn boxes_are_placed_the_same_after_each_change() {
         doc.insert_text_box(&chars("Beside"), def(GraphicsBoxKind::TextBox, 2400, 1500), Some(&chars("caption")));
         doc.insert_token(Token::HardReturn);
     }
-    let mut cache = wp_core::IncrementalLayoutCache::new();
+    let mut cache = wp_core::PagedLayout::new();
     let options = LayoutOptions::default();
     let mut check = |doc: &Document, step: usize| {
-        let kept = cache.update(doc, &FallbackMetrics, &options).clone();
+        let kept = cache.full(doc, &FallbackMetrics, &options);
         assert!(kept == layout(doc), "step {step}");
     };
     check(&doc, 0);
@@ -674,7 +674,7 @@ fn watermarks_are_shaded_and_centered_by_their_codes_only() {
         *doc.ensure_wpd_prefix_mut() = boxes.wpd_prefix().unwrap().clone();
         let text = [codes.into_iter().map(Token::RawVariable).collect(), chars("Draft"), boxed.clone()].concat();
         doc.insert_watermark(WatermarkKind::WatermarkA, HeaderFooterOccurrence::Every, &text, None);
-        let mut page = layout(&doc).pages.remove(0);
+        let mut page = std::sync::Arc::unwrap_or_clone(layout(&doc).pages.remove(0));
         page.graphics_boxes.sort_by_key(|b| b.y_wpu);
         page
     };
@@ -839,7 +839,7 @@ fn a_box_that_fits_stays_when_the_text_of_its_line_goes_on() {
             doc.insert_text_box(&chars("x"), d, None);
         }
         doc.insert_tokens(&chars("word"));
-        let count = |p: &wp_core::PageLayout| (p.graphics_boxes.len(), p.lines.iter().any(|l| l.text() == "word"));
+        let count = |p: &std::sync::Arc<wp_core::PageLayout>| (p.graphics_boxes.len(), p.lines.iter().any(|l| l.text() == "word"));
         layout(&doc).pages.iter().map(count).collect::<Vec<_>>()
     };
     assert_eq!(pages(5000), [(2, false), (0, true)]);

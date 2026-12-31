@@ -311,7 +311,7 @@ impl RawVariableFunction {
         body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
         body.extend_from_slice(nd);
         body.extend_from_slice(rest);
-        Token::RawVariable(Self { group, subgroup, body })
+        Token::RawVariable(Self::new(group, subgroup, body))
     }
 
     /// Code that names packets.
@@ -323,7 +323,7 @@ impl RawVariableFunction {
         body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
         body.extend_from_slice(nd);
         body.extend_from_slice(rest);
-        Token::RawVariable(Self { group, subgroup, body })
+        Token::RawVariable(Self::new(group, subgroup, body))
     }
 }
 
@@ -362,11 +362,11 @@ pub(crate) fn toc_mark(level: u8) -> [Token; 2] {
 }
 
 pub(crate) fn cross_ref_end(kind: &CrossRefKind) -> Token {
-    Token::RawVariable(RawVariableFunction {
-        group: 0xD5,
-        subgroup: cross_ref_code(kind) + 1,
-        body: vec![3, 0, 0],
-    })
+    Token::RawVariable(RawVariableFunction::new(
+        0xD5,
+        cross_ref_code(kind) + 1,
+        vec![3, 0, 0],
+    ))
 }
 
 fn cross_ref_code(kind: &CrossRefKind) -> u8 {
@@ -388,7 +388,7 @@ fn system_style_parts(id: u32) -> [Vec<Token>; 3] {
     let raw = |group: u8, subgroup: u8, nd: &[u8]| {
         let mut body = vec![0, 0, 0];
         body.extend_from_slice(nd);
-        Token::RawVariable(RawVariableFunction { group, subgroup, body })
+        Token::RawVariable(RawVariableFunction::new(group, subgroup, body))
     };
     // Left indent to tab stop `n` (from half an inch right of the margin on).
     let indent = |n: u16| {
@@ -441,7 +441,7 @@ fn link_color(from: [u8; 3], to: [u8; 3]) -> Token {
     let mut body = vec![0, 3, 0];
     body.extend_from_slice(&to);
     body.extend_from_slice(&from);
-    Token::RawVariable(RawVariableFunction { group: 0xD4, subgroup: 0x18, body })
+    Token::RawVariable(RawVariableFunction::new(0xD4, 0x18, body))
 }
 
 fn link_style_on() -> [Token; 2] {
@@ -640,7 +640,7 @@ impl WpdPrefix {
         ];
         let style = self.ensure_ref_style(STYLE_HYPERTEXT);
         let raw = |subgroup: u8, body: &[u8]| {
-            Token::RawVariable(RawVariableFunction { group: 0xD4, subgroup, body: body.to_vec() })
+            Token::RawVariable(RawVariableFunction::new(0xD4, subgroup, body.to_vec()))
         };
         let style_code = Token::RawVariable;
         let mut open = vec![

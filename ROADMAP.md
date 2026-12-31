@@ -106,11 +106,12 @@ Fetch the corpus with `python3 scripts/fetch_wpd_corpus.py --from-release`. In i
 - [ ] **Gate:** 148/148 real files byte-identical after an unedited round trip; WP 8.1 shows no `[Unknown]` code in any wordexact file.
 
 ## Phase 12: Performance Envelope
-- [ ] Replace the benchmark: measure until the work is finished, include X server CPU, use 2-, 40- and 200-page documents.
-- [ ] Cut the cost per typed character (5.5 ms at 2 pages, 20 ms at 41 pages; WP is about 0.35 ms in total).
-- [ ] Bound layout memory (about 1.0-1.5 MB per page today) by keeping only nearby pages laid out in detail.
+- [x] Replace the benchmark: measure until the work is finished, include X server CPU, use 2-, 40- and 200-page documents and one with tables and notes (`scripts/bench_vs_xwp.py`, [docs/re/27](docs/re/27-performance.md)).
+- [x] Cut the cost per typed character: 600 characters take about 36 ms at 2 and at 40 pages (WP 50-62 ms), plus the X server.
+- [x] Bound layout memory by keeping only nearby pages laid out in detail. A 200-page document edits under 24 MiB. Peak RSS is still 2.3 to 3.3 times WP's.
+- [ ] Still slower than WP: Ctrl+End after an edit and saving at 200 pages, Page Down in long documents.
 - [ ] Owner decision: is "486/Pentium-class" an emulated limit, or real hardware? Real hardware needs an `i586` build without SSE2.
-- [ ] **Gate:** a 40-page document opens, edits and saves under 0.10 CPU / 24 MiB, no slower than WP 8.1 in any measured operation.
+- [ ] **Gate:** a 40-page document opens, edits and saves under 0.10 CPU / 24 MiB, no slower than WP 8.1 in any measured operation. Works within the limits; at 40 pages Page Down (up to 1.2 times) and once turning Reveal Codes off were slower.
 
 ## Phase 13: Canvas and Print Fidelity
 - [ ] Reproduce WP 8.1's own glyph rasterizer and advance rounding (FreeType's output does not match at any setting tried).

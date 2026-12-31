@@ -122,12 +122,12 @@ pub use export::{
 };
 pub use hash::sha256_hex;
 pub use layout::{
-    collect_layout_index, layout_document, layout_document_pages, AfmMetricsProvider,
+    collect_layout_index, layout_document, layout_document_pages, AfmMetricsProvider, CaretFormat,
     CrossRefTargetValue, DocumentCursor, DocumentLayout, FallbackMetrics, FontLineMetrics,
-    FontMetricsProvider, FontStyle, IncrementalLayoutCache, IndexMarkEntry, Justification,
-    LayoutBoxContent, LayoutComment, LayoutCursor, LayoutGraphicsBox, LayoutHyperlink,
-    LayoutIndexData, LayoutLine, LayoutOptions, LayoutRect, LayoutRule, LineBreakKind, PageLayout, PositionedGlyph, SelectionRectWpu,
-    ToaMarkEntry, TocIndexEntry, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
+    FontMetricsProvider, FontName, FontStyle, IndexMarkEntry, Justification, LayoutBoxContent,
+    LayoutComment, LayoutCursor, LayoutGraphicsBox, LayoutHyperlink, LayoutIndexData, LayoutLine,
+    LayoutOptions, LayoutRect, LayoutRule, LineBreakKind, PageLayout, PagedLayout, PositionedGlyph,
+    SelectionRectWpu, ToaMarkEntry, TocIndexEntry, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
     DEFAULT_HEADER_FOOTER_DISTANCE_WPU, DEFAULT_TAB_INTERVAL_WPU,
 };
 pub use macro_engine::{
@@ -165,7 +165,7 @@ pub use wpd::{
     compute_style_hash, decode_document_area, encode_document_area, fixed_function_len,
     parse_header, parse_wpd, system_style_id_for_name, system_style_name, write_header, write_wpd,
     BookmarkPacketData, CounterPacketDef, DocumentSummary, OutlineStylePacket, PrefixPacket,
-    StyleDefinition, StyleKind, SummaryDate, WpdError, WpdFile, WpdHeader, WpdPrefix,
+    SaveLayout, StyleDefinition, StyleKind, SummaryDate, WpdError, WpdFile, WpdHeader, WpdPrefix,
     OLE_COMPOUND_MAGIC, PACKET_BOOKMARK_DATA, PACKET_BORDER_STYLE, PACKET_COMMENT_REF,
     PACKET_COUNTERS_DATA, PACKET_DESIRED_FONT, PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS,
     PACKET_EXTENDED_DOC_SUMMARY, PACKET_FILL_STYLE, PACKET_FORMATTER_UNDO_STATE,
@@ -783,11 +783,7 @@ EndFontMetrics
         assert_eq!(Token::RawVariable(ls).to_string(), "[Ln Spacing:1.50]");
 
         // Variable Hard Page (0xD0 0x09) breaks page 1 and displays as [HPg].
-        let hpg = RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x09,
-            body: vec![0x00, 0x00, 0x00],
-        };
+        let hpg = RawVariableFunction::new(0xD0, 0x09, vec![0x00, 0x00, 0x00]);
         assert!(hpg.is_hard_page());
         assert!(!hpg.is_hard_eol());
         assert!(Token::RawVariable(hpg.clone()).is_line_break());
@@ -1088,11 +1084,7 @@ EndFontMetrics
         nd[5..7].copy_from_slice(&9921u16.to_le_bytes()); // width
         let mut body = vec![0x00, nd.len() as u8, 0x00];
         body.extend_from_slice(&nd);
-        let a4_raw = RawVariableFunction {
-            group: 0xD1,
-            subgroup: 0x11,
-            body,
-        };
+        let a4_raw = RawVariableFunction::new(0xD1, 0x11, body);
         assert_eq!(a4_raw.paper_size_wpu(), Some((9921, 14031)));
 
         let mut d_a4 = Document::new();
@@ -1292,11 +1284,11 @@ EndFontMetrics
         let mut scol = Document::new();
         scol.insert_columns_define(ColumnType::BalancedNewspaper, 2, 600, None, 0x0001_0000);
         scol.insert_str("twelve");
-        scol.insert_token(Token::RawVariable(RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x02,
-            body: vec![0x00, 0x00, 0x00],
-        }));
+        scol.insert_token(Token::RawVariable(RawVariableFunction::new(
+            0xD0,
+            0x02,
+            vec![0x00, 0x00, 0x00],
+        )));
         scol.insert_str("thirteen");
         scol.insert_columns_off();
         let scdl = layout_document_pages(&scol, &FallbackMetrics, &LayoutOptions::default());
@@ -1616,10 +1608,10 @@ NOT VALID AT ALL \x7f\x7f
     }
 
     #[test]
-    fn incremental_layout_cache_matches_cold_layout_and_rebuilds_locally() {
+    fn paged_layout_matches_cold_layout_and_rebuilds_locally() {
         let metrics = FallbackMetrics;
         let opts = LayoutOptions::default();
-        let mut cache = IncrementalLayoutCache::new();
+        let mut cache = PagedLayout::new();
         let mut doc = Document::new();
         let mut undo = UndoLog::default();
         let mut sel: Option<usize> = None;
@@ -1632,14 +1624,26 @@ NOT VALID AT ALL \x7f\x7f
             }
         }
 
-        let assert_exact = |doc: &Document, cache: &mut IncrementalLayoutCache, step: &str| {
-            let inc = cache.update(doc, &metrics, &opts).clone();
+        // The window's pages, then everything. Returns the pages laid out for the window.
+        let assert_exact = |doc: &Document, cache: &mut PagedLayout, step: &str| {
             let cold = layout_document_pages(doc, &metrics, &opts);
-            assert_eq!(inc, cold, "mismatch at step: {step}");
+            let at = cold.cursor.as_ref().unwrap().page_index;
+            let before = cache.laid_out();
+            let shown = cache.view(doc, &metrics, &opts, at..at + 1);
+            let laid_out = cache.laid_out() - before;
+            assert_eq!(shown.cursor, cold.cursor, "caret at step: {step}");
+            assert_eq!(shown.pages[at], cold.pages[at], "window at step: {step}");
+            assert_eq!(
+                cache.clone().full(doc, &metrics, &opts),
+                cold,
+                "mismatch at step: {step}"
+            );
+            laid_out
         };
+        let cached = |doc: &Document, cache: &PagedLayout| cache.clone().full(doc, &metrics, &opts);
 
         assert_exact(&doc, &mut cache, "initial 10-page doc");
-        assert_eq!(cache.cached_layout().unwrap().page_count(), 10);
+        assert_eq!(cached(&doc, &cache).page_count(), 10);
 
         // Helper performing an edit wrapped in delta undo capture.
         let do_edit = |doc: &mut Document,
@@ -1654,34 +1658,26 @@ NOT VALID AT ALL \x7f\x7f
             }
         };
 
-        // 1. Local typing on Page 0 (20 edits) — must rebuild <= 2 pages per edit!
+        // 1. Local typing on Page 0 (20 edits): the page and its neighbour, not the document.
         let p0_pos = doc.min_cursor() + 6;
         doc.set_cursor(p0_pos);
         assert_exact(&doc, &mut cache, "cursor to page 0");
         for i in 0..20 {
             let ch = (b'a' + (i % 26) as u8) as char;
             do_edit(&mut doc, &mut undo, &mut sel, &|d| d.insert_char(ch));
-            assert_exact(&doc, &mut cache, &format!("page0 type {i}"));
-            assert!(
-                cache.last_rebuilt_pages() <= 2,
-                "page 0 edit {i} rebuilt {} pages",
-                cache.last_rebuilt_pages()
-            );
+            let laid_out = assert_exact(&doc, &mut cache, &format!("page0 type {i}"));
+            assert!(laid_out <= 3, "page 0 edit {i}: {laid_out} pages laid out");
         }
 
-        // 2. Local typing on Page 5 (25 edits) — must rebuild <= 2 pages per edit!
-        let p5_start = cache.cached_layout().unwrap().pages[5].lines[0].start_token + 4;
+        // 2. Local typing on Page 5 (25 edits): the page and one to either side.
+        let p5_start = cached(&doc, &cache).pages[5].lines[0].start_token + 4;
         doc.set_cursor(p5_start);
         assert_exact(&doc, &mut cache, "cursor to page 5");
         for i in 0..25 {
             let ch = (b'A' + (i % 26) as u8) as char;
             do_edit(&mut doc, &mut undo, &mut sel, &|d| d.insert_char(ch));
-            assert_exact(&doc, &mut cache, &format!("page5 type {i}"));
-            assert!(
-                cache.last_rebuilt_pages() <= 2,
-                "page 5 edit {i} rebuilt {} pages",
-                cache.last_rebuilt_pages()
-            );
+            let laid_out = assert_exact(&doc, &mut cache, &format!("page5 type {i}"));
+            assert!(laid_out <= 3, "page 5 edit {i}: {laid_out} pages laid out");
         }
 
         // 3. Local typing on Page 9 (15 edits).
@@ -1695,9 +1691,7 @@ NOT VALID AT ALL \x7f\x7f
         }
 
         // 4. Cursor sweeps across every page boundary (exact page_start_tok and neighbors).
-        let boundary_toks: Vec<usize> = cache
-            .cached_layout()
-            .unwrap()
+        let boundary_toks: Vec<usize> = cached(&doc, &cache)
             .pages
             .iter()
             .flat_map(|p| {
@@ -1712,7 +1706,7 @@ NOT VALID AT ALL \x7f\x7f
         }
 
         // 5. Deletes on Page 5 and deleting a HardPage break (merges pages).
-        let p5_mid = cache.cached_layout().unwrap().pages[5].lines[0].start_token + 6;
+        let p5_mid = cached(&doc, &cache).pages[5].lines[0].start_token + 6;
         doc.set_cursor(p5_mid);
         for i in 0..10 {
             do_edit(&mut doc, &mut undo, &mut sel, &|d| {
@@ -1758,7 +1752,7 @@ NOT VALID AT ALL \x7f\x7f
         });
         assert_exact(&doc, &mut cache, "insert [Total Pgs] header");
 
-        let p3_start = cache.cached_layout().unwrap().pages[3].lines[0].start_token;
+        let p3_start = cached(&doc, &cache).pages[3].lines[0].start_token;
         doc.set_cursor(p3_start);
         do_edit(&mut doc, &mut undo, &mut sel, &|d| {
             d.insert_token(Token::HardPage);
@@ -1807,9 +1801,8 @@ NOT VALID AT ALL \x7f\x7f
             assert_exact(&doc, &mut cache, &format!("redo {r}"));
         }
 
-        // 8. Exact cache hit returns 0 rebuilt pages.
-        let _ = cache.update(&doc, &metrics, &opts);
-        assert_eq!(cache.last_rebuilt_pages(), 0);
+        // 8. Nothing is laid out again when nothing has changed.
+        assert_eq!(assert_exact(&doc, &mut cache, "unchanged"), 0);
     }
 
     #[test]

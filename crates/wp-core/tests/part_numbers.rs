@@ -57,7 +57,7 @@ fn codes_are_those_of_wp() {
     let code = |part, op| {
         let c = RawVariableFunction::part_number_code(part, op);
         assert_eq!(c.part_number_op(), Some((part, op)));
-        (c.group, c.subgroup, c.body)
+        (c.group, c.subgroup, c.body.clone())
     };
     assert_eq!(code(Some(Chapter), Set(3)), (0xD8, 4, vec![0, 4, 0, 1, 0, 3, 0]));
     assert_eq!(code(Some(Volume), Increase), (0xDB, 5, vec![0, 1, 0, 0]));

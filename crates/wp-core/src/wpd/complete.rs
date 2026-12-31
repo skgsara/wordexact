@@ -5,11 +5,53 @@
 //! those forms, so a document is completed when it is saved.
 
 use crate::codes::{RawVariableFunction, Token};
-use crate::layout::{DocumentLayout, LineBreakKind};
+use crate::layout::{DocumentLayout, LineBreakKind, PageLayout};
 use crate::units::Wpu;
 use std::collections::BTreeMap;
 
 const DEFAULT_MARGIN: u16 = crate::units::DEFAULT_MARGIN_WPU as u16;
+
+/// What saving needs to know about the layout of a document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveLayout {
+    /// Number of pages.
+    pub(crate) pages: usize,
+    /// Where each tab ends, by token index.
+    tabs: BTreeMap<usize, i32>,
+    /// Token index of each hard page: top of the line it ends, the same below the top margin, and
+    /// the number of the line on its page.
+    hard_pages: BTreeMap<usize, [i32; 3]>,
+}
+
+impl SaveLayout {
+    /// Take what is needed from a page with its lines.
+    pub(crate) fn add_page(&mut self, page: &PageLayout) {
+        for line in &page.lines {
+            self.tabs.extend(line.tab_ends.iter().copied());
+            if line.ended_by == LineBreakKind::HardPage {
+                let top = line.y_top_wpu;
+                let at = [top, top - page.margin_top_wpu, line.line_index as i32];
+                self.hard_pages.insert(line.end_token, at);
+            }
+        }
+    }
+}
+
+impl From<&DocumentLayout> for SaveLayout {
+    fn from(layout: &DocumentLayout) -> Self {
+        let mut out = Self {
+            pages: layout.pages.len(),
+            ..Self::default()
+        };
+        layout.pages.iter().for_each(|p| out.add_page(p));
+        out
+    }
+}
+
+/// `true` for a code that is completed with its place in the layout.
+pub(crate) fn needs_place(tok: &Token) -> bool {
+    matches!(tok, Token::Tab | Token::HardPage)
+}
 
 /// `true` for a code that only wordexact writes in this form.
 pub(crate) fn is_short_code(tok: &Token) -> bool {
@@ -90,7 +132,9 @@ impl Fonts {
         ] {
             body.extend_from_slice(&value.to_le_bytes());
         }
-        Some(Token::RawVariable(RawVariableFunction { group: v.group, subgroup: v.subgroup, body }))
+        Some(Token::RawVariable(RawVariableFunction::new(
+            v.group, v.subgroup, body,
+        )))
     }
 }
 
@@ -112,7 +156,7 @@ fn margin(group: u8, subgroup: u8, value: Wpu, previous: &mut u16) -> Token {
     let mut body = vec![0x00, 0x02, 0x00];
     body.extend_from_slice(&value.to_le_bytes());
     body.extend_from_slice(&old.to_le_bytes());
-    Token::RawVariable(RawVariableFunction { group, subgroup, body })
+    Token::RawVariable(RawVariableFunction::new(group, subgroup, body))
 }
 
 /// Return `(index, code)` for every short code of `tokens` that can be completed.
@@ -121,45 +165,34 @@ fn margin(group: u8, subgroup: u8, value: Wpu, previous: &mut u16) -> Token {
 pub(crate) fn complete_codes<'a>(
     tokens: impl Iterator<Item = &'a Token> + Clone,
     initial_font: (u16, u16),
-    layout: &DocumentLayout,
+    layout: &SaveLayout,
 ) -> Vec<(usize, Token)> {
-    // Positions by token index: where a tab ends, and the line that a hard page ends.
-    let mut tabs = BTreeMap::new();
-    let mut hard_pages = BTreeMap::new();
-    for page in &layout.pages {
-        for line in &page.lines {
-            tabs.extend(line.tab_ends.iter().copied());
-            if line.ended_by == LineBreakKind::HardPage {
-                hard_pages.insert(line.end_token, (line, page.margin_top_wpu));
-            }
-        }
-    }
-
     let mut fonts = Fonts::new(tokens.clone(), initial_font);
     let mut margins = [DEFAULT_MARGIN; 4];
     let mut out = Vec::new();
     for (i, tok) in tokens.enumerate() {
         let completed = match tok {
-            Token::Tab => tabs.get(&i).and_then(|x| u16::try_from(*x).ok()).map(|x| {
-                let [lo, hi] = x.to_le_bytes();
-                Token::RawVariable(RawVariableFunction {
-                    group: 0xE0,
-                    subgroup: 0x11,
-                    body: vec![0x00, 0x00, 0x00, lo, hi],
-                })
-            }),
-            Token::HardPage => hard_pages.get(&i).and_then(|(line, margin_top)| {
-                let y = u16::try_from(line.y_top_wpu).ok()?.to_le_bytes();
-                let below = u16::try_from(line.y_top_wpu - margin_top).ok()?.to_le_bytes();
-                let number = u16::try_from(line.line_index).ok()?.to_le_bytes();
-                Some(Token::RawVariable(RawVariableFunction {
-                    group: 0xD0,
-                    subgroup: 0x09,
-                    body: vec![
-                        0x00, 0x0B, 0x00, 0x09, 0x00, 0x01, y[0], y[1], below[0], below[1],
-                        number[0], number[1], 0x01, 0x20,
-                    ],
-                }))
+            Token::Tab => layout
+                .tabs
+                .get(&i)
+                .and_then(|x| u16::try_from(*x).ok())
+                .map(|x| {
+                    let [lo, hi] = x.to_le_bytes();
+                    Token::RawVariable(RawVariableFunction::new(
+                        0xE0,
+                        0x11,
+                        vec![0x00, 0x00, 0x00, lo, hi],
+                    ))
+                }),
+            Token::HardPage => layout.hard_pages.get(&i).and_then(|place| {
+                let mut body = vec![0x00, 0x0B, 0x00, 0x09, 0x00, 0x01];
+                for value in place {
+                    body.extend_from_slice(&u16::try_from(*value).ok()?.to_le_bytes());
+                }
+                body.extend_from_slice(&[0x01, 0x20]);
+                Some(Token::RawVariable(RawVariableFunction::new(
+                    0xD0, 0x09, body,
+                )))
             }),
             Token::MarginLeft(w) => Some(margin(0xD2, 0x00, *w, &mut margins[0])),
             Token::MarginRight(w) => Some(margin(0xD2, 0x01, *w, &mut margins[1])),

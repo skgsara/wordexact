@@ -12,6 +12,8 @@ mod dialogs;
 mod icons;
 mod mdi;
 mod ruler;
+#[cfg(test)]
+mod paint_fuzz;
 mod state;
 mod table_dialogs;
 
@@ -33,6 +35,7 @@ use state::{AppState, MdiMode, SaveNeed};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 use wp_core::{
     Attribute, CondenseOptions, Document, InlineNumberKind, Justification, PartNumber, Token,
 };
@@ -495,7 +498,115 @@ struct ChromeHandles {
     dispatch: Rc<dyn Fn(UiAction)>,
 }
 
+thread_local! {
+    /// A frame, or a piece of background layout, is on its way.
+    static FRAME: Cell<bool> = const { Cell::new(false) };
+    static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+    /// When the last frame ended, and how many seconds it took.
+    static LAST_FRAME: Cell<(Option<Instant>, f64)> = const { Cell::new((None, 0.0)) };
+    /// What the ruler, the bars and menus, and the scroll bars show.
+    static RULER_SIG: RefCell<String> = const { RefCell::new(String::new()) };
+    static CHROME_SIG: RefCell<String> = const { RefCell::new(String::new()) };
+    static SCROLL_SIG: Cell<[i32; 8]> = const { Cell::new([-1; 8]) };
+}
+
+/// Draw typed text once the waiting keys are in, and leave at least three times the cost of the
+/// last frame between frames, so that a slow machine spends its time on keys, not on pictures.
+fn schedule_frame(st: &Rc<RefCell<AppState>>, chrome: &Rc<RefCell<Option<ChromeHandles>>>) {
+    if FRAME.replace(true) {
+        return;
+    }
+    let (last, cost) = LAST_FRAME.get();
+    let since = last.map_or(1.0, |t| t.elapsed().as_secs_f64());
+    let wait = ((cost * 3.0).clamp(0.015, 0.25) - since).max(0.0);
+    let (st, chrome) = (Rc::clone(st), Rc::clone(chrome));
+    app::add_timeout3(wait, move |_| {
+        FRAME.set(false);
+        let start = Instant::now();
+        if st.try_borrow_mut().is_ok_and(|mut s| s.flush_render()) {
+            let handles = chrome.borrow().clone();
+            if let Some(mut h) = handles {
+                h.sync(&st);
+                h.canvas.redraw_dirty();
+                h.redraw_ruler(&st);
+                app::flush();
+            }
+        }
+        LAST_FRAME.set((Some(Instant::now()), start.elapsed().as_secs_f64()));
+        schedule_background(&st, &chrome);
+    });
+}
+
+/// Finish the layout of the rest of the document while the user is not typing.
+fn schedule_background(st: &Rc<RefCell<AppState>>, chrome: &Rc<RefCell<Option<ChromeHandles>>>) {
+    if st.try_borrow().map_or(true, |s| s.layout_complete()) || BACKGROUND.replace(true) {
+        return;
+    }
+    let (st, chrome) = (Rc::clone(st), Rc::clone(chrome));
+    app::add_timeout3(0.5, move |timer| {
+        let Ok(mut s) = st.try_borrow_mut() else {
+            app::repeat_timeout3(0.5, timer);
+            return;
+        };
+        if s.frame_pending() || s.idle_for().as_millis() < 2000 {
+            app::repeat_timeout3(0.5, timer);
+            return;
+        }
+        let pages = s.page_count();
+        if s.layout_step(2) {
+            app::repeat_timeout3(0.02, timer);
+            return;
+        }
+        BACKGROUND.set(false);
+        s.re_render();
+        let changed = s.page_count() != pages;
+        drop(s);
+        let handles = chrome.borrow().clone();
+        if let Some(mut h) = handles {
+            h.sync(&st);
+            if changed {
+                h.canvas.redraw();
+            } else {
+                h.canvas.redraw_dirty();
+            }
+        }
+    });
+}
+
+/// Turn a button on or off, if it is not already so.
+fn set_active(button: &mut Button, on: bool) {
+    match (on, button.active()) {
+        (true, false) => button.activate(),
+        (false, true) => button.deactivate(),
+        _ => {}
+    }
+}
+
 impl ChromeHandles {
+    /// Draw the ruler again if it shows something else.
+    fn redraw_ruler(&mut self, st: &Rc<RefCell<AppState>>) {
+        if !self.ruler_bar.visible() {
+            return;
+        }
+        let Ok(s) = st.try_borrow() else { return };
+        let rv = s.rendered();
+        let sig = format!(
+            "{:?}",
+            (
+                s.active_page_margins_wpu(),
+                s.active_tab_set_at_cursor(),
+                rv.scale,
+                rv.sheet_x_px,
+                rv.sheet_w_px
+            )
+        );
+        if RULER_SIG.with_borrow(|old| *old == sig) {
+            return;
+        }
+        RULER_SIG.set(sig);
+        self.ruler_bar.redraw();
+    }
+
     fn sync(&mut self, shared_state: &Rc<RefCell<AppState>>) {
         let snapshot = shared_state.try_borrow().ok().map(|st| {
             let doc = st.document();
@@ -513,6 +624,11 @@ impl ChromeHandles {
                 })
                 .map(|s| s.name)
                 .collect();
+            let fmt = st.caret_format();
+            let has = |a| {
+                fmt.as_ref()
+                    .map_or_else(|| doc.is_attribute_active(a), |f| f.has(a))
+            };
             (
                 st.window_title(),
                 st.status_font_text(),
@@ -532,15 +648,15 @@ impl ChromeHandles {
                 cur_just,
                 cur_spacing,
                 custom_styles,
-                doc.is_attribute_active(Attribute::Bold),
-                doc.is_attribute_active(Attribute::Italic),
-                doc.is_attribute_active(Attribute::Underline),
-                doc.is_attribute_active(Attribute::DoubleUnderline),
-                doc.is_attribute_active(Attribute::Strikeout),
-                doc.is_attribute_active(Attribute::Redline),
-                doc.is_attribute_active(Attribute::SmallCaps),
-                doc.is_attribute_active(Attribute::Superscript),
-                doc.is_attribute_active(Attribute::Subscript),
+                has(Attribute::Bold),
+                has(Attribute::Italic),
+                has(Attribute::Underline),
+                has(Attribute::DoubleUnderline),
+                has(Attribute::Strikeout),
+                has(Attribute::Redline),
+                has(Attribute::SmallCaps),
+                has(Attribute::Superscript),
+                has(Attribute::Subscript),
                 st.is_macro_recording(),
                 st.is_macro_paused(),
                 st.current_page_index(),
@@ -602,11 +718,69 @@ impl ChromeHandles {
 
         let (vis_tb, vis_pb, vis_rl, vis_ab) = self.bar_vis.get();
 
+        let scroll_sig = [
+            scroll.max_y,
+            scroll.scroll_y,
+            scroll.viewport_h,
+            scroll.page_h,
+            scroll.max_x,
+            scroll.scroll_x,
+            scroll.viewport_w,
+            scroll.page_w,
+        ];
+        if SCROLL_SIG.replace(scroll_sig) != scroll_sig {
+            self.sync_scrollbars(&scroll);
+        }
+        if self.status_pos.label() != pos_txt {
+            self.status_pos.set_label(&pos_txt);
+        }
+        set_active(&mut self.btn_prev_page, cur_page > 0);
+        set_active(&mut self.btn_next_page, cur_page + 1 < total_pages);
+        let (spell_ayg, show_comments) = shared_state.try_borrow().map_or((false, true), |s| {
+            (s.show_spell_as_you_go(), s.config().show_comments)
+        });
+
+        // Everything else on the bars and menus. Nothing below runs unless one of these changed.
+        let sig = format!(
+            "{:?}",
+            (
+                (&title, &font_txt, &ins_txt, &mode_txt, can_undo, can_redo, has_sel),
+                (
+                    show_reveal,
+                    show_guides,
+                    view_mode,
+                    zoom_pct,
+                    spell_ayg,
+                    show_comments
+                ),
+                (&cur_fam, cur_sz, cur_just, cur_spacing, &custom_styles),
+                (bold, italic, underline, dbl_und, strike, redline, sm_caps, sup, sub),
+                (
+                    macro_recording,
+                    macro_paused,
+                    ab_font,
+                    ab_mode,
+                    ab_pos,
+                    self.bar_vis.get()
+                ),
+                (
+                    tabs_vis,
+                    tabs_override,
+                    mdi_mode,
+                    &tab_labels,
+                    active_doc_idx
+                ),
+            )
+        );
+        if CHROME_SIG.with_borrow(|old| *old == sig) {
+            return;
+        }
+        CHROME_SIG.set(sig);
+
         self.window.set_label(&title);
         self.status_font.set_label(&font_txt);
         self.status_insert.set_label(ins_txt);
         self.status_mode.set_label(&mode_txt);
-        self.status_pos.set_label(&pos_txt);
 
         // Apply Application Bar well visibility preferences dynamically.
         let mut status_layout_dirty = false;
@@ -769,11 +943,6 @@ impl ChromeHandles {
         set_menu_active(&mut self.menu, "Edit/Redo", can_redo);
         set_menu_active(&mut self.menu, "Tools/Macro/Pause", macro_recording);
         set_menu_checked(&mut self.menu, "Tools/Macro/Pause", macro_paused);
-        let spell_ayg = shared_state
-            .try_borrow()
-            .ok()
-            .map(|s| s.show_spell_as_you_go())
-            .unwrap_or(false);
         set_menu_checked(&mut self.menu, "Tools/Spell-As-You-Go", spell_ayg);
         set_menu_checked(&mut self.menu, "View/Toolbar", vis_tb);
         set_menu_checked(&mut self.menu, "View/Property Bar", vis_pb);
@@ -782,11 +951,6 @@ impl ChromeHandles {
         set_menu_checked(&mut self.menu, "View/Application Bar", vis_ab);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
         set_menu_checked(&mut self.menu, "View/Margin Guides", show_guides);
-        let show_comments = shared_state
-            .try_borrow()
-            .ok()
-            .map(|s| s.config().show_comments)
-            .unwrap_or(true);
         set_menu_checked(&mut self.menu, "View/Show Comments", show_comments);
         set_menu_checked(
             &mut self.menu,
@@ -886,18 +1050,9 @@ impl ChromeHandles {
         if tabs_vis {
             self.doc_tabs.redraw();
         }
+    }
 
-        if cur_page > 0 {
-            self.btn_prev_page.activate();
-        } else {
-            self.btn_prev_page.deactivate();
-        }
-        if cur_page + 1 < total_pages {
-            self.btn_next_page.activate();
-        } else {
-            self.btn_next_page.deactivate();
-        }
-
+    fn sync_scrollbars(&mut self, scroll: &state::ScrollMetrics) {
         if scroll.max_y > 0 {
             self.vscroll.activate();
             self.vscroll
@@ -1333,6 +1488,38 @@ fn main() {
         let bar_vis_cb = Rc::clone(&bar_vis);
         Rc::new(move |action: UiAction| {
             let from_canvas = matches!(action, UiAction::SyncChrome);
+            let typing = matches!(
+                action,
+                UiAction::InsertText(_)
+                    | UiAction::InsertHardReturn
+                    | UiAction::InsertTab
+                    | UiAction::InsertHardSpace
+                    | UiAction::DeleteBackward
+                    | UiAction::DeleteForward
+            );
+            let moving = matches!(
+                action,
+                UiAction::MoveLeft(_)
+                    | UiAction::MoveRight(_)
+                    | UiAction::MoveWordLeft(_)
+                    | UiAction::MoveWordRight(_)
+                    | UiAction::MoveUp(_)
+                    | UiAction::MoveDown(_)
+                    | UiAction::MoveLineStart(_)
+                    | UiAction::MoveLineEnd(_)
+                    | UiAction::MoveDocStart(_)
+                    | UiAction::MoveDocEnd(_)
+                    | UiAction::MovePageUp(_)
+                    | UiAction::MovePageDown(_)
+                    | UiAction::SyncChrome
+            );
+            if !typing {
+                st_rc.borrow_mut().flush_render();
+            }
+            if !typing && !moving {
+                // A click on a button, list or check mark changes it, whatever the command does.
+                CHROME_SIG.set(String::new());
+            }
             let mut need_redraw = false;
             let mut need_full_redraw = false;
             match action {
@@ -1426,6 +1613,7 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::ShowPrintExportDialog => {
+                    st_rc.borrow_mut().finish_layout();
                     let (cur_pg, total_pg, base_name) = {
                         let st = st_rc.borrow();
                         let total = st.rendered().document_layout.page_count();
@@ -2473,6 +2661,7 @@ fn main() {
                     }
                 }
                 UiAction::ShowGoToDialog => {
+                    st_rc.borrow_mut().finish_layout();
                     let (cur_pg, total_pg, bookmarks) = {
                         let st = st_rc.borrow();
                         let dl = &st.rendered().document_layout;
@@ -2905,6 +3094,20 @@ fn main() {
                 UiAction::SyncChrome => {}
             }
 
+            // Dialogs, menus and toolbars give the keyboard back to the document.
+            let refocus = |canvas: &mut DocumentCanvas| {
+                if !from_canvas && !canvas.has_focus() {
+                    let _ = canvas.take_focus();
+                }
+            };
+            if typing && st_rc.borrow().frame_pending() {
+                schedule_frame(&st_rc, &chrome_rc);
+                let canvas = chrome_rc.borrow().as_ref().map(|h| h.canvas.clone());
+                if let Some(mut canvas) = canvas {
+                    refocus(&mut canvas);
+                }
+                return;
+            }
             let maybe_handles = chrome_rc.borrow().clone();
             if let Some(mut handles) = maybe_handles {
                 handles.sync(&st_rc);
@@ -2913,12 +3116,10 @@ fn main() {
                     handles.ruler_bar.redraw();
                 } else if need_redraw {
                     handles.canvas.redraw_dirty();
-                    handles.ruler_bar.redraw();
+                    handles.redraw_ruler(&st_rc);
                 }
-                // Dialogs, menus and toolbars give the keyboard back to the document.
-                if !from_canvas && !handles.canvas.has_focus() {
-                    let _ = handles.canvas.take_focus();
-                }
+                refocus(&mut handles.canvas);
+                schedule_background(&st_rc, &chrome_rc);
             }
         })
     };
@@ -4457,8 +4658,10 @@ fn main() {
         let st = shared_state.borrow();
         workspace.layout_children(&st);
     }
+    shared_state.borrow_mut().defer = true;
     handles.sync(&shared_state);
     *chrome_cell.borrow_mut() = Some(handles);
+    schedule_background(&shared_state, &chrome_cell);
 
     // Confirm unsaved changes on window close (ignore Escape).
     {

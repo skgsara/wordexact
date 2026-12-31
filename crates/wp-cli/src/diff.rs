@@ -401,11 +401,11 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                     let [p0, p1] = spec.subdoc_pid.to_le_bytes();
                     let [d0, d1] = spec.pages_to_delay.max(1).to_le_bytes();
                     counts.d1_15_opaque_id_normalized += 1;
-                    out.push(Token::RawVariable(RawVariableFunction {
-                        group: 0xD1,
-                        subgroup: 0x15,
-                        body: vec![0x80, 0x01, p0, p1, 0x04, 0x00, 0x00, 0x00, d0, d1],
-                    }));
+                    out.push(Token::RawVariable(RawVariableFunction::new(
+                        0xD1,
+                        0x15,
+                        vec![0x80, 0x01, p0, p1, 0x04, 0x00, 0x00, 0x00, d0, d1],
+                    )));
                     continue;
                 }
                 out.push(tok.clone());
@@ -440,11 +440,11 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
             // Positions and counts that WP stores in merge codes and works out again.
             Token::RawVariable(v) if v.merge_code().is_some() && v.body.len() > 3 => {
                 counts.merge_codes_canonicalized += 1;
-                out.push(Token::RawVariable(RawVariableFunction {
-                    group: v.group,
-                    subgroup: v.subgroup,
-                    body: vec![v.body[0], 0, 0],
-                }));
+                out.push(Token::RawVariable(RawVariableFunction::new(
+                    v.group,
+                    v.subgroup,
+                    vec![v.body[0], 0, 0],
+                )));
             }
             other => out.push(other.clone()),
         }

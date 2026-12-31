@@ -1386,16 +1386,16 @@ impl WpdPrefix {
         // Matching Open Style: InitialStyle pair referencing Style Data PID 3.
         // 0xDD 0x0B carries the required 1-byte deletable payload 0x04.
         let open_style_tokens = vec![
-            Token::RawVariable(RawVariableFunction {
-                group: 0xDD,
-                subgroup: 0x0A,
-                body: vec![0x83, 0x01, 0x03, 0x00, 0x03, 0x00, 0x02, 0x00, 0x21],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xDD,
-                subgroup: 0x0B,
-                body: vec![0x03, 0x00, 0x00, 0x04],
-            }),
+            Token::RawVariable(RawVariableFunction::new(
+                0xDD,
+                0x0A,
+                vec![0x83, 0x01, 0x03, 0x00, 0x03, 0x00, 0x02, 0x00, 0x21],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xDD,
+                0x0B,
+                vec![0x03, 0x00, 0x00, 0x04],
+            )),
         ];
 
         (prefix, open_style_tokens)

@@ -15,9 +15,8 @@ use wp_core::layout::FontStyle;
 use wp_core::{
     decode_wcm_source, encode_wcm_bytes, execute_macro, export_pdf_with_options,
     export_postscript_with_options, parse_header, parse_macro, sha256_hex, Attribute, Document,
-    ExportMetadata, ExportOptions, FontEmbedMode, HeadlessMacroHost, IncrementalLayoutCache,
-    LayoutOptions, PageSubset, Token, UndoLog, WpdHeader, Wpu, DEFAULT_MAX_MACRO_STEPS,
-    WPU_PER_INCH,
+    ExportMetadata, ExportOptions, FontEmbedMode, HeadlessMacroHost, LayoutOptions, PageSubset,
+    PagedLayout, Token, UndoLog, WpdHeader, Wpu, DEFAULT_MAX_MACRO_STEPS, WPU_PER_INCH,
 };
 use wp_render::{FontCatalog, PageRenderer, RasterMode, RenderConfig, RenderedView, ViewMode};
 
@@ -1578,20 +1577,24 @@ fn run_bench(font_dirs: &[PathBuf], pages: usize) -> Result<serde_json::Value, B
 
     // 4. Incremental layout cache vs cold full-document pagination.
     let layout_opts = LayoutOptions::default();
-    let mut cache = IncrementalLayoutCache::new();
+    let mut cache = PagedLayout::new();
     let t_cold = Instant::now();
-    let page_count = cache.update(&base_doc, renderer.catalog(), &layout_opts).pages.len();
+    cache.sync(&base_doc, &layout_opts);
+    while cache.advance(64, &base_doc, renderer.catalog()) {}
+    let page_count = cache.exact_pages();
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-    let cold_rebuilt_pages = cache.last_rebuilt_pages();
+    let cold_rebuilt_pages = cache.laid_out();
 
     // Choose a mid-document character position (near page `pages / 2`).
     let edit_pos = (base_doc.tokens().len() / 2).max(base_doc.min_cursor());
     base_doc.set_cursor(edit_pos);
     base_doc.insert_char('X');
     let t_inc = Instant::now();
-    let page_count_after = cache.update(&base_doc, renderer.catalog(), &layout_opts).pages.len();
+    let page_count_after = cache
+        .view(&base_doc, renderer.catalog(), &layout_opts, 0..0)
+        .total_pages;
     let incremental_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
-    let edit_rebuilt_pages = cache.last_rebuilt_pages();
+    let edit_rebuilt_pages = cache.laid_out() - cold_rebuilt_pages;
     let speedup = if incremental_ms > 0.0 {
         cold_ms / incremental_ms
     } else {
@@ -1607,7 +1610,7 @@ fn run_bench(font_dirs: &[PathBuf], pages: usize) -> Result<serde_json::Value, B
         show_cursor: true,
         ..RenderConfig::default()
     };
-    let mut render_cache = IncrementalLayoutCache::new();
+    let mut render_cache = PagedLayout::new();
     let mut rv_opt: Option<RenderedView> = None;
     let loaded_afm_pre_render = renderer.catalog().loaded_afm_count();
     let t_first_render = Instant::now();
@@ -1977,31 +1980,31 @@ mod tests {
 
         // Verify diff.rs strips deletable trailing bytes on D1:02, D1:1A, D1:1B, D8:02, D9:02.
         let with_del = vec![
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD1,
-                subgroup: 0x02,
-                body: vec![0x00, 0x01, 0x00, 0x05, 0x00, 0x0a],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD1,
-                subgroup: 0x1A,
-                body: vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD1,
-                subgroup: 0x1B,
-                body: vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD8,
-                subgroup: 0x02,
-                body: vec![0x00, 0x04, 0x00, 0x01, 0x00, 0x05, 0x00, 0xaa],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD9,
-                subgroup: 0x02,
-                body: vec![0x00, 0x02, 0x00, 0x00, 0x03, 0xbb],
-            }),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD1,
+                0x02,
+                vec![0x00, 0x01, 0x00, 0x05, 0x00, 0x0a],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD1,
+                0x1A,
+                vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD1,
+                0x1B,
+                vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD8,
+                0x02,
+                vec![0x00, 0x04, 0x00, 0x01, 0x00, 0x05, 0x00, 0xaa],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD9,
+                0x02,
+                vec![0x00, 0x02, 0x00, 0x00, 0x03, 0xbb],
+            )),
         ];
         let (canon, counts) = diff::canonicalize_tokens(&with_del);
         assert_eq!(counts.d1_02_deletable_stripped, 1);
@@ -2025,24 +2028,24 @@ mod tests {
         let (prefix, open_style) = WpdPrefix::minimal_wp81();
         let mut tokens_a = open_style.clone();
         // Simulated live WP 8.1 stream with spellcheck, F1 insert/delete spans, D0 04/09, SRt, deletable D3 05, ISRt.
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD4,
-            subgroup: 0x5F,
-            body: vec![0, 6, 0, 3, 0, 0, 0, 0, 3],
-        }));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD4,
+            0x5F,
+            vec![0, 6, 0, 3, 0, 0, 0, 0, 3],
+        )));
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x02, 0x01, 0x00],
+            payload: Box::new(vec![0x02, 0x01, 0x00]),
         });
         tokens_a.push(Token::Char('A'));
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x00, 0x02, 0x00],
+            payload: Box::new(vec![0x00, 0x02, 0x00]),
         });
         tokens_a.push(Token::Char('Z')); // deleted!
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x01, 0x02, 0x00],
+            payload: Box::new(vec![0x01, 0x02, 0x00]),
         });
         tokens_a.push(Token::SoftReturn);
         tokens_a.push(Token::Char('B'));
@@ -2050,24 +2053,24 @@ mod tests {
         tokens_a.push(Token::Char('D'));
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x03, 0x01, 0x00],
+            payload: Box::new(vec![0x03, 0x01, 0x00]),
         });
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x04,
-            body: vec![0, 0, 0],
-        }));
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD3,
-            subgroup: 0x05,
-            body: vec![0x00, 0x01, 0x00, 0x02, 0x00], // deletable prev=0
-        }));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD0,
+            0x04,
+            vec![0, 0, 0],
+        )));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD3,
+            0x05,
+            vec![0x00, 0x01, 0x00, 0x02, 0x00],
+        )));
         tokens_a.push(Token::Char('C'));
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x09,
-            body: vec![0, 0, 0],
-        }));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD0,
+            0x09,
+            vec![0, 0, 0],
+        )));
 
         let mut tokens_b = open_style;
         tokens_b.extend([

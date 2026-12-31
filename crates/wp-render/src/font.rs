@@ -19,7 +19,8 @@ use wp_core::afm::{unicode_to_adobe_glyph_name, AfmHeader, AfmMetrics};
 use wp_core::export::{EmbeddedType1Font, FontEmbedProvider};
 use wp_core::font_choice::{LINE_PRINTER, PRINTER_TIMES, PRINTER_UNIVERS};
 use wp_core::layout::{
-    line_metrics_from_afm, line_metrics_from_em, FallbackMetrics, FontLineMetrics, FontMetricsProvider, FontStyle,
+    line_metrics_from_afm, line_metrics_from_em, FallbackMetrics, FontLineMetrics,
+    FontMetricsProvider, FontName, FontStyle,
 };
 
 /// Deterministic monochrome load flags matching live WP 8.1 X11 1-bit rendering.
@@ -434,9 +435,10 @@ pub struct FontCatalog {
     /// `true` when no font was found on disk and the slots are `bundled_fonts::FACES`.
     uses_bundled: bool,
     /// Single-entry MRU lookup cache for consecutive identical `FontStyle` queries.
-    last_resolve: RefCell<Option<(std::sync::Arc<str>, bool, bool, Option<usize>)>>,
+    last_resolve: RefCell<Option<(FontName, bool, bool, Option<usize>)>>,
+    last_line: std::cell::Cell<Option<(FontStyle, FontLineMetrics)>>,
     /// Bounded `(family, bold, italic) -> Option<slot_id>` cache.
-    resolve_cache: RefCell<HashMap<(std::sync::Arc<str>, bool, bool), Option<usize>>>,
+    resolve_cache: RefCell<HashMap<(FontName, bool, bool), Option<usize>>>,
     /// Bounded `O(1)` packed glyph bitmap LRU cache.
     glyph_cache: RefCell<BoundedGlyphLru>,
 }
@@ -463,6 +465,7 @@ impl FontCatalog {
             default_family: None,
             uses_bundled: false,
             last_resolve: RefCell::new(None),
+            last_line: Default::default(),
             resolve_cache: RefCell::new(HashMap::new()),
             glyph_cache: RefCell::new(BoundedGlyphLru::new(
                 DEFAULT_GLYPH_CACHE_MAX_ENTRIES,
@@ -746,10 +749,10 @@ impl FontCatalog {
         if let Some(&cached) =
             self.resolve_cache
                 .borrow()
-                .get(&(style.family.clone(), style.bold, style.italic))
+                .get(&(style.family, style.bold, style.italic))
         {
             *self.last_resolve.borrow_mut() =
-                Some((style.family.clone(), style.bold, style.italic, cached));
+                Some((style.family, style.bold, style.italic, cached));
             return cached;
         }
 
@@ -759,13 +762,9 @@ impl FontCatalog {
             if rc.len() >= MAX_RESOLVE_CACHE {
                 rc.clear();
             }
-            rc.insert(
-                (style.family.clone(), style.bold, style.italic),
-                resolved,
-            );
+            rc.insert((style.family, style.bold, style.italic), resolved);
         }
-        *self.last_resolve.borrow_mut() =
-            Some((style.family.clone(), style.bold, style.italic, resolved));
+        *self.last_resolve.borrow_mut() = Some((style.family, style.bold, style.italic, resolved));
         resolved
     }
 
@@ -840,6 +839,27 @@ impl FontCatalog {
     fn metrics_for(&self, style: &FontStyle) -> Option<Rc<AfmMetrics>> {
         let slot_id = self.resolve_slot(style)?;
         self.slots[slot_id].metrics()
+    }
+
+    fn line_metrics_uncached(&self, style: &FontStyle) -> FontLineMetrics {
+        let Some(afm) = self.metrics_for(style) else {
+            return FallbackMetrics.line_metrics_wpu(style);
+        };
+        let table = self.table_face(style);
+        let vertical = printer_vertical(style).or_else(|| table.as_ref().and_then(|face| face.vertical));
+        if vertical.is_none() && table.is_none() {
+            return line_metrics_from_afm(&afm, style.size_50pt);
+        }
+        let (cap, depth) = vertical.unwrap_or((afm.cap_height, afm.descender.abs()));
+        line_metrics_from_em(
+            style.size_50pt,
+            cap,
+            -depth,
+            afm.x_height,
+            afm.underline_position,
+            afm.underline_thickness,
+            self.is_fixed_pitch(style),
+        )
     }
 
     /// Widths and line height of a style that do not come from the font it is drawn with.
@@ -1171,24 +1191,12 @@ impl FontMetricsProvider for FontCatalog {
     }
 
     fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics {
-        let Some(afm) = self.metrics_for(style) else {
-            return FallbackMetrics.line_metrics_wpu(style);
-        };
-        let table = self.table_face(style);
-        let vertical = printer_vertical(style).or_else(|| table.as_ref().and_then(|face| face.vertical));
-        if vertical.is_none() && table.is_none() {
-            return line_metrics_from_afm(&afm, style.size_50pt);
+        if let Some((_, lm)) = self.last_line.get().filter(|(s, _)| s == style) {
+            return lm;
         }
-        let (cap, depth) = vertical.unwrap_or((afm.cap_height, afm.descender.abs()));
-        line_metrics_from_em(
-            style.size_50pt,
-            cap,
-            -depth,
-            afm.x_height,
-            afm.underline_position,
-            afm.underline_thickness,
-            self.is_fixed_pitch(style),
-        )
+        let lm = self.line_metrics_uncached(style);
+        self.last_line.set(Some((*style, lm)));
+        lm
     }
 
     fn is_fixed_pitch(&self, style: &FontStyle) -> bool {

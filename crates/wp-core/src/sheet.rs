@@ -196,7 +196,7 @@ impl RawVariableFunction {
         body.extend(form_bytes(previous.unwrap_or(&none)));
         let was_on = u8::from(previous.is_some());
         body.extend_from_slice(&[was_on, 0, was_on, 0]);
-        Self { group: 0xD1, subgroup: LABELS, body }
+        Self::new(0xD1, LABELS, body)
     }
 
     /// Divide the pages into `cols` by `rows` pages; 1 by 1 ends it.
@@ -204,7 +204,7 @@ impl RawVariableFunction {
         let old = (previous.0.max(1), previous.1.max(1));
         let was_on = u8::from(old != (1, 1));
         let body = vec![0x00, 0x02, 0x00, cols.max(1), rows.max(1), old.0, old.1, was_on, 0];
-        Self { group: 0xD1, subgroup: SUBDIVIDE, body }
+        Self::new(0xD1, SUBDIVIDE, body)
     }
 }
 
@@ -272,6 +272,7 @@ pub fn compose_sheets<'a>(pages: &[&'a PageLayout]) -> Vec<Cow<'a, PageLayout>> 
 
 fn empty_sheet(page: &PageLayout, slot: &SheetSlot) -> PageLayout {
     PageLayout {
+        outline_draft_bounds: None,
         page_index: page.page_index,
         displayed_page_number: page.displayed_page_number,
         page_number_method: page.page_number_method,

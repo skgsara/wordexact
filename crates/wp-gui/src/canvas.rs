@@ -245,6 +245,7 @@ impl DocumentCanvas {
                 let inner_h = (wh - CANVAS_BEZEL_PX * 2).max(1);
                 let dmg = wid.damage_type();
                 if let Ok(mut st) = draw_state.try_borrow_mut() {
+                    st.flush_render();
                     let resized = st.framebuffer().width() != inner_w as u32
                         || st.framebuffer().height() != inner_h as u32;
                     if resized {
@@ -406,6 +407,20 @@ impl DocumentCanvas {
                 let local_x = app::event_x() - wid.x() - CANVAS_BEZEL_PX;
                 let local_y = app::event_y() - wid.y() - CANVAS_BEZEL_PX;
 
+                // Anything but typing acts on the picture of all that was typed.
+                if matches!(
+                    ev,
+                    Event::Push
+                        | Event::Drag
+                        | Event::MouseWheel
+                        | Event::Paste
+                        | Event::Focus
+                        | Event::Unfocus
+                ) {
+                    if let Ok(mut st) = ev_state.try_borrow_mut() {
+                        st.flush_render();
+                    }
+                }
                 match ev {
                     Event::Focus => {
                         if let Ok(mut st) = ev_state.try_borrow_mut() {
@@ -785,7 +800,15 @@ impl DocumentCanvas {
                         }
                         let (profile, in_table) = ev_state
                             .try_borrow()
-                            .map(|st| (st.preferences().keyboard.profile, st.document().is_in_table()))
+                            .map(|st| {
+                                // Only Tab needs to know, and finding out costs a look at the
+                                // whole document.
+                                let tab = app::event_key() == Key::Tab;
+                                (
+                                    st.preferences().keyboard.profile,
+                                    tab && st.document().is_in_table(),
+                                )
+                            })
                             .unwrap_or((KeyboardProfile::default(), false));
                         if let Some(action) = translate_keydown(
                             app::event_key(),

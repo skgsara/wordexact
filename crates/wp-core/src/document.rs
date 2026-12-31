@@ -6,7 +6,7 @@ use crate::codes::{
     Token,
 };
 use crate::gap_buffer::GapBuffer;
-use crate::layout::DocumentLayout;
+use crate::wpd::SaveLayout;
 use crate::native_table::{
     self, row_format, CellCode, ColumnFormat, FloatingCell, NumberType, RowFormat, TableFormat,
     UndoText, MIN_COLUMN_WPU,
@@ -309,8 +309,8 @@ impl Document {
     /// Serialize this document with new tabs, hard pages, margins and font changes in the form
     /// that WP 8.1 writes, which includes their position in `layout` (the layout of this
     /// document). Codes that came from a file are never changed.
-    pub fn to_wpd_bytes_with_layout(&self, layout: &DocumentLayout) -> Vec<u8> {
-        self.encode_wpd(Some(layout))
+    pub fn to_wpd_bytes_with_layout(&self, layout: impl Into<SaveLayout>) -> Vec<u8> {
+        self.encode_wpd(Some(&layout.into()))
     }
 
     /// Returns `true` if saving in WP format benefits from a layout: for a new document (page
@@ -320,7 +320,7 @@ impl Document {
             || (!self.keep_short_codes && self.tokens.iter().any(crate::wpd::complete::is_short_code))
     }
 
-    fn encode_wpd(&self, layout: Option<&DocumentLayout>) -> Vec<u8> {
+    pub(crate) fn encode_wpd(&self, layout: Option<&SaveLayout>) -> Vec<u8> {
         let minimal;
         let (prefix, open_style) = match &self.wpd_prefix {
             Some(prefix) => (prefix, &[][..]),
@@ -371,7 +371,7 @@ impl Document {
         if self.wpd_prefix.as_ref().is_none_or(|p| p.new_document) {
             crate::refs::store_begin_offsets(&mut doc_area);
         }
-        prefix.serialize_with_page_count(&doc_area, layout.map(|l| l.pages.len()))
+        prefix.serialize_with_page_count(&doc_area, layout.map(|l| l.pages))
     }
 
     /// Load a bare, OLE2-wrapped, or XOR-encrypted WP 6/7/8 `.wpd` buffer.
@@ -5709,6 +5709,10 @@ fn tokens_plain_text_slice(tokens: &crate::gap_buffer::GapBuffer<Token>, start: 
 
 fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedTable> {
     let mut tables = Vec::new();
+    // Most documents have no table.
+    if !tokens.iter().any(|t| matches!(t, Token::RawVariable(v) if v.is_table_def_on())) {
+        return tables;
+    }
     let mut i = 0usize;
     let mut undo = UndoText::default();
     while i < tokens.len() {

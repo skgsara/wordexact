@@ -5,7 +5,7 @@ use wp_core::*;
 fn text_on_pages(doc: &Document) -> Vec<String> {
     let layout = layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default());
     let page = |p: &PageLayout| p.lines.iter().map(|l| l.text()).collect::<Vec<_>>().join(" ");
-    layout.pages.iter().map(page).collect()
+    layout.pages.iter().map(|p| page(p)).collect()
 }
 
 fn paragraphs(doc: &mut Document, from: usize, to: usize) {

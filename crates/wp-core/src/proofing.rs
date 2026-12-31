@@ -581,6 +581,40 @@ impl SpellDictionary {
             .collect()
     }
 
+    /// `issue_spans` for the text shown in a window: tokens `range`, widened to the nearest codes
+    /// or line ends that no word and no pair of repeated words can cross.
+    pub fn issue_spans_in(
+        &self,
+        doc: &Document,
+        range: std::ops::Range<usize>,
+    ) -> Vec<(usize, usize)> {
+        use crate::codes::Token;
+        let t = doc.tokens();
+        let stops = |i: usize| {
+            matches!(
+                t.get(i),
+                None | Some(
+                    Token::HardReturn | Token::HardPage | Token::Tab | Token::RawVariable(_)
+                )
+            )
+        };
+        let lo = (0..range.start.min(t.len()))
+            .rev()
+            .find(|&i| stops(i))
+            .map_or(0, |i| i + 1);
+        let hi = (range.end..t.len()).find(|&i| stops(i)).unwrap_or(t.len());
+        self.check_words(
+            doc,
+            scan_words_in(doc, lo.max(doc.min_cursor())..hi),
+            0,
+            usize::MAX,
+            false,
+        )
+        .into_iter()
+        .map(|iss| (iss.start_tok, iss.end_tok))
+        .collect()
+    }
+
     fn check_document_range(
         &self,
         doc: &Document,
@@ -588,7 +622,23 @@ impl SpellDictionary {
         max_issues: usize,
         with_suggestions: bool,
     ) -> Vec<SpellIssue> {
-        let words = scan_document_words(doc);
+        self.check_words(
+            doc,
+            scan_document_words(doc),
+            from_tok,
+            max_issues,
+            with_suggestions,
+        )
+    }
+
+    fn check_words(
+        &self,
+        doc: &Document,
+        words: Vec<(usize, usize, String)>,
+        from_tok: usize,
+        max_issues: usize,
+        with_suggestions: bool,
+    ) -> Vec<SpellIssue> {
         let mut issues = Vec::new();
         let mut prev_word: Option<(usize, String)> = None;
         // Unknown words usually repeat, and a suggestion search walks the whole list.
@@ -987,12 +1037,14 @@ fn typing_cost(bad: &[u8], good: &[u8]) -> u32 {
 
 /// Scan a `Document`'s token stream into `(start_tok, end_tok, word)` triples.
 pub fn scan_document_words(doc: &Document) -> Vec<(usize, usize, String)> {
+    scan_words_in(doc, doc.min_cursor()..doc.tokens().len())
+}
+
+fn scan_words_in(doc: &Document, range: std::ops::Range<usize>) -> Vec<(usize, usize, String)> {
     use crate::codes::{Token, HYPH_CANCEL, HYPH_HARD, HYPH_SOFT, HYPH_SOFT_RETURN};
 
     let mut out = Vec::new();
     let tokens = doc.tokens();
-    let min_c = doc.min_cursor();
-    let len = tokens.len();
 
     // Current word as (token index, char), so trimmed spans stay exact when codes interleave.
     let mut cur: Vec<(usize, char)> = Vec::new();
@@ -1011,7 +1063,7 @@ pub fn scan_document_words(doc: &Document) -> Vec<(usize, usize, String)> {
         cur.clear();
     };
 
-    for idx in min_c..len {
+    for idx in range {
         let Some(tok) = tokens.get(idx) else {
             break;
         };
@@ -2703,5 +2755,35 @@ mod tests {
         assert!(res[0].synonyms.contains(&"fast".to_string()));
         assert!(res[0].antonyms.contains(&"slow".to_string()));
         assert!(th.indexed_word_count() >= 1000);
+    }
+
+    /// Checking only what a window shows finds what checking everything finds there.
+    #[test]
+    fn a_window_has_the_same_misspellings_as_the_whole_document() {
+        use crate::codes::{Attribute, Token};
+        let dict = SpellDictionary::new();
+        let mut doc = Document::new();
+        for i in 0..6 {
+            doc.insert_str("The the qick brown ");
+            doc.toggle_attribute(Attribute::Bold);
+            doc.insert_str("fxo fxo jumps");
+            doc.toggle_attribute(Attribute::Bold);
+            doc.insert_str(" over it");
+            doc.insert_token([Token::HardReturn, Token::Tab, Token::HardPage][i % 3].clone());
+            doc.insert_str("it was so. so");
+        }
+        let all = dict.issue_spans(&doc);
+        assert!(all.len() > 12);
+        let end = doc.tokens().len();
+        for a in 0..end {
+            for b in [a + 1, a + 9, a + 40] {
+                let b = b.min(end);
+                let shown = |s: &&(usize, usize)| s.0 < b && a < s.1;
+                let part = dict.issue_spans_in(&doc, a..b);
+                let (want, got): (Vec<_>, Vec<_>) =
+                    (all.iter().filter(shown).collect(), part.iter().filter(shown).collect());
+                assert_eq!(got, want, "tokens {a}..{b}");
+            }
+        }
     }
 }

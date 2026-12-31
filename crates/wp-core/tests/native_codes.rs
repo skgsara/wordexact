@@ -32,7 +32,7 @@ fn note_numbers_are_not_secondary_page_numbers() {
         assert_eq!(method.note_method(), Some((kind, PageNumberMethod::LowerRoman)));
         // Secondary page and chapter numbers use the same layout under 3 and 4.
         for code in [&number, &method] {
-            let other = RawVariableFunction { subgroup: sub - 4, ..code.clone() };
+            let other = RawVariableFunction::new(code.group, sub - 4, code.body.clone());
             assert_eq!((other.note_set_number(), other.note_method()), (None, None));
         }
     }

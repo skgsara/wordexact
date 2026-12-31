@@ -196,11 +196,11 @@ fn a_contents_entry_keeps_tabs_and_words_of_wrapped_lines_apart() {
     doc.insert_str("I.");
     doc.insert_token(Token::Tab);
     doc.insert_str("JUST");
-    doc.insert_token(Token::RawVariable(RawVariableFunction {
-        group: 0xD0,
-        subgroup: 0x01,
-        body: vec![0x00, 0x00, 0x00],
-    }));
+    doc.insert_token(Token::RawVariable(RawVariableFunction::new(
+        0xD0,
+        0x01,
+        vec![0x00, 0x00, 0x00],
+    )));
     doc.insert_str("THE");
     let end = doc.cursor();
     doc.mark_toc_range(1, start, end);
@@ -231,7 +231,10 @@ fn a_reference_to_a_paragraph_names_all_levels() {
 fn marks_in_deleted_text_do_not_count() {
     let mut doc = Document::new();
     doc.insert_def_index(FOLLOWS);
-    let undo = |b: u8| Token::RawFixed { code: 0xF1, payload: vec![b, 1, 0] };
+    let undo = |b: u8| Token::RawFixed {
+        code: 0xF1,
+        payload: Box::new(vec![b, 1, 0]),
+    };
     doc.insert_token(undo(0));
     doc.insert_index_mark("gone", "");
     doc.insert_token(undo(1));
@@ -534,9 +537,15 @@ fn subdocuments_expand_and_condense_as_in_wp() {
 fn highlighted_text_has_a_background() {
     let mut doc = Document::new();
     doc.insert_str("a");
-    doc.insert_token(Token::RawFixed { code: 0xFB, payload: vec![0xFF, 0xFF, 0, 50] });
+    doc.insert_token(Token::RawFixed {
+        code: 0xFB,
+        payload: Box::new(vec![0xFF, 0xFF, 0, 50]),
+    });
     doc.insert_str("b");
-    doc.insert_token(Token::RawFixed { code: 0xFC, payload: vec![0xFF, 0xFF, 0, 50] });
+    doc.insert_token(Token::RawFixed {
+        code: 0xFC,
+        payload: Box::new(vec![0xFF, 0xFF, 0, 50]),
+    });
     doc.insert_str("c");
     let doc = reload(&doc);
     let layout = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
@@ -549,7 +558,7 @@ fn highlighted_text_has_a_background() {
 #[test]
 fn unmatched_codes_are_handled_in_linear_time() {
     let code = |group, subgroup, body: &[u8]| {
-        Token::RawVariable(RawVariableFunction { group, subgroup, body: body.to_vec() })
+        Token::RawVariable(RawVariableFunction::new(group, subgroup, body.to_vec()))
     };
     let mut tokens = Vec::new();
     for _ in 0..30_000 {
@@ -557,7 +566,10 @@ fn unmatched_codes_are_handled_in_linear_time() {
         tokens.push(code(0xD3, 0x09, &[1, 2, 0, 0, 0, 9, 9, 9, 9]));
         tokens.push(code(0xD5, 0x04, &[3, 0, 0]));
     }
-    tokens.extend((0..30_000).map(|_| Token::RawFixed { code: 0xF1, payload: vec![0, 0, 0] }));
+    tokens.extend((0..30_000).map(|_| Token::RawFixed {
+        code: 0xF1,
+        payload: Box::new(vec![0, 0, 0]),
+    }));
     let mut doc = Document::new();
     doc.insert_tokens(&tokens);
     doc.insert_str("end");

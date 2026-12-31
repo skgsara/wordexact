@@ -12,6 +12,7 @@ mod legacy_tables;
 pub mod prefix;
 pub mod stream;
 
+pub use complete::SaveLayout;
 pub use header::{
     parse_header, write_header, WpdHeader, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET,
     WPD_HEADER_LEN, WPD_MAGIC,

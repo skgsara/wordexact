@@ -104,8 +104,8 @@ fn glyphs_share_the_name_of_their_font() {
     let doc = wp_core::import_plain_text(&[b'x'; 5_000]);
     let out = layout(&doc);
     let mut glyphs = out.pages.iter().flat_map(|p| &p.lines).flat_map(|l| &l.glyphs);
-    let first = &glyphs.next().unwrap().style.family;
-    assert!(glyphs.all(|g| std::sync::Arc::ptr_eq(&g.style.family, first)));
+    let first = glyphs.next().unwrap().style.family.as_str();
+    assert!(glyphs.all(|g| std::ptr::eq(g.style.family.as_str(), first)));
     assert_eq!(doc.plain_text().len(), 5_000);
 }
 

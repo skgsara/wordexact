@@ -225,7 +225,7 @@ fn is_code(tok: &Token, subgroup: u8) -> bool {
 /// Codes of a date that is brought up to date, showing `text` until then.
 pub fn date_code_tokens(text: &str) -> Vec<Token> {
     let code = |subgroup, body: &[u8]| {
-        Token::RawVariable(RawVariableFunction { group: 0xD4, subgroup, body: body.to_vec() })
+        Token::RawVariable(RawVariableFunction::new(0xD4, subgroup, body.to_vec()))
     };
     let mut out = vec![code(0x20, &[0x83, 0x01, 0, 0, 0, 0, 0xDD, 0x0A])];
     out.extend(text.chars().map(Token::Char));
@@ -249,7 +249,7 @@ pub fn date_format_code(items: &[u16], previous: Option<&[u16]>) -> RawVariableF
         Some(items) => body.extend_from_slice(&stored(items)),
         None => body.extend_from_slice(&[0; 4]),
     }
-    RawVariableFunction { group: 0xD4, subgroup: 0x22, body }
+    RawVariableFunction::new(0xD4, 0x22, body)
 }
 
 /// The format in a date format code.
