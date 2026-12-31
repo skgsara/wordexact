@@ -149,7 +149,7 @@ impl<'a> Source<'a> {
         let dword =
             |at: usize| Some(u32::from(word(file, at)?) | u32::from(word(file, at + 2)?) << 16);
         let mut pos = 16usize;
-        for _ in 0..64 {
+        for _ in 0..4096 {
             if pos < 16 || pos + 10 > doc_start.min(file.len()) || word(file, pos) != Some(0xFFFB) {
                 break;
             }
@@ -227,6 +227,13 @@ fn utf16z(s: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Space between two notes: as the last options code has it, and as last written to the document.
+#[derive(Clone, Copy)]
+struct NoteSpace {
+    now: u16,
+    written: u16,
+}
+
 struct TableRow {
     subgroup: u8,
     /// `(row height code, height)`.
@@ -249,6 +256,8 @@ struct Translator<'a> {
     initial: Format,
     /// The formatting where the last Footnote/Endnote Options code stands, if there is one.
     note_format: Option<Format>,
+    /// Space between footnotes and between endnotes in WPU.
+    note_space: [NoteSpace; 2],
     box_options: [graphics::BoxOptions; 5],
 }
 
@@ -281,6 +290,8 @@ struct Stream {
     line: u16,
     /// Which style half the next `0xDB 0x03` closes.
     style_half: u8,
+    /// Prefix ID of the open style.
+    open_style: u16,
 }
 
 impl Stream {
@@ -295,6 +306,7 @@ impl Stream {
             page_used: false,
             line,
             style_half: 0,
+            open_style: 0,
         }
     }
 }
@@ -324,6 +336,7 @@ pub(crate) fn translate(file: &[u8], doc_start: usize) -> (WpdPrefix, Vec<u8>) {
             attrs: [0; 16],
         },
         note_format: None,
+        note_space: [NoteSpace { now: 200, written: 200 }; 2],
         box_options: graphics::default_options(),
     };
     let mut out = encode_document_area(&open_style);
@@ -719,7 +732,14 @@ impl Translator<'_> {
             }
             // ---- Definitions ----
             (0xD2, 0x01) => st.column_def = column_def(body),
-            (0xD2, 0x03 | 0x04) => self.note_format = Some(st.format.clone()),
+            // Footnote and endnote options: the old ones in 78 bytes, then the new ones, which
+            // start with the line spacing and the space between notes.
+            (0xD2, 0x03 | 0x04) => {
+                self.note_format = Some(st.format.clone());
+                if let Some(between) = word(body, 78 + 2) {
+                    self.note_space[usize::from(sub - 3)].now = between;
+                }
+            }
             (0xD2, 0x0B) => {
                 self.table_def(body, out);
                 st.row = None;
@@ -775,6 +795,11 @@ impl Translator<'_> {
                 } else {
                     (NoteKind::Endnote, 7)
                 };
+                let space = &mut self.note_space[usize::from(sub)];
+                if space.now != space.written {
+                    space.written = space.now;
+                    put_nd(out, 0xD1, 0x07 + sub, &space.now.to_le_bytes());
+                }
                 let text = body.get(skip..).unwrap_or(&[]);
                 // A note that starts with its bare number takes the font and margins from the
                 // options code; only the tabs are those of its place.
@@ -879,6 +904,9 @@ impl Translator<'_> {
                 st.style_half = sub;
                 let (at, name_at) = if sub == 1 { (15, 18) } else { (9, 12) };
                 let pid = self.style(body.get(at).copied(), body.get(name_at..).unwrap_or(&[]));
+                if sub == 0 {
+                    st.open_style = pid;
+                }
                 let [p0, p1] = pid.to_le_bytes();
                 match sub {
                     0 => put_var(out, 0xDD, 0x00, &[0x82, 1, p0, p1, 3, 0, 0, 0, 0xFF]),
@@ -889,6 +917,16 @@ impl Translator<'_> {
             (0xDB, 0x03) => {
                 let sub = [0x01, 0x03, 0x0B][usize::from(st.style_half.min(2))];
                 put_var(out, 0xDD, sub, &[3, 0, 0]);
+                if st.style_half == 1 {
+                    let style = self.prefix.packet_by_id(st.open_style).and_then(|p| p.parse_style_data());
+                    for code in style.iter().flat_map(|s| &s.off_part1) {
+                        if let crate::codes::Token::AttrOff(attr) = code {
+                            if let Some(n) = st.format.attrs.get_mut(usize::from(attr.to_wpd_code())) {
+                                *n = n.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
             }
             // ---- Tables ----
             (0xDC, 0x01) | (0xDD, 0x01 | 0x03) => {
@@ -993,11 +1031,15 @@ impl Translator<'_> {
         let (pid, _) = self.prefix.add_style_data_packet(
             &shown,
             StyleKind::Character,
-            &decode(&on_codes),
             &[],
+            &decode(&on_codes),
             &decode(&off_codes),
             &[],
         );
+        // The end of the style brings back what was in force before it.
+        if let Some(packet) = self.prefix.packets.iter_mut().find(|p| p.id == pid) {
+            packet.data[27] = 0;
+        }
         self.styles.insert(key, pid);
         pid
     }
@@ -1341,10 +1383,11 @@ fn fixed(b: u8, body: &[u8], st: &mut Stream, out: &mut Vec<u8>) {
         }
         (0xC4, &[attr]) if attr < 16 => {
             let n = &mut st.format.attrs[usize::from(attr)];
-            if *n > 0 || st.any_off {
-                *n = n.saturating_sub(1);
+            // One Off ends the attribute here; WP 6 counts, and needs an Off for every On.
+            for _ in 0..(*n).max(u8::from(st.any_off)) {
                 out.extend_from_slice(&[0xF3, attr, 0xF3]);
             }
+            *n = 0;
         }
         // Block Protect.
         (0xC5, &[off, ..]) => {

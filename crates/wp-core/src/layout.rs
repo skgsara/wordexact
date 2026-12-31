@@ -33,9 +33,11 @@ mod indent;
 mod measure;
 mod page_end;
 mod para_border;
+mod style_end;
 use column_notes::ColumnNotes;
 use indent::{Indents, ParagraphFormat};
 use page_end::LineStart;
+use style_end::OpenStyle;
 use measure::{
     advance_sub, line_metrics, overflows, space_sub, spacing_extra, spaced, spaces_end_line, DEFAULT_HZONE_RIGHT_256,
 };
@@ -1147,8 +1149,7 @@ struct LayoutState {
     justification: Justification,
     line_spacing_fp16: u32,
     attr_counts: [u16; 18],
-    /// `attr_counts` where each open style starts. Its end turns off what is still on since then.
-    style_attrs: Vec<[u16; 18]>,
+    open_styles: Vec<OpenStyle>,
     header_distance_wpu: i32,
     footer_distance_wpu: i32,
     headers_footers: [Option<(HeaderFooterOccurrence, u16)>; 4],
@@ -1309,7 +1310,7 @@ impl LayoutState {
             justification: Justification::Left,
             line_spacing_fp16: 65_536, // 1.0x
             attr_counts: [0u16; 18],
-            style_attrs: Vec::new(),
+            open_styles: Vec::new(),
             header_distance_wpu: DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
             footer_distance_wpu: DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
             headers_footers: [None; 4],
@@ -1693,17 +1694,7 @@ impl LayoutState {
             }
             Token::RawVariable(raw) => {
                 let mut handled = false;
-                match (raw.group, raw.subgroup) {
-                    (0xDD, 0x00 | 0x04) => self.style_attrs.push(self.attr_counts),
-                    (0xDD, 0x03 | 0x07) => {
-                        if let Some(before) = self.style_attrs.pop() {
-                            for (now, then) in self.attr_counts.iter_mut().zip(before) {
-                                *now = then.min(*now);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                self.follow_style(raw, doc);
                 if let Some(pid) = raw.font_face_pid() {
                     if let Some(name) = doc
                         .wpd_prefix()
@@ -2985,7 +2976,7 @@ fn layout_subdocument(
         justification: Justification::Left,
         line_spacing_fp16: 65_536,
         attr_counts: [0u16; 18],
-        style_attrs: Vec::new(),
+        open_styles: Vec::new(),
         header_distance_wpu: page_state.header_distance_wpu,
         footer_distance_wpu: page_state.footer_distance_wpu,
         headers_footers: [None; 4],
@@ -3451,10 +3442,9 @@ fn layout_subdocument(
         }
     }
 
-    // A header or footer that ends with a hard return or a table has an empty line below it.
-    let open_line = note_num_override.is_none()
-        && (table_end == sub_tokens.len()
-            || lines.last().is_some_and(|line| line.ended_by == LineBreakKind::HardReturn));
+    // Text that ends with a hard return or a table has an empty line below it.
+    let open_line = table_end == sub_tokens.len()
+        || lines.last().is_some_and(|line| line.ended_by == LineBreakKind::HardReturn);
     if !current.is_empty() || lines.is_empty() || open_line {
         let fb = default_metrics_for(&state, metrics);
         finalize_line_into(
@@ -3550,7 +3540,7 @@ fn build_page_number_line(
         },
         line_spacing_fp16: 65_536,
         attr_counts: [0u16; 18],
-        style_attrs: Vec::new(),
+        open_styles: Vec::new(),
         header_distance_wpu: state.header_distance_wpu,
         footer_distance_wpu: state.footer_distance_wpu,
         headers_footers: [None; 4],
