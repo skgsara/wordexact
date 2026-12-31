@@ -984,7 +984,7 @@ impl RawVariableFunction {
         }
         if let Some(opt) = self.footnote_option() {
             return Some(match opt {
-                FootnoteOption::SeparatorWidth(_) => "Footnote Sep Ln".to_string(),
+                FootnoteOption::Separator { .. } => "Footnote Sep Ln".to_string(),
                 FootnoteOption::SpaceBetween(_) => "Footnote Space".to_string(),
                 FootnoteOption::RestartEachPage(_) => "Footnote Num Each Pg".to_string(),
             });
@@ -2286,7 +2286,7 @@ impl RawVariableFunction {
         Some(match self.subgroup {
             0x07 => FootnoteOption::SpaceBetween(word(0)?),
             0x0B => FootnoteOption::RestartEachPage(*nd.first()? != 0),
-            _ => FootnoteOption::SeparatorWidth(word(5)?),
+            _ => FootnoteOption::Separator { width: word(5)?, above: word(0)?, below: word(2)? },
         })
     }
 
@@ -2295,13 +2295,15 @@ impl RawVariableFunction {
         let word = |v: i32| (v.clamp(0, i32::from(u16::MAX)) as u16).to_le_bytes();
         let [w0, w1] = word(opts.separator_width_wpu);
         let [p0, p1] = line_pid.to_le_bytes();
+        let [a0, a1] = word(opts.space_above_separator_wpu);
+        let [b0, b1] = word(opts.space_below_separator_wpu);
         [
             Self {
                 group: 0xD1,
                 subgroup: 0x0E,
-                // WP 8.1 defaults: 0xC0 WPU above and below, line at the left margin.
+                // Space above and below, line at the left margin.
                 body: vec![
-                    0x80, 0x01, p0, p1, 0x09, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00, w0, w1, 0x00, 0x00,
+                    0x80, 0x01, p0, p1, 0x09, 0x00, a0, a1, b0, b1, 0x00, w0, w1, 0x00, 0x00,
                 ],
             },
             Self::from_nd(0xD1, 0x07, &word(opts.space_between_notes_wpu)),
@@ -2769,7 +2771,7 @@ impl CounterCode {
 /// One native footnote formatting code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FootnoteOption {
-    SeparatorWidth(i32),
+    Separator { width: i32, above: i32, below: i32 },
     SpaceBetween(i32),
     RestartEachPage(bool),
 }
@@ -2777,7 +2779,11 @@ pub enum FootnoteOption {
 impl FootnoteOptions {
     pub fn apply(&mut self, option: FootnoteOption) {
         match option {
-            FootnoteOption::SeparatorWidth(w) => self.separator_width_wpu = w,
+            FootnoteOption::Separator { width, above, below } => {
+                self.separator_width_wpu = width;
+                self.space_above_separator_wpu = above;
+                self.space_below_separator_wpu = below;
+            }
             FootnoteOption::SpaceBetween(w) => self.space_between_notes_wpu = w,
             FootnoteOption::RestartEachPage(r) => self.restart_each_page = r,
         }
@@ -2790,6 +2796,8 @@ pub struct FootnoteOptions {
     pub restart_each_page: bool,
     pub separator_width_wpu: i32,
     pub space_between_notes_wpu: i32,
+    pub space_above_separator_wpu: i32,
+    pub space_below_separator_wpu: i32,
 }
 
 impl Default for FootnoteOptions {
@@ -2798,6 +2806,8 @@ impl Default for FootnoteOptions {
             restart_each_page: false,
             separator_width_wpu: 2400, // 2.0" WP 8.1 default footnote separator line
             space_between_notes_wpu: 200,
+            space_above_separator_wpu: 192,
+            space_below_separator_wpu: 192,
         }
     }
 }

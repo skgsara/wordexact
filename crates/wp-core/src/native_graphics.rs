@@ -255,7 +255,7 @@ fn read_line_style(prefix: &WpdPrefix, pid: u16) -> Option<LineStyle> {
     Some(LineStyle { lines })
 }
 
-fn read_border(prefix: &WpdPrefix, pid: u16) -> Option<Border> {
+pub(crate) fn read_border(prefix: &WpdPrefix, pid: u16) -> Option<Border> {
     let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_BORDER)?;
     let (kids, mut sections) = style_sections(pkt)?;
     let b = sections.nth(1)?;
@@ -278,7 +278,7 @@ fn read_border(prefix: &WpdPrefix, pid: u16) -> Option<Border> {
     Some(Border { edges, inside: space(4), outside: space(12), exact_spacing: flags & 2 != 0, shadow })
 }
 
-fn read_fill(prefix: &WpdPrefix, pid: u16) -> Option<[u8; 3]> {
+pub(crate) fn read_fill(prefix: &WpdPrefix, pid: u16) -> Option<[u8; 3]> {
     let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_FILL)?;
     let b = style_sections(pkt)?.1.nth(1)?;
     let fg = [*b.get(1)?, *b.get(2)?, *b.get(3)?];

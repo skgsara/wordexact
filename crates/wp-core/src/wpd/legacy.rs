@@ -44,6 +44,7 @@ fn legacy_code(rv: &RawVariableFunction) -> Option<LegacyCode> {
             restart_each_page: nd[0] != 0,
             separator_width_wpu: word(1),
             space_between_notes_wpu: word(3),
+            ..FootnoteOptions::default()
         }),
         (0xDC, 0x50, 1) => LegacyCode::OutlineDefine(pid?, OutlinePreset::from_u8(nd[0])?),
         (0xDC, 0x51, 2) => LegacyCode::Item {

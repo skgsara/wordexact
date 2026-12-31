@@ -20,12 +20,18 @@ pub(super) fn wake(tok: &Token) -> &Token {
 }
 
 /// First token to show on a page or in a column that starts at `start`. An empty line that comes
-/// first, right after a hard return, is not shown.
+/// first, right after a hard return, is not shown. Of all codes only WP's own marks (`E2`) may stand
+/// between the two returns; with an attribute or a justification there the line is shown.
 pub(super) fn text_start(tokens: &GapBuffer<Token>, start: usize) -> usize {
-    let before = start.checked_sub(1).and_then(|at| tokens.get(at)).map(wake);
-    let hidden = before.is_some_and(is_hard_return)
-        && matches!(tokens.get(start).map(wake), Some(Token::HardReturn));
-    start + usize::from(hidden)
+    let is_mark = |tok: &Token| matches!(tok, Token::RawVariable(rv) if rv.group == 0xE2);
+    let before = (0..start).rev().filter_map(|at| tokens.get(at)).find(|t| !is_mark(t)).map(wake);
+    if !before.is_some_and(is_hard_return) {
+        return start;
+    }
+    match (start..tokens.len()).find(|&at| !is_mark(&tokens[at])) {
+        Some(at) if matches!(wake(&tokens[at]), Token::HardReturn) => at + 1,
+        _ => start,
+    }
 }
 
 fn is_hard_return(tok: &Token) -> bool {

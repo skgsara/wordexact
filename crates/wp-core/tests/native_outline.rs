@@ -221,6 +221,7 @@ fn footnote_options_are_native_codes() {
         restart_each_page: true,
         separator_width_wpu: 3600,
         space_between_notes_wpu: 300,
+        ..FootnoteOptions::default()
     };
     let mut doc = Document::new();
     doc.set_footnote_options(opts);

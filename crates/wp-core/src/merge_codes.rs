@@ -155,7 +155,8 @@ impl MergeView {
     pub(crate) fn show(&mut self, tok: &Token) -> MergeShown {
         let opening = std::mem::replace(&mut self.opening, false);
         match tok {
-            Token::RawSingleByte(HIDDEN_TEXT_ON) if opening => {
+            // Outside merge codes this is text below the end of a row of fixed height.
+            Token::RawSingleByte(HIDDEN_TEXT_ON) if opening || self.hidden == 0 => {
                 self.hidden = self.hidden.saturating_add(1);
                 MergeShown::Nothing
             }
@@ -190,7 +191,10 @@ impl MergeView {
                 }
             }
             _ if self.hidden > 0
-                && (tok.to_plain_text().is_some() || tok.is_line_break() || tok.is_tab()) =>
+                && (tok.to_plain_text().is_some()
+                    || tok.is_line_break()
+                    || tok.is_tab()
+                    || matches!(tok, Token::RawVariable(rv) if rv.note_on().is_some())) =>
             {
                 MergeShown::Nothing
             }

@@ -300,7 +300,7 @@ fn line_right(l: &LayoutLine) -> i32 {
 }
 
 /// Draw the parallel lines of a style, starting at `y0` (horizontal) or `x0` (vertical).
-fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical: bool, x: i32, y: i32, length: i32) {
+pub(super) fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical: bool, x: i32, y: i32, length: i32) {
     let mut at = 0;
     for l in &style.lines {
         let t = i32::from(l.width).max(1);

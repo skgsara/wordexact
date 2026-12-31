@@ -2048,6 +2048,7 @@ NOT VALID AT ALL \x7f\x7f
             restart_each_page: true,
             separator_width_wpu: 2400,
             space_between_notes_wpu: 120,
+            ..FootnoteOptions::default()
         });
         fdoc.set_note_method(NoteKind::Footnote, PageNumberMethod::LowerRoman);
         fdoc.insert_str("Body1");

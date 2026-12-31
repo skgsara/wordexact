@@ -3405,7 +3405,7 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> 
     let mut opt_sep = FloatInput::new(165, 226, 80, 24, "Separator width (in):");
     opt_sep.set_value("2.00");
     let mut opt_gap = IntInput::new(315, 226, 70, 24, "Gap (WPU):");
-    opt_gap.set_value("100");
+    opt_gap.set_value("200");
     if kind == NoteKind::Endnote {
         opt_restart.deactivate();
         opt_sep.deactivate();
@@ -3432,20 +3432,22 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> 
             };
             let footnote_options = if kind == NoteKind::Footnote && opt_restart.is_checked() {
                 let sep_in = opt_sep.value().trim().parse::<f64>().unwrap_or(2.0).max(0.0);
-                let gap = opt_gap.value().trim().parse::<i32>().unwrap_or(100).max(0);
+                let gap = opt_gap.value().trim().parse::<i32>().unwrap_or(200).max(0);
                 Some(FootnoteOptions {
                     restart_each_page: true,
                     separator_width_wpu: Wpu::from_inches(sep_in).0,
                     space_between_notes_wpu: gap,
+                    ..FootnoteOptions::default()
                 })
             } else if kind == NoteKind::Footnote {
                 let sep_in = opt_sep.value().trim().parse::<f64>().unwrap_or(2.0).max(0.0);
-                let gap = opt_gap.value().trim().parse::<i32>().unwrap_or(100).max(0);
-                if (sep_in - 2.0).abs() > 0.01 || gap != 100 {
+                let gap = opt_gap.value().trim().parse::<i32>().unwrap_or(200).max(0);
+                if (sep_in - 2.0).abs() > 0.01 || gap != 200 {
                     Some(FootnoteOptions {
                         restart_each_page: false,
                         separator_width_wpu: Wpu::from_inches(sep_in).0,
                         space_between_notes_wpu: gap,
+                        ..FootnoteOptions::default()
                     })
                 } else {
                     None
