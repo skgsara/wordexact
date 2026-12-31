@@ -204,6 +204,8 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
   a tint of the same darkness. Gradients and patterns in tables and paragraph borders are not read.
 - Text goes on one side of a box or between two boxes, on the widest; WP fills every room from the
   left in turn, from about 160 WPU on.
+- WP makes the first row of a table higher when its cell stands behind a paragraph box, so that the text
+  of the cell begins below the box. wordexact draws box and table over each other.
 - A box as high as the page with text in the same paragraph: wordexact puts the text below the margin.
 - Graphics were compared with WP on screen only. Our PS and PDF agree with each other but were not compared with
   WP's own PostScript output.

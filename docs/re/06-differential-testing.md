@@ -51,6 +51,14 @@ Probed and verified directly against live 32-bit `xwp` under Docker `--tmpfs` + 
 8. **Focus & caret parking:** Clicking `(108, 205)` + `Ctrl+Home` focuses `xwp` with zero Shadow Cursor artifacts. Keeping line 0 left-justified lets `Ctrl+Home` park `xwp`'s 1 px vertical caret cleanly at `x = 100` (outside the `x >= 102` ink-band mask).
 9. **Check As You Go (`0xD4 0x5F`) & `0xBC` (`ISRt`):** Volatile formatter codes stripped and counted during canonical `.wpd` diffing alongside leading `[Open Style: InitialStyle]` (`0xDD 0x0A`/`0xDD 0x0B`), `0xF1` markers/deleted spans, `0xD0` EOL/page normalization, `0xCF` soft returns, and `0xD3 0x05`/`0xD3 0x01`/`0xE0 0x30` deletable payloads.
 
+### Unreadable text in WP's Reveal Codes after Page Down
+
+After two or more Page Downs in a freshly opened document of several pages, WP 8.1 can show characters
+and codes in Reveal Codes that are not in the file. This is WP's own behaviour and no damage: it shows
+text that it has not formatted yet. Plain text with hard page breaks is enough, and a file that WP saved
+itself after an edit on its first page does the same. Files that WP saved after Ctrl+End do not. Press
+Ctrl+End first when looking at the codes of a file.
+
 ## 4. Live Phase 4 Gate Verification Results
 
 Command: `python3 scripts/diff_phase4_replay.py` (strict mode, exit code `0`, Ghostscript 10.02.1 validation enabled, font `Roman-WP`).
