@@ -96,6 +96,11 @@ mod allocated {
         }
     }
 
+    /// Bytes allocated on this thread now.
+    pub fn now() -> isize {
+        NOW.with(Cell::get)
+    }
+
     /// The most that `f` had allocated at one time on this thread.
     pub fn peak<R>(f: impl FnOnce() -> R) -> (R, usize) {
         let start = NOW.with(Cell::get);
@@ -120,6 +125,93 @@ fn searching_and_copying_a_long_text_takes_little_memory() {
     let (copied, bytes) = allocated::peak(|| d.copied_range(d.min_cursor(), end));
     assert_eq!(copied.tokens().len(), end - d.min_cursor());
     assert!(bytes < 4 * text.len(), "{bytes} bytes to copy {}", text.len());
+}
+
+/// Cut kept the text as tokens for Undo, and the emptied document kept its room; Paste copied
+/// the tokens four times on their way in.
+#[test]
+fn cutting_and_pasting_a_long_text_takes_little_memory() {
+    let text = "Lorem ipsum dolor sit amet ".repeat(4000);
+    let mut d = doc(&text);
+    let mut undo = wp_core::UndoLog::default();
+    let (lo, hi) = (d.min_cursor(), d.tokens().len());
+    let as_tokens = (hi - lo) * std::mem::size_of::<Token>();
+    let copied = d.copied_range(lo, hi);
+    let before = allocated::now();
+    d.begin_undo_capture();
+    let ((), peak) = allocated::peak(|| d.delete_range_quietly(lo, hi));
+    undo.push(d.finish_undo_capture(None, None).unwrap());
+    assert!(undo.estimated_bytes() < 2 * text.len(), "{} bytes to undo", undo.estimated_bytes());
+    assert!(peak < as_tokens / 4, "{peak} bytes to cut {as_tokens} bytes of tokens");
+    let after = allocated::now();
+    assert!(after < before - as_tokens as isize / 2, "{} bytes more after the cut", after - before);
+
+    d.begin_undo_capture();
+    let ((), peak) = allocated::peak(|| d.insert_copied_from(None, &copied));
+    undo.push(d.finish_undo_capture(None, None).unwrap());
+    assert!(peak < as_tokens * 5 / 4, "{peak} bytes to paste {as_tokens} bytes of tokens");
+    assert!(undo.estimated_bytes() < 4 * text.len(), "{} bytes to undo", undo.estimated_bytes());
+    let all = |d: &Document| d.plain_text_range(d.min_cursor(), d.tokens().len());
+    assert_eq!(all(&d), text);
+    let mut none = None;
+    assert!(undo.undo(&mut d, &mut none) && all(&d).is_empty());
+    assert!(undo.undo(&mut d, &mut none) && all(&d) == text);
+    assert!(undo.redo(&mut d, &mut none) && all(&d).is_empty());
+    assert!(undo.redo(&mut d, &mut none) && all(&d) == text);
+}
+
+/// Text from the clipboard goes in as a list of tokens does: the same document, caret and undo
+/// step, wherever it is pasted.
+#[test]
+fn pasting_copied_text_equals_inserting_its_tokens() {
+    let fixtures = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures"));
+    let mut paths: Vec<_> = std::fs::read_dir(fixtures).unwrap().flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let mut seed = 11u32;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as usize % n.max(1)
+    };
+    let pieces = [
+        Token::Char('a'),
+        Token::Char(' '),
+        Token::Char('\u{e9}'),
+        Token::HardReturn,
+        Token::Tab,
+        Token::HardSpace,
+        Token::AttrOn(Attribute::Bold),
+        Token::AttrOff(Attribute::Bold),
+        Token::HardPage,
+        Token::SoftReturn,
+    ];
+    let (mut docs, mut checks) = (0, 0);
+    for path in paths {
+        let Ok(original) = Document::from_wpd_bytes(&std::fs::read(&path).unwrap()) else { continue };
+        docs += 1;
+        for _ in 0..40 {
+            let tokens: Vec<Token> = (0..next(12) + 1).map(|_| pieces[next(pieces.len())].clone()).collect();
+            let copied: wp_core::CopiedText = tokens.iter().cloned().collect();
+            let at = next(original.tokens().len() + 1);
+            let (mut a, mut b) = (original.clone(), original.clone());
+            for (d, as_text) in [(&mut a, true), (&mut b, false)] {
+                d.set_cursor(at);
+                d.begin_undo_capture();
+                // Twice, so that the second insertion joins the first in the undo step.
+                for _ in 0..2 {
+                    match as_text {
+                        true => d.insert_copied_from(original.wpd_prefix(), &copied),
+                        false => d.insert_tokens_from(original.wpd_prefix(), &tokens),
+                    }
+                }
+            }
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert_eq!(a.finish_undo_capture(None, None), b.finish_undo_capture(None, None), "{name} at {at}");
+            assert!(a.tokens() == b.tokens() && a.cursor() == b.cursor(), "{name} at {at}: {tokens:?}");
+            assert!(a.to_wpd_bytes() == b.to_wpd_bytes(), "{name} at {at}");
+            checks += 1;
+        }
+    }
+    assert!(docs > 10 && checks > 400, "{docs} documents");
 }
 
 /// The page settings come from the codes in front of the first text, however these came there.

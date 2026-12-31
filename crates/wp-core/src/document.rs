@@ -737,22 +737,14 @@ impl Document {
     fn insert_token_raw(&mut self, pos: usize, token: Token) {
         let p = pos.min(self.tokens.len());
         if let Some(cap) = self.undo_capture.as_mut() {
-            if let Some(last) = cap.token_patches.last_mut() {
-                if last.removed.is_empty() && last.pos + last.inserted.len() == p {
-                    last.inserted.push(token.clone());
-                } else {
-                    cap.token_patches.push(TokenPatch {
-                        pos: p,
-                        removed: Vec::new(),
-                        inserted: vec![token.clone()],
-                    });
-                }
-            } else {
-                cap.token_patches.push(TokenPatch {
+            let joins = |last: &TokenPatch| last.removed.is_empty() && last.pos + last.inserted.len() == p;
+            match cap.token_patches.last_mut().filter(|last| joins(last)) {
+                Some(last) => last.inserted.push(token.clone()),
+                None => cap.token_patches.push(TokenPatch {
                     pos: p,
-                    removed: Vec::new(),
-                    inserted: vec![token.clone()],
-                });
+                    removed: CopiedText::default(),
+                    inserted: [token.clone()].into_iter().collect(),
+                }),
             }
         }
         self.note_undo_marks(std::slice::from_ref(&token));
@@ -766,8 +758,8 @@ impl Document {
         if let Some(cap) = self.undo_capture.as_mut() {
             cap.token_patches.push(TokenPatch {
                 pos,
-                removed: vec![removed.clone()],
-                inserted: Vec::new(),
+                removed: [removed.clone()].into_iter().collect(),
+                inserted: CopiedText::default(),
             });
         }
         self.record_token_edit(pos, pos + 1, -1);
@@ -789,6 +781,28 @@ impl Document {
         let removed = self.splice_tokens_only(start, end, replacement);
         self.renumber_captions(boxes.iter().chain(&removed));
         removed
+    }
+
+    /// `splice_tokens_raw` without the tokens that go: they are written into the undo history
+    /// as text and codes, and never stand in a list of their own.
+    fn replace_tokens_quietly(&mut self, lo: usize, hi: usize, replacement: Vec<Token>) {
+        let boxes = replacement.iter().any(Self::has_caption)
+            || self.tokens.iter_range(lo..hi).any(Self::has_caption);
+        self.note_undo_marks(&replacement);
+        if let Some(cap) = self.undo_capture.as_mut() {
+            cap.token_patches.push(TokenPatch {
+                pos: lo,
+                removed: self.tokens.iter_range(lo..hi).cloned().collect(),
+                inserted: replacement.iter().cloned().collect(),
+            });
+        }
+        let count = replacement.len();
+        self.tokens.discard_range(lo, hi);
+        self.tokens.insert_iter(lo, replacement);
+        self.record_token_edit(lo, hi, count as isize - (hi - lo) as isize);
+        if boxes {
+            self.renumber_all_captions();
+        }
     }
 
     fn splice_tokens_only(
@@ -820,11 +834,13 @@ impl Document {
                 self.record_token_edit(lo, hi, ins_len as isize - rem_len as isize);
                 return removed;
             }
-            let removed = self.tokens.splice_range(lo, hi, replacement.clone());
+            // Text and codes for the history; the tokens themselves go into the document.
+            let inserted = replacement.iter().cloned().collect();
+            let removed = self.tokens.splice_range(lo, hi, replacement);
             cap.token_patches.push(TokenPatch {
                 pos: lo,
-                removed: removed.clone(),
-                inserted: replacement,
+                removed: removed.iter().cloned().collect(),
+                inserted,
             });
             self.record_token_edit(lo, hi, ins_len as isize - rem_len as isize);
             removed
@@ -842,7 +858,7 @@ impl Document {
         for patch in entry.token_patches.iter().rev() {
             let end = patch.pos + patch.inserted.len();
             self.tokens
-                .splice_range(patch.pos, end, patch.removed.iter().cloned());
+                .splice_range(patch.pos, end, patch.removed.iter());
             let delta = patch.removed.len() as isize - patch.inserted.len() as isize;
             self.record_token_edit(patch.pos, end, delta);
         }
@@ -875,7 +891,7 @@ impl Document {
         for patch in &entry.token_patches {
             let end = patch.pos + patch.removed.len();
             self.tokens
-                .splice_range(patch.pos, end, patch.inserted.iter().cloned());
+                .splice_range(patch.pos, end, patch.inserted.iter());
             let delta = patch.inserted.len() as isize - patch.removed.len() as isize;
             self.record_token_edit(patch.pos, end, delta);
         }
@@ -1660,6 +1676,10 @@ impl Document {
     /// Insert a slice of tokens sequentially at the cursor position. Copies of notes, headers,
     /// comments and boxes that are in the text already get packets of their own.
     pub fn insert_tokens(&mut self, tokens: &[Token]) {
+        self.insert_owned_tokens(tokens.to_vec());
+    }
+
+    fn insert_owned_tokens(&mut self, tokens: Vec<Token>) {
         if tokens.is_empty() {
             return;
         }
@@ -1681,9 +1701,9 @@ impl Document {
 
     /// Copied text may hold one half of a pair of undo markers. Drop the markers and the hidden
     /// text then, so they cannot hide what follows the insertion.
-    fn without_split_undo_text(tokens: &[Token]) -> Vec<Token> {
+    fn without_split_undo_text(tokens: Vec<Token>) -> Vec<Token> {
         let (mut hidden, mut shown, mut split) = (0i32, 0i32, false);
-        for t in tokens {
+        for t in &tokens {
             match Self::undo_mark(t) {
                 Some(0) => hidden += 1,
                 Some(1) => hidden -= 1,
@@ -1694,12 +1714,12 @@ impl Document {
             split |= hidden < 0 || shown < 0;
         }
         if !split && hidden == 0 && shown == 0 {
-            return tokens.to_vec();
+            return tokens;
         }
         // An end marker without a start means the copied text began inside hidden text.
         let mut depth = 0i32;
         let mut lowest = 0i32;
-        for t in tokens {
+        for t in &tokens {
             match Self::undo_mark(t) {
                 Some(0) => depth += 1,
                 Some(1) => depth -= 1,
@@ -1710,11 +1730,11 @@ impl Document {
         let mut depth = -lowest;
         let mut out = Vec::with_capacity(tokens.len());
         for t in tokens {
-            match Self::undo_mark(t) {
+            match Self::undo_mark(&t) {
                 Some(0) => depth += 1,
                 Some(1) => depth -= 1,
                 Some(_) => {}
-                None if depth == 0 => out.push(t.clone()),
+                None if depth == 0 => out.push(t),
                 None => {}
             }
         }
@@ -1727,7 +1747,12 @@ impl Document {
     /// this document does not hold under the same number are copied into it, so that no code ends
     /// up pointing at an unrelated packet.
     pub fn insert_tokens_from(&mut self, source: Option<&WpdPrefix>, tokens: &[Token]) {
-        let mut tokens = tokens.to_vec();
+        self.insert_owned_tokens_from(source, tokens.to_vec());
+    }
+
+    /// [`Self::insert_tokens_from`] for tokens that are not needed afterwards: a long text is
+    /// not copied on its way into the document.
+    pub fn insert_owned_tokens_from(&mut self, source: Option<&WpdPrefix>, mut tokens: Vec<Token>) {
         if let Some(source) = source {
             let has_refs = |t: &Token| {
                 matches!(t, Token::RawVariable(v) if v.prefix_ids().iter().any(|&p| p != 0))
@@ -1738,15 +1763,54 @@ impl Document {
                 self.ensure_wpd_prefix_mut().adopt_packets(source, &mut tokens);
             }
         }
-        self.insert_tokens(&tokens);
+        self.insert_owned_tokens(tokens);
+    }
+
+    /// [`Self::insert_tokens_from`] for text from the clipboard. Plain text with simple codes
+    /// goes into the document one token at a time, and into the undo history as it is: it never
+    /// stands in a list of tokens.
+    pub fn insert_copied_from(&mut self, source: Option<&WpdPrefix>, text: &CopiedText) {
+        if !text.is_plain() {
+            return self.insert_owned_tokens_from(source, text.tokens());
+        }
+        if text.is_empty() {
+            return;
+        }
+        // What `insert_owned_tokens` does when no token has to be changed on its way in.
+        self.leave_expansion();
+        self.cursor = self.cursor.max(self.min_cursor());
+        let (pos, count) = (self.cursor, text.len());
+        let at = pos.min(self.tokens.len());
+        if let Some(cap) = self.undo_capture.as_mut() {
+            let joins = |last: &TokenPatch| last.removed.is_empty() && last.pos + last.inserted.len() == at;
+            match cap.token_patches.last_mut().filter(|last| joins(last)) {
+                Some(last) => last.inserted.extend(text.iter()),
+                None => cap.token_patches.push(TokenPatch {
+                    pos: at,
+                    removed: CopiedText::default(),
+                    inserted: text.clone(),
+                }),
+            }
+        }
+        self.tokens.insert_iter(at, text.iter());
+        self.record_token_edit(at, at, count as isize);
+        self.cursor += count;
+        self.settle_paragraph_style(pos..pos + count);
     }
 
     /// Number the captions of boxes again after `changed` tokens came or went.
     fn renumber_captions<'a>(&mut self, changed: impl IntoIterator<Item = &'a Token>) {
-        let is_box = |t: &Token| matches!(t, Token::RawVariable(rv) if rv.group == 0xDF && rv.subgroup < 3);
-        if !changed.into_iter().any(is_box) {
-            return;
+        if changed.into_iter().any(Self::has_caption) {
+            self.renumber_all_captions();
         }
+    }
+
+    /// A graphics box, whose caption has a number.
+    fn has_caption(t: &Token) -> bool {
+        matches!(t, Token::RawVariable(rv) if rv.group == 0xDF && rv.subgroup < 3)
+    }
+
+    fn renumber_all_captions(&mut self) {
         let Some(prefix) = &self.wpd_prefix else { return };
         let updates = crate::native_graphics::caption_updates(prefix, self.tokens.iter());
         if updates.is_empty() {
@@ -1771,6 +1835,16 @@ impl Document {
     /// - Styles, tables and merge commands that are partly inside keep their codes (see
     ///   `block_edit`).
     pub fn delete_range(&mut self, start: usize, end: usize) -> Vec<Token> {
+        self.delete_range_and(start, end, true)
+    }
+
+    /// [`Self::delete_range`] for a caller that does not want the tokens: a long text is not
+    /// copied on its way out.
+    pub fn delete_range_quietly(&mut self, start: usize, end: usize) {
+        self.delete_range_and(start, end, false);
+    }
+
+    fn delete_range_and(&mut self, start: usize, end: usize, collect: bool) -> Vec<Token> {
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
@@ -1854,7 +1928,7 @@ impl Document {
 
         let style_end = self.keep_split_groups(lo, hi, &mut keep);
 
-        let mut removed = Vec::with_capacity(range_len);
+        let mut removed = Vec::with_capacity(if collect { range_len } else { 0 });
         let mut kept = Vec::new();
         let mut kept_before_first_on = 0usize;
         let mut saw_kept_on = false;
@@ -1867,7 +1941,7 @@ impl Document {
                     kept_before_first_on += 1;
                 }
                 kept.push(tok.clone());
-            } else {
+            } else if collect {
                 removed.push(tok.clone());
             }
         }
@@ -1875,7 +1949,11 @@ impl Document {
         if let Some((at, codes)) = style_end {
             self.splice_tokens_raw(at.start, at.end, codes);
         }
-        self.splice_tokens_raw(lo, hi, kept);
+        if collect {
+            self.splice_tokens_raw(lo, hi, kept);
+        } else {
+            self.replace_tokens_quietly(lo, hi, kept);
+        }
         self.cursor = (lo + kept_before_first_on).clamp(self.min_cursor(), self.tokens.len());
         removed
     }
@@ -4388,7 +4466,7 @@ impl Document {
         let e = end.max(s).min(self.tokens.len());
         let old_cursor = self.cursor;
         let replacement = if self.unpaired_undo_marks(s, e).is_empty() {
-            Self::without_split_undo_text(replacement)
+            Self::without_split_undo_text(replacement.to_vec())
         } else {
             replacement.to_vec()
         };

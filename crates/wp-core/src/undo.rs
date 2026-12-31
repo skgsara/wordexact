@@ -1,7 +1,6 @@
 //! Compact delta undo/redo log for `Document`, replacing full-document snapshots.
 
-use crate::codes::Token;
-use crate::document::{Document, PageGeometry};
+use crate::document::{CopiedText, Document, PageGeometry};
 use crate::wpd::{PrefixPacket, WpdPrefix};
 use std::collections::VecDeque;
 use std::mem::size_of;
@@ -16,16 +15,16 @@ pub const DEFAULT_MAX_UNDO_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenPatch {
     pub pos: usize,
-    pub removed: Vec<Token>,
-    pub inserted: Vec<Token>,
+    /// Kept as text and codes, not as tokens: a deleted document would take sixteen times its
+    /// size otherwise.
+    pub removed: CopiedText,
+    pub inserted: CopiedText,
 }
 
 impl TokenPatch {
     /// Approximate heap bytes owned by this patch.
     pub fn estimated_bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.removed.iter().map(estimate_token_bytes).sum::<usize>()
-            + self.inserted.iter().map(estimate_token_bytes).sum::<usize>()
+        size_of::<Self>() + self.removed.estimated_bytes() + self.inserted.estimated_bytes()
     }
 }
 
@@ -195,15 +194,6 @@ impl UndoLog {
         self.redo.clear();
         self.undo_bytes = 0;
         self.redo_bytes = 0;
-    }
-}
-
-fn estimate_token_bytes(tok: &Token) -> usize {
-    let base = size_of::<Token>();
-    match tok {
-        Token::RawFixed { payload, .. } => base + payload.len(),
-        Token::RawVariable(rv) => base + rv.body.len(),
-        _ => base,
     }
 }
 
