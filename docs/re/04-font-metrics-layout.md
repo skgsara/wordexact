@@ -138,3 +138,10 @@ canvas and the Base-14 names in PS/PDF exports agree.
 They only approximate the Corel faces. In the Corel AFM files `Roman-WP` has the same advance width
 as Termes for most letters, but its space is 333 units wide against 250, so lines can still break
 differently from live WP 8.1. A character that no font can draw appears as a hollow box.
+
+## Justified lines with few spaces
+
+Measured in WP's own PostScript with lines of 1 to 8 words in five fonts and sizes. The spaces of a
+justified line take up to about 415 WPU each (400 with Courier, 427 with 24-point Times). What is
+left goes in equal parts between all characters, spaces included. "Full, All Lines" does so on every
+line, also on one without spaces; "Full" only on lines that WP broke.

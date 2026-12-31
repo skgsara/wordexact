@@ -379,6 +379,19 @@ impl ChartSpec {
             top_pad = 400;
         }
 
+        if !self.y_label.is_empty() && self.chart_type != ChartType::Pie {
+            // Upright, at the top of the axis.
+            top_pad += 200;
+            prims.push(VectorPrimitive::Text {
+                x: 80,
+                y: top_pad - 90,
+                text: self.y_label.clone(),
+                size_50pt: 400,
+                rgb: [0; 3],
+                bold: false,
+            });
+        }
+
         // Legend strip on top-right or below chart if multiple series.
         let bot_pad = if !self.x_label.is_empty() { 480 } else { 360 };
         let legend_w = if self.chart_type == ChartType::Pie || self.series.len() > 1 {
@@ -498,7 +511,8 @@ impl ChartSpec {
                     y: gy + 48,
                     text: fmt_milli_short(tick_v),
                     size_50pt: 350,
-                    rgb: [64, 64, 64],
+                    // WP crowds the letters of text that is not black at these sizes.
+                    rgb: [0; 3],
                     bold: false,
                 });
             }
@@ -657,7 +671,7 @@ impl ChartSpec {
                     y: h - 110,
                     text: self.x_label.clone(),
                     size_50pt: 400,
-                    rgb: [32, 32, 32],
+                    rgb: [0; 3],
                     bold: false,
                 });
             }
@@ -851,5 +865,29 @@ mod tests {
             assert_eq!(decoded.chart_type, ct);
             assert!(!spec.to_vector_graphic().primitives.is_empty());
         }
+    }
+
+    #[test]
+    fn chart_text_keeps_its_weight_and_axis_titles_through_wpg() {
+        let spec = ChartSpec {
+            x_label: "Quarter".into(),
+            y_label: "Units".into(),
+            ..ChartSpec::from_table_grid(
+                ChartType::Bar,
+                "Sales",
+                &[vec!["".into(), "North".into()], vec!["Q1".into(), "10".into()]],
+            )
+        };
+        let picture = crate::graphics::decode_wpg2(&spec.to_wpg2_bytes()).unwrap();
+        let texts: Vec<(&str, bool)> = picture
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                VectorPrimitive::Text { text, bold, .. } => Some((text.as_str(), *bold)),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&("Sales", true)), "{texts:?}");
+        assert!(texts.contains(&("Units", false)) && texts.contains(&("Quarter", false)), "{texts:?}");
     }
 }

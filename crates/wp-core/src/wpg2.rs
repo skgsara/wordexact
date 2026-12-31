@@ -544,6 +544,12 @@ impl Decoder {
         for t in &tokens {
             match &*t.typed() {
                 Token::AttrOn(crate::codes::Attribute::Bold) => bold = true,
+                // The name of the font, in UTF-16.
+                Token::RawVariable(rv) if rv.group == 0xD4 && rv.subgroup == 0x1A => {
+                    let name: Vec<u8> = rv.body.iter().copied().filter(|b| b.is_ascii_alphabetic()).collect();
+                    let has = |s: &[u8]| name.windows(s.len()).any(|w| w.eq_ignore_ascii_case(s));
+                    bold = has(b"bold") || has(b"black") || has(b"heavy");
+                }
                 Token::RawVariable(rv) if rv.group == 0xD4 && rv.subgroup == 0x1B => {
                     if let Some(s) = rv.font_size_50pt() {
                         size_50pt = u32::from(s).clamp(50, 36_000);

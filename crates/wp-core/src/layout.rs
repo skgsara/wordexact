@@ -1999,6 +1999,10 @@ fn finalize_line_into(
     );
 }
 
+/// Justifying widens the spaces of a line by up to this much. What is left then goes between all
+/// characters. Measured in WP's PostScript: 400 (Courier) to 427 (24-point Times).
+const MAX_SPACE_STRETCH_WPU: i64 = 415;
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_line_core(
     lines: &mut Vec<LayoutLine>,
@@ -2063,6 +2067,7 @@ fn finalize_line_core(
 
     let mut x_offset_wpu = 0i32;
     let mut extra_per_space_sub = 0i64;
+    let mut extra_per_letter_sub = 0i64;
     let mut extra_space_rem = 0i64;
     let space_count = items[..vis_end]
         .iter()
@@ -2074,20 +2079,20 @@ fn finalize_line_core(
             Justification::Left => {}
             Justification::Center => x_offset_wpu = slack_wpu / 2,
             Justification::Right => x_offset_wpu = slack_wpu,
-            Justification::Full
-                if matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage)
-                    && space_count > 0 =>
-            {
-                let slack_sub = slack_wpu as i64 * SUB_WPU_PER_WPU;
-                extra_per_space_sub = slack_sub / space_count;
-                extra_space_rem = slack_sub % space_count;
+            Justification::Full if !matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage) => {}
+            Justification::Full | Justification::All => {
+                let mut slack_sub = slack_wpu as i64 * SUB_WPU_PER_WPU;
+                let between = items[..vis_end].iter().filter(|it| it.glyph.is_some()).count().saturating_sub(1) as i64;
+                let over = slack_sub - space_count * MAX_SPACE_STRETCH_WPU * SUB_WPU_PER_WPU;
+                if over > 0 && between > 0 {
+                    extra_per_letter_sub = over / between;
+                    slack_sub -= extra_per_letter_sub * between;
+                }
+                if space_count > 0 {
+                    extra_per_space_sub = slack_sub / space_count;
+                    extra_space_rem = slack_sub % space_count;
+                }
             }
-            Justification::All if space_count > 0 => {
-                let slack_sub = slack_wpu as i64 * SUB_WPU_PER_WPU;
-                extra_per_space_sub = slack_sub / space_count;
-                extra_space_rem = slack_sub % space_count;
-            }
-            _ => {}
         }
     }
 
@@ -2132,6 +2137,10 @@ fn finalize_line_core(
                 step += 1;
             }
             seen_spaces += 1;
+            stretched = true;
+        }
+        if i + 1 < vis_end && extra_per_letter_sub > 0 && it.glyph.is_some() {
+            step += extra_per_letter_sub;
             stretched = true;
         }
 

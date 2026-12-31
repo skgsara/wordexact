@@ -178,7 +178,6 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 - OLE objects are drawn only if their picture is WPG. The four in the native files hold a Windows
   metafile (WMF): the box has its size and border but no picture.
 - Gradient and pattern fills are drawn in one average color.
-- The GUI has commands to insert boxes and lines, but none to edit, move or resize an existing one.
 - A paragraph box centered next to an earlier one: WP centers it in the space that is left, wordexact
   puts it below. In `phase9_m3_graphics_tables_eq.wpd` WP has one table row fewer on page 2.
 - A box as high as the page with text in the same paragraph: wordexact puts the text below the margin.
@@ -187,6 +186,10 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 - WP shows a text box with a fixed height of 700 WPU with its second row cut off; wordexact shows
   both rows.
 - Boxes with linked content (type 2) and hypertext on boxes are kept but have no function.
+- Text in pictures is drawn in the default font; only its size, color and boldness are followed.
+- WP crowds the letters of small text in a picture that is dark gray instead of black; charts
+  therefore write all their text in black.
+
 ## Moving and resizing with the mouse
 
 Measured by dragging boxes in WP 8.1. The alignment stays: only the offset grows by the distance
