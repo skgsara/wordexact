@@ -37,6 +37,8 @@ Empirically verified against live 32-bit `xwp` probes (`t1`, `t2`, `c1`, `c2a`, 
 ### 2.2 Columns (`0xD2 0x02`, `0xD0 0x07/0x1A/0x02/0x03`)
 - **`0xD2 0x02` (Column Define / Off):** Encodes `ColumnType` (`0` Newspaper, `1` BalancedNewspaper, `2` Parallel, `3` ParallelBlockProtect), column count, gutter width (`0.50"` = `600 WPU` default), optional custom widths (`ColumnWidthSpec`), and parallel row spacing (`fp16` lines; default `1.0` = `224 WPU` at 12pt `Roman-WP`).
 - **`0xD0 0x07` (Hard Column Break `[HCol]`) & `0xD0 0x1A` (End of Column/Block):** Advances to the next column (or next parallel row when on the last column) and terminates the column block.
+- **Rows of columns (printed by WP 8.1, `crates/wp-core/tests/column_rows.rs`):** in Newspaper columns a break behind the last column starts a new row of columns below the longest column of the same page; in Balanced columns every break ends the row, and the lines are spread as evenly as possible with the extra ones in the first columns (7 lines in 3 columns are 3, 2, 2). The row spacing applies to all four kinds, between rows and also below the last one; an empty last row adds none. A return just before a break leaves an empty line, which counts. A column of proportional width stores its part of the whole in 1/65536 (`0x5555` for thirds).
+- **Ctrl+Enter / `HardPageBreak ()`** insert `D0 07` inside columns and a page break elsewhere.
 - **`0xD0 0x02` / `0x03` (Soft Column `[SCol]`):** Verified in live `c2a_balanced.wpd` — WP 8.1 replaces the soft space between `"twelve"` and `"thirteen"` with `[SCol]`. Letting `0xD0 0x02/0x03` flow through `is_soft_eol()` instead of skipping it preserves exact word separation.
 
 ### 2.3 Styles (`0x30`, `0xDD 0x00..=0x0B`, `0xE0 0x40/0x50`)

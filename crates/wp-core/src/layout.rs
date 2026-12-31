@@ -3800,6 +3800,18 @@ fn slice_region(out: &RegionLayoutOutput, from: i32, avail: i32, force: bool) ->
     }
 }
 
+/// `true` if the text of a column ends with a return, so that one empty line follows its `lines`.
+fn ends_in_empty_line(tokens: &GapBuffer<Token>, lines: &[LayoutLine]) -> bool {
+    lines.last().is_some_and(|l| {
+        l.ended_by == LineBreakKind::HardReturn
+            && tokens.get(l.end_token).is_some_and(|t| match t {
+                Token::HardReturn => true,
+                Token::RawVariable(rv) => rv.is_hard_eol() || rv.is_hard_eol_soft_page(),
+                _ => false,
+            })
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RegionStopReason {
     EndOfSlice,
@@ -3959,7 +3971,7 @@ fn layout_region_lines(
                 continue;
             }
             if break_on_hcol && rv.group == 0xD0 && rv.subgroup == 0x1A {
-                if !current.is_empty() {
+                if !current.is_empty() || ends_in_empty_line(tokens, &lines) {
                     let fb = default_metrics_for(&state, metrics);
                     finalize_line_into(
                         &mut lines,
@@ -3983,7 +3995,7 @@ fn layout_region_lines(
                 break;
             }
             if break_on_hcol && rv.is_hard_column() {
-                if !current.is_empty() || lines.is_empty() {
+                if !current.is_empty() || lines.is_empty() || ends_in_empty_line(tokens, &lines) {
                     let fb = default_metrics_for(&state, metrics);
                     finalize_line_into(
                         &mut lines,
@@ -4323,7 +4335,11 @@ fn layout_region_lines(
         idx += 1;
     }
 
-    if stopped_reason == RegionStopReason::EndOfSlice && (!current.is_empty() || lines.is_empty()) {
+    if stopped_reason == RegionStopReason::EndOfSlice
+        && (!current.is_empty()
+            || lines.is_empty()
+            || (break_on_hcol && ends_in_empty_line(tokens, &lines)))
+    {
         let fb = default_metrics_for(&state, metrics);
         if let Some(max_y) = stop_at_y {
             let (lh, _, _) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
@@ -5115,188 +5131,134 @@ fn layout_columns_on_page(
     let mut out_fills = Vec::new();
     let mut out_rules = Vec::new();
     let mut cursor_pos: Option<LayoutCursor> = None;
+    let fb = default_metrics_for(base_state, metrics);
+    // Space below each row of columns, also below the last one when other text follows.
+    let row_gap_wpu =
+        div_round_i64(fb.line_height_wpu as i64 * def.row_spacing_fp16 as i64, 65_536).max(0) as i32;
+    let ends_with_code = tokens.get(region_end).is_some_and(
+        |t| matches!(t, Token::RawVariable(rv) if !rv.is_hard_page()),
+    );
+    let below_last_row = |y: i32| if ends_with_code { (y + row_gap_wpu).min(body_bottom_wpu.max(y)) } else { y };
 
     match def.col_type {
-        ColumnType::Newspaper => {
+        ColumnType::Newspaper | ColumnType::BalancedNewspaper => {
             let mut pos = start_tok;
-            let mut max_y = start_y_wpu;
+            let mut cur_y = start_y_wpu;
             let mut overflowed = false;
-            let mut col_state = base_state.clone();
-            for (ci, &(cx, cw)) in cols.iter().enumerate() {
-                if pos >= region_end {
+            let mut table_resume = base_state.table_resume.clone();
+            // A break behind the last column starts a new row of columns below the longest one.
+            while pos < region_end {
+                let row_fit = PageFit { page_is_empty: fit.page_is_empty && out_lines.is_empty(), ..fit };
+                if !row_fit.page_is_empty && cur_y + fb.line_height_wpu > body_bottom_wpu && cur_y > start_y_wpu {
+                    overflowed = true;
                     break;
                 }
-                let out = layout_region_lines(
-                    doc,
-                    tokens,
-                    pos,
-                    region_end,
-                    cx,
-                    cx + cw,
-                    start_y_wpu,
-                    Some(fit),
-                    true,
-                    &col_state,
-                    metrics,
-                    options,
-                    if cursor_pos.is_none() { cursor_tok } else { None },
-                    0,
-                    notes,
-                );
-                let base_li = out_lines.len();
-                for (k, mut l) in out.lines.into_iter().enumerate() {
-                    l.line_index = base_li + k;
-                    out_lines.push(l);
-                }
-                out_fills.extend(out.fills);
-                out_rules.extend(out.rules);
-                if cursor_pos.is_none() {
-                    if let Some(mut c) = out.cursor {
-                        c.line_index += base_li;
-                        cursor_pos = Some(c);
-                    }
-                }
-                max_y = max_y.max(out.end_y_wpu);
-                col_state.table_resume = out.table_resume;
-                match out.stopped_reason {
-                    RegionStopReason::EndOfSlice => {
-                        pos = region_end;
-                        break;
-                    }
-                    RegionStopReason::TerminatingHardColumn => {
-                        pos = region_end;
-                        break;
-                    }
-                    RegionStopReason::HardColumn | RegionStopReason::OverflowY => {
-                        pos = out.stopped_at_tok;
-                        if ci + 1 == num_cols && pos < region_end {
+                if def.col_type == ColumnType::BalancedNewspaper {
+                    // Here every break ends the row.
+                    let row = balanced_row(
+                        doc, tokens, pos..region_end, &cols, cur_y, row_fit, base_state, metrics, options,
+                        if cursor_pos.is_none() { cursor_tok } else { None }, notes,
+                    );
+                    if let Some(row) = row {
+                        let base_li = out_lines.len();
+                        out_lines.extend(row.lines.into_iter().map(|mut l| {
+                            l.line_index += base_li;
+                            l
+                        }));
+                        out_fills.extend(row.fills);
+                        out_rules.extend(row.rules);
+                        cursor_pos = cursor_pos.or(row.cursor.map(|mut c| {
+                            c.line_index += base_li;
+                            c
+                        }));
+                        pos = row.next_tok;
+                        let empty = row.end_y_wpu <= cur_y;
+                        cur_y = row.end_y_wpu;
+                        if row.overflowed {
                             overflowed = true;
+                            break;
+                        }
+                        if !empty {
+                            cur_y = if pos < region_end { cur_y + row_gap_wpu } else { below_last_row(cur_y) };
+                        }
+                        continue;
+                    }
+                }
+                let mut col_state = base_state.clone();
+                col_state.table_resume = table_resume.take();
+                let mut max_y = cur_y;
+                for (ci, &(cx, cw)) in cols.iter().enumerate() {
+                    if pos >= region_end {
+                        break;
+                    }
+                    let out = layout_region_lines(
+                        doc,
+                        tokens,
+                        pos,
+                        region_end,
+                        cx,
+                        cx + cw,
+                        cur_y,
+                        Some(row_fit),
+                        true,
+                        &col_state,
+                        metrics,
+                        options,
+                        if cursor_pos.is_none() { cursor_tok } else { None },
+                        0,
+                        notes,
+                    );
+                    let base_li = out_lines.len();
+                    for (k, mut l) in out.lines.into_iter().enumerate() {
+                        l.line_index = base_li + k;
+                        out_lines.push(l);
+                    }
+                    out_fills.extend(out.fills);
+                    out_rules.extend(out.rules);
+                    if cursor_pos.is_none() {
+                        if let Some(mut c) = out.cursor {
+                            c.line_index += base_li;
+                            cursor_pos = Some(c);
                         }
                     }
+                    max_y = max_y.max(out.end_y_wpu);
+                    col_state.table_resume = out.table_resume;
+                    match out.stopped_reason {
+                        RegionStopReason::EndOfSlice | RegionStopReason::TerminatingHardColumn => {
+                            pos = region_end;
+                        }
+                        RegionStopReason::HardColumn => {
+                            pos = out.stopped_at_tok;
+                            if def.col_type == ColumnType::BalancedNewspaper {
+                                break;
+                            }
+                        }
+                        RegionStopReason::OverflowY => {
+                            pos = out.stopped_at_tok;
+                            overflowed = ci + 1 == num_cols && pos < region_end;
+                        }
+                    }
+                }
+                table_resume = col_state.table_resume;
+                let empty = max_y <= cur_y;
+                cur_y = max_y;
+                if overflowed {
+                    break;
+                }
+                if !empty {
+                    cur_y = if pos < region_end { cur_y + row_gap_wpu } else { below_last_row(cur_y) };
                 }
             }
             ColumnsPageOutput {
                 lines: out_lines,
                 fills: out_fills,
                 rules: out_rules,
-                end_y_wpu: max_y,
+                end_y_wpu: cur_y,
                 cursor: cursor_pos,
                 next_tok: if overflowed { pos } else { region_end_after },
                 overflowed,
                 turn_off_columns: !overflowed && turn_off_columns,
-                table_resume: col_state.table_resume,
-                parallel_resume: Vec::new(),
-            }
-        }
-        ColumnType::BalancedNewspaper => {
-            // Strip trailing `[THCol]` token if present before laying out the balanced flow.
-            let mut eff_end = region_end;
-            while eff_end > start_tok {
-                if matches!(&tokens[eff_end - 1], Token::RawVariable(rv) if rv.group == 0xD0 && rv.subgroup == 0x1A)
-                {
-                    eff_end -= 1;
-                } else {
-                    break;
-                }
-            }
-            let (col0_x, col0_w) = cols[0];
-            let mut flow = layout_region_lines(
-                doc,
-                tokens,
-                start_tok,
-                eff_end,
-                col0_x,
-                col0_x + col0_w,
-                0,
-                None,
-                false,
-                base_state,
-                metrics,
-                options,
-                cursor_tok,
-                0,
-                notes,
-            );
-            if flow.lines.len() > 1
-                && flow
-                    .lines
-                    .last()
-                    .is_some_and(|l| l.glyphs.is_empty() && l.ended_by == LineBreakKind::EndOfDocument)
-            {
-                flow.lines.pop();
-            }
-            let fb = default_metrics_for(base_state, metrics);
-            let avg_lh = fb.line_height_wpu.max(1);
-            let max_per_col = ((body_bottom_wpu - start_y_wpu).max(avg_lh) / avg_lh).max(1) as usize;
-            let total = flow.lines.len();
-            let capacity = max_per_col * num_cols;
-            let (place_count, overflowed, next_tok) = if total <= capacity {
-                (total, false, region_end_after)
-            } else {
-                (capacity, true, flow.lines[capacity].start_token)
-            };
-            let per_col = (place_count + num_cols - 1) / num_cols;
-            let mut max_y = start_y_wpu;
-            for (ci, &(cx, _cw)) in cols.iter().enumerate() {
-                let lo = (ci * per_col).min(place_count);
-                let hi = ((ci + 1) * per_col).min(place_count);
-                let dx = cx - col0_x;
-                let mut cy = start_y_wpu;
-                for old_li in lo..hi {
-                    let mut l = flow.lines[old_li].clone();
-                    let dy = cy - l.y_top_wpu;
-                    let new_li = out_lines.len();
-                    shift_line_xy(&mut l, dx, dy, new_li);
-                    if cursor_pos.is_none() {
-                        if let Some(c) = flow.cursor {
-                            if c.line_index == old_li {
-                                cursor_pos = Some(LayoutCursor {
-                                    token_index: c.token_index,
-                                    line_index: new_li,
-                                    x_wpu: c.x_wpu + dx,
-                                    y_top_wpu: c.y_top_wpu + dy,
-                                    baseline_y_wpu: c.baseline_y_wpu + dy,
-                                    line_height_wpu: c.line_height_wpu,
-                                });
-                            }
-                        }
-                    }
-                    cy += l.line_height_wpu;
-                    out_lines.push(l);
-                }
-                max_y = max_y.max(cy);
-            }
-            // Balancing only counts lines. When that runs past the page, or a table has to be
-            // split, fill the columns in order instead so nothing is placed off the page.
-            let has_table = (start_tok..region_end)
-                .any(|i| matches!(&tokens[i], Token::RawVariable(rv) if rv.is_table_def_on()));
-            if has_table || max_y > body_bottom_wpu {
-                let mut sequential = def.clone();
-                sequential.col_type = ColumnType::Newspaper;
-                return layout_columns_on_page(
-                    doc,
-                    tokens,
-                    start_tok,
-                    &sequential,
-                    start_y_wpu,
-                    fit,
-                    base_state,
-                    metrics,
-                    options,
-                    cursor_tok,
-                    notes,
-                );
-            }
-            ColumnsPageOutput {
-                lines: out_lines,
-                fills: flow.fills,
-                rules: flow.rules,
-                end_y_wpu: max_y,
-                cursor: cursor_pos,
-                next_tok,
-                overflowed,
-                turn_off_columns: !overflowed && turn_off_columns,
-                table_resume: None,
+                table_resume,
                 parallel_resume: Vec::new(),
             }
         }
@@ -5322,11 +5284,6 @@ fn layout_columns_on_page(
             if cs < region_end {
                 cells.push((cs, region_end));
             }
-            let fb = default_metrics_for(base_state, metrics);
-            let row_gap_wpu =
-                div_round_i64(fb.line_height_wpu as i64 * def.row_spacing_fp16 as i64, 65_536)
-                    .max(0) as i32;
-
             let mut cur_y = start_y_wpu;
             let mut overflowed = false;
             let mut next_tok = region_end_after;
@@ -5350,7 +5307,7 @@ fn layout_columns_on_page(
                             cx + cw,
                             0,
                             None,
-                            false,
+                            true,
                             base_state,
                             metrics,
                             options,
@@ -5428,9 +5385,7 @@ fn layout_columns_on_page(
                     break;
                 }
                 cur_y += row_h;
-                if ri + 1 < num_rows {
-                    cur_y += row_gap_wpu;
-                }
+                cur_y = if ri + 1 < num_rows { cur_y + row_gap_wpu } else { below_last_row(cur_y) };
             }
             if let Some(scr) = notes.scratch {
                 scr.retain_regions(|tok| overflowed && tok >= next_tok);
@@ -5449,6 +5404,105 @@ fn layout_columns_on_page(
             }
         }
     }
+}
+
+/// Lay out the row of balanced columns that starts at `range.start` and ends at the next column
+/// break, its lines spread evenly over the columns. `None` if the columns have to be filled one
+/// after the other instead, because a table has to be split or the lines differ too much in height.
+#[allow(clippy::too_many_arguments)]
+fn balanced_row(
+    doc: &Document,
+    tokens: &GapBuffer<Token>,
+    range: std::ops::Range<usize>,
+    cols: &[(i32, i32)],
+    start_y_wpu: i32,
+    fit: PageFit,
+    base_state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    cursor_tok: Option<usize>,
+    notes: &BlockNotes,
+) -> Option<ColumnsPageOutput> {
+    let variable = |i: usize| match &tokens[i] {
+        Token::RawVariable(rv) => Some(rv),
+        _ => None,
+    };
+    let is_break =
+        |i: &usize| variable(*i).is_some_and(|rv| rv.is_hard_column() || (rv.group, rv.subgroup) == (0xD0, 0x1A));
+    let row_end = range.clone().find(is_break).unwrap_or(range.end);
+    if base_state.table_resume.is_some()
+        || (range.start..row_end).any(|i| variable(i).is_some_and(|rv| rv.is_table_def_on()))
+    {
+        return None;
+    }
+    let (col0_x, col0_w) = cols[0];
+    // The code that ends the row is included, so that an empty line before it counts.
+    let flow = layout_region_lines(
+        doc,
+        tokens,
+        range.start,
+        (row_end + 1).min(range.end),
+        col0_x,
+        col0_x + col0_w,
+        0,
+        None,
+        true,
+        base_state,
+        metrics,
+        options,
+        cursor_tok,
+        0,
+        notes,
+    );
+    let body_bottom_wpu = fit.bottom_wpu();
+    let line_height = default_metrics_for(base_state, metrics).line_height_wpu.max(1);
+    let max_per_col = ((body_bottom_wpu - start_y_wpu) / line_height).max(1) as usize;
+    let capacity = max_per_col * cols.len();
+    let total = flow.lines.len();
+    let placed = total.min(capacity);
+    let mut lines = Vec::with_capacity(placed);
+    let mut cursor = None;
+    let mut max_y = start_y_wpu;
+    let mut from = 0;
+    for (ci, &(cx, _)) in cols.iter().enumerate() {
+        let to = from + placed / cols.len() + usize::from(ci < placed % cols.len());
+        let dx = cx - col0_x;
+        let mut y = start_y_wpu;
+        for (li, line) in flow.lines.iter().enumerate().take(to).skip(from) {
+            let mut l = line.clone();
+            let dy = y - l.y_top_wpu;
+            shift_line_xy(&mut l, dx, dy, lines.len());
+            if let Some(c) = flow.cursor.filter(|c| c.line_index == li) {
+                cursor = Some(LayoutCursor {
+                    line_index: lines.len(),
+                    x_wpu: c.x_wpu + dx,
+                    y_top_wpu: c.y_top_wpu + dy,
+                    baseline_y_wpu: c.baseline_y_wpu + dy,
+                    ..c
+                });
+            }
+            y += l.line_height_wpu;
+            lines.push(l);
+        }
+        max_y = max_y.max(y);
+        from = to;
+    }
+    if max_y > body_bottom_wpu {
+        return None;
+    }
+    let overflowed = total > placed;
+    Some(ColumnsPageOutput {
+        lines,
+        fills: flow.fills,
+        rules: flow.rules,
+        end_y_wpu: max_y,
+        cursor,
+        next_tok: if overflowed { flow.lines[placed].start_token } else { (row_end + 1).min(range.end) },
+        overflowed,
+        turn_off_columns: false,
+        table_resume: None,
+        parallel_resume: Vec::new(),
+    })
 }
 
 /// Lay out columns, leaving room for the footnotes referred to in them.

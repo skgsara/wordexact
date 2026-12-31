@@ -2135,6 +2135,27 @@ impl Document {
         self.insert_token(Token::RawVariable(RawVariableFunction::hard_column()));
     }
 
+    /// `true` if columns are defined and not yet turned off at the cursor.
+    pub fn in_columns(&self) -> bool {
+        self.tokens
+            .iter_range(0..self.cursor.min(self.tokens.len()))
+            .rev()
+            .find_map(|t| match t {
+                Token::RawVariable(rv) => rv.column_def_info(),
+                _ => None,
+            })
+            .is_some_and(|def| def.is_some())
+    }
+
+    /// The code that Ctrl+Enter inserts: a column break inside columns, else a page break.
+    pub fn break_token_at_cursor(&self) -> Token {
+        if self.in_columns() && self.table_context_at_cursor().is_none() {
+            Token::RawVariable(RawVariableFunction::hard_column())
+        } else {
+            Token::HardPage
+        }
+    }
+
     /// Discontinue columns (`[THCol]` `0xD0 0x1A` + `0xD2 0x02` `num_cols = 1`).
     pub fn insert_columns_off(&mut self) {
         self.insert_token(Token::RawVariable(
@@ -2620,10 +2641,10 @@ impl Document {
         let sys_num = def
             .system_id
             .map(|id| (id.saturating_sub(0x80)) as u8)
-            .unwrap_or(0);
+            .unwrap_or(0xFF);
         let mut seq = Vec::new();
         seq.push(Token::RawVariable(RawVariableFunction::style_open_on(
-            pid, sys_num,
+            pid, def.hash, sys_num,
         )));
         seq.extend(def.on_part1);
         seq.extend(def.on_part2);

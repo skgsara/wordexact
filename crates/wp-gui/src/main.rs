@@ -2298,7 +2298,9 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::InsertHardPage => {
-                    st_rc.borrow_mut().insert_token(Token::HardPage);
+                    let mut st = st_rc.borrow_mut();
+                    let token = st.document().break_token_at_cursor();
+                    st.insert_token(token);
                     need_redraw = true;
                 }
                 UiAction::DeleteBackward => {

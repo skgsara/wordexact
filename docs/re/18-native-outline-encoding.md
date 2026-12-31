@@ -92,6 +92,8 @@ Inside `D7 00`..`D7 01` (`D7 02`..`D7 03` for endnotes) WP expects the number wr
 style: `DD 0A` (flags `83`, PID of the style packet, nd `hash:u16, system number`) ..`DD 0B`. The
 system number is `0x10` for footnotes and `0x11` for endnotes; the style packet has ID `0x90` / `0x91`.
 Without the wrapper WP adds its own styled number beside ours, which gave "11".
+For a document style that the user made, the number is `0xFF`. The hash must be the one in the style
+packet: WP finds the style by it, and `0x0002` turned a bold style into numbered, indented text.
 
 ## 5. Footnote options
 

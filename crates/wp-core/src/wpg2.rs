@@ -898,8 +898,8 @@ pub(crate) fn encode(vg: &VectorGraphic) -> Vec<u8> {
     let mut start = vec![0xB0, 0x04, 0xB0, 0x04, 0];
     push_words(&mut start, &[0, 0, w, h, 0, 0, w, h]);
     start.extend([0, 0]);
-    let objects = vg.primitives.len() + usize::from(vg.bg_rgb.is_some());
-    writer.record(4, 0x01, objects.min(0xFE) as u8, &start);
+    // One record of class 3 belongs to the start record.
+    writer.record(4, 0x01, 1, &start);
     // Without this record WP draws no bitmaps, and fills in black.
     writer.record(3, 0x39, 0, &[6, 3, 0, 0, 1]);
     if let Some(meta) = &vg.meta_json {

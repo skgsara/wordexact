@@ -885,6 +885,11 @@ impl AppState {
                 self.macro_recorder.record(RecordedAction::HardPageBreak);
                 None
             }
+            // The same command inserts it inside columns.
+            Token::RawVariable(rv) if rv.is_hard_column() => {
+                self.macro_recorder.record(RecordedAction::HardPageBreak);
+                None
+            }
             Token::Char(c) => {
                 self.macro_recorder.record(RecordedAction::Type(c.to_string()));
                 Some(*c)

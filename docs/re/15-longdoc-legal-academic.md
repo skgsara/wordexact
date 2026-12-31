@@ -17,7 +17,7 @@ Verified directly against native `xwp` probe captures (`p_wmk2.wpd`, `p_ftn2.wpd
 | **Page Suppress Mask** | `0xD1 0x08` (`Suppress`) | `SUPPRESS_WATERMARK_A = 0x40` (64), `SUPPRESS_WATERMARK_B = 0x80` (128) | Empirically verified on Page 2 (`p_wmk2.wpd`) |
 | **Comment** | `0xD4 0x1D` | `27 B` → Packet `0x1B` (`flags=0x01`, `[01 00 <pid_le> 00]`) → `0x08` subdoc | Excluded from PDF body text / `pdftotext` |
 | **Bookmark / QuickMark** | `0xD4 0x25` | `13 B` → Packet `0x09` (`0x08` point, `0x48` QuickMark, `0x88`/`0xC8` paired start/end) | Selected bookmarks wrap range |
-| **Note Set Number / Method** | `0xD8 0x03`/`0x04`, `0xD9 0x03`/`0x04` | Same family as page/chapter numbering | Resets/formats footnote & endnote sequences |
+| **Note Set Number / Method** | `0xD8 0x07`/`0x08`, `0xD9 0x07`/`0x08` | `nd = 01 00 <number:u16>` resp. `00 <method>` | Footnote resp. endnote number and method. `0x03` and `0x04` of both groups are secondary page and chapter numbers |
 
 ## 2. Opcode Collision Discovery & Clean-Room Subgroup Remap
 

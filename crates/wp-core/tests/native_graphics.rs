@@ -607,3 +607,21 @@ fn watermarks_are_shaded_and_centered_by_their_codes_only() {
     let LayoutBoxContent::TextBox { lines } = &both.graphics_boxes[1].content else { panic!() };
     assert_eq!(lines[0].glyphs[0].color_rgb, [0; 3]);
 }
+
+/// The third byte of a WPG 2.0 record counts the records of class 3 after it that belong to it.
+/// WP 8.1 draws nothing of a picture whose start record claims more than there are.
+#[test]
+fn the_wpg_start_record_counts_its_attribute_records_only() {
+    let line = |i: i32| wp_core::VectorShape::Line {
+        x0: i * 50, y0: 0, x1: i * 50, y1: 100, stroke_rgb: [0; 3], stroke_wpu: 20, arrow_end: false, dashed: false,
+    };
+    let scene = wp_core::VectorScene {
+        width_wpu: 2000,
+        height_wpu: 100,
+        shapes: (0..40).map(line).collect(),
+        ..Default::default()
+    };
+    let wpg = scene.to_wpg2_bytes();
+    let start = u32::from_le_bytes(wpg[4..8].try_into().unwrap()) as usize;
+    assert_eq!(wpg[start..start + 3], [4, 1, 1]);
+}

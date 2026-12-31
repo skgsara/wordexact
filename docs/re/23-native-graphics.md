@@ -102,6 +102,9 @@ runs through a line at a set position: tested with six lines of different size a
 WP 8.1 draws no bitmap, and fills shapes in black, unless the start record is followed by the class
 3 record `39` with `06 03 00 00 01`. Brush colors in class 3 records are not used for filling. New
 pictures (PNG, BMP, TIFF, JPEG, EPS) are converted to WPG 2; the original file is not kept.
+The third byte of a record is the number of records of class 3 after it that belong to it, so it is
+1 for the start record, which only `0x39` follows. With the number of objects there, WP 8.1 took the
+drawing for attributes and showed an empty box (barcode, charts, drawings).
 
 ## WP 5.x
 

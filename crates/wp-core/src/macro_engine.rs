@@ -2287,7 +2287,12 @@ impl Interpreter {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::HardSpace);
             }
-            "hardpagebreak" | "hardpage" => {
+            "hardpagebreak" | "hardpage" | "hardpagebreakkey" => {
+                self.delete_active_selection(host);
+                let token = host.document().break_token_at_cursor();
+                host.document_mut().insert_token(token);
+            }
+            "hardpagebreakinsert" => {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::HardPage);
             }
@@ -2745,7 +2750,7 @@ impl Interpreter {
             }
             "labelsoff" => host.document_mut().insert_labels(None),
             "columnsoff" => host.document_mut().insert_columns_off(),
-            "columnbreak" => host.document_mut().insert_column_break(),
+            "hardcolumnbreak" | "columnbreak" => host.document_mut().insert_column_break(),
             "heading" => {
                 let lvl = Self::arg(&args, &["level"], 0).map(|v| v.as_i64().clamp(1, 5) as u8).unwrap_or(1);
                 let pid = host.document_mut().ensure_builtin_heading_style(lvl);

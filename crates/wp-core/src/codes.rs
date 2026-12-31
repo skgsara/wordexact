@@ -1045,6 +1045,9 @@ impl RawVariableFunction {
             (0xD4, 0x23) => "Wrd/Ltr Spacing",
             (0xD4, 0x2E) => "Filename",
             (0xD9, 0x03) => "Sec Pg Num Meth",
+            (0xD9, 0x04) => "Chap Num Meth",
+            (0xD8, 0x03) => "Sec Pg Num Set",
+            (0xD8, 0x04) => "Chap Num Set",
             _ => return None,
         })
     }
@@ -1971,19 +1974,18 @@ impl RawVariableFunction {
     pub fn style_para_end_off() -> Self {
         Self::style_off_marker(0x09)
     }
-    pub fn style_open_on(pid: u16, sys_num: u8) -> Self {
-        let p = pid.to_le_bytes();
-        Self {
-            group: 0xDD,
-            subgroup: 0x0A,
-            body: vec![0x83, 0x01, p[0], p[1], 0x03, 0x00, 0x02, 0x00, sys_num],
-        }
+    /// Build Global On (`0xDD 0x0A`). `hash` is the one in the style packet: WP 8.1 finds the
+    /// style by it and takes a wrong one for some other style. `sys_num` is `0xFF` for a style
+    /// that the user made.
+    pub fn style_open_on(pid: u16, hash: u16, sys_num: u8) -> Self {
+        Self::style_on_marker(0x0A, 0x83, pid, hash, &[sys_num])
     }
     pub fn style_open_off() -> Self {
         Self {
             group: 0xDD,
             subgroup: 0x0B,
-            body: vec![0x03, 0x00, 0x00, 0x04],
+            // WP 8.1 ends only its InitialStyle with 0x04.
+            body: vec![0x03, 0x00, 0x00, 0x00],
         }
     }
 
@@ -2179,14 +2181,15 @@ impl RawVariableFunction {
         }
     }
 
-    /// Decode Footnote (`0xD8 0x03`) or Endnote (`0xD8 0x04`) Set Number (corpus-verified `fa6029404819`).
+    /// Decode Footnote (`0xD8 0x07`) or Endnote (`0xD8 0x08`) Set Number. `0xD8 0x03` and `0x04`
+    /// set secondary page and chapter numbers.
     pub fn note_set_number(&self) -> Option<(NoteKind, u32)> {
         if self.group != 0xD8 {
             return None;
         }
         let kind = match self.subgroup {
-            0x03 => NoteKind::Footnote,
-            0x04 => NoteKind::Endnote,
+            0x07 => NoteKind::Footnote,
+            0x08 => NoteKind::Endnote,
             _ => return None,
         };
         let (nd, _) = self.non_deletable_and_deletable()?;
@@ -2198,27 +2201,27 @@ impl RawVariableFunction {
         }
     }
 
-    /// Build Footnote (`0xD8 0x03`) or Endnote (`0xD8 0x04`) Set Number.
+    /// Build Footnote (`0xD8 0x07`) or Endnote (`0xD8 0x08`) Set Number.
     pub fn note_set_number_code(kind: NoteKind, val: u16) -> Self {
         let [lo, hi] = val.max(1).to_le_bytes();
         Self {
             group: 0xD8,
             subgroup: match kind {
-                NoteKind::Footnote => 0x03,
-                NoteKind::Endnote => 0x04,
+                NoteKind::Footnote => 0x07,
+                NoteKind::Endnote => 0x08,
             },
             body: vec![0x00, 0x04, 0x00, 0x01, 0x00, lo, hi],
         }
     }
 
-    /// Decode Footnote (`0xD9 0x03`) or Endnote (`0xD9 0x04`) Numbering Method (corpus-verified `fa6029404819`).
+    /// Decode Footnote (`0xD9 0x07`) or Endnote (`0xD9 0x08`) Numbering Method.
     pub fn note_method(&self) -> Option<(NoteKind, PageNumberMethod)> {
         if self.group != 0xD9 {
             return None;
         }
         let kind = match self.subgroup {
-            0x03 => NoteKind::Footnote,
-            0x04 => NoteKind::Endnote,
+            0x07 => NoteKind::Footnote,
+            0x08 => NoteKind::Endnote,
             _ => return None,
         };
         let (nd, _) = self.non_deletable_and_deletable()?;
@@ -2229,13 +2232,13 @@ impl RawVariableFunction {
         }
     }
 
-    /// Build Footnote (`0xD9 0x03`) or Endnote (`0xD9 0x04`) Numbering Method.
+    /// Build Footnote (`0xD9 0x07`) or Endnote (`0xD9 0x08`) Numbering Method.
     pub fn note_method_code(kind: NoteKind, method: PageNumberMethod) -> Self {
         Self {
             group: 0xD9,
             subgroup: match kind {
-                NoteKind::Footnote => 0x03,
-                NoteKind::Endnote => 0x04,
+                NoteKind::Footnote => 0x07,
+                NoteKind::Endnote => 0x08,
             },
             body: vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()],
         }
@@ -3305,7 +3308,8 @@ impl ColumnDef {
         let n = (self.num_cols as usize).max(1);
         let content_w = (page_width_wpu - margin_left_wpu - margin_right_wpu).max(n as i32 * 120);
         let mut fixed_sum = 0i32;
-        let mut prop_count = 0i32;
+        // Weights of the columns that share what the fixed widths leave.
+        let mut weights = Vec::new();
         let mut resolved_specs = Vec::with_capacity(n * 2 - 1);
 
         for i in 0..(n * 2 - 1) {
@@ -3317,25 +3321,28 @@ impl ColumnDef {
             resolved_specs.push(spec);
             match spec {
                 ColumnWidthSpec::FixedWpu(w) => fixed_sum += w,
-                ColumnWidthSpec::Proportional(_) => prop_count += 1,
+                ColumnWidthSpec::Proportional(part) => weights.push(i64::from(part)),
             }
         }
 
         let remaining = (content_w - fixed_sum).max(0);
+        if weights.iter().all(|&part| part == 0) {
+            weights.fill(1);
+        }
+        let total: i64 = weights.iter().sum();
         let mut prop_used = 0i32;
-        let mut prop_idx = 0i32;
+        let mut prop_idx = 0usize;
         let mut widths = Vec::with_capacity(n * 2 - 1);
         for spec in resolved_specs {
             let w = match spec {
                 ColumnWidthSpec::FixedWpu(w) => w.max(0),
                 ColumnWidthSpec::Proportional(_) => {
                     prop_idx += 1;
-                    if prop_count <= 0 {
-                        0
-                    } else if prop_idx == prop_count {
+                    if prop_idx == weights.len() {
                         (remaining - prop_used).max(120)
                     } else {
-                        let share = (remaining / prop_count).max(120);
+                        let share = i64::from(remaining) * weights[prop_idx - 1] / total;
+                        let share = i32::try_from(share).unwrap_or(remaining).max(120);
                         prop_used += share;
                         share
                     }
@@ -3367,7 +3374,8 @@ impl ColumnDef {
         let n = num_cols.max(2);
         let mut specs = Vec::with_capacity(n as usize * 2 - 1);
         for i in 0..n {
-            specs.push(ColumnWidthSpec::Proportional(0x8000));
+            // The part of the whole width in 1/65536, `0x5555` for each of three columns.
+            specs.push(ColumnWidthSpec::Proportional((0x1_0000 / u32::from(n)) as u16));
             if i + 1 < n {
                 specs.push(ColumnWidthSpec::FixedWpu(gutter_wpu.max(0)));
             }
