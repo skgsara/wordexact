@@ -1375,29 +1375,6 @@ fn numbered_box(prefix: &WpdPrefix, t: &Token) -> Option<BoxSpec> {
     BoxSpec::read(rv, prefix).filter(|s| (0x81..=0x85).contains(&s.counter))
 }
 
-/// Give every box in `new` a caption of its own when its caption is also that of an earlier box in
-/// `new` or of one in `old`, because the captions show different numbers.
-pub(crate) fn separate_captions<'a>(
-    prefix: &mut WpdPrefix,
-    old: impl IntoIterator<Item = &'a Token>,
-    new: &mut [Token],
-) {
-    if !new.iter().any(|t| numbered_box(prefix, t).is_some_and(|s| s.caption_pid != 0)) {
-        return;
-    }
-    let caption = |prefix: &WpdPrefix, t: &Token| numbered_box(prefix, t).map(|s| s.caption_pid).filter(|&p| p != 0);
-    let mut used: std::collections::BTreeSet<u16> =
-        old.into_iter().filter_map(|t| caption(prefix, t)).collect();
-    for t in new {
-        let Some(pid) = caption(prefix, t).filter(|&p| !used.insert(p)) else { continue };
-        let Some(p) = prefix.packet_by_id(pid).cloned() else { continue };
-        let copy = prefix.append_packet(p.flags, p.packet_type, p.use_count, p.data);
-        if let Token::RawVariable(rv) = t {
-            rv.remap_prefix_ids(&[(pid, copy)].into());
-        }
-    }
-}
-
 /// Convert a private `0xDB 0x80` box of older wordexact versions, reusing its packets.
 /// A box whose picture cannot be decoded stays as it is.
 pub(crate) fn upgrade_box(prefix: &mut WpdPrefix, rv: &RawVariableFunction) -> Option<RawVariableFunction> {

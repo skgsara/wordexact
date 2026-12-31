@@ -94,9 +94,10 @@ pub struct WpdFile {
 
 /// Parse a complete WP 6/7/8 `.wpd` document from raw bytes.
 pub fn parse_wpd(bytes: &[u8]) -> Result<WpdFile, WpdError> {
-    let prefix = WpdPrefix::parse(bytes)?;
+    let mut prefix = WpdPrefix::parse(bytes)?;
     let doc_area = prefix.doc_area_slice(bytes)?;
     let tokens = decode_document_area(doc_area)?;
+    prefix.note_low_use_counts(&tokens, doc_area);
     Ok(WpdFile { prefix, tokens })
 }
 

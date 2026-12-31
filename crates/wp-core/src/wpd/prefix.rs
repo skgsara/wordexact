@@ -99,6 +99,9 @@ pub fn compute_style_hash(name: &str) -> u16 {
     }
 }
 
+/// Copies of notes, boxes and comments get packets of their own up to this number of packets.
+const MAX_COPIED_PACKETS: usize = 60_000;
+
 /// All prefix IDs that `tokens` refer to.
 fn token_prefix_ids(tokens: &[Token]) -> impl Iterator<Item = u16> + '_ {
     tokens.iter().flat_map(|t| match t {
@@ -615,13 +618,17 @@ pub struct WpdPrefix {
     pub new_document: bool,
 }
 
-/// What a file holds beyond packets and document text. Both lists are empty for nearly all files.
+/// What a file holds beyond packets and document text. All of it is empty for nearly all files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileLeftovers {
     /// Prefix IDs of empty slots whose data offset is not the usual one (see [`EmptySlotOffset`]).
     pub odd_empty_slots: Vec<(u16, EmptySlotOffset)>,
     /// Bytes after the file size recorded in the extended header.
     pub trailing: Vec<u8>,
+    /// SHA-256 of the document area, if the file stores lower use counts than its codes need.
+    /// The counts are corrected once the text differs.
+    #[serde(default)]
+    pub low_counts_area: Option<String>,
 }
 
 /// Data offset stored in the index entry of a packet without data. WP repeats the offset of the
@@ -911,14 +918,22 @@ impl WpdPrefix {
     /// WP 8.1 writes when undo items are not saved with the document. Without a known page count
     /// it is taken from the hard pages.
     pub(crate) fn serialize_with_page_count(&self, doc_area: &[u8], page_count: Option<usize>) -> Vec<u8> {
+        let tokens = super::decode_document_area(doc_area).unwrap_or_default();
         if !self.new_document {
-            return self.serialize_packets(doc_area);
+            let low = self.low_use_counts(&tokens);
+            let as_loaded = |sum: &String| *sum == crate::sha256_hex(doc_area);
+            if low.is_empty() || self.leftovers.low_counts_area.as_ref().is_some_and(as_loaded) {
+                return self.serialize_packets(doc_area);
+            }
+            let mut full = self.clone();
+            full.raise_use_counts(&low);
+            return full.serialize_packets(doc_area);
         }
         let mut full = self.clone();
         let mut hard_pages = 0usize;
         let mut font_uses = std::collections::BTreeMap::<u16, u16>::new();
-        for tok in super::decode_document_area(doc_area).unwrap_or_default() {
-            match &tok {
+        for tok in &tokens {
+            match tok {
                 Token::RawVariable(v) if v.group == 0xD4 && matches!(v.subgroup, 0x1A | 0x1B) => {
                     let uses = font_uses.entry(v.prefix_ids().first().copied().unwrap_or(0)).or_default();
                     *uses = uses.saturating_add(1);
@@ -933,6 +948,8 @@ impl WpdPrefix {
                 p.use_count = uses.saturating_add(u16::from(p.id == 1));
             }
         }
+        let low = full.low_use_counts(&tokens);
+        full.raise_use_counts(&low);
         let page_count = page_count.unwrap_or(hard_pages + 1);
         let pages = u16::try_from(page_count).unwrap_or(u16::MAX);
         full.append_packet(0x08, PACKET_FORMATTER_UNDO_STATE, 1, vec![0; 4]);
@@ -948,6 +965,164 @@ impl WpdPrefix {
         view[20..].fill(0xC0);
         full.append_packet(0x09, 0x6D, 1, view);
         full.serialize_packets(doc_area)
+    }
+
+    /// Uses of every packet as WP 8.1 counts them: the codes in `tokens` and in the packets, and
+    /// the child lists of packets. The second number counts codes that are kept only for Undo.
+    fn packet_uses(&self, tokens: &[Token]) -> Vec<(u16, u16)> {
+        fn add(uses: &mut [(u16, u16)], pid: u16, hidden: bool) {
+            if let Some((shown, undone)) = usize::from(pid).checked_sub(1).and_then(|i| uses.get_mut(i)) {
+                let count = if hidden { undone } else { shown };
+                *count = count.saturating_add(1);
+            }
+        }
+        fn add_codes(uses: &mut [(u16, u16)], tokens: &[Token]) {
+            let mut undone = 0usize;
+            for t in tokens {
+                match t {
+                    Token::RawFixed { code: 0xF1, payload } => match payload.first() {
+                        Some(0) => undone += 1,
+                        Some(1) => undone = undone.saturating_sub(1),
+                        _ => {}
+                    },
+                    Token::RawVariable(v) => {
+                        v.prefix_ids().into_iter().for_each(|pid| add(uses, pid, undone > 0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut uses = vec![(0, 0); self.packets.len()];
+        add_codes(&mut uses, tokens);
+        for p in &self.packets {
+            p.child_ids().unwrap_or_default().into_iter().for_each(|pid| add(&mut uses, pid, false));
+            if let Some(pid) = p.comment_subdoc_pid().filter(|_| p.flags & 1 == 0) {
+                add(&mut uses, pid, false);
+            }
+            for range in p.stream_ranges() {
+                if let Ok(tokens) = super::stream::decode_document_area(&p.data[range]) {
+                    add_codes(&mut uses, &tokens);
+                }
+            }
+        }
+        uses
+    }
+
+    /// Packets whose stored use counts are too low for `tokens`, with the counts they need.
+    /// WP 8.1 frees a packet when its count reaches zero, and then hangs or ends if another code
+    /// still names it. Counts that are too high do no harm.
+    fn low_use_counts(&self, tokens: &[Token]) -> Vec<(usize, u16, u16)> {
+        let mut low = Vec::new();
+        for (i, (p, (mut shown, hidden))) in self.packets.iter().zip(self.packet_uses(tokens)).enumerate() {
+            if p.packet_type == 0 || p.data.is_empty() || (shown, hidden) == (0, 0) {
+                continue;
+            }
+            // Styles have one more use: the list of styles.
+            if matches!(p.packet_type, PACKET_STYLE_DATA | PACKET_OUTLINE_STYLE | 0x41..=0x44) {
+                shown = shown.saturating_add(1);
+            }
+            if shown > p.use_count || hidden > p.hidden_count {
+                low.push((i, shown.max(p.use_count), hidden.max(p.hidden_count)));
+            }
+        }
+        low
+    }
+
+    fn raise_use_counts(&mut self, low: &[(usize, u16, u16)]) {
+        for &(i, shown, hidden) in low {
+            self.packets[i].use_count = shown;
+            self.packets[i].hidden_count = hidden;
+        }
+    }
+
+    /// Remember the text of a file that stores too low use counts, so that it is saved unchanged
+    /// unless it is edited.
+    pub(crate) fn note_low_use_counts(&mut self, tokens: &[Token], doc_area: &[u8]) {
+        if !self.low_use_counts(tokens).is_empty() {
+            self.leftovers.low_counts_area = Some(crate::sha256_hex(doc_area));
+        }
+    }
+
+    /// `true` for packets that belong to one code only: the text of notes, headers, boxes,
+    /// captions and comments. WP 8.1 gives every copy of such a code packets of its own; fonts,
+    /// styles, pictures and borders are shared.
+    fn is_own_packet(&self, pid: u16) -> bool {
+        self.packet_by_id(pid)
+            .is_some_and(|p| matches!(p.packet_type, PACKET_SUBDOCUMENT | PACKET_COMMENT_REF) && !p.data.is_empty())
+    }
+
+    /// Give codes in `new` packets of their own (see [`Self::is_own_packet`]) when their packets
+    /// belong to an earlier code in `new` or to one in `old`.
+    pub(crate) fn separate_own_packets<'a>(
+        &mut self,
+        old: impl IntoIterator<Item = &'a Token>,
+        new: &mut [Token],
+    ) {
+        if !token_prefix_ids(new).any(|pid| self.is_own_packet(pid)) {
+            return;
+        }
+        let mut used = vec![false; self.packets.len() + 1];
+        for t in old {
+            if let Token::RawVariable(v) = t {
+                for pid in v.prefix_ids() {
+                    if let Some(u) = used.get_mut(usize::from(pid)) {
+                        *u = true;
+                    }
+                }
+            }
+        }
+        for t in new {
+            let Token::RawVariable(v) = t else { continue };
+            let mut map = BTreeMap::new();
+            for pid in v.prefix_ids() {
+                let taken = used.get_mut(usize::from(pid)).is_some_and(|u| std::mem::replace(u, true));
+                if taken && !map.contains_key(&pid) && self.is_own_packet(pid) {
+                    if let Some(copy) = self.copy_own_packet(pid, 0) {
+                        map.insert(pid, copy);
+                    }
+                }
+            }
+            if !map.is_empty() {
+                v.remap_prefix_ids(&map);
+            }
+        }
+    }
+
+    /// Append a copy of packet `pid` and of the packets that only it uses.
+    fn copy_own_packet(&mut self, pid: u16, depth: usize) -> Option<u16> {
+        // Packet numbers have 16 bits, and saving adds a few more. Without room the packet stays
+        // shared, which its use count allows.
+        if self.packets.len() >= MAX_COPIED_PACKETS || depth > 8 {
+            return None;
+        }
+        let mut pkt = self.packet_by_id(pid)?.clone();
+        let new_pid = self.append_packet(pkt.flags, pkt.packet_type, 1, Vec::new());
+        if let Some(copy) = pkt.comment_subdoc_pid().and_then(|text| self.copy_own_packet(text, depth + 1)) {
+            pkt.data[2..4].copy_from_slice(&copy.to_le_bytes());
+        }
+        for range in pkt.stream_ranges() {
+            let Ok(mut tokens) = super::stream::decode_document_area(&pkt.data[range.clone()]) else {
+                continue;
+            };
+            let mut changed = false;
+            for t in &mut tokens {
+                let Token::RawVariable(v) = t else { continue };
+                let mut map = BTreeMap::new();
+                for child in v.prefix_ids() {
+                    if child != pid && self.is_own_packet(child) {
+                        map.extend(self.copy_own_packet(child, depth + 1).map(|copy| (child, copy)));
+                    }
+                }
+                changed |= !map.is_empty();
+                v.remap_prefix_ids(&map);
+            }
+            let bytes = super::stream::encode_document_area(&tokens);
+            if changed && bytes.len() == range.len() {
+                pkt.data[range].copy_from_slice(&bytes);
+            }
+        }
+        self.packets[usize::from(new_pid) - 1].data = pkt.data;
+        Some(new_pid)
     }
 
     fn serialize_packets(&self, doc_area: &[u8]) -> Vec<u8> {

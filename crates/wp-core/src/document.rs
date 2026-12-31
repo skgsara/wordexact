@@ -1369,7 +1369,8 @@ impl Document {
         }
     }
 
-    /// Insert a slice of tokens sequentially at the cursor position.
+    /// Insert a slice of tokens sequentially at the cursor position. Copies of notes, headers,
+    /// comments and boxes that are in the text already get packets of their own.
     pub fn insert_tokens(&mut self, tokens: &[Token]) {
         if tokens.is_empty() {
             return;
@@ -1379,7 +1380,10 @@ impl Document {
         if self.cursor < min {
             self.cursor = min;
         }
-        let tokens = self.fit_into_table(Self::without_split_undo_text(tokens));
+        let mut tokens = self.fit_into_table(Self::without_split_undo_text(tokens));
+        if let Some(prefix) = self.wpd_prefix.as_mut() {
+            prefix.separate_own_packets(self.tokens.iter(), &mut tokens);
+        }
         let count = tokens.len();
         let pos = self.cursor;
         self.splice_tokens_raw(pos, pos, tokens);
@@ -1444,9 +1448,6 @@ impl Document {
                 self.snapshot_prefix_replace_if_capturing();
                 self.ensure_wpd_prefix_mut().adopt_packets(source, &mut tokens);
             }
-        }
-        if let Some(prefix) = self.wpd_prefix.as_mut() {
-            crate::native_graphics::separate_captions(prefix, self.tokens.iter(), &mut tokens);
         }
         self.insert_tokens(&tokens);
     }

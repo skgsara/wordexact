@@ -520,11 +520,13 @@ fn pasting_brings_the_packets_along() {
     assert!(log.redo(&mut dst, &mut sel));
     assert!(dst.to_wpd_bytes() == pasted);
 
-    // Within the same document nothing is copied.
+    // Within the same document only the note's text is copied, as WP 8.1 does.
     let packets = src.wpd_prefix().unwrap().packets.clone();
     let own = src.wpd_prefix().cloned();
     src.insert_tokens_from(own.as_ref(), &clip);
-    assert_eq!(src.wpd_prefix().unwrap().packets, packets);
+    let now = &src.wpd_prefix().unwrap().packets;
+    assert_eq!(now[..packets.len()], packets);
+    assert_eq!(now[packets.len()..].iter().map(|p| p.packet_type).collect::<Vec<_>>(), [0x08]);
 }
 
 #[test]
