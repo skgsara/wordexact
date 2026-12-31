@@ -1024,6 +1024,15 @@ impl PageLayout {
             }
             y_end = y_end.max(ry1);
         }
+        // Boxes can reach below the last line, or stand above the first.
+        for b in &p.graphics_boxes {
+            let lines = b.caption_lines.iter().map(|l| (l.y_top_wpu, l.line_height_wpu));
+            for (y, height) in std::iter::once((b.y_wpu, b.height_wpu)).chain(lines) {
+                y_start = y_start.min(y.max(0));
+                y_end = y_end.max(y + height.max(0));
+            }
+            saw_content = true;
+        }
         if !saw_content {
             y_end = y_start + 400;
         } else {

@@ -672,6 +672,41 @@ mod tests {
         );
     }
 
+    /// In Draft view a box that reached below the last line stayed on the screen when deleted.
+    #[test]
+    fn draft_view_shows_and_clears_boxes_below_the_text() {
+        let renderer = PageRenderer::new();
+        let cfg = RenderConfig { view_mode: ViewMode::Draft, show_reveal_codes: false, ..RenderConfig::default() };
+        let line = |doc: &mut Document| doc.insert_str("a line\n");
+        for page_break in [false, true] {
+            let mut doc = Document::new();
+            line(&mut doc);
+            let def = wp_core::GraphicsBoxDef { width_wpu: 2400, height_wpu: 3000, ..Default::default() };
+            doc.insert_text_box(&"text in the box".chars().map(Token::Char).collect::<Vec<_>>(), def, None);
+            line(&mut doc);
+            if page_break {
+                doc.insert_token(Token::HardPage);
+                line(&mut doc);
+            }
+            let mut cache = wp_core::PagedLayout::new();
+            let mut view = None;
+            let mut check = |doc: &Document, step: &str| {
+                renderer.render_with_cache_into(doc, &cfg, &mut cache, &mut view);
+                let cold = renderer.render(doc, &cfg);
+                assert_eq!(view.as_ref().unwrap().buffer.as_bytes(), cold.as_bytes(), "{step}");
+                view.as_ref().unwrap().page_rects.clone()
+            };
+            let with_box = check(&doc, "with the box");
+            // The strip of the page holds the whole box.
+            assert!(with_box[0].h >= wp_core::Wpu(3000).to_pixels(cfg.dpi));
+            let is_box = |t: &Token| matches!(t, Token::RawVariable(v) if v.group == 0xDF);
+            doc.set_cursor(doc.tokens().iter().position(is_box).unwrap());
+            doc.delete_forward();
+            let without = check(&doc, "without the box");
+            assert!(without[0].h < with_box[0].h);
+        }
+    }
+
     #[test]
     fn phase8_bundled_freetype_version_integer_scaling_and_overflow_guards() {
         let engine = FontEngine::new().expect("FreeType initializes");
