@@ -276,7 +276,7 @@ fn code(subgroup: u8, deletable: &[u8]) -> Token {
     // WP sets the low flag on both codes of a command with parameters.
     let mut body = vec![u8::from(subgroup >= FIRST_PAIR), 0x00, 0x00];
     body.extend_from_slice(deletable);
-    Token::RawVariable(RawVariableFunction { group: GROUP, subgroup, body })
+    Token::RawVariable(RawVariableFunction::new(GROUP, subgroup, body))
 }
 
 /// The code of a command without parameters.

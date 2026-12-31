@@ -1,7 +1,4 @@
-//! Pure-safe two-stack gap buffer for `O(1)` amortized local editing over token streams.
-//!
-//! Stores logical elements in `[left[0], .., left[left.len()-1], right[right.len()-1], .., right[0]]`,
-//! where `right` is reversed so the gap sits directly between `left.last()` and `right.last()`.
+//! Pure-safe gap buffer for `O(1)` amortized local editing over token streams.
 
 use serde::de::{SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
@@ -11,12 +8,13 @@ use std::iter::FusedIterator;
 use std::marker::PhantomData;
 use std::ops::{Index, Range};
 
-/// Two-stack gap buffer offering `O(1)` amortized local edits and `O(1)` random access.
+/// Gap buffer in one allocation: `buf[..gap]` is the text before the gap, `buf[gap + hole..]` the
+/// text after it, both in reading order. The hole holds default values.
 #[derive(Clone)]
 pub struct GapBuffer<T> {
-    left: Vec<T>,
-    /// Logical suffix stored in reverse order (`right.last()` is at logical index `left.len()`).
-    right: Vec<T>,
+    buf: Vec<T>,
+    gap: usize,
+    hole: usize,
 }
 
 impl<T> Default for GapBuffer<T> {
@@ -26,198 +24,205 @@ impl<T> Default for GapBuffer<T> {
 }
 
 impl<T> GapBuffer<T> {
-    /// Create an empty gap buffer.
     pub fn new() -> Self {
         Self {
-            left: Vec::new(),
-            right: Vec::new(),
+            buf: Vec::new(),
+            gap: 0,
+            hole: 0,
         }
     }
-
-    /// Create an empty gap buffer with pre-allocated capacity in the left stack.
     pub fn with_capacity(cap: usize) -> Self {
         Self {
-            left: Vec::with_capacity(cap),
-            right: Vec::new(),
+            buf: Vec::with_capacity(cap),
+            gap: 0,
+            hole: 0,
         }
     }
-
     /// Wrap an existing `Vec<T>` with zero copies (gap starts at the end).
     pub fn from_vec(vec: Vec<T>) -> Self {
+        let n = vec.len();
         Self {
-            left: vec,
-            right: Vec::new(),
+            buf: vec,
+            gap: n,
+            hole: 0,
         }
     }
-
-    /// Total number of logical elements.
     #[inline]
     pub fn len(&self) -> usize {
-        self.left.len() + self.right.len()
+        self.buf.len() - self.hole
     }
-
-    /// Returns `true` if there are no elements.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.left.is_empty() && self.right.is_empty()
+        self.len() == 0
     }
-
-    /// Current logical index of the gap (`0..=self.len()`).
     #[inline]
     pub fn gap_pos(&self) -> usize {
-        self.left.len()
+        self.gap
     }
-
-    /// Move the internal gap to `pos` (clamped to `0..=self.len()`).
-    pub fn move_gap_to(&mut self, pos: usize) {
-        let target = pos.min(self.len());
-        let left_len = self.left.len();
-        if target < left_len {
-            let count = left_len - target;
-            self.right.reserve(count);
-            for _ in 0..count {
-                if let Some(item) = self.left.pop() {
-                    self.right.push(item);
-                }
-            }
-        } else if target > left_len {
-            let count = target - left_len;
-            self.left.reserve(count);
-            for _ in 0..count {
-                if let Some(item) = self.right.pop() {
-                    self.left.push(item);
-                }
-            }
-        }
-    }
-
-    /// Return a reference to the element at logical `index`, or `None` if out of bounds.
     #[inline]
     pub fn get(&self, index: usize) -> Option<&T> {
-        let left_len = self.left.len();
-        if index < left_len {
-            self.left.get(index)
+        self.buf.get(if index < self.gap {
+            index
         } else {
-            let r_off = index - left_len;
-            if r_off < self.right.len() {
-                Some(&self.right[self.right.len() - 1 - r_off])
-            } else {
-                None
-            }
-        }
+            index + self.hole
+        })
     }
-
-    /// Return a mutable reference to the element at logical `index`, or `None` if out of bounds.
     #[inline]
     pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        let left_len = self.left.len();
-        if index < left_len {
-            self.left.get_mut(index)
+        self.buf.get_mut(if index < self.gap {
+            index
         } else {
-            let r_off = index - left_len;
-            let r_len = self.right.len();
-            if r_off < r_len {
-                Some(&mut self.right[r_len - 1 - r_off])
-            } else {
-                None
-            }
-        }
+            index + self.hole
+        })
     }
-
-    /// Return the first logical element, if non-empty.
     #[inline]
     pub fn first(&self) -> Option<&T> {
         self.get(0)
     }
-
-    /// Return the last logical element, if non-empty.
     #[inline]
     pub fn last(&self) -> Option<&T> {
-        if let Some(item) = self.right.first() {
-            Some(item)
-        } else {
-            self.left.last()
+        self.len().checked_sub(1).and_then(|i| self.get(i))
+    }
+    #[inline]
+    pub fn iter(&self) -> GapIter<'_, T> {
+        self.iter_range(0..self.len())
+    }
+    /// Iterate over `range` (clamped to `0..len`).
+    #[inline]
+    pub fn iter_range(&self, range: Range<usize>) -> GapIter<'_, T> {
+        let len = self.len();
+        let lo = range.start.min(len);
+        let hi = range.end.min(len).max(lo);
+        let g = self.gap;
+        GapIter {
+            left: self.buf[lo.min(g)..hi.min(g)].iter(),
+            right: self.buf[lo.max(g) + self.hole..hi.max(g) + self.hole].iter(),
         }
     }
+    /// Mutate every element in `range` (clamped to `0..len`) in forward logical order.
+    pub fn for_each_mut_in_range(&mut self, range: Range<usize>, mut f: impl FnMut(&mut T)) {
+        let len = self.len();
+        let lo = range.start.min(len);
+        let hi = range.end.min(len).max(lo);
+        for i in lo..hi {
+            if let Some(t) = self.get_mut(i) {
+                f(t);
+            }
+        }
+    }
+    pub fn contains(&self, needle: &T) -> bool
+    where
+        T: PartialEq,
+    {
+        self.iter().any(|item| item == needle)
+    }
+    pub fn to_vec(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        let mut out = Vec::with_capacity(self.len());
+        out.extend(self.iter().cloned());
+        out
+    }
+}
 
-    /// Insert `item` at logical index `pos` (panics if `pos > self.len()`).
+impl<T: Default> GapBuffer<T> {
+    /// Move the internal gap to `pos` (clamped to `0..=self.len()`).
+    pub fn move_gap_to(&mut self, pos: usize) {
+        let pos = pos.min(self.len());
+        if self.hole > 0 {
+            while self.gap > pos {
+                self.gap -= 1;
+                self.buf.swap(self.gap, self.gap + self.hole);
+            }
+            while self.gap < pos {
+                self.buf.swap(self.gap, self.gap + self.hole);
+                self.gap += 1;
+            }
+        }
+        self.gap = pos;
+    }
+    /// Move the gap to `pos` with room for at least `n` more elements.
+    fn open(&mut self, pos: usize, n: usize) {
+        self.move_gap_to(pos);
+        if self.hole >= n {
+            return;
+        }
+        // A sixteenth of slack: growth stays cheap and little memory lies idle.
+        let more = n - self.hole + (self.len() / 16).max(64);
+        let old = self.buf.len();
+        self.buf.reserve_exact(more);
+        self.buf.resize_with(old + more, T::default);
+        for i in (self.gap + self.hole..old).rev() {
+            self.buf.swap(i, i + more);
+        }
+        self.hole += more;
+    }
     pub fn insert(&mut self, pos: usize, item: T) {
         assert!(
             pos <= self.len(),
             "GapBuffer::insert index {pos} out of bounds for len {}",
             self.len()
         );
-        self.move_gap_to(pos);
-        self.left.push(item);
+        self.open(pos, 1);
+        self.buf[self.gap] = item;
+        self.gap += 1;
+        self.hole -= 1;
     }
-
-    /// Insert cloned elements from `items` at logical index `pos` in forward order.
     pub fn insert_slice(&mut self, pos: usize, items: &[T])
     where
         T: Clone,
     {
-        if items.is_empty() {
-            return;
-        }
         assert!(
             pos <= self.len(),
             "GapBuffer::insert_slice index {pos} out of bounds for len {}",
             self.len()
         );
-        self.move_gap_to(pos);
-        self.left.extend_from_slice(items);
+        self.open(pos, items.len());
+        for t in items {
+            self.buf[self.gap] = t.clone();
+            self.gap += 1;
+            self.hole -= 1;
+        }
     }
-
-    /// Insert items from an iterator at logical index `pos` in forward order.
     pub fn insert_iter(&mut self, pos: usize, items: impl IntoIterator<Item = T>) {
-        assert!(
-            pos <= self.len(),
-            "GapBuffer::insert_iter index {pos} out of bounds for len {}",
-            self.len()
-        );
-        self.move_gap_to(pos);
-        self.left.extend(items);
+        for (i, t) in items.into_iter().enumerate() {
+            self.insert(pos + i, t);
+        }
     }
-
-    /// Remove and return the element at logical index `pos` (panics if `pos >= self.len()`).
-    ///
-    /// Fast paths avoid moving the gap when deleting immediately at either edge.
     pub fn remove(&mut self, pos: usize) -> T {
         let len = self.len();
         assert!(
             pos < len,
             "GapBuffer::remove index {pos} out of bounds for len {len}"
         );
-        let left_len = self.left.len();
-        if pos == left_len {
-            self.right.pop().expect("right is non-empty when pos < len")
-        } else if pos + 1 == left_len {
-            self.left.pop().expect("left is non-empty when pos + 1 == left_len")
-        } else {
-            self.move_gap_to(pos);
-            self.right.pop().expect("right is non-empty after move_gap_to")
+        if pos + 1 == self.gap {
+            self.gap -= 1;
+            self.hole += 1;
+            return std::mem::take(&mut self.buf[self.gap]);
         }
+        self.move_gap_to(pos);
+        let t = std::mem::take(&mut self.buf[self.gap + self.hole]);
+        self.hole += 1;
+        t
     }
-
     /// Remove and return all elements in `[start, end)` in forward logical order.
     pub fn drain_range(&mut self, start: usize, end: usize) -> Vec<T> {
         let len = self.len();
         let lo = start.min(end).min(len);
-        let hi = start.max(end).min(len);
-        if lo == hi {
+        let n = start.max(end).min(len) - lo;
+        if n == 0 {
             return Vec::new();
         }
-        let count = hi - lo;
         self.move_gap_to(lo);
-        let mut removed = Vec::with_capacity(count);
-        for _ in 0..count {
-            if let Some(item) = self.right.pop() {
-                removed.push(item);
-            }
-        }
-        removed
+        let at = lo + self.hole;
+        let out = self.buf[at..at + n]
+            .iter_mut()
+            .map(std::mem::take)
+            .collect();
+        self.hole += n;
+        out
     }
-
     /// Replace `[start, end)` with `replacement`, returning the removed elements in forward order.
     pub fn splice_range(
         &mut self,
@@ -226,91 +231,15 @@ impl<T> GapBuffer<T> {
         replacement: impl IntoIterator<Item = T>,
     ) -> Vec<T> {
         let removed = self.drain_range(start, end);
-        let lo = start.min(end).min(self.len());
-        self.move_gap_to(lo);
-        self.left.extend(replacement);
+        self.insert_iter(start.min(end).min(self.len()), replacement);
         removed
-    }
-
-    /// Return a zero-allocation double-ended, exact-size iterator over all logical elements.
-    #[inline]
-    pub fn iter(&self) -> GapIter<'_, T> {
-        GapIter {
-            left: self.left.iter(),
-            right: self.right.iter().rev(),
-        }
-    }
-
-    /// Return a zero-allocation double-ended, exact-size iterator over `range` (clamped to `0..len`).
-    #[inline]
-    pub fn iter_range(&self, range: Range<usize>) -> GapIter<'_, T> {
-        let len = self.len();
-        let lo = range.start.min(len);
-        let hi = range.end.min(len).max(lo);
-        let left_len = self.left.len();
-        let r_len = self.right.len();
-
-        let l_start = lo.min(left_len);
-        let l_end = hi.min(left_len);
-
-        let r_lo_logical = lo.saturating_sub(left_len);
-        let r_hi_logical = hi.saturating_sub(left_len);
-        let r_slice_start = r_len.saturating_sub(r_hi_logical);
-        let r_slice_end = r_len.saturating_sub(r_lo_logical);
-
-        GapIter {
-            left: self.left[l_start..l_end].iter(),
-            right: self.right[r_slice_start..r_slice_end].iter().rev(),
-        }
-    }
-
-    /// Mutate every element in `range` (clamped to `0..len`) in forward logical order.
-    pub fn for_each_mut_in_range(&mut self, range: Range<usize>, mut f: impl FnMut(&mut T)) {
-        let len = self.len();
-        let lo = range.start.min(len);
-        let hi = range.end.min(len).max(lo);
-        let left_len = self.left.len();
-        let r_len = self.right.len();
-
-        let l_start = lo.min(left_len);
-        let l_end = hi.min(left_len);
-        for item in &mut self.left[l_start..l_end] {
-            f(item);
-        }
-
-        let r_lo_logical = lo.saturating_sub(left_len);
-        let r_hi_logical = hi.saturating_sub(left_len);
-        let r_slice_start = r_len.saturating_sub(r_hi_logical);
-        let r_slice_end = r_len.saturating_sub(r_lo_logical);
-        for item in self.right[r_slice_start..r_slice_end].iter_mut().rev() {
-            f(item);
-        }
-    }
-
-    /// Returns `true` if `needle` appears in the buffer.
-    pub fn contains(&self, needle: &T) -> bool
-    where
-        T: PartialEq,
-    {
-        self.iter().any(|item| item == needle)
-    }
-
-    /// Collect all logical elements into a contiguous `Vec<T>`.
-    pub fn to_vec(&self) -> Vec<T>
-    where
-        T: Clone,
-    {
-        let mut out = Vec::with_capacity(self.len());
-        out.extend(self.left.iter().cloned());
-        out.extend(self.right.iter().rev().cloned());
-        out
     }
 }
 
 /// Zero-allocation double-ended iterator over a `GapBuffer<T>` or subrange thereof.
 pub struct GapIter<'a, T> {
     left: std::slice::Iter<'a, T>,
-    right: std::iter::Rev<std::slice::Iter<'a, T>>,
+    right: std::slice::Iter<'a, T>,
 }
 
 impl<T> Clone for GapIter<'_, T> {
@@ -334,6 +263,13 @@ impl<'a, T> Iterator for GapIter<'a, T> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let n = self.left.len() + self.right.len();
         (n, Some(n))
+    }
+
+    /// Two plain loops, without asking for each element which side it is on.
+    #[inline]
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, mut f: F) -> B {
+        let init = self.left.fold(init, &mut f);
+        self.right.fold(init, f)
     }
 }
 

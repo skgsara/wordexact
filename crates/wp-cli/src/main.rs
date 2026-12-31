@@ -1947,31 +1947,31 @@ mod tests {
 
         // Verify diff.rs strips deletable trailing bytes on D1:02, D1:1A, D1:1B, D8:02, D9:02.
         let with_del = vec![
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD1,
-                subgroup: 0x02,
-                body: vec![0x00, 0x01, 0x00, 0x05, 0x00, 0x0a],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD1,
-                subgroup: 0x1A,
-                body: vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD1,
-                subgroup: 0x1B,
-                body: vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD8,
-                subgroup: 0x02,
-                body: vec![0x00, 0x04, 0x00, 0x01, 0x00, 0x05, 0x00, 0xaa],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD9,
-                subgroup: 0x02,
-                body: vec![0x00, 0x02, 0x00, 0x00, 0x03, 0xbb],
-            }),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD1,
+                0x02,
+                vec![0x00, 0x01, 0x00, 0x05, 0x00, 0x0a],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD1,
+                0x1A,
+                vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD1,
+                0x1B,
+                vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD8,
+                0x02,
+                vec![0x00, 0x04, 0x00, 0x01, 0x00, 0x05, 0x00, 0xaa],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD9,
+                0x02,
+                vec![0x00, 0x02, 0x00, 0x00, 0x03, 0xbb],
+            )),
         ];
         let (canon, counts) = diff::canonicalize_tokens(&with_del);
         assert_eq!(counts.d1_02_deletable_stripped, 1);
@@ -1995,24 +1995,24 @@ mod tests {
         let (prefix, open_style) = WpdPrefix::minimal_wp81();
         let mut tokens_a = open_style.clone();
         // Simulated live WP 8.1 stream with spellcheck, F1 insert/delete spans, D0 04/09, SRt, deletable D3 05, ISRt.
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD4,
-            subgroup: 0x5F,
-            body: vec![0, 6, 0, 3, 0, 0, 0, 0, 3],
-        }));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD4,
+            0x5F,
+            vec![0, 6, 0, 3, 0, 0, 0, 0, 3],
+        )));
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x02, 0x01, 0x00],
+            payload: Box::new(vec![0x02, 0x01, 0x00]),
         });
         tokens_a.push(Token::Char('A'));
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x00, 0x02, 0x00],
+            payload: Box::new(vec![0x00, 0x02, 0x00]),
         });
         tokens_a.push(Token::Char('Z')); // deleted!
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x01, 0x02, 0x00],
+            payload: Box::new(vec![0x01, 0x02, 0x00]),
         });
         tokens_a.push(Token::SoftReturn);
         tokens_a.push(Token::Char('B'));
@@ -2020,24 +2020,24 @@ mod tests {
         tokens_a.push(Token::Char('D'));
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x03, 0x01, 0x00],
+            payload: Box::new(vec![0x03, 0x01, 0x00]),
         });
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x04,
-            body: vec![0, 0, 0],
-        }));
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD3,
-            subgroup: 0x05,
-            body: vec![0x00, 0x01, 0x00, 0x02, 0x00], // deletable prev=0
-        }));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD0,
+            0x04,
+            vec![0, 0, 0],
+        )));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD3,
+            0x05,
+            vec![0x00, 0x01, 0x00, 0x02, 0x00],
+        )));
         tokens_a.push(Token::Char('C'));
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x09,
-            body: vec![0, 0, 0],
-        }));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD0,
+            0x09,
+            vec![0, 0, 0],
+        )));
 
         let mut tokens_b = open_style;
         tokens_b.extend([

@@ -5,7 +5,10 @@
 use wp_core::{Document, Token};
 
 fn mark(sub: u8) -> Token {
-    Token::RawFixed { code: 0xF1, payload: vec![sub, 1, 0] }
+    Token::RawFixed {
+        code: 0xF1,
+        payload: Box::new(vec![sub, 1, 0]),
+    }
 }
 
 fn chars(s: &str) -> Vec<Token> {

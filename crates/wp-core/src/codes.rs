@@ -107,14 +107,39 @@ impl Attribute {
 
 /// Unparsed variable-length multi-byte WP function (`0xD0..=0xEF`), preserved verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RawVariableFunction {
+pub struct RawVariableData {
     pub group: u8,
     pub subgroup: u8,
     /// Inner bytes between `[group, subgroup, size_u16]` and `[size_u16, group]`.
     pub body: Vec<u8>,
 }
 
+/// Boxed so that a [`Token`] takes 16 bytes; most tokens are characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RawVariableFunction(Box<RawVariableData>);
+
+impl std::ops::Deref for RawVariableFunction {
+    type Target = RawVariableData;
+    fn deref(&self) -> &RawVariableData {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for RawVariableFunction {
+    fn deref_mut(&mut self) -> &mut RawVariableData {
+        &mut self.0
+    }
+}
+
 impl RawVariableFunction {
+    pub fn new(group: u8, subgroup: u8, body: Vec<u8>) -> Self {
+        Self(Box::new(RawVariableData {
+            group,
+            subgroup,
+            body,
+        }))
+    }
+
     /// Function flags byte (`body[0]`), if present.
     pub fn flags(&self) -> Option<u8> {
         self.body.first().copied()
@@ -312,11 +337,7 @@ impl RawVariableFunction {
         let mut body = Vec::with_capacity(14);
         body.extend_from_slice(&[0x80, 0x01, p0, p1, 0x01, 0x00, occ]);
         body.extend_from_slice(&tail);
-        Self {
-            group: 0xD6,
-            subgroup: kind.to_wpd_subgroup(),
-            body,
-        }
+        RawVariableFunction::new(0xD6, kind.to_wpd_subgroup(), body)
     }
 
     /// Decode Header Separation Distance (`0xD1 0x1A`) in WPU.
@@ -348,21 +369,13 @@ impl RawVariableFunction {
     /// Build a clean non-deletable Header Separation Distance (`0xD1 0x1A`) function.
     pub fn header_distance(wpu: Wpu) -> Self {
         let [lo, hi] = (wpu.0.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
-        Self {
-            group: 0xD1,
-            subgroup: 0x1A,
-            body: vec![0x00, 0x02, 0x00, lo, hi],
-        }
+        RawVariableFunction::new(0xD1, 0x1A, vec![0x00, 0x02, 0x00, lo, hi])
     }
 
     /// Build a clean non-deletable Footer Separation Distance (`0xD1 0x1B`) function.
     pub fn footer_distance(wpu: Wpu) -> Self {
         let [lo, hi] = (wpu.0.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
-        Self {
-            group: 0xD1,
-            subgroup: 0x1B,
-            body: vec![0x00, 0x02, 0x00, lo, hi],
-        }
+        RawVariableFunction::new(0xD1, 0x1B, vec![0x00, 0x02, 0x00, lo, hi])
     }
 
     /// Decode Suppress Page Characteristics bitmask (`0xD1 0x02`).
@@ -376,11 +389,7 @@ impl RawVariableFunction {
 
     /// Build a Suppress Page Characteristics (`0xD1 0x02`, 13 bytes matching WP 8.1) function.
     pub fn suppress(mask: u8) -> Self {
-        Self {
-            group: 0xD1,
-            subgroup: 0x02,
-            body: vec![0x00, 0x01, 0x00, mask, 0x00, 0x0A],
-        }
+        RawVariableFunction::new(0xD1, 0x02, vec![0x00, 0x01, 0x00, mask, 0x00, 0x0A])
     }
 
     /// Decode Page Number Position (`0xD1 0x03`): `(position, font_pid, size_50pt)`.
@@ -413,11 +422,7 @@ impl RawVariableFunction {
         del[18] = 0xC8;
         del[20] = 0x03;
         body.extend_from_slice(&del);
-        Self {
-            group: 0xD1,
-            subgroup: 0x03,
-            body,
-        }
+        RawVariableFunction::new(0xD1, 0x03, body)
     }
 
     /// Decode Page Number Format packet PID (`0xD1 0x18`, referencing packet type `0x62`).
@@ -431,11 +436,7 @@ impl RawVariableFunction {
     /// Build a Page Number Format (`0xD1 0x18`) function referencing a type-`0x62` packet PID.
     pub fn page_number_format(pid: u16) -> Self {
         let [p0, p1] = pid.to_le_bytes();
-        Self {
-            group: 0xD1,
-            subgroup: 0x18,
-            body: vec![0x80, 0x01, p0, p1, 0x00, 0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xD1, 0x18, vec![0x80, 0x01, p0, p1, 0x00, 0x00, 0x00, 0x00])
     }
 
     /// Decode Page Numbering Method (`0xD9 0x02`, level `0x00`).
@@ -453,11 +454,11 @@ impl RawVariableFunction {
 
     /// Build a clean non-deletable Page Numbering Method (`0xD9 0x02`) function.
     pub fn page_number_method_code(method: PageNumberMethod) -> Self {
-        Self {
-            group: 0xD9,
-            subgroup: 0x02,
-            body: vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()],
-        }
+        RawVariableFunction::new(
+            0xD9,
+            0x02,
+            vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()],
+        )
     }
 
     /// Decode Set New Page Number Value (`0xD8 0x02`, level `0x0001`).
@@ -477,11 +478,7 @@ impl RawVariableFunction {
     /// Build a clean non-deletable Set New Page Number Value (`0xD8 0x02`) function.
     pub fn new_page_number_code(val: u16) -> Self {
         let [lo, hi] = val.max(1).to_le_bytes();
-        Self {
-            group: 0xD8,
-            subgroup: 0x02,
-            body: vec![0x00, 0x04, 0x00, 0x01, 0x00, lo, hi],
-        }
+        RawVariableFunction::new(0xD8, 0x02, vec![0x00, 0x04, 0x00, 0x01, 0x00, lo, hi])
     }
 
     /// Decode Paper Size/Orientation (`0xD1 0x11`) returning `(width_wpu, height_wpu)`.
@@ -575,11 +572,7 @@ impl RawVariableFunction {
         body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
         body.extend_from_slice(&nd);
         body.extend_from_slice(&del);
-        Self {
-            group: 0xD1,
-            subgroup: 0x11,
-            body,
-        }
+        RawVariableFunction::new(0xD1, 0x11, body)
     }
 
     /// Decode an inline Display Number On token (`0xDA 0x04` Page Number, `0xDA 0x14` Total Pages).
@@ -612,29 +605,21 @@ impl RawVariableFunction {
 
     /// Build an inline Display Number On (`0xDA 0x04` / `0x14`, 13 bytes matching WP 8.1) function.
     pub fn inline_number_on_code(kind: InlineNumberKind) -> Self {
-        Self {
-            group: 0xDA,
-            subgroup: kind.on_subgroup(),
-            body: vec![0x03, 0x01, 0x00, 0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(
+            0xDA,
+            kind.on_subgroup(),
+            vec![0x03, 0x01, 0x00, 0x00, 0x00, 0x00],
+        )
     }
 
     /// Build an inline Display Number Off (`0xDA 0x05` / `0x15`, 10 bytes matching WP 8.1) function.
     pub fn inline_number_off_code(kind: InlineNumberKind) -> Self {
-        Self {
-            group: 0xDA,
-            subgroup: kind.off_subgroup(),
-            body: vec![0x03, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xDA, kind.off_subgroup(), vec![0x03, 0x00, 0x00])
     }
 
     /// Build a clean non-deletable Justification (`0xD3 0x05`) variable function (`0=Left..4=All`).
     pub fn justification(code: u8) -> Self {
-        Self {
-            group: 0xD3,
-            subgroup: 0x05,
-            body: vec![0x00, 0x01, 0x00, code],
-        }
+        RawVariableFunction::new(0xD3, 0x05, vec![0x00, 0x01, 0x00, code])
     }
 
     /// Returns `true` for a Hard Left Indent / QuickIndent (`0xE0 0x30`) code.
@@ -644,21 +629,13 @@ impl RawVariableFunction {
 
     /// Build a clean non-deletable Hard Left Indent / QuickIndent (`0xE0 0x30`) function.
     pub fn hard_left_indent() -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: 0x30,
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, 0x30, vec![0x00, 0x00, 0x00])
     }
 
     /// Build a clean non-deletable Line Spacing (`0xD3 0x01`) variable function (16.16 fixed-point).
     pub fn line_spacing(fp16: u32) -> Self {
         let [b0, b1, b2, b3] = fp16.to_le_bytes();
-        Self {
-            group: 0xD3,
-            subgroup: 0x01,
-            body: vec![0x00, 0x04, 0x00, b0, b1, b2, b3],
-        }
+        RawVariableFunction::new(0xD3, 0x01, vec![0x00, 0x04, 0x00, b0, b1, b2, b3])
     }
 
     /// Returns the system style number if this is a Global On (`0xDD 0x0A`) function.
@@ -702,31 +679,31 @@ impl RawVariableFunction {
     pub fn font_face(pid: u16, size_50pt: u32) -> Self {
         let [p0, p1] = pid.to_le_bytes();
         let [s0, s1] = (size_50pt.clamp(50, u16::MAX as u32) as u16).to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x1A,
-            body: vec![
+        RawVariableFunction::new(
+            0xD4,
+            0x1A,
+            vec![
                 0x80, 0x01, p0, p1, // flags=0x80, 1 child PID
                 0x08, 0x00, // non_del_len = 8
                 s0, s1, 0xB2, 0x3C, 0x02, 0x00, s0, s1, // non-deletable
                 0x00, 0x00, s0, s1, 0x02, 0x00, s0, s1, 0x00, 0x00, // deletable
             ],
-        }
+        )
     }
 
     /// Build a Font Size (`0xD4 0x1B`, 31 bytes matching live WP 8.1) variable function.
     pub fn font_size(size_50pt: u32) -> Self {
         let [s0, s1] = (size_50pt.clamp(50, u16::MAX as u32) as u16).to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x1B,
-            body: vec![
+        RawVariableFunction::new(
+            0xD4,
+            0x1B,
+            vec![
                 0x80, 0x01, 0x00, 0x00, // flags=0x80, 1 PID = 0 (preserve font family)
                 0x08, 0x00, // non_del_len = 8
                 s0, s1, 0xC6, 0x3D, 0x03, 0x00, s0, s1, // non-deletable
                 0x02, 0x00, 0x58, 0x02, 0x09, 0x00, 0x58, 0x02, 0x00, 0x00, // deletable
             ],
-        }
+        )
     }
 
     /// Decode Text Color (`0xD4 0x18`) returning `[R, G, B]`.
@@ -744,11 +721,11 @@ impl RawVariableFunction {
 
     /// Build a non-deletable Text Color (`0xD4 0x18`, 16 bytes matching live WP 8.1) function.
     pub fn text_color(r: u8, g: u8, b: u8) -> Self {
-        Self {
-            group: 0xD4,
-            subgroup: 0x18,
-            body: vec![0x00, 0x03, 0x00, r, g, b, 0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(
+            0xD4,
+            0x18,
+            vec![0x00, 0x03, 0x00, r, g, b, 0x00, 0x00, 0x00],
+        )
     }
 
     /// Returns the raw WP 6/7/8 justification code from `0xD3 0x05` (`0=Left, 1=Full, 2=Center, 3=Right, 4=All`).
@@ -1172,11 +1149,7 @@ impl RawVariableFunction {
         // Default margins (1200, 9000) in WP 8.1 table def trailer.
         body[104..108].copy_from_slice(&[0xB0, 0x04, 0x28, 0x23]);
         body[108..112].copy_from_slice(&[0xB0, 0x04, 0x28, 0x23]);
-        Self {
-            group: 0xD4,
-            subgroup: 0x2A,
-            body,
-        }
+        RawVariableFunction::new(0xD4, 0x2A, body)
     }
 
     /// Column count of a Table Define; WP keeps it at the start of the deletable data.
@@ -1206,20 +1179,12 @@ impl RawVariableFunction {
         body[6..8].copy_from_slice(&l);
         body[8..10].copy_from_slice(&r);
         body[14] = 0x20;
-        Self {
-            group: 0xD4,
-            subgroup: 0x2C,
-            body,
-        }
+        RawVariableFunction::new(0xD4, 0x2C, body)
     }
 
     /// Build a Table Definition End (`0xD4 0x2B`, 10 B framing) function.
     pub fn table_def_off() -> Self {
-        Self {
-            group: 0xD4,
-            subgroup: 0x2B,
-            body: vec![0x03, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xD4, 0x2B, vec![0x03, 0x00, 0x00])
     }
 
     fn build_table_boundary(subgroup: u8, span: Option<TableCellSpan>) -> Self {
@@ -1238,11 +1203,7 @@ impl RawVariableFunction {
         body.push(0x00);
         body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
         body.extend_from_slice(&nd);
-        Self {
-            group: 0xD0,
-            subgroup,
-            body,
-        }
+        RawVariableFunction::new(0xD0, subgroup, body)
     }
 
     /// This Table Row/Cell code as a row or cell start with `span`, keeping all other attributes.
@@ -1288,14 +1249,14 @@ impl RawVariableFunction {
     }
 
     pub fn table_off() -> Self {
-        Self {
-            group: 0xD0,
-            subgroup: 0x11,
-            body: vec![
+        RawVariableFunction::new(
+            0xD0,
+            0x11,
+            vec![
                 0x00, 0x0F, 0x00, 0x0D, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0D,
                 0x02, 0x00, 0x0D, 0x20,
             ],
-        }
+        )
     }
 
     // ---- Columns (0xD2 0x02, 0xD0 0x02/03/07/08/1A) ----
@@ -1374,40 +1335,36 @@ impl RawVariableFunction {
         body.push(0x00);
         body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
         body.extend_from_slice(&nd);
-        Self {
-            group: 0xD2,
-            subgroup: 0x02,
-            body,
-        }
+        RawVariableFunction::new(0xD2, 0x02, body)
     }
 
     /// Build a WP 8.1 Columns Off (`0xD2 0x02`, `num_cols = 1`) function.
     pub fn column_off() -> Self {
-        Self {
-            group: 0xD2,
-            subgroup: 0x02,
-            body: vec![0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
-        }
+        RawVariableFunction::new(
+            0xD2,
+            0x02,
+            vec![0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+        )
     }
 
     pub fn hard_column() -> Self {
-        Self {
-            group: 0xD0,
-            subgroup: 0x07,
-            body: vec![
+        RawVariableFunction::new(
+            0xD0,
+            0x07,
+            vec![
                 0x00, 0x0B, 0x00, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20,
             ],
-        }
+        )
     }
 
     pub fn terminating_hard_column() -> Self {
-        Self {
-            group: 0xD0,
-            subgroup: 0x1A,
-            body: vec![
+        RawVariableFunction::new(
+            0xD0,
+            0x1A,
+            vec![
                 0x00, 0x0B, 0x00, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20,
             ],
-        }
+        )
     }
 
     // ---- Styles (0xDD 0x00..=0x0B) & Line Alignment (0xE0 0x40 / 0x50) ----
@@ -1446,35 +1403,19 @@ impl RawVariableFunction {
     }
 
     pub fn center_on_margins() -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: 0x40,
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, 0x40, vec![0x00, 0x00, 0x00])
     }
 
     pub fn center_on_margins_dot() -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: 0x42,
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, 0x42, vec![0x00, 0x00, 0x00])
     }
 
     pub fn flush_right() -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: 0x80,
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, 0x80, vec![0x00, 0x00, 0x00])
     }
 
     pub fn flush_right_dot() -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: 0x82,
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, 0x82, vec![0x00, 0x00, 0x00])
     }
 
     // ---- Phase 9 M1: Tabs (0xD3 0x04 / 0xE0), Hyphenation, Keep Together, Center Page, Advance, Delay ----
@@ -1507,11 +1448,7 @@ impl RawVariableFunction {
         body.extend_from_slice(&nd);
         // Verified 10-byte WP 8.1 deletable trailer.
         body.extend_from_slice(&[0x01, 0xB0, 0x04, 0x02, 0x00, 0x00, 0x00, 0x9C, 0x58, 0x02]);
-        Self {
-            group: 0xD3,
-            subgroup: 0x04,
-            body,
-        }
+        RawVariableFunction::new(0xD3, 0x04, body)
     }
 
     /// Decode a Tab Set (`0xD3 0x04`) variable function (including RLE `0x80 | N` repeats).
@@ -1589,11 +1526,7 @@ impl RawVariableFunction {
 
     /// Build a `0xE0` Tab / Indent / Alignment action code.
     pub fn tab_action_code(action: TabAction) -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: action.to_subgroup(),
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, action.to_subgroup(), vec![0x00, 0x00, 0x00])
     }
 
     /// Decode a `0xE0` Tab / Indent / Alignment action code (live-verified subgroups).
@@ -1608,11 +1541,7 @@ impl RawVariableFunction {
     pub fn decimal_align_char_code(ch: char) -> Self {
         let code = (ch as u32).min(u16::MAX as u32) as u16;
         let [c0, c1] = code.to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x00,
-            body: vec![0x00, 0x02, 0x00, c0, c1, b'.', 0x00],
-        }
+        RawVariableFunction::new(0xD4, 0x00, vec![0x00, 0x02, 0x00, c0, c1, b'.', 0x00])
     }
 
     /// Decode Decimal/Align Character (`0xD4 0x00`).
@@ -1633,11 +1562,11 @@ impl RawVariableFunction {
     pub fn dot_leader_code(ch: char, spaces: u8) -> Self {
         let code = (ch as u32).min(u16::MAX as u32) as u16;
         let [c0, c1] = code.to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x1E,
-            body: vec![0x00, 0x03, 0x00, c0, c1, spaces, b'.', 0x00, 0x01],
-        }
+        RawVariableFunction::new(
+            0xD4,
+            0x1E,
+            vec![0x00, 0x03, 0x00, c0, c1, spaces, b'.', 0x00, 0x01],
+        )
     }
 
     /// Decode Dot Leader specification (`0xD4 0x1E`) returning `(char, spaces)`.
@@ -1658,11 +1587,7 @@ impl RawVariableFunction {
     pub fn hyphenation_code(enabled: bool) -> Self {
         let on = u8::from(enabled);
         let prev = u8::from(!enabled);
-        Self {
-            group: 0xD3,
-            subgroup: 0x06,
-            body: vec![0x00, 0x01, 0x00, on, prev],
-        }
+        RawVariableFunction::new(0xD3, 0x06, vec![0x00, 0x01, 0x00, on, prev])
     }
 
     /// Decode Hyphenation On/Off (`0xD3 0x06`).
@@ -1677,11 +1602,7 @@ impl RawVariableFunction {
     /// Build Left H-Zone (`0xD3 0x02`) stored in 1/256ths of page width (verified `12% -> 0x1F`).
     pub fn hzone_left_code(pct: u8) -> Self {
         let val = (((pct.min(100) as u32) * 256 + 50) / 100).min(255) as u8;
-        Self {
-            group: 0xD3,
-            subgroup: 0x02,
-            body: vec![0x00, 0x01, 0x00, val, 0x19],
-        }
+        RawVariableFunction::new(0xD3, 0x02, vec![0x00, 0x01, 0x00, val, 0x19])
     }
 
     /// Decode Left H-Zone (`0xD3 0x02`) as an integer percentage (`0..=100`).
@@ -1697,11 +1618,7 @@ impl RawVariableFunction {
     /// Build Right H-Zone (`0xD3 0x03`) stored in 1/256ths of page width (verified `5% -> 0x0D`).
     pub fn hzone_right_code(pct: u8) -> Self {
         let val = (((pct.min(100) as u32) * 256 + 50) / 100).min(255) as u8;
-        Self {
-            group: 0xD3,
-            subgroup: 0x03,
-            body: vec![0x00, 0x01, 0x00, val, 0x0A],
-        }
+        RawVariableFunction::new(0xD3, 0x03, vec![0x00, 0x01, 0x00, val, 0x0A])
     }
 
     /// Decode Right H-Zone (`0xD3 0x03`) as an integer percentage (`0..=100`).
@@ -1718,11 +1635,7 @@ impl RawVariableFunction {
     pub fn widow_orphan_code(enabled: bool) -> Self {
         let on = u8::from(enabled);
         let prev = u8::from(!enabled);
-        Self {
-            group: 0xD1,
-            subgroup: 0x06,
-            body: vec![0x00, 0x01, 0x00, on, prev],
-        }
+        RawVariableFunction::new(0xD1, 0x06, vec![0x00, 0x01, 0x00, on, prev])
     }
 
     /// Decode Widow/Orphan On/Off (`0xD1 0x06`).
@@ -1743,11 +1656,7 @@ impl RawVariableFunction {
             CenterPageMode::PagesOff => (0x05, 0u8),
         };
         let prev = u8::from(on == 0);
-        Self {
-            group: 0xD1,
-            subgroup: sg,
-            body: vec![0x00, 0x01, 0x00, on, prev],
-        }
+        RawVariableFunction::new(0xD1, sg, vec![0x00, 0x01, 0x00, on, prev])
     }
 
     /// Decode Center Current Page (`0xD1 0x04`) / Center Pages (`0xD1 0x05`).
@@ -1768,11 +1677,7 @@ impl RawVariableFunction {
 
     /// Build Conditional End of Page (`0xD4 0x1F`, verified live in `p_hyph3.wpd`).
     pub fn cond_eop_code(lines: u8) -> Self {
-        Self {
-            group: 0xD4,
-            subgroup: 0x1F,
-            body: vec![0x00, 0x01, 0x00, lines.max(1)],
-        }
+        RawVariableFunction::new(0xD4, 0x1F, vec![0x00, 0x01, 0x00, lines.max(1)])
     }
 
     /// Decode Conditional End of Page (`0xD4 0x1F`).
@@ -1787,19 +1692,15 @@ impl RawVariableFunction {
     /// Build Block Protect On (`0xD4 0x26`) or Off (`0xD4 0x27`) (verified live in `p_tags3.wpd`).
     pub fn block_protect_code(on: bool) -> Self {
         if on {
-            Self {
-                group: 0xD4,
-                subgroup: 0x26,
-                body: vec![0x01, 0x02, 0x00, 0xE0, 0x00],
-            }
+            RawVariableFunction::new(0xD4, 0x26, vec![0x01, 0x02, 0x00, 0xE0, 0x00])
         } else {
-            Self {
-                group: 0xD4,
-                subgroup: 0x27,
-                body: vec![
+            RawVariableFunction::new(
+                0xD4,
+                0x27,
+                vec![
                     0x01, 0x02, 0x00, 0xE0, 0x00, 0x03, 0x90, 0x05, 0xE8, 0x00, 0x00, 0x00,
                 ],
-            }
+            )
         }
     }
 
@@ -1830,14 +1731,14 @@ impl RawVariableFunction {
             }
         };
         let [a0, a1] = raw_amt.to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: sg,
-            body: vec![
+        RawVariableFunction::new(
+            0xD4,
+            sg,
+            vec![
                 0x00, 0x03, 0x00, mode, a0, a1, // non-deletable
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // deletable placeholder
             ],
-        }
+        )
     }
 
     /// Decode Horizontal (`0xD4 0x04`) / Vertical (`0xD4 0x05`) Advance returning `(kind, magnitude_wpu)`.
@@ -1886,11 +1787,11 @@ impl RawVariableFunction {
         let tag = pid.wrapping_mul(0x9E37) ^ pages_to_delay;
         let [t0, t1] = tag.to_le_bytes();
         let [d0, d1] = pages_to_delay.max(1).to_le_bytes();
-        Self {
-            group: 0xD1,
-            subgroup: 0x15,
-            body: vec![0x80, 0x01, p0, p1, 0x04, 0x00, t0, t1, d0, d1],
-        }
+        RawVariableFunction::new(
+            0xD1,
+            0x15,
+            vec![0x80, 0x01, p0, p1, 0x04, 0x00, t0, t1, d0, d1],
+        )
     }
 
     /// Decode a Delay Codes (`0xD1 0x15`) variable function.
@@ -1923,19 +1824,11 @@ impl RawVariableFunction {
         body.extend_from_slice(&inner_len.to_le_bytes());
         body.extend_from_slice(&h);
         body.extend_from_slice(tail);
-        Self {
-            group: 0xDD,
-            subgroup,
-            body,
-        }
+        RawVariableFunction::new(0xDD, subgroup, body)
     }
 
     fn style_off_marker(subgroup: u8) -> Self {
-        Self {
-            group: 0xDD,
-            subgroup,
-            body: vec![0x03, 0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xDD, subgroup, vec![0x03, 0x00, 0x00, 0x00])
     }
 
     pub fn style_char_begin_on(pid: u16, hash: u16) -> Self {
@@ -1962,14 +1855,14 @@ impl RawVariableFunction {
     pub fn style_para_end_on(pid: u16, hash: u16) -> Self {
         let p = pid.to_le_bytes();
         let h = hash.to_le_bytes();
-        Self {
-            group: 0xDD,
-            subgroup: 0x08,
-            body: vec![
+        RawVariableFunction::new(
+            0xDD,
+            0x08,
+            vec![
                 0x83, 0x01, p[0], p[1], 0x02, 0x00, h[0], h[1], 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                 0x00, 0x00,
             ],
-        }
+        )
     }
     pub fn style_para_end_off() -> Self {
         Self::style_off_marker(0x09)
@@ -1981,12 +1874,11 @@ impl RawVariableFunction {
         Self::style_on_marker(0x0A, 0x83, pid, hash, &[sys_num])
     }
     pub fn style_open_off() -> Self {
-        Self {
-            group: 0xDD,
-            subgroup: 0x0B,
-            // WP 8.1 ends only its InitialStyle with 0x04.
-            body: vec![0x03, 0x00, 0x00, 0x00],
-        }
+        Self::new(
+            0xDD,
+            0x0B, // WP 8.1 ends only its InitialStyle with 0x04.
+            vec![0x03, 0x00, 0x00, 0x00],
+        )
     }
 
     // ---- Phase 9 M2: Watermarks, Text Shading, Comments, Notes, Bookmarks, Hyperlinks, Outlines, Counters, Lists, Subdocs ----
@@ -2024,11 +1916,7 @@ impl RawVariableFunction {
         let mut body = Vec::with_capacity(14);
         body.extend_from_slice(&[0x80, 0x01, p0, p1, 0x01, 0x00, occ]);
         body.extend_from_slice(&tail);
-        Self {
-            group: 0xD6,
-            subgroup: kind.to_wpd_subgroup(),
-            body,
-        }
+        RawVariableFunction::new(0xD6, kind.to_wpd_subgroup(), body)
     }
 
     /// Decode Text Shading percent (`0xD4 0x19`, live-verified `p_wmk2.wpd`: `0x19` = 25%).
@@ -2042,11 +1930,7 @@ impl RawVariableFunction {
 
     /// Build Text Shading percent (`0xD4 0x19`, 12 B matching live WP 8.1).
     pub fn text_shading(pct: u8) -> Self {
-        Self {
-            group: 0xD4,
-            subgroup: 0x19,
-            body: vec![0x00, 0x01, 0x00, pct.min(100), 0x64],
-        }
+        RawVariableFunction::new(0xD4, 0x19, vec![0x00, 0x01, 0x00, pct.min(100), 0x64])
     }
 
     /// Decode Comment reference PID (`0xD4 0x1D`, live-verified `p_wmk2.wpd` referencing `0x1B` -> `0x08`).
@@ -2060,14 +1944,14 @@ impl RawVariableFunction {
     /// Build Comment marker (`0xD4 0x1D`, 27 B matching live WP 8.1 `p_wmk2.wpd`).
     pub fn comment_ref(pid: u16) -> Self {
         let [p0, p1] = pid.to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x1D,
-            body: vec![
+        RawVariableFunction::new(
+            0xD4,
+            0x1D,
+            vec![
                 0x80, 0x01, p0, p1, 0x04, 0x00, 0x80, 0x00, 0x00, 0x00, 0x02, 0x00, 0xE0, 0x00,
                 0xB0, 0x04, 0x78, 0x1E, 0xC0, 0x01,
             ],
-        }
+        )
     }
 
     /// Decode Footnote On (`0xD7 0x00`) or Endnote On (`0xD7 0x02`) returning `(kind, subdoc_pid)`.
@@ -2100,29 +1984,27 @@ impl RawVariableFunction {
     pub fn note_on_code(kind: NoteKind, subdoc_pid: u16) -> Self {
         let [p0, p1] = subdoc_pid.to_le_bytes();
         match kind {
-            NoteKind::Footnote => Self {
-                group: 0xD7,
-                subgroup: 0x00,
-                body: vec![0x83, 0x01, p0, p1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-            },
-            NoteKind::Endnote => Self {
-                group: 0xD7,
-                subgroup: 0x02,
-                body: vec![0x83, 0x01, p0, p1, 0x00, 0x00],
-            },
+            NoteKind::Footnote => RawVariableFunction::new(
+                0xD7,
+                0x00,
+                vec![0x83, 0x01, p0, p1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ),
+            NoteKind::Endnote => {
+                RawVariableFunction::new(0xD7, 0x02, vec![0x83, 0x01, p0, p1, 0x00, 0x00])
+            }
         }
     }
 
     /// Build Footnote Off (`0xD7 0x01`) or Endnote Off (`0xD7 0x03`) matching live `p_ftn2.wpd`.
     pub fn note_off_code(kind: NoteKind) -> Self {
-        Self {
-            group: 0xD7,
-            subgroup: match kind {
+        RawVariableFunction::new(
+            0xD7,
+            match kind {
                 NoteKind::Footnote => 0x01,
                 NoteKind::Endnote => 0x03,
             },
-            body: vec![0x03, 0x00, 0x00],
-        }
+            vec![0x03, 0x00, 0x00],
+        )
     }
 
     /// Build the Open Style On that WP 8.1 places inside a note reference
@@ -2132,11 +2014,21 @@ impl RawVariableFunction {
     pub fn note_ref_style_on(kind: NoteKind, style_pid: u16) -> Self {
         let [p0, p1] = style_pid.to_le_bytes();
         let [h0, h1] = kind.ref_style_hash().to_le_bytes();
-        Self {
-            group: 0xDD,
-            subgroup: 0x0A,
-            body: vec![0x83, 0x01, p0, p1, 0x03, 0x00, h0, h1, kind.ref_style_number()],
-        }
+        RawVariableFunction::new(
+            0xDD,
+            0x0A,
+            vec![
+                0x83,
+                0x01,
+                p0,
+                p1,
+                0x03,
+                0x00,
+                h0,
+                h1,
+                kind.ref_style_number(),
+            ],
+        )
     }
 
     /// Build the Open Style Off closing [`Self::note_ref_style_on`].
@@ -2162,23 +2054,19 @@ impl RawVariableFunction {
     /// Build Endnote Placement On (`0xD3 0x14`, 22 B matching live `p_ftn2.wpd`).
     pub fn endnote_placement_on(restart_numbering: bool) -> Self {
         let r = u8::from(restart_numbering);
-        Self {
-            group: 0xD3,
-            subgroup: 0x14,
-            body: vec![
+        RawVariableFunction::new(
+            0xD3,
+            0x14,
+            vec![
                 0x03, 0x00, 0x00, 0x01, r, 0x00, 0x00, 0xE0, 0x00, 0x00, 0x00, 0xC0, 0x01, 0xE0,
                 0x00,
             ],
-        }
+        )
     }
 
     /// Build Endnote Placement Off (`0xD3 0x15`, 14 B matching live `p_ftn2.wpd`).
     pub fn endnote_placement_off() -> Self {
-        Self {
-            group: 0xD3,
-            subgroup: 0x15,
-            body: vec![0x03, 0x00, 0x00, 0x20, 0x06, 0x00, 0x07],
-        }
+        RawVariableFunction::new(0xD3, 0x15, vec![0x03, 0x00, 0x00, 0x20, 0x06, 0x00, 0x07])
     }
 
     /// Decode Footnote (`0xD8 0x07`) or Endnote (`0xD8 0x08`) Set Number. `0xD8 0x03` and `0x04`
@@ -2204,14 +2092,14 @@ impl RawVariableFunction {
     /// Build Footnote (`0xD8 0x07`) or Endnote (`0xD8 0x08`) Set Number.
     pub fn note_set_number_code(kind: NoteKind, val: u16) -> Self {
         let [lo, hi] = val.max(1).to_le_bytes();
-        Self {
-            group: 0xD8,
-            subgroup: match kind {
+        Self::new(
+            0xD8,
+            match kind {
                 NoteKind::Footnote => 0x07,
                 NoteKind::Endnote => 0x08,
             },
-            body: vec![0x00, 0x04, 0x00, 0x01, 0x00, lo, hi],
-        }
+            vec![0x00, 0x04, 0x00, 0x01, 0x00, lo, hi],
+        )
     }
 
     /// Decode Footnote (`0xD9 0x07`) or Endnote (`0xD9 0x08`) Numbering Method.
@@ -2234,14 +2122,14 @@ impl RawVariableFunction {
 
     /// Build Footnote (`0xD9 0x07`) or Endnote (`0xD9 0x08`) Numbering Method.
     pub fn note_method_code(kind: NoteKind, method: PageNumberMethod) -> Self {
-        Self {
-            group: 0xD9,
-            subgroup: match kind {
+        Self::new(
+            0xD9,
+            match kind {
                 NoteKind::Footnote => 0x07,
                 NoteKind::Endnote => 0x08,
             },
-            body: vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()],
-        }
+            vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()],
+        )
     }
 
     /// Decode the native footnote formatting codes: Separator Line (`0xD1 0x0E`), Space Between
@@ -2265,14 +2153,15 @@ impl RawVariableFunction {
         let [w0, w1] = word(opts.separator_width_wpu);
         let [p0, p1] = line_pid.to_le_bytes();
         [
-            Self {
-                group: 0xD1,
-                subgroup: 0x0E,
-                // WP 8.1 defaults: 0xC0 WPU above and below, line at the left margin.
-                body: vec![
-                    0x80, 0x01, p0, p1, 0x09, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00, w0, w1, 0x00, 0x00,
+            // WP 8.1 defaults: 0xC0 WPU above and below, line at the left margin.
+            RawVariableFunction::new(
+                0xD1,
+                0x0E,
+                vec![
+                    0x80, 0x01, p0, p1, 0x09, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00, w0, w1, 0x00,
+                    0x00,
                 ],
-            },
+            ),
             Self::from_nd(0xD1, 0x07, &word(opts.space_between_notes_wpu)),
             Self::from_nd(0xD1, 0x0B, &[u8::from(opts.restart_each_page)]),
         ]
@@ -2289,11 +2178,7 @@ impl RawVariableFunction {
     /// Build Bookmark / QuickMark marker (`0xD4 0x25`, 13 B matching live `p_bmk.wpd`).
     pub fn bookmark_ref(pid: u16) -> Self {
         let [p0, p1] = pid.to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x25,
-            body: vec![0x80, 0x01, p0, p1, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xD4, 0x25, vec![0x80, 0x01, p0, p1, 0x00, 0x00])
     }
 
     /// Build Outline Define (`0xD3 0x0E`), referencing a `0x31` Outline Style packet.
@@ -2308,11 +2193,7 @@ impl RawVariableFunction {
         body.extend_from_slice(&hash.to_le_bytes());
         body.extend_from_slice(methods);
         body.push(OUTLINE_FLAGS_PLAIN_NUMBERS);
-        Self {
-            group: 0xD3,
-            subgroup: 0x0E,
-            body,
-        }
+        RawVariableFunction::new(0xD3, 0x0E, body)
     }
 
     /// Decode Outline Define (`0xD3 0x0E`) as `(packet PID, per-level numbering-method bytes)`.
@@ -2385,11 +2266,11 @@ impl RawVariableFunction {
     /// Build Paragraph Number On (`0xD4 0x32`) for 1-based `level` of the outline `hash`.
     pub fn outline_item_on_code(level: u8, hash: u16) -> Self {
         let [h0, h1] = hash.to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x32,
-            body: vec![0x03, 0x04, 0x00, h0, h1, level.clamp(1, 8) - 1, 0x01],
-        }
+        RawVariableFunction::new(
+            0xD4,
+            0x32,
+            vec![0x03, 0x04, 0x00, h0, h1, level.clamp(1, 8) - 1, 0x01],
+        )
     }
 
     /// Decode Paragraph Number On (`0xD4 0x32`), returning its 1-based level.
@@ -2403,11 +2284,7 @@ impl RawVariableFunction {
 
     /// Build Paragraph Number Off (`0xD4 0x33`).
     pub fn outline_item_off_code() -> Self {
-        Self {
-            group: 0xD4,
-            subgroup: 0x33,
-            body: vec![0x03, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xD4, 0x33, vec![0x03, 0x00, 0x00])
     }
 
     pub fn is_outline_item_off(&self) -> bool {
@@ -2416,11 +2293,7 @@ impl RawVariableFunction {
 
     /// Build Paragraph Number Display On (`0xDA 0x0C`) for 1-based `level`.
     pub fn para_number_display_on_code(level: u8) -> Self {
-        Self {
-            group: 0xDA,
-            subgroup: 0x0C,
-            body: vec![0x03, 0x01, 0x00, level.clamp(1, 8) - 1],
-        }
+        RawVariableFunction::new(0xDA, 0x0C, vec![0x03, 0x01, 0x00, level.clamp(1, 8) - 1])
     }
 
     /// Decode Paragraph Number Display On (`0xDA 0x0C`), returning its 1-based level.
@@ -2434,11 +2307,7 @@ impl RawVariableFunction {
 
     /// Build Paragraph Number Display Off (`0xDA 0x0D`).
     pub fn para_number_display_off_code() -> Self {
-        Self {
-            group: 0xDA,
-            subgroup: 0x0D,
-            body: vec![0x03, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xDA, 0x0D, vec![0x03, 0x00, 0x00])
     }
 
     pub fn is_para_number_display_off(&self) -> bool {
@@ -2462,11 +2331,7 @@ impl RawVariableFunction {
         let [p0, p1] = pid.to_le_bytes();
         let mut body = vec![flags, 0x01, p0, p1, nd.len() as u8, 0x00];
         body.extend_from_slice(&nd);
-        Self {
-            group,
-            subgroup: 0x00,
-            body,
-        }
+        RawVariableFunction::new(group, 0x00, body)
     }
 
     /// Decode a Counter code, returning the `0x11` packet PID and the operation.
@@ -2491,11 +2356,7 @@ impl RawVariableFunction {
 
     /// Build Counter Display End (`0xDA 0x01`).
     pub fn counter_display_off_code() -> Self {
-        Self {
-            group: 0xDA,
-            subgroup: 0x01,
-            body: vec![0x03, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xDA, 0x01, vec![0x03, 0x00, 0x00])
     }
 
     pub fn is_counter_display_off(&self) -> bool {
@@ -2514,11 +2375,7 @@ impl RawVariableFunction {
         let mut body = Vec::with_capacity(8 + len);
         body.extend_from_slice(&[0x80, 0x02, p0, p1, c0, c1, nl0, nl1]);
         body.extend_from_slice(&json[..len]);
-        Self {
-            group: 0xDB,
-            subgroup: 0x80,
-            body,
-        }
+        RawVariableFunction::new(0xDB, 0x80, body)
     }
 
     /// Decode a Graphics Box (`0xDB 0x80`) returning `(def, content_pid, caption_pid)`.
@@ -2611,11 +2468,7 @@ impl RawVariableFunction {
         body.push(l0);
         body.push(l1);
         body.extend_from_slice(&nd[..len as usize]);
-        Self {
-            group,
-            subgroup,
-            body,
-        }
+        RawVariableFunction::new(group, subgroup, body)
     }
 }
 
@@ -4026,8 +3879,14 @@ pub enum Token {
     MarginBottom(Wpu),
     ExtendedChar { set: u8, char_num: u8 },
     RawSingleByte(u8),
-    RawFixed { code: u8, payload: Vec<u8> },
+    RawFixed { code: u8, payload: Box<Vec<u8>> },
     RawVariable(RawVariableFunction),
+}
+
+impl Default for Token {
+    fn default() -> Self {
+        Token::Char('\0')
+    }
 }
 
 impl Token {

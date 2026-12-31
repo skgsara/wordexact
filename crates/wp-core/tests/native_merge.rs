@@ -33,7 +33,7 @@ fn has(area: &[u8], bytes: &[u8]) -> bool {
 }
 
 fn raw(group: u8, subgroup: u8, body: &[u8]) -> Token {
-    Token::RawVariable(RawVariableFunction { group, subgroup, body: body.to_vec() })
+    Token::RawVariable(RawVariableFunction::new(group, subgroup, body.to_vec()))
 }
 
 fn text_of(tokens: &[Token]) -> String {

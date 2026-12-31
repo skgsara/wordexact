@@ -28,7 +28,7 @@ fn code(sub: u8, pids: &[u16], nd: &[u8]) -> Token {
     pids.iter().for_each(|p| body.extend(p.to_le_bytes()));
     body.extend((nd.len() as u16).to_le_bytes());
     body.extend(nd);
-    Token::RawVariable(RawVariableFunction { group: 0xDF, subgroup: sub, body })
+    Token::RawVariable(RawVariableFunction::new(0xDF, sub, body))
 }
 
 fn png() -> Vec<u8> {

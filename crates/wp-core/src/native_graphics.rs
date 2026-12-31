@@ -744,7 +744,7 @@ fn code(subgroup: u8, pids: &[u16], nd: &[u8]) -> RawVariableFunction {
     pids.iter().for_each(|p| body.extend(p.to_le_bytes()));
     body.extend((nd.len() as u16).to_le_bytes());
     body.extend_from_slice(nd);
-    RawVariableFunction { group: 0xDF, subgroup, body }
+    RawVariableFunction::new(0xDF, subgroup, body)
 }
 
 fn sized(out: &mut Vec<u8>, field: &[u8]) {
@@ -839,17 +839,17 @@ fn ensure_fill(prefix: &mut WpdPrefix, rgb: [u8; 3]) -> u16 {
 
 fn open_style_on(pid: u16, hash: u16, number: u8) -> Token {
     let ([p0, p1], [h0, h1]) = (pid.to_le_bytes(), hash.to_le_bytes());
-    Token::RawVariable(RawVariableFunction {
-        group: 0xDD,
-        subgroup: 0x0A,
-        body: vec![0x83, 1, p0, p1, 3, 0, h0, h1, number],
-    })
+    Token::RawVariable(RawVariableFunction::new(
+        0xDD,
+        0x0A,
+        vec![0x83, 1, p0, p1, 3, 0, h0, h1, number],
+    ))
 }
 
 /// End of the codes of an open style, or of the whole style.
 fn open_style_off(whole: bool) -> Token {
     let body = if whole { vec![3, 0, 0, 4] } else { vec![3, 0, 0, 0] };
-    Token::RawVariable(RawVariableFunction { group: 0xDD, subgroup: 0x0B, body })
+    Token::RawVariable(RawVariableFunction::new(0xDD, 0x0B, body))
 }
 
 const TEXT_STYLE_HASH: u16 = 0x19AF;
@@ -866,7 +866,9 @@ fn number_style(counter: u8) -> (u16, &'static str, &'static str) {
 
 fn number_tokens(counter: u8, number: u32) -> Vec<Token> {
     let (_, before, after) = number_style(counter);
-    let show = |subgroup, body: Vec<u8>| Token::RawVariable(RawVariableFunction { group: 0xDA, subgroup, body });
+    let show = |subgroup, body: Vec<u8>| {
+        Token::RawVariable(RawVariableFunction::new(0xDA, subgroup, body))
+    };
     let mut out = vec![Token::AttrOn(crate::codes::Attribute::Bold)];
     out.extend(before.chars().map(Token::Char));
     out.push(show(2, vec![3, 1, 0, 0]));

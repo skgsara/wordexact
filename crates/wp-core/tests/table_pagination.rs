@@ -4,8 +4,8 @@
 
 use std::collections::BTreeMap;
 use wp_core::{
-    layout_document_pages, ColumnType, Document, DocumentLayout, FallbackMetrics,
-    IncrementalLayoutCache, LayoutOptions, RawVariableFunction, TableCellSpan, Token,
+    layout_document_pages, ColumnType, Document, DocumentLayout, FallbackMetrics, LayoutOptions,
+    IncrementalLayoutCache, RawVariableFunction, TableCellSpan, Token,
 };
 
 fn chars(s: &str) -> Vec<Token> {
@@ -184,7 +184,7 @@ fn rows_kept_for_undo_are_not_laid_out() {
     };
     let undo = |sub| Token::RawFixed {
         code: 0xF1,
-        payload: vec![sub, 0, 0],
+        payload: Box::new(vec![sub, 0, 0]),
     };
     let off = find(&toks, RawVariableFunction::is_table_off);
     toks.insert(off, undo(1));

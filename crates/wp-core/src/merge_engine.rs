@@ -907,7 +907,7 @@ fn postnet_code(zip: &str) -> RawVariableFunction {
     let mut body = vec![0x00, nd.len() as u8, 0x00];
     body.extend_from_slice(&nd);
     body.extend_from_slice(&[0xDD, 0x0A]);
-    RawVariableFunction { group: 0xD4, subgroup: 0x30, body }
+    RawVariableFunction::new(0xD4, 0x30, body)
 }
 
 /// Value of an expression in `IF`, `WHILE`, `ASSIGN` and the like.

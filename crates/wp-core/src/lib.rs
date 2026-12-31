@@ -776,11 +776,7 @@ EndFontMetrics
         assert_eq!(Token::RawVariable(ls).to_string(), "[Ln Spacing:1.50]");
 
         // Variable Hard Page (0xD0 0x09) breaks page 1 and displays as [HPg].
-        let hpg = RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x09,
-            body: vec![0x00, 0x00, 0x00],
-        };
+        let hpg = RawVariableFunction::new(0xD0, 0x09, vec![0x00, 0x00, 0x00]);
         assert!(hpg.is_hard_page());
         assert!(!hpg.is_hard_eol());
         assert!(Token::RawVariable(hpg.clone()).is_line_break());
@@ -1081,11 +1077,7 @@ EndFontMetrics
         nd[5..7].copy_from_slice(&9921u16.to_le_bytes()); // width
         let mut body = vec![0x00, nd.len() as u8, 0x00];
         body.extend_from_slice(&nd);
-        let a4_raw = RawVariableFunction {
-            group: 0xD1,
-            subgroup: 0x11,
-            body,
-        };
+        let a4_raw = RawVariableFunction::new(0xD1, 0x11, body);
         assert_eq!(a4_raw.paper_size_wpu(), Some((9921, 14031)));
 
         let mut d_a4 = Document::new();
@@ -1285,11 +1277,11 @@ EndFontMetrics
         let mut scol = Document::new();
         scol.insert_columns_define(ColumnType::BalancedNewspaper, 2, 600, None, 0x0001_0000);
         scol.insert_str("twelve");
-        scol.insert_token(Token::RawVariable(RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x02,
-            body: vec![0x00, 0x00, 0x00],
-        }));
+        scol.insert_token(Token::RawVariable(RawVariableFunction::new(
+            0xD0,
+            0x02,
+            vec![0x00, 0x00, 0x00],
+        )));
         scol.insert_str("thirteen");
         scol.insert_columns_off();
         let scdl = layout_document_pages(&scol, &FallbackMetrics, &LayoutOptions::default());

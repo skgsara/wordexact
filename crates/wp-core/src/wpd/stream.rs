@@ -16,7 +16,11 @@ pub fn unpaired_expansion_codes<'a>(tokens: impl Iterator<Item = &'a Token>) -> 
     let mut unpaired = Vec::new();
     let mut links = LinkPairs::default();
     let mut undo_depth = 0usize;
-    for (i, tok) in tokens.enumerate() {
+    tokens.enumerate().for_each(|(i, tok)| {
+        // Nearly all tokens are text, and only an open link looks at text.
+        if matches!(tok, Token::Char(_)) && links.current.is_none() {
+            return;
+        }
         if undo_depth == 0 {
             links.add(i, tok);
         }
@@ -28,7 +32,7 @@ pub fn unpaired_expansion_codes<'a>(tokens: impl Iterator<Item = &'a Token>) -> 
                     Some(1) => undo_depth = undo_depth.saturating_sub(1),
                     _ => {}
                 }
-                continue;
+                return;
             }
             tok if undo_depth == 0 && tok.is_paragraph_end() => {
                 open.retain(|&(group, on), &mut i| {
@@ -39,16 +43,16 @@ pub fn unpaired_expansion_codes<'a>(tokens: impl Iterator<Item = &'a Token>) -> 
                     }
                     keep
                 });
-                continue;
+                return;
             }
-            _ => continue,
+            _ => return,
         };
         match v.expansion_pair().or(v.mark_pair()) {
             Some((g, s, true)) => unpaired.extend(open.insert((g, s), i)),
             Some((g, s, false)) if open.remove(&(g, s)).is_none() => unpaired.push(i),
             _ => {}
         }
-    }
+    });
     unpaired.extend(open.into_values());
     unpaired.extend(links.finish());
     unpaired.sort_unstable();
@@ -173,13 +177,31 @@ fn split_paragraph_styles(tokens: Vec<&Token>) -> Vec<&Token> {
 /// Encode `tokens` for a file: without expansion codes that lost their other half through
 /// editing, and with paragraph styles that stay within their paragraph.
 pub fn encode_paired_document_area<'a>(tokens: impl Iterator<Item = &'a Token> + Clone) -> Vec<u8> {
-    let mut unpaired = unpaired_expansion_codes(tokens.clone()).into_iter().peekable();
+    let (mut pairs, mut paragraph_styles) = (false, false);
+    tokens.clone().for_each(|t| {
+        if let Token::RawVariable(v) = t {
+            pairs |= v.expansion_pair().is_some();
+            paragraph_styles |= v.group == 0xDD && v.subgroup == 0x04;
+        }
+    });
+    // Most documents have no such codes at all.
+    if !pairs {
+        return encode_document_area_iter(tokens);
+    }
+    let unpaired = unpaired_expansion_codes(tokens.clone());
+    // Only a paragraph style needs the whole list at once.
+    if unpaired.is_empty() && !paragraph_styles {
+        return encode_document_area_iter(tokens);
+    }
+    let mut unpaired = unpaired.into_iter().peekable();
     let paired = tokens
         .enumerate()
         .filter(|(i, _)| unpaired.next_if_eq(i).is_none())
-        .map(|(_, t)| t)
-        .collect();
-    encode_document_area_iter(split_paragraph_styles(paired))
+        .map(|(_, t)| t);
+    if !paragraph_styles {
+        return encode_document_area_iter(paired);
+    }
+    encode_document_area_iter(split_paragraph_styles(paired.collect()))
 }
 
 /// Return the total byte length of a fixed-length multi-byte function (`0xF0..=0xFE`).
@@ -210,7 +232,8 @@ pub(crate) fn decode_codes(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
 }
 
 fn decode<const TEXT: bool>(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
-    let mut tokens = Vec::new();
+    // At most one token a byte; memory never touched is never resident.
+    let mut tokens = Vec::with_capacity(if TEXT { bytes.len() } else { 0 });
     let mut pos = 0usize;
 
     while pos < bytes.len() {
@@ -253,11 +276,11 @@ fn decode<const TEXT: bool>(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
             // Cell, Row and Table Off codes that carry nothing: `0xD0` minus the subgroup of the
             // full code. They stay one byte long as long as they have no body.
             0xBD..=0xC6 => {
-                tokens.push(Token::RawVariable(RawVariableFunction {
-                    group: 0xD0,
-                    subgroup: 0xD0 - b,
-                    body: Vec::new(),
-                }));
+                tokens.push(Token::RawVariable(RawVariableFunction::new(
+                    0xD0,
+                    0xD0 - b,
+                    Vec::new(),
+                )));
                 pos += 1;
             }
             0x82..=0xCE => {
@@ -302,11 +325,8 @@ fn decode<const TEXT: bool>(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
                     });
                 }
 
-                let raw = RawVariableFunction {
-                    group: b,
-                    subgroup,
-                    body: bytes[pos + 4..func_end - 3].to_vec(),
-                };
+                let raw =
+                    RawVariableFunction::new(b, subgroup, bytes[pos + 4..func_end - 3].to_vec());
                 tokens.push(decode_variable_token(raw));
                 pos = func_end;
             }
@@ -383,7 +403,7 @@ fn decode_fixed_token(code: u8, payload: &[u8]) -> Token {
             } else {
                 Token::RawFixed {
                     code,
-                    payload: payload.to_vec(),
+                    payload: Box::new(payload.to_vec()),
                 }
             }
         }
@@ -393,13 +413,13 @@ fn decode_fixed_token(code: u8, payload: &[u8]) -> Token {
             } else {
                 Token::RawFixed {
                     code,
-                    payload: payload.to_vec(),
+                    payload: Box::new(payload.to_vec()),
                 }
             }
         }
         _ => Token::RawFixed {
             code,
-            payload: payload.to_vec(),
+            payload: Box::new(payload.to_vec()),
         },
     }
 }
@@ -412,47 +432,47 @@ pub fn encode_document_area(tokens: &[Token]) -> Vec<u8> {
 /// Encode any borrowed `Token` iterator into a valid WP 6/7/8 document area byte buffer.
 pub fn encode_document_area_iter<'a>(tokens: impl IntoIterator<Item = &'a Token>) -> Vec<u8> {
     let iter = tokens.into_iter();
-    let (hint, _) = iter.size_hint();
-    let mut out = Vec::with_capacity(hint);
-    for token in iter {
-        match token {
-            Token::Char(ch) => encode_char(*ch, &mut out),
-            Token::HardReturn => out.push(0xCC),
-            Token::SoftReturn => out.push(0xCF),
-            Token::HardSpace => out.push(0x81),
-            Token::HardPage => out.push(0xC7),
-            Token::Tab => {
-                push_variable(&mut out, 0xE0, 0x11, &TAB_BODY);
-            }
-            Token::AttrOn(attr) => {
-                out.extend_from_slice(&[0xF2, attr.to_wpd_code(), 0xF2]);
-            }
-            Token::AttrOff(attr) => {
-                out.extend_from_slice(&[0xF3, attr.to_wpd_code(), 0xF3]);
-            }
-            Token::MarginLeft(wpu) => encode_margin(&mut out, 0xD2, 0x00, *wpu),
-            Token::MarginRight(wpu) => encode_margin(&mut out, 0xD2, 0x01, *wpu),
-            Token::MarginTop(wpu) => encode_margin(&mut out, 0xD1, 0x00, *wpu),
-            Token::MarginBottom(wpu) => encode_margin(&mut out, 0xD1, 0x01, *wpu),
-            Token::ExtendedChar { set, char_num } => {
-                out.extend_from_slice(&[0xF0, *char_num, *set, 0xF0]);
-            }
-            Token::RawSingleByte(b) => out.push(*b),
-            Token::RawFixed { code, payload } => {
-                out.push(*code);
-                out.extend_from_slice(payload);
-                out.push(*code);
-            }
-            Token::RawVariable(raw)
-                if raw.body.is_empty() && raw.group == 0xD0 && matches!(raw.subgroup, 0x0A..=0x13) =>
-            {
-                out.push(0xD0 - raw.subgroup);
-            }
-            Token::RawVariable(raw) => {
-                push_variable(&mut out, raw.group, raw.subgroup, &raw.body);
-            }
+    let (_, hint) = iter.size_hint();
+    let mut out = Vec::with_capacity(hint.unwrap_or(0));
+    iter.for_each(|token| match token {
+        Token::Char(ch @ '!'..='~') => out.push(*ch as u8),
+        Token::Char(' ') => out.push(0x80),
+        Token::Char(ch) => encode_char(*ch, &mut out),
+        Token::HardReturn => out.push(0xCC),
+        Token::SoftReturn => out.push(0xCF),
+        Token::HardSpace => out.push(0x81),
+        Token::HardPage => out.push(0xC7),
+        Token::Tab => {
+            push_variable(&mut out, 0xE0, 0x11, &TAB_BODY);
         }
-    }
+        Token::AttrOn(attr) => {
+            out.extend_from_slice(&[0xF2, attr.to_wpd_code(), 0xF2]);
+        }
+        Token::AttrOff(attr) => {
+            out.extend_from_slice(&[0xF3, attr.to_wpd_code(), 0xF3]);
+        }
+        Token::MarginLeft(wpu) => encode_margin(&mut out, 0xD2, 0x00, *wpu),
+        Token::MarginRight(wpu) => encode_margin(&mut out, 0xD2, 0x01, *wpu),
+        Token::MarginTop(wpu) => encode_margin(&mut out, 0xD1, 0x00, *wpu),
+        Token::MarginBottom(wpu) => encode_margin(&mut out, 0xD1, 0x01, *wpu),
+        Token::ExtendedChar { set, char_num } => {
+            out.extend_from_slice(&[0xF0, *char_num, *set, 0xF0]);
+        }
+        Token::RawSingleByte(b) => out.push(*b),
+        Token::RawFixed { code, payload } => {
+            out.push(*code);
+            out.extend_from_slice(payload);
+            out.push(*code);
+        }
+        Token::RawVariable(raw)
+            if raw.body.is_empty() && raw.group == 0xD0 && matches!(raw.subgroup, 0x0A..=0x13) =>
+        {
+            out.push(0xD0 - raw.subgroup);
+        }
+        Token::RawVariable(raw) => {
+            push_variable(&mut out, raw.group, raw.subgroup, &raw.body);
+        }
+    });
     crate::merge_codes::complete_merge_codes(&mut out);
     out
 }

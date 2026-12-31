@@ -90,7 +90,7 @@ impl Fonts {
         ] {
             body.extend_from_slice(&value.to_le_bytes());
         }
-        Some(Token::RawVariable(RawVariableFunction { group: v.group, subgroup: v.subgroup, body }))
+        Some(Token::RawVariable(RawVariableFunction::new(v.group, v.subgroup, body)))
     }
 }
 
@@ -112,7 +112,7 @@ fn margin(group: u8, subgroup: u8, value: Wpu, previous: &mut u16) -> Token {
     let mut body = vec![0x00, 0x02, 0x00];
     body.extend_from_slice(&value.to_le_bytes());
     body.extend_from_slice(&old.to_le_bytes());
-    Token::RawVariable(RawVariableFunction { group, subgroup, body })
+    Token::RawVariable(RawVariableFunction::new(group, subgroup, body))
 }
 
 /// Return `(index, code)` for every short code of `tokens` that can be completed.
@@ -142,24 +142,24 @@ pub(crate) fn complete_codes<'a>(
         let completed = match tok {
             Token::Tab => tabs.get(&i).and_then(|x| u16::try_from(*x).ok()).map(|x| {
                 let [lo, hi] = x.to_le_bytes();
-                Token::RawVariable(RawVariableFunction {
-                    group: 0xE0,
-                    subgroup: 0x11,
-                    body: vec![0x00, 0x00, 0x00, lo, hi],
-                })
+                Token::RawVariable(RawVariableFunction::new(
+                    0xE0,
+                    0x11,
+                    vec![0x00, 0x00, 0x00, lo, hi],
+                ))
             }),
             Token::HardPage => hard_pages.get(&i).and_then(|(line, margin_top)| {
                 let y = u16::try_from(line.y_top_wpu).ok()?.to_le_bytes();
                 let below = u16::try_from(line.y_top_wpu - margin_top).ok()?.to_le_bytes();
                 let number = u16::try_from(line.line_index).ok()?.to_le_bytes();
-                Some(Token::RawVariable(RawVariableFunction {
-                    group: 0xD0,
-                    subgroup: 0x09,
-                    body: vec![
+                Some(Token::RawVariable(RawVariableFunction::new(
+                    0xD0,
+                    0x09,
+                    vec![
                         0x00, 0x0B, 0x00, 0x09, 0x00, 0x01, y[0], y[1], below[0], below[1],
                         number[0], number[1], 0x01, 0x20,
                     ],
-                }))
+                )))
             }),
             Token::MarginLeft(w) => Some(margin(0xD2, 0x00, *w, &mut margins[0])),
             Token::MarginRight(w) => Some(margin(0xD2, 0x01, *w, &mut margins[1])),

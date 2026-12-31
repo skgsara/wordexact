@@ -1780,11 +1780,11 @@ mod tests {
     #[test]
     fn cell_spans_without_inner_block() {
         // Cell of a WP 6.0 or converted table: no inner block, border gate, then 3 columns by 2 rows.
-        let cell = RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x0A,
-            body: vec![0, 9, 0, 0, 0, 0x80, 1, 0x80, 0x85, 3, 2, 0x85, 0, 0],
-        };
+        let cell = RawVariableFunction::new(
+            0xD0,
+            0x0A,
+            vec![0, 9, 0, 0, 0, 0x80, 1, 0x80, 0x85, 3, 2, 0x85, 0, 0],
+        );
         let span = cell.table_cell_meta().span;
         assert_eq!((span.col_span, span.row_span), (3, 2));
     }

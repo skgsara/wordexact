@@ -431,7 +431,7 @@ impl CellCode {
         body.extend((nd.len().min(usize::from(u16::MAX)) as u16).to_le_bytes());
         body.extend(nd.iter().take(usize::from(u16::MAX)));
         body.extend(&self.deletable);
-        RawVariableFunction { body, ..rv.clone() }
+        RawVariableFunction::new(rv.group, rv.subgroup, body)
     }
 
     pub fn gate(&self, gate: u8) -> Option<&[u8]> {
@@ -1514,7 +1514,7 @@ pub fn floating_cell_begin(def: &FloatingCellDef, prefix: &mut WpdPrefix) -> Raw
     body.extend([number, name].iter().flat_map(|p| p.to_le_bytes()));
     body.extend([0, 0]);
     body.extend([0; 10]);
-    let mut rv = RawVariableFunction { group: 0xD4, subgroup: 0x44, body };
+    let mut rv = RawVariableFunction::new(0xD4, 0x44, body);
     let formula = def.formula.trim();
     let tokens = if formula.is_empty() { Vec::new() } else { encode_formula(formula, 0, 0) };
     write_floating_cell(&mut rv, NumberType::encode(def.num_format), &tokens, None);
@@ -1579,14 +1579,15 @@ fn write_floating_cell(
 
 /// Build a native Floating Cell End code. WP fills in the distance to the begin code.
 pub fn floating_cell_end() -> RawVariableFunction {
-    RawVariableFunction { group: 0xD4, subgroup: 0x45, body: vec![1, 0, 0, 0, 0, 0, 0] }
+    RawVariableFunction::new(0xD4, 0x45, vec![1, 0, 0, 0, 0, 0, 0])
 }
 
 impl RawVariableFunction {
     fn set_prefix_ids(&mut self, pids: &[u16]) {
         let old = self.prefix_ids().len();
         let at = if self.flags().unwrap_or(0) & 0x80 != 0 { 2 + 2 * old } else { 1 };
-        let rest = self.body.split_off(at.min(self.body.len()));
+        let at = at.min(self.body.len());
+        let rest = self.body.split_off(at);
         let flags = self.flags().unwrap_or(0) | 0x80;
         self.body = vec![flags, pids.len() as u8];
         self.body.extend(pids.iter().flat_map(|p| p.to_le_bytes()));

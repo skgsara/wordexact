@@ -167,7 +167,7 @@ impl RawVariableFunction {
         body.extend(form_bytes(previous.unwrap_or(&none)));
         let was_on = u8::from(previous.is_some());
         body.extend_from_slice(&[was_on, 0, was_on, 0]);
-        Self { group: 0xD1, subgroup: LABELS, body }
+        Self::new(0xD1, LABELS, body)
     }
 
     /// Divide the pages into `cols` by `rows` pages; 1 by 1 ends it.
@@ -175,7 +175,7 @@ impl RawVariableFunction {
         let old = (previous.0.max(1), previous.1.max(1));
         let was_on = u8::from(old != (1, 1));
         let body = vec![0x00, 0x02, 0x00, cols.max(1), rows.max(1), old.0, old.1, was_on, 0];
-        Self { group: 0xD1, subgroup: SUBDIVIDE, body }
+        Self::new(0xD1, SUBDIVIDE, body)
     }
 }
 

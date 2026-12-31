@@ -64,7 +64,7 @@ fn text(d: &Document) -> Vec<Vec<String>> {
 fn cell(sub: u8, nd: &[u8]) -> RawVariableFunction {
     let mut body = vec![0, nd.len() as u8, 0];
     body.extend(nd);
-    RawVariableFunction { group: 0xD0, subgroup: sub, body }
+    RawVariableFunction::new(0xD0, sub, body)
 }
 
 fn line(style: BorderLineStyle, thickness_wpu: u16) -> BorderEdgeStyle {
@@ -165,7 +165,10 @@ fn positions_damaged_by_older_versions_are_repaired() {
 #[test]
 fn text_kept_for_undo_is_not_part_of_the_table() {
     let mut d = table(2, 2);
-    let mark = |sub: u8| Token::RawFixed { code: 0xF1, payload: vec![sub, 1, 0] };
+    let mark = |sub: u8| Token::RawFixed {
+        code: 0xF1,
+        payload: Box::new(vec![sub, 1, 0]),
+    };
     let find = |d: &Document, f: fn(&RawVariableFunction) -> bool| {
         d.tokens().iter().position(|t| matches!(t, Token::RawVariable(v) if f(v))).unwrap()
     };
