@@ -375,9 +375,9 @@ fn resolve_xref_value(kind: &CrossRefKind, target: &str, index: &LayoutIndexData
     let val = index.targets.get(target)?;
     let s = match kind {
         CrossRefKind::Page => val.page_method.format_number(val.page),
-        CrossRefKind::SecondaryPage => val.page.to_string(),
-        CrossRefKind::Chapter => "1".to_string(),
-        CrossRefKind::Volume => "1".to_string(),
+        CrossRefKind::SecondaryPage => val.part_numbers[0].clone(),
+        CrossRefKind::Chapter => val.part_numbers[1].clone(),
+        CrossRefKind::Volume => val.part_numbers[2].clone(),
         CrossRefKind::ParagraphNumber => {
             if val.paragraph_number.is_empty() {
                 "?".to_string()
@@ -491,10 +491,7 @@ pub fn generate_document(
                             .filter(|n| ref_code(&prev_body[i + n]) == Some(rv.subgroup + 1));
                         next_body.push(tok.clone());
                         let old = &prev_body[i + 1..i + end.unwrap_or(1).max(1)];
-                        // Chapter and volume numbers other than 1 are only known to WP.
-                        let keep = matches!(kind, CrossRefKind::Chapter | CrossRefKind::Volume)
-                            && !matches!(plain(old).as_str(), "" | "?");
-                        match resolve_xref_value(&kind, &target, &index).filter(|v| v != "?" && !keep) {
+                        match resolve_xref_value(&kind, &target, &index).filter(|v| v != "?") {
                             Some(v) => {
                                 xrefs_ok += 1;
                                 next_body.extend(text_tokens(&v));

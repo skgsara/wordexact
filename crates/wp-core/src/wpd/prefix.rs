@@ -1,5 +1,11 @@
 //! WordPerfect 6/7/8 prefix area, extended header, index records, and packets.
 
+/// Stand for the secondary page, chapter and volume number in a page number format; `U+F920` stands
+/// for the page number.
+pub const FORMAT_PARTS: [char; 3] = ['\u{F921}', '\u{F922}', '\u{F923}'];
+/// Stand for the number of pages. Early versions of this program wrote the second one.
+pub const FORMAT_TOTAL_PAGES: [char; 2] = ['\u{F926}', '\u{F924}'];
+
 use super::header::{
     parse_header, write_header, WpdHeader, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET,
     WPD_HEADER_LEN,

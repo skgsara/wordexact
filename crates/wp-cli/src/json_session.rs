@@ -125,6 +125,21 @@ pub enum Command {
     InsertPageNumberFormat {
         format: String,
     },
+    /// Set (`value`) or step (`change`: 1 or -1) the `page`, `secondary_page`, `chapter` or `volume`
+    /// number, or set how one of the last three or `total_pages` is written (`method`).
+    SetPartNumber {
+        part: String,
+        #[serde(default)]
+        value: Option<u16>,
+        #[serde(default)]
+        change: Option<i32>,
+        #[serde(default)]
+        method: Option<String>,
+    },
+    /// Show one of these numbers in the text.
+    InsertNumber {
+        part: String,
+    },
     InsertSuppress {
         mask: u8,
     },
@@ -1174,42 +1189,6 @@ impl JsonSession {
         }
     }
 
-    fn parse_hf_tokens(text: &str) -> Vec<Token> {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut out = Vec::new();
-        let mut rest = normalized.as_str();
-        while !rest.is_empty() {
-            if let Some(after) = rest.strip_prefix("[Pg #]") {
-                out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
-                    InlineNumberKind::PageNumber,
-                )));
-                out.push(Token::Char('1'));
-                out.push(Token::RawVariable(
-                    RawVariableFunction::inline_number_off_code(InlineNumberKind::PageNumber),
-                ));
-                rest = after;
-            } else if let Some(after) = rest.strip_prefix("[Total Pgs]") {
-                out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
-                    InlineNumberKind::TotalPages,
-                )));
-                out.push(Token::Char('1'));
-                out.push(Token::RawVariable(
-                    RawVariableFunction::inline_number_off_code(InlineNumberKind::TotalPages),
-                ));
-                rest = after;
-            } else {
-                let ch = rest.chars().next().unwrap();
-                match ch {
-                    '\n' => out.push(Token::HardReturn),
-                    '\t' => out.push(Token::Tab),
-                    other => out.push(Token::Char(other)),
-                }
-                rest = &rest[ch.len_utf8()..];
-            }
-        }
-        out
-    }
-
     fn insert_typed_text(&mut self, text: &str) {
         self.delete_active_selection();
         for ch in text.chars() {
@@ -1952,7 +1931,7 @@ impl JsonSession {
                         "token_count": self.doc.tokens().len(),
                     }));
                 }
-                let tokens = Self::parse_hf_tokens(&text);
+                let tokens = wp_core::text_with_numbers(&text);
                 let pid = self.doc.insert_header_footer(hf_kind, hf_occ, &tokens);
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -2041,6 +2020,49 @@ impl JsonSession {
                     "cursor": self.doc.cursor(),
                     "token_count": self.doc.tokens().len(),
                 }))
+            }
+            Command::SetPartNumber { part, value, change, method } => {
+                use wp_core::PartNumberOp as Op;
+                let method = method.as_deref().map(Self::parse_pn_method).transpose()?;
+                let kind = parse_number_kind(&part)?;
+                let part = match kind {
+                    InlineNumberKind::Part(part) => Some(part),
+                    _ => None,
+                };
+                let mut codes = Vec::new();
+                if let Some(method) = method {
+                    codes.push(match kind {
+                        InlineNumberKind::TotalPages => RawVariableFunction::total_pages_method_code(method),
+                        InlineNumberKind::Part(_) => RawVariableFunction::part_number_code(part, Op::Method(method)),
+                        _ => RawVariableFunction::page_number_method_code(method),
+                    });
+                }
+                if kind == InlineNumberKind::TotalPages && (value.is_some() || change.is_some()) {
+                    return Err("the number of pages cannot be set".into());
+                }
+                if value == Some(0) && part.is_none() {
+                    return Err("page numbers start at 1".into());
+                }
+                codes.extend(value.map(|n| RawVariableFunction::part_number_code(part, Op::Set(n))));
+                let change = change.unwrap_or(0);
+                if change.unsigned_abs() > 1000 {
+                    return Err("a number can be changed by at most 1000".into());
+                }
+                let step = if change > 0 { Op::Increase } else { Op::Decrease };
+                codes.extend((0..change.unsigned_abs()).map(|_| RawVariableFunction::part_number_code(part, step)));
+                self.delete_active_selection();
+                self.doc.insert_tokens(&codes.into_iter().map(Token::RawVariable).collect::<Vec<_>>());
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({"ok": true, "cursor": self.doc.cursor(), "token_count": self.doc.tokens().len()}))
+            }
+            Command::InsertNumber { part } => {
+                let kind = parse_number_kind(&part)?;
+                self.delete_active_selection();
+                self.doc.insert_inline_number(kind);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({"ok": true, "cursor": self.doc.cursor(), "token_count": self.doc.tokens().len()}))
             }
             Command::InsertPageNumberFormat { format } => {
                 self.delete_active_selection();
@@ -3205,17 +3227,17 @@ impl JsonSession {
                 }))
             }
             Command::InsertFootnote { text } => {
-                let toks = Self::parse_hf_tokens(&text);
+                let toks = wp_core::text_with_numbers(&text);
                 let pid = self.doc.insert_footnote(&toks);
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
             Command::InsertEndnote { text } => {
-                let toks = Self::parse_hf_tokens(&text);
+                let toks = wp_core::text_with_numbers(&text);
                 let pid = self.doc.insert_endnote(&toks);
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
             Command::EditNoteSubdoc { pid, text } => {
-                let toks = Self::parse_hf_tokens(&text);
+                let toks = wp_core::text_with_numbers(&text);
                 let ok = self.doc.edit_note_subdoc(pid, &toks);
                 Ok(serde_json::json!({ "ok": ok, "pid": pid }))
             }
@@ -3258,7 +3280,7 @@ impl JsonSession {
             } => {
                 let k = parse_wmk_kind(&kind)?;
                 let occ = parse_occ(&occurrence)?;
-                let toks = Self::parse_hf_tokens(&text);
+                let toks = wp_core::text_with_numbers(&text);
                 let pid = self.doc.insert_watermark(k, occ, &toks, shading_pct.or(Some(25)));
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
@@ -3268,12 +3290,12 @@ impl JsonSession {
                 Ok(serde_json::json!({ "ok": true }))
             }
             Command::InsertComment { text } => {
-                let toks = Self::parse_hf_tokens(&text);
+                let toks = wp_core::text_with_numbers(&text);
                 let pid = self.doc.insert_comment(&toks);
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
             Command::EditComment { pid, text } => {
-                let toks = Self::parse_hf_tokens(&text);
+                let toks = wp_core::text_with_numbers(&text);
                 let ok = self.doc.edit_comment(pid, &toks);
                 Ok(serde_json::json!({ "ok": ok, "pid": pid }))
             }
@@ -3455,7 +3477,7 @@ impl JsonSession {
                 short_form,
                 full_text,
             } => {
-                let toks = Self::parse_hf_tokens(&full_text);
+                let toks = wp_core::text_with_numbers(&full_text);
                 let pid = self.doc.insert_toa_full(&section.name(), &short_form, &toks);
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
@@ -4116,6 +4138,18 @@ impl JsonSession {
             Command::GetState => Ok(self.state_json()),
         }
     }
+}
+
+fn parse_number_kind(part: &str) -> Result<InlineNumberKind, Box<dyn std::error::Error>> {
+    use wp_core::PartNumber;
+    Ok(match part {
+        "page" => InlineNumberKind::PageNumber,
+        "secondary_page" => InlineNumberKind::Part(PartNumber::SecondaryPage),
+        "chapter" => InlineNumberKind::Part(PartNumber::Chapter),
+        "volume" => InlineNumberKind::Part(PartNumber::Volume),
+        "total_pages" => InlineNumberKind::TotalPages,
+        other => return Err(format!("unknown number '{other}'").into()),
+    })
 }
 
 fn parse_note_kind(s: &str) -> Result<NoteKind, Box<dyn std::error::Error>> {

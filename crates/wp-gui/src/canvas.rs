@@ -113,6 +113,8 @@ pub enum UiAction {
     InsertJustification(Justification),
     ShowHeaderFooterDialog,
     ShowPageNumberingDialog,
+    ShowNumberValuesDialog,
+    InsertNumber(wp_core::InlineNumberKind),
     ShowSuppressDialog,
     ShowCreateTableDialog,
     ShowColumnsDialog,

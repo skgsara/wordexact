@@ -6,7 +6,8 @@
 use crate::afm::{AfmMetrics, WP81_AUTO_LEADING_WPU};
 use crate::codes::{
     Attribute, ColumnDef, ColumnType, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind,
-    NoteNumbering, PageNumberMethod, PageNumberPosition, Token, SUPPRESS_PAGE_NUMBER,
+    NoteNumbering, PageNumberMethod, PageNumberPosition, PartNumber, PartNumberOp, PartNumbers, Token,
+    SUPPRESS_PAGE_NUMBER,
     SUPPRESS_PRINT_BOTTOM_CENTER,
 };
 use crate::document::Document;
@@ -520,6 +521,9 @@ pub struct ToaMarkEntry {
 pub struct CrossRefTargetValue {
     pub page: u32,
     pub page_method: PageNumberMethod,
+    /// The secondary page, chapter and volume number, as written.
+    #[serde(default)]
+    pub part_numbers: [String; 3],
     pub footnote_number: u32,
     pub endnote_number: u32,
     pub paragraph_number: String,
@@ -1136,6 +1140,11 @@ struct LayoutState {
     page_number_method: PageNumberMethod,
     page_number_format: Option<String>,
     displayed_page_number: u32,
+    /// The secondary page, chapter and volume number that headers and page numbers show: like the
+    /// page number, the last ones set on the page.
+    part_numbers: PartNumbers,
+    /// The page number and the others as they are at this place in the text.
+    text_numbers: (u32, PartNumbers),
     active_columns: Option<ColumnDef>,
     table_resume: Option<TableResume>,
     /// Content heights already placed for each cell of a parallel-column row split across pages.
@@ -1226,6 +1235,27 @@ fn wmk_slot(kind: crate::codes::WatermarkKind) -> usize {
     }
 }
 
+/// Whether a code changes the page, secondary page, chapter or volume number or the way it or the
+/// number of pages is written. The method of the page number is not one of them.
+fn is_number_code(raw: &crate::codes::RawVariableFunction) -> bool {
+    raw.part_number_op().is_some() || raw.total_pages_method().is_some()
+}
+
+fn apply_number_code(raw: &crate::codes::RawVariableFunction, page: &mut u32, parts: &mut PartNumbers) -> bool {
+    match raw.part_number_op() {
+        Some((None, PartNumberOp::Set(num))) => *page = u32::from(num),
+        Some((None, PartNumberOp::Increase)) => *page = page.saturating_add(1),
+        Some((None, PartNumberOp::Decrease)) => *page = page.saturating_sub(1).max(1),
+        _ => return parts.apply(raw),
+    }
+    true
+}
+
+/// The number shown for "total pages": WP 8.1 shows the number of the last page.
+fn shown_total_pages(pages: &[PageLayout]) -> usize {
+    pages.last().map_or(1, |p| p.displayed_page_number as usize)
+}
+
 fn is_page_level_token(token: &Token) -> bool {
     match &*token.typed() {
         Token::MarginTop(_) | Token::MarginBottom(_) => true,
@@ -1238,7 +1268,7 @@ fn is_page_level_token(token: &Token) -> bool {
                 || raw.page_number_position().is_some()
                 || raw.page_number_format_pid().is_some()
                 || raw.page_number_method().is_some()
-                || raw.new_page_number().is_some()
+                || is_number_code(raw)
                 || raw.paper_size_wpu().is_some()
                 || raw.widow_orphan().is_some()
                 || raw.center_page_mode().is_some()
@@ -1283,6 +1313,8 @@ impl LayoutState {
             page_number_method: PageNumberMethod::Arabic,
             page_number_format: None,
             displayed_page_number: 1,
+            part_numbers: PartNumbers::default(),
+            text_numbers: (1, PartNumbers::default()),
             active_columns: None,
             table_resume: None,
             parallel_resume: Vec::new(),
@@ -1493,10 +1525,8 @@ impl LayoutState {
                     self.page_number_method = method;
                     handled = true;
                 }
-                if let Some(num) = raw.new_page_number() {
-                    self.displayed_page_number = num;
-                    handled = true;
-                }
+                handled |= apply_number_code(raw, &mut self.displayed_page_number, &mut self.part_numbers);
+
                 if let Some((w, h)) = raw.paper_size_wpu() {
                     if w >= 1200 && h >= 1200 {
                         self.page_width_wpu = w;
@@ -2737,6 +2767,8 @@ fn layout_subdocument_lines(
         page_number_method: page_state.page_number_method,
         page_number_format: None,
         displayed_page_number: displayed_page_num,
+        part_numbers: page_state.part_numbers,
+        text_numbers: (displayed_page_num, page_state.part_numbers),
         active_columns: None,
         table_resume: None,
         parallel_resume: Vec::new(),
@@ -2955,9 +2987,10 @@ fn layout_subdocument_lines(
                     InlineNumberKind::PageNumber => {
                         state.page_number_method.format_number(displayed_page_num)
                     }
+                    InlineNumberKind::Part(part) => page_state.part_numbers.text(part),
                     InlineNumberKind::TotalPages => {
                         *uses_total_pages = true;
-                        total_pages.to_string()
+                        page_state.part_numbers.total_pages_text(total_pages)
                     }
                     InlineNumberKind::FootnoteNumber => match note_num_override {
                         Some((crate::codes::NoteKind::Footnote, n, m)) => m.format_number(n),
@@ -3163,14 +3196,17 @@ fn build_page_number_line(
     uses_total_pages: &mut bool,
 ) -> LayoutLine {
     let fmt = state.page_number_format.as_deref().unwrap_or("\u{F920}");
-    if fmt.contains('\u{F924}') {
+    if fmt.contains(crate::wpd::FORMAT_TOTAL_PAGES) {
         *uses_total_pages = true;
     }
     let page_str = state.page_number_method.format_number(displayed_page_num);
-    let total_str = total_pages.to_string();
-    let expanded = fmt
+    let total_str = state.part_numbers.total_pages_text(total_pages);
+    let mut expanded = fmt
         .replace('\u{F920}', &page_str)
-        .replace('\u{F924}', &total_str);
+        .replace(crate::wpd::FORMAT_TOTAL_PAGES, &total_str);
+    for (part, mark) in PartNumber::ALL.into_iter().zip(crate::wpd::FORMAT_PARTS) {
+        expanded = expanded.replace(mark, &state.part_numbers.text(part));
+    }
 
     let pn_family = state
         .page_number_font_family
@@ -3211,6 +3247,8 @@ fn build_page_number_line(
         page_number_method: state.page_number_method,
         page_number_format: None,
         displayed_page_number: displayed_page_num,
+        part_numbers: state.part_numbers,
+        text_numbers: (displayed_page_num, state.part_numbers),
         active_columns: None,
         table_resume: None,
         parallel_resume: Vec::new(),
@@ -6141,6 +6179,7 @@ fn layout_single_page(
             }
         }
 
+        state.text_numbers = (state.displayed_page_number, state.part_numbers);
         // Apply mid-page hoisted page-level tokens after the leading pre-scan so later
         // tokens on the same page override earlier leading tokens before computing chrome.
         for &h_idx in &accepted_hoists {
@@ -6642,11 +6681,12 @@ fn layout_single_page(
                 if let Some(on_kind) = rv.inline_number_on() {
                     let expanded = match on_kind {
                         InlineNumberKind::PageNumber => {
-                            state.page_number_method.format_number(displayed_page_number)
+                            state.page_number_method.format_number(state.text_numbers.0)
                         }
+                        InlineNumberKind::Part(part) => state.text_numbers.1.text(part),
                         InlineNumberKind::TotalPages => {
                             page_uses_total_pages = true;
-                            estimated_total_pages.to_string()
+                            state.part_numbers.total_pages_text(estimated_total_pages)
                         }
                         InlineNumberKind::FootnoteNumber => {
                             let n = match current_note_ref {
@@ -6798,6 +6838,10 @@ fn layout_single_page(
             }
 
             if is_page_level_token(tok) {
+                if let Token::RawVariable(raw) = tok {
+                    let (page, parts) = &mut state.text_numbers;
+                    apply_number_code(raw, page, parts);
+                }
                 if accepted_hoists.contains(&idx) || reverted_hoists.contains(&idx) {
                     if reverted_hoists.contains(&idx) {
                         deferred_page_tokens.push(idx);
@@ -8466,6 +8510,7 @@ fn layout_all_pages_pass_with_checkpoints(
         let mut next_state = out.next_page_state;
         next_state.displayed_page_number =
             out.page_layout.displayed_page_number.saturating_add(1);
+        next_state.part_numbers.add_pages(1);
         if !next_state.delayed_codes.is_empty() {
             let mut due_pids = Vec::new();
             let mut still_waiting = Vec::new();
@@ -8541,7 +8586,7 @@ pub fn layout_document_pages(
     let (layout, _, uses_total_pages) =
         layout_all_pages_pass_with_checkpoints(doc, metrics, options, 1);
     if uses_total_pages && layout.total_pages != 1 {
-        let est = layout.total_pages;
+        let est = shown_total_pages(&layout.pages);
         layout_all_pages_pass_with_checkpoints(doc, metrics, options, est).0
     } else {
         layout
@@ -8595,12 +8640,17 @@ pub fn collect_layout_index(
     let mut outline = crate::outline::OutlineState::default();
     let mut last_outline_marker = String::new();
     let mut counters = crate::outline::CounterState::new();
+    let mut part_numbers = PartNumbers::default();
+    let mut page_starts = layout.pages.iter().skip(1).map(|p| p.lines.first().map_or(0, |l| l.start_token)).peekable();
     let mut active_toc: Option<(u8, Vec<Token>, (u32, PageNumberMethod))> = None;
     let mut active_list: Option<(String, Vec<Token>, (u32, PageNumberMethod))> = None;
     let mut gen_depth = 0usize;
     let mut deleted_depth = 0usize;
 
     for (idx, tok) in tokens.iter().enumerate() {
+        while page_starts.next_if(|&start| start <= idx).is_some() {
+            part_numbers.add_pages(1);
+        }
         if let Token::RawFixed { code: 0xF1, payload } = tok {
             match payload.first() {
                 Some(0) => deleted_depth += 1,
@@ -8634,6 +8684,8 @@ pub fn collect_layout_index(
                     crate::codes::NoteKind::Footnote => footnote_seq = footnote_seq.saturating_add(1),
                     crate::codes::NoteKind::Endnote => endnote_seq = endnote_seq.saturating_add(1),
                 }
+            } else if is_number_code(rv) {
+                part_numbers.apply(rv);
             } else if outline.apply(rv) {
                 if let Some(level) = rv.outline_item_on() {
                     last_outline_marker = outline.reference_text(level);
@@ -8718,6 +8770,7 @@ pub fn collect_layout_index(
                         CrossRefTargetValue {
                             page: pg,
                             page_method: method,
+                            part_numbers: PartNumber::ALL.map(|p| part_numbers.text(p)),
                             footnote_number: fn_num,
                             endnote_number: en_num,
                             paragraph_number: last_outline_marker.clone(),
@@ -8978,6 +9031,7 @@ impl IncrementalLayoutCache {
             let mut next_state = out.next_page_state;
             next_state.displayed_page_number =
                 out.page_layout.displayed_page_number.saturating_add(1);
+            next_state.part_numbers.add_pages(1);
             new_pages.push(out.page_layout);
 
             if out.ended_by_hpg || (out.ended_by_overflow && out.next_page_start_tok >= tokens.len())
@@ -9027,9 +9081,10 @@ impl IncrementalLayoutCache {
 
         // If `[Total Pgs]` is referenced and page count changed from what chrome assumed,
         // run a full pass with the exact new page count (matching `layout_document_pages`).
-        if new_uses_total && new_total_pages != self.estimated_total_pages {
+        let new_shown_total = shown_total_pages(&new_pages);
+        if new_uses_total && new_shown_total != self.estimated_total_pages {
             let prev_rebuilt = rebuilt;
-            self.cold_rebuild_with_estimate(doc, metrics, options, new_total_pages);
+            self.cold_rebuild_with_estimate(doc, metrics, options, new_shown_total);
             self.last_rebuilt_pages = prev_rebuilt + self.last_rebuilt_pages;
             return self.layout.as_ref().expect("populated");
         }
@@ -9172,8 +9227,8 @@ impl IncrementalLayoutCache {
         let (layout1, cps1, uses_total) =
             layout_all_pages_pass_with_checkpoints(doc, metrics, options, 1);
         let mut rebuilt = layout1.pages.len();
-        let (final_layout, final_cps, est) = if uses_total && layout1.total_pages != 1 {
-            let est = layout1.total_pages;
+        let (final_layout, final_cps, est) = if uses_total && shown_total_pages(&layout1.pages) != 1 {
+            let est = shown_total_pages(&layout1.pages);
             let (layout2, cps2, _) =
                 layout_all_pages_pass_with_checkpoints(doc, metrics, options, est);
             rebuilt += layout2.pages.len();

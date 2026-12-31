@@ -1929,14 +1929,34 @@ impl Document {
         ));
     }
 
+    /// Set or change a secondary page, chapter or volume number (or with `None` step the page
+    /// number) at the cursor.
+    pub fn insert_part_number_code(
+        &mut self,
+        part: Option<crate::codes::PartNumber>,
+        op: crate::codes::PartNumberOp,
+    ) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::part_number_code(part, op)));
+    }
+
+    /// Show a page, secondary page, chapter or volume number or the number of pages at the cursor.
+    pub fn insert_inline_number(&mut self, kind: crate::codes::InlineNumberKind) {
+        self.insert_tokens(&kind.tokens());
+    }
+
     /// Store a page number format string in packet `0x62` and insert `0xD1 0x18` at the cursor.
     ///
-    /// Normalizes `"[Pg #]"` and `"^B"` to `'\u{F920}'` and `"[Total Pgs]"` to `'\u{F924}'`.
+    /// Knows `[Pg #]` (or `^B`), `[Total Pgs]` and WP 8.1's `[SPg #]`, `[Chp #]`, `[Vol #]` and
+    /// `[Tot Pages #]`.
     pub fn insert_page_number_format(&mut self, format_str: &str) -> u16 {
         let normalized = format_str
             .replace("[Pg #]", "\u{F920}")
             .replace("^B", "\u{F920}")
-            .replace("[Total Pgs]", "\u{F924}");
+            .replace("[Total Pgs]", "\u{F926}")
+            .replace("[Tot Pages #]", "\u{F926}")
+            .replace("[SPg #]", "\u{F921}")
+            .replace("[Chp #]", "\u{F922}")
+            .replace("[Vol #]", "\u{F923}");
         let pid = self
             .ensure_wpd_prefix_mut()
             .add_page_num_format_packet(&normalized);

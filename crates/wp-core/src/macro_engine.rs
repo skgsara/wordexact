@@ -8,6 +8,7 @@
 use crate::atomic_file::{atomic_write, backup_original};
 use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
+    InlineNumberKind, PartNumber, PartNumberOp,
     Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefList, DefToa, DefToc,
     GraphicsBoxDef, HeaderFooterKind, HeaderFooterOccurrence, HyperlinkDef, NoteKind,
     PageNumberMethod, PageNumberPosition, RawVariableFunction, TabAlign, TabSetDef, TabStop,
@@ -2709,15 +2710,47 @@ impl Interpreter {
             }
             "pagenumbermethod" => {
                 if let Some(v) = Self::arg(&args, &["method"], 0) {
-                    let m = match v.as_string().to_ascii_lowercase().as_str() {
-                        "loweralpha" | "lower_alpha" => PageNumberMethod::LowerAlpha,
-                        "upperalpha" | "upper_alpha" => PageNumberMethod::UpperAlpha,
-                        "lowerroman" | "lower_roman" => PageNumberMethod::LowerRoman,
-                        "upperroman" | "upper_roman" => PageNumberMethod::UpperRoman,
-                        _ => PageNumberMethod::Arabic,
-                    };
-                    host.document_mut().insert_page_number_method(m);
+                    host.document_mut().insert_page_number_method(number_method(&v.as_string()));
                 }
+            }
+            "secondarypagenumbermethod" | "chapternumbermethod" | "volumenumbermethod"
+            | "pagenumbertotalpagesmethod" => {
+                if let Some(v) = Self::arg(&args, &["numberingmethod", "method"], 0) {
+                    let method = number_method(&v.as_string());
+                    let doc = host.document_mut();
+                    match part_number_command(&lower) {
+                        Some((Some(part), _)) => doc.insert_part_number_code(Some(part), PartNumberOp::Method(method)),
+                        _ => doc.insert_token(Token::RawVariable(
+                            RawVariableFunction::total_pages_method_code(method),
+                        )),
+                    }
+                }
+            }
+            "pagenumber" | "secondarypagenumber" | "chapternumber" | "volumenumber" => {
+                if let (Some((part, _)), Some(v)) = (
+                    part_number_command(&lower),
+                    Self::arg(&args, &["page", "chapter", "volume"], 0),
+                ) {
+                    let value = v.as_i64().clamp(i64::from(part.is_none()), i64::from(u16::MAX)) as u16;
+                    host.document_mut().insert_part_number_code(part, PartNumberOp::Set(value));
+                }
+            }
+            "pagenumberincrement" | "secondarypagenumberincrement" | "chapternumberincrement"
+            | "volumenumberincrement" | "pagenumberdecrement" | "secondarypagenumberdecrement"
+            | "chapternumberdecrement" | "volumenumberdecrement" => {
+                if let Some((part, action)) = part_number_command(&lower) {
+                    let op = if action == "increment" { PartNumberOp::Increase } else { PartNumberOp::Decrease };
+                    host.document_mut().insert_part_number_code(part, op);
+                }
+            }
+            "pagenumberdisplay" | "secondarypagenumberdisplay" | "chapternumberdisplay"
+            | "volumenumberdisplay" | "pagenumbertotalpagesdisplay" => {
+                let kind = match part_number_command(&lower) {
+                    Some((Some(part), _)) => InlineNumberKind::Part(part),
+                    Some((None, "display")) => InlineNumberKind::PageNumber,
+                    _ => InlineNumberKind::TotalPages,
+                };
+                host.document_mut().insert_inline_number(kind);
             }
             "pagenumberset" => {
                 if let Some(v) = Self::arg(&args, &["value"], 0) {
@@ -4486,6 +4519,29 @@ impl MacroRecorder {
     /// Encode recorded actions directly into an uncompiled WP 8.1-compatible `.wcm` binary.
     pub fn to_wcm_bytes(&self) -> Vec<u8> {
         encode_wcm_bytes(&self.to_source())
+    }
+}
+
+/// The number that a macro command such as `ChapterNumberIncrement` is about, and what follows its
+/// name.
+fn part_number_command(lower: &str) -> Option<(Option<PartNumber>, &str)> {
+    [
+        ("secondarypagenumber", Some(PartNumber::SecondaryPage)),
+        ("chapternumber", Some(PartNumber::Chapter)),
+        ("volumenumber", Some(PartNumber::Volume)),
+        ("pagenumber", None),
+    ]
+    .into_iter()
+    .find_map(|(name, part)| Some((part, lower.strip_prefix(name)?)))
+}
+
+fn number_method(name: &str) -> PageNumberMethod {
+    match name.trim_end_matches('!').to_ascii_lowercase().as_str() {
+        "lowerletters" | "loweralpha" | "lower_alpha" => PageNumberMethod::LowerAlpha,
+        "upperletters" | "upperalpha" | "upper_alpha" => PageNumberMethod::UpperAlpha,
+        "lowerroman" | "lower_roman" => PageNumberMethod::LowerRoman,
+        "upperroman" | "upper_roman" => PageNumberMethod::UpperRoman,
+        _ => PageNumberMethod::Arabic,
     }
 }
 

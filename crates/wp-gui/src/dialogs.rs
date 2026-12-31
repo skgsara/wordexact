@@ -22,7 +22,7 @@ use wp_core::{
     Attribute, CenterPageMode, ColorScheme, ColumnType, CompareGranularity, CompareOptions,
     CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, DefaultViewPref,
     DefaultZoomPref, DocumentSummary, FindOptions, FootnoteOptions, HeaderFooterKind,
-    HeaderFooterOccurrence, HyperlinkDef, Justification, KeyboardProfile, MeasureUnit, NoteKind,
+    HeaderFooterOccurrence, HyperlinkDef, InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, NoteKind, PartNumber, PartNumberOp,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences, RawVariableFunction,
     RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabAlign, TabSetDef, TabStop,
     TocPageFormat, Token, WatermarkKind, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
@@ -600,6 +600,98 @@ pub fn show_page_numbering_dialog() -> Option<PageNumberingDialogResult> {
         app::wait();
     }
     let out = result.borrow().clone();
+    out
+}
+
+/// Show the Number Values dialog. Returns the codes that make the changes.
+pub fn show_number_values_dialog() -> Option<Vec<Token>> {
+    let result = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(420, 236).with_label("Number Values");
+    win.make_modal(true);
+
+    for (x, label) in [(110, "New number"), (210, "Add or take"), (300, "Written as")] {
+        let mut head = Frame::new(x, 10, 100, 20, label);
+        head.set_align(Align::Left | Align::Inside);
+    }
+    let kinds = [
+        ("Page:", InlineNumberKind::PageNumber),
+        ("Secondary:", InlineNumberKind::Part(PartNumber::SecondaryPage)),
+        ("Chapter:", InlineNumberKind::Part(PartNumber::Chapter)),
+        ("Volume:", InlineNumberKind::Part(PartNumber::Volume)),
+        ("Total pages:", InlineNumberKind::TotalPages),
+    ];
+    let mut rows = Vec::new();
+    for ((label, kind), y) in kinds.into_iter().zip((34..).step_by(30)) {
+        let mut value = Input::new(110, y, 80, 24, label);
+        let mut change = Input::new(210, y, 70, 24, "");
+        if kind == InlineNumberKind::TotalPages {
+            value.deactivate();
+            change.deactivate();
+        }
+        let mut method = Choice::new(300, y, 104, 24, "");
+        method.add_choice("(as before)|1, 2, 3|a, b, c|A, B, C|i, ii, iii|I, II, III");
+        method.set_value(0);
+        rows.push((kind, value, change, method));
+    }
+    let mut ok = ReturnButton::new(236, 196, 78, 26, "OK");
+    let mut cancel = Button::new(326, 196, 78, 26, "Cancel");
+
+    ok.set_callback({
+        let (result, mut w) = (Rc::clone(&result), win.clone());
+        move |_| {
+            let mut codes = Vec::new();
+            for (kind, value, change, method) in &rows {
+                let part = match kind {
+                    InlineNumberKind::Part(part) => Some(*part),
+                    _ => None,
+                };
+                let method = match method.value() {
+                    1 => Some(PageNumberMethod::Arabic),
+                    2 => Some(PageNumberMethod::LowerAlpha),
+                    3 => Some(PageNumberMethod::UpperAlpha),
+                    4 => Some(PageNumberMethod::LowerRoman),
+                    5 => Some(PageNumberMethod::UpperRoman),
+                    _ => None,
+                };
+                codes.extend(method.map(|m| match kind {
+                    InlineNumberKind::PageNumber => RawVariableFunction::page_number_method_code(m),
+                    InlineNumberKind::TotalPages => RawVariableFunction::total_pages_method_code(m),
+                    _ => RawVariableFunction::part_number_code(part, PartNumberOp::Method(m)),
+                }));
+                let (value, change) = (value.value(), change.value());
+                if !value.trim().is_empty() {
+                    match value.trim().parse::<u16>() {
+                        Ok(n) if n > 0 || part.is_some() => {
+                            codes.push(RawVariableFunction::part_number_code(part, PartNumberOp::Set(n)));
+                        }
+                        _ => return show_error_dialog("Numbers must be between 1 and 65535."),
+                    }
+                }
+                if !change.trim().is_empty() {
+                    let Ok(n @ -100..=100) = change.trim().parse::<i32>() else {
+                        return show_error_dialog("At most 100 can be added or taken.");
+                    };
+                    let step = if n > 0 { PartNumberOp::Increase } else { PartNumberOp::Decrease };
+                    codes.extend((0..n.abs()).map(|_| RawVariableFunction::part_number_code(part, step)));
+                }
+            }
+            if !codes.is_empty() {
+                *result.borrow_mut() = Some(codes.into_iter().map(Token::RawVariable).collect());
+            }
+            w.hide();
+        }
+    });
+    cancel.set_callback({
+        let mut w = win.clone();
+        move |_| w.hide()
+    });
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow_mut().take();
     out
 }
 

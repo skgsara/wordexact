@@ -32,7 +32,9 @@ use state::{AppState, MdiMode, SaveNeed};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use wp_core::{Attribute, CondenseOptions, Document, Justification, Token};
+use wp_core::{
+    Attribute, CondenseOptions, Document, InlineNumberKind, Justification, PartNumber, Token,
+};
 use wp_render::{PageRenderer, RenderConfig, ViewMode};
 
 pub const MENU_H: i32 = 26;
@@ -2589,6 +2591,16 @@ fn main() {
                         need_redraw = true;
                     }
                 }
+                UiAction::ShowNumberValuesDialog => {
+                    if let Some(codes) = dialogs::show_number_values_dialog() {
+                        st_rc.borrow_mut().change_numbers(&codes);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::InsertNumber(kind) => {
+                    st_rc.borrow_mut().insert_number(kind);
+                    need_redraw = true;
+                }
                 UiAction::ShowSuppressDialog => {
                     if let Some(mask) = dialogs::show_suppress_dialog() {
                         st_rc.borrow_mut().suppress_current_page(mask);
@@ -3834,6 +3846,28 @@ fn main() {
         MenuFlag::Normal,
         UiAction::ShowPageNumberingDialog,
     );
+    add_item(
+        &mut menu,
+        "&Format/Number &Values...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::ShowNumberValuesDialog,
+    );
+    for (label, kind) in [
+        ("&Page Number", InlineNumberKind::PageNumber),
+        ("&Secondary Number", InlineNumberKind::Part(PartNumber::SecondaryPage)),
+        ("&Chapter Number", InlineNumberKind::Part(PartNumber::Chapter)),
+        ("&Volume Number", InlineNumberKind::Part(PartNumber::Volume)),
+        ("&Total Pages", InlineNumberKind::TotalPages),
+    ] {
+        add_item(
+            &mut menu,
+            &format!("&Format/&Insert Page Number/{label}"),
+            Shortcut::None,
+            MenuFlag::Normal,
+            UiAction::InsertNumber(kind),
+        );
+    }
     add_item(
         &mut menu,
         "&Format/&Suppress...",

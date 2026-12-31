@@ -228,7 +228,7 @@ struct Watermark {
     /// Page size and margins.
     page: [i32; 6],
     /// Page number, page count and number format, when the text shows any number.
-    numbers: Option<(u32, usize, PageNumberMethod)>,
+    numbers: Option<(u32, usize, PageNumberMethod, PartNumbers)>,
     uses_total_pages: bool,
     text: WatermarkText,
 }
@@ -346,7 +346,7 @@ impl LayoutScratch {
             state.margin_top_wpu,
             state.margin_bottom_wpu,
         ];
-        let numbers = (state.displayed_page_number, total_pages, state.page_number_method);
+        let numbers = (state.displayed_page_number, total_pages, state.page_number_method, state.part_numbers);
         let mut kept = self.watermarks.borrow_mut();
         if let Some(w) = kept.iter().find(|w| {
             w.pids == pids && w.page == page && w.numbers.is_none_or(|n| n == numbers)
@@ -397,6 +397,8 @@ fn region_state(state: &LayoutState) -> LayoutState {
         margin_left_wpu: 0,
         margin_right_wpu: 0,
         displayed_page_number: 0,
+        part_numbers: Default::default(),
+        text_numbers: Default::default(),
         table_resume: None,
         parallel_resume: Vec::new(),
         footnote_seq: 0,

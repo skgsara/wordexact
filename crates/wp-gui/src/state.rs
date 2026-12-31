@@ -1086,7 +1086,7 @@ impl AppState {
         occ: HeaderFooterOccurrence,
         text: &str,
     ) {
-        let tokens = parse_hf_tokens(text);
+        let tokens = wp_core::text_with_numbers(text);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
             doc.insert_header_footer(kind, occ, &tokens);
@@ -1135,6 +1135,24 @@ impl AppState {
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
+    }
+
+    /// Insert codes that change the page, chapter or volume number or how it is written.
+    pub fn change_numbers(&mut self, codes: &[Token]) {
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.insert_tokens(codes);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    /// Show a page, chapter or volume number at the cursor.
+    pub fn insert_number(&mut self, kind: InlineNumberKind) {
+        self.change_numbers(&kind.tokens());
     }
 
     pub fn suppress_current_page(&mut self, mask: u8) {
@@ -1682,7 +1700,7 @@ impl AppState {
     }
 
     pub fn insert_footnote(&mut self, body_text: &str) {
-        let toks = parse_hf_tokens(body_text);
+        let toks = wp_core::text_with_numbers(body_text);
         self.apply_m1_edit("Inserted Footnote", move |doc, sel| {
             *sel = None;
             doc.insert_footnote(&toks);
@@ -1690,7 +1708,7 @@ impl AppState {
     }
 
     pub fn insert_endnote(&mut self, body_text: &str) {
-        let toks = parse_hf_tokens(body_text);
+        let toks = wp_core::text_with_numbers(body_text);
         self.apply_m1_edit("Inserted Endnote", move |doc, sel| {
             *sel = None;
             doc.insert_endnote(&toks);
@@ -1699,7 +1717,7 @@ impl AppState {
 
     #[allow(dead_code)]
     pub fn edit_note_subdoc(&mut self, pid: u16, body_text: &str) -> bool {
-        let toks = parse_hf_tokens(body_text);
+        let toks = wp_core::text_with_numbers(body_text);
         let (ok, _) = self.edit_with_undo(|doc, _| doc.edit_note_subdoc(pid, &toks));
         if ok {
             self.active_mut().dirty = true;
@@ -1758,7 +1776,7 @@ impl AppState {
             WatermarkKind::WatermarkA => "Watermark A",
             WatermarkKind::WatermarkB => "Watermark B",
         };
-        let toks = parse_hf_tokens(text);
+        let toks = wp_core::text_with_numbers(text);
         self.apply_m1_edit(format!("Inserted {lbl}"), move |doc, sel| {
             *sel = None;
             doc.insert_watermark(kind, occurrence, &toks, shading_pct);
@@ -1777,7 +1795,7 @@ impl AppState {
     }
 
     pub fn insert_comment(&mut self, text: &str) {
-        let toks = parse_hf_tokens(text);
+        let toks = wp_core::text_with_numbers(text);
         self.apply_m1_edit("Inserted Comment", move |doc, sel| {
             *sel = None;
             doc.insert_comment(&toks);
@@ -1785,7 +1803,7 @@ impl AppState {
     }
 
     pub fn edit_comment(&mut self, comment_pid: u16, text: &str) -> bool {
-        let toks = parse_hf_tokens(text);
+        let toks = wp_core::text_with_numbers(text);
         let (ok, _) = self.edit_with_undo(|doc, _| doc.edit_comment(comment_pid, &toks));
         if ok {
             self.active_mut().dirty = true;
@@ -2036,7 +2054,7 @@ impl AppState {
 
     pub fn insert_toa_full(&mut self, section: &str, short_form: &str, full_text: &str) {
         let (section, sf) = (section.to_string(), short_form.to_string());
-        let toks = parse_hf_tokens(full_text);
+        let toks = wp_core::text_with_numbers(full_text);
         self.apply_m1_edit(format!("Marked TOA Full: {sf}"), move |doc, sel| {
             *sel = None;
             doc.insert_toa_full(&section, &sf, &toks);
@@ -4484,44 +4502,6 @@ impl DefaultViewExt for wp_core::DefaultViewPref {
             wp_core::DefaultViewPref::TwoPage => ViewMode::TwoPage,
         };
     }
-}
-
-/// Convert header/footer dialog text into a WP subdocument token stream, expanding
-/// `[Pg #]` and `[Total Pgs]` into `0xDA` inline display number pairs.
-pub(crate) fn parse_hf_tokens(text: &str) -> Vec<Token> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = Vec::new();
-    let mut rest = normalized.as_str();
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("[Pg #]") {
-            out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
-                InlineNumberKind::PageNumber,
-            )));
-            out.push(Token::Char('1'));
-            out.push(Token::RawVariable(
-                RawVariableFunction::inline_number_off_code(InlineNumberKind::PageNumber),
-            ));
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("[Total Pgs]") {
-            out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
-                InlineNumberKind::TotalPages,
-            )));
-            out.push(Token::Char('1'));
-            out.push(Token::RawVariable(
-                RawVariableFunction::inline_number_off_code(InlineNumberKind::TotalPages),
-            ));
-            rest = after;
-        } else {
-            let ch = rest.chars().next().unwrap();
-            match ch {
-                '\n' => out.push(Token::HardReturn),
-                '\t' => out.push(Token::Tab),
-                other => out.push(Token::Char(other)),
-            }
-            rest = &rest[ch.len_utf8()..];
-        }
-    }
-    out
 }
 
 /// A recorded macro that could not be written.

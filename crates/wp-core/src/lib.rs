@@ -60,6 +60,7 @@ pub use codes::{
     ColumnWidthSpec, CrossRefKind, DefList, DefToa, DefToc, DelayCodesSpec, FloatingCellDef,
     FootnoteOptions, GraphicsBoxDef, GraphicsBoxKind, HeaderFooterKind, HeaderFooterOccurrence,
     HyperlinkDef, InlineNumberKind, KeepTogetherKind, NoteKind, NoteNumbering, PageNumberMethod,
+    text_with_numbers, NUMBER_NAMES, PartNumber, PartNumberOp,
     PageNumberPosition, RawVariableFunction, StyleMarkerKind, TabAction, TabAlign, TabSetDef,
     TabStop, TableCellMeta, TableCellSpan, TableCellStyle, TableColDef, TableProMeta,
     TableRowMeta, TableVertAlign, TocPageFormat, Token, WatermarkKind, HYPH_CANCEL, HYPH_HARD,
