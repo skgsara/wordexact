@@ -47,14 +47,26 @@ def session(cli: pathlib.Path, commands: list[dict]) -> list[dict]:
     return [json.loads(line) for line in run.stdout.splitlines()]
 
 
+def word_bytes(document: bytes) -> bytes:
+    """The inserted word as it must be stored. In a file that brings a table of characters (packet
+    type 0x06) the bytes of ASCII letters stand for others, so WP 8.1 only shows the word if its
+    letters are written as characters of set 0."""
+    at = int.from_bytes(document[14:16], "little")
+    count = int.from_bytes(document[at + 2 : at + 4], "little")
+    if any(document[at + 14 * i + 1] == 0x06 for i in range(1, count)):
+        return b"".join(bytes([0xF0, c, 0, 0xF0]) for c in WORD.encode())
+    return WORD.encode()
+
+
 def only_word_inserted(old: bytes, new: bytes) -> bool:
-    size = len(WORD)
+    word = word_bytes(old)
+    size = len(word)
     if len(new) != len(old) + size or u32(new, 20) != u32(old, 20) + size:
         return False
     area = u32(old, 4)
     if new[:20] != old[:20] or new[24:area] != old[24:area]:
         return False
-    a, b, word = old[area:], new[area:], WORD.encode()
+    a, b = old[area:], new[area:]
     at = b.find(word)
     while at >= 0:
         if b[:at] == a[:at] and b[at + size :] == a[at:]:
