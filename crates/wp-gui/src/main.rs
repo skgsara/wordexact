@@ -1513,18 +1513,7 @@ fn main() {
                     | UiAction::MovePageDown(_)
                     | UiAction::SyncChrome
             );
-            // These need the picture only once they are done. Many of them may wait in the queue.
-            let stepping = matches!(
-                action,
-                UiAction::MoveLeft(_)
-                    | UiAction::MoveRight(_)
-                    | UiAction::MoveWordLeft(_)
-                    | UiAction::MoveWordRight(_)
-                    | UiAction::MoveUp(_)
-                    | UiAction::MoveDown(_)
-                    | UiAction::MoveDocStart(_)
-                    | UiAction::MoveDocEnd(_)
-            );
+            let stepping = action.waits_for_frame();
             if !typing && !stepping {
                 st_rc.borrow_mut().flush_render();
             }

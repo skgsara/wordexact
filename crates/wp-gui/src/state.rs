@@ -2985,6 +2985,12 @@ impl AppState {
         self.last_activity.elapsed()
     }
 
+    /// Pages laid out so far for the active document, repeated ones included.
+    #[cfg(test)]
+    pub fn pages_laid_out(&self) -> usize {
+        self.active().layout_cache.laid_out()
+    }
+
     pub fn layout_complete(&self) -> bool {
         self.active().layout_cache.is_complete()
     }
