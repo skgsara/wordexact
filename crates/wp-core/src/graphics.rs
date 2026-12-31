@@ -339,6 +339,8 @@ enum GraphicSource {
     /// Bytes that are known to decode.
     Encoded(Arc<[u8]>),
     Decoded(Arc<DecodedGraphic>),
+    /// A gradient or pattern for an area of this size in WPU, painted when needed.
+    Fill(crate::fill::FillPattern, (i32, i32)),
 }
 
 impl SharedGraphic {
@@ -356,10 +358,15 @@ impl SharedGraphic {
         Some(Self(GraphicSource::Encoded(encoded)))
     }
 
+    pub(crate) fn from_fill(fill: crate::fill::FillPattern, size_wpu: (i32, i32)) -> Self {
+        Self(GraphicSource::Fill(fill, size_wpu))
+    }
+
     /// The decoded picture. Drop it after use so that its memory can be reclaimed.
     pub fn decoded(&self) -> Arc<DecodedGraphic> {
         match &self.0 {
             GraphicSource::Decoded(d) => d.clone(),
+            GraphicSource::Fill(fill, size) => Arc::new(DecodedGraphic::Raster(fill.raster(*size))),
             GraphicSource::Encoded(bytes) => match cached_graphic(bytes) {
                 Some((_, decoded)) => decoded,
                 None => {
@@ -376,6 +383,7 @@ impl SharedGraphic {
         match (&self.0, &other.0) {
             (GraphicSource::Encoded(a), GraphicSource::Encoded(b)) => Arc::ptr_eq(a, b) || a == b,
             (GraphicSource::Decoded(a), GraphicSource::Decoded(b)) => Arc::ptr_eq(a, b),
+            (GraphicSource::Fill(a, size), GraphicSource::Fill(b, other)) => a == b && size == other,
             _ => false,
         }
     }

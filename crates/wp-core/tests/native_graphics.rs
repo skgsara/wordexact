@@ -192,6 +192,42 @@ fn custom_fills_have_different_names_with_their_length() {
     assert_ne!(name(&fills[0].data), name(&fills[1].data));
 }
 
+/// The bytes after the colors are the ones WP 8.1 writes for its gradients and patterns.
+#[test]
+fn gradient_and_pattern_fills_are_read() {
+    use wp_core::fill::{FillKind, GradientShape};
+    let mut doc = Document::new();
+    let mut d = def(GraphicsBoxKind::TextBox, 1000, 500);
+    d.fill_rgb = Some([0; 3]);
+    doc.insert_text_box(&chars("x"), d, None);
+    let read = |end: &[u8]| {
+        let mut prefix = doc.wpd_prefix().unwrap().clone();
+        let fill = prefix.packets.iter_mut().find(|p| p.packet_type == 0x43).unwrap();
+        let at = fill.data.len() - 14;
+        assert_eq!(fill.data[at - 2..at], [14, 0]);
+        fill.data[at + 9..].fill(0);
+        fill.data.truncate(at + 9);
+        fill.data[at + 5..at + 9].copy_from_slice(&[255, 255, 255, 100]);
+        fill.data.extend(end);
+        let len = (fill.data.len() - at) as u16;
+        fill.data[at - 2..at].copy_from_slice(&len.to_le_bytes());
+        let spec = BoxSpec::read(&codes(&doc)[0], &prefix).unwrap();
+        (spec.fill.unwrap(), spec.fill_pattern.map(|p| p.kind))
+    };
+    let gradient = read(&[1, 11, 0, 2, 8, 0, 0, 0, 30, 0, 0, 0x80, 0, 0x40]);
+    let kind = FillKind::Gradient {
+        shape: GradientShape::Rectangular,
+        steps: 8,
+        degrees: 30,
+        center: (0x8000, 0x4000),
+    };
+    assert_eq!(gradient, ([128; 3], Some(kind)));
+    assert_eq!(read(&[0, 2, 0, 0, 18]).1, Some(FillKind::Pattern(18)));
+    assert_eq!(read(&[0, 2, 0, 0, 0]), ([0; 3], None));
+    // Cut short: one color.
+    assert_eq!(read(&[1, 3, 0, 2, 8, 0]), ([0; 3], None));
+}
+
 /// WP keeps the layout of an equation in a packet of its own. Equations without one all showed
 /// the last formula.
 #[test]

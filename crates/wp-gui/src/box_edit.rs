@@ -416,6 +416,9 @@ pub fn show_edit_box_dialog(spec: &BoxSpec, text: Option<&str>, caption: &str) -
     }
     if fill_in.value() != fill {
         new.fill = parse_rgb_hex(&fill_in.value());
+        if new.fill != spec.fill {
+            new.fill_pattern = None;
+        }
     }
     Some(BoxSettings { spec: new, text: text.map(|_| body.value()), caption: cap_in.value() })
 }

@@ -175,7 +175,8 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 
 ## Open
 
-- Gradient and pattern fills are drawn in one average color.
+- Fill patterns 19 to 24, 26, 30 and 31 (tiles, shingles, waves and other pictures) are drawn as
+  a tint of the same darkness. Gradients and patterns in tables and paragraph borders are not read.
 - A paragraph box centered next to an earlier one: WP centers it in the space that is left, wordexact
   puts it below. In `phase9_m3_graphics_tables_eq.wpd` WP has one table row fewer on page 2.
 - A box as high as the page with text in the same paragraph: wordexact puts the text below the margin.
@@ -188,6 +189,28 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 - WP crowds the letters of small text in a picture that is dark gray instead of black; charts
   therefore write all their text in black.
 
+## Gradients and patterns
+
+A fill packet (`0x43`) has in its second section `00`, foreground (R G B shade), background
+(R G B shade), a kind and the length of the data that follows. Worked out by changing one byte
+at a time of the fill in a shipped template and looking at live WP 8.1:
+
+| Kind | Data |
+| --- | --- |
+| 0 | `00 n`: pattern `n`, 1 to 31; 0 and above 31 are plain foreground |
+| 1 | shape (0 linear, 1 radial, 2 rectangular), steps u16 (0 smooth), angle in degrees with the fraction in the first word (2 × u16), center from the left and from the top (u16, 65535 is 100 %) |
+
+- The foreground color is at the center and the background color at the farthest edge, on each side
+  for itself. Radial gradients reach the background at the farthest corner.
+- Positive angles turn counterclockwise. `n` steps are drawn as `n + 1` bands.
+- Patterns are drawn with one dot for a screen pixel at 100 %. The
+  numbers: 1-3 are 50, 25 and 12 % dots, 4-5 grids, 6-7 diagonal grids, 8-9 horizontal, 10-11
+  vertical, 12-15 diagonal lines, 16-17 checks, 18 bricks, 25 plaid, 27 squares, 28 crosses, 29
+  triangles. wordexact draws these from rules in `crates/wp-core/src/fill.rs`.
+- Only the shipped templates use gradients ("Gradient 1" and "Gradient 2"). Printed to PostScript,
+  "Gradient 1" becomes plain black, while the screen shows it from white at the top to black;
+  wordexact prints what the screen shows.
+
 ## Pictures of OLE objects
 
 The picture of an OLE object is a WPG 2.0 packet with a capsule: record `21` (flags, two corners) and
@@ -196,7 +219,7 @@ metafile, with or without the placeable header. When both are there, the WPG ver
 
 Five metafiles are in the native files of the corpus, four of them without a WPG version. WP 8.1 for
 Linux leaves the box of these four empty, on the screen and in PostScript. wordexact draws them
-(`wmf.rs`): the picture is in the file, and the Windows versions of WP showed it. Clipping, raster
+(`wmf.rs`): the picture is in the file (presumably the Windows versions of WP show it). Clipping, raster
 operations and turned text are not followed. Metafiles can also be inserted from disk.
 
 ## Sizes in equations

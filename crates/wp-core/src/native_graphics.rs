@@ -4,6 +4,7 @@
 //! The byte layouts are described in `docs/re/23-native-graphics.md`. All of them were read from
 //! files that WP 8.1 wrote.
 
+use crate::fill::{FillKind, FillPattern, GradientShape};
 use crate::codes::{
     BorderEdgeStyle, BorderLineStyle, BoxAnchor, BoxHorizAlign, BoxVertAlign, BoxWrapType,
     CaptionPosition, GraphicsBoxDef, GraphicsBoxKind, RawVariableFunction, Token,
@@ -166,6 +167,8 @@ pub struct BoxSpec {
     pub caption_width: (u8, u16),
     pub border: Option<Border>,
     pub fill: Option<[u8; 3]>,
+    /// How `fill` is painted if it is not one color; `fill` is then the average.
+    pub fill_pattern: Option<FillPattern>,
     /// Bits 0-3: 0 larger side, 1 left, 2 right, 3 neither side, 4 columnar, 5 both sides, 6 through; bit 4: contour.
     pub wrap: u8,
 }
@@ -291,17 +294,32 @@ pub(crate) fn line_between_columns(prefix: &WpdPrefix, pid: u16) -> Option<LineS
     read_line_style(prefix, *kids.get(edge)?)
 }
 
-fn read_fill(prefix: &WpdPrefix, pid: u16) -> Option<[u8; 3]> {
+/// A fill style: its color, or its average color and how it is painted.
+fn read_fill(prefix: &WpdPrefix, pid: u16) -> Option<([u8; 3], Option<FillPattern>)> {
     let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_FILL)?;
     let b = style_sections(pkt)?.1.nth(1)?;
-    let fg = [*b.get(1)?, *b.get(2)?, *b.get(3)?];
-    let shade = u32::from((*b.get(4)?).min(100));
     let bg = tint([*b.get(5)?, *b.get(6)?, *b.get(7)?], *b.get(8)?);
-    // Patterns and gradients appear in their average color.
-    let mix = |f: u8, g: u8, p: u32| ((u32::from(f) * p + u32::from(g) * (100 - p) + 50) / 100) as u8;
-    let share = if b.len() > 0x0E { 50 } else { shade };
-    let fg = if b.len() > 0x0E { tint(fg, *b.get(4)?) } else { fg };
-    Some(std::array::from_fn(|i| mix(fg[i], bg[i], share)))
+    let shade = u32::from((*b.get(4)?).min(100));
+    let mix = |f: u8, g: u8| ((u32::from(f) * shade + u32::from(g) * (100 - shade) + 50) / 100) as u8;
+    let fg = std::array::from_fn(|i| mix(b[1 + i], bg[i]));
+    let data = b.get(12..).unwrap_or_default();
+    let kind = match (b.get(9), data) {
+        (Some(0), [_, number @ 1..=31, ..]) => FillKind::Pattern(*number),
+        (Some(1), d) if d.len() >= 11 => FillKind::Gradient {
+            shape: match d[0] {
+                1 => GradientShape::Radial,
+                2 => GradientShape::Rectangular,
+                _ => GradientShape::Linear,
+            },
+            steps: u16_at(d, 1)?,
+            // The fraction of the angle comes first.
+            degrees: i16_at(d, 5)?,
+            center: (u16_at(d, 7)?, u16_at(d, 9)?),
+        },
+        _ => return Some((fg, None)),
+    };
+    let pattern = FillPattern { kind, fg, bg };
+    Some((pattern.average(), Some(pattern)))
 }
 
 impl BoxSpec {
@@ -335,6 +353,7 @@ impl BoxSpec {
             caption_width: (2, 0xFFFF),
             border: None,
             fill: None,
+            fill_pattern: None,
             wrap: 0,
         };
         match style {
@@ -397,7 +416,7 @@ impl BoxSpec {
         let c = f.next().filter(|c| c.len() >= 7)?;
         (s.caption_flags, s.caption_width, s.caption_offset) = (c[1], (c[2], u16_at(c, 3)?), i16_at(c, 5)?);
         s.border = kid(PACKET_BORDER).and_then(|k| read_border(prefix, k));
-        s.fill = kid(PACKET_FILL).and_then(|k| read_fill(prefix, k));
+        s.set_fill_style(prefix, kid(PACKET_FILL).unwrap_or(0));
         s.wrap = f.nth(2).and_then(|w| w.get(1).copied()).unwrap_or(0);
         Some(s)
     }
@@ -454,7 +473,7 @@ impl BoxSpec {
         }
         if let Some(d) = section(0x0400) {
             if let Some(pid) = changed_packet(d, pids) {
-                self.fill = read_fill(prefix, pid);
+                self.set_fill_style(prefix, pid);
             }
             self.apply_fill(d);
         }
@@ -542,6 +561,12 @@ impl BoxSpec {
         Some(())
     }
 
+    fn set_fill_style(&mut self, prefix: &WpdPrefix, pid: u16) {
+        let fill = read_fill(prefix, pid);
+        self.fill = fill.map(|f| f.0);
+        self.fill_pattern = fill.and_then(|f| f.1);
+    }
+
     /// Colors stored in the code replace those of the fill style.
     fn apply_fill(&mut self, d: &[u8]) -> Option<()> {
         let mut f = Changes::new(d)?;
@@ -550,9 +575,11 @@ impl BoxSpec {
             let c = Changes::new(f.data.get(2..)?)?.take(0x8000, 8)?;
             let bg = tint([c[4], c[5], c[6]], c[7]);
             let share = u32::from(c[3].min(100));
-            self.fill = Some(std::array::from_fn(|i| {
+            let fg = std::array::from_fn(|i| {
                 ((u32::from(c[i]) * share + u32::from(bg[i]) * (100 - share) + 50) / 100) as u8
-            }));
+            });
+            self.fill_pattern = self.fill_pattern.map(|p| FillPattern { fg, bg, ..p });
+            self.fill = Some(self.fill_pattern.map_or(fg, |p| p.average()));
         }
         Some(())
     }
@@ -1233,6 +1260,7 @@ impl BoxSpec {
             exact_spacing: true,
             shadow: (0, 0, [0; 3]),
         });
+        s.fill_pattern = None;
         s.fill = def.fill_rgb.map(|c| if def.fill_shading_pct > 0 { tint(c, def.fill_shading_pct) } else { c });
         // Side, position to the border, centered.
         s.caption_flags = match def.caption_pos {

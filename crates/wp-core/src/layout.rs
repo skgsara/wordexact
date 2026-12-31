@@ -636,6 +636,9 @@ pub struct LayoutGraphicsBox {
     pub content_w_wpu: i32,
     pub content_h_wpu: i32,
     pub fill_rect: Option<LayoutRect>,
+    /// Gradient or pattern in `fill_rect`, whose color is then the average.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_pattern: Option<crate::fill::FillPattern>,
     pub border_rules: Vec<LayoutRule>,
     pub caption_lines: Vec<LayoutLine>,
     pub content: LayoutBoxContent,
@@ -652,6 +655,13 @@ fn is_zero_u8(v: &u8) -> bool {
 }
 
 impl LayoutGraphicsBox {
+    /// The gradient or pattern behind the box as a picture.
+    pub(crate) fn fill_graphic(&self) -> Option<crate::graphics::SharedGraphic> {
+        let area = self.fill_rect.as_ref()?;
+        let size = (area.width_wpu, area.height_wpu);
+        Some(crate::graphics::SharedGraphic::from_fill(self.fill_pattern?, size))
+    }
+
     /// Move the box and all that is in it.
     pub(crate) fn shift(&mut self, dx: i32, dy: i32) {
         self.x_wpu += dx;
