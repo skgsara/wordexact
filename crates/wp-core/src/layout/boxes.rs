@@ -502,7 +502,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     let mut content = if s.content == CONTENT_EQUATION {
         let eq = crate::equation::layout_equation_wpu(
             &equation_source(at.doc, s),
-            &state.effective_style_and_offset(' ').1,
+            &equation_style(at),
             at.metrics,
         );
         w = if auto_w || inline { eq.width_wpu + pad_w } else { w };
@@ -759,6 +759,14 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
         },
         inline: inline_size,
     }
+}
+
+/// Equations have the document's initial font, whatever font is in use where they stand.
+fn equation_style(at: &Place) -> FontStyle {
+    let (family, size) = at.doc.wpd_prefix().and_then(|p| p.initial_font()).unwrap_or_else(|| {
+        (at.options.default_font_family.clone(), at.options.default_size_50pt)
+    });
+    FontStyle { family: family.into(), size_50pt: size.max(50), bold: false, italic: false }
 }
 
 /// Source text of an equation box.

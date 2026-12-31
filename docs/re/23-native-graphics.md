@@ -124,7 +124,7 @@ thick, in a header.
 
 The page counts of 26 files changed; 12 are closer to WP, 1 is as far and 13 are further away:
 
-- `448901`, `190550`: imported equations are 5 to 15 % higher than in WP (820 for 709 WPU).
+- `448901`, `190550`: imported equations were 5 to 15 % higher than in WP; now laid out with WP's sizes, see below.
 - `229988`, `339576`: the boxes have WP's size (and in `229988` its place), but the text around them
   had too many pages already.
 - `294919`, `181520`: the boxes have WP's size, but stand elsewhere because the text before them breaks
@@ -189,6 +189,33 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 - Text in pictures is drawn in the default font; only its size, color and boldness are followed.
 - WP crowds the letters of small text in a picture that is dark gray instead of black; charts
   therefore write all their text in black.
+
+## Sizes in equations
+
+Measured in WP's PostScript, in WPU for 12-point type (an em of 200). An equation has the initial
+font of the document (12 points), not the font where it stands. Scripts have 2/3 of the size, scripts
+of scripts 1/2.
+
+- Margins 22. A line of text reaches 154 above and 43 below the baseline (110 and 25 in a script, 88
+  and 16 below that). Nothing is put between neighbours. `+ - = <=` are 120 wide, `<` and `TIMES` 113.
+- Fraction: 16 from the numerator to the bar, 42 from the top of the bar to the denominator, the bar
+  44 above the baseline; 16 free on both sides, and the bar 24 and 8 longer than its contents.
+- Superscript: bottom 44 above the baseline, or 119 below the top of something higher than a line;
+  32 to the right after a letter. Subscript: top 51 above the baseline, or 94 above the bottom.
+  With both: 11 between them.
+- `SUM`: 165 above and 55 below the baseline, 220 wide and 55 after it. `INT`: 198, 132, 125. Limits
+  stand 11 above and below, centered, also at `INT FROM TO`; those of `INT SUB SUP` stand beside it.
+- `SQRT`: sign 111 wide, 11 higher than its contents, and 38 free above.
+- `STACK`: 11 between rows; `MATRIX`: 110 between rows, 132 between columns. Their middle is 55 above
+  the baseline.
+- `LEFT` `RIGHT`: one piece up to one line of text, else 418 + n * 66 high, standing on the bottom of
+  the contents. 43 and 51 wide, large round ones 111 and 119.
+- `BAR`, `HAT`, `VEC`, `DOT` are written after their letter and do not change its height; `OVERLINE`
+  and `UNDERLINE` are written before and add 33.
+- Function names in capitals (`LIM`) are variables.
+
+Open: sizes other than 12 points are scaled, not measured. A fraction without braces around it stands
+8 further right in WP.
 
 ## Moving and resizing with the mouse
 
