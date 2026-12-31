@@ -267,11 +267,7 @@ impl RegionBoxes {
 }
 
 fn subdocument(doc: &Document, pid: u16) -> Vec<Token> {
-    doc.wpd_prefix()
-        .and_then(|p| p.packet_by_id(pid))
-        .and_then(|p| p.subdocument_stream_bytes())
-        .and_then(|b| crate::wpd::decode_document_area(b).ok())
-        .unwrap_or_default()
+    doc.subdocument_tokens(pid).unwrap_or_default()
 }
 
 /// Lay out the text of a box or a caption in the document's initial font.

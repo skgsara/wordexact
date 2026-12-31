@@ -18,7 +18,7 @@ use crate::units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU,
 };
 use crate::wpd::{
-    decode_document_area, encode_paired_document_area, parse_wpd, StyleDefinition, StyleKind,
+    decode_document_area, encode_paired_document_area, ByteCharacters, parse_wpd, StyleDefinition, StyleKind,
     WpdError, WpdPrefix,
 };
 use serde::{Deserialize, Serialize};
@@ -331,7 +331,14 @@ impl Document {
             .iter()
             .enumerate()
             .map(move |(i, tok)| next.next_if(|(at, _)| *at == i).map_or(tok, |(_, t)| t));
-        let mut doc_area = encode_paired_document_area(open_style.iter().chain(body));
+        let body = open_style.iter().chain(body);
+        let mut doc_area = match ByteCharacters::of(prefix) {
+            Some(characters) => {
+                let body: Vec<Token> = body.map(|tok| characters.encode(tok).into_owned()).collect();
+                encode_paired_document_area(body.iter())
+            }
+            None => encode_paired_document_area(body),
+        };
         if self.wpd_prefix.as_ref().is_none_or(|p| p.new_document) {
             crate::refs::store_begin_offsets(&mut doc_area);
         }
@@ -1778,9 +1785,13 @@ impl Document {
 
     /// Decode and return the token stream inside a referenced type-`0x08` Subdocument packet.
     pub fn subdocument_tokens(&self, pid: u16) -> Option<Vec<Token>> {
-        let pkt = self.wpd_prefix.as_ref()?.packet_by_id(pid)?;
-        let stream = pkt.subdocument_stream_bytes()?;
-        decode_document_area(stream).ok()
+        let prefix = self.wpd_prefix.as_ref()?;
+        let stream = prefix.packet_by_id(pid)?.subdocument_stream_bytes()?;
+        let mut tokens = decode_document_area(stream).ok()?;
+        if let Some(characters) = ByteCharacters::of(prefix) {
+            characters.decode(&mut tokens);
+        }
+        Some(tokens)
     }
 
     /// Return the decoded UTF-16LE format string from a type-`0x62` Page Number Format packet.
