@@ -5498,6 +5498,17 @@ fn has_column_border(tokens: &GapBuffer<Token>, range: std::ops::Range<usize>) -
     })
 }
 
+/// The last Block Protect code among `range`, for blocks that end or start inside columns.
+fn last_block_protect(tokens: &GapBuffer<Token>, range: std::ops::Range<usize>) -> Option<bool> {
+    tokens
+        .iter_range(range.start..range.end.min(tokens.len()))
+        .filter_map(|t| match t {
+            Token::RawVariable(rv) => rv.block_protect(),
+            _ => None,
+        })
+        .last()
+}
+
 /// Lines in the middle of the space between columns.
 fn column_border_rules(columns: &[(i32, i32)], top: i32, bottom: i32) -> Vec<LayoutRule> {
     columns
@@ -6119,8 +6130,10 @@ fn layout_single_page(
         let mut next_page_state = state.clone();
         let mut next_page_f1 = f1_skip_depth;
         let mut deferred_page_tokens: Vec<usize> = Vec::new();
-        let mut block_protect_start_tok: Option<usize> = None;
-        let mut block_protect_start_line_idx: usize = 0;
+        // Start of the line where Block Protect was turned on: token, state and skip depth.
+        let mut block_protect_start: Option<(usize, LayoutState, usize)> = None;
+        // Lines, rules, fills and footnotes on the page above that line.
+        let mut above_block_protect = [0usize; 4];
         let mut cancel_next_hyphen = false;
         // Characters of a merge command still to be placed, last one first, with its token.
         let mut merge_text: Option<(usize, Vec<char>)> = None;
@@ -6221,6 +6234,10 @@ fn layout_single_page(
                 idx = tbl.end_tok.max(tr.table_start_tok + 1);
                 walk_note_refs(doc, tokens, tr.table_start_tok..idx, &mut state, |_, _| {});
                 state.apply_table_codes(doc, tokens, tr.table_start_tok..idx);
+                if let Some(on) = last_block_protect(tokens, tr.table_start_tok..idx) {
+                    state.in_block_protect = on;
+                    block_protect_start = None;
+                }
                 line_spacing_fp16 = state.line_spacing_fp16.min(65_536);
                 line_start_tok = idx;
                 line_start_state = state.clone();
@@ -6264,6 +6281,11 @@ fn layout_single_page(
                     if cursor_pos.is_none() { cursor_tok } else { None },
                     &notes,
                 );
+                let placed_to = out.lines.iter().map(|l| l.end_token).fold(out.next_tok, usize::max);
+                if let Some(on) = last_block_protect(tokens, columns_tok..placed_to) {
+                    state.in_block_protect = on;
+                    block_protect_start = None;
+                }
                 notes.add_to_page(
                     &out.lines,
                     &mut page_footnotes,
@@ -6883,6 +6905,12 @@ fn layout_single_page(
                         next_page_f1 = f1_skip_depth;
                         break;
                     }
+                    // A block may end in a cell of a table that goes on over the page.
+                    let placed_to = out.lines.iter().map(|l| l.end_token).fold(idx, usize::max);
+                    if let Some(on) = last_block_protect(tokens, idx..placed_to) {
+                        state.in_block_protect = on;
+                        block_protect_start = None;
+                    }
                     let base_li = lines.len();
                     for (k, mut l) in out.lines.into_iter().enumerate() {
                         l.line_index = base_li + k;
@@ -6912,6 +6940,10 @@ fn layout_single_page(
                     idx = tbl.end_tok.max(idx + 1);
                     walk_note_refs(doc, tokens, table_tok..idx, &mut state, |_, _| {});
                     state.apply_table_codes(doc, tokens, table_tok..idx);
+                    if let Some(on) = last_block_protect(tokens, table_tok..idx) {
+                        state.in_block_protect = on;
+                        block_protect_start = None;
+                    }
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
@@ -6999,6 +7031,11 @@ fn layout_single_page(
                         if cursor_pos.is_none() { cursor_tok } else { None },
                         &notes,
                     );
+                    let placed_to = out.lines.iter().map(|l| l.end_token).fold(out.next_tok, usize::max);
+                    if let Some(on) = last_block_protect(tokens, columns_tok..placed_to) {
+                        state.in_block_protect = on;
+                        block_protect_start = None;
+                    }
                     notes.add_to_page(
                         &out.lines,
                         &mut page_footnotes,
@@ -7124,6 +7161,20 @@ fn layout_single_page(
                 }
             }
 
+            if let Token::RawVariable(rv) = tok {
+                if let Some(on) = rv.block_protect() {
+                    if on {
+                        if block_protect_start.is_none() {
+                            block_protect_start = Some((line_start_tok, line_start_state.clone(), line_start_f1));
+                            above_block_protect =
+                                [lines.len(), table_rules.len(), table_fills.len(), line_start_footnotes_len];
+                        }
+                    } else {
+                        block_protect_start = None;
+                    }
+                }
+            }
+
             if state.apply_inline_formatting_token(tok, doc) {
                 if current.is_empty() {
                     line_just = state.justification;
@@ -7133,19 +7184,6 @@ fn layout_single_page(
                 }
                 idx += 1;
                 continue;
-            }
-
-            if let Token::RawVariable(rv) = tok {
-                if let Some(on) = rv.block_protect() {
-                    if on {
-                        if block_protect_start_tok.is_none() {
-                            block_protect_start_tok = Some(idx);
-                            block_protect_start_line_idx = lines.len();
-                        }
-                    } else {
-                        block_protect_start_tok = None;
-                    }
-                }
             }
 
             if matches!(tok, Token::RawSingleByte(0x8C | 0x88)) {
@@ -7955,17 +7993,27 @@ fn layout_single_page(
 
         // Block Protect rewind: keep protected spans intact on the next page when possible.
         if page_ended_by_overflow && state.in_block_protect {
-            if let Some(bp_tok) = block_protect_start_tok {
-                if block_protect_start_line_idx > 0 && bp_tok > page_start_tok {
-                    lines.truncate(block_protect_start_line_idx);
+            if let Some((bp_tok, bp_state, bp_f1)) = block_protect_start {
+                let [above, rules, fills, footnotes] = above_block_protect;
+                if above > 0 && bp_tok > page_start_tok {
+                    lines.truncate(above);
+                    table_rules.truncate(rules);
+                    table_fills.truncate(fills);
+                    page_footnotes.truncate(footnotes);
                     next_page_start_tok = bp_tok;
-                    next_page_state.in_block_protect = true;
+                    // What was already placed of columns or a table is not on this page any more.
+                    next_page_state = bp_state;
+                    next_page_f1 = bp_f1;
                 }
             }
         }
 
         // Widow/Orphan protection across soft page breaks (prevent 1-line orphan or widow split).
-        if page_ended_by_overflow && state.widow_orphan && lines.len() >= 2 {
+        // The rest of a table or of parallel columns continues beside what is already placed, so
+        // no line of them can move alone.
+        let continues =
+            next_page_state.table_resume.is_some() || !next_page_state.parallel_resume.is_empty();
+        if page_ended_by_overflow && state.widow_orphan && lines.len() >= 2 && !continues {
             let last_idx = lines.len() - 1;
             let last_is_soft = lines[last_idx].ended_by == LineBreakKind::SoftReturn;
             let prev_is_soft = lines[last_idx - 1].ended_by == LineBreakKind::SoftReturn;

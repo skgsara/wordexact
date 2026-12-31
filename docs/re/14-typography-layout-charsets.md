@@ -52,6 +52,7 @@ Both long-standing deltas flagged at the end of Phase 5 M2/M3 were traced to exa
 - **Center Current Page (`0xD1 0x04`) / Center Pages (`0xD1 0x05`):** `body = [0x00, 0x01, 0x00, on, prev]`; centers body block vertically inside page content bounds (`CurrentOn` applies only to the current page).
 - **Conditional End of Page (`0xD4 0x1F`):** `body = [0x00, 0x01, 0x00, lines.max(1)]`.
 - **Block Protect On (`0xD4 0x26`) / Off (`0xD4 0x27`):** `0x26` `body = [0x01, 0x02, 0x00, 0xE0, 0x00]`; `0x27` `body = [0x01, 0x02, 0x00, 0xE0, 0x00, 0x03, 0x90, 0x05, 0xE8, 0x00, 0x00, 0x00]`.
+  A block that does not fit moves to the next page from the start of the line that holds the On code, also when it is longer than a page; a block that starts at the top of a page runs on. Only the part up to the Off code counts, so a block that ends in a table cell leaves the later rows where they are (WP 8.1 print of six synthetic files and of `6a570d9e5d49`). Neither this nor Widow/Orphan may move a line of parallel columns or a table on its own (`crates/wp-core/tests/page_break_protection.rs`).
 - **Advance (`0xD4 0x04` horizontal / `0xD4 0x05` vertical, all 6 modes live-verified):**
   - `mode = 0x00`: signed `i16` LE relative delta (`Left`/`Up` negative, `Right`/`Down` positive).
   - `mode = 0x01`: unsigned `u16` LE absolute position (`FromLeftEdge` / `FromTopEdge`).
