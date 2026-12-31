@@ -808,6 +808,9 @@ impl Document {
         if let Some(removed) = self.delete_merge_command_at(self.cursor - 1) {
             return Some(removed);
         }
+        if let Some(removed) = self.delete_mark_at(self.cursor - 1) {
+            return Some(removed);
+        }
         self.cursor -= 1;
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
@@ -835,6 +838,9 @@ impl Document {
             return Some(removed);
         }
         if let Some(removed) = self.delete_merge_command_at(self.cursor) {
+            return Some(removed);
+        }
+        if let Some(removed) = self.delete_mark_at(self.cursor) {
             return Some(removed);
         }
         let removed = self.remove_token_raw(self.cursor);
@@ -1114,24 +1120,6 @@ impl Document {
     fn remove_matching_attr_partner(&mut self, removed_idx: usize, removed: &Token) {
         let min = self.min_cursor();
         match removed {
-            Token::RawVariable(v) if v.mark_pair().is_some() => {
-                let Some((group, on, is_on)) = v.mark_pair() else { return };
-                let same = |i: &usize| matches!(&self.tokens[*i], Token::RawVariable(v)
-                    if v.mark_pair().is_some_and(|(g, s, _)| (g, s) == (group, on)));
-                let other = if is_on {
-                    (removed_idx..self.tokens.len()).find(same)
-                } else {
-                    (min..removed_idx).rev().find(same)
-                };
-                let is_other = |i: &usize| matches!(&self.tokens[*i], Token::RawVariable(v)
-                    if v.mark_pair() == Some((group, on, !is_on)));
-                if let Some(i) = other.filter(is_other) {
-                    self.remove_token_raw(i);
-                    if i < self.cursor {
-                        self.cursor -= 1;
-                    }
-                }
-            }
             Token::AttrOn(attr) => {
                 let mut depth = 0usize;
                 let mut target = None;

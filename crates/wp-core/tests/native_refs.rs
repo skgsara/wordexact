@@ -287,14 +287,165 @@ fn links_are_hypertext_and_can_be_removed_and_copied() {
     assert!(codes(&loaded).iter().all(|&(g, s)| g != 0xD4 || !(0x34..=0x37).contains(&s)));
 }
 
+/// `aaaa bbbb cccc` with codes around `bbbb`.
+fn enclosed(kind: &str) -> Document {
+    let mut doc = Document::new();
+    doc.insert_str("aaaa ");
+    match kind {
+        "toc" => mark(&mut doc, "bbbb", |d, a, b| d.mark_toc_range(2, a, b)),
+        "list" => mark(&mut doc, "bbbb", |d, a, b| d.mark_list_range("Figures", a, b)),
+        "link" => {
+            let def = HyperlinkDef { target: "x.wpd".into(), bookmark: String::new() };
+            doc.insert_hyperlink(&def, "bbbb");
+        }
+        "generated" => {
+            doc.insert_def_index(FOLLOWS);
+            let begin = doc.tokens().iter().position(|t| {
+                matches!(t, Token::RawVariable(v) if v.is_gen_txt_begin())
+            });
+            let mut tokens = doc.tokens().to_vec().split_off(begin.unwrap());
+            tokens.retain(|t| matches!(t, Token::RawVariable(_)));
+            tokens.splice(1..1, chars("bbbb"));
+            doc = Document::new();
+            doc.insert_str("aaaa ");
+            doc.insert_tokens(&tokens);
+        }
+        _ => {
+            let dir = std::env::temp_dir().join(format!("wx_enclosed_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut sub = Document::new();
+            sub.insert_str("bbbb");
+            std::fs::write(dir.join("sub.wpd"), sub.to_wpd_bytes()).unwrap();
+            doc.insert_subdoc_link("sub.wpd");
+            expand_master_document(&mut doc, &dir).unwrap();
+        }
+    }
+    doc.set_cursor(doc.tokens().len());
+    doc.insert_str(" cccc");
+    doc
+}
+
+/// Text with `<` and `>` for the codes of [`enclosed`].
+fn show(tokens: &[Token]) -> String {
+    let show = |t: &Token| match t {
+        Token::RawVariable(v) => match (v.group, v.subgroup) {
+            (0xD4, 0x0A | 0x0C | 0x0E | 0x34) | (0xD3, 0x08) => Some('<'),
+            (0xD4, 0x0B | 0x0D | 0x0F | 0x36) | (0xD3, 0x09) => Some('>'),
+            _ => None,
+        },
+        t => t.to_plain_text(),
+    };
+    tokens.iter().filter_map(show).collect()
+}
+
+fn show_doc(doc: &Document) -> String {
+    show(&doc.tokens().to_vec()[doc.min_cursor()..])
+}
+
+const ENCLOSED: [&str; 5] = ["toc", "list", "link", "generated", "subdocument"];
+
+/// Results of the same keys in live WP 8.1. Where they differ (see `block_edit`), WP itself hangs
+/// or leaves an underline on.
+#[test]
+fn blocks_keep_both_ends_of_marks_links_and_subdocuments() {
+    for kind in ENCLOSED {
+        let doc = enclosed(kind);
+        assert_eq!(show_doc(&doc), "aaaa <bbbb> cccc", "{kind}");
+        let at = |c: char, n: usize| {
+            let is = |t: &Token| *t == Token::Char(c);
+            doc.tokens().iter().enumerate().filter(|(_, t)| is(t)).nth(n).unwrap().0
+        };
+        let completes = matches!(kind, "toc" | "list" | "generated");
+        for (lo, hi, left, copy) in [
+            (at('a', 2), at('b', 2), "aa<bb> cccc", if completes { "aa <bb>" } else { "aa bb" }),
+            (at('b', 2), at('c', 2), "aaaa <bb>cc", "bb cc"),
+            (at('a', 2), at('b', 3) + 1, "aa<> cccc", if completes { "aa <bbbb>" } else { "aa bbbb" }),
+            (at('b', 0), at('c', 1), "aaaa <>ccc", "bbbb c"),
+            (at('b', 1), at('b', 3), "aaaa <bb> cccc", "bb"),
+            (at('a', 3), at('c', 1), "aaaccc", "a <bbbb> c"),
+        ] {
+            let mut d = doc.clone();
+            let clip = d.tokens_range(lo, hi);
+            assert_eq!(show(&clip), copy, "{kind} {lo}..{hi}");
+            let attrs = |on: bool| {
+                let is = |t: &&Token| matches!((t, on), (Token::AttrOn(_), true) | (Token::AttrOff(_), false));
+                clip.iter().filter(is).count()
+            };
+            assert_eq!(attrs(true), attrs(false), "{kind} {lo}..{hi}");
+            d.delete_range(lo, hi);
+            assert_eq!(show_doc(&d), left, "{kind} {lo}..{hi}");
+            assert_eq!(show_doc(&reload(&d)), left, "{kind} {lo}..{hi}");
+        }
+    }
+}
+
+/// A block that holds just one of the codes leaves both, as in live WP 8.1; Backspace and Delete
+/// remove both.
 #[test]
 fn deleting_one_end_of_a_mark_deletes_the_other() {
+    for kind in ENCLOSED {
+        let doc = enclosed(kind);
+        let place = |end: char| (0..).find(|&n| show(&doc.tokens().to_vec()[..n]).ends_with(end)).unwrap();
+        let (begin, end) = (place('<') - 1, place('>') - 1);
+        let mut d = doc.clone();
+        d.delete_range(begin, begin + 1);
+        assert_eq!(show_doc(&d), "aaaa <bbbb> cccc", "{kind}");
+        for (cursor, backward) in [(begin, false), (begin + 1, true), (end, false), (end + 1, true)] {
+            let mut d = doc.clone();
+            d.set_cursor(cursor);
+            d.begin_undo_capture();
+            if backward { d.delete_backward() } else { d.delete_forward() };
+            let undo = d.finish_undo_capture(None, None).unwrap();
+            assert_eq!(show_doc(&d), "aaaa bbbb cccc", "{kind} {cursor}");
+            assert!(!codes(&reload(&d)).iter().any(|c| matches!(c, (0xD3, 0x08 | 0x09) | (0xD4, 0x0A..=0x0F | 0x34..=0x37))));
+            d.apply_undo(&undo);
+            assert_eq!(show_doc(&d), show_doc(&doc), "{kind} {cursor}");
+        }
+    }
+}
+
+/// Subdocuments in subdocuments: every code finds its own other end.
+#[test]
+fn nested_subdocuments_stay_paired() {
+    let dir = std::env::temp_dir().join(format!("wx_nested_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let save = |name: &str, link: Option<&str>| {
+        let mut sub = Document::new();
+        sub.insert_str("x ");
+        link.into_iter().for_each(|l| sub.insert_subdoc_link(l));
+        sub.insert_str(" y");
+        std::fs::write(dir.join(name), sub.to_wpd_bytes()).unwrap();
+    };
+    save("inner.wpd", None);
+    save("outer.wpd", Some("inner.wpd"));
     let mut doc = Document::new();
-    mark(&mut doc, "Head", |d, a, b| d.mark_toc_range(2, a, b));
-    let begin = doc.tokens().iter().position(|t| matches!(t, Token::RawVariable(v) if v.group == 0xD4)).unwrap();
-    doc.delete_range(begin, begin + 1);
-    assert_eq!(doc.plain_text(), "Head");
-    assert!(codes(&reload(&doc)).iter().all(|c| c.0 != 0xD4));
+    doc.insert_str("a ");
+    doc.insert_subdoc_link("outer.wpd");
+    doc.insert_str(" b");
+    expand_master_document(&mut doc, &dir).unwrap();
+    assert_eq!(show_doc(&doc), "a <x <x  y> y> b");
+    let balanced = |d: &Document, what: &str| {
+        let mut depth = 0i32;
+        for c in show_doc(d).chars() {
+            depth += i32::from(c == '<') - i32::from(c == '>');
+            assert!(depth >= 0, "{what}");
+        }
+        assert_eq!(depth, 0, "{what}");
+    };
+    for lo in doc.min_cursor()..doc.tokens().len() {
+        for hi in lo + 1..=doc.tokens().len() {
+            let mut d = doc.clone();
+            d.delete_range(lo, hi);
+            balanced(&d, &format!("{lo}..{hi}"));
+        }
+        let mut d = doc.clone();
+        d.set_cursor(lo);
+        d.delete_forward();
+        balanced(&d, &format!("Delete at {lo}"));
+    }
+    condense_master_document(&mut doc, &dir, true).unwrap();
+    assert_eq!(show_doc(&doc), "a  b");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The text of a subdocument takes the place of the link to it, and the other way round.

@@ -80,6 +80,22 @@ Differences that remain: when several headings are merged, WP mostly shows the f
 in wordexact and a `D0 14` code in WP. In an index heading WP turns `-` into its hyphen code `84`.
 Page numbers can differ where the page breaks do.
 
+### Editing
+
+In live WP 8.1 the codes around a mark, link, generated text or subdocument text belong together:
+
+- Deleting a block that holds one of them, even nothing else, keeps both. Backspace or Delete at one of them
+  removes both and leaves the text.
+- A copy that holds only the start of a mark or of generated text gets the end too; one with only the
+  end has neither. A copy of part of a link is plain text.
+- WP stops responding (100 % CPU) after pasting a copy with only the start of a subdocument. wordexact
+  copies plain text.
+- A file with only one of the subdocument codes opens and saves in WP; it keeps a `Subdoc Begin` without its
+  end and drops a `Subdoc End` without its begin.
+
+`crates/wp-core/src/document/block_edit.rs` follows these rules. How condensing avoids losing text is in
+[20](20-safe-saving.md).
+
 ## 3. Older wordexact files
 
 `crates/wp-core/src/wpd/legacy_refs.rs` converts `0xDB 0x40..=0x72` when a file is loaded, in the text and in

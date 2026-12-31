@@ -1,6 +1,6 @@
 //! What a deletion or copy does with codes that only work in pairs or groups when the block holds
-//! part of them: styles (`0xDD 0x00`..`0x09`), tables and merge commands. A missing half makes WP 8.1 hang or drop
-//! text. The rules are those seen in live WP 8.1:
+//! part of them: styles (`0xDD 0x00`..`0x09`), tables, merge commands, links, marks, generated text
+//! and subdocuments. A missing half makes WP 8.1 hang or drop text. The rules are those seen in live WP 8.1:
 //!
 //! * Deleting text on both sides of a style's start leaves the start in place. Deleting over the
 //!   end of a heading joins the next paragraph to it, and the end moves behind that paragraph.
@@ -11,11 +11,14 @@
 //! * Deleting part of a merge command only deletes text; Backspace or Delete at one of its codes
 //!   removes both and leaves the parameters. A copy that holds only its start is completed, and
 //!   one that holds only its end is made without it.
+//! * Marks for lists and generated text follow the same rule. So do links and subdocuments, but a
+//!   copy of part of one is plain text. (WP itself stops responding after pasting the start of a
+//!   subdocument, and underlines the text after a copied link end.)
 
 use super::*;
 use crate::merge_codes::{MergeCode, HIDDEN_TEXT_OFF, HIDDEN_TEXT_ON};
 use crate::native_table::UndoText;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// THRt: the paragraph end WP 8.1 puts in front of a table that starts in the middle of a line.
@@ -28,10 +31,13 @@ struct StyleHalf {
     is_para: bool,
 }
 
-/// The two codes of a merge command, each with the code that hides the parameters if it has one.
-struct MergePair {
+/// The codes at both ends of a merge command (each with the code that hides the parameters if it
+/// has one), mark, link, generated text or subdocument.
+struct CodePair {
     on: Range<usize>,
     off: Range<usize>,
+    /// Whether a copy that only holds the start gets the end too.
+    completes: bool,
 }
 
 /// Codes that make up a table's structure, including the row and cell details after its markers.
@@ -356,7 +362,7 @@ impl Document {
         for &i in &table_codes {
             keep[i - lo] = true;
         }
-        for pair in self.split_merge_pairs(lo, hi) {
+        for pair in self.split_code_pairs(lo, hi) {
             for i in pair.on.chain(pair.off).filter(|i| (lo..hi).contains(i)) {
                 keep[i - lo] = true;
             }
@@ -523,7 +529,7 @@ impl Document {
 
     /// The merge commands with parameters, in the order of their ends. Codes without their other
     /// half are left out.
-    fn merge_pairs(&self) -> Vec<MergePair> {
+    fn merge_pairs(&self) -> Vec<CodePair> {
         let is = |i: usize, byte: u8| self.tokens.get(i) == Some(&Token::RawSingleByte(byte));
         let mut undo = UndoText::default();
         let mut open: Vec<(u8, usize)> = Vec::new();
@@ -541,7 +547,11 @@ impl Document {
                     open.truncate(at);
                     let hidden = on + 2 < i && is(on + 1, HIDDEN_TEXT_ON) && is(i - 1, HIDDEN_TEXT_OFF);
                     let extra = usize::from(hidden);
-                    pairs.push(MergePair { on: on..on + 1 + extra, off: i - extra..i + 1 });
+                    pairs.push(CodePair {
+                        on: on..on + 1 + extra,
+                        off: i - extra..i + 1,
+                        completes: true,
+                    });
                 }
                 _ => {}
             }
@@ -549,9 +559,41 @@ impl Document {
         pairs
     }
 
-    /// Merge commands with codes in `[lo, hi)` and also outside.
-    fn split_merge_pairs(&self, lo: usize, hi: usize) -> Vec<MergePair> {
+    /// Links, marks, generated text and subdocuments, in the order of their ends. Codes without
+    /// their other half are left out.
+    fn reference_pairs(&self) -> Vec<CodePair> {
+        let mut undo = UndoText::default();
+        // Starts by their kind and, for subdocuments, the packet both ends name.
+        let mut open: BTreeMap<(u8, u8, u16), Vec<Range<usize>>> = BTreeMap::new();
+        let mut pairs = Vec::new();
+        for (i, tok) in self.tokens.iter_range(0..self.tokens.len()).enumerate() {
+            if undo.hides(tok) {
+                continue;
+            }
+            let Token::RawVariable(v) = tok else { continue };
+            let Some((group, on, is_on)) = v.enclosing_pair() else { continue };
+            let is_link = (group, on) == (0xD4, 0x34);
+            let codes = match is_link {
+                true => i..self.expansion_end(i).unwrap_or(i + 1),
+                false => i..i + 1,
+            };
+            let subdoc = (group, on) == (0xD4, 0x0E);
+            let pid = if subdoc { v.prefix_ids().first().copied().unwrap_or(0) } else { 0 };
+            let starts = open.entry((group, on, pid)).or_default();
+            if is_on {
+                starts.push(codes);
+            } else if let Some(start) = starts.pop() {
+                pairs.push(CodePair { on: start, off: codes, completes: !is_link && !subdoc });
+            }
+        }
+        pairs
+    }
+
+    /// Pairs with codes in `[lo, hi)` and also outside.
+    fn split_code_pairs(&self, lo: usize, hi: usize) -> Vec<CodePair> {
         let mut pairs = self.merge_pairs();
+        pairs.extend(self.reference_pairs());
+        pairs.sort_by_key(|p| p.off.start);
         pairs.retain(|p| {
             let codes = || p.on.clone().chain(p.off.clone());
             codes().any(|i| (lo..hi).contains(&i)) && !codes().all(|i| (lo..hi).contains(&i))
@@ -567,7 +609,7 @@ impl Document {
             Token::RawSingleByte(HIDDEN_TEXT_ON | HIDDEN_TEXT_OFF) => self.tokens[pos].clone(),
             _ => return None,
         };
-        let has_pos = |p: &MergePair| p.on.contains(&pos) || p.off.contains(&pos);
+        let has_pos = |p: &CodePair| p.on.contains(&pos) || p.off.contains(&pos);
         let pair = self.merge_pairs().into_iter().find(has_pos)?;
         self.cursor = if pair.on.contains(&pos) { pair.on.start } else { pair.off.start - pair.on.len() };
         self.splice_tokens_raw(pair.off.start, pair.off.end, Vec::new());
@@ -575,14 +617,30 @@ impl Document {
         Some(removed)
     }
 
-    /// `[lo, hi)` for the clipboard: attributes stay, but codes of styles and tables that lie
-    /// partly outside do not. Merge commands that start in it are completed.
+    /// If token `pos` is one of the codes around a mark, generated text or subdocument, delete
+    /// both, leaving the text between them, and return the token that was at `pos`.
+    pub(super) fn delete_mark_at(&mut self, pos: usize) -> Option<Token> {
+        let removed = match self.tokens.get(pos)? {
+            Token::RawVariable(v) if v.enclosing_pair().is_some() => self.tokens[pos].clone(),
+            _ => return None,
+        };
+        let has_pos = |p: &CodePair| p.on.contains(&pos) || p.off.contains(&pos);
+        let pair = self.reference_pairs().into_iter().find(has_pos)?;
+        self.cursor = if pair.on.contains(&pos) { pair.on.start } else { pair.off.start - pair.on.len() };
+        self.splice_tokens_raw(pair.off.start, pair.off.end, Vec::new());
+        self.splice_tokens_raw(pair.on.start, pair.on.end, Vec::new());
+        Some(removed)
+    }
+
+    /// `[lo, hi)` for the clipboard: attributes stay, but codes of styles, tables, links and
+    /// subdocuments that lie partly outside do not. Merge commands and marks that start in it are
+    /// completed.
     pub(super) fn tokens_without_split_groups(&self, lo: usize, hi: usize) -> Vec<Token> {
         let mut styles = self.split_styles(lo, hi);
         styles.retain(|half| !half.is_start || self.next_style_end(hi, half.is_para).is_some());
-        let merges = self.split_merge_pairs(lo, hi);
+        let pairs = self.split_code_pairs(lo, hi);
         let (completed, dropped): (Vec<_>, Vec<_>) =
-            merges.iter().partition(|p| lo <= p.on.start && p.on.end <= hi);
+            pairs.iter().partition(|p| p.completes && lo <= p.on.start && p.on.end <= hi);
         let left_out: BTreeSet<usize> = completed
             .iter()
             .flat_map(|p| p.off.clone())
@@ -604,7 +662,8 @@ impl Document {
                 }
                 continue;
             }
-            if left_out.contains(&i) {
+            // The end of a link also ends its underline.
+            if left_out.contains(&i) && !matches!(tok, Token::AttrOff(_)) {
                 continue;
             }
             if let Some(half) = styles.iter().find(|h| h.range.contains(&i)) {

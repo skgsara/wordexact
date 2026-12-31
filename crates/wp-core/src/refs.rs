@@ -296,6 +296,15 @@ impl RawVariableFunction {
             .then_some((self.group, self.subgroup & !1, self.subgroup & 1 == 0))
     }
 
+    /// Like `mark_pair`, also for the ends of links (`0xD4 0x34` and `0x36`) and subdocuments.
+    pub(crate) fn enclosing_pair(&self) -> Option<(u8, u8, bool)> {
+        match (self.group, self.subgroup) {
+            (0xD4, sub @ (0x0E | 0x0F)) => Some((0xD4, 0x0E, sub == 0x0E)),
+            (0xD4, sub @ (0x34 | 0x36)) => Some((0xD4, 0x34, sub == 0x34)),
+            _ => self.mark_pair(),
+        }
+    }
+
     /// Code around or beside text, with flags 1 and `nd` as its contents.
     fn mark(group: u8, subgroup: u8, nd: &[u8], rest: &[u8]) -> Token {
         let mut body = vec![0x01];

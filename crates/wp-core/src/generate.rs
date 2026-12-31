@@ -710,13 +710,15 @@ fn subdocument_file_bytes(
             }
         },
     };
-    let encoded = crate::wpd::encode_document_area(&tokens);
+    let mut encoded = crate::wpd::encode_document_area(&tokens);
+    // Offsets in the codes were those of the text in the master.
+    crate::refs::store_begin_offsets(&mut encoded);
     Ok(prefix.serialize_with_doc_area(&encoded))
 }
 
-/// Whether expanding `path` now would give a text that is saved as `bytes`, so that the file
-/// holds nothing that the master does not.
-fn file_holds_same_text(doc: &Document, path: &str, base_dir: &Path, dst: &Path, bytes: &[u8]) -> bool {
+/// Whether expanding `path` now would give the expanded text `inner` of `doc`, so that the file
+/// `dst` holds nothing that the master does not.
+fn file_holds_same_text(doc: &Document, inner: &[Token], path: &str, base_dir: &Path, dst: &Path) -> bool {
     let Some(mut prefix) = doc.wpd_prefix().cloned() else { return false };
     let Some(link) = prefix.ref_code(&RefCode::Subdoc(path.to_string())) else { return false };
     let (mut visited, mut report) = (BTreeSet::new(), MasterDocReport::default());
@@ -729,9 +731,18 @@ fn file_holds_same_text(doc: &Document, path: &str, base_dir: &Path, dst: &Path,
         &mut report,
         &mut SubdocDigests::new(),
     );
-    match expanded.as_deref() {
-        Ok([_, inner @ .., _]) => {
-            subdocument_file_bytes(Some(&prefix), inner, dst).is_ok_and(|b| b == bytes)
+    // Saving the master completed codes and calculated tables, so save and load both.
+    let saved = |prefix: &WpdPrefix, inner: &[Token]| {
+        let mut copy = doc.clone_shell_for_output();
+        copy.replace_wpd_prefix_and_body(prefix.clone(), inner.to_vec());
+        let copy = Document::from_wpd_bytes(&copy.to_wpd_bytes()).ok()?;
+        let body: Vec<Token> =
+            copy.tokens().iter_range(copy.min_cursor()..copy.tokens().len()).cloned().collect();
+        subdocument_file_bytes(copy.wpd_prefix(), &body, dst).ok()
+    };
+    match (expanded.as_deref(), doc.wpd_prefix()) {
+        (Ok([_, now @ .., _]), Some(master)) => {
+            saved(&prefix, now).is_some_and(|now| Some(now) == saved(master, inner))
         }
         _ => false,
     }
@@ -845,7 +856,7 @@ pub fn condense_master_document_with(
                 _ if d == bytes => false,
                 Some(digest) => *digest != file_digest(&d),
                 // The master was closed since then: the file must hold the text as it is here.
-                None => !file_holds_same_text(doc, &b.path, base_dir, &dst, &bytes),
+                None => !file_holds_same_text(doc, inner, &b.path, base_dir, &dst),
             };
             if fs::read(&dst).is_ok_and(changed) {
                 problem = Some("its file was changed by something else since it was expanded".into());
@@ -1080,6 +1091,24 @@ mod tests {
         let rep = condense_master_document(&mut master, &dir, true).unwrap();
         assert_eq!((rep.subdocs_processed, rep.changed_paths.len()), (2, 0), "{:?}", rep.problems);
         assert_eq!(file_text(&path), "Chapter text more");
+
+        // Codes that depend on their place or that saving completes do not count as changes.
+        let mut child = Document::new();
+        child.insert_str("Visit ");
+        let link = crate::HyperlinkDef { target: "x.wpd".into(), bookmark: String::new() };
+        child.insert_hyperlink(&link, "here");
+        child.insert_str("\n");
+        child.insert_table(2, 2, None, &[], None);
+        child.insert_merge_field("Name");
+        fs::write(&path, child.to_wpd_bytes()).unwrap();
+        let mut master = Document::new();
+        master.insert_str("Before ");
+        master.insert_subdoc_link("c.wpd");
+        expand_master_document(&mut master, &dir).unwrap();
+        let mut master = reopened(&master);
+        let rep = condense_master_document(&mut master, &dir, true).unwrap();
+        assert_eq!((rep.subdocs_processed, rep.changed_paths.len()), (1, 0), "{:?}", rep.problems);
+        assert_eq!(file_text(&path), child.plain_text());
 
         // Changed in the master, or only a code of the file: no telling which one is newer.
         let mut master = reopened(&expanded_master(&dir, 1));
