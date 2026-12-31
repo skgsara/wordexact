@@ -443,7 +443,7 @@ def run_gui_xvfb(wp_gui: Path, fixture: Path, out_dir: Path, font_dirs: list[Pat
         subprocess.run(["xdotool", "key", "ctrl+w"], env=env, check=True)
         time.sleep(0.8)
         subprocess.run(["import", "-display", disp, "-window", "root", str(after_png)], check=True)
-        # Close modal dialog with Escape, then quit main window with Ctrl+q.
+        # Close modal dialog with Escape, then quit main window with Shift+Ctrl+F4.
         subprocess.run(["xdotool", "key", "Escape"], env=env, check=True)
         time.sleep(0.4)
         subprocess.run(["xdotool", "key", "ctrl+shift+F4"], env=env, check=True)
