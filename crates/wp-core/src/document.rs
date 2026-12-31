@@ -5289,6 +5289,74 @@ impl Document {
         changed
     }
 
+    /// Insert > Other > Filename, or Path and Filename: the name of the file at `path`, kept up
+    /// to date by `refresh_filenames`. An unnamed document shows nothing yet.
+    pub fn insert_filename(&mut self, with_path: bool, path: Option<&str>) {
+        use crate::filename::{filename_tokens, shown_name, PACKET_FILENAME, PACKET_FILENAME_DATA};
+        let held = self.wpd_prefix().and_then(|p| {
+            let same = |k: &&crate::wpd::PrefixPacket| k.packet_type == PACKET_FILENAME && k.data == PACKET_FILENAME_DATA;
+            p.packets.iter().find(same).map(|k| k.id)
+        });
+        let pid = match held {
+            Some(pid) => pid,
+            None => {
+                self.snapshot_prefix_replace_if_capturing();
+                let prefix = self.ensure_wpd_prefix_mut();
+                let pid = prefix.append_packet(0, PACKET_FILENAME, 1, PACKET_FILENAME_DATA.to_vec());
+                self.mark_prefix_dirty();
+                pid
+            }
+        };
+        let shown = path.map_or("", |p| shown_name(p, with_path));
+        self.insert_tokens(&filename_tokens(pid, with_path, shown));
+    }
+
+    /// Write the name of the file at `path` into every file name code of the text, headers,
+    /// footers and notes, as WP does when it opens or saves a document. Returns the number of
+    /// names changed. This is no edit of the user's: it cannot be undone.
+    pub fn refresh_filenames(&mut self, path: &str) -> usize {
+        use crate::filename::outdated_filenames;
+        let capture = self.undo_capture.take();
+        let mut changed = 0;
+        for (code_at, range, code, text) in outdated_filenames(self.tokens.iter(), path).into_iter().rev() {
+            let mut new: Vec<Token> = vec![Token::RawVariable(code)];
+            new.extend(text.chars().map(Token::Char));
+            let (len, cursor) = (new.len(), self.cursor);
+            let old = range.end - code_at;
+            self.splice_tokens_raw(code_at, range.end, new);
+            self.cursor = if cursor >= range.end {
+                cursor - old + len
+            } else {
+                cursor.min(code_at + 1)
+            };
+            changed += 1;
+        }
+        let mut packets = Vec::new();
+        for (prefix, pkt) in self.wpd_prefix.iter().flat_map(|p| p.packets.iter().map(move |pkt| (p, pkt))) {
+            if pkt.subdocument_stream_bytes().is_none() {
+                continue;
+            }
+            let Some(mut tokens) = prefix.subdocument_tokens(pkt.id) else { continue };
+            let names = outdated_filenames(tokens.iter(), path);
+            changed += names.len();
+            for (code_at, range, code, text) in names.iter().rev() {
+                let new = std::iter::once(Token::RawVariable(code.clone())).chain(text.chars().map(Token::Char));
+                tokens.splice(*code_at..range.end, new);
+            }
+            if !names.is_empty() {
+                packets.push((pkt.id, tokens));
+            }
+        }
+        if let (Some(prefix), false) = (&mut self.wpd_prefix, packets.is_empty()) {
+            for (pid, tokens) in &packets {
+                prefix.update_subdocument_packet(*pid, tokens);
+            }
+            self.mark_prefix_dirty();
+        }
+        self.undo_capture = capture;
+        changed
+    }
+
     /// Create an empty document preserving this document's prefix packets and open style prefix.
     pub fn clone_shell_for_output(&self) -> Self {
         let min_c = self.min_cursor();

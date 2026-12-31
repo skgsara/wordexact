@@ -79,3 +79,4 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 
 ## Phase 14 (features and interface)
 - [30-menu-inventory.md](30-menu-inventory.md) — Every command in the menus of live WP 8.1 with its key, mapped to working, shallow or missing in wordexact, and the keys pressed in the live program.
+- [31-filename-code.md](31-filename-code.md) — The file name code of Insert > Other > Filename, read from files made in live WP 8.1 and checked in both directions.
