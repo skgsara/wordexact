@@ -42,10 +42,11 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   An indent that finds no stop there either starts over at the margin of the paragraph.
 - An indent holds to the end of the paragraph, also across soft page and column ends. A hard page or a
   hard return ends it.
-- The stop before a position is the nearest tab stop to its left. The left margin is such a stop when
-  the stops are measured from the margin (WP's default stops are), and is not when they are measured
-  from the edge of the paper. If there is none, it is the place 348 from the left edge of the paper,
-  the leftmost one WP's printer reaches, and nothing lies left of that place.
+- The stop before a position is the nearest tab stop to its left. The place a tab set is measured from
+  counts as a stop (WP 8.1 writes it as a first entry at 0): the left edge of the paper, or for stops
+  that go with the margin the place `margin - origin`, which is the margin itself if the set was stored
+  with origin 0. Nothing lies left of the place 348 from the left edge of the paper, the leftmost one
+  WP's printer reaches; a stop further left, or no stop at all, means that place.
 - A double indent (`E0 38`) moves the right margin in by the distance from the stop before its own stop
   to its own stop. A double indent that would leave no room between the two indents is passed over
   (20 WPU of room are enough, 0 is not).
@@ -149,6 +150,20 @@ descriptors in the test files and a guess by kind for others.
 - A descriptor with bytes 20 and 21 = `00 10` is a printer font. WP has only four kinds of these: Times,
   Univers, Courier and a narrow fixed-pitch one (average width below `3C`).
 - WP writes the metrics of the chosen face and prints with it, so the choice decides the line breaks.
+- The two fixed-pitch printer faces cannot be scaled; WP's window lays them out in the sizes they have
+  (`font_choice::printer_size`):
+
+  | Face | Size asked for (1/50 pt) | Letter | Line |
+  |---|---|---|---|
+  | Courier | 297 to 527 | 100 (12 to the inch) | 166 |
+  | Courier | any other; measured 250 to 295 and 528 to 1200 | 120 (10 to the inch) | 200 |
+  | Line printer | any; measured 250 to 800 | 72 (16.67 to the inch) | 149 |
+
+  296 was not measured. Where the 8 WPU lie by which the line printer's line is higher than a third of
+  8.5 point is not measured either; wordexact puts them above the letters.
+  WP's PostScript print scales these faces instead, so such a file can have other page ends in print:
+  `eeb3` has 11 pages in the window and 7 in print, `dfca` 17 and 14, `2ad3` 31 and 30. wordexact
+  follows the window here.
 
 The faces themselves are Corel's and cannot be shipped. So wordexact keeps the widths apart from the
 letters (`crates/wp-render/src/metrics_table.rs`), and any font can draw.
@@ -207,8 +222,7 @@ faces visible (95 shipped files without them); the lines above were counted befo
 
 ### Known differences
 
-- `planweek` prints 2 pages in WP and 1 here. `packing`, `qcashflw` and `sign4`: WP's print has 1 page as here; only
-  the page count in WP's window is 2.
+- `packing`, `qcashflw` and `sign4`: WP's print has 1 page as here; only the page count in WP's window is 2.
 - Four long WP 5.x files (`a155`, `8a07`, `698f`, `1fb0`) make up most of the unequal line ends. For the
   two that were printed, WP's print agrees with wordexact and not with the view WP saved.
 - Imported equations are 5 to 15% too high.
@@ -217,6 +231,30 @@ faces visible (95 shipped files without them); the lines above were counted befo
   to the next tab, centered, would begin, so more words can stay on the line, beyond the margin.
 - Dot leaders: WP puts the dots on a grid of the page (every 7.2 pt at 12 points), wordexact begins it at the text.
 - Bullets and symbols of sets 4, 5 and 6 come from fonts of other widths.
+- `planweek`: 2 pages here without Corel's faces, 1 with them; WP's window has 1 and its print 2.
+- Lines below 2.6 point are too high here (63 against 57 at 2 point, 64 against 62 at 2.28 point); from
+  2.6 point on the heights are equal.
+
+### Pages that differ from WP's window, measured with the cursor walk (2026-12-31)
+
+- `c4ad` page 20: the text is in Roman-WP. With the free face that draws it here one line is 1 WPU short
+  of the margin and stays whole; WP's line is a few WPU longer and wraps, and a protected block then
+  moves to the next page. With Corel's Roman-WP visible every line end of the page equals WP's. The
+  cause is the width table of this face, which is not measured yet.
+- `44de` page 7 (9 pages here, 10 in WP): WP's text area ends at 12802, here at 12827; the footnote
+  block is 615 high in both. The footer is `[Font Size 9.96pt]`, a file name code (`D4 2E` .. `D4 2F`),
+  `[Font Size 11.46pt]`, Flush Right, hard return. Here it is 190 + 215 high, in WP 25 more. The two
+  size codes carry flags `87` and `86` (a pair WP wrote itself). With the first flag changed to `80`
+  WP's text area also ends at 12827; with other sizes written into either code WP's does not move. A
+  footer `[Font Size 9.96pt]small[Font Size 11.46pt]` and a hard return, without the pair flags and the
+  file name, takes 190 + 215 in WP as here. What the pair flags change is not known.
+- `d822`, pages with Header A (18, 20, 22, ...): WP's text starts at 1945, here at 1420. The header
+  holds a vertical graphics line (`DF 02`), five line ends `B0` whose stored bounds (`E2 00`) leave
+  1 WPU of room, a hard return and an indent. WP gives it 7 lines of 224; here it is as high as the
+  graphics line (1043). Header B, with a horizontal line (`DF 01`), is 7 lines high in both.
+- A font size code at the end of a line, before or after Flush Right, Center, a tab or an indent,
+  does not raise the line in WP (10 point text, 24 point code: the line stays 190); a space after the
+  code does. wordexact agrees in all 16 cases tried.
 
 ## 9. Measuring with the cursor walk
 
@@ -234,6 +272,10 @@ Reading the result:
 - Inside balanced columns `?Line` can be stale; use the codes of the reflowed copy there.
 - At a page end the walk can skip a line or two (seen once after many narrow lines); the stored soft
   line ends are not affected.
+- WP lays a file out only as far as the cursor has been. A copy saved after a short walk has no line
+  and page ends beyond that place.
+- In a table cell the walk does not advance (`?Line` stays at the first line of the cell). Start below
+  the table, or walk upwards from the next page.
 - Stored soft line and page ends are removed before WP opens a file, as in the comparison, because WP
   keeps them where it sees no reason to lay out again. `--keep-soft-ends` leaves the file as it is.
 
@@ -247,13 +289,31 @@ Measured with it on 2026-12-31 (12 point Times, margins 1200, right margin at 90
 | `exact[Tab][Back Tab]x`; `[Tab]pi rho[Tab][Back Tab]x` | 1300; 1900 |
 | stops 2000, 3300, 5000 from the paper edge; text to beyond 3300 + 2 and 3 Back Tabs + `x` | 2100 and 448 |
 | Back Tab at the line start with stops from the paper edge at 2000..; 300..; 700..; twice with 700.. | `x` at 348; 348; 700; 348 |
-| Back Tab at the line start with stops 2000, 3300, 5000 from the margin | 348 |
+| Back Tab at the line start with stops 0, 2000, 3300, 5000 from the margin (origin 0) | 348 |
 | 1 double indent, default stops | lines from 1800 to at most 8400 |
 | 5, 6, 7, 8 double indents, default stops | from 4200 to 6000; 4800 to 5400; as 6; as 6 |
 | 1 double indent, stops 2400, 4800 from the paper edge | from 2400, last letter at 6884 (limit 6948) |
 | the same, 2 double indents | as 1 (the second leaves no room) |
 | stops 1800, 2400 from the paper edge, 1 and 2 | from 1800, at 7514 (7548); from 2400, at 6884 (6948) |
-| stops 1200, 2400 from the margin, 1 | from 2400, at 7745 (7800) |
-| stops 600, 1200, 2400, 4800 from the margin, 1 | from 1800, at 8375 (8400) |
-| one stop at 3890, 3900, 3950 from the margin, 1 | from 5090 to 5110; passed over; passed over |
+| stops 0, 1200, 2400 from the margin (origin 0), 1 | from 2400, at 7745 (7800) |
+| stops 0, 600, 1200, 2400, 4800 from the margin (origin 0), 1 | from 1800, at 8375 (8400) |
+| stops at 0 and at 3890, 3900 or 3950 from the margin (origin 0), 1 | from 5090 to 5110; passed over; passed over |
+| stops stored as 1200, 1800, 2400 with origin 1200 (so one is at the margin): 1 double indent; indent and Back Tab; indent, `y`, 2 Back Tabs | lines from 1800 to at most 8400; `x` at 1200; `x` at 1200 |
+
+The tab sets of these documents were written by wordexact, which like WP 8.1 begins every set with an
+entry at 0. A converted WP 5.1 file (`2830` of the corpus: margin 1500, stops stored from 2100 on with
+origin 1500, no entry at the margin) has its double-indented lines broken by WP as if the right margin
+moved in by 2100 - 348.
+
+Fixed-pitch printer faces (the font codes of `eeb3` and `2ad3` with other sizes written into them, 20 `M`
+and a line with `x` at each size):
+
+| Face and sizes (1/50 pt) | Letter, line |
+|---|---|
+| Courier 300, 350, 400, 425, 450, 500, 510, 520, 521 to 527, 297, 299 | 100, 166 |
+| Courier 250, 260, 280, 290, 291, 293, 295, 528, 529, 530, 540, 549, 550, 600, 650 to 1200 | 120, 200 |
+| Line printer 250, 300, 350, 400, 425, 426, 450, 500, 600, 800 | 72, 149 |
+
+Real files after this rule (soft line ends equal to WP's): `eeb3` 123 of 123 (before 38), `dfca` 211 of 211
+(before 127), `2ad3` 365 of 381 (before 364); their page counts are now those of WP's window.
 
