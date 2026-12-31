@@ -285,8 +285,9 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
         Some(path) => {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-            let (doc, format) = wp_core::import_document(&bytes, None, Some(path), None)
+            let (mut doc, format) = wp_core::import_document(&bytes, None, Some(path), None)
                 .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+            wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
             first_file = Some((path.clone(), format, wp_core::sha256_hex(&bytes)));
             doc
         }

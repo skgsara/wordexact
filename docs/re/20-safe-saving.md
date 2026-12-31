@@ -51,6 +51,8 @@ The format prompt was only observed for a WP 5.1 file, not for RTF, HTML or text
   the file is replaced only if expanding it again would give the text the master holds; any other
   file counts as changed. The GUI then offers to overwrite;
   elsewhere pass `overwrite_changed` (JSON) or `Overwrite: Yes!` (`MasterDocumentCondense`).
+  When a master is opened, the files that match its expanded text are noted, so that later edits in
+  the master are not taken for changes of those files.
   "Save subdocuments when condensing" is on by default, as both choices of WP 8.1's Condense dialog
   are. When it is off, a subdocument whose text is not in its file stays expanded and is reported;
   the GUI asks whether to save or discard it, elsewhere pass `discard_unsaved` (JSON) or

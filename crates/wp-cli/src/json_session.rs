@@ -1698,6 +1698,7 @@ impl JsonSession {
             Command::OpenWpd { path } => {
                 let bytes = fs::read(&path)?;
                 self.doc = Document::from_wpd_bytes(&bytes)?;
+                wp_core::note_subdocument_files(&mut self.doc, path.parent().unwrap_or(Path::new("")));
                 self.doc_path = Some(path.to_string_lossy().into_owned());
                 self.doc_password = None;
                 self.selection_anchor = None;
@@ -3976,6 +3977,7 @@ impl JsonSession {
                 let (doc, detected) =
                     wp_core::import_document(&bytes, fmt, Some(&path), password.as_deref())?;
                 self.doc = doc;
+                wp_core::note_subdocument_files(&mut self.doc, path.parent().unwrap_or(Path::new("")));
                 self.selection_anchor = None;
                 self.doc_path = Some(path.to_string_lossy().into_owned());
                 self.doc_password =

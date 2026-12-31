@@ -64,7 +64,8 @@ fn file_digest(bytes: &[u8]) -> String {
 
 /// Digests of the subdocument files whose text a document holds expanded, as they were when they
 /// were read; `None` if the copies come from different versions. WP's codes have no place for
-/// this, so it lasts only as long as the document is open.
+/// this, so it lasts only as long as the document is open
+/// (see [`note_subdocument_files`]).
 pub(crate) type SubdocDigests = BTreeMap<PathBuf, Option<String>>;
 
 fn note_digest(digests: &mut SubdocDigests, file: PathBuf, digest: String) {
@@ -793,6 +794,27 @@ fn file_holds_same_text(doc: &Document, inner: &[Token], path: &str, base_dir: &
     }
 }
 
+/// To be called when a master document was opened from a file in `base_dir`: note which files of its
+/// expanded subdocuments hold the text as it is in the master. Later, condensing can tell edits in
+/// the master from changes of those files.
+pub fn note_subdocument_files(doc: &mut Document, base_dir: &Path) {
+    let min = doc.min_cursor();
+    let body: Vec<Token> = doc.tokens().iter_range(min..doc.tokens().len()).cloned().collect();
+    let mut digests = SubdocDigests::new();
+    for (begin, end) in subdocument_ends(doc, &body) {
+        let Token::RawVariable(code) = &body[begin] else { continue };
+        let Some((_, path)) = subdocument_edge(doc, code) else { continue };
+        let dst = base_dir.join(&path);
+        let Ok(bytes) = fs::read(&dst) else { continue };
+        if file_holds_same_text(doc, &body[begin + 1..end], &path, base_dir, &dst) {
+            note_digest(&mut digests, file_key(&dst), file_digest(&bytes));
+        } else {
+            digests.insert(file_key(&dst), None);
+        }
+    }
+    doc.subdoc_digests = digests;
+}
+
 /// Position of the `[Subdoc End]` for each `[Subdoc Begin]` in `body` that has one.
 fn subdocument_ends(doc: &Document, body: &[Token]) -> BTreeMap<usize, usize> {
     let mut open: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -1252,6 +1274,37 @@ mod tests {
         fs::write(&path, other.to_wpd_bytes()).unwrap();
         let rep = condense_master_document(&mut master, &dir, true).unwrap();
         assert_eq!(rep.changed_paths, ["c.wpd"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A master that is opened from a file knows which files it matches at that time.
+    #[test]
+    fn edits_after_reopening_are_told_from_changed_files() {
+        let dir = std::env::temp_dir().join(format!("wx_condense_noted_{}", std::process::id()));
+        let path = dir.join("c.wpd");
+        let mut master = reopened(&expanded_master(&dir, 1));
+        note_subdocument_files(&mut master, &dir);
+        master.replace_all("Chapter", "Edited", Default::default());
+        let mut later = master.clone();
+        let rep = condense_master_document(&mut master, &dir, true).unwrap();
+        assert_eq!((rep.saved_paths, rep.changed_paths), (vec!["c.wpd".to_string()], vec![]));
+        assert_eq!(file_text(&path), "Edited text more");
+
+        // Another program changes the file after the master was opened.
+        let mut other = Document::new();
+        other.insert_str("Other author");
+        fs::write(&path, other.to_wpd_bytes()).unwrap();
+        let rep = condense_master_document(&mut later, &dir, true).unwrap();
+        assert_eq!(rep.changed_paths, ["c.wpd"]);
+
+        // The file was different already when the master was opened.
+        let mut master = reopened(&expanded_master(&dir, 1));
+        fs::write(&path, other.to_wpd_bytes()).unwrap();
+        note_subdocument_files(&mut master, &dir);
+        master.replace_all("Chapter", "Edited", Default::default());
+        let rep = condense_master_document(&mut master, &dir, true).unwrap();
+        assert_eq!(rep.changed_paths, ["c.wpd"]);
+        assert_eq!(file_text(&path), "Other author");
         fs::remove_dir_all(&dir).unwrap();
     }
 
