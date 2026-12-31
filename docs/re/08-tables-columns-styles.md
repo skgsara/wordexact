@@ -50,7 +50,7 @@ Empirically verified against live 32-bit `xwp` probes (`t1`, `t2`, `c1`, `c2a`, 
     - `s2` `CalloutPara`: `kind=3`, `on_part1=[0xD3 0x05 Just:Center]`.
 - **Inline Style Expansion (`0xDD 0x00..=0x0B`):**
   - Character styles wrap content with `DD:00` (`CharBeginOn`, `flags=0x82`, `nd=[hash_lo, hash_hi, 0xFF]`) .. `on` codes .. `DD:01` .. text .. `DD:02` (`CharEndOn`, `flags=0x82`, `nd=[hash_lo, hash_hi, 0xFF]`) .. `off` codes .. `DD:03`.
-  - Paragraph styles use `DD:04`/`DD:05` .. `on` codes .. text .. `DD:08` (`ParaEndOn`, `flags=0x83`, `nd=[hash_lo, hash_hi]`, 8-byte deletable offset trailer) .. `off` codes .. `DD:09` (note: live `xwp` also emits `DD:06`/`DD:07` sub-markers with doc-area back-offsets).
+  - Paragraph styles use `DD:04`/`DD:05` .. `on` codes .. text .. `DD:08` (`ParaEndOn`, `flags=0x83`, `nd=[hash_lo, hash_hi]`, 8-byte deletable offset trailer) .. `off` codes .. `DD:09` The second part of the start codes stands in `DD:06`/`DD:07`, written even when empty: without that pair live WP hangs (100 % CPU) on editing when a table row limited to a single line, whose text is cut off, follows the heading.
   - Open styles use `DD:0A` (`OpenOn`, `flags=0x83`, `nd=[0x02, 0x00, sys_num]`) .. codes .. `DD:0B` (`del=[0x04]`).
 - **Line Alignment (`0xE0 0x40` Center on Margins / `0xE0 0x50` Flush Right):** Stored in `pending_line_just` so inline formatting tokens (`AttrOn`/`AttrOff`) do not clear line alignment before `HardReturn`/`HardPage`/`SoftReturn`/block end.
 - **Internal Ignore Codes:** `0x8C` and `0x88` emitted around style boundaries in live `xwp` output are ignored during layout.

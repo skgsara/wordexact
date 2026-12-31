@@ -639,6 +639,21 @@ fn a_heading_over_a_selection_styles_each_paragraph() {
     assert_eq!(codes(&doc)[2..5], [(0xD3, 0x0E), (0xD8, 0x06), (0xDD, 0x04)]);
 }
 
+/// Live WP 8.1 hangs without `DD 06`/`DD 07` when a table row limited to one line follows.
+#[test]
+fn a_heading_starts_with_both_pairs_of_codes() {
+    let mut doc = Document::new();
+    doc.insert_str("Alpha");
+    let pid = doc.ensure_builtin_heading_style(1);
+    doc.apply_style_to_range(pid, 0, 99);
+    let want: Vec<u8> = (0x04..=0x09).collect();
+    for doc in [&doc, &reload(&doc)] {
+        let markers = codes(doc).into_iter().filter(|c| c.0 == 0xDD && (4..=9).contains(&c.1));
+        assert_eq!(markers.map(|c| c.1).collect::<Vec<_>>(), want);
+        assert_eq!(doc.plain_text().trim(), "Alpha");
+    }
+}
+
 /// WP 8.1 itself stores the paragraph's Hard Return between the two style end codes.
 #[test]
 fn a_heading_replaces_a_style_as_wp_writes_it() {

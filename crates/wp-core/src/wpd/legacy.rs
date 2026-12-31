@@ -242,7 +242,7 @@ fn upgrade_stream(
                 i += cached_len(0x52);
                 if is_bullet {
                     let style = prefix.ensure_bullet_style(level);
-                    out.extend(RawVariableFunction::bullet_tokens(&style));
+                    out.extend(RawVariableFunction::para_style_on_tokens(&style));
                     // The bullet style brings its own indent.
                     if tokens.get(i).is_some_and(Token::is_tab) {
                         i += 1;

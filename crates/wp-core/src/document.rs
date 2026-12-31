@@ -2388,18 +2388,7 @@ impl Document {
                 ));
             }
             StyleKind::Paragraph => {
-                open_seq.push(Token::RawVariable(
-                    RawVariableFunction::style_para_begin_on1(pid, def.hash),
-                ));
-                if def.name.starts_with("Bullet ") && def.on_part1.is_empty() {
-                    open_seq = RawVariableFunction::bullet_tokens(&def);
-                } else {
-                    open_seq.extend(def.on_part1);
-                    open_seq.extend(def.on_part2);
-                    open_seq.push(Token::RawVariable(
-                        RawVariableFunction::style_para_begin_off1(),
-                    ));
-                }
+                open_seq = RawVariableFunction::para_style_on_tokens(&def);
                 close_seq.push(Token::RawVariable(
                     RawVariableFunction::style_para_end_on(pid, def.hash),
                 ));
@@ -3449,7 +3438,7 @@ impl Document {
     /// Insert a bullet at `level` (`1..=8`) as an expanded "Bullet N" paragraph style.
     pub fn insert_bullet_item(&mut self, level: u8) {
         let style = self.ensure_wpd_prefix_mut().ensure_bullet_style(level);
-        self.insert_tokens(&RawVariableFunction::bullet_tokens(&style));
+        self.insert_tokens(&RawVariableFunction::para_style_on_tokens(&style));
     }
 
     fn shift_outline_level_at_cursor(&mut self, delta: i8) -> bool {
@@ -3504,7 +3493,7 @@ impl Document {
                         self.splice_tokens_raw(i, i + 1, vec![Token::RawVariable(code)]);
                     }
                 }
-                RawVariableFunction::bullet_tokens(&style)
+                RawVariableFunction::para_style_on_tokens(&style)
             }
             None => match self.outline_item_at(start, next) {
                 Some(new) => new,

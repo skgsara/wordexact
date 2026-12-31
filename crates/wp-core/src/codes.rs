@@ -2406,13 +2406,14 @@ impl RawVariableFunction {
         ]
     }
 
-    /// Build the expanded paragraph style that starts a bulleted paragraph.
-    pub fn bullet_tokens(style: &crate::wpd::StyleDefinition) -> Vec<Token> {
-        let mut out = vec![
-            Token::RawVariable(Self::style_para_begin_on1(style.pid, style.hash)),
-            Token::RawVariable(Self::style_para_begin_off1()),
-            Token::RawVariable(Self::style_on_marker(0x06, 0x82, style.pid, style.hash, &[])),
-        ];
+    /// The codes that start a paragraph in `style`: `DD 04`, first part, `DD 05`, `DD 06`, second
+    /// part, `DD 07`. Both pairs are written even when a part is empty, as WP 8.1 does: without
+    /// `DD 06`/`DD 07` it hangs when a table with a single-line row that cuts text off follows.
+    pub fn para_style_on_tokens(style: &crate::wpd::StyleDefinition) -> Vec<Token> {
+        let mut out = vec![Token::RawVariable(Self::style_para_begin_on1(style.pid, style.hash))];
+        out.extend_from_slice(&style.on_part1);
+        out.push(Token::RawVariable(Self::style_para_begin_off1()));
+        out.push(Token::RawVariable(Self::style_on_marker(0x06, 0x82, style.pid, style.hash, &[])));
         out.extend_from_slice(&style.on_part2);
         out.push(Token::RawVariable(Self::style_off_marker(0x07)));
         out
