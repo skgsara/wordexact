@@ -37,7 +37,8 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   second Center on Margins.
 - A tab or indent with no stop left on the line goes to the next line and is measured from the margin.
   The text before it stays, also its last word. A stop exactly at the right margin counts as no stop,
-  except for a right tab.
+  except for a right tab. Text after indents that went to the next line begins where the indents of the
+  paragraph end.
   An indent that finds no stop there either starts over at the margin of the paragraph.
 - An indent holds to the end of the paragraph, also across soft page and column ends. A hard page or a
   hard return ends it. A double indent moves the right margin in by the same distance.

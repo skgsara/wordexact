@@ -2768,7 +2768,7 @@ fn indent_stop(
         .filter(|&stop| stop < width)
         .or_else(|| from(0, state.line_margins().0).filter(|&stop| stop < width))
         // An indent that finds no more room starts over at the margin of the paragraph.
-        .or_else(|| from(0, state.tab_zero_wpu() + state.indents.format.left))
+        .or_else(|| from(0, state.tab_zero_wpu() + state.indents.format.left).filter(|&stop| stop < width))
         .unwrap_or(0)
 }
 
@@ -3017,14 +3017,17 @@ fn unspaced_token_item(
                 ))
             }
             Some(crate::codes::TabAction::LeftIndent | crate::codes::TabAction::DoubleIndent) => {
-                Some(make_tab_pending_item(
-                    token_index,
-                    cur_sub_wpu,
-                    line_left_wpu,
-                    state,
-                    metrics,
-                    options,
-                ))
+                let mut item =
+                    make_tab_pending_item(token_index, cur_sub_wpu, line_left_wpu, state, metrics, options);
+                let (left, right) = state.line_margins();
+                let room = max_sub_of(state.page_width_wpu, line_left_wpu, right);
+                if cur_sub_wpu == 0 && (!state.indents.first_line || item.sub_wpu_width >= room) {
+                    // The left margin of the line can have the indent in it already.
+                    let by = if state.indents.first_line { 0 } else { (left - line_left_wpu).max(0) };
+                    item.sub_wpu_width = i64::from(by) * SUB_WPU_PER_WPU;
+                    (item.advance_wpu, item.tab_meta) = (by, None);
+                }
+                Some(item)
             }
             _ => None,
         },

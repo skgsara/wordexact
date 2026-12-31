@@ -267,3 +267,33 @@ fn a_tab_without_room_starts_the_next_line() {
         assert!(!wrapped(align, 8400), "{align:?}");
     }
 }
+
+/// Indents that go to the next line, as WP 8.1 prints them: the text begins where the indents of
+/// the paragraph end, not one stop further, and at the margin if there is no stop on the line.
+#[test]
+fn an_indent_on_the_next_line_counts_once() {
+    use wp_core::codes::{TabAlign, TabSetDef, TabStop};
+    let indent = || Token::RawVariable(RawVariableFunction::new(0xE0, 0x30, vec![0; 3]));
+    let starts = |stops: &[u16], indents: usize| {
+        let mut d = Document::new();
+        let stops = stops.iter().map(|&pos_wpu| TabStop { pos_wpu, align: TabAlign::Left, dot_leader: false });
+        d.insert_tab_set(&TabSetDef { relative: false, stops: stops.collect(), ..Default::default() });
+        let first = "aa ".repeat(24);
+        d.insert_tokens(&[chars(first.trim_end()), vec![indent(); indents], chars(&"bbbb ".repeat(40))].concat());
+        let p = &layout(&d).pages[0];
+        let first_b = |l: &LayoutLine| l.glyphs.iter().find(|g| g.ch == 'b').map(|g| g.x_wpu);
+        assert!(first_b(&p.lines[0]).is_none());
+        p.lines[1..].iter().filter_map(first_b).collect::<Vec<_>>()
+    };
+    for (stops, indents, x) in [
+        (&[2400, 4800][..], 1, 2400),
+        (&[2400, 4800], 2, 4800),
+        (&[2400, 9000], 1, 2400),
+        (&[2400, 9000], 3, 2400),
+        (&[9000], 1, 1200),
+        (&[9000], 2, 1200),
+    ] {
+        let found = starts(stops, indents);
+        assert!(found.len() < 8 && found.iter().all(|&at| at == x), "{stops:?} {indents}: {found:?}");
+    }
+}
