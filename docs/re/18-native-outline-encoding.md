@@ -237,4 +237,13 @@ cursor over the first items and at the end, saved with Ctrl+S, and the saved tex
 | Files saved by `xwp`, edited and saved by wordexact, opened again | same |
 | Remaining private codes `0xDB 0x40..=0x9B` (links, marks, lists, cross references, subdocument links, boxes, charts, equations, floating cells, table formulas, merge), after text and at document start | no hang, no text lost |
 
-The remaining `0xDB` codes are still shown as `[Unknown]` by WP.
+The remaining `0xDB` codes are shown as `[Unknown]` by WP in old files until wordexact has saved
+them again; new files do not hold them ([23](23-native-graphics.md) to [26](26-native-refs.md)).
+
+`python3 scripts/gate_phase11_unknown.py` repeats this for 27 documents, one per feature family:
+it opens each in `xwp` with Reveal Codes on, looks for the `[Unknown]` chip on the screen and
+compares the codes and packets of WP's saved file with those of the file it opened. The picture
+of the chip is taken from the run itself (a file with the undefined code `DB 7F`), so none is
+kept in the repository. Run of 2026-12-31: 27 of 27 passed; the two old fixtures
+`phase9_m3_old_boxes.wpd` and `legacy_reference_codes.wpd`, given by name, fail with 7 and 8
+chips on one screen, as they must.

@@ -95,3 +95,12 @@ before). Tests: `resource_limits.rs`, module `not_documents`.
 
 A killed save leaves its `.wxsave-<pid>-<n>.tmp` file behind until a later save in the same
 directory finds it more than an hour old.
+
+## Gate check with live WP
+
+`python3 scripts/gate_phase10_live.py` lets the genuine `xwp` open each file, type a marker at
+the end, save and close, and compares the text before and after with an independent reader. It
+tries `tests/fixtures/*.wpd`, the same files after an edit and save in wordexact, and five
+documents made with `wp-cli json` (outline with bullets and a counter, notes, a table, styles, all
+together). Exit code 0 means every file was saved by WP with the marker once and no other change
+of the text. Run of 2026-12-31: 33 of 33 files passed, each saved in 2.4 to 2.9 s.
