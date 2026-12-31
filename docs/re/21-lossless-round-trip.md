@@ -32,6 +32,9 @@ Codes, export, macros, merge and proofing use them, so a raw tab behaves like a 
 never stored back.
 
 **Packets keep everything.** Order, flags, use counts and content are stored as read.
+An edit that adds codes raises the use counts of their packets. Six corpus files of WP count one to
+five uses fewer than there are codes, mostly of fonts; such a count stays until an edit adds a use.
+
 `FileLeftovers` holds two rare details: unusual offsets of empty index slots, and bytes after the
 recorded file size (three of the 148 files end with an extra `0x0A`). Both lists are normally empty.
 

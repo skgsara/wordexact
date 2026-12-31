@@ -629,6 +629,10 @@ pub struct FileLeftovers {
     /// The counts are corrected once the text differs.
     #[serde(default)]
     pub low_counts_area: Option<String>,
+    /// Packets for which WP itself stored lower use counts than the codes need: ID, shown and
+    /// hidden uses when the file was loaded. These counts stay until an edit adds uses.
+    #[serde(default)]
+    pub low_counts: Vec<(u16, u16, u16)>,
 }
 
 /// Data offset stored in the index entry of a packet without data. WP repeats the offset of the
@@ -1021,7 +1025,9 @@ impl WpdPrefix {
             if matches!(p.packet_type, PACKET_STYLE_DATA | PACKET_OUTLINE_STYLE | 0x41..=0x44) {
                 shown = shown.saturating_add(1);
             }
-            if shown > p.use_count || hidden > p.hidden_count {
+            let as_loaded =
+                self.leftovers.low_counts.iter().any(|&(pid, s, h)| pid == p.id && shown <= s && hidden <= h);
+            if (shown > p.use_count || hidden > p.hidden_count) && !as_loaded {
                 low.push((i, shown.max(p.use_count), hidden.max(p.hidden_count)));
             }
         }
@@ -1035,9 +1041,27 @@ impl WpdPrefix {
         }
     }
 
-    /// Remember the text of a file that stores too low use counts, so that it is saved unchanged
-    /// unless it is edited.
+    /// Remember the use counts that are too low in a file. Some files of WP have a few, mostly of
+    /// fonts; an edit elsewhere leaves them alone. Earlier versions of this program let two notes,
+    /// boxes or comments share one text; such counts are corrected as soon as the text is edited.
     pub(crate) fn note_low_use_counts(&mut self, tokens: &[Token], doc_area: &[u8]) {
+        let low = self.low_use_counts(tokens);
+        if low.is_empty() {
+            return;
+        }
+        // Separator lines of notes (`D1`) may share a packet, also in files of WP.
+        let own: std::collections::BTreeSet<u16> = tokens
+            .iter()
+            .filter(|t| matches!(t, Token::RawVariable(v) if v.group != 0xD1))
+            .flat_map(|t| token_prefix_ids(std::slice::from_ref(t)))
+            .filter(|&pid| self.is_own_packet(pid))
+            .collect();
+        for (i, shown, hidden) in low {
+            let pid = self.packets[i].id;
+            if !own.contains(&pid) {
+                self.leftovers.low_counts.push((pid, shown, hidden));
+            }
+        }
         if !self.low_use_counts(tokens).is_empty() {
             self.leftovers.low_counts_area = Some(crate::sha256_hex(doc_area));
         }

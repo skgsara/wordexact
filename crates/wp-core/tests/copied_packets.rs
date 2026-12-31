@@ -162,6 +162,31 @@ fn a_file_with_too_low_counts_is_corrected_when_it_is_edited() {
     assert_eq!(uses(&old.to_wpd_bytes()), 2);
 }
 
+/// Some files of WP 8.1 count fewer uses of a font than there are. Such a count changes only when
+/// an edit adds a use.
+#[test]
+fn low_counts_of_wp_stay_when_something_else_is_edited() {
+    let mut doc = Document::new();
+    doc.insert_str("one ");
+    doc.insert_font_face("Helvetica", None);
+    doc.insert_str("two");
+    let mut file = parse_wpd(&doc.to_wpd_bytes()).unwrap();
+    let font = file.tokens.iter().find(|t| matches!(t, Token::RawVariable(v) if v.group == 0xD4)).unwrap().clone();
+    let pid = note_pids(&font)[0];
+    let at = file.prefix.packets.iter().position(|p| p.id == pid).unwrap();
+    file.tokens.push(font.clone());
+    file.prefix.packets[at].use_count = 1;
+    file.prefix.leftovers.low_counts_area = Some(sha256_hex(&encode_document_area(&file.tokens)));
+    let bytes = write_wpd(&file);
+    let uses = |b: &[u8]| parse_wpd(b).unwrap().prefix.packet_by_id(pid).unwrap().use_count;
+
+    let mut doc = Document::from_wpd_bytes(&bytes).unwrap();
+    doc.insert_char('x');
+    assert_eq!(uses(&doc.to_wpd_bytes()), 1);
+    doc.insert_tokens(&[font]);
+    assert_eq!(uses(&doc.to_wpd_bytes()), 3);
+}
+
 /// Every record of a merge copies the notes and headers of the form.
 #[test]
 fn merged_records_have_packets_of_their_own() {
