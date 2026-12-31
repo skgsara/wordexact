@@ -2508,7 +2508,9 @@ fn indent_stop(
     let width = i64::from(state.page_width_wpu - state.tab_zero_wpu() - state.margin_right_wpu);
     from(cur_wpu, line_left_wpu)
         .filter(|&stop| stop < width)
-        .or_else(|| from(0, state.line_margins().0))
+        .or_else(|| from(0, state.line_margins().0).filter(|&stop| stop < width))
+        // An indent that finds no more room starts over at the margin of the paragraph.
+        .or_else(|| from(0, state.tab_zero_wpu() + state.indents.format.left))
         .unwrap_or(0)
 }
 
