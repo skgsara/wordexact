@@ -1567,9 +1567,13 @@ impl LayoutState {
                     Some(1) => undo_depth = undo_depth.saturating_sub(1),
                     _ => {}
                 },
+                Token::AttrOn(_) | Token::AttrOff(_) if undo_depth == 0 => {
+                    self.apply_inline_formatting_token(tok, doc);
+                }
                 Token::RawVariable(rv)
                     if undo_depth == 0
-                        && (rv.font_face_pid().is_some()
+                        && (ParagraphFormat::default().read(rv)
+                            || rv.font_face_pid().is_some()
                             || rv.font_size_50pt().is_some()
                             || rv.line_spacing_fp16().is_some()
                             || rv.text_color_rgb().is_some()
@@ -1580,6 +1584,7 @@ impl LayoutState {
                 _ => {}
             }
         }
+        self.start_paragraph();
     }
 
     /// Go over columns that have been laid out: the codes in them also apply to what follows.
@@ -2822,6 +2827,16 @@ fn move_tab(
     }
 }
 
+/// Laid-out text of a header, footer, note or watermark.
+#[derive(Default)]
+struct SubdocumentText {
+    lines: Vec<LayoutLine>,
+    /// Lines and shades of its tables.
+    rules: Vec<LayoutRule>,
+    fills: Vec<LayoutRect>,
+    end_y_wpu: i32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_subdocument_lines(
     doc: &Document,
@@ -2837,6 +2852,38 @@ fn layout_subdocument_lines(
     uses_total_pages: &mut bool,
     note_num_override: Option<(crate::codes::NoteKind, u32, PageNumberMethod)>,
 ) -> Vec<LayoutLine> {
+    layout_subdocument(
+        doc,
+        sub_tokens,
+        page_state,
+        initial_font_family,
+        initial_size_50pt,
+        displayed_page_num,
+        total_pages,
+        start_y_wpu,
+        metrics,
+        options,
+        uses_total_pages,
+        note_num_override,
+    )
+    .lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_subdocument(
+    doc: &Document,
+    sub_tokens: &[Token],
+    page_state: &LayoutState,
+    initial_font_family: &str,
+    initial_size_50pt: u32,
+    displayed_page_num: u32,
+    total_pages: usize,
+    start_y_wpu: i32,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    uses_total_pages: &mut bool,
+    note_num_override: Option<(crate::codes::NoteKind, u32, PageNumberMethod)>,
+) -> SubdocumentText {
     let mut state = LayoutState {
         page_width_wpu: page_state.page_width_wpu,
         page_height_wpu: page_state.page_height_wpu,
@@ -2914,6 +2961,9 @@ fn layout_subdocument_lines(
     let mut skip_inline_number: Option<InlineNumberKind> = None;
     let mut dummy_cursor = None;
     let mut boxes = boxes::RegionBoxes::default();
+    let mut art = SubdocumentText::default();
+    let mut table_tokens: Option<GapBuffer<Token>> = None;
+    let mut table_end = 0;
 
     let push_pending = |mut item: PendingItem,
                         tok: &Token,
@@ -3016,6 +3066,9 @@ fn layout_subdocument_lines(
     };
 
     for (tok_index, tok) in sub_tokens.iter().map(page_end::wake).enumerate() {
+        if tok_index < table_end {
+            continue;
+        }
         if let Token::RawFixed { code: 0xF1, payload } = tok {
             if let Some(&sub) = payload.first() {
                 if sub == 0x00 {
@@ -3057,6 +3110,42 @@ fn layout_subdocument_lines(
         }
 
         if let Token::RawVariable(raw) = tok {
+            if raw.is_table_def_on() {
+                let fb = default_metrics_for(&state, metrics);
+                if !current.is_empty() {
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        state.page_width_wpu,
+                        std::mem::take(&mut current),
+                        0,
+                        0,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::HardReturn,
+                        fb,
+                        None,
+                        &mut dummy_cursor,
+                    );
+                    (cur_sub_wpu, last_char, last_break_after) = (0, None, None);
+                }
+                let tokens = &*table_tokens.get_or_insert_with(|| GapBuffer::from_vec(sub_tokens.to_vec()));
+                let width = state.page_width_wpu - state.margin_left_wpu - state.margin_right_wpu;
+                let table = parse_table_at(doc, tokens, tok_index, width.max(120)).into();
+                let notes = BlockNotes::none(doc, &state, metrics, options);
+                let out = layout_table_on_page(
+                    doc, tokens, &table, None, y_top_wpu, None, &state, metrics, options, None, 1, &notes,
+                );
+                lines.extend(out.lines);
+                art.rules.extend(out.rules);
+                art.fills.extend(out.fills);
+                y_top_wpu = out.end_y_wpu;
+                table_end = table.end_tok.max(tok_index + 1);
+                state.apply_table_codes(doc, tokens, tok_index..table_end.min(tokens.len()));
+                continue;
+            }
             if let Some(g) = boxes::Graphics::read(raw, doc) {
                 let at = boxes::Place {
                     doc,
@@ -3263,9 +3352,10 @@ fn layout_subdocument_lines(
         }
     }
 
-    // A header or footer that ends with a hard return has an empty line below it.
+    // A header or footer that ends with a hard return or a table has an empty line below it.
     let open_line = note_num_override.is_none()
-        && lines.last().is_some_and(|line| line.ended_by == LineBreakKind::HardReturn);
+        && (table_end == sub_tokens.len()
+            || lines.last().is_some_and(|line| line.ended_by == LineBreakKind::HardReturn));
     if !current.is_empty() || lines.is_empty() || open_line {
         let fb = default_metrics_for(&state, metrics);
         finalize_line_into(
@@ -3290,7 +3380,9 @@ fn layout_subdocument_lines(
     for g in lines.iter_mut().flat_map(|l| &mut l.glyphs) {
         g.token_index = 0;
     }
-    lines
+    let lines_end = lines.last().map_or(start_y_wpu, |l| l.y_top_wpu + l.line_height_wpu);
+    let end_y_wpu = if table_end > 0 { y_top_wpu.max(lines_end) } else { lines_end };
+    SubdocumentText { lines, end_y_wpu, ..art }
 }
 
 fn shift_lines_y(lines: &mut [LayoutLine], dy_wpu: i32) {
@@ -3450,6 +3542,9 @@ struct PageChrome {
     footer_separator_y_wpu: Option<i32>,
     header_lines: Vec<LayoutLine>,
     footer_lines: Vec<LayoutLine>,
+    /// Lines and shades of tables in headers and footers.
+    rules: Vec<LayoutRule>,
+    fills: Vec<LayoutRect>,
     page_number_line: Option<LayoutLine>,
     watermark: WatermarkText,
 }
@@ -3475,6 +3570,7 @@ fn compute_page_chrome(
 
     // Active headers (Header A, Header B).
     let mut header_lines = Vec::new();
+    let (mut rules, mut fills) = (Vec::new(), Vec::new());
     let mut hdr_y = state.margin_top_wpu;
     for kind in [HeaderFooterKind::HeaderA, HeaderFooterKind::HeaderB] {
         if (suppress_mask & kind.suppress_bit()) != 0 {
@@ -3483,7 +3579,7 @@ fn compute_page_chrome(
         if let Some((occ, pid)) = state.headers_footers[hf_slot(kind)] {
             if occ.matches_page(disp_num) {
                 if let Some(sub_toks) = doc.subdocument_tokens(pid) {
-                    let mut hlines = layout_subdocument_lines(
+                    let mut header = layout_subdocument(
                         doc,
                         &sub_toks,
                         state,
@@ -3497,10 +3593,10 @@ fn compute_page_chrome(
                         uses_total_pages,
                         None,
                     );
-                    if let Some(last) = hlines.last() {
-                        hdr_y = last.y_top_wpu + last.line_height_wpu;
-                    }
-                    header_lines.append(&mut hlines);
+                    hdr_y = header.end_y_wpu;
+                    header_lines.append(&mut header.lines);
+                    rules.append(&mut header.rules);
+                    fills.append(&mut header.fills);
                 }
             }
         }
@@ -3513,6 +3609,7 @@ fn compute_page_chrome(
 
     // Active footers (Footer A, Footer B), measured from y=0 and shifted flush above bottom margin.
     let mut footer_lines = Vec::new();
+    let (mut footer_rules, mut footer_fills) = (Vec::new(), Vec::new());
     let mut ftr_h = 0i32;
     for kind in [HeaderFooterKind::FooterA, HeaderFooterKind::FooterB] {
         if (suppress_mask & kind.suppress_bit()) != 0 {
@@ -3521,7 +3618,7 @@ fn compute_page_chrome(
         if let Some((occ, pid)) = state.headers_footers[hf_slot(kind)] {
             if occ.matches_page(disp_num) {
                 if let Some(sub_toks) = doc.subdocument_tokens(pid) {
-                    let mut flines = layout_subdocument_lines(
+                    let mut footer = layout_subdocument(
                         doc,
                         &sub_toks,
                         state,
@@ -3535,10 +3632,10 @@ fn compute_page_chrome(
                         uses_total_pages,
                         None,
                     );
-                    if let Some(last) = flines.last() {
-                        ftr_h = last.y_top_wpu + last.line_height_wpu;
-                    }
-                    footer_lines.append(&mut flines);
+                    ftr_h = footer.end_y_wpu;
+                    footer_lines.append(&mut footer.lines);
+                    footer_rules.append(&mut footer.rules);
+                    footer_fills.append(&mut footer.fills);
                 }
             }
         }
@@ -3587,6 +3684,9 @@ fn compute_page_chrome(
     if !footer_lines.is_empty() {
         let footer_top_y = state.page_height_wpu - state.margin_bottom_wpu - ftr_h;
         shift_lines_y(&mut footer_lines, footer_top_y);
+        shift_rects_rules(&mut footer_fills, &mut footer_rules, 0, footer_top_y);
+        rules.append(&mut footer_rules);
+        fills.append(&mut footer_fills);
         let sep_y = footer_top_y - state.footer_distance_wpu;
         footer_separator_y_wpu = Some(sep_y);
         body_bottom_wpu = body_bottom_wpu.min(sep_y);
@@ -3644,6 +3744,8 @@ fn compute_page_chrome(
         scratch.watermark(doc, state, &watermark_pids, total_pages, uses_total_pages, lay_watermarks);
 
     PageChrome {
+        rules,
+        fills,
         body_top_wpu,
         body_bottom_wpu,
         header_separator_y_wpu,
@@ -8489,6 +8591,8 @@ fn layout_single_page(
             bookmark_log.retain(|(ti, _, _)| *ti < next_page_start_tok);
             graphics_boxes.retain(|b| b.token_index < next_page_start_tok);
         }
+        table_rules.append(&mut chrome.rules);
+        table_fills.append(&mut chrome.fills);
         boxes::sync_inline_boxes(&lines, &mut graphics_boxes);
         graphics_boxes.splice(0..0, std::mem::take(&mut chrome.watermark.boxes));
         boxes::collect_boxes(&mut lines, &mut graphics_boxes);
