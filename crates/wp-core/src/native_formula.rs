@@ -258,7 +258,8 @@ pub fn decode_formula(tokens: &[u8], row: usize, col: usize) -> Option<String> {
                 out.push_str(&r.text()?);
                 out.push('"');
             }
-            0x0A | 0x1A => out.push_str(&r.text()?),
+            0x0A => out.push_str(&r.text()?.replace(' ', "_")),
+            0x1A => out.push_str(&r.text()?),
             0x0B => out.push('^'),
             0x0C | 0x0D => {
                 let (code, rest) = r.bytes.split_first()?;
@@ -354,12 +355,46 @@ fn parse_reference(chars: &[char]) -> Option<(Reference, usize)> {
 /// text, as WP does.
 pub fn encode_formula(formula: &str, row: usize, col: usize) -> Vec<u8> {
     let formula: String = formula.trim().chars().take(MAX_FORMULA_BYTES / 16).collect();
+    let formula = join_names(&formula);
     let formula = formula.strip_prefix('=').unwrap_or(&formula).trim();
     encode_tokens(formula, row, col).unwrap_or_else(|| {
         let mut out = vec![0x1A];
         push_utf16(&mut out, formula);
         out
     })
+}
+
+/// WP's own names have spaces: `Table A.A1`, `Floating Cell B`. Write them with `_`, the form
+/// formulas use here, so that the name stays one word.
+pub fn join_names(formula: &str) -> String {
+    let chars: Vec<char> = formula.chars().collect();
+    let word_at = |i: usize, word: &str| {
+        let end = i + word.len();
+        end <= chars.len()
+            && chars[i..end].iter().zip(word.chars()).all(|(a, b)| a.eq_ignore_ascii_case(&b))
+            && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'))
+            && chars.get(end) == Some(&' ')
+    };
+    let mut out = String::with_capacity(chars.len());
+    let (mut i, mut in_text) = (0, false);
+    while i < chars.len() {
+        in_text ^= chars[i] == '"';
+        let prefix = ["floating cell", "table"].into_iter().find(|w| !in_text && word_at(i, w));
+        // The letters of the name must follow: `TABLE A`, not `table + 1`.
+        let named = prefix.filter(|w| chars.get(i + w.len() + 1).is_some_and(|c| c.is_alphabetic()));
+        match named {
+            Some(word) => {
+                out.extend(chars[i..i + word.len()].iter().map(|c| if *c == ' ' { '_' } else { *c }));
+                out.push('_');
+                i += word.len() + 1;
+            }
+            None => {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 fn push_utf16(out: &mut Vec<u8>, text: &str) {
@@ -445,8 +480,10 @@ fn encode_tokens(formula: &str, row: usize, col: usize) -> Option<Vec<u8>> {
                 depth += 1;
                 expects_value = true;
             } else {
+                // WP 8.1 stores a name as it is in the name packet: in capitals, with the
+                // spaces that a formula here writes as `_` (`TABLE A.A1`, docs/re/25).
                 out.push(0x0A);
-                push_utf16(&mut out, &name);
+                push_utf16(&mut out, &name.to_uppercase().replace('_', " "));
                 expects_value = false;
             }
             continue;
@@ -616,7 +653,8 @@ mod tests {
             (
                 "TABLE_A.A1*2",
                 (0, 0),
-                "0a 14 00 54 00 41 00 42 00 4c 00 45 00 5f 00 41 00 2e 00 41 00 31 00 03 \
+                // The name with a space, as live WP 8.1 stored `Table A.A1` (docs/re/25).
+                "0a 14 00 54 00 41 00 42 00 4c 00 45 00 20 00 41 00 2e 00 41 00 31 00 03 \
                  1e 00 00 00 00 00 00 00 40 01 00 32",
             ),
         ] {

@@ -205,7 +205,7 @@ def floatcell(s):
     s.send(cmd="move_cursor", direction="doc_end")
     s.enter()
     s.text("Total: ")
-    s.send(cmd="insert_floating_cell", name="TotalAmt", formula="2+3*4", num_format={"currency": 2})
+    s.send(cmd="insert_floating_cell", name="TotalAmt", formula="Table A.A1+Table A.B2", num_format={"currency": 2})
     s.text(" end")
     s.enter()
     s.send(cmd="recalculate_tables")

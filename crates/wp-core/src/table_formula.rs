@@ -267,6 +267,8 @@ pub(crate) fn needs_another_pass(res: &Result<f64, String>) -> bool {
 
 /// Evaluate a formula string against `env`. Returns `Ok(number)` or an Excel/WP error code string.
 pub fn eval_formula(formula: &str, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
+    // `Table A.A1` as WP's users write it is `TABLE_A.A1` here.
+    let formula = crate::native_formula::join_names(formula);
     let trimmed = formula.trim();
     if trimmed.is_empty() {
         return Err("#ERR!".into());
@@ -653,7 +655,8 @@ impl FormulaParser {
                 } else {
                     let (ti, r, c) = resolve_ref(&name, env)?;
                     if ti == usize::MAX {
-                        // Floating cell reference.
+                        // Floating cell reference; `FLOATING_CELL_A` is the cell `FLOATING CELL A`.
+                        let name = floating_name(env, &name).unwrap_or(name);
                         if let Some((Some(f), _)) = env.floating.get(&name) {
                             // A floating cell can refer to itself.
                             let key = (usize::MAX, env.visiting.len(), 0);
@@ -959,10 +962,18 @@ fn resolve_ref(raw: &str, env: &FormulaEnv<'_>) -> Result<(usize, usize, usize),
         let ti = env.cur_table.ok_or_else(|| "#REF!".to_string())?;
         return Ok((ti, r, c));
     }
-    if env.floating.contains_key(raw) {
+    if floating_name(env, raw).is_some() {
         return Ok((usize::MAX, 0, 0));
     }
     Err("#REF!".into())
+}
+
+/// The floating cell that a formula calls `name`, by the name it has in the document.
+fn floating_name(env: &FormulaEnv<'_>, name: &str) -> Option<String> {
+    if env.floating.contains_key(name) {
+        return Some(name.to_string());
+    }
+    env.floating.keys().find(|k| same_table_name(k, name)).cloned()
 }
 
 /// Shift cell references in `formula` when a row or column is inserted/deleted.
