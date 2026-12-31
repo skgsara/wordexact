@@ -142,21 +142,26 @@ fn page_settings<'a>(mut page: PageGeometry, tokens: impl Iterator<Item = &'a To
         if tok.to_plain_text().is_some() {
             break;
         }
-        match &*tok.typed() {
-            Token::MarginLeft(w) => page.margin_left = *w,
-            Token::MarginRight(w) => page.margin_right = *w,
-            Token::MarginTop(w) => page.margin_top = *w,
-            Token::MarginBottom(w) => page.margin_bottom = *w,
-            Token::RawVariable(v) => {
-                if let Some((w, h)) = v.paper_size_wpu() {
-                    page.width = Wpu(w);
-                    page.height = Wpu(h);
-                }
-            }
-            _ => {}
-        }
+        apply_page_code(&mut page, tok);
     }
     (page, len)
+}
+
+/// Change `page` as `tok` says. Returns `false` if it is not a page setting.
+fn apply_page_code(page: &mut PageGeometry, tok: &Token) -> bool {
+    match &*tok.typed() {
+        Token::MarginLeft(w) => page.margin_left = *w,
+        Token::MarginRight(w) => page.margin_right = *w,
+        Token::MarginTop(w) => page.margin_top = *w,
+        Token::MarginBottom(w) => page.margin_bottom = *w,
+        Token::RawVariable(v) => {
+            let Some((w, h)) = v.paper_size_wpu() else { return false };
+            page.width = Wpu(w);
+            page.height = Wpu(h);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Identifies a cell by its code and its text.
@@ -475,13 +480,36 @@ impl Document {
     /// Record a changed token range, and a change of the page settings that follows from it.
     fn record_token_edit(&mut self, min_tok: usize, old_end: usize, net_delta: isize) {
         self.record_edit(min_tok, old_end, net_delta);
-        if min_tok <= self.page_codes_len {
-            self.refresh_page_settings();
+        let decided = self.page_codes_len;
+        if min_tok > decided {
+            return;
         }
+        let inserted = usize::try_from(net_delta).ok().filter(|&n| n > 0 && old_end == min_tok);
+        if let Some(count) = inserted {
+            // Codes in front of the first text, added one by one: do not read all of them again.
+            let has_text = decided > 0 && self.tokens[decided - 1].to_plain_text().is_some();
+            if min_tok == decided {
+                if !has_text {
+                    let (page, len) = page_settings(self.page, self.tokens.iter_range(decided..self.tokens.len()));
+                    self.take_page_settings(page, decided + len);
+                }
+                return;
+            }
+            let decides = |t: &Token| t.to_plain_text().is_some() || apply_page_code(&mut PageGeometry::default(), t);
+            if !self.tokens.iter_range(min_tok..min_tok + count).any(decides) {
+                self.page_codes_len += count;
+                return;
+            }
+        }
+        self.refresh_page_settings();
     }
 
     fn refresh_page_settings(&mut self) {
         let (page, len) = page_settings(self.base_page, self.tokens.iter());
+        self.take_page_settings(page, len);
+    }
+
+    fn take_page_settings(&mut self, page: PageGeometry, len: usize) {
         self.page_codes_len = len;
         if self.page != page {
             self.page = page;

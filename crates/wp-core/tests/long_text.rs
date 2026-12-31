@@ -121,3 +121,43 @@ fn searching_and_copying_a_long_text_takes_little_memory() {
     assert_eq!(copied.tokens().len(), end - d.min_cursor());
     assert!(bytes < 4 * text.len(), "{bytes} bytes to copy {}", text.len());
 }
+
+/// The page settings come from the codes in front of the first text, however these came there.
+#[test]
+fn page_settings_follow_every_edit_of_the_first_codes() {
+    use wp_core::units::Wpu;
+    let mut seed = 7u32;
+    let mut next = |n: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) % n
+    };
+    for _ in 0..300 {
+        let mut d = Document::new();
+        for _ in 0..12 {
+            let len = d.tokens().len();
+            d.set_cursor(next(len as u32 + 1) as usize);
+            match next(9) {
+                0 => d.insert_token(Token::MarginLeft(Wpu(1200))),
+                1 => d.insert_token(Token::MarginLeft(Wpu(600 + next(5) as i32))),
+                2 => d.insert_paper_size(Wpu(6000 + next(2) as i32), Wpu(7000)),
+                3 => d.insert_str("ab"),
+                4 => drop(d.delete_backward()),
+                5 => drop(d.delete_range(next(4) as usize, 2 + next(6) as usize)),
+                6 => d.insert_tokens(&[Token::AttrOn(Attribute::Bold), Token::MarginTop(Wpu(900)), Token::Char('x')]),
+                _ => d.insert_token(Token::AttrOn(Attribute::Italic)),
+            }
+            let mut fresh = Document::new();
+            fresh.insert_tokens(&d.tokens().iter().cloned().collect::<Vec<_>>());
+            assert_eq!(d.page(), fresh.page(), "{:?}", d.tokens().iter().collect::<Vec<_>>());
+        }
+    }
+}
+
+/// Each of these codes used to be read again for each that followed: minutes instead of a moment.
+#[test]
+fn html_with_many_tags_in_front_of_its_text() {
+    let html = format!("<html><body>{}{}text", "<b></b>".repeat(40_000), "<i><u>".repeat(40_000));
+    let d = wp_core::convert::import_html(html.as_bytes());
+    assert_eq!(d.plain_text(), "text");
+    assert_eq!(d.tokens().len(), 160_004);
+}
