@@ -17,7 +17,7 @@ struct LineEnd {
     /// End of everything before the aligned tab that is still open.
     before_sub: i64,
     /// Target, alignment and decimal character of the open tab.
-    tab: Option<(i64, crate::codes::TabAlign, char)>,
+    tab: Option<(TabTarget, crate::codes::TabAlign, char)>,
     /// Width of the text after the open tab, and of its part before the decimal character.
     text_sub: i64,
     decimal_sub: Option<i64>,
@@ -49,7 +49,7 @@ impl LineEnd {
         let target = resolve_tab_target_sub(tm.target, self.avail_sub);
         if tm.align != TabAlign::Left {
             self.aligned = true;
-            self.tab = Some((target, tm.align, tm.decimal_align_char));
+            self.tab = Some((tm.target, tm.align, tm.decimal_align_char));
         } else if matches!(tm.target, TabTarget::FixedWpu(_)) && self.aligned {
             self.before_sub += (target - end).max(0);
         } else {
@@ -59,16 +59,17 @@ impl LineEnd {
 
     fn end(&self) -> i64 {
         use crate::codes::TabAlign;
-        let tab_w = self.tab.map_or(0, |(target, align, _)| {
+        let start = self.tab.map_or(self.before_sub, |(target, align, _)| {
             let left_of_target = match align {
                 TabAlign::Left => 0,
                 TabAlign::Center => self.text_sub / 2,
                 TabAlign::Right => self.text_sub,
                 TabAlign::Decimal => self.decimal_sub.unwrap_or(self.text_sub),
             };
-            (target - self.before_sub - left_of_target).max(0)
+            let start = resolve_tab_target_sub(target, self.avail_sub) - left_of_target;
+            target.aligned_start_sub(start, self.before_sub)
         });
-        self.before_sub + tab_w + self.text_sub
+        start + self.text_sub
     }
 }
 

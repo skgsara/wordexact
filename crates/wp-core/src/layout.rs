@@ -28,10 +28,12 @@ mod reuse;
 use reuse::{LayoutScratch, LineTops, PendingLine, WatermarkText};
 
 mod boxes;
+mod column_notes;
 mod indent;
 mod measure;
 mod page_end;
 mod para_border;
+use column_notes::ColumnNotes;
 use indent::{Indents, ParagraphFormat};
 use page_end::LineStart;
 use measure::{
@@ -1181,6 +1183,8 @@ struct LayoutState {
     /// Paragraph format codes read last. They take effect where the next paragraph starts.
     para_format: ParagraphFormat,
     border: Option<Arc<para_border::ParagraphBorder>>,
+    /// Left edge and width of the column whose footnote this is. Such notes have no margins of their own.
+    note_column: Option<(i32, i32)>,
     /// The border whose frame is open at this place of the page.
     open_border: Option<Arc<para_border::ParagraphBorder>>,
     /// What moves the lines of the current paragraph in from the margins.
@@ -1332,6 +1336,7 @@ impl LayoutState {
             para_format: ParagraphFormat::default(),
             border: None,
             open_border: None,
+            note_column: None,
             indents: Indents::default(),
             in_block_protect: false,
             watermarks: [None; 2],
@@ -1648,6 +1653,7 @@ impl LayoutState {
         }
         match &*token.typed() {
             Token::RawVariable(rv) if self.para_format.read(rv) => true,
+            Token::MarginLeft(_) | Token::MarginRight(_) if self.note_column.is_some() => true,
             Token::MarginLeft(w) => {
                 self.margin_left_wpu = w.0 + self.binding_wpu;
                 true
@@ -1793,6 +1799,19 @@ enum TabTarget {
     CellDecimal(i32),
     MarginCenter,
     MarginRight,
+}
+
+impl TabTarget {
+    /// Where text begins that would have to begin at `start_sub` to be aligned, on a line filled up to
+    /// `before_sub`. Text that is too wide goes back over the text before it, at the margins no
+    /// further than the left one.
+    fn aligned_start_sub(self, start_sub: i64, before_sub: i64) -> i64 {
+        match self {
+            Self::FixedWpu(_) => start_sub,
+            Self::CellDecimal(_) => start_sub.max(before_sub),
+            Self::MarginCenter | Self::MarginRight => start_sub.max(0),
+        }
+    }
 }
 
 #[inline]
@@ -1988,7 +2007,7 @@ fn compute_tab_widths_override(
                 }
                 crate::codes::TabAlign::Left => 0,
             };
-            let w = (target_sub - prefix_sub - seg_w_sub).max(0);
+            let w = tm.target.aligned_start_sub(target_sub - seg_w_sub, prefix_sub) - prefix_sub;
             overrides[i] = Some(w);
             had_override = true;
             prefix_sub += w;
@@ -2606,6 +2625,14 @@ fn make_token_pending_item(
     options: &LayoutOptions,
     last_char: Option<&(char, FontStyle)>,
 ) -> Option<PendingItem> {
+    // A hard left tab (`0x10`, with dots `0x12`) stays one at stops of another kind. The soft ones
+    // that the Tab key makes (`0x11`, `0x13`) follow the kind of their stop.
+    if let Token::RawVariable(crate::codes::RawVariableFunction { group: 0xE0, subgroup: sub @ (0x10 | 0x12), .. }) = tok {
+        let hard = Some((crate::codes::TabAlign::Left, sub & 2 != 0));
+        return Some(make_tab_pending_item_with_action(
+            token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, hard,
+        ));
+    }
     match &*tok.typed() {
         Token::Tab => Some(make_tab_pending_item(
             token_index,
@@ -2944,6 +2971,7 @@ fn layout_subdocument(
         para_format: ParagraphFormat::default(),
         border: None,
         open_border: None,
+        note_column: page_state.note_column,
         indents: Indents::default(),
         in_block_protect: false,
         watermarks: [None; 2],
@@ -2966,6 +2994,11 @@ fn layout_subdocument(
         column_border: false,
         box_frame: None,
     };
+
+    if let Some((x, width)) = state.note_column {
+        state.margin_left_wpu = x;
+        state.margin_right_wpu = state.page_width_wpu - x - width;
+    }
 
     let mut y_top_wpu = start_y_wpu;
     let mut lines: Vec<LayoutLine> = Vec::new();
@@ -3501,6 +3534,7 @@ fn build_page_number_line(
         para_format: ParagraphFormat::default(),
         border: None,
         open_border: None,
+        note_column: None,
         indents: Indents::default(),
         in_block_protect: false,
         watermarks: [None; 2],
@@ -5473,6 +5507,8 @@ struct ColumnsPageOutput {
     parallel_resume: Vec<i32>,
     /// Indents of the paragraph that goes on at `next_tok`.
     indents: Indents,
+    /// Footnotes that stand below the columns, not at the foot of the page.
+    notes: ColumnNotes,
 }
 
 /// End of the column text that starts at `start_tok` (next Column Define/Off, HardPage, or EOF).
@@ -5558,6 +5594,7 @@ fn layout_columns_on_page(
             let mut overflowed = false;
             let mut table_resume = base_state.table_resume.clone();
             let mut col_state = base_state.clone();
+            let mut column_notes = ColumnNotes::default();
             // A break behind the last column starts a new row of columns below the longest one.
             while pos < region_end {
                 let row_fit = PageFit { page_is_empty: fit.page_is_empty && out_lines.is_empty(), ..fit };
@@ -5603,23 +5640,26 @@ fn layout_columns_on_page(
                     if pos >= region_end {
                         break;
                     }
-                    let out = layout_region_lines(
-                        doc,
-                        tokens,
-                        pos,
-                        region_end,
-                        cx,
-                        cx + cw,
-                        cur_y,
-                        Some(row_fit),
-                        true,
-                        &col_state,
-                        metrics,
-                        options,
-                        if cursor_pos.is_none() { cursor_tok } else { None },
-                        0,
-                        notes,
-                    );
+                    let fill = |fit: PageFit| {
+                        layout_region_lines(
+                            doc,
+                            tokens,
+                            pos,
+                            region_end,
+                            cx,
+                            cx + cw,
+                            cur_y,
+                            Some(fit),
+                            true,
+                            &col_state,
+                            metrics,
+                            options,
+                            if cursor_pos.is_none() { cursor_tok } else { None },
+                            0,
+                            notes,
+                        )
+                    };
+                    let out = column_notes.fill((cx, cw), row_fit, notes, fill);
                     let base_li = out_lines.len();
                     for (k, mut l) in out.lines.into_iter().enumerate() {
                         l.line_index = base_li + k;
@@ -5664,6 +5704,29 @@ fn layout_columns_on_page(
                     cur_y = if pos < region_end { cur_y + row_gap_wpu } else { below_last_row(cur_y) };
                 }
             }
+            if !column_notes.is_empty() {
+                if fit.footnotes_h_wpu > 0 {
+                    // Notes of the page and of a column do not stand on one page.
+                    return ColumnsPageOutput {
+                        lines: Vec::new(),
+                        fills: Vec::new(),
+                        rules: Vec::new(),
+                        end_y_wpu: start_y_wpu,
+                        cursor: None,
+                        next_tok: start_tok,
+                        overflowed: true,
+                        turn_off_columns: false,
+                        table_resume: base_state.table_resume.clone(),
+                        parallel_resume: Vec::new(),
+                        indents: base_state.indents,
+                        notes: ColumnNotes::default(),
+                    };
+                }
+                if region_end < tokens.len() {
+                    // Text after the columns starts on the next page.
+                    cur_y = body_bottom_wpu;
+                }
+            }
             ColumnsPageOutput {
                 lines: out_lines,
                 fills: out_fills,
@@ -5676,6 +5739,7 @@ fn layout_columns_on_page(
                 table_resume,
                 parallel_resume: Vec::new(),
                 indents: col_state.indents,
+                notes: column_notes,
             }
         }
         ColumnType::Parallel | ColumnType::ParallelBlockProtect => {
@@ -5822,6 +5886,7 @@ fn layout_columns_on_page(
                 table_resume: None,
                 parallel_resume,
                 indents: Indents::default(),
+                notes: ColumnNotes::default(),
             }
         }
     }
@@ -5924,6 +5989,7 @@ fn balanced_row(
         table_resume: None,
         parallel_resume: Vec::new(),
         indents: Indents::default(),
+        notes: ColumnNotes::default(),
     })
 }
 
@@ -5952,6 +6018,9 @@ fn layout_columns_with_notes(
         )
     };
     let out = fill(fit);
+    if def.col_type == ColumnType::Newspaper {
+        return out;
+    }
     let mut new = Vec::new();
     notes.add_to_page(&out.lines, &mut new, &mut Vec::new(), &mut false);
     let gap = NoteSpace::of(&base_state.footnote_options);
@@ -6023,6 +6092,9 @@ struct CachedPageCheckpoint {
     max_inspected_tok: usize,
     page_uses_total_pages: bool,
 }
+
+/// How thick the line above the footnotes is drawn.
+const NOTE_LINE_THICKNESS_WPU: i32 = 12;
 
 /// Room for the line above the footnotes.
 const NOTE_SEPARATOR_WPU: i32 = 16;
@@ -6351,14 +6423,21 @@ impl<'a> BlockNotes<'a> {
         self.notes.range(range).map(|(_, n)| n.method.format_number(n.num)).collect()
     }
 
-    fn footnote_lines(&self, note: &BlockNote, uses_total_pages: &mut bool) -> Vec<LayoutLine> {
+    /// Lines of a footnote, laid out from y = 0. `column` is the place of the column it belongs to.
+    fn footnote_lines(
+        &self,
+        note: &BlockNote,
+        uses_total_pages: &mut bool,
+        column: Option<(i32, i32)>,
+    ) -> Vec<LayoutLine> {
         let Some(sub_toks) = self.doc.subdocument_tokens(note.pid) else {
             return Vec::new();
         };
+        let page_state = LayoutState { note_column: column, ..self.page_state.clone() };
         layout_subdocument_lines(
             self.doc,
             &sub_toks,
-            &self.page_state,
+            &page_state,
             self.initial_font_family,
             self.initial_size_50pt,
             self.page_state.displayed_page_number,
@@ -6379,9 +6458,22 @@ impl<'a> BlockNotes<'a> {
         self.notes
             .range(range)
             .filter(|(_, n)| n.kind == crate::codes::NoteKind::Footnote)
-            .map(|(_, n)| self.footnote_lines(n, &mut false))
+            .map(|(_, n)| self.footnote_lines(n, &mut false, None))
             .filter(|l| !l.is_empty())
             .collect()
+    }
+
+    /// The notes referred to on `lines`.
+    fn on_lines(&self, lines: &[LayoutLine]) -> Vec<&BlockNote> {
+        if self.notes.is_empty() {
+            return Vec::new();
+        }
+        let placed: BTreeSet<usize> = lines
+            .iter()
+            .filter(|l| l.start_token < l.end_token)
+            .flat_map(|l| self.notes.range(l.start_token..l.end_token).map(|(&i, _)| i))
+            .collect();
+        placed.iter().map(|idx| &self.notes[idx]).collect()
     }
 
     /// Hand the notes referred to on `lines` over to the page.
@@ -6392,19 +6484,10 @@ impl<'a> BlockNotes<'a> {
         pending_endnotes: &mut Vec<PendingEndnote>,
         uses_total_pages: &mut bool,
     ) {
-        if self.notes.is_empty() {
-            return;
-        }
-        let placed: BTreeSet<usize> = lines
-            .iter()
-            .filter(|l| l.start_token < l.end_token)
-            .flat_map(|l| self.notes.range(l.start_token..l.end_token).map(|(&i, _)| i))
-            .collect();
-        for idx in placed {
-            let note = &self.notes[&idx];
+        for note in self.on_lines(lines) {
             match note.kind {
                 crate::codes::NoteKind::Footnote => {
-                    let flines = self.footnote_lines(note, uses_total_pages);
+                    let flines = self.footnote_lines(note, uses_total_pages, None);
                     if !flines.is_empty() {
                         page_footnotes.push(flines);
                     }
@@ -6458,6 +6541,7 @@ fn layout_single_page(
         // Footnotes continued from the previous page stand at the foot of this one. When they
         // leave no room for text, the page holds only notes and the text goes on after it.
         let mut page_footnotes = std::mem::take(&mut state.footnote_carry);
+        let mut column_notes = ColumnNotes::default();
         let mut only_footnotes = false;
         if !page_footnotes.is_empty() {
             let chrome = compute_page_chrome(
@@ -6810,9 +6894,11 @@ fn layout_single_page(
                     state.in_block_protect = on;
                     block_protect_start = None;
                 }
+                let mut below_columns = Vec::new();
+                let own_notes = !out.notes.is_empty();
                 notes.add_to_page(
                     &out.lines,
-                    &mut page_footnotes,
+                    if own_notes { &mut below_columns } else { &mut page_footnotes },
                     &mut state.pending_endnotes,
                     &mut page_uses_total_pages,
                 );
@@ -6833,6 +6919,9 @@ fn layout_single_page(
                 }
                 table_fills.extend(out.fills);
                 table_rules.extend(out.rules);
+                column_notes.lines.extend(out.notes.lines);
+                column_notes.rules.extend(out.notes.rules);
+                column_notes.rest.extend(out.notes.rest);
                 state.column_border |= has_column_border(tokens, columns_tok..out.next_tok);
                 if state.column_border {
                     let columns = active_col.resolve_columns(
@@ -7528,9 +7617,11 @@ fn layout_single_page(
                         state.in_block_protect = on;
                         block_protect_start = None;
                     }
+                    let mut below_columns = Vec::new();
+                    let own_notes = !out.notes.is_empty();
                     notes.add_to_page(
                         &out.lines,
-                        &mut page_footnotes,
+                        if own_notes { &mut below_columns } else { &mut page_footnotes },
                         &mut state.pending_endnotes,
                         &mut page_uses_total_pages,
                     );
@@ -7549,6 +7640,9 @@ fn layout_single_page(
                     }
                     table_fills.extend(out.fills);
                     table_rules.extend(out.rules);
+                    column_notes.lines.extend(out.notes.lines);
+                    column_notes.rules.extend(out.notes.rules);
+                    column_notes.rest.extend(out.notes.rest);
                     state.column_border |= has_column_border(tokens, columns_tok..out.next_tok);
                     if state.column_border {
                         let columns = col_def.resolve_columns(
@@ -8602,8 +8696,12 @@ fn layout_single_page(
 
         // Position collected footnotes flush above chrome.body_bottom_wpu; what does not fit below
         // the text continues on the next page.
-        let mut footnote_lines: Vec<LayoutLine> = Vec::new();
-        let mut footnote_rules: Vec<LayoutRule> = Vec::new();
+        let mut footnote_lines = column_notes.lines;
+        let mut footnote_rules = column_notes.rules;
+        if !column_notes.rest.is_empty() {
+            next_page_state.footnote_carry = column_notes.rest;
+            page_ended_by_overflow |= !page_ended_by_hpg;
+        }
         if !page_footnotes.is_empty() {
             let gap = NoteSpace::of(&state.footnote_options);
             let line_bottom = |l: &LayoutLine| l.y_top_wpu + l.line_height_wpu;
