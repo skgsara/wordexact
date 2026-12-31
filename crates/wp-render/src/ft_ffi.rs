@@ -215,6 +215,18 @@ impl FtFace {
         }
     }
 
+    /// Slant the loaded glyph around its baseline by 15 to 64, as measured in WP 8.1.
+    pub(crate) fn slant_glyph(&self) {
+        let slant = ft::FT_Matrix { xx: 0x1_0000, xy: 0x3C00, yx: 0, yy: 0x1_0000 };
+        // Safety: `self.raw` is live; a glyph slot with an outline owns its points.
+        unsafe {
+            let slot = (*self.raw).glyph;
+            if !slot.is_null() && (*slot).format == ft::FT_GLYPH_FORMAT_OUTLINE {
+                ft::FT_Outline_Transform(&(*slot).outline, &slant);
+            }
+        }
+    }
+
     pub(crate) fn render_glyph(&self, render_mode: ft::FT_Render_Mode) -> Result<(), FtError> {
         // Safety: `self.raw` is live and `(*self.raw).glyph` is populated after `load_glyph`.
         let slot = unsafe { (*self.raw).glyph };

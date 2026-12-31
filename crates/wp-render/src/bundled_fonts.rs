@@ -242,6 +242,47 @@ mod tests {
         }
     }
 
+    /// WP 8.1 slants the letters of a font without italics around the baseline, 15 to 64.
+    #[test]
+    fn italic_text_is_slanted_in_a_font_without_italics() {
+        let dir = std::env::temp_dir().join(format!("wordexact-upright-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let regular = FACES.iter().find(|f| f.header().unwrap().font_name == "TeXGyreTermes-Regular").unwrap();
+        let afm = "StartFontMetrics 2.0\nFontName Upright-Roman\nFullName Upright\nFamilyName Upright\nWeight Regular\n\
+                   ItalicAngle 0\nCapHeight 662\nXHeight 450\nAscender 683\nDescender -217\nStartCharMetrics 1\n\
+                   C 73 ; WX 333 ; N I ;\nEndCharMetrics\nEndFontMetrics\n";
+        std::fs::write(dir.join("upright.pfb"), regular.pfb).unwrap();
+        std::fs::write(dir.join("upright.afm"), afm).unwrap();
+
+        let renderer = PageRenderer::with_font_dirs(std::slice::from_ref(&dir));
+        let glyph = |italic| {
+            let st = FontStyle { size_50pt: 5000, ..style("Upright", false, italic) };
+            let g = renderer.catalog().rasterize_glyph(&st, 100, RasterMode::Monochrome, 'I').unwrap();
+            let (w, h) = (g.width as usize, g.height as usize);
+            let left = |y: usize| (0..w).find(|x| g.coverage[y * w + x] >= 128).unwrap() as i32 + g.bitmap_left;
+            (left(0), left(h - 1), h as i32)
+        };
+        let ((top, bottom, height), (slanted_top, slanted_bottom, _)) = (glyph(false), glyph(true));
+        assert!((slanted_top - top - height * 15 / 64).abs() <= 1, "{top} {slanted_top} of {height}");
+        assert!((slanted_bottom - bottom).abs() <= 1);
+
+        let mut doc = Document::new();
+        doc.insert_font_face("Upright", None);
+        doc.insert_str("I");
+        doc.insert_token(Token::AttrOn(wp_core::Attribute::Italic));
+        doc.insert_str("I");
+        let options = ExportOptions { font_embed_mode: FontEmbedMode::EmbedType1, ..ExportOptions::default() };
+        let slanted = |renderer: &PageRenderer| {
+            let pdf = renderer.export_pdf_with_options(&doc, false, &options).unwrap();
+            let ps = renderer.export_postscript_with_options(&doc, false, &options).unwrap();
+            let count = |file: &[u8], what: &[u8]| file.windows(what.len()).filter(|w| *w == what).count();
+            (count(&pdf, b"1 0 0.234375 1 "), count(&ps, b"_Slanted SF"))
+        };
+        assert_eq!(slanted(&renderer), (1, 1));
+        assert_eq!(slanted(&PageRenderer::with_font_dirs(&[])), (0, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn exports_embed_the_bundled_faces() {
         let mut doc = Document::new();

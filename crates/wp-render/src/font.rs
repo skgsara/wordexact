@@ -232,6 +232,7 @@ struct GlyphCacheKey {
     size_50pt: u32,
     dpi: u16,
     mode: RasterMode,
+    slanted: bool,
     ch: char,
 }
 
@@ -836,6 +837,11 @@ impl FontCatalog {
         })
     }
 
+    /// Whether WP 8.1 slants the letters: the text is italic and its font has no italic version.
+    fn is_slanted(&self, slot_id: usize, style: &FontStyle) -> bool {
+        style.italic && !self.slots[slot_id].header.is_italic()
+    }
+
     fn metrics_for(&self, style: &FontStyle) -> Option<Rc<AfmMetrics>> {
         let slot_id = self.resolve_slot(style)?;
         self.slots[slot_id].metrics()
@@ -887,6 +893,7 @@ impl FontCatalog {
             size_50pt: style.size_50pt,
             dpi: dpi.min(u16::MAX as u32) as u16,
             mode,
+            slanted: primary_slot.is_some_and(|slot_id| self.is_slanted(slot_id, style)),
             ch,
         };
         {
@@ -924,6 +931,7 @@ impl FontCatalog {
         size_50pt: u32,
         dpi: u32,
         mode: RasterMode,
+        slanted: bool,
         ch: char,
     ) -> Option<CachedGlyph> {
         let slot_entry = &slots[slot_id];
@@ -963,6 +971,9 @@ impl FontCatalog {
             RasterMode::Grayscale => (GRAY_LOAD_FLAGS, FT_RENDER_MODE_NORMAL),
         };
         face.load_glyph(glyph_index, load_flags).ok()?;
+        if slanted {
+            face.slant_glyph();
+        }
         face.render_glyph(render_mode).ok()?;
 
         let bm = face.glyph_bitmap()?;
@@ -1065,6 +1076,7 @@ impl FontCatalog {
                 style.size_50pt,
                 dpi,
                 mode,
+                self.is_slanted(slot_id, style),
                 ch,
             ) {
                 return Some(bmp);
@@ -1082,6 +1094,7 @@ impl FontCatalog {
                         style.size_50pt,
                         dpi,
                         mode,
+                        self.is_slanted(fb_slot, style),
                         ch,
                     ) {
                         return Some(bmp);
@@ -1221,6 +1234,7 @@ impl FontEmbedProvider for FontCatalog {
             font_name: afm.font_name.clone(),
             afm: (*afm).clone(),
             pfb_bytes,
+            slanted: self.is_slanted(slot_id, style),
         })
     }
 }

@@ -126,6 +126,13 @@ Notes on remaining sub-pixel/glyph-outline deltas:
 - `exact_iou` is `0.284–0.467` solely from 1 px horizontal stem-hinting phase differences between the two Type 1 rasterizers; `f1_1px` (1 px dilated overlap) confirms **`0.909–0.980`** structural match.
 - `reference/phase2_probes/probe_a.wpd` (`17/17` lines, including `52` + `48` `'A'` wrap and `0x2D` non-breaking hyphenated token) also matches `probe_a_saved.wpd` 100%.
 
+### Italic text in a font without italics
+
+`Elegant Garamond` and other faces have no italic version. WP 8.1 prints their italic text with the upright
+letters slanted around the baseline by 15 to 64 (measured in its PostScript at 48 to 100 points; the advance
+stays the same). Bold text without a bold version is not made heavier. From 120 points on (100 is still
+slanted) WP prints the letters upright; wordexact slants them at every size.
+
 ## Bundled fallback fonts (wordexact behaviour, not WP 8.1)
 
 When no paired `.pfb`/`.afm` font is found in `--font-dir`, `WORDEXACT_FONT_DIR`, `reference/wp81/`

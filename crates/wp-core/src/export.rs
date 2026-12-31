@@ -31,6 +31,8 @@ pub struct EmbeddedType1Font {
     pub font_name: String,
     pub afm: AfmMetrics,
     pub pfb_bytes: Vec<u8>,
+    /// The style is italic but the font is not: its letters have to be slanted.
+    pub slanted: bool,
 }
 
 /// Parsed Adobe PFB segments normalized for PostScript PFA and PDF `/FontFile` embedding.
@@ -1056,8 +1058,13 @@ fn superior_digit_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
     .collect()
 }
 
+/// Text matrix that slants letters as WP 8.1 does for a font without italics: 15 to 64.
+const SLANTED_TEXT: &str = "1 0 0.234375 1";
+
 struct FontRegistry {
     by_style: BTreeMap<(crate::layout::FontName, bool, bool), String>,
+    /// Italic styles whose font has no italic version.
+    slanted: BTreeSet<(crate::layout::FontName, bool, bool)>,
     fonts: BTreeMap<String, ResolvedFont>,
 }
 
@@ -1069,6 +1076,7 @@ impl FontRegistry {
     ) -> Self {
         let mut by_style: BTreeMap<(crate::layout::FontName, bool, bool), String> = BTreeMap::new();
         let mut fonts: BTreeMap<String, ResolvedFont> = BTreeMap::new();
+        let mut slanted = BTreeSet::new();
         let mut register_style = |ch: char, style: &FontStyle| {
             if is_box_drawing_char(ch) {
                 return;
@@ -1090,12 +1098,15 @@ impl FontRegistry {
                         let segments = parse_pfb_segments(&emb.pfb_bytes).ok()?;
                         let ps_name = extract_pfb_font_name(&segments.ascii_header)
                             .unwrap_or_else(|| sanitize_ps_name(&emb.font_name));
-                        Some((ps_name, emb.afm, segments))
+                        Some((ps_name, emb.afm, segments, emb.slanted))
                     })
             } else {
                 None
             };
-            if let Some((ps_name, afm, segments)) = resolved {
+            if let Some((ps_name, afm, segments, is_slanted)) = resolved {
+                if is_slanted {
+                    slanted.insert(key);
+                }
                 fonts
                     .entry(ps_name.clone())
                     .or_insert_with(|| ResolvedFont::Embedded {
@@ -1173,7 +1184,20 @@ impl FontRegistry {
                 }
             }
         }
-        Self { by_style, fonts }
+        Self { by_style, slanted, fonts }
+    }
+
+    fn is_slanted(&self, style: &FontStyle) -> bool {
+        self.slanted.contains(&(style.family, style.bold, style.italic))
+    }
+
+    /// The matrix of a PDF text line, without its position.
+    fn pdf_text_matrix(&self, style: &FontStyle, ch: char) -> &'static str {
+        if self.is_slanted(style) && should_route_to_symbol(ch).is_none() {
+            SLANTED_TEXT
+        } else {
+            "1 0 0 1"
+        }
     }
 
     fn font_name_for(&self, style: &FontStyle) -> &str {
@@ -1370,6 +1394,11 @@ fn export_postscript_pages(
                 let _ = writeln!(ps, "/WE_{name} exch definefont pop");
             }
         }
+    }
+    let slanted: BTreeSet<&str> =
+        registry.slanted.iter().filter_map(|key| registry.by_style.get(key)).map(String::as_str).collect();
+    for name in slanted {
+        let _ = writeln!(ps, "/WE_{name}_Slanted /WE_{name} findfont [{SLANTED_TEXT} 0 0] makefont definefont pop");
     }
     // Pictures shown more than once are sent once.
     for (index, image) in images.images.iter().enumerate() {
@@ -2503,7 +2532,8 @@ fn render_ps_lines<'a>(
                 ("/Symbol".to_string(), format_byte_literal(sym_byte))
             } else {
                 let font_name = registry.font_name_for(&g.style);
-                (format!("/WE_{font_name}"), format_glyph_string(g.ch))
+                let slanted = if registry.is_slanted(&g.style) { "_Slanted" } else { "" };
+                (format!("/WE_{font_name}{slanted}"), format_glyph_string(g.ch))
             };
 
             if cur_font
@@ -3423,6 +3453,7 @@ fn render_pdf_lines<'a>(
             } else {
                 (registry.font_name_for(&g.style), format_glyph_string(g.ch))
             };
+            let matrix = registry.pdf_text_matrix(&g.style, g.ch);
 
             if cur_font
                 .as_ref()
@@ -3440,7 +3471,7 @@ fn render_pdf_lines<'a>(
                 emit_pdf_rgb(content, cur_rgb, (128, 128, 128));
                 let _ = writeln!(
                     content,
-                    "1 0 0 1 {} {} Tm {lit} Tj",
+                    "{matrix} {} {} Tm {lit} Tj",
                     fmt_centipt(x_c + 60),
                     fmt_centipt(y_c - 60)
                 );
@@ -3456,7 +3487,7 @@ fn render_pdf_lines<'a>(
             emit_pdf_rgb(content, cur_rgb, fg_rgb);
             let _ = writeln!(
                 content,
-                "1 0 0 1 {} {} Tm {lit} Tj",
+                "{matrix} {} {} Tm {lit} Tj",
                 fmt_centipt(x_c),
                 fmt_centipt(y_c)
             );
