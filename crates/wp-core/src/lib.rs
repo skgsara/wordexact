@@ -110,7 +110,8 @@ pub use wp_charsets::{
     WpCharsetInfo, WP_CHARSET_COUNT,
 };
 pub use document::{
-    CaseMode, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext, DEFAULT_HIGHLIGHT,
+    CaseMode, CopiedText, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext,
+    DEFAULT_HIGHLIGHT,
 };
 pub use gap_buffer::GapBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};

@@ -1000,7 +1000,7 @@ impl Document {
     /// `[lo, hi)` for the clipboard: attributes stay, but codes of styles, tables, links and
     /// subdocuments that lie partly outside do not. Merge commands and marks that start in it are
     /// completed.
-    pub(super) fn tokens_without_split_groups(&self, lo: usize, hi: usize) -> Vec<Token> {
+    pub(super) fn tokens_without_split_groups(&self, lo: usize, hi: usize, out: &mut impl FnMut(Token)) {
         let mut styles = self.split_styles(lo, hi);
         styles.retain(|half| !half.is_start || self.next_style_end(hi, half.is_para).is_some());
         let pairs = self.split_code_pairs(lo, hi);
@@ -1014,8 +1014,9 @@ impl Document {
         let mut table_codes = self.split_table_codes(lo, hi, false).into_iter().peekable();
         let splits_table = table_codes.peek().is_some();
         let mut undo = UndoText::at_depth(self.undo_depth_at(lo));
-        let mut out: Vec<Token> = Vec::with_capacity(hi - lo);
         let mut text = TableText::new();
+        // The end of what was copied, which the text of a table can still change.
+        let mut held: Vec<Token> = Vec::new();
         for i in lo..hi {
             let tok = &self.tokens[i];
             if undo.hides(tok) && splits_table && is_table_code(tok) {
@@ -1023,7 +1024,7 @@ impl Document {
             }
             if table_codes.next_if_eq(&i).is_some() {
                 if let Token::RawVariable(v) = tok {
-                    text.replace(v, &mut out);
+                    text.replace(v, &mut held);
                 }
                 continue;
             }
@@ -1040,12 +1041,13 @@ impl Document {
                 }
             }
             text.see(tok);
-            out.push(tok.clone());
+            held.drain(..).for_each(&mut *out);
+            held.push(tok.clone());
         }
+        held.into_iter().for_each(&mut *out);
         for pair in completed {
-            out.extend(self.tokens.iter_range(pair.off.clone()).cloned());
+            self.tokens.iter_range(pair.off.clone()).cloned().for_each(&mut *out);
         }
-        out
     }
 
     /// If the token before `pos` belongs to the structure of a table, the position before that

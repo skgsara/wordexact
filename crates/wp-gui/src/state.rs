@@ -14,7 +14,7 @@ use wp_core::{
     compare_documents, condense_master_document_with, CondenseOptions, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, generate_document, remove_compare_markings, AdvanceKind,
     Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
-    CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
+    CopiedText, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
     FindOptions, FontEmbedMode, FootnoteOptions, GenerateReport, HeaderFooterKind,
     HeaderFooterOccurrence, HyperlinkDef, PagedLayout, InlineNumberKind, Justification,
     LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport, NoteKind,
@@ -230,7 +230,7 @@ pub struct AppState {
     mdi_mode: MdiMode,
     show_tabs_override: bool,
     /// Copied plain text and tokens, with the prefix of the document they came from.
-    internal_clipboard: Option<(String, Vec<Token>, Option<WpdPrefix>)>,
+    internal_clipboard: Option<(String, CopiedText, Option<WpdPrefix>)>,
     config: RenderConfig,
     renderer: PageRenderer,
     rendered_opt: Option<RenderedView>,
@@ -2389,7 +2389,7 @@ impl AppState {
         let (lo, hi) = self.normalized_selection()?;
         let doc = &self.active().document;
         let plain = doc.plain_text_range(lo, hi);
-        let tokens = doc.tokens_range(lo, hi);
+        let tokens = doc.copied_range(lo, hi);
         self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
         self.set_status_message("Copied selection");
         Some(plain)
@@ -2399,7 +2399,7 @@ impl AppState {
         let (lo, hi) = self.normalized_selection()?;
         let doc = &self.active().document;
         let plain = doc.plain_text_range(lo, hi);
-        let tokens = doc.tokens_range(lo, hi);
+        let tokens = doc.copied_range(lo, hi);
         self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
         self.edit_with_undo(|doc, sel| {
             doc.delete_range(lo, hi);
@@ -2419,7 +2419,7 @@ impl AppState {
             .internal_clipboard
             .as_ref()
             .filter(|(plain, ..)| plain == &normalized)
-            .map(|(_, toks, prefix)| (toks.clone(), prefix.clone()));
+            .map(|(_, toks, prefix)| (toks.tokens(), prefix.clone()));
 
         if rich.is_none() && normalized.is_empty() {
             return;
@@ -3958,7 +3958,7 @@ impl AppState {
         match res {
             Ok(run) => {
                 if !clip_text.is_empty() {
-                    let toks: Vec<Token> = clip_text.chars().map(Token::Char).collect();
+                    let toks: CopiedText = clip_text.chars().map(Token::Char).collect();
                     self.internal_clipboard = Some((clip_text, toks, None));
                 }
                 self.active_mut().preferred_x_wpu = None;

@@ -52,6 +52,9 @@ RSS above the 24 MiB limit is possible for the same reason.
   if what they show has changed.
 - **Spelling** is checked for the visible pages only.
 - **Tokens** hold rare codes in a box; the gap buffer is one allocation; font names are interned.
+- **Searching** reads the text one character at a time, and the clipboard holds plain characters as
+  text, not as tokens: Find, Replace and Select All + Copy in 200 pages stay within 24 MiB. Cutting or
+  pasting all 200 pages does not (52 and 76 MiB): the tokens and their copy for Undo take 16 bytes each.
 - **Saving** needs only the page count and the places of tabs and page breaks (`SaveLayout`), so no
   page is laid out again for it.
 

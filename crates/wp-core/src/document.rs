@@ -22,11 +22,14 @@ use crate::wpd::{
     WpdError, WpdPrefix, PACKET_MERGE_ASSOCIATED_FILE, PACKET_MERGE_FILE_KIND,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod block_edit;
 pub(crate) use block_edit::nested_tables_as_text;
 pub use block_edit::DEFAULT_HIGHLIGHT;
+mod copied_text;
+pub use copied_text::CopiedText;
 
 const EDIT_RING_CAP: usize = 64;
 const FULL_DOC_DIRTY_SENTINEL: isize = isize::MIN;
@@ -1799,6 +1802,19 @@ impl Document {
     /// the same tokens that `delete_range` removes, but parts of styles and tables are copied
     /// without their codes (see `block_edit`).
     pub fn tokens_range(&self, start: usize, end: usize) -> Vec<Token> {
+        let mut out = Vec::new();
+        self.copy_range(start, end, &mut |t| out.push(t));
+        out
+    }
+
+    /// The same as [`Self::tokens_range`] for the clipboard, in much less memory.
+    pub fn copied_range(&self, start: usize, end: usize) -> CopiedText {
+        let mut out = CopiedText::default();
+        self.copy_range(start, end, &mut |t| out.push(t));
+        out
+    }
+
+    fn copy_range(&self, start: usize, end: usize, out: &mut impl FnMut(Token)) {
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
@@ -1806,7 +1822,7 @@ impl Document {
         let (lo, hi) = self.cover_whole_units(lo, hi);
         let (lo, hi) = self.cover_style_codes(lo, hi);
         if lo == hi {
-            return Vec::new();
+            return;
         }
 
         let mut open_attrs: Vec<Attribute> = Vec::new();
@@ -1822,33 +1838,32 @@ impl Document {
             }
         }
 
-        let mut out: Vec<Token> = open_attrs.iter().copied().map(Token::AttrOn).collect();
+        open_attrs.iter().copied().map(Token::AttrOn).for_each(&mut *out);
         let mut in_open_style = false;
-        for tok in &self.tokens_without_split_groups(lo, hi) {
-            match tok {
+        self.tokens_without_split_groups(lo, hi, &mut |tok| {
+            match &tok {
                 Token::RawVariable(v) if v.is_open_style_on() || v.is_open_style_off() => {
                     in_open_style = v.is_open_style_on();
-                    out.push(tok.clone());
+                    out(tok);
                 }
                 // Nothing ends the attributes of an open style.
-                Token::AttrOn(_) | Token::AttrOff(_) if in_open_style => out.push(tok.clone()),
+                Token::AttrOn(_) | Token::AttrOff(_) if in_open_style => out(tok),
                 Token::AttrOn(attr) => {
                     open_attrs.push(*attr);
-                    out.push(tok.clone());
+                    out(tok);
                 }
                 Token::AttrOff(attr) => {
                     if let Some(pos) = open_attrs.iter().rposition(|a| a == attr) {
                         open_attrs.remove(pos);
-                        out.push(tok.clone());
+                        out(tok);
                     }
                 }
-                _ => out.push(tok.clone()),
+                _ => out(tok),
             }
-        }
+        });
         for attr in open_attrs.into_iter().rev() {
-            out.push(Token::AttrOff(attr));
+            out(Token::AttrOff(attr));
         }
-        out
     }
 
     /// Return token bounds `(start, end)` for the word, whitespace run, or token at `pos`.
@@ -3195,113 +3210,75 @@ impl Document {
         if needle.is_empty() {
             return None;
         }
-        let min = self.min_cursor();
-        let len = self.tokens.len();
-        let mut visible: Vec<(usize, char)> = Vec::new();
-        let mut idx = min;
-        while idx < len {
-            // Deleted text that WP keeps for its own undo is not part of the document.
-            if Self::undo_mark(&self.tokens[idx]) == Some(0) {
-                idx = self.undo_text_end(idx).unwrap_or(len);
-                continue;
-            }
-            if let Some(end) = self.expansion_end(idx) {
-                // A shown number separates the text before it from the text after it.
-                if self.tokens.iter_range(idx..end).any(|t| t.to_plain_text().is_some()) {
-                    visible.push((idx, '\0'));
-                }
-                idx = end;
-                continue;
-            }
-            if let Some(ch) = self.tokens[idx].to_plain_text() {
-                visible.push((idx, ch));
-            }
-            idx += 1;
-        }
-        if visible.is_empty() {
-            return None;
-        }
-
-        let needle_chars: Vec<char> = if opts.case_sensitive {
-            needle.chars().collect()
-        } else {
-            needle
-                .chars()
-                .map(|c| c.to_lowercase().next().unwrap_or(c))
-                .collect()
+        let fold = |c: char| match opts.case_sensitive {
+            true => c,
+            false => c.to_lowercase().next().unwrap_or(c),
         };
-        let n_len = needle_chars.len();
-        if n_len == 0 || n_len > visible.len() {
-            return None;
-        }
-
-        let vis_chars: Vec<char> = if opts.case_sensitive {
-            visible.iter().map(|&(_, c)| c).collect()
-        } else {
-            visible
-                .iter()
-                .map(|&(_, c)| c.to_lowercase().next().unwrap_or(c))
-                .collect()
-        };
-
+        let needle: Vec<char> = needle.chars().map(fold).collect();
         let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
-        let match_at = |i: usize| -> Option<(usize, usize)> {
-            if i + n_len > vis_chars.len() {
-                return None;
-            }
-            if vis_chars[i..i + n_len] != needle_chars[..] {
-                return None;
-            }
-            if opts.whole_word {
-                if i > 0 && is_word_char(visible[i - 1].1) {
-                    return None;
-                }
-                if i + n_len < visible.len() && is_word_char(visible[i + n_len].1) {
-                    return None;
-                }
-            }
-            let start_tok = visible[i].0;
-            let end_tok = visible[i + n_len - 1].0 + 1;
-            Some((start_tok, end_tok))
-        };
 
-        if opts.backward {
-            let max_vis = visible
-                .iter()
-                .rposition(|&(tok_idx, _)| tok_idx < start_pos)
-                .map(|p| p + 1)
-                .unwrap_or(0);
-            for i in (0..max_vis).rev() {
-                if let Some(span) = match_at(i) {
-                    return Some(span);
-                }
+        // The last characters read, as many as are searched for, and the one in front of them. The
+        // whole text of a long document would take many times its size.
+        let mut window: VecDeque<(usize, char)> = VecDeque::with_capacity(needle.len() + 1);
+        let mut before: Option<char> = None;
+        // The match to take if there is none on the wanted side of `start_pos`, and the last one
+        // in front of it.
+        let mut other_side = None;
+        let mut last_in_front = None;
+        let mut text = self.visible_chars().peekable();
+        while let Some(item) = text.next() {
+            window.push_back(item);
+            if window.len() > needle.len() {
+                before = window.pop_front().map(|w| w.1);
             }
-            if opts.wrap {
-                for i in (max_vis..visible.len()).rev() {
-                    if let Some(span) = match_at(i) {
-                        return Some(span);
-                    }
-                }
+            let first = window[0].0;
+            if opts.backward && first >= start_pos && last_in_front.is_some() {
+                return last_in_front;
             }
-        } else {
-            let first_vis = visible
-                .iter()
-                .position(|&(tok_idx, _)| tok_idx >= start_pos)
-                .unwrap_or(visible.len());
-            for i in first_vis..visible.len() {
-                if let Some(span) = match_at(i) {
-                    return Some(span);
-                }
+            if window.len() < needle.len() || !window.iter().map(|w| fold(w.1)).eq(needle.iter().copied()) {
+                continue;
             }
-            if opts.wrap {
-                for i in 0..first_vis {
-                    if let Some(span) = match_at(i) {
-                        return Some(span);
-                    }
-                }
+            let after = text.peek().map(|t| t.1);
+            if opts.whole_word && (before.is_some_and(is_word_char) || after.is_some_and(is_word_char)) {
+                continue;
+            }
+            let span = Some((first, item.0 + 1));
+            match (opts.backward, first < start_pos) {
+                (false, false) => return span,
+                (false, true) if other_side.is_none() => other_side = span,
+                (false, true) => {}
+                (true, true) => last_in_front = span,
+                (true, false) => other_side = span,
             }
         }
-        None
+        last_in_front.or(other_side.filter(|_| opts.wrap))
+    }
+
+    /// The characters of the text as they are searched, with their tokens. A number that WP 8.1
+    /// shows separates the text before it from the text after it and is given as one `\0`.
+    fn visible_chars(&self) -> impl Iterator<Item = (usize, char)> + '_ {
+        let len = self.tokens.len();
+        let mut idx = self.min_cursor();
+        std::iter::from_fn(move || {
+            while idx < len {
+                let at = idx;
+                // Deleted text that WP keeps for its own undo is not part of the document.
+                if Self::undo_mark(&self.tokens[at]) == Some(0) {
+                    idx = self.undo_text_end(at).unwrap_or(len);
+                } else if let Some(end) = self.expansion_end(at) {
+                    idx = end;
+                    if self.tokens.iter_range(at..end).any(|t| t.to_plain_text().is_some()) {
+                        return Some((at, '\0'));
+                    }
+                } else {
+                    idx += 1;
+                    if let Some(ch) = self.tokens[at].to_plain_text() {
+                        return Some((at, ch));
+                    }
+                }
+            }
+            None
+        })
     }
 
     /// Replace `[start, end)` with plain text while keeping surrounding paired attributes balanced.
