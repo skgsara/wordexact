@@ -2,9 +2,9 @@
 //!
 //! WP 8.1 breaks lines with the widths of its own faces. Where such a face is not installed, a
 //! table of widths can still give the same line breaks while another font draws the letters. The
-//! table that comes with the project holds the six faces for printer fonts, as measured from WP's
-//! output. `WORDEXACT_METRICS` or `reference/metrics/wp81.txt` can name a file with more faces, or
-//! with other widths for these.
+//! tables that come with the project hold the six faces for printer fonts and 14 of WP's own
+//! faces, as measured from WP's output. `WORDEXACT_METRICS` or `reference/metrics/wp81.txt` can
+//! name a file with more faces, or with other widths for these.
 //!
 //! Text format, one item to a line; `#` starts a comment:
 //!
@@ -27,6 +27,8 @@ use wp_core::wp_charsets::wp_extended_char_to_unicode;
 type Faces = HashMap<String, Rc<FaceWidths>>;
 
 const PRINTER_FACES: &str = include_str!("../assets/metrics/printer-faces.txt");
+/// Faces that come with WP 8.1, measured in the same way.
+const WP_FACES: &str = include_str!("../assets/metrics/wp-faces.txt");
 
 /// Widths of one face.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,8 +50,10 @@ type StyleKey = (FontName, bool, bool);
 pub(crate) struct MetricsTable {
     /// Keyed by the full name in small letters.
     faces: Faces,
-    /// Faces that come with the project, read when a document first uses one of them.
+    /// Faces that come with the project, read when a document first uses one of them: those of
+    /// printer fonts, and WP's own.
     printer_faces: Option<OnceCell<Faces>>,
+    wp_faces: OnceCell<Faces>,
     found: RefCell<Option<(StyleKey, Option<Rc<FaceWidths>>)>>,
 }
 
@@ -74,10 +78,17 @@ impl MetricsTable {
     /// Widths for a style. Bold and italic text of a face without such a version has the widths
     /// of the face itself.
     pub(crate) fn face(&self, style: &FontStyle) -> Option<Rc<FaceWidths>> {
-        let shipped = self.printer_faces.as_ref().filter(|_| is_printer_face(&style.family));
-        if self.faces.is_empty() && shipped.is_none() {
-            return None;
-        }
+        let Some(shipped) = &self.printer_faces else {
+            if self.faces.is_empty() {
+                return None;
+            }
+            return self.find(style, None);
+        };
+        let text = if is_printer_face(&style.family) { (shipped, PRINTER_FACES) } else { (&self.wp_faces, WP_FACES) };
+        self.find(style, Some(text))
+    }
+
+    fn find(&self, style: &FontStyle, shipped: Option<(&OnceCell<Faces>, &str)>) -> Option<Rc<FaceWidths>> {
         if let Some(((family, bold, italic), face)) = &*self.found.borrow() {
             if (*bold, *italic) == (style.bold, style.italic) && *family == style.family {
                 return face.clone();
@@ -86,7 +97,8 @@ impl MetricsTable {
         let found = variants(&style.family, style.bold, style.italic)
             .find_map(|name| self.faces.get(&name).cloned())
             .or_else(|| {
-                let faces = shipped?.get_or_init(|| parse_faces(PRINTER_FACES));
+                let (cell, text) = shipped?;
+                let faces = cell.get_or_init(|| parse_faces(text));
                 variants(&style.family, style.bold, style.italic).find_map(|name| faces.get(&name).cloned())
             });
         let key = (style.family, style.bold, style.italic);
@@ -238,7 +250,30 @@ mod tests {
         let alpha = |italic| face("Printer Times", true, italic).unwrap().width('α');
         assert!(alpha(true).is_some());
         assert_eq!(alpha(true), alpha(false));
-        assert!(face("Roman-WP", false, false).is_none());
+        assert!(face("Some Other Face", false, false).is_none());
+    }
+
+    /// Widths that WP 8.1 gave these characters of its own faces (60 point, cursor positions).
+    #[test]
+    fn faces_of_wp_come_with_the_project() {
+        let table = MetricsTable { printer_faces: Some(OnceCell::new()), ..MetricsTable::default() };
+        let widths = |family: &str, bold, italic| {
+            let face = table.face(&FontStyle { family: family.into(), bold, italic, ..FontStyle::default() }).unwrap();
+            ['A', 'M', 'a', 'q', '('].map(|c| face.width(c).unwrap())
+        };
+        assert_eq!(widths("Roman-WP", false, false), [742, 889, 444, 510, 333]);
+        assert_eq!(widths("Roman-WP", true, false)[..3], [722, 944, 500]);
+        assert_eq!(widths("Roman-WP", false, true)[..3], [611, 833, 500]);
+        assert_eq!(widths("Roman-WP", true, true)[..3], [667, 889, 500]);
+        assert_eq!(widths("Roman-WP BoldItalic", false, false)[..3], [667, 889, 500]);
+        assert_eq!(widths("Bitstream Arrus", false, false), [713, 1035, 501, 572, 396]);
+        assert_eq!(widths("Bitstream Arrus", true, true)[..3], [746, 1045, 571]);
+        assert_eq!(widths("Humanist 521 Condensed", false, false)[..3], [370, 488, 343]);
+        assert_eq!(widths("Humanist 521 Condensed", true, false)[..3], [493, 699, 450]);
+        assert_eq!(widths("Helve-WP", false, true)[..3], [667, 833, 556]);
+        assert_eq!(widths("Helve-WP", true, false)[..3], [711, 821, 548]);
+        // A table without the project's faces has none of them.
+        assert!(MetricsTable::parse("face X\n0,65 1\n").face(&FontStyle { family: "Roman-WP".into(), ..FontStyle::default() }).is_none());
     }
 
     /// A local table comes first, and the faces it lacks are still there.
