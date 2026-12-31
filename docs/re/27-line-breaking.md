@@ -156,11 +156,19 @@ descriptors in the test files and a guess by kind for others.
 
   | Face | Size asked for (1/50 pt) | Letter | Line |
   |---|---|---|---|
-  | Courier | 297 to 527 | 100 (12 to the inch) | 166 |
-  | Courier | any other; measured 250 to 295 and 528 to 1200 | 120 (10 to the inch) | 200 |
-  | Line printer | any; measured 250 to 800 | 72 (16.67 to the inch) | 149 |
+  | Courier | 199 to 236 and 296 to 527 | 100 (12 to the inch) | 166 |
+  | Courier | any other; measured 10 to 198, 237 to 295 and 528 to 3000 | 120 (10 to the inch) | 200 |
+  | Line printer | any; measured 100 to 1600 | 72 (16.67 to the inch) | 149 |
 
-  296 was not measured. Where the 8 WPU lie by which the line printer's line is higher than a third of
+  These edges are those of one font descriptor (`Prestige Elite 16.67cpi` of `eeb3`). WP chooses by
+  descriptor: `Courier 12cpi` of `2ad3` gets the 10 point face from 205 to 241 and from 250 to 550, and
+  the 12 point one up to 203, at 245 and from 555 on. Both agree on 205 to 236, 296 to 527, up to 198
+  and from 555 on; wordexact uses the first descriptor's edges for every such font.
+  A size attribute on these faces is not a scaled size in WP either, and is not implemented: Large on
+  12 point Courier gives a proportional face (21 letters 3987 wide, line 264), Large on 7 point Courier
+  the 12 point one, Fine on 12 point Courier the line printer face, Fine on 7 and 10 point a face about
+  79 wide with lines of 124. wordexact takes the Courier size nearest the scaled size by the table above.
+  Where the 8 WPU lie by which the line printer's line is higher than a third of
   8.5 point is not measured either; wordexact puts them above the letters.
   WP's PostScript print scales these faces instead, so such a file can have other page ends in print:
   `eeb3` has 11 pages in the window and 7 in print, `dfca` 17 and 14, `2ad3` 31 and 30. wordexact
@@ -260,7 +268,8 @@ native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 29
 - `c4ad` page 20: the text is in Roman-WP. With the free face that draws it here one line is 1 WPU short
   of the margin and stays whole; WP's line is a few WPU longer and wraps, and a protected block then
   moves to the next page. With Corel's Roman-WP visible every line end of the page equals WP's. The
-  cause is the width table of this face, which is not measured yet.
+  cause was the width table of this face; with the measured widths of section 6, 444 of the
+  file's 445 line ends and its page count equal WP's.
 - `44de` page 7 (9 pages here, 10 in WP): WP's text area ends at 12802, here at 12827; the footnote
   block is 615 high in both. The footer is `[Font Size 9.96pt]`, a file name code (`D4 2E` .. `D4 2F`),
   `[Font Size 11.46pt]`, Flush Right, hard return. Here it is 190 + 215 high, in WP 25 more. The two
@@ -333,6 +342,19 @@ and a line with `x` at each size):
 | Courier 300, 350, 400, 425, 450, 500, 510, 520, 521 to 527, 297, 299 | 100, 166 |
 | Courier 250, 260, 280, 290, 291, 293, 295, 528, 529, 530, 540, 549, 550, 600, 650 to 1200 | 120, 200 |
 | Line printer 250, 300, 350, 400, 425, 426, 450, 500, 600, 800 | 72, 149 |
+
+Measured again in review, each size in a document of its own and all in one (no difference), with a size
+code and a face code both carrying the size:
+
+| Face and sizes (1/50 pt) | Letter, line |
+|---|---|
+| Courier (`Prestige Elite 16.67cpi` of `eeb3`) 199, 200, 225 to 236, 296, 297, 410, 527 | 100, 166 |
+| the same, 10 to 198, 237 to 295, 528, 1300, 2400, 3000 | 120, 200 |
+| Courier (`Courier 12cpi` of `2ad3`) 205 to 223, 225, 235, 240, 241, 250 to 295, 296, 350, 500, 527 to 550 | 100, 166 |
+| the same, 150, 190, 200, 201, 203, 245, 555 to 601, 700, 1000 | 120, 200 |
+| Line printer (`LinePrinter Regular` of `2ad3`) 100, 200, 1000, 1600; 350 and 600 in bold | 72, 149 |
+
+A face code alone (`D4 1A`) with another size in it does not change the size in WP.
 
 Real files after this rule (soft line ends equal to WP's): `eeb3` 123 of 123 (before 38), `dfca` 211 of 211
 (before 127), `2ad3` 365 of 381 (before 364); their page counts are now those of WP's window.

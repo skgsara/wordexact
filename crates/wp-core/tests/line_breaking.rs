@@ -495,9 +495,9 @@ fn a_double_indent_without_room_is_passed_over() {
     assert!(lines(Some(tab_set(true, &[3890, 7000])), 1)[1..].iter().all(|l| l.0 == 5090));
 }
 
-/// The fixed-pitch face of WP's printer has two sizes. Live WP 8.1 lays 5.94 to 10.54 point out
-/// with the 10 point one (lines 166 high, letters 100 wide) and every other size with the 12
-/// point one (200 and 120).
+/// The fixed-pitch face of WP's printer has two sizes. Live WP 8.1 lays 5.92 to 10.54 point and
+/// 3.98 to 4.72 point out with the 10 point one (lines 166 high, letters 100 wide) and other sizes
+/// with the 12 point one (200 and 120).
 #[test]
 fn the_courier_of_the_printer_has_two_sizes() {
     let pitch = |size_50pt: u32| {
@@ -508,10 +508,10 @@ fn the_courier_of_the_printer_has_two_sizes() {
         let g = &p.lines[0].glyphs;
         (p.lines[1].y_top_wpu - p.lines[0].y_top_wpu, g[1].x_wpu - g[0].x_wpu)
     };
-    for size in [297, 299, 300, 350, 425, 500, 510, 527] {
+    for size in [199, 205, 225, 236, 296, 297, 299, 300, 350, 425, 500, 510, 527] {
         assert_eq!(pitch(size), (166, 100), "{size}");
     }
-    for size in [250, 290, 295, 528, 530, 550, 600, 700, 1200] {
+    for size in [50, 100, 175, 198, 237, 250, 290, 295, 528, 530, 600, 700, 1200, 3000] {
         assert_eq!(pitch(size), (200, 120), "{size}");
     }
     assert_eq!(font_choice::printer_size(font_choice::LINE_PRINTER, 350), 425);
