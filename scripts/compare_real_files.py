@@ -20,7 +20,13 @@ text equal, page count equal, soft line ends equal (same text around them), raw
 (undecoded) codes, graphics boxes and lines that are not laid out or imported, import errors and, for legacy files, how the formatting codes
 differ from those in WP's converted file. JSON plus a short table.
 
+`oracle` ends with the step `printed`, which can also be run alone: WP prints every
+file whose `meta.json` has no `printed_pages` yet (scripts/wp_print_reference.py,
+headless) and the `%%Pages` count of its PostScript is stored there; 0 means WP
+printed nothing. Only that one field is added to an existing `meta.json`.
+
   python3 scripts/compare_real_files.py oracle  [--sets legacy native shipped]
+  python3 scripts/compare_real_files.py printed [--sets native shipped]
   python3 scripts/compare_real_files.py compare [--out report.json]
 """
 
@@ -199,6 +205,48 @@ def run_oracle(files: list[dict], wp_cli: Path, display: int, batch_size: int, s
                 first = run_batch(wp, wp_cli, batch, group, first, stall)
             print(f"oracle: {min(start + batch_size, len(todo))}/{len(todo)}", flush=True)
     shutil.rmtree(batch, ignore_errors=True)
+
+
+def run_printed(files: list[dict], batch_size: int) -> None:
+    """Fill `printed_pages` in the cached meta.json files that lack it, from WP's own PostScript."""
+    import tempfile
+    import wp_print_reference as wpr
+
+    def source(f: dict) -> Path | None:
+        # WP 6-8 files are printed as they are, older ones as WP itself converted them.
+        p = f["cache"] / "xwp.wpd" if f["set"] == "legacy" else f["path"]
+        return p if p.is_file() else None
+
+    todo = []
+    for f in {f["sha"]: f for f in files}.values():
+        m = f["cache"] / "meta.json"
+        if m.is_file() and "printed_pages" not in json.loads(m.read_text()) and source(f):
+            todo.append(f)
+    print(f"printed: {len(files) - len(todo)} done or without a file, {len(todo)} to print", flush=True)
+    if not todo:
+        return
+    if not wpr.ready():
+        sys.exit("printed: no printer yet; run  python3 scripts/wp_print_reference.py setup")
+    for start in range(0, len(todo), batch_size):
+        group = todo[start:start + batch_size]
+        with tempfile.TemporaryDirectory(prefix="wp_printed_") as tmp:
+            got = wpr.print_files([source(f) for f in group], Path(tmp), timeout=240,
+                                  name=f"wordexact_real_print_{os.getpid()}")
+            for f in group:
+                ps = got[source(f)]
+                pages = 0
+                if ps is not None:
+                    found = re.findall(rb"^%%Pages: (\d+)", ps.read_bytes(), flags=re.M)
+                    pages = int(found[-1]) if found else 0
+                m = f["cache"] / "meta.json"
+                meta = json.loads(m.read_text())
+                meta["printed_pages"] = pages
+                tmp_meta = f["cache"] / "meta.tmp"
+                tmp_meta.write_text(json.dumps(meta, indent=1))
+                tmp_meta.replace(m)
+                if not pages:
+                    print(f"printed: {f['name']}: WP printed nothing", flush=True)
+        print(f"printed: {min(start + batch_size, len(todo))}/{len(todo)}", flush=True)
 
 
 def without_soft_ends(data: bytes) -> bytes:
@@ -673,7 +721,7 @@ def compare(files: list[dict], args) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=("oracle", "compare"))
+    ap.add_argument("step", choices=("oracle", "printed", "compare"))
     ap.add_argument("--sets", nargs="+", choices=SETS, default=list(SETS))
     ap.add_argument("--only", help="regular expression on file names")
     ap.add_argument("--wp-cli", type=Path, default=REPO_ROOT / "target/release/wp-cli")
@@ -690,6 +738,8 @@ def main() -> int:
     if args.step == "oracle":
         run_oracle(files, args.wp_cli.resolve(), args.display, args.batch, args.stall, args.retry)
         run_reflow(files, args.wp_cli.resolve(), args.display, args.batch, args.stall, args.retry)
+    if args.step in ("oracle", "printed"):
+        run_printed(files, args.batch)
         return 0
     return compare(files, args)
 

@@ -4,16 +4,76 @@ Clean-room specification, reverse-engineered WP 8.1 quirks, and verification res
 
 ---
 
-## 1. Native WP 8.1 Printing Pipeline Triage (Dead-End Documented)
+## 1. Native WP 8.1 printing: genuine PostScript as the reference
 
-Inspection of the reference WP 8.1 installation (`reference/wp81/usr/lib/wp8/`) established how native printing works:
+WP 8.1 for Linux has no PDF export. Its own PostScript is the print reference, and it can be made
+headless and repeatably with `scripts/wp_print_reference.py`. (Phase 5 M3 recorded native printing as a
+dead end; that was wrong, see the cause below. The checks of that milestone compared wordexact's
+PostScript with wordexact's PDF and with window captures, not with WP's print output.)
 
-- **Tools & drivers:** `wprint -> wpformat -> wppx` drive printer resources `default.prs` (PCL) and `pssave.prs` (PostScript), with destination config handled by `xwpdest` and `wpdest.def`.
-- **Blocker:** Running `wprint` / `wpformat` outside a configured desktop requires `.wprc` / `.wpc8x.set` printer setup state, and `xwppmgr` immediately crashes with `SIGSEGV` (`si_addr = 0x30`) before writing `.wpc8x.set`.
-- **Verification strategy:** Rather than patching around `xwppmgr`, Phase 5 Milestone 3 verifies layout and export parity via:
-  1. Live WP 8.1 (`xwp`) running under Docker `--tmpfs` + `Xvfb` (cross-open screenshots, Reveal Codes inspection, and ink-band visual comparison against Ghostscript 100 DPI rasters of `wordexact`'s embedded-font PDFs).
-  2. Ghostscript (`10.02.1`) raster parity comparing `wordexact`'s PostScript and PDF outputs page-for-page at both **100 DPI** and **300 DPI**.
-  3. Poppler (`24.02.0`: `pdfinfo`, `pdffonts`, `pdftotext`) structural, page-size, embedding, metadata, and `/ToUnicode` checks.
+### 1.1 Programs
+- `wprint -> wpformat -> wppx` do the printing; the printer is described by a `.prs` file that Print
+  Manager (`xwppmgr`) extracts from one of the `wp60*.us.all` driver collections, and by
+  `.wpc8x.set`, which lists the created printers and their destinations.
+- Both files live in `.wprc/` of the directory WP was started in (measured: with `HOME=/home/wp` and
+  the working directory `/work`, `xwp`, `xwppmgr` and `wprint` all used `/work/.wprc/`).
+- Without `.wpc8x.set` `wprint -P <name>` answers `invalid option argument for -- P`.
+
+### 1.2 Why Print Manager did not start (audit of 2026-12-31, reproduced there with gdb and strace)
+- `xwppmgr` stops with `SIGSEGV`, `si_addr = 0x30`: it reads a field at offset 0x30 of a list
+  pointer that is NULL.
+- The pointer is NULL because the first `malloc` of the program fails. libc5 asks `brk` for an
+  address that lies below the heap start a current kernel reports (the kernel aligns the start to a
+  page; the old library computes it from the end of the program's data). `brk` then returns the old
+  value, which the library takes as "no memory".
+- `setarch -R` (no address randomization) alone does not help.
+
+### 1.3 Recipe
+1. **Private copy with one byte changed.** In a copy of `shbin10/xwppmgr` (SHA-256
+   `28df2bb0...ae267`, 3,030,508 B) the byte at file offset `0xDE6A3` is changed from `0x14` to
+   `0xF0`. It is the displacement of the conditional jump taken when that first request fails; with
+   the new value the request is made again, and the second one succeeds. The copy is kept as
+   `reference/print/xwppmgr` (gitignored, never committed) and is mounted over the original only
+   inside the container that runs the one-time setup. Nothing else is changed, and `xwp`, `wprint`,
+   `wpformat` and `wppx` are the original files.
+2. **Create the printer once** (live `xwp` under Xvfb, started with `setarch -R`): File > Print (F5) >
+   Select... > Printer Create/Edit... > Add... > "Passthru PostScript" (from `wp60ps02.us.all`) > OK
+   (file name `passpost.prs`) > Setup... > Destination... > "Disk" > OK (file name `<doc>.dsk`) > OK
+   > OK. Closing Printer Create/Edit writes `.wpc8x.set` (1,417 B); `passpost.prs` (24,285 B) was
+   written when the driver was added. `wp_print_reference.py setup` clicks through these dialogs
+   (about 45 s) and keeps the two files in `reference/print/wprc/`.
+3. **Print headless.** In a fresh container without X and without Print Manager: copy the two files
+   to `.wprc/` of the working directory and run
+   `wprint -w -P "Passthru PostScript" file.wpd`. The PostScript is `file.wpd.dsk`.
+   `wp_print_reference.py print` does this for any number of files (about 3 s for the container plus
+   the printing itself).
+
+Measured on 2026-12-31: `passpost.prs` is the same file on every setup; `.wpc8x.set` differs from
+run to run in a few bytes, without effect on the output. `minimal_hello.wpd` printed after two
+independent setups gave byte-identical PostScript (31,944 B).
+
+### 1.4 What the PostScript holds
+- `%!PS-Adobe-3.0`, `%%Creator: WordPerfect-6.1`, `%%Pages:` in the trailer.
+- The page is set up in WPU: `bp` scales by 0.06 (1/1200 inch), and `0 <height> <width> co` gives the
+  paper. `x y m` moves to a baseline, y counted from the bottom edge.
+- Text: `/<face><n> findfont setfont/psz <s> def` with `psz` = the size in WPU (200 = 12 pt), then
+  `(text)S`; `A`, `W` and `AW` are the spaced forms (`ashow`, `widthshow`, `awidthshow`); `U`..`u`,
+  `DU`..`du` and `ST`..`st` bracket underline, double underline and strikeout.
+- **Fonts are Type 3 bitmap fonts at 300 dpi**, one per face and size, built from WP's own
+  rasterizer: `/<code> {w h true[0.25 0 0 -0.25 tx ty] {<hex rows>} imagemask}` followed by
+  `Widths <code> [advance 0 llx lly urx ury]` in WPU. A pixel is 4 WPU; the first bitmap column
+  is pixel column `-tx` counted from the origin of the glyph (the left bearing in pixels), and the
+  baseline lies `ty` rows below the top of the bitmap. These bitmaps are the reference for the glyph rasterizer
+  ([note 29](29-glyph-rasterizer.md)); `scripts/glyph_reference.py` collects them.
+- The script reports `%%Pages` and every text run as x (from the left edge), y (baseline from the
+  top edge) in WPU, face, size and text.
+
+### 1.5 Use
+- `scripts/compare_real_files.py printed` (also the last step of `oracle`) stores `printed_pages`
+  in the cached `meta.json` of every file that has none; 0 means WP printed nothing.
+- Still used for wordexact's own output: Ghostscript raster parity of wordexact's PostScript and
+  PDF, and Poppler (`pdfinfo`, `pdffonts`, `pdftotext`) for structure. Those compare wordexact with
+  itself.
 
 ---
 
