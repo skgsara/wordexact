@@ -4,13 +4,20 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 
 > **Hard Rule:** Store extracted binaries, ISOs, `.deb` packages, proprietary fonts, and Ghidra project databases (`*.rep`, `*.gpr`) strictly inside `/reference/` (gitignored). Commit only clean-room notes here.
 
+> **Read this first.** "Completed" in the headings below means built and tested inside wordexact on
+> the day the note was written. It does not mean equal to WP 8.1: see [the status page](../STATUS.md)
+> and the two audits ([2026-12-30](../AUDIT-2026-12-30.md), [2026-12-31](../AUDIT-2026-12-31.md)).
+> Notes 04 to 17 are kept as history. Their test counts, sizes, `f1_1px` scores and digest counts are
+> out of date; an `f1_1px` of 0.93 to 0.99 corresponds to 55 to 82% of ink pixels being equal. Notes
+> 18 onward describe WP's own behaviour and are the ones to rely on.
+
 ## Completed (Phase 0)
 - [00-triage.md](00-triage.md) — Binary triage of `xwp` (7.8 MB ELF32 i386, `libc5`, statically linked X11/Motif), companion `wpbin/`/`shbin10/` tools, SCCS source idents, `.wpd` prefix header table, font/driver inventory, and verified Docker `--tmpfs` + host `Xvfb` oracle setup.
 - [01-symbols.md](01-symbols.md) — Headless Ghidra 12.1.4 symbol map of `xwp` (25,887 functions, 23 entry points, 209 `<EXTERNAL>` imported symbols, memory blocks, domain keyword groups, and top 50 largest functions).
 
 ## Completed (Phase 1)
 - [02-wpd-format.md](02-wpd-format.md) — `.wpd` prefix header (`index_area_ptr = 0x0200`), extended header `file_size`, 14-byte index table, document-area token stream codec, and live WP 8.1 Gate A–D round-trip verification.
-- [03-corpus-testing.md](03-corpus-testing.md) — Real-world WP `<= 8.1` corpus pipeline, empirical `0x5E` Prefix TimeStamp version filter, stress-test results, and pinned public-domain [`corpus-v1`](https://github.com/skgsara/wordexact/releases/tag/corpus-v1) GitHub Release.
+- [03-corpus-testing.md](03-corpus-testing.md) — Real-world WP `<= 8.1` corpus pipeline, empirical `0x5E` Prefix TimeStamp version filter, stress-test results, and pinned [`corpus-v1`](https://github.com/skgsara/wordexact/releases/tag/corpus-v1) GitHub Release.
 
 ## Completed (Phase 2)
 - [04-font-metrics-layout.md](04-font-metrics-layout.md) — Corel Type 1 font metrics, deterministic FreeType monochrome rasterization flags, WPU line-breaking/layout math, Reveal Codes split-pane visual spec, and live WP 8.1 Phase 2 Gate visual diff results.

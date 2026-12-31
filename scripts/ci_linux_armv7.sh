@@ -86,7 +86,7 @@ exec qemu-arm-static "${CLI_BIN}" "\$@"
 EOF
 chmod +x /tmp/bin/wp-gui /tmp/bin/wp-cli
 
-echo "=== Running 58-digest parity suite on linux-armv7 via qemu-arm-static ==="
+echo "=== Running 82-digest parity suite on linux-armv7 via qemu-arm-static ==="
 python3 scripts/run_ci_parity.py \
   --platform linux-armv7 \
   --target "${TARGET}" \
