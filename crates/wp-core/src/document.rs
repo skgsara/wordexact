@@ -172,6 +172,75 @@ fn cell_key(code: &RawVariableFunction, text: &str) -> u64 {
     h.finish()
 }
 
+/// The tokens of a document as they are saved: some replaced by a completed form, some followed
+/// by codes that were missing. Both lists are in the order of the tokens; an entry is used when
+/// its token comes, and one that does not follow the order stops its list.
+#[derive(Clone)]
+pub(crate) struct PatchedTokens<'a, I> {
+    tokens: I,
+    at: usize,
+    replaced: std::slice::Iter<'a, (usize, Token)>,
+    /// Where the next entry of `replaced` belongs; `usize::MAX` when there is none.
+    next_replaced: usize,
+    added: std::slice::Iter<'a, (usize, Vec<Token>)>,
+    next_added: usize,
+    /// Codes that follow the token given last.
+    pending: std::slice::Iter<'a, Token>,
+}
+
+impl<'a, I: Iterator<Item = &'a Token>> PatchedTokens<'a, I> {
+    pub(crate) fn new(
+        tokens: I,
+        replaced: &'a [(usize, Token)],
+        added: &'a [(usize, Vec<Token>)],
+    ) -> Self {
+        Self {
+            tokens,
+            at: 0,
+            next_replaced: replaced.first().map_or(usize::MAX, |(at, _)| *at),
+            replaced: replaced.iter(),
+            next_added: added.first().map_or(usize::MAX, |(at, _)| *at),
+            added: added.iter(),
+            pending: [].iter(),
+        }
+    }
+}
+
+impl<'a, I: Iterator<Item = &'a Token>> Iterator for PatchedTokens<'a, I> {
+    type Item = &'a Token;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a Token> {
+        if let Some(code) = self.pending.next() {
+            return Some(code);
+        }
+        let mut tok = self.tokens.next()?;
+        let at = self.at;
+        self.at += 1;
+        // Runs of plain text pass these two tests and nothing else.
+        if at == self.next_replaced {
+            if let Some((_, completed)) = self.replaced.next() {
+                tok = completed;
+            }
+            self.next_replaced = self.replaced.as_slice().first().map_or(usize::MAX, |(at, _)| *at);
+        }
+        if at == self.next_added {
+            if let Some((_, codes)) = self.added.next() {
+                self.pending = codes.iter();
+            }
+            self.next_added = self.added.as_slice().first().map_or(usize::MAX, |(at, _)| *at);
+        }
+        Some(tok)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (least, most) = self.tokens.size_hint();
+        let codes = |(_, c): &(usize, Vec<Token>)| c.len();
+        let added = self.pending.len() + self.added.as_slice().iter().map(codes).sum::<usize>();
+        (least, most.map(|n| n + added))
+    }
+}
+
 impl Clone for Document {
     fn clone(&self) -> Self {
         Self {
@@ -361,13 +430,7 @@ impl Document {
                 .into_iter()
                 .map(|(at, pid, hash)| (at, RawVariableFunction::para_style_second_codes(pid, hash, &[])))
                 .collect();
-        let mut next = completed.iter().peekable();
-        let mut second = second_codes.iter().peekable();
-        let body = self.tokens.iter().enumerate().flat_map(move |(i, tok)| {
-            let tok = next.next_if(|(at, _)| *at == i).map_or(tok, |(_, t)| t);
-            let added = second.next_if(|(at, _)| *at == i).map_or(&[][..], |(_, codes)| codes);
-            std::iter::once(tok).chain(added)
-        });
+        let body = PatchedTokens::new(self.tokens.iter(), &completed, &second_codes);
         let body = open_style.iter().chain(body);
         let mut doc_area = match ByteCharacters::of(prefix) {
             Some(characters) => {
@@ -5954,4 +6017,61 @@ fn auto_mirror_off_tokens(on_tokens: &[Token]) -> Vec<Token> {
         }
     }
     off
+}
+
+#[cfg(test)]
+mod patched_tests {
+    use super::*;
+
+    /// The chain of iterators that `PatchedTokens` replaces.
+    fn slow<'a>(
+        tokens: &'a [Token],
+        replaced: &'a [(usize, Token)],
+        added: &'a [(usize, Vec<Token>)],
+    ) -> Vec<&'a Token> {
+        let mut next = replaced.iter().peekable();
+        let mut second = added.iter().peekable();
+        let body = tokens.iter().enumerate().flat_map(move |(i, tok)| {
+            let tok = next.next_if(|(at, _)| *at == i).map_or(tok, |(_, t)| t);
+            let added = second.next_if(|(at, _)| *at == i).map_or(&[][..], |(_, codes)| codes);
+            std::iter::once(tok).chain(added)
+        });
+        body.collect()
+    }
+
+    #[test]
+    fn patched_tokens_are_those_of_the_chain_of_iterators() {
+        let tokens: Vec<Token> = "The quick brown fox".chars().map(Token::Char).collect();
+        let big = |c: char| Token::Char(c.to_ascii_uppercase());
+        let codes = |n: usize| vec![Token::HardSpace; n];
+        let cases: [(Vec<(usize, Token)>, Vec<(usize, Vec<Token>)>); 6] = [
+            (vec![], vec![]),
+            (vec![(0, big('t')), (4, big('q')), (18, big('x'))], vec![]),
+            (vec![], vec![(0, codes(2)), (3, codes(0)), (4, codes(1)), (18, codes(3))]),
+            (vec![(4, big('q')), (5, big('u'))], vec![(4, codes(2)), (5, codes(1)), (40, codes(1))]),
+            // Out of order or twice at one place: the list goes no further, as before.
+            (vec![(4, big('q')), (4, big('z')), (9, big('k'))], vec![(7, codes(1)), (2, codes(2))]),
+            (vec![(30, big('q')), (2, big('e'))], vec![(6, codes(1)), (6, codes(2)), (8, codes(1))]),
+        ];
+        for (i, (replaced, added)) in cases.iter().enumerate() {
+            let fast = PatchedTokens::new(tokens.iter(), replaced, added);
+            let (least, most) = fast.size_hint();
+            let fast: Vec<&Token> = fast.collect();
+            assert_eq!(fast, slow(&tokens, replaced, added), "case {i}");
+            assert!(least <= fast.len() && fast.len() <= most.unwrap(), "case {i}");
+        }
+    }
+
+    /// Saving walked every character through four nested iterators, twice.
+    #[test]
+    fn a_long_plain_text_is_encoded_as_before() {
+        let mut doc = Document::new();
+        for i in 0..300 {
+            doc.insert_str(&format!("Paragraph {i}.\tThe quick brown fox jumps over the lazy dog.\n"));
+        }
+        let bytes = doc.to_wpd_bytes_laid_out();
+        let back = Document::from_wpd_bytes(&bytes).unwrap();
+        assert_eq!(back.plain_text_range(0, back.tokens().len()), doc.plain_text_range(0, doc.tokens().len()));
+        assert_eq!(back.to_wpd_bytes_laid_out(), bytes);
+    }
 }
