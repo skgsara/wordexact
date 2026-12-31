@@ -852,7 +852,7 @@ impl AppState {
             }
         });
         if let Some((lo, hi)) = pair {
-            doc.delete_range(lo, hi);
+            doc.delete_range_quietly(lo, hi);
             *sel_anchor = None;
             true
         } else {
@@ -2408,7 +2408,7 @@ impl AppState {
         let tokens = doc.copied_range(lo, hi);
         self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
         self.edit_with_undo(|doc, sel| {
-            doc.delete_range(lo, hi);
+            doc.delete_range_quietly(lo, hi);
             *sel = None;
         });
         self.active_mut().dirty = true;
@@ -2425,15 +2425,15 @@ impl AppState {
             .internal_clipboard
             .as_ref()
             .filter(|(plain, ..)| plain == &normalized)
-            .map(|(_, toks, prefix)| (toks.tokens(), prefix.clone()));
+            .map(|(_, toks, prefix)| (toks.clone(), prefix.clone()));
 
         if rich.is_none() && normalized.is_empty() {
             return;
         }
         self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
-            if let Some((tokens, prefix)) = rich {
-                doc.insert_tokens_from(prefix.as_ref(), &tokens);
+            if let Some((copied, prefix)) = rich {
+                doc.insert_copied_from(prefix.as_ref(), &copied);
             } else {
                 doc.insert_str(&normalized);
             }
