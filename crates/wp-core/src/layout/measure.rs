@@ -1,0 +1,163 @@
+//! How WP 8.1 measures text: whole-WPU advances, its own space width, line heights and the test
+//! that ends a line. Rules and test vectors: `docs/re/27-line-breaking.md`.
+
+use super::*;
+
+/// Right hyphenation zone of a new document, in 1/256 of the line width.
+pub(super) const DEFAULT_HZONE_RIGHT_256: u8 = 10;
+
+/// Advance of a character: rounded to whole WPU, each character alone. `em` is in 1/1000 em.
+pub(super) fn advance_sub(em: i32, size_50pt: u32) -> i64 {
+    let sub = i64::from(em) * i64::from(size_50pt);
+    div_round_i64(sub.max(0), SUB_WPU_PER_WPU) * SUB_WPU_PER_WPU
+}
+
+/// Advance of a space: a third of the font size in a proportional font, whatever the font says.
+pub(super) fn space_sub(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> i64 {
+    if metrics.is_fixed_pitch(style) {
+        return advance_sub(metrics.char_width_em(style, ' '), style.size_50pt);
+    }
+    div_round_i64(i64::from(style.size_50pt), 9) * SUB_WPU_PER_WPU
+}
+
+/// Space above the baseline and below it for a face with cap height `cap_em` and descender depth
+/// `desc_em` (both positive, in 1/1000 em).
+pub(super) fn line_split(size_50pt: u32, cap_em: i32, desc_em: i32, fixed_pitch: bool) -> (i32, i32) {
+    let em = (size_50pt / 3) as i32;
+    if fixed_pitch {
+        let below = (em * 5 + 8) / 16;
+        return (em - below, below);
+    }
+    let wpu = |v: i32| div_round_i64(i64::from(v) * i64::from(size_50pt), SUB_WPU_PER_WPU) as i32;
+    let (cap, desc) = (wpu(cap_em), wpu(desc_em));
+    let rest = em - cap - desc;
+    let below = desc + rest.div_euclid(2) + rest.rem_euclid(2) - WP81_AUTO_LEADING_WPU / 2;
+    (em + WP81_AUTO_LEADING_WPU - below, below)
+}
+
+/// How far bold, italic and bold italic text of the printer's Times reaches below that of the
+/// regular face, by font size. The line is not higher unless faces are mixed.
+const PRINTER_TIMES_DEPTH: [(u32, [i32; 3]); 18] = [
+    (400, [1, 2, 4]), (450, [1, 2, 3]), (500, [1, 2, 4]), (550, [2, 3, 5]), (600, [1, 2, 4]),
+    (650, [2, 3, 5]), (700, [2, 3, 6]), (720, [1, 3, 5]), (800, [2, 4, 6]), (900, [1, 4, 6]),
+    (1000, [2, 5, 8]), (1100, [2, 5, 9]), (1200, [3, 5, 10]), (1400, [3, 6, 11]),
+    (1800, [4, 8, 14]), (2000, [4, 8, 15]), (2400, [4, 10, 18]), (3000, [5, 12, 22]),
+];
+
+/// See [`PRINTER_TIMES_DEPTH`]. Other faces are measured like their regular one; only the bold
+/// italic of Roman-WP is a little lower.
+fn style_depth(style: &FontStyle) -> i32 {
+    let bold = style.bold || style.family.contains("Bold");
+    let italic = style.italic || style.family.contains("Italic");
+    let column = match (bold, italic) {
+        (false, false) => return 0,
+        (true, false) => 0,
+        (false, true) => 1,
+        (true, true) => 2,
+    };
+    if style.family.starts_with(crate::font_choice::PRINTER_TIMES) {
+        let near = |size: u32| size.abs_diff(style.size_50pt);
+        let (size, depths) = PRINTER_TIMES_DEPTH.into_iter().min_by_key(|&(size, _)| near(size)).unwrap_or_default();
+        let scaled = i64::from(depths[column]) * i64::from(style.size_50pt);
+        return div_round_i64(scaled, i64::from(size.max(1))) as i32;
+    }
+    if column == 2 && style.family.starts_with("Roman-WP") {
+        return (style.size_50pt / 600) as i32;
+    }
+    0
+}
+
+/// Line metrics of a style. Bold and italic do not change the height of a line.
+pub(super) fn line_metrics(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> FontLineMetrics {
+    let mut lm = metrics.line_metrics_wpu(style);
+    if style.bold || style.italic {
+        let regular = FontStyle { bold: false, italic: false, ..style.clone() };
+        let plain = metrics.line_metrics_wpu(&regular);
+        (lm.ascender_wpu, lm.descender_wpu) = (plain.ascender_wpu, plain.descender_wpu);
+        lm.line_height_wpu = plain.line_height_wpu;
+    }
+    let depth = style_depth(style);
+    lm.ascender_wpu -= depth;
+    lm.descender_wpu -= depth;
+    lm
+}
+
+/// Height of a line in line spacing `fp16` (1/65536).
+pub(super) fn spaced(height_wpu: i32, fp16: u32) -> i32 {
+    ((i64::from(height_wpu) * i64::from(fp16)) >> 16).max(1) as i32
+}
+
+/// Whether a space ends its line. Two spaces that go beyond the margin stay on the line, others
+/// begin the next one.
+pub(super) fn spaces_end_line(item: &PendingItem, line: &mut PendingLine, avail_sub: i64) -> bool {
+    let is_space = |it: &PendingItem| it.kind == PendingKind::Space && it.suppress_at_wrap;
+    is_space(item)
+        && line.last().is_some_and(is_space)
+        && line.end_sub(None, avail_sub) > avail_sub
+}
+
+/// Whether a line would be too long with one more item, so that the item starts a new line.
+///
+/// `end` is the end of the line with the item, `cur_end` without it. A justified line may be a
+/// little too long, because its spaces are squeezed: by the right hyphenation zone. Its last word
+/// may stand there, but no other word can follow a space that ends beyond the margin.
+pub(super) fn overflows(
+    end: i64,
+    cur_end: i64,
+    avail_sub: i64,
+    just: Justification,
+    last_break: Option<usize>,
+    line: &[PendingItem],
+    hzone_right_256: u8,
+) -> bool {
+    if end <= avail_sub {
+        return false;
+    }
+    if !matches!(just, Justification::Full | Justification::All) {
+        return true;
+    }
+    let width = avail_sub / SUB_WPU_PER_WPU;
+    if end > width * (256 + i64::from(hzone_right_256)) / 256 * SUB_WPU_PER_WPU {
+        return true;
+    }
+    last_break
+        .filter(|&b| line.get(b).is_some_and(|it| it.suppress_at_wrap))
+        .is_some_and(|b| {
+            let word: i64 = line[b + 1..].iter().map(|it| it.sub_wpu_width).sum();
+            cur_end - word > avail_sub
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baseline_and_line_height_match_wp() {
+        // Ascents measured in WP 8.1 at 10, 12, 14.4, 24 and 60 pt.
+        let sizes = [500, 600, 720, 1200, 3000];
+        for (cap, desc, ascents) in [
+            (662, 210, [156, 181, 210, 326, 762]),
+            (683, 227, [157, 182, 211, 327, 764]),
+            (729, 289, [156, 180, 209, 324, 756]),
+            (718, 207, [161, 187, 217, 338, 791]),
+        ] {
+            for (size, ascent) in sizes.into_iter().zip(ascents) {
+                let (above, below) = line_split(size, cap, desc, false);
+                assert_eq!((above, above + below), (ascent, size as i32 / 3 + 24), "{cap}/{desc} at {size}");
+            }
+        }
+        for (size, ascent) in sizes.into_iter().zip([114, 137, 165, 275, 687]) {
+            let (above, below) = line_split(size, 564, 154, true);
+            assert_eq!((above, above + below), (ascent, size as i32 / 3));
+        }
+    }
+
+    #[test]
+    fn spaces_do_not_depend_on_the_font() {
+        let style = |size_50pt| FontStyle { size_50pt, ..FontStyle::default() };
+        for (size, wpu) in [(600, 67), (500, 56), (200, 22), (2400, 267)] {
+            assert_eq!(space_sub(&FallbackMetrics, &style(size)), wpu * SUB_WPU_PER_WPU);
+        }
+    }
+}

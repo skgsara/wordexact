@@ -595,6 +595,14 @@ impl PrefixPacket {
         }
         String::from_utf16(&units).ok()
     }
+
+    /// Full name of the installed face that WP 8.1 lays text out with for a Desired Font (`0x55`).
+    pub fn layout_face(&self) -> Option<String> {
+        if self.packet_type != PACKET_DESIRED_FONT {
+            return None;
+        }
+        crate::font_choice::layout_face(&self.data, self.desired_font_name().as_deref())
+    }
 }
 
 /// Complete parsed prefix area of a WordPerfect 6/7/8 document.
@@ -866,6 +874,17 @@ impl WpdPrefix {
     /// WP 6/7/8 stores the Initial Font packet payload as `[count_u16, font_pid_u16, size_50pt_u16]`,
     /// where `size_50pt = 600` represents `12.0 pt`.
     pub fn initial_font(&self) -> Option<(String, u32)> {
+        let (font_pkt, size_50pt) = self.initial_font_packet()?;
+        Some((font_pkt.desired_font_name()?, size_50pt))
+    }
+
+    /// The face that WP 8.1 lays out the initial font with, and its size.
+    pub fn initial_layout_face(&self) -> Option<(String, u32)> {
+        let (font_pkt, size_50pt) = self.initial_font_packet()?;
+        Some((font_pkt.layout_face()?, size_50pt))
+    }
+
+    fn initial_font_packet(&self) -> Option<(&PrefixPacket, u32)> {
         let pkt = self
             .packets
             .iter()
@@ -875,9 +894,7 @@ impl WpdPrefix {
         if size_50pt == 0 {
             return None;
         }
-        let font_pkt = self.packet_by_id(font_pid)?;
-        let name = font_pkt.desired_font_name()?;
-        Some((name, size_50pt))
+        Some((self.packet_by_id(font_pid)?, size_50pt))
     }
 
     /// Slice the document area from `bytes`, honoring the extended header `file_size` when valid.

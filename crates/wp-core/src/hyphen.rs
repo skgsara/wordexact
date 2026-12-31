@@ -3,6 +3,10 @@
 //! Zero GUI, float, or external dictionary dependencies. Returns sorted character
 //! indices (relative to `word.chars()`) where a hyphen break is permitted.
 
+/// Languages WP 8.1 hyphenates with its English rules. It leaves text in any other one alone
+/// (checked with Dutch, German and French).
+pub(crate) const ENGLISH: [[u8; 2]; 4] = [*b"US", *b"UK", *b"OZ", *b"CE"];
+
 const MIN_WORD_LEN: usize = 5;
 const MIN_PREFIX_LEN: usize = 2;
 const MIN_SUFFIX_LEN: usize = 3;

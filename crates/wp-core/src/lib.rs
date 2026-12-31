@@ -14,6 +14,7 @@ pub mod dates;
 pub mod document;
 pub mod equation;
 pub mod export;
+pub mod font_choice;
 pub mod gap_buffer;
 pub mod generate;
 pub mod graphics;
@@ -1874,7 +1875,7 @@ NOT VALID AT ALL \x7f\x7f
         assert_eq!(a_lay.pages[0].lines[1].text(), "After");
 
         // M3: fixed-pitch fonts use 0 WPU auto leading and truncating size_50pt / 3;
-        // proportional fonts keep +24 WPU auto leading.
+        // proportional fonts add 24 WPU to the same truncated third (live WP 8.1: 190 at 10 pt).
         let mut fixed_doc = Document::new();
         fixed_doc.insert_font_face("Courier-WP", Some(500)); // 10pt
         let f10 = layout_document_pages(&fixed_doc, &FallbackMetrics, &LayoutOptions::default());
@@ -1886,7 +1887,7 @@ NOT VALID AT ALL \x7f\x7f
         let mut prop10 = Document::new();
         prop10.insert_font_face("Roman-WP", Some(500)); // 10pt
         let p10 = layout_document_pages(&prop10, &FallbackMetrics, &LayoutOptions::default());
-        assert_eq!(p10.pages[0].lines[0].line_height_wpu, 191);
+        assert_eq!(p10.pages[0].lines[0].line_height_wpu, 190);
         let mut prop12 = Document::new();
         prop12.insert_font_face("Roman-WP", Some(600)); // 12pt
         let prop12 = layout_document_pages(&prop12, &FallbackMetrics, &LayoutOptions::default());

@@ -108,7 +108,8 @@ impl PendingLine {
         self.items.push(item);
     }
 
-    pub(super) fn pop(&mut self) -> Option<PendingItem> {
+    #[cfg(test)]
+    fn pop(&mut self) -> Option<PendingItem> {
         let item = self.items.pop();
         self.measure(self.end.avail_sub);
         item
@@ -529,7 +530,10 @@ mod tests {
             let layout = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
             // Takes well under a second; adding up the line for every space takes minutes.
             assert!(start.elapsed().as_secs() < 30);
-            assert_eq!(layout.pages[0].lines[1].text(), "b");
+            // As in WP 8.1, spaces that do not fit fill the next lines.
+            let line = layout.pages.last().and_then(|p| p.lines.last()).expect("a line");
+            assert_eq!(line.text().trim_start(), "b");
+            assert!(layout.pages.len() > 1);
         }
     }
 

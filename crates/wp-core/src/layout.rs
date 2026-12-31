@@ -28,6 +28,14 @@ mod reuse;
 use reuse::{LayoutScratch, LineTops, PendingLine, WatermarkText};
 
 mod boxes;
+mod indent;
+mod measure;
+mod page_end;
+use indent::{Indents, ParagraphFormat};
+use page_end::LineStart;
+use measure::{
+    advance_sub, line_metrics, overflows, space_sub, spaced, spaces_end_line, DEFAULT_HZONE_RIGHT_256,
+};
 
 /// Sub-unit divisor for exact integer width accumulation (`3000 sub_wpu == 1 WPU`).
 const SUB_WPU_PER_WPU: i64 = 3000;
@@ -139,6 +147,12 @@ pub trait FontMetricsProvider {
 
     /// Vertical line metrics in WPU.
     fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics;
+
+    /// Whether all characters of the face are equally wide.
+    fn is_fixed_pitch(&self, style: &FontStyle) -> bool {
+        let fam = style.family.to_ascii_lowercase();
+        fam.contains("courier") || fam.contains("mono")
+    }
 }
 
 /// Pure-Rust fallback metrics approximating standard serif/sans/mono Type 1 faces
@@ -191,9 +205,7 @@ impl FontMetricsProvider for FallbackMetrics {
     }
 
     fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics {
-        let fam = style.family.to_ascii_lowercase();
-        let is_fixed_pitch = fam.contains("courier") || fam.contains("mono");
-        line_metrics_from_em(style.size_50pt, 689, -210, 445, -133, 50, is_fixed_pitch)
+        line_metrics_from_em(style.size_50pt, 662, -210, 445, -133, 50, self.is_fixed_pitch(style))
     }
 }
 
@@ -263,13 +275,20 @@ impl FontMetricsProvider for AfmMetricsProvider {
             None => FallbackMetrics.line_metrics_wpu(style),
         }
     }
+
+    fn is_fixed_pitch(&self, style: &FontStyle) -> bool {
+        match self.resolve(style) {
+            Some(afm) => afm.is_fixed_pitch,
+            None => FallbackMetrics.is_fixed_pitch(style),
+        }
+    }
 }
 
 /// Compute WP 8.1 line metrics in WPU directly from an `AfmMetrics` face.
 pub fn line_metrics_from_afm(afm: &AfmMetrics, size_50pt: u32) -> FontLineMetrics {
     line_metrics_from_em(
         size_50pt,
-        afm.ascender,
+        afm.cap_height,
         afm.descender,
         afm.x_height,
         afm.underline_position,
@@ -278,9 +297,11 @@ pub fn line_metrics_from_afm(afm: &AfmMetrics, size_50pt: u32) -> FontLineMetric
     )
 }
 
-fn line_metrics_from_em(
+/// Line metrics from the measures of a face in 1/1000 em. The ascent and descent are those of
+/// WP's line, with its leading, not of the letters.
+pub fn line_metrics_from_em(
     size_50pt: u32,
-    ascender_em: i32,
+    cap_height_em: i32,
     descender_em: i32,
     x_height_em: i32,
     underline_pos_em: i32,
@@ -288,14 +309,10 @@ fn line_metrics_from_em(
     is_fixed_pitch: bool,
 ) -> FontLineMetrics {
     let s = size_50pt as i64;
-    let ascender_wpu = div_round_i64(ascender_em as i64 * s, SUB_WPU_PER_WPU) as i32;
-    let descender_wpu = div_round_i64(descender_em as i64 * s, SUB_WPU_PER_WPU) as i32;
-    let (font_size_wpu, auto_leading_wpu) = if is_fixed_pitch {
-        ((s / 3) as i32, 0)
-    } else {
-        (div_round_i64(s, 3) as i32, WP81_AUTO_LEADING_WPU)
-    };
-    let line_height_wpu = (font_size_wpu + auto_leading_wpu).max(1);
+    let (above, below) =
+        measure::line_split(size_50pt, cap_height_em, descender_em.abs(), is_fixed_pitch);
+    let (ascender_wpu, descender_wpu) = (above, -below);
+    let line_height_wpu = (above + below).max(1);
     let underline_offset_wpu =
         div_round_i64((-underline_pos_em.min(-60)) as i64 * s, SUB_WPU_PER_WPU) as i32;
     let underline_thickness_wpu =
@@ -322,7 +339,7 @@ pub struct LayoutOptions {
     pub default_size_50pt: u32,
     /// Default tab stop spacing relative to left margin (in WPU).
     pub tab_interval_wpu: i32,
-    /// Apply AFM kerning pairs when present (`false` matches Corel `Roman-WP` default).
+    /// Apply AFM kerning pairs when present (WP 8.1 does not, unless told to).
     pub enable_kerning: bool,
     /// Relative size attribute ratios (`Preferences -> Font`, defaults match live WP 8.1).
     #[serde(default)]
@@ -335,7 +352,7 @@ impl Default for LayoutOptions {
             default_font_family: DEFAULT_FONT_FAMILY.into(),
             default_size_50pt: DEFAULT_FONT_SIZE_50PT,
             tab_interval_wpu: DEFAULT_TAB_INTERVAL_WPU,
-            enable_kerning: true,
+            enable_kerning: false,
             size_ratios: crate::prefs::SizeAttributeRatios::default(),
         }
     }
@@ -1149,15 +1166,21 @@ struct LayoutState {
     dot_leader_char: char,
     dot_leader_spaces: u8,
     hyphenation_enabled: bool,
+    /// Text in another language than English. WP 8.1 has no hyphenation for those.
+    foreign_language: bool,
     hzone_left_pct: u8,
-    hzone_right_pct: u8,
+    /// Right hyphenation zone in 1/256 of the line width.
+    hzone_right_256: u8,
+    /// Binding offset, already part of the left margin.
+    binding_wpu: i32,
     widow_orphan: bool,
     center_current_page: bool,
     center_pages: bool,
     delayed_codes: Vec<(u16, u16)>,
-    temp_left_indent_wpu: i32,
-    temp_right_indent_wpu: i32,
-    first_line_hang_wpu: i32,
+    /// Paragraph format codes read last. They take effect where the next paragraph starts.
+    para_format: ParagraphFormat,
+    /// What moves the lines of the current paragraph in from the margins.
+    indents: Indents,
     in_block_protect: bool,
     // Phase 9 M2 state:
     watermarks: [Option<(HeaderFooterOccurrence, u16)>; 2],
@@ -1253,7 +1276,7 @@ impl LayoutState {
     fn from_document(doc: &Document, options: &LayoutOptions) -> Self {
         let (init_family, init_size) = doc
             .wpd_prefix()
-            .and_then(|p| p.initial_font())
+            .and_then(|p| p.initial_layout_face())
             .unwrap_or_else(|| {
                 (
                     options.default_font_family.clone(),
@@ -1294,15 +1317,16 @@ impl LayoutState {
             dot_leader_char: '.',
             dot_leader_spaces: 1,
             hyphenation_enabled: false,
+            foreign_language: false,
             hzone_left_pct: 10,
-            hzone_right_pct: 4,
+            hzone_right_256: DEFAULT_HZONE_RIGHT_256,
+            binding_wpu: 0,
             widow_orphan: false,
             center_current_page: false,
             center_pages: false,
             delayed_codes: Vec::new(),
-            temp_left_indent_wpu: 0,
-            temp_right_indent_wpu: 0,
-            first_line_hang_wpu: 0,
+            para_format: ParagraphFormat::default(),
+            indents: Indents::default(),
             in_block_protect: false,
             watermarks: [None; 2],
             text_shading_pct: 100,
@@ -1475,7 +1499,7 @@ impl LayoutState {
                             if let Some(name) = doc
                                 .wpd_prefix()
                                 .and_then(|p| p.packet_by_id(pid))
-                                .and_then(|pkt| pkt.desired_font_name())
+                                .and_then(|pkt| pkt.layout_face())
                             {
                                 self.page_number_font_family = Some(name);
                             }
@@ -1558,10 +1582,56 @@ impl LayoutState {
         }
     }
 
+    /// Go over columns that have been laid out: the codes in them also apply to what follows.
+    fn pass_columns(
+        &mut self,
+        doc: &Document,
+        tokens: &GapBuffer<Token>,
+        range: std::ops::Range<usize>,
+        indents: Option<Indents>,
+    ) {
+        let margins = (self.margin_left_wpu, self.margin_right_wpu);
+        walk_codes(doc, tokens, range, true, self, |_, _| {});
+        (self.margin_left_wpu, self.margin_right_wpu) = margins;
+        match indents {
+            Some(indents) => self.indents = indents,
+            None => self.start_paragraph(),
+        }
+    }
+
+    /// Indents last to the end of their paragraph, where new paragraph format codes take over.
+    fn start_paragraph(&mut self) {
+        self.indents = Indents::of_paragraph(self.para_format);
+    }
+
+    /// Space below a paragraph that ends with the last of `lines`.
+    fn space_below_paragraph(&self, lines: &[LayoutLine]) -> i32 {
+        lines.last().map_or(0, |line| self.para_format.space_below(line.line_height_wpu))
+    }
+
+    /// Take over formatting codes that stand before the text of a line.
+    fn before_line(&mut self) {
+        if self.indents.first_line {
+            self.start_paragraph();
+        }
+    }
+
+    /// Where the tab stops are counted from.
+    fn tab_zero_wpu(&self) -> i32 {
+        self.margin_left_wpu + self.indents.format.left
+    }
+
+    /// Left and right margins of the line that starts here.
+    fn line_margins(&self) -> (i32, i32) {
+        let (left, right) = self.indents.line();
+        (self.margin_left_wpu + left, self.margin_right_wpu + right)
+    }
+
     fn apply_inline_formatting_token(&mut self, token: &Token, doc: &Document) -> bool {
         match &*token.typed() {
+            Token::RawVariable(rv) if self.para_format.read(rv) => true,
             Token::MarginLeft(w) => {
-                self.margin_left_wpu = w.0;
+                self.margin_left_wpu = w.0 + self.binding_wpu;
                 true
             }
             Token::MarginRight(w) => {
@@ -1597,7 +1667,7 @@ impl LayoutState {
                     if let Some(name) = doc
                         .wpd_prefix()
                         .and_then(|p| p.packet_by_id(pid))
-                        .and_then(|pkt| pkt.desired_font_name())
+                        .and_then(|pkt| pkt.layout_face())
                     {
                         self.base_family = name.into();
                         handled = true;
@@ -1634,6 +1704,10 @@ impl LayoutState {
                     self.dot_leader_spaces = sp;
                     handled = true;
                 }
+                if let Some(language) = raw.language() {
+                    self.foreign_language = !crate::hyphen::ENGLISH.contains(&language);
+                    handled = true;
+                }
                 if let Some(on) = raw.hyphenation_enabled() {
                     self.hyphenation_enabled = on;
                     handled = true;
@@ -1642,8 +1716,15 @@ impl LayoutState {
                     self.hzone_left_pct = pct;
                     handled = true;
                 }
-                if let Some(pct) = raw.hzone_right_pct() {
-                    self.hzone_right_pct = pct;
+                if let Some((edge, width)) = raw.binding_offset() {
+                    // Only the left edge is known from a real file.
+                    let width = if edge == 0 { width } else { 0 };
+                    self.margin_left_wpu += width - self.binding_wpu;
+                    self.binding_wpu = width;
+                    handled = true;
+                }
+                if let Some(zone) = raw.hzone_right_256() {
+                    self.hzone_right_256 = zone;
                     handled = true;
                 }
                 if let Some(on) = raw.block_protect() {
@@ -1735,6 +1816,15 @@ struct PendingItem {
     hyperlink_slot: Option<usize>,
 }
 
+impl PendingItem {
+    /// Whether the item takes part in the height of its line. Codes that center text or move it to
+    /// the right margin do not; tabs do.
+    fn has_height(&self) -> bool {
+        let target = self.tab_meta.as_ref().map(|meta| meta.target);
+        !matches!(target, Some(TabTarget::MarginCenter | TabTarget::MarginRight))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingKind {
     Glyph,
@@ -1774,7 +1864,7 @@ impl Decorations {
 
 fn default_metrics_for(state: &LayoutState, metrics: &dyn FontMetricsProvider) -> FontLineMetrics {
     let (_, style, _) = state.effective_style_and_offset('M');
-    metrics.line_metrics_wpu(&style)
+    line_metrics(metrics, &style)
 }
 
 fn compute_line_height_and_baseline(
@@ -1785,7 +1875,7 @@ fn compute_line_height_and_baseline(
     let mut max_asc = 0i32;
     let mut max_desc_abs = 0i32;
     let mut max_lh = 0i32;
-    for it in items {
+    for it in items.iter().filter(|it| it.has_height()) {
         if it.line_metrics.ascender_wpu > max_asc {
             max_asc = it.line_metrics.ascender_wpu;
         }
@@ -1797,15 +1887,15 @@ fn compute_line_height_and_baseline(
             max_lh = it.line_metrics.line_height_wpu;
         }
     }
+    // A line that mixes faces is as high as their largest ascent and descent together.
+    max_lh = max_lh.max(max_asc + max_desc_abs);
     if max_lh == 0 {
         max_asc = fallback_metrics.ascender_wpu;
-        max_desc_abs = fallback_metrics.descender_wpu.abs();
         max_lh = fallback_metrics.line_height_wpu;
     }
-    let line_height_wpu =
-        div_round_i64(max_lh as i64 * spacing_fp16 as i64, 65_536).max(1) as i32;
-    let baseline_rel_wpu = (line_height_wpu - max_desc_abs).max(max_asc);
-    (line_height_wpu, baseline_rel_wpu, max_lh)
+    let line_height_wpu = spaced(max_lh, spacing_fp16);
+    // Line spacing adds its space below the text.
+    (line_height_wpu, max_asc, max_lh)
 }
 
 fn compute_tab_widths_override(
@@ -1965,6 +2055,8 @@ fn finalize_line_core(
     let avail_w_wpu = (page_width_wpu - ml - mr).max(0);
     let avail_sub = avail_w_wpu as i64 * SUB_WPU_PER_WPU;
     let slack_wpu = (avail_w_wpu - vis_w_wpu).max(0);
+    // The spaces of a justified line can also be narrower than usual.
+    let just_slack_sub = i64::from(avail_w_wpu - vis_w_wpu) * SUB_WPU_PER_WPU;
 
     let has_margin_align = items[..vis_end].iter().any(|it| {
         matches!(
@@ -2007,14 +2099,12 @@ fn finalize_line_core(
                 if matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage)
                     && space_count > 0 =>
             {
-                let slack_sub = slack_wpu as i64 * SUB_WPU_PER_WPU;
-                extra_per_space_sub = slack_sub / space_count;
-                extra_space_rem = slack_sub % space_count;
+                extra_per_space_sub = just_slack_sub.div_euclid(space_count);
+                extra_space_rem = just_slack_sub.rem_euclid(space_count);
             }
             Justification::All if space_count > 0 => {
-                let slack_sub = slack_wpu as i64 * SUB_WPU_PER_WPU;
-                extra_per_space_sub = slack_sub / space_count;
-                extra_space_rem = slack_sub % space_count;
+                extra_per_space_sub = just_slack_sub.div_euclid(space_count);
+                extra_space_rem = just_slack_sub.rem_euclid(space_count);
             }
             _ => {}
         }
@@ -2055,7 +2145,7 @@ fn finalize_line_core(
             it.sub_wpu_width
         };
         let mut stretched = false;
-        if i < vis_end && it.kind == PendingKind::Space && extra_per_space_sub > 0 {
+        if i < vis_end && it.kind == PendingKind::Space && extra_per_space_sub != 0 {
             step += extra_per_space_sub;
             if seen_spaces < extra_space_rem {
                 step += 1;
@@ -2099,7 +2189,7 @@ fn finalize_line_core(
             } else if let Some((ch, ref style, dec)) = it.glyph {
                 let advance_wpu = if stretched {
                     let next_gx = ml + div_round_i64(run_sub + step, SUB_WPU_PER_WPU) as i32;
-                    (next_gx - gx).max(it.advance_wpu)
+                    (next_gx - gx).max(0)
                 } else {
                     it.advance_wpu
                 };
@@ -2174,7 +2264,7 @@ fn finalize_line_core(
             } else {
                 it.sub_wpu_width
             };
-            if it.kind == PendingKind::Space && extra_per_space_sub > 0 {
+            if it.kind == PendingKind::Space && extra_per_space_sub != 0 {
                 step += extra_per_space_sub;
                 if hseen < extra_space_rem {
                     step += 1;
@@ -2281,16 +2371,20 @@ fn make_char_pending_item(
     } else {
         style.clone()
     };
-    let mut em = metrics.char_width_em(&metric_style, draw_ch) as i64;
+    let mut em = metrics.char_width_em(&metric_style, draw_ch);
     if options.enable_kerning && !is_space {
         if let Some((prev_ch, prev_style)) = last_char {
             if prev_style == &style {
-                em += metrics.kern_em(&style, *prev_ch, draw_ch) as i64;
+                em += metrics.kern_em(&style, *prev_ch, draw_ch);
             }
         }
     }
-    let sub_w = (em * style.size_50pt as i64).max(0);
-    let lm = metrics.line_metrics_wpu(&style);
+    let sub_w = if is_space {
+        space_sub(metrics, &metric_style)
+    } else {
+        advance_sub(em, style.size_50pt)
+    };
+    let lm = line_metrics(metrics, &style);
     let dec = Decorations::from_state(state);
     PendingItem {
         token_index,
@@ -2312,28 +2406,55 @@ fn make_char_pending_item(
     }
 }
 
+/// Position given to a tab behind the last tab stop, so that it does not fit on its line.
+const TAB_ON_NEXT_LINE_WPU: i64 = 1_000_000;
+
+/// Next tab stop at least a space to the right of `cur_wpu`. Positions count from the left end of
+/// the line, which is at `line_left_wpu` on the page. `None` when all stops are to the left: the
+/// tab then goes to the next line.
 fn resolve_next_tab_stop(
     cur_wpu: i64,
     sp_wpu: i64,
+    line_left_wpu: i32,
     state: &LayoutState,
     options: &LayoutOptions,
-) -> (i64, crate::codes::TabAlign, bool) {
-    let interval_wpu = options.tab_interval_wpu.max(120) as i64;
-    let min_target = cur_wpu + sp_wpu;
+) -> Option<(i64, crate::codes::TabAlign, bool)> {
+    let indent = i64::from(line_left_wpu - state.tab_zero_wpu());
+    let min_target = cur_wpu + indent + sp_wpu;
     if let Some(ref ts) = state.tab_set {
-        for stop in &ts.stops {
-            let eff_wpu = if ts.relative {
-                stop.pos_wpu as i64
-            } else {
-                stop.pos_wpu as i64 - state.margin_left_wpu as i64
-            };
-            if eff_wpu >= min_target {
-                return (eff_wpu, stop.align, stop.dot_leader);
-            }
+        let origin = i64::from(if ts.relative { i32::from(ts.origin_wpu) } else { state.tab_zero_wpu() });
+        let next = ts
+            .stops
+            .iter()
+            .map(|stop| (i64::from(stop.pos_wpu) - origin, stop))
+            .find(|&(at, _)| at >= min_target)
+            .map(|(at, stop)| (at - indent, stop.align, stop.dot_leader));
+        if next.is_some() || cur_wpu > 0 {
+            return next;
         }
     }
-    let next_stop_wpu = (min_target / interval_wpu + 1) * interval_wpu;
-    (next_stop_wpu, crate::codes::TabAlign::Left, false)
+    let interval_wpu = i64::from(options.tab_interval_wpu.max(120));
+    let next = (min_target / interval_wpu + 1) * interval_wpu;
+    Some((next - indent, crate::codes::TabAlign::Left, false))
+}
+
+/// Where the lines after an indent begin, from the left margin.
+fn indent_stop(
+    cur_wpu: i64,
+    sp_wpu: i64,
+    line_left_wpu: i32,
+    state: &LayoutState,
+    options: &LayoutOptions,
+) -> i64 {
+    let from = |cur: i64, left: i32| {
+        let (stop, _, _) = resolve_next_tab_stop(cur, sp_wpu, left, state, options)?;
+        Some(stop + i64::from(left - state.tab_zero_wpu()))
+    };
+    let width = i64::from(state.page_width_wpu - state.tab_zero_wpu() - state.margin_right_wpu);
+    from(cur_wpu, line_left_wpu)
+        .filter(|&stop| stop < width)
+        .or_else(|| from(0, state.line_margins().0))
+        .unwrap_or(0)
 }
 
 fn build_tab_meta(
@@ -2349,7 +2470,7 @@ fn build_tab_meta(
     let dot_adv_wpu = div_round_i64(dot_em * dot_style.size_50pt as i64, SUB_WPU_PER_WPU) as i32;
     let dot_step_wpu =
         (dot_adv_wpu + sp_wpu as i32 * state.dot_leader_spaces as i32).max(dot_adv_wpu.max(24));
-    let dot_lm = metrics.line_metrics_wpu(&dot_style);
+    let dot_lm = line_metrics(metrics, &dot_style);
     let dot_dec = Decorations::from_state(state);
     TabMeta {
         align,
@@ -2378,8 +2499,7 @@ fn make_margin_align_pending_item(
         bold: false,
         ..sp_style
     };
-    let sp_em = metrics.char_width_em(&sp_metric_style, ' ') as i64;
-    let sp_wpu = div_round_i64(sp_em * sp_metric_style.size_50pt as i64, SUB_WPU_PER_WPU);
+    let sp_wpu = space_sub(metrics, &sp_metric_style) / SUB_WPU_PER_WPU;
     let lm = default_metrics_for(state, metrics);
     PendingItem {
         token_index,
@@ -2399,6 +2519,7 @@ fn make_margin_align_pending_item(
 fn make_tab_pending_item_with_action(
     token_index: usize,
     cur_sub_wpu: i64,
+    line_left_wpu: i32,
     state: &LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
@@ -2409,10 +2530,11 @@ fn make_tab_pending_item_with_action(
         bold: false,
         ..sp_style
     };
-    let sp_em = metrics.char_width_em(&sp_metric_style, ' ') as i64;
-    let sp_wpu = div_round_i64(sp_em * sp_metric_style.size_50pt as i64, SUB_WPU_PER_WPU);
+    let sp_wpu = space_sub(metrics, &sp_metric_style) / SUB_WPU_PER_WPU;
     let cur_wpu = div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU);
-    let (next_stop_wpu, stop_align, stop_dot) = resolve_next_tab_stop(cur_wpu, sp_wpu, state, options);
+    let (next_stop_wpu, stop_align, stop_dot) =
+        resolve_next_tab_stop(cur_wpu, sp_wpu, line_left_wpu, state, options)
+            .unwrap_or((TAB_ON_NEXT_LINE_WPU, crate::codes::TabAlign::Left, false));
     let (align, dot_leader) = match override_align {
         Some((a, d)) => (a, d || stop_dot),
         None => (stop_align, stop_dot),
@@ -2449,17 +2571,19 @@ fn make_tab_pending_item_with_action(
 fn make_tab_pending_item(
     token_index: usize,
     cur_sub_wpu: i64,
+    line_left_wpu: i32,
     state: &LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> PendingItem {
-    make_tab_pending_item_with_action(token_index, cur_sub_wpu, state, metrics, options, None)
+    make_tab_pending_item_with_action(token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, None)
 }
 
 fn make_token_pending_item(
     tok: &Token,
     token_index: usize,
     cur_sub_wpu: i64,
+    line_left_wpu: i32,
     state: &LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
@@ -2469,6 +2593,7 @@ fn make_token_pending_item(
         Token::Tab => Some(make_tab_pending_item(
             token_index,
             cur_sub_wpu,
+            line_left_wpu,
             state,
             metrics,
             options,
@@ -2478,6 +2603,7 @@ fn make_token_pending_item(
                 Some(make_tab_pending_item_with_action(
                     token_index,
                     cur_sub_wpu,
+                    line_left_wpu,
                     state,
                     metrics,
                     options,
@@ -2488,6 +2614,7 @@ fn make_token_pending_item(
                 Some(make_tab_pending_item_with_action(
                     token_index,
                     cur_sub_wpu,
+                    line_left_wpu,
                     state,
                     metrics,
                     options,
@@ -2498,6 +2625,7 @@ fn make_token_pending_item(
                 Some(make_tab_pending_item_with_action(
                     token_index,
                     cur_sub_wpu,
+                    line_left_wpu,
                     state,
                     metrics,
                     options,
@@ -2508,6 +2636,7 @@ fn make_token_pending_item(
                 Some(make_tab_pending_item_with_action(
                     token_index,
                     cur_sub_wpu,
+                    line_left_wpu,
                     state,
                     metrics,
                     options,
@@ -2538,6 +2667,7 @@ fn make_token_pending_item(
                 Some(make_tab_pending_item(
                     token_index,
                     cur_sub_wpu,
+                    line_left_wpu,
                     state,
                     metrics,
                     options,
@@ -2551,9 +2681,8 @@ fn make_token_pending_item(
                 bold: false,
                 ..style.clone()
             };
-            let em = metrics.char_width_em(&metric_style, draw_ch) as i64;
-            let sub_w = em * style.size_50pt as i64;
-            let lm = metrics.line_metrics_wpu(&style);
+            let sub_w = space_sub(metrics, &metric_style);
+            let lm = line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -2575,9 +2704,8 @@ fn make_token_pending_item(
                 bold: false,
                 ..style.clone()
             };
-            let em = metrics.char_width_em(&metric_style, draw_ch) as i64;
-            let sub_w = em * style.size_50pt as i64;
-            let lm = metrics.line_metrics_wpu(&style);
+            let sub_w = space_sub(metrics, &metric_style);
+            let lm = line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -2600,9 +2728,8 @@ fn make_token_pending_item(
                 bold: false,
                 ..style.clone()
             };
-            let em = metrics.char_width_em(&metric_style, draw_ch) as i64;
-            let sub_w = em * style.size_50pt as i64;
-            let lm = metrics.line_metrics_wpu(&style);
+            let sub_w = space_sub(metrics, &metric_style);
+            let lm = line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -2621,16 +2748,16 @@ fn make_token_pending_item(
         Token::RawSingleByte(crate::codes::HYPH_HARD) => {
             // WP 6/7/8 breakable hyphen (`- Hyphen`); ASCII 0x2D is non-breaking (`[-]`).
             let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset('-');
-            let mut em = metrics.char_width_em(&style, draw_ch) as i64;
+            let mut em = metrics.char_width_em(&style, draw_ch);
             if options.enable_kerning {
                 if let Some((prev_ch, prev_style)) = last_char {
                     if prev_style == &style {
-                        em += metrics.kern_em(&style, *prev_ch, draw_ch) as i64;
+                        em += metrics.kern_em(&style, *prev_ch, draw_ch);
                     }
                 }
             }
-            let sub_w = (em * style.size_50pt as i64).max(0);
-            let lm = metrics.line_metrics_wpu(&style);
+            let sub_w = advance_sub(em, style.size_50pt);
+            let lm = line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -2665,6 +2792,33 @@ fn make_token_pending_item(
         _ => tok
             .to_plain_text()
             .map(|ch| make_char_pending_item(token_index, ch, state, metrics, options, last_char)),
+    }
+}
+
+/// Width between the margins, never less than half an inch.
+fn max_sub_of(page_width_wpu: i32, left_wpu: i32, right_wpu: i32) -> i64 {
+    i64::from((page_width_wpu - left_wpu - right_wpu).max(600)) * SUB_WPU_PER_WPU
+}
+
+/// Measure a tab again that did not fit on its line and now follows `current` on the next one.
+#[allow(clippy::too_many_arguments)]
+fn move_tab(
+    item: &mut PendingItem,
+    tok: &Token,
+    current: &mut PendingLine,
+    avail_sub: i64,
+    line_left_wpu: i32,
+    state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+) {
+    if item.kind != PendingKind::Tab {
+        return;
+    }
+    let at = current.end_sub(None, avail_sub);
+    let moved = make_token_pending_item(tok, item.token_index, at, line_left_wpu, state, metrics, options, None);
+    if let Some(moved) = moved {
+        *item = PendingItem { hyperlink_slot: item.hyperlink_slot, ..moved };
     }
 }
 
@@ -2715,15 +2869,16 @@ fn layout_subdocument_lines(
         dot_leader_char: '.',
         dot_leader_spaces: 1,
         hyphenation_enabled: false,
+        foreign_language: false,
         hzone_left_pct: 10,
-        hzone_right_pct: 4,
+        hzone_right_256: DEFAULT_HZONE_RIGHT_256,
+        binding_wpu: page_state.binding_wpu,
         widow_orphan: false,
         center_current_page: false,
         center_pages: false,
         delayed_codes: Vec::new(),
-        temp_left_indent_wpu: 0,
-        temp_right_indent_wpu: 0,
-        first_line_hang_wpu: 0,
+        para_format: ParagraphFormat::default(),
+        indents: Indents::default(),
         in_block_protect: false,
         watermarks: [None; 2],
         text_shading_pct: 100,
@@ -2750,8 +2905,7 @@ fn layout_subdocument_lines(
     let mut lines: Vec<LayoutLine> = Vec::new();
     let mut current = PendingLine::default();
     let mut cur_sub_wpu = 0i64;
-    let mut line_margin_left = state.margin_left_wpu;
-    let mut line_margin_right = state.margin_right_wpu;
+    let (mut line_margin_left, mut line_margin_right) = state.line_margins();
     let mut line_just = state.justification;
     let mut line_spacing_fp16 = state.line_spacing_fp16;
     let mut last_char: Option<(char, FontStyle)> = None;
@@ -2761,7 +2915,8 @@ fn layout_subdocument_lines(
     let mut dummy_cursor = None;
     let mut boxes = boxes::RegionBoxes::default();
 
-    let push_pending = |item: PendingItem,
+    let push_pending = |mut item: PendingItem,
+                        tok: &Token,
                         current: &mut PendingLine,
                         cur_sub_wpu: &mut i64,
                         last_char: &mut Option<(char, FontStyle)>,
@@ -2772,7 +2927,7 @@ fn layout_subdocument_lines(
                         line_margin_right: &mut i32,
                         line_just: &mut Justification,
                         line_spacing_fp16: &mut u32,
-                        state: &LayoutState,
+                        state: &mut LayoutState,
                         dummy_cursor: &mut Option<LayoutCursor>| {
         if item.kind == PendingKind::Tab {
             *last_char = None;
@@ -2781,8 +2936,22 @@ fn layout_subdocument_lines(
         }
         let max_sub = (state.page_width_wpu - *line_margin_left - *line_margin_right).max(600) as i64
             * SUB_WPU_PER_WPU;
-        let would_overflow = current.end_sub(Some(&item), max_sub) > max_sub;
-        if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
+        let would_overflow = overflows(
+            current.end_sub(Some(&item), max_sub),
+            current.end_sub(None, max_sub),
+            max_sub,
+            *line_just,
+            *last_break_after,
+            &current,
+            state.hzone_right_256,
+        );
+        let ends_line = spaces_end_line(&item, current, max_sub);
+        if ends_line {
+            *last_break_after = Some(current.len());
+            current.push(item.clone());
+        }
+        if would_overflow && (ends_line || !item.suppress_at_wrap) && !current.is_empty() {
+            state.indents.first_line = false;
             let fb = default_metrics_for(state, metrics);
             if let Some(break_after) = *last_break_after {
                 let tail = current.split_off(break_after + 1);
@@ -2802,8 +2971,7 @@ fn layout_subdocument_lines(
                     None,
                     dummy_cursor,
                 );
-                *line_margin_left = state.margin_left_wpu;
-                *line_margin_right = state.margin_right_wpu;
+                (*line_margin_left, *line_margin_right) = state.line_margins();
                 *line_just = state.justification;
                 *line_spacing_fp16 = state.line_spacing_fp16;
                 *current = tail;
@@ -2828,11 +2996,17 @@ fn layout_subdocument_lines(
                 );
                 *cur_sub_wpu = 0;
                 *last_break_after = None;
-                *line_margin_left = state.margin_left_wpu;
-                *line_margin_right = state.margin_right_wpu;
+                (*line_margin_left, *line_margin_right) = state.line_margins();
                 *line_just = state.justification;
                 *line_spacing_fp16 = state.line_spacing_fp16;
             }
+        }
+        if ends_line {
+            return;
+        }
+        if would_overflow {
+            let max_sub = max_sub_of(state.page_width_wpu, *line_margin_left, *line_margin_right);
+            move_tab(&mut item, tok, current, max_sub, *line_margin_left, state, metrics, options);
         }
         *cur_sub_wpu += item.sub_wpu_width;
         if item.can_break_after {
@@ -2841,7 +3015,7 @@ fn layout_subdocument_lines(
         current.push(item);
     };
 
-    for (tok_index, tok) in sub_tokens.iter().enumerate() {
+    for (tok_index, tok) in sub_tokens.iter().map(page_end::wake).enumerate() {
         if let Token::RawFixed { code: 0xF1, payload } = tok {
             if let Some(&sub) = payload.first() {
                 if sub == 0x00 {
@@ -2863,6 +3037,7 @@ fn layout_subdocument_lines(
                 for ch in text.chars() {
                     push_pending(
                         make_merge_pending_item(0, ch, &state, metrics, options),
+                        tok,
                         &mut current,
                         &mut cur_sub_wpu,
                         &mut last_char,
@@ -2873,7 +3048,7 @@ fn layout_subdocument_lines(
                         &mut line_margin_right,
                         &mut line_just,
                         &mut line_spacing_fp16,
-                        &state,
+                        &mut state,
                         &mut dummy_cursor,
                     );
                 }
@@ -2946,6 +3121,7 @@ fn layout_subdocument_lines(
                     );
                     push_pending(
                         it,
+                        tok,
                         &mut current,
                         &mut cur_sub_wpu,
                         &mut last_char,
@@ -2956,7 +3132,7 @@ fn layout_subdocument_lines(
                         &mut line_margin_right,
                         &mut line_just,
                         &mut line_spacing_fp16,
-                        &state,
+                        &mut state,
                         &mut dummy_cursor,
                     );
                 }
@@ -2987,11 +3163,12 @@ fn layout_subdocument_lines(
                 None,
                 &mut dummy_cursor,
             );
+            y_top_wpu += state.space_below_paragraph(&lines);
             cur_sub_wpu = 0;
             last_char = None;
             last_break_after = None;
-            line_margin_left = state.margin_left_wpu;
-            line_margin_right = state.margin_right_wpu;
+            state.start_paragraph();
+            (line_margin_left, line_margin_right) = state.line_margins();
             line_just = state.justification;
             line_spacing_fp16 = state.line_spacing_fp16;
             continue;
@@ -3024,8 +3201,7 @@ fn layout_subdocument_lines(
                     cur_sub_wpu = 0;
                     last_char = None;
                     last_break_after = None;
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_spacing_fp16 = state.line_spacing_fp16;
                 }
             }
@@ -3033,9 +3209,9 @@ fn layout_subdocument_lines(
 
         if state.apply_inline_formatting_token(tok, doc) {
             if current.is_empty() {
+                state.before_line();
                 line_just = state.justification;
-                line_margin_left = state.margin_left_wpu;
-                line_margin_right = state.margin_right_wpu;
+                (line_margin_left, line_margin_right) = state.line_margins();
                 line_spacing_fp16 = state.line_spacing_fp16;
             }
             continue;
@@ -3043,6 +3219,15 @@ fn layout_subdocument_lines(
 
         if matches!(tok, Token::RawSingleByte(0xBC | 0x8C | 0x88)) {
             continue;
+        }
+
+        if let Token::RawVariable(rv) = tok {
+            let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
+            if indent::is_ignored(rv, &current, &state)
+                || indent::apply(rv, &mut current, margins, &mut state, metrics, options)
+            {
+                continue;
+            }
         }
 
         let eff_max_sub = (state.page_width_wpu - line_margin_left - line_margin_right).max(600)
@@ -3053,6 +3238,7 @@ fn layout_subdocument_lines(
             tok,
             0,
             eff_cur_sub,
+            line_margin_left,
             &state,
             metrics,
             options,
@@ -3060,6 +3246,7 @@ fn layout_subdocument_lines(
         ) {
             push_pending(
                 it,
+                tok,
                 &mut current,
                 &mut cur_sub_wpu,
                 &mut last_char,
@@ -3070,13 +3257,16 @@ fn layout_subdocument_lines(
                 &mut line_margin_right,
                 &mut line_just,
                 &mut line_spacing_fp16,
-                &state,
+                &mut state,
                 &mut dummy_cursor,
             );
         }
     }
 
-    if !current.is_empty() || lines.is_empty() {
+    // A header or footer that ends with a hard return has an empty line below it.
+    let open_line = note_num_override.is_none()
+        && lines.last().is_some_and(|line| line.ended_by == LineBreakKind::HardReturn);
+    if !current.is_empty() || lines.is_empty() || open_line {
         let fb = default_metrics_for(&state, metrics);
         finalize_line_into(
             &mut lines,
@@ -3189,15 +3379,16 @@ fn build_page_number_line(
         dot_leader_char: '.',
         dot_leader_spaces: 1,
         hyphenation_enabled: false,
+        foreign_language: false,
         hzone_left_pct: 10,
-        hzone_right_pct: 4,
+        hzone_right_256: DEFAULT_HZONE_RIGHT_256,
+        binding_wpu: 0,
         widow_orphan: false,
         center_current_page: false,
         center_pages: false,
         delayed_codes: Vec::new(),
-        temp_left_indent_wpu: 0,
-        temp_right_indent_wpu: 0,
-        first_line_hang_wpu: 0,
+        para_format: ParagraphFormat::default(),
+        indents: Indents::default(),
         in_block_protect: false,
         watermarks: [None; 2],
         text_shading_pct: 100,
@@ -3688,6 +3879,8 @@ struct RegionLayoutOutput {
     /// Set when a table starting at `stopped_at_tok` must continue in the next column or page.
     table_resume: Option<TableResume>,
     line_tops: LineTops,
+    /// Left and right indents of the paragraph that goes on at `stopped_at_tok`.
+    indents: Indents,
 }
 
 /// Part of a region's content that fits into one page segment, shifted so the segment starts at 0.
@@ -3804,7 +3997,7 @@ fn slice_region(out: &RegionLayoutOutput, from: i32, avail: i32, force: bool) ->
 fn ends_in_empty_line(tokens: &GapBuffer<Token>, lines: &[LayoutLine]) -> bool {
     lines.last().is_some_and(|l| {
         l.ended_by == LineBreakKind::HardReturn
-            && tokens.get(l.end_token).is_some_and(|t| match t {
+            && tokens.get(l.end_token).map(page_end::wake).is_some_and(|t| match t {
                 Token::HardReturn => true,
                 Token::RawVariable(rv) => rv.is_hard_eol() || rv.is_hard_eol_soft_page(),
                 _ => false,
@@ -3848,6 +4041,11 @@ fn layout_region_lines(
         .get_or_insert((state.margin_left_wpu, state.page_width_wpu - state.margin_right_wpu));
     let mut boxes = boxes::RegionBoxes::default();
     let mut margins_line = 0;
+    if !break_on_hcol {
+        state.start_paragraph();
+    }
+    // Indents in force where the line at `line_start_tok` begins.
+    let mut line_indents = state.indents;
     state.margin_left_wpu = x_left_wpu;
     state.margin_right_wpu = mr;
 
@@ -3857,20 +4055,16 @@ fn layout_region_lines(
     let mut rules: Vec<LayoutRule> = Vec::new();
     let mut current = PendingLine::default();
     let mut line_start_tok = start_tok;
-    let mut line_margin_left = x_left_wpu;
-    let mut line_margin_right = mr;
+    state.before_line();
+    let (mut line_margin_left, mut line_margin_right) = state.line_margins();
     let mut line_just = state.justification;
-    // The first line of a table cell is never spaced.
     let table_cell = state.table_cell.take();
-    let mut line_spacing_fp16 = match table_cell {
-        Some(_) => state.line_spacing_fp16.min(65_536),
-        None => state.line_spacing_fp16,
-    };
+    let mut line_spacing_fp16 = state.line_spacing_fp16;
     let mut last_char: Option<(char, FontStyle)> = None;
     let mut last_break_after: Option<usize> = None;
     let mut f1_skip_depth = 0usize;
     let mut cursor_pos: Option<LayoutCursor> = None;
-    let mut idx = start_tok;
+    let mut idx = page_end::text_start(tokens, start_tok);
     let mut stopped_reason = RegionStopReason::EndOfSlice;
     let mut stopped_at_tok = end_tok;
     let mut note_label: Option<String> = None;
@@ -3885,7 +4079,7 @@ fn layout_region_lines(
     };
 
     'tokens: while idx < end_tok {
-        let tok = &tokens[idx];
+        let tok = page_end::wake(&tokens[idx]);
 
         if let Token::RawFixed { code: 0xF1, payload } = tok {
             if let Some(&sub) = payload.first() {
@@ -4095,7 +4289,7 @@ fn layout_region_lines(
                 idx = tbl_end.max(idx + 1);
                 state.apply_table_codes(doc, tokens, table_tok..idx);
                 line_start_tok = idx;
-                line_spacing_fp16 = state.line_spacing_fp16.min(65_536);
+                line_spacing_fp16 = state.line_spacing_fp16;
                 continue;
             }
         }
@@ -4141,14 +4335,15 @@ fn layout_region_lines(
         if state.apply_inline_formatting_token(tok, doc) {
             if current.is_empty() {
                 line_just = state.justification;
-                line_spacing_fp16 = match table_cell {
-                    Some(_) if lines.is_empty() => state.line_spacing_fp16.min(65_536),
-                    _ => state.line_spacing_fp16,
-                };
+                line_spacing_fp16 = state.line_spacing_fp16;
             }
             // Keep cell/column horizontal bounds fixed inside this region.
             state.margin_left_wpu = x_left_wpu;
             state.margin_right_wpu = mr;
+            if current.is_empty() {
+                state.before_line();
+                (line_margin_left, line_margin_right) = state.line_margins();
+            }
             idx += 1;
             continue;
         }
@@ -4158,12 +4353,22 @@ fn layout_region_lines(
             continue;
         }
 
+        if let Token::RawVariable(rv) = tok {
+            let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
+            if indent::is_ignored(rv, &current, &state)
+                || indent::apply(rv, &mut current, margins, &mut state, metrics, options)
+            {
+                idx += 1;
+                continue;
+            }
+        }
+
         let is_brk = matches!(tok, Token::HardReturn | Token::HardPage)
             || matches!(tok, Token::RawVariable(r) if r.is_hard_eol() || r.is_hard_page() || r.is_hard_eol_soft_page());
         if is_brk {
             let fb = default_metrics_for(&state, metrics);
             if let Some(max_y) = stop_at_y {
-                let (lh, _, _) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
+                let (_, _, lh) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
                 if !lines.is_empty() && y_top_wpu + lh > max_y {
                     stopped_reason = RegionStopReason::OverflowY;
                     stopped_at_tok = line_start_tok;
@@ -4187,8 +4392,13 @@ fn layout_region_lines(
                 cursor_tok,
                 &mut cursor_pos,
             );
+            y_top_wpu += state.space_below_paragraph(&lines);
             last_char = None;
             last_break_after = None;
+            state.start_paragraph();
+            (line_margin_left, line_margin_right) = state.line_margins();
+            margins_line = usize::MAX;
+            line_indents = state.indents;
             line_start_tok = idx + 1;
             line_just = state.justification;
             line_spacing_fp16 = state.line_spacing_fp16;
@@ -4200,7 +4410,13 @@ fn layout_region_lines(
             margins_line = lines.len();
             let h = default_metrics_for(&state, metrics).line_height_wpu;
             (line_margin_left, line_margin_right) =
-                boxes.margins(&mut y_top_wpu, h, state.page_width_wpu, x_left_wpu, mr);
+                boxes.margins(
+                    &mut y_top_wpu,
+                    h,
+                    state.page_width_wpu,
+                    state.line_margins().0,
+                    state.line_margins().1,
+                );
         }
         let mut max_sub = (state.page_width_wpu - line_margin_right - line_margin_left).max(120)
             as i64
@@ -4226,6 +4442,7 @@ fn layout_region_lines(
                 tok,
                 idx,
                 eff_cur_sub,
+                line_margin_left,
                 &state,
                 metrics,
                 options,
@@ -4234,19 +4451,34 @@ fn layout_region_lines(
             .into_iter()
             .collect(),
         };
-        for item in items {
+        for mut item in items {
             if item.kind == PendingKind::Tab {
                 last_char = None;
             } else if let Some((ch, ref st, _)) = item.glyph {
                 last_char = Some((ch, st.clone()));
             }
 
-            let would_overflow = current.end_sub(Some(&item), max_sub) > max_sub;
-            if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
+            let current_line = lines.len();
+            let would_overflow = overflows(
+                current.end_sub(Some(&item), max_sub),
+                current.end_sub(None, max_sub),
+                max_sub,
+                line_just,
+                last_break_after,
+                &current,
+                state.hzone_right_256,
+            );
+            let ends_line = spaces_end_line(&item, &mut current, max_sub);
+            if ends_line {
+                last_break_after = Some(current.len());
+                current.push(item.clone());
+            }
+            if would_overflow && (ends_line || !item.suppress_at_wrap) && !current.is_empty() {
+                state.indents.first_line = false;
                 let fb = default_metrics_for(&state, metrics);
                 let head_len = last_break_after.map(|b| b + 1).unwrap_or(current.len());
                 if let Some(max_y) = stop_at_y {
-                    let (lh, _, _) =
+                    let (_, _, lh) =
                         compute_line_height_and_baseline(&current[..head_len], line_spacing_fp16, fb);
                     if !lines.is_empty() && y_top_wpu + lh > max_y {
                         stopped_reason = RegionStopReason::OverflowY;
@@ -4275,10 +4507,10 @@ fn layout_region_lines(
                         cursor_tok,
                         &mut cursor_pos,
                     );
+                    line_indents = state.indents;
                     line_start_tok = tail
                         .first()
-                        .map(|it| it.token_index)
-                        .unwrap_or(idx)
+                        .map_or(idx + usize::from(ends_line), |it| it.token_index)
                         .min(resume_tok);
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
@@ -4308,19 +4540,37 @@ fn layout_region_lines(
                         &mut cursor_pos,
                     );
                     last_break_after = None;
+                    line_indents = state.indents;
                     line_start_tok = line_end_tok.min(item.token_index);
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
                 }
             }
+            if boxes.is_empty() && would_overflow && current_line != lines.len() {
+                (line_margin_left, line_margin_right) = state.line_margins();
+                max_sub = (state.page_width_wpu - line_margin_right - line_margin_left).max(120) as i64
+                    * SUB_WPU_PER_WPU;
+            }
             if !boxes.is_empty() && margins_line != lines.len() {
                 margins_line = lines.len();
                 let h = default_metrics_for(&state, metrics).line_height_wpu;
                 (line_margin_left, line_margin_right) =
-                    boxes.margins(&mut y_top_wpu, h, state.page_width_wpu, x_left_wpu, mr);
+                    boxes.margins(
+                    &mut y_top_wpu,
+                    h,
+                    state.page_width_wpu,
+                    state.line_margins().0,
+                    state.line_margins().1,
+                );
                 max_sub = (state.page_width_wpu - line_margin_right - line_margin_left).max(120)
                     as i64
                     * SUB_WPU_PER_WPU;
+            }
+            if ends_line {
+                continue;
+            }
+            if would_overflow {
+                move_tab(&mut item, tok, &mut current, max_sub, line_margin_left, &state, metrics, options);
             }
             if current.is_empty() && item.kind != PendingKind::Tab {
                 if let Some(tab) = decimal_tab(&state, idx) {
@@ -4338,11 +4588,15 @@ fn layout_region_lines(
     if stopped_reason == RegionStopReason::EndOfSlice
         && (!current.is_empty()
             || lines.is_empty()
-            || (break_on_hcol && ends_in_empty_line(tokens, &lines)))
+            || ((break_on_hcol || table_cell.is_some()) && ends_in_empty_line(tokens, &lines)))
     {
+        // The last line of a table cell is never spaced.
+        if table_cell.is_some() {
+            line_spacing_fp16 = 65_536;
+        }
         let fb = default_metrics_for(&state, metrics);
         if let Some(max_y) = stop_at_y {
-            let (lh, _, _) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
+            let (_, _, lh) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
             if !lines.is_empty() && y_top_wpu + lh > max_y {
                 stopped_reason = RegionStopReason::OverflowY;
                 stopped_at_tok = line_start_tok;
@@ -4357,6 +4611,7 @@ fn layout_region_lines(
                     stopped_reason,
                     table_resume: None,
                     line_tops: LineTops::default(),
+                    indents: line_indents,
                 };
             }
         }
@@ -4389,6 +4644,7 @@ fn layout_region_lines(
         stopped_reason,
         table_resume: table_resume_out,
         line_tops: LineTops::default(),
+        indents: line_indents,
     }
 }
 
@@ -4509,6 +4765,7 @@ fn clip_cell(cell: &mut Rc<RegionLayoutOutput>, bottom_wpu: i32) {
         stopped_at_tok: cell.stopped_at_tok,
         stopped_reason: cell.stopped_reason,
         table_resume: cell.table_resume.clone(),
+        indents: cell.indents,
         line_tops: LineTops::default(),
     });
 }
@@ -5062,6 +5319,8 @@ struct ColumnsPageOutput {
     table_resume: Option<TableResume>,
     /// Consumed heights of a parallel row split at `next_tok` (empty when the row starts fresh).
     parallel_resume: Vec<i32>,
+    /// Indents of the paragraph that goes on at `next_tok`.
+    indents: Indents,
 }
 
 /// End of the column text that starts at `start_tok` (next Column Define/Off, HardPage, or EOF).
@@ -5146,6 +5405,7 @@ fn layout_columns_on_page(
             let mut cur_y = start_y_wpu;
             let mut overflowed = false;
             let mut table_resume = base_state.table_resume.clone();
+            let mut col_state = base_state.clone();
             // A break behind the last column starts a new row of columns below the longest one.
             while pos < region_end {
                 let row_fit = PageFit { page_is_empty: fit.page_is_empty && out_lines.is_empty(), ..fit };
@@ -5156,7 +5416,7 @@ fn layout_columns_on_page(
                 if def.col_type == ColumnType::BalancedNewspaper {
                     // Here every break ends the row.
                     let row = balanced_row(
-                        doc, tokens, pos..region_end, &cols, cur_y, row_fit, base_state, metrics, options,
+                        doc, tokens, pos..region_end, &cols, cur_y, row_fit, &col_state, metrics, options,
                         if cursor_pos.is_none() { cursor_tok } else { None }, notes,
                     );
                     if let Some(row) = row {
@@ -5171,6 +5431,7 @@ fn layout_columns_on_page(
                             c.line_index += base_li;
                             c
                         }));
+                        col_state.pass_columns(doc, tokens, pos..row.next_tok, Some(row.indents));
                         pos = row.next_tok;
                         let empty = row.end_y_wpu <= cur_y;
                         cur_y = row.end_y_wpu;
@@ -5184,7 +5445,6 @@ fn layout_columns_on_page(
                         continue;
                     }
                 }
-                let mut col_state = base_state.clone();
                 col_state.table_resume = table_resume.take();
                 let mut max_y = cur_y;
                 for (ci, &(cx, cw)) in cols.iter().enumerate() {
@@ -5222,6 +5482,8 @@ fn layout_columns_on_page(
                         }
                     }
                     max_y = max_y.max(out.end_y_wpu);
+                    let from = pos;
+                    let indents = out.indents;
                     col_state.table_resume = out.table_resume;
                     match out.stopped_reason {
                         RegionStopReason::EndOfSlice | RegionStopReason::TerminatingHardColumn => {
@@ -5238,8 +5500,9 @@ fn layout_columns_on_page(
                             overflowed = ci + 1 == num_cols && pos < region_end;
                         }
                     }
+                    col_state.pass_columns(doc, tokens, from..pos, Some(indents));
                 }
-                table_resume = col_state.table_resume;
+                table_resume = col_state.table_resume.take();
                 let empty = max_y <= cur_y;
                 cur_y = max_y;
                 if overflowed {
@@ -5260,6 +5523,7 @@ fn layout_columns_on_page(
                 turn_off_columns: !overflowed && turn_off_columns,
                 table_resume,
                 parallel_resume: Vec::new(),
+                indents: col_state.indents,
             }
         }
         ColumnType::Parallel | ColumnType::ParallelBlockProtect => {
@@ -5290,6 +5554,8 @@ fn layout_columns_on_page(
             let num_rows = (cells.len() + num_cols - 1) / num_cols;
             let mut parallel_resume: Vec<i32> = Vec::new();
             let mut cursor_claimed = false;
+            let mut col_state = base_state.clone();
+            let mut passed = start_tok;
             for ri in 0..num_rows {
                 let row_slice = &cells[ri * num_cols..((ri + 1) * num_cols).min(cells.len())];
                 let mut row_outs = Vec::with_capacity(row_slice.len());
@@ -5297,6 +5563,8 @@ fn layout_columns_on_page(
                 for (ci, &(s, e)) in row_slice.iter().enumerate() {
                     let (cx, cw) = cols[ci];
                     let cursor = if cursor_claimed { None } else { cursor_tok };
+                    col_state.pass_columns(doc, tokens, passed..s, None);
+                    passed = s;
                     let lay = || {
                         layout_region_lines(
                             doc,
@@ -5308,7 +5576,7 @@ fn layout_columns_on_page(
                             0,
                             None,
                             true,
-                            base_state,
+                            &col_state,
                             metrics,
                             options,
                             cursor,
@@ -5317,7 +5585,7 @@ fn layout_columns_on_page(
                         )
                     };
                     let out = match notes.scratch {
-                        Some(scr) => scr.region((s, e, cx, cx + cw, 0, cursor), base_state, notes, lay),
+                        Some(scr) => scr.region((s, e, cx, cx + cw, 0, cursor), &col_state, notes, lay),
                         None => Rc::new(lay()),
                     };
                     row_h = row_h.max(out.end_y_wpu);
@@ -5401,6 +5669,7 @@ fn layout_columns_on_page(
                 turn_off_columns: !overflowed && turn_off_columns,
                 table_resume: None,
                 parallel_resume,
+                indents: Indents::default(),
             }
         }
     }
@@ -5481,7 +5750,7 @@ fn balanced_row(
                     ..c
                 });
             }
-            y += l.line_height_wpu;
+            y += flow.lines.get(li + 1).map_or(l.line_height_wpu, |next| next.y_top_wpu - line.y_top_wpu);
             lines.push(l);
         }
         max_y = max_y.max(y);
@@ -5502,6 +5771,7 @@ fn balanced_row(
         turn_off_columns: false,
         table_resume: None,
         parallel_resume: Vec::new(),
+        indents: Indents::default(),
     })
 }
 
@@ -5784,6 +6054,18 @@ fn walk_note_refs(
     tokens: &GapBuffer<Token>,
     range: std::ops::Range<usize>,
     state: &mut LayoutState,
+    f: impl FnMut(usize, BlockNote),
+) {
+    walk_codes(doc, tokens, range, false, state, f);
+}
+
+/// Like [`walk_note_refs`]. With `all`, every formatting code changes `state`.
+fn walk_codes(
+    doc: &Document,
+    tokens: &GapBuffer<Token>,
+    range: std::ops::Range<usize>,
+    all: bool,
+    state: &mut LayoutState,
     mut f: impl FnMut(usize, BlockNote),
 ) {
     let mut undo_depth = 0usize;
@@ -5804,9 +6086,12 @@ fn walk_note_refs(
                     let num = *seq;
                     *seq = num.saturating_add(1);
                     f(idx, BlockNote { kind, pid, num, method });
-                } else if rv.note_set_number().is_some() || rv.note_method().is_some() {
+                } else if all || rv.note_set_number().is_some() || rv.note_method().is_some() {
                     state.apply_inline_formatting_token(tok, doc);
                 }
+            }
+            tok if all => {
+                state.apply_inline_formatting_token(tok, doc);
             }
             _ => {}
         }
@@ -5990,7 +6275,7 @@ fn layout_single_page(
         // Pre-scan leading non-visible formatting tokens before the first content token or break
         // so page chrome (headers, footers, page numbers, top/bottom margins, paper size) takes
         // effect immediately on this page without requiring a hoist retry.
-        let mut pre_idx = page_start_tok;
+        let mut pre_idx = page_end::text_start(tokens, page_start_tok);
         let mut pre_f1 = f1_skip_depth;
         // Footnotes continued from the previous page stand at the foot of this one. When they
         // leave no room for text, the page holds only notes and the text goes on after it.
@@ -6024,7 +6309,7 @@ fn layout_single_page(
         if !only_footnotes && state.table_resume.is_none() && state.parallel_resume.is_empty() {
             while pre_idx < tokens.len() {
                 max_inspected_tok = max_inspected_tok.max(pre_idx);
-                let tok = &tokens[pre_idx];
+                let tok = page_end::wake(&tokens[pre_idx]);
                 if let Token::RawFixed { code: 0xF1, payload } = tok {
                     if let Some(&sub) = payload.first() {
                         if sub == 0x00 {
@@ -6161,10 +6446,11 @@ fn layout_single_page(
         let mut line_start_tok = page_start_tok;
         let mut line_start_state = state.clone();
         let mut line_start_f1 = f1_skip_depth_at_page_start;
+        let mut paragraph_lines = page_end::LastLines::default();
         let mut line_start_footnotes_len = page_footnotes.len();
         let mut last_break_footnotes_len = page_footnotes.len();
-        let mut line_margin_left = state.margin_left_wpu;
-        let mut line_margin_right = state.margin_right_wpu;
+        state.before_line();
+        let (mut line_margin_left, mut line_margin_right) = state.line_margins();
         let mut line_just = state.justification;
         let mut line_spacing_fp16 = state.line_spacing_fp16;
         let mut cur_sub_wpu = 0i64;
@@ -6191,6 +6477,8 @@ fn layout_single_page(
         let mut cancel_next_hyphen = false;
         // Characters of a merge command still to be placed, last one first, with its token.
         let mut merge_text: Option<(usize, Vec<char>)> = None;
+        // The number that is shown at a token, with its characters still to come in reverse.
+        let mut number_text: Option<(usize, Vec<char>)> = None;
 
         if only_footnotes {
             page_ended_by_overflow = true;
@@ -6292,7 +6580,7 @@ fn layout_single_page(
                     state.in_block_protect = on;
                     block_protect_start = None;
                 }
-                line_spacing_fp16 = state.line_spacing_fp16.min(65_536);
+                line_spacing_fp16 = state.line_spacing_fp16;
                 line_start_tok = idx;
                 line_start_state = state.clone();
                 line_start_f1 = f1_skip_depth;
@@ -6379,7 +6667,7 @@ fn layout_single_page(
                     let min_next =
                         if lines.is_empty() && page_footnotes.is_empty() { idx + 1 } else { idx };
                     next_page_start_tok = out.next_tok.max(min_next).min(tokens.len());
-                    walk_note_refs(doc, tokens, columns_tok..next_page_start_tok, &mut state, |_, _| {});
+                    state.pass_columns(doc, tokens, columns_tok..next_page_start_tok, Some(out.indents));
                     next_page_state = state.clone();
                     next_page_state.active_columns = Some(active_col);
                     next_page_state.table_resume = out.table_resume;
@@ -6392,7 +6680,7 @@ fn layout_single_page(
                         state.column_border = false;
                     }
                     idx = out.next_tok;
-                    walk_note_refs(doc, tokens, columns_tok..idx, &mut state, |_, _| {});
+                    state.pass_columns(doc, tokens, columns_tok..idx, None);
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
@@ -6413,7 +6701,7 @@ fn layout_single_page(
             if lines_empty {
                 return false;
             }
-            let (lh, _, _) = compute_line_height_and_baseline(items, spacing_fp16, fb);
+            let (_, _, lh) = compute_line_height_and_baseline(items, spacing_fp16, fb);
             let (earlier, new) = footnotes.split_at(earlier_footnotes.min(footnotes.len()));
             !footnotes_allow_line(
                 footnote_block_height_wpu(earlier, gap),
@@ -6425,7 +6713,7 @@ fn layout_single_page(
 
         while idx < tokens.len() {
             max_inspected_tok = max_inspected_tok.max(idx);
-            let tok = &tokens[idx];
+            let tok = page_end::wake(&tokens[idx]);
 
             if let Token::RawFixed { code: 0xF1, payload } = tok {
                 if let Some(&sub) = payload.first() {
@@ -6592,7 +6880,13 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if let Some(on_kind) = rv.inline_number_on() {
+                let number_left = number_text.as_ref().filter(|n| n.0 == idx).map(|n| n.1.len());
+                if let (Some(on_kind), None | Some(0)) = (rv.inline_number_on(), number_left) {
+                    if number_left.is_some() {
+                        skip_inline_number = Some(on_kind);
+                        idx += 1;
+                        continue;
+                    }
                     let expanded = match on_kind {
                         InlineNumberKind::PageNumber => {
                             state.page_number_method.format_number(displayed_page_number)
@@ -6616,25 +6910,7 @@ fn layout_single_page(
                             state.endnote_method.format_number(n)
                         }
                     };
-                    for ch in expanded.chars() {
-                        let mut it = make_char_pending_item(
-                            idx,
-                            ch,
-                            &state,
-                            metrics,
-                            options,
-                            last_char.as_ref(),
-                        );
-                        it.hyperlink_slot = active_hyperlink_slot;
-                        if let Some((c, ref st, _)) = it.glyph {
-                            last_char = Some((c, st.clone()));
-                        }
-                        cur_sub_wpu += it.sub_wpu_width;
-                        current.push(it);
-                    }
-                    skip_inline_number = Some(on_kind);
-                    idx += 1;
-                    continue;
+                    number_text = Some((idx, expanded.chars().rev().collect()));
                 }
                 if let Some(restart) = rv.endnote_placement() {
                     if !current.is_empty() {
@@ -6720,33 +6996,24 @@ fn layout_single_page(
                 }
                 let para_number = rv.para_number_display_on().map(|l| state.outline.format_level(l));
                 let counter = rv.counter_op();
-                if para_number.is_some() || counter.is_some() {
+                if number_left == Some(0) {
                     skip_para_number = para_number.is_some();
+                    skip_counter_off = !skip_para_number;
+                    idx += 1;
+                    continue;
+                }
+                if number_left.is_none() && (para_number.is_some() || counter.is_some()) {
+                    let is_counter = para_number.is_none();
                     let shown = para_number.or_else(|| {
                         let (pid, op) = counter.as_ref()?;
                         state.apply_counter(doc, *pid, op)
                     });
-                    if let Some(txt) = shown {
-                        for ch in txt.chars() {
-                            let mut it = make_char_pending_item(
-                                idx,
-                                ch,
-                                &state,
-                                metrics,
-                                options,
-                                last_char.as_ref(),
-                            );
-                            it.hyperlink_slot = active_hyperlink_slot;
-                            if let Some((c, ref st, _)) = it.glyph {
-                                last_char = Some((c, st.clone()));
-                            }
-                            cur_sub_wpu += it.sub_wpu_width;
-                            current.push(it);
-                        }
-                        skip_counter_off = !skip_para_number;
-                    }
-                    idx += 1;
-                    continue;
+                    let Some(txt) = shown else {
+                        skip_para_number = !is_counter;
+                        idx += 1;
+                        continue;
+                    };
+                    number_text = Some((idx, txt.chars().rev().collect()));
                 }
             }
 
@@ -6820,8 +7087,8 @@ fn layout_single_page(
                                 &mut y_top_wpu,
                                 default_metrics_for(&state, metrics).line_height_wpu,
                                 page_width_wpu,
-                                state.margin_left_wpu + state.temp_left_indent_wpu,
-                                state.margin_right_wpu + state.temp_right_indent_wpu,
+                                state.line_margins().0,
+                                state.line_margins().1,
                             );
                         }
                         cur_sub_wpu += item.sub_wpu_width;
@@ -6883,8 +7150,8 @@ fn layout_single_page(
                             &mut y_top_wpu,
                             fb.line_height_wpu,
                             page_width_wpu,
-                            state.margin_left_wpu + state.temp_left_indent_wpu,
-                            state.margin_right_wpu + state.temp_right_indent_wpu,
+                            state.line_margins().0,
+                            state.line_margins().1,
                             chrome.body_bottom_wpu,
                             (tokens, idx + 1),
                         ) {
@@ -7015,11 +7282,10 @@ fn layout_single_page(
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
-                last_break_footnotes_len = page_footnotes.len();
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    last_break_footnotes_len = page_footnotes.len();
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_just = state.justification;
-                    line_spacing_fp16 = state.line_spacing_fp16.min(65_536);
+                    line_spacing_fp16 = state.line_spacing_fp16;
                     ended_after_block = true;
                     continue;
                 }
@@ -7135,7 +7401,7 @@ fn layout_single_page(
                     if out.overflowed {
                         page_ended_by_overflow = true;
                         next_page_start_tok = out.next_tok.max(idx + 1).min(tokens.len());
-                        walk_note_refs(doc, tokens, columns_tok..next_page_start_tok, &mut state, |_, _| {});
+                        state.pass_columns(doc, tokens, columns_tok..next_page_start_tok, Some(out.indents));
                         next_page_state = state.clone();
                         next_page_state.active_columns = Some(col_def);
                         next_page_state.table_resume = out.table_resume;
@@ -7148,16 +7414,15 @@ fn layout_single_page(
                         state.column_border = false;
                     }
                     idx = out.next_tok;
-                    walk_note_refs(doc, tokens, columns_tok..idx, &mut state, |_, _| {});
+                    state.pass_columns(doc, tokens, columns_tok..idx, None);
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
-                last_break_footnotes_len = page_footnotes.len();
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    last_break_footnotes_len = page_footnotes.len();
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
                     ended_after_block = true;
@@ -7242,9 +7507,9 @@ fn layout_single_page(
 
             if state.apply_inline_formatting_token(tok, doc) {
                 if current.is_empty() {
+                    state.before_line();
                     line_just = state.justification;
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_spacing_fp16 = state.line_spacing_fp16;
                 }
                 idx += 1;
@@ -7367,61 +7632,14 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if rv.group == 0xE0 {
-                    match rv.tab_action() {
-                        Some(crate::codes::TabAction::LeftIndent) => {
-                            let (_, sp_st, _) = state.effective_style_and_offset(' ');
-                            let sp_em = metrics
-                                .char_width_em(&FontStyle { bold: false, ..sp_st }, ' ')
-                                as i64;
-                            let sp_wpu = div_round_i64(sp_em * sp_st.size_50pt as i64, SUB_WPU_PER_WPU);
-                            let cur_wpu = div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU);
-                            let (stop, _, _) =
-                                resolve_next_tab_stop(cur_wpu, sp_wpu, &state, options);
-                            state.temp_left_indent_wpu =
-                                stop.clamp(0, (page_width_wpu - state.margin_left_wpu).max(0) as i64 / 2)
-                                    as i32;
-                        }
-                        Some(crate::codes::TabAction::DoubleIndent) => {
-                            let (_, sp_st, _) = state.effective_style_and_offset(' ');
-                            let sp_em = metrics
-                                .char_width_em(&FontStyle { bold: false, ..sp_st }, ' ')
-                                as i64;
-                            let sp_wpu = div_round_i64(sp_em * sp_st.size_50pt as i64, SUB_WPU_PER_WPU);
-                            let cur_wpu = div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU);
-                            let (stop, _, _) =
-                                resolve_next_tab_stop(cur_wpu, sp_wpu, &state, options);
-                            let ind =
-                                stop.clamp(0, (page_width_wpu - state.margin_left_wpu).max(0) as i64 / 3)
-                                    as i32;
-                            state.temp_left_indent_wpu = ind;
-                            state.temp_right_indent_wpu = ind;
-                            line_margin_right =
-                                state.margin_right_wpu + state.temp_right_indent_wpu;
-                        }
-                        Some(crate::codes::TabAction::BackTab) => {
-                            let step = options.tab_interval_wpu.max(120);
-                            if current.last().is_some_and(|it| {
-                                it.kind == PendingKind::Tab && it.tab_meta.is_none()
-                            }) {
-                                if let Some(popped) = current.pop() {
-                                    cur_sub_wpu = (cur_sub_wpu - popped.sub_wpu_width).max(0);
-                                    last_break_after =
-                                        current.iter().rposition(|it| it.can_break_after);
-                                }
-                            } else {
-                                state.first_line_hang_wpu = (state.first_line_hang_wpu - step)
-                                    .max(-state.temp_left_indent_wpu.max(step));
-                                line_margin_left = (state.margin_left_wpu
-                                    + state.temp_left_indent_wpu
-                                    + state.first_line_hang_wpu)
-                                    .max(0);
-                            }
-                            idx += 1;
-                            continue;
-                        }
-                        _ => {}
-                    }
+                let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
+                if indent::is_ignored(rv, &current, &state)
+                    || indent::apply(rv, &mut current, margins, &mut state, metrics, options)
+                {
+                    cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
+                    last_break_after = current.iter().rposition(|it| it.can_break_after);
+                    idx += 1;
+                    continue;
                 }
             }
             ended_after_block = false;
@@ -7470,19 +7688,17 @@ fn layout_single_page(
                     cur_sub_wpu = 0;
                     last_char = None;
                     last_break_after = None;
+                    y_top_wpu += state.space_below_paragraph(&lines);
                     cancel_next_hyphen = false;
-                    state.temp_left_indent_wpu = 0;
-                    state.temp_right_indent_wpu = 0;
-                    state.first_line_hang_wpu = 0;
+                    state.start_paragraph();
                     line_start_tok = idx + 1;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
-                last_break_footnotes_len = page_footnotes.len();
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    last_break_footnotes_len = page_footnotes.len();
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
                     idx += 1;
@@ -7531,19 +7747,17 @@ fn layout_single_page(
                     cur_sub_wpu = 0;
                     last_char = None;
                     last_break_after = None;
+                    y_top_wpu += state.space_below_paragraph(&lines);
                     cancel_next_hyphen = false;
-                    state.temp_left_indent_wpu = 0;
-                    state.temp_right_indent_wpu = 0;
-                    state.first_line_hang_wpu = 0;
+                    state.start_paragraph();
                     line_start_tok = idx + 1;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
-                last_break_footnotes_len = page_footnotes.len();
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    last_break_footnotes_len = page_footnotes.len();
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
                     idx += 1;
@@ -7590,6 +7804,7 @@ fn layout_single_page(
                         Some((&mut hyperlinks, &hyperlink_defs)),
                     );
                     page_ended_by_hpg = true;
+                    state.start_paragraph();
                     next_page_start_tok = idx + 1;
                     next_page_state = state.clone();
                     next_page_f1 = f1_skip_depth;
@@ -7636,6 +7851,7 @@ fn layout_single_page(
                         Some((&mut hyperlinks, &hyperlink_defs)),
                     );
                     page_ended_by_hpg = true;
+                    state.start_paragraph();
                     next_page_start_tok = idx + 1;
                     next_page_state = state.clone();
                     next_page_f1 = f1_skip_depth;
@@ -7655,8 +7871,8 @@ fn layout_single_page(
                     &mut y_top_wpu,
                     fb.line_height_wpu,
                     page_width_wpu,
-                    state.margin_left_wpu + state.temp_left_indent_wpu,
-                    state.margin_right_wpu + state.temp_right_indent_wpu,
+                    state.line_margins().0,
+                    state.line_margins().1,
                     chrome.body_bottom_wpu,
                     (tokens, idx),
                 ) {
@@ -7668,12 +7884,19 @@ fn layout_single_page(
                 * SUB_WPU_PER_WPU;
             let eff_cur_sub = current.end_sub(None, max_sub);
             let merge_char = merge_text.as_mut().filter(|m| m.0 == idx).and_then(|m| m.1.pop());
-            let item = match merge_char {
-                Some(ch) => Some(make_merge_pending_item(idx, ch, &state, metrics, options)),
-                None => make_token_pending_item(
+            let number = number_text.as_mut().filter(|n| n.0 == idx);
+            let is_number = number.is_some();
+            let item = match (merge_char, number) {
+                (Some(ch), _) => Some(make_merge_pending_item(idx, ch, &state, metrics, options)),
+                (None, Some(n)) => n
+                    .1
+                    .pop()
+                    .map(|ch| make_char_pending_item(idx, ch, &state, metrics, options, last_char.as_ref())),
+                (None, None) => make_token_pending_item(
                     tok,
                     idx,
                     eff_cur_sub,
+                    line_margin_left,
                     &state,
                     metrics,
                     options,
@@ -7681,7 +7904,7 @@ fn layout_single_page(
                 ),
             };
             let Some(mut item) = item else {
-                idx += 1;
+                idx += usize::from(!is_number);
                 continue;
             };
             item.hyperlink_slot = active_hyperlink_slot;
@@ -7692,13 +7915,30 @@ fn layout_single_page(
                 last_char = Some((ch, st.clone()));
             }
 
-            let would_overflow = current.end_sub(Some(&item), max_sub) > max_sub;
+            let would_overflow = overflows(
+                current.end_sub(Some(&item), max_sub),
+                current.end_sub(None, max_sub),
+                max_sub,
+                line_just,
+                last_break_after,
+                &current,
+                state.hzone_right_256,
+            );
 
-            // Soft spaces at the right margin stay on the current line (suppressed at wrap).
-            if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
+            // Spaces at the right margin stay on the current line, but only two that do not fit.
+            let ends_line = spaces_end_line(&item, &mut current, max_sub);
+            if ends_line {
+                last_break_after = Some(current.len());
+                last_break_state = state.clone();
+                last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
+                current.push(item.clone());
+            }
+            if would_overflow && (ends_line || !item.suppress_at_wrap) && !current.is_empty() {
+                state.indents.first_line = false;
                 let fb = default_metrics_for(&state, metrics);
                 // Auto H-Zone hyphenation when enabled and no explicit break sits inside the word.
-                if state.hyphenation_enabled && !cancel_next_hyphen {
+                if state.hyphenation_enabled && !state.foreign_language && !cancel_next_hyphen {
                     if let Some((cur_ch, _, _)) = item.glyph {
                         if cur_ch.is_ascii_alphabetic() {
                             let w_start = current
@@ -7837,15 +8077,22 @@ fn layout_single_page(
                         &mut cursor_pos,
                         Some((&mut hyperlinks, &hyperlink_defs)),
                     );
-                    line_start_tok = tail.first().map(|it| it.token_index).unwrap_or(idx);
-                    line_start_state = last_break_state.clone();
+                    let filled_from = line_start_tok;
+                    line_start_tok = tail.first().map_or(idx + usize::from(ends_line), |it| it.token_index);
+                    last_break_state.indents.first_line = false;
+                    let start_state = std::mem::replace(&mut line_start_state, last_break_state.clone());
+                    paragraph_lines.push(LineStart {
+                        token: filled_from,
+                        state: start_state,
+                        f1: line_start_f1,
+                        footnotes: line_start_footnotes_len,
+                    });
                     line_start_f1 = last_break_f1;
                     line_start_footnotes_len = last_break_footnotes_len;
                     if line_start_tok > resume_tok {
                         line_start_tok = resume_tok;
                     }
-                    line_margin_left = state.margin_left_wpu + state.temp_left_indent_wpu;
-                    line_margin_right = state.margin_right_wpu + state.temp_right_indent_wpu;
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     if !active_exclusions.is_empty() {
                         let (eml, emr) = constrain_margins_for_exclusions(
                             &active_exclusions,
@@ -7906,15 +8153,19 @@ fn layout_single_page(
                     );
                     cur_sub_wpu = 0;
                     last_break_after = None;
+                    paragraph_lines.push(LineStart {
+                        token: line_start_tok,
+                        state: std::mem::replace(&mut line_start_state, state.clone()),
+                        f1: line_start_f1,
+                        footnotes: line_start_footnotes_len,
+                    });
                     line_start_tok = item.token_index;
-                    line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
-                last_break_footnotes_len = page_footnotes.len();
-                    line_margin_left = state.margin_left_wpu + state.temp_left_indent_wpu;
-                    line_margin_right = state.margin_right_wpu + state.temp_right_indent_wpu;
+                    last_break_footnotes_len = page_footnotes.len();
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     if !active_exclusions.is_empty() {
                         let (eml, emr) = constrain_margins_for_exclusions(
                             &active_exclusions,
@@ -7932,6 +8183,13 @@ fn layout_single_page(
                 }
             }
 
+            if ends_line {
+                idx += 1;
+                continue;
+            }
+            if would_overflow {
+                move_tab(&mut item, tok, &mut current, max_sub_of(page_width_wpu, line_margin_left, line_margin_right), line_margin_left, &state, metrics, options);
+            }
             if item.kind == PendingKind::Space || item.kind == PendingKind::Tab {
                 cancel_next_hyphen = false;
             }
@@ -7943,7 +8201,7 @@ fn layout_single_page(
                 last_break_footnotes_len = page_footnotes.len();
             }
             current.push(item);
-            if merge_text.as_ref().is_none_or(|m| m.0 != idx || m.1.is_empty()) {
+            if !is_number && merge_text.as_ref().is_none_or(|m| m.0 != idx || m.1.is_empty()) {
                 idx += 1;
             }
         }
@@ -8079,13 +8337,18 @@ fn layout_single_page(
         let continues =
             next_page_state.table_resume.is_some() || !next_page_state.parallel_resume.is_empty();
         if page_ended_by_overflow && state.widow_orphan && lines.len() >= 2 && !continues {
-            let last_idx = lines.len() - 1;
-            let last_is_soft = lines[last_idx].ended_by == LineBreakKind::SoftReturn;
-            let prev_is_soft = lines[last_idx - 1].ended_by == LineBreakKind::SoftReturn;
-            if last_is_soft && !prev_is_soft {
-                // Single orphan line at bottom of this page: push it to the next page.
-                let pushed = lines.pop().expect("len >= 2");
-                next_page_start_tok = pushed.start_token;
+            let soft = lines.iter().rev().take_while(|l| l.ended_by == LineBreakKind::SoftReturn).count();
+            let ends_with_next = tokens.get(idx).is_none_or(page_end::ends_paragraph);
+            let moved = page_end::lines_to_move(soft, ends_with_next);
+            if moved > 0 && moved < lines.len() {
+                if let Some(start) = paragraph_lines.back(moved) {
+                    lines.truncate(lines.len() - moved);
+                    page_footnotes.truncate(start.footnotes);
+                    next_page_start_tok = start.token;
+                    next_page_state = start.state;
+                    next_page_f1 = start.f1;
+                    cursor_pos = cursor_pos.filter(|c| c.line_index < lines.len());
+                }
             }
         }
 
