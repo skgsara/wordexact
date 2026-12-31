@@ -1368,7 +1368,10 @@ struct LayoutState {
     /// Right hyphenation zone in 1/256 of the line width.
     hzone_right_256: u8,
     /// Binding offset, already part of the left margin.
-    binding_wpu: i32,
+    /// Binding offset for odd pages: the edge (0 left, 1 right, 2 top, 3 bottom) and its width.
+    binding: (u8, i32),
+    /// What the binding offset adds to the margins now, in the same order.
+    bound: [i32; 4],
     /// Widths of letters and spaces in percent of the normal ones.
     letter_word_spacing: (u16, u16),
     /// Line height set by a code instead of the font's; 0 = automatic.
@@ -1550,7 +1553,8 @@ impl LayoutState {
             foreign_language: false,
             hzone_left_pct: 10,
             hzone_right_256: DEFAULT_HZONE_RIGHT_256,
-            binding_wpu: 0,
+            binding: (0, 0),
+            bound: [0; 4],
             letter_word_spacing: (100, 100),
             fixed_line_wpu: 0,
             widow_orphan: false,
@@ -1661,6 +1665,22 @@ impl LayoutState {
         (draw_ch, style, y_shift_wpu)
     }
 
+    /// Add the binding offset to the margin of its edge, on even pages of the opposite one.
+    fn bind(&mut self) {
+        let (edge, width) = self.binding;
+        let edge = usize::from(edge) ^ usize::from(self.displayed_page_number % 2 == 0);
+        let margins = [
+            &mut self.margin_left_wpu,
+            &mut self.margin_right_wpu,
+            &mut self.margin_top_wpu,
+            &mut self.margin_bottom_wpu,
+        ];
+        for (i, margin) in margins.into_iter().enumerate() {
+            let new = if i == edge { width } else { 0 };
+            *margin += new - std::mem::replace(&mut self.bound[i], new);
+        }
+    }
+
     fn apply_sheet_code(&mut self, code: &SheetCode) {
         let page = (self.page_width_wpu, self.page_height_wpu);
         let margins = [
@@ -1690,6 +1710,8 @@ impl LayoutState {
             self.margin_right_wpu = right;
             self.margin_top_wpu = top;
             self.margin_bottom_wpu = bottom;
+            self.bound = [0; 4];
+            self.bind();
         }
         let size = match (code, &self.sheet) {
             (SheetCode::Labels(form), _) => form.label,
@@ -1702,11 +1724,11 @@ impl LayoutState {
     fn apply_page_token(&mut self, token: &Token, suppress_mask: &mut u8, doc: &Document) -> bool {
         match &*token.typed() {
             Token::MarginTop(w) => {
-                self.margin_top_wpu = w.0;
+                self.margin_top_wpu = w.0 + self.bound[2];
                 true
             }
             Token::MarginBottom(w) => {
-                self.margin_bottom_wpu = w.0;
+                self.margin_bottom_wpu = w.0 + self.bound[3];
                 true
             }
             Token::RawVariable(raw) => {
@@ -1897,11 +1919,11 @@ impl LayoutState {
             Token::RawVariable(rv) if self.para_format.read(rv) => true,
             Token::MarginLeft(_) | Token::MarginRight(_) if self.note_column.is_some() => true,
             Token::MarginLeft(w) => {
-                self.margin_left_wpu = w.0 + self.binding_wpu;
+                self.margin_left_wpu = w.0 + self.bound[0];
                 true
             }
             Token::MarginRight(w) => {
-                self.margin_right_wpu = w.0;
+                self.margin_right_wpu = w.0 + self.bound[1];
                 true
             }
             Token::AttrOn(attr) => {
@@ -1983,11 +2005,9 @@ impl LayoutState {
                     self.hzone_left_pct = pct;
                     handled = true;
                 }
-                if let Some((edge, width)) = raw.binding_offset() {
-                    // Only the left edge is known from a real file.
-                    let width = if edge == 0 { width } else { 0 };
-                    self.margin_left_wpu += width - self.binding_wpu;
-                    self.binding_wpu = width;
+                if let Some(binding) = raw.binding_offset() {
+                    self.binding = binding;
+                    self.bind();
                     handled = true;
                 }
                 if let Some(percent) = raw.letter_word_spacing() {
@@ -3244,8 +3264,8 @@ fn layout_subdocument(
         page_width_wpu: page_state.page_width_wpu,
         page_height_wpu: page_state.page_height_wpu,
         // WP 8.1 starts these texts with margins of 1 inch, whatever the document or its style sets.
-        margin_left_wpu: default_page.margin_left.0,
-        margin_right_wpu: default_page.margin_right.0,
+        margin_left_wpu: default_page.margin_left.0 + page_state.bound[0],
+        margin_right_wpu: default_page.margin_right.0 + page_state.bound[1],
         margin_top_wpu: page_state.margin_top_wpu,
         margin_bottom_wpu: page_state.margin_bottom_wpu,
         base_family: initial_font_family.into(),
@@ -3280,7 +3300,8 @@ fn layout_subdocument(
         foreign_language: false,
         hzone_left_pct: 10,
         hzone_right_256: DEFAULT_HZONE_RIGHT_256,
-        binding_wpu: page_state.binding_wpu,
+        binding: page_state.binding,
+        bound: page_state.bound,
         letter_word_spacing: (100, 100),
         fixed_line_wpu: 0,
         widow_orphan: false,
@@ -3861,7 +3882,8 @@ fn build_page_number_line(
         foreign_language: false,
         hzone_left_pct: 10,
         hzone_right_256: DEFAULT_HZONE_RIGHT_256,
-        binding_wpu: 0,
+        binding: (0, 0),
+        bound: [0; 4],
         letter_word_spacing: (100, 100),
         fixed_line_wpu: 0,
         widow_orphan: false,
@@ -7058,6 +7080,9 @@ fn layout_single_page(
                 state.apply_page_token(htok, &mut suppress_mask, doc);
             }
         }
+
+        // The page has its number now, which decides the side of the binding offset.
+        state.bind();
 
         if state.footnote_options.restart_each_page {
             state.footnote_seq = 1;

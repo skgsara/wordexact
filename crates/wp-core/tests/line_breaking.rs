@@ -323,3 +323,43 @@ fn margins_of_the_document_do_not_move_headers_and_notes() {
         }
     }
 }
+
+/// WP 8.1 adds the binding offset to its edge on odd pages and to the opposite edge on even ones,
+/// by the number of the page.
+#[test]
+fn the_binding_offset_changes_sides() {
+    let make = |edge: u8, first: Option<u16>| {
+        let mut d = Document::new();
+        d.insert_tokens(&[code(0xD1, 0x0F, &[edge, 0x58, 0x02])]);
+        if let Some(number) = first {
+            d.insert_new_page_number(number);
+        }
+        d.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, &chars("head"));
+        for page in 0..3 {
+            if page > 0 {
+                d.insert_token(Token::HardPage);
+            }
+            d.insert_tokens(&chars("body"));
+            d.insert_footnote(&chars("note"));
+        }
+        d
+    };
+    let margins = |d: &Document| {
+        let of_page = |p: &std::sync::Arc<PageLayout>| {
+            let left = p.lines[0].glyphs[0].x_wpu;
+            assert_eq!((p.header_lines[0].glyphs[0].x_wpu, p.footnote_lines[0].glyphs[0].x_wpu), (left, left));
+            [left, p.margin_right_wpu, p.header_lines[0].y_top_wpu, p.margin_bottom_wpu]
+        };
+        layout(d).pages.iter().map(of_page).collect::<Vec<_>>()
+    };
+    let at = |edge: usize| {
+        let mut m = [1200; 4];
+        m[edge] += 600;
+        m
+    };
+    for edge in 0..4u8 {
+        let (this, opposite) = (at(edge.into()), at(usize::from(edge) ^ 1));
+        assert_eq!(margins(&make(edge, None)), [this, opposite, this], "edge {edge}");
+        assert_eq!(margins(&make(edge, Some(2))), [opposite, this, opposite], "edge {edge}");
+    }
+}

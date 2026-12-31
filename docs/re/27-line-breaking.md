@@ -47,7 +47,10 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 - Right, center and decimal text that is too wide for its place goes back over the text before it. Text
   set at the margins (`E0 40`, `E0 80`) goes back to the left margin and only then wraps.
 - `D3 0A` to `0D` (paragraph spacing, first line, left and right adjustment) take effect in the next paragraph.
-- Binding offset `D1 0F` (edge u8, width u16) adds to the margin of its edge and moves the tab stops with it.
+- Binding offset `D1 0F` (edge u8: 0 left, 1 right, 2 top, 3 bottom; width u16) adds to the margin of its
+  edge on pages with an odd number, and to that of the opposite edge on even ones. Tab stops, tables, columns,
+  headers, footers, notes and page numbers move along. A code in the middle of a page holds for the whole
+  page in WP; here for the text that follows it.
 
 ### Codes WP puts in itself
 

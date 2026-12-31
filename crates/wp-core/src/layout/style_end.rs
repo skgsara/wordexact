@@ -93,8 +93,12 @@ impl LayoutState {
     /// Set what `code` sets to its value in `before`.
     fn restore(&mut self, code: &Token, before: &LayoutState, doc: &Document) {
         match code {
-            Token::MarginLeft(_) => self.margin_left_wpu = before.margin_left_wpu,
-            Token::MarginRight(_) => self.margin_right_wpu = before.margin_right_wpu,
+            Token::MarginLeft(_) => {
+                self.margin_left_wpu = before.margin_left_wpu - before.bound[0] + self.bound[0];
+            }
+            Token::MarginRight(_) => {
+                self.margin_right_wpu = before.margin_right_wpu - before.bound[1] + self.bound[1];
+            }
             // Attributes are counted, so an Off undoes the On of the style and nothing else.
             Token::AttrOff(_) | Token::AttrOn(_) => {
                 self.apply_inline_formatting_token(code, doc);

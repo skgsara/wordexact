@@ -1760,7 +1760,7 @@ impl RawVariableFunction {
         }
     }
 
-    /// Decode a Binding Offset (`0xD1 0x0F`): the edge (0 = left) and its width.
+    /// Decode a Binding Offset (`0xD1 0x0F`): the edge (0 left, 1 right, 2 top, 3 bottom) and its width.
     pub fn binding_offset(&self) -> Option<(u8, i32)> {
         if (self.group, self.subgroup) != (0xD1, 0x0F) {
             return None;
