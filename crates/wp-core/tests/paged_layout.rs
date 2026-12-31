@@ -433,3 +433,27 @@ fn the_caret_is_on_the_page_that_shows_its_text() {
         );
     }
 }
+
+/// An edit that the first page has read leaves no exact page, but the pages behind it still wait
+/// to be confirmed.
+#[test]
+fn a_character_typed_on_the_first_page_keeps_the_pages_behind_it() {
+    let mut doc = long_text(360);
+    let opts = LayoutOptions::default();
+    let mut paged = PagedLayout::new();
+    doc.set_cursor(doc.min_cursor() + 20);
+    paged.view(&doc, &FallbackMetrics, &opts, 0..1);
+    while paged.advance(50, &doc, &FallbackMetrics) {}
+    let pages = paged.exact_pages();
+    assert!(pages > 50 && paged.is_complete(), "{pages} pages");
+    let before = paged.laid_out();
+    doc.insert_str("h");
+    paged.sync(&doc, &opts);
+    paged.view(&doc, &FallbackMetrics, &opts, 0..1);
+    while paged.advance(50, &doc, &FallbackMetrics) {}
+    let work = paged.laid_out() - before;
+    assert_eq!(paged.exact_pages(), pages);
+    assert!(work < 10, "{work} pages laid out");
+    let full = paged.full(&doc, &FallbackMetrics, &opts);
+    assert!(full == layout_document_pages(&doc, &FallbackMetrics, &opts));
+}

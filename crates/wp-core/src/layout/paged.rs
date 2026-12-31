@@ -241,7 +241,9 @@ impl PagedLayout {
     /// called after each edit, because a document remembers only its last few edits.
     pub fn sync(&mut self, doc: &Document, options: &LayoutOptions) {
         let rev = doc.revision();
-        let same = !self.head.is_empty() && self.doc_id == doc.doc_id() && self.options == *options;
+        // An edit on the first page leaves no exact page, only the frontier and the tail.
+        let known = !self.head.is_empty() || self.frontier.is_some();
+        let same = known && self.doc_id == doc.doc_id() && self.options == *options;
         if same && rev == self.revision {
             return;
         }
