@@ -41,7 +41,17 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   paragraph end.
   An indent that finds no stop there either starts over at the margin of the paragraph.
 - An indent holds to the end of the paragraph, also across soft page and column ends. A hard page or a
-  hard return ends it. A double indent moves the right margin in by the same distance.
+  hard return ends it.
+- The stop before a position is the nearest tab stop to its left. The left margin is such a stop when
+  the stops are measured from the margin (WP's default stops are), and is not when they are measured
+  from the edge of the paper. If there is none, it is the place 348 from the left edge of the paper,
+  the leftmost one WP's printer reaches, and nothing lies left of that place.
+- A double indent (`E0 38`) moves the right margin in by the distance from the stop before its own stop
+  to its own stop. A double indent that would leave no room between the two indents is passed over
+  (20 WPU of room are enough, 0 is not).
+- Back Tab (`E0 00`) moves the pen to the stop before it, also after text; what follows is printed over
+  the text, and the line is measured from the pen. Several in a row go back stop by stop. With nothing
+  but tabs before it on the line, the line starts at that stop.
 - `E0 10` and `E0 12` are hard left tabs and stay left tabs at any stop; `E0 11` and `E0 13` take the
   kind of the stop.
 - Right, center and decimal text that is too wide for its place goes back over the text before it. Text
@@ -226,3 +236,24 @@ Reading the result:
   line ends are not affected.
 - Stored soft line and page ends are removed before WP opens a file, as in the comparison, because WP
   keeps them where it sees no reason to lay out again. `--keep-soft-ends` leaves the file as it is.
+
+Measured with it on 2026-12-31 (12 point Times, margins 1200, right margin at 9000):
+
+| Document | WP |
+|---|---|
+| `[Tab][Tab]in two[Back Tab]back` | ends at 2778: `back` starts at 2400 |
+| `pi rho sigma tau` + 1, 2, 3 Back Tabs + `x` | `x` ends at 2500, 1900, 1300 |
+| `ab cd` + 2 and 4 Back Tabs + `x` | 700 and 448 |
+| `exact[Tab][Back Tab]x`; `[Tab]pi rho[Tab][Back Tab]x` | 1300; 1900 |
+| stops 2000, 3300, 5000 from the paper edge; text to beyond 3300 + 2 and 3 Back Tabs + `x` | 2100 and 448 |
+| Back Tab at the line start with stops from the paper edge at 2000..; 300..; 700..; twice with 700.. | `x` at 348; 348; 700; 348 |
+| Back Tab at the line start with stops 2000, 3300, 5000 from the margin | 348 |
+| 1 double indent, default stops | lines from 1800 to at most 8400 |
+| 5, 6, 7, 8 double indents, default stops | from 4200 to 6000; 4800 to 5400; as 6; as 6 |
+| 1 double indent, stops 2400, 4800 from the paper edge | from 2400, last letter at 6884 (limit 6948) |
+| the same, 2 double indents | as 1 (the second leaves no room) |
+| stops 1800, 2400 from the paper edge, 1 and 2 | from 1800, at 7514 (7548); from 2400, at 6884 (6948) |
+| stops 1200, 2400 from the margin, 1 | from 2400, at 7745 (7800) |
+| stops 600, 1200, 2400, 4800 from the margin, 1 | from 1800, at 8375 (8400) |
+| one stop at 3890, 3900, 3950 from the margin, 1 | from 5090 to 5110; passed over; passed over |
+
