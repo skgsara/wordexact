@@ -710,15 +710,19 @@ pub fn import_wp42(bytes: &[u8], password: Option<&str>) -> Result<Document, Con
 pub fn import_plain_text(bytes: &[u8]) -> Document {
     let text = decode_text_bytes(bytes);
     let mut doc = Document::new();
-    for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
-        match ch {
-            '\n' => doc.insert_token(Token::HardReturn),
-            '\t' => doc.insert_token(Token::Tab),
-            '\u{000C}' => doc.insert_token(Token::HardPage),
-            '\u{00A0}' => doc.insert_token(Token::HardSpace),
-            other => doc.insert_char(other),
-        }
-    }
+    let tokens: Vec<Token> = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .map(|ch| match ch {
+            '\n' => Token::HardReturn,
+            '\t' => Token::Tab,
+            '\u{000C}' => Token::HardPage,
+            '\u{00A0}' => Token::HardSpace,
+            other => Token::Char(other),
+        })
+        .collect();
+    doc.insert_tokens(&tokens);
     doc.move_cursor_doc_start();
     doc
 }

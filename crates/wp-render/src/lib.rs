@@ -66,7 +66,7 @@ mod tests {
             let catalog = FontCatalog::from_dirs(&[sys_type1]);
             assert!(catalog.face_count() > 0, "expected system Type 1 fonts to load");
             let style = FontStyle {
-                family: "bitstream charter".to_string(),
+                family: "bitstream charter".into(),
                 bold: false,
                 italic: false,
                 size_50pt: 600,
@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(catalog.face_cache_len(), 0);
 
         let style = FontStyle {
-            family: "bitstream charter".to_string(),
+            family: "bitstream charter".into(),
             bold: false,
             italic: false,
             size_50pt: 600,
@@ -730,7 +730,7 @@ mod tests {
         // Box Drawing procedural fallback must produce crisp 1-bit ink pixels with zero fonts.
         let empty_cat = FontCatalog::empty();
         let style = FontStyle {
-            family: "Courier-WP".to_string(),
+            family: "Courier-WP".into(),
             bold: false,
             italic: false,
             size_50pt: 600,

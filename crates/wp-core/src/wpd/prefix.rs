@@ -918,7 +918,7 @@ impl WpdPrefix {
     /// WP 8.1 writes when undo items are not saved with the document. Without a known page count
     /// it is taken from the hard pages.
     pub(crate) fn serialize_with_page_count(&self, doc_area: &[u8], page_count: Option<usize>) -> Vec<u8> {
-        let tokens = super::decode_document_area(doc_area).unwrap_or_default();
+        let tokens = super::stream::decode_codes(doc_area).unwrap_or_default();
         if !self.new_document {
             let low = self.low_use_counts(&tokens);
             let as_loaded = |sum: &String| *sum == crate::sha256_hex(doc_area);
@@ -1000,7 +1000,7 @@ impl WpdPrefix {
                 add(&mut uses, pid, false);
             }
             for range in p.stream_ranges() {
-                if let Ok(tokens) = super::stream::decode_document_area(&p.data[range]) {
+                if let Ok(tokens) = super::stream::decode_codes(&p.data[range]) {
                     add_codes(&mut uses, &tokens);
                 }
             }

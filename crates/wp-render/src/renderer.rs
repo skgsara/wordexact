@@ -1888,7 +1888,7 @@ impl PageRenderer {
                                 / vh)
                                 .clamp(200, 12_000) as u32;
                             let style = FontStyle {
-                                family: DEFAULT_FONT_FAMILY.to_string(),
+                                family: DEFAULT_FONT_FAMILY.into(),
                                 size_50pt: scaled_50pt,
                                 bold: *bold,
                                 italic: false,

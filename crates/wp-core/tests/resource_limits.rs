@@ -96,3 +96,15 @@ fn a_repeated_picture_is_shared() {
     assert_eq!(json["Raster"]["width"], 2);
     assert_eq!(&serde_json::from_value::<LayoutBoxContent>(json).unwrap(), content);
 }
+
+/// Every glyph used to hold a copy of the font name, and long text was imported by placing the
+/// cursor anew for each letter.
+#[test]
+fn glyphs_share_the_name_of_their_font() {
+    let doc = wp_core::import_plain_text(&[b'x'; 5_000]);
+    let out = layout(&doc);
+    let mut glyphs = out.pages.iter().flat_map(|p| &p.lines).flat_map(|l| &l.glyphs);
+    let first = &glyphs.next().unwrap().style.family;
+    assert!(glyphs.all(|g| std::sync::Arc::ptr_eq(&g.style.family, first)));
+    assert_eq!(doc.plain_text().len(), 5_000);
+}

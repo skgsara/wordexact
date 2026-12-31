@@ -200,12 +200,23 @@ pub fn fixed_function_len(code: u8) -> Option<usize> {
 
 /// Decode a raw WordPerfect 6/7/8 document area into a linear `Token` stream.
 pub fn decode_document_area(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
+    decode::<true>(bytes)
+}
+
+/// Like [`decode_document_area`], but without the characters. A long text needs much more memory
+/// as tokens than as bytes.
+pub(crate) fn decode_codes(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
+    decode::<false>(bytes)
+}
+
+fn decode<const TEXT: bool>(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
     let mut tokens = Vec::new();
     let mut pos = 0usize;
 
     while pos < bytes.len() {
         let b = bytes[pos];
         match b {
+            0x00..=0x81 if !TEXT => pos += 1,
             0x00 => {
                 tokens.push(Token::RawSingleByte(0x00));
                 pos += 1;
@@ -324,7 +335,9 @@ pub fn decode_document_area(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
                     });
                 }
                 let payload = &bytes[pos + 1..func_end - 1];
-                tokens.push(decode_fixed_token(b, payload));
+                if TEXT || b != 0xF0 {
+                    tokens.push(decode_fixed_token(b, payload));
+                }
                 pos = func_end;
             }
             0xFF => {

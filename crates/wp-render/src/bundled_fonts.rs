@@ -136,7 +136,7 @@ mod tests {
 
     fn style(family: &str, bold: bool, italic: bool) -> FontStyle {
         FontStyle {
-            family: family.to_string(),
+            family: family.into(),
             bold,
             italic,
             size_50pt: 600,

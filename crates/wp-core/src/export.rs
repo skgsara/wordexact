@@ -1052,7 +1052,7 @@ fn superior_digit_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
 }
 
 struct FontRegistry {
-    by_style: BTreeMap<(String, bool, bool), String>,
+    by_style: BTreeMap<(std::sync::Arc<str>, bool, bool), String>,
     fonts: BTreeMap<String, ResolvedFont>,
 }
 
@@ -1062,7 +1062,7 @@ impl FontRegistry {
         options: &ExportOptions,
         provider: Option<&dyn FontEmbedProvider>,
     ) -> Self {
-        let mut by_style: BTreeMap<(String, bool, bool), String> = BTreeMap::new();
+        let mut by_style: BTreeMap<(std::sync::Arc<str>, bool, bool), String> = BTreeMap::new();
         let mut fonts: BTreeMap<String, ResolvedFont> = BTreeMap::new();
         let mut register_style = |ch: char, style: &FontStyle| {
             if is_box_drawing_char(ch) {
@@ -1152,7 +1152,7 @@ impl FontRegistry {
                             } = prim
                             {
                                 let st = FontStyle {
-                                    family: crate::layout::DEFAULT_FONT_FAMILY.to_string(),
+                                    family: crate::layout::DEFAULT_FONT_FAMILY.into(),
                                     size_50pt: *size_50pt,
                                     bold: *bold,
                                     italic: false,
@@ -1776,7 +1776,7 @@ fn vector_text_runs(
     .clamp(200, 12_000) as u32;
     let size_c = size_50pt_to_centipt(scaled_50pt);
     let style = FontStyle {
-        family: crate::layout::DEFAULT_FONT_FAMILY.to_string(),
+        family: crate::layout::DEFAULT_FONT_FAMILY.into(),
         size_50pt: scaled_50pt,
         bold,
         italic: false,

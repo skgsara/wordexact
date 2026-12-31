@@ -87,7 +87,8 @@ impl Justification {
 /// Resolved style key passed to `FontMetricsProvider` and `wp-render`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FontStyle {
-    pub family: String,
+    /// Shared, because every glyph on a page has a style.
+    pub family: std::sync::Arc<str>,
     pub bold: bool,
     pub italic: bool,
     /// Font size in 1/50th points (`600` = `12.0 pt`).
@@ -97,7 +98,7 @@ pub struct FontStyle {
 impl Default for FontStyle {
     fn default() -> Self {
         Self {
-            family: DEFAULT_FONT_FAMILY.to_string(),
+            family: DEFAULT_FONT_FAMILY.into(),
             bold: false,
             italic: false,
             size_50pt: DEFAULT_FONT_SIZE_50PT,
@@ -331,7 +332,7 @@ pub struct LayoutOptions {
 impl Default for LayoutOptions {
     fn default() -> Self {
         Self {
-            default_font_family: DEFAULT_FONT_FAMILY.to_string(),
+            default_font_family: DEFAULT_FONT_FAMILY.into(),
             default_size_50pt: DEFAULT_FONT_SIZE_50PT,
             tab_interval_wpu: DEFAULT_TAB_INTERVAL_WPU,
             enable_kerning: true,
@@ -1121,7 +1122,7 @@ struct LayoutState {
     margin_right_wpu: i32,
     margin_top_wpu: i32,
     margin_bottom_wpu: i32,
-    base_family: String,
+    base_family: std::sync::Arc<str>,
     base_size_50pt: u32,
     justification: Justification,
     line_spacing_fp16: u32,
@@ -1268,7 +1269,7 @@ impl LayoutState {
             margin_right_wpu: page.margin_right.0,
             margin_top_wpu: page.margin_top.0,
             margin_bottom_wpu: page.margin_bottom.0,
-            base_family: init_family,
+            base_family: init_family.into(),
             base_size_50pt: size,
             justification: Justification::Left,
             line_spacing_fp16: 65_536, // 1.0x
@@ -1598,7 +1599,7 @@ impl LayoutState {
                         .and_then(|p| p.packet_by_id(pid))
                         .and_then(|pkt| pkt.desired_font_name())
                     {
-                        self.base_family = name;
+                        self.base_family = name.into();
                         handled = true;
                     }
                 }
@@ -2689,7 +2690,7 @@ fn layout_subdocument_lines(
         margin_right_wpu: page_state.margin_right_wpu,
         margin_top_wpu: page_state.margin_top_wpu,
         margin_bottom_wpu: page_state.margin_bottom_wpu,
-        base_family: initial_font_family.to_string(),
+        base_family: initial_font_family.into(),
         base_size_50pt: initial_size_50pt.max(50),
         justification: Justification::Left,
         line_spacing_fp16: 65_536,
@@ -3149,7 +3150,7 @@ fn build_page_number_line(
         margin_right_wpu: state.margin_right_wpu,
         margin_top_wpu: state.margin_top_wpu,
         margin_bottom_wpu: state.margin_bottom_wpu,
-        base_family: pn_family.to_string(),
+        base_family: pn_family.into(),
         base_size_50pt: state.page_number_size_50pt.max(50),
         justification: match effective_pos {
             PageNumberPosition::TopLeft | PageNumberPosition::BottomLeft => Justification::Left,
@@ -8607,7 +8608,7 @@ impl IncrementalLayoutCache {
             layout: None,
             checkpoints: Vec::new(),
             options: None,
-            initial_font_family: DEFAULT_FONT_FAMILY.to_string(),
+            initial_font_family: DEFAULT_FONT_FAMILY.into(),
             initial_size_50pt: DEFAULT_FONT_SIZE_50PT,
             doc_revision: 0,
             cached_cursor: 0,
@@ -9019,7 +9020,7 @@ impl IncrementalLayoutCache {
             (layout1, cps1, 1)
         };
         let init_state = LayoutState::from_document(doc, options);
-        self.initial_font_family = init_state.base_family;
+        self.initial_font_family = init_state.base_family.to_string();
         self.initial_size_50pt = init_state.base_size_50pt;
         self.layout = Some(final_layout);
         self.checkpoints = final_cps;
@@ -9042,7 +9043,7 @@ impl IncrementalLayoutCache {
             layout_all_pages_pass_with_checkpoints(doc, metrics, options, est);
         let rebuilt = layout.pages.len();
         let init_state = LayoutState::from_document(doc, options);
-        self.initial_font_family = init_state.base_family;
+        self.initial_font_family = init_state.base_family.to_string();
         self.initial_size_50pt = init_state.base_size_50pt;
         self.layout = Some(layout);
         self.checkpoints = cps;

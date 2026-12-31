@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wp_core::dates::DateTime;
 use wp_core::{
-    compare_documents, condense_master_document_with, decode_wcm_source, encode_wcm_bytes,
+    compare_documents, condense_master_document_with, CondenseOptions, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, generate_document, remove_compare_markings, AdvanceKind,
     Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
     CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
@@ -702,7 +702,7 @@ impl AppState {
         let (family, size_50pt, _, _) = self.font_and_layout_at_cursor();
         let doc = &self.active().document;
         let style = wp_core::FontStyle {
-            family: family.clone(),
+            family: family.as_str().into(),
             bold: doc.is_attribute_active(Attribute::Bold),
             italic: doc.is_attribute_active(Attribute::Italic),
             size_50pt,
@@ -2143,8 +2143,7 @@ impl AppState {
     /// Subdocuments that had to stay expanded are listed in the report.
     pub fn condense_master(
         &mut self,
-        save_subdocs: bool,
-        overwrite_changed: bool,
+        options: CondenseOptions,
     ) -> Result<MasterDocReport, String> {
         let base_dir = self
             .file_path()
@@ -2153,7 +2152,7 @@ impl AppState {
             .unwrap_or_else(|| PathBuf::from("."));
         let (res, _) = self.edit_with_undo(|doc, sel| {
             *sel = None;
-            condense_master_document_with(doc, &base_dir, save_subdocs, overwrite_changed)
+            condense_master_document_with(doc, &base_dir, options)
         });
         match res {
             Ok(rep) => {

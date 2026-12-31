@@ -426,9 +426,9 @@ pub struct FontCatalog {
     /// `true` when no font was found on disk and the slots are `bundled_fonts::FACES`.
     uses_bundled: bool,
     /// Single-entry MRU lookup cache for consecutive identical `FontStyle` queries.
-    last_resolve: RefCell<Option<(String, bool, bool, Option<usize>)>>,
+    last_resolve: RefCell<Option<(std::sync::Arc<str>, bool, bool, Option<usize>)>>,
     /// Bounded `(family, bold, italic) -> Option<slot_id>` cache.
-    resolve_cache: RefCell<HashMap<(String, bool, bool), Option<usize>>>,
+    resolve_cache: RefCell<HashMap<(std::sync::Arc<str>, bool, bool), Option<usize>>>,
     /// Bounded `O(1)` packed glyph bitmap LRU cache.
     glyph_cache: RefCell<BoundedGlyphLru>,
 }
@@ -569,7 +569,7 @@ impl FontCatalog {
     pub fn reveal_codes_style(&self) -> FontStyle {
         if self.uses_bundled {
             return FontStyle {
-                family: bundled_fonts::SANS_FAMILY.to_string(),
+                family: bundled_fonts::SANS_FAMILY.into(),
                 bold: false,
                 italic: false,
                 size_50pt: 525,
@@ -578,7 +578,7 @@ impl FontCatalog {
         for cand in ["helve-wp", "bitstream charter", "courier-wp", "courier"] {
             if self.entries.keys().any(|(f, _, _)| f.contains(cand)) {
                 return FontStyle {
-                    family: cand.to_string(),
+                    family: cand.into(),
                     bold: false,
                     italic: false,
                     // 10.5pt -> ~13-14px tall at 100 DPI, matching live WP 8.1 Reveal Codes.
@@ -590,7 +590,8 @@ impl FontCatalog {
             family: self
                 .default_family
                 .clone()
-                .unwrap_or_else(|| wp_core::DEFAULT_FONT_FAMILY.to_string()),
+                .unwrap_or_else(|| wp_core::DEFAULT_FONT_FAMILY.to_string())
+                .into(),
             bold: false,
             italic: false,
             size_50pt: 525,

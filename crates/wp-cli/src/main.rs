@@ -599,7 +599,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let doc_layout = renderer.layout_document(&doc, !no_kerning);
             let page = doc_layout.first_page();
             let init_style = FontStyle {
-                family: page.initial_font_family.clone(),
+                family: page.initial_font_family.as_str().into(),
                 bold: false,
                 italic: false,
                 size_50pt: page.initial_size_50pt,
@@ -1027,8 +1027,11 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 ..LayoutOptions::default()
             };
             let report = wp_core::generate_document(&mut doc, &catalog, &opts);
-            let layout = wp_core::layout_document_pages(&doc, &catalog, &opts);
-            let out_bytes = doc.to_wpd_bytes_with_layout(&layout);
+            let out_bytes = if doc.save_needs_layout() {
+                doc.to_wpd_bytes_with_layout(&wp_core::layout_document_pages(&doc, &catalog, &opts))
+            } else {
+                doc.to_wpd_bytes()
+            };
             if let Some(parent) = out.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;

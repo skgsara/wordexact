@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use wp_core::layout::FontStyle;
 use wp_core::merge_codes;
 use wp_core::{
-    compare_documents, condense_master_document_with, decode_wcm_source, encode_wcm_bytes,
+    compare_documents, condense_master_document_with, CondenseOptions, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, export_pdf_with_options,
     export_postscript_with_options, generate_document, remove_compare_markings, sha256_hex,
     AdvanceKind, Attribute, CaseMode, CenterPageMode, ColumnType, CompareGranularity,
@@ -632,6 +632,9 @@ pub enum Command {
         /// Also replace files that were changed by something else since they were expanded.
         #[serde(default)]
         overwrite_changed: bool,
+        /// Without `save_subdocs`: give up text that is not in the files.
+        #[serde(default)]
+        discard_unsaved: bool,
     },
     CompareWith {
         original: PathBuf,
@@ -1462,7 +1465,7 @@ impl JsonSession {
         let doc_layout = self.save_layout();
         let page = doc_layout.first_page();
         let init_style = FontStyle {
-            family: page.initial_font_family.clone(),
+            family: page.initial_font_family.as_str().into(),
             bold: false,
             italic: false,
             size_50pt: page.initial_size_50pt,
@@ -2544,7 +2547,7 @@ impl JsonSession {
                 Self::ensure_parent_dir(&out)?;
                 view.buffer.save_png(&out)?;
                 let init_style = FontStyle {
-                    family: view.layout.initial_font_family.clone(),
+                    family: view.layout.initial_font_family.as_str().into(),
                     bold: false,
                     italic: false,
                     size_50pt: view.layout.initial_size_50pt,
@@ -3493,6 +3496,7 @@ impl JsonSession {
                 base_dir,
                 save_subdocs,
                 overwrite_changed,
+                discard_unsaved,
             } => {
                 let dir = base_dir
                     .or_else(|| {
@@ -3504,8 +3508,7 @@ impl JsonSession {
                 let rep = condense_master_document_with(
                     &mut self.doc,
                     &dir,
-                    save_subdocs,
-                    overwrite_changed,
+                    CondenseOptions { save_subdocs, overwrite_changed, discard_unsaved },
                 )?;
                 Ok(serde_json::json!({ "ok": true, "report": rep }))
             }

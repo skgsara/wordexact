@@ -1070,6 +1070,7 @@ impl Document {
                     Some(Token::RawVariable(v)) if (v.group, v.subgroup) == (0xDD, 0x04));
                 i == pos || !self.tokens.get(i).is_some_and(Token::is_line_break) || in_style()
             })
+            .filter(|&i| matches!(self.tokens.get(i), Some(Token::RawVariable(_))))
             .filter_map(|i| Some(i..self.expansion_end(i)?))
             .filter(|unit| unit.end > pos)
             .last()
