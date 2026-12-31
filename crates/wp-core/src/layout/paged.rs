@@ -529,6 +529,22 @@ impl PagedLayout {
         self.head[page].lost_cursor = false;
     }
 
+    /// The caret at `cur` on page `p`, if the lines that the page has tell it for certain.
+    fn read_caret(&self, p: usize, doc: &Document, cur: usize) -> Option<LayoutCursor> {
+        let s = &self.head[p];
+        // The page must be the one that owns the token (`drop_foreign_cursor`), and a page that
+        // goes on with a table shows rows again that hold no caret.
+        let next = self.head.get(p + 1).map(|n| n.entry.tok);
+        let next = next.or(self.frontier.as_ref().map(|f| f.tok));
+        let own = s.entry.tok <= cur && cur < next.unwrap_or(doc.tokens().len());
+        let state = &s.entry.state;
+        let goes_on = state.table_resume.is_some() || !state.parallel_resume.is_empty();
+        if !s.detailed || !own || goes_on {
+            return None;
+        }
+        caret_from_lines(&s.page, doc.tokens(), cur)
+    }
+
     /// Place the caret on the page where the full layout places it.
     fn place_cursor(
         &mut self,
@@ -554,7 +570,15 @@ impl PagedLayout {
             let placed =
                 s.detailed && !s.lost_cursor && s.page.cursor.is_some_and(|c| c.token_index == cur);
             if !placed {
-                self.detail(p, doc, metrics, Some(cur));
+                let read = self.read_caret(p, doc, cur);
+                match read {
+                    Some(caret) => {
+                        let s = &mut self.head[p];
+                        Arc::make_mut(&mut s.page).cursor = Some(caret);
+                        s.lost_cursor = false;
+                    }
+                    None => self.detail(p, doc, metrics, Some(cur)),
+                }
             }
             if let Some(cursor) = self.head[p].page.cursor {
                 return Some(self.head[p].page.document_cursor(cursor));
@@ -723,6 +747,79 @@ impl PagedLayout {
     }
 }
 
+/// The caret at `cur` as a layout of the page would place it, read from the lines the page has.
+/// `None` wherever that is not certain: then the page is laid out again.
+///
+/// A layout gives the caret to the first item of a line at or behind `cur`, else to the end of
+/// the line that holds the token (`finalize_line_core`). Lines keep their glyphs but not the
+/// items without one, so only two cases are read here: a character that has a glyph, and the
+/// place behind everything a line shows, with nothing but spaces in between.
+pub(crate) fn caret_from_lines(
+    page: &PageLayout,
+    tokens: &GapBuffer<Token>,
+    cur: usize,
+) -> Option<LayoutCursor> {
+    let soft = |l: &LayoutLine| {
+        matches!(
+            l.ended_by,
+            LineBreakKind::SoftReturn | LineBreakKind::SoftPage
+        )
+    };
+    let owns = |l: &LayoutLine| {
+        l.start_token <= cur && (cur < l.end_token || cur == l.end_token && !soft(l))
+    };
+    let index = page.lines.iter().position(owns)?;
+    let line = &page.lines[index];
+    // The lines before must end before the token and those behind start after it, as in running
+    // text. Cells, columns and repeated rows that break this order are left to the layout.
+    let (before, after) = (&page.lines[..index], &page.lines[index + 1..]);
+    if before.iter().any(|l| l.end_token > cur) || after.iter().any(|l| l.start_token <= cur) {
+        return None;
+    }
+    if line.line_index != index || !line.boxes.is_empty() {
+        return None;
+    }
+    let ordered = line
+        .glyphs
+        .windows(2)
+        .all(|w| w[0].token_index <= w[1].token_index);
+    let at = line.glyphs.partition_point(|g| g.token_index < cur);
+    let x_wpu = match line.glyphs.get(at) {
+        _ if !ordered => return None,
+        Some(g) => {
+            let one = line.glyphs.get(at + 1).is_none_or(|n| n.token_index > cur);
+            let plain = matches!(tokens.get(cur), Some(Token::Char(c)) if *c == g.ch);
+            if g.token_index != cur || !one || !plain {
+                return None;
+            }
+            g.x_wpu
+        }
+        None => {
+            let shown = at.checked_sub(1).map(|i| line.glyphs[i].token_index + 1);
+            let from = shown.unwrap_or(line.start_token);
+            let spaces = tokens
+                .iter_range(from..cur)
+                .all(|t| matches!(t, Token::Char(' ')));
+            let ends = match tokens.get(cur)? {
+                Token::Char(' ') => true,
+                t => t.is_line_break(),
+            };
+            if !spaces || !ends {
+                return None;
+            }
+            line.end_x_wpu
+        }
+    };
+    Some(LayoutCursor {
+        token_index: cur,
+        line_index: index,
+        x_wpu,
+        y_top_wpu: line.y_top_wpu,
+        baseline_y_wpu: line.baseline_y_wpu,
+        line_height_wpu: line.line_height_wpu,
+    })
+}
+
 /// First and last token of the lines of a page.
 fn text_span(page: &PageLayout) -> Option<(usize, usize)> {
     let first = page.lines.iter().map(|l| l.start_token).min()?;
@@ -750,5 +847,109 @@ fn shift_slot(s: &mut Slot, lo: usize, old_end: usize, delta: isize) {
     s.clean &= s.entry.state.shift_tokens(lo, old_end, delta);
     if s.entry.state.active_columns.is_some() {
         s.clean = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Carets read from the lines of a page against carets from a layout of that page, for the
+    /// tokens of every page. `PAGED_DOCS` names other folders, `PAGED_CARETS` the tokens tried
+    /// per page. Returns how many were read and how many were tried.
+    fn carets_of(path: &std::path::Path, per_page: usize) -> Option<(usize, usize)> {
+        let bytes = std::fs::read(path).ok()?;
+        let doc = Document::from_wpd_bytes(&bytes)
+            .ok()
+            .or_else(|| crate::convert::import_wp5(&bytes, None).ok())?;
+        let opts = LayoutOptions::default();
+        let mut paged = PagedLayout::new();
+        paged.sync(&doc, &opts);
+        paged.ensure_page(usize::MAX, &doc, &FallbackMetrics);
+        let len = doc.tokens().len();
+        let (mut read, mut tried) = (0, 0);
+        for p in 0..paged.head.len() {
+            paged.detail(p, &doc, &FallbackMetrics, None);
+            let entry = paged.head[p].entry.clone();
+            let next = paged.head.get(p + 1).map_or(len, |n| n.entry.tok);
+            let stride = ((next - entry.tok) / per_page.max(1)).max(1);
+            let ends: Vec<usize> = paged.head[p].page.lines.iter()
+                .flat_map(|l| [l.start_token, l.end_token])
+                .collect();
+            let all = (entry.tok..next).step_by(stride).chain(ends);
+            for tok in all.filter(|t| (entry.tok..next).contains(t)) {
+                tried += 1;
+                let Some(fast) = paged.read_caret(p, &doc, tok) else {
+                    continue;
+                };
+                read += 1;
+                let scratch = LayoutScratch::default();
+                let slow = paged.lay_out(p, &entry, &doc, &FallbackMetrics, Some(tok), &scratch);
+                assert_eq!(
+                    Some(fast),
+                    slow.page_layout.cursor,
+                    "{} page {p} token {tok}",
+                    path.display()
+                );
+            }
+            paged.head[p].drop_detail();
+        }
+        Some((read, tried))
+    }
+
+    #[test]
+    fn a_caret_read_from_the_lines_is_the_caret_of_a_layout() {
+        let fixtures = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures"));
+        let dirs = std::env::var("PAGED_DOCS").map_or_else(
+            |_| vec![fixtures],
+            |d| d.split(':').map(PathBuf::from).collect(),
+        );
+        let per_page = std::env::var("PAGED_CARETS").ok().and_then(|v| v.parse().ok());
+        let mut paths: Vec<PathBuf> = dirs
+            .iter()
+            .flat_map(|d| std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()))
+            .filter(|p| p.is_file())
+            .collect();
+        paths.sort();
+        let (mut read, mut tried) = (0, 0);
+        for path in paths {
+            if let Some((r, t)) = carets_of(&path, per_page.unwrap_or(40)) {
+                read += r;
+                tried += t;
+            }
+        }
+        println!("{read} of {tried} carets read from the lines");
+        assert!(read * 2 > tried, "{read} of {tried}");
+    }
+
+    /// Steps of the caret on a page that has its lines must not lay the page out again.
+    #[test]
+    fn moving_the_caret_within_a_page_lays_out_nothing() {
+        let mut doc = Document::new();
+        let sentence = "The quick brown fox jumps over the lazy dog while the committee reviews. ";
+        for i in 0..40 {
+            doc.insert_str(&format!("Paragraph {i}. {}\n\n", sentence.repeat(5)));
+        }
+        let opts = LayoutOptions::default();
+        let mut paged = PagedLayout::new();
+        doc.set_cursor(doc.min_cursor());
+        let full = layout_document_pages(&doc, &FallbackMetrics, &opts);
+        assert!(full.pages.len() > 3);
+        paged.view(&doc, &FallbackMetrics, &opts, 0..1);
+        let before = paged.laid_out();
+        for step in 0..60 {
+            let moved = paged.move_cursor_vertical(&doc, &FallbackMetrics, &opts, 1, None);
+            let wanted = full.move_cursor_vertical(doc.cursor(), 1, None, doc.min_cursor());
+            assert_eq!(moved, wanted, "step {step}");
+            doc.set_cursor(moved.unwrap().0);
+            let shown = paged.view(&doc, &FallbackMetrics, &opts, 0..0);
+            let all = layout_document_pages(&doc, &FallbackMetrics, &opts);
+            assert_eq!(shown.cursor, all.cursor, "step {step}");
+        }
+        let pages = paged.view(&doc, &FallbackMetrics, &opts, 0..0).cursor.unwrap().page_index;
+        assert!(pages >= 1, "the caret has left the first page");
+        let work = paged.laid_out() - before;
+        assert!(work <= 2 * (pages + 2), "{work} pages laid out for 60 lines down");
     }
 }

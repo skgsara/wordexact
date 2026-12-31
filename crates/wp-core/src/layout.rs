@@ -523,6 +523,9 @@ pub struct LayoutLine {
     /// Graphics boxes that stand at this line until the page is complete.
     #[serde(skip)]
     pub(crate) boxes: Vec<LayoutGraphicsBox>,
+    /// Where the caret stands behind everything the line shows (`paged::caret_from_lines`).
+    #[serde(skip)]
+    pub(crate) end_x_wpu: i32,
 }
 
 impl LayoutLine {
@@ -2663,6 +2666,7 @@ fn finalize_line_core(
         glyphs,
         tab_ends,
         boxes: Vec::new(),
+        end_x_wpu: ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32,
     });
 
     *y_top_wpu += line_height_wpu;
@@ -4368,6 +4372,7 @@ fn table_column_edges(tbl: &ParsedTable, state: &LayoutState) -> Vec<i32> {
 pub(crate) fn shift_line_xy(line: &mut LayoutLine, dx_wpu: i32, dy_wpu: i32, new_index: usize) {
     line.line_index = new_index;
     line.x_start_wpu += dx_wpu;
+    line.end_x_wpu += dx_wpu;
     line.margin_left_wpu += dx_wpu;
     line.margin_right_wpu -= dx_wpu;
     line.y_top_wpu += dy_wpu;
