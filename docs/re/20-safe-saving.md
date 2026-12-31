@@ -51,6 +51,10 @@ The format prompt was only observed for a WP 5.1 file, not for RTF, HTML or text
   the file is replaced only if expanding it again would give the text the master holds; any other
   file counts as changed. The GUI then offers to overwrite;
   elsewhere pass `overwrite_changed` (JSON) or `Overwrite: Yes!` (`MasterDocumentCondense`).
+  "Save subdocuments when condensing" is on by default, as both choices of WP 8.1's Condense dialog
+  are. When it is off, a subdocument whose text is not in its file stays expanded and is reported;
+  the GUI asks whether to save or discard it, elsewhere pass `discard_unsaved` (JSON) or
+  `Discard: Yes!`.
 - **Macros:** a failing `FileOpen`, `FileSave`, `ExportPdf`, `ExportPostScript`, `MergeRun`,
   `LabelsCreate`, `DocumentCompare`, `MasterDocumentExpand`, `MasterDocumentCondense` or `Print`
   ends the macro with an error unless `OnError` handles it. In the GUI, `FileOpen` and `FileNew`

@@ -304,6 +304,29 @@ pub fn show_changed_subdocuments_dialog(paths: &[String]) -> bool {
     button_dialog("File Changed", &msg, ["&Cancel", "&Overwrite"]) == Some(1)
 }
 
+/// Decision about expanded text that is not in the files of its subdocuments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsavedSubdocs {
+    Save,
+    Discard,
+    /// Leave the text expanded.
+    Keep,
+}
+
+/// Ask what to do with changed subdocuments when condensing was not to save them.
+pub fn show_unsaved_subdocuments_dialog(paths: &[String]) -> UnsavedSubdocs {
+    let msg = format!(
+        "The text of these subdocuments is not saved in their files:\n{}\n\
+         Cancel leaves it expanded.",
+        paths.join("\n")
+    );
+    match button_dialog("Save Subdocuments", &msg, ["&Save", "&Discard", "&Cancel"]) {
+        Some(0) => UnsavedSubdocs::Save,
+        Some(1) => UnsavedSubdocs::Discard,
+        _ => UnsavedSubdocs::Keep,
+    }
+}
+
 /// Decision about one document found in the Timed Backup folder at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoverChoice {
@@ -4020,6 +4043,8 @@ pub fn show_master_doc_dialog() -> Option<MasterDocDialogResult> {
     let path_in = Input::new(110, 20, 202, 24, "Subdoc path:");
     let mut browse = Button::new(318, 20, 68, 24, "Browse");
     let save_chk = CheckButton::new(110, 56, 250, 22, "Save subdocuments when condensing");
+    // On by default, as in WP 8.1.
+    save_chk.set_checked(true);
 
     let mut ins_btn = Button::new(14, 102, 118, 26, "Insert Subdoc");
     let mut exp_btn = Button::new(140, 102, 118, 26, "Expand Master");

@@ -16,7 +16,7 @@ use crate::codes::{
 use crate::compare::{compare_documents, remove_compare_markings, CompareOptions, RemoveMarkingsMode};
 use crate::convert::{detect_format, export_document, import_document, DocumentFormat};
 use crate::document::{CaseMode, Document, FindOptions};
-use crate::generate::{condense_master_document_with, expand_master_document, generate_document};
+use crate::generate::{condense_master_document_with, CondenseOptions, expand_master_document, generate_document};
 use crate::layout::{layout_document_pages, FallbackMetrics, Justification, LayoutOptions};
 use crate::dates::{date_format_from_text, DateTime};
 use crate::merge_codes::{
@@ -3513,12 +3513,15 @@ impl Interpreter {
                 let overwrite = Self::arg(&args, &["overwrite"], 2)
                     .map(MacroValue::as_bool)
                     .unwrap_or(false);
-                let rep = condense_master_document_with(
-                    host.document_mut(),
-                    Path::new(&dir),
-                    save,
-                    overwrite,
-                )?;
+                let discard = Self::arg(&args, &["discard"], 3)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(false);
+                let options = CondenseOptions {
+                    save_subdocs: save,
+                    overwrite_changed: overwrite,
+                    discard_unsaved: discard,
+                };
+                let rep = condense_master_document_with(host.document_mut(), Path::new(&dir), options)?;
                 if !rep.missing_paths.is_empty() {
                     return Err(MacroError::RuntimeError(format!(
                         "MasterDocumentCondense: left expanded: {}",

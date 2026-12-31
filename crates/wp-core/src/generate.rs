@@ -42,6 +42,10 @@ pub struct MasterDocReport {
     /// Those of `missing_paths` whose file was changed by something else since it was expanded.
     #[serde(default)]
     pub changed_paths: Vec<String>,
+    /// Those of `missing_paths` whose expanded text is not what their file holds, when condensing
+    /// was not to save it.
+    #[serde(default)]
+    pub unsaved_paths: Vec<String>,
     /// For condensing: why each of `missing_paths` was left expanded.
     #[serde(default)]
     pub problems: Vec<String>,
@@ -400,6 +404,20 @@ pub fn generate_document(
 ) -> GenerateReport {
     let mut report = GenerateReport::default();
     doc.ensure_wpd_prefix_mut();
+
+    let changes_text = |t: &Token| match t {
+        Token::RawVariable(rv) => {
+            rv.is_gen_txt_begin()
+                || rv.is_gen_txt_end()
+                || matches!(doc.ref_code(rv), Some(RefCode::CrossRef(..) | RefCode::Define(_)))
+        }
+        _ => false,
+    };
+    if !doc.tokens().iter().any(changes_text) {
+        // Nothing to generate: no need to lay out a long document.
+        report.passes = 1;
+        return report;
+    }
 
     for pass in 1..=MAX_GENERATE_PASSES {
         let min = doc.min_cursor();
@@ -811,23 +829,35 @@ fn subdocument_edge(doc: &Document, code: &RawVariableFunction) -> Option<(bool,
 /// Condense expanded `[Subdoc Begin: path]..[Subdoc End: path]` blocks back into `[Subdoc: path]`,
 /// optionally extracting and saving each subdocument's subset prefix and tokens to disk.
 ///
-/// Text that cannot be saved, or whose end is not marked any more, stays expanded.
+/// Text that cannot be saved, or whose end is not marked any more, stays expanded. Without
+/// `save_subdocs` so does text that is not in its file as it is here.
 pub fn condense_master_document(
     doc: &mut Document,
     base_dir: &Path,
     save_subdocs: bool,
 ) -> Result<MasterDocReport, WpdError> {
-    condense_master_document_with(doc, base_dir, save_subdocs, false)
+    let options = CondenseOptions { save_subdocs, ..Default::default() };
+    condense_master_document_with(doc, base_dir, options)
 }
 
-/// `condense_master_document` that with `overwrite_changed` also replaces files that something
-/// else changed since they were expanded.
+/// What [`condense_master_document_with`] does with the expanded text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CondenseOptions {
+    /// Write the expanded text to the files of the subdocuments.
+    pub save_subdocs: bool,
+    /// Also replace files that something else changed since they were expanded.
+    pub overwrite_changed: bool,
+    /// Without `save_subdocs`: give up text that is not in the files.
+    pub discard_unsaved: bool,
+}
+
+/// `condense_master_document` with a decision about files and text that differ.
 pub fn condense_master_document_with(
     doc: &mut Document,
     base_dir: &Path,
-    save_subdocs: bool,
-    overwrite_changed: bool,
+    options: CondenseOptions,
 ) -> Result<MasterDocReport, WpdError> {
+    let CondenseOptions { save_subdocs, overwrite_changed, discard_unsaved } = options;
     struct Block {
         range: std::ops::Range<usize>,
         path: String,
@@ -939,6 +969,20 @@ pub fn condense_master_document_with(
                 out.extend_from_slice(&body[b.range.clone()]);
                 continue;
             }
+        } else if !discard_unsaved {
+            let inner = &body[b.range.start + 1..b.range.end - 1];
+            let dst = base_dir.join(&b.path);
+            if !file_holds_same_text(doc, inner, &b.path, base_dir, &dst) {
+                let why = if dst.exists() {
+                    "its text here differs from its file and was not to be saved"
+                } else {
+                    "its file does not exist and its text was not to be saved"
+                };
+                report.leave_expanded(&b.path, why);
+                report.unsaved_paths.push(b.path.clone());
+                out.extend_from_slice(&body[b.range.clone()]);
+                continue;
+            }
         }
         report.subdocs_processed += 1;
         let link = RefCode::Subdoc(b.path.clone());
@@ -955,6 +999,60 @@ pub fn condense_master_document_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn overwrite_options() -> CondenseOptions {
+        CondenseOptions { save_subdocs: true, overwrite_changed: true, ..Default::default() }
+    }
+
+    /// Condensing without saving used to drop the edits, and the whole text of a subdocument
+    /// whose file was gone.
+    #[test]
+    fn condense_without_saving_keeps_edited_text_expanded() {
+        let dir = std::env::temp_dir().join(format!("wx_condense_unsaved_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut child = Document::new();
+        child.insert_str("child text\n");
+        fs::write(dir.join("a.wpd"), child.to_wpd_bytes()).unwrap();
+        fs::write(dir.join("b.wpd"), child.to_wpd_bytes()).unwrap();
+        let expanded = || {
+            let mut master = Document::new();
+            for name in ["a.wpd", "b.wpd"] {
+                master.insert_subdoc_link(name);
+                master.insert_str("between\n");
+            }
+            expand_master_document(&mut master, &dir).unwrap();
+            master
+        };
+        let mut master = expanded();
+        let rep = condense_master_document(&mut master, &dir, false).unwrap();
+        assert_eq!((rep.subdocs_processed, rep.problems.len()), (2, 0));
+
+        let edited = || {
+            let mut master = expanded();
+            let (at, _) = master.find_text("child", 0, crate::FindOptions::default()).unwrap();
+            master.set_cursor(at);
+            master.insert_str("EDITED ");
+            master
+        };
+        let mut master = edited();
+        let rep = condense_master_document(&mut master, &dir, false).unwrap();
+        assert_eq!((rep.subdocs_processed, &rep.unsaved_paths[..]), (1, &["a.wpd".to_string()][..]));
+        assert!(master.plain_text().contains("EDITED child text"));
+        assert_eq!(master.plain_text().matches("child").count(), 1);
+
+        let mut master = expanded();
+        fs::remove_file(dir.join("b.wpd")).unwrap();
+        let rep = condense_master_document(&mut master, &dir, false).unwrap();
+        assert_eq!(rep.unsaved_paths, ["b.wpd"]);
+        assert!(master.plain_text().contains("child text"));
+
+        fs::write(dir.join("b.wpd"), child.to_wpd_bytes()).unwrap();
+        let mut master = edited();
+        let discard = CondenseOptions { discard_unsaved: true, ..Default::default() };
+        let rep = condense_master_document_with(&mut master, &dir, discard).unwrap();
+        assert_eq!((rep.subdocs_processed, rep.unsaved_paths.len()), (2, 0));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn condense_keeps_what_the_master_does_not_hold() {
@@ -1100,7 +1198,7 @@ mod tests {
             assert!(file_text(&path).contains("Other author"));
 
             // Told to, it does replace the file.
-            let rep = condense_master_document_with(&mut master, &dir, true, true).unwrap();
+            let rep = condense_master_document_with(&mut master, &dir, overwrite_options()).unwrap();
             assert_eq!((rep.saved_paths, rep.missing_paths), (vec!["c.wpd".to_string()], vec![]));
             assert_eq!(file_text(&path), "Chapter text more");
             assert!(!master.plain_text().contains("Chapter"));
@@ -1144,7 +1242,7 @@ mod tests {
         assert_eq!((rep.changed_paths.len(), rep.saved_paths.len()), (1, 0));
         assert!(master.plain_text().contains("Edited text"));
         assert_eq!(file_text(&path), "Chapter text more");
-        let rep = condense_master_document_with(&mut master, &dir, true, true).unwrap();
+        let rep = condense_master_document_with(&mut master, &dir, overwrite_options()).unwrap();
         assert_eq!(rep.saved_paths, ["c.wpd"]);
         assert_eq!(file_text(&path), "Edited text more");
 

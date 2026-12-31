@@ -32,7 +32,7 @@ use state::{AppState, MdiMode, SaveNeed};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use wp_core::{Attribute, Document, Justification, Token};
+use wp_core::{Attribute, CondenseOptions, Document, Justification, Token};
 use wp_render::{PageRenderer, RenderConfig, ViewMode};
 
 pub const MENU_H: i32 = 26;
@@ -2014,16 +2014,29 @@ fn main() {
                                 }
                             }
                             dialogs::MasterDocDialogResult::Condense { save_subdocs } => {
-                                let mut res =
-                                    st_rc.borrow_mut().condense_master(save_subdocs, false);
+                                let mut options = CondenseOptions { save_subdocs, ..Default::default() };
+                                let mut res = st_rc.borrow_mut().condense_master(options);
+                                let mut keep = false;
+                                let unsaved = res.as_ref().map_or(&[][..], |r| &r.unsaved_paths);
+                                if !unsaved.is_empty() {
+                                    match dialogs::show_unsaved_subdocuments_dialog(unsaved) {
+                                        dialogs::UnsavedSubdocs::Save => options.save_subdocs = true,
+                                        dialogs::UnsavedSubdocs::Discard => options.discard_unsaved = true,
+                                        dialogs::UnsavedSubdocs::Keep => keep = true,
+                                    }
+                                    if !keep {
+                                        res = st_rc.borrow_mut().condense_master(options);
+                                    }
+                                }
                                 let changed = res.as_ref().map_or(&[][..], |r| &r.changed_paths);
                                 if !changed.is_empty()
                                     && dialogs::show_changed_subdocuments_dialog(changed)
                                 {
-                                    res = st_rc.borrow_mut().condense_master(save_subdocs, true);
+                                    options.overwrite_changed = true;
+                                    res = st_rc.borrow_mut().condense_master(options);
                                 }
                                 match res {
-                                    Ok(rep) if !rep.problems.is_empty() => {
+                                    Ok(rep) if !rep.problems.is_empty() && !keep => {
                                         dialogs::show_error_dialog(&format!(
                                             "Subdocument(s) left expanded:\n{}",
                                             rep.problems.join("\n")
