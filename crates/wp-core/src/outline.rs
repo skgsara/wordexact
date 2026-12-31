@@ -265,6 +265,13 @@ impl OutlineState {
         format_method_number(self.methods[i], self.counts[i])
     }
 
+    /// Text of a cross-reference to an item of 1-based `level`: the numbers of all levels down to
+    /// it, without the punctuation of the style (`1.a.i`).
+    pub fn reference_text(&self, level: u8) -> String {
+        let numbers: Vec<String> = (1..=level.clamp(1, 8)).map(|l| self.format_level(l)).collect();
+        numbers.join(".")
+    }
+
     /// Visible marker of the item whose `[Para Num]` On code directly precedes `inner`.
     pub fn marker_text<'a>(&self, inner: impl Iterator<Item = &'a Token>) -> String {
         let mut out = String::new();

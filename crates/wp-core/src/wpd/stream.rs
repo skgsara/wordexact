@@ -14,8 +14,12 @@ use crate::units::Wpu;
 pub fn unpaired_expansion_codes<'a>(tokens: impl Iterator<Item = &'a Token>) -> Vec<usize> {
     let mut open = std::collections::BTreeMap::new();
     let mut unpaired = Vec::new();
+    let mut links = LinkPairs::default();
     let mut undo_depth = 0usize;
     for (i, tok) in tokens.enumerate() {
+        if undo_depth == 0 {
+            links.add(i, tok);
+        }
         let v = match tok {
             Token::RawVariable(v) if undo_depth == 0 && !tok.is_paragraph_end() => v,
             Token::RawFixed { code: 0xF1, payload } => {
@@ -27,8 +31,9 @@ pub fn unpaired_expansion_codes<'a>(tokens: impl Iterator<Item = &'a Token>) -> 
                 continue;
             }
             tok if undo_depth == 0 && tok.is_paragraph_end() => {
-                open.retain(|&(group, _), &mut i| {
-                    let keep = group == 0xDD;
+                open.retain(|&(group, on), &mut i| {
+                    // Styles, marks for lists and generated text may hold paragraphs.
+                    let keep = matches!((group, on), (0xDD, _) | (0xD4, 0x0A | 0x0C) | (0xD3, _));
                     if !keep {
                         unpaired.push(i);
                     }
@@ -38,15 +43,58 @@ pub fn unpaired_expansion_codes<'a>(tokens: impl Iterator<Item = &'a Token>) -> 
             }
             _ => continue,
         };
-        match v.expansion_pair() {
+        match v.expansion_pair().or(v.mark_pair()) {
             Some((g, s, true)) => unpaired.extend(open.insert((g, s), i)),
             Some((g, s, false)) if open.remove(&(g, s)).is_none() => unpaired.push(i),
             _ => {}
         }
     }
     unpaired.extend(open.into_values());
+    unpaired.extend(links.finish());
     unpaired.sort_unstable();
+    unpaired.dedup();
     unpaired
+}
+
+/// Finds link ends (`0xD4 0x34`..`0x35` and `0x36`..`0x37`) without the other end of the link.
+/// All codes in them go together, or the link's color would remain.
+#[derive(Default)]
+struct LinkPairs {
+    begin: Vec<usize>,
+    current: Option<(bool, Vec<usize>)>,
+    orphans: Vec<usize>,
+}
+
+impl LinkPairs {
+    fn add(&mut self, i: usize, tok: &Token) {
+        let sub = match tok {
+            Token::RawVariable(v) if v.group == 0xD4 => v.subgroup,
+            _ => 0,
+        };
+        if matches!(sub, 0x34 | 0x36) {
+            self.current = Some((sub == 0x34, Vec::new()));
+        }
+        // An end that is never closed is unpaired by itself.
+        if tok.is_line_break() {
+            self.current = None;
+        }
+        let Some((_, codes)) = &mut self.current else { return };
+        codes.push(i);
+        if !matches!(sub, 0x35 | 0x37) {
+            return;
+        }
+        match self.current.take() {
+            Some((true, codes)) => self.orphans.append(&mut std::mem::replace(&mut self.begin, codes)),
+            Some((false, _)) if !self.begin.is_empty() => self.begin.clear(),
+            Some((false, mut codes)) => self.orphans.append(&mut codes),
+            None => {}
+        }
+    }
+
+    fn finish(mut self) -> Vec<usize> {
+        self.orphans.append(&mut self.begin);
+        self.orphans
+    }
 }
 
 /// Give every paragraph its own copy of a paragraph style (`0xDD 0x04`..`0x09`) that editing has

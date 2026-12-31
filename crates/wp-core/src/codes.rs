@@ -120,8 +120,21 @@ impl RawVariableFunction {
         self.body.first().copied()
     }
 
+    /// Where a list mark (`0xD4 0x0C`/`0x0D`) names its definition: behind the list's name.
+    fn list_definition_offset(&self) -> Option<usize> {
+        if !matches!((self.group, self.subgroup, self.flags()), (0xD4, 0x0C | 0x0D, Some(0..0x80))) {
+            return None;
+        }
+        let name = u16::from_le_bytes([*self.body.get(1)?, *self.body.get(2)?]);
+        let at = 3 + usize::from(name);
+        (at + 2 <= self.body.len()).then_some(at)
+    }
+
     /// Prefix IDs referenced by this variable-length function (when `flags & 0x80 != 0`).
     pub fn prefix_ids(&self) -> Vec<u16> {
+        if let Some(at) = self.list_definition_offset() {
+            return vec![u16::from_le_bytes([self.body[at], self.body[at + 1]])];
+        }
         let Some(flags) = self.flags() else {
             return Vec::new();
         };
@@ -143,6 +156,13 @@ impl RawVariableFunction {
 
     /// Rewrite any non-zero prefix IDs referenced by this function using `map`.
     pub fn remap_prefix_ids(&mut self, map: &std::collections::BTreeMap<u16, u16>) {
+        if let Some(at) = self.list_definition_offset() {
+            let old = u16::from_le_bytes([self.body[at], self.body[at + 1]]);
+            if let Some(new) = map.get(&old) {
+                self.body[at..at + 2].copy_from_slice(&new.to_le_bytes());
+            }
+            return;
+        }
         let Some(flags) = self.flags() else {
             return;
         };
@@ -956,18 +976,6 @@ impl RawVariableFunction {
         if self.bookmark_pid().is_some() {
             return Some("Bookmark".to_string());
         }
-        if let Some(hl) = self.hyperlink_begin() {
-            return Some(if !hl.target.is_empty() {
-                format!("Hyperlink:{}", hl.target)
-            } else if !hl.bookmark.is_empty() {
-                format!("Hyperlink:#{}", hl.bookmark)
-            } else {
-                "Hyperlink".to_string()
-            });
-        }
-        if self.is_hyperlink_end() {
-            return Some("Hyperlink End".to_string());
-        }
         if self.outline_define().is_some() {
             return Some("Outline".to_string());
         }
@@ -983,48 +991,8 @@ impl RawVariableFunction {
         if let Some((_pid, op)) = self.counter_op() {
             return Some(op.label());
         }
-        if let Some(lvl) = self.mark_toc_begin() {
-            return Some(format!("Mrk Txt ToC:{lvl}"));
-        }
-        if let Some((h, s)) = self.mark_index() {
-            return Some(if s.is_empty() {
-                format!("Index:{h}")
-            } else {
-                format!("Index:{h}; {s}")
-            });
-        }
-        if let Some((sec, short, _pid)) = self.mark_toa_full() {
-            return Some(format!("ToA Full S{sec}:{short}"));
-        }
-        if let Some(short) = self.mark_toa_short() {
-            return Some(format!("ToA Short:{short}"));
-        }
-        if let Some(name) = self.cross_ref_target() {
-            return Some(format!("Target:{name}"));
-        }
-        if let Some((kind, target)) = self.cross_ref_begin() {
-            return Some(format!("Ref {}:{target}", kind.short_label()));
-        }
-        if let Some(def) = self.def_toc() {
-            return Some(format!("Def Mark:ToC,{}", def.num_levels));
-        }
-        if self.def_index().is_some() {
-            return Some("Def Mark:Index".to_string());
-        }
-        if let Some(def) = self.def_toa() {
-            return Some(format!("Def Mark:ToA,{}", def.section));
-        }
-        if self.is_gen_txt_begin() || self.is_gen_txt_end() {
-            return Some("Gen Txt".to_string());
-        }
-        if let Some(path) = self.subdoc_link() {
-            return Some(format!("Subdoc:{path}"));
-        }
-        if let Some(path) = self.subdoc_expanded_begin() {
-            return Some(format!("Subdoc Begin:{path}"));
-        }
-        if let Some(path) = self.subdoc_expanded_end() {
-            return Some(format!("Subdoc End:{path}"));
+        if let Some((name, ..)) = self.ref_reveal_name() {
+            return Some(name.to_string());
         }
         self.wp_code_name().map(str::to_string)
     }
@@ -1061,15 +1029,11 @@ impl RawVariableFunction {
             (0xD3, 0x0E) => "Outline",
             (0xD3, 0x0F) => "Para Border",
             (0xD3, 0x13) => "Force",
-            (0xD4, 0x08) => "Target",
-            (0xD4, 0x0A | 0x0B) => "Mrk Txt ToC",
-            (0xD4, 0x0C | 0x0D) => "Mrk Txt List",
             (0xD4, 0x1C) => "Lang",
             (0xD4, 0x20) => "Date",
             (0xD4, 0x22) => "Date Fmt",
             (0xD4, 0x23) => "Wrd/Ltr Spacing",
             (0xD4, 0x2E) => "Filename",
-            (0xD5, 0x0C) => "Ref Para",
             (0xD9, 0x03) => "Sec Pg Num Meth",
             _ => return None,
         })
@@ -1445,10 +1409,15 @@ impl RawVariableFunction {
     }
 
     /// `(group, on subgroup, is_on)` of a code that is one half of an On/Off pair which WP 8.1
-    /// needs complete: display numbers, paragraph numbers, notes and style expansions.
+    /// needs complete: display numbers, paragraph numbers, notes, cross-references, both ends of
+    /// a hypertext link and style expansions.
     pub fn expansion_pair(&self) -> Option<(u8, u8, bool)> {
         match (self.group, self.subgroup) {
-            (0xDA, 0x00..=0x15) | (0xD7, 0x00..=0x03) | (0xDD, 0x00..=0x0B) | (0xD4, 0x32 | 0x33) => {
+            (0xDA, 0x00..=0x15)
+            | (0xD7, 0x00..=0x03)
+            | (0xDD, 0x00..=0x0B)
+            | (0xD4, 0x32..=0x37)
+            | (0xD5, 0x00..=0x11) => {
                 Some((self.group, self.subgroup & !1, self.subgroup & 1 == 0))
             }
             _ => None,
@@ -2314,45 +2283,6 @@ impl RawVariableFunction {
         }
     }
 
-    /// Build Hyperlink Begin (`0xDB 0x40`).
-    pub fn hyperlink_begin_code(def: &HyperlinkDef) -> Self {
-        let mut nd = Vec::with_capacity(5 + def.target.len() + def.bookmark.len());
-        nd.push(u8::from(def.is_button));
-        push_len_utf8(&mut nd, &def.target);
-        push_len_utf8(&mut nd, &def.bookmark);
-        Self::from_nd(0xDB, 0x40, &nd)
-    }
-
-    /// Decode Hyperlink Begin (`0xDB 0x40`).
-    pub fn hyperlink_begin(&self) -> Option<HyperlinkDef> {
-        if self.group != 0xDB || self.subgroup != 0x40 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.is_empty() {
-            return None;
-        }
-        let is_button = nd[0] != 0;
-        let mut off = 1usize;
-        let target = read_len_utf8(nd, &mut off)?;
-        let bookmark = read_len_utf8(nd, &mut off)?;
-        Some(HyperlinkDef {
-            target,
-            bookmark,
-            is_button,
-        })
-    }
-
-    /// Build Hyperlink End (`0xDB 0x41`).
-    pub fn hyperlink_end_code() -> Self {
-        Self::from_nd(0xDB, 0x41, &[])
-    }
-
-    /// Returns `true` for Hyperlink End (`0xDB 0x41`).
-    pub fn is_hyperlink_end(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x41
-    }
-
     /// Build Outline Define (`0xD3 0x0E`), referencing a `0x31` Outline Style packet.
     ///
     /// The trailing flag byte is WP 8.1's own "Paragraph Numbers" value: items stay plain
@@ -2559,261 +2489,6 @@ impl RawVariableFunction {
         self.group == 0xDA && self.subgroup == 0x01
     }
 
-    // ---- Generated Lists, Cross-References & Master/Subdocuments (0xDB 0x50..=0x72) ----
-
-    pub fn mark_toc_begin_code(level: u8) -> Self {
-        Self::from_nd(0xDB, 0x50, &[level.clamp(1, 5)])
-    }
-    pub fn mark_toc_begin(&self) -> Option<u8> {
-        if self.group != 0xDB || self.subgroup != 0x50 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        Some(nd.first().copied()?.clamp(1, 5))
-    }
-    pub fn mark_toc_end_code() -> Self {
-        Self::from_nd(0xDB, 0x51, &[])
-    }
-    pub fn is_mark_toc_end(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x51
-    }
-
-    pub fn mark_index_code(heading: &str, subheading: &str) -> Self {
-        let mut nd = Vec::with_capacity(4 + heading.len() + subheading.len());
-        push_len_utf8(&mut nd, heading);
-        push_len_utf8(&mut nd, subheading);
-        Self::from_nd(0xDB, 0x52, &nd)
-    }
-    pub fn mark_index(&self) -> Option<(String, String)> {
-        if self.group != 0xDB || self.subgroup != 0x52 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        let h = read_len_utf8(nd, &mut off)?;
-        let s = read_len_utf8(nd, &mut off)?;
-        Some((h, s))
-    }
-
-    pub fn mark_toa_full_code(section: u8, short_form: &str, subdoc_pid: u16) -> Self {
-        let [p0, p1] = subdoc_pid.to_le_bytes();
-        let mut nd = Vec::with_capacity(3 + short_form.len());
-        nd.push(section.clamp(1, 16));
-        push_len_utf8(&mut nd, short_form);
-        let [nl0, nl1] = (nd.len() as u16).to_le_bytes();
-        let mut body = Vec::with_capacity(6 + nd.len());
-        body.extend_from_slice(&[0x80, 0x01, p0, p1, nl0, nl1]);
-        body.extend_from_slice(&nd);
-        Self {
-            group: 0xDB,
-            subgroup: 0x53,
-            body,
-        }
-    }
-    pub fn mark_toa_full(&self) -> Option<(u8, String, u16)> {
-        if self.group != 0xDB || self.subgroup != 0x53 {
-            return None;
-        }
-        let pid = self.prefix_ids().first().copied().filter(|&p| p != 0)?;
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let sec = nd.first().copied()?.clamp(1, 16);
-        let mut off = 1usize;
-        let short = read_len_utf8(nd, &mut off)?;
-        Some((sec, short, pid))
-    }
-
-    pub fn mark_toa_short_code(short_form: &str) -> Self {
-        let mut nd = Vec::with_capacity(2 + short_form.len());
-        push_len_utf8(&mut nd, short_form);
-        Self::from_nd(0xDB, 0x54, &nd)
-    }
-    pub fn mark_toa_short(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x54 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        read_len_utf8(nd, &mut off)
-    }
-
-    pub fn cross_ref_target_code(name: &str) -> Self {
-        let mut nd = Vec::with_capacity(2 + name.len());
-        push_len_utf8(&mut nd, name);
-        Self::from_nd(0xDB, 0x58, &nd)
-    }
-    pub fn cross_ref_target(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x58 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        read_len_utf8(nd, &mut off)
-    }
-
-    pub fn cross_ref_begin_code(kind: &CrossRefKind, target: &str) -> Self {
-        let (kcode, cname) = kind.encode();
-        let mut nd = Vec::with_capacity(5 + target.len() + cname.len());
-        nd.push(kcode);
-        push_len_utf8(&mut nd, target);
-        push_len_utf8(&mut nd, cname);
-        Self::from_nd(0xDB, 0x59, &nd)
-    }
-    pub fn cross_ref_begin(&self) -> Option<(CrossRefKind, String)> {
-        if self.group != 0xDB || self.subgroup != 0x59 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.is_empty() {
-            return None;
-        }
-        let kcode = nd[0];
-        let mut off = 1usize;
-        let target = read_len_utf8(nd, &mut off)?;
-        let cname = read_len_utf8(nd, &mut off)?;
-        let kind = CrossRefKind::decode(kcode, cname)?;
-        Some((kind, target))
-    }
-    pub fn cross_ref_end_code() -> Self {
-        Self::from_nd(0xDB, 0x5A, &[])
-    }
-    pub fn is_cross_ref_end(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x5A
-    }
-
-    pub fn def_toc_code(def: &DefToc) -> Self {
-        let mut nd = Vec::with_capacity(7);
-        nd.push(def.num_levels.clamp(1, 5));
-        for f in &def.formats {
-            nd.push(f.to_u8());
-        }
-        nd.push(u8::from(def.wrap_last_level));
-        Self::from_nd(0xDB, 0x60, &nd)
-    }
-    pub fn def_toc(&self) -> Option<DefToc> {
-        if self.group != 0xDB || self.subgroup != 0x60 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 7 {
-            return None;
-        }
-        let mut formats = [TocPageFormat::FlushRightDotLeader; 5];
-        for i in 0..5 {
-            formats[i] = TocPageFormat::from_u8(nd[1 + i]).unwrap_or_default();
-        }
-        Some(DefToc {
-            num_levels: nd[0].clamp(1, 5),
-            formats,
-            wrap_last_level: nd[6] != 0,
-        })
-    }
-
-    pub fn def_index_code(format: TocPageFormat) -> Self {
-        Self::from_nd(0xDB, 0x61, &[format.to_u8()])
-    }
-    pub fn def_index(&self) -> Option<TocPageFormat> {
-        if self.group != 0xDB || self.subgroup != 0x61 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        TocPageFormat::from_u8(*nd.first()?)
-    }
-
-    pub fn def_toa_code(def: &DefToa) -> Self {
-        Self::from_nd(
-            0xDB,
-            0x62,
-            &[
-                def.section.clamp(1, 16),
-                def.format.to_u8(),
-                u8::from(def.use_passim),
-                u8::from(def.underlining_allowed),
-                u8::from(def.blank_line_between),
-            ],
-        )
-    }
-    pub fn def_toa(&self) -> Option<DefToa> {
-        if self.group != 0xDB || self.subgroup != 0x62 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 5 {
-            return None;
-        }
-        Some(DefToa {
-            section: nd[0].clamp(1, 16),
-            format: TocPageFormat::from_u8(nd[1]).unwrap_or_default(),
-            use_passim: nd[2] != 0,
-            underlining_allowed: nd[3] != 0,
-            blank_line_between: nd[4] != 0,
-        })
-    }
-
-    pub fn gen_txt_begin_code() -> Self {
-        Self::from_nd(0xDB, 0x68, &[])
-    }
-    pub fn is_gen_txt_begin(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x68
-    }
-    pub fn gen_txt_end_code() -> Self {
-        Self::from_nd(0xDB, 0x69, &[])
-    }
-    pub fn is_gen_txt_end(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x69
-    }
-
-    pub fn subdoc_link_code(path: &str) -> Self {
-        let mut nd = Vec::with_capacity(2 + path.len());
-        push_len_utf8(&mut nd, path);
-        Self::from_nd(0xDB, 0x70, &nd)
-    }
-    pub fn subdoc_link(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x70 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        read_len_utf8(nd, &mut off)
-    }
-
-    /// `digest` identifies the version of the file that was expanded.
-    pub fn subdoc_expanded_begin_code(path: &str, digest: &str) -> Self {
-        let mut nd = Vec::with_capacity(4 + path.len() + digest.len());
-        push_len_utf8(&mut nd, path);
-        push_len_utf8(&mut nd, digest);
-        Self::from_nd(0xDB, 0x71, &nd)
-    }
-    /// Digest of the expanded file, missing in codes written before it was kept.
-    pub fn subdoc_expanded_digest(&self) -> Option<String> {
-        self.subdoc_expanded_begin()?;
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        read_len_utf8(nd, &mut off)?;
-        read_len_utf8(nd, &mut off)
-    }
-    pub fn subdoc_expanded_begin(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x71 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        read_len_utf8(nd, &mut off)
-    }
-
-    pub fn subdoc_expanded_end_code(path: &str) -> Self {
-        let mut nd = Vec::with_capacity(2 + path.len());
-        push_len_utf8(&mut nd, path);
-        Self::from_nd(0xDB, 0x72, &nd)
-    }
-    pub fn subdoc_expanded_end(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x72 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        read_len_utf8(nd, &mut off)
-    }
-
     // ---- Graphics Boxes, Table Pro & Floating Cells (Phase 9 M3, collision-free 0xDB 0x80..=0x86) ----
 
     /// Build a Graphics Box (`0xDB 0x80`, `flags = 0x80`, PIDs `[content_pid, caption_pid]`).
@@ -2929,28 +2604,6 @@ impl RawVariableFunction {
             body,
         }
     }
-}
-
-fn push_len_utf8(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    let len = bytes.len().min(u16::MAX as usize) as u16;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&bytes[..len as usize]);
-}
-
-fn read_len_utf8(src: &[u8], off: &mut usize) -> Option<String> {
-    if off.checked_add(2)? > src.len() {
-        return None;
-    }
-    let len = u16::from_le_bytes([src[*off], src[*off + 1]]) as usize;
-    *off += 2;
-    let end = off.checked_add(len)?;
-    if end > src.len() {
-        return None;
-    }
-    let s = std::str::from_utf8(&src[*off..end]).ok()?.to_string();
-    *off = end;
-    Some(s)
 }
 
 /// WordPerfect Watermark slot (`0xD6 0x04` A / `0xD6 0x05` B, live-verified `p_wmk2.wpd`).
@@ -3105,12 +2758,12 @@ impl Default for FootnoteOptions {
     }
 }
 
-/// Hyperlink target metadata stored in `0xDB 0x40`.
+/// Target of a hypertext link (`0xD4 0x34`): a document or URL, a bookmark in it or in this
+/// document, or both.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HyperlinkDef {
     pub target: String,
     pub bookmark: String,
-    pub is_button: bool,
 }
 
 /// Page-number placement format for generated TOC, Index, and TOA entries.
@@ -3159,7 +2812,7 @@ impl TocPageFormat {
     }
 }
 
-/// Cross-reference target value kind (`0xDB 0x59`).
+/// What a cross-reference (`0xD5`) shows of its target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CrossRefKind {
@@ -3171,49 +2824,11 @@ pub enum CrossRefKind {
     FootnoteNumber,
     EndnoteNumber,
     Counter(String),
+    /// Number of a graphics box, from the counter of this name.
+    Box(String),
 }
 
 impl CrossRefKind {
-    fn encode(&self) -> (u8, &str) {
-        match self {
-            Self::Page => (0, ""),
-            Self::SecondaryPage => (1, ""),
-            Self::Chapter => (2, ""),
-            Self::Volume => (3, ""),
-            Self::ParagraphNumber => (4, ""),
-            Self::FootnoteNumber => (5, ""),
-            Self::EndnoteNumber => (6, ""),
-            Self::Counter(name) => (7, name.as_str()),
-        }
-    }
-
-    fn decode(code: u8, counter_name: String) -> Option<Self> {
-        match code {
-            0 => Some(Self::Page),
-            1 => Some(Self::SecondaryPage),
-            2 => Some(Self::Chapter),
-            3 => Some(Self::Volume),
-            4 => Some(Self::ParagraphNumber),
-            5 => Some(Self::FootnoteNumber),
-            6 => Some(Self::EndnoteNumber),
-            7 => Some(Self::Counter(counter_name)),
-            _ => None,
-        }
-    }
-
-    pub fn short_label(&self) -> &'static str {
-        match self {
-            Self::Page => "Pg",
-            Self::SecondaryPage => "SecPg",
-            Self::Chapter => "Ch",
-            Self::Volume => "Vol",
-            Self::ParagraphNumber => "Para",
-            Self::FootnoteNumber => "Ftn",
-            Self::EndnoteNumber => "End",
-            Self::Counter(_) => "Cnt",
-        }
-    }
-
     pub fn from_name(name: &str, counter_name: Option<String>) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "page" | "pg" => Some(Self::Page),
@@ -3224,12 +2839,13 @@ impl CrossRefKind {
             "footnote" | "footnote_number" | "ftn" => Some(Self::FootnoteNumber),
             "endnote" | "endnote_number" | "end" => Some(Self::EndnoteNumber),
             "counter" | "cnt" => Some(Self::Counter(counter_name.unwrap_or_default())),
+            "box" => Some(Self::Box(counter_name.unwrap_or_default())),
             _ => None,
         }
     }
 }
 
-/// Table of Contents definition (`0xDB 0x60`).
+/// Table of Contents definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefToc {
     pub num_levels: u8,
@@ -3247,24 +2863,37 @@ impl Default for DefToc {
     }
 }
 
-/// Table of Authorities section definition (`0xDB 0x62`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DefToa {
-    pub section: u8,
+/// Definition of a named list.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DefList {
+    pub name: String,
     pub format: TocPageFormat,
-    pub use_passim: bool,
+}
+
+/// Definition of one section of a Table of Authorities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefToa {
+    pub section: String,
+    pub format: TocPageFormat,
     pub underlining_allowed: bool,
-    pub blank_line_between: bool,
+    /// Write three or more pages in a row as a range.
+    pub combine: bool,
+}
+
+impl DefToa {
+    /// Name for the sections that callers and old files only number.
+    pub fn section_name(number: u8) -> String {
+        format!("Section {}", number.clamp(1, 16))
+    }
 }
 
 impl Default for DefToa {
     fn default() -> Self {
         Self {
-            section: 1,
+            section: Self::section_name(1),
             format: TocPageFormat::FlushRightDotLeader,
-            use_passim: true,
             underlining_allowed: true,
-            blank_line_between: true,
+            combine: true,
         }
     }
 }
@@ -4476,6 +4105,8 @@ impl fmt::Display for Token {
             Token::RawSingleByte(HYPH_SOFT_RETURN) => write!(f, "[Hyph SRt]"),
             Token::RawSingleByte(HYPH_CANCEL) => write!(f, "[Cancel Hyph]"),
             Token::RawSingleByte(b) => write!(f, "[0x{b:02X}]"),
+            Token::RawFixed { code: 0xFB, .. } => write!(f, "[Highlight On]"),
+            Token::RawFixed { code: 0xFC, .. } => write!(f, "[Highlight Off]"),
             Token::RawFixed { code, .. } => write!(f, "[Fixed:0x{code:02X}]"),
             Token::RawVariable(v) => {
                 if v.is_open_style_on() {
@@ -4491,12 +4122,11 @@ impl fmt::Display for Token {
                     || v.is_outline_item_off()
                     || v.is_counter_display_off()
                     || v.is_para_number_display_off()
-                    || v.is_mark_toc_end()
-                    || v.is_cross_ref_end()
                     || v.is_table_col_def()
                     || v.is_table_def_off()
-                    // Ends of a date, a file name and a paragraph reference.
-                    || matches!((v.group, v.subgroup), (0xD4, 0x21 | 0x2F) | (0xD5, 0x0D))
+                    // Ends of a date, a file name, the ends of a link and a cross-reference.
+                    || matches!((v.group, v.subgroup), (0xD4, 0x21 | 0x2F | 0x35 | 0x37))
+                    || v.group == 0xD5 && v.subgroup & 1 == 1
                     || matches!(
                         v.style_marker(),
                         Some((

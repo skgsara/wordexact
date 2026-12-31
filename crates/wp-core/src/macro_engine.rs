@@ -8,7 +8,7 @@
 use crate::atomic_file::{atomic_write, backup_original};
 use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
-    Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefToa, DefToc,
+    Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefList, DefToa, DefToc,
     GraphicsBoxDef, HeaderFooterKind, HeaderFooterOccurrence, HyperlinkDef, NoteKind,
     PageNumberMethod, PageNumberPosition, RawVariableFunction, TabAlign, TabSetDef, TabStop,
     TocPageFormat, Token, WatermarkKind,
@@ -1718,6 +1718,16 @@ impl Interpreter {
         Ok(out)
     }
 
+    /// Section of a table of authorities: its name, or a number as older macros have it.
+    fn toa_section(args: &[(Option<String>, MacroValue)]) -> String {
+        let name = Self::arg(args, &["section"], 0).map(MacroValue::as_string).unwrap_or_default();
+        match name.trim().parse::<u8>() {
+            Ok(n) => DefToa::section_name(n),
+            Err(_) if name.trim().is_empty() => DefToa::section_name(1),
+            Err(_) => name,
+        }
+    }
+
     fn arg<'a>(
         args: &'a [(Option<String>, MacroValue)],
         names: &[&str],
@@ -3302,14 +3312,10 @@ impl Interpreter {
                 let bookmark = Self::arg(&args, &["bookmark"], 2)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
-                let is_button = Self::arg(&args, &["button"], 3)
-                    .map(MacroValue::as_bool)
-                    .unwrap_or(false);
                 host.document_mut().insert_hyperlink(
                     &HyperlinkDef {
                         target,
                         bookmark,
-                        is_button,
                     },
                     &label,
                 );
@@ -3374,7 +3380,7 @@ impl Interpreter {
                 };
                 host.document_mut().insert_counter_op(&name, level, action);
             }
-            "marktexttoc" => {
+            "tocmark" | "marktexttoc" => {
                 let level = Self::arg(&args, &["level"], 0)
                     .map(|v| v.as_i64().clamp(1, 5) as u8)
                     .unwrap_or(1);
@@ -3387,7 +3393,21 @@ impl Interpreter {
                     host.document_mut().mark_toc_range(level, lo, hi);
                 }
             }
-            "marktextindex" => {
+            "listmark" => {
+                let name = Self::arg(&args, &["name"], 0).map(MacroValue::as_string).unwrap_or_default();
+                let cursor = host.document().cursor();
+                let (lo, hi) = match host.selection_anchor() {
+                    Some(a) => (a, cursor),
+                    None => host.document().line_token_bounds(cursor),
+                };
+                host.document_mut().mark_list_range(&name, lo, hi);
+                host.set_selection_anchor(None);
+            }
+            "listdefinition" => {
+                let name = Self::arg(&args, &["name"], 0).map(MacroValue::as_string).unwrap_or_default();
+                host.document_mut().insert_def_list(&DefList { name, ..DefList::default() });
+            }
+            "indexmark" | "marktextindex" => {
                 let heading = Self::arg(&args, &["heading"], 0)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
@@ -3397,9 +3417,7 @@ impl Interpreter {
                 host.document_mut().insert_index_mark(&heading, &sub);
             }
             "marktexttoa" => {
-                let sec = Self::arg(&args, &["section"], 0)
-                    .map(|v| v.as_i64().clamp(1, 16) as u8)
-                    .unwrap_or(1);
+                let sec = Self::toa_section(&args);
                 let short = Self::arg(&args, &["shortform", "short"], 1)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
@@ -3407,7 +3425,11 @@ impl Interpreter {
                     .map(MacroValue::as_string)
                     .unwrap_or_else(|| short.clone());
                 let toks: Vec<Token> = full.chars().map(Token::Char).collect();
-                host.document_mut().insert_toa_full(sec, &short, &toks);
+                host.document_mut().insert_toa_full(&sec, &short, &toks);
+            }
+            "toamarkshortform" => {
+                let short = Self::arg(&args, &["shortform"], 0).map(MacroValue::as_string);
+                host.document_mut().insert_toa_short(&short.unwrap_or_default());
             }
             "definetoc" => {
                 let levels = Self::arg(&args, &["levels"], 0)
@@ -3425,15 +3447,13 @@ impl Interpreter {
                 host.document_mut().insert_def_index(fmt);
             }
             "definetoa" => {
-                let sec = Self::arg(&args, &["section"], 0)
-                    .map(|v| v.as_i64().clamp(1, 16) as u8)
-                    .unwrap_or(1);
+                let sec = Self::toa_section(&args);
                 host.document_mut().insert_def_toa(&DefToa {
                     section: sec,
                     ..DefToa::default()
                 });
             }
-            "crossreftarget" => {
+            "crossrefmarktarget" | "crossreftarget" => {
                 let name = Self::arg(&args, &["name", "target"], 0)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
@@ -3457,14 +3477,14 @@ impl Interpreter {
                 };
                 host.document_mut().insert_cross_ref(&kind, &target);
             }
-            "generate" => {
+            "generatedoc" | "generate" => {
                 let _ = generate_document(
                     host.document_mut(),
                     &FallbackMetrics,
                     &LayoutOptions::default(),
                 );
             }
-            "subdocumentinclude" => {
+            "subdocinclude" | "subdocumentinclude" => {
                 if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
                     host.document_mut().insert_subdoc_link(&v.as_string());
                 }
@@ -4672,7 +4692,7 @@ Type (\" l=\" + StrLeft(\"abcd\"; 2) + \" r=\" + StrRight(\"abcd\"; 2) + \" mn=\
         assert!(text.contains("l=ab r=cd mn=3 mx=7 md=3"), "text={text}");
         assert!(codes.contains("[Footnote"), "codes={codes}");
         assert!(codes.contains("[Bookmark"), "codes={codes}");
-        assert!(codes.contains("[Hyperlink"), "codes={codes}");
+        assert!(codes.contains("[Hypertext"), "codes={codes}");
         assert!(codes.contains("[MRG: FIELD]Name[MRG: FIELD]"), "codes={codes}");
         assert!(doc.table_context_at_cursor().is_none());
 

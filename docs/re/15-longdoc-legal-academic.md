@@ -28,6 +28,8 @@ A corpus scan across `wp60` + `wp61_81_bare` confirmed additional real-world WP 
 - `0xDC 0x02` (`Decrement Secondary Page`, 2 hits)
 - `0xE1 0x00`/`0x01` and `0xD4 0x54`
 
+Superseded: links, marks, lists, references and subdocuments now use WP's own codes, see [26](26-native-refs.md). The codes below are only converted on loading.
+
 All clean-room Phase 9 M2 extensions were remapped to collision-free subgroup ranges in [`crates/wp-core/src/codes.rs`](../../crates/wp-core/src/codes.rs) (keeping `0xDB 0x40`/`0x41` Hyperlink unchanged):
 
 | Subgroup Range | Purpose |

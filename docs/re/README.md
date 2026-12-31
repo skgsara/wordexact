@@ -66,3 +66,4 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 - [22-real-file-comparison.md](22-real-file-comparison.md) — Automated comparison with live WP 8.1 over the three real-file sets, the WP 4.2/5.x conversion tables and raw-code names.
 - [24-native-merge.md](24-native-merge.md) — WP 8.1's own merge codes and what each command does in a merge, automatic dates and their formats, labels, subdivided pages and lines between columns.
 - [25-native-tables.md](25-native-tables.md) — WP 8.1's own codes for tables, rows, cells and floating cells, how WP draws and changes tables, calculation, and conversion of old wordexact files.
+- [26-native-refs.md](26-native-refs.md) — WP 8.1's own codes for links, marks, lists, indexes, tables of authorities, cross-references and subdocuments, what Generate writes, and conversion of old wordexact files.

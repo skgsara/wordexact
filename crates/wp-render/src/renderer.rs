@@ -1540,27 +1540,6 @@ impl PageRenderer {
                     buf.fill_rect_clipped(bx + 3, by + 8, bw - 9, 1, bubble_border, doc_clip);
                 }
             }
-
-            // Subtle 1px raised Motif bevel around button-style hyperlinks.
-            if !page.hyperlinks.is_empty() {
-                let hi_bevel = [224, 224, 224, 255];
-                let lo_bevel = [112, 112, 112, 255];
-                for hl in &page.hyperlinks {
-                    if !hl.is_button {
-                        continue;
-                    }
-                    let x0 = wpu_to_screen_x(hl.x0_wpu) - 2;
-                    let x1 = wpu_to_screen_x(hl.x1_wpu) + 2;
-                    let y0 = wpu_to_screen_y(hl.y0_wpu) - 1;
-                    let y1 = wpu_to_screen_y(hl.y1_wpu) + 1;
-                    let bw = (x1 - x0).max(4);
-                    let bh = (y1 - y0).max(4);
-                    buf.fill_rect_clipped(x0, y0, bw, 1, hi_bevel, doc_clip);
-                    buf.fill_rect_clipped(x0, y0, 1, bh, hi_bevel, doc_clip);
-                    buf.fill_rect_clipped(x0, y0 + bh - 1, bw, 1, lo_bevel, doc_clip);
-                    buf.fill_rect_clipped(x0 + bw - 1, y0, 1, bh, lo_bevel, doc_clip);
-                }
-            }
         }
     }
 
@@ -2154,6 +2133,10 @@ impl PageRenderer {
                 let adv_px = scale.scale_i32(Wpu(g.advance_wpu).to_pixels(dpi)).max(1);
 
                 let in_sel = sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi);
+                if let Some([r, g_, b]) = g.highlight_rgb.filter(|_| !in_sel && !g.reverse_video) {
+                    let height = (line_bot_px - line_top_px).max(1);
+                    buf.fill_rect_clipped(gx, line_top_px, adv_px, height, [r, g_, b, 255], doc_clip);
+                }
                 let fg = if in_sel {
                     if g.reverse_video {
                         buf.fill_rect_clipped(
@@ -2359,6 +2342,7 @@ impl PageRenderer {
         };
 
         let mut after_date = 0;
+        let mut hidden = wp_core::refs::HiddenCodes::default();
         for idx in win_start..=tokens.len() {
             if let Some((anchor, _)) = sel_pair {
                 if idx == anchor {
@@ -2402,6 +2386,9 @@ impl PageRenderer {
             if let Some(end) = wp_core::dates::date_code_end(tokens, idx) {
                 after_date = end + 1;
             }
+            if hidden.hides(tok) {
+                continue;
+            }
             if matches!(
                 tok,
                 Token::RawVariable(v)
@@ -2416,8 +2403,6 @@ impl PageRenderer {
                         || v.is_para_number_display_off()
                         // WP 8.1 shows a note reference as one code.
                         || matches!(v.open_style_system_number(), Some(0x10 | 0x11))
-                        || v.is_mark_toc_end()
-                        || v.is_cross_ref_end()
                         || matches!(
                             v.style_marker(),
                             Some((
@@ -2455,18 +2440,10 @@ impl PageRenderer {
                             .trim_matches(|c| c == '[' || c == ']')
                             .to_string();
                         Some((lbl, true, false))
-                    } else if v.hyperlink_begin().is_some() {
-                        Some(("Hyperlink".to_string(), false, true))
-                    } else if v.is_hyperlink_end() {
-                        Some(("Hyperlink".to_string(), true, false))
-                    } else if v.is_gen_txt_begin() {
-                        Some(("Gen Txt".to_string(), false, true))
-                    } else if v.is_gen_txt_end() {
-                        Some(("Gen Txt".to_string(), true, false))
-                    } else if v.subdoc_expanded_begin().is_some() {
-                        Some(("Subdoc".to_string(), false, true))
-                    } else if v.subdoc_expanded_end().is_some() {
-                        Some(("Subdoc".to_string(), true, false))
+                    } else if let Some((name, starts @ true, _) | (name, starts, true)) =
+                        v.ref_reveal_name()
+                    {
+                        Some((name.to_string(), !starts, starts))
                     } else if v.group == 0xD4 && matches!(v.subgroup, 0x44 | 0x45) {
                         Some(("Flt Cell".to_string(), v.subgroup == 0x45, v.subgroup == 0x44))
                     } else if let Some(MergeCode::On(_) | MergeCode::Off(_)) = v.merge_code() {
@@ -2490,6 +2467,9 @@ impl PageRenderer {
                     } else {
                         None
                     }
+                }
+                Token::RawFixed { code: code @ (0xFB | 0xFC), .. } => {
+                    Some(("Highlight".to_string(), *code == 0xFC, *code == 0xFB))
                 }
                 _ => None,
             };

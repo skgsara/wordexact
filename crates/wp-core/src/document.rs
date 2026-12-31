@@ -115,6 +115,9 @@ pub struct Document {
     /// keeps such cells, so they stay as they are until they are edited.
     #[serde(skip, default)]
     kept_numbers: std::sync::Arc<std::collections::HashSet<u64>>,
+    /// Versions of the subdocument files expanded since the document was opened.
+    #[serde(skip, default)]
+    pub(crate) subdoc_digests: crate::generate::SubdocDigests,
     /// Whether the text holds WP's own undo markers (`0xF1`); `None` until looked up.
     #[serde(skip, default)]
     has_undo_marks: Option<bool>,
@@ -144,6 +147,7 @@ impl Clone for Document {
             undo_capture: None,
             has_undo_marks: None,
             kept_numbers: self.kept_numbers.clone(),
+            subdoc_digests: self.subdoc_digests.clone(),
         }
     }
 }
@@ -200,6 +204,7 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             kept_numbers: Default::default(),
+            subdoc_digests: Default::default(),
         }
     }
 
@@ -248,6 +253,7 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             kept_numbers: Default::default(),
+            subdoc_digests: Default::default(),
         };
         doc.cursor = doc.min_cursor();
         if private_tables {
@@ -325,7 +331,10 @@ impl Document {
             .iter()
             .enumerate()
             .map(move |(i, tok)| next.next_if(|(at, _)| *at == i).map_or(tok, |(_, t)| t));
-        let doc_area = encode_paired_document_area(open_style.iter().chain(body));
+        let mut doc_area = encode_paired_document_area(open_style.iter().chain(body));
+        if self.wpd_prefix.as_ref().is_none_or(|p| p.new_document) {
+            crate::refs::store_begin_offsets(&mut doc_area);
+        }
         prefix.serialize_with_page_count(&doc_area, layout.map(|l| l.pages.len()))
     }
 
@@ -995,10 +1004,34 @@ impl Document {
                 self.splice_tokens_raw(end.start, end.end, kept);
             }
         }
-        let kept = self.unpaired_undo_marks(unit.start, unit.end);
-        self.splice_tokens_raw(unit.start, unit.end, kept);
-        self.cursor = unit.start;
+        let mut start = unit.start;
+        if let Some(other) = self.other_link_end(&unit) {
+            let kept = self.unpaired_undo_marks(other.start, other.end);
+            if other.start < start {
+                start -= other.len() - kept.len();
+            }
+            self.splice_tokens_raw(other.start, other.end, kept);
+        }
+        let end = start + unit.len();
+        let kept = self.unpaired_undo_marks(start, end);
+        self.splice_tokens_raw(start, end, kept);
+        self.cursor = start;
         removed
+    }
+
+    /// The codes at the other end of the hypertext link of which `unit` is one end.
+    fn other_link_end(&self, unit: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        let code = |i: usize| match self.tokens.get(i) {
+            Some(Token::RawVariable(v)) if v.group == 0xD4 => Some(v.subgroup),
+            _ => None,
+        };
+        let is_end = |&i: &usize| matches!(code(i), Some(0x34 | 0x36));
+        let other = match code(unit.start)? {
+            0x34 => (unit.end..self.tokens.len()).find(is_end).filter(|&i| code(i) == Some(0x36))?,
+            0x36 => (0..unit.start).rev().find(is_end).filter(|&i| code(i) == Some(0x34))?,
+            _ => return None,
+        };
+        Some(other..self.expansion_end(other)?)
     }
 
     /// Outermost unit (see `delete_expansion_at`) that contains token `pos`.
@@ -1008,7 +1041,11 @@ impl Document {
         let limit = self.min_cursor().max(pos.saturating_sub(MAX_UNIT));
         (limit..=pos)
             .rev()
-            .take_while(|&i| i == pos || !self.tokens.get(i).is_some_and(Token::is_line_break))
+            .take_while(|&i| {
+                let in_style = || matches!(i.checked_sub(1).map(|k| &self.tokens[k]),
+                    Some(Token::RawVariable(v)) if (v.group, v.subgroup) == (0xDD, 0x04));
+                i == pos || !self.tokens.get(i).is_some_and(Token::is_line_break) || in_style()
+            })
             .filter_map(|i| Some(i..self.expansion_end(i)?))
             .filter(|unit| unit.end > pos)
             .last()
@@ -1053,7 +1090,8 @@ impl Document {
                 return None;
             }
             (start + 1..self.tokens.len())
-                .take_while(|&i| !self.tokens[i].is_line_break())
+                // The first part of some styles is a blank line.
+                .take_while(|&i| !self.tokens[i].is_line_break() || code(i - 1) == Some((0xDD, 4, true)))
                 .find(|&i| code(i) == Some((group, on, false)))
                 .map(|i| i + 1)
         };
@@ -1068,7 +1106,7 @@ impl Document {
                     _ => Some(end),
                 }
             }
-            (0xD4 | 0xD7 | 0xDA, ..) | (0xDD, 0x08, true) => close(start),
+            (0xD4 | 0xD5 | 0xD7 | 0xDA, ..) | (0xDD, 0x08, true) => close(start),
             _ => None,
         }
     }
@@ -1076,6 +1114,24 @@ impl Document {
     fn remove_matching_attr_partner(&mut self, removed_idx: usize, removed: &Token) {
         let min = self.min_cursor();
         match removed {
+            Token::RawVariable(v) if v.mark_pair().is_some() => {
+                let Some((group, on, is_on)) = v.mark_pair() else { return };
+                let same = |i: &usize| matches!(&self.tokens[*i], Token::RawVariable(v)
+                    if v.mark_pair().is_some_and(|(g, s, _)| (g, s) == (group, on)));
+                let other = if is_on {
+                    (removed_idx..self.tokens.len()).find(same)
+                } else {
+                    (min..removed_idx).rev().find(same)
+                };
+                let is_other = |i: &usize| matches!(&self.tokens[*i], Token::RawVariable(v)
+                    if v.mark_pair() == Some((group, on, !is_on)));
+                if let Some(i) = other.filter(is_other) {
+                    self.remove_token_raw(i);
+                    if i < self.cursor {
+                        self.cursor -= 1;
+                    }
+                }
+            }
             Token::AttrOn(attr) => {
                 let mut depth = 0usize;
                 let mut target = None;
@@ -1612,7 +1668,8 @@ impl Document {
     /// Render the linear token stream as a Reveal Codes representation.
     pub fn reveal_codes_string(&self) -> String {
         let mut out = String::new();
-        for tok in &self.tokens {
+        let mut hidden = crate::refs::HiddenCodes::default();
+        for tok in self.tokens.iter().filter(|t| !hidden.hides(t)) {
             out.push_str(&tok.to_string());
         }
         out
@@ -2130,18 +2187,27 @@ impl Document {
             let def = self.wpd_prefix.as_ref().and_then(|p| p.counter_by_pid(pid))?;
             return Some(format!("[{}: {}]", op.label(), def.name));
         }
-        if let Some(hl) = v.hyperlink_begin() {
-            let label = if hl.is_button {
-                "Hyperlink Btn"
-            } else {
-                "Hyperlink"
+        if let Some((name, ..)) = v.ref_reveal_name() {
+            use crate::refs::{RefCode, RefDefinition};
+            let detail = match self.ref_code(v) {
+                Some(RefCode::TocMark(level)) => level.to_string(),
+                Some(RefCode::ListMark(s) | RefCode::ToaShort(s) | RefCode::Target(s)) => s,
+                Some(RefCode::Subdoc(s) | RefCode::SubdocBegin(s) | RefCode::CrossRef(_, s)) => s,
+                Some(RefCode::ToaFull { section, short_form, .. }) => format!("{section}; {short_form}"),
+                Some(RefCode::IndexMark { heading, subheading }) if subheading.is_empty() => heading,
+                Some(RefCode::IndexMark { heading, subheading }) => format!("{heading}; {subheading}"),
+                Some(RefCode::Define(RefDefinition::Toc(d))) => format!("ToC,{}", d.num_levels),
+                Some(RefCode::Define(RefDefinition::List(d))) => format!("List,{}", d.name),
+                Some(RefCode::Define(RefDefinition::Index { .. })) => "Index".to_string(),
+                Some(RefCode::Define(RefDefinition::Toa(d))) => format!("ToA,{}", d.section),
+                Some(RefCode::LinkBegin(d)) if d.bookmark.is_empty() => d.target,
+                Some(RefCode::LinkBegin(d)) => format!("{}#{}", d.target, d.bookmark),
+                _ => String::new(),
             };
-            return Some(if !hl.target.is_empty() {
-                format!("[{label}:{}]", hl.target)
-            } else if !hl.bookmark.is_empty() {
-                format!("[{label}:#{}]", hl.bookmark)
+            return Some(if detail.is_empty() {
+                format!("[{name}]")
             } else {
-                format!("[{label}]")
+                format!("[{name}: {detail}]")
             });
         }
         let (kind, pid) = v.style_marker()?;
@@ -3378,89 +3444,95 @@ impl Document {
         true
     }
 
-    /// Insert a Hyperlink (`0xDB 0x40..0x41`) with visible `label` text at the cursor.
-    pub fn insert_hyperlink(&mut self, def: &crate::codes::HyperlinkDef, label: &str) {
-        let mut seq = Vec::with_capacity(label.len() + 2);
-        seq.push(Token::RawVariable(RawVariableFunction::hyperlink_begin_code(def)));
-        for ch in label.chars() {
-            seq.push(Token::Char(ch));
+    /// What the link or reference code `code` of this document means.
+    pub fn ref_code(&self, code: &RawVariableFunction) -> Option<crate::refs::RefCode> {
+        crate::refs::decode(self.wpd_prefix.as_ref(), code)
+    }
+
+    /// Put the codes that `make` returns before and after `[start, end)`.
+    fn wrap_range<T: IntoIterator<Item = Token>>(
+        &mut self,
+        start: usize,
+        end: usize,
+        make: impl FnOnce(&mut WpdPrefix) -> [T; 2],
+    ) {
+        let shift = self.ensure_initial_codes();
+        let (min, len) = (self.min_cursor(), self.tokens.len());
+        let lo = start.min(end).saturating_add(shift).clamp(min, len);
+        let hi = start.max(end).saturating_add(shift).clamp(min, len);
+        let (lo, hi) = self.cover_whole_units(lo, hi);
+        let [open, close] =
+            make(self.ensure_wpd_prefix_mut()).map(|t| t.into_iter().collect::<Vec<_>>());
+        if self.cursor >= hi {
+            self.cursor += open.len() + close.len();
+        } else if self.cursor >= lo {
+            self.cursor += open.len();
         }
-        seq.push(Token::RawVariable(RawVariableFunction::hyperlink_end_code()));
+        self.splice_tokens_raw(hi, hi, close);
+        self.splice_tokens_raw(lo, lo, open);
+    }
+
+    /// Insert a hypertext link (`0xD4 0x34`..`0x37`) with visible `label` text at the cursor.
+    pub fn insert_hyperlink(&mut self, def: &crate::codes::HyperlinkDef, label: &str) {
+        let [mut seq, close] = self.ensure_wpd_prefix_mut().hyperlink(def);
+        seq.extend(label.chars().map(Token::Char));
+        seq.extend(close);
         self.insert_tokens(&seq);
     }
 
-    /// Wrap `[start, end)` in a Hyperlink (`0xDB 0x40..0x41`) pair.
+    /// Make `[start, end)` a hypertext link.
     pub fn apply_hyperlink_to_range(
         &mut self,
         def: &crate::codes::HyperlinkDef,
         start: usize,
         end: usize,
     ) {
-        let min = self.min_cursor();
-        let len = self.tokens.len();
-        let lo = start.min(end).clamp(min, len);
-        let hi = start.max(end).clamp(min, len);
-        self.insert_token_raw(
-            hi,
-            Token::RawVariable(RawVariableFunction::hyperlink_end_code()),
-        );
-        self.insert_token_raw(
-            lo,
-            Token::RawVariable(RawVariableFunction::hyperlink_begin_code(def)),
-        );
-        if self.cursor >= hi {
-            self.cursor += 2;
-        } else if self.cursor >= lo {
-            self.cursor += 1;
-        }
+        self.wrap_range(start, end, |prefix| prefix.hyperlink(def));
     }
 
-    /// Enumerate all Hyperlink spans as `(begin_idx, end_idx, def, label)`.
+    /// Enumerate all hypertext links as `(begin_idx, end_idx, def, label)`; `end_idx` is the
+    /// last code of the link.
     pub fn hyperlinks(&self) -> Vec<(usize, usize, crate::codes::HyperlinkDef, String)> {
-        let mut out = Vec::new();
         let len = self.tokens.len();
+        let code = |i: usize| match &self.tokens[i] {
+            Token::RawVariable(v) => self.ref_code(v),
+            _ => None,
+        };
+        let mut out = Vec::new();
         let mut i = 0usize;
         while i < len {
-            if let Token::RawVariable(rv) = &self.tokens[i] {
-                if let Some(def) = rv.hyperlink_begin() {
-                    let mut end = i + 1;
-                    let mut label = String::new();
-                    while end < len {
-                        if matches!(
-                            &self.tokens[end],
-                            Token::RawVariable(r) if r.is_hyperlink_end()
-                        ) {
-                            break;
-                        }
-                        if let Some(ch) = self.tokens[end].to_plain_text() {
-                            label.push(ch);
-                        }
-                        end += 1;
-                    }
-                    out.push((i, end, def, label));
-                    i = (end + 1).min(len);
-                    continue;
-                }
-            }
-            i += 1;
+            let Some(crate::refs::RefCode::LinkBegin(def)) = code(i) else {
+                i += 1;
+                continue;
+            };
+            let text = self.expansion_end(i).unwrap_or(i + 1);
+            let stop = (text..len)
+                .find(|&k| {
+                    use crate::refs::RefCode::{LinkBegin, LinkEnd};
+                    matches!(code(k), Some(LinkEnd | LinkBegin(_)))
+                })
+                .unwrap_or(len);
+            let label = self.tokens.iter_range(text..stop).filter_map(Token::to_plain_text).collect();
+            let end = self.expansion_end(stop).map_or(stop, |e| e - 1).max(i);
+            out.push((i, end, def, label));
+            i = end + 1;
         }
         out
     }
 
-    /// Remove the Hyperlink wrapper surrounding token index `pos`, preserving visible label text.
+    /// Remove the hypertext link around token `pos`, keeping its text.
     pub fn remove_hyperlink_at(&mut self, pos: usize) -> bool {
-        let found = self
-            .hyperlinks()
-            .into_iter()
-            .find(|&(b, e, _, _)| pos >= b && pos <= e);
-        let Some((b, e, _, _)) = found else {
+        let found = self.hyperlinks().into_iter().find(|&(b, e, ..)| pos >= b && pos <= e);
+        let Some((begin, ..)) = found else {
             return false;
         };
-        if e < self.tokens.len() {
-            self.remove_token_raw(e);
-        }
-        self.remove_token_raw(b);
-        self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
+        let cursor = self.cursor;
+        let before = self.tokens.len();
+        self.delete_expansion_at(begin);
+        // Everything removed so far that lay before the cursor.
+        self.cursor = cursor
+            .saturating_sub(before - self.tokens.len())
+            .clamp(self.min_cursor(), self.tokens.len());
         true
     }
 
@@ -3675,87 +3747,97 @@ impl Document {
         self.insert_tokens(&seq);
     }
 
-    /// Wrap `[start, end)` in Table of Contents mark tokens (`0xDB 0x50..0x51`).
+    /// Mark `[start, end)` as a Table of Contents entry (`0xD4 0x0A`..`0x0B`).
     pub fn mark_toc_range(&mut self, level: u8, start: usize, end: usize) {
-        let min = self.min_cursor();
-        let len = self.tokens.len();
-        let lo = start.min(end).clamp(min, len);
-        let hi = start.max(end).clamp(min, len);
-        self.insert_token_raw(hi, Token::RawVariable(RawVariableFunction::mark_toc_end_code()));
-        self.insert_token_raw(
-            lo,
-            Token::RawVariable(RawVariableFunction::mark_toc_begin_code(level)),
-        );
-        if self.cursor >= hi {
-            self.cursor += 2;
-        } else if self.cursor >= lo {
-            self.cursor += 1;
+        self.wrap_range(start, end, |_| crate::refs::toc_mark(level).map(Some));
+    }
+
+    /// Mark `[start, end)` as an entry of the list `name` (`0xD4 0x0C`..`0x0D`).
+    pub fn mark_list_range(&mut self, name: &str, start: usize, end: usize) {
+        self.wrap_range(start, end, |prefix| prefix.list_mark(name).map(Some));
+    }
+
+    fn insert_ref_code(&mut self, code: &crate::refs::RefCode) {
+        if let Some(tok) = self.ensure_wpd_prefix_mut().ref_code(code) {
+            self.insert_token(tok);
         }
     }
 
-    /// Insert an Index mark (`0xDB 0x52`) at the cursor.
+    /// Insert an Index mark (`0xD4 0x06`) at the cursor.
     pub fn insert_index_mark(&mut self, heading: &str, subheading: &str) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::mark_index_code(
-            heading, subheading,
-        )));
+        self.insert_ref_code(&crate::refs::RefCode::IndexMark {
+            heading: heading.to_string(),
+            subheading: subheading.to_string(),
+        });
     }
 
-    /// Insert a Table of Authorities Full Form mark (`0xDB 0x53`) backed by a `0x08` subdocument.
-    pub fn insert_toa_full(&mut self, section: u8, short_form: &str, full_tokens: &[Token]) -> u16 {
-        let pid = self
-            .ensure_wpd_prefix_mut()
-            .add_subdocument_packet(full_tokens);
-        self.insert_token(Token::RawVariable(RawVariableFunction::mark_toa_full_code(
-            section, short_form, pid,
-        )));
-        pid
+    /// Insert a Table of Authorities full form (`0xD4 0x07`) for the section of this name.
+    pub fn insert_toa_full(&mut self, section: &str, short_form: &str, full_tokens: &[Token]) -> u16 {
+        let text_pid = self.ensure_wpd_prefix_mut().toa_text_packet(full_tokens);
+        self.insert_ref_code(&crate::refs::RefCode::ToaFull {
+            section: section.to_string(),
+            short_form: short_form.to_string(),
+            text_pid,
+        });
+        text_pid
     }
 
-    /// Insert a Table of Authorities Short Form mark (`0xDB 0x54`).
+    /// Insert a Table of Authorities short form (`0xD4 0x07`).
     pub fn insert_toa_short(&mut self, short_form: &str) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::mark_toa_short_code(
-            short_form,
-        )));
+        self.insert_ref_code(&crate::refs::RefCode::ToaShort(short_form.to_string()));
     }
 
-    /// Insert a Cross-Reference Target (`0xDB 0x58`) at the cursor.
+    /// Insert a cross-reference target (`0xD4 0x08`) at the cursor.
     pub fn insert_cross_ref_target(&mut self, name: &str) {
-        self.insert_token(Token::RawVariable(
-            RawVariableFunction::cross_ref_target_code(name),
-        ));
+        self.insert_ref_code(&crate::refs::RefCode::Target(name.to_string()));
     }
 
-    /// Insert a Cross-Reference field (`0xDB 0x59 '?' 0xDB 0x5A`) at the cursor.
+    /// Insert a cross-reference (`0xD5`) at the cursor; it shows `?` until it is generated.
     pub fn insert_cross_ref(&mut self, kind: &crate::codes::CrossRefKind, target: &str) {
-        self.insert_tokens(&[
-            Token::RawVariable(RawVariableFunction::cross_ref_begin_code(kind, target)),
-            Token::Char('?'),
-            Token::RawVariable(RawVariableFunction::cross_ref_end_code()),
-        ]);
+        let codes = self.ensure_wpd_prefix_mut().cross_ref(kind, target, "?");
+        self.insert_tokens(&codes);
     }
 
-    /// Insert a Table of Contents definition (`0xDB 0x60`).
+    /// Insert the definition of a table or list (`0xD3 0x16`), followed by the place of its
+    /// text (`0xD3 0x08`..`0x09`) with WP's own note in it and a line break, all as WP does.
+    fn insert_definition(&mut self, def: crate::refs::RefDefinition) {
+        use crate::refs::{generated_begin, generated_end, RefDefinition};
+        let what = match def {
+            RefDefinition::Toc(_) => "Table of Contents",
+            RefDefinition::List(_) => "List",
+            RefDefinition::Index { .. } => "Index",
+            RefDefinition::Toa(_) => "Table of Authorities",
+        };
+        self.insert_ref_code(&crate::refs::RefCode::Define(def));
+        let mut seq = vec![generated_begin()];
+        seq.extend(format!("<< {what} will generate here >>").chars().map(Token::Char));
+        seq.extend([generated_end(), Token::HardReturn]);
+        self.insert_tokens(&seq);
+    }
+
+    /// Insert a Table of Contents definition.
     pub fn insert_def_toc(&mut self, def: &crate::codes::DefToc) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::def_toc_code(def)));
+        self.insert_definition(crate::refs::RefDefinition::Toc(*def));
     }
 
-    /// Insert an Index definition (`0xDB 0x61`).
+    /// Insert the definition of a named list.
+    pub fn insert_def_list(&mut self, def: &crate::codes::DefList) {
+        self.insert_definition(crate::refs::RefDefinition::List(def.clone()));
+    }
+
+    /// Insert an Index definition.
     pub fn insert_def_index(&mut self, format: crate::codes::TocPageFormat) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::def_index_code(
-            format,
-        )));
+        self.insert_definition(crate::refs::RefDefinition::Index { format, combine: true });
     }
 
-    /// Insert a Table of Authorities section definition (`0xDB 0x62`).
+    /// Insert the definition of a Table of Authorities section.
     pub fn insert_def_toa(&mut self, def: &crate::codes::DefToa) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::def_toa_code(def)));
+        self.insert_definition(crate::refs::RefDefinition::Toa(def.clone()));
     }
 
-    /// Insert a Master Document subdocument link (`0xDB 0x70`).
+    /// Insert a subdocument link (`0xD4 0x09`).
     pub fn insert_subdoc_link(&mut self, path: &str) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::subdoc_link_code(
-            path,
-        )));
+        self.insert_ref_code(&crate::refs::RefCode::Subdoc(path.to_string()));
     }
 
     // ---- Graphics Boxes, Vector/Chart & Equation Boxes (Phase 9 M3) ----
@@ -4850,6 +4932,7 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             kept_numbers: Default::default(),
+            subdoc_digests: Default::default(),
         };
         out.cursor = out.min_cursor();
         out

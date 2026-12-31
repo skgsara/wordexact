@@ -1705,6 +1705,7 @@ pub fn import_html(bytes: &[u8]) -> Document {
     let mut cur_span = TableCellSpan::default();
     let mut in_cell = false;
     let mut active_hyperlink: Option<String> = None;
+    let mut link_end: Vec<Token> = Vec::new();
 
     let emit_tok = |doc: &mut Document, in_cell: bool, cur_cell: &mut Vec<Token>, tok: Token| {
         if in_cell {
@@ -1890,21 +1891,19 @@ pub fn import_html(bytes: &[u8]) -> Document {
                     (false, "a") => {
                         if let Some(href) = html_attr(attrs_str, "href") {
                             active_hyperlink = Some(href.clone());
-                            let def = HyperlinkDef {
-                                target: href,
-                                bookmark: String::new(),
-                                is_button: false,
+                            let (target, bookmark) = match href.strip_prefix('#') {
+                                Some(name) => (String::new(), name.to_string()),
+                                None => (href, String::new()),
                             };
-                            doc.insert_token(Token::RawVariable(
-                                RawVariableFunction::hyperlink_begin_code(&def),
-                            ));
+                            let def = HyperlinkDef { target, bookmark };
+                            let [begin, end] = doc.ensure_wpd_prefix_mut().hyperlink(&def);
+                            doc.insert_tokens(&begin);
+                            link_end = end;
                         }
                     }
                     (true, "a") => {
                         if active_hyperlink.take().is_some() {
-                            doc.insert_token(Token::RawVariable(
-                                RawVariableFunction::hyperlink_end_code(),
-                            ));
+                            doc.insert_tokens(&std::mem::take(&mut link_end));
                         }
                     }
                     (false, "ul") => {
@@ -2252,10 +2251,12 @@ pub fn export_html(doc: &Document) -> Vec<u8> {
                     }
                     out.push('>');
                     cell_open = true;
-                } else if let Some(hl) = rv.hyperlink_begin() {
-                    out.push_str(&format!("<a href=\"{}\">", escape_html(&hl.target)));
+                } else if let Some(crate::refs::RefCode::LinkBegin(hl)) = doc.ref_code(rv) {
+                    let bookmark = if hl.bookmark.is_empty() { "" } else { "#" };
+                    let href = format!("{}{bookmark}{}", hl.target, hl.bookmark);
+                    out.push_str(&format!("<a href=\"{}\">", escape_html(&href)));
                     in_link = true;
-                } else if rv.is_hyperlink_end() && in_link {
+                } else if (rv.group, rv.subgroup) == (0xD4, 0x36) && in_link {
                     out.push_str("</a>");
                     in_link = false;
                 } else if let Some((NoteKind::Footnote, pid)) = rv.note_on() {

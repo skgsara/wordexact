@@ -14,7 +14,7 @@ use wp_core::{
     compare_documents, condense_master_document_with, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, generate_document, remove_compare_markings, AdvanceKind,
     Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
-    CounterPacketDef, CrossRefKind, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
+    CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
     FindOptions, FontEmbedMode, FootnoteOptions, GenerateReport, HeaderFooterKind,
     HeaderFooterOccurrence, HyperlinkDef, IncrementalLayoutCache, InlineNumberKind, Justification,
     LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport, NoteKind,
@@ -1968,6 +1968,27 @@ impl AppState {
         true
     }
 
+    pub fn mark_list_selection(&mut self, name: &str) -> bool {
+        let Some((lo, hi)) = self.normalized_selection() else {
+            self.set_status_message("Select text before marking a List entry");
+            return false;
+        };
+        let name = name.to_string();
+        self.apply_m1_edit(format!("Marked for List: {name}"), move |doc, sel| {
+            doc.mark_list_range(&name, lo, hi);
+            *sel = None;
+        });
+        true
+    }
+
+    pub fn insert_def_list(&mut self, def: &DefList) {
+        let def = def.clone();
+        self.apply_m1_edit(format!("Inserted List Definition: {}", def.name), move |doc, sel| {
+            *sel = None;
+            doc.insert_def_list(&def);
+        });
+    }
+
     pub fn insert_index_mark(&mut self, heading: &str, subheading: &str) {
         let h = heading.to_string();
         let s = subheading.to_string();
@@ -1977,12 +1998,12 @@ impl AppState {
         });
     }
 
-    pub fn insert_toa_full(&mut self, section: u8, short_form: &str, full_text: &str) {
-        let sf = short_form.to_string();
+    pub fn insert_toa_full(&mut self, section: &str, short_form: &str, full_text: &str) {
+        let (section, sf) = (section.to_string(), short_form.to_string());
         let toks = parse_hf_tokens(full_text);
         self.apply_m1_edit(format!("Marked TOA Full: {sf}"), move |doc, sel| {
             *sel = None;
-            doc.insert_toa_full(section, &sf, &toks);
+            doc.insert_toa_full(&section, &sf, &toks);
         });
     }
 
@@ -2028,7 +2049,7 @@ impl AppState {
 
     pub fn insert_def_toa(&mut self, def: &DefToa) {
         let def = def.clone();
-        self.apply_m1_edit(format!("Inserted TOA Def (Sec {})", def.section), move |doc, sel| {
+        self.apply_m1_edit(format!("Inserted TOA Definition: {}", def.section), move |doc, sel| {
             *sel = None;
             doc.insert_def_toa(&def);
         });
@@ -2059,9 +2080,10 @@ impl AppState {
         s.layout_cache.invalidate();
         self.note_activity();
         self.set_status_message(format!(
-            "Generated ({} pass): TOC={} Idx={} TOA={} XRef={}/{}",
+            "Generated ({} pass): TOC={} List={} Idx={} TOA={} XRef={}/{}",
             report.passes,
             report.toc_entries,
+            report.list_entries,
             report.index_entries,
             report.toa_entries,
             report.xrefs_resolved,
@@ -5237,7 +5259,6 @@ mod tests {
             &HyperlinkDef {
                 target: "https://example.org".to_string(),
                 bookmark: String::new(),
-                is_button: true,
             },
             "Spec",
         );

@@ -933,6 +933,22 @@ fn reverse_box_centipt(page_height_wpu: i32, g: &PositionedGlyph) -> (i64, i64, 
     (x_c, base_y_c - desc_c, w_c, h_c)
 }
 
+/// Highlight behind a glyph; it is as high as the line, as on the screen.
+fn highlight_box_centipt(
+    page_height_wpu: i32,
+    line: &crate::layout::LayoutLine,
+    g: &PositionedGlyph,
+    rgb: (u8, u8, u8),
+) -> (i64, i64, i64, i64, (u8, u8, u8)) {
+    (
+        wpu_to_centipt(g.x_wpu),
+        page_y_centipt(page_height_wpu, line.y_top_wpu + line.line_height_wpu),
+        wpu_to_centipt(g.advance_wpu).max(0),
+        wpu_to_centipt(line.line_height_wpu),
+        rgb,
+    )
+}
+
 /// Decoration rule segment `(x_c, y_c, w_c, thickness_c)` in bottom-up centipt coordinates.
 fn decoration_rules_centipt(
     page_height_wpu: i32,
@@ -2404,12 +2420,14 @@ fn render_ps_lines<'a>(
     cur_rgb: &mut (u8, u8, u8),
 ) {
     for line in lines {
-        // 1. Merged reverse-video background boxes.
+        // 1. Merged highlight and reverse-video background boxes.
         let mut rev_boxes = Vec::new();
         for g in &line.glyphs {
             if g.reverse_video {
                 let (bx, by, bw, bh) = reverse_box_centipt(page_height_wpu, g);
                 rev_boxes.push((bx, by, bw, bh, (0, 0, 0)));
+            } else if let Some([r, g_, b]) = g.highlight_rgb {
+                rev_boxes.push(highlight_box_centipt(page_height_wpu, line, g, (r, g_, b)));
             }
         }
         for (bx, by, bw, bh, rgb) in merge_horizontal_rects(rev_boxes) {
@@ -3287,12 +3305,14 @@ fn render_pdf_lines<'a>(
     cur_tr: &mut u8,
 ) {
     for line in lines {
-        // 1. Merged reverse-video background boxes.
+        // 1. Merged highlight and reverse-video background boxes.
         let mut rev_boxes = Vec::new();
         for g in &line.glyphs {
             if g.reverse_video {
                 let (bx, by, bw, bh) = reverse_box_centipt(page_height_wpu, g);
                 rev_boxes.push((bx, by, bw, bh, (0, 0, 0)));
+            } else if let Some([r, g_, b]) = g.highlight_rgb {
+                rev_boxes.push(highlight_box_centipt(page_height_wpu, line, g, (r, g_, b)));
             }
         }
         let rev_merged = merge_horizontal_rects(rev_boxes);
@@ -4226,7 +4246,6 @@ mod tests {
             &crate::codes::HyperlinkDef {
                 target: "https://example.org/spec".to_string(),
                 bookmark: String::new(),
-                is_button: false,
             },
             "SpecLink",
         );
@@ -4235,7 +4254,6 @@ mod tests {
             &crate::codes::HyperlinkDef {
                 target: String::new(),
                 bookmark: "TargetBm".to_string(),
-                is_button: true,
             },
             "Jump",
         );

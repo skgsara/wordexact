@@ -10,7 +10,7 @@ use wp_core::{
     execute_macro, expand_master_document, export_pdf_with_options,
     export_postscript_with_options, generate_document, remove_compare_markings, sha256_hex,
     AdvanceKind, Attribute, CaseMode, CenterPageMode, ColumnType, CompareGranularity,
-    CompareOptions, CounterAction, CounterPacketDef, CrossRefKind, DefToa, DefToc, Document,
+    CompareOptions, CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document,
     DocumentSummary, ExportMetadata, ExportOptions, FindOptions, FontEmbedMode, FootnoteOptions,
     HeaderFooterKind, HeaderFooterOccurrence, HyperlinkDef, InlineNumberKind, Justification,
     LayoutOptions, MacroHost, MacroRecorder, NoteKind, OutlinePreset, PageNumberMethod,
@@ -516,8 +516,6 @@ pub enum Command {
         #[serde(default)]
         bookmark: String,
         #[serde(default)]
-        is_button: bool,
-        #[serde(default)]
         label: String,
         #[serde(default)]
         start: Option<usize>,
@@ -565,13 +563,23 @@ pub enum Command {
         start: usize,
         end: usize,
     },
+    MarkList {
+        name: String,
+        start: usize,
+        end: usize,
+    },
+    InsertDefList {
+        name: String,
+        #[serde(default)]
+        format: Option<String>,
+    },
     InsertIndexMark {
         heading: String,
         #[serde(default)]
         subheading: String,
     },
     InsertToaFull {
-        section: u8,
+        section: ToaSection,
         short_form: String,
         full_text: String,
     },
@@ -600,15 +608,13 @@ pub enum Command {
         format: Option<String>,
     },
     InsertDefToa {
-        section: u8,
+        section: ToaSection,
         #[serde(default)]
         format: Option<String>,
         #[serde(default = "default_true")]
-        use_passim: bool,
-        #[serde(default = "default_true")]
         underlining_allowed: bool,
-        #[serde(default)]
-        blank_line_between: bool,
+        #[serde(default = "default_true")]
+        combine: bool,
     },
     Generate,
     InsertSubdocLink {
@@ -3244,7 +3250,6 @@ impl JsonSession {
             Command::InsertHyperlink {
                 target,
                 bookmark,
-                is_button,
                 label,
                 start,
                 end,
@@ -3252,8 +3257,7 @@ impl JsonSession {
                 let def = HyperlinkDef {
                     target,
                     bookmark,
-                    is_button,
-                };
+                    };
                 if let (Some(s), Some(e)) = (start, end) {
                     self.doc.apply_hyperlink_to_range(&def, s, e);
                 } else {
@@ -3359,6 +3363,15 @@ impl JsonSession {
                 self.doc.mark_toc_range(level.clamp(1, 5), start, end);
                 Ok(serde_json::json!({ "ok": true }))
             }
+            Command::MarkList { name, start, end } => {
+                self.doc.mark_list_range(&name, start, end);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertDefList { name, format } => {
+                let format = parse_toc_fmt(format.as_deref())?;
+                self.doc.insert_def_list(&DefList { name, format });
+                Ok(serde_json::json!({ "ok": true }))
+            }
             Command::InsertIndexMark {
                 heading,
                 subheading,
@@ -3372,7 +3385,7 @@ impl JsonSession {
                 full_text,
             } => {
                 let toks = Self::parse_hf_tokens(&full_text);
-                let pid = self.doc.insert_toa_full(section, &short_form, &toks);
+                let pid = self.doc.insert_toa_full(&section.name(), &short_form, &toks);
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
             Command::InsertToaShort { short_form } => {
@@ -3397,6 +3410,7 @@ impl JsonSession {
                     "footnote" | "footnote_number" => CrossRefKind::FootnoteNumber,
                     "endnote" | "endnote_number" => CrossRefKind::EndnoteNumber,
                     "counter" => CrossRefKind::Counter(counter_name.unwrap_or_default()),
+                    "box" => CrossRefKind::Box(counter_name.unwrap_or_default()),
                     other => return Err(format!("unknown cross-ref kind '{other}'").into()),
                 };
                 self.doc.insert_cross_ref(&ck, &target);
@@ -3423,17 +3437,15 @@ impl JsonSession {
             Command::InsertDefToa {
                 section,
                 format,
-                use_passim,
                 underlining_allowed,
-                blank_line_between,
+                combine,
             } => {
                 let fmt = parse_toc_fmt(format.as_deref())?;
                 self.doc.insert_def_toa(&DefToa {
-                    section,
+                    section: section.name(),
                     format: fmt,
-                    use_passim,
                     underlining_allowed,
-                    blank_line_between,
+                    combine,
                 });
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -4056,6 +4068,23 @@ fn parse_page_method(s: &str) -> Result<PageNumberMethod, Box<dyn std::error::Er
         "lower_roman" | "i" => Ok(PageNumberMethod::LowerRoman),
         "upper_roman" | "I" => Ok(PageNumberMethod::UpperRoman),
         other => Err(format!("unknown numbering method '{other}'").into()),
+    }
+}
+
+/// Section of a table of authorities: its name, or a number as older scripts have it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToaSection {
+    Number(u8),
+    Name(String),
+}
+
+impl ToaSection {
+    fn name(self) -> String {
+        match self {
+            Self::Number(n) => DefToa::section_name(n),
+            Self::Name(name) => name,
+        }
     }
 }
 

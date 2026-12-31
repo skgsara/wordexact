@@ -5,6 +5,7 @@
 //! after others, so they are replaced while loading and can never be written again.
 //! See `docs/re/18-native-outline-encoding.md`. The merge codes `0xDB 0x90..=0x9B` are replaced here too.
 
+use super::legacy_refs::{has_legacy_refs, upgrade_refs};
 use super::legacy_tables::{is_legacy_table_code, upgrade_table_codes};
 use super::prefix::{
     CounterPacketDef, OutlineStylePacket, PrefixPacket, WpdPrefix, PACKET_COUNTERS_DATA,
@@ -131,10 +132,12 @@ pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, mut tokens: Vec<Token
             continue;
         };
         let sub = upgrade_stream(prefix, &counters, sub);
+        let sub = upgrade_refs(prefix, sub);
         prefix.update_subdocument_packet(pid, &sub);
     }
     if has_legacy(&tokens) {
-        upgrade_stream(prefix, &counters, tokens)
+        let tokens = upgrade_stream(prefix, &counters, tokens);
+        upgrade_refs(prefix, tokens)
     } else {
         tokens
     }
@@ -145,7 +148,7 @@ pub(crate) fn has_legacy_tables(tokens: &[Token]) -> bool {
 }
 
 fn has_legacy(tokens: &[Token]) -> bool {
-    has_legacy_tables(tokens) || tokens.iter().enumerate().any(|(i, t)| {
+    has_legacy_tables(tokens) || has_legacy_refs(tokens) || tokens.iter().enumerate().any(|(i, t)| {
         matches!(t, Token::RawVariable(rv)
             if legacy_code(rv).is_some() || upgrade_legacy_merge_code(rv).is_some() || bare_note_ref(&tokens[i..]).is_some())
     })
