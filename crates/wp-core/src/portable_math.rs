@@ -264,7 +264,9 @@ mod tests {
     fn angles_agree_with_the_standard_library() {
         let same = |a: f64, b: f64| (a - b).abs() <= 6e-16 * b.abs();
         let mut angles: Vec<f64> = (-40_000..40_000).map(|i| f64::from(i) * 0.013_7).collect();
-        angles.extend((-1070..1023).map(|k| 1.234_567 * 2f64.powi(k)));
+        // `powi` differs between platforms for the smallest numbers.
+        let power = |k: i32| if k < -1022 { f64::from_bits(1 << (k + 1074)) } else { f64::from_bits(((k + 1023) as u64) << 52) };
+        angles.extend((-1070..1023).map(|k| 1.234_567 * power(k)));
         angles.extend([HALF_PI, 2.0 * HALF_PI, 3.0 * HALF_PI, 22.0, 355.0, f64::MAX]);
         // The tan of 32-bit Windows is less exact than this, so there only the bits below are checked.
         let exact_library = !cfg!(all(windows, target_arch = "x86"));
@@ -281,7 +283,7 @@ mod tests {
             }
         }
         // All the results above are the same on every platform.
-        assert_eq!(crate::sha256_hex(&bits), "33d28df84c39f6c2bac31d5bdef95af6146e626c005ce0039b5f2d586fd34217");
+        assert_eq!(crate::sha256_hex(&bits), "d1deac4f383a9ffc4607a9a8e61ec75fce4200efac6af8f30a77f673481bfa28");
         // Angle, sine, cosine, tangent and arctangent, calculated with 1400 bits.
         #[allow(clippy::excessive_precision, clippy::approx_constant)]
         let exact = [
