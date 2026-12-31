@@ -266,11 +266,42 @@ mod tests {
         let mut angles: Vec<f64> = (-40_000..40_000).map(|i| f64::from(i) * 0.013_7).collect();
         angles.extend((-1070..1023).map(|k| 1.234_567 * 2f64.powi(k)));
         angles.extend([HALF_PI, 2.0 * HALF_PI, 3.0 * HALF_PI, 22.0, 355.0, f64::MAX]);
+        // The tan of 32-bit Windows is less exact than this, so there only the bits below are checked.
+        let exact_library = !cfg!(all(windows, target_arch = "x86"));
+        let mut bits = Vec::new();
         for x in angles {
-            assert!(same(sin(x), x.sin()), "sin {x:e}: {} {}", sin(x), x.sin());
-            assert!(same(cos(x), x.cos()), "cos {x:e}: {} {}", cos(x), x.cos());
-            assert!((tan(x) - x.tan()).abs() <= 1e-15 * x.tan().abs(), "tan {x:e}");
-            assert!(same(atan(x), x.atan()), "atan {x:e}: {} {}", atan(x), x.atan());
+            for value in [sin(x), cos(x), tan(x), atan(x)] {
+                bits.extend_from_slice(&value.to_bits().to_le_bytes());
+            }
+            if exact_library {
+                assert!(same(sin(x), x.sin()), "sin {x:e}: {} {}", sin(x), x.sin());
+                assert!(same(cos(x), x.cos()), "cos {x:e}: {} {}", cos(x), x.cos());
+                assert!((tan(x) - x.tan()).abs() <= 1e-15 * x.tan().abs(), "tan {x:e}: {} {}", tan(x), x.tan());
+                assert!(same(atan(x), x.atan()), "atan {x:e}: {} {}", atan(x), x.atan());
+            }
+        }
+        // All the results above are the same on every platform.
+        assert_eq!(crate::sha256_hex(&bits), "33d28df84c39f6c2bac31d5bdef95af6146e626c005ce0039b5f2d586fd34217");
+        // Angle, sine, cosine, tangent and arctangent, calculated with 1400 bits.
+        #[allow(clippy::excessive_precision, clippy::approx_constant)]
+        let exact = [
+            (0.0137, 0.01369957144518846, 0.9999061564678048, 0.013700857182020522, 0.013699142978843844),
+            (0.5, 0.479425538604203, 0.8775825618903728, 0.5463024898437905, 0.4636476090008061),
+            (0.7853981633974483, 0.7071067811865475, 0.7071067811865476, 0.9999999999999999, 0.6657737500283538),
+            (1.5707963267948966, 1.0, 6.123233995736766e-17, 1.633123935319537e+16, 1.0038848218538872),
+            (3.0, 0.1411200080598672, -0.9899924966004454, -0.1425465430742778, 1.2490457723982544),
+            (22.0, -0.008851309290403876, -0.9999608263946371, 0.00885165604168446, 1.5253730473733196),
+            (355.0, -3.014435335948845e-05, -0.999999999545659, 3.0144353373184265e-05, 1.5679794328370522),
+            (547.9863, 0.9755430652398226, 0.21980838897205707, 4.4381521096714724, 1.5689714656807403),
+            (20227.145728, 0.9999989806050624, -0.0014278616305570166, -700.3472599897214, 1.5707468882822844),
+            (-1234.5678, -0.07803344920002027, -0.9969507414140119, 0.07827212113744211, -1.5699863269056236),
+            (1000000000000000.0, 0.8582727931702359, -0.5131937377869703, -1.672414782127583, 1.5707963267948957),
+            (1.234567e+100, -0.8755593331669651, 0.48311060235128295, -1.8123372347980928, 1.5707963267948966),
+            (1.7976931348623157e+308, 0.004961954789184062, -0.9999876894265599, -0.004962015874444895, 1.5707963267948966),
+        ];
+        for (x, sine, cosine, tangent, arc) in exact {
+            assert!(same(sin(x), sine) && same(cos(x), cosine) && same(atan(x), arc), "{x:e}");
+            assert!((tan(x) - tangent).abs() <= 1e-15 * tangent.abs(), "tan {x:e}: {}", tan(x));
         }
         // Of all numbers this one is nearest to a multiple of pi/2. Its cosine was calculated with
         // 700 digits.

@@ -280,6 +280,8 @@ mod tests {
         };
         assert_eq!(slanted(&renderer), (1, 1));
         assert_eq!(slanted(&PageRenderer::with_font_dirs(&[])), (0, 0));
+        // Windows does not delete files in use.
+        drop(renderer);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
