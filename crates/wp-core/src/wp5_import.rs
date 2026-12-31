@@ -537,6 +537,12 @@ impl Translator<'_> {
         if !justified {
             put_nd(out, 0xD3, 0x05, &[1]);
         }
+        // The binding offset is a setting of the document in WP 5.x and a code in WP 6-8.
+        let offset = src.packets.get(&6).and_then(|d| word(d, 6)).unwrap_or(0);
+        if offset != 0 {
+            let [low, high] = offset.to_le_bytes();
+            put_nd(out, 0xD1, 0x0F, &[0, low, high]);
+        }
         let mut st = Stream::new(&self.initial, self.initial_line);
         self.stream(&plain, &mut st, out);
         self.initial = st.format;
