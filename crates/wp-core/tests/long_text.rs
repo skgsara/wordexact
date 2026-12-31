@@ -161,3 +161,16 @@ fn html_with_many_tags_in_front_of_its_text() {
     assert_eq!(d.plain_text(), "text");
     assert_eq!(d.tokens().len(), 160_004);
 }
+
+/// A code of 24 bytes is one token. Room for a token a byte let files of some MiB run out of memory.
+#[test]
+fn a_file_full_of_long_codes_is_read_in_little_memory() {
+    let mut d = Document::new();
+    let code = wp_core::codes::RawVariableFunction::new(0xE0, 0x10, vec![0; 17]);
+    d.insert_tokens(&vec![Token::RawVariable(code); 50_000]);
+    let bytes = d.to_wpd_bytes();
+    assert!(bytes.len() > 50_000 * 24);
+    let (read, peak) = allocated::peak(|| Document::from_wpd_bytes(&bytes).unwrap());
+    assert!(read.tokens().len() >= 50_000);
+    assert!(peak < 8 * bytes.len(), "{peak} bytes to read {}", bytes.len());
+}

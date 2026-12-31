@@ -231,9 +231,26 @@ pub(crate) fn decode_codes(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
     decode::<false>(bytes)
 }
 
+/// The number of tokens in `bytes`, up to the first damaged code. Codes can be much longer than a
+/// token.
+fn token_count(bytes: &[u8]) -> usize {
+    let (mut count, mut pos) = (0, 0);
+    while let Some(&b) = bytes.get(pos) {
+        let len = match b {
+            0xD0..=0xEF => match bytes.get(pos + 2..pos + 4) {
+                Some(&[lo, hi]) if u16::from_le_bytes([lo, hi]) >= 7 => usize::from(u16::from_le_bytes([lo, hi])),
+                _ => break,
+            },
+            _ => fixed_function_len(b).unwrap_or(1),
+        };
+        count += 1;
+        pos += len;
+    }
+    count
+}
+
 fn decode<const TEXT: bool>(bytes: &[u8]) -> Result<Vec<Token>, WpdError> {
-    // At most one token a byte; memory never touched is never resident.
-    let mut tokens = Vec::with_capacity(if TEXT { bytes.len() } else { 0 });
+    let mut tokens = Vec::with_capacity(if TEXT { token_count(bytes) } else { 0 });
     let mut pos = 0usize;
 
     while pos < bytes.len() {
