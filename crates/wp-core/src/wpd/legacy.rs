@@ -8,7 +8,7 @@
 use super::legacy_refs::{has_legacy_refs, upgrade_refs};
 use super::legacy_tables::{is_legacy_table_code, upgrade_table_codes};
 use super::prefix::{
-    CounterPacketDef, OutlineStylePacket, PrefixPacket, WpdPrefix, PACKET_COUNTERS_DATA,
+    CounterPacketDef, OutlineStylePacket, PrefixPacket, WpdPrefix, PACKET_COUNTERS_DATA, PACKET_GRAPHICS_DATA,
     PACKET_OUTLINE_STYLE, PACKET_SUBDOCUMENT,
 };
 use crate::codes::{
@@ -108,6 +108,9 @@ fn utf16_name(bytes: &[u8]) -> String {
 
 /// Replace every private code and packet of an opened file with WP 8.1's own encoding.
 pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, mut tokens: Vec<Token>) -> Vec<Token> {
+    for packet in prefix.packets.iter_mut().filter(|p| p.packet_type == PACKET_GRAPHICS_DATA) {
+        crate::wpg2::repair_start_record(&mut packet.data);
+    }
     crate::native_table::repair_table_positions(&mut tokens);
     let mut counters = BTreeMap::new();
     for pkt in &mut prefix.packets {

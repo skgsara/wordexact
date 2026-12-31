@@ -107,7 +107,8 @@ WP 8.1 draws no bitmap, and fills shapes in black, unless the start record is fo
 pictures (PNG, BMP, TIFF, JPEG, EPS) are converted to WPG 2; the original file is not kept.
 The third byte of a record is the number of records of class 3 after it that belong to it, so it is
 1 for the start record, which only `0x39` follows. With the number of objects there, WP 8.1 took the
-drawing for attributes and showed an empty box (barcode, charts, drawings).
+drawing for attributes and showed an empty box (barcode, charts, drawings) or left out the first
+objects. The count of such files is corrected when they are opened.
 Record `19` (ellipse or arc) ends with a word whose low bit is 1 if a closed arc is closed with a chord
 and 0 if it is a wedge. The arc runs counterclockwise from its first to its second point.
 
@@ -162,6 +163,11 @@ Measured in live WP 8.1 with boxes 3600 high after 35, 41 and 45 lines of text:
 - When a box begins its line and still fits on the page, but the line finds no room below it, the box
   stays and the text or return after it starts the next page (21 documents with two boxes, the second
   4500 to 5300 high after one of 5000). If the box does not fit either, both go to the next page.
+
+## Captions
+
+Above or below its box, on the outside, a caption stands 22 WPU away from it, and the box takes that room
+too: text wraps around box, gap and caption (measured with boxes of 970 to 1390 WPU in WP's PostScript).
 
 ## Boxes in watermarks
 

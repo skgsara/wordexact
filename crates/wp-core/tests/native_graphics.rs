@@ -845,3 +845,47 @@ fn a_box_that_fits_stays_when_the_text_of_its_line_goes_on() {
     assert_eq!(pages(5000), [(2, false), (0, true)]);
     assert_eq!(pages(5300), [(1, false), (1, true)]);
 }
+
+/// The start record of drawings once claimed all objects, and WP 8.1 left out the first ones.
+#[test]
+fn drawings_of_early_versions_are_repaired() {
+    let mut doc = Document::from_wpd_bytes(include_bytes!(
+        "../../../tests/fixtures/phase9_m3_graphics_tables_eq.wpd"
+    ))
+    .unwrap();
+    let counts = |doc: &Document| -> Vec<u8> {
+        let packets = doc.wpd_prefix().unwrap().packets.iter();
+        packets.filter(|p| p.packet_type == 0x6F).map(|p| p.data[28]).collect()
+    };
+    assert_eq!(counts(&doc), [1; 4]);
+    let good = doc.to_wpd_bytes();
+    let mut old = good.clone();
+    let starts: Vec<usize> = (0..old.len() - 4).filter(|&i| old[i..].starts_with(&[4, 1, 1, 23])).collect();
+    assert_eq!(starts.len(), 4);
+    starts.iter().for_each(|&i| old[i + 2] = 31);
+    doc = Document::from_wpd_bytes(&old).unwrap();
+    assert_eq!(counts(&doc), [1; 4]);
+    assert_eq!(doc.to_wpd_bytes(), good);
+}
+
+/// Measured in WP 8.1: the gap of 22 WPU between a box and its caption belongs to the box.
+#[test]
+fn text_stays_clear_of_the_gap_above_a_caption() {
+    let text_top = |height_wpu| {
+        let mut doc = Document::new();
+        doc.insert_str("top\n");
+        let def = GraphicsBoxDef {
+            wrap: wp_core::BoxWrapType::NeitherSide,
+            width_wpu: 2400,
+            height_wpu,
+            caption_pos: wp_core::CaptionPosition::BottomOutside,
+            ..Default::default()
+        };
+        doc.insert_text_box(&chars("Inside"), def, Some(&chars("capt")));
+        doc.insert_str("\nend\n");
+        layout(&doc).pages[0].lines.iter().find(|l| l.glyphs.iter().any(|g| g.ch == 'd')).unwrap().y_top_wpu
+    };
+    let line = 224;
+    assert_eq!(text_top(978), text_top(900));
+    assert_eq!(text_top(980), text_top(900) + line);
+}

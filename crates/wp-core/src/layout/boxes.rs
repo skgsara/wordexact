@@ -11,8 +11,8 @@ use crate::native_graphics::{BoxSpec, LineSpec, LineStyle, CONTENT_EQUATION, STY
 /// Automatic space around a box with a border, and between the border and text.
 const AUTO_OUTSIDE_WPU: i32 = 200;
 const AUTO_INSIDE_WPU: i32 = 100;
-/// Space between a box and its caption.
-const CAPTION_GAP_WPU: i32 = 5;
+/// Space between a box and the caption above or below it, measured in WP's PostScript.
+const CAPTION_GAP_WPU: i32 = 22;
 /// Boxes laid out inside the text of one box. A damaged file can make boxes contain each other.
 const MAX_NESTED_BOXES: usize = 8;
 /// `inline_origin` of a graphics line, which the text line only moves vertically.
@@ -626,7 +626,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     // How far the caption reaches out of the box: left, right, top, bottom.
     let mut reach = [0; 4];
     if outer {
-        reach[usize::from(side)] = if beside { cap_w + 100 } else { cap_h };
+        reach[usize::from(side)] = if beside { cap_w + 100 } else { cap_h + CAPTION_GAP_WPU };
     }
 
     let (total_w, total_h) = (w + reach[0] + reach[1], h + reach[2] + reach[3]);

@@ -120,6 +120,18 @@ struct Decoder {
     out: VectorGraphic,
 }
 
+/// Repair a drawing of an early wordexact version. Its start record claimed every object of the
+/// drawing, and WP 8.1 does not draw the objects it takes for a part of the start record.
+pub(crate) fn repair_start_record(wpg: &mut [u8]) {
+    const HEADER_LEN: usize = 26;
+    const PIXEL_RECORD: [u8; 9] = [3, 0x39, 0, 5, 6, 3, 0, 0, 1];
+    let Some([4, 0x01, parts, 23, rest @ ..]) = wpg.get_mut(HEADER_LEN..) else { return };
+    let next = rest.get(23..).and_then(|r| r.strip_prefix(&PIXEL_RECORD)).and_then(<[u8]>::first);
+    if next.is_some_and(|&class| class != 3) {
+        *parts = 1;
+    }
+}
+
 /// Decode a WPG 2.0 file whose records follow at `start`.
 pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
     let mut d = Decoder {
