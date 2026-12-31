@@ -658,7 +658,8 @@ fn expand_tokens_recursive(
 
         report.subdocs_processed += 1;
         note_digest(digests, canon, file_digest(&bytes));
-        let [begin, end] = prefix.subdoc_text(&rel_str);
+        let Some(pid) = crate::refs::packet_of(tok) else { continue };
+        let [begin, end] = crate::refs::subdoc_text(pid);
         out.push(begin);
         out.extend(expanded_child);
         out.push(end);
@@ -1004,8 +1005,7 @@ pub fn condense_master_document_with(
             }
         }
         report.subdocs_processed += 1;
-        let link = RefCode::Subdoc(b.path.clone());
-        out.extend(doc.ensure_wpd_prefix_mut().ref_code(&link));
+        out.extend(crate::refs::packet_of(&body[b.range.start]).map(crate::refs::subdoc_link));
     }
     out.extend_from_slice(&body[pos..]);
 

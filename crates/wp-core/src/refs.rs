@@ -558,8 +558,8 @@ impl WpdPrefix {
             }
             RefCode::Target(name) => mark(0x08, self.target_packet(name)),
             RefCode::Subdoc(path) => {
-                let pid = self.shared_packet(0, PACKET_SUBDOC_PATH, name_bytes(path));
-                RawVariableFunction::with_packets(0xD4, 0x09, 0x80, &[pid], &[0, 0], &ICON_PLACE)
+                // WP 8.1 hangs when it saves two links that share a packet.
+                subdoc_link(self.append_packet(0, PACKET_SUBDOC_PATH, 1, name_bytes(path)))
             }
             RefCode::Define(def) => {
                 let (kind, pid) = self.definition(def);
@@ -660,16 +660,29 @@ impl WpdPrefix {
         [open, close]
     }
 
-    /// Codes around the text of the subdocument at `path`, after its link code.
-    pub(crate) fn subdoc_text(&mut self, path: &str) -> [Token; 2] {
-        let pid = self.shared_packet(0, PACKET_SUBDOC_PATH, name_bytes(path));
-        let nd = [0; 3];
-        let end = [&[0], &ICON_PLACE[..], &NO_OFFSET].concat();
-        [
-            RawVariableFunction::with_packets(0xD4, 0x0E, 0x81, &[pid, 0, 0], &nd, &ICON_PLACE),
-            RawVariableFunction::with_packets(0xD4, 0x0F, 0x81, &[pid], &nd, &end),
-        ]
+}
+
+/// The first packet a code names.
+pub(crate) fn packet_of(token: &Token) -> Option<u16> {
+    match token {
+        Token::RawVariable(rv) => rv.prefix_ids().first().copied(),
+        _ => None,
     }
+}
+
+/// Link to the subdocument whose path is in packet `pid`.
+pub(crate) fn subdoc_link(pid: u16) -> Token {
+    RawVariableFunction::with_packets(0xD4, 0x09, 0x80, &[pid], &[0, 0], &ICON_PLACE)
+}
+
+/// Codes around the text of the subdocument whose path is in packet `pid`. They take the place of its link.
+pub(crate) fn subdoc_text(pid: u16) -> [Token; 2] {
+    let nd = [0; 3];
+    let end = [&[0], &ICON_PLACE[..], &NO_OFFSET].concat();
+    [
+        RawVariableFunction::with_packets(0xD4, 0x0E, 0x81, &[pid, 0, 0], &nd, &ICON_PLACE),
+        RawVariableFunction::with_packets(0xD4, 0x0F, 0x81, &[pid], &nd, &end),
+    ]
 }
 
 /// One paragraph of generated text in `style`: `text`, then the page numbers.

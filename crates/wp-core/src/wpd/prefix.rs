@@ -12,6 +12,7 @@ use super::header::{
 };
 use super::WpdError;
 use crate::codes::{NoteKind, RawVariableFunction, Token};
+use crate::refs::PACKET_SUBDOC_PATH;
 pub use crate::outline::OutlineStylePacket;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1104,11 +1105,14 @@ impl WpdPrefix {
     }
 
     /// `true` for packets that belong to one code only: the text of notes, headers, boxes,
-    /// captions and comments. WP 8.1 gives every copy of such a code packets of its own; fonts,
+    /// captions and comments, and the path of a link to a subdocument. WP 8.1 gives every copy of such a code packets of its own; fonts,
     /// styles, pictures and borders are shared.
     fn is_own_packet(&self, pid: u16) -> bool {
         self.packet_by_id(pid)
-            .is_some_and(|p| matches!(p.packet_type, PACKET_SUBDOCUMENT | PACKET_COMMENT_REF) && !p.data.is_empty())
+            .is_some_and(|p| {
+                matches!(p.packet_type, PACKET_SUBDOCUMENT | PACKET_COMMENT_REF | PACKET_SUBDOC_PATH)
+                    && !p.data.is_empty()
+            })
     }
 
     /// Give codes in `new` packets of their own (see [`Self::is_own_packet`]) when their packets
@@ -1131,8 +1135,16 @@ impl WpdPrefix {
                 }
             }
         }
+        // Both codes around the text of a subdocument have the packet of its link.
+        let mut open_subdocs = Vec::new();
         for t in new {
             let Token::RawVariable(v) = t else { continue };
+            if (v.group, v.subgroup) == (0xD4, 0x0F) {
+                if let Some(map) = open_subdocs.pop() {
+                    v.remap_prefix_ids(&map);
+                    continue;
+                }
+            }
             let mut map = BTreeMap::new();
             for pid in v.prefix_ids() {
                 let taken = used.get_mut(usize::from(pid)).is_some_and(|u| std::mem::replace(u, true));
@@ -1144,6 +1156,9 @@ impl WpdPrefix {
             }
             if !map.is_empty() {
                 v.remap_prefix_ids(&map);
+            }
+            if (v.group, v.subgroup) == (0xD4, 0x0E) {
+                open_subdocs.push(map);
             }
         }
     }
@@ -2220,8 +2235,8 @@ impl WpdPrefix {
                 })
             }
             PACKET_BORDER_STYLE | PACKET_FILL_STYLE => candidates.find(|p| p.data == pkt.data),
-            // Names of links, marks and subdocuments.
-            0x07 | 0x0C..=0x0F | 0x17 if pkt.flags & 1 == 0 => {
+            // Names of links and marks.
+            0x07 | 0x0D..=0x0F | 0x17 if pkt.flags & 1 == 0 => {
                 candidates.find(|p| p.flags == pkt.flags && p.data == pkt.data)
             }
             PACKET_STYLE_DATA => {

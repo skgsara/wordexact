@@ -38,7 +38,7 @@ fn assert_counts(bytes: &[u8], what: &str) {
     for p in &prefix.packets {
         let n = uses.get(&p.id).copied().unwrap_or(0);
         assert!(p.use_count >= n, "{what}: packet {} type {:02X} has {} uses, not {n}", p.id, p.packet_type, p.use_count);
-        if matches!(p.packet_type, 0x08 | 0x1B) {
+        if matches!(p.packet_type, 0x08 | 0x0C | 0x1B) {
             assert!(n <= 1, "{what}: packet {} is shared", p.id);
         }
     }
@@ -83,6 +83,7 @@ fn kinds() -> Vec<(&'static str, Insert)> {
         ("line", |d| {
             d.insert_graphics_line(&LineSpec::horizontal());
         }),
+        ("subdocument link", |d| d.insert_subdoc_link("/part.wpd")),
         ("heading", |d| {
             let style = d.ensure_builtin_heading_style(1);
             d.insert_str("x");
@@ -197,4 +198,37 @@ fn merged_records_have_packets_of_their_own() {
     let data = MergeDataSource::from_delimited_text("Name\nAnn\nBob\nEve\n", &ConvertPrefs::default());
     let (out, _) = execute_mail_merge(&form, &data, &MergeOptions::default()).unwrap();
     assert_counts(&out.to_wpd_bytes(), "merge");
+}
+
+/// WP 8.1 hangs when it saves a document in which two links to a subdocument share a packet.
+#[test]
+fn every_link_to_a_subdocument_has_its_own_path_packet() {
+    let dir = std::env::temp_dir().join(format!("wx_two_links_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut part = Document::new();
+    part.insert_str("part\n");
+    std::fs::write(dir.join("part.wpd"), part.to_wpd_bytes()).unwrap();
+    let path_packets = |doc: &Document| -> Vec<u16> {
+        let is_link = |t: &&Token| matches!(t, Token::RawVariable(v) if v.group == 0xD4 && matches!(v.subgroup, 9 | 0x0E | 0x0F));
+        doc.tokens().iter().filter(is_link).map(|t| note_pids(t)[0]).collect()
+    };
+    let mut doc = Document::new();
+    for _ in 0..2 {
+        doc.insert_subdoc_link("part.wpd");
+        doc.insert_str(" text\n");
+    }
+    let links = path_packets(&doc);
+    assert_ne!(links[0], links[1]);
+    // Both codes around the text use the packet of the link, also in a copy.
+    assert_eq!(expand_master_document(&mut doc, &dir).unwrap().subdocs_processed, 2);
+    assert_eq!(path_packets(&doc), [links[0], links[0], links[1], links[1]]);
+    let clip = doc.tokens_range(doc.min_cursor(), doc.tokens().len());
+    let own = doc.wpd_prefix().cloned();
+    doc.move_cursor_doc_end();
+    doc.insert_tokens_from(own.as_ref(), &clip);
+    let p = path_packets(&doc);
+    assert!(p.chunks(2).all(|c| c[0] == c[1]) && p[4] != p[6] && !links.contains(&p[4]) && !links.contains(&p[6]), "{p:?}");
+    condense_master_document(&mut doc, &dir, false).unwrap();
+    assert_eq!(path_packets(&doc), [p[0], p[2], p[4], p[6]]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

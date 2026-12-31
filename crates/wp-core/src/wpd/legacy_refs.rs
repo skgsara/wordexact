@@ -142,8 +142,8 @@ fn upgrade_code(
         0x69 => return Some(vec![refs::generated_end()]),
         0x70 => RefCode::Subdoc(nd.text()?),
         0x71 => {
-            let path = nd.text()?;
-            let [begin, end] = prefix.subdoc_text(&path);
+            let link = prefix.ref_code(&RefCode::Subdoc(nd.text()?))?;
+            let [begin, end] = refs::subdoc_text(refs::packet_of(&link)?);
             open.subdocs.push(end);
             return Some(vec![begin]);
         }
