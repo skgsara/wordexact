@@ -1076,8 +1076,8 @@ impl Document {
 
     /// Backspace or Delete when the next token in that direction is one of the end codes of a
     /// paragraph style that hold the paragraph's Hard Return. Those codes count as the Hard Return:
-    /// deleting it joins the next paragraph. Returns `None` if there are no such codes, or if the
-    /// cursor was only moved to their near side and the usual deletion applies.
+    /// deleting it joins the next paragraph. From their other side the deletion starts again at
+    /// their near side, where there can be undo text or other codes. `None` if there are no such codes.
     pub(super) fn delete_return_in_style_codes(&mut self, backward: bool) -> Option<Option<Token>> {
         let inner = if backward { self.cursor - 1 } else { self.cursor + 1 };
         let codes = self
@@ -1089,14 +1089,14 @@ impl Document {
             if codes.start <= self.min_cursor() {
                 return Some(None);
             }
-            return None;
+            return Some(self.delete_backward());
         }
         if !backward && self.cursor > end {
             self.cursor = codes.end;
             if codes.end >= self.tokens.len() {
                 return Some(None);
             }
-            return None;
+            return Some(self.delete_forward());
         }
         let removed = self.tokens.get(end).cloned();
         self.delete_range(codes.start, codes.end);

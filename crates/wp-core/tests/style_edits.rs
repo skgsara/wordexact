@@ -211,3 +211,42 @@ fn raw_tokens(file: &[u8]) -> Vec<Token> {
     let area = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
     wp_core::wpd::decode_document_area(&file[area..]).unwrap()
 }
+
+/// WP keeps deleted text just before the end codes of a style. Backspace behind the paragraph used
+/// to remove the marker that ends that text, and the rest of the document vanished with it.
+#[test]
+fn backspace_behind_a_styled_line_that_ends_in_undo_text() {
+    let doc = heading("Name");
+    let mut tokens: Vec<Token> = doc.tokens().iter().cloned().collect();
+    let end_codes = tokens
+        .iter()
+        .position(|t| matches!(t, Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == StyleMarkerKind::ParaEndOn)))
+        .unwrap();
+    let mark = |sub: u8| Token::RawFixed { code: 0xF1, payload: Box::new(vec![sub, 1, 0]) };
+    // WP keeps the Hard Return of the paragraph between the end codes.
+    tokens.insert(end_codes + 1, Token::HardReturn);
+    tokens.splice(end_codes..end_codes, [mark(0), Token::Char('o'), Token::Char('l'), Token::Char('d'), mark(1)]);
+    tokens.extend([Token::Char('X'), Token::Char('Y')]);
+    let file = with_text(&doc.to_wpd_bytes(), &tokens);
+
+    let whole = Document::from_wpd_bytes(&file).unwrap();
+    assert_eq!(whole.plain_text().trim_end(), "Name\nXY");
+    for pos in whole.min_cursor()..=whole.tokens().len() {
+        for backward in [true, false] {
+            let mut doc = whole.clone();
+            doc.set_cursor(pos);
+            if backward { doc.delete_backward() } else { doc.delete_forward() };
+            let left = doc.plain_text().trim_end().chars().count();
+            assert!(left >= 6, "at {pos}, backward {backward}: {:?}", doc.plain_text());
+        }
+    }
+    let mut doc = whole.clone();
+    doc.set_cursor(end_codes + 6);
+    doc.delete_backward();
+    assert_eq!(doc.plain_text().trim_end(), "Nam\nXY");
+    // Behind the end codes Backspace joins the two paragraphs.
+    let mut doc = whole;
+    doc.set_cursor(doc.tokens().len() - 2);
+    doc.delete_backward();
+    assert_eq!(doc.plain_text().trim_end(), "NameXY");
+}
