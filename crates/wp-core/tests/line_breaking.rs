@@ -365,9 +365,14 @@ fn the_binding_offset_changes_sides() {
 }
 
 fn tab_set(relative: bool, stops: &[u16]) -> Token {
+    tab_set_from(relative, 0, stops)
+}
+
+/// Stops that go with the margin are stored as places on the paper for a margin at `origin_wpu`.
+fn tab_set_from(relative: bool, origin_wpu: u16, stops: &[u16]) -> Token {
     use wp_core::codes::{TabAlign, TabSetDef, TabStop};
     let stops = stops.iter().map(|&pos_wpu| TabStop { pos_wpu, align: TabAlign::Left, dot_leader: false }).collect();
-    Token::RawVariable(RawVariableFunction::tab_set(&TabSetDef { relative, stops, ..Default::default() }))
+    Token::RawVariable(RawVariableFunction::tab_set(&TabSetDef { relative, origin_wpu, stops }))
 }
 
 fn tab_action(action: wp_core::codes::TabAction) -> Token {
@@ -375,7 +380,7 @@ fn tab_action(action: wp_core::codes::TabAction) -> Token {
 }
 
 /// As live WP 8.1 places the cursor: a Back Tab after text goes to the tab stop before the pen, and
-/// what follows is printed over the text. The left margin is a stop only for stops measured from it.
+/// what follows is printed over the text. The place a tab set is measured from is a stop too.
 /// Nothing goes further left than 348, the edge of what WP's printer reaches.
 #[test]
 fn a_back_tab_after_text_goes_to_the_stop_before() {
@@ -412,6 +417,9 @@ fn a_back_tab_after_text_goes_to_the_stop_before() {
     assert_eq!(x_of_x(&[margin.clone(), TAB], "ab", 0, 2), 1200);
     assert_eq!(x_of_x(&[margin.clone(), TAB], "ab", 0, 3), 348);
     assert_eq!(x_of_x(&[margin], "", 0, 1), 348);
+    let stored = tab_set_from(true, 1200, &[2000, 3300]);
+    assert_eq!(x_of_x(&[stored.clone(), TAB], "ab", 0, 1), 2000);
+    assert_eq!(x_of_x(&[stored, TAB], "ab", 0, 2), 348);
 }
 
 /// The text after a Back Tab is measured from where the pen then is (live WP 8.1: the line
@@ -432,8 +440,8 @@ fn the_line_ends_where_the_pen_is_after_a_back_tab() {
 }
 
 /// Right ends of double-indented lines as live WP 8.1 breaks them: the right margin moves in by the
-/// distance from the stop before the indent to its own stop. That stop is the left margin when
-/// stops are measured from it, else the place 348 from the edge of the paper.
+/// distance from the stop before the indent to its own stop: the place the stops are measured
+/// from if there is no other, and never left of the place 348 from the edge of the paper.
 #[test]
 fn a_double_indent_moves_the_right_margin_by_one_stop() {
     let double = || tab_action(wp_core::codes::TabAction::DoubleIndent);
@@ -459,6 +467,10 @@ fn a_double_indent_moves_the_right_margin_by_one_stop() {
     check(Some(tab_set(false, &[1800, 2400])), 2, 2400, 9000 - (2400 - 348));
     check(Some(tab_set(true, &[1200, 2400])), 1, 2400, 7800);
     check(Some(tab_set(true, &[600, 1200, 2400, 4800])), 1, 1800, 8400);
+    // As WP stores them: the margin was at 1200 when the stops were set, so they begin at the
+    // edge of the paper (file `2830` of the test corpus, with a margin of 1500).
+    check(Some(tab_set_from(true, 1200, &[1800, 2400])), 1, 1800, 9000 - (1800 - 348));
+    check(Some(tab_set_from(true, 1200, &[1200, 1800, 2400])), 1, 1800, 8400);
 }
 
 /// Live WP 8.1 passes over a double indent that would leave no room between the indents.

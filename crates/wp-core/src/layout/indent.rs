@@ -103,8 +103,8 @@ pub(super) fn is_ignored(token: &Token, line: &[PendingItem], state: &LayoutStat
         || (matches!(code.and_then(RawVariableFunction::tab_action), Some(TabAction::CenterOnMargins { .. })) && has(TabTarget::MarginCenter))
 }
 
-/// Tab stops from the left margin. The margin itself is a stop only for stops set from the
-/// margin (WP's default ones are); stops set from the edge of the paper do not include it.
+/// Tab stops from the left margin. The place the stops are measured from counts as one: the edge
+/// of the paper, or for stops that go with the margin the place the margin had when they were set.
 fn stops(state: &LayoutState, options: &LayoutOptions) -> Vec<i64> {
     let Some(set) = &state.tab_set else {
         let step = i64::from(options.tab_interval_wpu.max(120));
@@ -113,8 +113,7 @@ fn stops(state: &LayoutState, options: &LayoutOptions) -> Vec<i64> {
             .collect();
     };
     let origin = i64::from(if set.relative { i32::from(set.origin_wpu) } else { state.tab_zero_wpu() });
-    let margin = set.relative.then_some(0);
-    set.stops.iter().map(|stop| i64::from(stop.pos_wpu) - origin).chain(margin).collect()
+    set.stops.iter().map(|stop| i64::from(stop.pos_wpu)).chain([0]).map(|pos| pos - origin).collect()
 }
 
 /// The stop before position `at`, both from the left margin. Without one it is the leftmost
