@@ -30,6 +30,12 @@ pub enum UiAction {
     NextDocument,
     PrevDocument,
     SetMdiCascade,
+    /// Window > Tile Top to Bottom (`false`) or Tile Side by Side (`true`).
+    TileWindows(bool),
+    MinimizeAll,
+    /// A click on a minimized document's title.
+    RestoreDocument(usize),
+    CloseAll,
     SetMdiMaximized,
     SaveDoc,
     SaveDocAs,
@@ -56,6 +62,19 @@ pub enum UiAction {
     /// Ctrl+D in WP: today's date as text.
     InsertDateText,
     ShowHelpContents,
+    SelectSentence,
+    SelectParagraph,
+    SelectPage,
+    /// Edit > Append: add the selection to the clipboard.
+    AppendToClipboard,
+    ShowPasteSpecialDialog,
+    ShowUndoHistoryDialog,
+    ShowRepeatDialog,
+    ShowZoomDialog,
+    /// Insert > Other > Filename (`false`) or Path and Filename (`true`).
+    InsertFilename(bool),
+    /// Insert > File.
+    InsertFile,
     /// View > Toolbars: choose which bars are shown.
     ShowToolbarsDialog,
     SetSpellAsYouGo(bool),
@@ -781,6 +800,13 @@ impl DocumentCanvas {
                         true
                     }
                     Event::KeyDown => {
+                        // Window > Minimize All: no document is on the screen to type into.
+                        let minimized = ev_state
+                            .try_borrow()
+                            .is_ok_and(|st| st.mdi_mode() == crate::state::MdiMode::Minimized);
+                        if minimized {
+                            return false;
+                        }
                         let selected = ev_state.try_borrow().ok().and_then(|st| st.selected_box());
                         if let Some((at, _)) = selected {
                             let action = match app::event_key() {
@@ -822,6 +848,14 @@ impl DocumentCanvas {
                             profile,
                             in_table,
                         ) {
+                            // Edit > Repeat Next Action counts for the next key.
+                            let times = ev_state
+                                .try_borrow_mut()
+                                .map(|mut st| st.take_repeat_for(&action))
+                                .unwrap_or(1);
+                            for _ in 1..times {
+                                dispatch(action.clone());
+                            }
                             dispatch(action);
                             return true;
                         }

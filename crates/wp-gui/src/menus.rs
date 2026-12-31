@@ -123,13 +123,13 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // Edit
     add("&Edit/&Undo", none, normal, A::Undo);
     add("&Edit/&Redo", none, normal, A::Redo);
-    // item4: add("&Edit/Undo\\/Redo &History...", none, div, A::ShowUndoHistoryDialog);
+    add("&Edit/Undo\\/Redo &History...", none, div, A::ShowUndoHistoryDialog);
     add("&Edit/Cu&t", ctrl | 'x', normal, A::Cut);
     add("&Edit/&Copy", ctrl | 'c', normal, A::Copy);
     add("&Edit/&Paste", ctrl | 'v', normal, A::RequestPaste);
-    // item4: add("&Edit/Paste &Special...", none, div, A::ShowPasteSpecialDialog);
-    // item4: add("&Edit/Appe&nd", none, normal, A::AppendToClipboard);
-    // item4: add("&Edit/Repeat Next Acti&on...", none, normal, A::ShowRepeatDialog);
+    add("&Edit/Paste &Special...", none, div, A::ShowPasteSpecialDialog);
+    add("&Edit/Appe&nd", none, normal, A::AppendToClipboard);
+    add("&Edit/Repeat Next Acti&on...", none, normal, A::ShowRepeatDialog);
     add("&Edit/Con&vert Case/&lowercase", none, normal, A::ConvertCase(CaseMode::Lower));
     add("&Edit/Con&vert Case/&UPPERCASE", none, normal, A::ConvertCase(CaseMode::Upper));
     add(
@@ -138,9 +138,9 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         normal,
         A::ConvertCase(CaseMode::InitialCap),
     );
-    // item4: add("&Edit/Se&lect/&Sentence", none, normal, A::SelectSentence);
-    // item4: add("&Edit/Se&lect/&Paragraph", none, normal, A::SelectParagraph);
-    // item4: add("&Edit/Se&lect/Pa&ge", none, normal, A::SelectPage);
+    add("&Edit/Se&lect/&Sentence", none, normal, A::SelectSentence);
+    add("&Edit/Se&lect/&Paragraph", none, normal, A::SelectParagraph);
+    add("&Edit/Se&lect/Pa&ge", none, normal, A::SelectPage);
     add("&Edit/Se&lect/&All", none, div, A::SelectAll);
     add("&Edit/Edit Graphic Bo&x...", shift | f(11), div, A::EditBox(None));
     add("&Edit/&Find and Replace...", ctrl | f(2), normal, A::ShowFindReplaceDialog);
@@ -150,18 +150,14 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&View/&Draft", ctrl | f(5), radio, A::SetDraftView);
     add("&View/&Page", sc | f(5), radio, A::SetPageDirectView);
     // ours: WP 8.1 for Linux has no two-page view.
-    add("&View/Two Pages", none, radio, A::SetTwoPageView);
-    // ours until the Zoom dialog offers it; Shift+F5 switches it on and off as in WP.
-    add("&View/Full Page", none, radio | div, A::SetFitPageView);
+    add("&View/Two Pages", none, radio | div, A::SetTwoPageView);
     add("&View/&Toolbars...", none, normal, A::ShowToolbarsDialog);
     add("&View/&Ruler", none, toggle | div, A::ToggleRulerBar);
     add("&View/&Guidelines", none, toggle | div, A::ToggleMarginGuides);
     // ours: WP shows comments always.
     add("&View/Show Comments", none, toggle, A::ToggleShowComments);
-    // item4: add("&View/&Hidden Text", none, toggle, A::ToggleHiddenText);
-    // item4: add("&View/&Show \u{b6}", none, toggle, A::ToggleShowSymbols);
     add("&View/Reveal &Codes", sc | f(3), toggle | div, A::ToggleRevealCodes);
-    // item4: add("&View/&Zoom...", none, normal, A::ShowZoomDialog);
+    add("&View/&Zoom...", none, normal, A::ShowZoomDialog);
 
     // Insert
     add("&Insert/&Symbol...", ctrl | 'w', normal, A::ShowWpCharsDialog);
@@ -183,152 +179,152 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Insert/Te&xt Box", none, div, A::ShowTextBoxDialog);
     add("&Insert/Co&mment/&Create", none, normal, A::ShowCommentDialog);
     add("&Insert/E&quation...", none, div, A::ShowEquationDialog);
-    // item4: add("&Insert/&Other/&Filename", none, normal, A::InsertFilename(false));
-    // item4: add("&Insert/&Other/&Path and Filename", none, normal, A::InsertFilename(true));
+    add("&Insert/&Other/&Filename", none, normal, A::InsertFilename(false));
+    add("&Insert/&Other/&Path and Filename", none, normal, A::InsertFilename(true));
     add("&Insert/&Other/&Counter...", none, normal, A::ShowCounterDialog);
-    // item4: add("&Insert/F&ile...", none, div, A::InsertFile);
+    add("&Insert/F&ile...", none, div, A::InsertFile);
     add("&Insert/New P&age", none, normal, A::InsertHardPage);
 
     // Format
-    add("F&ormat/&Font...", f(9), normal, A::ShowFontDialog);
-    add("F&ormat/&Line/&Tab Set...", none, normal, A::ShowTabSetDialog);
-    add("F&ormat/&Line/&Spacing...", none, div, A::ShowLineSpacingDialog);
+    add("Fo&rmat/&Font...", f(9), normal, A::ShowFontDialog);
+    add("Fo&rmat/&Line/&Tab Set...", none, normal, A::ShowTabSetDialog);
+    add("Fo&rmat/&Line/&Spacing...", none, div, A::ShowLineSpacingDialog);
     add(
-        "F&ormat/&Line/&Center",
+        "Fo&rmat/&Line/&Center",
         shift | f(7),
         normal,
         A::InsertTabAction(TabAction::CenterOnMargins { dot_leader: false }),
     );
     add(
-        "F&ormat/&Line/&Flush Right",
+        "Fo&rmat/&Line/&Flush Right",
         sc | f(7),
         normal,
         A::InsertTabAction(TabAction::FlushRight { dot_leader: false }),
     );
     add(
-        "F&ormat/&Line/Flush &Right with Dot Leaders",
+        "Fo&rmat/&Line/Flush &Right with Dot Leaders",
         none,
         normal,
         A::InsertTabAction(TabAction::FlushRight { dot_leader: true }),
     );
     // WP opens one Other Codes dialog; these are the codes of it that wordexact can insert.
-    add("F&ormat/&Line/&Other Codes/Hard Space", none, normal, A::InsertHardSpace);
-    add("F&ormat/&Line/&Other Codes/Hyphen", none, normal, A::InsertHardHyphen);
-    add("F&ormat/&Line/&Other Codes/Soft Hyphen", none, normal, A::InsertSoftHyphen);
+    add("Fo&rmat/&Line/&Other Codes/Hard Space", none, normal, A::InsertHardSpace);
+    add("Fo&rmat/&Line/&Other Codes/Hyphen", none, normal, A::InsertHardHyphen);
+    add("Fo&rmat/&Line/&Other Codes/Soft Hyphen", none, normal, A::InsertSoftHyphen);
     add(
-        "F&ormat/&Line/&Other Codes/Hyphenation Soft Return",
+        "Fo&rmat/&Line/&Other Codes/Hyphenation Soft Return",
         none,
         normal,
         A::InsertHyphSoftReturn,
     );
-    add("F&ormat/&Line/&Other Codes/Cancel Hyphenation of Word", none, normal, A::InsertCancelHyph);
+    add("Fo&rmat/&Line/&Other Codes/Cancel Hyphenation of Word", none, normal, A::InsertCancelHyph);
     add(
-        "F&ormat/&Paragraph/&Indent",
+        "Fo&rmat/&Paragraph/&Indent",
         f(7),
         normal,
         A::InsertTabAction(TabAction::LeftIndent),
     );
-    add("F&ormat/&Paragraph/&Hanging Indent", ctrl | f(7), normal, A::InsertHangingIndent);
+    add("Fo&rmat/&Paragraph/&Hanging Indent", ctrl | f(7), normal, A::InsertHangingIndent);
     add(
-        "F&ormat/&Paragraph/&Double Indent",
+        "Fo&rmat/&Paragraph/&Double Indent",
         none,
         normal,
         A::InsertTabAction(TabAction::DoubleIndent),
     );
     add(
-        "F&ormat/&Paragraph/&Back Tab",
+        "Fo&rmat/&Paragraph/&Back Tab",
         none,
         normal,
         A::InsertTabAction(TabAction::BackTab),
     );
-    add("F&ormat/&Columns...", none, normal, A::ShowColumnsDialog);
-    add("F&ormat/Pa&ge/Page Set&up/Page &Size...", none, normal, A::ShowPageSizeDialog);
-    add("F&ormat/Pa&ge/Page Set&up/Sub&divide Page...", none, normal, A::ShowSubdivideDialog);
-    add("F&ormat/Pa&ge/Page Set&up/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
-    add("F&ormat/Pa&ge/&Center...", none, normal, A::ShowCenterPageDialog);
-    add("F&ormat/Pa&ge/S&uppress...", none, normal, A::ShowSuppressDialog);
-    add("F&ormat/Pa&ge/&Delay Codes...", none, normal, A::ShowDelayCodesDialog);
-    add("F&ormat/Pa&ge/Page &Numbering/&Numbering...", none, normal, A::ShowPageNumberingDialog);
+    add("Fo&rmat/&Columns...", none, normal, A::ShowColumnsDialog);
+    add("Fo&rmat/Pa&ge/Page Set&up/Page &Size...", none, normal, A::ShowPageSizeDialog);
+    add("Fo&rmat/Pa&ge/Page Set&up/Sub&divide Page...", none, normal, A::ShowSubdivideDialog);
+    add("Fo&rmat/Pa&ge/Page Set&up/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
+    add("Fo&rmat/Pa&ge/&Center...", none, normal, A::ShowCenterPageDialog);
+    add("Fo&rmat/Pa&ge/S&uppress...", none, normal, A::ShowSuppressDialog);
+    add("Fo&rmat/Pa&ge/&Delay Codes...", none, normal, A::ShowDelayCodesDialog);
+    add("Fo&rmat/Pa&ge/Page &Numbering/&Numbering...", none, normal, A::ShowPageNumberingDialog);
     // ours: WP sets the values inside its Numbering dialog.
-    add("F&ormat/Pa&ge/Page &Numbering/Number Values...", none, normal, A::ShowNumberValuesDialog);
+    add("Fo&rmat/Pa&ge/Page &Numbering/Number Values...", none, normal, A::ShowNumberValuesDialog);
     add(
-        "F&ormat/Pa&ge/Page &Numbering/&Insert Page Number/&Page Number",
+        "Fo&rmat/Pa&ge/Page &Numbering/&Insert Page Number/&Page Number",
         ctrl | 'p',
         normal,
         A::InsertNumber(InlineNumberKind::PageNumber),
     );
     add(
-        "F&ormat/Pa&ge/Page &Numbering/&Insert Page Number/&Secondary Number",
+        "Fo&rmat/Pa&ge/Page &Numbering/&Insert Page Number/&Secondary Number",
         none,
         normal,
         A::InsertNumber(InlineNumberKind::Part(PartNumber::SecondaryPage)),
     );
     add(
-        "F&ormat/Pa&ge/Page &Numbering/&Insert Page Number/&Chapter Number",
+        "Fo&rmat/Pa&ge/Page &Numbering/&Insert Page Number/&Chapter Number",
         none,
         normal,
         A::InsertNumber(InlineNumberKind::Part(PartNumber::Chapter)),
     );
     add(
-        "F&ormat/Pa&ge/Page &Numbering/&Insert Page Number/&Volume Number",
+        "Fo&rmat/Pa&ge/Page &Numbering/&Insert Page Number/&Volume Number",
         none,
         normal,
         A::InsertNumber(InlineNumberKind::Part(PartNumber::Volume)),
     );
     add(
-        "F&ormat/Pa&ge/Page &Numbering/&Insert Page Number/&Total Pages",
+        "Fo&rmat/Pa&ge/Page &Numbering/&Insert Page Number/&Total Pages",
         none,
         normal,
         A::InsertNumber(InlineNumberKind::TotalPages),
     );
     add(
-        "F&ormat/&Justification/&Left",
+        "Fo&rmat/&Justification/&Left",
         ctrl | 'l',
         normal,
         A::InsertJustification(Justification::Left),
     );
     add(
-        "F&ormat/&Justification/&Right",
+        "Fo&rmat/&Justification/&Right",
         ctrl | 'r',
         normal,
         A::InsertJustification(Justification::Right),
     );
     add(
-        "F&ormat/&Justification/&Center",
+        "Fo&rmat/&Justification/&Center",
         ctrl | 'e',
         normal,
         A::InsertJustification(Justification::Center),
     );
     add(
-        "F&ormat/&Justification/&Full",
+        "Fo&rmat/&Justification/&Full",
         ctrl | 'j',
         normal,
         A::InsertJustification(Justification::Full),
     );
     add(
-        "F&ormat/&Justification/&All",
+        "Fo&rmat/&Justification/&All",
         none,
         normal,
         A::InsertJustification(Justification::All),
     );
-    add("F&ormat/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
-    add("F&ormat/&Keep Text Together...", none, normal, A::ShowKeepTogetherDialog);
-    add("F&ormat/&Typesetting/&Advance...", none, div, A::ShowAdvanceDialog);
-    add("F&ormat/En&velope...", none, normal, A::ShowEnvelopeDialog);
-    add("F&ormat/La&bels...", none, div, A::ShowLabelsDialog);
-    add("F&ormat/&Styles...", sc | f(8), div, A::ShowStylesDialog);
+    add("Fo&rmat/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
+    add("Fo&rmat/&Keep Text Together...", none, normal, A::ShowKeepTogetherDialog);
+    add("Fo&rmat/&Typesetting/&Advance...", none, div, A::ShowAdvanceDialog);
+    add("Fo&rmat/En&velope...", none, normal, A::ShowEnvelopeDialog);
+    add("Fo&rmat/La&bels...", none, div, A::ShowLabelsDialog);
+    add("Fo&rmat/&Styles...", sc | f(8), div, A::ShowStylesDialog);
     // ours: in WP the table commands are on the table's QuickMenu and property bar.
-    add("F&ormat/Table/Insert Row", none, normal, A::TableInsertRow);
-    add("F&ormat/Table/Delete Row", none, normal, A::TableDeleteRow);
-    add("F&ormat/Table/Insert Column", none, normal, A::TableInsertCol);
-    add("F&ormat/Table/Delete Column", none, div, A::TableDeleteCol);
-    add("F&ormat/Table/Join Cells", none, normal, A::TableMergeCells);
-    add("F&ormat/Table/Split Cell", none, normal, A::TableSplitCell);
-    add("F&ormat/Table/Header Row", none, div, A::TableToggleHeaderRow);
-    add("F&ormat/Table/Format...", none, normal, A::ShowTableFormatDialog);
-    add("F&ormat/Table/Borders\\/Fill...", none, normal, A::ShowTableBordersShadingDialog);
-    add("F&ormat/Table/Formula...", none, normal, A::ShowTableFormulaDialog);
-    add("F&ormat/Table/Calculate", none, normal, A::RecalculateTables);
+    add("Fo&rmat/Table/Insert Row", none, normal, A::TableInsertRow);
+    add("Fo&rmat/Table/Delete Row", none, normal, A::TableDeleteRow);
+    add("Fo&rmat/Table/Insert Column", none, normal, A::TableInsertCol);
+    add("Fo&rmat/Table/Delete Column", none, div, A::TableDeleteCol);
+    add("Fo&rmat/Table/Join Cells", none, normal, A::TableMergeCells);
+    add("Fo&rmat/Table/Split Cell", none, normal, A::TableSplitCell);
+    add("Fo&rmat/Table/Header Row", none, div, A::TableToggleHeaderRow);
+    add("Fo&rmat/Table/Format...", none, normal, A::ShowTableFormatDialog);
+    add("Fo&rmat/Table/Borders\\/Fill...", none, normal, A::ShowTableBordersShadingDialog);
+    add("Fo&rmat/Table/Formula...", none, normal, A::ShowTableFormulaDialog);
+    add("Fo&rmat/Table/Calculate", none, normal, A::RecalculateTables);
 
     // Tools
     add("&Tools/&Spell Check...", ctrl | f(1), normal, A::ShowSpellCheckerDialog);
@@ -364,10 +360,10 @@ pub fn menu_entries() -> Vec<MenuEntry> {
 
     // Window
     add("&Window/&Cascade", none, radio, A::SetMdiCascade);
-    // item4: add("&Window/&Tile Top to Bottom", none, normal, A::TileWindows(false));
-    // item4: add("&Window/Tile &Side by Side", none, div, A::TileWindows(true));
-    // item4: add("&Window/&Minimize All", none, normal, A::MinimizeAll);
-    // item4: add("&Window/Close &All", none, div, A::CloseAll);
+    add("&Window/&Tile Top to Bottom", none, normal, A::TileWindows(false));
+    add("&Window/Tile &Side by Side", none, div, A::TileWindows(true));
+    add("&Window/&Minimize All", none, normal, A::MinimizeAll);
+    add("&Window/Close &All", none, div, A::CloseAll);
     // ours: one frame holds all documents, so these four have no counterpart in WP.
     add("&Window/Maximize", none, radio, A::SetMdiMaximized);
     add("&Window/Document Tabs", none, toggle, A::ToggleDocTabs);
@@ -498,7 +494,6 @@ mod tests {
             "View/Draft",
             "View/Page",
             "View/Two Pages",
-            "View/Full Page",
             "View/Ruler",
             "View/Guidelines",
             "View/Show Comments",

@@ -948,17 +948,12 @@ impl ChromeHandles {
         set_menu_checked(
             &mut self.menu,
             "View/Page",
-            view_mode == ViewMode::PageDirect,
+            matches!(view_mode, ViewMode::PageDirect | ViewMode::FitPage),
         );
         set_menu_checked(
             &mut self.menu,
             "View/Draft",
             view_mode == ViewMode::Draft,
-        );
-        set_menu_checked(
-            &mut self.menu,
-            "View/Full Page",
-            view_mode == ViewMode::FitPage,
         );
         set_menu_checked(
             &mut self.menu,
@@ -1023,7 +1018,7 @@ impl ChromeHandles {
             }
             self.root_col.layout();
         }
-        if tabs_changed || mode_changed || (mdi_mode == MdiMode::Cascaded && docs_changed) {
+        if tabs_changed || mode_changed || (mdi_mode != MdiMode::Maximized && docs_changed) {
             self.last_mdi_mode.set(mdi_mode);
             if let Ok(st) = shared_state.try_borrow() {
                 self.workspace.layout_children(&st);
@@ -1602,6 +1597,33 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
+                UiAction::TileWindows(side_by_side) => {
+                    st_rc.borrow_mut().set_mdi_mode(if side_by_side {
+                        MdiMode::TiledColumns
+                    } else {
+                        MdiMode::TiledRows
+                    });
+                    need_full_redraw = true;
+                }
+                UiAction::MinimizeAll => {
+                    st_rc.borrow_mut().set_mdi_mode(MdiMode::Minimized);
+                    need_full_redraw = true;
+                }
+                UiAction::RestoreDocument(idx) => {
+                    st_rc.borrow_mut().restore_document(idx);
+                    need_full_redraw = true;
+                }
+                UiAction::CloseAll => {
+                    // Ask about every changed document first; nothing closes if one is cancelled.
+                    if confirm_exit_all(&st_rc) {
+                        let mut st = st_rc.borrow_mut();
+                        while st.document_count() > 1 {
+                            st.close_document_at(0);
+                        }
+                        st.close_document_at(0);
+                    }
+                    need_full_redraw = true;
+                }
                 UiAction::SetMdiCascade => {
                     st_rc.borrow_mut().set_mdi_mode(MdiMode::Cascaded);
                     need_full_redraw = true;
@@ -1794,6 +1816,60 @@ fn main() {
                 }
                 UiAction::PasteText(text) => {
                     st_rc.borrow_mut().paste(&text);
+                    need_redraw = true;
+                }
+                UiAction::SelectSentence => {
+                    st_rc.borrow_mut().select_sentence();
+                    need_redraw = true;
+                }
+                UiAction::SelectParagraph => {
+                    st_rc.borrow_mut().select_paragraph();
+                    need_redraw = true;
+                }
+                UiAction::SelectPage => {
+                    st_rc.borrow_mut().select_page();
+                    need_redraw = true;
+                }
+                UiAction::AppendToClipboard => {
+                    if let Some(text) = st_rc.borrow_mut().append_to_clipboard() {
+                        app::copy(&text);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowPasteSpecialDialog => {
+                    if let Some(unformatted) = dialogs::show_paste_special_dialog() {
+                        if unformatted {
+                            st_rc.borrow_mut().paste_unformatted_next();
+                        }
+                        let maybe_canvas = chrome_rc.borrow().as_ref().map(|c| c.canvas.clone());
+                        if let Some(canvas_w) = maybe_canvas {
+                            app::paste_text(&*canvas_w);
+                        }
+                    }
+                    return;
+                }
+                UiAction::ShowUndoHistoryDialog => {
+                    loop {
+                        // The dialog runs the event loop: nothing may stay borrowed meanwhile.
+                        let (undo, redo) = st_rc.borrow().undo_history();
+                        let request = dialogs::show_undo_history_dialog(&undo, &redo);
+                        let Some(request) = request else { break };
+                        st_rc.borrow_mut().undo_many(request.count, request.redo);
+                        if let Some(mut handles) = chrome_rc.borrow().clone() {
+                            handles.sync(&st_rc);
+                        }
+                        let maybe_canvas = chrome_rc.borrow().as_ref().map(|c| c.canvas.clone());
+                        if let Some(mut canvas_w) = maybe_canvas {
+                            canvas_w.redraw();
+                        }
+                        app::flush();
+                    }
+                    need_full_redraw = true;
+                }
+                UiAction::ShowRepeatDialog => {
+                    if let Some(times) = dialogs::show_repeat_dialog() {
+                        st_rc.borrow_mut().set_repeat_next(times);
+                    }
                     need_redraw = true;
                 }
                 UiAction::SelectAll => {
@@ -2436,6 +2512,26 @@ fn main() {
                 UiAction::RecalculateTables => {
                     st_rc.borrow_mut().recalculate_tables();
                     need_full_redraw = true;
+                }
+                UiAction::InsertFilename(with_path) => {
+                    st_rc.borrow_mut().insert_filename(with_path);
+                    need_redraw = true;
+                }
+                UiAction::InsertFile => {
+                    if let Some(path) = dialogs::open_file_dialog() {
+                        let res = st_rc.borrow_mut().insert_file(&path);
+                        if let Err(e) = res {
+                            dialogs::show_error_dialog(&e);
+                        }
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowZoomDialog => {
+                    let now = st_rc.borrow().zoom_choice();
+                    if let Some(choice) = dialogs::show_zoom_dialog(now) {
+                        st_rc.borrow_mut().apply_zoom_choice(choice);
+                        need_full_redraw = true;
+                    }
                 }
                 UiAction::SetZoomPercent(pct) => {
                     st_rc.borrow_mut().set_zoom_percent(pct);

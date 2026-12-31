@@ -1253,6 +1253,145 @@ pub fn show_document_info_dialog(path: Option<&str>, stats: DocumentStats, wpu_i
     show_info_window("Document Information", &msg, 440, 240);
 }
 
+/// A small modal window with a row of buttons; returns the index of the button pressed.
+fn run_buttons(win: &mut Window, buttons: &mut [&mut Button]) -> Option<usize> {
+    let pressed: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+    for (i, b) in buttons.iter_mut().enumerate() {
+        let mut w = win.clone();
+        let p = Rc::clone(&pressed);
+        b.set_callback(move |_| {
+            p.set(Some(i));
+            w.hide();
+        });
+    }
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    pressed.get()
+}
+
+/// Edit > Paste Special: `Some(true)` for unformatted text, `Some(false)` for WordPerfect text.
+pub fn show_paste_special_dialog() -> Option<bool> {
+    let mut win = Window::default().with_size(300, 150).with_label("Paste Special");
+    win.make_modal(true);
+    let _ = Frame::new(12, 8, 276, 20, "Paste the clipboard as:").with_align(Align::Left | Align::Inside);
+    let mut formatted = RadioRoundButton::new(24, 34, 250, 22, "WordPerfect text");
+    let unformatted = RadioRoundButton::new(24, 58, 250, 22, "Unformatted text");
+    formatted.set_value(true);
+    let mut ok = Button::new(122, 108, 78, 26, "OK");
+    let mut cancel = Button::new(210, 108, 78, 26, "Cancel");
+    match run_buttons(&mut win, &mut [&mut ok, &mut cancel]) {
+        Some(0) => Some(unformatted.value()),
+        _ => None,
+    }
+}
+
+/// What the Undo/Redo History dialog asks for: so many entries, undone or redone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryRequest {
+    pub count: usize,
+    pub redo: bool,
+}
+
+/// Edit > Undo/Redo History, laid out as WP's: the two lists with the next entry on top, and
+/// Undo, Redo and Close. Choosing an entry takes the ones above it along.
+pub fn show_undo_history_dialog(undo: &[&str], redo: &[&str]) -> Option<HistoryRequest> {
+    let mut win = Window::default().with_size(320, 230).with_label("Undo/Redo History");
+    win.make_modal(true);
+    let _ = Frame::new(10, 6, 100, 18, "Undo:").with_align(Align::Left | Align::Inside);
+    let _ = Frame::new(125, 6, 100, 18, "Redo:").with_align(Align::Left | Align::Inside);
+    let mut undo_list = HoldBrowser::new(10, 26, 108, 150, "");
+    let mut redo_list = HoldBrowser::new(125, 26, 108, 150, "");
+    undo.iter().for_each(|n| undo_list.add(n));
+    redo.iter().for_each(|n| redo_list.add(n));
+    if !undo.is_empty() {
+        undo_list.select(1);
+    }
+    if !redo.is_empty() {
+        redo_list.select(1);
+    }
+    let mut undo_btn = Button::new(242, 26, 68, 24, "Undo");
+    let mut redo_btn = Button::new(242, 56, 68, 24, "Redo");
+    let mut close = Button::new(10, 194, 68, 26, "Close");
+    if undo.is_empty() {
+        undo_btn.deactivate();
+    }
+    if redo.is_empty() {
+        redo_btn.deactivate();
+    }
+    match run_buttons(&mut win, &mut [&mut undo_btn, &mut redo_btn, &mut close]) {
+        Some(0) => Some(HistoryRequest {
+            count: undo_list.value().max(1) as usize,
+            redo: false,
+        }),
+        Some(1) => Some(HistoryRequest {
+            count: redo_list.value().max(1) as usize,
+            redo: true,
+        }),
+        _ => None,
+    }
+}
+
+/// Edit > Repeat Next Action: how many times. WP's dialog starts at 8.
+pub fn show_repeat_dialog() -> Option<u32> {
+    let mut win = Window::default().with_size(300, 110).with_label("Repeat");
+    win.make_modal(true);
+    let mut times = IntInput::new(232, 14, 50, 24, "Number of Times to Repeat Next Action:");
+    times.set_value("8");
+    let ok = ReturnButton::new(14, 70, 78, 26, "OK");
+    let cancel = Button::new(208, 70, 78, 26, "Cancel");
+    win.end();
+    run_modal(win, ok, cancel).then(|| times.value().trim().parse::<u32>().unwrap_or(8).max(1))
+}
+
+/// View > Zoom, with the choices of WP's Set Zoom dialog.
+pub fn show_zoom_dialog(current: crate::state::ZoomChoice) -> Option<crate::state::ZoomChoice> {
+    use crate::state::ZoomChoice as Z;
+    let mut win = Window::default().with_size(230, 236).with_label("Set Zoom");
+    win.make_modal(true);
+    let mut group = Group::new(8, 18, 214, 164, "Zoom");
+    group.set_frame(FrameType::EngravedFrame);
+    group.set_align(Align::TopLeft);
+    let choices = [
+        ("50%", Z::Percent(50), 16, 28),
+        ("75%", Z::Percent(75), 16, 54),
+        ("100%", Z::Percent(100), 16, 80),
+        ("150%", Z::Percent(150), 16, 106),
+        ("200%", Z::Percent(200), 110, 28),
+        ("Margin Width", Z::MarginWidth, 110, 54),
+        ("Page Width", Z::PageWidth, 110, 80),
+        ("Full Page", Z::FullPage, 110, 106),
+    ];
+    let mut radios = Vec::new();
+    for (label, choice, x, y) in choices {
+        let mut r = RadioRoundButton::new(x, y, 104, 22, label);
+        r.set_value(choice == current);
+        radios.push((r, choice));
+    }
+    let mut other = RadioRoundButton::new(16, 142, 60, 22, "Other:");
+    let mut pct = IntInput::new(80, 142, 50, 24, "");
+    let known = radios.iter().any(|(r, _)| r.value());
+    other.set_value(!known);
+    pct.set_value(&match current {
+        Z::Percent(p) => p.to_string(),
+        _ => "100".to_string(),
+    });
+    let _ = Frame::new(132, 142, 20, 24, "%");
+    group.end();
+    let ok = ReturnButton::new(8, 198, 70, 26, "OK");
+    let cancel = Button::new(152, 198, 70, 26, "Cancel");
+    win.end();
+    if !run_modal(win, ok, cancel) {
+        return None;
+    }
+    let picked = radios.iter().find(|(r, _)| r.value()).map(|(_, c)| *c);
+    Some(picked.unwrap_or_else(|| {
+        Z::Percent(pct.value().trim().parse::<u16>().unwrap_or(100).clamp(25, 400))
+    }))
+}
+
 /// View > Toolbars: which bars are shown. The names are those of WP's list; "WordPerfect 8" is
 /// its toolbar.
 pub fn show_toolbars_dialog(shown: (bool, bool, bool)) -> Option<(bool, bool, bool)> {

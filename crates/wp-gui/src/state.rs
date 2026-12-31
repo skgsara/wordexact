@@ -43,7 +43,24 @@ pub enum SaveNeed {
     Nothing,
 }
 
+/// A file's path in full, as a file name code shows it.
+fn full_path_text(path: &Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
 const BLINK_IDLE_GRACE: Duration = Duration::from_millis(400);
+
+/// A choice of the Zoom dialog, named as in WP's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoomChoice {
+    Percent(u16),
+    MarginWidth,
+    PageWidth,
+    FullPage,
+}
 
 /// MDI workspace presentation mode inside the desktop shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,6 +70,12 @@ pub enum MdiMode {
     Maximized,
     /// Classic Motif cascaded child frames over a `#808080` MDI backdrop.
     Cascaded,
+    /// Window > Tile Top to Bottom: one frame per document, stacked.
+    TiledRows,
+    /// Window > Tile Side by Side: one frame per document, next to each other.
+    TiledColumns,
+    /// Window > Minimize All: every document is a title at the bottom of the backdrop.
+    Minimized,
 }
 
 /// Summary statistics displayed in the Word Count / Document Info dialogs.
@@ -254,6 +277,11 @@ pub struct AppState {
     typeover_mode: bool,
     /// F8 in WP: cursor keys extend the selection until it is switched off.
     select_mode: bool,
+    mdi_before_minimize: MdiMode,
+    /// Edit > Paste Special chose unformatted text for the paste that is on its way.
+    paste_plain_next: bool,
+    /// Edit > Repeat Next Action: how often the next action is carried out.
+    repeat_next: Option<u32>,
     /// The view Shift+F5 returns to from the full page.
     view_before_full_page: Option<ViewMode>,
     quick_correct: wp_core::QuickCorrectEngine,
@@ -313,6 +341,9 @@ impl AppState {
             last_macro_path: None,
             typeover_mode: false,
             select_mode: false,
+            mdi_before_minimize: MdiMode::Maximized,
+            paste_plain_next: false,
+            repeat_next: None,
             view_before_full_page: None,
             quick_correct,
             thesaurus: wp_core::Thesaurus::new(),
@@ -442,7 +473,19 @@ impl AppState {
     }
 
     pub fn set_mdi_mode(&mut self, mode: MdiMode) {
+        if mode == MdiMode::Minimized && self.mdi_mode != MdiMode::Minimized {
+            self.mdi_before_minimize = self.mdi_mode;
+        }
         self.mdi_mode = mode;
+    }
+
+    /// Bring a minimized document back, in the arrangement the documents had before.
+    pub fn restore_document(&mut self, index: usize) {
+        self.switch_document(index);
+        if self.mdi_mode == MdiMode::Minimized {
+            self.mdi_mode = self.mdi_before_minimize;
+        }
+        self.re_render();
     }
 
     pub fn is_single_empty_untitled(&self) -> bool {
@@ -487,6 +530,7 @@ impl AppState {
         let mut doc = Document::from_wpd_bytes(&bytes)
             .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
         doc.refresh_dates(&DateTime::now());
+        doc.refresh_filenames(&full_path_text(path));
         wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
@@ -657,6 +701,93 @@ impl AppState {
         }
     }
 
+    fn select_range(&mut self, start: usize, end: usize) {
+        let s = self.active_mut();
+        let min = s.document.min_cursor();
+        let len = s.document.tokens().len();
+        let (start, end) = (start.clamp(min, len), end.clamp(min, len));
+        s.selection_anchor = (start != end).then_some(start);
+        s.document.set_cursor(end);
+        s.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+    }
+
+    /// Start of the paragraph at `pos`, and the place after the code that ends it.
+    fn paragraph_bounds(&self, pos: usize) -> (usize, usize) {
+        let doc = &self.active().document;
+        let toks = doc.tokens();
+        let (min, len) = (doc.min_cursor(), toks.len());
+        let pos = pos.clamp(min, len);
+        let mut start = pos;
+        while start > min && !toks[start - 1].is_paragraph_end() {
+            start -= 1;
+        }
+        let mut end = pos;
+        while end < len && !toks[end].is_paragraph_end() {
+            end += 1;
+        }
+        (start, (end + 1).min(len))
+    }
+
+    /// Edit > Select > Sentence. As in WP 8.1 the selection runs from the first letter of the
+    /// sentence over its end mark and the spaces after it (pressed live: "Ccc ddd? " was
+    /// selected with the cursor in "Ccc").
+    pub fn select_sentence(&mut self) {
+        let cursor = self.active().document.cursor();
+        let (para_start, para_after) = self.paragraph_bounds(cursor);
+        let (start, end) = {
+            let toks = self.active().document.tokens();
+            let text_end = if para_after > para_start && toks[para_after - 1].is_paragraph_end() {
+                para_after - 1
+            } else {
+                para_after
+            };
+            let ch = |i: usize| toks[i].to_plain_text();
+            let is_stop = |i: usize| matches!(ch(i), Some('.' | '?' | '!'));
+            let is_space = |i: usize| matches!(ch(i), Some(' ' | '\t')) || ch(i).is_none();
+            let (mut start, mut end) = (para_start, text_end);
+            let mut i = para_start;
+            while i < text_end {
+                if is_stop(i) {
+                    let mut after = i + 1;
+                    while after < text_end && (is_stop(after) || is_space(after)) {
+                        after += 1;
+                    }
+                    // The cursor at the end of the paragraph belongs to its last sentence.
+                    if cursor < after || after == text_end {
+                        end = after;
+                        break;
+                    }
+                    start = after;
+                    i = after;
+                } else {
+                    i += 1;
+                }
+            }
+            (start.min(end), end)
+        };
+        self.select_range(start, end);
+    }
+
+    /// Edit > Select > Paragraph: the paragraph with the code that ends it, as in WP 8.1.
+    pub fn select_paragraph(&mut self) {
+        let (start, end) = self.paragraph_bounds(self.active().document.cursor());
+        self.select_range(start, end);
+    }
+
+    /// Edit > Select > Page: everything the page of the cursor shows.
+    pub fn select_page(&mut self) {
+        self.flush_render();
+        let page = self.current_page_index();
+        let s = &mut self.sessions[self.active_session];
+        let start = s.layout_cache.page_start(page, &s.document, self.renderer.catalog());
+        let next = s.layout_cache.page_start(page + 1, &s.document, self.renderer.catalog());
+        let len = s.document.tokens().len();
+        let start = start.unwrap_or(s.document.min_cursor());
+        self.select_range(start, next.filter(|&n| n > start).unwrap_or(len));
+    }
+
     pub fn select_all(&mut self) {
         let s = self.active_mut();
         let min = s.document.min_cursor();
@@ -787,6 +918,31 @@ impl AppState {
             self.view_before_full_page = Some(now);
             self.set_view_mode(ViewMode::FitPage);
         }
+    }
+
+    /// Insert > Other > Filename (or Path and Filename): WP's own code, which follows the name
+    /// the document is saved under.
+    pub fn insert_filename(&mut self, with_path: bool) {
+        let path = self.active().file_path.as_deref().map(full_path_text);
+        self.apply_m1_edit("Filename", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_filename(with_path, path.as_deref());
+        });
+    }
+
+    /// Insert > File: the text and codes of another document at the cursor.
+    pub fn insert_file(&mut self, path: &Path) -> Result<usize, String> {
+        let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        let (other, _) = wp_core::import_document(&bytes, None, Some(path), None)
+            .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        let from = other.min_cursor();
+        let tokens: Vec<Token> = other.tokens().iter_range(from..other.tokens().len()).cloned().collect();
+        let count = tokens.len();
+        self.apply_m1_edit("Insert File", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_tokens_from(other.wpd_prefix(), &tokens);
+        });
+        Ok(count)
     }
 
     /// Ctrl+D: today's date as text, in the date format at the cursor.
@@ -2466,10 +2622,11 @@ impl AppState {
 
     pub fn paste(&mut self, os_text: &str) {
         let normalized = os_text.replace("\r\n", "\n").replace('\r', "\n");
+        let plain_only = std::mem::take(&mut self.paste_plain_next);
         let rich = self
             .internal_clipboard
             .as_ref()
-            .filter(|(plain, ..)| plain == &normalized)
+            .filter(|(plain, ..)| plain == &normalized && !plain_only)
             .map(|(_, toks, prefix)| (toks.tokens(), prefix.clone()));
 
         if rich.is_none() && normalized.is_empty() {
@@ -2487,6 +2644,123 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.re_render_at_caret();
+    }
+
+    /// Edit > Append: add the selection to what the clipboard holds. Returns the whole text for
+    /// the system clipboard.
+    pub fn append_to_clipboard(&mut self) -> Option<String> {
+        let (lo, hi) = self.normalized_selection()?;
+        let doc = &self.active().document;
+        let plain = doc.plain_text_range(lo, hi);
+        let added = doc.copied_range(lo, hi);
+        let prefix = doc.wpd_prefix().cloned();
+        let (text, tokens) = match self.internal_clipboard.take() {
+            Some((old_plain, old, old_prefix)) => {
+                let old_tokens = old.tokens();
+                let refers = old_tokens.iter().any(|t| {
+                    matches!(t, Token::RawVariable(v) if v.prefix_ids().iter().any(|&p| p != 0))
+                });
+                let same_packets = match (&prefix, &old_prefix) {
+                    (Some(now), Some(then)) => now.holds_packets_of(then, &old_tokens),
+                    _ => false,
+                };
+                // Codes that point into another document's packets cannot be joined with this
+                // one's: their text is kept, without them.
+                let kept: Vec<Token> = if !refers || same_packets {
+                    old_tokens
+                } else {
+                    old_plain
+                        .chars()
+                        .map(|c| match c {
+                            '\n' => Token::HardReturn,
+                            '\t' => Token::Tab,
+                            other => Token::Char(other),
+                        })
+                        .collect()
+                };
+                let all: CopiedText = kept.into_iter().chain(added.tokens()).collect();
+                (old_plain + &plain, all)
+            }
+            None => (plain, added),
+        };
+        self.internal_clipboard = Some((text.clone(), tokens, prefix));
+        self.set_status_message("Appended selection to the clipboard");
+        Some(text)
+    }
+
+    /// Edit > Paste Special, unformatted text: the next paste takes the text without its codes.
+    pub fn paste_unformatted_next(&mut self) {
+        self.paste_plain_next = true;
+    }
+
+    /// The edits that can be undone and redone, each named after what it did; the next one to
+    /// undo or redo comes first.
+    pub fn undo_history(&self) -> (Vec<&'static str>, Vec<&'static str>) {
+        fn name(e: &wp_core::UndoEntry) -> &'static str {
+            let ins = e.token_patches.iter().flat_map(|p| p.inserted.iter());
+            let del = e.token_patches.iter().flat_map(|p| p.removed.iter());
+            let is_text = |t: &Token| matches!(t, Token::Char(_));
+            let (ins_n, ins_codes) = ins.fold((0, 0), |(n, c), t| (n + 1, c + usize::from(!is_text(t))));
+            let del_n = del.count();
+            match (ins_n, del_n) {
+                (0, 0) => "Page Format",
+                (0, _) => "Delete",
+                (_, 0) if ins_codes == 0 => "Type",
+                (_, 0) => "Insert Code",
+                _ if ins_codes == 0 => "Replace",
+                _ => "Format",
+            }
+        }
+        let log = &self.active().undo_log;
+        (log.undo_entries().map(name).collect(), log.redo_entries().map(name).collect())
+    }
+
+    /// Undo (or redo) the `count` latest entries of the history.
+    pub fn undo_many(&mut self, count: usize, redo: bool) -> usize {
+        (0..count)
+            .take_while(|_| if redo { self.redo() } else { self.undo() })
+            .count()
+    }
+
+    /// Edit > Repeat Next Action: the next typing, deleting or cursor key counts `times` times.
+    pub fn set_repeat_next(&mut self, times: u32) {
+        self.repeat_next = Some(times.clamp(1, 10_000));
+        self.set_status_message(format!("Repeat next action {times} times"));
+    }
+
+    /// How often to carry out `action`, which is about to happen once. Any action uses up a
+    /// pending Repeat; only typing, deleting and cursor moves are repeated.
+    pub fn take_repeat_for(&mut self, action: &crate::canvas::UiAction) -> u32 {
+        use crate::canvas::UiAction as A;
+        let Some(times) = self.repeat_next.take() else {
+            return 1;
+        };
+        let repeats = matches!(
+            action,
+            A::InsertText(_)
+                | A::InsertHardReturn
+                | A::InsertTab
+                | A::InsertTabAction(_)
+                | A::InsertHardSpace
+                | A::InsertHardPage
+                | A::DeleteBackward
+                | A::DeleteForward
+                | A::MoveLeft(_)
+                | A::MoveRight(_)
+                | A::MoveWordLeft(_)
+                | A::MoveWordRight(_)
+                | A::MoveUp(_)
+                | A::MoveDown(_)
+                | A::MovePageUp(_)
+                | A::MovePageDown(_)
+                | A::Undo
+                | A::Redo
+        );
+        if repeats {
+            times
+        } else {
+            1
+        }
     }
 
     pub fn undo(&mut self) -> bool {
@@ -2887,6 +3161,49 @@ impl AppState {
         self.re_render();
     }
 
+    /// The choice the Zoom dialog starts with.
+    pub fn zoom_choice(&self) -> ZoomChoice {
+        let s = self.active();
+        if s.view_mode == ViewMode::FitPage {
+            ZoomChoice::FullPage
+        } else {
+            ZoomChoice::Percent(s.zoom_percent)
+        }
+    }
+
+    /// The zoom at which the page (or the text between its margins) is as wide as the window.
+    pub fn zoom_percent_for_width(&self, margins_only: bool) -> u16 {
+        let (page_w, left, right) = self.active_page_margins_wpu();
+        let wpu = if margins_only {
+            (page_w - left - right).max(1200)
+        } else {
+            page_w
+        };
+        let at_100 = i64::from(Wpu(wpu).to_pixels(self.config.dpi).max(1));
+        let room = i64::from(self.config.width_px.max(1));
+        (room * 100 / at_100).clamp(25, 400) as u16
+    }
+
+    /// View > Zoom.
+    pub fn apply_zoom_choice(&mut self, choice: ZoomChoice) {
+        match choice {
+            ZoomChoice::Percent(pct) => self.set_zoom_percent(pct),
+            ZoomChoice::MarginWidth => {
+                let pct = self.zoom_percent_for_width(true);
+                self.set_zoom_percent(pct);
+                // Bring the left margin to the window's edge.
+                let (_, left, _) = self.active_page_margins_wpu();
+                let x = i64::from(Wpu(left).to_pixels(self.config.dpi)) * i64::from(pct) / 100;
+                self.set_scroll_x(x as i32);
+            }
+            ZoomChoice::PageWidth => {
+                let pct = self.zoom_percent_for_width(false);
+                self.set_zoom_percent(pct);
+            }
+            ZoomChoice::FullPage => self.set_view_mode(ViewMode::FitPage),
+        }
+    }
+
     pub fn set_left_margin_wpu(&mut self, wpu: i32) {
         let (page_w, _, _) = self.active_page_margins_wpu();
         let max_m = (page_w / 2 - 600).max(300);
@@ -3219,6 +3536,7 @@ impl AppState {
         })?;
         // As WP does. The file on disk keeps its old dates until the person saves.
         doc.refresh_dates(&DateTime::now());
+        doc.refresh_filenames(&full_path_text(path));
         wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
         // Only given after the import asked for one, so the file is protected.
         let file_password = password.map(str::to_string);
@@ -3490,6 +3808,10 @@ impl AppState {
                 | wp_core::DocumentFormat::WpdOle2
                 | wp_core::DocumentFormat::WpdEncrypted
         );
+        // File name codes show the name the document is saved under, as in WP.
+        if self.active_mut().document.refresh_filenames(&full_path_text(path)) > 0 {
+            self.re_render();
+        }
         let opts = PageRenderer::layout_options(&self.config);
         let session = &mut self.sessions[self.active_session];
         let layout = (is_wpd && session.document.save_needs_layout()).then(|| {
@@ -4793,6 +5115,145 @@ mod tests {
         AppState::new(doc, cfg)
     }
 
+    fn selected(state: &AppState) -> String {
+        let (lo, hi) = state.normalized_selection().unwrap_or((0, 0));
+        state.document().plain_text_range(lo, hi)
+    }
+
+    /// What WP 8.1 selected in the same text (docs/re/30-menu-inventory.md).
+    #[test]
+    fn select_sentence_and_paragraph_take_what_wp_takes() {
+        let mut state = test_state("Aaa bbb.  Ccc ddd? Eee fff! Ggg.\nSecond para\nThird", false);
+        state.move_doc_start(false);
+        for _ in 0..11 {
+            state.move_right(false);
+        }
+        state.select_sentence();
+        assert_eq!(selected(&state), "Ccc ddd? ");
+        state.move_doc_start(false);
+        state.select_sentence();
+        assert_eq!(selected(&state), "Aaa bbb.  ");
+        state.move_line_end(false);
+        state.select_sentence();
+        assert_eq!(selected(&state), "Ggg.", "the last sentence stops before the hard return");
+        state.select_paragraph();
+        assert_eq!(selected(&state), "Aaa bbb.  Ccc ddd? Eee fff! Ggg.\n");
+        state.move_doc_end(false);
+        state.select_paragraph();
+        assert_eq!(selected(&state), "Third");
+        state.select_sentence();
+        assert_eq!(selected(&state), "Third", "a paragraph without an end mark is one sentence");
+    }
+
+    #[test]
+    fn select_page_takes_the_page_of_the_cursor() {
+        let mut doc = Document::new();
+        doc.insert_str("first page");
+        doc.insert_token(Token::HardPage);
+        doc.insert_str("second page");
+        doc.insert_token(Token::HardPage);
+        doc.insert_str("third");
+        let cfg = RenderConfig {
+            width_px: 850,
+            height_px: 568,
+            ..RenderConfig::default()
+        };
+        let mut state = AppState::new(doc, cfg);
+        state.move_doc_start(false);
+        state.select_page();
+        assert_eq!(selected(&state), "first page\n");
+        state.go_to_page(2);
+        state.select_page();
+        assert_eq!(selected(&state), "second page\n");
+        state.move_doc_end(false);
+        state.select_page();
+        assert_eq!(selected(&state), "third");
+    }
+
+    #[test]
+    fn append_adds_to_the_clipboard_and_keeps_the_codes() {
+        let mut doc = Document::new();
+        doc.insert_str("one ");
+        doc.insert_token(Token::AttrOn(Attribute::Bold));
+        doc.insert_str("two");
+        doc.insert_token(Token::AttrOff(Attribute::Bold));
+        let cfg = RenderConfig {
+            width_px: 850,
+            height_px: 568,
+            ..RenderConfig::default()
+        };
+        let mut state = AppState::new(doc, cfg);
+        assert_eq!(state.append_to_clipboard(), None, "nothing selected");
+        state.move_doc_start(false);
+        for _ in 0..4 {
+            state.move_right(true);
+        }
+        assert_eq!(state.copy().as_deref(), Some("one "));
+        state.move_doc_end(false);
+        state.select_paragraph();
+        let all = state.append_to_clipboard().expect("a selection");
+        assert_eq!(all, "one one two");
+        state.move_doc_end(false);
+        state.paste(&all);
+        let codes = state.document().reveal_codes_string();
+        assert!(codes.ends_with("one one [Bold On]two[Bold Off]"), "{codes}");
+    }
+
+    #[test]
+    fn paste_special_unformatted_drops_the_codes_once() {
+        let mut doc = Document::new();
+        doc.insert_token(Token::AttrOn(Attribute::Bold));
+        doc.insert_str("bold");
+        doc.insert_token(Token::AttrOff(Attribute::Bold));
+        let cfg = RenderConfig {
+            width_px: 850,
+            height_px: 568,
+            ..RenderConfig::default()
+        };
+        let mut state = AppState::new(doc, cfg);
+        state.select_all();
+        let text = state.copy().expect("a selection");
+        state.move_doc_end(false);
+        state.paste_unformatted_next();
+        state.paste(&text);
+        assert!(state.document().reveal_codes_string().ends_with("[Bold Off]bold"));
+        state.paste(&text);
+        let codes = state.document().reveal_codes_string();
+        assert!(codes.ends_with("[Bold Off]bold[Bold On]bold[Bold Off]"), "{codes}");
+    }
+
+    #[test]
+    fn the_history_names_edits_and_undoes_several_at_once() {
+        let mut state = test_state("", false);
+        state.insert_text("one");
+        state.toggle_attribute(Attribute::Bold);
+        state.insert_text("two");
+        state.delete_backward();
+        let (undo, redo) = state.undo_history();
+        assert_eq!(undo.first(), Some(&"Delete"));
+        assert!(undo.contains(&"Type") && undo.contains(&"Insert Code"), "{undo:?}");
+        assert!(redo.is_empty());
+        let n = undo.len();
+        assert_eq!(state.undo_many(2, false), 2);
+        let (undo, redo) = state.undo_history();
+        assert_eq!((undo.len(), redo.len()), (n - 2, 2));
+        assert_eq!(state.undo_many(99, true), 2, "stops when nothing is left");
+        assert_eq!(state.undo_history().0.len(), n);
+    }
+
+    #[test]
+    fn repeat_next_action_counts_for_one_typing_or_cursor_action() {
+        use crate::canvas::UiAction;
+        let mut state = test_state("", false);
+        assert_eq!(state.take_repeat_for(&UiAction::InsertText("x".into())), 1);
+        state.set_repeat_next(8);
+        assert_eq!(state.take_repeat_for(&UiAction::InsertText("x".into())), 8);
+        assert_eq!(state.take_repeat_for(&UiAction::InsertText("x".into())), 1, "used up");
+        state.set_repeat_next(5);
+        assert_eq!(state.take_repeat_for(&UiAction::ShowFontDialog), 1, "a dialog is not repeated");
+        assert_eq!(state.take_repeat_for(&UiAction::MoveRight(false)), 1, "and ends the repeat");
+    }
+
     #[test]
     fn select_mode_extends_the_selection_with_plain_cursor_keys() {
         let mut state = test_state("one two three", false);
@@ -4818,6 +5279,90 @@ mod tests {
         assert_eq!(state.status_insert_mode_text(), " Insert");
         state.move_right(false);
         assert_eq!(state.selection_pair(), None);
+    }
+
+    #[test]
+    fn the_zoom_dialog_fits_the_page_or_its_margins_to_the_window() {
+        let mut state = test_state("text", false);
+        assert_eq!(state.zoom_choice(), ZoomChoice::Percent(100));
+        // The page is 8.5 inches wide and the text 6.5; at 100 dpi the window shows 8.5 inches.
+        assert_eq!(state.zoom_percent_for_width(false), 100);
+        assert_eq!(state.zoom_percent_for_width(true), 130);
+        state.resize(425, 568);
+        assert_eq!(state.zoom_percent_for_width(false), 50);
+        state.resize(850, 568);
+        state.apply_zoom_choice(ZoomChoice::MarginWidth);
+        assert_eq!(state.zoom_choice(), ZoomChoice::Percent(130));
+        state.apply_zoom_choice(ZoomChoice::Percent(75));
+        assert_eq!(state.zoom_choice(), ZoomChoice::Percent(75));
+        state.apply_zoom_choice(ZoomChoice::FullPage);
+        assert_eq!(state.zoom_choice(), ZoomChoice::FullPage);
+        state.apply_zoom_choice(ZoomChoice::PageWidth);
+        assert_eq!(state.zoom_choice(), ZoomChoice::Percent(100));
+    }
+
+    #[test]
+    fn the_filename_code_follows_the_name_the_document_is_saved_under() {
+        let dir = std::env::temp_dir().join(format!("wx_fname_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut state = test_state("", false);
+        state.insert_text("File: ");
+        state.insert_filename(false);
+        assert_eq!(state.document().plain_text(), "File: ", "no name before the first save");
+        let first = dir.join("first.wpd");
+        state.save_document_file(&first, None, None).unwrap();
+        assert_eq!(state.document().plain_text(), "File: first.wpd");
+        let saved = Document::from_wpd_bytes(&fs::read(&first).unwrap()).unwrap();
+        assert_eq!(saved.plain_text(), "File: first.wpd");
+        assert!(saved.reveal_codes_string().contains("[Filename]first.wpd"));
+        // Opened under another name, it shows that name; with the path, the whole path.
+        let second = dir.join("second.wpd");
+        fs::copy(&first, &second).unwrap();
+        let mut other = test_state("", false);
+        other.open_document_file(&second, false, None).unwrap();
+        assert_eq!(other.document().plain_text(), "File: second.wpd");
+        other.move_doc_end(false);
+        other.insert_text(" ");
+        other.insert_filename(true);
+        let want = format!("File: second.wpd {}", second.display());
+        assert_eq!(other.document().plain_text(), want);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn insert_file_brings_text_and_codes_of_another_document() {
+        let dir = std::env::temp_dir().join(format!("wx_insfile_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut source = Document::new();
+        source.insert_token(Token::AttrOn(Attribute::Bold));
+        source.insert_str("bold part");
+        source.insert_token(Token::AttrOff(Attribute::Bold));
+        let path = dir.join("part.wpd");
+        fs::write(&path, source.to_wpd_bytes()).unwrap();
+        let mut state = test_state("before  after", false);
+        state.move_doc_start(false);
+        for _ in 0..7 {
+            state.move_right(false);
+        }
+        assert!(state.insert_file(&path).unwrap() > 0);
+        let codes = state.document().reveal_codes_string();
+        assert!(codes.ends_with("before [Bold On]bold part[Bold Off] after"), "{codes}");
+        assert!(state.insert_file(&dir.join("missing.wpd")).is_err());
+        state.undo();
+        assert_eq!(state.document().plain_text(), "before  after");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_minimized_document_comes_back_in_the_arrangement_before() {
+        let mut state = test_state("one", false);
+        state.new_document_tab();
+        state.set_mdi_mode(MdiMode::TiledRows);
+        state.set_mdi_mode(MdiMode::Minimized);
+        state.set_mdi_mode(MdiMode::Minimized);
+        state.restore_document(0);
+        assert_eq!((state.mdi_mode(), state.active_document_index()), (MdiMode::TiledRows, 0));
+        assert_eq!(state.document().plain_text(), "one");
     }
 
     #[test]

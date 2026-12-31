@@ -21,7 +21,33 @@ from pathlib import Path
 from test_safe_saving_xvfb import REPO_ROOT, Gui, Suite
 
 
+class LoggedGui(Gui):
+    """A wp-gui whose error output is kept, so that a panic inside a callback fails the check."""
+
+    def __init__(self, t: "Suite", *args: str):
+        self.env = t.env
+        self.shots = t.shots
+        self.log = t.tmp / f"stderr_{len(list(t.tmp.glob('stderr_*')))}.log"
+        with open(self.log, "w") as err:
+            self.proc = subprocess.Popen([str(t.gui), *map(str, args)], env=t.env, stderr=err)
+        self.main = self.wait_windows(lambda w: any("wordexact" in self.name(x) for x in w))
+        self.main = next(x for x in self.main if "wordexact" in self.name(x))
+        time.sleep(0.8)
+
+
 class Phase14(Suite):
+    def start(self, *args) -> Gui:
+        g = LoggedGui(self, *args)
+        self.open.append(g)
+        return g
+
+    def panics(self) -> list[str]:
+        lines = []
+        for log in self.tmp.glob("stderr_*"):
+            lines += [ln for ln in log.read_text(errors="replace").splitlines() if "panicked" in ln]
+            log.unlink()
+        return lines
+
     def codes(self, path: Path) -> str:
         out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(path)], env=self.env)
         return json.loads(out)["reveal_codes"]
@@ -180,7 +206,124 @@ class Phase14(Suite):
         return f"OK (Help at the right edge, Toolbars dialog {before}->{after} white px)"
 
 
-CHECKS = ("blank", "keys", "dialogs", "views", "menus")
+    def menu(self, g: Gui, *letters: str, sub: int | None = None) -> None:
+        """Open a menu with Alt and its letter and choose an item by its letter. `sub` picks
+        the item with that index of the submenu the last letter opened (with the arrow keys:
+        FLTK does not always take a letter for an item of a submenu)."""
+        g.key(f"alt+{letters[0]}")
+        time.sleep(0.3)
+        for letter in letters[1:]:
+            g.key(letter)
+            time.sleep(0.2)
+        if sub is not None:
+            g.key("Right", *["Down"] * sub, "Return")
+
+    def commands(self) -> str:
+        doc = self.tmp / "commands.wpd"
+        script = self.tmp / "make.jsonl"
+        cmds = [
+            {"cmd": "insert_text", "text": "Aaa bbb.  Ccc ddd? Eee fff! Ggg.\nSecond paragraph.\n"},
+            {"cmd": "save_wpd", "path": str(doc)},
+        ]
+        script.write_text("".join(json.dumps(c) + "\n" for c in cmds))
+        subprocess.check_output([str(self.cli), "json", "--script", str(script)], env=self.env)
+        g = self.start("--no-reveal-codes", doc)
+        # Edit > Select > Sentence with the cursor in "Ccc", then type over it.
+        g.key("ctrl+Home")
+        g.key(*["Right"] * 11)
+        self.menu(g, "e", "l", sub=0)
+        g.type("X")
+        # Edit > Select > Paragraph on the second paragraph, then type over it.
+        g.key("Down")
+        self.menu(g, "e", "l", sub=1)
+        g.type("Y")
+        # Edit > Repeat Next Action: three times the next key.
+        g.key("ctrl+End")
+        self.menu(g, "e", "o")
+        dlg = g.dialog("Repeat", 5.0)
+        g.key("ctrl+a")
+        g.run("type", "3")
+        g.key("Return")
+        g.no_dialog()
+        g.type("r")
+        g.key("Return")
+        # Insert > Other > Filename, and Path and Filename.
+        self.menu(g, "i", "o", sub=0)
+        g.type(" ")
+        self.menu(g, "i", "o", sub=1)
+        # The dialogs of the other new commands open and close.
+        for letters, title in ((("e", "h"), "Undo/Redo History"), (("e", "s"), "Paste Special"),
+                               (("v", "z"), "Set Zoom")):
+            self.menu(g, *letters)
+            wid = g.dialog(title, 5.0)
+            g.run("key", "--window", wid, "Escape")
+            g.key("Escape")
+            g.no_dialog()
+        g.key("ctrl+s")
+        time.sleep(0.6)
+        codes = self.codes(doc)
+        want = [
+            "Aaa bbb.  XEee fff! Ggg.[HRt]Y",
+            "rrr[HRt]",
+            "[Filename]commands.wpd",
+            f"[Filename]{doc}",
+        ]
+        missing = [w for w in want if w not in codes]
+        assert not missing, f"missing {missing} in {codes}"
+        shutil.copyfile(doc, self.shots / "commands.wpd")
+        return "OK (Select Sentence and Paragraph as in WP, Repeat x3, Filename codes, 3 dialogs)"
+
+
+    def windows(self) -> str:
+        g = self.start("--no-reveal-codes", self.doc("one.wpd"), self.doc("two.wpd"))
+        x, y, w, h = self.geometry(g)
+        area = f"{w - 4}x{h - 130}+{x + 2}+{y + 105}"
+        navy = "#000080"   # title bar of the active frame
+        backdrop = "#808080"  # titles of the other frames, and the empty workspace
+
+        def rows_and_columns(color: str) -> tuple[int, int]:
+            """Height and width of the box around the pixels of one colour."""
+            shot = self.shots / "tile.png"
+            subprocess.run(["import", "-window", "root", str(shot)], env=self.env, check=True)
+            out = subprocess.check_output(
+                ["convert", str(shot), "-crop", area, "+repage", "-fill", "white", "+opaque", color,
+                 "-fill", "black", "-opaque", color, "-trim", "-format", "%h %w", "info:"],
+                env=self.env, text=True)
+            hh, ww = out.split()
+            return int(hh), int(ww)
+
+        self.menu(g, "w", "t")
+        time.sleep(0.6)
+        g.shot("tile_rows")
+        rows = (rows_and_columns(navy), rows_and_columns(backdrop))
+        # Stacked: both titles are as wide as the workspace, one above the other.
+        assert rows[0][1] > w - 40 and rows[1][1] > w - 40, rows
+        self.menu(g, "w", "s")
+        time.sleep(0.6)
+        g.shot("tile_columns")
+        cols = (rows_and_columns(navy), rows_and_columns(backdrop))
+        # Side by side: each title is about half as wide.
+        assert cols[0][1] < w * 2 // 3 and cols[1][1] < w * 2 // 3, cols
+        self.menu(g, "w", "m")
+        time.sleep(0.6)
+        g.shot("minimized")
+        gray = self.pixels(g, area, backdrop)
+        assert gray > (w - 4) * (h - 130) * 8 // 10, f"only {gray} backdrop pixels when minimized"
+        # A click on the first title at the bottom left brings that document back, tiled as before.
+        g.run("mousemove", x + 40, y + 105 + h - 130 - 12)
+        g.run("click", 1)
+        time.sleep(0.6)
+        back = (rows_and_columns(navy), rows_and_columns(backdrop))
+        assert back[0][1] < w * 2 // 3, back
+        assert "one.wpd" in g.name(g.main), g.name(g.main)
+        self.menu(g, "w", "a")
+        time.sleep(0.6)
+        title = g.name(g.main)
+        assert "Document1" in title and "[" not in title, title
+        return f"OK (tiled rows {rows[0][1]} px wide, columns {cols[0][1]} px, minimized, Close All -> {title!r})"
+
+
+CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows")
 
 
 def main() -> int:
@@ -206,6 +349,10 @@ def main() -> int:
                 continue
             try:
                 res = getattr(suite, name)()
+                for g in suite.open:
+                    g.stop()
+                panics = suite.panics()
+                assert not panics, f"{len(panics)} panics, first: {panics[0]}"
                 print(f"[{name}] {res or 'OK'}", flush=True)
             except Exception as e:  # report every check, not only the first failure
                 failed += 1

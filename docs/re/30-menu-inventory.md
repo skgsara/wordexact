@@ -68,19 +68,19 @@ the subject of the other notes.
 |---|---|---|---|
 | Undo |  | working | Ctrl+Z works in WP though the menu shows no key |
 | Redo |  | working |  |
-| Undo/Redo History... |  | missing |  |
+| Undo/Redo History... |  | working | the entries are named by what they changed, not by WP's command names; no Options |
 | Cut | Ctrl+X | working |  |
 | Copy | Ctrl+C | working |  |
 | Paste | Ctrl+V | working |  |
-| Paste Special... |  | missing |  |
-| Append |  | missing |  |
-| Repeat Next Action... |  | missing |  |
+| Paste Special... |  | shallow | WordPerfect text or unformatted text; WP lists more formats |
+| Append |  | working |  |
+| Repeat Next Action... |  | shallow | repeats the next typing, deleting or cursor key; not a command chosen from a menu |
 | Convert Case > lowercase |  | working |  |
 | Convert Case > UPPERCASE |  | working |  |
 | Convert Case > Initial Capitals |  | working |  |
-| Select > Sentence |  | missing |  |
-| Select > Paragraph |  | missing |  |
-| Select > Page |  | missing |  |
+| Select > Sentence |  | working | same range as WP (checked live) |
+| Select > Paragraph |  | working | same range as WP (checked live) |
+| Select > Page |  | working |  |
 | Select > All |  | working | Ctrl+A in WP too (pressed live) |
 | Select > Tabular Column |  | missing |  |
 | Select > Rectangle |  | missing |  |
@@ -103,10 +103,10 @@ the subject of the other notes.
 | Shadow Cursor |  | missing |  |
 | Graphics |  | missing |  |
 | Table Gridlines |  | shallow | only in Preferences |
-| Hidden Text |  | missing |  |
-| Show ¶ |  | missing |  |
+| Hidden Text |  | missing | wp-core has no hidden attribute yet |
+| Show ¶ |  | missing | needs drawing in wp-render; WP's symbols are described below |
 | Reveal Codes | Shift+Ctrl+F3 | working | Alt+F3 too |
-| Zoom... |  | shallow | property bar list only, no dialog |
+| Zoom... |  | working |  |
 
 ### Insert
 
@@ -152,11 +152,11 @@ the subject of the other notes.
 | Spreadsheet/Database > Edit Link... |  | missing |  |
 | Spreadsheet/Database > Update... |  | missing |  |
 | Spreadsheet/Database > Options... |  | missing |  |
-| Other > Filename |  | missing |  |
-| Other > Path and Filename |  | missing |  |
+| Other > Filename |  | working | WP's code, see note 31 |
+| Other > Path and Filename |  | working | WP's code, see note 31 |
 | Other > Counter... |  | working |  |
 | Other > Bar Code... |  | missing |  |
-| File... |  | missing |  |
+| File... |  | working |  |
 | New Page |  | working | Ctrl+Enter |
 
 ### Format
@@ -257,10 +257,10 @@ the subject of the other notes.
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
 | Cascade |  | working |  |
-| Tile Top to Bottom |  | missing |  |
-| Tile Side by Side |  | missing |  |
-| Minimize All |  | missing |  |
-| Close All |  | missing |  |
+| Tile Top to Bottom |  | shallow | frames are tiled, but only the active document shows its text |
+| Tile Side by Side |  | shallow | frames are tiled, but only the active document shows its text |
+| Minimize All |  | working | titles at the bottom of the workspace; a click brings a document back |
+| Close All |  | working |  |
 
 ### Help
 
@@ -291,15 +291,15 @@ the subject of the other notes.
 | Menu | Commands | Working | Shallow | Missing |
 |---|---:|---:|---:|---:|
 | File | 32 | 13 | 6 | 13 |
-| Edit | 23 | 12 | 0 | 11 |
-| View | 13 | 4 | 4 | 5 |
-| Insert | 46 | 15 | 7 | 24 |
+| Edit | 23 | 17 | 2 | 4 |
+| View | 13 | 5 | 3 | 5 |
+| Insert | 46 | 18 | 7 | 21 |
 | Format | 51 | 34 | 3 | 14 |
 | Tools | 32 | 15 | 9 | 8 |
-| Window | 5 | 1 | 0 | 4 |
+| Window | 5 | 3 | 2 | 0 |
 | Help | 6 | 1 | 1 | 4 |
 | Program (control window) | 8 | 3 | 2 | 3 |
-| **All** | 216 | 98 | 32 | 86 |
+| **All** | 216 | 109 | 35 | 72 |
 
 Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
 places, because both are in WP's menus.
@@ -313,9 +313,9 @@ its menus stay where removing them would lose a function:
 |---|---|
 | File > Save Password-Protected... | WP asks for the password in its own Save As dialog; wordexact uses the system's file dialog |
 | File > Export PDF..., Export PostScript... | WP 8.1 for Linux has no PDF export |
-| File > Preferences..., Exit, Save All | in WP's control window; wordexact has one window |
+| File > Preferences..., Exit, Save All | in WP's control window (Preferences button, Program menu); wordexact has one window |
 | File > Document > Remove Strikeout Only, Reject Compare Changes | choices of WP's Remove Compare Markings dialog |
-| View > Two Pages, Full Page | Full Page is a choice of WP's Zoom dialog (Shift+F5 switches it as in WP) |
+| View > Two Pages | WP 8.1 for Linux has no such view |
 | View > Show Comments | |
 | Insert > Floating Cell... | a choice of WP's Create Table dialog |
 | Format > Page > Page Numbering > Number Values... | part of WP's Numbering dialog |
@@ -334,6 +334,23 @@ Close); Help > Keyboard Shortcuts (Help > Contents).
 The check marks and the grey state of menu items were never updated before 2026-12-31: FLTK finds
 an item only by its path with the `&` marks, and the window asked without them. The Window menu
 listed a document twice after its name changed, for the same reason.
+
+## Commands looked at in live WP
+
+- **Select > Sentence** with the cursor in "Ccc" of `Aaa bbb.  Ccc ddd? Eee fff! Ggg.` selected
+  `Ccc ddd? `: from the first letter over the end mark and the spaces after it. **Select >
+  Paragraph** selected the paragraph with its `[HRt]`.
+- **Undo/Redo History** is a window with two lists (Undo, Redo) and the buttons Undo, Redo,
+  Options, Close and Help; its entries read Type, QuickCorrect, SelectDelete.
+- **Repeat Next Action** asks "Number of Times to Repeat Next Action" (8 at first) with Use as
+  Default, OK, Cancel, Help.
+- **Set Zoom** offers 50%, 75%, 100%, 150%, 200%, Margin Width, Page Width, Full Page and Other.
+- **Toolbars** lists Property Bar, Application Bar, WordPerfect 8, WordPerfect 7, WordPerfect 6,
+  Font, Format, Graphics, Hyperlink Tools, Legal and more, each with a check box.
+- **Guidelines** has check boxes Table, Margins, Columns, Headers/Footers and Use as Default.
+- **Show ¶** draws a small square dot for a space and for a hard space, a small pilcrow at a hard
+  return, a double arrow at a tab, and a diamond at an indent; nothing was seen at a centre code.
+- The Format menu's letter is r (Fo_r_mat).
 
 ## Keys pressed in live WP
 
