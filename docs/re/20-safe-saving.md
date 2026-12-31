@@ -66,3 +66,32 @@ The format prompt was only observed for a WP 5.1 file, not for RTF, HTML or text
 
 `scripts/test_safe_saving_xvfb.py` drives the real GUI through these cases, including a full
 tmpfs and `kill -9`.
+
+## Files that are not documents
+
+Until 2026-12-31 any file that was not UTF-8 and held the bytes `0x9C` and `0x9D` (or `0x94` and
+`0x95`), or began with `0xC0`, `0xCB`, `0xCE`, `0xD0` or `0xD8`, was opened as WP 4.2 text: a
+366-byte TIFF, a PNG, a ZIP archive, random bytes and `/bin/ls` all came up as pages of odd
+letters.
+
+`convert::binary_file_kind` now names such files, and `import_document` refuses them with
+"not a document: the file is a TIFF picture" unless the caller names a format:
+
+- by their first bytes: TIFF, PNG, JPEG, GIF, BMP, PDF, ZIP, gzip, bzip2, 7-Zip, RAR, ELF, MZ,
+  Mach-O, Java class files, and WordPerfect's own files of another kind (WPG graphics, product or
+  file type other than a document);
+- otherwise, if the file is not UTF-8 or UTF-16 text and more than 2 % of its bytes are control
+  bytes that neither text nor WP 4.2 uses.
+
+WP 4.2 text is recognised by its structure, the one the importer walks: every function starts with
+a byte from `0xC0` on and ends with the same byte at most 128 bytes later, and outside the
+functions at most 1 % of the bytes are control bytes other than `02`, `09` to `0D`. Text in an old
+code page ("Très bien") has no such pairs and is opened as plain text.
+
+Checked: the six files of the audit and `/bin/ls` are refused; the three files of the corpus
+without a header (two WP 4.2, one Macintosh WP 1) and all 286 old files still import
+(`compare_real_files.py compare --sets legacy`: 0 import errors, text equal in 281 of 285 as
+before). Tests: `resource_limits.rs`, module `not_documents`.
+
+A killed save leaves its `.wxsave-<pid>-<n>.tmp` file behind until a later save in the same
+directory finds it more than an hour old.

@@ -1786,7 +1786,7 @@ impl Document {
             }
             // Without its own codes the stretch is as deep in On codes as the text before it.
             let inside = if target { scan.before.max(1) } else { 0 };
-            let mut put = |doc: &mut Self, at: usize, from: usize, to: usize| {
+            let put = |doc: &mut Self, at: usize, from: usize, to: usize| {
                 let code = if to > from { Token::AttrOn(attr) } else { Token::AttrOff(attr) };
                 for _ in 0..from.abs_diff(to) {
                     doc.insert_token_raw(at, code.clone());

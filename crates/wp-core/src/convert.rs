@@ -101,6 +101,8 @@ pub enum ConvertError {
     InvalidRtf(String),
     #[error("export format {0:?} is read-only (import only)")]
     ExportUnsupported(DocumentFormat),
+    #[error("not a document: the file is {0}")]
+    NotADocument(&'static str),
 }
 
 /// Magic 4-byte prefix for encrypted WordPerfect 4.2 files (`FE FF 61 61 <u16 checksum>`).
@@ -187,19 +189,104 @@ fn starts_with_html_marker(b: &[u8]) -> bool {
         || low.starts_with("<h1")
 }
 
+/// Counts of a walk over `bytes` as WP 4.2 text: functions, one-byte codes, bytes outside the
+/// functions, and control bytes among those that WP 4.2 does not use. `None` if a function has no
+/// end: each starts with a byte from `0xC0` on and ends with the same byte a few bytes later.
+fn wp42_structure(bytes: &[u8]) -> Option<[usize; 4]> {
+    let (mut functions, mut codes, mut outside, mut stray) = (0usize, 0usize, 0usize, 0usize);
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        i += 1;
+        if b >= 0xC0 {
+            // The same search as the importer makes (`wp5_import::translate_wp42`).
+            let len = bytes[i..].iter().take(128).position(|&x| x == b)?;
+            i += len + 1;
+            functions += 1;
+            continue;
+        }
+        outside += 1;
+        match b {
+            0x02 | 0x09..=0x0D | 0x20..=0x7E => {}
+            0x80..=0xBF => codes += 1,
+            _ => stray += 1,
+        }
+    }
+    Some([functions, codes, outside, stray])
+}
+
+/// Whether `bytes` have the structure of a WP 4.2 text and are not UTF-8 text.
 fn looks_like_wp42(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
+    if bytes.is_empty() || std::str::from_utf8(bytes).is_ok() || binary_file_kind(bytes).is_some() {
         return false;
     }
-    // WP 4.2 files start with paired high-byte formatting codes (`0xCB`, `0xC0`, `0xCE`, `0xD0`)
-    // or contain non-UTF-8 paired codes like 0x9D..0x9C / 0x94..0x95.
-    if std::str::from_utf8(bytes).is_ok() {
-        return false;
+    matches!(wp42_structure(bytes), Some([functions, codes, outside, stray])
+        if functions + codes > 0 && stray * 100 <= outside)
+}
+
+/// What kind of file `bytes` are, if they are plainly not a text document: a picture, an
+/// archive, a program or other binary data. Such a file must not be opened as text.
+pub fn binary_file_kind(bytes: &[u8]) -> Option<&'static str> {
+    const SIGNATURES: &[(&[u8], &str)] = &[
+        (b"II*\0", "a TIFF picture"),
+        (b"MM\0*", "a TIFF picture"),
+        (b"\x89PNG\r\n\x1a\n", "a PNG picture"),
+        (b"\xFF\xD8\xFF", "a JPEG picture"),
+        (b"GIF87a", "a GIF picture"),
+        (b"GIF89a", "a GIF picture"),
+        (b"%PDF-", "a PDF file"),
+        (b"PK\x03\x04", "a ZIP archive"),
+        (b"PK\x05\x06", "a ZIP archive"),
+        (b"PK\x07\x08", "a ZIP archive"),
+        (b"\x7FELF", "a program (ELF)"),
+        (b"\x1F\x8B\x08", "a gzip archive"),
+        (b"BZh", "a bzip2 archive"),
+        (b"7z\xBC\xAF\x27\x1C", "a 7-Zip archive"),
+        (b"Rar!\x1A\x07", "a RAR archive"),
+        (b"\xCA\xFE\xBA\xBE", "a program"),
+        (b"\xFE\xED\xFA\xCE", "a program (Mach-O)"),
+        (b"\xFE\xED\xFA\xCF", "a program (Mach-O)"),
+        (b"\xCE\xFA\xED\xFE", "a program (Mach-O)"),
+        (b"\xCF\xFA\xED\xFE", "a program (Mach-O)"),
+    ];
+    if let Some((_, kind)) = SIGNATURES.iter().find(|(magic, _)| bytes.starts_with(magic)) {
+        return Some(kind);
     }
-    let has_wp42_head = matches!(bytes[0], 0xCB | 0xCE | 0xD0 | 0xD8 | 0xC0);
-    let has_pair = bytes.contains(&0x9D) && bytes.contains(&0x9C)
-        || (bytes.contains(&0x94) && bytes.contains(&0x95));
-    has_wp42_head || has_pair
+    // Two letters are a weak sign; the fields behind them must fit as well.
+    if bytes.starts_with(b"BM") && bytes.len() >= 14 {
+        let size = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+        if size == bytes.len() || bytes[6..10] == [0, 0, 0, 0] {
+            return Some("a BMP picture");
+        }
+    }
+    if bytes.starts_with(b"MZ") && bytes.len() >= 64 && bytes[..64].contains(&0) {
+        return Some("a program (MZ)");
+    }
+    if bytes.len() >= 16 && bytes[0..4] == WPD_MAGIC {
+        // WordPerfect's own files of other kinds: graphics, dictionaries, printer files.
+        return match (bytes[8], bytes[9]) {
+            (1, 10 | 44) => None,
+            (1, 22) => Some("a WordPerfect graphic (WPG)"),
+            _ => Some("a WordPerfect file of another kind, not a document"),
+        };
+    }
+    if bytes.starts_with(&OLE_COMPOUND_MAGIC)
+        || bytes.starts_with(&WP42_ENCRYPTED_MAGIC)
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+        || std::str::from_utf8(bytes).is_ok()
+    {
+        return None;
+    }
+    // Text has next to no control bytes; WP 4.2 keeps them inside its functions.
+    let control = |b: &&u8| **b < 0x20 && !matches!(**b, 0x02 | 0x09..=0x0D | 0x1A | 0x1B);
+    let sample = &bytes[..bytes.len().min(1 << 16)];
+    if sample.iter().filter(control).count() * 50 <= sample.len() {
+        return None;
+    }
+    match wp42_structure(bytes) {
+        Some([_, _, outside, stray]) if stray * 100 <= outside => None,
+        _ => Some("binary data, not text"),
+    }
 }
 
 // ---- Standard WordPerfect XOR Encryption (Bergen & Caelli 1990) ----
@@ -2339,6 +2426,12 @@ pub fn import_document(
     path: Option<&Path>,
     password: Option<&str>,
 ) -> Result<(Document, DocumentFormat), ConvertError> {
+    if format.is_none() {
+        // A picture or a program must not come up as pages of odd letters.
+        if let Some(kind) = binary_file_kind(bytes) {
+            return Err(ConvertError::NotADocument(kind));
+        }
+    }
     let fmt = format.unwrap_or_else(|| detect_format(bytes, path));
     let doc = match fmt {
         DocumentFormat::Wpd68 => Document::from_wpd_bytes(bytes)?,
