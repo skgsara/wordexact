@@ -17,8 +17,8 @@ Where the project stands against its goal, what is still wrong, and how to go on
 | Pixel-exact canvas | Not met | Letters are still drawn with FreeType. WP's own rasterizer is described in [note 29](re/29-glyph-rasterizer.md) but not implemented |
 | PDF parity | Partly | WP 8.1 for Linux has no PDF export; its PostScript is the reference. Page counts are compared, page contents only in samples |
 | All features | Not met | Phase 14: 87 menu commands missing and 26 shallow at the audit; few were added since |
-| Speed and memory | Partly | Opening, typing in bursts, deleting and searching are about as fast as WP or faster. Memory is 2 to 3 times WP's. See [note 28](re/28-performance.md) |
-| 7 Linux and Windows targets | Being checked | Result of the CI run for this commit is not in yet |
+| Speed and memory | Partly | Opening, typing in bursts, deleting and searching are about as fast as WP or faster. Page Down, going to the end after an edit, and some saves are slower. Memory is 2.5 to 3.5 times WP's. See [note 28](re/28-performance.md) |
+| 7 Linux and Windows targets | Good | Tests pass on all 7, and 82/82 digests of their output are equal ([run 53023383556](https://github.com/skgsara/wordexact/actions/runs/53023383556), `8a03904`). This compares wordexact with itself, not with WP |
 | macOS | Waiting | GitHub's hosted runners; opt-in in CI |
 
 "Same" figures are for a build as users get it: the free fonts in the repository, the measured widths
@@ -53,7 +53,7 @@ Layout:
 - Imported equations are 5 to 15% too high.
 
 Speed and memory (0.10 CPU, 24 MiB):
-- Slower than WP: a held Down arrow, Page Up and Page Down, scroll arrows, Ctrl+End after an edit and saving at 200 pages.
+- Slower than WP: a held Down arrow, Page Up and Page Down, scroll arrows, Ctrl+End after an edit at 40 and 200 pages, saving at 200 pages and, in 2 of 3 trials, saving a document with tables and notes. Ctrl+End after an edit may have become slower with the last changes.
 - Cut or Paste of a whole 200-page document needs 52 or 76 MiB.
 
 ## Next steps

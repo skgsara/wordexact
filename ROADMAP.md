@@ -108,11 +108,11 @@ Fetch the corpus with `python3 scripts/fetch_wpd_corpus.py --from-release`. In i
 
 ## Phase 12: Performance Envelope
 - [x] Replace the benchmark: measure until the work is finished, include X server CPU, use 2-, 40- and 200-page documents and one with tables and notes (`scripts/bench_vs_xwp.py`, [docs/re/28](docs/re/28-performance.md)).
-- [~] Cut the cost per typed character: 600 characters take about 36 ms at 2 and at 40 pages (WP 50-62 ms), plus the X server.
-- [~] Bound layout memory by keeping only nearby pages laid out in detail. A 200-page document edits under 24 MiB. Peak RSS is still 2.3 to 3.3 times WP's.
-- [ ] Still slower than WP: Ctrl+End after an edit and saving at 200 pages, Page Down in long documents.
+- [~] Cut the cost per typed character: 600 characters take 44-49 ms of CPU from 2 to 200 pages (WP 61-72 ms), plus the X server.
+- [~] Bound layout memory by keeping only nearby pages laid out in detail. A 200-page document edits under 24 MiB. Peak RSS is still 2.5 to 3.5 times WP's.
+- [ ] Still slower than WP: Ctrl+End after an edit at 40 and 200 pages, saving, Page Down in long documents.
 - [ ] Owner decision: is "486/Pentium-class" an emulated limit, or real hardware? Real hardware needs an `i586` build without SSE2.
-- [ ] **Gate:** a 40-page document opens, edits and saves under 0.10 CPU / 24 MiB, no slower than WP 8.1 in any measured operation. Works within the limits; at 40 pages Page Down (up to 1.2 times) and once turning Reveal Codes off were slower.
+- [ ] **Gate:** a 40-page document opens, edits and saves under 0.10 CPU / 24 MiB, no slower than WP 8.1 in any measured operation. Works within the limits; at 40 pages Ctrl+End after an edit, Page Down, turning Reveal Codes on and the CPU time of saving were slower.
 
 ## Phase 13: Canvas and Print Fidelity
 - [~] Reproduce WP 8.1's own glyph rasterizer (FreeType's output does not match at any setting tried). *Advance rounding is done. The rasterizer is described in [docs/re/29](docs/re/29-glyph-rasterizer.md): a test implementation gave 89,187 of 89,187 glyph bitmaps equal to WP's. Next: implement it in `wp-render`, without floats.*

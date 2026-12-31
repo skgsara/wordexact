@@ -13,31 +13,36 @@ the start; spelling checked while typing. Median of 3, wall milliseconds until t
 
 | Step | 2 pages | WP | 40 pages | WP | 200 pages | WP | rich | WP |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| Open | 651 | 4239 | 766 | 4293 | 1134 | 4758 | 797 | 4275 |
-| Type 600 characters | **491** | 388 | 325 | 567 | 424 | 456 | 421 | 378 |
-| One key, alone | 18 | 216 | 18 | 217 | 18 | 216 | 18 | 213 |
-| Ctrl+End after an edit | 44 | 190 | 162 | 169 | **1407** | 294 | 116 | 197 |
-| 10 x Page Down | 176 | 186 | **479** | 388 | **683** | 399 | 367 | 390 |
-| Reveal Codes on | 31 | 35 | 32 | 32 | 37 | 32 | 31 | 31 |
-| Ctrl+End | 31 | 30 | 32 | 114 | 32 | 417 | 33 | 114 |
-| Save | 30 | 33 | 31 | 31 | **137** | 32 | 31 | 30 |
-| Peak RSS, MiB | 21 | 9 | 25 | 9.5 | 35 | 11 | 24 | 10 |
+| Open | 821 | 4987 | 872 | 5062 | 1118 | 4774 | 804 | 5045 |
+| Type 600 characters | 471 | 580 | 434 | 547 | 464 | 475 | 531 | 649 |
+| One key, alone | 18 | 218 | 18 | 218 | 18 | 218 | 18 | 219 |
+| Ctrl+End after an edit | 46 | 193 | **453** | 211 | **2132** | 296 | 140 | 307 |
+| 10 x Page Down | **281** | 186 | **587** | 392 | **692** | 490 | 492 | 593 |
+| Reveal Codes on | 31 | 33 | **87** | 34 | **74** | 33 | 32 | 33 |
+| Reveal Codes off | 32 | 32 | 33 | 32 | 33 | 33 | 34 | 32 |
+| Ctrl+End | 32 | 32 | 33 | 213 | 33 | 505 | 107 | 210 |
+| Save | 34 | 33 | 33 | 32 | **158** | 32 | **682** | 33 |
+| Peak RSS, MiB | 22 | 9 | 26 | 9 | 36 | 10 | 24 | 10 |
 
-"rich" is about 20 pages with tables, footnotes and changes of font and attributes. Bold: clearly
-slower than WP in this run. All trials saved the right text and none ran out of memory.
+"rich" is about 20 pages with tables, footnotes and changes of font and attributes. Bold: slower than WP
+by more than the gate allows. All trials saved the right text and none ran out of memory.
 
-- Under 0.10 CPU a program runs 10 ms and then waits 90 ms, so a wall time can be off by 100 ms. Two
-  runs gave 276 and 491 ms for typing at 2 pages, and 397 and 479 ms for Page Down at 40. CPU time
-  is steadier: typing 600 characters takes 36 ms plus 94 ms in the X server, against 50 plus 106.
-- Before this work the same steps took, at 2 pages, 22,000 ms for the 600 characters; at 40 pages
+- This is the state after the repairs of 2026-12-31 and with the measured widths. Under 0.10 CPU a program
+  runs 10 ms and then waits 90 ms, so a wall time can be off by 100 ms or more; other tests also ran on the
+  machine during part of this run. CPU time is steadier: typing 600 characters takes 44 to 49 ms plus
+  106 to 123 in the X server, against 61 to 72 plus 124 to 141.
+- **Check first:** in the run before the repairs, Ctrl+End after an edit took 162 ms at 40 pages and 1407 at 200
+  (151 ms CPU, now 175). Whether the repairs or the widths made layout dearer is not known.
+- Before this work, at 2 pages, the 600 characters took 22,000 ms; at 40 pages
   they did not finish in 120 s, and the 24 MiB limit killed the program (peak RSS 68 MiB).
 
-**Still slower than WP:** going to the end of a 200-page document after an edit at its start, since all
-later pages are laid out again (about 0.7 ms each); saving 200 pages (24 against 9 ms CPU: a new
-document is encoded whole, and its SHA-256 is kept to notice changes by others); Page Down in
-long documents (6-7 against 5 ms CPU each, with the X server). **Memory** is 2.3 to 3.3 times WP's, of which about
-10 MiB are shared libraries and the program file. The container counts less (11 MiB at 40 pages) because file pages can be dropped.
-RSS above the 24 MiB limit is possible for the same reason.
+**Still slower than WP:** going to the end after an edit at the start, since all
+later pages are laid out again (175 ms CPU at 200 pages against 36); saving (26 against 8 ms CPU at 200
+pages: a new document is encoded whole, and its SHA-256 is kept to notice changes by others), and in 2 of 3
+trials of "rich" the save took about 700 ms, for a reason not yet known; Page Down in long documents (6-7 ms CPU each against 5).
+**Memory** is 2.5 to 3.5 times WP's, of which about
+10 MiB are shared libraries and the program file. The container counts less (11 MiB at 40 pages, 23 at
+200) because file pages can be dropped. RSS above the 24 MiB limit is possible for the same reason.
 
 ## Design
 
