@@ -75,14 +75,15 @@
 - [~] **M4 (Proofing, Mail Merge, Converters & Native Printing):** Clean-room Spell-As-You-Go & Spell Checker (English lexicon + morphology + Hunspell `.dic`/`.aff`, pure-integer wavy red squiggle `[220,20,20,255]`, `spell_dict_rev` invalidation), QuickCorrect (as-you-type + batch), Thesaurus (+ custom `.ths`, recursive drill-down UI), Mail Merge (`0xDB 0x90..=0x9B`, `.wpd`/table/delimited, `IF`/`IFBLANK`/`IFNOTBLANK`/`ELSE`/`ENDIF`/`NEXTRECORD`/`DATE`, `--fixed-date`, blank-line removal), #10–DL Envelopes (pure-integer USPS POSTNET WPG 2.0 barcode), Avery 5160–5167 Labels, Multi-Key Sort, Converters (OLE2 CFBF v3/v4, WP 4.2/5.0/5.1, bidirectional RTF 1.5/HTML5/Plain Text UTF-8/UTF-16/CP1252, XOR-encrypted `.wpd`), Native OS Printing (CUPS `lp`/`lpr`/`lpstat`, Win32/PowerShell raw spooling, `--dry-run`, `--spool-file`), full M1–M4 PerfectScript macro coverage, and `wp-cli` 8 MiB main-thread stack fix (`fc23cd3`). Verified **120/120** debug & release tests (0 warnings), **0** floats in `wp-render`, `no-pango` (`5.8 MiB`, `FT_SYMBOLS=0`, `25` libs), **9/9** offline diff suites (`[0]` GS on M4 envelope, `[0,0,0]` on M3), **7/7** `Xvfb` GUI suites, `335`-file `test_wpd_corpus.py`, **284/286** legacy corpus conversions (`wp50` 10/10, `wp51` 272/272, `wp42_and_mac` 2/4, `0` panics), and live GitHub Actions CI run [`52778553250`](https://github.com/skgsara/wordexact/actions/runs/52778553250) (`fc23cd3`): **82/82 `[MATCH]`** across all 7 Linux & Windows runners (`76/76` unchanged vs M3 CI baseline `52765625235`; macOS opt-in via `include_macos=true`). *(See [`docs/re/17-proofing-merge-converters-printing.md`](docs/re/17-proofing-merge-converters-printing.md).)* **Correction: merge codes are not WP's. See Phases 10, 11 and 14.**
 
 ## Phase 10: Data Safety (before any build is given to users)
-- [ ] Bullets, outline items and counters written by wordexact never hang WP 8.1 or lose text there; note references show the right number.
-- [ ] Tables break across pages, so canvas, PostScript and PDF never drop text off the page; exports warn if anything is off-page.
-- [ ] Atomic saves, working Timed/Original backups with crash recovery, Save as the default answer when closing, a format prompt before replacing legacy files, and reported macro file errors.
-- [ ] Readable text on machines without Type 1 fonts (bundled, freely licensed fallback fonts).
-- [ ] Spell checker with a proper, freely licensed word list and an auto-fix that never changes correct words.
-- [ ] Malformed images cannot crash the program or exhaust memory.
-- [ ] `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md`.
-- [ ] Owner decision: review `corpus-v1`. At least 3 files are International Maritime Organization circulars, not US-government works as labelled.
+State of 2026-12-31: two independent checks found the gates of Phases 10-12 not met. Their findings were mostly repaired, but the repairs have not been rechecked independently, so items stay `[~]`. See [docs/STATUS.md](docs/STATUS.md).
+- [~] Bullets, outline items and counters written by wordexact never hang WP 8.1 or lose text there; note references show the right number.
+- [~] Tables break across pages, so canvas, PostScript and PDF never drop text off the page; exports warn if anything is off-page.
+- [x] Atomic saves, working Timed/Original backups with crash recovery, Save as the default answer when closing, a format prompt before replacing legacy files, and reported macro file errors.
+- [~] Readable text on machines without Type 1 fonts (bundled, freely licensed fallback fonts).
+- [~] Spell checker with a proper, freely licensed word list and an auto-fix that never changes correct words. *In 38,800 words of real text it changed 8, one of them a correct product name.*
+- [~] Malformed images cannot crash the program or exhaust memory. *20,923 damaged pictures were handled. Pictures of 16000 x 16000 no longer exhaust 1 GiB. Open: some large TIFF files are taken for WP 4.2 documents.*
+- [x] `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md`.
+- [ ] Owner decision: review `corpus-v1`. At least 3 files are International Maritime Organization circulars, not US-government works as labelled. *Postponed by the owner on 2026-12-31; needed before a release.*
 - [ ] **Gate:** live WP 8.1 opens, edits and saves every fixture without a hang or lost text; full CI green.
 
 ## Phase 11: Native File Compatibility
@@ -95,7 +96,7 @@ Each item means reading **and** writing WP's own encoding, and converting files 
 | Corel's shipped US templates and samples (gitignored `reference/`) | 99 | Forms, graphics, merge, tables; never committed |
 
 Fetch the corpus with `python3 scripts/fetch_wpd_corpus.py --from-release`. In its 49 WP 6-8 files, the codes wordexact still shows as raw most often are `0xE2 0x02`/`0x01` (23 and 22 files), `0xD1 0x16`/`0x17` (19), `0xD4 0x5F` (17), graphics lines `0xDF 0x03` (16), and `0xD4 0x0A`/`0x0B` (14). Identify them in WP's Reveal Codes first.
-- [x] Automated comparison over all three sets, reporting per file: text equal, page count equal, unknown codes, missing graphics (`scripts/compare_real_files.py`, [docs/re/22](docs/re/22-real-file-comparison.md)). Text equals WP's in 49/49 corpus WP 6-8 files, 99/99 shipped files and 281/285 legacy files; page counts in 33/49, 90/99 and 164/283.
+- [x] Automated comparison over all three sets, reporting per file: text equal, page count equal, unknown codes, missing graphics (`scripts/compare_real_files.py`, [docs/re/22](docs/re/22-real-file-comparison.md)). Text equals WP's in 49/49 corpus WP 6-8 files, 99/99 shipped files and 281/285 legacy files; page counts in 46/49, 90/99 and 258/283 with what a build contains.
 - [~] WP 4.2/5.x import matches WP 8.1. All 286 files now import; 97.4% of formatting codes equal those of WP's own converter (30.5% before). Open: WP 4.2 fonts and notes, equation heights.
 - [~] Graphics boxes and lines (`0xDF`), including images, text boxes, charts and equations ([docs/re/23](docs/re/23-native-graphics.md)). None is missing in the real files any more. Open: Windows metafiles, gradient fills, chart label sizes, bold vector text, equation size.
 - [~] Merge commands (`0xDE`, [docs/re/24](docs/re/24-native-merge.md)). `form.ltr` with `address` gives 8 records with WP's text. Open: about 29 commands that only warn.
@@ -106,15 +107,15 @@ Fetch the corpus with `python3 scripts/fetch_wpd_corpus.py --from-release`. In i
 - [ ] **Gate:** 148/148 real files byte-identical after an unedited round trip; WP 8.1 shows no `[Unknown]` code in any wordexact file.
 
 ## Phase 12: Performance Envelope
-- [ ] Replace the benchmark: measure until the work is finished, include X server CPU, use 2-, 40- and 200-page documents and one with tables and notes (`scripts/bench_vs_xwp.py`, [docs/re/28](docs/re/28-performance.md)).
-- [ ] Cut the cost per typed character: 600 characters take about 36 ms at 2 and at 40 pages (WP 50-62 ms), plus the X server.
-- [ ] Bound layout memory by keeping only nearby pages laid out in detail. A 200-page document edits under 24 MiB. Peak RSS is still 2.3 to 3.3 times WP's.
+- [x] Replace the benchmark: measure until the work is finished, include X server CPU, use 2-, 40- and 200-page documents and one with tables and notes (`scripts/bench_vs_xwp.py`, [docs/re/28](docs/re/28-performance.md)).
+- [~] Cut the cost per typed character: 600 characters take about 36 ms at 2 and at 40 pages (WP 50-62 ms), plus the X server.
+- [~] Bound layout memory by keeping only nearby pages laid out in detail. A 200-page document edits under 24 MiB. Peak RSS is still 2.3 to 3.3 times WP's.
 - [ ] Still slower than WP: Ctrl+End after an edit and saving at 200 pages, Page Down in long documents.
 - [ ] Owner decision: is "486/Pentium-class" an emulated limit, or real hardware? Real hardware needs an `i586` build without SSE2.
 - [ ] **Gate:** a 40-page document opens, edits and saves under 0.10 CPU / 24 MiB, no slower than WP 8.1 in any measured operation. Works within the limits; at 40 pages Page Down (up to 1.2 times) and once turning Reveal Codes off were slower.
 
 ## Phase 13: Canvas and Print Fidelity
-- [ ] Reproduce WP 8.1's own glyph rasterizer and advance rounding (FreeType's output does not match at any setting tried).
+- [~] Reproduce WP 8.1's own glyph rasterizer (FreeType's output does not match at any setting tried). *Advance rounding is done. The rasterizer is described in [docs/re/29](docs/re/29-glyph-rasterizer.md): a test implementation gave 89,187 of 89,187 glyph bitmaps equal to WP's. Next: implement it in `wp-render`, without floats.*
 - [~] Fix line breaks, column positions, page counts, Outline/Shadow text and the Reveal Codes pane layout. *Line breaks and page counts: rules and figures in [`docs/re/27-line-breaking.md`](docs/re/27-line-breaking.md). The measured widths of WP's six printer faces are built in (approved by the owner on 2026-12-31); widths from Corel's metrics files stay out. Open: the other items of this line.*
 - [ ] Use WP's native PostScript as the print reference. WP 8.1 for Linux has no PDF export, so the PDF goal becomes "PDF pages equal WP's PostScript pages".
 - [ ] Replace the `f1_1px >= 0.70` gates with exact-pixel, line-break and page-count checks.

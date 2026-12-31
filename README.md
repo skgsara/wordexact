@@ -4,7 +4,7 @@ Clean-room-style Rust reimplementation of **WordPerfect 8.1 for Linux**, targeti
 
 Uses a **Hybrid UI architecture**: `fltk-rs` provides the classic Motif-style window chrome, menus, and dialogs, while `wp-render` renders the document page and Reveal Codes split pane into a pure-Rust RGBA pixel buffer blitted via `fl_draw_image()`.
 
-> **Status: in development, not ready for release.** wordexact does not yet reach WP 8.1 parity. A check against the real program found large gaps in file compatibility, display, speed and features: see [the audit](docs/AUDIT-2026-12-30.md) and [ROADMAP.md](ROADMAP.md) Phases 10-15.
+> **Status: in development, not ready for release.** wordexact does not yet reach WP 8.1 parity. A check against the real program found large gaps in file compatibility, display, speed and features: see [the current status](docs/STATUS.md), [the audit](docs/AUDIT-2026-12-30.md) and [ROADMAP.md](ROADMAP.md) Phases 10-15.
 
 ## Workspace Crates
 

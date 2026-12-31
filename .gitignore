@@ -1,5 +1,6 @@
 # Build artifacts
 /target
+/target-nopango/
 
 # Reference lab: ignore everything except clean-room notes
 /reference/*

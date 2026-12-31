@@ -72,5 +72,7 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 ## Phase 13 (canvas and print fidelity)
 - [27-line-breaking.md](27-line-breaking.md) — How WP 8.1 fills lines and pages: widths, justified lines, tabs and indents, line heights, page ends, notes, styles, the choice of font, and the metrics table.
 
+- [29-glyph-rasterizer.md](29-glyph-rasterizer.md) — How WP 8.1 turns Type 1 outlines into pixels and places them on the screen. A description only; not implemented yet.
+
 ## Phase 12 (speed and memory)
 - [28-performance.md](28-performance.md) — Page-by-page layout, drawing once per frame, the random tests that compare with work done from scratch, and the measured comparison with WP 8.1.

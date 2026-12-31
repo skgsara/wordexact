@@ -189,11 +189,11 @@ Run without Corel's fonts, that is from a folder without `reference/`:
 | Before this work (native and shipped counted from 19,186 line ends) | 164, not counted | 33, 7,535 | 90, not counted |
 | Bundled fonts only | 258, 103,613 (77.7 %) | 46, 13,787 (67.9 %) | 90, 264 |
 | and groff's HP metrics (GPL, test only) | 253, 119,644 (89.7 %) | 45, 16,164 (79.6 %) | 90, 266 |
-| and measured widths of the 6 printer faces (**what a build has today**) | 255, 121,000 (90.7 %) | 45, 19,575 (96.4 %) | 90, 266 |
-| and widths of 33 Corel and Bitstream faces from their metrics files (local only) | 254, 121,105 (90.8 %) | 45, 19,874 (97.9 %) | 95, 296 |
+| and measured widths of the 6 printer faces (**what a build has today**) | 258, 121,327 (91.0 %) | 46, 19,583 (96.4 %) | 90, 266 |
+| and widths of 33 Corel and Bitstream faces from their metrics files (local only) | 258, 121,442 (91.0 %) | 46, 19,883 (97.9 %) | 96, 296 |
 
-With the installed Corel faces in place of the table the last line is the same but for 96 shipped files.
-More files have the right number of pages without the table, because in some long files errors cancel.
+The last two lines were counted after the repairs of 2026-12-31, the last one with the installed Corel
+faces visible (95 shipped files without them); the lines above were counted before.
 
 ### Known differences
 
