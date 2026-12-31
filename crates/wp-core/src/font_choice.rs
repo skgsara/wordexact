@@ -13,6 +13,24 @@ pub const PRINTER_COURIER: &str = "Printer Courier";
 /// The narrow fixed-pitch face of line printers.
 pub const LINE_PRINTER: &str = "Line Printer";
 
+/// Size a printer's fixed-pitch face is laid out with when `size_50pt` is asked for. Such faces are
+/// not scalable in WP 8.1: its Courier comes in 10 point (12 letters to the inch; taken for 5.94 to
+/// 10.54 point) and 12 point (10 to the inch; taken for every other size), and its line printer
+/// face in 8.5 point only. Measured in WP's window; see `docs/re/27-line-breaking.md`.
+pub fn printer_size(family: &str, size_50pt: u32) -> u32 {
+    match family {
+        PRINTER_COURIER if (297..=527).contains(&size_50pt) => 500,
+        PRINTER_COURIER => 600,
+        LINE_PRINTER => LINE_PRINTER_SIZE_50PT,
+        _ => size_50pt,
+    }
+}
+
+/// The one size of the line printer face. Its letters are 72 WPU wide (16.67 to the inch) and
+/// its lines 149 WPU high.
+pub const LINE_PRINTER_SIZE_50PT: u32 = 425;
+pub const LINE_PRINTER_LINE_WPU: i32 = 149;
+
 /// Full name of the face for the descriptor `data`, or `None` when it names no font at all.
 pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
     if data.len() < 24 {

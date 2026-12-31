@@ -1608,7 +1608,7 @@ impl LayoutState {
 
     fn effective_style_and_offset(&self, ch: char) -> (char, FontStyle, i32) {
         if self.attr_counts == [0; 18] {
-            let size_50pt = self.base_size_50pt.max(50);
+            let size_50pt = crate::font_choice::printer_size(&self.base_family, self.base_size_50pt.max(50));
             return (
                 ch,
                 FontStyle {
@@ -1656,6 +1656,7 @@ impl LayoutState {
         }
 
         let size_50pt = ((self.base_size_50pt as u64 * pct as u64 + 50) / 100).max(50) as u32;
+        let size_50pt = crate::font_choice::printer_size(&self.base_family, size_50pt);
         let style = FontStyle {
             family: self.base_family.clone(),
             bold: self.has(Attribute::Bold),

@@ -1152,8 +1152,8 @@ fn procedural_to_cached(
     })
 }
 
-/// Width of all characters of a line printer: 16.67 to the inch at 12 pt.
-const LINE_PRINTER_WIDTH_EM: i32 = 360;
+/// Width of all characters of a line printer: 16.67 to the inch (72 WPU) at its size of 8.5 pt.
+const LINE_PRINTER_WIDTH_EM: i32 = 508;
 
 fn is_line_printer(style: &FontStyle) -> bool {
     &*style.family == LINE_PRINTER
@@ -1207,7 +1207,13 @@ impl FontMetricsProvider for FontCatalog {
         if let Some((_, lm)) = self.last_line.get().filter(|(s, _)| s == style) {
             return lm;
         }
-        let lm = self.line_metrics_uncached(style);
+        let mut lm = self.line_metrics_uncached(style);
+        if is_line_printer(style) {
+            // The line printer face has one size and one line height.
+            let more = wp_core::font_choice::LINE_PRINTER_LINE_WPU - lm.line_height_wpu;
+            lm.ascender_wpu += more;
+            lm.line_height_wpu += more;
+        }
         self.last_line.set(Some((*style, lm)));
         lm
     }
