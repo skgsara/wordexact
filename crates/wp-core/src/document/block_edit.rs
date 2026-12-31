@@ -317,9 +317,12 @@ impl Document {
     fn char_style_codes_at(&self, pos: usize, first: StyleMarkerKind) -> Option<Range<usize>> {
         const MAX_CODES: usize = 64;
         let limit = self.min_cursor().max(pos.saturating_sub(MAX_CODES));
-        let start = (limit..=pos).rev().find(|&i| {
-            matches!(self.style_kind(i), Some(k) if i == pos || k != StyleMarkerKind::CharEndOff)
-        })?;
+        // The last of the codes belongs to them.
+        let is_last = matches!(
+            self.style_kind(pos),
+            Some(StyleMarkerKind::CharBeginOff | StyleMarkerKind::CharEndOff)
+        );
+        let start = (limit..pos + usize::from(!is_last)).rev().find(|&i| self.style_kind(i).is_some())?;
         if self.text_style_kind(start) != Some(first) {
             return None;
         }
