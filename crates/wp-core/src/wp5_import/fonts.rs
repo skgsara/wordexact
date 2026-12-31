@@ -78,12 +78,18 @@ impl Fonts {
 
     /// The font of a Font code.
     pub(super) fn of_code(&self, body: &[u8]) -> Font {
+        let Some(metrics) = body.get(5..23) else {
+            return Font { name: plain_name("", &[]), descriptor: None };
+        };
         if body.len() < 31 {
-            let at = if body.get(17) == Some(&0) { 19 } else { 25 };
+            // WP 5.0 gives the place of the name.
+            let at = if body[17] == 0 { 19 } else { 25 };
             let name = body.get(at).and_then(|&i| self.names.get(usize::from(i)));
-            return Font { name: plain_name(name.map_or("", String::as_str), &[]), descriptor: None };
+            return Font {
+                name: plain_name(name.map_or("", String::as_str), metrics),
+                descriptor: Some(descriptor(metrics)),
+            };
         }
-        let metrics = &body[5..23];
         let entry = if self.windows {
             word(body, 19).and_then(|i| self.entries.get(usize::from(i)))
         } else {
