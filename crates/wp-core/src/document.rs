@@ -1204,6 +1204,7 @@ impl Document {
         }
         self.cursor = self.leave_style_codes(self.cursor);
         self.cursor = self.leave_table_definition(self.cursor);
+        self.cursor = self.leave_columns_end(self.cursor);
     }
 
     /// End (exclusive) of the unit whose first code is token `start`; see `delete_expansion_at`.
@@ -2286,10 +2287,10 @@ impl Document {
 
     /// Discontinue columns (`[THCol]` `0xD0 0x1A` + `0xD2 0x02` `num_cols = 1`).
     pub fn insert_columns_off(&mut self) {
-        self.insert_token(Token::RawVariable(
-            RawVariableFunction::terminating_hard_column(),
-        ));
-        self.insert_token(Token::RawVariable(RawVariableFunction::column_off()));
+        self.insert_tokens(&[
+            Token::RawVariable(RawVariableFunction::terminating_hard_column()),
+            Token::RawVariable(RawVariableFunction::column_off()),
+        ]);
     }
 
     // ---- Styles (Phase 5 M2) ----

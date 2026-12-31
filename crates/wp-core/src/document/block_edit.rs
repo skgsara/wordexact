@@ -275,6 +275,14 @@ impl Document {
         Some(start..end + 1)
     }
 
+    /// Where text typed at `pos` belongs: in the last column, not behind its end.
+    pub(super) fn leave_columns_end(&self, pos: usize) -> usize {
+        match self.columns_end_at(pos) {
+            Some(codes) if codes.start < pos && codes.end == pos + 1 => pos - 1,
+            _ => pos,
+        }
+    }
+
     fn style_kind(&self, i: usize) -> Option<StyleMarkerKind> {
         match self.tokens.get(i) {
             Some(Token::RawVariable(v)) => v.style_marker().map(|m| m.0),
@@ -459,7 +467,13 @@ impl Document {
                 _ if k == 0 || has_text(&par.content) && !is_bullet => (begin.clone(), outer_close.clone()),
                 _ => Default::default(),
             };
-            new.extend(open.into_iter().chain(par.content).chain(close).chain(par.end));
+            // Codes that end or define columns stay with the break in front of them.
+            let is_columns = |t: &Item| matches!(t, Some(Token::RawVariable(v)) if v.column_def_info().is_some());
+            let mut content = par.content;
+            if k > 0 && content.first().is_some_and(is_columns) {
+                new.push(content.remove(0));
+            }
+            new.extend(open.into_iter().chain(content).chain(close).chain(par.end));
         }
         let cursor = new.iter().position(Option::is_none);
         let old_cursor = self.cursor;
