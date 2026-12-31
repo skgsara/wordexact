@@ -1,11 +1,12 @@
-//! Footnotes of newspaper columns. WP 8.1 puts them right below the text of their own column, as wide
-//! as the column. See `docs/re/27-line-breaking.md`.
+//! Footnotes of newspaper columns, balanced or not. WP 8.1 puts them below the text of their own column,
+//! as wide as the column, all at the foot of the row of columns. See `docs/re/27-line-breaking.md`.
 
 use super::{
     fit_footnotes, footnote_block_add, footnote_block_height_wpu, shift_lines_y, BlockNotes, LayoutLine, LayoutRule, NoteSpace, PageFit,
     RegionLayoutOutput, NOTE_LINE_THICKNESS_WPU,
 };
 use crate::codes::NoteKind;
+use std::ops::Range;
 
 /// Notes placed below columns.
 #[derive(Default)]
@@ -14,11 +15,25 @@ pub(super) struct ColumnNotes {
     pub(super) rules: Vec<LayoutRule>,
     /// What did not fit and goes on on the next page.
     pub(super) rest: Vec<Vec<LayoutLine>>,
+    /// Lines, rules and lower ends of the notes in the row that is being filled, column by column.
+    row: Vec<(Range<usize>, Range<usize>, i32)>,
 }
 
 impl ColumnNotes {
     pub(super) fn is_empty(&self) -> bool {
         self.lines.is_empty() && self.rest.is_empty()
+    }
+
+    /// Move the notes of the row of columns to its foot.
+    pub(super) fn finish_row(&mut self, bottom_wpu: i32) {
+        for (lines, rules, end_y) in self.row.drain(..) {
+            let by = (bottom_wpu - end_y).max(0);
+            shift_lines_y(&mut self.lines[lines], by);
+            for rule in &mut self.rules[rules] {
+                rule.y0_wpu += by;
+                rule.y1_wpu += by;
+            }
+        }
     }
 
     /// Fill the column at `x` with `fill`, leaving room for the notes referred to in it, and place
@@ -64,6 +79,7 @@ impl ColumnNotes {
         if placed.is_empty() {
             return out;
         }
+        let (first_line, first_rule) = (self.lines.len(), self.rules.len());
         let rule_y = out.end_y_wpu + options.space_above_separator_wpu;
         if options.separator_width_wpu > 0 {
             self.rules.push(LayoutRule {
@@ -83,13 +99,14 @@ impl ColumnNotes {
             y = y.saturating_add(height).saturating_add(space.between);
         }
         out.end_y_wpu = y - space.between;
+        self.row.push((first_line..self.lines.len(), first_rule..self.rules.len(), out.end_y_wpu));
         out
     }
 }
 
 impl BlockNotes<'_> {
     /// The footnotes referred to on `lines`, laid out to stand below a column.
-    fn in_column(&self, lines: &[LayoutLine], column: (i32, i32)) -> Vec<Vec<LayoutLine>> {
+    pub(super) fn in_column(&self, lines: &[LayoutLine], column: (i32, i32)) -> Vec<Vec<LayoutLine>> {
         self.on_lines(lines)
             .into_iter()
             .filter(|n| n.kind == NoteKind::Footnote)

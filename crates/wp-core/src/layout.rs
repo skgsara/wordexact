@@ -1299,9 +1299,11 @@ impl PageFit {
     }
 }
 
-/// An endnote waiting to be placed.
+/// An endnote waiting to be placed, or a footnote of parallel columns: WP 8.1 puts those at the end
+/// of the document too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingEndnote {
+    kind: crate::codes::NoteKind,
     num: u32,
     pid: u16,
     /// Lines still to place when the note was started on an earlier page.
@@ -5900,13 +5902,18 @@ fn layout_columns_on_page(
     let mut out_rules = Vec::new();
     let mut cursor_pos: Option<LayoutCursor> = None;
     let fb = default_metrics_for(base_state, metrics);
-    // Space below each row of columns, also below the last one when other text follows.
-    let row_gap_wpu =
-        div_round_i64(fb.line_height_wpu as i64 * def.row_spacing_fp16 as i64, 65_536).max(0) as i32;
+    // Space below each row of columns, also below the last one when other text follows: lines in the
+    // font at the end of the row.
+    let row_gap_wpu = |at_end: &LayoutState| {
+        let line = default_metrics_for(at_end, metrics).line_height_wpu;
+        div_round_i64(line as i64 * def.row_spacing_fp16 as i64, 65_536).max(0) as i32
+    };
     let ends_with_code = tokens.get(region_end).is_some_and(
         |t| matches!(t, Token::RawVariable(rv) if !rv.is_hard_page()),
     );
-    let below_last_row = |y: i32| if ends_with_code { (y + row_gap_wpu).min(body_bottom_wpu.max(y)) } else { y };
+    let below_last_row = |y: i32, at_end: &LayoutState| {
+        if ends_with_code { (y + row_gap_wpu(at_end)).min(body_bottom_wpu.max(y)) } else { y }
+    };
 
     match def.col_type {
         ColumnType::Newspaper | ColumnType::BalancedNewspaper => {
@@ -5927,7 +5934,7 @@ fn layout_columns_on_page(
                     // Here every break ends the row.
                     let row = balanced_row(
                         doc, tokens, pos..region_end, &cols, cur_y, row_fit, &col_state, metrics, options,
-                        if cursor_pos.is_none() { cursor_tok } else { None }, notes,
+                        if cursor_pos.is_none() { cursor_tok } else { None }, notes, &mut column_notes,
                     );
                     if let Some(row) = row {
                         let base_li = out_lines.len();
@@ -5946,11 +5953,18 @@ fn layout_columns_on_page(
                         let empty = row.end_y_wpu <= cur_y;
                         cur_y = row.end_y_wpu;
                         if row.overflowed {
+                            column_notes.finish_row(cur_y);
+                            overflowed = true;
+                            break;
+                        }
+                        column_notes.finish_row(cur_y);
+                        if pos < region_end && !column_notes.is_empty() {
+                            // As behind the columns, other text starts on the next page.
                             overflowed = true;
                             break;
                         }
                         if !empty {
-                            cur_y = if pos < region_end { cur_y + row_gap_wpu } else { below_last_row(cur_y) };
+                            cur_y = if pos < region_end { cur_y + row_gap_wpu(&col_state) } else { below_last_row(cur_y, &col_state) };
                         }
                         continue;
                     }
@@ -6022,11 +6036,13 @@ fn layout_columns_on_page(
                 table_resume = col_state.table_resume.take();
                 let empty = max_y <= cur_y;
                 cur_y = max_y;
+                column_notes.finish_row(cur_y);
+                overflowed |= pos < region_end && !column_notes.is_empty();
                 if overflowed {
                     break;
                 }
                 if !empty {
-                    cur_y = if pos < region_end { cur_y + row_gap_wpu } else { below_last_row(cur_y) };
+                    cur_y = if pos < region_end { cur_y + row_gap_wpu(&col_state) } else { below_last_row(cur_y, &col_state) };
                 }
             }
             if !column_notes.is_empty() {
@@ -6194,7 +6210,10 @@ fn layout_columns_on_page(
                     break;
                 }
                 cur_y += row_h;
-                cur_y = if ri + 1 < num_rows { cur_y + row_gap_wpu } else { below_last_row(cur_y) };
+                let row_end = row_slice.last().map_or(passed, |cell| cell.1);
+                col_state.pass_columns(doc, tokens, passed..row_end, None);
+                passed = row_end;
+                cur_y = if ri + 1 < num_rows { cur_y + row_gap_wpu(&col_state) } else { below_last_row(cur_y, &col_state) };
             }
             if let Some(scr) = notes.scratch {
                 scr.retain_regions(|tok| overflowed && tok >= next_tok);
@@ -6218,8 +6237,9 @@ fn layout_columns_on_page(
 }
 
 /// Lay out the row of balanced columns that starts at `range.start` and ends at the next column
-/// break, its lines spread evenly over the columns. `None` if the columns have to be filled one
-/// after the other instead, because a table has to be split or the lines differ too much in height.
+/// break. As in WP 8.1, each column takes lines until it is as high as the average of what is left
+/// for it and the columns behind it, or until the page is full. Footnotes count with their column.
+/// `None` if the columns have to be filled one after the other instead, because a table has to be split.
 #[allow(clippy::too_many_arguments)]
 fn balanced_row(
     doc: &Document,
@@ -6233,6 +6253,7 @@ fn balanced_row(
     options: &LayoutOptions,
     cursor_tok: Option<usize>,
     notes: &BlockNotes,
+    column_notes: &mut ColumnNotes,
 ) -> Option<ColumnsPageOutput> {
     let variable = |i: usize| match &tokens[i] {
         Token::RawVariable(rv) => Some(rv),
@@ -6248,116 +6269,133 @@ fn balanced_row(
     }
     let (col0_x, col0_w) = cols[0];
     // The code that ends the row is included, so that an empty line before it counts.
-    let flow = layout_region_lines(
-        doc,
-        tokens,
-        range.start,
-        (row_end + 1).min(range.end),
-        col0_x,
-        col0_x + col0_w,
-        0,
-        None,
-        true,
-        base_state,
-        metrics,
-        options,
-        cursor_tok,
-        0,
-        notes,
-    );
-    let body_bottom_wpu = fit.bottom_wpu();
-    let line_height = default_metrics_for(base_state, metrics).line_height_wpu.max(1);
-    let max_per_col = ((body_bottom_wpu - start_y_wpu) / line_height).max(1) as usize;
-    let capacity = max_per_col * cols.len();
+    let flow_end = (row_end + 1).min(range.end);
+    let flow_to = |bottom_wpu: i32| {
+        layout_region_lines(
+            doc,
+            tokens,
+            range.start,
+            flow_end,
+            col0_x,
+            col0_x + col0_w,
+            0,
+            Some(PageFit { max_y_wpu: bottom_wpu, footnotes_h_wpu: 0, ..fit }),
+            true,
+            base_state,
+            metrics,
+            options,
+            cursor_tok,
+            0,
+            notes,
+        )
+    };
+    let room = (fit.bottom_wpu() - start_y_wpu).max(1);
+    let count = i32::try_from(cols.len()).unwrap_or(1).max(1);
+    // Text that cannot get on this page does not change where the columns end.
+    let flow = flow_to(room.saturating_mul(count.saturating_add(1)));
     let total = flow.lines.len();
-    let placed = total.min(capacity);
-    let mut lines = Vec::with_capacity(placed);
+    let height = |i: usize| match flow.lines.get(i + 1) {
+        Some(next) => next.y_top_wpu - flow.lines[i].y_top_wpu,
+        None => flow.lines[i].line_height_wpu,
+    };
+    let space = NoteSpace::of(&notes.page_state.footnote_options);
+    let notes_at = |i: usize, column: (i32, i32)| notes.in_column(std::slice::from_ref(&flow.lines[i]), column);
+    let mut left = (0..total).fold(0i32, |sum, i| sum.saturating_add(height(i)));
+    left = left.saturating_add((0..total).fold(0, |block, i| footnote_block_add(block, &notes_at(i, cols[0]), space)));
+
+    let mut lines = Vec::with_capacity(total);
     let mut cursor = None;
     let mut max_y = start_y_wpu;
     let mut from = 0;
-    for (ci, &(cx, _)) in cols.iter().enumerate() {
-        let to = from + placed / cols.len() + usize::from(ci < placed % cols.len());
-        let dx = cx - col0_x;
-        let mut y = start_y_wpu;
-        for (li, line) in flow.lines.iter().enumerate().take(to).skip(from) {
-            let mut l = line.clone();
-            let dy = y - l.y_top_wpu;
-            shift_line_xy(&mut l, dx, dy, lines.len());
-            if let Some(c) = flow.cursor.filter(|c| c.line_index == li) {
-                cursor = Some(LayoutCursor {
-                    line_index: lines.len(),
-                    x_wpu: c.x_wpu + dx,
-                    y_top_wpu: c.y_top_wpu + dy,
-                    baseline_y_wpu: c.baseline_y_wpu + dy,
-                    ..c
-                });
+    for (ci, &(cx, cw)) in cols.iter().enumerate() {
+        if from >= total {
+            break;
+        }
+        let target = match count - ci as i32 {
+            ..=1 => i32::MAX,
+            n => left.saturating_add(n - 1) / n,
+        };
+        let (mut to, mut used, mut block) = (from, 0i32, 0);
+        while to < total && used.saturating_add(block) < target {
+            used = used.saturating_add(height(to));
+            block = footnote_block_add(block, &notes_at(to, (cx, cw)), space);
+            to += 1;
+        }
+        // On an empty page a line stands even if it is higher than the page.
+        let force = fit.page_is_empty && ci == 0;
+        let fill = |fit: PageFit| {
+            let mut placed: Vec<LayoutLine> = Vec::new();
+            let mut y = start_y_wpu;
+            for (li, line) in flow.lines.iter().enumerate().take(to).skip(from) {
+                if y + line.line_height_wpu > fit.bottom_wpu() && !(force && placed.is_empty()) {
+                    break;
+                }
+                let mut l = line.clone();
+                shift_line_xy(&mut l, cx - col0_x, y - line.y_top_wpu, 0);
+                y += height(li);
+                placed.push(l);
             }
-            y += flow.lines.get(li + 1).map_or(l.line_height_wpu, |next| next.y_top_wpu - line.y_top_wpu);
+            RegionLayoutOutput {
+                lines: placed,
+                fills: Vec::new(),
+                rules: Vec::new(),
+                end_y_wpu: y,
+                cursor: None,
+                stopped_at_tok: range.start,
+                stopped_reason: RegionStopReason::EndOfSlice,
+                table_resume: None,
+                line_tops: LineTops::default(),
+                indents: Indents::default(),
+            }
+        };
+        let out = column_notes.fill((cx, cw), fit, notes, fill);
+        let next = from + out.lines.len();
+        if let Some(c) = flow.cursor.filter(|c| (from..next).contains(&c.line_index)) {
+            let dy = out.lines[c.line_index - from].y_top_wpu - flow.lines[c.line_index].y_top_wpu;
+            cursor = Some(LayoutCursor {
+                line_index: lines.len() + c.line_index - from,
+                x_wpu: c.x_wpu + cx - col0_x,
+                y_top_wpu: c.y_top_wpu + dy,
+                baseline_y_wpu: c.baseline_y_wpu + dy,
+                ..c
+            });
+        }
+        left = left.saturating_sub(out.end_y_wpu - start_y_wpu);
+        max_y = max_y.max(out.end_y_wpu);
+        for mut l in out.lines {
+            l.line_index = lines.len();
             lines.push(l);
         }
-        max_y = max_y.max(y);
-        from = to;
+        from = next;
     }
-    if max_y > body_bottom_wpu {
-        return None;
-    }
-    let overflowed = total > placed;
-    Some(ColumnsPageOutput {
+    let mut out = ColumnsPageOutput {
         lines,
         fills: flow.fills,
         rules: flow.rules,
         end_y_wpu: max_y,
         cursor,
-        next_tok: if overflowed { flow.lines[placed].start_token.max(range.start + 1) } else { (row_end + 1).min(range.end) },
-        overflowed,
+        next_tok: flow_end,
+        overflowed: false,
         turn_off_columns: false,
         table_resume: None,
         parallel_resume: Vec::new(),
         indents: Indents::default(),
         notes: ColumnNotes::default(),
-    })
-}
-
-/// Lay out columns, leaving room for the footnotes referred to in them.
-///
-/// Which notes belong to the page is known only once the columns are filled, so a page that turns
-/// out too full is filled again with that room kept free. At most half of the space goes to notes;
-/// what does not fit continues on the next page.
-#[allow(clippy::too_many_arguments)]
-fn layout_columns_with_notes(
-    doc: &Document,
-    tokens: &GapBuffer<Token>,
-    start_tok: usize,
-    def: &ColumnDef,
-    start_y_wpu: i32,
-    fit: PageFit,
-    base_state: &LayoutState,
-    metrics: &dyn FontMetricsProvider,
-    options: &LayoutOptions,
-    cursor_tok: Option<usize>,
-    notes: &BlockNotes,
-) -> ColumnsPageOutput {
-    let fill = |fit: PageFit| {
-        layout_columns_on_page(
-            doc, tokens, start_tok, def, start_y_wpu, fit, base_state, metrics, options, cursor_tok, notes,
-        )
     };
-    let out = fill(fit);
-    if def.col_type == ColumnType::Newspaper {
-        return out;
+    if from < total {
+        let next = &flow.lines[from];
+        out.overflowed = true;
+        out.next_tok = if from == 0 { range.start } else { next.start_token.max(range.start + 1) };
+        if from > 0 {
+            // Only a line that does not fit tells how far its paragraph is indented.
+            out.indents = flow_to(next.y_top_wpu).indents;
+        }
+    } else if flow.stopped_reason == RegionStopReason::OverflowY {
+        out.overflowed = true;
+        out.next_tok = flow.stopped_at_tok.max(range.start + 1);
+        out.indents = flow.indents;
     }
-    let mut new = Vec::new();
-    notes.add_to_page(&out.lines, &mut new, &mut Vec::new(), &mut false);
-    let gap = NoteSpace::of(&base_state.footnote_options);
-    let needed = footnote_block_add(fit.footnotes_h_wpu, &new, gap);
-    if new.is_empty() || out.end_y_wpu.saturating_add(needed) <= fit.max_y_wpu {
-        return out;
-    }
-    let half = (fit.bottom_wpu() - start_y_wpu).max(0) / 2;
-    fill(PageFit {
-        footnotes_h_wpu: needed.min(fit.footnotes_h_wpu + half),
-        ..fit
-    })
+    Some(out)
 }
 
 /// The line between columns that the last Col Border code (`0xD2 0x03`) in `range` asks for.
@@ -6563,6 +6601,10 @@ fn layout_pending_endnotes_into(
         let elines = if !note.rest.is_empty() {
             std::mem::take(&mut note.rest)
         } else if let Some(sub_toks) = doc.subdocument_tokens(note.pid) {
+            let method = match note.kind {
+                crate::codes::NoteKind::Footnote => state.footnote_method,
+                crate::codes::NoteKind::Endnote => state.endnote_method,
+            };
             layout_subdocument_lines(
                 doc,
                 &sub_toks,
@@ -6575,7 +6617,7 @@ fn layout_pending_endnotes_into(
                 metrics,
                 options,
                 uses_total_pages,
-                Some((crate::codes::NoteKind::Endnote, note.num, state.endnote_method)),
+                Some((note.kind, note.num, method)),
             )
         } else {
             continue;
@@ -6819,19 +6861,24 @@ impl<'a> BlockNotes<'a> {
         pending_endnotes: &mut Vec<PendingEndnote>,
         uses_total_pages: &mut bool,
     ) {
+        let columns = self.page_state.active_columns.as_ref().map(|def| def.col_type);
+        let at_end = matches!(columns, Some(ColumnType::Parallel | ColumnType::ParallelBlockProtect));
         for note in self.on_lines(lines) {
             match note.kind {
-                crate::codes::NoteKind::Footnote => {
+                crate::codes::NoteKind::Footnote if !at_end => {
                     let flines = self.footnote_lines(note, uses_total_pages, None);
                     if !flines.is_empty() {
                         page_footnotes.push(flines);
                     }
                 }
-                crate::codes::NoteKind::Endnote => pending_endnotes.push(PendingEndnote {
-                    num: note.num,
-                    pid: note.pid,
-                    rest: Vec::new(),
-                }),
+                kind => {
+                    // The other column can have placed later notes on an earlier page.
+                    let later = |p: &PendingEndnote| {
+                        kind == crate::codes::NoteKind::Footnote && p.kind == kind && p.num > note.num
+                    };
+                    let at = pending_endnotes.iter().rposition(|p| !later(p)).map_or(0, |i| i + 1);
+                    pending_endnotes.insert(at, PendingEndnote { kind, num: note.num, pid: note.pid, rest: Vec::new() });
+                }
             }
         }
     }
@@ -7210,7 +7257,7 @@ fn layout_single_page(
                     options,
                     scratch,
                 );
-                let out = layout_columns_with_notes(
+                let out = layout_columns_on_page(
                     doc,
                     tokens,
                     columns_tok,
@@ -7459,7 +7506,12 @@ fn layout_single_page(
                         crate::codes::NoteKind::Endnote => {
                             let num = state.endnote_seq;
                             state.endnote_seq = state.endnote_seq.saturating_add(1);
-                            state.pending_endnotes.push(PendingEndnote { num, pid, rest: Vec::new() });
+                            state.pending_endnotes.push(PendingEndnote {
+                                kind: crate::codes::NoteKind::Endnote,
+                                num,
+                                pid,
+                                rest: Vec::new(),
+                            });
                             current_note_ref = Some((crate::codes::NoteKind::Endnote, num));
                         }
                     }
@@ -7958,7 +8010,7 @@ fn layout_single_page(
                         options,
                         scratch,
                     );
-                    let out = layout_columns_with_notes(
+                    let out = layout_columns_on_page(
                         doc,
                         tokens,
                         columns_tok,
@@ -9082,6 +9134,18 @@ fn layout_single_page(
                 ))
             .max(chrome.body_top_wpu);
             let page_is_empty = lines.is_empty() && page_footnotes.is_empty();
+            // The notes start on the empty line behind the last Hard Return, and below columns as
+            // other text does.
+            let empty_end = lines.last().filter(|l| {
+                l.glyphs.is_empty() && l.ended_by == LineBreakKind::EndOfDocument && l.start_token >= tokens.len()
+            });
+            if let Some(line) = empty_end {
+                y_top_wpu = line.y_top_wpu;
+            } else if let Some(def) = state.active_columns.as_ref().filter(|_| ended_after_block && !lines.is_empty()) {
+                let line = default_metrics_for(&state, metrics).line_height_wpu;
+                let gap = div_round_i64(i64::from(line) * i64::from(def.row_spacing_fp16), 65_536) as i32;
+                y_top_wpu = if column_notes.is_empty() { y_top_wpu + gap.max(0) } else { chrome.body_bottom_wpu };
+            }
             let mut pending_tmp = std::mem::take(&mut next_page_state.pending_endnotes);
             let overflowed_en = layout_pending_endnotes_into(
                 doc,

@@ -90,8 +90,19 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 - After a table the footnotes can begin right below the text of the last row; its bottom margin (48) does not count.
 - Text that ends with a hard return has an empty line below it, in notes as in headers and footers.
 - Headers, footers, notes and watermarks begin with the side margins of the start of the document.
-- Footnotes of newspaper columns stand below the text of their own column, in its width. A line whose
-  note does not fit goes to the next column. Text after such columns starts a new page.
+- Footnotes of newspaper columns, balanced or not, stand below the text of their own column, in its width,
+  and all at the foot of the row of columns. A line whose note does not fit goes to the next column. Text
+  after such a row, also another row of columns, starts a new page.
+- Footnotes of parallel columns, with block protect or not, are printed as endnotes, in the order of their
+  numbers and in front of later endnotes.
+- Endnotes begin on the empty line behind the last hard return, or below the space under a last row of columns.
+
+### Columns
+
+- Balanced columns: each column takes lines until it is at least as high as the average of what is left for
+  it and the columns behind it, or until the page is full. The notes of the row count: 400 once, their
+  lines, and 200 between two of them.
+- The space below a row (spacing of the column definition) is in lines of the font at the end of the row.
 
 ### Paragraph borders (`D3 0F`)
 

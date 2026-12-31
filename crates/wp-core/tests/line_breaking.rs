@@ -166,9 +166,11 @@ fn footnotes_of_newspaper_columns_stand_below_their_column() {
         let l = lines.iter().find(|l| l.text().contains(text)).unwrap_or_else(|| panic!("no {text}"));
         (l.x_start_wpu, l.y_top_wpu, l.line_height_wpu)
     };
+    // All stand at the foot of the row of columns, however short the text above them is.
     let (x, y, h) = find(&page.lines, "end");
     assert_eq!(find(&page.footnote_lines, "under left"), (x, y + h + 400, h));
-    let (x, y, h) = find(&page.lines, "right");
+    let (x, right_y, _) = find(&page.lines, "right");
+    assert_eq!(right_y, y - h);
     assert_eq!(find(&page.footnote_lines, "under right"), (x, y + h + 400, h));
 }
 

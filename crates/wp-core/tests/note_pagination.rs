@@ -212,7 +212,8 @@ fn notes_in_columns_are_placed_once() {
         let notes: Vec<String> = dl
             .pages
             .iter()
-            .flat_map(|p| &p.footnote_lines)
+            // Those of parallel columns stand at the end of the document (WP 8.1 print).
+            .flat_map(|p| p.footnote_lines.iter().chain(&p.endnote_lines))
             .map(LayoutLine::text)
             .collect();
         for i in 0..90 {
