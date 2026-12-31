@@ -901,7 +901,7 @@ impl ChromeHandles {
             let prev_sel = self.ch_style.value();
             self.ch_style.clear();
             for built_in in [
-                "Normal",
+                "<None>",
                 "Heading 1",
                 "Heading 2",
                 "Heading 3",
@@ -2601,7 +2601,7 @@ fn main() {
                         "Heading 3" => st_rc.borrow_mut().apply_builtin_heading(3),
                         "Heading 4" => st_rc.borrow_mut().apply_builtin_heading(4),
                         "Heading 5" => st_rc.borrow_mut().apply_builtin_heading(5),
-                        "Normal" => st_rc.borrow_mut().set_status_message("Style: Normal"),
+                        "<None>" => st_rc.borrow_mut().set_status_message("Style: <None>"),
                         other => {
                             let pid = st_rc
                                 .borrow()
@@ -3283,7 +3283,10 @@ fn main() {
     menu_row.end();
     root_col.fixed(&menu_row, MENU_H);
 
-    // Classic WP 8.1 22-icon Motif Toolbar with etched vertical separators and QuickTips.
+    // The toolbar in the order of WP 8.1's own (docs/re/30-menu-inventory.md): New to Redo without
+    // a gap, the drawing buttons, Columns and Table, Spell Check and Zoom. WP's QuickFormat, Draw
+    // object, Web view and PerfectExpert buttons have no command here yet. The buttons after the
+    // wide gap are wordexact's own.
     let mut toolbar = Group::new(0, MENU_H, win_w, TOOLBAR_H, "");
     toolbar.set_frame(FrameType::UpBox);
     toolbar.set_color(Color::from_rgb(MOTIF_BG.0, MOTIF_BG.1, MOTIF_BG.2));
@@ -3297,34 +3300,50 @@ fn main() {
     let mut btn_save = make_icon_btn(tx, ty, 24, th, IconId::Save, "Save Document (Ctrl+S)");
     tx += 26;
     let mut btn_print = make_icon_btn(tx, ty, 24, th, IconId::Print, "Print / Export (F5)");
-    tx += 28;
-    let _div1 = make_vdiv(tx, ty + 1, th - 2);
-    tx += 6;
+    tx += 26;
     let mut btn_cut = make_icon_btn(tx, ty, 24, th, IconId::Cut, "Cut (Ctrl+X)");
     tx += 26;
     let mut btn_copy = make_icon_btn(tx, ty, 24, th, IconId::Copy, "Copy (Ctrl+C)");
     tx += 26;
     let mut btn_paste = make_icon_btn(tx, ty, 24, th, IconId::Paste, "Paste (Ctrl+V)");
-    tx += 28;
-    let _div2 = make_vdiv(tx, ty + 1, th - 2);
-    tx += 6;
+    tx += 26;
     let mut btn_undo = make_icon_btn(tx, ty, 24, th, IconId::Undo, "Undo (Ctrl+Z)");
     tx += 26;
     let mut btn_redo = make_icon_btn(tx, ty, 24, th, IconId::Redo, "Redo (Shift+Ctrl+R)");
     tx += 28;
+    let _div1 = make_vdiv(tx, ty + 1, th - 2);
+    tx += 6;
+    let mut btn_draw = make_icon_btn(tx, ty, 24, th, IconId::DrawPicture, "Draw Picture");
+    tx += 26;
+    let mut btn_image =
+        make_icon_btn(tx, ty, 24, th, IconId::Image, "Image from File (F11)");
+    tx += 26;
+    let mut btn_text_box =
+        make_icon_btn(tx, ty, 24, th, IconId::TextBox, "Text Box (Alt+F11)");
+    tx += 26;
+    let mut btn_highlight = make_icon_btn(tx, ty, 24, th, IconId::Highlight, "Highlight");
+    tx += 28;
+    let _div2 = make_vdiv(tx, ty + 1, th - 2);
+    tx += 6;
+    let mut btn_columns = make_icon_btn(tx, ty, 24, th, IconId::Columns, "Columns...");
+    tx += 26;
+    let mut btn_table = make_icon_btn(tx, ty, 24, th, IconId::Table, "Insert Table (F12)");
+    tx += 28;
     let _div3 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
+    let mut btn_spell =
+        make_icon_btn(tx, ty, 24, th, IconId::SpellCheck, "Spell Check (Ctrl+F1)");
+    tx += 26;
+    let mut btn_zoom = make_icon_btn(tx, ty, 24, th, IconId::Zoom, "Zoom...");
+    tx += 28;
+    let _div4 = make_vdiv(tx, ty + 1, th - 2);
+    tx += 18;
+    // wordexact's own buttons.
     let mut btn_find = make_icon_btn(tx, ty, 24, th, IconId::Find, "Find and Replace (Ctrl+F2)");
     tx += 26;
     let mut btn_summary = make_icon_btn(tx, ty, 24, th, IconId::Summary, "Document Summary...");
     tx += 26;
     let mut btn_prefs = make_icon_btn(tx, ty, 24, th, IconId::Preferences, "Preferences...");
-    tx += 28;
-    let _div4 = make_vdiv(tx, ty + 1, th - 2);
-    tx += 6;
-    let mut btn_table = make_icon_btn(tx, ty, 24, th, IconId::Table, "Insert Table (F12)");
-    tx += 26;
-    let mut btn_columns = make_icon_btn(tx, ty, 24, th, IconId::Columns, "Columns...");
     tx += 26;
     let mut btn_hf = make_icon_btn(tx, ty, 24, th, IconId::HeaderFooter, "Header / Footer...");
     tx += 26;
@@ -3333,9 +3352,10 @@ fn main() {
     let _div5 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
     let mut btn_page_view =
-        make_icon_toggle(tx, ty, 24, th, IconId::PageView, "Page View");
+        make_icon_toggle(tx, ty, 24, th, IconId::PageView, "Page View (Shift+Ctrl+F5)");
     tx += 26;
-    let mut btn_fit_view = make_icon_toggle(tx, ty, 24, th, IconId::FitPage, "Fit Page");
+    let mut btn_fit_view =
+        make_icon_toggle(tx, ty, 24, th, IconId::FitPage, "Full Page (Shift+F5)");
     tx += 26;
     let mut btn_ruler =
         make_icon_toggle(tx, ty, 24, th, IconId::Ruler, "Ruler Bar (Alt+Shift+F3)");
@@ -3346,7 +3366,7 @@ fn main() {
     let _div6 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
     let mut btn_macro_play =
-        make_icon_btn(tx, ty, 24, th, IconId::MacroPlay, "Play Macro (Alt+F10)");
+        make_icon_btn(tx, ty, 24, th, IconId::MacroPlay, "Play Macro (Shift+Ctrl+F10)");
     tx += 26;
     let mut btn_macro_rec = make_icon_toggle(
         tx,
@@ -3411,6 +3431,36 @@ fn main() {
         make_icon_toggle(px, py, 24, ph, IconId::AlignFull, "Full Justification");
     px += 28;
 
+    // As in WP's property bar the style box follows the justification buttons, and the font
+    // colour and Symbols buttons follow it. WP shows "<None>" where no style is in force.
+    let mut ch_style = Choice::new(px, py, 112, ph, "");
+    ch_style.set_text_size(11);
+    ch_style.visible_focus(false);
+    ch_style.set_tooltip("Styles");
+    for built_in in [
+        "<None>",
+        "Heading 1",
+        "Heading 2",
+        "Heading 3",
+        "Heading 4",
+        "Heading 5",
+    ] {
+        ch_style.add_choice(&escape_fltk_choice(built_in));
+    }
+    ch_style.set_value(0);
+    px += 116;
+    let _pdiv2 = make_vdiv(px, py + 1, ph - 2);
+    px += 6;
+
+    let mut btn_font_dlg =
+        make_icon_btn(px, py, 24, ph, IconId::FontDialog, "Font & Color (F9)");
+    px += 26;
+    let mut btn_symbols = make_icon_btn(px, py, 24, ph, IconId::Symbols, "Symbols (Ctrl+W)");
+    px += 28;
+    let _pdiv3 = make_vdiv(px, py + 1, ph - 2);
+    px += 18;
+
+    // wordexact's own: WP has these two in dialogs only.
     let mut ch_spacing = Choice::new(px, py, 54, ph, "");
     ch_spacing.set_text_size(11);
     ch_spacing.visible_focus(false);
@@ -3420,27 +3470,6 @@ fn main() {
     }
     ch_spacing.set_value(0);
     px += 58;
-    let _pdiv2 = make_vdiv(px, py + 1, ph - 2);
-    px += 6;
-
-    let mut ch_style = Choice::new(px, py, 112, ph, "");
-    ch_style.set_text_size(11);
-    ch_style.visible_focus(false);
-    ch_style.set_tooltip("QuickStyle");
-    for built_in in [
-        "Normal",
-        "Heading 1",
-        "Heading 2",
-        "Heading 3",
-        "Heading 4",
-        "Heading 5",
-    ] {
-        ch_style.add_choice(built_in);
-    }
-    ch_style.set_value(0);
-    px += 116;
-    let _pdiv3 = make_vdiv(px, py + 1, ph - 2);
-    px += 6;
 
     let mut ch_zoom = Choice::new(px, py, 76, ph, "");
     ch_zoom.set_text_size(11);
@@ -3450,10 +3479,6 @@ fn main() {
         ch_zoom.add_choice(lbl);
     }
     ch_zoom.set_value(2);
-    px += 80;
-
-    let mut btn_font_dlg =
-        make_icon_btn(px, py, 24, ph, IconId::FontDialog, "Font & Color (F9)");
     propbar.end();
     root_col.fixed(&propbar, PROPBAR_H);
 
@@ -3547,21 +3572,23 @@ fn main() {
     );
     workspace_grp.end();
 
-    // Interactive 4-well Motif Application Bar matching WordPerfect 8.1.
+    // The application bar in WP 8.1's order: the mode ("Insert"), then the position
+    // (`Pg 1 Ln 1" Pos 1"`). The message well and the font well after them are wordexact's own;
+    // WP has two buttons (shadow cursor, printer) in front that have no counterpart here.
     let mut status_row = Flex::default().row();
     status_row.set_margins(2, 2, 2, 2);
     status_row.set_pad(3);
-    let mut status_font = make_app_well("Click to open Font dialog (F9)");
-    status_row.fixed(&status_font, 220);
-
     let mut status_insert =
         make_app_well("Click or press Insert to toggle Insert/Typeover mode");
     status_row.fixed(&status_insert, 74);
 
-    let mut status_mode = make_app_well("Click to toggle Reveal Codes (Shift+Ctrl+F3)");
-
     let mut status_pos = make_app_well("Click to open Go To dialog (Ctrl+G)");
     status_row.fixed(&status_pos, 195);
+
+    let mut status_mode = make_app_well("Click to toggle Reveal Codes (Shift+Ctrl+F3)");
+
+    let mut status_font = make_app_well("Click to open Font dialog (F9)");
+    status_row.fixed(&status_font, 220);
     status_row.end();
     root_col.fixed(&status_row, STATUS_H);
 
@@ -3615,6 +3642,12 @@ fn main() {
     bind_btn(&mut btn_paste, UiAction::RequestPaste);
     bind_btn(&mut btn_undo, UiAction::Undo);
     bind_btn(&mut btn_redo, UiAction::Redo);
+    bind_btn(&mut btn_draw, UiAction::ShowVectorDrawDialog);
+    bind_btn(&mut btn_image, UiAction::ShowInsertImageBoxDialog);
+    bind_btn(&mut btn_text_box, UiAction::ShowTextBoxDialog);
+    bind_btn(&mut btn_highlight, UiAction::Highlight);
+    bind_btn(&mut btn_spell, UiAction::ShowSpellCheckerDialog);
+    bind_btn(&mut btn_zoom, UiAction::ShowZoomDialog);
     bind_btn(&mut btn_find, UiAction::ShowFindReplaceDialog);
     bind_btn(&mut btn_summary, UiAction::ShowDocumentSummaryDialog);
     bind_btn(&mut btn_prefs, UiAction::ShowPreferencesDialog);
@@ -3650,6 +3683,7 @@ fn main() {
         UiAction::InsertJustification(Justification::Full),
     );
     bind_btn(&mut btn_font_dlg, UiAction::ShowFontDialog);
+    bind_btn(&mut btn_symbols, UiAction::ShowWpCharsDialog);
 
     // Wire Property Bar choice callbacks (guarded against programmatic ChromeHandles::sync updates).
     {

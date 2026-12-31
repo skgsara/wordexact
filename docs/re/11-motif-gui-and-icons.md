@@ -168,3 +168,34 @@ never compared with those programs.
 
 Select mode shows "Select" in the application bar, as WP does. Any command other than a cursor move
 ends it and keeps the selection.
+
+## Bars in WP's order (2026-12-31)
+
+Read from live WP 8.1 by holding the mouse over each button and capturing its QuickTip.
+
+**Toolbar of WP 8.1:** New, Open, Save, Print, Cut, Copy, Paste, Undo, Redo (no gap between them),
+then QuickFormat, Draw Picture, Clipart, Draw object (with a drop arrow), Text Box, Highlight (drop
+arrow), then Columns, Table (drop arrow), then Spell Check, Zoom, Web/Page view, PerfectExpert.
+
+**Property bar of WP 8.1 (text):** font face, font size, Bold, Italic, Underline, one Justification
+drop button, the style box (`<None>`), Find Previous, Find Next, QuickFonts (drop arrow), Font
+Color, Symbols, and the Prompt-As-You-Go box.
+
+**Application bar of WP 8.1:** two buttons (shadow cursor, printer), the mode (`Insert`), then the
+position as `Pg 1 Ln 1" Pos 1"`, all from the left.
+
+wordexact now follows that order as far as it has the commands:
+
+| Bar | wordexact | Not there |
+|---|---|---|
+| Toolbar | New to Redo without a gap; Draw Picture, Image from File, Text Box, Highlight; Columns, Table; Spell Check, Zoom | QuickFormat, Draw object, Web/Page view, PerfectExpert; no drop arrows |
+| Property bar | face, size, Bold, Italic, Underline, four justification buttons, style box (`<None>`), Font & Color, Symbols | one justification drop button instead of four; Find Previous, Find Next, QuickFonts, Prompt-As-You-Go |
+| Application bar | mode (`Insert`, `Typeover`, `Select`), position as `Pg 1 Ln 1" Pos 1.37"` | the two buttons in front |
+
+wordexact's own buttons follow after a wider gap: Find, Summary, Preferences, Header/Footer, Page
+Numbering, Page View, Full Page, Ruler, Reveal Codes, Play Macro and Record Macro on the toolbar;
+line spacing and zoom lists on the property bar; a message well and the font well on the application
+bar. The seven new icons (Draw Picture, Image, Text Box, Highlight, Spell Check, Zoom, Symbols) are
+own 16x16 drawings in `icons.rs`, not copies of WP's.
+
+The position no longer shows trailing zeros (`1"`, `1.5"`, `1.19"`), as in WP.

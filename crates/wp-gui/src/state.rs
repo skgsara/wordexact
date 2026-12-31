@@ -4892,10 +4892,20 @@ impl AppState {
                 Wpu(doc.page().margin_left.0),
             ),
         };
+        // As WP's application bar writes it: `Pg 1 Ln 1" Pos 1.5"`, without trailing zeros.
+        let short = |text: String| {
+            let digits = text.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'));
+            let (number, unit) = text.split_at(digits.unwrap_or(text.len()));
+            if number.contains('.') {
+                format!("{}{unit}", number.trim_end_matches('0').trim_end_matches('.'))
+            } else {
+                text
+            }
+        };
         format!(
-            " Pg {pg}  Ln {}  Pos {}",
-            unit.format_wpu(ln_wpu),
-            unit.format_wpu(pos_wpu)
+            " Pg {pg} Ln {} Pos {}",
+            short(unit.format_wpu(ln_wpu)),
+            short(unit.format_wpu(pos_wpu))
         )
     }
 
@@ -5579,11 +5589,11 @@ mod tests {
     fn blinking_cursor_and_status_position_readout() {
         let mut state = test_state("Line one\nLine two", true);
         state.move_doc_start(false);
-        assert_eq!(state.status_position_text(), " Pg 1  Ln 1.00\"  Pos 1.00\"");
+        assert_eq!(state.status_position_text(), " Pg 1 Ln 1\" Pos 1\"");
 
         // Moving to line 2 advances Ln from 1.00" to 1.19" (224 WPU = 0.1867").
         state.move_down(false);
-        assert_eq!(state.status_position_text(), " Pg 1  Ln 1.19\"  Pos 1.00\"");
+        assert_eq!(state.status_position_text(), " Pg 1 Ln 1.19\" Pos 1\"");
 
         // Within 400ms idle grace period, cursor stays solid.
         assert!(state.is_cursor_visible());

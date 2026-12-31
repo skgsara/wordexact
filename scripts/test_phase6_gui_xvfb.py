@@ -45,8 +45,8 @@ CANVAS_OFF_X = CANVAS_BEZEL_PX
 CANVAS_OFF_Y = MENU_H + TOOLBAR_H + PROPBAR_H + RULER_H + CANVAS_BEZEL_PX
 
 # Toolbar btn_prefs center computed from main.rs layout:
-# tx: 4 + 26*3 + 28 + 6 + 26*2 + 28 + 6 + 26 + 28 + 6 + 26*2 = 314 (width 24 -> center 326)
-PREFS_BTN_X = 326
+# tx: 4 + 26*8 + 28 + 6 + 26*3 + 28 + 6 + 26 + 28 + 6 + 26 + 28 + 18 + 26*2 = 542 (width 24 -> center 554)
+PREFS_BTN_X = 554
 PREFS_BTN_Y = MENU_H + TOOLBAR_H // 2
 
 # Scrollbar page-jump button centers (inside mid_row starting at y=108, h=572 -> bottom 680).

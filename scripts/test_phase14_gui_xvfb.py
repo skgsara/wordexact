@@ -396,7 +396,48 @@ class Phase14(Suite):
         return f"OK ({len(wp_bytes)} codes with the bytes WP writes)"
 
 
-CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format")
+    def bars(self) -> str:
+        """The toolbar and property bar buttons stand where WP's stand, counted in buttons."""
+        g = self.start("--no-reveal-codes", self.doc("bars.wpd"))
+        x, y, w, h = self.geometry(g)
+        tool_y, prop_y = 26 + 15, 26 + 30 + 14
+        # New to Redo are nine buttons 26 px apart; then Draw Picture, Image, Text Box, Highlight,
+        # Columns, Table, Spell Check, Zoom, with a divider after the fourth and the sixth.
+        rows = [
+            (246 + 12, tool_y, "Draw"),
+            (298 + 12, tool_y, "Text Box"),
+            (358 + 12, tool_y, "Columns"),
+            (384 + 12, tool_y, "Table"),
+            (418 + 12, tool_y, "Spell"),
+            (444 + 12, tool_y, "Set Zoom"),
+        ]
+        for bx, by, title in rows:
+            g.run("mousemove", x + bx, y + by)
+            g.run("click", 1)
+            try:
+                wid = g.dialog(title, 5.0)
+            except AssertionError as e:
+                raise AssertionError(f"button at {bx}: no window named {title!r}: {e}") from None
+            g.run("key", "--window", wid, "Escape")
+            g.key("Escape")
+            g.no_dialog()
+        # Property bar: after the four justification buttons come the style box, then Font and
+        # Symbols.
+        for bx, title in ((4 + 188 + 60 + 26 * 3 + 8 + 26 * 4 + 2 + 116 + 6 + 12, "Font"),
+                          (4 + 188 + 60 + 26 * 3 + 8 + 26 * 4 + 2 + 116 + 6 + 26 + 12, "Symbol")):
+            g.run("mousemove", x + bx, y + prop_y)
+            g.run("click", 1)
+            try:
+                wid = g.dialog(title, 5.0)
+            except AssertionError as e:
+                raise AssertionError(f"property bar at {bx}: no window named {title!r}: {e}") from None
+            g.run("key", "--window", wid, "Escape")
+            g.key("Escape")
+            g.no_dialog()
+        return f"OK ({len(rows)} toolbar and 2 property bar buttons in WP's places)"
+
+
+CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars")
 
 
 def main() -> int:
