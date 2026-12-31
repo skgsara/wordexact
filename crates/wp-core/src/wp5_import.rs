@@ -702,22 +702,29 @@ impl Translator<'_> {
             (0xD0, 0x07) if body.len() >= 2 => put_nd(out, 0xD1, 0x02, &body[1..2]),
             (0xD0, 0x08) if body.len() >= 4 => {
                 if let Some(pos) = PageNumberPosition::from_wpd_code(body[3]) {
-                    let size = self.prefix.initial_font().map_or(600, |(_, s)| s);
+                    // The number is printed in the font of this place.
+                    let mut code = RawVariableFunction::page_number_pos(pos, u32::from(st.format.size));
+                    code.body[2..4].copy_from_slice(&st.format.face.to_le_bytes());
                     let mut codes = Vec::new();
-                    put_token(&mut codes, RawVariableFunction::page_number_pos(pos, size));
+                    put_token(&mut codes, code);
                     self.page_code(true, st, &codes, out);
                 }
             }
             (0xD0, 0x0B) => {
-                // An undefined form (size 0) means the printer's standard letter page.
-                let (w, h) = match (word(body, 0), word(body, 2)) {
-                    (Some(w), Some(h)) if w >= 1200 && h >= 1200 => (w, h),
-                    _ => (10_200, 13_200),
-                };
-                put_token(
-                    out,
-                    RawVariableFunction::paper_size(i32::from(w), i32::from(h)),
-                );
+                // The old form comes first, then the new one, each of them twice. The height stands
+                // before the width. An undefined form (size 0) is the standard letter page.
+                let form = |at| (word(body, at), word(body, at + 2));
+                let (old, new) = (form(0), form(95));
+                if old != new {
+                    let (h, w) = match new {
+                        (Some(h), Some(w)) if w >= 1200 && h >= 1200 => (h, w),
+                        _ => (13_200, 10_200),
+                    };
+                    put_token(
+                        out,
+                        RawVariableFunction::paper_size(i32::from(w), i32::from(h)),
+                    );
+                }
             }
             // ---- Font ----
             (0xD1, 0x00) if body.len() >= 6 => put_nd(out, 0xD4, 0x18, &body[3..6]),
@@ -1583,8 +1590,10 @@ mod tests {
         assert_eq!(doc.reveal_codes_string().matches("Paper").count(), 0);
         assert!(doc.reveal_codes_string().contains("[Font Size:10pt]"));
 
-        let mut paper = words(&[10_200, 16_800]);
-        paper.resize(40, 0);
+        let mut paper = words(&[13_200, 10_200]);
+        paper.resize(95, 0);
+        paper.extend(words(&[16_800, 10_200]));
+        paper.resize(190, 0);
         let doc = import(&var(0xD0, 0x0B, &paper));
         assert!(
             doc.reveal_codes_string().contains("[Paper:8.50\"x14.00\"]"),

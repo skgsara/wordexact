@@ -127,6 +127,7 @@ fn windows_entry(e: &[u8]) -> Entry {
         id: [0; 3],
         metrics: e[6..24].to_vec(),
         name,
+        // A few files leave out two bytes before this. WP reads the wrong size there, and so do we.
         size: word(e, 26).unwrap_or(0),
         descriptor: Some(e[29..51].to_vec()),
     }
