@@ -6950,6 +6950,7 @@ fn layout_single_page(
     cursor_tok: Option<usize>,
     scratch: &LayoutScratch,
 ) -> SinglePageOutcome {
+    let metrics: &dyn FontMetricsProvider = &measure::CachedMetrics::new(metrics);
     let mut accepted_hoists: BTreeSet<usize> = BTreeSet::new();
     let mut reverted_hoists: BTreeSet<usize> = BTreeSet::new();
     let mut retries = 0usize;
