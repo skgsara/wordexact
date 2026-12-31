@@ -133,3 +133,33 @@ fn a_merge_code_taller_than_the_page_does_not_repeat_forever() {
         assert!(text.ends_with("END"), "{columns:?}: {text:?}");
     }
 }
+
+/// Back Tab takes the tabs before it off the line. The place of the last possible line break was
+/// kept, and the next long word was divided there, behind the end of the line.
+#[test]
+fn back_tab_in_a_column_or_cell_forgets_the_tabs_it_removes() {
+    let typed = |doc: &mut Document| {
+        for _ in 0..4 {
+            doc.insert_token(Token::Tab);
+        }
+        doc.insert_tab_action(TabAction::BackTab);
+        doc.insert_str("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW more words");
+    };
+    let mut columns = Document::new();
+    columns.insert_columns_define(wp_core::codes::ColumnType::Newspaper, 3, 600, None, 65536);
+    typed(&mut columns);
+    let mut table = Document::new();
+    table.insert_table(3, 1, None, &[], None);
+    table.set_cursor(table.tokens().iter().position(|t| matches!(t, Token::RawVariable(v) if v.group == 0xD0)).unwrap() + 1);
+    typed(&mut table);
+    let mut header = Document::new();
+    let mut text = vec![Token::Tab; 4];
+    text.push(Token::RawVariable(RawVariableFunction::tab_action_code(TabAction::BackTab)));
+    text.extend("W".repeat(150).chars().map(Token::Char));
+    header.insert_header_footer(wp_core::codes::HeaderFooterKind::HeaderA, wp_core::codes::HeaderFooterOccurrence::Every, &text);
+    header.insert_str("body");
+    for doc in [columns, table, header] {
+        let glyphs = |c| layout(&doc).pages.iter().flat_map(|p| &p.lines).flat_map(|l| &l.glyphs).filter(|g| g.ch == c).count();
+        assert!(glyphs('W') + glyphs('b') > 0);
+    }
+}

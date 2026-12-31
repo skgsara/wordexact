@@ -3674,6 +3674,8 @@ fn layout_subdocument(
         if let Token::RawVariable(rv) = tok {
             let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
             if indent::apply(rv, &mut current, margins, &mut state, metrics, options) {
+                cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
+                last_break_after = current.iter().rposition(|it| it.can_break_after);
                 continue;
             }
         }
@@ -4857,6 +4859,7 @@ fn layout_region_lines(
         if let Token::RawVariable(rv) = tok {
             let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
             if indent::apply(rv, &mut current, margins, &mut state, metrics, options) {
+                last_break_after = current.iter().rposition(|it| it.can_break_after);
                 idx += 1;
                 continue;
             }
