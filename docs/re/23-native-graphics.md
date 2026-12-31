@@ -17,7 +17,7 @@ Code: `native_graphics.rs` (codes and packets), `layout/boxes.rs` (placing), `wp
 | Shipped files (99): the same | 0 | 79 of 79 |
 | WP 5.x files: graphics codes that `cvt` writes and we do not | 366 | 0 |
 | WP 5.x boxes with all fields as in the output of `cvt` | 0 of 339 | 327 of 339 |
-| Files with WP's page count: native / shipped / legacy | 26 / 86 / 160 | 32 / 85 / 157 |
+| Files with WP's page count: native / shipped / legacy | 29 / 90 / 165 | 33 / 90 / 162 |
 | Text equal: native / shipped / legacy | 49 / 99 / 281 | 49 / 99 / 281 |
 
 Counts are for the main text, without the codes that WP keeps only for Undo (`F1 00`..`F1 01`; 4 in
@@ -113,6 +113,18 @@ options of a kind into its box style; wordexact writes them as overrides in each
 
 Many legal forms draw the vertical rulings of their paper as horizontal lines 12 WPU long and 13200
 thick, in a header.
+
+The page counts of 26 files changed; 12 are closer to WP, 1 is as far and 13 are further away:
+
+- `448901`, `190550`: imported equations are 5 to 15 % higher than in WP (820 for 709 WPU).
+- `229988`, `339576`: the boxes have WP's size (and in `229988` its place), but the text around them
+  had too many pages already.
+- `294919`, `181520`: the boxes have WP's size, but stand elsewhere because the text before them breaks
+  differently.
+- `011118`, `119250`, `513105`, `483912`, `186698`, `285797`: a line in the header of every page changes
+  the room for text. That row is as low as in live WP, so older errors no longer cancel out. This was
+  traced for `119250` and `513105` and is assumed for the others.
+- `824431`: lines in a header and 12 paragraph boxes; not traced further.
 
 ## Boxes near the end of a page
 
