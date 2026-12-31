@@ -519,6 +519,19 @@ fn run_json_stream<R: BufRead>(
     Ok(had_error)
 }
 
+/// The format named by `--from` or `--to`. A name this tool does not know is an error: the
+/// document must not come out as WordPerfect under another name.
+fn named_format(option: &str, name: Option<&str>) -> Result<Option<wp_core::DocumentFormat>, String> {
+    const KNOWN: &str = "wpd, ole2, encrypted, wp51, wp50, wp42, rtf, html, txt";
+    match name {
+        None => Ok(None),
+        Some(name) => match wp_core::DocumentFormat::from_name(name) {
+            Some(format) => Ok(Some(format)),
+            None => Err(format!("convert: unknown {option} format '{name}'; known formats: {KNOWN}")),
+        },
+    }
+}
+
 fn main() {
     wp_render::local_time::use_local_time();
     let handle = std::thread::Builder::new()
@@ -1359,13 +1372,12 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             password,
             encrypt_password,
         } => {
+            let in_fmt = named_format("--from", from.as_deref())?;
+            let to_fmt = named_format("--to", to.as_deref())?;
             let bytes = fs::read(&input)?;
-            let in_fmt = from.as_deref().and_then(wp_core::DocumentFormat::from_name);
             let (doc, detected) =
                 wp_core::import_document(&bytes, in_fmt, Some(&input), password.as_deref())?;
-            let out_fmt = to
-                .as_deref()
-                .and_then(wp_core::DocumentFormat::from_name)
+            let out_fmt = to_fmt
                 .or_else(|| {
                     out.extension()
                         .and_then(|e| e.to_str())
@@ -1706,6 +1718,42 @@ mod tests {
             ..RenderConfig::default()
         };
         JsonSession::new(config, PageRenderer::with_font_dirs(&[]))
+    }
+
+    /// `wp-cli convert --to doc` wrote a WordPerfect file under the name `o.doc` and said ok.
+    #[test]
+    fn convert_refuses_a_format_it_does_not_know() {
+        assert_eq!(named_format("--to", None), Ok(None));
+        assert_eq!(named_format("--to", Some("rtf")), Ok(Some(wp_core::DocumentFormat::Rtf)));
+        assert_eq!(named_format("--from", Some("WP51")), Ok(Some(wp_core::DocumentFormat::Wp51)));
+        let error = named_format("--to", Some("doc")).unwrap_err();
+        assert!(error.contains("unknown --to format 'doc'") && error.contains("rtf"), "{error}");
+        assert!(named_format("--from", Some("docx")).is_err());
+    }
+
+    /// Right after `insert_table` the cursor is behind the table; the answer was a bare
+    /// `{"ok": false}`.
+    #[test]
+    fn a_table_command_outside_a_table_says_why() {
+        let mut session = test_session();
+        let run = |session: &mut JsonSession, json: &str| {
+            session.execute(serde_json::from_str::<Command>(json).unwrap()).unwrap()
+        };
+        run(&mut session, r#"{"cmd":"insert_text","text":"Before"}"#);
+        run(&mut session, r#"{"cmd":"press_key","key":"enter"}"#);
+        run(&mut session, r#"{"cmd":"insert_table","cols":2,"rows":2,"cells":["1","2","3","4"]}"#);
+        let formula = r#"{"cmd":"table_set_cell_formula","row":1,"col":1,"formula":"A1*10"}"#;
+        let outside = run(&mut session, formula);
+        assert_eq!(outside["ok"], false);
+        let error = outside["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("table_set_cell_formula: the cursor is not in a table"), "{outside}");
+        run(&mut session, r#"{"cmd":"table_move_cell","dir":"prev"}"#);
+        let inside = run(&mut session, formula);
+        assert_eq!(inside["ok"], true, "{inside}");
+        assert!(inside.get("error").is_none());
+        let no_cell = run(&mut session, r#"{"cmd":"table_set_cell_formula","row":9,"col":9,"formula":"1+1"}"#);
+        assert_eq!(no_cell["ok"], false);
+        assert!(no_cell["error"].as_str().unwrap_or_default().contains("no such cell"), "{no_cell}");
     }
 
     #[test]

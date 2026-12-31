@@ -513,3 +513,31 @@ fn the_line_between_columns_has_the_style_of_the_border() {
     // Left and right edge only.
     assert_eq!(border_lines(0x03), []);
 }
+
+/// 17 commands about the screen, the keys and the watching of a merge were skipped without a
+/// word; a form that uses one now gets a warning for it.
+#[test]
+fn skipped_merge_commands_warn() {
+    let data = MergeDataSource::from_wpd_data_doc(&reload(&people(&[["Ann", "Rome"]])));
+    let names = [
+        "BEEP", "CANCELOFF", "CANCELON", "DISPLAYSTOP", "PROCESSON", "PROCESSOFF", "REWRITE", "STEPOFF", "STEPON",
+        "FEPOFF", "FEPON", "REPEATROW", "ONCANCEL", "ONERROR", "PROMPT", "STATUSPROMPT", "WAIT",
+    ];
+    for name in names {
+        let command = wp_core::merge_codes::merge_command_by_name(name).unwrap_or_else(|| panic!("{name}"));
+        let mut form = Document::new();
+        form.insert_str("Dear ");
+        form.insert_merge_field("Name");
+        form.insert_merge_command(command, "1");
+        form.insert_str("!");
+        let (merged, report) = execute_mail_merge(&reload(&form), &data, &MergeOptions::default()).unwrap();
+        assert_eq!(merged.plain_text().trim_end(), "Dear Ann!", "{name}");
+        assert_eq!(report.warnings.len(), 1, "{name}: {:?}", report.warnings);
+        assert!(report.warnings[0].starts_with(&format!("{name} is skipped")), "{name}: {:?}", report.warnings);
+    }
+    // A plain form still merges without a warning.
+    let mut form = Document::new();
+    form.insert_merge_field("Name");
+    let (_, report) = execute_mail_merge(&reload(&form), &data, &MergeOptions::default()).unwrap();
+    assert_eq!(report.warnings, Vec::<String>::new());
+}

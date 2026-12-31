@@ -773,6 +773,11 @@ impl HiddenCodes {
             Token::RawSingleByte(0x8A | 0x8B) => return true,
             // The end of centred or flush-right text; WP writes it and shows nothing for it.
             Token::RawSingleByte(END_OF_ALIGNED_TEXT) => return true,
+            // What WP's formatter writes behind a box that leaves no room beside it: the line
+            // ends of the lines it leaves empty and, in front of each, the room for text
+            // (docs/re/23). WP shows nothing for them and writes them anew when it formats.
+            Token::RawSingleByte(0xB0) => return true,
+            Token::RawVariable(v) if (v.group, v.subgroup) == (0xE2, 0x00) => return true,
             // Text that WP keeps for its Undo, and the marks of inserted text.
             Token::RawFixed { code: 0xF1, payload } => {
                 match payload.first() {
