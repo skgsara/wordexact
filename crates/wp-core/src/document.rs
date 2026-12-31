@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod block_edit;
+pub(crate) use block_edit::nested_tables_as_text;
 
 const EDIT_RING_CAP: usize = 64;
 const FULL_DOC_DIRTY_SENTINEL: isize = isize::MIN;
@@ -776,7 +777,8 @@ impl Document {
     ///
     /// Codes that make up a table are stepped over too and never deleted, as in WP 8.1.
     ///
-    /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner.
+    /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner,
+    /// and so does deleting one of the two codes of a merge command.
     pub fn delete_backward(&mut self) -> Option<Token> {
         let min = self.min_cursor();
         let pos = self.skip_undo_text_backward(self.cursor);
@@ -794,6 +796,9 @@ impl Document {
         if let Some(removed) = self.delete_expansion_at(self.cursor - 1) {
             return Some(removed);
         }
+        if let Some(removed) = self.delete_merge_command_at(self.cursor - 1) {
+            return Some(removed);
+        }
         self.cursor -= 1;
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
@@ -803,7 +808,8 @@ impl Document {
     /// Delete the token immediately at the cursor, if any, stepping over WP's undo text. Codes that
     /// make up a table are not deleted.
     ///
-    /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner.
+    /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner,
+    /// and so does deleting one of the two codes of a merge command.
     pub fn delete_forward(&mut self) -> Option<Token> {
         let pos = self.skip_undo_text_forward(self.cursor);
         if pos >= self.tokens.len() {
@@ -817,6 +823,9 @@ impl Document {
             return removed;
         }
         if let Some(removed) = self.delete_expansion_at(self.cursor) {
+            return Some(removed);
+        }
+        if let Some(removed) = self.delete_merge_command_at(self.cursor) {
             return Some(removed);
         }
         let removed = self.remove_token_raw(self.cursor);
@@ -954,7 +963,7 @@ impl Document {
             .collect()
     }
 
-    /// If token `pos` belongs to a paragraph number, counter display, note reference or the
+    /// If token `pos` belongs to a paragraph number, counter display, note reference, date or the
     /// expansion that starts a paragraph style, delete that whole unit as WP 8.1 does and
     /// return the token that was at `pos`. A half-deleted unit makes WP 8.1 hang.
     fn delete_expansion_at(&mut self, pos: usize) -> Option<Token> {
@@ -1048,6 +1057,9 @@ impl Document {
                 .find(|&i| code(i) == Some((group, on, false)))
                 .map(|i| i + 1)
         };
+        if let Some(end) = crate::dates::date_code_end(&self.tokens, start) {
+            return Some(end + 1);
+        }
         match code(start)? {
             (0xDD, 0x04, true) => {
                 let end = close(start)?;
@@ -1379,7 +1391,8 @@ impl Document {
     /// - An unmatched `AttrOff` inside `[lo, hi)` matching an open `AttrOn` before `lo` is kept.
     /// - An unmatched `AttrOn` inside `[lo, hi)` matching a closing `AttrOff` at or after `hi` is kept.
     /// - A number, counter display or note that is partly inside `[lo, hi)` is removed as a whole.
-    /// - Styles and tables that are partly inside keep their codes (see `block_edit`).
+    /// - Styles, tables and merge commands that are partly inside keep their codes (see
+    ///   `block_edit`).
     pub fn delete_range(&mut self, start: usize, end: usize) -> Vec<Token> {
         let min = self.min_cursor();
         let len = self.tokens.len();
@@ -1759,6 +1772,20 @@ impl Document {
         state
     }
 
+    /// Width between the margins of the page, or of the label or part of a page at the cursor.
+    fn text_width_on_sheet(&self) -> i32 {
+        let page = &self.page;
+        match self.sheet_at_cursor() {
+            (Some(form), _) => {
+                let [left, right, ..] = form.page_margins();
+                form.label.0 - left - right
+            }
+            (None, (cols, _)) => {
+                page.width.0 / i32::from(cols.max(1)) - page.margin_left.0 - page.margin_right.0
+            }
+        }
+    }
+
     /// Start labels from the current page, or end them with `None`.
     pub fn insert_labels(&mut self, form: Option<&LabelForm>) {
         let (old, _) = self.sheet_at_cursor();
@@ -1876,8 +1903,7 @@ impl Document {
         }
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let content_w = (self.page.width.0 - self.page.margin_left.0 - self.page.margin_right.0)
-            .max(cols as i32 * 120);
+        let content_w = self.text_width_on_sheet().max(cols as i32 * 120);
         let widths: Vec<i32> = if let Some(custom) = col_widths_wpu {
             if custom.len() == cols {
                 custom.iter().map(|&w| w.max(120)).collect()

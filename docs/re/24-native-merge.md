@@ -79,6 +79,20 @@ depth are limited, so a form that never ends stops with a warning.
 text equal WP's own merge. Before this change wordexact found 3 records and filled no field. WP in turn
 merges a form and a data file made by wordexact and fills every field.
 
+In tables (checked in the live program): lines with only empty fields stay in a cell. WP stops
+responding when a field puts a table into a cell; wordexact inserts the text of that table, as when
+pasting.
+
+### Editing
+
+Seen in the live program with `Alpha FIELD(Name) beta`:
+
+- Backspace or Delete at the name or the closing bracket removes both codes; the parameters stay.
+- Deleting a block with only one of the two codes keeps both and deletes the text. Text typed next
+  goes where the block started.
+- A copied block with only the start is completed: `ha FIELD(Na)`. With only the end it has no code.
+- An automatic date is one unit: it is deleted and copied whole.
+
 ### Old files
 
 `crates/wp-core/src/wpd/legacy.rs` turns `0xDB 0x90`-`0x9B` into the codes above on loading, so the

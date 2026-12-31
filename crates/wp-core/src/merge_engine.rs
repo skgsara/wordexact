@@ -189,6 +189,7 @@ struct Output {
     /// The line starts after a hard return (WP keeps the first line of a page).
     after_return: bool,
     blank_field: bool,
+    in_table: bool,
 }
 
 struct Merge<'a> {
@@ -287,7 +288,7 @@ pub fn run_merge(
     let Merge { prefix, mut report, warnings, .. } = merge;
     doc = prefix;
     report.warnings = warnings.into_iter().collect();
-    doc.insert_tokens(&out.tokens);
+    doc.insert_tokens(&crate::document::nested_tables_as_text(out.tokens));
     doc.move_cursor_doc_start();
     Ok((doc, report))
 }
@@ -308,13 +309,26 @@ impl Merge<'_> {
         self.made += 1;
         let page = is_hard_page(&tok);
         if !page && !is_hard_return(&tok) {
+            let table = match &tok {
+                Token::RawVariable(v) if v.is_table_def_on() => Some(true),
+                Token::RawVariable(v) if v.is_table_off() => Some(false),
+                _ => None,
+            };
             out.tokens.push(tok);
+            if let Some(in_table) = table {
+                // The rest of the line is a new one.
+                out.in_table = in_table;
+                out.line_start = out.tokens.len();
+                out.after_return = false;
+                out.blank_field = false;
+            }
             return;
         }
         let line = &out.tokens[out.line_start..];
         let blank = line.iter().filter_map(Token::to_plain_text).all(char::is_whitespace)
             && !line.iter().any(|t| merge_code(t).is_some());
-        if !page && self.remove_blank_lines && out.blank_field && out.after_return && blank {
+        let can_remove = !page && !out.in_table && self.remove_blank_lines;
+        if can_remove && out.blank_field && out.after_return && blank {
             self.report.blank_lines_removed += 1;
             // Formatting that starts on the line goes on after it.
             let kept: Vec<Token> = out

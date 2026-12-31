@@ -1,5 +1,5 @@
 //! What a deletion or copy does with codes that only work in pairs or groups when the block holds
-//! part of them: styles (`0xDD 0x00`..`0x09`) and tables. A missing half makes WP 8.1 hang or drop
+//! part of them: styles (`0xDD 0x00`..`0x09`), tables and merge commands. A missing half makes WP 8.1 hang or drop
 //! text. The rules are those seen in live WP 8.1:
 //!
 //! * Deleting text on both sides of a style's start leaves the start in place. Deleting over the
@@ -8,9 +8,14 @@
 //! * A copy of part of a style keeps its attributes without the style. A copy of part of a table
 //!   is plain text, with a tab for each cell and a hard return for each row. So is a whole table
 //!   that is pasted into a table.
+//! * Deleting part of a merge command only deletes text; Backspace or Delete at one of its codes
+//!   removes both and leaves the parameters. A copy that holds only its start is completed, and
+//!   one that holds only its end is made without it.
 
 use super::*;
+use crate::merge_codes::{MergeCode, HIDDEN_TEXT_OFF, HIDDEN_TEXT_ON};
 use crate::native_table::UndoText;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// THRt: the paragraph end WP 8.1 puts in front of a table that starts in the middle of a line.
@@ -21,6 +26,12 @@ struct StyleHalf {
     range: Range<usize>,
     is_start: bool,
     is_para: bool,
+}
+
+/// The two codes of a merge command, each with the code that hides the parameters if it has one.
+struct MergePair {
+    on: Range<usize>,
+    off: Range<usize>,
 }
 
 /// Codes that make up a table's structure, including the row and cell details after its markers.
@@ -100,6 +111,34 @@ fn tables_as_text(tokens: &[Token]) -> Vec<Token> {
             }
         }
     }
+    out
+}
+
+/// `tokens` with every table that stands in another one turned into text. WP 8.1 stops responding
+/// when a merge puts a table into a cell.
+pub(crate) fn nested_tables_as_text(tokens: Vec<Token>) -> Vec<Token> {
+    let edge = |t: &Token| match t {
+        Token::RawVariable(v) if v.is_table_def_on() => 1i32,
+        Token::RawVariable(v) if v.is_table_off() => -1,
+        _ => 0,
+    };
+    let mut undo = UndoText::default();
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut nested = Vec::new();
+    let mut depth = 0i32;
+    for tok in tokens {
+        let change = if undo.hides(&tok) { 0 } else { edge(&tok) };
+        depth = (depth + change).max(0);
+        if depth > 1 || (depth == 1 && change < 0) {
+            nested.push(tok);
+            if depth == 1 {
+                out.append(&mut tables_as_text(&std::mem::take(&mut nested)));
+            }
+        } else {
+            out.push(tok);
+        }
+    }
+    out.append(&mut tables_as_text(&nested));
     out
 }
 
@@ -317,6 +356,11 @@ impl Document {
         for &i in &table_codes {
             keep[i - lo] = true;
         }
+        for pair in self.split_merge_pairs(lo, hi) {
+            for i in pair.on.chain(pair.off).filter(|i| (lo..hi).contains(i)) {
+                keep[i - lo] = true;
+            }
+        }
         let mut set = |half: &StyleHalf, value: bool| {
             for i in half.range.clone() {
                 let tok = &self.tokens[i];
@@ -477,11 +521,73 @@ impl Document {
         kept
     }
 
+    /// The merge commands with parameters, in the order of their ends. Codes without their other
+    /// half are left out.
+    fn merge_pairs(&self) -> Vec<MergePair> {
+        let is = |i: usize, byte: u8| self.tokens.get(i) == Some(&Token::RawSingleByte(byte));
+        let mut undo = UndoText::default();
+        let mut open: Vec<(u8, usize)> = Vec::new();
+        let mut pairs = Vec::new();
+        for (i, tok) in self.tokens.iter_range(0..self.tokens.len()).enumerate() {
+            if undo.hides(tok) {
+                continue;
+            }
+            let Token::RawVariable(v) = tok else { continue };
+            match v.merge_code() {
+                Some(MergeCode::On(command)) => open.push((command, i)),
+                Some(MergeCode::Off(command)) => {
+                    let Some(at) = open.iter().rposition(|o| o.0 == command) else { continue };
+                    let on = open[at].1;
+                    open.truncate(at);
+                    let hidden = on + 2 < i && is(on + 1, HIDDEN_TEXT_ON) && is(i - 1, HIDDEN_TEXT_OFF);
+                    let extra = usize::from(hidden);
+                    pairs.push(MergePair { on: on..on + 1 + extra, off: i - extra..i + 1 });
+                }
+                _ => {}
+            }
+        }
+        pairs
+    }
+
+    /// Merge commands with codes in `[lo, hi)` and also outside.
+    fn split_merge_pairs(&self, lo: usize, hi: usize) -> Vec<MergePair> {
+        let mut pairs = self.merge_pairs();
+        pairs.retain(|p| {
+            let codes = || p.on.clone().chain(p.off.clone());
+            codes().any(|i| (lo..hi).contains(&i)) && !codes().all(|i| (lo..hi).contains(&i))
+        });
+        pairs
+    }
+
+    /// If token `pos` is one of the two codes of a merge command, delete both, leaving the
+    /// parameters, and return the token that was at `pos`.
+    pub(super) fn delete_merge_command_at(&mut self, pos: usize) -> Option<Token> {
+        let removed = match self.tokens.get(pos)? {
+            Token::RawVariable(v) if v.merge_code().is_some() => self.tokens[pos].clone(),
+            Token::RawSingleByte(HIDDEN_TEXT_ON | HIDDEN_TEXT_OFF) => self.tokens[pos].clone(),
+            _ => return None,
+        };
+        let has_pos = |p: &MergePair| p.on.contains(&pos) || p.off.contains(&pos);
+        let pair = self.merge_pairs().into_iter().find(has_pos)?;
+        self.cursor = if pair.on.contains(&pos) { pair.on.start } else { pair.off.start - pair.on.len() };
+        self.splice_tokens_raw(pair.off.start, pair.off.end, Vec::new());
+        self.splice_tokens_raw(pair.on.start, pair.on.end, Vec::new());
+        Some(removed)
+    }
+
     /// `[lo, hi)` for the clipboard: attributes stay, but codes of styles and tables that lie
-    /// partly outside do not.
+    /// partly outside do not. Merge commands that start in it are completed.
     pub(super) fn tokens_without_split_groups(&self, lo: usize, hi: usize) -> Vec<Token> {
         let mut styles = self.split_styles(lo, hi);
         styles.retain(|half| !half.is_start || self.next_style_end(hi, half.is_para).is_some());
+        let merges = self.split_merge_pairs(lo, hi);
+        let (completed, dropped): (Vec<_>, Vec<_>) =
+            merges.iter().partition(|p| lo <= p.on.start && p.on.end <= hi);
+        let left_out: BTreeSet<usize> = completed
+            .iter()
+            .flat_map(|p| p.off.clone())
+            .chain(dropped.iter().flat_map(|p| p.on.clone().chain(p.off.clone())))
+            .collect();
         let mut table_codes = self.split_table_codes(lo, hi, false).into_iter().peekable();
         let splits_table = table_codes.peek().is_some();
         let mut undo = UndoText::at_depth(self.undo_depth_at(lo));
@@ -498,6 +604,9 @@ impl Document {
                 }
                 continue;
             }
+            if left_out.contains(&i) {
+                continue;
+            }
             if let Some(half) = styles.iter().find(|h| h.range.contains(&i)) {
                 let is_text = !half.is_start && tok.is_paragraph_end()
                     || !(half.is_start && half.is_para) && is_typed_text(tok);
@@ -508,6 +617,9 @@ impl Document {
             }
             text.see(tok);
             out.push(tok.clone());
+        }
+        for pair in completed {
+            out.extend(self.tokens.iter_range(pair.off.clone()).cloned());
         }
         out
     }

@@ -2,6 +2,8 @@
 //! for the same keys; the broken files wordexact used to write made it hang or drop words.
 
 use wp_core::codes::{Attribute, RawVariableFunction, StyleMarkerKind};
+use wp_core::dates::DateTime;
+use wp_core::merge_codes::{merge_command_by_name, merge_command_name, MergeCode};
 use wp_core::wpd::StyleKind;
 use wp_core::{Document, FindOptions, Token};
 
@@ -417,4 +419,155 @@ fn old_rows_kept_for_undo_do_not_come_back() {
     assert_eq!(visible(&doc.tokens_range(lo, hi)), "B1\nA2\t");
     doc.delete_range(lo, hi);
     assert_eq!(visible(&doc.tokens().to_vec()), "intro\n<T/A1|/|B2T>tail\n");
+}
+
+/// Text with `<NAME ` and `>` for the codes of merge commands.
+fn show_merge(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for t in tokens {
+        match t {
+            Token::RawVariable(v) => match v.merge_code() {
+                Some(MergeCode::On(c)) => out += &format!("<{} ", merge_command_name(c).unwrap()),
+                Some(MergeCode::Off(_)) => out.push('>'),
+                _ if v.group == 0xD4 && v.subgroup == 0x20 => out.push('{'),
+                _ if v.group == 0xD4 && v.subgroup == 0x21 => out.push('}'),
+                _ => {}
+            },
+            t => out.extend(t.to_plain_text()),
+        }
+    }
+    out
+}
+
+fn show_merge_doc(doc: &Document) -> String {
+    show_merge(&doc.tokens().iter().skip(doc.min_cursor()).cloned().collect::<Vec<_>>())
+}
+
+/// Alpha FIELD(Name) beta <automatic date> gamma
+fn merge_doc() -> (Document, usize) {
+    let mut doc = Document::new();
+    doc.insert_str("Alpha ");
+    doc.insert_merge_field("Name");
+    doc.insert_str(" beta ");
+    doc.insert_date_code(&DateTime::parse("2026-12-31").unwrap());
+    doc.insert_str(" gamma");
+    let start = doc.min_cursor();
+    (doc, start)
+}
+
+#[test]
+fn blocks_keep_both_codes_of_a_merge_command() {
+    let (doc, at) = merge_doc();
+    assert_eq!(show_merge_doc(&doc), "Alpha <FIELD Name> beta {December 31, 2026} gamma");
+    // Start and end of the block, what is left with an X typed there, and the copy of the block.
+    for (lo, hi, left, copy) in [
+        (3, 9, "AlpX<FIELD me> beta ", "ha <FIELD Na>"),
+        (9, 14, "Alpha <FIELD NaX>eta ", "me b"),
+        (7, 11, "Alpha <FIELD X> beta ", "Name"),
+        (8, 10, "Alpha <FIELD NXe> beta ", "am"),
+        (5, 13, "AlphaXbeta ", " <FIELD Name> "),
+    ] {
+        let mut d = doc.clone();
+        assert_eq!(show_merge(&d.tokens_range(at + lo, at + hi)), copy, "{lo}..{hi}");
+        d.delete_range(at + lo, at + hi);
+        d.insert_str("X");
+        let want = format!("{left}{{December 31, 2026}} gamma");
+        assert_eq!(show_merge_doc(&d), want, "{lo}..{hi}");
+        assert_eq!(show_merge_doc(&reload(&d)).trim_end(), want, "{lo}..{hi}");
+    }
+}
+
+#[test]
+fn deleting_one_code_of_a_merge_command_deletes_both() {
+    let (doc, at) = merge_doc();
+    let mut d = doc.clone();
+    d.set_cursor(at + 12);
+    d.begin_undo_capture();
+    assert!(d.delete_backward().is_some());
+    let undo = d.finish_undo_capture(None, None).unwrap();
+    assert_eq!(d.cursor(), at + 10);
+    assert_eq!(show_merge_doc(&d), "Alpha Name beta {December 31, 2026} gamma");
+    d.apply_undo(&undo);
+    assert_eq!(show_merge_doc(&d), show_merge_doc(&doc));
+    d.set_cursor(at + 6);
+    assert!(d.delete_forward().is_some());
+    assert_eq!(d.cursor(), at + 6);
+    assert_eq!(show_merge_doc(&d), "Alpha Name beta {December 31, 2026} gamma");
+}
+
+#[test]
+fn nested_merge_commands_and_hidden_parameters_stay_paired() {
+    let mut doc = Document::new();
+    doc.insert_str("a ");
+    doc.insert_merge_command(merge_command_by_name("CAPS").unwrap(), "x FIELD(Name) y");
+    doc.insert_str(" b");
+    let hidden = |sub: u8, tail: &[u8]| {
+        let body = [&[3u8, 0, 0], tail].concat();
+        Token::RawVariable(RawVariableFunction { group: 0xDE, subgroup: sub, body })
+    };
+    doc.insert_token(hidden(0x4C, &[]));
+    doc.insert_token(Token::RawSingleByte(0x8D));
+    doc.insert_str("City");
+    doc.insert_token(Token::RawSingleByte(0x8E));
+    doc.insert_token(hidden(0x4D, &[0; 4]));
+    doc.insert_str(" c");
+    let balanced = |tokens: &[Token], what: &str| {
+        let mut open = Vec::new();
+        for (i, t) in tokens.iter().enumerate() {
+            let bytes = |i: usize, b: u8| tokens.get(i) == Some(&Token::RawSingleByte(b));
+            match t {
+                Token::RawVariable(v) => match v.merge_code() {
+                    Some(MergeCode::On(c)) => {
+                        assert_eq!(bytes(i + 1, 0x8D), v.body[0] == 3, "{what}");
+                        open.push(c);
+                    }
+                    Some(MergeCode::Off(c)) => {
+                        assert_eq!(bytes(i - 1, 0x8E), v.body[0] == 3, "{what}");
+                        assert_eq!(open.pop(), Some(c), "{what}");
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        assert!(open.is_empty(), "{what}");
+        let count = |b: u8| tokens.iter().filter(|t| **t == Token::RawSingleByte(b)).count();
+        assert_eq!(count(0x8D), count(0x8E), "{what}");
+    };
+    let all = |d: &Document| d.tokens().iter().cloned().collect::<Vec<_>>();
+    balanced(&all(&doc), "whole");
+    for lo in doc.min_cursor()..doc.tokens().len() {
+        for hi in lo + 1..=doc.tokens().len() {
+            balanced(&doc.tokens_range(lo, hi), &format!("copy {lo}..{hi}"));
+            let mut d = doc.clone();
+            d.delete_range(lo, hi);
+            balanced(&all(&d), &format!("delete {lo}..{hi}"));
+        }
+        for backward in [true, false] {
+            let mut d = doc.clone();
+            d.set_cursor(lo);
+            if backward { d.delete_backward() } else { d.delete_forward() };
+            balanced(&all(&d), &format!("one key at {lo}, backward {backward}"));
+        }
+    }
+}
+
+#[test]
+fn an_automatic_date_is_deleted_and_copied_whole() {
+    let (doc, at) = merge_doc();
+    let gone = "Alpha <FIELD Name> beta  gamma";
+    for (cursor, backward) in [(18, false), (18 + 19, true)] {
+        let mut d = doc.clone();
+        d.set_cursor(at + cursor);
+        if backward { d.delete_backward() } else { d.delete_forward() };
+        assert_eq!(show_merge_doc(&d), gone);
+    }
+    let mut d = doc.clone();
+    assert_eq!(show_merge(&d.tokens_range(at + 16, at + 20)), "a {December 31, 2026}");
+    d.delete_range(at + 16, at + 20);
+    assert_eq!(show_merge_doc(&d), "Alpha <FIELD Name> bet gamma");
+    let mut d = doc.clone();
+    d.set_cursor(at + 22);
+    d.insert_str("X");
+    assert_eq!(show_merge_doc(&d), "Alpha <FIELD Name> beta {December 31, 2026}X gamma");
 }

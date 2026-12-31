@@ -308,3 +308,91 @@ fn neighbours_of_merge_and_column_codes_keep_their_meaning() {
     assert!(doc.reveal_codes_string().contains("[Box Num Inc][Pg Num Dec]"));
     assert!(!MergeDataSource::is_wpd_data_doc(&doc));
 }
+
+/// A form with a table: City and Zip in the cells, and City on a line after it.
+fn table_form() -> Document {
+    let mut form = Document::new();
+    form.insert_str("x\n");
+    let cell = |parts: &[&str]| {
+        let mut out = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                out.push(Token::HardReturn);
+            }
+            match part.strip_prefix('$') {
+                Some(field) => out.extend(merge_command_from_text(cmd::FIELD, field)),
+                None => out.extend(part.chars().map(Token::Char)),
+            }
+        }
+        out
+    };
+    let cells = [cell(&["$City", "$Name"]), cell(&["a", "$City", "b"])];
+    form.insert_table(2, 1, None, &cells, None);
+    form.move_cursor_doc_end();
+    form.insert_str("\n");
+    form.insert_merge_field("City");
+    form.insert_str("\nend");
+    form
+}
+
+/// WP removes the lines left empty by a field in ordinary text but not in a cell.
+#[test]
+fn lines_with_empty_fields_stay_in_table_cells() {
+    assert_eq!(merge(&table_form(), &people(&[["Bob", ""]])), "x\n\nBoba\n\nb\nend");
+    assert_eq!(merge(&table_form(), &people(&[["Ann", "Oslo"]])), "x\nOslo\nAnna\nOslo\nb\nOslo\nend");
+}
+
+/// WP 8.1 stops responding when a field puts a table into a cell; the table becomes text here.
+#[test]
+fn a_merge_never_nests_tables() {
+    let mut data = Document::new();
+    data.insert_merge_field_names(&["Name", "City"]);
+    data.insert_str("Ann");
+    data.insert_merge_end_field();
+    let cell = |s: &str| s.chars().map(Token::Char).collect::<Vec<_>>();
+    data.insert_table(2, 1, None, &[cell("p"), cell("q")], None);
+    data.move_cursor_doc_end();
+    data.insert_merge_end_field();
+    data.insert_merge_end_record();
+    let source = MergeDataSource::from_wpd_data_doc(&reload(&data));
+    let (merged, _) = execute_mail_merge(&table_form(), &source, &MergeOptions::default()).unwrap();
+    let (mut depth, mut tables) = (0, 0);
+    for t in merged.tokens().iter() {
+        if let Token::RawVariable(v) = t {
+            if v.is_table_def_on() {
+                tables += 1;
+                depth += 1;
+                assert_eq!(depth, 1);
+            } else if v.is_table_off() {
+                depth -= 1;
+            }
+        }
+    }
+    // The form's own table, and the one the field puts after it.
+    assert_eq!((depth, tables), (0, 2));
+    assert!(merged.plain_text().contains("p\tq"));
+}
+
+/// Merge commands in cells show their names in red, and a table goes on on the next label.
+#[test]
+fn tables_and_merge_codes_work_on_labels() {
+    let mut doc = Document::new();
+    doc.insert_labels(Some(&LabelPreset::Avery5160.spec().form()));
+    let cell = merge_command_from_text(cmd::FIELD, "Name");
+    doc.insert_table(1, 9, None, &vec![cell; 9], None);
+    let out = layout(&reload(&doc));
+    let slots: Vec<_> = out.pages.iter().filter_map(|p| Some(p.sheet?.index)).collect();
+    assert!(out.pages.len() > 2, "{} pages", out.pages.len());
+    assert_eq!(slots, (0..out.pages.len() as u16).collect::<Vec<_>>());
+    let shown: Vec<_> = out.pages.iter().flat_map(|p| &p.lines).filter(|l| !l.text().trim().is_empty()).collect();
+    assert_eq!(shown.len(), 9);
+    for line in shown {
+        assert_eq!(line.text(), "FIELD(Name)");
+        assert_eq!(line.glyphs[0].color_rgb, [0xFF, 0, 0]);
+        assert_eq!(line.glyphs[7].color_rgb, [0, 0, 0]);
+    }
+    for page in &out.pages {
+        let right = page.table_rules.iter().map(|r| r.x1_wpu).max().unwrap();
+        assert!(right <= page.page_width_wpu, "{right} > {}", page.page_width_wpu);
+    }
+}
