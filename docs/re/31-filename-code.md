@@ -49,6 +49,11 @@ What the ten bytes mean is not known; wordexact writes them as they are.
 - `fn0.wpd` was copied to `renamed.wpd` and opened in WP: the text read `renamed.wpd` and
   `/work/renamed.wpd` at once, and so did the file after a save. WP writes the current name into
   the stored name and into the text whenever it opens or saves.
+- The name changes after the file is written, not before (review, 2026-12-31): in a document
+  without a name both codes show nothing and hold an empty name (`... 01 00 00 00 00` + size, then
+  the end code at once). Saved as `/out/c.wpd`, the window showed `c.wpd | /out/c.wpd`, but the file
+  still held the two empty codes. Saved again as `/out/c2.wpd`, the file `c2.wpd` held `c.wpd`
+  and `/out/c.wpd`. So a file made by Save As carries the name from before that save.
 - Reveal Codes of WP shows one `[Filename]` chip for the whole pair. wordexact shows the chip and
   then the name.
 
@@ -57,12 +62,13 @@ What the ten bytes mean is not known; wordexact writes them as they are.
 `crates/wp-core/src/filename.rs` builds and reads the code; `Document::insert_filename` adds the
 pair and the packet (one packet for all codes of a document), and `Document::refresh_filenames`
 writes the current name into every pair of the text, headers, footers and notes. The window calls
-it when a document is opened and before it is saved. A document that was never saved shows nothing,
-and gets its name with the first save.
+it when a document is opened and after it is saved, as WP does. A document that was never saved
+shows nothing, and gets its name in the window with the first save. The change of name is an entry
+of the undo history: it moves the text behind the code, and entries made before it would otherwise
+be undone at the wrong place (test `undo_after_a_save_that_changed_a_filename_removes_what_was_typed`).
 
 Checked in both directions: the test `the_code_is_written_byte_for_byte_as_wp_writes_it` compares
 with the bytes above; a file written by wp-gui (`scripts/test_phase14_gui_xvfb.py`, check
 `commands`) was opened in live WP under another name: Reveal Codes showed two `[Filename]` chips
 and the page showed the new name and path.
 
-Not known: what WP inserts for a document that has no name yet.

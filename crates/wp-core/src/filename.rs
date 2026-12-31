@@ -120,6 +120,9 @@ mod tests {
     fn the_code_is_written_byte_for_byte_as_wp_writes_it() {
         assert_eq!(filename_on_code(10, false, "fn0.wpd").body, WP_NAME);
         assert_eq!(filename_on_code(10, true, "/out/fn0.wpd").body, WP_PATH);
+        // In a document without a name WP writes both codes with an empty name (packet 4 there).
+        assert_eq!(filename_on_code(4, false, "").body, [0x83, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(filename_on_code(4, true, "").body, [0x83, 0x01, 0x04, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
         let wp = RawVariableFunction::new(0xD4, 0x2E, WP_PATH.to_vec());
         assert_eq!(filename_code(&wp), Some((true, "/out/fn0.wpd".to_string())));
         assert_eq!(wp.prefix_ids(), [10]);

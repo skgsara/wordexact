@@ -3830,10 +3830,6 @@ impl AppState {
                 | wp_core::DocumentFormat::WpdOle2
                 | wp_core::DocumentFormat::WpdEncrypted
         );
-        // File name codes show the name the document is saved under, as in WP.
-        if self.active_mut().document.refresh_filenames(&full_path_text(path)) > 0 {
-            self.re_render();
-        }
         let opts = PageRenderer::layout_options(&self.config);
         let session = &mut self.sessions[self.active_session];
         let layout = (is_wpd && session.document.save_needs_layout()).then(|| {
@@ -3875,7 +3871,16 @@ impl AppState {
             None
         };
         s.recovered = None;
-        s.dirty = false;
+        // File name codes show the name the document is saved under. As in WP 8.1 the file just
+        // written still holds the name from before the save (seen live: a document saved as
+        // `c.wpd` and then as `c2.wpd` reads `c.wpd` inside `c2.wpd`); only the window changes.
+        // The change is kept in the undo history, whose older entries would otherwise be undone
+        // at the wrong place.
+        let shown = full_path_text(path);
+        if self.edit_with_undo(|doc, _| doc.refresh_filenames(&shown)).0 > 0 {
+            self.re_render();
+        }
+        self.active_mut().dirty = false;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -5344,6 +5349,12 @@ mod tests {
         let first = dir.join("first.wpd");
         state.save_document_file(&first, None, None).unwrap();
         assert_eq!(state.document().plain_text(), "File: first.wpd");
+        assert!(!state.is_dirty(), "the new name is no change to save");
+        // As in WP, the file of that save still holds the name from before (none here); the
+        // next save writes the name.
+        let saved = Document::from_wpd_bytes(&fs::read(&first).unwrap()).unwrap();
+        assert_eq!(saved.plain_text(), "File: ");
+        state.save_document_file(&first, None, None).unwrap();
         let saved = Document::from_wpd_bytes(&fs::read(&first).unwrap()).unwrap();
         assert_eq!(saved.plain_text(), "File: first.wpd");
         assert!(saved.reveal_codes_string().contains("[Filename]first.wpd"));
@@ -5358,6 +5369,26 @@ mod tests {
         other.insert_filename(true);
         let want = format!("File: second.wpd {}", second.display());
         assert_eq!(other.document().plain_text(), want);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The name written by a save is no edit: what was typed before it is still undone whole.
+    #[test]
+    fn undo_after_a_save_that_changed_a_filename_removes_what_was_typed() {
+        let dir = std::env::temp_dir().join(format!("wx_fname_undo_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut state = test_state("", false);
+        state.insert_filename(false);
+        state.insert_text(" tail");
+        state.save_document_file(&dir.join("a_long_name.wpd"), None, None).unwrap();
+        assert_eq!(state.document().plain_text(), "a_long_name.wpd tail");
+        // The first undo takes the name back, the second what was typed.
+        assert!(state.undo());
+        assert_eq!(state.document().plain_text(), " tail");
+        assert!(state.undo());
+        assert_eq!(state.document().plain_text(), "");
+        assert!(state.redo() && state.redo());
+        assert_eq!(state.document().plain_text(), "a_long_name.wpd tail");
         fs::remove_dir_all(&dir).ok();
     }
 

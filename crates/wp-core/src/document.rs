@@ -5313,10 +5313,11 @@ impl Document {
 
     /// Write the name of the file at `path` into every file name code of the text, headers,
     /// footers and notes, as WP does when it opens or saves a document. Returns the number of
-    /// names changed. This is no edit of the user's: it cannot be undone.
+    /// names changed. The change moves the text behind a name, so a caller that keeps an undo
+    /// history must record it like an edit (inside an undo capture): entries made before it would
+    /// otherwise be undone at the wrong place.
     pub fn refresh_filenames(&mut self, path: &str) -> usize {
         use crate::filename::outdated_filenames;
-        let capture = self.undo_capture.take();
         let mut changed = 0;
         for (code_at, range, code, text) in outdated_filenames(self.tokens.iter(), path).into_iter().rev() {
             let mut new: Vec<Token> = vec![Token::RawVariable(code)];
@@ -5347,13 +5348,15 @@ impl Document {
                 packets.push((pkt.id, tokens));
             }
         }
+        if !packets.is_empty() {
+            self.snapshot_prefix_replace_if_capturing();
+        }
         if let (Some(prefix), false) = (&mut self.wpd_prefix, packets.is_empty()) {
             for (pid, tokens) in &packets {
                 prefix.update_subdocument_packet(*pid, tokens);
             }
             self.mark_prefix_dirty();
         }
-        self.undo_capture = capture;
         changed
     }
 
