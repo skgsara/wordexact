@@ -264,6 +264,11 @@ impl<T: Default> GapBuffer<T> {
         self.hole += n;
         self.release_idle_room();
     }
+    /// `splice_range` for a caller that does not want the removed elements.
+    pub fn replace_range(&mut self, start: usize, end: usize, replacement: impl IntoIterator<Item = T>) {
+        self.discard_range(start, end);
+        self.insert_iter(start.min(end).min(self.len()), replacement);
+    }
     /// Replace `[start, end)` with `replacement`, returning the removed elements in forward order.
     pub fn splice_range(
         &mut self,
@@ -468,6 +473,10 @@ mod tests {
         gb.discard_range(0, 400);
         gb.insert(50, 7);
         assert_eq!(gb.to_vec(), [&left[400..450], &[7][..], &left[450..]].concat());
+        let mut spliced = gb.clone();
+        gb.replace_range(10, 60, [1, 2, 3]);
+        spliced.splice_range(10, 60, [1, 2, 3]);
+        assert_eq!(gb.to_vec(), spliced.to_vec());
         // Deleting a little from a long text gives nothing back.
         let mut gb = GapBuffer::from_vec(all.clone());
         gb.drain_range(100, 100 + IDLE_ROOM);

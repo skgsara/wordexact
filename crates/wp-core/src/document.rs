@@ -858,7 +858,7 @@ impl Document {
         for patch in entry.token_patches.iter().rev() {
             let end = patch.pos + patch.inserted.len();
             self.tokens
-                .splice_range(patch.pos, end, patch.removed.iter());
+                .replace_range(patch.pos, end, patch.removed.iter());
             let delta = patch.removed.len() as isize - patch.inserted.len() as isize;
             self.record_token_edit(patch.pos, end, delta);
         }
@@ -891,7 +891,7 @@ impl Document {
         for patch in &entry.token_patches {
             let end = patch.pos + patch.removed.len();
             self.tokens
-                .splice_range(patch.pos, end, patch.inserted.iter());
+                .replace_range(patch.pos, end, patch.inserted.iter());
             let delta = patch.inserted.len() as isize - patch.removed.len() as isize;
             self.record_token_edit(patch.pos, end, delta);
         }

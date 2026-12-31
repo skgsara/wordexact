@@ -153,11 +153,18 @@ fn cutting_and_pasting_a_long_text_takes_little_memory() {
     assert!(undo.estimated_bytes() < 4 * text.len(), "{} bytes to undo", undo.estimated_bytes());
     let all = |d: &Document| d.plain_text_range(d.min_cursor(), d.tokens().len());
     assert_eq!(all(&d), text);
+    // Undo and Redo of both steps: no list of the tokens that go, and room only for those
+    // that come.
     let mut none = None;
-    assert!(undo.undo(&mut d, &mut none) && all(&d).is_empty());
-    assert!(undo.undo(&mut d, &mut none) && all(&d) == text);
-    assert!(undo.redo(&mut d, &mut none) && all(&d).is_empty());
-    assert!(undo.redo(&mut d, &mut none) && all(&d) == text);
+    for (step, empty) in [(0, true), (0, false), (1, true), (1, false)] {
+        let (done, peak) = allocated::peak(|| match step {
+            0 => undo.undo(&mut d, &mut none),
+            _ => undo.redo(&mut d, &mut none),
+        });
+        assert!(done && all(&d).is_empty() == empty && (empty || all(&d) == text));
+        let most = if empty { as_tokens / 4 } else { as_tokens * 5 / 4 };
+        assert!(peak < most, "{peak} bytes to undo or redo {as_tokens} bytes of tokens");
+    }
 }
 
 /// Text from the clipboard goes in as a list of tokens does: the same document, caret and undo
