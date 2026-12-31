@@ -165,14 +165,14 @@ the subject of the other notes.
 |---|---|---|---|
 | Font... | F9 | working | simplified dialog |
 | Line > Tab Set... |  | working |  |
-| Line > Height... |  | missing |  |
+| Line > Height... |  | working | WP's code, see note 32 |
 | Line > Spacing... |  | working |  |
-| Line > Numbering... |  | missing |  |
+| Line > Numbering... |  | missing | bytes read, see note 32; no layout |
 | Line > Center | Shift+F7 | working |  |
 | Line > Flush Right | Shift+Ctrl+F7 | working | Alt+F7 too |
 | Line > Flush Right with Dot Leaders |  | working |  |
 | Line > Other Codes... |  | shallow | a submenu with five of its codes; no dialog |
-| Paragraph > Format... |  | missing |  |
+| Paragraph > Format... |  | working | WP's codes, see note 32 |
 | Paragraph > Drop Cap |  | missing |  |
 | Paragraph > Border/Fill... |  | missing |  |
 | Paragraph > Indent | F7 | working |  |
@@ -187,7 +187,7 @@ the subject of the other notes.
 | Page > Center... |  | working |  |
 | Page > Suppress... |  | working |  |
 | Page > Delay Codes... |  | working |  |
-| Page > Force Page... |  | missing |  |
+| Page > Force Page... |  | working | WP's code, see note 32 |
 | Page > Page Numbering > Numbering... |  | working |  |
 | Page > Page Numbering > Insert Page Number > Page Number | Ctrl+P | working |  |
 | Page > Page Numbering > Insert Page Number > Secondary Number |  | working |  |
@@ -205,9 +205,9 @@ the subject of the other notes.
 | Make It Fit... |  | missing |  |
 | Keep Text Together... |  | working |  |
 | Typesetting > Advance... |  | working |  |
-| Typesetting > Overstrike... |  | missing |  |
+| Typesetting > Overstrike... |  | missing | bytes read, see note 32; no layout |
 | Typesetting > Printer Command... |  | missing |  |
-| Typesetting > Word/Letter Spacing... |  | missing |  |
+| Typesetting > Word/Letter Spacing... |  | shallow | word spacing and letterspacing; not the justification limits, leading adjustment, kerning and baseline choices of WP's dialog |
 | Typesetting > Manual Kerning... |  | missing |  |
 | Envelope... |  | working |  |
 | Labels... |  | working |  |
@@ -294,12 +294,12 @@ the subject of the other notes.
 | Edit | 23 | 17 | 2 | 4 |
 | View | 13 | 5 | 3 | 5 |
 | Insert | 46 | 18 | 7 | 21 |
-| Format | 51 | 34 | 3 | 14 |
+| Format | 51 | 37 | 4 | 10 |
 | Tools | 32 | 15 | 9 | 8 |
 | Window | 5 | 3 | 2 | 0 |
 | Help | 6 | 1 | 1 | 4 |
 | Program (control window) | 8 | 3 | 2 | 3 |
-| **All** | 216 | 109 | 35 | 72 |
+| **All** | 216 | 112 | 36 | 68 |
 
 Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
 places, because both are in WP's menus.

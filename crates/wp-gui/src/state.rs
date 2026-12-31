@@ -945,6 +945,28 @@ impl AppState {
         Ok(count)
     }
 
+    /// Format > Line > Height: `0` automatic, else fixed in WPU (WP's `0xD3 0x00`).
+    pub fn set_line_height(&mut self, wpu: u16) {
+        self.apply_m1_edit("Line Height", |doc, _| doc.set_line_height(wpu));
+    }
+
+    /// Format > Page > Force Page (WP's `0xD3 0x13`).
+    pub fn insert_force_page(&mut self, force: wp_core::codes::ForcedPage) {
+        self.apply_m1_edit("Force Page", |doc, _| doc.insert_force_page(force));
+    }
+
+    /// Format > Typesetting > Word/Letter Spacing (WP's `0xD4 0x23`).
+    pub fn set_letter_word_spacing(&mut self, letter: u16, word: u16) {
+        self.apply_m1_edit("Word/Letter Spacing", |doc, _| {
+            doc.set_letter_word_spacing(letter, word)
+        });
+    }
+
+    /// Format > Paragraph > Format (WP's `0xD3 0x0A` to `0x0D`).
+    pub fn set_paragraph_format(&mut self, spec: &wp_core::format_codes::ParagraphFormatSpec) {
+        self.apply_m1_edit("Paragraph Format", |doc, _| doc.set_paragraph_format(spec));
+    }
+
     /// Ctrl+D: today's date as text, in the date format at the cursor.
     pub fn insert_date_text(&mut self) {
         let format = self.active().document.date_format_at_cursor();
@@ -5363,6 +5385,28 @@ mod tests {
         state.restore_document(0);
         assert_eq!((state.mdi_mode(), state.active_document_index()), (MdiMode::TiledRows, 0));
         assert_eq!(state.document().plain_text(), "one");
+    }
+
+    #[test]
+    fn the_format_commands_write_wps_codes_and_can_be_undone() {
+        let mut state = test_state("first\nsecond", false);
+        state.set_line_height(600);
+        state.insert_force_page(wp_core::codes::ForcedPage::Odd);
+        state.set_paragraph_format(&wp_core::format_codes::ParagraphFormatSpec {
+            left_adjust_wpu: 900,
+            ..Default::default()
+        });
+        state.set_letter_word_spacing(120, 100);
+        let codes = state.document().reveal_codes_string();
+        assert!(
+            codes.ends_with("first[HRt][Ln Height][Force][Lft Mar Adj]second[Wrd/Ltr Spacing]"),
+            "{codes}"
+        );
+        assert!(state.is_dirty());
+        for _ in 0..4 {
+            assert!(state.undo());
+        }
+        assert!(state.document().reveal_codes_string().ends_with("first[HRt]second"));
     }
 
     #[test]

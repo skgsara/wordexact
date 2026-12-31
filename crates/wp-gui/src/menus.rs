@@ -188,6 +188,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // Format
     add("Fo&rmat/&Font...", f(9), normal, A::ShowFontDialog);
     add("Fo&rmat/&Line/&Tab Set...", none, normal, A::ShowTabSetDialog);
+    add("Fo&rmat/&Line/&Height...", none, normal, A::ShowLineHeightDialog);
     add("Fo&rmat/&Line/&Spacing...", none, div, A::ShowLineSpacingDialog);
     add(
         "Fo&rmat/&Line/&Center",
@@ -218,6 +219,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         A::InsertHyphSoftReturn,
     );
     add("Fo&rmat/&Line/&Other Codes/Cancel Hyphenation of Word", none, normal, A::InsertCancelHyph);
+    add("Fo&rmat/&Paragraph/&Format...", none, div, A::ShowParagraphFormatDialog);
     add(
         "Fo&rmat/&Paragraph/&Indent",
         f(7),
@@ -244,6 +246,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("Fo&rmat/Pa&ge/&Center...", none, normal, A::ShowCenterPageDialog);
     add("Fo&rmat/Pa&ge/S&uppress...", none, normal, A::ShowSuppressDialog);
     add("Fo&rmat/Pa&ge/&Delay Codes...", none, normal, A::ShowDelayCodesDialog);
+    add("Fo&rmat/Pa&ge/&Force Page...", none, normal, A::ShowForcePageDialog);
     add("Fo&rmat/Pa&ge/Page &Numbering/&Numbering...", none, normal, A::ShowPageNumberingDialog);
     // ours: WP sets the values inside its Numbering dialog.
     add("Fo&rmat/Pa&ge/Page &Numbering/Number Values...", none, normal, A::ShowNumberValuesDialog);
@@ -309,7 +312,13 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     );
     add("Fo&rmat/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
     add("Fo&rmat/&Keep Text Together...", none, normal, A::ShowKeepTogetherDialog);
-    add("Fo&rmat/&Typesetting/&Advance...", none, div, A::ShowAdvanceDialog);
+    add("Fo&rmat/&Typesetting/&Advance...", none, normal, A::ShowAdvanceDialog);
+    add(
+        "Fo&rmat/&Typesetting/&Word\\/Letter Spacing...",
+        none,
+        div,
+        A::ShowWordLetterSpacingDialog,
+    );
     add("Fo&rmat/En&velope...", none, normal, A::ShowEnvelopeDialog);
     add("Fo&rmat/La&bels...", none, div, A::ShowLabelsDialog);
     add("Fo&rmat/&Styles...", sc | f(8), div, A::ShowStylesDialog);

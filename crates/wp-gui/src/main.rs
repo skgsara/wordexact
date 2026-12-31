@@ -2526,6 +2526,33 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
+                UiAction::ShowLineHeightDialog => {
+                    let now = st_rc.borrow().document().line_height_at_cursor();
+                    if let Some(height) = dialogs::show_line_height_dialog(now) {
+                        st_rc.borrow_mut().set_line_height(height);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowForcePageDialog => {
+                    if let Some(Some(force)) = dialogs::show_force_page_dialog() {
+                        st_rc.borrow_mut().insert_force_page(force);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowWordLetterSpacingDialog => {
+                    let now = st_rc.borrow().document().letter_word_spacing_at_cursor();
+                    if let Some((letter, word)) = dialogs::show_word_letter_spacing_dialog(now) {
+                        st_rc.borrow_mut().set_letter_word_spacing(letter, word);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowParagraphFormatDialog => {
+                    let now = st_rc.borrow().document().paragraph_format_at_cursor();
+                    if let Some(spec) = dialogs::show_paragraph_format_dialog(&now) {
+                        st_rc.borrow_mut().set_paragraph_format(&spec);
+                        need_full_redraw = true;
+                    }
+                }
                 UiAction::ShowZoomDialog => {
                     let now = st_rc.borrow().zoom_choice();
                     if let Some(choice) = dialogs::show_zoom_dialog(now) {

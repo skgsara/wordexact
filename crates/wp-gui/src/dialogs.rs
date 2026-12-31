@@ -1392,6 +1392,152 @@ pub fn show_zoom_dialog(current: crate::state::ZoomChoice) -> Option<crate::stat
     }))
 }
 
+/// Inches typed into a field (with or without the `"`) as WPU, 1200 to the inch.
+fn inches_to_wpu(text: &str) -> Option<i32> {
+    let v: f64 = text.trim().trim_end_matches('"').trim().parse().ok()?;
+    v.is_finite().then(|| (v * 1200.0).round() as i32)
+}
+
+fn wpu_to_inches(wpu: i32) -> String {
+    let text = format!("{:.3}", f64::from(wpu) / 1200.0);
+    format!("{}\"", text.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// Format > Line > Height, as WP's dialog: Auto, or Fixed with a height. Returns the height in
+/// WPU, `0` for Auto.
+pub fn show_line_height_dialog(current_wpu: u16) -> Option<u16> {
+    let mut win = Window::default().with_size(230, 96).with_label("Line Height");
+    win.make_modal(true);
+    let mut auto = RadioRoundButton::new(10, 12, 60, 22, "Auto");
+    let mut fixed = RadioRoundButton::new(74, 12, 62, 22, "Fixed");
+    let mut height = Input::new(140, 12, 76, 24, "");
+    auto.set_value(current_wpu == 0);
+    fixed.set_value(current_wpu != 0);
+    // WP offers the height of a 12 point line when none is set.
+    height.set_value(&wpu_to_inches(if current_wpu == 0 { 224 } else { i32::from(current_wpu) }));
+    let ok = ReturnButton::new(10, 58, 70, 26, "OK");
+    let cancel = Button::new(146, 58, 70, 26, "Cancel");
+    win.end();
+    if !run_modal(win, ok, cancel) {
+        return None;
+    }
+    if auto.value() {
+        return Some(0);
+    }
+    inches_to_wpu(&height.value()).map(|w| w.clamp(1, 0xFFFF) as u16)
+}
+
+/// Format > Page > Force Page, with WP's four choices. `Some(None)` is "None".
+pub fn show_force_page_dialog() -> Option<Option<wp_core::codes::ForcedPage>> {
+    let mut win = Window::default().with_size(210, 190).with_label("Force Page");
+    win.make_modal(true);
+    let mut group = Group::new(8, 18, 194, 122, "Force");
+    group.set_frame(FrameType::EngravedFrame);
+    group.set_align(Align::TopLeft);
+    let mut none = RadioRoundButton::new(18, 26, 170, 22, "None");
+    let odd = RadioRoundButton::new(18, 52, 170, 22, "Current Page Odd");
+    let even = RadioRoundButton::new(18, 78, 170, 22, "Current Page Even");
+    let new_page = RadioRoundButton::new(18, 104, 170, 22, "New Page");
+    none.set_value(true);
+    group.end();
+    let ok = ReturnButton::new(8, 152, 70, 26, "OK");
+    let cancel = Button::new(132, 152, 70, 26, "Cancel");
+    win.end();
+    if !run_modal(win, ok, cancel) {
+        return None;
+    }
+    Some(if odd.value() {
+        Some(wp_core::codes::ForcedPage::Odd)
+    } else if even.value() {
+        Some(wp_core::codes::ForcedPage::Even)
+    } else if new_page.value() {
+        Some(wp_core::codes::ForcedPage::New)
+    } else {
+        None
+    })
+}
+
+/// Format > Typesetting > Word/Letter Spacing: the two groups of WP's dialog. Returns
+/// (letter, word): `0` Normal, `100` WordPerfect Optimal, else percent of optimal.
+pub fn show_word_letter_spacing_dialog(current: (u16, u16)) -> Option<(u16, u16)> {
+    let mut win = Window::default()
+        .with_size(420, 180)
+        .with_label("Word Spacing and Letterspacing");
+    win.make_modal(true);
+    let side = |x: i32, title: &str, value: u16| {
+        let mut group = Group::new(x, 18, 198, 108, None);
+        group.set_label(title);
+        group.set_frame(FrameType::EngravedFrame);
+        group.set_align(Align::TopLeft);
+        let mut normal = RadioRoundButton::new(x + 10, 26, 170, 22, "Normal");
+        let mut optimal = RadioRoundButton::new(x + 10, 50, 170, 22, "WordPerfect Optimal");
+        let mut percent = RadioRoundButton::new(x + 10, 74, 128, 22, "Percent of Optimal:");
+        let mut field = IntInput::new(x + 140, 74, 48, 24, "");
+        normal.set_value(value == 0);
+        optimal.set_value(value == 100);
+        percent.set_value(value != 0 && value != 100);
+        field.set_value(&if value == 0 { 100 } else { value }.to_string());
+        group.end();
+        (normal, optimal, field)
+    };
+    let word = side(8, "Word Spacing", current.1);
+    let letter = side(214, "Letterspacing", current.0);
+    let ok = ReturnButton::new(8, 142, 70, 26, "OK");
+    let cancel = Button::new(342, 142, 70, 26, "Cancel");
+    win.end();
+    if !run_modal(win, ok, cancel) {
+        return None;
+    }
+    let value = |(normal, optimal, field): &(RadioRoundButton, RadioRoundButton, IntInput)| {
+        if normal.value() {
+            0
+        } else if optimal.value() {
+            100
+        } else {
+            // 0 and 100 mean Normal and Optimal; WP's field takes 50 to 250.
+            field.value().trim().parse::<u16>().unwrap_or(100).clamp(50, 250)
+        }
+    };
+    Some((value(&letter), value(&word)))
+}
+
+/// Format > Paragraph > Format, with the four fields of WP's dialog.
+pub fn show_paragraph_format_dialog(
+    current: &wp_core::format_codes::ParagraphFormatSpec,
+) -> Option<wp_core::format_codes::ParagraphFormatSpec> {
+    let mut win = Window::default().with_size(300, 216).with_label("Paragraph Format");
+    win.make_modal(true);
+    let mut first = Input::new(210, 12, 76, 24, "First Line Indent:");
+    let mut spacing = FloatInput::new(210, 42, 76, 24, "Spacing Between Paragraphs:");
+    let mut group = Group::new(8, 88, 284, 78, "Paragraph Adjustments");
+    group.set_frame(FrameType::EngravedFrame);
+    group.set_align(Align::TopLeft);
+    let mut left = Input::new(210, 98, 76, 24, "Left Margin Adjustment:");
+    let mut right = Input::new(210, 130, 76, 24, "Right Margin Adjustment:");
+    group.end();
+    first.set_value(&wpu_to_inches(i32::from(current.first_line_wpu)));
+    left.set_value(&wpu_to_inches(i32::from(current.left_adjust_wpu)));
+    right.set_value(&wpu_to_inches(i32::from(current.right_adjust_wpu)));
+    let lines = f64::from(current.spacing_fp16) / 65536.0;
+    spacing.set_value(format!("{lines:.3}").trim_end_matches('0').trim_end_matches('.'));
+    let ok = ReturnButton::new(8, 178, 70, 26, "OK");
+    let cancel = Button::new(222, 178, 70, 26, "Cancel");
+    win.end();
+    if !run_modal(win, ok, cancel) {
+        return None;
+    }
+    let length = |field: &Input, old: i16| {
+        inches_to_wpu(&field.value()).map_or(old, |w| w.clamp(-32000, 32000) as i16)
+    };
+    let lines: f64 = spacing.value().trim().parse().unwrap_or(lines);
+    Some(wp_core::format_codes::ParagraphFormatSpec {
+        first_line_wpu: length(&first, current.first_line_wpu),
+        spacing_fp16: (lines.clamp(0.5, 100.0) * 65536.0).round() as u32,
+        left_adjust_wpu: length(&left, current.left_adjust_wpu),
+        right_adjust_wpu: length(&right, current.right_adjust_wpu),
+    })
+}
+
 /// View > Toolbars: which bars are shown. The names are those of WP's list; "WordPerfect 8" is
 /// its toolbar.
 pub fn show_toolbars_dialog(shown: (bool, bool, bool)) -> Option<(bool, bool, bool)> {

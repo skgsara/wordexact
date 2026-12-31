@@ -323,7 +323,80 @@ class Phase14(Suite):
         return f"OK (tiled rows {rows[0][1]} px wide, columns {cols[0][1]} px, minimized, Close All -> {title!r})"
 
 
-CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows")
+    def click_in(self, g: Gui, wid: str, dx: int, dy: int) -> None:
+        out = g.run("getwindowgeometry", "--shell", wid)
+        v = dict(line.split("=") for line in out.split())
+        g.run("mousemove", int(v["X"]) + dx, int(v["Y"]) + dy)
+        g.run("click", 1)
+        time.sleep(0.3)
+
+    def fill(self, g: Gui, wid: str, dx: int, dy: int, text: str) -> None:
+        self.click_in(g, wid, dx, dy)
+        g.run("key", "ctrl+a")
+        g.run("type", text)
+        time.sleep(0.2)
+
+    def format(self) -> str:
+        """The Format commands that write WP's own codes (docs/re/32-format-menu-codes.md)."""
+        doc = self.tmp / "format.wpd"
+        script = self.tmp / "make.jsonl"
+        cmds = [
+            {"cmd": "insert_text", "text": "First paragraph.\nSecond paragraph here.\nThird.\n"},
+            {"cmd": "save_wpd", "path": str(doc)},
+        ]
+        script.write_text("".join(json.dumps(c) + "\n" for c in cmds))
+        subprocess.check_output([str(self.cli), "json", "--script", str(script)], env=self.env)
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+Home", "Down", "End")
+        # Format > Line > Height: Fixed, 0.5".
+        self.menu(g, "r", "l", sub=1)
+        wid = g.dialog("Line Height", 5.0)
+        self.click_in(g, wid, 84, 23)
+        self.fill(g, wid, 170, 24, "0.5")
+        self.click_in(g, wid, 45, 71)
+        g.no_dialog()
+        # Format > Paragraph > Format: first line 0.5", left margin adjustment 0.75".
+        self.menu(g, "r", "p", sub=0)
+        wid = g.dialog("Paragraph Format", 5.0)
+        self.fill(g, wid, 240, 24, "0.5")
+        self.fill(g, wid, 240, 110, "0.75")
+        self.click_in(g, wid, 43, 191)
+        g.no_dialog()
+        # Format > Typesetting > Word/Letter Spacing: letterspacing 120% of optimal.
+        self.menu(g, "r", "t", sub=1)
+        wid = g.dialog("Word Spacing", 5.0)
+        self.click_in(g, wid, 232, 85)
+        self.fill(g, wid, 374, 86, "120")
+        self.click_in(g, wid, 43, 155)
+        g.no_dialog()
+        # Format > Page > Force Page: Current Page Odd, on the third paragraph.
+        g.key("Down")
+        self.menu(g, "r", "g", sub=4)
+        wid = g.dialog("Force Page", 5.0)
+        self.click_in(g, wid, 30, 63)
+        self.click_in(g, wid, 43, 165)
+        g.no_dialog()
+        g.key("ctrl+s")
+        time.sleep(0.6)
+        codes = self.codes(doc)
+        want = ("First paragraph.[HRt][Ln Height][First Ln Ind][Lft Mar Adj]"
+                "Second paragraph here.[Wrd/Ltr Spacing][HRt][Force]Third.")
+        assert want in codes, codes
+        data = doc.read_bytes()
+        wp_bytes = {
+            "Ln Height": bytes.fromhex("d3000e00000200580200000e00d3"),
+            "First Ln Ind": bytes.fromhex("d30b0e00000200580200000e00d3"),
+            "Lft Mar Adj": bytes.fromhex("d30c0e00000200840300000e00d3"),
+            "Wrd/Ltr Spacing": bytes.fromhex("d42312000004007800640064006400" "1200d4"),
+            "Force": bytes.fromhex("d3130b0000010001" "0b00d3"),
+        }
+        missing = [name for name, b in wp_bytes.items() if b not in data]
+        assert not missing, f"not as WP writes them: {missing}"
+        shutil.copyfile(doc, self.shots / "format.wpd")
+        return f"OK ({len(wp_bytes)} codes with the bytes WP writes)"
+
+
+CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format")
 
 
 def main() -> int:

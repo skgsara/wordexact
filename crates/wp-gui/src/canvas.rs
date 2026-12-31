@@ -71,6 +71,10 @@ pub enum UiAction {
     ShowUndoHistoryDialog,
     ShowRepeatDialog,
     ShowZoomDialog,
+    ShowLineHeightDialog,
+    ShowForcePageDialog,
+    ShowWordLetterSpacingDialog,
+    ShowParagraphFormatDialog,
     /// Insert > Other > Filename (`false`) or Path and Filename (`true`).
     InsertFilename(bool),
     /// Insert > File.
