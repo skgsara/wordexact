@@ -12,10 +12,12 @@ open, page through, count and re-save a whole batch, so no dialog has to be
 driven. If xwp stops making progress (a dialog, a hang), the file it stopped on
 is recorded with a screenshot, xwp is restarted, and the batch goes on. WP's
 `cvt` program supplies its plain-text view. Interrupted runs resume.
+WP keeps the line and page ends stored in a WP 6-8 file wherever it has no reason
+to lay the text out again, so these files go through WP a second time without them.
 
 Step 2, `compare`: run wp-cli on the original files and report, per file:
-text equal, page count equal, raw (undecoded) codes, graphics boxes and lines
-that are not laid out or imported, import errors and, for legacy files, how the formatting codes
+text equal, page count equal, soft line ends equal (same text around them), raw
+(undecoded) codes, graphics boxes and lines that are not laid out or imported, import errors and, for legacy files, how the formatting codes
 differ from those in WP's converted file. JSON plus a short table.
 
   python3 scripts/compare_real_files.py oracle  [--sets legacy native shipped]
@@ -199,6 +201,55 @@ def run_oracle(files: list[dict], wp_cli: Path, display: int, batch_size: int, s
     shutil.rmtree(batch, ignore_errors=True)
 
 
+def without_soft_ends(data: bytes) -> bytes:
+    """The file without its stored soft line and page ends, so that WP lays out all of it."""
+    start = u32(data, 4)
+    out = bytearray(data[:start])
+    i, n = start, len(data)
+    while i < n:
+        b, sub = data[i], data[i + 1] if i + 1 < n else 0
+        size = 1 if b < 0xD0 else FIXED_LEN.get(b, 1) if b >= 0xF0 else max(u16(data, i + 2), 5)
+        if b in (0xCD, 0xCE, 0xCF) or (b == 0xD0 and sub in SOFT_ENDS):
+            # The end took the place of a space, except after a hyphen or a space.
+            out += b"" if out[-1] in (0x80, 0x84) else b"\x80"
+        elif b in (0xCA, 0xCB, 0x87) or (b == 0xD0 and sub in (4, 5, 6, 0x17, 0x18, 0x19)):
+            out += b"\xcc"
+        elif b != 0xBC:
+            out += data[i:i + size]
+        i += size
+    if u32(data, 20) == n:
+        out[20:24] = len(out).to_bytes(4, "little")
+    return bytes(out)
+
+
+def run_reflow(files: list[dict], wp_cli: Path, display: int, batch_size: int, stall: int, retry: bool) -> None:
+    """Have WP lay out WP 6-8 files from scratch."""
+    def pending(f: dict) -> bool:
+        c = f["cache"]
+        if f["set"] == "legacy" or not (c / "xwp.wpd").is_file() or (c / "reflow.wpd").is_file():
+            return False
+        return retry or not (c / "reflow.failed").is_file()
+
+    todo = [dict(f, reflow=True) for f in {f["sha"]: f for f in files if pending(f)}.values()]
+    print(f"reflow: {len(todo)} to do", flush=True)
+    if not todo:
+        return
+    batch = (CACHE / f"_batch_{os.getpid()}").resolve()
+    with Xwp(display, batch) as wp:
+        for start in range(0, len(todo), batch_size):
+            group = todo[start:start + batch_size]
+            shutil.rmtree(batch, ignore_errors=True)
+            for d in ("in", "out", "cvt"):
+                (batch / d).mkdir(parents=True)
+            for i, f in enumerate(group, 1):
+                (batch / "in" / f"{i}.wp").write_bytes(without_soft_ends(f["path"].read_bytes()))
+            first = 1
+            while first <= len(group):
+                first = run_batch(wp, wp_cli, batch, group, first, stall)
+            print(f"reflow: {min(start + batch_size, len(todo))}/{len(todo)}", flush=True)
+    shutil.rmtree(batch, ignore_errors=True)
+
+
 def run_batch(wp: Xwp, wp_cli: Path, batch: Path, group: list[dict], first: int, stall: int) -> int:
     """Run xwp over group[first-1:]; return the next index still to do."""
     (batch / "m.src").write_text(MACRO % (first, len(group)))
@@ -234,6 +285,12 @@ def run_batch(wp: Xwp, wp_cli: Path, batch: Path, group: list[dict], first: int,
 
 def store(f: dict, batch: Path, i: int, status: str, saved: Path | None, pages, last_no) -> None:
     c = f["cache"]
+    if f.get("reflow"):
+        if saved:
+            shutil.copyfile(saved, c / "reflow.wpd")
+        else:
+            (c / "reflow.failed").write_text(status)
+        return
     c.mkdir(parents=True, exist_ok=True)
     if saved:
         shutil.copyfile(saved, c / "xwp.wpd")
@@ -256,6 +313,10 @@ SHORT_CHARS = bytes((35, 34, 37, 36, 31, 30, 27, 33, 29, 77, 76, 39, 38, 45, 41,
 # Functions whose first prefix ID holds text: headers, notes, comments and Delay Codes.
 SUBDOCUMENTS = {(0xD6, k) for k in range(6)} | {(0xD7, 0), (0xD7, 2), (0xD4, 0x1D), (0xD1, 0x15)}
 # Single-byte codes WP 8.1 writes as variable-length functions when it saves.
+# Subgroups of 0xD0 for ends of lines, columns and pages that WP put in itself.
+SOFT_ENDS = (1, 2, 3, 0x14, 0x15, 0x16)
+# Characters of set 10 in WP's order, as far as the corpus has them.
+CYRILLIC = "".join(c + c.lower() for c in "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ") + "ІіЇїЄєҐґ"
 LONG_FORMS = {0xC9: "D0.07", 0xBF: "D0.11", 0x8C: "CC"}
 
 
@@ -278,6 +339,9 @@ class Wpd:
             size, at = u32(data, o + 6), u32(data, o + 10)
             self.packets[k] = (data[o + 1], data[at:at + size])
         start, end = u32(data, 4), u32(data, 20) if index >= 24 else len(data)
+        # What the bytes 01-7F stand for, if the file says so: (character, set) pairs.
+        table = next((d for kind, d in self.packets.values() if kind == 0x06), b"")
+        self.byte_chars = table[u16(table, 5):u16(table, 5) + 254] if len(table) > 254 else b""
         # Some files have a stray byte after the size given in the header.
         self.main = list(self.codes(data[start:end if start <= end else len(data)]))
 
@@ -331,6 +395,8 @@ class Wpd:
                 live = False
             elif live:
                 continue
+            elif self.byte_chars and 1 <= b < 0x80:
+                out.append("\\{1},{0}\\".format(*self.byte_chars[2 * b - 2:2 * b]))
             elif 0x21 <= b < 0x80:
                 out.append(chr(b))
             elif 1 <= b <= 0x20:
@@ -344,6 +410,37 @@ class Wpd:
             elif notes and depth < 4 and (b, sub) in SUBDOCUMENTS:
                 out.append(" " + self.text(self.notes(pids), True, depth + 1) + " ")
         return "".join(out)
+
+    def soft_breaks(self) -> collections.Counter:
+        """The places of WP's soft line ends, see `break_places`."""
+        text, ends = [], []
+        undone = hidden = 0
+        for b, sub, _f, _pids, nd in self.main:
+            if b == 0xF1 and nd[:1] in (b"\0", b"\1"):
+                undone = max(0, undone + (1 if nd[0] == 0 else -1))
+            elif undone:
+                continue
+            elif b in (0x8D, 0x8E):  # hidden text, for instance below the end of a fixed row
+                hidden = b == 0x8D
+            elif hidden:
+                continue
+            elif 1 <= b < 0x80 and self.byte_chars:
+                text.append(self.letter(*self.byte_chars[2 * b - 2:2 * b]))
+            elif 1 <= b <= 0x20:
+                text.append("§")
+            elif b < 0x80:
+                text.append(chr(b) if chr(b).isalnum() else "")
+            elif b == 0xF0 and len(nd) == 2:
+                text.append(self.letter(*nd))
+            elif b in (0xCD, 0xCE, 0xCF) or (b == 0xD0 and sub in SOFT_ENDS):
+                ends.append(len(text))
+        return break_places(text, ends)
+
+    @staticmethod
+    def letter(char: int, charset: int) -> str:
+        if charset == 0:
+            return chr(char) if chr(char).isalnum() else ""
+        return CYRILLIC[char] if charset == 10 and char < len(CYRILLIC) else "§"
 
     def names(self, codes=None, depth=0) -> list[str]:
         """The formatting codes in order, without what cannot matter: prefix IDs and old values."""
@@ -386,6 +483,25 @@ class Wpd:
         if (b, sub) == (0xD4, 0x1B):
             return ":" + nd[:2].hex()
         return ""
+
+
+def break_places(text: list[str], ends: list[int]) -> collections.Counter:
+    """Each line end as the 20 letters before and the 8 after it."""
+    joined, at = "".join(text), [0]
+    for piece in text:
+        at.append(at[-1] + len(piece))
+    return collections.Counter((joined[max(0, at[e] - 20):at[e]], joined[at[e]:at[e] + 8]) for e in ends if at[e])
+
+
+def our_soft_breaks(layout: dict) -> collections.Counter:
+    text, ends = [], []
+    for page in layout["pages"]:
+        for line in page["lines"]:
+            text += ["" if c == "\xa0" or (c < "\x80" and not c.isalnum()) else c if c < "\x80" or c in CYRILLIC else "§"
+                     for c in line["text"]]
+            if line["ended_by"].startswith("Soft"):
+                ends.append(len(text))
+    return break_places(text, ends)
 
 
 def squeeze(s: str) -> str:
@@ -472,6 +588,13 @@ def compare_one(f: dict, cli: Path, tmp: Path) -> dict:
     if f["set"] != "legacy":
         # Boxes and lines of the main text that the layout leaves out.
         row["graphics_missing"] = lay["graphics_codes_not_shown"]
+    # WP laid out imported files itself when it opened them.
+    laid_out = cache / ("xwp.wpd" if f["set"] == "legacy" else "reflow.wpd")
+    if laid_out.exists():
+        wp_breaks, our_breaks = Wpd(laid_out.read_bytes()).soft_breaks(), our_soft_breaks(lay)
+        row["breaks"] = sum(wp_breaks.values())
+        row["our_breaks"] = sum(our_breaks.values())
+        row["breaks_equal"] = sum((wp_breaks & our_breaks).values())
     if not wp_file.exists():
         return row
     wp = Wpd(wp_file.read_bytes())
@@ -527,6 +650,7 @@ def compare(files: list[dict], args) -> int:
             "text_equal": sum(x["text_equal"] for x in judged),
             "pages_judged": len(paged),
             "pages_equal": sum(x["pages_equal"] for x in paged),
+            **{k: sum(x.get(k, 0) for x in r) for k in ("breaks", "our_breaks", "breaks_equal")},
             "graphics_missing": sum(x.get("graphics_missing", 0) for x in r),
             "merge_codes": sum(x.get("merge_codes", 0) for x in r),
             "raw_codes": sum(raw.values()),
@@ -538,6 +662,7 @@ def compare(files: list[dict], args) -> int:
             summary[st]["code_diff_top"] = diff.most_common(60)
     args.out.write_text(json.dumps({"summary": summary, "files": rows}, indent=1, ensure_ascii=False) + "\n")
     cols = ("files", "import_errors", "text_equal", "text_judged", "pages_equal", "pages_judged",
+            "breaks_equal", "breaks", "our_breaks",
             "codes_equal", "codes", "raw_codes", "graphics_missing", "merge_codes")
     print(f"{'set':9}" + "".join(f"{c:>17}" for c in cols))
     for st, v in summary.items():
@@ -564,6 +689,7 @@ def main() -> int:
         sys.exit("no files: run scripts/fetch_wpd_corpus.py --from-release and scripts/setup_reference.sh")
     if args.step == "oracle":
         run_oracle(files, args.wp_cli.resolve(), args.display, args.batch, args.stall, args.retry)
+        run_reflow(files, args.wp_cli.resolve(), args.display, args.batch, args.stall, args.retry)
         return 0
     return compare(files, args)
 
