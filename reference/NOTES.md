@@ -225,3 +225,22 @@ python3 scripts/diff_phase9_m2.py --wp-cli-only \
 ```
 
 All generated PDFs, Ghostscript renders, live oracle captures (`live_oracle/`), bisect probes (`reference/phase9_m2_probes/`), staged CI Charter fonts (`reference/ci_stage_fonts/`), and parity reports (`reference/ci_parity_m2/`) stay strictly under gitignored `reference/`. See `docs/re/15-longdoc-legal-academic.md` for empirical wire formats, the `0xDC 0x11` collision bisect/fix, live WP 8.1 cross-open quirks, and full verification counts.
+
+## 15. WP's Own Print Output and Glyph Bitmaps (Local Only)
+
+Genuine WP 8.1 PostScript is the print reference and the source of WP's glyph bitmaps. Both scripts
+keep everything under gitignored directories here; nothing of it may be committed.
+
+```bash
+python3 scripts/wp_print_reference.py setup --display 97     # once, about 45 s, needs Docker and Xvfb
+python3 scripts/wp_print_reference.py print some.wpd --out /tmp/ps
+python3 scripts/compare_real_files.py printed --sets native shipped
+python3 scripts/glyph_reference.py collect --faces base       # then: compare --faces base
+```
+
+- `reference/print/xwppmgr`: private copy of Print Manager with one byte changed (why and which:
+  `docs/re/09-postscript-pdf-export.md`, section 1). Used only for the one-time printer setup.
+- `reference/print/wprc/`: the two settings files WP wrote for the printer "Passthru PostScript"
+  with destination Disk. With them `wprint` prints headless.
+- `reference/glyphs/<face>/<size>.json`: WP's bitmaps of the characters 33-126, taken from the
+  Type 3 fonts of its PostScript (`docs/re/29-glyph-rasterizer.md`, section 0.1).
