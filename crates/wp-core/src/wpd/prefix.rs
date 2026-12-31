@@ -605,6 +605,16 @@ impl PrefixPacket {
     }
 }
 
+fn font_descriptor(start: &[u8], font_name: &str) -> Vec<u8> {
+    // Name with the end WP 8.1 writes for the fonts in its own list.
+    let mut tail: Vec<u8> = font_name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    tail.extend_from_slice(&[0; 8]);
+    let mut data = start.to_vec();
+    data.extend_from_slice(&u16::try_from(tail.len()).unwrap_or(u16::MAX).to_le_bytes());
+    data.extend_from_slice(&tail);
+    data
+}
+
 /// Complete parsed prefix area of a WordPerfect 6/7/8 document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WpdPrefix {
@@ -1441,10 +1451,6 @@ impl WpdPrefix {
             return existing.id;
         }
 
-        // Name with the end WP 8.1 writes for the fonts in its own list.
-        let mut tail: Vec<u8> = font_name.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        tail.extend_from_slice(&[0; 8]);
-
         // Average width, ascent, height of x, descent (all of 10000), slant, family, pitch and
         // weight. WP goes by the name, and by these if it does not have the font.
         const SANS: [&str; 16] = [
@@ -1452,30 +1458,33 @@ impl WpdPrefix {
             "verdana", "tahoma", "calibri", "geneva", "avant garde", "kabel", "segoe",
         ];
         let lower = font_name.to_ascii_lowercase();
-        let mut header: [u8; 24] = if lower.contains("courier") || lower.contains("mono") {
+        let header: [u8; 22] = if lower.contains("courier") || lower.contains("mono") {
             [
                 0x3C, 0x00, 0xA6, 0x18, 0xF4, 0x10, 0x04, 0x06, 0x00, 0x00, 0x01, 0x39, 0x10, 0x00,
-                0x70, 0x60, 0x00, 0x2B, 0x05, 0x00, 0x00, 0x14, 0x00, 0x00,
+                0x70, 0x60, 0x00, 0x2B, 0x05, 0x00, 0x00, 0x14,
             ]
         } else if SANS.iter().any(|s| lower.contains(s)) {
             [
                 0x2C, 0x00, 0x0C, 0x1C, 0x6E, 0x14, 0x16, 0x08, 0x00, 0x00, 0x16, 0x41, 0x10, 0x00,
-                0x70, 0x60, 0x00, 0x17, 0x08, 0x00, 0x00, 0x14, 0x00, 0x00,
+                0x70, 0x60, 0x00, 0x17, 0x08, 0x00, 0x00, 0x14,
             ]
         } else {
             [
                 0x29, 0x00, 0xEA, 0x1A, 0x62, 0x11, 0x34, 0x08, 0x00, 0x00, 0x11, 0x09, 0x10, 0x00,
-                0x70, 0x60, 0x00, 0x1B, 0x01, 0x00, 0x00, 0x14, 0x00, 0x00,
+                0x70, 0x60, 0x00, 0x1B, 0x01, 0x00, 0x00, 0x14,
             ]
         };
-        let tail_len = (tail.len() as u16).to_le_bytes();
-        header[22] = tail_len[0];
-        header[23] = tail_len[1];
+        self.append_packet(0x00, PACKET_DESIRED_FONT, 1, font_descriptor(&header, font_name))
+    }
 
-        let mut data = Vec::with_capacity(24 + tail.len());
-        data.extend_from_slice(&header);
-        data.extend_from_slice(&tail);
-        self.append_packet(0x00, PACKET_DESIRED_FONT, 1, data)
+    /// The Desired Font packet with the first 22 bytes and the name given.
+    pub(crate) fn add_font_descriptor(&mut self, start: &[u8], font_name: &str) -> u16 {
+        let data = font_descriptor(start, font_name);
+        let known = self.packets.iter().find(|p| p.packet_type == PACKET_DESIRED_FONT && p.data == data);
+        match known {
+            Some(p) => p.id,
+            None => self.append_packet(0x00, PACKET_DESIRED_FONT, 1, data),
+        }
     }
 
     /// Append a Style Data (`0x30`) packet and return `(pid, hash)`.

@@ -5,8 +5,10 @@
 //! decoder as a native one. The code table and its evidence are in
 //! `docs/re/22-real-file-comparison.md`.
 
+mod fonts;
 mod graphics;
 
+use fonts::{Font, Fonts};
 use std::collections::BTreeMap;
 
 use crate::codes::{
@@ -131,19 +133,11 @@ fn spacing_16_16(v: u16) -> u32 {
     hundredths * 65_536 / 100
 }
 
-struct FontEntry {
-    id: [u8; 3],
-    metrics: Vec<u8>,
-    name: String,
-}
-
 /// Prefix data of a WP 5.x file.
 struct Source<'a> {
     /// First packet of each type.
     packets: BTreeMap<u16, &'a [u8]>,
-    fonts: Vec<FontEntry>,
-    /// Font names of a WP 5.0 file, in order.
-    names: Vec<String>,
+    fonts: Fonts,
     pictures: Vec<&'a [u8]>,
 }
 
@@ -151,9 +145,6 @@ impl<'a> Source<'a> {
     /// Walk the chain of index blocks that starts at offset 16.
     fn parse(file: &'a [u8], doc_start: usize) -> Self {
         let mut packets: BTreeMap<u16, &'a [u8]> = BTreeMap::new();
-        let mut fonts = Vec::new();
-        let mut pool: &[u8] = &[];
-        let mut lists: &[u8] = &[];
         let mut pictures = Vec::new();
         let dword =
             |at: usize| Some(u32::from(word(file, at)?) | u32::from(word(file, at + 2)?) << 16);
@@ -175,11 +166,8 @@ impl<'a> Source<'a> {
                     file.get(p..end)
                 });
                 if let Some(d) = data.filter(|d| !d.is_empty()) {
-                    match kind {
-                        0x07 => pool = d,
-                        0x0F => lists = d,
-                        0x08 => pictures = graphics::pictures(file, usize::try_from(ptr).unwrap_or(usize::MAX)),
-                        _ => {}
+                    if kind == 0x08 {
+                        pictures = graphics::pictures(file, usize::try_from(ptr).unwrap_or(usize::MAX));
                     }
                     packets.entry(kind).or_insert(d);
                 }
@@ -192,55 +180,13 @@ impl<'a> Source<'a> {
             }
             pos = next;
         }
-        for e in lists.chunks_exact(86) {
-            let at = usize::from(word(e, 18).unwrap_or(0));
-            fonts.push(FontEntry {
-                id: [e[20], e[21], e[22]],
-                metrics: e[27..45].to_vec(),
-                name: c_string(pool.get(at..).unwrap_or(&[])),
-            });
-        }
-        let names = pool.split(|&b| b == 0).map(c_string).collect();
+        let packet = |kind: u16| packets.get(&kind).copied().unwrap_or(&[]);
+        let fonts = Fonts::parse(packet(0x07), packet(0x0F), packet(0x30));
         Self {
             packets,
             fonts,
-            names,
             pictures,
         }
-    }
-
-    /// Typeface of a Font code (`0xD1 0x01`), without the weight and pitch words WP removes.
-    fn font_name(&self, body: &[u8]) -> String {
-        let listed = if body.len() >= 31 {
-            self.fonts
-                .iter()
-                .find(|f| f.id[..] == body[25..28])
-                .or_else(|| self.fonts.iter().find(|f| f.metrics[..] == body[5..23]))
-                .map(|f| f.name.as_str())
-        } else {
-            let at = if body.get(17) == Some(&0) { 19 } else { 25 };
-            body.get(at)
-                .and_then(|&i| self.names.get(usize::from(i)))
-                .map(String::as_str)
-        };
-        let mut name = listed.unwrap_or("");
-        name = name.split('(').next().unwrap_or("").trim_end();
-        while let Some((head, last)) = name.rsplit_once(' ') {
-            if !["Bold", "Italic", "Oblique", "Condensed", "Narrow"].contains(&last) {
-                break;
-            }
-            name = head.trim_end();
-        }
-        if !name.is_empty() {
-            return name.to_string();
-        }
-        // No name in the file: choose by the family the Font code describes.
-        match body.get(13..15) {
-            Some([0x04, 0x11]) => "Courier New",
-            Some([0x00, 0x10]) => "Arial",
-            _ => "Times New Roman",
-        }
-        .to_string()
     }
 }
 
@@ -256,8 +202,8 @@ fn font_size(body: &[u8]) -> Option<u16> {
 
 /// Automatic line height WP's converter assumes: 1/3 WPU per 1/50 point, 2 points more unless
 /// the font is a fixed-pitch one.
-fn line_height(body: &[u8], size: u16) -> u16 {
-    let fixed_pitch = body.get(16) == Some(&0x40);
+fn line_height(metrics: &[u8], size: u16) -> u16 {
+    let fixed_pitch = metrics.get(11) == Some(&0x40);
     (if fixed_pitch {
         size
     } else {
@@ -292,7 +238,7 @@ struct TableRow {
 }
 
 struct Translator<'a> {
-    src: Source<'a>,
+    src: &'a Source<'a>,
     prefix: WpdPrefix,
     styles: BTreeMap<Vec<u8>, u16>,
     borders: BTreeMap<u8, u16>,
@@ -359,8 +305,9 @@ pub(crate) fn translate(file: &[u8], doc_start: usize) -> (WpdPrefix, Vec<u8>) {
     // The initial font packet holds a count, the font's packet number and its size.
     let font = prefix.packets.get(1).and_then(|p| last_words::<2>(&p.data));
     let [face, size] = font.unwrap_or([0, 600]);
+    let src = Source::parse(file, doc_start);
     let mut t = Translator {
-        src: Source::parse(file, doc_start),
+        src: &src,
         prefix,
         styles: BTreeMap::new(),
         borders: BTreeMap::new(),
@@ -564,13 +511,21 @@ pub(crate) fn translate_mac_wp2(s: &[u8]) -> (WpdPrefix, Vec<u8>) {
 impl Translator<'_> {
     /// Document Initial Codes (prefix packet 3). WP 5.x starts fully justified; WP 6-8 does not.
     fn initial_codes(&mut self, out: &mut Vec<u8>) {
-        let codes = self.src.packets.get(&3).copied().unwrap_or(&[]);
-        let mut rest = codes;
+        let src = self.src;
+        if let Some((font, metrics, size)) = src.fonts.first() {
+            self.set_initial_font(&font, metrics, size);
+        }
+        let mut rest = src.packets.get(&3).copied().unwrap_or(&[]);
         let mut plain = Vec::new();
         let mut justified = false;
         while let Some((code, len)) = read_code(rest) {
             match code {
-                Code::Var(0xD1, 0x01, body) => self.set_initial_font(body),
+                Code::Var(0xD1, 0x01, body) => {
+                    if let Some(size) = font_size(body) {
+                        let font = self.src.fonts.of_code(body);
+                        self.set_initial_font(&font, body.get(5..23).unwrap_or(&[]), size);
+                    }
+                }
                 Code::Var(..) => {
                     justified |= matches!(code, Code::Var(0xD0, 0x06, _));
                     plain.extend_from_slice(&rest[..len]);
@@ -587,14 +542,10 @@ impl Translator<'_> {
         self.initial = st.format;
     }
 
-    fn set_initial_font(&mut self, body: &[u8]) {
-        let Some(size) = font_size(body) else {
-            return;
-        };
-        let name = self.src.font_name(body);
-        self.initial_line = line_height(body, size);
+    fn set_initial_font(&mut self, font: &Font, metrics: &[u8], size: u16) {
+        self.initial_line = line_height(metrics, size);
         self.initial.size = size;
-        let pid = self.prefix.add_desired_font_packet(&name);
+        let pid = font.packet(&mut self.prefix);
         self.initial.face = pid;
         if let Some(pkt) = self.prefix.packets.get_mut(1) {
             pkt.data = [1u16, pid, size]
@@ -753,9 +704,8 @@ impl Translator<'_> {
             (0xD1, 0x00) if body.len() >= 6 => put_nd(out, 0xD4, 0x18, &body[3..6]),
             (0xD1, 0x01) => {
                 if let Some(size) = font_size(body) {
-                    let name = self.src.font_name(body);
-                    let pid = self.prefix.add_desired_font_packet(&name);
-                    st.line = line_height(body, size);
+                    let pid = self.src.fonts.of_code(body).packet(&mut self.prefix);
+                    st.line = line_height(body.get(5..23).unwrap_or(&[]), size);
                     (st.format.size, st.format.face) = (size, pid);
                     put_token(out, RawVariableFunction::font_size(u32::from(size)));
                     put_token(out, RawVariableFunction::font_face(pid, u32::from(size)));
