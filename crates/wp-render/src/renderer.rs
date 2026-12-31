@@ -591,6 +591,26 @@ impl RenderedView {
         None
     }
 
+    /// Every graphics box of the text on the screen: its token and its place in canvas pixels, the
+    /// topmost box last.
+    pub fn boxes_px(&self) -> Vec<(usize, DirtyRect)> {
+        let px = |wpu: i32| self.scale.scale_i32(Wpu(wpu).to_pixels(self.dpi));
+        let on_page = |r: &PageScreenRect| {
+            let page = self.document_layout.pages.get(r.page_index);
+            let (x, y, top) = (r.x, r.y, r.content_y_offset_wpu);
+            page.into_iter().flat_map(|p| &p.graphics_boxes).filter(|b| b.token_index > 0).map(move |b| {
+                let rect = DirtyRect {
+                    x: x + px(b.x_wpu),
+                    y: y + px(b.y_wpu - top),
+                    w: px(b.width_wpu),
+                    h: px(b.height_wpu),
+                };
+                (b.token_index, rect)
+            })
+        };
+        self.page_rects.iter().flat_map(on_page).collect()
+    }
+
     /// Return the `LayoutComment` whose left-margin Motif bubble contains `(px_x, px_y)`, if any.
     pub fn comment_at_px(&self, px_x: i32, px_y: i32) -> Option<wp_core::LayoutComment> {
         if self.show_reveal_codes && px_y >= self.split_y_px as i32 {

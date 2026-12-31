@@ -487,6 +487,28 @@ pub enum Command {
         pid: u16,
         text: String,
     },
+    /// Text of the header, footer, watermark, note, comment or box whose code is at `token_index`.
+    GetPartText {
+        token_index: usize,
+    },
+    SetPartText {
+        token_index: usize,
+        text: String,
+    },
+    /// Move and resize the graphics box at `token_index`; offsets are from where it is aligned.
+    ChangeBox {
+        token_index: usize,
+        #[serde(default)]
+        x_offset_wpu: Option<i16>,
+        #[serde(default)]
+        y_offset_wpu: Option<i16>,
+        #[serde(default)]
+        width_wpu: Option<u16>,
+        #[serde(default)]
+        height_wpu: Option<u16>,
+        #[serde(default)]
+        caption: Option<String>,
+    },
     InsertEndnotePlacement {
         #[serde(default)]
         restart_numbering: bool,
@@ -3253,6 +3275,27 @@ impl JsonSession {
                 let toks = wp_core::text_with_numbers(&text);
                 let ok = self.doc.edit_note_subdoc(pid, &toks);
                 Ok(serde_json::json!({ "ok": ok, "pid": pid }))
+            }
+            Command::GetPartText { token_index } => {
+                let (kind, text) = self.doc.part_text(token_index).ok_or("no editable part at that token")?;
+                let caption = self.doc.caption_text(token_index);
+                Ok(serde_json::json!({ "ok": true, "kind": format!("{kind:?}"), "text": text, "caption": caption }))
+            }
+            Command::SetPartText { token_index, text } => {
+                let ok = self.doc.set_part_text(token_index, &text);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::ChangeBox { token_index, x_offset_wpu, y_offset_wpu, width_wpu, height_wpu, caption } => {
+                let mut ok = self.doc.change_box(token_index, |b| {
+                    b.h_offset = x_offset_wpu.unwrap_or(b.h_offset);
+                    b.v_offset = y_offset_wpu.unwrap_or(b.v_offset);
+                    b.width = width_wpu.map_or(b.width, |w| (0, w));
+                    b.height = height_wpu.map_or(b.height, |h| (0, h));
+                });
+                if let Some(caption) = caption {
+                    ok = ok && self.doc.set_box_caption(token_index, &caption);
+                }
+                Ok(serde_json::json!({ "ok": ok }))
             }
             Command::InsertEndnotePlacement { restart_numbering } => {
                 self.doc.insert_endnote_placement(restart_numbering);

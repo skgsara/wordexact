@@ -32,6 +32,7 @@ pub mod native_graphics;
 pub mod native_table;
 pub mod outline;
 mod portable_math;
+pub mod part_text;
 pub mod prefs;
 pub mod print;
 pub mod proofing;

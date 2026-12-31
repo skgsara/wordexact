@@ -670,3 +670,62 @@ fn a_box_in_the_text_has_no_space_around_it_and_stands_beside_other_boxes() {
     let x = page.lines.iter().flat_map(|l| &l.glyphs).find(|g| g.ch == 'x').unwrap();
     assert_eq!(x.x_wpu, inline.x_wpu + inline.width_wpu);
 }
+
+/// Changing the place, size, text and caption of a box leaves the rest of it alone.
+#[test]
+fn boxes_can_be_changed_after_they_were_made() {
+    let mut doc = Document::new();
+    doc.insert_str("text ");
+    let def = GraphicsBoxDef {
+        width_wpu: 2400,
+        height_wpu: 1200,
+        fill_rgb: Some([0xF0, 0xF4, 0xFA]),
+        ..GraphicsBoxDef::default()
+    };
+    let body = wp_core::text_with_numbers("Body");
+    doc.insert_text_box(&body, def, Some(&wp_core::text_with_numbers("Title")));
+    let at = doc.cursor() - 1;
+    let before = doc.box_at(at).unwrap();
+    assert_eq!(doc.part_text(at).unwrap().1, "Body");
+    assert_eq!(doc.caption_text(at).as_deref(), Some("Title"));
+
+    doc.begin_undo_capture();
+    let unchanged = doc.tokens().get(at).unwrap().clone();
+    assert!(doc.change_box(at, |_| ()));
+    assert_eq!(*doc.tokens().get(at).unwrap(), unchanged);
+    assert!(doc.change_box(at, |b| {
+        (b.h_offset, b.v_offset) = (1200, 600);
+        b.width = (0, 3000);
+    }));
+    assert!(doc.set_part_text(at, "New body"));
+    assert!(doc.set_box_caption(at, "New title"));
+    assert!(doc.finish_undo_capture(None, None).is_some());
+
+    let check = |doc: &Document| {
+        let b = doc.box_at(at).unwrap();
+        assert_eq!((b.h_offset, b.v_offset, b.width, b.height), (1200, 600, (0, 3000), before.height));
+        assert_eq!((&b.fill, &b.border, b.wrap, b.counter), (&before.fill, &before.border, before.wrap, before.counter));
+        assert_eq!(doc.part_text(at).unwrap().1, "New body");
+        assert_eq!(doc.caption_text(at).as_deref(), Some("New title"));
+    };
+    check(&doc);
+    check(&Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap());
+
+    assert!(doc.set_box_caption(at, ""));
+    assert_eq!(doc.caption_text(at), None);
+    assert!(doc.set_box_caption(at, "Again"));
+    assert_eq!(doc.caption_text(at).as_deref(), Some("Again"));
+}
+
+/// A copy of a text box shares its text packet until one of them is changed.
+#[test]
+fn changing_a_copied_box_leaves_the_original() {
+    let mut doc = Document::new();
+    doc.insert_text_box(&wp_core::text_with_numbers("one"), GraphicsBoxDef::default(), None);
+    let at = doc.cursor() - 1;
+    let code = doc.tokens().get(at).unwrap().clone();
+    doc.insert_token(code);
+    assert!(doc.set_part_text(at + 1, "two"));
+    assert_eq!(doc.part_text(at).unwrap().1, "one");
+    assert_eq!(doc.part_text(at + 1).unwrap().1, "two");
+}

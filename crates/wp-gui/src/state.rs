@@ -247,6 +247,10 @@ pub struct AppState {
     preferences: Preferences,
     /// Color and shading in percent for Tools > Highlight.
     pub highlight_color: ([u8; 3], u8),
+    /// File given with `--prefs`, used instead of the usual one.
+    pub prefs_path: Option<PathBuf>,
+    /// The graphics box with handles: document, its revision, and the token of the box.
+    pub(crate) selected_box: Option<(u64, u64, usize)>,
     macro_recorder: MacroRecorder,
     last_find: String,
     last_replace: String,
@@ -298,6 +302,8 @@ impl AppState {
             status_message: failure.map(str::to_string),
             preferences,
             highlight_color: wp_core::DEFAULT_HIGHLIGHT,
+            prefs_path: None,
+            selected_box: None,
             macro_recorder: MacroRecorder::new(),
             last_find: String::new(),
             last_replace: String::new(),
@@ -353,7 +359,7 @@ impl AppState {
         self.last_dirty_rect
     }
 
-    fn edit_with_undo<R>(
+    pub(crate) fn edit_with_undo<R>(
         &mut self,
         f: impl FnOnce(&mut Document, &mut Option<usize>) -> R,
     ) -> (R, bool) {
@@ -1558,7 +1564,7 @@ impl AppState {
         self.document().active_tab_set_at_cursor()
     }
 
-    fn apply_m1_edit(&mut self, msg: impl Into<String>, f: impl FnOnce(&mut Document, &mut Option<usize>)) {
+    pub(crate) fn apply_m1_edit(&mut self, msg: impl Into<String>, f: impl FnOnce(&mut Document, &mut Option<usize>)) {
         self.edit_with_undo(f);
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
@@ -3780,7 +3786,6 @@ impl AppState {
         problem.map(|e| format!("{e}\nThe default preferences are used (backups included)."))
     }
 
-    #[cfg(test)]
     pub fn save_preferences_file(&mut self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {

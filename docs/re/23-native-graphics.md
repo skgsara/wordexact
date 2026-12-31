@@ -187,3 +187,12 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 - WP shows a text box with a fixed height of 700 WPU with its second row cut off; wordexact shows
   both rows.
 - Boxes with linked content (type 2) and hypertext on boxes are kept but have no function.
+## Moving and resizing with the mouse
+
+Measured by dragging boxes in WP 8.1. The alignment stays: only the offset grows by the distance
+(a box at the right margin gets a negative one), and resizing writes a fixed width and height. Both
+set the overlap bit `10` of the general flags. wordexact does the same, by changing only the parts
+of the code that differ (`native_graphics::change_box`). A paragraph box dragged above its paragraph
+goes to the paragraph there, and a character box to the place in the text; what WP does in these two
+cases was not looked at.
+

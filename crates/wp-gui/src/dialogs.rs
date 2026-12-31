@@ -14,7 +14,8 @@ use fltk::menu::Choice;
 use fltk::prelude::*;
 use fltk::text::{TextBuffer, TextEditor};
 use fltk::window::Window;
-use std::cell::RefCell;
+use crate::box_edit::EditPart;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wp_core::sheet::LabelForm;
@@ -120,6 +121,36 @@ pub fn confirm_unsaved_dialog(doc_name: &str) -> UnsavedChoice {
 
 /// Modal question with up to three equally spaced buttons. The first one is the default, which
 /// is what Return activates; Escape and closing the window answer `None`.
+/// Answer of a dialog that can also edit what is there.
+#[derive(Debug, Clone)]
+pub enum Created<T> {
+    New(T),
+    Edit(EditPart),
+}
+
+/// Show a dialog until one of its two buttons is pressed. Returns `true` for `ok`.
+pub(crate) fn run_modal(mut win: Window, mut ok: ReturnButton, mut cancel: Button) -> bool {
+    let accepted = Rc::new(Cell::new(false));
+    {
+        let accepted = Rc::clone(&accepted);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            accepted.set(true);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    accepted.get()
+}
+
 fn button_dialog<const N: usize>(title: &str, msg: &str, buttons: [&str; N]) -> Option<usize> {
     const BTN_W: i32 = 84;
     let answer: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
@@ -452,8 +483,8 @@ pub fn show_margins_dialog(
 }
 
 /// Show Motif Header/Footer dialog supporting creation and discontinuation.
-pub fn show_header_footer_dialog() -> Option<HeaderFooterDialogResult> {
-    let result: Rc<RefCell<Option<HeaderFooterDialogResult>>> = Rc::new(RefCell::new(None));
+pub fn show_header_footer_dialog() -> Option<Created<HeaderFooterDialogResult>> {
+    let result: Rc<RefCell<Option<Created<HeaderFooterDialogResult>>>> = Rc::new(RefCell::new(None));
 
     let mut win = Window::default()
         .with_size(400, 220)
@@ -474,6 +505,16 @@ pub fn show_header_footer_dialog() -> Option<HeaderFooterDialogResult> {
     let mut text_input = Input::new(14, 108, 372, 26, "");
     text_input.set_value("Page [Pg #] of [Total Pgs]");
 
+    let mut edit = Button::new(14, 174, 110, 26, "Edit Existing...");
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let kc = kind_choice.clone();
+        edit.set_callback(move |_| {
+            *res.borrow_mut() = Some(Created::Edit(EditPart::Header(kc.value().clamp(0, 3) as u8)));
+            w.hide();
+        });
+    }
     let mut ok = ReturnButton::new(220, 174, 78, 26, "OK");
     let mut cancel = Button::new(308, 174, 78, 26, "Cancel");
 
@@ -496,11 +537,11 @@ pub fn show_header_footer_dialog() -> Option<HeaderFooterDialogResult> {
                 3 => HeaderFooterOccurrence::Discontinue,
                 _ => HeaderFooterOccurrence::Every,
             };
-            *res.borrow_mut() = Some(HeaderFooterDialogResult {
+            *res.borrow_mut() = Some(Created::New(HeaderFooterDialogResult {
                 kind,
                 occurrence,
                 text: ti.value(),
-            });
+            }));
             w.hide();
         });
     }
@@ -2029,6 +2070,14 @@ pub fn show_macro_editor_dialog(
     let mut btn_play = ReturnButton::new(366, 380, 88, 26, "Play Now");
     let mut btn_close = Button::new(462, 380, 84, 26, "Close");
 
+    let may_discard = {
+        let b = buf.clone();
+        let original = initial_source.to_string();
+        move || {
+            let msg = "The changes to this macro are not saved. Discard them?";
+            b.text() == original || button_dialog("Macro Editor", msg, ["&Cancel", "&Discard"]) == Some(1)
+        }
+    };
     {
         let b = buf.clone();
         btn_val.set_callback(move |_| match parse_macro(&b.text()) {
@@ -2087,10 +2136,15 @@ pub fn show_macro_editor_dialog(
         let b = buf.clone();
         let res = Rc::clone(&result);
         let mut w = win.clone();
+        let may_discard = may_discard.clone();
         btn_play.set_callback(move |_| {
             let src = b.text();
             if let Err(e) = parse_macro(&src) {
                 show_error_dialog(&format!("Macro syntax error: {e}"));
+                return;
+            }
+            // The editor closes to play the macro.
+            if !may_discard() {
                 return;
             }
             *res.borrow_mut() = Some(MacroEditorAction::Play(src));
@@ -2098,8 +2152,19 @@ pub fn show_macro_editor_dialog(
         });
     }
     {
-        let mut w = win.clone();
-        btn_close.set_callback(move |_| w.hide());
+        let close = {
+            let mut w = win.clone();
+            move || {
+                if may_discard() {
+                    w.hide();
+                }
+            }
+        };
+        let mut on_button = close.clone();
+        btn_close.set_callback(move |_| on_button());
+        // Escape and the window manager.
+        let mut on_window = close;
+        win.set_callback(move |_| on_window());
     }
 
     win.end();
@@ -3535,12 +3600,12 @@ pub struct NoteDialogResult {
 }
 
 /// Insert -> Footnote / Endnote modal dialog.
-pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> {
+pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<Created<NoteDialogResult>> {
     let title = match kind {
         NoteKind::Footnote => "Footnote",
         NoteKind::Endnote => "Endnote",
     };
-    let result: Rc<RefCell<Option<NoteDialogResult>>> = Rc::new(RefCell::new(None));
+    let result: Rc<RefCell<Option<Created<NoteDialogResult>>>> = Rc::new(RefCell::new(None));
     let mut win = Window::default().with_size(400, 315).with_label(title);
     win.make_modal(true);
 
@@ -3566,6 +3631,16 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> 
         opt_gap.deactivate();
     }
 
+    let mut edit = Button::new(14, 270, 110, 26, "Edit Existing...");
+    edit.set_tooltip("Edit the note after the cursor");
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        edit.set_callback(move |_| {
+            *res.borrow_mut() = Some(Created::Edit(EditPart::Note(kind)));
+            w.hide();
+        });
+    }
     let mut ok = ReturnButton::new(222, 270, 76, 26, "OK");
     let mut cancel = Button::new(308, 270, 76, 26, "Cancel");
 
@@ -3608,12 +3683,12 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> 
             } else {
                 None
             };
-            *res.borrow_mut() = Some(NoteDialogResult {
+            *res.borrow_mut() = Some(Created::New(NoteDialogResult {
                 body_text,
                 set_number,
                 method,
                 footnote_options,
-            });
+            }));
             w.hide();
         });
     }
@@ -3641,8 +3716,8 @@ pub struct WatermarkDialogResult {
 }
 
 /// Insert -> Watermark dialog (Watermark A/B, occurrence, shading %).
-pub fn show_watermark_dialog() -> Option<WatermarkDialogResult> {
-    let result: Rc<RefCell<Option<WatermarkDialogResult>>> = Rc::new(RefCell::new(None));
+pub fn show_watermark_dialog() -> Option<Created<WatermarkDialogResult>> {
+    let result: Rc<RefCell<Option<Created<WatermarkDialogResult>>>> = Rc::new(RefCell::new(None));
     let mut win = Window::default().with_size(360, 235).with_label("Watermark");
     win.make_modal(true);
 
@@ -3660,6 +3735,16 @@ pub fn show_watermark_dialog() -> Option<WatermarkDialogResult> {
     let mut text_in = Input::new(135, 114, 200, 24, "Watermark text:");
     text_in.set_value("DRAFT");
 
+    let mut edit = Button::new(16, 182, 110, 26, "Edit Existing...");
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let slot = slot_ch.clone();
+        edit.set_callback(move |_| {
+            *res.borrow_mut() = Some(Created::Edit(EditPart::Header(4 + slot.value().clamp(0, 1) as u8)));
+            w.hide();
+        });
+    }
     let mut ok = ReturnButton::new(182, 182, 76, 26, "OK");
     let mut cancel = Button::new(268, 182, 76, 26, "Cancel");
 
@@ -3679,12 +3764,12 @@ pub fn show_watermark_dialog() -> Option<WatermarkDialogResult> {
                 _ => HeaderFooterOccurrence::Every,
             };
             let shading_pct = shade_in.value().trim().parse::<u8>().unwrap_or(25).clamp(1, 100);
-            *res.borrow_mut() = Some(WatermarkDialogResult {
+            *res.borrow_mut() = Some(Created::New(WatermarkDialogResult {
                 kind,
                 occurrence,
                 text: text_in.value(),
                 shading_pct,
-            });
+            }));
             w.hide();
         });
     }
@@ -4400,7 +4485,11 @@ pub(crate) fn parse_rgb_hex(s: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-fn choice_to_border_style(idx: i32) -> wp_core::BorderLineStyle {
+pub(crate) fn border_choice(style: wp_core::BorderLineStyle) -> wp_core::BorderEdgeStyle {
+    wp_core::BorderEdgeStyle { style, thickness_wpu: 12, rgb: [0; 3] }
+}
+
+pub(crate) fn choice_to_border_style(idx: i32) -> wp_core::BorderLineStyle {
     match idx {
         0 => wp_core::BorderLineStyle::None,
         2 => wp_core::BorderLineStyle::Double,

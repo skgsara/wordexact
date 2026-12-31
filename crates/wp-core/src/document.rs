@@ -557,6 +557,74 @@ impl Document {
         self.record_full_doc_dirty();
     }
 
+    /// The prefix, for changing packets it already has.
+    pub(crate) fn wpd_prefix_for_edit(&mut self) -> &mut crate::wpd::prefix::WpdPrefix {
+        self.snapshot_prefix_replace_if_capturing();
+        self.ensure_wpd_prefix_mut()
+    }
+
+    /// Put another code in place of the one at `at`, without moving the cursor.
+    pub(crate) fn replace_code(&mut self, at: usize, code: Token) {
+        let cursor = self.cursor;
+        self.splice_tokens_raw(at, at + 1, vec![code]);
+        self.cursor = cursor;
+        self.note_prefix_mutated();
+    }
+
+    /// Change the settings of the graphics box at `at`, all but its content and caption.
+    pub fn change_box(&mut self, at: usize, change: impl FnOnce(&mut crate::native_graphics::BoxSpec)) -> bool {
+        let Some(Token::RawVariable(rv)) = self.tokens.get(at).map(|t| t.clone()) else { return false };
+        let prefix = self.wpd_prefix_for_edit();
+        let Some(code) = crate::native_graphics::change_box(prefix, &rv, change) else { return false };
+        if code != rv {
+            self.replace_code(at, Token::RawVariable(code));
+        }
+        true
+    }
+
+    /// Move the code at `from` to `to`, a position in the present tokens. Returns its new place.
+    pub fn move_code(&mut self, from: usize, to: usize) -> usize {
+        let cursor = self.cursor;
+        let removed = self.splice_tokens_raw(from, from + 1, Vec::new());
+        let to = if to > from { to - 1 } else { to };
+        self.splice_tokens_raw(to, to, removed);
+        // The cursor stays at the same text.
+        let without = if cursor > from { cursor - 1 } else { cursor };
+        self.cursor = if without >= to { without + 1 } else { without };
+        self.note_prefix_mutated();
+        to
+    }
+
+    /// The settings of the graphics box at `at`.
+    pub fn box_at(&self, at: usize) -> Option<crate::native_graphics::BoxSpec> {
+        match &*self.tokens.get(at)? {
+            Token::RawVariable(rv) => crate::native_graphics::BoxSpec::read(rv, self.wpd_prefix.as_ref()?),
+            _ => None,
+        }
+    }
+
+    /// Put `text` into the caption of the box at `at`, adding or removing the caption if needed.
+    pub fn set_box_caption(&mut self, at: usize, text: &str) -> bool {
+        let Some(spec) = self.box_at(at) else { return false };
+        if spec.caption_pid != 0 && !text.is_empty() {
+            return self.set_caption_text(at, text);
+        }
+        let mut pid = 0;
+        if !text.is_empty() {
+            let prefix = self.wpd_prefix_for_edit();
+            pid = crate::native_graphics::add_caption(prefix, spec.counter, &crate::codes::text_with_numbers(text));
+        }
+        self.change_box(at, |b| b.caption_pid = pid)
+    }
+
+    /// Delete the code at `at`.
+    pub fn remove_code(&mut self, at: usize) {
+        let cursor = self.cursor;
+        self.splice_tokens_raw(at, at + 1, Vec::new());
+        self.cursor = if cursor > at { cursor - 1 } else { cursor };
+        self.note_prefix_mutated();
+    }
+
     fn insert_token_raw(&mut self, pos: usize, token: Token) {
         let p = pos.min(self.tokens.len());
         if let Some(cap) = self.undo_capture.as_mut() {

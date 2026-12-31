@@ -6,6 +6,7 @@
 //! via `fltk::draw::draw_image()`.
 
 mod backup;
+mod box_edit;
 mod canvas;
 mod dialogs;
 mod icons;
@@ -321,6 +322,7 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
     let mut warning = None;
     if let Some(prefs_path) = &opts.prefs_path {
         state.load_preferences_file(prefs_path)?;
+        state.prefs_path = Some(prefs_path.clone());
     } else if opts.dump_canvas.is_none() && opts.smoke_exit_ms.is_none() {
         // Captures and smoke tests must not depend on who runs them.
         warning = state.load_default_preferences(&AppState::default_prefs_path());
@@ -1103,6 +1105,21 @@ fn report_macro_problems(state: &Rc<RefCell<AppState>>, error: Option<String>) {
     }
 }
 
+/// What a dialog wants to create, after carrying out a request to edit something instead.
+fn created<T>(
+    st: &Rc<RefCell<AppState>>,
+    answer: Option<dialogs::Created<T>>,
+    need_redraw: &mut bool,
+) -> Option<T> {
+    match answer? {
+        dialogs::Created::New(res) => Some(res),
+        dialogs::Created::Edit(part) => {
+            *need_redraw |= box_edit::edit_part(st, part);
+            None
+        }
+    }
+}
+
 /// Offer the documents that crashed instances left in the Timed Backup folder.
 fn offer_leftover_backups(state: &Rc<RefCell<AppState>>) -> bool {
     let leftovers = state.borrow().find_leftover_backups();
@@ -1315,6 +1332,7 @@ fn main() {
         let chrome_rc = Rc::clone(&chrome_cell);
         let bar_vis_cb = Rc::clone(&bar_vis);
         Rc::new(move |action: UiAction| {
+            let from_canvas = matches!(action, UiAction::SyncChrome);
             let mut need_redraw = false;
             let mut need_full_redraw = false;
             match action {
@@ -1732,7 +1750,8 @@ fn main() {
                     }
                 }
                 UiAction::ShowFootnoteDialog => {
-                    if let Some(res) = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Footnote) {
+                    let res = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Footnote);
+                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
                         let mut st = st_rc.borrow_mut();
                         if let Some(opts) = res.footnote_options {
                             st.set_footnote_options(opts);
@@ -1750,7 +1769,8 @@ fn main() {
                     }
                 }
                 UiAction::ShowEndnoteDialog => {
-                    if let Some(res) = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Endnote) {
+                    let res = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Endnote);
+                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
                         let mut st = st_rc.borrow_mut();
                         if let Some(method) = res.method {
                             st.set_note_method(wp_core::NoteKind::Endnote, method);
@@ -1769,7 +1789,8 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::ShowWatermarkDialog => {
-                    if let Some(res) = dialogs::show_watermark_dialog() {
+                    let res = dialogs::show_watermark_dialog();
+                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
                         let mut st = st_rc.borrow_mut();
                         if res.occurrence == wp_core::HeaderFooterOccurrence::Discontinue {
                             st.discontinue_watermark(res.kind);
@@ -2099,6 +2120,13 @@ fn main() {
                     st_rc.borrow_mut().insert_graphics_line(vertical);
                     need_full_redraw = true;
                 }
+                UiAction::EditBox(at) => {
+                    need_full_redraw |= box_edit::edit_box(&st_rc, at);
+                }
+                UiAction::DeleteSelectedBox => {
+                    st_rc.borrow_mut().delete_selected_box();
+                    need_full_redraw = true;
+                }
                 UiAction::ShowVectorDrawDialog => {
                     let st_p = st_rc.clone();
                     let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
@@ -2409,9 +2437,16 @@ fn main() {
                 }
                 UiAction::ShowPreferencesDialog => {
                     let cur = st_rc.borrow().preferences().clone();
-                    let def_path = AppState::default_prefs_path();
+                    let def_path = st_rc.borrow().prefs_path.clone().unwrap_or_else(AppState::default_prefs_path);
                     if let Some(next) = dialogs::show_preferences_hub_dialog(&cur, &def_path) {
-                        st_rc.borrow_mut().set_preferences(next);
+                        let mut st = st_rc.borrow_mut();
+                        st.set_preferences(next);
+                        // WP keeps preferences from the moment they are set.
+                        let saved = st.save_preferences_file(&def_path);
+                        drop(st);
+                        if let Err(e) = saved {
+                            dialogs::show_error_dialog(&format!("The preferences apply only to this session.\n{e}"));
+                        }
                         need_redraw = true;
                     }
                 }
@@ -2569,7 +2604,8 @@ fn main() {
                     }
                 }
                 UiAction::ShowHeaderFooterDialog => {
-                    if let Some(res) = dialogs::show_header_footer_dialog() {
+                    let res = dialogs::show_header_footer_dialog();
+                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
                         if res.occurrence == wp_core::HeaderFooterOccurrence::Discontinue {
                             st_rc.borrow_mut().discontinue_header_footer(res.kind);
                         } else {
@@ -2878,6 +2914,10 @@ fn main() {
                 } else if need_redraw {
                     handles.canvas.redraw_dirty();
                     handles.ruler_bar.redraw();
+                }
+                // Dialogs, menus and toolbars give the keyboard back to the document.
+                if !from_canvas && !handles.canvas.has_focus() {
+                    let _ = handles.canvas.take_focus();
                 }
             }
         })
@@ -3572,6 +3612,13 @@ fn main() {
         Shortcut::None,
         MenuFlag::Normal,
         UiAction::ShowTextBoxDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Graphics/&Edit Box...",
+        Shortcut::None,
+        MenuFlag::Normal,
+        UiAction::EditBox(None),
     );
     add_item(
         &mut menu,
