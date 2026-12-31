@@ -3477,11 +3477,12 @@ fn layout_subdocument(
             continue;
         }
 
+        if indent::is_ignored(tok, &current, &state) {
+            continue;
+        }
         if let Token::RawVariable(rv) = tok {
             let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
-            if indent::is_ignored(rv, &current, &state)
-                || indent::apply(rv, &mut current, margins, &mut state, metrics, options)
-            {
+            if indent::apply(rv, &mut current, margins, &mut state, metrics, options) {
                 continue;
             }
         }
@@ -4658,11 +4659,13 @@ fn layout_region_lines(
             continue;
         }
 
+        if indent::is_ignored(tok, &current, &state) {
+            idx += 1;
+            continue;
+        }
         if let Token::RawVariable(rv) = tok {
             let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
-            if indent::is_ignored(rv, &current, &state)
-                || indent::apply(rv, &mut current, margins, &mut state, metrics, options)
-            {
+            if indent::apply(rv, &mut current, margins, &mut state, metrics, options) {
                 idx += 1;
                 continue;
             }
@@ -8068,7 +8071,7 @@ fn layout_single_page(
                     continue;
                 }
                 let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
-                if indent::is_ignored(rv, &current, &state)
+                if indent::is_ignored(tok, &current, &state)
                     || indent::apply(rv, &mut current, margins, &mut state, metrics, options)
                 {
                     cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
@@ -8076,6 +8079,10 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
+            }
+            if indent::is_ignored(tok, &current, &state) {
+                idx += 1;
+                continue;
             }
             ended_after_block = false;
 

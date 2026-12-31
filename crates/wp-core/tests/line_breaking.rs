@@ -212,3 +212,26 @@ fn codes_and_numbers_in_columns_go_on_behind_them() {
     assert!(last.text().starts_with('2') && last.text().ends_with('b'), "{}", last.text());
     assert_eq!(last.glyphs[0].style.size_50pt, 900);
 }
+
+/// WP passes over tabs in centered and right-aligned text. A tab that was just typed must do the
+/// same as the code it is saved as, or the text moves when the document is opened again.
+#[test]
+fn a_typed_tab_does_what_its_saved_code_does() {
+    use Justification::{Center, Full, Left, Right};
+    let lines = |d: &Document| {
+        let of_line = |l: &LayoutLine| l.glyphs.iter().map(|g| (g.ch, g.x_wpu)).filter(|g| g.0 != '\t').collect::<Vec<_>>();
+        layout(d).pages[0].lines.iter().map(of_line).collect::<Vec<_>>()
+    };
+    for (just, ignored) in [(Left, false), (Center, true), (Right, true), (Full, false)] {
+        let make = |tab: &[Token]| {
+            let mut d = Document::new();
+            d.insert_justification(just);
+            d.insert_tokens(&[chars("one"), tab.to_vec(), chars("two\n")].concat());
+            d
+        };
+        let typed = make(&[Token::Tab]);
+        let opened = Document::from_wpd_bytes(&typed.to_wpd_bytes()).unwrap();
+        assert_eq!(lines(&typed), lines(&opened), "{just:?}");
+        assert_eq!(lines(&typed) == lines(&make(&[])), ignored, "{just:?}");
+    }
+}

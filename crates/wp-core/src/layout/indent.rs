@@ -6,7 +6,7 @@ use super::{
     PendingKind, PendingLine, TabTarget, SUB_WPU_PER_WPU,
 };
 use super::measure::space_sub;
-use crate::codes::{RawVariableFunction, TabAction};
+use crate::codes::{RawVariableFunction, TabAction, Token};
 
 /// Leftmost place the default printer of WP can print at. A double indent to the first tab stop is
 /// measured from here.
@@ -87,18 +87,20 @@ pub(super) struct LineMargins<'a> {
 
 /// Whether WP passes over a tab, indent or alignment code. It marks such codes with flag `0x40`.
 /// In centered and right-aligned text that is all of them, and after Flush Right those on the same line.
-pub(super) fn is_ignored(rv: &RawVariableFunction, line: &[PendingItem], state: &LayoutState) -> bool {
-    if rv.group != 0xE0 {
-        return false;
-    }
-    if rv.flags().is_some_and(|flags| flags & 0x40 != 0)
+pub(super) fn is_ignored(token: &Token, line: &[PendingItem], state: &LayoutState) -> bool {
+    let code = match token {
+        Token::Tab => None,
+        Token::RawVariable(rv) if rv.group == 0xE0 => Some(rv),
+        _ => return false,
+    };
+    if code.and_then(RawVariableFunction::flags).is_some_and(|flags| flags & 0x40 != 0)
         || matches!(state.justification, Justification::Center | Justification::Right)
     {
         return true;
     }
     let has = |target: TabTarget| line.iter().any(|it| it.tab_meta.as_ref().is_some_and(|m| m.target == target));
     has(TabTarget::MarginRight)
-        || (matches!(rv.tab_action(), Some(TabAction::CenterOnMargins { .. })) && has(TabTarget::MarginCenter))
+        || (matches!(code.and_then(RawVariableFunction::tab_action), Some(TabAction::CenterOnMargins { .. })) && has(TabTarget::MarginCenter))
 }
 
 /// Tab stops from the left margin, which is stop 0.
