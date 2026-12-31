@@ -1348,6 +1348,12 @@ impl RawVariableFunction {
         self.group == 0xD0 && matches!(self.subgroup, 0x07 | 0x08 | 0x1A)
     }
 
+    /// Returns `true` for the hard column code that WP writes for each column it leaves at the end
+    /// of columns.
+    pub fn is_terminating_hard_column(&self) -> bool {
+        self.group == 0xD0 && self.subgroup == 0x1A
+    }
+
     pub fn is_soft_column(&self) -> bool {
         self.group == 0xD0 && matches!(self.subgroup, 0x02 | 0x03)
     }

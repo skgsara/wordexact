@@ -1558,6 +1558,39 @@ impl LayoutState {
         }
     }
 
+    /// Apply the codes of text in columns that stay in force in the next column and behind the
+    /// columns. The notes, margins and blocks of columns are handled by the caller.
+    fn apply_column_codes(&mut self, doc: &Document, tokens: &GapBuffer<Token>, range: std::ops::Range<usize>) {
+        let mut undo_depth = 0usize;
+        for tok in tokens.iter_range(range.start..range.end.min(tokens.len())) {
+            match tok {
+                Token::RawFixed { code: 0xF1, payload } => match payload.first() {
+                    Some(0) => undo_depth += 1,
+                    Some(1) => undo_depth = undo_depth.saturating_sub(1),
+                    _ => {}
+                },
+                _ if undo_depth > 0 => {}
+                Token::AttrOn(_) | Token::AttrOff(_) | Token::RawFixed { .. } => {
+                    self.apply_inline_formatting_token(tok, doc);
+                }
+                Token::RawVariable(rv) => {
+                    let elsewhere = rv.typed_equivalent().is_some()
+                        || rv.block_protect().is_some()
+                        || rv.note_set_number().is_some()
+                        || rv.note_method().is_some();
+                    if elsewhere || self.outline.apply(rv) {
+                        continue;
+                    }
+                    match rv.counter_op() {
+                        Some((pid, op)) => drop(self.apply_counter(doc, pid, &op)),
+                        None => drop(self.apply_inline_formatting_token(tok, doc)),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn apply_inline_formatting_token(&mut self, token: &Token, doc: &Document) -> bool {
         match &*token.typed() {
             Token::MarginLeft(w) => {
@@ -5146,6 +5179,8 @@ fn layout_columns_on_page(
             let mut cur_y = start_y_wpu;
             let mut overflowed = false;
             let mut table_resume = base_state.table_resume.clone();
+            let mut col_state = base_state.clone();
+            let mut applied_to = pos;
             // A break behind the last column starts a new row of columns below the longest one.
             while pos < region_end {
                 let row_fit = PageFit { page_is_empty: fit.page_is_empty && out_lines.is_empty(), ..fit };
@@ -5184,7 +5219,8 @@ fn layout_columns_on_page(
                         continue;
                     }
                 }
-                let mut col_state = base_state.clone();
+                col_state.apply_column_codes(doc, tokens, applied_to..pos);
+                applied_to = applied_to.max(pos);
                 col_state.table_resume = table_resume.take();
                 let mut max_y = cur_y;
                 for (ci, &(cx, cw)) in cols.iter().enumerate() {
@@ -5223,6 +5259,10 @@ fn layout_columns_on_page(
                     }
                     max_y = max_y.max(out.end_y_wpu);
                     col_state.table_resume = out.table_resume;
+                    if out.stopped_at_tok < region_end {
+                        col_state.apply_column_codes(doc, tokens, applied_to..out.stopped_at_tok);
+                        applied_to = applied_to.max(out.stopped_at_tok);
+                    }
                     match out.stopped_reason {
                         RegionStopReason::EndOfSlice | RegionStopReason::TerminatingHardColumn => {
                             pos = region_end;
@@ -5239,7 +5279,7 @@ fn layout_columns_on_page(
                         }
                     }
                 }
-                table_resume = col_state.table_resume;
+                table_resume = col_state.table_resume.take();
                 let empty = max_y <= cur_y;
                 cur_y = max_y;
                 if overflowed {
@@ -5290,6 +5330,8 @@ fn layout_columns_on_page(
             let num_rows = (cells.len() + num_cols - 1) / num_cols;
             let mut parallel_resume: Vec<i32> = Vec::new();
             let mut cursor_claimed = false;
+            let mut cell_state = base_state.clone();
+            let mut applied_to = start_tok;
             for ri in 0..num_rows {
                 let row_slice = &cells[ri * num_cols..((ri + 1) * num_cols).min(cells.len())];
                 let mut row_outs = Vec::with_capacity(row_slice.len());
@@ -5297,6 +5339,9 @@ fn layout_columns_on_page(
                 for (ci, &(s, e)) in row_slice.iter().enumerate() {
                     let (cx, cw) = cols[ci];
                     let cursor = if cursor_claimed { None } else { cursor_tok };
+                    cell_state.apply_column_codes(doc, tokens, applied_to..s);
+                    applied_to = applied_to.max(s);
+                    let base_state = &cell_state;
                     let lay = || {
                         layout_region_lines(
                             doc,
@@ -6380,6 +6425,7 @@ fn layout_single_page(
                         if lines.is_empty() && page_footnotes.is_empty() { idx + 1 } else { idx };
                     next_page_start_tok = out.next_tok.max(min_next).min(tokens.len());
                     walk_note_refs(doc, tokens, columns_tok..next_page_start_tok, &mut state, |_, _| {});
+                    state.apply_column_codes(doc, tokens, columns_tok..next_page_start_tok);
                     next_page_state = state.clone();
                     next_page_state.active_columns = Some(active_col);
                     next_page_state.table_resume = out.table_resume;
@@ -6393,6 +6439,7 @@ fn layout_single_page(
                     }
                     idx = out.next_tok;
                     walk_note_refs(doc, tokens, columns_tok..idx, &mut state, |_, _| {});
+                    state.apply_column_codes(doc, tokens, columns_tok..idx);
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
@@ -7136,6 +7183,7 @@ fn layout_single_page(
                         page_ended_by_overflow = true;
                         next_page_start_tok = out.next_tok.max(idx + 1).min(tokens.len());
                         walk_note_refs(doc, tokens, columns_tok..next_page_start_tok, &mut state, |_, _| {});
+                    state.apply_column_codes(doc, tokens, columns_tok..next_page_start_tok);
                         next_page_state = state.clone();
                         next_page_state.active_columns = Some(col_def);
                         next_page_state.table_resume = out.table_resume;
@@ -7149,6 +7197,7 @@ fn layout_single_page(
                     }
                     idx = out.next_tok;
                     walk_note_refs(doc, tokens, columns_tok..idx, &mut state, |_, _| {});
+                    state.apply_column_codes(doc, tokens, columns_tok..idx);
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;

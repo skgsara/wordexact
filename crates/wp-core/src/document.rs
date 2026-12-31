@@ -855,9 +855,20 @@ impl Document {
         if let Some(removed) = self.delete_return_in_style_codes(true) {
             return removed;
         }
-        if let Some(codes) = self.paragraph_style_end_at(self.cursor - 1) {
+        if let Some(codes) = self.style_end_at(self.cursor - 1) {
             self.cursor = codes.start;
             return self.delete_backward();
+        }
+        if let Some(codes) = self.columns_end_at(self.cursor - 1) {
+            if codes.end > self.cursor {
+                self.cursor = codes.start;
+                return self.delete_backward();
+            }
+            self.cursor = codes.start;
+            return self.splice_tokens_raw(codes.start, codes.end, Vec::new()).pop();
+        }
+        if let Some(removed) = self.delete_char_style_at(self.cursor - 1) {
+            return Some(removed);
         }
         if let Some(removed) = self.delete_expansion_at(self.cursor - 1) {
             return Some(removed);
@@ -903,6 +914,17 @@ impl Document {
                 }
             }
             return removed;
+        }
+        if let Some(codes) = self.char_style_end_at(self.cursor) {
+            self.cursor = codes.end;
+            return self.delete_forward();
+        }
+        if let Some(codes) = self.columns_end_at(self.cursor) {
+            self.cursor = codes.start;
+            return self.splice_tokens_raw(codes.start, codes.end, Vec::new()).pop();
+        }
+        if let Some(removed) = self.delete_char_style_at(self.cursor) {
+            return Some(removed);
         }
         if let Some(removed) = self.delete_expansion_at(self.cursor) {
             return Some(removed);
@@ -1138,6 +1160,10 @@ impl Document {
         }
     }
 
+    fn style_end_at(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        self.paragraph_style_end_at(pos).or_else(|| self.char_style_end_at(pos))
+    }
+
     /// The end codes of a paragraph style at token `pos`. WP 8.1 steps over them: without them the
     /// style would run on through the document.
     fn paragraph_style_end_at(&self, pos: usize) -> Option<std::ops::Range<usize>> {
@@ -1153,11 +1179,17 @@ impl Document {
         if lo == hi {
             return (lo, hi);
         }
-        let start = self.expansion_containing(lo).map_or(lo, |unit| unit.start);
-        let end = match self.expansion_containing(hi) {
+        let mut start = self.expansion_containing(lo).map_or(lo, |unit| unit.start);
+        let mut end = match self.expansion_containing(hi) {
             Some(unit) if unit.start < hi => unit.end,
             _ => hi,
         };
+        if let Some(codes) = self.columns_end_at(start).filter(|codes| codes.start < start) {
+            start = if end >= codes.end { codes.start } else { end };
+        }
+        if let Some(codes) = self.columns_end_at(end).filter(|codes| (start..end).contains(&codes.start)) {
+            end = codes.start;
+        }
         (start, end)
     }
 
@@ -1202,7 +1234,7 @@ impl Document {
                     _ => Some(end),
                 }
             }
-            (0xD4 | 0xD5 | 0xD7 | 0xDA, ..) | (0xDD, 0x08, true) => close(start),
+            (0xD4 | 0xD5 | 0xD7 | 0xDA, ..) | (0xDD, 0x08 | 0x0A, true) => close(start),
             _ => None,
         }
     }
@@ -1432,12 +1464,15 @@ impl Document {
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
         let (lo, hi) = self.cover_whole_units(lo, hi);
-        self.insert_token_raw(hi, Token::AttrOff(attr));
-        self.insert_token_raw(lo, Token::AttrOn(attr));
-        if self.cursor >= hi {
-            self.cursor += 2;
-        } else if self.cursor >= lo {
-            self.cursor += 1;
+        let (lo, hi) = self.cover_style_codes(lo, hi);
+        for (lo, hi) in self.cell_parts(lo, hi).into_iter().rev() {
+            self.insert_token_raw(hi, Token::AttrOff(attr));
+            self.insert_token_raw(lo, Token::AttrOn(attr));
+            if self.cursor >= hi {
+                self.cursor += 2;
+            } else if self.cursor >= lo {
+                self.cursor += 1;
+            }
         }
     }
 
@@ -1569,10 +1604,12 @@ impl Document {
         let range_len = hi - lo;
         let mut keep = self.undo_text_to_keep(lo, hi);
 
-        // The underline of a link belongs to its codes, which stay or go together.
+        // The underline of a link and the attributes of a style belong to their codes, which stay
+        // or go together.
         let mut link = crate::refs::LinkCodes::default();
+        let mut style = block_edit::StyleCodes::default();
         let mut open_before = [0usize; 18];
-        for tok in self.tokens.iter_range(min..lo).filter(|t| !link.holds(t)) {
+        for tok in self.tokens.iter_range(min..lo).filter(|t| !link.holds(t) & !style.holds(t)) {
             match tok {
                 Token::AttrOn(attr) => {
                     let slot = attr.to_wpd_code() as usize;
@@ -1590,7 +1627,7 @@ impl Document {
         for (offset, tok) in self.tokens.iter_range(lo..hi).enumerate() {
             let i = lo + offset;
             match tok {
-                _ if link.holds(tok) => {}
+                _ if link.holds(tok) | style.holds(tok) => {}
                 Token::AttrOn(attr) => {
                     inside_on_stack[attr.to_wpd_code() as usize].push(i);
                 }
@@ -1607,7 +1644,7 @@ impl Document {
 
         let mut nested_on_after = [0usize; 18];
         let mut unmatched_off_after = [0usize; 18];
-        for tok in self.tokens.iter_range(hi..len).filter(|t| !link.holds(t)) {
+        for tok in self.tokens.iter_range(hi..len).filter(|t| !link.holds(t) & !style.holds(t)) {
             match tok {
                 Token::AttrOn(attr) => {
                     let slot = attr.to_wpd_code() as usize;
@@ -1699,8 +1736,15 @@ impl Document {
         }
 
         let mut out: Vec<Token> = open_attrs.iter().copied().map(Token::AttrOn).collect();
+        let mut in_open_style = false;
         for tok in &self.tokens_without_split_groups(lo, hi) {
             match tok {
+                Token::RawVariable(v) if v.is_open_style_on() || v.is_open_style_off() => {
+                    in_open_style = v.is_open_style_on();
+                    out.push(tok.clone());
+                }
+                // Nothing ends the attributes of an open style.
+                Token::AttrOn(_) | Token::AttrOff(_) if in_open_style => out.push(tok.clone()),
                 Token::AttrOn(attr) => {
                     open_attrs.push(*attr);
                     out.push(tok.clone());
@@ -2707,12 +2751,21 @@ impl Document {
 
         let open_len = open_seq.len();
         let close_len = close_seq.len();
-        self.splice_tokens_raw(hi, hi, close_seq);
-        self.splice_tokens_raw(lo, lo, open_seq);
-        if self.cursor >= hi {
-            self.cursor += open_len + close_len;
-        } else if self.cursor >= lo {
-            self.cursor += open_len;
+        let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
+        for (lo, hi) in self.cell_parts(lo, hi).into_iter().rev() {
+            // The end codes of a heading stay behind those of the text in it.
+            let hi = match self.paragraph_style_end_at(hi.saturating_sub(1)) {
+                Some(codes) if codes.start > lo => codes.start,
+                _ => hi,
+            };
+            self.splice_tokens_raw(hi, hi, close_seq.clone());
+            self.splice_tokens_raw(lo, lo, open_seq.clone());
+            if self.cursor >= hi {
+                self.cursor += open_len + close_len;
+            } else if self.cursor >= lo {
+                self.cursor += open_len;
+            }
         }
         true
     }
@@ -3610,6 +3663,9 @@ impl Document {
         let lo = start.min(end).saturating_add(shift).clamp(min, len);
         let hi = start.max(end).saturating_add(shift).clamp(min, len);
         let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
+        // A mark or link that begins in a table cell ends there.
+        let Some(&(lo, hi)) = self.cell_parts(lo, hi).first() else { return };
         let [open, close] =
             make(self.ensure_wpd_prefix_mut()).map(|t| t.into_iter().collect::<Vec<_>>());
         if self.cursor >= hi {

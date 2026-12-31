@@ -59,6 +59,24 @@ fn is_table_definition_code(token: &Token) -> bool {
         if v.is_table_def_on() || v.is_table_col_def() || v.is_table_def_off())
 }
 
+/// Tells the codes inside style codes from the others.
+#[derive(Default)]
+pub(super) struct StyleCodes {
+    inside: bool,
+}
+
+impl StyleCodes {
+    /// Whether `tok`, the next token of the text, belongs to style codes.
+    pub(super) fn holds(&mut self, tok: &Token) -> bool {
+        let Token::RawVariable(v) = tok else { return self.inside };
+        if v.style_marker().is_some() {
+            self.inside = v.subgroup % 2 == 0;
+            return true;
+        }
+        self.inside
+    }
+}
+
 /// Writes text in place of table codes, as WP 8.1 does where a table cannot go.
 struct TableText {
     at_line_start: bool,
@@ -204,6 +222,59 @@ impl Document {
         }
     }
 
+    /// The parts of `[lo, hi)` that codes with two ends may enclose. A range from one table cell to
+    /// another, or into or out of a table, has a part for each stretch of text in one cell: row
+    /// and column edits would otherwise separate the two ends.
+    pub(super) fn cell_parts(&self, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+        let mut depth = 0i32;
+        let mut crosses = false;
+        let mut undo = UndoText::default();
+        let mut cuts = Vec::new();
+        for (i, tok) in (lo..hi).zip(self.tokens.iter_range(lo..hi)) {
+            let Token::RawVariable(v) = tok else {
+                undo.hides(tok);
+                continue;
+            };
+            if undo.hides(tok) || !is_table_code(tok) {
+                continue;
+            }
+            cuts.push(i);
+            if v.is_table_def_on() {
+                depth += 1;
+            } else if depth == 0 {
+                crosses = true;
+            } else if v.is_table_off() {
+                depth -= 1;
+            }
+        }
+        if !crosses && depth == 0 {
+            return vec![(lo, hi)];
+        }
+        let mut parts = Vec::new();
+        let mut from = lo;
+        for cut in cuts.into_iter().chain([hi]) {
+            // Nothing goes between the codes that define the table.
+            let has_text = self.tokens.iter_range(from..cut).any(is_typed_text);
+            if has_text && self.leave_table_definition(from) == from {
+                parts.push((from, cut));
+            }
+            from = (cut + 1).min(hi);
+        }
+        parts
+    }
+
+    /// The codes that end columns around token `pos`: a hard column for each column that is left
+    /// and the definition behind them. WP 8.1 steps over the former and deletes all with the latter.
+    pub(super) fn columns_end_at(&self, pos: usize) -> Option<Range<usize>> {
+        let is_return = |i: usize| matches!(self.tokens.get(i), Some(Token::RawVariable(v))
+            if v.is_terminating_hard_column());
+        let is_def = |i: usize| matches!(self.tokens.get(i), Some(Token::RawVariable(v))
+            if v.column_def_info().is_some());
+        let end = (pos..self.tokens.len()).find(|&i| !is_return(i)).filter(|&i| is_def(i))?;
+        let start = (0..end).rev().take_while(|&i| is_return(i)).last()?;
+        Some(start..end + 1)
+    }
+
     fn style_kind(&self, i: usize) -> Option<StyleMarkerKind> {
         match self.tokens.get(i) {
             Some(Token::RawVariable(v)) => v.style_marker().map(|m| m.0),
@@ -231,6 +302,40 @@ impl Document {
         };
         let end = (start + 1..self.tokens.len()).find(|&i| self.style_kind(i).is_some())?;
         (self.style_kind(end) == Some(off)).then_some(end + 1)
+    }
+
+    /// The start or end codes (`first` tells which) of a character style, not of a link, that hold
+    /// token `pos`.
+    fn char_style_codes_at(&self, pos: usize, first: StyleMarkerKind) -> Option<Range<usize>> {
+        const MAX_CODES: usize = 64;
+        let limit = self.min_cursor().max(pos.saturating_sub(MAX_CODES));
+        let start = (limit..=pos).rev().find(|&i| {
+            matches!(self.style_kind(i), Some(k) if i == pos || k != StyleMarkerKind::CharEndOff)
+        })?;
+        if self.text_style_kind(start) != Some(first) {
+            return None;
+        }
+        let end = self.style_codes_end(start)?;
+        (end > pos && !self.tokens.iter_range(start..end).any(is_typed_text)).then_some(start..end)
+    }
+
+    /// The end codes of a character style at token `pos`. WP 8.1 steps over them.
+    pub(super) fn char_style_end_at(&self, pos: usize) -> Option<Range<usize>> {
+        self.char_style_codes_at(pos, StyleMarkerKind::CharEndOn)
+    }
+
+    /// If token `pos` belongs to the start codes of a character style, take the style from its
+    /// text: one end without the other would leave its attributes on.
+    pub(super) fn delete_char_style_at(&mut self, pos: usize) -> Option<Token> {
+        let begin = self.char_style_codes_at(pos, StyleMarkerKind::CharBeginOn)?;
+        let removed = self.tokens.get(pos).cloned();
+        if let Some(end) = self.next_style_end(begin.end, false) {
+            let after = self.style_codes_end(end)?;
+            self.splice_tokens_raw(end, after, Vec::new());
+        }
+        self.splice_tokens_raw(begin.start, begin.end, Vec::new());
+        self.cursor = begin.start;
+        removed
     }
 
     /// Style codes with token boundary `pos` inside them, unless text was typed there.
@@ -447,7 +552,7 @@ impl Document {
         open
     }
 
-    /// First token of the next style half at or after `from` of the given type, if it is an end.
+    /// First token of the codes that end a style of the given type open at `from`.
     fn next_style_end(&self, from: usize, is_para: bool) -> Option<usize> {
         let (start, end) = if is_para {
             (StyleMarkerKind::ParaBeginOn1, StyleMarkerKind::ParaEndOn)
@@ -455,16 +560,20 @@ impl Document {
             (StyleMarkerKind::CharBeginOn, StyleMarkerKind::CharEndOn)
         };
         let mut i = from;
+        let mut nested = 0usize;
         while i < self.tokens.len() {
             if let Some(after) = self.undo_text_end(i) {
                 i = after;
                 continue;
             }
             match self.text_style_kind(i) {
-                Some(kind) if kind == start => return None,
-                Some(kind) if kind == end => return Some(i),
-                _ => i += 1,
+                Some(kind) if kind == start && is_para => return None,
+                Some(kind) if kind == start => nested += 1,
+                Some(kind) if kind == end && nested == 0 => return Some(i),
+                Some(kind) if kind == end => nested -= 1,
+                _ => {}
             }
+            i += 1;
         }
         None
     }
@@ -479,16 +588,18 @@ impl Document {
             _ => None,
         };
         let mut undo_depth = self.undo_depth_at(pos);
+        let mut nested = 0usize;
         for i in (self.min_cursor()..pos).rev() {
             match Self::undo_mark(&self.tokens[i]) {
                 Some(0) => undo_depth = undo_depth.saturating_sub(1),
                 Some(1) => undo_depth += 1,
                 _ if undo_depth > 0 => {}
-                _ => {
-                    if let Some(is_start) = half(i) {
-                        return is_start;
-                    }
-                }
+                _ => match half(i) {
+                    Some(is_start) if is_para || is_start && nested == 0 => return is_start,
+                    Some(true) => nested -= 1,
+                    Some(false) => nested += 1,
+                    None => {}
+                },
             }
         }
         false
