@@ -76,18 +76,18 @@ pub fn hit_test_margin_handle(local_x: i32, left_x: i32, right_x: i32) -> Option
 /// Convert a `TabStop` inside `def` to an absolute paper-left WPU coordinate.
 pub fn tab_stop_abs_wpu(def: &TabSetDef, stop: TabStop, ml_wpu: i32) -> i32 {
     if def.relative {
-        ml_wpu + i32::from(stop.pos_wpu)
+        ml_wpu + i32::from(stop.pos_wpu) - i32::from(def.origin_wpu)
     } else {
-        i32::from(def.origin_wpu) + i32::from(stop.pos_wpu)
+        i32::from(stop.pos_wpu)
     }
 }
 
 /// Convert an absolute paper-left snapped WPU position back into `def`'s stop coordinate space.
 pub fn abs_wpu_to_tab_pos(def: &TabSetDef, abs_wpu: i32, ml_wpu: i32) -> u16 {
     let rel = if def.relative {
-        abs_wpu - ml_wpu
+        abs_wpu - ml_wpu + i32::from(def.origin_wpu)
     } else {
-        abs_wpu - i32::from(def.origin_wpu)
+        abs_wpu
     };
     rel.clamp(SNAP_WPU, u16::MAX as i32) as u16
 }

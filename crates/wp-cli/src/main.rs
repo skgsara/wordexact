@@ -72,7 +72,11 @@ enum Subcommands {
         font_dirs: Vec<PathBuf>,
         #[arg(long, default_value_t = 100)]
         dpi: u32,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
     },
     /// Render a document to an RGBA PNG via wp-render.
@@ -112,7 +116,11 @@ enum Subcommands {
         /// Optional 1-based page number to align at top (PageDirect) or display (FitPage).
         #[arg(long)]
         page: Option<usize>,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
         #[arg(long)]
         spell_as_you_go: bool,
@@ -125,7 +133,11 @@ enum Subcommands {
         out: PathBuf,
         #[arg(long = "font-dir")]
         font_dirs: Vec<PathBuf>,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
         #[arg(long)]
         embed_fonts: bool,
@@ -146,7 +158,11 @@ enum Subcommands {
         out: PathBuf,
         #[arg(long = "font-dir")]
         font_dirs: Vec<PathBuf>,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
         #[arg(long)]
         embed_fonts: bool,
@@ -213,7 +229,11 @@ enum Subcommands {
         page_origin_y: Option<i32>,
         #[arg(long)]
         show_cursor: bool,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
         #[arg(long)]
         continue_on_error: bool,
@@ -233,7 +253,11 @@ enum Subcommands {
         out: PathBuf,
         #[arg(long = "font-dir")]
         font_dirs: Vec<PathBuf>,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
     },
     /// Compare original and revised .wpd files and write a marked-up ([Redln]/[Stkout]) .wpd output.
@@ -591,12 +615,13 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             wpd,
             font_dirs,
             dpi,
-            no_kerning,
+            kerning,
+            no_kerning: _,
         } => {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document(&doc, !no_kerning);
+            let doc_layout = renderer.layout_document(&doc, kerning);
             let page = doc_layout.first_page();
             let init_style = FontStyle {
                 family: page.initial_font_family.as_str().into(),
@@ -706,7 +731,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             page_origin_x,
             page_origin_y,
             page,
-            no_kerning,
+            kerning,
+            no_kerning: _,
             spell_as_you_go,
         } => {
             let mut doc = match wpd {
@@ -738,7 +764,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 page_origin_x_px: page_origin_x,
                 page_origin_y_px: page_origin_y,
                 page_index: page.map(|p| p.saturating_sub(1)),
-                enable_kerning: !no_kerning,
+                enable_kerning: kerning,
                 selection: None,
                 show_spell_as_you_go: spell_as_you_go,
                 ..RenderConfig::default()
@@ -764,7 +790,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             wpd,
             out,
             font_dirs,
-            no_kerning,
+            kerning,
+            no_kerning: _,
             embed_fonts,
             pages,
             reverse,
@@ -774,7 +801,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document(&doc, !no_kerning);
+            let doc_layout = renderer.layout_document(&doc, kerning);
             let page_subset = match pages.as_deref() {
                 Some(spec) => PageSubset::parse(spec)?,
                 None => PageSubset::All,
@@ -821,7 +848,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             wpd,
             out,
             font_dirs,
-            no_kerning,
+            kerning,
+            no_kerning: _,
             embed_fonts,
             pages,
             reverse,
@@ -831,7 +859,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document(&doc, !no_kerning);
+            let doc_layout = renderer.layout_document(&doc, kerning);
             let page_subset = match pages.as_deref() {
                 Some(spec) => PageSubset::parse(spec)?,
                 None => PageSubset::All,
@@ -979,7 +1007,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             page_origin_x,
             page_origin_y,
             show_cursor,
-            no_kerning,
+            kerning,
+            no_kerning: _,
             continue_on_error,
         } => {
             let config = RenderConfig {
@@ -989,7 +1018,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 page_origin_x_px: page_origin_x,
                 page_origin_y_px: page_origin_y,
                 show_cursor,
-                enable_kerning: !no_kerning,
+                enable_kerning: kerning,
                 ..RenderConfig::default()
             };
             let renderer = build_renderer(&font_dirs);
@@ -1013,7 +1042,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             input,
             out,
             font_dirs,
-            no_kerning,
+            kerning,
+            no_kerning: _,
         } => {
             let bytes = fs::read(&input)?;
             let mut doc = Document::from_wpd_bytes(&bytes)?;
@@ -1023,7 +1053,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 FontCatalog::from_dirs(&font_dirs)
             };
             let opts = LayoutOptions {
-                enable_kerning: !no_kerning,
+                enable_kerning: kerning,
                 ..LayoutOptions::default()
             };
             let report = wp_core::generate_document(&mut doc, &catalog, &opts);

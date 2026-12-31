@@ -294,7 +294,7 @@ impl Default for RenderConfig {
             page_origin_x_px: None,
             page_origin_y_px: None,
             page_index: None,
-            enable_kerning: true,
+            enable_kerning: false,
             selection: None,
             show_table_gridlines: true,
             reveal_wrap_lines: true,
