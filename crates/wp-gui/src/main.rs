@@ -2079,6 +2079,10 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
+                UiAction::InsertGraphicsLine(vertical) => {
+                    st_rc.borrow_mut().insert_graphics_line(vertical);
+                    need_full_redraw = true;
+                }
                 UiAction::ShowVectorDrawDialog => {
                     let st_p = st_rc.clone();
                     let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
@@ -3526,6 +3530,20 @@ fn main() {
         Shortcut::None,
         MenuFlag::Normal,
         UiAction::ShowTextBoxDialog,
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Graphics/&Horizontal Line",
+        Shortcut::Ctrl | Key::F11,
+        MenuFlag::Normal,
+        UiAction::InsertGraphicsLine(false),
+    );
+    add_item(
+        &mut menu,
+        "&Insert/&Graphics/&Vertical Line",
+        Shortcut::Ctrl | Shortcut::Shift | Key::F11,
+        MenuFlag::MenuDivider,
+        UiAction::InsertGraphicsLine(true),
     );
     add_item(
         &mut menu,

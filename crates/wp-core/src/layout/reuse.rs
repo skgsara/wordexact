@@ -230,7 +230,15 @@ struct Watermark {
     /// Page number, page count and number format, when the text shows any number.
     numbers: Option<(u32, usize, PageNumberMethod)>,
     uses_total_pages: bool,
-    lines: Arc<Vec<LayoutLine>>,
+    text: WatermarkText,
+}
+
+/// Lines of the watermarks of a page, shared by the pages that show the same ones, and the boxes
+/// among them, whose pictures are shared too.
+#[derive(Clone, Default)]
+pub(super) struct WatermarkText {
+    pub lines: Arc<Vec<LayoutLine>>,
+    pub boxes: Vec<LayoutGraphicsBox>,
 }
 
 /// Results that later pages of the same pass can use again. Belongs to one state of the document.
@@ -317,7 +325,7 @@ impl LayoutScratch {
         self.regions.borrow_mut().retain(|k, _| keep(k.0));
     }
 
-    /// Lines of the watermarks `pids`, shared by all pages that show the same ones.
+    /// Lines and boxes of the watermarks `pids`, shared by all pages that show the same ones.
     pub(super) fn watermark(
         &self,
         doc: &Document,
@@ -326,9 +334,9 @@ impl LayoutScratch {
         total_pages: usize,
         uses_total_pages: &mut bool,
         lay: impl FnOnce(&mut bool) -> Vec<LayoutLine>,
-    ) -> Arc<Vec<LayoutLine>> {
+    ) -> WatermarkText {
         if pids.is_empty() {
-            return Arc::default();
+            return WatermarkText::default();
         }
         let page = [
             state.page_width_wpu,
@@ -344,13 +352,20 @@ impl LayoutScratch {
             w.pids == pids && w.page == page && w.numbers.is_none_or(|n| n == numbers)
         }) {
             *uses_total_pages |= w.uses_total_pages;
-            return w.lines.clone();
+            return w.text.clone();
         }
         let mut uses_total = false;
         let mut lines = lay(&mut uses_total);
+        let mut boxes = Vec::new();
+        boxes::collect_boxes(&mut lines, &mut boxes);
+        for b in &mut boxes {
+            b.wrap = crate::codes::BoxWrapType::NoWrapBehind;
+            // The token belongs to the watermark, not to the text of the document.
+            b.token_index = 0;
+        }
         // Text below the edge of the paper can never be seen.
         lines.retain(|l| l.y_top_wpu < state.page_height_wpu);
-        let lines = Arc::new(lines);
+        let text = WatermarkText { lines: Arc::new(lines), boxes };
         *uses_total_pages |= uses_total;
         let has_numbers = pids.iter().filter_map(|&pid| doc.subdocument_tokens(pid)).flatten().any(
             |t| matches!(&*t.typed(), Token::RawVariable(rv) if rv.inline_number_on().is_some()),
@@ -364,9 +379,9 @@ impl LayoutScratch {
             page,
             numbers: has_numbers.then_some(numbers),
             uses_total_pages: uses_total,
-            lines: lines.clone(),
+            text: text.clone(),
         });
-        lines
+        text
     }
 }
 
@@ -374,6 +389,11 @@ impl LayoutScratch {
 /// fixed width is laid out: note numbers come from `BlockNotes`.
 fn region_state(state: &LayoutState) -> LayoutState {
     LayoutState {
+        // Boxes and lines in a region can be placed by the margins of the page.
+        box_frame: state.box_frame.or(Some((
+            state.margin_left_wpu,
+            state.page_width_wpu - state.margin_right_wpu,
+        ))),
         margin_left_wpu: 0,
         margin_right_wpu: 0,
         displayed_page_number: 0,

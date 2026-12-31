@@ -7,7 +7,7 @@ use crate::sheet::LabelForm;
 use crate::chart::{VectorScene, VectorShape};
 use crate::codes::{
     AdvanceKind, BorderEdgeStyle, BoxAnchor, BoxHorizAlign, BoxVertAlign, BoxWrapType,
-    GraphicsBoxDef, GraphicsBoxKind, RawVariableFunction, Token,
+    GraphicsBoxDef, GraphicsBoxKind, Token,
 };
 use crate::document::Document;
 use crate::merge_codes::{cmd, MergeCode};
@@ -18,7 +18,6 @@ use crate::prefs::ConvertPrefs;
 use crate::units::Wpu;
 use crate::wpd::prefix::WpdPrefix;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Errors raised by Mail Merge, Envelopes, Labels, or Sort operations.
@@ -732,31 +731,12 @@ pub fn append_envelope_to_document(doc: &mut Document, spec: &EnvelopeSpec) {
     let env = build_envelope_document(spec);
     doc.move_cursor_doc_end();
     doc.insert_token(Token::HardPage);
-    let toks: Vec<Token> = env.tokens().iter().skip(env.min_cursor()).cloned().collect();
-    // Copy graphics data packets if present, remapping PIDs inside 0xDB 0x80.
-    let mut pid_map: BTreeMap<u16, u16> = BTreeMap::new();
-    for tok in &toks {
-        if let Token::RawVariable(rv) = tok {
-            if let Some((bdef, cpid, cap_pid)) = rv.graphics_box_full() {
-                if cpid > 0 {
-                    if let Some(bytes) = env
-                        .wpd_prefix()
-                        .and_then(|p| p.graphics_data_bytes(cpid))
-                    {
-                        let new_pid = *pid_map
-                            .entry(cpid)
-                            .or_insert_with(|| doc.add_graphics_data_packet_public(bytes));
-                        let mut updated = bdef;
-                        updated.kind = GraphicsBoxKind::Image;
-                        doc.insert_token(Token::RawVariable(
-                            RawVariableFunction::graphics_box_code(&updated, new_pid, cap_pid),
-                        ));
-                        continue;
-                    }
-                }
-            }
-        }
-        doc.insert_token(tok.clone());
+    let mut toks: Vec<Token> = env.tokens().iter().skip(env.min_cursor()).cloned().collect();
+    if let Some(from) = env.wpd_prefix() {
+        doc.ensure_wpd_prefix_mut().clone_and_remap_from(from, &mut toks);
+    }
+    for tok in toks {
+        doc.insert_token(tok);
     }
 }
 
@@ -1534,7 +1514,7 @@ mod tests {
             postnet_zip: None,
         });
         assert_eq!(env.page().width, Wpu(11_400));
-        assert!(env.reveal_codes_string().contains("[Box:Image]"));
+        assert!(env.reveal_codes_string().contains("[Box]"));
 
         let labels = build_labels_document(
             &LabelPreset::Avery5160.spec(),

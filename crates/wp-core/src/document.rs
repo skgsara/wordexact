@@ -3843,39 +3843,62 @@ impl Document {
         crate::graphics::SharedGraphic::from_encoded(bytes)
     }
 
-    /// Insert an Image Graphics Box (`0xDB 0x80` + `0x6F` graphic bytes + optional `0x08` caption).
+    /// Insert a graphics box as WP 8.1 stores it, and number the captions again.
+    fn insert_box(
+        &mut self,
+        def: &crate::codes::GraphicsBoxDef,
+        content: crate::native_graphics::NewContent,
+        caption: Option<&[Token]>,
+    ) -> Option<u16> {
+        let prefix = self.ensure_wpd_prefix_mut();
+        let caption = caption.unwrap_or_default();
+        let (code, pid) = crate::native_graphics::new_box(prefix, def, content, caption, (0, 0))?;
+        self.insert_box_code(code);
+        Some(pid)
+    }
+
+    /// Insert a graphics box that is described by WP's own settings.
+    pub(crate) fn insert_box_spec(
+        &mut self,
+        spec: crate::native_graphics::BoxSpec,
+        content: Option<crate::native_graphics::NewContent>,
+        caption: &[Token],
+    ) {
+        let prefix = self.ensure_wpd_prefix_mut();
+        if let Some((code, _)) = crate::native_graphics::write_box(prefix, spec, content, caption, (0, 0)) {
+            self.insert_box_code(code);
+        }
+    }
+
+    fn insert_box_code(&mut self, code: RawVariableFunction) {
+        self.insert_token(Token::RawVariable(code));
+        if let Some(prefix) = self.wpd_prefix.as_mut() {
+            crate::native_graphics::number_captions(prefix, self.tokens.iter());
+        }
+    }
+
+    /// Insert a graphics line (`0xDF 0x03`).
+    pub fn insert_graphics_line(&mut self, line: &crate::native_graphics::LineSpec) {
+        let code = line.write(self.ensure_wpd_prefix_mut());
+        self.insert_token(Token::RawVariable(code));
+    }
+
+    /// Insert a box with a picture, converted to WPG 2. Returns the ID of its packet.
     pub fn insert_image_box(
         &mut self,
         image_bytes: &[u8],
         mut def: crate::codes::GraphicsBoxDef,
         caption_tokens: Option<&[Token]>,
     ) -> Result<u16, crate::graphics::GraphicsError> {
-        let decoded = crate::graphics::decode_graphic(image_bytes)?;
-        let (nat_w, nat_h) = decoded.natural_size_wpu();
         if def.width_wpu <= 0 {
+            let (nat_w, _) = crate::graphics::decode_graphic(image_bytes)?.natural_size_wpu();
             def.width_wpu = nat_w.min(6000);
         }
-        if def.height_wpu <= 0 {
-            def.height_wpu = ((def.width_wpu as i64 * nat_h as i64) / nat_w.max(1) as i64)
-                .clamp(120, 9600) as i32;
-        }
-        let content_pid = self
-            .ensure_wpd_prefix_mut()
-            .add_graphics_data_packet(image_bytes);
-        let caption_pid = if let Some(ct) = caption_tokens.filter(|s| !s.is_empty()) {
-            self.ensure_wpd_prefix_mut().add_subdocument_packet(ct)
-        } else {
-            0
-        };
-        self.insert_token(Token::RawVariable(RawVariableFunction::graphics_box_code(
-            &def,
-            content_pid,
-            caption_pid,
-        )));
-        Ok(content_pid)
+        self.insert_box(&def, crate::native_graphics::NewContent::Image(image_bytes), caption_tokens)
+            .ok_or(crate::graphics::GraphicsError::UnsupportedFormat)
     }
 
-    /// Insert a Text Box (`0xDB 0x80` + `0x08` body subdoc + optional `0x08` caption).
+    /// Insert a text box. Returns the ID of its text packet.
     pub fn insert_text_box(
         &mut self,
         body_tokens: &[Token],
@@ -3883,23 +3906,11 @@ impl Document {
         caption_tokens: Option<&[Token]>,
     ) -> u16 {
         def.kind = crate::codes::GraphicsBoxKind::TextBox;
-        let content_pid = self
-            .ensure_wpd_prefix_mut()
-            .add_subdocument_packet(body_tokens);
-        let caption_pid = if let Some(ct) = caption_tokens.filter(|s| !s.is_empty()) {
-            self.ensure_wpd_prefix_mut().add_subdocument_packet(ct)
-        } else {
-            0
-        };
-        self.insert_token(Token::RawVariable(RawVariableFunction::graphics_box_code(
-            &def,
-            content_pid,
-            caption_pid,
-        )));
-        content_pid
+        self.insert_box(&def, crate::native_graphics::NewContent::Text(body_tokens), caption_tokens)
+            .unwrap_or(0)
     }
 
-    /// Insert a Vector Drawing Box compiled to WPG 2.0 in packet `0x6F`.
+    /// Insert a box with a drawing, stored as WPG 2.
     pub fn insert_vector_box(
         &mut self,
         scene: &crate::chart::VectorScene,
@@ -3910,21 +3921,11 @@ impl Document {
         def.width_wpu = if def.width_wpu > 0 { def.width_wpu } else { scene.width_wpu };
         def.height_wpu = if def.height_wpu > 0 { def.height_wpu } else { scene.height_wpu };
         let wpg = scene.to_wpg2_bytes();
-        let content_pid = self.ensure_wpd_prefix_mut().add_graphics_data_packet(&wpg);
-        let caption_pid = if let Some(ct) = caption_tokens.filter(|s| !s.is_empty()) {
-            self.ensure_wpd_prefix_mut().add_subdocument_packet(ct)
-        } else {
-            0
-        };
-        self.insert_token(Token::RawVariable(RawVariableFunction::graphics_box_code(
-            &def,
-            content_pid,
-            caption_pid,
-        )));
-        content_pid
+        self.insert_box(&def, crate::native_graphics::NewContent::Image(&wpg), caption_tokens)
+            .unwrap_or(0)
     }
 
-    /// Insert a Chart Box compiled to WPG 2.0 in packet `0x6F`.
+    /// Insert a box with a chart, stored as WPG 2.
     pub fn insert_chart_box(
         &mut self,
         chart: &crate::chart::ChartSpec,
@@ -3935,21 +3936,11 @@ impl Document {
         def.width_wpu = if def.width_wpu > 0 { def.width_wpu } else { chart.width_wpu };
         def.height_wpu = if def.height_wpu > 0 { def.height_wpu } else { chart.height_wpu };
         let wpg = chart.to_wpg2_bytes();
-        let content_pid = self.ensure_wpd_prefix_mut().add_graphics_data_packet(&wpg);
-        let caption_pid = if let Some(ct) = caption_tokens.filter(|s| !s.is_empty()) {
-            self.ensure_wpd_prefix_mut().add_subdocument_packet(ct)
-        } else {
-            0
-        };
-        self.insert_token(Token::RawVariable(RawVariableFunction::graphics_box_code(
-            &def,
-            content_pid,
-            caption_pid,
-        )));
-        content_pid
+        self.insert_box(&def, crate::native_graphics::NewContent::Image(&wpg), caption_tokens)
+            .unwrap_or(0)
     }
 
-    /// Insert a WP Equation Box (Display or Inline).
+    /// Insert an equation box, or an equation in the text line.
     pub fn insert_equation_box(
         &mut self,
         source: &str,
@@ -3957,7 +3948,6 @@ impl Document {
         inline: bool,
         caption_tokens: Option<&[Token]>,
     ) -> u16 {
-        def.inline_source = source.to_string();
         if inline {
             def.kind = crate::codes::GraphicsBoxKind::InlineEquation;
             def.anchor = crate::codes::BoxAnchor::Character;
@@ -3967,24 +3957,12 @@ impl Document {
         } else {
             def.kind = crate::codes::GraphicsBoxKind::Equation;
         }
-        let content_pid = self
-            .ensure_wpd_prefix_mut()
-            .add_graphics_data_packet(source.as_bytes());
-        let caption_pid = if !inline {
-            if let Some(ct) = caption_tokens.filter(|s| !s.is_empty()) {
-                self.ensure_wpd_prefix_mut().add_subdocument_packet(ct)
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        self.insert_token(Token::RawVariable(RawVariableFunction::graphics_box_code(
+        self.insert_box(
             &def,
-            content_pid,
-            caption_pid,
-        )));
-        content_pid
+            crate::native_graphics::NewContent::Equation(source),
+            caption_tokens.filter(|_| !inline),
+        )
+        .unwrap_or(0)
     }
 
     // ---- Table Pro Cursor Context, Navigation, Structure, Styling & Formulas ----

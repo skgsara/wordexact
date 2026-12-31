@@ -14,8 +14,8 @@ is recorded with a screenshot, xwp is restarted, and the batch goes on. WP's
 `cvt` program supplies its plain-text view. Interrupted runs resume.
 
 Step 2, `compare`: run wp-cli on the original files and report, per file:
-text equal, page count equal, raw (undecoded) codes, graphics codes without an
-imported picture, import errors and, for legacy files, how the formatting codes
+text equal, page count equal, raw (undecoded) codes, graphics boxes and lines
+that are not laid out or imported, import errors and, for legacy files, how the formatting codes
 differ from those in WP's converted file. JSON plus a short table.
 
   python3 scripts/compare_real_files.py oracle  [--sets legacy native shipped]
@@ -470,8 +470,8 @@ def compare_one(f: dict, cli: Path, tmp: Path) -> dict:
     count = collections.Counter(b for b, *_ in ours.main)
     row["merge_codes"] = count[0xDE]
     if f["set"] != "legacy":
-        # Graphics that wordexact keeps but does not show (graphics import is a later milestone).
-        row["graphics_missing"] = sum(b == 0xDF and s in (0, 1, 2) for b, s, *_ in ours.main)
+        # Boxes and lines of the main text that the layout leaves out.
+        row["graphics_missing"] = lay["graphics_codes_not_shown"]
     if not wp_file.exists():
         return row
     wp = Wpd(wp_file.read_bytes())

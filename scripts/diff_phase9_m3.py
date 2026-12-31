@@ -15,6 +15,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -31,6 +32,18 @@ import diff_phase4_replay as p4  # noqa: E402
 
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "phase9_m3_graphics_tables_eq.wpd"
+# A small drawing as WPG 1.0.
+SAMPLE_WPG1 = base64.b64decode(
+    "/1dQQxAAAAABFgEAAAAAAA8GAQBgCbAEAQIBQwIEAQASAAYIeAB4AMADwAMBAgGnAgQBABIACBDMBlgCpAFoAQAA"
+    "AABoAQAAEAA="
+)
+# 16x16 pixels, made by the encoder of wp-core.
+SAMPLE_JPEG = base64.b64decode(
+    "/9j/2wBDAAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
+    "CAgICAj/2wBDAQgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
+    "CAgICAgICAj/wAARCAAQABADAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAFBAB"
+    "AAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACAAMAAD8Ax2C9MXll4Ex3qLSelvnp6A//2Q=="
+)
 DEFAULT_OUT_ROOT = REPO_ROOT / "reference" / "phase9_m3_diff"
 
 
@@ -112,7 +125,6 @@ def write_synthetic_codec_files(codec_dir: Path, wp_cli: Path) -> dict[str, tupl
     bmp_p.write_bytes(bytes(bmp))
     files["bmp"] = (bmp_p, "bmp", "raster")
 
-    # 3. JPEG (extract from synthetic generator inside wp-cli via temporary WPD)
     def extract_packet_from_synthetic(kind: str, out_path: Path) -> None:
         tmp_wpd = codec_dir / f"_tmp_{kind}.wpd"
         s = JsonCliSession(wp_cli, [])
@@ -140,26 +152,21 @@ def write_synthetic_codec_files(codec_dir: Path, wp_cli: Path) -> dict[str, tupl
         if found is None:
             # Fallback: magic byte scan for each synthetic type.
             magics = {
-                "jpeg_test": b"\xFF\xD8\xFF",
-                "wpg1_test": b"\xFFWPC",
                 "wpg2_test": b"\xFFWPC",
             }
             m = magics.get(kind)
             if m:
                 idx = raw.find(m, 16)
                 if idx >= 0:
-                    if kind == "jpeg_test":
-                        eoi = raw.find(b"\xFF\xD9", idx)
-                        found = raw[idx : eoi + 2]
-                    else:
-                        found = raw[idx:doc_ptr]
+                    found = raw[idx:doc_ptr]
         if found is None:
             raise RuntimeError(f"Could not extract {kind} packet from {tmp_wpd}")
         out_path.write_bytes(found)
         tmp_wpd.unlink(missing_ok=True)
 
+    # 3. JPEG
     jpg_p = codec_dir / "sample.jpg"
-    extract_packet_from_synthetic("jpeg_test", jpg_p)
+    jpg_p.write_bytes(SAMPLE_JPEG)
     files["jpeg"] = (jpg_p, "jpeg", "raster")
 
     # 4. TIFF (2x2 uncompressed RGB II little-endian)
@@ -196,7 +203,7 @@ def write_synthetic_codec_files(codec_dir: Path, wp_cli: Path) -> dict[str, tupl
 
     # 6. WPG 1.0
     wpg1_p = codec_dir / "sample_v1.wpg"
-    extract_packet_from_synthetic("wpg1_test", wpg1_p)
+    wpg1_p.write_bytes(SAMPLE_WPG1)
     files["wpg1"] = (wpg1_p, "wpg1", "vector")
 
     # 7. WPG 2.0
@@ -731,7 +738,7 @@ def verify_fixture(wp_cli: Path, fixture: Path, out_dir: Path, font_dirs: list[P
         extracted = pt.stdout
         pdftotext_ok = (
             "Phase 9 M3" in extracted
-            and "Fig 1: Raster PNG" in extracted
+            and "Fig 1: Raster PNG" in " ".join(extracted.split())
             and "Quarterly Sales" in extracted
             and "$140.90" in extracted
             and "24.5%" in extracted

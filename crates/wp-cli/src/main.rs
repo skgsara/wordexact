@@ -647,11 +647,28 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     if !pg.graphics_boxes.is_empty() {
                         obj["graphics_box_count"] = serde_json::json!(pg.graphics_boxes.len());
+                        obj["graphics_boxes"] = pg
+                            .graphics_boxes
+                            .iter()
+                            .map(|b| {
+                                serde_json::json!({
+                                    "token": b.token_index,
+                                    "x": b.x_wpu,
+                                    "y": b.y_wpu,
+                                    "width": b.width_wpu,
+                                    "height": b.height_wpu,
+                                })
+                            })
+                            .collect();
                     }
                     obj
                 })
                 .collect();
+            let placed: std::collections::BTreeSet<usize> =
+                doc_layout.pages.iter().flat_map(|p| &p.graphics_boxes).map(|b| b.token_index).collect();
+            let graphics = wp_core::native_graphics::graphics_codes(doc.tokens().iter());
             let out = serde_json::json!({
+                "graphics_codes_not_shown": graphics.iter().filter(|i| !placed.contains(i)).count(),
                 "wpd": wpd,
                 "dpi": dpi,
                 "loaded_faces": renderer.catalog().face_count(),
@@ -2503,7 +2520,20 @@ mod tests {
         assert!(sess.doc.plain_text().contains("$15.00"));
         let toks = sess.doc.tokens().to_vec();
         let (_, counts) = diff::canonicalize_tokens(&toks);
-        assert!(counts.db_80_86_canonicalized >= 5);
+        // Boxes, tables, formulas and floating cells are all written as WP 8.1 does.
+        assert_eq!(counts.db_80_86_canonicalized, 0);
+
+        let old = [
+            wp_core::RawVariableFunction::graphics_box_code(&Default::default(), 1, 0),
+            wp_core::RawVariableFunction::table_pro_meta_code(&Default::default()),
+            wp_core::RawVariableFunction::table_row_meta_code(&Default::default()),
+            wp_core::RawVariableFunction::table_cell_style_code(&Default::default()),
+            wp_core::RawVariableFunction::floating_cell_end_code(),
+        ]
+        .map(Token::RawVariable);
+        let (canon, counts) = diff::canonicalize_tokens(&old);
+        assert_eq!(counts.db_80_86_canonicalized, 5);
+        assert_eq!(canon, old);
     }
 
     #[test]

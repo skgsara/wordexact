@@ -1732,6 +1732,7 @@ fn equation_as_layout_line(
     }
     crate::layout::LayoutLine {
         tab_ends: Vec::new(),
+        boxes: Vec::new(),
         line_index: 0,
         start_token: 0,
         end_token: 0,
@@ -1904,6 +1905,16 @@ fn emit_ps_raster(
         push_ascii_hex_rgb888(ps, &rgb);
         ps.push_str("\ngrestore\n");
     }
+}
+
+/// Matrix that turns text around its content rectangle by quarter turns, counterclockwise.
+fn turn_matrix(turns: u8, x: i64, y: i64, w: i64, h: i64) -> String {
+    let (m, e, f) = match turns & 3 {
+        1 => ("0 1 -1 0", x + y + h, y - x),
+        2 => ("-1 0 0 -1", 2 * x + w, 2 * y + h),
+        _ => ("0 -1 1 0", x + w - y - h, x + y + h),
+    };
+    format!("{m} {} {}", fmt_centipt(e), fmt_centipt(f))
 }
 
 fn render_ps_graphics_box(
@@ -2246,7 +2257,15 @@ fn render_ps_graphics_box(
             *cur_font = saved_font;
         }
         (LayoutBoxContent::TextBox { lines }, None) => {
-            render_ps_lines(ps, lines.iter(), page_height_wpu, registry, cur_font, cur_rgb);
+            if gbox.text_turns & 3 != 0 {
+                let saved = (*cur_rgb, cur_font.clone());
+                let _ = writeln!(ps, "gsave [{}] concat", turn_matrix(gbox.text_turns, ccx, ccy, ccw, cch));
+                render_ps_lines(ps, lines.iter(), page_height_wpu, registry, cur_font, cur_rgb);
+                ps.push_str("grestore\n");
+                (*cur_rgb, *cur_font) = saved;
+            } else {
+                render_ps_lines(ps, lines.iter(), page_height_wpu, registry, cur_font, cur_rgb);
+            }
         }
         (LayoutBoxContent::Equation(eq), None) => {
             let (ox, oy) = crate::layout::equation_origin_wpu(gbox, eq);
@@ -3003,6 +3022,12 @@ fn render_pdf_graphics_box(
             *cur_tr = saved_tr;
         }
         (LayoutBoxContent::TextBox { lines }, None) => {
+            let saved = (*cur_rgb, cur_font.clone(), *cur_tr);
+            let turned = gbox.text_turns & 3 != 0;
+            if turned {
+                close_text(content, in_text);
+                let _ = writeln!(content, "q {} cm", turn_matrix(gbox.text_turns, ccx, ccy, ccw, cch));
+            }
             render_pdf_lines(
                 content,
                 lines.iter(),
@@ -3014,6 +3039,11 @@ fn render_pdf_graphics_box(
                 cur_rgb,
                 cur_tr,
             );
+            if turned {
+                close_text(content, in_text);
+                content.push_str("Q\n");
+                (*cur_rgb, *cur_font, *cur_tr) = saved;
+            }
         }
         (LayoutBoxContent::Equation(eq), None) => {
             let (ox, oy) = crate::layout::equation_origin_wpu(gbox, eq);

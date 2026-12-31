@@ -687,6 +687,22 @@ pub enum Command {
         #[serde(default)]
         caption: Option<String>,
     },
+    /// A horizontal or vertical graphics line. Without a position it goes from margin to margin,
+    /// horizontal lines on the baseline of the text line and vertical lines at the left margin.
+    InsertGraphicsLine {
+        #[serde(default)]
+        vertical: bool,
+        #[serde(default)]
+        x_wpu: Option<i16>,
+        #[serde(default)]
+        y_wpu: Option<i16>,
+        #[serde(default)]
+        length_wpu: Option<u16>,
+        #[serde(default)]
+        thickness_wpu: Option<u16>,
+        #[serde(default)]
+        rgb: [u8; 3],
+    },
     TableMoveCell {
         dir: String,
         #[serde(default)]
@@ -3598,6 +3614,18 @@ impl JsonSession {
                     .doc
                     .insert_equation_box(&source, def, inline, cap_toks.as_deref());
                 Ok(serde_json::json!({ "ok": true, "content_pid": pid }))
+            }
+            Command::InsertGraphicsLine {
+                vertical,
+                x_wpu,
+                y_wpu,
+                length_wpu,
+                thickness_wpu,
+                rgb,
+            } => {
+                let line = wp_core::native_graphics::LineSpec::new(vertical, (x_wpu, y_wpu), length_wpu, thickness_wpu, rgb);
+                self.doc.insert_graphics_line(&line);
+                Ok(serde_json::json!({ "ok": true }))
             }
             Command::TableMoveCell {
                 dir,
