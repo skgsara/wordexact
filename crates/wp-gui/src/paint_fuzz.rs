@@ -220,8 +220,8 @@ fn the_window_shows_a_complete_layout_painted_from_scratch() {
     );
 }
 
-/// Milliseconds and pages laid out per step without a window, for `PAINT_DOC` (with `--ignored
-/// --nocapture`). Each step is done as the window does it: the command, then one frame.
+/// Milliseconds, of them on the processor, and pages laid out per step without a window, for
+/// `PAINT_DOC` (with `--ignored --nocapture`). Each step is done as the window does it: the command, then one frame.
 /// `PAINT_ONLY` names the steps wanted, separated by commas; `PAINT_SPELL` turns spelling on.
 #[test]
 #[ignore = "prints times"]
@@ -245,6 +245,12 @@ fn time_the_steps() {
         };
         (kib("VmHWM:").unwrap_or(0), kib("RssAnon:").unwrap_or(0))
     };
+    // Time this thread has run, which other programs on the machine disturb less.
+    let cpu = || {
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+        let ns = stat.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        ns.unwrap_or(0) as f64 / 1e6
+    };
     let start = std::time::Instant::now();
     let mut st = AppState::with_renderer(doc, config, renderer);
     let ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -258,11 +264,14 @@ fn time_the_steps() {
             return;
         }
         let pages = st.pages_laid_out();
-        let start = std::time::Instant::now();
+        let (start, on) = (std::time::Instant::now(), cpu());
         f(st);
-        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let (ms, on) = (start.elapsed().as_secs_f64() * 1000.0, cpu() - on);
         let pages = st.pages_laid_out() - pages;
-        println!("{name:<22} {ms:>9.3} ms  {pages:>4} pages laid out   peak, anonymous KiB {:?}", rss());
+        println!(
+            "{name:<22} {ms:>9.3} ms {on:>9.3} cpu {pages:>4} pages laid out   peak, anonymous KiB {:?}",
+            rss()
+        );
     };
     let frame = |st: &mut AppState| {
         st.flush_render();
