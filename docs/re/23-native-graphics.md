@@ -175,8 +175,6 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 
 ## Open
 
-- OLE objects are drawn only if their picture is WPG. The four in the native files hold a Windows
-  metafile (WMF): the box has its size and border but no picture.
 - Gradient and pattern fills are drawn in one average color.
 - A paragraph box centered next to an earlier one: WP centers it in the space that is left, wordexact
   puts it below. In `phase9_m3_graphics_tables_eq.wpd` WP has one table row fewer on page 2.
@@ -189,6 +187,17 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 - Text in pictures is drawn in the default font; only its size, color and boldness are followed.
 - WP crowds the letters of small text in a picture that is dark gray instead of black; charts
   therefore write all their text in black.
+
+## Pictures of OLE objects
+
+The picture of an OLE object is a WPG 2.0 packet with a capsule: record `21` (flags, two corners) and
+one or two records `12` (a zero word, then the data). The data is WPG 2.0 records or a Windows
+metafile, with or without the placeable header. When both are there, the WPG version is used.
+
+Five metafiles are in the native files of the corpus, four of them without a WPG version. WP 8.1 for
+Linux leaves the box of these four empty, on the screen and in PostScript. wordexact draws them
+(`wmf.rs`): the picture is in the file, and the Windows versions of WP showed it. Clipping, raster
+operations and turned text are not followed. Metafiles can also be inserted from disk.
 
 ## Sizes in equations
 

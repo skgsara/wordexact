@@ -756,7 +756,7 @@ fn decode_text_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| cp1252_to_char(b)).collect()
 }
 
-fn cp1252_to_char(b: u8) -> char {
+pub(crate) fn cp1252_to_char(b: u8) -> char {
     match b {
         0x80 => '\u{20AC}',
         0x82 => '\u{201A}',

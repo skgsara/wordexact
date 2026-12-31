@@ -4589,7 +4589,7 @@ pub fn show_insert_image_box_dialog() -> Option<ImageBoxDialogResult> {
         browse_btn.set_callback(move |_| {
             let mut fd = FileDialog::new(FileDialogType::BrowseFile);
             fd.set_title("Select Graphic File");
-            fd.set_filter("Graphics\t*.{wpg,bmp,png,jpg,jpeg,tif,tiff,eps}");
+            fd.set_filter("Graphics\t*.{wpg,bmp,png,jpg,jpeg,tif,tiff,eps,wmf}");
             fd.show();
             let chosen = fd.filename();
             if !chosen.as_os_str().is_empty() {

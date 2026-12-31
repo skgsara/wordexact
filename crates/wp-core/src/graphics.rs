@@ -35,6 +35,7 @@ pub enum ImageFormat {
     Jpeg,
     Tiff,
     Eps,
+    Wmf,
     Unknown,
 }
 
@@ -48,6 +49,7 @@ impl ImageFormat {
             Self::Jpeg => "JPEG",
             Self::Tiff => "TIFF",
             Self::Eps => "EPS",
+            Self::Wmf => "WMF",
             Self::Unknown => "Unknown",
         }
     }
@@ -482,6 +484,9 @@ pub fn detect_image_format(bytes: &[u8]) -> ImageFormat {
     if trimmed.starts_with(b"%!PS") {
         return ImageFormat::Eps;
     }
+    if crate::wmf::is_wmf(bytes) {
+        return ImageFormat::Wmf;
+    }
     ImageFormat::Unknown
 }
 
@@ -495,6 +500,9 @@ pub fn decode_graphic(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
         ImageFormat::Jpeg => decode_jpeg(bytes).map(DecodedGraphic::Raster),
         ImageFormat::Tiff => decode_tiff(bytes).map(DecodedGraphic::Raster),
         ImageFormat::Eps => decode_eps(bytes),
+        ImageFormat::Wmf => {
+            crate::wmf::decode(bytes).map(DecodedGraphic::Vector).ok_or(GraphicsError::Malformed("WMF"))
+        }
         ImageFormat::Unknown => Err(GraphicsError::UnsupportedFormat),
     }
 }

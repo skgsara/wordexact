@@ -42,6 +42,7 @@ pub mod table_formula;
 pub mod sheet;
 pub mod undo;
 pub mod units;
+mod wmf;
 mod wp5_import;
 mod wpg2;
 pub mod wp_charsets;

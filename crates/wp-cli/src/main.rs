@@ -256,7 +256,7 @@ enum Subcommands {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Detect and decode any supported WPG 1.0/2.0, BMP, PNG, JPEG, TIFF, or EPS graphic file.
+    /// Detect and decode any supported WPG 1.0/2.0, BMP, PNG, JPEG, TIFF, EPS or WMF graphic file.
     InspectGraphic {
         #[arg(long)]
         file: PathBuf,
