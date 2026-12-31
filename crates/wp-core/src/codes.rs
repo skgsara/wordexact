@@ -2797,7 +2797,7 @@ impl Default for FootnoteOptions {
         Self {
             restart_each_page: false,
             separator_width_wpu: 2400, // 2.0" WP 8.1 default footnote separator line
-            space_between_notes_wpu: 100,
+            space_between_notes_wpu: 200,
         }
     }
 }

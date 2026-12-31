@@ -1392,14 +1392,15 @@ impl LayoutState {
             pct = (pct * 80) / 100;
         }
 
+        // WP 8.1 raises by 39 and lowers by 21 percent of the font size (Roman-WP, 10 to 48 pt).
         let base_wpu = div_round_i64(self.base_size_50pt as i64, 3) as i32;
         let super_sub = self.size_ratios.super_sub_pct.clamp(25, 400) as u32;
         if self.has(Attribute::Superscript) {
             pct = (pct * super_sub) / 100;
-            y_shift_wpu = -div_round_i64(base_wpu as i64 * 30, 100) as i32;
+            y_shift_wpu = -div_round_i64(base_wpu as i64 * 39, 100) as i32;
         } else if self.has(Attribute::Subscript) {
             pct = (pct * super_sub) / 100;
-            y_shift_wpu = div_round_i64(base_wpu as i64 * 12, 100) as i32;
+            y_shift_wpu = div_round_i64(base_wpu as i64 * 21, 100) as i32;
         }
 
         let size_50pt = ((self.base_size_50pt as u64 * pct as u64 + 50) / 100).max(50) as u32;
@@ -2800,9 +2801,13 @@ fn make_token_pending_item(
     }
 }
 
-/// Width between the margins, never less than half an inch.
+/// Narrowest line that takes text. Beside a graphics box WP 8.1 fills a gap of 90 WPU, letter by
+/// letter if need be, and leaves one of 85 empty.
+const MIN_LINE_WPU: i32 = 90;
+
+/// Width between the margins, never less than `MIN_LINE_WPU`.
 fn max_sub_of(page_width_wpu: i32, left_wpu: i32, right_wpu: i32) -> i64 {
-    i64::from((page_width_wpu - left_wpu - right_wpu).max(600)) * SUB_WPU_PER_WPU
+    i64::from((page_width_wpu - left_wpu - right_wpu).max(MIN_LINE_WPU)) * SUB_WPU_PER_WPU
 }
 
 /// Measure a tab again that did not fit on its line and now follows `current` on the next one.
@@ -2887,8 +2892,9 @@ fn layout_subdocument(
     let mut state = LayoutState {
         page_width_wpu: page_state.page_width_wpu,
         page_height_wpu: page_state.page_height_wpu,
-        margin_left_wpu: page_state.margin_left_wpu,
-        margin_right_wpu: page_state.margin_right_wpu,
+        // WP 8.1 starts these texts with the margins of the document, not with those in force.
+        margin_left_wpu: doc.page().margin_left.0,
+        margin_right_wpu: doc.page().margin_right.0,
         margin_top_wpu: page_state.margin_top_wpu,
         margin_bottom_wpu: page_state.margin_bottom_wpu,
         base_family: initial_font_family.into(),
@@ -2984,7 +2990,7 @@ fn layout_subdocument(
         } else if let Some((ch, ref st, _)) = item.glyph {
             *last_char = Some((ch, st.clone()));
         }
-        let max_sub = (state.page_width_wpu - *line_margin_left - *line_margin_right).max(600) as i64
+        let max_sub = (state.page_width_wpu - *line_margin_left - *line_margin_right).max(MIN_LINE_WPU) as i64
             * SUB_WPU_PER_WPU;
         let would_overflow = overflows(
             current.end_sub(Some(&item), max_sub),
@@ -3319,7 +3325,7 @@ fn layout_subdocument(
             }
         }
 
-        let eff_max_sub = (state.page_width_wpu - line_margin_left - line_margin_right).max(600)
+        let eff_max_sub = (state.page_width_wpu - line_margin_left - line_margin_right).max(MIN_LINE_WPU)
             as i64
             * SUB_WPU_PER_WPU;
         let eff_cur_sub = current.end_sub(None, eff_max_sub);
@@ -3778,6 +3784,8 @@ struct ParsedTable {
     look: TableLook,
     columns: Vec<ColumnFormat>,
     rows: Vec<ParsedRow>,
+    /// First and last row of each Block Protect in the table.
+    protected: Vec<(usize, usize)>,
     /// First code after the table definition.
     rows_tok: usize,
     end_tok: usize,
@@ -3899,7 +3907,29 @@ fn parse_table_at(
         let last = columns[columns.len() - 1].clone();
         columns.resize(max_cols, last);
     }
-    ParsedTable { look, columns, rows, rows_tok, end_tok }
+    let protected = protected_rows(tokens, &rows, rows_tok, end_tok);
+    ParsedTable { look, columns, rows, protected, rows_tok, end_tok }
+}
+
+/// Rows that Block Protect codes in a table keep together. One without end goes to the last row.
+fn protected_rows(tokens: &GapBuffer<Token>, rows: &[ParsedRow], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut open = None;
+    let row_of = |tok: usize| {
+        rows.partition_point(|r| r.cells.first().is_some_and(|c| c.start_tok <= tok)).saturating_sub(1)
+    };
+    for (i, tok) in tokens.iter_range(from..to.min(tokens.len())).enumerate() {
+        match (tok, open) {
+            (Token::RawVariable(rv), None) if rv.block_protect() == Some(true) => open = Some(row_of(from + i)),
+            (Token::RawVariable(rv), Some(first)) if rv.block_protect() == Some(false) => {
+                found.push((first, row_of(from + i)));
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    found.extend(open.map(|first| (first, rows.len().saturating_sub(1))));
+    found
 }
 
 /// Left edge of every column and the right edge of the last one.
@@ -5194,7 +5224,12 @@ fn layout_table_on_page(
             }
             k += 1;
         }
-        end
+        // So do rows under Block Protect.
+        let protected = tbl.protected.iter().filter(|p| p.0 == r).map(|p| (p.1 + 1).min(num_rows)).max();
+        match (protected, fit) {
+            (Some(to), Some(f)) if to > end && row_heights[r..to].iter().sum::<i32>() <= f.body_height_wpu => to,
+            _ => end,
+        }
     };
     let mut cur_group_end = start_row;
     let mut force_slice = false;
@@ -6574,6 +6609,8 @@ fn layout_single_page(
         let mut deferred_page_tokens: Vec<usize> = Vec::new();
         // Start of the line where Block Protect was turned on: token, state and skip depth.
         let mut block_protect_start: Option<(usize, LayoutState, usize)> = None;
+        // Lines above the one the block ends in.
+        let mut block_protect_last_line: Option<usize> = None;
         // Lines, rules, fills and footnotes on the page above that line.
         let mut above_block_protect = [0usize; 4];
         let mut cancel_next_hyphen = false;
@@ -6940,29 +6977,7 @@ fn layout_single_page(
                                     Some((crate::codes::NoteKind::Footnote, num, state.footnote_method)),
                                 );
                                 page_footnotes.push(flines);
-                                // Check whether the current line may stay with this footnote.
-                                let fb = default_metrics_for(&state, metrics);
-                                if check_overflow(
-                                    lines.is_empty(),
-                                    y_top_wpu,
-                                    &current,
-                                    line_spacing_fp16,
-                                    fb,
-                                    &page_footnotes,
-                                    line_start_footnotes_len,
-                                    note_gap(&state),
-                                ) {
-                                    page_footnotes.truncate(line_start_footnotes_len);
-                                    page_ended_by_overflow = true;
-                                    next_page_start_tok = if line_start_tok <= page_start_tok {
-                                        idx + 1
-                                    } else {
-                                        line_start_tok
-                                    };
-                                    next_page_state = line_start_state.clone();
-                                    next_page_f1 = line_start_f1;
-                                    break;
-                                }
+                                // Whether the line may stay with this note shows when the line is full.
                             }
                             state.footnote_seq = state.footnote_seq.saturating_add(1);
                             current_note_ref = Some((crate::codes::NoteKind::Footnote, num));
@@ -7596,13 +7611,14 @@ fn layout_single_page(
             if let Token::RawVariable(rv) = tok {
                 if let Some(on) = rv.block_protect() {
                     if on {
-                        if block_protect_start.is_none() {
+                        if block_protect_start.is_none() || block_protect_last_line.take().is_some() {
                             block_protect_start = Some((line_start_tok, line_start_state.clone(), line_start_f1));
                             above_block_protect =
                                 [lines.len(), table_rules.len(), table_fills.len(), line_start_footnotes_len];
                         }
                     } else {
-                        block_protect_start = None;
+                        // The line this stands in belongs to the block, also an empty one.
+                        block_protect_last_line = Some(lines.len());
                     }
                 }
             }
@@ -7746,6 +7762,27 @@ fn layout_single_page(
             }
             ended_after_block = false;
 
+            // Every line starts beside the boxes, also an empty one.
+            let takes_room = match tok {
+                Token::RawVariable(rv) => rv.group == 0xE0 || rv.is_hard_eol() || rv.is_hard_eol_soft_page(),
+                _ => true,
+            };
+            if takes_room && current.is_empty() && !active_exclusions.is_empty() && !empty_to_page_end {
+                let fb = default_metrics_for(&state, metrics);
+                match line_start_beside_boxes(
+                    &active_exclusions,
+                    &mut y_top_wpu,
+                    fb.line_height_wpu,
+                    page_width_wpu,
+                    state.line_margins().0,
+                    state.line_margins().1,
+                    chrome.body_bottom_wpu,
+                    (tokens, idx),
+                ) {
+                    Some(m) => (line_margin_left, line_margin_right) = m,
+                    None => empty_to_page_end = true,
+                }
+            }
             match tok {
                 Token::HardReturn => {
                     let fb = default_metrics_for(&state, metrics);
@@ -7966,23 +8003,7 @@ fn layout_single_page(
                 _ => {}
             }
 
-            if current.is_empty() && !active_exclusions.is_empty() && !empty_to_page_end {
-                let fb = default_metrics_for(&state, metrics);
-                match line_start_beside_boxes(
-                    &active_exclusions,
-                    &mut y_top_wpu,
-                    fb.line_height_wpu,
-                    page_width_wpu,
-                    state.line_margins().0,
-                    state.line_margins().1,
-                    chrome.body_bottom_wpu,
-                    (tokens, idx),
-                ) {
-                    Some(m) => (line_margin_left, line_margin_right) = m,
-                    None => empty_to_page_end = true,
-                }
-            }
-            let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(600) as i64
+            let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(MIN_LINE_WPU) as i64
                 * SUB_WPU_PER_WPU;
             let eff_cur_sub = current.end_sub(None, max_sub);
             let merge_char = merge_text.as_mut().filter(|m| m.0 == idx).and_then(|m| m.1.pop());
@@ -8417,7 +8438,7 @@ fn layout_single_page(
         }
 
         // Block Protect rewind: keep protected spans intact on the next page when possible.
-        if page_ended_by_overflow && state.in_block_protect {
+        if page_ended_by_overflow && block_protect_last_line.is_none_or(|n| n == lines.len()) {
             if let Some((bp_tok, bp_state, bp_f1)) = block_protect_start {
                 let [above, rules, fills, footnotes] = above_block_protect;
                 if above > 0 && bp_tok > page_start_tok {
@@ -9619,7 +9640,7 @@ fn constrain_margins_for_exclusions(
                 continue;
             }
         }
-        if page_w_wpu - ml - mr < 600 {
+        if page_w_wpu - ml - mr < MIN_LINE_WPU {
             let next_y = exclusions
                 .iter()
                 .filter(|ex| {
