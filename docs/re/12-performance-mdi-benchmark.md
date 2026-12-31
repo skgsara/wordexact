@@ -1,6 +1,10 @@
-# Phase 7: Core Performance Architecture, MDI & Head-to-Head Benchmark vs `xwp`
+# Phase 7: Core Performance Architecture & MDI
 
-This note documents the Phase 7 low-memory architecture across `wp-core`, `wp-render`, `wp-gui`, and `wp-cli`, the stripped LTO release footprint, Motif MDI multi-document verification, and head-to-head constrained Docker benchmarks comparing `wordexact` against live 32-bit WordPerfect 8.1 (`xwp`).
+> **Outdated in part:** `IncrementalLayoutCache` is replaced by `PagedLayout`, the gap buffer is now one
+> allocation, and the head-to-head benchmark was withdrawn: it timed its own `sleep` calls on a 3-page
+> file. Sizes and timings below are those of Phase 7. See [note 27](27-performance.md).
+
+This note documents the Phase 7 low-memory architecture across `wp-core`, `wp-render`, `wp-gui`, and `wp-cli`, the stripped LTO release footprint and Motif MDI multi-document verification.
 
 > **Clean-Room Note:** All benchmark binaries, font mounts, screenshots, and raw JSON logs stay strictly under gitignored `reference/` (`reference/phase7_mdi_verify/`, `reference/phase7_bench/`, `reference/phase7_ci_parity/`). No proprietary Corel assets are committed.
 
@@ -31,7 +35,6 @@ This note documents the Phase 7 low-memory architecture across `wp-core`, `wp-re
 - Root `Cargo.toml` sets `[profile.release]` to `lto = true`, `codegen-units = 1`, `strip = true`.
 - `wp-cli bench --pages <N> [--font-dir <dir>]` measures headless data-structure and rendering micro-benchmarks.
 - `scripts/test_phase7_mdi_xvfb.py` verifies live Xvfb MDI tabs, switching, creation/typing/cycling, Cascade mode, and clean exit.
-- `scripts/bench_phase7_vs_xwp.py` runs `wordexact` (release, staged with host `ldd` libraries and `ld-linux-x86-64.so.2`) and native 32-bit `xwp` side-by-side inside identical `debian:bookworm-slim` cgroup v2 containers.
 
 ## 2. Binary Sizes & Shared Libraries
 
@@ -41,7 +44,7 @@ This note documents the Phase 7 low-memory architecture across `wp-core`, `wp-re
 | `target/release/wp-cli` | **2.6 MiB** (`2,695,816 B`) | `2,651,776 B` | `40,672 B` | `1,153 B` | Stripped LTO, headless CLI |
 | `xwp` 8.1 (`i386`, ref) | **7.8 MiB** | — | — | — | 1997 `libc5`, X11/Motif statically linked |
 
-`wp-gui` is **2.8× smaller** on disk than `xwp`. Its higher `RssFile` (`~12.6 MiB` vs `~6.8 MiB`) comes from FLTK's default Linux Pango/Cairo/HarfBuzz/GLib/fontconfig/FreeType shared-library stack (`44` `.so` files). Phase 8's optional Linux `no-pango` FLTK build is the planned lever to drop `RssFile` and bring total Peak RSS below `16 MiB`.
+`wp-gui` is **2.8× smaller** on disk than `xwp`. Its higher `RssFile` (`~12.6 MiB` vs `~6.8 MiB`) comes from FLTK's default Linux Pango/Cairo/HarfBuzz/GLib/fontconfig/FreeType shared-library stack (`44` `.so` files). Phase 8's optional Linux `no-pango` FLTK build is the planned lever to drop `RssFile`.
 
 ## 3. Micro-Benchmarks (`target/release/wp-cli bench --pages 20`)
 
@@ -62,35 +65,7 @@ Synthetic 20-page document (`31,150` base tokens, `32` lines + bold section head
 
 *(Cold default-font run includes initial page-cache/CPU warm-up across host `/usr/share/fonts`; Corel run shows warm steady-state latency.)*
 
-## 4. Head-to-Head Constrained Benchmark: `wordexact` vs Live 32-bit `xwp`
-
-Run via `python3 scripts/bench_phase7_vs_xwp.py --cpu-cap 0.10 --mem-cap-mb 24 --trials 3` (identical `debian:bookworm-slim` cgroup v2 containers, `--cpus=0.10`, `--memory=24m`, `--memory-swap=24m`, `--tmpfs /work`, `--tmpfs /home/wp`, shared host `Xvfb` via `/tmp/.X11-unix`, Corel Type 1 fonts from `reference/sysroot/usr/X11R6/lib/X11/fonts/Type1`).
-
-**Fairness fix during benchmarking:** An initial run matched `xwp`'s transient `"WordPerfect"` splash window (`0x200028`) and used `xdotool --window` (`XSendEvent`), causing `BadWindow` errors and leaving `xwp`'s saved file unchanged (`1448 B`). The harness was fixed to require `WIDTH >= 600` on editor titles (`"phase5_multipage"`/`"Document"`), record `window_title` and `saved_wpd_bytes`, and drive Xt/Motif focus with real pointer events (matching `scripts/diff_phase4_replay.py`). In the verified run below, **every trial produced zero `BadWindow` errors** and saved the typed 120 characters (`wordexact`: `1448 → 1568 B`; `xwp`: `1448 → 2026 B` including WP 8.1 undo/printer/timestamp metadata).
-
-| Metric (median of 3 trials) | `wordexact` (release, x86_64) | `xwp` 8.1 (i386, libc5) | Comparison |
-| --- | ---: | ---: | --- |
-| Cold startup wall | **`1,286.68 ms`** | `3,601.35 ms` | **2.8× faster** |
-| Cold startup CPU | **`120.00 ms`** | `240.00 ms` | **2.0× less CPU** |
-| Cold startup Peak RSS (`VmHWM`) | `19.50 MiB` (`19,964 KiB`) | `8.88 MiB` (`9,096 KiB`) | Inside 24 MiB cap |
-| Cold startup `RssAnon` / `RssFile` | `6.80 MiB` / `12.69 MiB` | `2.15 MiB` / `6.73 MiB` | Pango/Cairo/GLib libs |
-| Open `phase5_multipage.wpd` wall | **`1,213.74 ms`** | `3,785.47 ms` | **3.1× faster** |
-| Open `phase5_multipage.wpd` CPU | **`110.00 ms`** | `250.00 ms` | **2.3× less CPU** |
-| Type 120 chars wall / CPU | `572.41 ms` / `60.00 ms` | `576.69 ms` / `60.00 ms` | Parity |
-| Scroll (`PgDn`×3, `PgUp`×3) wall / CPU | `1,426.86 ms` / `130.00 ms` | `1,453.85 ms` / `130.00 ms` | Parity |
-| Reveal Codes toggle (`Alt+F3`×2) wall / CPU | `1,173.99 ms` / `20.00 ms` | `1,176.76 ms` / `20.00 ms` | Parity |
-| Save `.wpd` (`Ctrl+S`) wall / CPU | `1,037.15 ms` / `10.00 ms` | `1,038.52 ms` / `10.00 ms` | Parity |
-| Interactive Peak RSS (`VmHWM`) | `19.68 MiB` (`20,148 KiB`) | `9.16 MiB` (`9,384 KiB`) | Inside 24 MiB cap |
-| Interactive `RssAnon` / `RssFile` | `7.19 MiB` / `12.48 MiB` | `2.25 MiB` / `6.91 MiB` | — |
-| 5-doc MDI Peak RSS (`VmHWM`) | `20.11 MiB` (`20,592 KiB`) | `10.12 MiB` (`10,360 KiB`) | **`+0.43 MiB` vs `+0.96 MiB`** |
-| 5-doc MDI launch + cycle wall | **`4,136.64 ms`** | `7,011.78 ms` | **1.7× faster** |
-| PDF export (`wp-cli`, container incl. boot) | `1,216.47 ms` (`15,358 B`) | N/A (`xwppmgr` SIGSEGV headless) | Working |
-| PS export (`wp-cli`, container incl. boot) | `1,064.18 ms` (`10,792 B`) | N/A (`xwppmgr` SIGSEGV headless) | Working |
-
-- **Speed:** `wordexact` beats `xwp` 8.1 by **2.8×** on cold startup, **3.1×** on opening `phase5_multipage.wpd`, and **1.7×** on 5-doc MDI open+cycle, while matching `xwp` to the 10 ms kernel tick across sustained typing, scrolling, Reveal Codes toggling, and `.wpd` saving.
-- **Memory & MDI scaling:** `wordexact` completes every workload cleanly with **0 OOMs** inside the `24 MiB` budget (`19.50–20.11 MiB` `VmHWM`), and holding 4 extra open documents adds only **`+0.43 MiB` (`+444 KiB`)** vs `xwp`'s `+0.96 MiB` (`+976 KiB`). Because `RssFile` from FLTK's default Pango/Cairo/HarfBuzz stack is `~12.6 MiB`, the `16 MiB` sub-envelope test is deferred to Phase 8 (`no-pango` FLTK option).
-
-### Work kept between pages (`crates/wp-core/src/layout/reuse.rs`)
+## 4. Work kept between pages (`crates/wp-core/src/layout/reuse.rs`)
 Layout time must grow with the document, not with its square:
 - Table rows are laid out as pages fill, and cells (also parallel columns) that continue on the next
   page are laid out once per pass. `slice_region` looks only at the lines near its segment.

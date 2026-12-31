@@ -48,28 +48,11 @@ Added `[features] default = []; no-pango = ["fltk/no-pango"]` in `crates/wp-gui/
 - **Shared library footprint:** Zero `libpango`, `libcairo`, `libharfbuzz`, `libglib`, or `libpixman` dependencies; `ldd` drops to **25** shared libraries (`24` staged + loader). Note: `libfreetype.so.6` remains indirectly mapped by `libXft.so.2`, isolated from bundled FreeType `2.13.2` by `hide_ft.map`.
 - **Release binary size (`no-pango`, stripped LTO):** `wp-gui` = **`3,644,344 B` (`3.5 MiB`)** (`text=3,520,678`, `data=119,944`, `bss=19,401`), `wp-cli` = **`3,465,936 B` (`3.4 MiB`)**.
 - **Two root causes discovered and fixed during `16 MiB` Docker benchmarking:**
-  1. **`scripts/bench_phase7_vs_xwp.py` missing fontconfig mounts:** In `debian:bookworm-slim`, `fltk/no-pango` (`libXft` + `libfontconfig`) exits `1` (`Unable to find fonts. Check your FontConfig configuration.`) unless `/etc/fonts`, `/usr/share/fonts`, and `/var/cache/fontconfig` are present. Fixed `wordexact_container_cmd()` to mount host fontconfig directories read-only when present.
+  1. **Missing fontconfig mounts in the (since removed) benchmark:** In `debian:bookworm-slim`, `fltk/no-pango` (`libXft` + `libfontconfig`) exits `1` (`Unable to find fonts. Check your FontConfig configuration.`) unless `/etc/fonts`, `/usr/share/fonts`, and `/var/cache/fontconfig` are present. Fixed `wordexact_container_cmd()` to mount host fontconfig directories read-only when present.
   2. **FLTK Xlib `static` conversion buffer (`1,888 KiB`):** With fontconfig properly mounted, `strace -e trace=mmap -k` revealed FLTK's `Fl_Xlib_Graphics_Driver_image.cxx` (`innards`) allocates a permanent `static STORETYPE *buffer` sized to the single-call height (`850 × 568 × 4 = 1,931,200 B`), pushing `VmHWM` to `16,688–16,728 kB` (`16.30–16.34 MiB`). Adding **`BLIT_STRIP_ROWS = 32`** horizontal strip-blitting to both the partial dirty-rect and full-frame paths in `crates/wp-gui/src/canvas.rs` caps both FLTK's static buffer and the local `scratch` buffer at `<= 108,800 B` (`~106 KiB`), dropping `VmHWM` by **`~1.7 MiB`** with zero pixel changes.
 
-### Constrained `16 MiB` Benchmark (`no-pango`, Release, Full Host Fontconfig Mounted)
-
-Run via `python3 scripts/bench_phase7_vs_xwp.py --wordexact-only --cpu-cap 0.10 --mem-cap-mb 16 --trials 3 --out-dir reference/phase8_bench_nopango` (`debian:bookworm-slim` cgroup v2, `--cpus=0.10`, `--memory=16m`, `--memory-swap=16m`, `/usr/share/fonts/X11/Type1`, **every trial `ok=true`, `oom_killed=false`, `saved_wpd_bytes=1568`**):
-
-| Metric (median of 3 trials) | `wordexact` `no-pango` (release, `x86_64`) | Notes |
-| --- | ---: | --- |
-| Cold startup wall / CPU | `983.67 ms` / `90.00 ms` | 3/3 `ok=True`, `"wordexact — Document1"` |
-| Cold startup Peak RSS (`VmHWM`) | **`14.61 MiB` (`14,960 KiB`)** | Down from `19.50 MiB` (Phase 7 Pango) |
-| Cold startup `RssAnon` / `RssFile` | `4.66 MiB` / `9.95 MiB` | `4,776 KiB` / `10,184 KiB` |
-| Open `phase5_multipage.wpd` wall / CPU | `972.07 ms` / `90.00 ms` | 3/3 `ok=True` |
-| Type 120 chars wall / CPU | `564.48 ms` / `70.00 ms` | — |
-| Scroll (`PgDn`×3 / `PgUp`×3) wall / CPU | `1,420.12 ms` / `100.00 ms` | — |
-| Reveal Codes toggle wall / CPU | `1,168.17 ms` / `10.00 ms` | — |
-| Save `.wpd` (`Ctrl+S`) wall / CPU | `1,034.16 ms` / `0.00 ms` | 3/3 `saved_wpd_bytes = 1568` |
-| Interactive Peak RSS (`VmHWM`) | **`14.93 MiB` (`15,288 KiB`)** | Down from `19.68 MiB` (Phase 7 Pango) |
-| Interactive `RssAnon` / `RssFile` | `5.04 MiB` / `9.89 MiB` | `5,164 KiB` / `10,132 KiB` |
-| 5-doc MDI Peak RSS (`VmHWM`) | **`15.24 MiB` (`15,608 KiB`)** | **`+0.31 MiB` (`+320 KiB`)** for 4 extra docs |
-| 5-doc MDI launch + cycle wall | `3,885.64 ms` | `oom_killed=false` |
-| PDF / PS export (`wp-cli`) | `983.05 ms` (`15,361 B`) / `1,007.31 ms` (`10,795 B`) | Both `ok=True` |
+The memory and speed table that stood here is withdrawn: its times were mostly `sleep` calls and its
+document had 3 pages. Current numbers are in [note 27](27-performance.md).
 
 All Phase 3 (4/4, `diff_pixels=0`), Phase 6 (5/5, `diff_px=0`), and Phase 7 MDI (5/5 debug & release) `Xvfb` tests pass cleanly on both default Pango and `no-pango` builds.
 
