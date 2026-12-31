@@ -27,8 +27,9 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
         // One group of fonts 0.39 em wide on average is called bold but has the regular widths.
         let bold = bold && !(data[0] == 0x27 && data[10] != 0);
         return Some(match (fixed, sans) {
-            (true, true) => LINE_PRINTER.to_owned(),
-            (true, false) => PRINTER_COURIER.to_owned(),
+            // Average width of 16.67 letters to the inch; Courier has 0x3C.
+            (true, true) if data[0] < 0x3C => LINE_PRINTER.to_owned(),
+            (true, _) => PRINTER_COURIER.to_owned(),
             (false, true) => styled(PRINTER_UNIVERS, false, italic),
             (false, false) => styled(PRINTER_TIMES, bold, italic),
         });
