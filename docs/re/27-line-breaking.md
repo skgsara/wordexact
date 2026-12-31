@@ -60,8 +60,9 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 - `D3 0A` to `0D` (paragraph spacing, first line, left and right adjustment) take effect in the next paragraph.
 - Binding offset `D1 0F` (edge u8: 0 left, 1 right, 2 top, 3 bottom; width u16) adds to the margin of its
   edge on pages with an odd number, and to that of the opposite edge on even ones. Tab stops, tables, columns,
-  headers, footers, notes and page numbers move along. A code in the middle of a page holds for the whole
-  page in WP; here for the text that follows it.
+  headers, footers, notes and page numbers move along. A code in the middle of a page holds for the text
+  that follows it, in WP's window as here (measured 2026-12-31: a line, the code for 600 at the left
+  edge, two more lines; the first line starts at 1200 and the others at 1800). WP's print was not checked.
 
 ### Codes WP puts in itself
 
@@ -172,6 +173,16 @@ letters (`crates/wp-render/src/metrics_table.rs`), and any font can draw.
   `crates/wp-render/assets/metrics/printer-faces.txt`. They were measured: test documents with every character
   at a size of 3000 units were laid out by WP 8.1, and the distance from one character to the next in its
   output is the width. The project owner approved shipping numbers measured in this way (2026-12-31).
+- The ASCII widths (33 to 126) of 14 of WP's own faces come with the project too:
+  `crates/wp-render/assets/metrics/wp-faces.txt`, made by `python3 scripts/measure_wp_widths.py`. It sets
+  every character at 60 point, where WP's advance in WPU is the width in 1/1000 em, four to a line, and a
+  macro reads `?Position` after each character. Faces: Roman-WP, Bitstream Arrus and Helve-WP in four
+  styles each, Humanist 521 Condensed and Bold Condensed. A second run gave the same numbers. Bold text
+  in Helve-WP has the widths WP gives it (`A` 711, `M` 821), which are not those of Helvetica Bold.
+  WP's `|` is wider than the face's own (515 in Roman-WP).
+  The characters of sets 1 and 4 were measured in Roman-WP as well but are left out: with them fewer
+  line ends of the test files equal WP's (20,040 against 20,060 with Corel's faces visible), so in running
+  text WP takes some of them from elsewhere.
 - Not measured: WP character sets 5, 6, 8 and 10 and one character of set 4 in Times Bold Italic and Univers Italic. Times Bold and Univers
   upright stand in for them, marked by `like` in the file.
 - Widths copied from Corel's font metrics files are not measurements and must not be added. For other faces
@@ -214,11 +225,20 @@ Run without Corel's fonts, that is from a folder without `reference/`:
 | Before this work (native and shipped counted from 19,186 line ends) | 164, not counted | 33, 7,535 | 90, not counted |
 | Bundled fonts only | 258, 103,613 (77.7 %) | 46, 13,787 (67.9 %) | 90, 264 |
 | and groff's HP metrics (GPL, test only) | 253, 119,644 (89.7 %) | 45, 16,164 (79.6 %) | 90, 266 |
-| and measured widths of the 6 printer faces (**what a build has today**) | 258, 121,327 (91.0 %) | 46, 19,583 (96.4 %) | 90, 266 |
+| and measured widths of the 6 printer faces (`what a build has today`, before 2026-12-31) | 258, 121,327 (91.0 %) | 46, 19,583 (96.4 %) | 90, 266 |
 | and widths of 33 Corel and Bitstream faces from their metrics files (local only) | 258, 121,442 (91.0 %) | 46, 19,883 (97.9 %) | 96, 296 |
+| 2026-12-31: tab stops, sizes of the fixed-pitch printer faces, merge commands | 239, 127,596 (95.7 %) | 46, 19,760 (97.3 %) | 93, 266 |
+| and measured widths of 14 of WP's own faces (**what a build has now**) | 239, 127,632 (95.7 %) | 46, 19,802 (97.5 %) | 97, 294 |
+| the same with Corel's faces visible | 239, 127,713 (95.7 %) | 46, 20,060 (98.8 %) | 99, 296 |
 
-The last two lines were counted after the repairs of 2026-12-31, the last one with the installed Corel
-faces visible (95 shipped files without them); the lines above were counted before.
+The line `what a build has today` and the one below it were counted after the repairs of 2026-12-31,
+the second with the installed Corel faces visible (95 shipped files without them); the lines above
+them were counted before.
+
+The last three lines count a native or shipped file as equal in pages if its count equals that of WP's
+window or that of WP's print (`printed_pages` in the cache; for the legacy files only the window count
+is there). Counted the same way, the state before these three lines was 238, 121,328 legacy; 46, 19,583
+native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 296.
 
 ### Known differences
 
