@@ -131,10 +131,12 @@ pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, mut tokens: Vec<Token
         else {
             continue;
         };
+        let sub = complete_paragraph_styles(sub);
         let sub = upgrade_stream(prefix, &counters, sub);
         let sub = upgrade_refs(prefix, sub);
         prefix.update_subdocument_packet(pid, &sub);
     }
+    let tokens = complete_paragraph_styles(tokens);
     if has_legacy(&tokens) {
         let tokens = upgrade_stream(prefix, &counters, tokens);
         crate::native_graphics::number_captions(prefix, &tokens);
@@ -144,12 +146,68 @@ pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, mut tokens: Vec<Token
     }
 }
 
+/// Tokens behind which the second pair of start codes of a paragraph style (`0xDD 0x06`, `0x07`)
+/// is missing. Early versions of wordexact left it out, and such a heading can hang WP 8.1.
+fn incomplete_paragraph_styles(tokens: &[Token]) -> Vec<(usize, u16, u16)> {
+    let mut found = Vec::new();
+    // Style and, once seen, the end of its first pair of codes.
+    let mut open: Option<(u16, u16, Option<usize>)> = None;
+    let mut undo_depth = 0usize;
+    for (i, tok) in tokens.iter().enumerate() {
+        let rv = match tok {
+            Token::RawFixed { code: 0xF1, payload } => {
+                match payload.first() {
+                    Some(0) => undo_depth += 1,
+                    Some(1) => undo_depth = undo_depth.saturating_sub(1),
+                    _ => {}
+                }
+                continue;
+            }
+            _ if undo_depth > 0 => continue,
+            Token::RawVariable(rv) if rv.group == 0xDD => rv,
+            _ => continue,
+        };
+        match rv.subgroup {
+            0x04 => open = rv.style_pid_and_hash().map(|(pid, hash)| (pid, hash, None)),
+            0x05 => {
+                if let Some(o) = &mut open {
+                    o.2 = Some(i);
+                }
+            }
+            0x06 => open = None,
+            0x08 => {
+                if let Some((pid, hash, Some(at))) = open.take() {
+                    found.push((at, pid, hash));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn complete_paragraph_styles(tokens: Vec<Token>) -> Vec<Token> {
+    let missing = incomplete_paragraph_styles(&tokens);
+    if missing.is_empty() {
+        return tokens;
+    }
+    let mut missing = missing.into_iter().peekable();
+    let mut out = Vec::with_capacity(tokens.len() + 2 * missing.len());
+    for (i, tok) in tokens.into_iter().enumerate() {
+        out.push(tok);
+        if let Some((_, pid, hash)) = missing.next_if(|m| m.0 == i) {
+            out.extend(RawVariableFunction::para_style_second_codes(pid, hash, &[]));
+        }
+    }
+    out
+}
+
 pub(crate) fn has_legacy_tables(tokens: &[Token]) -> bool {
     tokens.iter().any(|t| matches!(t, Token::RawVariable(rv) if is_legacy_table_code(rv)))
 }
 
 fn has_legacy(tokens: &[Token]) -> bool {
-    has_legacy_tables(tokens) || has_legacy_refs(tokens) || tokens.iter().enumerate().any(|(i, t)| {
+    has_legacy_tables(tokens) || has_legacy_refs(tokens) || !incomplete_paragraph_styles(tokens).is_empty() || tokens.iter().enumerate().any(|(i, t)| {
         matches!(t, Token::RawVariable(rv)
             if legacy_code(rv).is_some() || upgrade_legacy_merge_code(rv).is_some() || rv.graphics_box_full().is_some() || bare_note_ref(&tokens[i..]).is_some())
     })

@@ -4,6 +4,7 @@
 //! sheet from left to right, then down. See `docs/re/24-native-merge.md`.
 
 use crate::codes::RawVariableFunction;
+use crate::wpd::WPD_MAGIC;
 use crate::layout::{LayoutLine, LayoutRule, PageLayout};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -88,6 +89,29 @@ impl SheetGrid {
 }
 
 impl LabelForm {
+    /// Read a form as it stands in a code or a label file.
+    fn from_bytes(nd: &[u8]) -> Option<Self> {
+        let word = |at: usize| Some(i32::from(u16::from_le_bytes([*nd.get(at)?, *nd.get(at + 1)?])));
+        let (sheet, cols, rows) = ((word(0)?, word(2)?), *nd.get(4)?, *nd.get(5)?);
+        let label = (word(6)?, word(8)?);
+        // Not a form that could be laid out.
+        if sheet.0 == 0 || sheet.1 == 0 || cols == 0 || rows == 0 || label.0 < 100 || label.1 < 100 {
+            return None;
+        }
+        let name = nd.get(NAME_AT..).unwrap_or_default().as_chunks::<2>().0.iter();
+        let name: Vec<u16> = name.map(|c| u16::from_le_bytes(*c)).take_while(|c| *c != 0).collect();
+        Some(Self {
+            name: String::from_utf16_lossy(&name),
+            sheet,
+            cols,
+            rows,
+            label,
+            offset: (word(10)?, word(12)?),
+            between: (word(14)?, word(16)?),
+            margins: [word(18)?, word(20)?, word(22)?, word(24)?],
+        })
+    }
+
     pub fn grid(&self, outer_margins: [i32; 4]) -> SheetGrid {
         SheetGrid {
             labels: true,
@@ -110,6 +134,28 @@ impl LabelForm {
     }
 }
 
+/// The label forms in one of WP 8.1's label files (`.lab`), in the order of the file.
+/// `None` if it is no label file.
+pub fn read_label_file(bytes: &[u8]) -> Option<Vec<LabelForm>> {
+    const INDEX: usize = 0x200;
+    const ENTRY: usize = 14;
+    if bytes.get(..4)? != WPD_MAGIC || bytes.get(8..10)? != [0x01, 0x44] {
+        return None;
+    }
+    let index = bytes.get(INDEX..)?;
+    let count = usize::from(u16::from_le_bytes([*index.get(2)?, *index.get(3)?]));
+    let forms = index.chunks_exact(ENTRY).take(count).skip(1).filter_map(|entry| {
+        let long = |at: usize| u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]]);
+        if entry[1] != 0x02 {
+            return None;
+        }
+        let (size, at) = (long(6) as usize, long(10) as usize);
+        // The kind of printer the labels are for comes before the form.
+        LabelForm::from_bytes(bytes.get(at..at.checked_add(size)?)?.get(2..)?)
+    });
+    Some(forms.collect())
+}
+
 impl RawVariableFunction {
     /// Decode a Labels Form or Subdivided Page code.
     pub fn sheet_code(&self) -> Option<SheetCode> {
@@ -120,28 +166,11 @@ impl RawVariableFunction {
         if self.subgroup == SUBDIVIDE {
             return Some(SheetCode::Subdivide(*nd.first()?, *nd.get(1)?));
         }
-        let word = |at: usize| Some(i32::from(u16::from_le_bytes([*nd.get(at)?, *nd.get(at + 1)?])));
-        let (sheet, cols, rows) = ((word(0)?, word(2)?), *nd.get(4)?, *nd.get(5)?);
-        let label = (word(6)?, word(8)?);
-        if sheet.0 == 0 || cols == 0 || rows == 0 {
+        // No columns, rows or sheet: the end of the labels.
+        if nd.len() >= 6 && (nd[..2] == [0, 0] || nd[4] == 0 || nd[5] == 0) {
             return Some(SheetCode::LabelsOff);
         }
-        // Not a form that could be laid out.
-        if label.0 < 100 || label.1 < 100 || sheet.1 == 0 {
-            return None;
-        }
-        let name = nd.get(NAME_AT..).unwrap_or_default().as_chunks::<2>().0.iter();
-        let name: Vec<u16> = name.map(|c| u16::from_le_bytes(*c)).take_while(|c| *c != 0).collect();
-        Some(SheetCode::Labels(LabelForm {
-            name: String::from_utf16_lossy(&name),
-            sheet,
-            cols,
-            rows,
-            label,
-            offset: (word(10)?, word(12)?),
-            between: (word(14)?, word(16)?),
-            margins: [word(18)?, word(20)?, word(22)?, word(24)?],
-        }))
+        LabelForm::from_bytes(nd).map(SheetCode::Labels)
     }
 
     /// Start labels, or end them with `None`. `previous` is the form that was in force, and

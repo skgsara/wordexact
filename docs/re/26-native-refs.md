@@ -50,7 +50,10 @@ Modes: 0 no page number, 1 follows, 2 in parentheses, 3 flush right, 4 flush rig
 The packet needs flags `05`. Flags `09` also occur in WP files, but there WP says "No def codes found"
 unless one of the use counts is higher.
 
-Highlighted text is `FB r g b strength FB` .. `FC r g b strength FC`. Redline and strikeout are the
+Highlighted text is `FB r g b strength FB` .. `FC r g b strength FC`. One pair spans paragraphs. New
+highlighting is yellow (`FF FF 00`) at 100%. Remove without a selection takes away the whole highlight
+at the cursor. WP records `HighlightToggle ()`, `HighlightColor (Red: ; Green: ; Blue: ; Shade: )` and
+`HighlightRemove ()`. Redline and strikeout are the
 attributes `0A` and `0D`, as before. Bookmarks (`D4 25`) and comments (`D4 1D`) were native already.
 
 ## 2. What Generate writes
@@ -126,9 +129,8 @@ are stored as `F0 20 04 F0` and `F0 1F 04 F0`, as in WP.
 
 ## 6. Not done
 
-- No command to highlight text; highlight in files is shown, exported and kept.
-- Chapter and volume numbers are not worked out (new references show 1), nor numbers of boxes without a
-  counter of that name: a reference keeps the number WP wrote.
+- Numbers of boxes without a counter of that name are not worked out: a reference keeps the number WP
+  wrote.
 - The checksum word in font codes: it is not a function of the packet and the size (see
   [21](21-lossless-round-trip.md)). Metrics of other fonts are not WP's own.
 - `E2`, `D1 16/17` are kept but not understood. `D4 5F` stands around words that WP's

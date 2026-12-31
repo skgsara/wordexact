@@ -124,7 +124,7 @@ thick, in a header.
 
 The page counts of 26 files changed; 12 are closer to WP, 1 is as far and 13 are further away:
 
-- `448901`, `190550`: imported equations are 5 to 15 % higher than in WP (820 for 709 WPU).
+- `448901`, `190550`: imported equations were 5 to 15 % higher than in WP; now laid out with WP's sizes, see below.
 - `229988`, `339576`: the boxes have WP's size (and in `229988` its place), but the text around them
   had too many pages already.
 - `294919`, `181520`: the boxes have WP's size, but stand elsewhere because the text before them breaks
@@ -133,6 +133,22 @@ The page counts of 26 files changed; 12 are closer to WP, 1 is as far and 13 are
   the room for text. That row is as low as in live WP, so older errors no longer cancel out. This was
   traced for `119250` and `513105` and is assumed for the others.
 - `824431`: lines in a header and 12 paragraph boxes; not traced further.
+
+## Boxes beside each other
+
+Measured in 88 documents with two or three paragraph boxes, all placed alike by wordexact now:
+
+- A box is aligned, with its offset, within the first room from the left that the boxes before it
+  leave in its column over its whole height. Offsets do not take it out of that room, but a box wider
+  than the room starts at its left and reaches into the margin. A box of full width gets the width of
+  the room.
+- Space around the boxes before it counts, that around the box itself does not.
+- If the first room is narrower than about 160 WPU (150 is too narrow, 170 is not), or there is none, the
+  box goes down by whole lines of text until there is room, also if there is room further right.
+- A box with text on one side only takes the other side as well; one with text on neither side takes
+  all of it. Boxes over or behind the text are moved too, but take no room themselves.
+- A box at a fixed distance from the edge of the page is not moved.
+- Text that finds no room also goes down by whole lines.
 
 ## Boxes near the end of a page
 
@@ -175,15 +191,85 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 
 ## Open
 
-- OLE objects are drawn only if their picture is WPG. The four in the native files hold a Windows
-  metafile (WMF): the box has its size and border but no picture.
-- Gradient and pattern fills are drawn in one average color.
-- The GUI has commands to insert boxes and lines, but none to edit, move or resize an existing one.
-- A paragraph box centered next to an earlier one: WP centers it in the space that is left, wordexact
-  puts it below. In `phase9_m3_graphics_tables_eq.wpd` WP has one table row fewer on page 2.
+- Fill patterns 19 to 24, 26, 30 and 31 (tiles, shingles, waves and other pictures) are drawn as
+  a tint of the same darkness. Gradients and patterns in tables and paragraph borders are not read.
+- Text goes on one side of a box or between two boxes, on the widest; WP fills every room from the
+  left in turn, from about 160 WPU on.
 - A box as high as the page with text in the same paragraph: wordexact puts the text below the margin.
 - Graphics were compared with WP on screen only. Our PS and PDF agree with each other but were not compared with
   WP's own PostScript output.
 - WP shows a text box with a fixed height of 700 WPU with its second row cut off; wordexact shows
   both rows.
 - Boxes with linked content (type 2) and hypertext on boxes are kept but have no function.
+- Text in pictures is drawn in the default font; only its size, color and boldness are followed.
+- WP crowds the letters of small text in a picture that is dark gray instead of black; charts
+  therefore write all their text in black.
+
+## Gradients and patterns
+
+A fill packet (`0x43`) has in its second section `00`, foreground (R G B shade), background
+(R G B shade), a kind and the length of the data that follows. Worked out by changing one byte
+at a time of the fill in a shipped template and looking at live WP 8.1:
+
+| Kind | Data |
+| --- | --- |
+| 0 | `00 n`: pattern `n`, 1 to 31; 0 and above 31 are plain foreground |
+| 1 | shape (0 linear, 1 radial, 2 rectangular), steps u16 (0 smooth), angle in degrees with the fraction in the first word (2 × u16), center from the left and from the top (u16, 65535 is 100 %) |
+
+- The foreground color is at the center and the background color at the farthest edge, on each side
+  for itself. Radial gradients reach the background at the farthest corner.
+- Positive angles turn counterclockwise. `n` steps are drawn as `n + 1` bands.
+- Patterns are drawn with one dot for a screen pixel at 100 %. The numbers: 1-3 are 50, 25 and 12 % dots, 4-5 grids, 6-7 diagonal grids, 8-9 horizontal, 10-11
+  vertical, 12-15 diagonal lines, 16-17 checks, 18 bricks, 25 plaid, 27 squares, 28 crosses, 29
+  triangles. wordexact draws these from rules in `crates/wp-core/src/fill.rs`.
+- Only the shipped templates use gradients ("Gradient 1" and "Gradient 2"). Printed to PostScript,
+  "Gradient 1" becomes plain black, while the screen shows it from white at the top to black;
+  wordexact prints what the screen shows.
+
+## Pictures of OLE objects
+
+The picture of an OLE object is a WPG 2.0 packet with a capsule: record `21` (flags, two corners) and
+one or two records `12` (a zero word, then the data). The data is WPG 2.0 records or a Windows
+metafile, with or without the placeable header. When both are there, the WPG version is used.
+
+Five metafiles are in the native files of the corpus, four of them without a WPG version. WP 8.1 for
+Linux leaves the box of these four empty, on the screen and in PostScript. wordexact draws them
+(`wmf.rs`): the picture is in the file (presumably the Windows versions of WP show it). Clipping, raster
+operations and turned text are not followed. Metafiles can also be inserted from disk.
+
+## Sizes in equations
+
+Measured in WP's PostScript, in WPU for 12-point type (an em of 200). An equation has the initial
+font of the document (12 points), not the font where it stands. Scripts have 2/3 of the size, scripts
+of scripts 1/2.
+
+- Margins 22. A line of text reaches 154 above and 43 below the baseline (110 and 25 in a script, 88
+  and 16 below that). Nothing is put between neighbours. `+ - = <=` are 120 wide, `<` and `TIMES` 113.
+- Fraction: 16 from the numerator to the bar, 42 from the top of the bar to the denominator, the bar
+  44 above the baseline; 16 free on both sides, and the bar 24 and 8 longer than its contents.
+- Superscript: bottom 44 above the baseline, or 119 below the top of something higher than a line;
+  32 to the right after a letter. Subscript: top 51 above the baseline, or 94 above the bottom.
+  With both: 11 between them.
+- `SUM`: 165 above and 55 below the baseline, 220 wide and 55 after it. `INT`: 198, 132, 125. Limits
+  stand 11 above and below, centered, also at `INT FROM TO`; those of `INT SUB SUP` stand beside it.
+- `SQRT`: sign 111 wide, 11 higher than its contents, and 38 free above.
+- `STACK`: 11 between rows; `MATRIX`: 110 between rows, 132 between columns. Their middle is 55 above
+  the baseline.
+- `LEFT` `RIGHT`: one piece up to one line of text, else 418 + n * 66 high, standing on the bottom of
+  the contents. 43 and 51 wide, large round ones 111 and 119.
+- `BAR`, `HAT`, `VEC`, `DOT` are written after their letter and do not change its height; `OVERLINE`
+  and `UNDERLINE` are written before and add 33.
+- Function names in capitals (`LIM`) are variables.
+
+Open: sizes other than 12 points are scaled, not measured. A fraction without braces around it stands
+8 further right in WP.
+
+## Moving and resizing with the mouse
+
+Measured by dragging boxes in WP 8.1. The alignment stays: only the offset grows by the distance
+(a box at the right margin gets a negative one), and resizing writes a fixed width and height. Both
+set the overlap bit `10` of the general flags. wordexact does the same, by changing only the parts
+of the code that differ (`native_graphics::change_box`). A paragraph box dragged above its paragraph
+goes to the paragraph there, and a character box to the place in the text; what WP does in these two
+cases was not looked at.
+

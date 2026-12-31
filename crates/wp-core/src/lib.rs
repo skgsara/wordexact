@@ -32,6 +32,7 @@ pub mod native_graphics;
 pub mod native_table;
 pub mod outline;
 mod portable_math;
+pub mod part_text;
 pub mod prefs;
 pub mod print;
 pub mod proofing;
@@ -41,6 +42,8 @@ pub mod table_formula;
 pub mod sheet;
 pub mod undo;
 pub mod units;
+pub mod fill;
+mod wmf;
 mod wp5_import;
 mod wpg2;
 pub mod wp_charsets;
@@ -59,7 +62,8 @@ pub use codes::{
     BoxVertAlign, BoxWrapType, CaptionPosition, CenterPageMode, ColumnDef, ColumnType,
     ColumnWidthSpec, CrossRefKind, DefList, DefToa, DefToc, DelayCodesSpec, FloatingCellDef,
     FootnoteOptions, GraphicsBoxDef, GraphicsBoxKind, HeaderFooterKind, HeaderFooterOccurrence,
-    HyperlinkDef, InlineNumberKind, KeepTogetherKind, NoteKind, PageNumberMethod,
+    HyperlinkDef, InlineNumberKind, KeepTogetherKind, NoteKind, NoteNumbering, PageNumberMethod,
+    text_with_numbers, NUMBER_NAMES, PartNumber, PartNumberOp,
     PageNumberPosition, RawVariableFunction, StyleMarkerKind, TabAction, TabAlign, TabSetDef,
     TabStop, TableCellMeta, TableCellSpan, TableCellStyle, TableColDef, TableProMeta,
     TableRowMeta, TableVertAlign, TocPageFormat, Token, WatermarkKind, HYPH_CANCEL, HYPH_HARD,
@@ -104,7 +108,9 @@ pub use wp_charsets::{
     unicode_to_wp_extended_char, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode,
     WpCharsetInfo, WP_CHARSET_COUNT,
 };
-pub use document::{CaseMode, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext};
+pub use document::{
+    CaseMode, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext, DEFAULT_HIGHLIGHT,
+};
 pub use gap_buffer::GapBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{
@@ -129,7 +135,7 @@ pub use macro_engine::{
     DEFAULT_MAX_MACRO_STEPS, MAX_MACRO_CALL_DEPTH,
 };
 pub use merge::{
-    append_envelope_to_document, build_envelope_document, build_labels_document,
+    append_envelope_to_document, build_envelope_document, build_labels_document, labels_document,
     detect_mailing_address, encode_postnet_wpg2, execute_mail_merge, execute_mail_merge_with_host,
     extract_zip_digits,
     sort_document, EnvelopeSize, EnvelopeSpec, LabelPreset, LabelSpec, MergeDataSource,

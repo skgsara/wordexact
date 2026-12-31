@@ -6,7 +6,7 @@ use fltk::app;
 use fltk::browser::HoldBrowser;
 use fltk::button::{Button, CheckButton, RadioRoundButton, ReturnButton};
 use fltk::dialog::{self, FileDialog, FileDialogOptions, FileDialogType};
-use fltk::enums::{Align, FrameType};
+use fltk::enums::{Align, Color, FrameType};
 use fltk::frame::Frame;
 use fltk::group::{Group, Scroll, Tabs};
 use fltk::input::{FloatInput, Input, IntInput, MultilineInput};
@@ -14,15 +14,17 @@ use fltk::menu::Choice;
 use fltk::prelude::*;
 use fltk::text::{TextBuffer, TextEditor};
 use fltk::window::Window;
-use std::cell::RefCell;
+use crate::box_edit::EditPart;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use wp_core::sheet::LabelForm;
 use wp_core::{
     parse_macro, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode, AdvanceKind,
     Attribute, CenterPageMode, ColorScheme, ColumnType, CompareGranularity, CompareOptions,
     CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, DefaultViewPref,
     DefaultZoomPref, DocumentSummary, FindOptions, FootnoteOptions, HeaderFooterKind,
-    HeaderFooterOccurrence, HyperlinkDef, Justification, KeyboardProfile, MeasureUnit, NoteKind,
+    HeaderFooterOccurrence, HyperlinkDef, InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, NoteKind, PartNumber, PartNumberOp,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences, RawVariableFunction,
     RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabAlign, TabSetDef, TabStop,
     TocPageFormat, Token, WatermarkKind, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
@@ -45,6 +47,11 @@ pub struct PageNumberingDialogResult {
     pub method: PageNumberMethod,
     pub new_page_number: Option<u16>,
     pub format: Option<String>,
+}
+
+/// `text` as one entry of a menu: these characters would divide it or mark a letter.
+fn menu_text(text: &str) -> String {
+    text.replace('|', " ").replace('\\', "\\\\").replace('/', "\\/").replace('&', "&&")
 }
 
 /// Prompt to open a WordPerfect or convertible document file.
@@ -114,6 +121,36 @@ pub fn confirm_unsaved_dialog(doc_name: &str) -> UnsavedChoice {
 
 /// Modal question with up to three equally spaced buttons. The first one is the default, which
 /// is what Return activates; Escape and closing the window answer `None`.
+/// Answer of a dialog that can also edit what is there.
+#[derive(Debug, Clone)]
+pub enum Created<T> {
+    New(T),
+    Edit(EditPart),
+}
+
+/// Show a dialog until one of its two buttons is pressed. Returns `true` for `ok`.
+pub(crate) fn run_modal(mut win: Window, mut ok: ReturnButton, mut cancel: Button) -> bool {
+    let accepted = Rc::new(Cell::new(false));
+    {
+        let accepted = Rc::clone(&accepted);
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            accepted.set(true);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    accepted.get()
+}
+
 fn button_dialog<const N: usize>(title: &str, msg: &str, buttons: [&str; N]) -> Option<usize> {
     const BTN_W: i32 = 84;
     let answer: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
@@ -446,8 +483,8 @@ pub fn show_margins_dialog(
 }
 
 /// Show Motif Header/Footer dialog supporting creation and discontinuation.
-pub fn show_header_footer_dialog() -> Option<HeaderFooterDialogResult> {
-    let result: Rc<RefCell<Option<HeaderFooterDialogResult>>> = Rc::new(RefCell::new(None));
+pub fn show_header_footer_dialog() -> Option<Created<HeaderFooterDialogResult>> {
+    let result: Rc<RefCell<Option<Created<HeaderFooterDialogResult>>>> = Rc::new(RefCell::new(None));
 
     let mut win = Window::default()
         .with_size(400, 220)
@@ -468,6 +505,16 @@ pub fn show_header_footer_dialog() -> Option<HeaderFooterDialogResult> {
     let mut text_input = Input::new(14, 108, 372, 26, "");
     text_input.set_value("Page [Pg #] of [Total Pgs]");
 
+    let mut edit = Button::new(14, 174, 110, 26, "Edit Existing...");
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let kc = kind_choice.clone();
+        edit.set_callback(move |_| {
+            *res.borrow_mut() = Some(Created::Edit(EditPart::Header(kc.value().clamp(0, 3) as u8)));
+            w.hide();
+        });
+    }
     let mut ok = ReturnButton::new(220, 174, 78, 26, "OK");
     let mut cancel = Button::new(308, 174, 78, 26, "Cancel");
 
@@ -490,11 +537,11 @@ pub fn show_header_footer_dialog() -> Option<HeaderFooterDialogResult> {
                 3 => HeaderFooterOccurrence::Discontinue,
                 _ => HeaderFooterOccurrence::Every,
             };
-            *res.borrow_mut() = Some(HeaderFooterDialogResult {
+            *res.borrow_mut() = Some(Created::New(HeaderFooterDialogResult {
                 kind,
                 occurrence,
                 text: ti.value(),
-            });
+            }));
             w.hide();
         });
     }
@@ -600,6 +647,98 @@ pub fn show_page_numbering_dialog() -> Option<PageNumberingDialogResult> {
         app::wait();
     }
     let out = result.borrow().clone();
+    out
+}
+
+/// Show the Number Values dialog. Returns the codes that make the changes.
+pub fn show_number_values_dialog() -> Option<Vec<Token>> {
+    let result = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(420, 236).with_label("Number Values");
+    win.make_modal(true);
+
+    for (x, label) in [(110, "New number"), (210, "Add or take"), (300, "Written as")] {
+        let mut head = Frame::new(x, 10, 100, 20, label);
+        head.set_align(Align::Left | Align::Inside);
+    }
+    let kinds = [
+        ("Page:", InlineNumberKind::PageNumber),
+        ("Secondary:", InlineNumberKind::Part(PartNumber::SecondaryPage)),
+        ("Chapter:", InlineNumberKind::Part(PartNumber::Chapter)),
+        ("Volume:", InlineNumberKind::Part(PartNumber::Volume)),
+        ("Total pages:", InlineNumberKind::TotalPages),
+    ];
+    let mut rows = Vec::new();
+    for ((label, kind), y) in kinds.into_iter().zip((34..).step_by(30)) {
+        let mut value = Input::new(110, y, 80, 24, label);
+        let mut change = Input::new(210, y, 70, 24, "");
+        if kind == InlineNumberKind::TotalPages {
+            value.deactivate();
+            change.deactivate();
+        }
+        let mut method = Choice::new(300, y, 104, 24, "");
+        method.add_choice("(as before)|1, 2, 3|a, b, c|A, B, C|i, ii, iii|I, II, III");
+        method.set_value(0);
+        rows.push((kind, value, change, method));
+    }
+    let mut ok = ReturnButton::new(236, 196, 78, 26, "OK");
+    let mut cancel = Button::new(326, 196, 78, 26, "Cancel");
+
+    ok.set_callback({
+        let (result, mut w) = (Rc::clone(&result), win.clone());
+        move |_| {
+            let mut codes = Vec::new();
+            for (kind, value, change, method) in &rows {
+                let part = match kind {
+                    InlineNumberKind::Part(part) => Some(*part),
+                    _ => None,
+                };
+                let method = match method.value() {
+                    1 => Some(PageNumberMethod::Arabic),
+                    2 => Some(PageNumberMethod::LowerAlpha),
+                    3 => Some(PageNumberMethod::UpperAlpha),
+                    4 => Some(PageNumberMethod::LowerRoman),
+                    5 => Some(PageNumberMethod::UpperRoman),
+                    _ => None,
+                };
+                codes.extend(method.map(|m| match kind {
+                    InlineNumberKind::PageNumber => RawVariableFunction::page_number_method_code(m),
+                    InlineNumberKind::TotalPages => RawVariableFunction::total_pages_method_code(m),
+                    _ => RawVariableFunction::part_number_code(part, PartNumberOp::Method(m)),
+                }));
+                let (value, change) = (value.value(), change.value());
+                if !value.trim().is_empty() {
+                    match value.trim().parse::<u16>() {
+                        Ok(n) if n > 0 || part.is_some() => {
+                            codes.push(RawVariableFunction::part_number_code(part, PartNumberOp::Set(n)));
+                        }
+                        _ => return show_error_dialog("Numbers must be between 1 and 65535."),
+                    }
+                }
+                if !change.trim().is_empty() {
+                    let Ok(n @ -100..=100) = change.trim().parse::<i32>() else {
+                        return show_error_dialog("At most 100 can be added or taken.");
+                    };
+                    let step = if n > 0 { PartNumberOp::Increase } else { PartNumberOp::Decrease };
+                    codes.extend((0..n.abs()).map(|_| RawVariableFunction::part_number_code(part, step)));
+                }
+            }
+            if !codes.is_empty() {
+                *result.borrow_mut() = Some(codes.into_iter().map(Token::RawVariable).collect());
+            }
+            w.hide();
+        }
+    });
+    cancel.set_callback({
+        let mut w = win.clone();
+        move |_| w.hide()
+    });
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow_mut().take();
     out
 }
 
@@ -1704,6 +1843,60 @@ pub fn show_line_spacing_dialog(current: f64) -> Option<f64> {
     out
 }
 
+/// Color and shading for Tools > Highlight.
+pub fn show_highlight_color_dialog(current: ([u8; 3], u8)) -> Option<([u8; 3], u8)> {
+    let color = Rc::new(RefCell::new(current.0));
+    let result = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(300, 115).with_label("Highlight Color");
+    win.make_modal(true);
+
+    let mut swatch = Button::new(75, 22, 32, 24, "Color:");
+    swatch.set_align(Align::Left);
+    let [r, g, b] = current.0;
+    swatch.set_color(Color::from_rgb(r, g, b));
+    let mut shade_in = IntInput::new(215, 22, 60, 24, "Shading %:");
+    shade_in.set_value(&current.1.to_string());
+    let mut ok = ReturnButton::new(122, 68, 76, 26, "OK");
+    let mut cancel = Button::new(206, 68, 76, 26, "Cancel");
+
+    swatch.set_callback({
+        let color = Rc::clone(&color);
+        move |s| {
+            let [r, g, b] = *color.borrow();
+            let picked = fltk::dialog::color_chooser_with_default(
+                "Highlight Color",
+                fltk::dialog::ColorMode::Rgb,
+                (r, g, b),
+            );
+            *color.borrow_mut() = [picked.0, picked.1, picked.2];
+            s.set_color(Color::from_rgb(picked.0, picked.1, picked.2));
+            s.redraw();
+        }
+    });
+    ok.set_callback({
+        let (result, mut w) = (Rc::clone(&result), win.clone());
+        move |_| match shade_in.value().trim().parse::<u8>() {
+            Ok(shade @ 0..=100) => {
+                *result.borrow_mut() = Some((*color.borrow(), shade));
+                w.hide();
+            }
+            _ => show_error_dialog("Shading must be between 0 and 100 percent."),
+        }
+    });
+    cancel.set_callback({
+        let mut w = win.clone();
+        move |_| w.hide()
+    });
+
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *result.borrow();
+    out
+}
+
 pub fn show_document_summary_dialog(current: &DocumentSummary) -> Option<DocumentSummary> {
     let result: Rc<RefCell<Option<DocumentSummary>>> = Rc::new(RefCell::new(None));
     let mut win = Window::default()
@@ -1877,6 +2070,14 @@ pub fn show_macro_editor_dialog(
     let mut btn_play = ReturnButton::new(366, 380, 88, 26, "Play Now");
     let mut btn_close = Button::new(462, 380, 84, 26, "Close");
 
+    let may_discard = {
+        let b = buf.clone();
+        let original = initial_source.to_string();
+        move || {
+            let msg = "The changes to this macro are not saved. Discard them?";
+            b.text() == original || button_dialog("Macro Editor", msg, ["&Cancel", "&Discard"]) == Some(1)
+        }
+    };
     {
         let b = buf.clone();
         btn_val.set_callback(move |_| match parse_macro(&b.text()) {
@@ -1935,10 +2136,15 @@ pub fn show_macro_editor_dialog(
         let b = buf.clone();
         let res = Rc::clone(&result);
         let mut w = win.clone();
+        let may_discard = may_discard.clone();
         btn_play.set_callback(move |_| {
             let src = b.text();
             if let Err(e) = parse_macro(&src) {
                 show_error_dialog(&format!("Macro syntax error: {e}"));
+                return;
+            }
+            // The editor closes to play the macro.
+            if !may_discard() {
                 return;
             }
             *res.borrow_mut() = Some(MacroEditorAction::Play(src));
@@ -1946,8 +2152,19 @@ pub fn show_macro_editor_dialog(
         });
     }
     {
-        let mut w = win.clone();
-        btn_close.set_callback(move |_| w.hide());
+        let close = {
+            let mut w = win.clone();
+            move || {
+                if may_discard() {
+                    w.hide();
+                }
+            }
+        };
+        let mut on_button = close.clone();
+        btn_close.set_callback(move |_| on_button());
+        // Escape and the window manager.
+        let mut on_window = close;
+        win.set_callback(move |_| on_window());
     }
 
     win.end();
@@ -3378,17 +3595,17 @@ pub fn show_delay_codes_dialog() -> Option<DelayCodesDialogResult> {
 pub struct NoteDialogResult {
     pub body_text: Option<String>,
     pub set_number: Option<u16>,
-    pub method: Option<PageNumberMethod>,
+    pub method: Option<wp_core::NoteNumbering>,
     pub footnote_options: Option<FootnoteOptions>,
 }
 
 /// Insert -> Footnote / Endnote modal dialog.
-pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> {
+pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<Created<NoteDialogResult>> {
     let title = match kind {
         NoteKind::Footnote => "Footnote",
         NoteKind::Endnote => "Endnote",
     };
-    let result: Rc<RefCell<Option<NoteDialogResult>>> = Rc::new(RefCell::new(None));
+    let result: Rc<RefCell<Option<Created<NoteDialogResult>>>> = Rc::new(RefCell::new(None));
     let mut win = Window::default().with_size(400, 315).with_label(title);
     win.make_modal(true);
 
@@ -3398,8 +3615,10 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> 
 
     let num_in = IntInput::new(165, 134, 80, 24, "Set number (opt):");
     let mut method_ch = Choice::new(165, 166, 200, 24, "Numbering method:");
-    method_ch.add_choice("(Unchanged)|Numbers (1, 2, 3)|Lowercase Letters (a, b, c)|Uppercase Letters (A, B, C)|Lowercase Roman (i, ii)|Uppercase Roman (I, II)");
+    method_ch.add_choice("(Unchanged)|Numbers (1, 2, 3)|Lowercase Letters (a, b, c)|Uppercase Letters (A, B, C)|Lowercase Roman (i, ii)|Uppercase Roman (I, II)|Characters");
     method_ch.set_value(0);
+    let mut chars_in = Input::new(315, 134, 70, 24, "Chars:");
+    chars_in.set_value("*");
 
     let mut opt_restart = CheckButton::new(14, 200, 200, 22, "Restart footnotes each page");
     let mut opt_sep = FloatInput::new(165, 226, 80, 24, "Separator width (in):");
@@ -3412,6 +3631,16 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> 
         opt_gap.deactivate();
     }
 
+    let mut edit = Button::new(14, 270, 110, 26, "Edit Existing...");
+    edit.set_tooltip("Edit the note after the cursor");
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        edit.set_callback(move |_| {
+            *res.borrow_mut() = Some(Created::Edit(EditPart::Note(kind)));
+            w.hide();
+        });
+    }
     let mut ok = ReturnButton::new(222, 270, 76, 26, "OK");
     let mut cancel = Button::new(308, 270, 76, 26, "Cancel");
 
@@ -3423,11 +3652,12 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> 
             let body_text = if txt.is_empty() { None } else { Some(txt) };
             let set_number = num_in.value().trim().parse::<u16>().ok().filter(|&v| v > 0);
             let method = match method_ch.value() {
-                1 => Some(PageNumberMethod::Arabic),
-                2 => Some(PageNumberMethod::LowerAlpha),
-                3 => Some(PageNumberMethod::UpperAlpha),
-                4 => Some(PageNumberMethod::LowerRoman),
-                5 => Some(PageNumberMethod::UpperRoman),
+                1 => Some(PageNumberMethod::Arabic.into()),
+                2 => Some(PageNumberMethod::LowerAlpha.into()),
+                3 => Some(PageNumberMethod::UpperAlpha.into()),
+                4 => Some(PageNumberMethod::LowerRoman.into()),
+                5 => Some(PageNumberMethod::UpperRoman.into()),
+                6 => wp_core::NoteNumbering::characters(chars_in.value().trim().chars()),
                 _ => None,
             };
             let footnote_options = if kind == NoteKind::Footnote && opt_restart.is_checked() {
@@ -3453,12 +3683,12 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> 
             } else {
                 None
             };
-            *res.borrow_mut() = Some(NoteDialogResult {
+            *res.borrow_mut() = Some(Created::New(NoteDialogResult {
                 body_text,
                 set_number,
                 method,
                 footnote_options,
-            });
+            }));
             w.hide();
         });
     }
@@ -3486,8 +3716,8 @@ pub struct WatermarkDialogResult {
 }
 
 /// Insert -> Watermark dialog (Watermark A/B, occurrence, shading %).
-pub fn show_watermark_dialog() -> Option<WatermarkDialogResult> {
-    let result: Rc<RefCell<Option<WatermarkDialogResult>>> = Rc::new(RefCell::new(None));
+pub fn show_watermark_dialog() -> Option<Created<WatermarkDialogResult>> {
+    let result: Rc<RefCell<Option<Created<WatermarkDialogResult>>>> = Rc::new(RefCell::new(None));
     let mut win = Window::default().with_size(360, 235).with_label("Watermark");
     win.make_modal(true);
 
@@ -3505,6 +3735,16 @@ pub fn show_watermark_dialog() -> Option<WatermarkDialogResult> {
     let mut text_in = Input::new(135, 114, 200, 24, "Watermark text:");
     text_in.set_value("DRAFT");
 
+    let mut edit = Button::new(16, 182, 110, 26, "Edit Existing...");
+    {
+        let res = Rc::clone(&result);
+        let mut w = win.clone();
+        let slot = slot_ch.clone();
+        edit.set_callback(move |_| {
+            *res.borrow_mut() = Some(Created::Edit(EditPart::Header(4 + slot.value().clamp(0, 1) as u8)));
+            w.hide();
+        });
+    }
     let mut ok = ReturnButton::new(182, 182, 76, 26, "OK");
     let mut cancel = Button::new(268, 182, 76, 26, "Cancel");
 
@@ -3524,12 +3764,12 @@ pub fn show_watermark_dialog() -> Option<WatermarkDialogResult> {
                 _ => HeaderFooterOccurrence::Every,
             };
             let shading_pct = shade_in.value().trim().parse::<u8>().unwrap_or(25).clamp(1, 100);
-            *res.borrow_mut() = Some(WatermarkDialogResult {
+            *res.borrow_mut() = Some(Created::New(WatermarkDialogResult {
                 kind,
                 occurrence,
                 text: text_in.value(),
                 shading_pct,
-            });
+            }));
             w.hide();
         });
     }
@@ -4245,7 +4485,11 @@ pub(crate) fn parse_rgb_hex(s: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-fn choice_to_border_style(idx: i32) -> wp_core::BorderLineStyle {
+pub(crate) fn border_choice(style: wp_core::BorderLineStyle) -> wp_core::BorderEdgeStyle {
+    wp_core::BorderEdgeStyle { style, thickness_wpu: 12, rgb: [0; 3] }
+}
+
+pub(crate) fn choice_to_border_style(idx: i32) -> wp_core::BorderLineStyle {
     match idx {
         0 => wp_core::BorderLineStyle::None,
         2 => wp_core::BorderLineStyle::Double,
@@ -4345,7 +4589,7 @@ pub fn show_insert_image_box_dialog() -> Option<ImageBoxDialogResult> {
         browse_btn.set_callback(move |_| {
             let mut fd = FileDialog::new(FileDialogType::BrowseFile);
             fd.set_title("Select Graphic File");
-            fd.set_filter("Graphics\t*.{wpg,bmp,png,jpg,jpeg,tif,tiff,eps}");
+            fd.set_filter("Graphics\t*.{wpg,bmp,png,jpg,jpeg,tif,tiff,eps,wmf}");
             fd.show();
             let chosen = fd.filename();
             if !chosen.as_os_str().is_empty() {
@@ -5852,22 +6096,30 @@ pub fn show_envelope_dialog(detected_mailing: Option<&str>) -> Option<EnvelopeDi
 /// Result returned from the Labels modal dialog.
 #[derive(Debug, Clone)]
 pub struct LabelsDialogResult {
-    pub spec: wp_core::LabelSpec,
     /// Make a new document with `entries`, or else use `form` from the current page on.
     pub new_document: bool,
-    pub form: Option<wp_core::sheet::LabelForm>,
+    /// `None` ends the labels.
+    pub form: Option<LabelForm>,
     pub entries: Vec<String>,
 }
 
-/// Classic Motif Labels dialog with Avery presets.
+/// Labels dialog. Offers the built-in Avery forms or those of one of WP 8.1's label files.
 pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
+    use wp_core::LabelPreset as P;
     let result: Rc<RefCell<Option<LabelsDialogResult>>> = Rc::new(RefCell::new(None));
+    let built_in = [
+        P::Avery5160, P::Avery5161, P::Avery5162, P::Avery5163, P::Avery5164, P::Avery5167, P::Avery5371,
+    ];
+    let forms = Rc::new(RefCell::new(built_in.map(|p| p.spec().form()).to_vec()));
     let mut win = Window::default().with_size(430, 310).with_label("Labels");
     win.make_modal(true);
 
-    let mut preset_ch = Choice::new(115, 16, 294, 24, "Preset:");
-    preset_ch.add_choice("Avery 5160 (3x10 Address)|Avery 5161 (2x10 Address)|Avery 5162 (2x7 Address)|Avery 5163 (2x5 Shipping)|Avery 5164 (2x3 Shipping)|Avery 5167 (4x20 Return)");
-    preset_ch.set_value(0);
+    let mut choice = Choice::new(115, 16, 198, 24, "Label:");
+    for form in forms.borrow().iter() {
+        choice.add_choice(&menu_text(&form.name));
+    }
+    choice.set_value(0);
+    let mut file = Button::new(321, 16, 88, 24, "Label File...");
 
     let mut entries_in = MultilineInput::new(115, 52, 294, 196, "Labels (blank line\nseparates):");
     entries_in.set_value("Alice Smith\n123 Main St\nAnytown, CA 90210\n\nBob Jones\n456 Oak Ave\nPortland, OR 97201");
@@ -5876,46 +6128,64 @@ pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
     let mut off = Button::new(144, 264, 80, 28, "Off");
     let mut ok = ReturnButton::new(236, 264, 80, 28, "Create");
     let mut cancel = Button::new(326, 264, 80, 28, "Cancel");
-    fn preset(choice: &Choice) -> wp_core::LabelPreset {
-        match choice.value() {
-            1 => wp_core::LabelPreset::Avery5161,
-            2 => wp_core::LabelPreset::Avery5162,
-            3 => wp_core::LabelPreset::Avery5163,
-            4 => wp_core::LabelPreset::Avery5164,
-            5 => wp_core::LabelPreset::Avery5167,
-            _ => wp_core::LabelPreset::Avery5160,
-        }
-    }
-    for (button, on) in [(&mut here, true), (&mut off, false)] {
-        let (res, mut w, choice) = (Rc::clone(&result), win.clone(), preset_ch.clone());
-        button.set_callback(move |_| {
-            let spec = preset(&choice).spec();
-            let form = on.then(|| spec.form());
-            *res.borrow_mut() =
-                Some(LabelsDialogResult { spec, new_document: false, form, entries: Vec::new() });
-            w.hide();
-        });
-    }
 
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
+    file.set_callback({
+        let (forms, mut choice) = (Rc::clone(&forms), choice.clone());
+        move |_| {
+            let mut dlg = FileDialog::new(FileDialogType::BrowseFile);
+            dlg.set_title("Label File");
+            dlg.set_filter("Label Files\t*.{lab,LAB}\nAll Files\t*");
+            dlg.show();
+            let path = dlg.filename();
+            if path.as_os_str().is_empty() {
+                return;
+            }
+            let read = std::fs::read(&path).ok().and_then(|b| wp_core::sheet::read_label_file(&b));
+            let Some(found) = read.filter(|f| !f.is_empty()) else {
+                return show_error_dialog("The file holds no labels.");
+            };
+            choice.clear();
+            for form in &found {
+                choice.add_choice(&menu_text(&form.name));
+            }
+            choice.set_value(0);
+            choice.redraw();
+            *forms.borrow_mut() = found;
+        }
+    });
+    let chosen = {
+        let choice = choice.clone();
+        move || forms.borrow().get(usize::try_from(choice.value()).ok()?).cloned()
+    };
+    here.set_callback({
+        let (res, mut w, chosen) = (Rc::clone(&result), win.clone(), chosen.clone());
+        move |_| {
+            let form = chosen();
+            *res.borrow_mut() = Some(LabelsDialogResult { new_document: false, form, entries: Vec::new() });
+            w.hide();
+        }
+    });
+    off.set_callback({
+        let (res, mut w) = (Rc::clone(&result), win.clone());
+        move |_| {
+            *res.borrow_mut() =
+                Some(LabelsDialogResult { new_document: false, form: None, entries: Vec::new() });
+            w.hide();
+        }
+    });
+    ok.set_callback({
+        let (res, mut w) = (Rc::clone(&result), win.clone());
+        move |_| {
             let raw = entries_in.value().replace("\r\n", "\n");
             let entries: Vec<String> = raw
                 .split("\n\n")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            *res.borrow_mut() = Some(LabelsDialogResult {
-                spec: preset(&preset_ch).spec(),
-                new_document: true,
-                form: None,
-                entries,
-            });
+            *res.borrow_mut() = Some(LabelsDialogResult { new_document: true, form: chosen(), entries });
             w.hide();
-        });
-    }
+        }
+    });
     {
         let mut w = win.clone();
         cancel.set_callback(move |_| w.hide());

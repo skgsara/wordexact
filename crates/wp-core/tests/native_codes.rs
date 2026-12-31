@@ -37,3 +37,31 @@ fn note_numbers_are_not_secondary_page_numbers() {
         }
     }
 }
+
+/// Bytes and labels from live WP 8.1, where the characters `**+` were given.
+#[test]
+fn notes_can_be_numbered_with_characters() {
+    use wp_core::{layout_document_pages, FallbackMetrics, LayoutOptions, NoteNumbering};
+    let numbering = NoteNumbering::characters("**+".chars()).unwrap();
+    let labels: Vec<String> = (1..=5).map(|n| numbering.format_number(n)).collect();
+    assert_eq!(labels, ["*", "*", "+", "**", "**"]);
+
+    let mut doc = Document::new();
+    doc.set_note_method(NoteKind::Footnote, numbering);
+    for c in ['a', 'b', 'c', 'd'] {
+        doc.insert_char(c);
+        doc.insert_footnote(&[Token::Char('n')]);
+    }
+    let body = [0x00, 0x0A, 0x00, 0x00, 0x05, 0x2A, 0x00, 0x2A, 0x00, 0x2B, 0x00, 0x00, 0x00];
+    let code = |t: &Token| matches!(t, Token::RawVariable(v) if v.group == 0xD9 && v.body == body);
+    assert!(doc.tokens().iter().any(code));
+    let doc = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+    let layout = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+    assert_eq!(layout.pages[0].lines[0].text(), "a*b*c+d**");
+
+    // A WP character of another set (4,5: the section sign) and a list without characters.
+    let section = NoteNumbering::characters(['\u{A7}']).unwrap();
+    let code = RawVariableFunction::note_numbering_code(NoteKind::Endnote, section);
+    assert_eq!(code.note_numbering(), Some((NoteKind::Endnote, section)));
+    assert_eq!(NoteNumbering::characters([]), None);
+}

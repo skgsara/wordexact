@@ -841,10 +841,10 @@ impl FormulaParser {
                     _ => portable_math::log(v, 10.0),
                 })
             }
-            "SIN" => Ok(args.first().copied().unwrap_or(0.0).sin()),
-            "COS" => Ok(args.first().copied().unwrap_or(0.0).cos()),
-            "TAN" => Ok(args.first().copied().unwrap_or(0.0).tan()),
-            "ATAN" => Ok(args.first().copied().unwrap_or(0.0).atan()),
+            "SIN" => Ok(portable_math::sin(args.first().copied().unwrap_or(0.0))),
+            "COS" => Ok(portable_math::cos(args.first().copied().unwrap_or(0.0))),
+            "TAN" => Ok(portable_math::tan(args.first().copied().unwrap_or(0.0))),
+            "ATAN" => Ok(portable_math::atan(args.first().copied().unwrap_or(0.0))),
             "RADIANS" => Ok(args.first().copied().unwrap_or(0.0).to_radians()),
             "DEGREES" => Ok(args.first().copied().unwrap_or(0.0).to_degrees()),
             "SLN" => match args[..] {

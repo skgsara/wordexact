@@ -1,5 +1,11 @@
 //! WordPerfect 6/7/8 prefix area, extended header, index records, and packets.
 
+/// Stand for the secondary page, chapter and volume number in a page number format; `U+F920` stands
+/// for the page number.
+pub const FORMAT_PARTS: [char; 3] = ['\u{F921}', '\u{F922}', '\u{F923}'];
+/// Stand for the number of pages. Early versions of this program wrote the second one.
+pub const FORMAT_TOTAL_PAGES: [char; 2] = ['\u{F926}', '\u{F924}'];
+
 use super::header::{
     parse_header, write_header, WpdHeader, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET,
     WPD_HEADER_LEN,
@@ -21,6 +27,9 @@ pub const PACKET_DOCUMENT_SETTINGS: u8 = 0x02;
 /// Settings that WP gives a new document.
 pub(crate) const DOCUMENT_SETTINGS: [u8; 15] =
     [0x00, 0x33, 0x7C, 0x00, 0x78, 0x00, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0x03];
+/// Kind of merge file, and the file it is merged with.
+pub const PACKET_MERGE_FILE_KIND: u8 = 0x56;
+pub const PACKET_MERGE_ASSOCIATED_FILE: u8 = 0x59;
 pub const PACKET_SUBDOCUMENT: u8 = 0x08;
 pub const PACKET_BOOKMARK_DATA: u8 = 0x09;
 pub const PACKET_PAGE_COUNT: u8 = 0x10;
@@ -1573,8 +1582,13 @@ impl WpdPrefix {
     /// Empty any compiled macro bytecode/metadata packets (`0x0A`, `0x13`, `0x15`) so live
     /// WordPerfect 8.1 recompiles edited `.wcm` source cleanly on play.
     pub fn strip_compiled_macro_packets(&mut self) {
+        self.clear_packets(&[0x0A, 0x13, 0x15]);
+    }
+
+    /// Empty the slots of all packets of the given types.
+    pub(crate) fn clear_packets(&mut self, types: &[u8]) {
         for pkt in &mut self.packets {
-            if matches!(pkt.packet_type, 0x0A | 0x13 | 0x15) {
+            if types.contains(&pkt.packet_type) {
                 pkt.data.clear();
                 pkt.packet_type = 0x00;
                 pkt.flags = 0x00;

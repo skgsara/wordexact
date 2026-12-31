@@ -1049,6 +1049,9 @@ impl FontCatalog {
                 }
             }
         }
+        if let Some(latin) = crate::fallback_glyphs::latin_look_alike(ch) {
+            return self.rasterize_uncached_compact(slot_id, style, dpi, mode, latin);
+        }
         if !ch.is_ascii() {
             return procedural_to_cached(ch, style.size_50pt, dpi, mode);
         }

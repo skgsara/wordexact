@@ -933,8 +933,13 @@ pub fn build_labels_document(
             "cols, rows, and label width must be positive".to_string(),
         ));
     }
+    Ok(labels_document(&spec.form(), labels))
+}
+
+/// As [`build_labels_document`], for any form.
+pub fn labels_document(form: &LabelForm, labels: &[String]) -> Document {
     let mut doc = Document::new();
-    doc.insert_labels(Some(&spec.form()));
+    doc.insert_labels(Some(form));
     for (i, label) in labels.iter().enumerate() {
         if i > 0 {
             doc.insert_token(Token::HardPage);
@@ -949,7 +954,7 @@ pub fn build_labels_document(
         }
     }
     doc.move_cursor_doc_start();
-    Ok(doc)
+    doc
 }
 
 // ---- Multi-Key Sort ----

@@ -11,7 +11,7 @@
 //! * Deleting part of a merge command only deletes text; Backspace or Delete at one of its codes
 //!   removes both and leaves the parameters. A copy that holds only its start is completed, and
 //!   one that holds only its end is made without it.
-//! * Marks for lists and generated text follow the same rule. So do links and subdocuments, but a
+//! * Marks for lists, highlighting and generated text follow the same rule. So do links and subdocuments, but a
 //!   copy of part of one is plain text. (WP itself stops responding after pasting the start of a
 //!   subdocument, and underlines the text after a copied link end.)
 
@@ -23,6 +23,12 @@ use std::ops::Range;
 
 /// THRt: the paragraph end WP 8.1 puts in front of a table that starts in the middle of a line.
 const TABLE_HARD_RETURN: Token = Token::RawSingleByte(0xB9);
+
+const HIGHLIGHT_ON: u8 = 0xFB;
+const HIGHLIGHT_OFF: u8 = 0xFC;
+
+/// WP 8.1's highlight color (red, green, blue) and shading in percent before another is chosen.
+pub const DEFAULT_HIGHLIGHT: ([u8; 3], u8) = ([255, 255, 0], 100);
 
 #[derive(Clone)]
 struct StyleHalf {
@@ -57,6 +63,24 @@ fn is_table_detail(token: &Token) -> bool {
 fn is_table_definition_code(token: &Token) -> bool {
     matches!(token, Token::RawVariable(v)
         if v.is_table_def_on() || v.is_table_col_def() || v.is_table_def_off())
+}
+
+/// Tells the codes inside style codes from the others.
+#[derive(Default)]
+pub(super) struct StyleCodes {
+    inside: bool,
+}
+
+impl StyleCodes {
+    /// Whether `tok`, the next token of the text, belongs to style codes.
+    pub(super) fn holds(&mut self, tok: &Token) -> bool {
+        let Token::RawVariable(v) = tok else { return self.inside };
+        if v.style_marker().is_some() {
+            self.inside = v.subgroup % 2 == 0;
+            return true;
+        }
+        self.inside
+    }
 }
 
 /// Writes text in place of table codes, as WP 8.1 does where a table cannot go.
@@ -204,6 +228,67 @@ impl Document {
         }
     }
 
+    /// The parts of `[lo, hi)` that codes with two ends may enclose. A range from one table cell to
+    /// another, or into or out of a table, has a part for each stretch of text in one cell: row
+    /// and column edits would otherwise separate the two ends.
+    pub(super) fn cell_parts(&self, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+        let mut depth = 0i32;
+        let mut crosses = false;
+        let mut undo = UndoText::default();
+        let mut cuts = Vec::new();
+        for (i, tok) in (lo..hi).zip(self.tokens.iter_range(lo..hi)) {
+            let Token::RawVariable(v) = tok else {
+                undo.hides(tok);
+                continue;
+            };
+            if undo.hides(tok) || !is_table_code(tok) {
+                continue;
+            }
+            cuts.push(i);
+            if v.is_table_def_on() {
+                depth += 1;
+            } else if depth == 0 {
+                crosses = true;
+            } else if v.is_table_off() {
+                depth -= 1;
+            }
+        }
+        if !crosses && depth == 0 {
+            return vec![(lo, hi)];
+        }
+        let mut parts = Vec::new();
+        let mut from = lo;
+        for cut in cuts.into_iter().chain([hi]) {
+            // Nothing goes between the codes that define the table.
+            let has_text = self.tokens.iter_range(from..cut).any(is_typed_text);
+            if has_text && self.leave_table_definition(from) == from {
+                parts.push((from, cut));
+            }
+            from = (cut + 1).min(hi);
+        }
+        parts
+    }
+
+    /// The codes that end columns around token `pos`: a hard column for each column that is left
+    /// and the definition behind them. WP 8.1 steps over the former and deletes all with the latter.
+    pub(super) fn columns_end_at(&self, pos: usize) -> Option<Range<usize>> {
+        let is_return = |i: usize| matches!(self.tokens.get(i), Some(Token::RawVariable(v))
+            if v.is_terminating_hard_column());
+        let is_def = |i: usize| matches!(self.tokens.get(i), Some(Token::RawVariable(v))
+            if v.column_def_info().is_some());
+        let end = (pos..self.tokens.len()).find(|&i| !is_return(i)).filter(|&i| is_def(i))?;
+        let start = (0..end).rev().take_while(|&i| is_return(i)).last()?;
+        Some(start..end + 1)
+    }
+
+    /// Where text typed at `pos` belongs: in the last column, not behind its end.
+    pub(super) fn leave_columns_end(&self, pos: usize) -> usize {
+        match self.columns_end_at(pos) {
+            Some(codes) if codes.start < pos && codes.end == pos + 1 => pos - 1,
+            _ => pos,
+        }
+    }
+
     fn style_kind(&self, i: usize) -> Option<StyleMarkerKind> {
         match self.tokens.get(i) {
             Some(Token::RawVariable(v)) => v.style_marker().map(|m| m.0),
@@ -233,6 +318,43 @@ impl Document {
         (self.style_kind(end) == Some(off)).then_some(end + 1)
     }
 
+    /// The start or end codes (`first` tells which) of a character style, not of a link, that hold
+    /// token `pos`.
+    fn char_style_codes_at(&self, pos: usize, first: StyleMarkerKind) -> Option<Range<usize>> {
+        const MAX_CODES: usize = 64;
+        let limit = self.min_cursor().max(pos.saturating_sub(MAX_CODES));
+        // The last of the codes belongs to them.
+        let is_last = matches!(
+            self.style_kind(pos),
+            Some(StyleMarkerKind::CharBeginOff | StyleMarkerKind::CharEndOff)
+        );
+        let start = (limit..pos + usize::from(!is_last)).rev().find(|&i| self.style_kind(i).is_some())?;
+        if self.text_style_kind(start) != Some(first) {
+            return None;
+        }
+        let end = self.style_codes_end(start)?;
+        (end > pos && !self.tokens.iter_range(start..end).any(is_typed_text)).then_some(start..end)
+    }
+
+    /// The end codes of a character style at token `pos`. WP 8.1 steps over them.
+    pub(super) fn char_style_end_at(&self, pos: usize) -> Option<Range<usize>> {
+        self.char_style_codes_at(pos, StyleMarkerKind::CharEndOn)
+    }
+
+    /// If token `pos` belongs to the start codes of a character style, take the style from its
+    /// text: one end without the other would leave its attributes on.
+    pub(super) fn delete_char_style_at(&mut self, pos: usize) -> Option<Token> {
+        let begin = self.char_style_codes_at(pos, StyleMarkerKind::CharBeginOn)?;
+        let removed = self.tokens.get(pos).cloned();
+        if let Some(end) = self.next_style_end(begin.end, false) {
+            let after = self.style_codes_end(end)?;
+            self.splice_tokens_raw(end, after, Vec::new());
+        }
+        self.splice_tokens_raw(begin.start, begin.end, Vec::new());
+        self.cursor = begin.start;
+        removed
+    }
+
     /// Style codes with token boundary `pos` inside them, unless text was typed there.
     fn style_codes_around(&self, pos: usize) -> Option<Range<usize>> {
         const MAX_CODES: usize = 256;
@@ -251,6 +373,147 @@ impl Document {
             Some(end) if pos <= end => codes.start,
             _ => codes.end,
         }
+    }
+
+    /// First token of the paragraph style that is open at `pos`, seen from inside its paragraph.
+    pub(super) fn open_paragraph_style(&self, pos: usize) -> Option<usize> {
+        let mut undo_depth = 0usize;
+        for i in (self.min_cursor()..pos).rev() {
+            match Self::undo_mark(&self.tokens[i]) {
+                Some(0) => undo_depth = undo_depth.saturating_sub(1),
+                Some(1) => undo_depth += 1,
+                _ if undo_depth > 0 => {}
+                _ => match self.style_kind(i) {
+                    Some(StyleMarkerKind::ParaBeginOn1) => return Some(i),
+                    Some(StyleMarkerKind::ParaEndOn | StyleMarkerKind::ParaEndOff) => return None,
+                    _ if self.tokens[i].is_paragraph_end() => return None,
+                    _ => {}
+                },
+            }
+        }
+        None
+    }
+
+    /// Give every paragraph its own style codes after `inserted` tokens came into a paragraph
+    /// with a style. As in WP 8.1, Enter or a hard page in a heading makes two headings, and a
+    /// paragraph never has two styles. An empty paragraph loses the style.
+    pub(super) fn settle_paragraph_style(&mut self, inserted: Range<usize>) {
+        let is_begin = |i: usize| self.style_kind(i) == Some(StyleMarkerKind::ParaBeginOn1);
+        let disturbs = |i: usize| self.tokens[i].is_paragraph_end() || is_begin(i);
+        if !inserted.clone().any(disturbs) {
+            return;
+        }
+        let Some(start) = self.open_paragraph_style(inserted.start) else { return };
+        /// `None` stands for the cursor.
+        type Item = Option<Token>;
+        #[derive(Default)]
+        struct Paragraph {
+            /// Its own style: begin and end codes.
+            style: Option<(Vec<Item>, Vec<Item>)>,
+            content: Vec<Item>,
+            end: Vec<Item>,
+        }
+        let items = |range: Range<usize>| range.map(|i| Some(self.tokens[i].clone()));
+        let Some(begin_end) = self.para_style_codes_end(start) else { return };
+        let mut paragraphs = vec![Paragraph::default()];
+        let mut outer_close = Vec::new();
+        let mut open = 1usize;
+        let mut cursor_seen = self.cursor < begin_end;
+        let mut i = begin_end;
+        while open > 0 && i < self.tokens.len() {
+            let Some(par) = paragraphs.last_mut() else { break };
+            if !cursor_seen && i >= self.cursor {
+                par.content.push(None);
+                cursor_seen = true;
+            }
+            let undo_text = self.undo_text_end(i);
+            let codes = if undo_text.is_none() { self.para_style_codes_end(i) } else { None };
+            let mut ended = false;
+            let after = if let Some(after) = undo_text {
+                par.content.extend(items(i..after));
+                after
+            } else if let Some(after) = codes {
+                if is_begin(i) {
+                    open += 1;
+                    par.style.get_or_insert_with(|| (items(i..after).collect(), Vec::new()));
+                } else {
+                    open -= 1;
+                    let close = self.style_end_without_return(i..after).into_iter().map(Some).collect();
+                    match &mut par.style {
+                        _ if open == 0 => outer_close = close,
+                        Some(own) => own.1 = close,
+                        None => {}
+                    }
+                    par.end = items(i..after).filter(|t| t.as_ref().is_some_and(Token::is_paragraph_end)).collect();
+                    ended = !par.end.is_empty() && open > 0;
+                }
+                after
+            } else if self.tokens[i].is_paragraph_end() {
+                par.end = items(i..i + 1).collect();
+                ended = true;
+                i + 1
+            } else {
+                par.content.extend(items(i..i + 1));
+                i + 1
+            };
+            i = after;
+            if ended {
+                // Without end codes the style ends with its paragraph.
+                if i >= inserted.end && open == 1 && self.next_style_end(i, true).is_none() {
+                    break;
+                }
+                paragraphs.push(Paragraph::default());
+            }
+        }
+        let end = i;
+        let begin: Vec<Item> = items(start..begin_end).collect();
+        let has_text = |t: &[Item]| t.iter().flatten().any(is_typed_text);
+        let is_bullet = has_text(&begin);
+        let mut new: Vec<Item> = Vec::with_capacity(end - start);
+        for (k, par) in paragraphs.into_iter().enumerate() {
+            let (open, close) = match par.style {
+                Some(own) if k > 0 => own,
+                _ if k == 0 || has_text(&par.content) && !is_bullet => (begin.clone(), outer_close.clone()),
+                _ => Default::default(),
+            };
+            // Codes that end or define columns stay with the break in front of them.
+            let is_columns = |t: &Item| matches!(t, Some(Token::RawVariable(v)) if v.column_def_info().is_some());
+            let mut content = par.content;
+            if k > 0 && content.first().is_some_and(is_columns) {
+                new.push(content.remove(0));
+            }
+            new.extend(open.into_iter().chain(content).chain(close).chain(par.end));
+        }
+        let cursor = new.iter().position(Option::is_none);
+        let old_cursor = self.cursor;
+        let new: Vec<Token> = new.into_iter().flatten().collect();
+        let len = new.len();
+        self.splice_tokens_raw(start, end, new);
+        self.cursor = match cursor {
+            Some(c) => start + c,
+            None if old_cursor >= end => old_cursor - end + start + len,
+            None => old_cursor,
+        };
+    }
+
+    /// End the paragraph style that is open at the cursor and take it from the rest of its
+    /// paragraph, as WP 8.1 does when a table is inserted there.
+    pub(super) fn end_paragraph_style_here(&mut self) {
+        let Some(start) = self.open_paragraph_style(self.cursor) else { return };
+        let Some(end) = self.next_style_end(self.cursor, true) else { return };
+        let Some(after) = self.para_style_codes_end(end) else { return };
+        let text_start = self.para_style_codes_end(start).unwrap_or(start).min(self.cursor);
+        if !self.tokens.iter_range(text_start..self.cursor).any(is_typed_text) {
+            return;
+        }
+        let mut close = self.style_end_without_return(end..after);
+        let ret: Vec<Token> =
+            self.tokens.iter_range(end..after).filter(|t| t.is_paragraph_end()).cloned().collect();
+        self.splice_tokens_raw(end, after, ret);
+        close.push(Token::HardReturn);
+        let len = close.len();
+        self.splice_tokens_raw(self.cursor, self.cursor, close);
+        self.cursor += len;
     }
 
     /// Extend or shrink `[lo, hi)` so that it does not split style codes. WP 8.1 may keep the
@@ -312,7 +575,7 @@ impl Document {
         open
     }
 
-    /// First token of the next style half at or after `from` of the given type, if it is an end.
+    /// First token of the codes that end a style of the given type open at `from`.
     fn next_style_end(&self, from: usize, is_para: bool) -> Option<usize> {
         let (start, end) = if is_para {
             (StyleMarkerKind::ParaBeginOn1, StyleMarkerKind::ParaEndOn)
@@ -320,16 +583,20 @@ impl Document {
             (StyleMarkerKind::CharBeginOn, StyleMarkerKind::CharEndOn)
         };
         let mut i = from;
+        let mut nested = 0usize;
         while i < self.tokens.len() {
             if let Some(after) = self.undo_text_end(i) {
                 i = after;
                 continue;
             }
             match self.text_style_kind(i) {
-                Some(kind) if kind == start => return None,
-                Some(kind) if kind == end => return Some(i),
-                _ => i += 1,
+                Some(kind) if kind == start && is_para => return None,
+                Some(kind) if kind == start => nested += 1,
+                Some(kind) if kind == end && nested == 0 => return Some(i),
+                Some(kind) if kind == end => nested -= 1,
+                _ => {}
             }
+            i += 1;
         }
         None
     }
@@ -344,16 +611,18 @@ impl Document {
             _ => None,
         };
         let mut undo_depth = self.undo_depth_at(pos);
+        let mut nested = 0usize;
         for i in (self.min_cursor()..pos).rev() {
             match Self::undo_mark(&self.tokens[i]) {
                 Some(0) => undo_depth = undo_depth.saturating_sub(1),
                 Some(1) => undo_depth += 1,
                 _ if undo_depth > 0 => {}
-                _ => {
-                    if let Some(is_start) = half(i) {
-                        return is_start;
-                    }
-                }
+                _ => match half(i) {
+                    Some(is_start) if is_para || is_start && nested == 0 => return is_start,
+                    Some(true) => nested -= 1,
+                    Some(false) => nested += 1,
+                    None => {}
+                },
             }
         }
         false
@@ -599,10 +868,94 @@ impl Document {
         pairs
     }
 
+    /// The start and end of each highlighted text. Highlights do not nest in WP 8.1.
+    fn highlight_pairs(&self) -> Vec<CodePair> {
+        let mut undo = UndoText::default();
+        let mut open = None;
+        let mut pairs = Vec::new();
+        for (i, tok) in self.tokens.iter_range(0..self.tokens.len()).enumerate() {
+            match tok {
+                _ if undo.hides(tok) => {}
+                Token::RawFixed { code: HIGHLIGHT_ON, .. } => open = Some(i),
+                Token::RawFixed { code: HIGHLIGHT_OFF, .. } => {
+                    if let Some(on) = open.take() {
+                        pairs.push(CodePair { on: on..on + 1, off: i..i + 1, completes: true });
+                    }
+                }
+                _ => {}
+            }
+        }
+        pairs
+    }
+
+    /// The highlighted text at token boundary `pos`, without its codes.
+    pub fn highlight_at(&self, pos: usize) -> Option<Range<usize>> {
+        let pairs = self.highlight_pairs();
+        pairs.into_iter().map(|p| p.on.end..p.off.start).find(|r| r.start <= pos && pos <= r.end)
+    }
+
+    /// Highlight `[start, end)` in `rgb` at `shade` percent, or with `None` take highlighting away
+    /// from it, as WP 8.1's Tools > Highlight does.
+    pub fn set_highlight(&mut self, start: usize, end: usize, color: Option<([u8; 3], u8)>) {
+        let shift = self.ensure_initial_codes();
+        let (min, len) = (self.min_cursor(), self.tokens.len());
+        let lo = start.min(end).saturating_add(shift).clamp(min, len);
+        let hi = start.max(end).saturating_add(shift).clamp(min, len);
+        let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
+        for (lo, hi) in self.cell_parts(lo, hi).into_iter().rev() {
+            if lo < hi {
+                self.set_highlight_in_part(lo, hi, color);
+            }
+        }
+    }
+
+    fn set_highlight_in_part(&mut self, lo: usize, hi: usize, color: Option<([u8; 3], u8)>) {
+        let is = |i: usize, code: u8| matches!(self.tokens.get(i), Some(Token::RawFixed { code: c, .. }) if *c == code);
+        // A highlight that starts or ends exactly here is replaced, not left empty.
+        let lo = if lo > self.min_cursor() && is(lo - 1, HIGHLIGHT_ON) { lo - 1 } else { lo };
+        let hi = if is(hi, HIGHLIGHT_OFF) { hi + 1 } else { hi };
+        let code = |code: u8, payload: &[u8]| Token::RawFixed { code, payload: payload.to_vec() };
+        let around = |at: usize, pairs: &[CodePair]| {
+            let pair = pairs.iter().find(|p| p.on.start < at && at <= p.off.start)?;
+            match &self.tokens[pair.on.start] {
+                Token::RawFixed { payload, .. } => Some(payload.clone()),
+                _ => None,
+            }
+        };
+        let pairs = self.highlight_pairs();
+        let (before, after) = (around(lo, &pairs), around(hi, &pairs));
+        let mut new: Vec<Token> = Vec::with_capacity(hi - lo + 4);
+        new.extend(before.as_ref().map(|p| code(HIGHLIGHT_OFF, p)));
+        let payload = color.map(|([r, g, b], shade)| [r, g, b, shade.min(100)]);
+        new.extend(payload.as_ref().map(|p| code(HIGHLIGHT_ON, p)));
+        let added = new.len();
+        let mut cursor = self.cursor.min(hi).max(lo) - lo + added;
+        let mut undo = UndoText::at_depth(self.undo_depth_at(lo));
+        for (i, tok) in self.tokens.iter_range(lo..hi).enumerate() {
+            let is_highlight = matches!(tok, Token::RawFixed { code: HIGHLIGHT_ON | HIGHLIGHT_OFF, .. });
+            if !undo.hides(tok) && is_highlight {
+                cursor -= usize::from(lo + i < self.cursor);
+            } else {
+                new.push(tok.clone());
+            }
+        }
+        new.extend(payload.as_ref().map(|p| code(HIGHLIGHT_OFF, p)));
+        new.extend(after.as_ref().map(|p| code(HIGHLIGHT_ON, p)));
+        let cursor = match self.cursor {
+            c if c < lo => c,
+            c if c > hi => c + new.len() - (hi - lo),
+            _ => lo + cursor,
+        };
+        self.splice_tokens_raw(lo, hi, new);
+        self.cursor = cursor;
+    }
+
     /// Pairs with codes in `[lo, hi)` and also outside.
     fn split_code_pairs(&self, lo: usize, hi: usize) -> Vec<CodePair> {
         let mut pairs = self.merge_pairs();
         pairs.extend(self.reference_pairs());
+        pairs.extend(self.highlight_pairs());
         pairs.sort_by_key(|p| p.off.start);
         pairs.retain(|p| {
             let codes = || p.on.clone().chain(p.off.clone());
@@ -630,12 +983,14 @@ impl Document {
     /// If token `pos` is one of the codes around a mark, generated text or subdocument, delete
     /// both, leaving the text between them, and return the token that was at `pos`.
     pub(super) fn delete_mark_at(&mut self, pos: usize) -> Option<Token> {
-        let removed = match self.tokens.get(pos)? {
-            Token::RawVariable(v) if v.enclosing_pair().is_some() => self.tokens[pos].clone(),
+        let removed = self.tokens.get(pos)?.clone();
+        let pairs = match &removed {
+            Token::RawVariable(v) if v.enclosing_pair().is_some() => self.reference_pairs(),
+            Token::RawFixed { code: HIGHLIGHT_ON | HIGHLIGHT_OFF, .. } => self.highlight_pairs(),
             _ => return None,
         };
         let has_pos = |p: &CodePair| p.on.contains(&pos) || p.off.contains(&pos);
-        let pair = self.reference_pairs().into_iter().find(has_pos)?;
+        let pair = pairs.into_iter().find(has_pos)?;
         self.cursor = if pair.on.contains(&pos) { pair.on.start } else { pair.off.start - pair.on.len() };
         self.splice_tokens_raw(pair.off.start, pair.off.end, Vec::new());
         self.splice_tokens_raw(pair.on.start, pair.on.end, Vec::new());

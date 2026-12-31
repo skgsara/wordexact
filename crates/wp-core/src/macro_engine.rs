@@ -8,6 +8,7 @@
 use crate::atomic_file::{atomic_write, backup_original};
 use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
+    InlineNumberKind, PartNumber, PartNumberOp,
     Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefList, DefToa, DefToc,
     GraphicsBoxDef, HeaderFooterKind, HeaderFooterOccurrence, HyperlinkDef, NoteKind,
     PageNumberMethod, PageNumberPosition, RawVariableFunction, TabAlign, TabSetDef, TabStop,
@@ -1469,6 +1470,8 @@ struct Interpreter {
     call_depth: usize,
     on_error: Option<String>,
     last_selection: Option<(usize, usize)>,
+    /// Color and shading of `HighlightToggle`.
+    highlight: ([u8; 3], u8),
     search_string: String,
     replace_string: String,
     search_matches: usize,
@@ -1492,6 +1495,7 @@ impl Interpreter {
             call_depth: 0,
             on_error: None,
             last_selection: None,
+            highlight: crate::DEFAULT_HIGHLIGHT,
             search_string: String::new(),
             replace_string: String::new(),
             search_matches: 0,
@@ -2416,6 +2420,35 @@ impl Interpreter {
                     host.document_mut().insert_font_size(sz_50pt.max(50));
                 }
             }
+            "highlightcolor" => {
+                let (rgb, shade) = self.highlight;
+                let part = |names: &[&str], at: usize, old: u8, max: i64| {
+                    Self::arg(&args, names, at).map_or(old, |v| v.as_i64().clamp(0, max) as u8)
+                };
+                self.highlight = (
+                    [
+                        part(&["red", "r"], 0, rgb[0], 255),
+                        part(&["green", "g"], 1, rgb[1], 255),
+                        part(&["blue", "b"], 2, rgb[2], 255),
+                    ],
+                    part(&["shade"], 3, shade, 100),
+                );
+            }
+            "highlighttoggle" | "highlightremove" => {
+                let color = (lower == "highlighttoggle").then_some(self.highlight);
+                let cursor = host.document().cursor();
+                let selected = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor)));
+                let selected = selected.filter(|(lo, hi)| lo != hi);
+                if let Some((lo, hi)) = selected {
+                    self.last_selection = selected;
+                    host.set_selection_anchor(None);
+                    host.document_mut().set_highlight(lo, hi, color);
+                } else if color.is_none() {
+                    if let Some(r) = host.document().highlight_at(cursor) {
+                        host.document_mut().set_highlight(r.start, r.end, None);
+                    }
+                }
+            }
             "textcolor" => {
                 let r = Self::arg(&args, &["red", "r"], 0).map(|v| v.as_i64().clamp(0, 255) as u8).unwrap_or(0);
                 let g = Self::arg(&args, &["green", "g"], 1).map(|v| v.as_i64().clamp(0, 255) as u8).unwrap_or(0);
@@ -2617,7 +2650,7 @@ impl Interpreter {
                         "margintop" => Token::MarginTop(w),
                         _ => Token::MarginBottom(w),
                     };
-                    host.document_mut().insert_token(tok);
+                    host.document_mut().insert_margin(tok);
                 }
             }
             "papersize" => {
@@ -2677,15 +2710,47 @@ impl Interpreter {
             }
             "pagenumbermethod" => {
                 if let Some(v) = Self::arg(&args, &["method"], 0) {
-                    let m = match v.as_string().to_ascii_lowercase().as_str() {
-                        "loweralpha" | "lower_alpha" => PageNumberMethod::LowerAlpha,
-                        "upperalpha" | "upper_alpha" => PageNumberMethod::UpperAlpha,
-                        "lowerroman" | "lower_roman" => PageNumberMethod::LowerRoman,
-                        "upperroman" | "upper_roman" => PageNumberMethod::UpperRoman,
-                        _ => PageNumberMethod::Arabic,
-                    };
-                    host.document_mut().insert_page_number_method(m);
+                    host.document_mut().insert_page_number_method(number_method(&v.as_string()));
                 }
+            }
+            "secondarypagenumbermethod" | "chapternumbermethod" | "volumenumbermethod"
+            | "pagenumbertotalpagesmethod" => {
+                if let Some(v) = Self::arg(&args, &["numberingmethod", "method"], 0) {
+                    let method = number_method(&v.as_string());
+                    let doc = host.document_mut();
+                    match part_number_command(&lower) {
+                        Some((Some(part), _)) => doc.insert_part_number_code(Some(part), PartNumberOp::Method(method)),
+                        _ => doc.insert_token(Token::RawVariable(
+                            RawVariableFunction::total_pages_method_code(method),
+                        )),
+                    }
+                }
+            }
+            "pagenumber" | "secondarypagenumber" | "chapternumber" | "volumenumber" => {
+                if let (Some((part, _)), Some(v)) = (
+                    part_number_command(&lower),
+                    Self::arg(&args, &["page", "chapter", "volume"], 0),
+                ) {
+                    let value = v.as_i64().clamp(i64::from(part.is_none()), i64::from(u16::MAX)) as u16;
+                    host.document_mut().insert_part_number_code(part, PartNumberOp::Set(value));
+                }
+            }
+            "pagenumberincrement" | "secondarypagenumberincrement" | "chapternumberincrement"
+            | "volumenumberincrement" | "pagenumberdecrement" | "secondarypagenumberdecrement"
+            | "chapternumberdecrement" | "volumenumberdecrement" => {
+                if let Some((part, action)) = part_number_command(&lower) {
+                    let op = if action == "increment" { PartNumberOp::Increase } else { PartNumberOp::Decrease };
+                    host.document_mut().insert_part_number_code(part, op);
+                }
+            }
+            "pagenumberdisplay" | "secondarypagenumberdisplay" | "chapternumberdisplay"
+            | "volumenumberdisplay" | "pagenumbertotalpagesdisplay" => {
+                let kind = match part_number_command(&lower) {
+                    Some((Some(part), _)) => InlineNumberKind::Part(part),
+                    Some((None, "display")) => InlineNumberKind::PageNumber,
+                    _ => InlineNumberKind::TotalPages,
+                };
+                host.document_mut().insert_inline_number(kind);
             }
             "pagenumberset" => {
                 if let Some(v) = Self::arg(&args, &["value"], 0) {
@@ -4222,6 +4287,8 @@ pub enum RecordedAction {
     FontFace { family: String, size_pt: Option<f64> },
     FontSize(f64),
     TextColor { r: u8, g: u8, b: u8 },
+    Highlight { rgb: [u8; 3], shade: u8 },
+    RemoveHighlight,
     RevealCodes(bool),
     DeleteBackward,
     DeleteForward,
@@ -4383,6 +4450,12 @@ impl MacroRecorder {
                 RecordedAction::FontSize(sz) => {
                     out.push_str(&format!("FontSize (FontSize: {sz:.1})\n"));
                 }
+                RecordedAction::Highlight { rgb: [r, g, b], shade } => {
+                    out.push_str(&format!(
+                        "HighlightColor (Red: {r}; Green: {g}; Blue: {b}; Shade: {shade})\nHighlightToggle ()\n"
+                    ));
+                }
+                RecordedAction::RemoveHighlight => out.push_str("HighlightRemove ()\n"),
                 RecordedAction::TextColor { r, g, b } => {
                     out.push_str(&format!("TextColor (Red: {r}; Green: {g}; Blue: {b})\n"));
                 }
@@ -4446,6 +4519,29 @@ impl MacroRecorder {
     /// Encode recorded actions directly into an uncompiled WP 8.1-compatible `.wcm` binary.
     pub fn to_wcm_bytes(&self) -> Vec<u8> {
         encode_wcm_bytes(&self.to_source())
+    }
+}
+
+/// The number that a macro command such as `ChapterNumberIncrement` is about, and what follows its
+/// name.
+fn part_number_command(lower: &str) -> Option<(Option<PartNumber>, &str)> {
+    [
+        ("secondarypagenumber", Some(PartNumber::SecondaryPage)),
+        ("chapternumber", Some(PartNumber::Chapter)),
+        ("volumenumber", Some(PartNumber::Volume)),
+        ("pagenumber", None),
+    ]
+    .into_iter()
+    .find_map(|(name, part)| Some((part, lower.strip_prefix(name)?)))
+}
+
+fn number_method(name: &str) -> PageNumberMethod {
+    match name.trim_end_matches('!').to_ascii_lowercase().as_str() {
+        "lowerletters" | "loweralpha" | "lower_alpha" => PageNumberMethod::LowerAlpha,
+        "upperletters" | "upperalpha" | "upper_alpha" => PageNumberMethod::UpperAlpha,
+        "lowerroman" | "lower_roman" => PageNumberMethod::LowerRoman,
+        "upperroman" | "upper_roman" => PageNumberMethod::UpperRoman,
+        _ => PageNumberMethod::Arabic,
     }
 }
 

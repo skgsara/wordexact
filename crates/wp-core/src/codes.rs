@@ -484,6 +484,66 @@ impl RawVariableFunction {
         }
     }
 
+    /// Decode a code that sets or changes the page, secondary page, chapter or volume number, or
+    /// sets how the last three are written. `None` as the part stands for the page number.
+    pub fn part_number_op(&self) -> Option<(Option<PartNumber>, PartNumberOp)> {
+        let part = match self.subgroup {
+            0x02 => None,
+            0x03 => Some(PartNumber::SecondaryPage),
+            0x04 => Some(PartNumber::Chapter),
+            0x05 => Some(PartNumber::Volume),
+            _ => return None,
+        };
+        if !matches!(self.group, 0xD8 | 0xD9 | 0xDB | 0xDC) {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let op = match (self.group, nd) {
+            (0xD8, [0x01, 0x00, lo, hi, ..]) => match u16::from_le_bytes([*lo, *hi]) {
+                0 if part.is_none() => return None,
+                n => PartNumberOp::Set(n),
+            },
+            (0xD9, [0x00, method, ..]) if part.is_some() => {
+                PartNumberOp::Method(PageNumberMethod::from_wpd_code(*method)?)
+            }
+            (0xDB, [0x00, ..]) => PartNumberOp::Increase,
+            (0xDC, [0x00, ..]) => PartNumberOp::Decrease,
+            _ => return None,
+        };
+        Some((part, op))
+    }
+
+    /// How the number of pages is written (`0xD9 0x0A`).
+    pub fn total_pages_method(&self) -> Option<PageNumberMethod> {
+        if (self.group, self.subgroup) != (0xD9, 0x0A) {
+            return None;
+        }
+        match self.non_deletable_and_deletable()?.0 {
+            [0x00, method, ..] => PageNumberMethod::from_wpd_code(*method),
+            _ => None,
+        }
+    }
+
+    pub fn total_pages_method_code(method: PageNumberMethod) -> Self {
+        Self { group: 0xD9, subgroup: 0x0A, body: vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()] }
+    }
+
+    /// Build the code for `op`; see [`Self::part_number_op`].
+    pub fn part_number_code(part: Option<PartNumber>, op: PartNumberOp) -> Self {
+        let (group, nd) = match op {
+            PartNumberOp::Set(n) => {
+                let [lo, hi] = n.to_le_bytes();
+                (0xD8, vec![0x01, 0x00, lo, hi])
+            }
+            PartNumberOp::Method(method) => (0xD9, vec![0x00, method.to_wpd_code()]),
+            PartNumberOp::Increase => (0xDB, vec![0x00]),
+            PartNumberOp::Decrease => (0xDC, vec![0x00]),
+        };
+        let mut body = vec![0x00, nd.len() as u8, 0x00];
+        body.extend(nd);
+        Self { group, subgroup: part.map_or(0x02, PartNumber::level), body }
+    }
+
     /// Decode Paper Size/Orientation (`0xD1 0x11`) returning `(width_wpu, height_wpu)`.
     ///
     /// Empirically verified on WP 6.0–8.1 corpus files: `non_del[3..5]` is page height
@@ -589,6 +649,9 @@ impl RawVariableFunction {
         }
         match self.subgroup {
             0x04 => Some(InlineNumberKind::PageNumber),
+            0x06 => Some(InlineNumberKind::Part(PartNumber::SecondaryPage)),
+            0x08 => Some(InlineNumberKind::Part(PartNumber::Chapter)),
+            0x0A => Some(InlineNumberKind::Part(PartNumber::Volume)),
             0x0E => Some(InlineNumberKind::FootnoteNumber),
             0x10 => Some(InlineNumberKind::EndnoteNumber),
             0x14 => Some(InlineNumberKind::TotalPages),
@@ -603,6 +666,9 @@ impl RawVariableFunction {
         }
         match self.subgroup {
             0x05 => Some(InlineNumberKind::PageNumber),
+            0x07 => Some(InlineNumberKind::Part(PartNumber::SecondaryPage)),
+            0x09 => Some(InlineNumberKind::Part(PartNumber::Chapter)),
+            0x0B => Some(InlineNumberKind::Part(PartNumber::Volume)),
             0x0F => Some(InlineNumberKind::FootnoteNumber),
             0x11 => Some(InlineNumberKind::EndnoteNumber),
             0x15 => Some(InlineNumberKind::TotalPages),
@@ -973,8 +1039,12 @@ impl RawVariableFunction {
         if let Some((kind, val)) = self.note_set_number() {
             return Some(format!("{} Num Set:{val}", kind.short_name()));
         }
-        if let Some((kind, method)) = self.note_method() {
-            return Some(format!("{} Num Meth:{}", kind.short_name(), method.reveal_name()));
+        if let Some((kind, numbering)) = self.note_numbering() {
+            let method = match numbering {
+                NoteNumbering::Method(method) => method.reveal_name(),
+                NoteNumbering::Characters(_) => "Characters",
+            };
+            return Some(format!("{} Num Meth:{method}", kind.short_name()));
         }
         if let Some(opt) = self.footnote_option() {
             return Some(match opt {
@@ -1346,6 +1416,12 @@ impl RawVariableFunction {
 
     pub fn is_hard_column(&self) -> bool {
         self.group == 0xD0 && matches!(self.subgroup, 0x07 | 0x08 | 0x1A)
+    }
+
+    /// Returns `true` for the hard column code that WP writes for each column it leaves at the end
+    /// of columns.
+    pub fn is_terminating_hard_column(&self) -> bool {
+        self.group == 0xD0 && self.subgroup == 0x1A
     }
 
     pub fn is_soft_column(&self) -> bool {
@@ -2232,6 +2308,53 @@ impl RawVariableFunction {
         }
     }
 
+    /// Like `note_method`, also with the method `0x05`: characters of the user's choice, stored as
+    /// a list of WP characters that ends with 0.
+    pub fn note_numbering(&self) -> Option<(NoteKind, NoteNumbering)> {
+        if let Some((kind, method)) = self.note_method() {
+            return Some((kind, method.into()));
+        }
+        let kind = match (self.group, self.subgroup) {
+            (0xD9, 0x07) => NoteKind::Footnote,
+            (0xD9, 0x08) => NoteKind::Endnote,
+            _ => return None,
+        };
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let [0x00, 0x05, list @ ..] = nd else { return None };
+        let chars = list
+            .chunks_exact(2)
+            .take_while(|c| c != &[0, 0])
+            .filter_map(|c| match c {
+                [ascii, 0] => Some(char::from(*ascii)),
+                [number, set] => crate::wp_charsets::wp_extended_char_to_unicode(*set, *number),
+                _ => None,
+            });
+        NoteNumbering::characters(chars).map(|n| (kind, n))
+    }
+
+    /// Build a Footnote or Endnote Numbering Method for [`NoteNumbering`].
+    pub fn note_numbering_code(kind: NoteKind, numbering: NoteNumbering) -> Self {
+        let mut code = match numbering {
+            NoteNumbering::Method(method) => return Self::note_method_code(kind, method),
+            NoteNumbering::Characters(_) => Self::note_method_code(kind, PageNumberMethod::Arabic),
+        };
+        let mut list = vec![0x00, 0x05];
+        for c in numbering.chars() {
+            list.extend(match c {
+                ' '..='~' => [c as u8, 0],
+                _ => match crate::wp_charsets::unicode_to_wp_extended_char(c) {
+                    Some((set, number)) => [number, set],
+                    None => continue,
+                },
+            });
+        }
+        list.extend([0, 0]);
+        code.body = vec![0x00];
+        code.body.extend((list.len() as u16).to_le_bytes());
+        code.body.extend(list);
+        code
+    }
+
     /// Build Footnote (`0xD9 0x07`) or Endnote (`0xD9 0x08`) Numbering Method.
     pub fn note_method_code(kind: NoteKind, method: PageNumberMethod) -> Self {
         Self {
@@ -2341,10 +2464,23 @@ impl RawVariableFunction {
         let mut out = vec![Token::RawVariable(Self::style_para_begin_on1(style.pid, style.hash))];
         out.extend_from_slice(&style.on_part1);
         out.push(Token::RawVariable(Self::style_para_begin_off1()));
-        out.push(Token::RawVariable(Self::style_on_marker(0x06, 0x82, style.pid, style.hash, &[])));
-        out.extend_from_slice(&style.on_part2);
+        out.extend(Self::para_style_second_codes(style.pid, style.hash, &style.on_part2));
+        out
+    }
+
+    /// The second pair of the start codes of a paragraph style (`0xDD 0x06`, `0x07`) around `codes`.
+    pub(crate) fn para_style_second_codes(pid: u16, hash: u16, codes: &[Token]) -> Vec<Token> {
+        let mut out = vec![Token::RawVariable(Self::style_on_marker(0x06, 0x82, pid, hash, &[]))];
+        out.extend_from_slice(codes);
         out.push(Token::RawVariable(Self::style_off_marker(0x07)));
         out
+    }
+
+    /// Style packet and hash in a start code of a style.
+    pub(crate) fn style_pid_and_hash(&self) -> Option<(u16, u16)> {
+        let pid = *self.prefix_ids().first()?;
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        Some((pid, u16::from_le_bytes(non_del.get(..2)?.try_into().ok()?)))
     }
 
     /// Build Counter Display (`0xDA 0x00` .. cached number .. `0xDA 0x01`).
@@ -3656,6 +3792,61 @@ impl PageNumberMethod {
     }
 }
 
+/// How footnotes or endnotes are numbered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteNumbering {
+    Method(PageNumberMethod),
+    /// These characters (up to the first `'\0'`) in turn, then each twice, and so on.
+    Characters([char; NOTE_CHARACTERS]),
+}
+
+const NOTE_CHARACTERS: usize = 10;
+
+impl Default for NoteNumbering {
+    fn default() -> Self {
+        Self::Method(PageNumberMethod::Arabic)
+    }
+}
+
+impl From<PageNumberMethod> for NoteNumbering {
+    fn from(method: PageNumberMethod) -> Self {
+        Self::Method(method)
+    }
+}
+
+impl NoteNumbering {
+    /// `None` when there is no character.
+    pub fn characters(chars: impl IntoIterator<Item = char>) -> Option<Self> {
+        let mut list = ['\0'; NOTE_CHARACTERS];
+        for (slot, c) in list.iter_mut().zip(chars.into_iter().filter(|c| *c != '\0')) {
+            *slot = c;
+        }
+        (list[0] != '\0').then_some(Self::Characters(list))
+    }
+
+    fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        let list: &[char] = match self {
+            Self::Characters(list) => list,
+            Self::Method(_) => &[],
+        };
+        list.iter().copied().take_while(|c| *c != '\0')
+    }
+
+    /// Label of the `n`th note, counted from 1.
+    pub fn format_number(&self, n: u32) -> String {
+        match self {
+            Self::Method(method) => method.format_number(n),
+            Self::Characters(_) => {
+                let index = n.saturating_sub(1) as usize;
+                let count = self.chars().count().max(1);
+                let label = self.chars().nth(index % count).unwrap_or('*');
+                // A file can ask for a very high number.
+                std::iter::repeat_n(label, (index / count + 1).min(100)).collect()
+            }
+        }
+    }
+}
+
 fn format_alpha(n: u32, upper: bool) -> String {
     if n == 0 {
         return "0".to_string();
@@ -3706,6 +3897,115 @@ fn format_roman(n: u32, upper: bool) -> String {
     out
 }
 
+/// The codes for `text`, with [`NUMBER_NAMES`] turned into the numbers they name.
+pub fn text_with_numbers(text: &str) -> Vec<Token> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::new();
+    let mut rest = normalized.as_str();
+    'text: while let Some(ch) = rest.chars().next() {
+        for (name, kind) in NUMBER_NAMES {
+            if let Some(after) = rest.strip_prefix(name) {
+                out.extend(kind.tokens());
+                rest = after;
+                continue 'text;
+            }
+        }
+        out.push(match ch {
+            '\n' => Token::HardReturn,
+            '\t' => Token::Tab,
+            other => Token::Char(other),
+        });
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+/// Names that stand for numbers in dialogs and commands. All but `[Total Pgs]` are WP 8.1's own.
+pub const NUMBER_NAMES: [(&str, InlineNumberKind); 6] = [
+    ("[Pg #]", InlineNumberKind::PageNumber),
+    ("[SPg #]", InlineNumberKind::Part(PartNumber::SecondaryPage)),
+    ("[Chp #]", InlineNumberKind::Part(PartNumber::Chapter)),
+    ("[Vol #]", InlineNumberKind::Part(PartNumber::Volume)),
+    ("[Tot Pages #]", InlineNumberKind::TotalPages),
+    ("[Total Pgs]", InlineNumberKind::TotalPages),
+];
+
+/// A number besides the page number that WP 8.1 keeps for the parts of a long document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartNumber {
+    /// Starts at 1 and grows with every page, like the page number.
+    SecondaryPage,
+    Chapter,
+    Volume,
+}
+
+impl PartNumber {
+    pub const ALL: [Self; 3] = [Self::SecondaryPage, Self::Chapter, Self::Volume];
+
+    /// Subgroup of the codes that set the number and its method.
+    fn level(self) -> u8 {
+        3 + self as u8
+    }
+}
+
+/// What a code does to a page, secondary page, chapter or volume number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartNumberOp {
+    Set(u16),
+    Increase,
+    Decrease,
+    Method(PageNumberMethod),
+}
+
+/// The secondary page, chapter and volume number at some place, and how they are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartNumbers {
+    values: [u32; 3],
+    methods: [PageNumberMethod; 3],
+    total_pages_method: PageNumberMethod,
+}
+
+impl Default for PartNumbers {
+    fn default() -> Self {
+        Self { values: [1; 3], methods: [PageNumberMethod::Arabic; 3], total_pages_method: PageNumberMethod::Arabic }
+    }
+}
+
+impl PartNumbers {
+    /// Apply a code that changes one of the three numbers.
+    pub fn apply(&mut self, code: &RawVariableFunction) -> bool {
+        if let Some(method) = code.total_pages_method() {
+            self.total_pages_method = method;
+            return true;
+        }
+        let Some((Some(part), op)) = code.part_number_op() else { return false };
+        let value = &mut self.values[part as usize];
+        match op {
+            PartNumberOp::Set(n) => *value = u32::from(n),
+            PartNumberOp::Increase => *value = value.saturating_add(1),
+            PartNumberOp::Decrease => *value = value.saturating_sub(1),
+            PartNumberOp::Method(method) => self.methods[part as usize] = method,
+        }
+        true
+    }
+
+    /// Go on to the next pages.
+    pub fn add_pages(&mut self, pages: u32) {
+        let page = &mut self.values[PartNumber::SecondaryPage as usize];
+        *page = page.saturating_add(pages);
+    }
+
+    /// The number of pages, as it is written.
+    pub fn total_pages_text(&self, pages: usize) -> String {
+        self.total_pages_method.format_number(pages as u32)
+    }
+
+    pub fn text(&self, part: PartNumber) -> String {
+        self.methods[part as usize].format_number(self.values[part as usize])
+    }
+}
+
 /// Inline display number reference pair (`0xDA 0x04/0x05` Page Number, `0xDA 0x0E/0x0F` Footnote,
 /// `0xDA 0x10/0x11` Endnote, `0xDA 0x14/0x15` Total Pages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -3714,15 +4014,27 @@ pub enum InlineNumberKind {
     FootnoteNumber,
     EndnoteNumber,
     TotalPages,
+    /// `0xDA 0x06`..`0x0B`
+    Part(PartNumber),
 }
 
 impl InlineNumberKind {
+    /// The codes that show this number.
+    pub fn tokens(self) -> [Token; 3] {
+        [
+            Token::RawVariable(RawVariableFunction::inline_number_on_code(self)),
+            Token::Char('1'),
+            Token::RawVariable(RawVariableFunction::inline_number_off_code(self)),
+        ]
+    }
+
     pub fn on_subgroup(self) -> u8 {
         match self {
             Self::PageNumber => 0x04,
             Self::FootnoteNumber => 0x0E,
             Self::EndnoteNumber => 0x10,
             Self::TotalPages => 0x14,
+            Self::Part(part) => 2 * part.level(),
         }
     }
 
@@ -3732,6 +4044,7 @@ impl InlineNumberKind {
             Self::FootnoteNumber => 0x0F,
             Self::EndnoteNumber => 0x11,
             Self::TotalPages => 0x15,
+            Self::Part(part) => 2 * part.level() + 1,
         }
     }
 
@@ -3741,6 +4054,9 @@ impl InlineNumberKind {
             Self::FootnoteNumber => "Ftn Num",
             Self::EndnoteNumber => "End Num",
             Self::TotalPages => "Total Pgs",
+            Self::Part(PartNumber::SecondaryPage) => "Sec Pg Num",
+            Self::Part(PartNumber::Chapter) => "Chap Num",
+            Self::Part(PartNumber::Volume) => "Vol Num",
         }
     }
 }

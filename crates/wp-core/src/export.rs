@@ -1511,7 +1511,14 @@ impl ExportImages {
         };
         for page in pages {
             out.page_start.push(out.drawn.len());
-            for_each_box_in_zorder(page, |gbox| out.add_box(&gbox.content));
+            for_each_box_in_zorder(page, |gbox| {
+                if let Some(fill) = gbox.fill_graphic() {
+                    out.add_graphic(&fill);
+                }
+                if let crate::layout::LayoutBoxContent::Graphic(graphic) = &gbox.content {
+                    out.add_graphic(graphic);
+                }
+            });
         }
         while out.total_pixels() > max_pixels && out.shrink < crate::graphics::MAX_GRAPHIC_DIM {
             out.shrink += 1;
@@ -1519,10 +1526,7 @@ impl ExportImages {
         out
     }
 
-    fn add_box(&mut self, content: &crate::layout::LayoutBoxContent) {
-        let crate::layout::LayoutBoxContent::Graphic(graphic) = content else {
-            return;
-        };
+    fn add_graphic(&mut self, graphic: &SharedGraphic) {
         // All bitmaps of a picture are added together, in order.
         let known = self.images.iter().position(|i| i.graphic.same_source(graphic));
         let first = known.unwrap_or(self.images.len());
@@ -1930,7 +1934,13 @@ fn render_ps_graphics_box(
     use crate::layout::LayoutBoxContent;
 
     // 1. Background fill.
-    if let Some(fill) = &gbox.fill_rect {
+    if let (Some(fill), Some(graphic)) = (&gbox.fill_rect, gbox.fill_graphic()) {
+        let (x, y, w, h) =
+            rect_wpu_to_centipt(page_height_wpu, fill.x_wpu, fill.y_wpu, fill.width_wpu, fill.height_wpu);
+        if let DecodedGraphic::Raster(r) = &*graphic.decoded() {
+            emit_ps_raster(ps, x, y, w, h, r, images);
+        }
+    } else if let Some(fill) = &gbox.fill_rect {
         emit_ps_rgb(ps, cur_rgb, (fill.rgb[0], fill.rgb[1], fill.rgb[2]));
         let (x_c, y_c, w_c, h_c) =
             rect_wpu_to_centipt(page_height_wpu, fill.x_wpu, fill.y_wpu, fill.width_wpu, fill.height_wpu);
@@ -2666,7 +2676,15 @@ fn render_pdf_graphics_box(
     };
 
     // 1. Background fill.
-    if let Some(fill) = &gbox.fill_rect {
+    if let (Some(fill), true) = (&gbox.fill_rect, gbox.fill_pattern.is_some()) {
+        close_text(content, in_text);
+        let (x, y, w, h) =
+            rect_wpu_to_centipt(page_height_wpu, fill.x_wpu, fill.y_wpu, fill.width_wpu, fill.height_wpu);
+        if let Some(index) = page_images.get(*img_cursor) {
+            emit_pdf_raster(content, x, y, w, h, *index);
+        }
+        *img_cursor += 1;
+    } else if let Some(fill) = &gbox.fill_rect {
         close_text(content, in_text);
         emit_pdf_rgb(content, cur_rgb, (fill.rgb[0], fill.rgb[1], fill.rgb[2]));
         let (x_c, y_c, w_c, h_c) =

@@ -17,14 +17,14 @@ pub use header::{
 };
 pub(crate) use legacy::{has_legacy_tables, upgrade_legacy_codes};
 pub use prefix::{
-    bullet_style_name, compute_style_hash, system_style_id_for_name, system_style_name, BookmarkPacketData,
+    bullet_style_name, compute_style_hash, FORMAT_PARTS, FORMAT_TOTAL_PAGES, system_style_id_for_name, system_style_name, BookmarkPacketData,
     CounterPacketDef, DocumentSummary, OutlineStylePacket, PrefixPacket, StyleDefinition, EmptySlotOffset, FileLeftovers,
     StyleKind, SummaryDate, WpdPrefix, OLE_COMPOUND_MAGIC, PACKET_BOOKMARK_DATA,
     PACKET_BORDER_STYLE, PACKET_COMMENT_REF, PACKET_COUNTERS_DATA, PACKET_DESIRED_FONT,
     PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS, PACKET_EXTENDED_DOC_SUMMARY,
     PACKET_FILL_STYLE, PACKET_FORMATTER_UNDO_STATE, PACKET_GRAPHICS_BOX_POS,
     PACKET_GRAPHICS_BOX_STYLE, PACKET_GRAPHICS_DATA, PACKET_INITIAL_FONT, PACKET_OUTLINE_STYLE,
-    PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION,
+    PACKET_MERGE_ASSOCIATED_FILE, PACKET_MERGE_FILE_KIND, PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION,
     PACKET_STYLE_DATA, PACKET_SUBDOCUMENT, WPD_INDEX_ENTRY_LEN,
 };
 pub use stream::{

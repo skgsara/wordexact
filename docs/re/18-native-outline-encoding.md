@@ -115,6 +115,9 @@ subdocuments. Saving therefore always writes the native form. Differences from t
 - a deeper counter level restarts at 1 instead of 0, as WP does;
 - counter names are cut to 15 characters, WP's limit.
 
+Headings of early versions lack the second pair of start codes (`DD 06`, `DD 07`), without which WP
+can hang. They are completed on loading. A hang of WP on such a file was not reproduced here.
+
 A file that already went through WP's own save may have lost text; that cannot be recovered.
 
 ## 7. Editing safety
@@ -150,6 +153,15 @@ character. Therefore:
 - paragraph, page and outline setting codes at the start of the paragraph stay before the style. With
   an outline definition (`D3 0E`, `D8 06`) inside, WP dropped the last character or hung;
 - saving splits a style that was stretched by editing, e.g. by Enter inside a heading.
+
+While editing:
+
+- Enter, a hard page or pasted paragraphs inside a heading give each paragraph its own codes at once.
+  A table in a heading ends the heading before it.
+- A bullet replaces the paragraph's style wherever the cursor stands in the paragraph.
+- Backspace and Delete step over the end codes of a character style and of a bullet; deleting the start
+  code of a style takes the style from the text. The codes that end columns are deleted together.
+- Formatting applied from one table cell to another gets its own codes in each cell.
 
 ## 8. Live verification
 

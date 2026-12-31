@@ -420,3 +420,27 @@ fn loan_functions_have_the_sign_wp_gives_them() {
         assert_eq!(text(&d)[0][0], want, "{formula}");
     }
 }
+
+/// The spaces of a justified line stretch only so far; then all its letters move apart.
+#[test]
+fn a_justified_line_with_few_spaces_is_spread_between_letters() {
+    let mut doc = Document::new();
+    doc.insert_justification(wp_core::Justification::All);
+    doc.insert_str("ab cd\nabcd\n");
+    doc.insert_str(&"word ".repeat(12));
+    let out = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+    let lines = &out.pages[0].lines;
+    let gaps = |i: usize| -> Vec<i32> {
+        let l = &lines[i];
+        l.glyphs.windows(2).map(|g| g[1].x_wpu - g[0].x_wpu).collect()
+    };
+    let natural = gaps(2)[0];
+    let g = gaps(0);
+    // a, b, the space and c: the space is wider by what spaces can stretch.
+    assert!(g[0] > 10 * natural && (g[0] - g[3]).abs() < natural, "{g:?}");
+    assert!((g[2] - g[0] - 415).abs() < natural, "{g:?}");
+    let last = lines[0].glyphs.last().unwrap();
+    assert!((last.x_wpu + last.advance_wpu - 9000).abs() <= 2);
+    assert_eq!(gaps(1).len(), 3);
+    assert!(gaps(1)[0] > g[0]);
+}

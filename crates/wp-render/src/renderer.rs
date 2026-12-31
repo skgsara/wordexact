@@ -591,6 +591,26 @@ impl RenderedView {
         None
     }
 
+    /// Every graphics box of the text on the screen: its token and its place in canvas pixels, the
+    /// topmost box last.
+    pub fn boxes_px(&self) -> Vec<(usize, DirtyRect)> {
+        let px = |wpu: i32| self.scale.scale_i32(Wpu(wpu).to_pixels(self.dpi));
+        let on_page = |r: &PageScreenRect| {
+            let page = self.document_layout.pages.get(r.page_index);
+            let (x, y, top) = (r.x, r.y, r.content_y_offset_wpu);
+            page.into_iter().flat_map(|p| &p.graphics_boxes).filter(|b| b.token_index > 0).map(move |b| {
+                let rect = DirtyRect {
+                    x: x + px(b.x_wpu),
+                    y: y + px(b.y_wpu - top),
+                    w: px(b.width_wpu),
+                    h: px(b.height_wpu),
+                };
+                (b.token_index, rect)
+            })
+        };
+        self.page_rects.iter().flat_map(on_page).collect()
+    }
+
     /// Return the `LayoutComment` whose left-margin Motif bubble contains `(px_x, px_y)`, if any.
     pub fn comment_at_px(&self, px_x: i32, px_y: i32) -> Option<wp_core::LayoutComment> {
         if self.show_reveal_codes && px_y >= self.split_y_px as i32 {
@@ -1585,14 +1605,24 @@ impl PageRenderer {
             let fy = wpu_to_screen_y(fill.y_wpu);
             let fw = (wpu_to_screen_x(fill.x_wpu + fill.width_wpu) - fx).max(1);
             let fh = (wpu_to_screen_y(fill.y_wpu + fill.height_wpu) - fy).max(1);
-            buf.fill_rect_clipped(
-                fx,
-                fy,
-                fw,
-                fh,
-                [fill.rgb[0], fill.rgb[1], fill.rgb[2], 255],
-                doc_clip,
-            );
+            if let Some(pattern) = gbox.fill_pattern {
+                let painter = pattern.painter(fw, fh);
+                for y in fy.max(doc_clip[1])..(fy + fh).min(doc_clip[3]) {
+                    for x in fx.max(doc_clip[0])..(fx + fw).min(doc_clip[2]) {
+                        let [r, g, b] = painter.color(x - fx, y - fy);
+                        buf.fill_rect_clipped(x, y, 1, 1, [r, g, b, 255], doc_clip);
+                    }
+                }
+            } else {
+                buf.fill_rect_clipped(
+                    fx,
+                    fy,
+                    fw,
+                    fh,
+                    [fill.rgb[0], fill.rgb[1], fill.rgb[2], 255],
+                    doc_clip,
+                );
+            }
         }
 
         // 2. Content rectangle & clip.

@@ -1,4 +1,4 @@
-//! Powers and logarithms for table formulas. Those of the standard library come from the operating
+//! Powers, logarithms and trigonometry for table formulas. Those of the standard library come from the operating
 //! system and may differ in the last digit; these use only `+ - * /`, whose results are the same
 //! everywhere, so that a calculated document has the same bytes on every platform.
 
@@ -86,6 +86,156 @@ pub(crate) fn pow(base: f64, exponent: f64) -> f64 {
     }
 }
 
+/// The first 1280 bits of the fraction 2/pi.
+const TWO_OVER_PI: [u64; 20] = [
+    0xa2f9836e4e441529, 0xfc2757d1f534ddc0, 0xdb6295993c439041, 0xfe5163abdebbc561,
+    0xb7246e3a424dd2e0, 0x06492eea09d1921c, 0xfe1deb1cb129a73e, 0xe88235f52ebb4484,
+    0xe99c7026b45f7e41, 0x3991d639835339f4, 0x9c845f8bbdf9283b, 0x1ff897ffde05980f,
+    0xef2f118b5a0a6d1f, 0x6d367ecf27cb09b7, 0x4f463f669e5fea2d, 0x7527bac7ebe5f17b,
+    0x3d0739f78a5292ea, 0x6bfb5fb11f8d5d08, 0x56033046fc7b6bab, 0xf0cfbc209af4361d,
+];
+const HALF_PI: f64 = std::f64::consts::FRAC_PI_2;
+/// What `HALF_PI` lacks of pi/2.
+const HALF_PI_REST: f64 = 6.123_233_995_736_766e-17;
+
+/// `a * b` and what the rounded product lacks.
+fn exact_product(a: f64, b: f64) -> (f64, f64) {
+    let split = |x: f64| {
+        let c = 134_217_729.0 * x;
+        let high = c - (c - x);
+        (high, x - high)
+    };
+    let product = a * b;
+    let ((ah, al), (bh, bl)) = (split(a), split(b));
+    (product, ((ah * bh - product) + ah * bl + al * bh) + al * bl)
+}
+
+/// The quarter turn nearest to the finite angle `x >= 0.5`, modulo 4, and what is left of the angle
+/// as a sum of two numbers. Exact for any size of `x`: it uses the bits of 2/pi that matter.
+fn quarter_turns(x: f64) -> (u32, f64, f64) {
+    let bits = x.to_bits();
+    let mantissa = u128::from((bits & ((1 << 52) - 1)) | (1 << 52));
+    let exponent = ((bits >> 52) & 0x7FF) as i32 - 1075;
+    // Bits of 2/pi worth whole turns do not count.
+    let skip = (exponent - 2).max(0);
+    let (word, shift) = ((skip / 64) as usize, skip % 64);
+    let window = |i: usize| {
+        let pair = (u128::from(TWO_OVER_PI[word + i]) << 64) | u128::from(TWO_OVER_PI[word + i + 1]);
+        ((pair << shift) >> 64) & u128::from(u64::MAX)
+    };
+    // mantissa * 192 bits of 2/pi, as a 256 bit number (high, low).
+    let low = mantissa * window(2);
+    let middle = mantissa * window(1) + (low >> 64);
+    let high = mantissa * window(0) + (middle >> 64);
+    let low = (middle << 64) | (low & u128::from(u64::MAX));
+    // Its binary point stands below bit `point`; 173 <= point - 17 for all angles >= 0.5.
+    let point = (192 + skip - exponent) as u32;
+    let mut quarter = if point >= 256 { 0 } else { (high >> (point - 128)) as u32 & 3 };
+    let above = 256 - point;
+    let mut fraction = if above == 0 { high } else { (high << above) | (low >> (128 - above)) };
+    let negative = fraction >> 127 == 1;
+    if negative {
+        quarter = (quarter + 1) & 3;
+        fraction = fraction.wrapping_neg();
+    }
+    if fraction == 0 {
+        return (quarter, 0.0, 0.0);
+    }
+    let zeros = fraction.leading_zeros();
+    let normal = fraction << zeros;
+    let scale = power_of_two(-(zeros as i32));
+    let first = (normal >> 75) as f64 * power_of_two(-53) * scale;
+    let second = ((normal >> 22) & ((1 << 53) - 1)) as f64 * power_of_two(-106) * scale;
+    let (rest, tail) = exact_product(first, HALF_PI);
+    let tail = tail + first * HALF_PI_REST + second * HALF_PI;
+    if negative { (quarter, -rest, -tail) } else { (quarter, rest, tail) }
+}
+
+/// Sum of `x^k/k!` with alternating signs, for `k` from `first` in steps of 2 up to 22.
+fn factorial_series(square: f64, first: u32) -> f64 {
+    let last = first + 2 * ((22 - first) / 2);
+    let mut sum = 1.0;
+    let mut k = last;
+    while k > first {
+        sum = 1.0 - sum * square / f64::from(k * (k - 1));
+        k -= 2;
+    }
+    sum
+}
+
+/// Sine of `x + tail`, `|x| <= pi/4`.
+fn small_sin(x: f64, tail: f64) -> f64 {
+    let square = x * x;
+    // x - x^3/6 * (1 - x^2/20 * (1 - ...))
+    let cubic = x * square / 6.0 * factorial_series(square, 3);
+    x - (cubic - tail * (1.0 - square / 2.0))
+}
+
+/// Cosine of `x + tail`, `|x| <= pi/4`.
+fn small_cos(x: f64, tail: f64) -> f64 {
+    let square = x * x;
+    let half = square / 2.0;
+    let whole = 1.0 - half;
+    let lost = (1.0 - whole) - half;
+    whole + (lost + (square * square / 24.0 * factorial_series(square, 4) - x * tail))
+}
+
+/// Sine and cosine of an angle in radians.
+fn sin_cos(x: f64) -> (f64, f64) {
+    if !x.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    let size = x.abs();
+    let (quarter, rest, tail) = if size < 0.5 { (0, size, 0.0) } else { quarter_turns(size) };
+    let (sin, cos) = (small_sin(rest, tail), small_cos(rest, tail));
+    let (sin, cos) = match quarter {
+        0 => (sin, cos),
+        1 => (cos, -sin),
+        2 => (-sin, -cos),
+        _ => (-cos, sin),
+    };
+    (if x < 0.0 { -sin } else { sin }, cos)
+}
+
+pub(crate) fn sin(x: f64) -> f64 {
+    sin_cos(x).0
+}
+
+pub(crate) fn cos(x: f64) -> f64 {
+    sin_cos(x).1
+}
+
+pub(crate) fn tan(x: f64) -> f64 {
+    let (sin, cos) = sin_cos(x);
+    sin / cos
+}
+
+pub(crate) fn atan(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    let size = x.abs();
+    // atan(x) = atan(c) + atan((x - c) / (1 + c x)), with atan(c) as a sum of two numbers.
+    let (base, base_rest, part) = if size < 0.4375 {
+        (0.0, 0.0, size)
+    } else if size < 0.6875 {
+        (0.463_647_609_000_806_1, 2.269_877_745_296_168_7e-17, (2.0 * size - 1.0) / (2.0 + size))
+    } else if size < 1.1875 {
+        (std::f64::consts::FRAC_PI_4, 3.061_616_997_868_383e-17, (size - 1.0) / (size + 1.0))
+    } else if size < 2.4375 {
+        (0.982_793_723_247_329, 1.390_331_103_123_099_8e-17, (size - 1.5) / (1.0 + 1.5 * size))
+    } else {
+        (HALF_PI, HALF_PI_REST, -1.0 / size)
+    };
+    let square = part * part;
+    let mut sum = 0.0;
+    for k in (1..=24u32).rev() {
+        sum = 1.0 / f64::from(2 * k + 1) - sum * square;
+    }
+    let result = base - ((part * square * sum - base_rest) - part);
+    if x < 0.0 { -result } else { result }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +258,25 @@ mod tests {
             }
         }
         assert!((pow(1.005, 360.0) - 6.022_575_212_263_208).abs() < 1e-12);
+    }
+
+    #[test]
+    fn angles_agree_with_the_standard_library() {
+        let same = |a: f64, b: f64| (a - b).abs() <= 6e-16 * b.abs();
+        let mut angles: Vec<f64> = (-40_000..40_000).map(|i| f64::from(i) * 0.013_7).collect();
+        angles.extend((-1070..1023).map(|k| 1.234_567 * 2f64.powi(k)));
+        angles.extend([HALF_PI, 2.0 * HALF_PI, 3.0 * HALF_PI, 22.0, 355.0, f64::MAX]);
+        for x in angles {
+            assert!(same(sin(x), x.sin()), "sin {x:e}: {} {}", sin(x), x.sin());
+            assert!(same(cos(x), x.cos()), "cos {x:e}: {} {}", cos(x), x.cos());
+            assert!((tan(x) - x.tan()).abs() <= 1e-15 * x.tan().abs(), "tan {x:e}");
+            assert!(same(atan(x), x.atan()), "atan {x:e}: {} {}", atan(x), x.atan());
+        }
+        // Of all numbers this one is nearest to a multiple of pi/2. Its cosine was calculated with
+        // 700 digits.
+        assert!(same(cos(5.319_372_648_326_541e255), -4.687_165_924_254_627_6e-19));
+        assert_eq!((sin(0.0), cos(0.0), atan(f64::INFINITY)), (0.0, 1.0, HALF_PI));
+        assert!(sin(f64::INFINITY).is_nan() && cos(f64::NAN).is_nan() && atan(f64::NAN).is_nan());
     }
 
     /// The bytes must be the same on every platform.

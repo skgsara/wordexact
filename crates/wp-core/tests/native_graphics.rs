@@ -192,6 +192,96 @@ fn custom_fills_have_different_names_with_their_length() {
     assert_ne!(name(&fills[0].data), name(&fills[1].data));
 }
 
+/// The bytes after the colors are the ones WP 8.1 writes for its gradients and patterns.
+#[test]
+fn gradient_and_pattern_fills_are_read() {
+    use wp_core::fill::{FillKind, GradientShape};
+    let mut doc = Document::new();
+    let mut d = def(GraphicsBoxKind::TextBox, 1000, 500);
+    d.fill_rgb = Some([0; 3]);
+    doc.insert_text_box(&chars("x"), d, None);
+    let read = |end: &[u8]| {
+        let mut prefix = doc.wpd_prefix().unwrap().clone();
+        let fill = prefix.packets.iter_mut().find(|p| p.packet_type == 0x43).unwrap();
+        let at = fill.data.len() - 14;
+        assert_eq!(fill.data[at - 2..at], [14, 0]);
+        fill.data[at + 9..].fill(0);
+        fill.data.truncate(at + 9);
+        fill.data[at + 5..at + 9].copy_from_slice(&[255, 255, 255, 100]);
+        fill.data.extend(end);
+        let len = (fill.data.len() - at) as u16;
+        fill.data[at - 2..at].copy_from_slice(&len.to_le_bytes());
+        let spec = BoxSpec::read(&codes(&doc)[0], &prefix).unwrap();
+        (spec.fill.unwrap(), spec.fill_pattern.map(|p| p.kind))
+    };
+    let gradient = read(&[1, 11, 0, 2, 8, 0, 0, 0, 30, 0, 0, 0x80, 0, 0x40]);
+    let kind = FillKind::Gradient {
+        shape: GradientShape::Rectangular,
+        steps: 8,
+        degrees: 30,
+        center: (0x8000, 0x4000),
+    };
+    assert_eq!(gradient, ([128; 3], Some(kind)));
+    assert_eq!(read(&[0, 2, 0, 0, 18]).1, Some(FillKind::Pattern(18)));
+    assert_eq!(read(&[0, 2, 0, 0, 0]), ([0; 3], None));
+    // Cut short: one color.
+    assert_eq!(read(&[1, 3, 0, 2, 8, 0]), ([0; 3], None));
+}
+
+/// Left edges and tops of paragraph boxes, all from the PostScript that WP 8.1 prints. Margins 1200,
+/// page 10200 wide, boxes 1200 high from 1200 on.
+#[test]
+fn boxes_are_aligned_in_the_room_beside_earlier_ones() {
+    use BoxHorizAlign::{Center, Full, Left, Right};
+    type Case<'a> = (&'a [(BoxHorizAlign, i32, i32)], &'a [(i32, i32)]);
+    let cases: [Case; 12] = [
+        (&[(Left, 2400, 0), (Center, 2400, 0)], &[(1200, 1200), (5100, 1200)]),
+        (&[(Left, 3600, 0), (Center, 4800, 0)], &[(1200, 1200), (4800, 1200)]),
+        (&[(Center, 2400, 0), (Center, 2400, 0)], &[(3900, 1200), (1350, 1200)]),
+        (&[(Center, 2400, 0), (Right, 2400, 0)], &[(3900, 1200), (1500, 1200)]),
+        (&[(Center, 2400, 0), (Left, 2400, 3000)], &[(3900, 1200), (1500, 1200)]),
+        (&[(Left, 2400, 0), (Left, 2400, 300)], &[(1200, 1200), (3900, 1200)]),
+        (&[(Right, 2400, 0), (Right, 2400, -1000)], &[(6600, 1200), (3200, 1200)]),
+        (&[(Left, 7500, 0), (Left, 600, 0)], &[(1200, 1200), (8700, 1200)]),
+        // Too narrow: five or six lines of 224 further down.
+        (&[(Left, 2400, 100), (Center, 2400, 0)], &[(1300, 1200), (3900, 2544)]),
+        (&[(Left, 7800, 0), (Center, 7800, 0)], &[(1200, 1200), (1200, 2544)]),
+        (&[(Left, 2400, 0), (Full, 1200, 0)], &[(1200, 1200), (3600, 1200)]),
+        (
+            &[(Left, 1200, 0), (Center, 2400, 0), (Center, 1200, 0)],
+            &[(1200, 1200), (4500, 1200), (2850, 1200)],
+        ),
+    ];
+    for (boxes, places) in cases {
+        let mut doc = Document::new();
+        for &(align, width, offset) in boxes {
+            let d = GraphicsBoxDef {
+                anchor: BoxAnchor::Paragraph,
+                horiz_align: align,
+                x_offset_wpu: offset,
+                outside_space_wpu: 0,
+                ..def(GraphicsBoxKind::TextBox, width, 1200)
+            };
+            doc.insert_text_box(&chars("x"), d, None);
+        }
+        let line = layout(&{
+            let mut d = Document::new();
+            d.insert_str("x");
+            d
+        });
+        let line = line.pages[0].lines[0].line_height_wpu;
+        let found = layout(&doc).pages[0].graphics_boxes.clone();
+        for (b, &(x, y)) in found.iter().zip(places) {
+            // The line height depends on the font of the test.
+            let y = if y == 1200 { y } else { 1200 + (1200 + line - 1) / line * line };
+            assert!((b.x_wpu - x).abs() <= 1 && b.y_wpu == y, "{boxes:?}: {} {}, not {x} {y}", b.x_wpu, b.y_wpu);
+        }
+        if boxes[1].0 == Full {
+            assert_eq!(found[1].width_wpu, 5400);
+        }
+    }
+}
+
 /// WP keeps the layout of an equation in a packet of its own. Equations without one all showed
 /// the last formula.
 #[test]
@@ -669,4 +759,63 @@ fn a_box_in_the_text_has_no_space_around_it_and_stands_beside_other_boxes() {
     assert!(inline.x_wpu >= user.x_wpu + user.width_wpu, "{} {}", inline.x_wpu, user.x_wpu);
     let x = page.lines.iter().flat_map(|l| &l.glyphs).find(|g| g.ch == 'x').unwrap();
     assert_eq!(x.x_wpu, inline.x_wpu + inline.width_wpu);
+}
+
+/// Changing the place, size, text and caption of a box leaves the rest of it alone.
+#[test]
+fn boxes_can_be_changed_after_they_were_made() {
+    let mut doc = Document::new();
+    doc.insert_str("text ");
+    let def = GraphicsBoxDef {
+        width_wpu: 2400,
+        height_wpu: 1200,
+        fill_rgb: Some([0xF0, 0xF4, 0xFA]),
+        ..GraphicsBoxDef::default()
+    };
+    let body = wp_core::text_with_numbers("Body");
+    doc.insert_text_box(&body, def, Some(&wp_core::text_with_numbers("Title")));
+    let at = doc.cursor() - 1;
+    let before = doc.box_at(at).unwrap();
+    assert_eq!(doc.part_text(at).unwrap().1, "Body");
+    assert_eq!(doc.caption_text(at).as_deref(), Some("Title"));
+
+    doc.begin_undo_capture();
+    let unchanged = doc.tokens().get(at).unwrap().clone();
+    assert!(doc.change_box(at, |_| ()));
+    assert_eq!(*doc.tokens().get(at).unwrap(), unchanged);
+    assert!(doc.change_box(at, |b| {
+        (b.h_offset, b.v_offset) = (1200, 600);
+        b.width = (0, 3000);
+    }));
+    assert!(doc.set_part_text(at, "New body"));
+    assert!(doc.set_box_caption(at, "New title"));
+    assert!(doc.finish_undo_capture(None, None).is_some());
+
+    let check = |doc: &Document| {
+        let b = doc.box_at(at).unwrap();
+        assert_eq!((b.h_offset, b.v_offset, b.width, b.height), (1200, 600, (0, 3000), before.height));
+        assert_eq!((&b.fill, &b.border, b.wrap, b.counter), (&before.fill, &before.border, before.wrap, before.counter));
+        assert_eq!(doc.part_text(at).unwrap().1, "New body");
+        assert_eq!(doc.caption_text(at).as_deref(), Some("New title"));
+    };
+    check(&doc);
+    check(&Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap());
+
+    assert!(doc.set_box_caption(at, ""));
+    assert_eq!(doc.caption_text(at), None);
+    assert!(doc.set_box_caption(at, "Again"));
+    assert_eq!(doc.caption_text(at).as_deref(), Some("Again"));
+}
+
+/// A copy of a text box shares its text packet until one of them is changed.
+#[test]
+fn changing_a_copied_box_leaves_the_original() {
+    let mut doc = Document::new();
+    doc.insert_text_box(&wp_core::text_with_numbers("one"), GraphicsBoxDef::default(), None);
+    let at = doc.cursor() - 1;
+    let code = doc.tokens().get(at).unwrap().clone();
+    doc.insert_token(code);
+    assert!(doc.set_part_text(at + 1, "two"));
+    assert_eq!(doc.part_text(at).unwrap().1, "one");
+    assert_eq!(doc.part_text(at + 1).unwrap().1, "two");
 }

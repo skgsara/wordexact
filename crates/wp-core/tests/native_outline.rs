@@ -266,12 +266,18 @@ fn no_edit_can_save_half_a_code_pair() {
     };
     check(&doc, "sample");
     let heading_end = 1 + doc.tokens().iter().rposition(|t| *t == Token::Char('d')).unwrap();
+    let marker = |sub| move |t: &Token| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, sub));
+    let places = |sub| (min..len).filter(|&i| marker(sub)(&doc.tokens()[i])).collect::<Vec<_>>();
+    let style_ends: Vec<_> = places(8).into_iter().zip(places(9)).map(|(a, b)| a..=b).collect();
     for pos in min..len {
         let (mut back, mut fwd) = (doc.clone(), doc.clone());
         back.set_cursor(pos + 1);
         fwd.set_cursor(pos);
         let (before, after) = (back.delete_backward(), fwd.delete_forward());
-        if pos < heading_end {
+        if style_ends.iter().any(|r| r.contains(&pos)) && pos < heading_end {
+            // It also steps over the end codes of the bullet.
+            assert_eq!((before, after), (Some(Token::Char('b')), Some(Token::HardReturn)));
+        } else if pos < heading_end {
             assert_eq!(before.as_ref(), doc.tokens().get(pos));
             assert_eq!(after.as_ref(), doc.tokens().get(pos));
         } else {

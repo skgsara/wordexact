@@ -100,7 +100,7 @@ Fetch the corpus with `python3 scripts/fetch_wpd_corpus.py --from-release`. In i
 - [~] Graphics boxes and lines (`0xDF`), including images, text boxes, charts and equations ([docs/re/23](docs/re/23-native-graphics.md)). None is missing in the real files any more. Open: Windows metafiles, gradient fills, chart label sizes, bold vector text, equation size.
 - [~] Merge commands (`0xDE`, [docs/re/24](docs/re/24-native-merge.md)). `form.ltr` with `address` gives 8 records with WP's text. Open: about 29 commands that only warn.
 - [~] Table line styles, fills, alignment, cell attributes, fixed row heights and native formulas ([docs/re/25](docs/re/25-native-tables.md)). Open: some decimal and all-justified cells, rotated cells, non-dollar currencies.
-- [~] Hyperlinks, contents/index/authorities lists, cross-references, subdocuments and floating cells ([docs/re/26](docs/re/26-native-refs.md)). Open: chapter and volume numbers, a command to apply highlighting.
+- [~] Hyperlinks, contents/index/authorities lists, cross-references, subdocuments and floating cells ([docs/re/26](docs/re/26-native-refs.md)).
 - [~] Automatic dates, labels, subdivided pages, remaining column types, curly quotes and named-font matching. Open: `.lab` files, column frames, unused labels in page numbers.
 - [x] Lossless round trip: 148/148 real files byte-identical after an unedited save, and an inserted word changes only itself and the file size field ([docs/re/21](docs/re/21-lossless-round-trip.md), `scripts/test_lossless_roundtrip.py`).
 - [ ] **Gate:** 148/148 real files byte-identical after an unedited round trip; WP 8.1 shows no `[Unknown]` code in any wordexact file.

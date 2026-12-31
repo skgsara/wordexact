@@ -132,8 +132,10 @@ negative; with one, also 0, it has the sign opposite to the amounts. A formula t
 does not know keeps the result it has.
 
 Powers, `EXP`, `LN` and `LOG` are calculated with additions, multiplications and divisions only
-(`portable_math.rs`), so that stored results do not depend on the platform's maths library. `SIN`, `COS`,
-`TAN` and `ATAN` still use that library.
+(`portable_math.rs`), so that stored results do not depend on the platform's maths library. The same goes
+for `SIN`, `COS`, `TAN` and `ATAN`.
+
+A cell marked "ignore when calculating" adds nothing to a sum (measured with `SUM`).
 
 ## wordexact's old private codes
 
@@ -146,7 +148,6 @@ when a file is loaded. They are no longer written.
   made. Blocks `8A`, `8D`..`8F` and row flag `10` are kept, not interpreted.
 - Formula token `44`, date values, currencies other than the dollar and text results are kept but
   not calculated or formatted.
-- That an ignored cell counts as empty is taken from the name of the command, not measured.
 - RTF and HTML conversion does not carry the attributes of cells.
 - `jobapp` and `planday` print on 2 pages instead of 1. Their text wraps because the condensed
   Humanist 521 font is replaced by a wider one; the tables themselves match.

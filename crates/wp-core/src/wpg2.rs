@@ -109,6 +109,9 @@ struct Decoder {
     palette: Vec<[u8; 4]>,
     bitmap: Option<([i64; 4], Matrix)>,
     text_at: Option<(i64, i64, Matrix)>,
+    /// Area of the last capsule in WPU, and its metafile until a WPG 2.0 version of it turns up.
+    capsule: Option<[i32; 4]>,
+    metafile: Option<(Vec<u8>, [i32; 4])>,
     /// Open groups: records left and transform.
     groups: Vec<(usize, Matrix)>,
     /// Open compound polygon: records left, object, collected subpaths.
@@ -129,6 +132,8 @@ pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
         palette: Vec::new(),
         bitmap: None,
         text_at: None,
+        capsule: None,
+        metafile: None,
         groups: Vec::new(),
         compound: None,
         raster_bytes: 0,
@@ -161,6 +166,9 @@ impl Decoder {
             let Some((parts, len)) = r.var().zip(r.var()) else { return };
             let Some(rec) = r.at.checked_add(len).and_then(|end| b.get(r.at..end)) else { return };
             r.at += len;
+            if kind != 0x12 {
+                self.play_metafile();
+            }
             if kind == 0x02 || self.out.primitives.len() >= MAX_PRIMITIVES {
                 break;
             }
@@ -169,7 +177,15 @@ impl Decoder {
                 self.record(kind, parts, rec, depth);
             }
         }
+        self.play_metafile();
         self.finish_compound();
+    }
+
+    /// Draw the metafile of a capsule that has no WPG 2.0 version of the same picture.
+    fn play_metafile(&mut self) {
+        if let Some((bytes, area)) = self.metafile.take() {
+            self.out.primitives.extend(crate::wmf::play(&bytes, area));
+        }
     }
 
     fn record(&mut self, kind: u8, parts: usize, rec: &[u8], depth: usize) {
@@ -207,7 +223,12 @@ impl Decoder {
             }
             // Object image inside a capsule: a WMF, or WPG 2.0 records after a zero word.
             0x12 if depth < MAX_NESTING && rec.get(2) == Some(&4) && rec.get(3) != Some(&0) => {
+                self.metafile = None;
                 self.records(&rec[2..], depth + 1);
+            }
+            0x12 => {
+                let data = rec.get(2..).filter(|d| crate::wmf::is_wmf(d));
+                self.metafile = data.map(<[u8]>::to_vec).zip(self.capsule);
             }
             0x25 => {
                 if let Some(c) = rec.first_chunk::<3>() {
@@ -423,6 +444,12 @@ impl Decoder {
                 // A block starts at its top edge; the first baseline is about one line lower.
                 self.text_at = Some((a.0.min(b.0), a.1.max(b.1) - 160 * ONE, o.m));
             }
+            0x21 => {
+                let (a, b) = (self.point(r)?, self.point(r)?);
+                let (a, b) = (self.place(&o.m, a), self.place(&o.m, b));
+                let size = |i: usize| (a[i] - b[i]).abs();
+                self.capsule = Some([a[0].min(b[0]), a[1].min(b[1]), size(0), size(1)]);
+            }
             0x20 if parts > 0 && self.groups.len() < 64 => self.groups.push((parts, o.m)),
             _ => {}
         }
@@ -544,6 +571,12 @@ impl Decoder {
         for t in &tokens {
             match &*t.typed() {
                 Token::AttrOn(crate::codes::Attribute::Bold) => bold = true,
+                // The name of the font, in UTF-16.
+                Token::RawVariable(rv) if rv.group == 0xD4 && rv.subgroup == 0x1A => {
+                    let name: Vec<u8> = rv.body.iter().copied().filter(|b| b.is_ascii_alphabetic()).collect();
+                    let has = |s: &[u8]| name.windows(s.len()).any(|w| w.eq_ignore_ascii_case(s));
+                    bold = has(b"bold") || has(b"black") || has(b"heavy");
+                }
                 Token::RawVariable(rv) if rv.group == 0xD4 && rv.subgroup == 0x1B => {
                     if let Some(s) = rv.font_size_50pt() {
                         size_50pt = u32::from(s).clamp(50, 36_000);

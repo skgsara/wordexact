@@ -4,6 +4,7 @@
 //! The byte layouts are described in `docs/re/23-native-graphics.md`. All of them were read from
 //! files that WP 8.1 wrote.
 
+use crate::fill::{FillKind, FillPattern, GradientShape};
 use crate::codes::{
     BorderEdgeStyle, BorderLineStyle, BoxAnchor, BoxHorizAlign, BoxVertAlign, BoxWrapType,
     CaptionPosition, GraphicsBoxDef, GraphicsBoxKind, RawVariableFunction, Token,
@@ -166,6 +167,8 @@ pub struct BoxSpec {
     pub caption_width: (u8, u16),
     pub border: Option<Border>,
     pub fill: Option<[u8; 3]>,
+    /// How `fill` is painted if it is not one color; `fill` is then the average.
+    pub fill_pattern: Option<FillPattern>,
     /// Bits 0-3: 0 larger side, 1 left, 2 right, 3 neither side, 4 columnar, 5 both sides, 6 through; bit 4: contour.
     pub wrap: u8,
 }
@@ -278,17 +281,45 @@ fn read_border(prefix: &WpdPrefix, pid: u16) -> Option<Border> {
     Some(Border { edges, inside: space(4), outside: space(12), exact_spacing: flags & 2 != 0, shadow })
 }
 
-fn read_fill(prefix: &WpdPrefix, pid: u16) -> Option<[u8; 3]> {
+/// The line between columns in the border `pid`. It is the fifth edge, after the four of a box.
+pub(crate) fn line_between_columns(prefix: &WpdPrefix, pid: u16) -> Option<LineStyle> {
+    const BETWEEN: u8 = 0x10;
+    let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_BORDER)?;
+    let (kids, mut sections) = style_sections(pkt)?;
+    let mask = *sections.nth(1)?.first()?;
+    if mask & BETWEEN == 0 {
+        return None;
+    }
+    let edge = (mask & (BETWEEN - 1)).count_ones() as usize;
+    read_line_style(prefix, *kids.get(edge)?)
+}
+
+/// A fill style: its color, or its average color and how it is painted.
+fn read_fill(prefix: &WpdPrefix, pid: u16) -> Option<([u8; 3], Option<FillPattern>)> {
     let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_FILL)?;
     let b = style_sections(pkt)?.1.nth(1)?;
-    let fg = [*b.get(1)?, *b.get(2)?, *b.get(3)?];
-    let shade = u32::from((*b.get(4)?).min(100));
     let bg = tint([*b.get(5)?, *b.get(6)?, *b.get(7)?], *b.get(8)?);
-    // Patterns and gradients appear in their average color.
-    let mix = |f: u8, g: u8, p: u32| ((u32::from(f) * p + u32::from(g) * (100 - p) + 50) / 100) as u8;
-    let share = if b.len() > 0x0E { 50 } else { shade };
-    let fg = if b.len() > 0x0E { tint(fg, *b.get(4)?) } else { fg };
-    Some(std::array::from_fn(|i| mix(fg[i], bg[i], share)))
+    let shade = u32::from((*b.get(4)?).min(100));
+    let mix = |f: u8, g: u8| ((u32::from(f) * shade + u32::from(g) * (100 - shade) + 50) / 100) as u8;
+    let fg = std::array::from_fn(|i| mix(b[1 + i], bg[i]));
+    let data = b.get(12..).unwrap_or_default();
+    let kind = match (b.get(9), data) {
+        (Some(0), [_, number @ 1..=31, ..]) => FillKind::Pattern(*number),
+        (Some(1), d) if d.len() >= 11 => FillKind::Gradient {
+            shape: match d[0] {
+                1 => GradientShape::Radial,
+                2 => GradientShape::Rectangular,
+                _ => GradientShape::Linear,
+            },
+            steps: u16_at(d, 1)?,
+            // The fraction of the angle comes first.
+            degrees: i16_at(d, 5)?,
+            center: (u16_at(d, 7)?, u16_at(d, 9)?),
+        },
+        _ => return Some((fg, None)),
+    };
+    let pattern = FillPattern { kind, fg, bg };
+    Some((pattern.average(), Some(pattern)))
 }
 
 impl BoxSpec {
@@ -322,6 +353,7 @@ impl BoxSpec {
             caption_width: (2, 0xFFFF),
             border: None,
             fill: None,
+            fill_pattern: None,
             wrap: 0,
         };
         match style {
@@ -384,7 +416,7 @@ impl BoxSpec {
         let c = f.next().filter(|c| c.len() >= 7)?;
         (s.caption_flags, s.caption_width, s.caption_offset) = (c[1], (c[2], u16_at(c, 3)?), i16_at(c, 5)?);
         s.border = kid(PACKET_BORDER).and_then(|k| read_border(prefix, k));
-        s.fill = kid(PACKET_FILL).and_then(|k| read_fill(prefix, k));
+        s.set_fill_style(prefix, kid(PACKET_FILL).unwrap_or(0));
         s.wrap = f.nth(2).and_then(|w| w.get(1).copied()).unwrap_or(0);
         Some(s)
     }
@@ -441,7 +473,7 @@ impl BoxSpec {
         }
         if let Some(d) = section(0x0400) {
             if let Some(pid) = changed_packet(d, pids) {
-                self.fill = read_fill(prefix, pid);
+                self.set_fill_style(prefix, pid);
             }
             self.apply_fill(d);
         }
@@ -529,6 +561,12 @@ impl BoxSpec {
         Some(())
     }
 
+    fn set_fill_style(&mut self, prefix: &WpdPrefix, pid: u16) {
+        let fill = read_fill(prefix, pid);
+        self.fill = fill.map(|f| f.0);
+        self.fill_pattern = fill.and_then(|f| f.1);
+    }
+
     /// Colors stored in the code replace those of the fill style.
     fn apply_fill(&mut self, d: &[u8]) -> Option<()> {
         let mut f = Changes::new(d)?;
@@ -537,9 +575,11 @@ impl BoxSpec {
             let c = Changes::new(f.data.get(2..)?)?.take(0x8000, 8)?;
             let bg = tint([c[4], c[5], c[6]], c[7]);
             let share = u32::from(c[3].min(100));
-            self.fill = Some(std::array::from_fn(|i| {
+            let fg = std::array::from_fn(|i| {
                 ((u32::from(c[i]) * share + u32::from(bg[i]) * (100 - share) + 50) / 100) as u8
-            }));
+            });
+            self.fill_pattern = self.fill_pattern.map(|p| FillPattern { fg, bg, ..p });
+            self.fill = Some(self.fill_pattern.map_or(fg, |p| p.average()));
         }
         Some(())
     }
@@ -1156,6 +1196,13 @@ impl BoxSpec {
         code([2, 1, 0][usize::from((self.general & 7).min(2))], &pids, &nd)
     }
 
+    /// Give all sides of the box the line `edge`, keeping its spacing.
+    pub fn set_border(&mut self, edge: BorderEdgeStyle) {
+        let line = line_style_of(edge);
+        let border = self.border.get_or_insert_with(Border::default);
+        border.edges = std::array::from_fn(|_| line.clone());
+    }
+
     /// Translate the box description used by the dialogs, the JSON commands and macros.
     pub fn from_def(def: &GraphicsBoxDef) -> Self {
         let style = match def.kind {
@@ -1213,6 +1260,7 @@ impl BoxSpec {
             exact_spacing: true,
             shadow: (0, 0, [0; 3]),
         });
+        s.fill_pattern = None;
         s.fill = def.fill_rgb.map(|c| if def.fill_shading_pct > 0 { tint(c, def.fill_shading_pct) } else { c });
         // Side, position to the border, centered.
         s.caption_flags = match def.caption_pos {
@@ -1317,13 +1365,110 @@ pub(crate) fn write_box(
         }
     };
     if !caption.is_empty() {
-        let counter = (s.counter != 0).then_some((s.counter, 1));
-        // The number and the text of the caption run together otherwise.
-        let gap = counter.is_some() && !matches!(caption[0], Token::Char(' ') | Token::HardReturn);
-        let caption = [if gap { &[Token::Char(' ')][..] } else { &[] }, caption].concat();
-        s.caption_pid = add_text(prefix, &caption, counter, true, reuse.1);
+        s.caption_pid = caption_packet(prefix, s.counter, caption, reuse.1);
     }
     Some((s.write(prefix), content_pid))
+}
+
+/// A new packet with a caption.
+pub(crate) fn add_caption(prefix: &mut WpdPrefix, counter: u8, caption: &[Token]) -> u16 {
+    caption_packet(prefix, counter, caption, 0)
+}
+
+fn caption_packet(prefix: &mut WpdPrefix, counter: u8, caption: &[Token], reuse: u16) -> u16 {
+    let counter = (counter != 0).then_some((counter, 1));
+    // The number and the text of the caption run together otherwise.
+    let gap = counter.is_some() && !matches!(caption[0], Token::Char(' ') | Token::HardReturn);
+    let caption = [if gap { &[Token::Char(' ')][..] } else { &[] }, caption].concat();
+    add_text(prefix, &caption, counter, true, reuse)
+}
+
+/// The box code `rv` with its settings changed. Of its changes to the box style, those that
+/// `change` does not touch stay as they are.
+pub(crate) fn change_box(
+    prefix: &mut WpdPrefix,
+    rv: &RawVariableFunction,
+    change: impl FnOnce(&mut BoxSpec),
+) -> Option<RawVariableFunction> {
+    let old = BoxSpec::read(rv, prefix)?;
+    let mut new = old.clone();
+    change(&mut new);
+    if new == old {
+        return Some(rv.clone());
+    }
+    let (nd, _) = rv.non_deletable_and_deletable()?;
+    let block = nd.get(18..18 + usize::from(u16_at(nd, 16)?))?;
+    let all = rv.prefix_ids();
+    let (&style, all) = all.split_first()?;
+    let flags = u16_at(block, 0)?;
+    // Each section with the packets it uses.
+    let mut sections = Sections(&block[2..]);
+    let mut left = all.iter().copied();
+    let mut scratch = BoxSpec::default();
+    let mut parts: Vec<(u16, Vec<u8>, Vec<u16>)> = Vec::new();
+    for bit in (0..16).rev().map(|n| 1u16 << n).filter(|bit| flags & bit != 0) {
+        let data = sections.next()?;
+        let before = left.clone();
+        let mut single = bit.to_le_bytes().to_vec();
+        sized(&mut single, data);
+        // Lets the section take its packets.
+        let _ = scratch.apply_changes(&single, &mut left, prefix);
+        let used = before.clone().take(before.len() - left.len()).collect();
+        parts.push((bit, data.to_vec(), used));
+    }
+    let rest = left.collect::<Vec<_>>();
+    let mut put = |bit: u16, data: Vec<u8>, pids: Vec<u16>| {
+        parts.retain(|p| p.0 != bit);
+        let at = parts.iter().position(|p| p.0 < bit).unwrap_or(parts.len());
+        parts.insert(at, (bit, data, pids));
+    };
+    let with = |flags: u16, data: Vec<u8>| [flags.to_le_bytes().to_vec(), data].concat();
+    let position = |s: &BoxSpec| (s.general, s.h_flags, s.h_offset, s.columns, s.v_flags, s.v_offset, s.width, s.height);
+    if position(&new) != position(&old) {
+        let mut d = vec![0xFF, new.general, new.h_flags];
+        d.extend(new.h_offset.to_le_bytes());
+        d.extend(new.columns);
+        d.push(new.v_flags);
+        d.extend(new.v_offset.to_le_bytes());
+        for (kind, size) in [new.width, new.height] {
+            d.push(kind);
+            d.extend(size.to_le_bytes());
+        }
+        put(0x4000, with(0x7C00, d), Vec::new());
+    }
+    if new.caption_pid != old.caption_pid {
+        let one = new.caption_pid != 0;
+        let mut d = vec![1, u8::from(one), new.caption_flags];
+        d.extend(new.caption_offset.to_le_bytes());
+        put(0x1000, with(0xC000, d), one.then_some(new.caption_pid).into_iter().collect());
+    }
+    if new.border != old.border {
+        let pid = new.border.as_ref().map(|b| ensure_border(prefix, b));
+        put(0x0800, with(0x8000, vec![1, u8::from(pid.is_some())]), pid.into_iter().collect());
+    }
+    if new.fill != old.fill {
+        let pid = new.fill.map(|f| ensure_fill(prefix, f));
+        put(0x0400, with(0x8000, vec![1, u8::from(pid.is_some())]), pid.into_iter().collect());
+    }
+    if new.wrap != old.wrap {
+        put(0x0200, with(0x4000, vec![0xFF, new.wrap]), Vec::new());
+    }
+    let (mut flags, mut fields, mut pids) = (0, Vec::new(), vec![style]);
+    for (bit, data, used) in parts {
+        flags |= bit;
+        sized(&mut fields, &data);
+        pids.extend(used);
+    }
+    pids.extend(rest);
+    let tail = nd.get(18 + block.len()..).unwrap_or_default();
+    let len = fields.len() as u16 + 2;
+    let mut out = nd[..14].to_vec();
+    out.extend((len + 4).to_le_bytes());
+    out.extend(len.to_le_bytes());
+    out.extend(flags.to_le_bytes());
+    out.extend(fields);
+    out.extend(tail);
+    Some(code([2, 1, 0][usize::from((new.general & 7).min(2))], &pids, &out))
 }
 
 /// Set the numbers shown in captions to the order of the boxes in the text.

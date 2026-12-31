@@ -18,7 +18,7 @@ use wp_core::{
     FindOptions, FontEmbedMode, FootnoteOptions, GenerateReport, HeaderFooterKind,
     HeaderFooterOccurrence, HyperlinkDef, IncrementalLayoutCache, InlineNumberKind, Justification,
     LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport, NoteKind,
-    OutlinePreset, PageGeometry, PageNumberMethod, PageNumberPosition, Preferences,
+    OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences,
     RawVariableFunction, RecordedAction, RemoveMarkingsMode, StyleKind, TabAction, TabSetDef,
     TocPageFormat, Token, UndoLog, WatermarkKind, WpdPrefix, Wpu, DEFAULT_MAX_MACRO_STEPS,
 };
@@ -245,6 +245,12 @@ pub struct AppState {
     last_activity: Instant,
     status_message: Option<String>,
     preferences: Preferences,
+    /// Color and shading in percent for Tools > Highlight.
+    pub highlight_color: ([u8; 3], u8),
+    /// File given with `--prefs`, used instead of the usual one.
+    pub prefs_path: Option<PathBuf>,
+    /// The graphics box with handles: document, its revision, and the token of the box.
+    pub(crate) selected_box: Option<(u64, u64, usize)>,
     macro_recorder: MacroRecorder,
     last_find: String,
     last_replace: String,
@@ -295,6 +301,9 @@ impl AppState {
             last_activity: Instant::now(),
             status_message: failure.map(str::to_string),
             preferences,
+            highlight_color: wp_core::DEFAULT_HIGHLIGHT,
+            prefs_path: None,
+            selected_box: None,
             macro_recorder: MacroRecorder::new(),
             last_find: String::new(),
             last_replace: String::new(),
@@ -350,7 +359,7 @@ impl AppState {
         self.last_dirty_rect
     }
 
-    fn edit_with_undo<R>(
+    pub(crate) fn edit_with_undo<R>(
         &mut self,
         f: impl FnOnce(&mut Document, &mut Option<usize>) -> R,
     ) -> (R, bool) {
@@ -995,6 +1004,35 @@ impl AppState {
         self.ensure_cursor_visible();
     }
 
+    /// Highlight the selected text. Returns `false` when nothing is selected.
+    pub fn highlight_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.normalized_selection() else { return false };
+        let color = self.highlight_color;
+        self.set_highlight(lo, hi, Some(color));
+        self.macro_recorder.record(RecordedAction::Highlight { rgb: color.0, shade: color.1 });
+        true
+    }
+
+    /// Take highlighting from the selected text, or from all of the highlighted text at the cursor.
+    pub fn remove_highlight(&mut self) {
+        let doc = &self.active().document;
+        let at_cursor = || doc.highlight_at(doc.cursor()).map(|r| (r.start, r.end));
+        let Some((lo, hi)) = self.normalized_selection().or_else(at_cursor) else { return };
+        self.set_highlight(lo, hi, None);
+        self.macro_recorder.record(RecordedAction::RemoveHighlight);
+    }
+
+    fn set_highlight(&mut self, lo: usize, hi: usize, color: Option<([u8; 3], u8)>) {
+        self.edit_with_undo(|doc, sel| {
+            doc.set_highlight(lo, hi, color);
+            *sel = None;
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+    }
+
     pub fn insert_margins(&mut self, left_in: f64, right_in: f64, top_in: f64, bottom_in: f64) {
         let l = Wpu::from_inches(left_in.clamp(0.1, 4.0));
         let r = Wpu::from_inches(right_in.clamp(0.1, 4.0));
@@ -1004,27 +1042,17 @@ impl AppState {
         let old = *self.active().document.page();
         self.edit_with_undo(|doc, sel| {
             *sel = None;
-            if doc.cursor() == doc.min_cursor() {
-                doc.set_page_geometry(PageGeometry {
-                    width: old.width,
-                    height: old.height,
-                    margin_left: l,
-                    margin_right: r,
-                    margin_top: t,
-                    margin_bottom: b,
-                });
-            }
             if l != old.margin_left {
-                doc.insert_token(Token::MarginLeft(l));
+                doc.insert_margin(Token::MarginLeft(l));
             }
             if r != old.margin_right {
-                doc.insert_token(Token::MarginRight(r));
+                doc.insert_margin(Token::MarginRight(r));
             }
             if t != old.margin_top {
-                doc.insert_token(Token::MarginTop(t));
+                doc.insert_margin(Token::MarginTop(t));
             }
             if b != old.margin_bottom {
-                doc.insert_token(Token::MarginBottom(b));
+                doc.insert_margin(Token::MarginBottom(b));
             }
         });
         if l != old.margin_left {
@@ -1064,7 +1092,7 @@ impl AppState {
         occ: HeaderFooterOccurrence,
         text: &str,
     ) {
-        let tokens = parse_hf_tokens(text);
+        let tokens = wp_core::text_with_numbers(text);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
             doc.insert_header_footer(kind, occ, &tokens);
@@ -1113,6 +1141,24 @@ impl AppState {
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
+    }
+
+    /// Insert codes that change the page, chapter or volume number or how it is written.
+    pub fn change_numbers(&mut self, codes: &[Token]) {
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.insert_tokens(codes);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
+        self.ensure_cursor_visible();
+    }
+
+    /// Show a page, chapter or volume number at the cursor.
+    pub fn insert_number(&mut self, kind: InlineNumberKind) {
+        self.change_numbers(&kind.tokens());
     }
 
     pub fn suppress_current_page(&mut self, mask: u8) {
@@ -1518,7 +1564,7 @@ impl AppState {
         self.document().active_tab_set_at_cursor()
     }
 
-    fn apply_m1_edit(&mut self, msg: impl Into<String>, f: impl FnOnce(&mut Document, &mut Option<usize>)) {
+    pub(crate) fn apply_m1_edit(&mut self, msg: impl Into<String>, f: impl FnOnce(&mut Document, &mut Option<usize>)) {
         self.edit_with_undo(f);
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
@@ -1660,7 +1706,7 @@ impl AppState {
     }
 
     pub fn insert_footnote(&mut self, body_text: &str) {
-        let toks = parse_hf_tokens(body_text);
+        let toks = wp_core::text_with_numbers(body_text);
         self.apply_m1_edit("Inserted Footnote", move |doc, sel| {
             *sel = None;
             doc.insert_footnote(&toks);
@@ -1668,7 +1714,7 @@ impl AppState {
     }
 
     pub fn insert_endnote(&mut self, body_text: &str) {
-        let toks = parse_hf_tokens(body_text);
+        let toks = wp_core::text_with_numbers(body_text);
         self.apply_m1_edit("Inserted Endnote", move |doc, sel| {
             *sel = None;
             doc.insert_endnote(&toks);
@@ -1677,7 +1723,7 @@ impl AppState {
 
     #[allow(dead_code)]
     pub fn edit_note_subdoc(&mut self, pid: u16, body_text: &str) -> bool {
-        let toks = parse_hf_tokens(body_text);
+        let toks = wp_core::text_with_numbers(body_text);
         let (ok, _) = self.edit_with_undo(|doc, _| doc.edit_note_subdoc(pid, &toks));
         if ok {
             self.active_mut().dirty = true;
@@ -1700,7 +1746,7 @@ impl AppState {
         });
     }
 
-    pub fn set_note_method(&mut self, kind: NoteKind, method: PageNumberMethod) {
+    pub fn set_note_method(&mut self, kind: NoteKind, method: wp_core::NoteNumbering) {
         let lbl = match kind {
             NoteKind::Footnote => "Footnote",
             NoteKind::Endnote => "Endnote",
@@ -1736,7 +1782,7 @@ impl AppState {
             WatermarkKind::WatermarkA => "Watermark A",
             WatermarkKind::WatermarkB => "Watermark B",
         };
-        let toks = parse_hf_tokens(text);
+        let toks = wp_core::text_with_numbers(text);
         self.apply_m1_edit(format!("Inserted {lbl}"), move |doc, sel| {
             *sel = None;
             doc.insert_watermark(kind, occurrence, &toks, shading_pct);
@@ -1755,7 +1801,7 @@ impl AppState {
     }
 
     pub fn insert_comment(&mut self, text: &str) {
-        let toks = parse_hf_tokens(text);
+        let toks = wp_core::text_with_numbers(text);
         self.apply_m1_edit("Inserted Comment", move |doc, sel| {
             *sel = None;
             doc.insert_comment(&toks);
@@ -1763,7 +1809,7 @@ impl AppState {
     }
 
     pub fn edit_comment(&mut self, comment_pid: u16, text: &str) -> bool {
-        let toks = parse_hf_tokens(text);
+        let toks = wp_core::text_with_numbers(text);
         let (ok, _) = self.edit_with_undo(|doc, _| doc.edit_comment(comment_pid, &toks));
         if ok {
             self.active_mut().dirty = true;
@@ -2014,7 +2060,7 @@ impl AppState {
 
     pub fn insert_toa_full(&mut self, section: &str, short_form: &str, full_text: &str) {
         let (section, sf) = (section.to_string(), short_form.to_string());
-        let toks = parse_hf_tokens(full_text);
+        let toks = wp_core::text_with_numbers(full_text);
         self.apply_m1_edit(format!("Marked TOA Full: {sf}"), move |doc, sel| {
             *sel = None;
             doc.insert_toa_full(&section, &sf, &toks);
@@ -2828,14 +2874,7 @@ impl AppState {
         let clamped = wpu.clamp(300, max_m);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
-            if doc.cursor() == doc.min_cursor() {
-                let old = *doc.page();
-                doc.set_page_geometry(PageGeometry {
-                    margin_left: Wpu(clamped),
-                    ..old
-                });
-            }
-            doc.insert_token(Token::MarginLeft(Wpu(clamped)));
+            doc.insert_margin(Token::MarginLeft(Wpu(clamped)));
         });
         self.macro_recorder.record(RecordedAction::Margin {
             side: 'l',
@@ -2855,14 +2894,7 @@ impl AppState {
         let clamped = wpu.clamp(300, max_m);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
-            if doc.cursor() == doc.min_cursor() {
-                let old = *doc.page();
-                doc.set_page_geometry(PageGeometry {
-                    margin_right: Wpu(clamped),
-                    ..old
-                });
-            }
-            doc.insert_token(Token::MarginRight(Wpu(clamped)));
+            doc.insert_margin(Token::MarginRight(Wpu(clamped)));
         });
         self.macro_recorder.record(RecordedAction::Margin {
             side: 'r',
@@ -3657,11 +3689,10 @@ impl AppState {
 
     pub fn create_labels_into_new_tab(
         &mut self,
-        spec: &wp_core::LabelSpec,
+        form: &wp_core::sheet::LabelForm,
         entries: &[String],
-    ) -> Result<usize, String> {
-        let lbl_doc = wp_core::build_labels_document(spec, entries)
-            .map_err(|e| format!("Failed to build labels: {e}"))?;
+    ) -> usize {
+        let lbl_doc = wp_core::labels_document(form, entries);
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
         base_cfg.scroll_y_px = 0;
@@ -3677,7 +3708,7 @@ impl AppState {
         }
         self.set_status_message(format!("Created {} label(s)", entries.len()));
         self.re_render();
-        Ok(self.active_session)
+        self.active_session
     }
 
     pub fn sort_active_document(
@@ -3755,7 +3786,6 @@ impl AppState {
         problem.map(|e| format!("{e}\nThe default preferences are used (backups included)."))
     }
 
-    #[cfg(test)]
     pub fn save_preferences_file(&mut self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -4476,44 +4506,6 @@ impl DefaultViewExt for wp_core::DefaultViewPref {
             wp_core::DefaultViewPref::TwoPage => ViewMode::TwoPage,
         };
     }
-}
-
-/// Convert header/footer dialog text into a WP subdocument token stream, expanding
-/// `[Pg #]` and `[Total Pgs]` into `0xDA` inline display number pairs.
-pub(crate) fn parse_hf_tokens(text: &str) -> Vec<Token> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = Vec::new();
-    let mut rest = normalized.as_str();
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("[Pg #]") {
-            out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
-                InlineNumberKind::PageNumber,
-            )));
-            out.push(Token::Char('1'));
-            out.push(Token::RawVariable(
-                RawVariableFunction::inline_number_off_code(InlineNumberKind::PageNumber),
-            ));
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("[Total Pgs]") {
-            out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
-                InlineNumberKind::TotalPages,
-            )));
-            out.push(Token::Char('1'));
-            out.push(Token::RawVariable(
-                RawVariableFunction::inline_number_off_code(InlineNumberKind::TotalPages),
-            ));
-            rest = after;
-        } else {
-            let ch = rest.chars().next().unwrap();
-            match ch {
-                '\n' => out.push(Token::HardReturn),
-                '\t' => out.push(Token::Tab),
-                other => out.push(Token::Char(other)),
-            }
-            rest = &rest[ch.len_utf8()..];
-        }
-    }
-    out
 }
 
 /// A recorded macro that could not be written.
@@ -5375,10 +5367,9 @@ mod tests {
         );
         assert_eq!(sdoc.document_count(), before_tabs + 1);
         sdoc.create_labels_into_new_tab(
-            &wp_core::LabelPreset::Avery5160.spec(),
+            &wp_core::LabelPreset::Avery5160.spec().form(),
             &["Alice".into(), "Bob".into()],
-        )
-        .expect("labels");
+        );
         assert_eq!(sdoc.document_count(), before_tabs + 2);
 
         // Multi-format RTF, HTML, and encrypted WPD open/save round-trip.

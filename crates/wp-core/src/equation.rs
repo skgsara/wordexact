@@ -43,7 +43,7 @@ pub enum EqNode {
     Space(i32), // relative width in thousandths of em
     Frac { num: Box<EqNode>, den: Box<EqNode>, bar: bool },
     Script { base: Box<EqNode>, sup: Option<Box<EqNode>>, sub: Option<Box<EqNode>> },
-    Limits { op: Box<EqNode>, from: Option<Box<EqNode>>, to: Option<Box<EqNode>>, side_limits: bool },
+    Limits { op: Box<EqNode>, from: Option<Box<EqNode>>, to: Option<Box<EqNode>> },
     Sqrt { index: Option<Box<EqNode>>, radicand: Box<EqNode> },
     Delim { left: String, body: Box<EqNode>, right: String },
     Matrix(Vec<Vec<EqNode>>),
@@ -174,7 +174,7 @@ fn lookup_wp_eq_keyword(upper: &str) -> Option<&'static str> {
         "OINT" => Some("∮"), "UNION" => Some("∪"), "INTER" => Some("∩"),
         "INF" | "INFINITY" => Some("∞"), "PARTIAL" => Some("∂"), "NABLA" | "GRAD" => Some("∇"),
         "PLUSMINUS" | "PM" => Some("±"), "MINUSPLUS" | "MP" => Some("∓"),
-        "TIMES" | "CDOT" => Some("×"), "DIV" => Some("÷"), "DOTP" => Some("·"),
+        "TIMES" => Some("×"), "DIV" => Some("÷"), "DOTP" | "CDOT" => Some("·"),
         "LE" | "LEQ" => Some("≤"), "GE" | "GEQ" => Some("≥"), "NE" | "NEQ" => Some("≠"),
         "APPROX" => Some("≈"), "EQUIV" => Some("≡"), "PROPTO" => Some("∝"), "SIM" => Some("~"),
         "TOARROW" | "RARROW" | "ARROW" => Some("→"), "LARROW" => Some("←"), "LRARROW" => Some("↔"),
@@ -246,7 +246,7 @@ struct EqParser {
     toks: Vec<EqTok>,
     pos: usize,
     depth: usize,
-    /// `a OVER b OVER c ...` nests to the left, so repeated operators count against the depth too.
+    /// `a OVER b OVER c ...` and `a BAR BAR ...` nest to the left, so they count against the depth too.
     chained_fracs: usize,
 }
 
@@ -267,6 +267,19 @@ impl EqParser {
 
     fn peek_word_is(&self, kw: &str) -> bool {
         matches!(self.peek(), Some(EqTok::Word(w)) if w.eq_ignore_ascii_case(kw))
+    }
+
+    fn peek_accent(&self) -> Option<AccentKind> {
+        let Some(EqTok::Word(w)) = self.peek() else { return None };
+        Some(match w.to_ascii_uppercase().as_str() {
+            "BAR" => AccentKind::Bar,
+            "HAT" => AccentKind::Hat,
+            "VEC" => AccentKind::Vec,
+            "DOT" => AccentKind::Dot,
+            "DDOT" => AccentKind::DDot,
+            "TILDE" => AccentKind::Tilde,
+            _ => return None,
+        })
     }
 
     fn parse_row(&mut self, stop_at_right: bool, stop_at_sep: bool) -> EqNode {
@@ -319,7 +332,15 @@ impl EqParser {
     }
 
     fn parse_scripts(&mut self) -> EqNode {
-        let base = self.parse_primary();
+        let mut base = self.parse_primary();
+        // Signs over a letter are written after it.
+        while let Some(kind) = self.peek_accent() {
+            self.next();
+            self.chained_fracs += 1;
+            if self.chained_fracs <= MAX_EQ_DEPTH {
+                base = EqNode::Accent { kind, body: Box::new(base) };
+            }
+        }
         let mut sup: Option<Box<EqNode>> = None;
         let mut sub: Option<Box<EqNode>> = None;
         let mut from: Option<Box<EqNode>> = None;
@@ -346,23 +367,20 @@ impl EqParser {
             }
         }
 
-        let is_int = matches!(&base, EqNode::Symbol { ch, .. } if ch == "∫" || ch == "∫∫" || ch == "∮");
         if has_limits {
             EqNode::Limits {
                 op: Box::new(base),
                 from: from.or(sub),
                 to: to.or(sup),
-                side_limits: is_int,
             }
         } else if sup.is_some() || sub.is_some() {
-            let is_center_op = matches!(&base, EqNode::Symbol { ch, .. } if matches!(ch.as_str(), "∑" | "∏" | "∪" | "∩" | "lim"));
+            let is_center_op = matches!(&base, EqNode::Symbol { ch, .. } if matches!(ch.as_str(), "∑" | "∏" | "∪" | "∩" | "lim" | "LIM"));
             if is_center_op {
                 EqNode::Limits {
                     op: Box::new(base),
                     from: sub,
                     to: sup,
-                    side_limits: false,
-                }
+                    }
             } else {
                 EqNode::Script {
                     base: Box::new(base),
@@ -399,8 +417,8 @@ impl EqParser {
                 inner
             }
             EqTok::RBrace => EqNode::Row(Vec::new()),
-            EqTok::Tilde => EqNode::Space(320),
-            EqTok::Backtick => EqNode::Space(160),
+            EqTok::Tilde => EqNode::Space(440),
+            EqTok::Backtick => EqNode::Space(110),
             EqTok::Quote(s) => EqNode::Symbol {
                 ch: s,
                 upright: true,
@@ -521,7 +539,8 @@ impl EqParser {
                         body: Box::new(self.parse_primary()),
                     },
                     _ => {
-                        if upper == "LIM" {
+                        let lower = !w.contains(|c: char| c.is_ascii_uppercase());
+                        if lower && upper == "LIM" {
                             EqNode::Symbol {
                                 ch: "lim".into(),
                                 upright: true,
@@ -536,7 +555,7 @@ impl EqParser {
                                 bold: false,
                                 italic: is_lower_greek,
                             }
-                        } else if is_upright_func(&upper) {
+                        } else if lower && is_upright_func(&upper) {
                             EqNode::Symbol {
                                 ch: w.to_ascii_lowercase(),
                                 upright: true,
@@ -673,8 +692,49 @@ impl EqBox {
     }
 }
 
-fn scaled_size(base_50pt: u32, num: u32, den: u32) -> u32 {
-    ((base_50pt as u64 * num as u64 + (den as u64 / 2)) / den as u64).clamp(150, 7200) as u32
+/// Sizes measured in WP's PostScript for a 12-point equation, where an em is 200 WPU.
+const EM: i32 = 200;
+
+/// What stays the same in all parts of an equation.
+struct EqContext<'a> {
+    metrics: &'a dyn FontMetricsProvider,
+    /// Em of the equation's own size; `measure` scales the measured sizes to it.
+    em: i32,
+}
+
+impl EqContext<'_> {
+    fn measure(&self, wpu: i32) -> i32 {
+        scale(wpu, self.em)
+    }
+
+    /// Room above and below the baseline that text of one size takes up in a row.
+    fn text_height(&self, em: i32) -> (i32, i32) {
+        let part = |per_thousand: i32| div_round(em * per_thousand, 1000);
+        (part(660) + self.measure(22), part(270) - self.measure(11))
+    }
+}
+
+fn div_round(n: i32, d: i32) -> i32 {
+    (n * 2 + d) / (d * 2)
+}
+
+/// A size measured at an em of 200 WPU, for another em.
+fn scale(wpu: i32, em: i32) -> i32 {
+    if wpu < 0 {
+        -div_round(-wpu * em, EM)
+    } else {
+        div_round(wpu * em, EM)
+    }
+}
+
+/// Text size at a nesting depth of scripts: whole, two thirds, then half.
+fn size_at(base_50pt: u32, depth: usize) -> u32 {
+    let size = match depth {
+        0 => base_50pt,
+        1 => (base_50pt * 2 + 1) / 3,
+        _ => (base_50pt + 1) / 2,
+    };
+    size.clamp(150, 7200)
 }
 
 fn size_to_wpu(size_50pt: u32) -> i32 {
@@ -682,167 +742,191 @@ fn size_to_wpu(size_50pt: u32) -> i32 {
     (size_50pt / 3).max(40) as i32
 }
 
-fn layout_text_run(
-    text: &str,
-    style: &FontStyle,
-    metrics: &dyn FontMetricsProvider,
-) -> EqBox {
-    let fm = metrics.line_metrics_wpu(style);
-    let em_wpu = size_to_wpu(style.size_50pt);
-    let asc = fm.ascender_wpu.max((em_wpu * 78) / 100);
-    let desc = fm.descender_wpu.max((em_wpu * 22) / 100);
-    let mut x = 0i32;
-    let mut glyphs = Vec::new();
-    for ch in text.chars() {
-        let adv_em = if ch == '−' {
-            metrics.char_width_em(style, '-')
-        } else {
-            metrics.char_width_em(style, ch)
-        };
-        let adv_wpu = ((adv_em as i64 * em_wpu as i64 + 500) / 1000).max((em_wpu / 4) as i64) as i32;
-        glyphs.push(PositionedGlyph {
-            token_index: 0,
-            ch: if ch == '−' { '-' } else { ch },
-            x_wpu: x,
-            baseline_y_wpu: asc,
-            advance_wpu: adv_wpu,
-            is_space: ch == ' ',
-            style: style.clone(),
-            underline: false,
-            double_underline: false,
-            strikeout: false,
-            outline: false,
-            shadow: false,
-            redline: false,
-            reverse_video: false,
-            color_rgb: [0, 0, 0],
-            highlight_rgb: None,
-            underline_offset_wpu: 24,
-            underline_thickness_wpu: 12,
-            strikeout_offset_wpu: asc / 2,
-        });
-        x += adv_wpu;
-    }
-    EqBox {
-        width: x,
-        ascent: asc,
-        descent: desc,
-        glyphs,
-        rules: Vec::new(),
-        segments: Vec::new(),
+/// Big operator drawn from its base line up: ink bottom below its glyph's baseline (per em), size
+/// of the glyph, room below and above the row's baseline, and width when it stands in a row or
+/// has limits. All measured but the glyph's own numbers, which are those of the Symbol font.
+struct BigOp {
+    ink_below: i32,
+    glyph_em: i32,
+    below: i32,
+    above: i32,
+    width: i32,
+    space_after: i32,
+}
+
+fn big_op(ch: &str) -> Option<BigOp> {
+    Some(match ch {
+        "∑" => BigOp { ink_below: 123, glyph_em: 274, below: 55, above: 165, width: 220, space_after: 55 },
+        "∏" | "∪" | "∩" => BigOp { ink_below: 123, glyph_em: 274, below: 55, above: 165, width: 225, space_after: 55 },
+        "∫" | "∮" => BigOp { ink_below: 107, glyph_em: 317, below: 132, above: 198, width: 125, space_after: 0 },
+        "∫∫" => BigOp { ink_below: 107, glyph_em: 317, below: 132, above: 198, width: 212, space_after: 0 },
+        _ => return None,
+    })
+}
+
+/// Advance of a mathematical sign in WP's own symbol font, per 200 WPU of text size.
+fn sign_width(ch: char) -> Option<i32> {
+    Some(match ch {
+        '+' | '−' | '=' | '±' | '∓' | '≤' | '≥' | '≠' | '≡' | '≈' | '→' | '←' | '∈' | '∉' | '∞' => 120,
+        '<' | '>' | '×' | '÷' => 113,
+        '·' => 50,
+        '∂' => 96,
+        _ => return None,
+    })
+}
+
+fn positioned(ch: char, style: &FontStyle, x: i32, baseline: i32, advance: i32) -> PositionedGlyph {
+    PositionedGlyph {
+        token_index: 0,
+        ch,
+        x_wpu: x,
+        baseline_y_wpu: baseline,
+        advance_wpu: advance,
+        is_space: ch == ' ',
+        style: style.clone(),
+        underline: false,
+        double_underline: false,
+        strikeout: false,
+        outline: false,
+        shadow: false,
+        redline: false,
+        reverse_video: false,
+        color_rgb: [0, 0, 0],
+        highlight_rgb: None,
+        underline_offset_wpu: 24,
+        underline_thickness_wpu: 12,
+        strikeout_offset_wpu: 0,
     }
 }
 
-fn layout_node(
-    node: &EqNode,
-    style: &FontStyle,
-    metrics: &dyn FontMetricsProvider,
-    depth: usize,
-) -> EqBox {
+fn layout_text_run(text: &str, style: &FontStyle, cx: &EqContext) -> EqBox {
     let em = size_to_wpu(style.size_50pt);
-    let axis = (em * 28) / 100; // math axis height above baseline
-    let rule_t = (em / 18).clamp(10, 28);
+    let (ascent, descent) = cx.text_height(em);
+    let mut out = EqBox { ascent, descent, ..EqBox::empty() };
+    for ch in text.chars() {
+        let advance = sign_width(ch).map_or_else(
+            || div_round(cx.metrics.char_width_em(style, ch) * em, 1000),
+            |w| scale(w, em),
+        );
+        let drawn = if ch == '−' { '-' } else { ch };
+        // A hyphen stands in for the longer minus sign: center it in the sign's width.
+        let dx = if ch == '−' {
+            (advance - div_round(cx.metrics.char_width_em(style, '-') * em, 1000)).max(0) / 2
+        } else {
+            0
+        };
+        out.glyphs.push(positioned(drawn, style, out.width + dx, ascent, advance - dx));
+        out.width += advance;
+    }
+    out
+}
+
+fn layout_big_op(ch: &str, op: &BigOp, style: &FontStyle, em: i32) -> EqBox {
+    let mut style = style.clone();
+    style.size_50pt = (style.size_50pt * op.glyph_em as u32 + 100) / 200;
+    style.italic = false;
+    let count = ch.chars().count() as i32;
+    let width = scale(op.width, em);
+    let mut out = EqBox { width, ascent: scale(op.above, em), descent: scale(op.below, em), ..EqBox::empty() };
+    let baseline = out.height() - div_round(scale(op.glyph_em, em) * op.ink_below, 1000);
+    for (i, c) in ch.chars().enumerate() {
+        out.glyphs.push(positioned(c, &style, i as i32 * (width - scale(125, em)).max(0), baseline, width / count));
+    }
+    out
+}
+
+fn is_letter(node: &EqNode) -> bool {
+    matches!(node, EqNode::Symbol { ch, upright: false, .. } if ch.chars().count() == 1)
+}
+
+fn is_plain_text(node: &EqNode) -> bool {
+    match node {
+        EqNode::Number(_) => true,
+        EqNode::Symbol { ch, .. } => big_op(ch).is_none(),
+        EqNode::Styled { body, .. } | EqNode::Accent { body, .. } => is_plain_text(body),
+        _ => false,
+    }
+}
+
+/// `depth` counts the scripts around the node; `style` always has the equation's own size.
+fn layout_node(node: &EqNode, style: &FontStyle, cx: &EqContext, depth: usize) -> EqBox {
+    let mut text_style = style.clone();
+    text_style.size_50pt = size_at(style.size_50pt, depth);
+    let em = size_to_wpu(text_style.size_50pt);
+    let part = |wpu: i32| scale(wpu, em);
+    let rule_t = part(7).max(5);
     let black = [0u8, 0u8, 0u8];
-    let script_size = if depth == 0 {
-        scaled_size(style.size_50pt, 70, 100)
-    } else {
-        scaled_size(style.size_50pt, 55, 70)
-    };
-    let mut script_style = style.clone();
-    script_style.size_50pt = script_size;
 
     match node {
         EqNode::Row(items) => {
-            if items.is_empty() {
-                return EqBox::empty();
-            }
             let boxes: Vec<EqBox> = items
                 .iter()
-                .map(|n| layout_node(n, style, metrics, depth))
+                .map(|n| {
+                    let mut b = layout_node(n, style, cx, depth);
+                    if let EqNode::Symbol { ch, .. } = n {
+                        b.width += big_op(ch).map_or(0, |op| part(op.space_after));
+                    } else if let EqNode::Limits { op, .. } = n {
+                        if let EqNode::Symbol { ch, .. } = &**op {
+                            b.width += big_op(ch).map_or(0, |op| part(op.space_after));
+                        }
+                    }
+                    b
+                })
                 .collect();
-            let max_asc = boxes.iter().map(|b| b.ascent).max().unwrap_or(0);
-            let max_desc = boxes.iter().map(|b| b.descent).max().unwrap_or(0);
             let mut out = EqBox::empty();
-            out.ascent = max_asc;
-            out.descent = max_desc;
-            let mut x = 0i32;
-            let gap = (em / 20).max(4);
-            for (i, b) in boxes.into_iter().enumerate() {
-                let bw = b.width;
-                let dy = max_asc - b.ascent;
-                out.merge(b, x, dy);
-                x += bw;
-                if i + 1 < items.len() && bw > 0 {
-                    x += gap;
-                }
+            out.ascent = boxes.iter().map(|b| b.ascent).max().unwrap_or(0);
+            out.descent = boxes.iter().map(|b| b.descent).max().unwrap_or(0);
+            for b in boxes {
+                let (bw, dy) = (b.width, out.ascent - b.ascent);
+                out.merge(b, out.width, dy);
+                out.width += bw;
             }
-            out.width = x;
             out
         }
         EqNode::Symbol { ch, upright, bold, italic } => {
-            let mut st = style.clone();
-            st.bold = st.bold || *bold;
-            st.italic = if *upright { false } else { st.italic || *italic };
-            let is_big = matches!(ch.as_str(), "∑" | "∏" | "∫" | "∫∫" | "∮" | "∪" | "∩");
-            if is_big && depth == 0 {
-                st.size_50pt = scaled_size(style.size_50pt, 145, 100);
+            text_style.bold |= *bold;
+            text_style.italic = !*upright && (text_style.italic || *italic);
+            match big_op(ch) {
+                Some(op) => layout_big_op(ch, &op, &text_style, em),
+                None => layout_text_run(ch, &text_style, cx),
             }
-            let mut b = layout_text_run(ch, &st, metrics);
-            if is_big {
-                // Vertically center big operator around math axis.
-                let mid = b.height() / 2;
-                let target_mid = b.ascent - axis;
-                let shift_y = mid - target_mid;
-                let _ = shift_y;
-                b.ascent = b.height() / 2 + axis;
-                b.descent = (b.height() - b.ascent).max(0);
-            }
-            b
         }
         EqNode::Number(n) => {
-            let mut st = style.clone();
-            st.italic = false;
-            layout_text_run(n, &st, metrics)
+            text_style.italic = false;
+            layout_text_run(n, &text_style, cx)
         }
         EqNode::Space(thousandths_em) => EqBox {
             width: ((em as i64 * *thousandths_em as i64) / 1000).max(0) as i32,
-            ascent: 0,
-            descent: 0,
-            glyphs: Vec::new(),
-            rules: Vec::new(),
-            segments: Vec::new(),
+            ..EqBox::empty()
         },
         EqNode::Styled { bold, italic, upright, body } => {
             let mut st = style.clone();
-            if *bold { st.bold = true; }
-            if *italic { st.italic = true; }
-            if *upright { st.italic = false; }
-            layout_node(body, &st, metrics, depth)
+            st.bold |= *bold;
+            st.italic = (st.italic || *italic) && !*upright;
+            layout_node(body, &st, cx, depth)
         }
         EqNode::Frac { num, den, bar } => {
-            let nb = layout_node(num, style, metrics, depth + 1);
-            let db = layout_node(den, style, metrics, depth + 1);
-            let pad_x = (em / 8).max(16);
-            let gap_y = (em / 6).max(20);
+            let nb = layout_node(num, style, cx, depth);
+            let db = layout_node(den, style, cx, depth);
             let inner_w = nb.width.max(db.width);
-            let total_w = inner_w + pad_x * 2;
-            let bar_y = nb.height() + gap_y;
-            let den_y = bar_y + rule_t + gap_y;
-            let total_h = den_y + db.height();
+            let bar_y = nb.height() + part(16);
+            let den_y = bar_y + part(42);
             let mut out = EqBox::empty();
-            out.width = total_w;
-            out.ascent = (bar_y + axis).max(nb.height() + gap_y);
-            out.descent = (total_h - out.ascent).max(0);
-            let nx = (total_w - nb.width) / 2;
-            let dx = (total_w - db.width) / 2;
+            out.width = inner_w + part(64);
+            // The top of the bar is 44 above the baseline.
+            out.ascent = bar_y + part(44);
+            out.descent = den_y + db.height() - out.ascent;
+            let nx = part(40) + (inner_w - nb.width) / 2;
+            let dx = part(40) + (inner_w - db.width) / 2;
             out.merge(nb, nx, 0);
             out.merge(db, dx, den_y);
             if *bar {
+                let y = bar_y + rule_t / 2;
                 out.rules.push(LayoutRule {
-                    x0_wpu: pad_x / 2,
-                    y0_wpu: bar_y,
-                    x1_wpu: total_w - pad_x / 2,
-                    y1_wpu: bar_y,
+                    x0_wpu: part(16),
+                    y0_wpu: y,
+                    x1_wpu: part(48) + inner_w,
+                    y1_wpu: y,
                     thickness_wpu: rule_t,
                     rgb: black,
                 });
@@ -850,304 +934,262 @@ fn layout_node(
             out
         }
         EqNode::Script { base, sup, sub } => {
-            let bb = layout_node(base, style, metrics, depth);
-            let sup_b = sup.as_ref().map(|n| layout_node(n, &script_style, metrics, depth + 1));
-            let sub_b = sub.as_ref().map(|n| layout_node(n, &script_style, metrics, depth + 1));
-            let sup_raise = (bb.ascent * 55) / 100;
-            let sub_drop = (bb.descent.max(em / 5) * 90) / 100 + (em / 8);
-            let top_extra = sup_b
-                .as_ref()
-                .map(|s| (sup_raise + s.height() - bb.ascent).max(0))
-                .unwrap_or(0);
-            let bot_extra = sub_b
-                .as_ref()
-                .map(|s| (sub_drop + s.descent - bb.descent).max(0))
-                .unwrap_or(0);
+            let bb = layout_node(base, style, cx, depth);
+            let script = |n: &EqNode| layout_node(n, style, cx, depth + 1);
+            let sup_b = sup.as_ref().map(|n| script(n));
+            let sub_b = sub.as_ref().map(|n| script(n));
+            // Heights above the baseline.
+            let mut sup_bottom = bb.ascent - part(119);
+            let mut sub_top = part(94) - bb.descent;
+            if is_plain_text(base) {
+                sup_bottom = part(44);
+                let script_em = size_to_wpu(size_at(style.size_50pt, depth + 1));
+                sub_top = cx.text_height(script_em).0 - (div_round(em * 345, 1000) - cx.measure(10));
+            }
+            let sub_bottom = sub_b.as_ref().map(|b| sub_top - b.height());
+            if sup_b.is_some() && sub_b.is_some() && sup_bottom < sub_top + part(11) {
+                sub_top += part(9);
+                sup_bottom = sub_top + part(11);
+            }
             let mut out = EqBox::empty();
-            out.ascent = bb.ascent + top_extra;
-            out.descent = bb.descent + bot_extra;
-            let bx_w = bb.width;
-            out.merge(bb, 0, top_extra);
-            let sx = bx_w + (em / 24).max(4);
-            let mut sw = 0i32;
-            if let Some(sb) = sup_b {
-                sw = sw.max(sb.width);
-                let sy = (out.ascent - sup_raise - sb.height()).max(0);
-                out.merge(sb, sx, sy);
+            out.ascent = bb.ascent.max(sup_b.as_ref().map_or(0, |b| sup_bottom + b.height()));
+            out.descent = bb.descent.max(sub_bottom.map_or(0, |y| -y));
+            let int = matches!(&**base, EqNode::Symbol { ch, .. } if ch.starts_with(['∫', '∮']));
+            let (sup_dx, mut sub_dx) = match int {
+                true => (part(53), part(-11)),
+                false if is_letter(base) => (part(32), 0),
+                false => (0, 0),
+            };
+            if !int && sub.as_ref().is_some_and(|n| is_letter(n)) {
+                sub_dx += part(5);
             }
-            if let Some(sb) = sub_b {
-                sw = sw.max(sb.width);
-                let sy = out.ascent + sub_drop - sb.ascent;
-                out.merge(sb, sx, sy);
+            let base_w = bb.width;
+            out.width = base_w;
+            let dy = out.ascent - bb.ascent;
+            out.merge(bb, 0, dy);
+            for (script, dx, top) in [
+                sup_b.map(|b| (sup_bottom + b.height(), b)).map(|(top, b)| (b, sup_dx, top)),
+                sub_b.map(|b| (b, sub_dx, sub_top)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                out.width = out.width.max(base_w + dx + script.width);
+                let y = out.ascent - top;
+                out.merge(script, base_w + dx, y);
             }
-            out.width = if sw > 0 { sx + sw } else { bx_w };
             out
         }
-        EqNode::Limits { op, from, to, side_limits } => {
-            let ob = layout_node(op, style, metrics, depth);
-            let fb = from.as_ref().map(|n| layout_node(n, &script_style, metrics, depth + 1));
-            let tb = to.as_ref().map(|n| layout_node(n, &script_style, metrics, depth + 1));
-            if *side_limits {
-                let mut out = EqBox::empty();
-                let mut extra_top = 0i32;
-                let mut extra_bot = 0i32;
-                if let Some(t) = &tb {
-                    extra_top = (t.height() / 2).max(0);
-                }
-                if let Some(f) = &fb {
-                    extra_bot = (f.height() / 2).max(0);
-                }
-                out.ascent = ob.ascent + extra_top;
-                out.descent = ob.descent + extra_bot;
-                let ow = ob.width;
-                out.merge(ob, 0, extra_top);
-                let sx = ow + (em / 12).max(8);
-                let mut sw = 0i32;
-                if let Some(t) = tb {
-                    sw = sw.max(t.width);
-                    out.merge(t, sx, 0);
-                }
-                if let Some(f) = fb {
-                    sw = sw.max(f.width);
-                    let fy = out.height() - f.height();
-                    out.merge(f, sx, fy);
-                }
-                out.width = sx + sw;
-                out
-            } else {
-                let gap_y = (em / 14).max(10);
-                let tw = tb.as_ref().map(|b| b.width).unwrap_or(0);
-                let fw = fb.as_ref().map(|b| b.width).unwrap_or(0);
-                let max_w = ob.width.max(tw).max(fw);
-                let top_h = tb.as_ref().map(|b| b.height() + gap_y).unwrap_or(0);
-                let bot_h = fb.as_ref().map(|b| b.height() + gap_y).unwrap_or(0);
-                let mut out = EqBox::empty();
-                out.width = max_w;
-                out.ascent = top_h + ob.ascent;
-                out.descent = ob.descent + bot_h;
-                let ox = (max_w - ob.width) / 2;
-                let oh = ob.height();
-                out.merge(ob, ox, top_h);
-                if let Some(t) = tb {
-                    let tx = (max_w - t.width) / 2;
-                    out.merge(t, tx, 0);
-                }
-                if let Some(f) = fb {
-                    let fx = (max_w - f.width) / 2;
-                    out.merge(f, fx, top_h + oh + gap_y);
-                }
-                out
+        EqNode::Limits { op, from, to } => {
+            let ob = layout_node(op, style, cx, depth);
+            let fb = from.as_ref().map(|n| layout_node(n, style, cx, depth + 1));
+            let tb = to.as_ref().map(|n| layout_node(n, style, cx, depth + 1));
+            let gap = part(11);
+            let width = |b: &Option<EqBox>| b.as_ref().map_or(0, |b| b.width);
+            let max_w = ob.width.max(width(&tb)).max(width(&fb));
+            let top_h = tb.as_ref().map_or(0, |b| b.height() + gap);
+            let bot_h = fb.as_ref().map_or(0, |b| b.height() + gap);
+            let mut out = EqBox::empty();
+            out.width = max_w;
+            out.ascent = top_h + ob.ascent;
+            out.descent = ob.descent + bot_h;
+            let (ox, oh) = ((max_w - ob.width) / 2, ob.height());
+            out.merge(ob, ox, top_h);
+            if let Some(t) = tb {
+                let tx = (max_w - t.width) / 2;
+                out.merge(t, tx, 0);
             }
+            if let Some(f) = fb {
+                let fx = (max_w - f.width) / 2;
+                out.merge(f, fx, top_h + oh + gap);
+            }
+            out
         }
         EqNode::Sqrt { index, radicand } => {
-            let rb = layout_node(radicand, style, metrics, depth);
-            let idx_b = index.as_ref().map(|n| layout_node(n, &script_style, metrics, depth + 1));
-            let gap_top = (em / 7).max(14);
-            let hook_w = (em / 2).max(60);
-            let pad_r = (em / 10).max(12);
-            let idx_w = idx_b.as_ref().map(|b| b.width).unwrap_or(0);
-            let lead_x = idx_w.max(0);
-            let total_h = gap_top + rule_t + rb.height();
+            let rb = layout_node(radicand, style, cx, depth);
+            let idx_b = index.as_ref().map(|n| layout_node(n, style, cx, depth + 1));
+            let hook_w = part(111);
+            let lead_x = idx_b.as_ref().map_or(0, |b| (b.width - part(49)).max(0));
+            let sign_h = rb.height() + part(11);
+            // The index stands on the sign and may be the highest part.
+            let index_top = idx_b.as_ref().map_or(0, |b| sign_h - part(58) + b.height());
+            let total_h = (rb.height() + part(49)).max(index_top);
             let mut out = EqBox::empty();
-            out.width = lead_x + hook_w + rb.width + pad_r;
-            out.ascent = gap_top + rule_t + rb.ascent;
             out.descent = rb.descent;
-            let rx = lead_x + hook_w;
-            let rw = rb.width;
-            out.merge(rb, rx, gap_top + rule_t);
-            // Radical hook + diagonal + overbar rule.
-            let y_bar = gap_top;
-            let y_bot = total_h - (em / 12).max(6);
-            let y_kick = y_bar + (y_bot - y_bar) * 58 / 100;
-            out.segments.push(EqLineSegment {
-                x0_wpu: lead_x,
-                y0_wpu: y_kick,
-                x1_wpu: lead_x + hook_w / 3,
-                y1_wpu: y_kick - (em / 16).max(6),
-                thickness_wpu: rule_t,
-                rgb: black,
-            });
-            out.segments.push(EqLineSegment {
-                x0_wpu: lead_x + hook_w / 3,
-                y0_wpu: y_kick - (em / 16).max(6),
-                x1_wpu: lead_x + (hook_w * 2) / 3,
-                y1_wpu: y_bot,
-                thickness_wpu: rule_t,
-                rgb: black,
-            });
-            out.segments.push(EqLineSegment {
-                x0_wpu: lead_x + (hook_w * 2) / 3,
-                y0_wpu: y_bot,
-                x1_wpu: rx,
-                y1_wpu: y_bar,
-                thickness_wpu: rule_t,
-                rgb: black,
-            });
+            out.ascent = total_h - rb.descent;
+            out.width = lead_x + hook_w + rb.width;
+            let (rx, rw) = (lead_x + hook_w, rb.width);
+            out.merge(rb, rx, total_h - sign_h + part(11));
+            let y_top = total_h - sign_h + rule_t / 2;
+            let tall = |per_thousand: i32| total_h - div_round(sign_h * per_thousand, 1000);
+            for (x0, y0, x1, y1, t) in [
+                (part(7), tall(420), part(20), tall(470), rule_t),
+                (part(20), tall(470), part(43), tall(20), rule_t * 2),
+                (part(43), tall(20), hook_w, y_top, rule_t),
+            ] {
+                out.segments.push(EqLineSegment {
+                    x0_wpu: lead_x + x0,
+                    y0_wpu: y0,
+                    x1_wpu: lead_x + x1,
+                    y1_wpu: y1,
+                    thickness_wpu: t,
+                    rgb: black,
+                });
+            }
             out.rules.push(LayoutRule {
                 x0_wpu: rx,
-                y0_wpu: y_bar,
-                x1_wpu: rx + rw + pad_r / 2,
-                y1_wpu: y_bar,
+                y0_wpu: y_top,
+                x1_wpu: rx + rw,
+                y1_wpu: y_top,
                 thickness_wpu: rule_t,
                 rgb: black,
             });
             if let Some(ib) = idx_b {
-                let iy = (y_kick - ib.height()).max(0);
-                out.merge(ib, 0, iy);
+                out.merge(ib, 0, total_h - index_top);
             }
             out
         }
         EqNode::Delim { left, body, right } => {
-            let bb = layout_node(body, style, metrics, depth);
-            let h = bb.height().max(em);
-            let dw = if h > (em * 3) / 2 { (em * 3) / 8 } else { (em / 3).max(40) };
+            let bb = layout_node(body, style, cx, depth);
+            // One piece for a line of text; else a top, a bottom and middle pieces of 66.
+            let one_piece = bb.height() <= part(208);
+            let h = if one_piece {
+                bb.height()
+            } else {
+                let middle = (bb.height() - part(418)).max(1);
+                let piece = part(66).max(1);
+                part(418) + piece * ((middle + piece - 1) / piece)
+            };
             let mut out = EqBox::empty();
-            out.ascent = bb.ascent;
             out.descent = bb.descent;
-            let mut x = 0i32;
-            if left != "." && !left.is_empty() {
-                draw_stretchy_delim(&mut out, left, x, 0, dw, h, rule_t, black);
-                x += dw + (em / 12).max(8);
+            out.ascent = h - bb.descent;
+            // Width of the sign, and the room that it takes up.
+            let sizes = |d: &str| match d {
+                "." | "" => (0, 0, 0),
+                "(" | ")" | "{" | "}" if !one_piece => (part(64), part(111), part(119)),
+                _ => (part(40), part(43), part(51)),
+            };
+            let (dw, room, _) = sizes(left);
+            if room > 0 {
+                draw_stretchy_delim(&mut out, left, 0, 0, dw, h, rule_t, black);
             }
             let bw = bb.width;
-            out.merge(bb, x, 0);
-            x += bw;
-            if right != "." && !right.is_empty() {
-                x += (em / 12).max(8);
+            let dy = h - bb.height();
+            out.merge(bb, room, dy);
+            out.width = room + bw;
+            let (dw, _, room) = sizes(right);
+            if room > 0 {
+                let x = out.width + room - dw - part(8);
                 draw_stretchy_delim(&mut out, right, x, 0, dw, h, rule_t, black);
-                x += dw;
-            }
-            out.width = x;
-            out
-        }
-        EqNode::Matrix(rows) => {
-            if rows.is_empty() {
-                return EqBox::empty();
-            }
-            let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(1);
-            let mut laid: Vec<Vec<EqBox>> = Vec::with_capacity(rows.len());
-            let mut col_w = vec![0i32; ncols];
-            let mut row_h = vec![0i32; rows.len()];
-            for (ri, r) in rows.iter().enumerate() {
-                let mut lr = Vec::with_capacity(r.len());
-                for (ci, c) in r.iter().enumerate() {
-                    let b = layout_node(c, style, metrics, depth + 1);
-                    col_w[ci] = col_w[ci].max(b.width);
-                    row_h[ri] = row_h[ri].max(b.height());
-                    lr.push(b);
-                }
-                laid.push(lr);
-            }
-            let h_gap = (em / 2).max(48);
-            let v_gap = (em / 4).max(24);
-            let total_w: i32 = col_w.iter().sum::<i32>() + h_gap * (ncols.saturating_sub(1) as i32);
-            let total_h: i32 = row_h.iter().sum::<i32>() + v_gap * (rows.len().saturating_sub(1) as i32);
-            let mut out = EqBox::empty();
-            out.width = total_w;
-            out.ascent = total_h / 2 + axis;
-            out.descent = (total_h - out.ascent).max(0);
-            let mut y = 0i32;
-            for (ri, lr) in laid.into_iter().enumerate() {
-                let mut x = 0i32;
-                let rh = row_h[ri];
-                for (ci, b) in lr.into_iter().enumerate() {
-                    let cw = col_w[ci];
-                    let bx = x + (cw - b.width) / 2;
-                    let by = y + (rh - b.height()) / 2;
-                    out.merge(b, bx, by);
-                    x += cw + h_gap;
-                }
-                y += rh + v_gap;
+                out.width += room;
             }
             out
         }
-        EqNode::Stack(items) => {
-            if items.is_empty() {
-                return EqBox::empty();
-            }
-            let laid: Vec<EqBox> = items
-                .iter()
-                .map(|n| layout_node(n, style, metrics, depth + 1))
-                .collect();
-            let max_w = laid.iter().map(|b| b.width).max().unwrap_or(0);
-            let v_gap = (em / 6).max(16);
-            let total_h: i32 =
-                laid.iter().map(|b| b.height()).sum::<i32>() + v_gap * (laid.len().saturating_sub(1) as i32);
-            let mut out = EqBox::empty();
-            out.width = max_w;
-            out.ascent = total_h / 2 + axis;
-            out.descent = (total_h - out.ascent).max(0);
-            let mut y = 0i32;
-            for b in laid {
-                let bh = b.height();
-                let bx = (max_w - b.width) / 2;
-                out.merge(b, bx, y);
-                y += bh + v_gap;
-            }
-            out
-        }
+        EqNode::Matrix(rows) => layout_grid(
+            rows.iter().map(|r| r.iter().map(|c| layout_node(c, style, cx, depth)).collect()).collect(),
+            part(132),
+            part(110),
+            part(55),
+        ),
+        EqNode::Stack(items) => layout_grid(
+            items.iter().map(|n| vec![layout_node(n, style, cx, depth)]).collect(),
+            0,
+            part(11),
+            part(55),
+        ),
         EqNode::Accent { kind, body } => {
-            let bb = layout_node(body, style, metrics, depth);
-            let pad_t = (em / 5).max(20);
-            let mut out = EqBox::empty();
-            out.width = bb.width;
-            let bw = bb.width;
-            if *kind == AccentKind::Underline {
-                out.ascent = bb.ascent;
-                out.descent = bb.descent + rule_t + 16;
-                let uy = bb.height() + 10;
-                out.merge(bb, 0, 0);
+            let mut out = layout_node(body, style, cx, depth);
+            let (w, asc) = (out.width, out.ascent);
+            let rule = |out: &mut EqBox, x0: i32, x1: i32, y: i32, t: i32| {
                 out.rules.push(LayoutRule {
-                    x0_wpu: 0,
-                    y0_wpu: uy,
-                    x1_wpu: bw,
-                    y1_wpu: uy,
-                    thickness_wpu: rule_t,
+                    x0_wpu: x0,
+                    y0_wpu: y,
+                    x1_wpu: x1,
+                    y1_wpu: y,
+                    thickness_wpu: t,
                     rgb: black,
                 });
-            } else {
-                out.ascent = bb.ascent + pad_t;
-                out.descent = bb.descent;
-                out.merge(bb, 0, pad_t);
-                let ay = pad_t / 2;
-                match kind {
-                    AccentKind::Bar | AccentKind::Overline => {
-                        out.rules.push(LayoutRule {
-                            x0_wpu: 0,
-                            y0_wpu: ay,
-                            x1_wpu: bw,
-                            y1_wpu: ay,
-                            thickness_wpu: rule_t,
+            };
+            match kind {
+                AccentKind::Underline => {
+                    out.descent += part(33);
+                    rule(&mut out, 0, w, asc + part(13), rule_t);
+                }
+                AccentKind::Overline => {
+                    out.shift(0, part(33));
+                    out.ascent += part(33);
+                    rule(&mut out, 0, w, part(22) + rule_t / 2, rule_t);
+                }
+                _ => {
+                    // Signs stand at a fixed height over the baseline and right of the middle.
+                    let mid = w / 2 + part(21);
+                    let up = |v: i32| asc - part(v);
+                    let mut stroke = |x0: i32, y0: i32, x1: i32, y1: i32| {
+                        out.segments.push(EqLineSegment {
+                            x0_wpu: mid + part(x0),
+                            y0_wpu: up(y0),
+                            x1_wpu: mid + part(x1),
+                            y1_wpu: up(y1),
+                            thickness_wpu: rule_t + part(3),
                             rgb: black,
                         });
+                    };
+                    match kind {
+                        AccentKind::Hat => {
+                            stroke(-26, 106, 0, 134);
+                            stroke(0, 134, 26, 106);
+                        }
+                        AccentKind::Vec => {
+                            stroke(-42, 116, 42, 116);
+                            stroke(24, 130, 42, 116);
+                            stroke(24, 102, 42, 116);
+                        }
+                        AccentKind::Tilde => {
+                            stroke(-36, 112, -14, 126);
+                            stroke(-14, 126, 14, 112);
+                            stroke(14, 112, 36, 126);
+                        }
+                        AccentKind::Dot => rule(&mut out, mid - part(12), mid + part(12), up(124), part(24)),
+                        AccentKind::DDot => {
+                            rule(&mut out, mid - part(36), mid - part(12), up(124), part(24));
+                            rule(&mut out, mid + part(12), mid + part(36), up(124), part(24));
+                        }
+                        _ => rule(&mut out, mid - part(46), mid + part(46), up(148), part(16)),
                     }
-                    AccentKind::Hat => {
-                        out.segments.push(EqLineSegment { x0_wpu: 0, y0_wpu: ay + 14, x1_wpu: bw / 2, y1_wpu: ay - 12, thickness_wpu: rule_t, rgb: black });
-                        out.segments.push(EqLineSegment { x0_wpu: bw / 2, y0_wpu: ay - 12, x1_wpu: bw, y1_wpu: ay + 14, thickness_wpu: rule_t, rgb: black });
-                    }
-                    AccentKind::Vec => {
-                        out.rules.push(LayoutRule { x0_wpu: 0, y0_wpu: ay, x1_wpu: bw, y1_wpu: ay, thickness_wpu: rule_t, rgb: black });
-                        out.segments.push(EqLineSegment { x0_wpu: (bw - 24).max(0), y0_wpu: ay - 14, x1_wpu: bw, y1_wpu: ay, thickness_wpu: rule_t, rgb: black });
-                        out.segments.push(EqLineSegment { x0_wpu: (bw - 24).max(0), y0_wpu: ay + 14, x1_wpu: bw, y1_wpu: ay, thickness_wpu: rule_t, rgb: black });
-                    }
-                    AccentKind::Dot => {
-                        out.rules.push(LayoutRule { x0_wpu: bw / 2 - 6, y0_wpu: ay, x1_wpu: bw / 2 + 6, y1_wpu: ay, thickness_wpu: rule_t + 6, rgb: black });
-                    }
-                    AccentKind::DDot => {
-                        out.rules.push(LayoutRule { x0_wpu: bw / 3 - 6, y0_wpu: ay, x1_wpu: bw / 3 + 6, y1_wpu: ay, thickness_wpu: rule_t + 4, rgb: black });
-                        out.rules.push(LayoutRule { x0_wpu: (2 * bw) / 3 - 6, y0_wpu: ay, x1_wpu: (2 * bw) / 3 + 6, y1_wpu: ay, thickness_wpu: rule_t + 4, rgb: black });
-                    }
-                    AccentKind::Tilde => {
-                        out.segments.push(EqLineSegment { x0_wpu: 0, y0_wpu: ay + 8, x1_wpu: bw / 3, y1_wpu: ay - 10, thickness_wpu: rule_t, rgb: black });
-                        out.segments.push(EqLineSegment { x0_wpu: bw / 3, y0_wpu: ay - 10, x1_wpu: (2 * bw) / 3, y1_wpu: ay + 10, thickness_wpu: rule_t, rgb: black });
-                        out.segments.push(EqLineSegment { x0_wpu: (2 * bw) / 3, y0_wpu: ay + 10, x1_wpu: bw, y1_wpu: ay - 8, thickness_wpu: rule_t, rgb: black });
-                    }
-                    AccentKind::Underline => {}
                 }
             }
             out
         }
     }
+}
+
+/// Cells in columns, centered, with the middle of the whole `axis` above the baseline. All rows
+/// get the height of the tallest cell in them.
+fn layout_grid(rows: Vec<Vec<EqBox>>, col_gap: i32, row_gap: i32, axis: i32) -> EqBox {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<i32> = (0..cols)
+        .map(|c| rows.iter().filter_map(|r| r.get(c)).map(|b| b.width).max().unwrap_or(0))
+        .collect();
+    let mut out = EqBox::empty();
+    out.width = widths.iter().sum::<i32>() + col_gap * (cols as i32 - 1).max(0);
+    let mut y = 0;
+    for row in rows {
+        if y > 0 {
+            y += row_gap;
+        }
+        let ascent = row.iter().map(|b| b.ascent).max().unwrap_or(0);
+        let descent = row.iter().map(|b| b.descent).max().unwrap_or(0);
+        let mut x = 0;
+        for (cell, width) in row.into_iter().zip(&widths) {
+            let (dx, dy) = ((width - cell.width) / 2, ascent - cell.ascent);
+            out.merge(cell, x + dx, y + dy);
+            x += width + col_gap;
+        }
+        y += ascent + descent;
+    }
+    out.ascent = y / 2 + axis;
+    out.descent = y - out.ascent;
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1222,8 +1264,12 @@ pub fn layout_equation_wpu(
         .nth(MAX_EQ_SOURCE_CHARS)
         .map_or(source, |(end, _)| &source[..end]);
     let ast = parse_equation(source);
-    let b = layout_node(&ast, base_style, metrics, 0);
-    let pad = 20i32;
+    let cx = EqContext { metrics, em: size_to_wpu(base_style.size_50pt) };
+    let mut b = layout_node(&ast, base_style, &cx, 0);
+    if b.height() == 0 {
+        (b.ascent, b.descent) = cx.text_height(cx.em);
+    }
+    let pad = cx.measure(22);
     let mut shifted = b;
     shifted.shift(pad, pad);
     LaidOutEquation {
@@ -1240,6 +1286,72 @@ pub fn layout_equation_wpu(
 mod tests {
     use super::*;
     use crate::layout::FallbackMetrics;
+
+    /// Sizes of WP 8.1 for the same equations (printed as PostScript), without its margins.
+    #[test]
+    fn sizes_agree_with_wp() {
+        struct Times;
+        impl FontMetricsProvider for Times {
+            fn char_width_em(&self, _: &FontStyle, ch: char) -> i32 {
+                match ch {
+                    'x' | 'c' => 444,
+                    'i' | 'f' => 278,
+                    '(' | ')' | '!' => 333,
+                    _ => 500,
+                }
+            }
+            fn kern_em(&self, _: &FontStyle, _: char, _: char) -> i32 {
+                0
+            }
+            fn char_advance_wpu(&self, style: &FontStyle, ch: char) -> i32 {
+                FallbackMetrics.char_advance_wpu(style, ch)
+            }
+            fn kern_wpu(&self, _: &FontStyle, _: char, _: char) -> i32 {
+                0
+            }
+            fn line_metrics_wpu(&self, style: &FontStyle) -> crate::layout::FontLineMetrics {
+                FallbackMetrics.line_metrics_wpu(style)
+            }
+        }
+        let style = FontStyle { size_50pt: 600, ..FontStyle::default() };
+        for (source, width, height) in [
+            ("a", 100, 197),
+            ("a + b", 320, 197),
+            ("x^2", 188, 222),
+            ("x_1", 156, 238),
+            ("a_i", 142, 238),
+            ("x_1^2", 188, 290),
+            ("x^{a^2}", 259, 245),
+            ("x_{a_1}", 206, 265),
+            ("{x^2}^2", 255, 238),
+            ("a OVER b", 164, 452),
+            ("{a OVER b}^2", 231, 468),
+            ("{a OVER b}_2", 231, 493),
+            ("{a OVER b} OVER {c OVER d}", 228, 962),
+            ("x = {-b +- SQRT {b^2 - 4ac}} OVER {2a}", 1333, 526),
+            ("SQRT x", 200, 246),
+            ("NROOT 3 {x}", 218, 286),
+            ("SUM x", 364, 220),
+            ("SUM FROM {i=1} TO n x_i", 406, 512),
+            ("INT f(x) dx", 593, 330),
+            ("INT FROM a TO b x", 214, 622),
+            ("INT SUB a SUP b x", 334, 387),
+            ("STACK {a # b # c}", 100, 612),
+            ("MATRIX {a & b # c & d}", 332, 504),
+            ("LEFT ( a RIGHT )", 193, 197),
+            ("LEFT ( {a OVER b} RIGHT )", 394, 484),
+            ("LEFT [ {a OVER b} RIGHT ]", 258, 484),
+            ("LEFT ( {{a OVER b} OVER {c OVER d}} RIGHT )", 458, 1012),
+            ("OVERLINE x", 89, 230),
+            ("x BAR", 89, 197),
+            ("UNDERLINE x", 89, 230),
+            ("a ~ b", 288, 197),
+        ] {
+            let eq = layout_equation_wpu(source, &style, &Times);
+            let got = (eq.width_wpu - 44, eq.height_wpu - 44);
+            assert!((got.0 - width).abs() <= 3 && (got.1 - height).abs() <= 3, "{source}: {got:?} for {width} {height}");
+        }
+    }
 
     #[test]
     fn parses_and_lays_out_quadratic_sum_and_matrix() {
