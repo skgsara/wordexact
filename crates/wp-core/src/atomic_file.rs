@@ -3,15 +3,21 @@
 //! [`atomic_write`] never truncates the previous version of a file: the new contents go to a
 //! temporary file in the same directory, are flushed to disk, and only then renamed over the
 //! target. When the write fails (disk full, I/O error, lost permission) the old file is
-//! untouched and the temporary file is removed.
+//! untouched and the temporary file is removed. The file that a killed program leaves is removed
+//! by a later save in the same directory.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 const MAX_TEMP_ATTEMPTS: usize = 64;
+const TEMP_PREFIX: &str = ".wxsave-";
+const TEMP_SUFFIX: &str = ".tmp";
+/// Age from which a temporary file cannot belong to a running save, on this or another computer.
+const STALE_AFTER: Duration = Duration::from_secs(3600);
 
 /// Atomically replace (or create) `path` with `bytes`.
 ///
@@ -81,6 +87,7 @@ fn write_impl(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     fs::rename(&tmp.0, &target)?;
     std::mem::forget(tmp);
     sync_parent_dir(&target);
+    remove_stale_temps(parent_dir(&target));
     Ok(())
 }
 
@@ -151,13 +158,29 @@ fn parent_dir(target: &Path) -> &Path {
     }
 }
 
+/// Remove the temporary files of programs that were killed while they saved. Best effort.
+fn remove_stale_temps(dir: &Path) {
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ids = name.to_str().and_then(|n| n.strip_prefix(TEMP_PREFIX)?.strip_suffix(TEMP_SUFFIX)?.split_once('-'));
+        if !ids.is_some_and(|(process, count)| is_number(process) && is_number(count)) {
+            continue;
+        }
+        let age = entry.metadata().ok().filter(fs::Metadata::is_file).and_then(|m| m.modified().ok()?.elapsed().ok());
+        if age.is_some_and(|age| age > STALE_AFTER) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn create_temp_beside(target: &Path, private: bool) -> io::Result<(File, TempPath)> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = parent_dir(target);
     let mut last_err = None;
     for _ in 0..MAX_TEMP_ATTEMPTS {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".wxsave-{}-{n}.tmp", std::process::id()));
+        let tmp = dir.join(format!("{TEMP_PREFIX}{}-{n}{TEMP_SUFFIX}", std::process::id()));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -276,6 +299,18 @@ mod tests {
         atomic_write(&p, b"3").unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"3");
         assert_eq!(d.names(), ["a.wpd"]);
+    }
+
+    #[test]
+    fn files_of_killed_saves_are_removed_later() {
+        let d = TestDir::new("stale");
+        let old = std::time::SystemTime::now() - 2 * STALE_AFTER;
+        for name in [".wxsave-1-0.tmp", ".wxsave-my-notes.tmp", "a.tmp"] {
+            File::create(d.0.join(name)).unwrap().set_modified(old).unwrap();
+        }
+        fs::write(d.0.join(".wxsave-2-0.tmp"), b"being saved").unwrap();
+        atomic_write(d.0.join("a.wpd"), b"one").unwrap();
+        assert_eq!(d.names(), [".wxsave-2-0.tmp", ".wxsave-my-notes.tmp", "a.tmp", "a.wpd"]);
     }
 
     #[test]
