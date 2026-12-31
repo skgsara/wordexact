@@ -212,6 +212,9 @@ mod not_documents {
             ("mz", mz),
             ("wpg", wpg),
             ("random", with_body(b"", 4096)),
+            // Valid UTF-8, and no text: zero bytes, and bytes below 0x20.
+            ("zeros", vec![0u8; 5000]),
+            ("controls", (0..4000u32).map(|i| (i % 0x20) as u8).collect()),
         ];
         for (name, bytes) in &files {
             let result = import_document(bytes, None, None, None);

@@ -752,12 +752,12 @@ impl LinkCodes {
     }
 }
 
-/// Tells which tokens Reveal Codes does not show because they belong to a code before them: WP
 /// `0x88`: WP 8.1 writes it behind text that follows `[Hd Center on Marg]` or `[Hd Flush Right]`,
 /// in front of the line end or the next such code (docs/re/18). Its converter writes it for the
 /// "end of centring or alignment" code of WP 5.1. Reveal Codes shows nothing for it.
 pub const END_OF_ALIGNED_TEXT: u8 = 0x88;
 
+/// Tells which tokens Reveal Codes does not show because they belong to a code before them: WP
 /// shows each end of a link and a whole cross-reference as one code.
 #[derive(Debug, Default)]
 pub struct HiddenCodes {

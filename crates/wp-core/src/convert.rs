@@ -273,15 +273,18 @@ pub fn binary_file_kind(bytes: &[u8]) -> Option<&'static str> {
         || bytes.starts_with(&WP42_ENCRYPTED_MAGIC)
         || bytes.starts_with(&[0xFF, 0xFE])
         || bytes.starts_with(&[0xFE, 0xFF])
-        || std::str::from_utf8(bytes).is_ok()
     {
         return None;
     }
-    // Text has next to no control bytes; WP 4.2 keeps them inside its functions.
+    // Text has next to no control bytes; WP 4.2 keeps them inside its functions. This holds for
+    // UTF-8 too: a file of zero bytes is valid UTF-8 and is not text.
     let control = |b: &&u8| **b < 0x20 && !matches!(**b, 0x02 | 0x09..=0x0D | 0x1A | 0x1B);
     let sample = &bytes[..bytes.len().min(1 << 16)];
     if sample.iter().filter(control).count() * 50 <= sample.len() {
         return None;
+    }
+    if std::str::from_utf8(bytes).is_ok() {
+        return Some("binary data, not text");
     }
     match wp42_structure(bytes) {
         Some([_, _, outside, stray]) if stray * 100 <= outside => None,

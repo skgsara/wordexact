@@ -80,8 +80,9 @@ letters.
 - by their first bytes: TIFF, PNG, JPEG, GIF, BMP, PDF, ZIP, gzip, bzip2, 7-Zip, RAR, ELF, MZ,
   Mach-O, Java class files, and WordPerfect's own files of another kind (WPG graphics, product or
   file type other than a document);
-- otherwise, if the file is not UTF-8 or UTF-16 text and more than 2 % of its bytes are control
-  bytes that neither text nor WP 4.2 uses.
+- otherwise, if the file does not start with a UTF-16 mark and more than 2 % of its bytes are
+  control bytes that neither text nor WP 4.2 uses. Valid UTF-8 is no excuse: a file of zero
+  bytes is valid UTF-8.
 
 WP 4.2 text is recognised by its structure, the one the importer walks: every function starts with
 a byte from `0xC0` on and ends with the same byte at most 128 bytes later, and outside the
