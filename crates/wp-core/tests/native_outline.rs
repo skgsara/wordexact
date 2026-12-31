@@ -265,12 +265,19 @@ fn no_edit_can_save_half_a_code_pair() {
         assert!(unpaired_expansion_codes(saved.tokens.iter()).is_empty(), "{what}");
     };
     check(&doc, "sample");
+    let heading_end = 1 + doc.tokens().iter().rposition(|t| *t == Token::Char('d')).unwrap();
     for pos in min..len {
         let (mut back, mut fwd) = (doc.clone(), doc.clone());
         back.set_cursor(pos + 1);
         fwd.set_cursor(pos);
-        assert_eq!(back.delete_backward().as_ref(), doc.tokens().get(pos));
-        assert_eq!(fwd.delete_forward().as_ref(), doc.tokens().get(pos));
+        let (before, after) = (back.delete_backward(), fwd.delete_forward());
+        if pos < heading_end {
+            assert_eq!(before.as_ref(), doc.tokens().get(pos));
+            assert_eq!(after.as_ref(), doc.tokens().get(pos));
+        } else {
+            // WP 8.1 steps over the end codes of a style: nothing follows them here.
+            assert_eq!((before, after), (Some(Token::Char('d')), None));
+        }
         // Deleting single tokens removes whole units, not only at save time.
         assert!(unpaired_expansion_codes(back.tokens().iter()).is_empty(), "backspace {pos}");
         assert!(unpaired_expansion_codes(fwd.tokens().iter()).is_empty(), "delete {pos}");

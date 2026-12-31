@@ -820,6 +820,10 @@ impl Document {
         if let Some(removed) = self.delete_return_in_style_codes(true) {
             return removed;
         }
+        if let Some(codes) = self.paragraph_style_end_at(self.cursor - 1) {
+            self.cursor = codes.start;
+            return self.delete_backward();
+        }
         if let Some(removed) = self.delete_expansion_at(self.cursor - 1) {
             return Some(removed);
         }
@@ -850,6 +854,19 @@ impl Document {
             return None;
         }
         if let Some(removed) = self.delete_return_in_style_codes(false) {
+            return removed;
+        }
+        if let Some(codes) = self.paragraph_style_end_at(self.cursor) {
+            self.cursor = codes.end;
+            let removed = self.delete_forward();
+            // A paragraph joined to a styled one loses its own style.
+            if removed.as_ref().is_some_and(Token::is_paragraph_end) {
+                let begins_style = matches!(self.tokens.get(self.cursor), Some(Token::RawVariable(v))
+                    if matches!(v.style_marker(), Some((StyleMarkerKind::ParaBeginOn1, _))));
+                if begins_style {
+                    self.delete_expansion_at(self.cursor);
+                }
+            }
             return removed;
         }
         if let Some(removed) = self.delete_expansion_at(self.cursor) {
@@ -1074,6 +1091,25 @@ impl Document {
             .filter_map(|i| Some(i..self.expansion_end(i)?))
             .filter(|unit| unit.end > pos)
             .last()
+    }
+
+    /// Move the cursor from behind the end codes of a paragraph style to the end of its text.
+    pub fn enter_paragraph_style(&mut self) {
+        let before = self.cursor.checked_sub(1);
+        if let Some(codes) = before.and_then(|pos| self.paragraph_style_end_at(pos)) {
+            if !codes.clone().any(|i| self.tokens[i].is_paragraph_end()) {
+                self.cursor = codes.start;
+            }
+        }
+    }
+
+    /// The end codes of a paragraph style at token `pos`. WP 8.1 steps over them: without them the
+    /// style would run on through the document.
+    fn paragraph_style_end_at(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        self.expansion_containing(pos).filter(|unit| {
+            matches!(&self.tokens[unit.start], Token::RawVariable(v)
+                if matches!(v.style_marker(), Some((StyleMarkerKind::ParaEndOn, _))))
+        })
     }
 
     /// Extend the clamped range `[lo, hi)` so that it covers units (see `delete_expansion_at`)
@@ -2427,6 +2463,8 @@ impl Document {
     /// text are returned.
     fn paragraphs_in(&self, lo: usize, hi: usize) -> Vec<std::ops::Range<usize>> {
         let len = self.tokens.len();
+        // An empty range at the start of a paragraph, as on an empty line, is in that paragraph.
+        let hi = hi.max(lo + 1);
         let mut out = Vec::new();
         let mut start = self.min_cursor();
         let mut i = start;
@@ -2537,11 +2575,14 @@ impl Document {
         }
         if !opened {
             new.extend_from_slice(open);
+        }
+        // On an empty line the cursor stays inside the style, where typing goes on.
+        if para.is_empty() {
             cursor = new.len();
         }
         new.extend_from_slice(close);
         new.append(&mut end_codes);
-        if self.cursor >= para.end {
+        if self.cursor > para.end || (self.cursor == para.end && !para.is_empty()) {
             self.cursor = self.cursor - para.len() + new.len();
         } else if self.cursor >= para.start {
             self.cursor = para.start + cursor;

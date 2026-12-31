@@ -2235,6 +2235,7 @@ impl AppState {
             let shift = doc.ensure_initial_codes();
             let pid = doc.ensure_builtin_heading_style(level);
             doc.apply_style_to_range(pid, lo + shift, hi + shift);
+            doc.enter_paragraph_style();
             *sel = None;
         });
         self.active_mut().dirty = true;
@@ -2266,7 +2267,9 @@ impl AppState {
                 } else {
                     para_range
                 };
-                doc.apply_style_to_range(pid, lo, hi)
+                let applied = doc.apply_style_to_range(pid, lo, hi);
+                doc.enter_paragraph_style();
+                applied
             };
             if applied {
                 *sel = None;
@@ -2328,6 +2331,7 @@ impl AppState {
                     moved(para_range)
                 };
                 doc.apply_style_to_range(pid, lo, hi);
+                doc.enter_paragraph_style();
             }
             *sel = None;
             pid
@@ -5401,6 +5405,20 @@ mod tests {
             .expect("open enc");
         assert!(st.document().plain_text().contains("wordexact"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typing_goes_on_in_a_heading_applied_at_the_end_of_a_line() {
+        let mut state = AppState::new(Document::new(), RenderConfig::default());
+        state.insert_text("ab");
+        state.apply_builtin_heading(1);
+        state.insert_text("cd");
+        state.insert_token(Token::HardReturn);
+        state.apply_builtin_heading(2);
+        state.insert_text("ef");
+        let layout = wp_core::layout_document_pages(state.document(), &wp_core::FallbackMetrics, &Default::default());
+        let lines: Vec<_> = layout.pages[0].lines.iter().map(|l| (l.text(), l.glyphs[0].style.bold)).collect();
+        assert_eq!(lines, [("abcd".to_string(), true), ("ef".to_string(), true)]);
     }
 
     #[test]
