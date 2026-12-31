@@ -1147,6 +1147,8 @@ struct LayoutState {
     justification: Justification,
     line_spacing_fp16: u32,
     attr_counts: [u16; 18],
+    /// `attr_counts` where each open style starts. Its end turns off what is still on since then.
+    style_attrs: Vec<[u16; 18]>,
     header_distance_wpu: i32,
     footer_distance_wpu: i32,
     headers_footers: [Option<(HeaderFooterOccurrence, u16)>; 4],
@@ -1307,6 +1309,7 @@ impl LayoutState {
             justification: Justification::Left,
             line_spacing_fp16: 65_536, // 1.0x
             attr_counts: [0u16; 18],
+            style_attrs: Vec::new(),
             header_distance_wpu: DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
             footer_distance_wpu: DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
             headers_footers: [None; 4],
@@ -1690,6 +1693,17 @@ impl LayoutState {
             }
             Token::RawVariable(raw) => {
                 let mut handled = false;
+                match (raw.group, raw.subgroup) {
+                    (0xDD, 0x00 | 0x04) => self.style_attrs.push(self.attr_counts),
+                    (0xDD, 0x03 | 0x07) => {
+                        if let Some(before) = self.style_attrs.pop() {
+                            for (now, then) in self.attr_counts.iter_mut().zip(before) {
+                                *now = then.min(*now);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 if let Some(pid) = raw.font_face_pid() {
                     if let Some(name) = doc
                         .wpd_prefix()
@@ -2971,6 +2985,7 @@ fn layout_subdocument(
         justification: Justification::Left,
         line_spacing_fp16: 65_536,
         attr_counts: [0u16; 18],
+        style_attrs: Vec::new(),
         header_distance_wpu: page_state.header_distance_wpu,
         footer_distance_wpu: page_state.footer_distance_wpu,
         headers_footers: [None; 4],
@@ -3535,6 +3550,7 @@ fn build_page_number_line(
         },
         line_spacing_fp16: 65_536,
         attr_counts: [0u16; 18],
+        style_attrs: Vec::new(),
         header_distance_wpu: state.header_distance_wpu,
         footer_distance_wpu: state.footer_distance_wpu,
         headers_footers: [None; 4],
