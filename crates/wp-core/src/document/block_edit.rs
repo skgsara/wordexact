@@ -253,6 +253,141 @@ impl Document {
         }
     }
 
+    /// First token of the paragraph style that is open at `pos`, seen from inside its paragraph.
+    pub(super) fn open_paragraph_style(&self, pos: usize) -> Option<usize> {
+        let mut undo_depth = 0usize;
+        for i in (self.min_cursor()..pos).rev() {
+            match Self::undo_mark(&self.tokens[i]) {
+                Some(0) => undo_depth = undo_depth.saturating_sub(1),
+                Some(1) => undo_depth += 1,
+                _ if undo_depth > 0 => {}
+                _ => match self.style_kind(i) {
+                    Some(StyleMarkerKind::ParaBeginOn1) => return Some(i),
+                    Some(StyleMarkerKind::ParaEndOn | StyleMarkerKind::ParaEndOff) => return None,
+                    _ if self.tokens[i].is_paragraph_end() => return None,
+                    _ => {}
+                },
+            }
+        }
+        None
+    }
+
+    /// Give every paragraph its own style codes after `inserted` tokens came into a paragraph
+    /// with a style. As in WP 8.1, Enter or a hard page in a heading makes two headings, and a
+    /// paragraph never has two styles. An empty paragraph loses the style.
+    pub(super) fn settle_paragraph_style(&mut self, inserted: Range<usize>) {
+        let is_begin = |i: usize| self.style_kind(i) == Some(StyleMarkerKind::ParaBeginOn1);
+        let disturbs = |i: usize| self.tokens[i].is_paragraph_end() || is_begin(i);
+        if !inserted.clone().any(disturbs) {
+            return;
+        }
+        let Some(start) = self.open_paragraph_style(inserted.start) else { return };
+        /// `None` stands for the cursor.
+        type Item = Option<Token>;
+        #[derive(Default)]
+        struct Paragraph {
+            /// Its own style: begin and end codes.
+            style: Option<(Vec<Item>, Vec<Item>)>,
+            content: Vec<Item>,
+            end: Vec<Item>,
+        }
+        let items = |range: Range<usize>| range.map(|i| Some(self.tokens[i].clone()));
+        let Some(begin_end) = self.para_style_codes_end(start) else { return };
+        let mut paragraphs = vec![Paragraph::default()];
+        let mut outer_close = Vec::new();
+        let mut open = 1usize;
+        let mut cursor_seen = self.cursor < begin_end;
+        let mut i = begin_end;
+        while open > 0 && i < self.tokens.len() {
+            let Some(par) = paragraphs.last_mut() else { break };
+            if !cursor_seen && i >= self.cursor {
+                par.content.push(None);
+                cursor_seen = true;
+            }
+            let undo_text = self.undo_text_end(i);
+            let codes = if undo_text.is_none() { self.para_style_codes_end(i) } else { None };
+            let mut ended = false;
+            let after = if let Some(after) = undo_text {
+                par.content.extend(items(i..after));
+                after
+            } else if let Some(after) = codes {
+                if is_begin(i) {
+                    open += 1;
+                    par.style.get_or_insert_with(|| (items(i..after).collect(), Vec::new()));
+                } else {
+                    open -= 1;
+                    let close = self.style_end_without_return(i..after).into_iter().map(Some).collect();
+                    match &mut par.style {
+                        _ if open == 0 => outer_close = close,
+                        Some(own) => own.1 = close,
+                        None => {}
+                    }
+                    par.end = items(i..after).filter(|t| t.as_ref().is_some_and(Token::is_paragraph_end)).collect();
+                    ended = !par.end.is_empty() && open > 0;
+                }
+                after
+            } else if self.tokens[i].is_paragraph_end() {
+                par.end = items(i..i + 1).collect();
+                ended = true;
+                i + 1
+            } else {
+                par.content.extend(items(i..i + 1));
+                i + 1
+            };
+            i = after;
+            if ended {
+                // Without end codes the style ends with its paragraph.
+                if i >= inserted.end && open == 1 && self.next_style_end(i, true).is_none() {
+                    break;
+                }
+                paragraphs.push(Paragraph::default());
+            }
+        }
+        let end = i;
+        let begin: Vec<Item> = items(start..begin_end).collect();
+        let has_text = |t: &[Item]| t.iter().flatten().any(is_typed_text);
+        let is_bullet = has_text(&begin);
+        let mut new: Vec<Item> = Vec::with_capacity(end - start);
+        for (k, par) in paragraphs.into_iter().enumerate() {
+            let (open, close) = match par.style {
+                Some(own) if k > 0 => own,
+                _ if k == 0 || has_text(&par.content) && !is_bullet => (begin.clone(), outer_close.clone()),
+                _ => Default::default(),
+            };
+            new.extend(open.into_iter().chain(par.content).chain(close).chain(par.end));
+        }
+        let cursor = new.iter().position(Option::is_none);
+        let old_cursor = self.cursor;
+        let new: Vec<Token> = new.into_iter().flatten().collect();
+        let len = new.len();
+        self.splice_tokens_raw(start, end, new);
+        self.cursor = match cursor {
+            Some(c) => start + c,
+            None if old_cursor >= end => old_cursor - end + start + len,
+            None => old_cursor,
+        };
+    }
+
+    /// End the paragraph style that is open at the cursor and take it from the rest of its
+    /// paragraph, as WP 8.1 does when a table is inserted there.
+    pub(super) fn end_paragraph_style_here(&mut self) {
+        let Some(start) = self.open_paragraph_style(self.cursor) else { return };
+        let Some(end) = self.next_style_end(self.cursor, true) else { return };
+        let Some(after) = self.para_style_codes_end(end) else { return };
+        let text_start = self.para_style_codes_end(start).unwrap_or(start).min(self.cursor);
+        if !self.tokens.iter_range(text_start..self.cursor).any(is_typed_text) {
+            return;
+        }
+        let mut close = self.style_end_without_return(end..after);
+        let ret: Vec<Token> =
+            self.tokens.iter_range(end..after).filter(|t| t.is_paragraph_end()).cloned().collect();
+        self.splice_tokens_raw(end, after, ret);
+        close.push(Token::HardReturn);
+        let len = close.len();
+        self.splice_tokens_raw(self.cursor, self.cursor, close);
+        self.cursor += len;
+    }
+
     /// Extend or shrink `[lo, hi)` so that it does not split style codes. WP 8.1 may keep the
     /// paragraph's Hard Return inside the end codes; a boundary then goes to the side of it that
     /// it was on.

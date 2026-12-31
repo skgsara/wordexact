@@ -93,7 +93,14 @@ impl Default for PageGeometry {
 pub struct Document {
     tokens: GapBuffer<Token>,
     cursor: usize,
+    /// Page settings at the start of the text: `base_page` changed by the codes before the text.
     page: PageGeometry,
+    /// Page settings that no code sets.
+    #[serde(skip, default)]
+    base_page: PageGeometry,
+    /// Number of tokens up to and including the first text, which decide [`Self::page`].
+    #[serde(skip, default)]
+    page_codes_len: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wpd_prefix: Option<WpdPrefix>,
     /// The loaded file holds codes in wordexact's short form, so saving leaves all of them alone.
@@ -123,6 +130,31 @@ pub struct Document {
     has_undo_marks: Option<bool>,
 }
 
+/// Page settings of a text that starts with `tokens`, and the number of tokens that decide them.
+fn page_settings<'a>(mut page: PageGeometry, tokens: impl Iterator<Item = &'a Token>) -> (PageGeometry, usize) {
+    let mut len = 0;
+    for tok in tokens {
+        len += 1;
+        if tok.to_plain_text().is_some() {
+            break;
+        }
+        match &*tok.typed() {
+            Token::MarginLeft(w) => page.margin_left = *w,
+            Token::MarginRight(w) => page.margin_right = *w,
+            Token::MarginTop(w) => page.margin_top = *w,
+            Token::MarginBottom(w) => page.margin_bottom = *w,
+            Token::RawVariable(v) => {
+                if let Some((w, h)) = v.paper_size_wpu() {
+                    page.width = Wpu(w);
+                    page.height = Wpu(h);
+                }
+            }
+            _ => {}
+        }
+    }
+    (page, len)
+}
+
 /// Identifies a cell by its code and its text.
 fn cell_key(code: &RawVariableFunction, text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -137,6 +169,8 @@ impl Clone for Document {
             tokens: self.tokens.clone(),
             cursor: self.cursor,
             page: self.page,
+            base_page: self.base_page,
+            page_codes_len: self.page_codes_len,
             wpd_prefix: self.wpd_prefix.clone(),
             keep_short_codes: self.keep_short_codes,
             doc_id: next_doc_id(),
@@ -194,6 +228,8 @@ impl Document {
             tokens: GapBuffer::new(),
             cursor: 0,
             page: PageGeometry::default(),
+            base_page: PageGeometry::default(),
+            page_codes_len: 0,
             wpd_prefix: None,
             keep_short_codes: false,
             doc_id: next_doc_id(),
@@ -219,30 +255,14 @@ impl Document {
         let mut file = parse_wpd(bytes)?;
         let private_tables = crate::wpd::has_legacy_tables(&file.tokens);
         file.tokens = crate::wpd::upgrade_legacy_codes(&mut file.prefix, file.tokens);
-        let mut page = PageGeometry::default();
-        for tok in &file.tokens {
-            if tok.to_plain_text().is_some() {
-                break;
-            }
-            match &*tok.typed() {
-                Token::MarginLeft(w) => page.margin_left = *w,
-                Token::MarginRight(w) => page.margin_right = *w,
-                Token::MarginTop(w) => page.margin_top = *w,
-                Token::MarginBottom(w) => page.margin_bottom = *w,
-                Token::RawVariable(v) => {
-                    if let Some((w, h)) = v.paper_size_wpu() {
-                        page.width = Wpu(w);
-                        page.height = Wpu(h);
-                    }
-                }
-                _ => {}
-            }
-        }
+        let (page, page_codes_len) = page_settings(PageGeometry::default(), file.tokens.iter());
         let keep_short_codes = file.tokens.iter().any(crate::wpd::complete::is_short_code);
         let mut doc = Self {
             tokens: GapBuffer::from_vec(file.tokens),
             cursor: 0,
             page,
+            base_page: PageGeometry::default(),
+            page_codes_len,
             wpd_prefix: Some(file.prefix),
             keep_short_codes,
             doc_id: next_doc_id(),
@@ -433,6 +453,23 @@ impl Document {
         }
     }
 
+    /// Record a changed token range, and a change of the page settings that follows from it.
+    fn record_token_edit(&mut self, min_tok: usize, old_end: usize, net_delta: isize) {
+        self.record_edit(min_tok, old_end, net_delta);
+        if min_tok <= self.page_codes_len {
+            self.refresh_page_settings();
+        }
+    }
+
+    fn refresh_page_settings(&mut self) {
+        let (page, len) = page_settings(self.base_page, self.tokens.iter());
+        self.page_codes_len = len;
+        if self.page != page {
+            self.page = page;
+            self.record_full_doc_dirty();
+        }
+    }
+
     fn record_full_doc_dirty(&mut self) {
         self.record_edit(0, 0, FULL_DOC_DIRTY_SENTINEL);
     }
@@ -443,7 +480,7 @@ impl Document {
         self.undo_capture = Some(ActiveUndoCapture {
             token_patches: Vec::new(),
             cursor_before: self.cursor,
-            page_before: self.page,
+            page_before: self.base_page,
             prefix_orig_len,
             prefix_delta: PrefixDelta::Unchanged,
         });
@@ -483,7 +520,7 @@ impl Document {
             other => other,
         };
         let changed = !cap.token_patches.is_empty()
-            || cap.page_before != self.page
+            || cap.page_before != self.base_page
             || !matches!(prefix_delta, PrefixDelta::Unchanged);
         if !changed {
             return None;
@@ -497,7 +534,7 @@ impl Document {
             selection_before,
             selection_after,
             page_before: cap.page_before,
-            page_after: self.page,
+            page_after: self.base_page,
             prefix_delta,
         })
     }
@@ -540,7 +577,7 @@ impl Document {
         }
         self.note_undo_marks(std::slice::from_ref(&token));
         self.tokens.insert(p, token.clone());
-        self.record_edit(p, p, 1);
+        self.record_token_edit(p, p, 1);
         self.renumber_captions([&token]);
     }
 
@@ -553,7 +590,7 @@ impl Document {
                 inserted: Vec::new(),
             });
         }
-        self.record_edit(pos, pos + 1, -1);
+        self.record_token_edit(pos, pos + 1, -1);
         self.renumber_captions([&removed]);
         removed
     }
@@ -600,7 +637,7 @@ impl Document {
                     last.inserted.extend(replacement.iter().cloned());
                 }
                 let removed = self.tokens.splice_range(lo, hi, replacement);
-                self.record_edit(lo, hi, ins_len as isize - rem_len as isize);
+                self.record_token_edit(lo, hi, ins_len as isize - rem_len as isize);
                 return removed;
             }
             let removed = self.tokens.splice_range(lo, hi, replacement.clone());
@@ -609,11 +646,11 @@ impl Document {
                 removed: removed.clone(),
                 inserted: replacement,
             });
-            self.record_edit(lo, hi, ins_len as isize - rem_len as isize);
+            self.record_token_edit(lo, hi, ins_len as isize - rem_len as isize);
             removed
         } else {
             let removed = self.tokens.splice_range(lo, hi, replacement);
-            self.record_edit(lo, hi, ins_len as isize - rem_len as isize);
+            self.record_token_edit(lo, hi, ins_len as isize - rem_len as isize);
             removed
         }
     }
@@ -627,7 +664,7 @@ impl Document {
             self.tokens
                 .splice_range(patch.pos, end, patch.removed.iter().cloned());
             let delta = patch.removed.len() as isize - patch.inserted.len() as isize;
-            self.record_edit(patch.pos, end, delta);
+            self.record_token_edit(patch.pos, end, delta);
         }
         let mut full_dirty = false;
         match &entry.prefix_delta {
@@ -643,10 +680,8 @@ impl Document {
                 full_dirty = true;
             }
         }
-        if self.page != entry.page_before {
-            self.page = entry.page_before;
-            full_dirty = true;
-        }
+        self.base_page = entry.page_before;
+        self.refresh_page_settings();
         if full_dirty {
             self.record_full_doc_dirty();
         }
@@ -662,7 +697,7 @@ impl Document {
             self.tokens
                 .splice_range(patch.pos, end, patch.inserted.iter().cloned());
             let delta = patch.inserted.len() as isize - patch.removed.len() as isize;
-            self.record_edit(patch.pos, end, delta);
+            self.record_token_edit(patch.pos, end, delta);
         }
         let mut full_dirty = false;
         match &entry.prefix_delta {
@@ -679,10 +714,8 @@ impl Document {
                 full_dirty = true;
             }
         }
-        if self.page != entry.page_after {
-            self.page = entry.page_after;
-            full_dirty = true;
-        }
+        self.base_page = entry.page_after;
+        self.refresh_page_settings();
         if full_dirty {
             self.record_full_doc_dirty();
         }
@@ -699,11 +732,11 @@ impl Document {
         &self.page
     }
 
-    /// Replace the document's page geometry metadata.
+    /// Replace the page settings used where no code before the text sets them.
     pub fn set_page_geometry(&mut self, page: PageGeometry) {
-        if self.page != page {
-            self.page = page;
-            self.record_full_doc_dirty();
+        if self.base_page != page {
+            self.base_page = page;
+            self.refresh_page_settings();
         }
     }
 
@@ -752,6 +785,7 @@ impl Document {
         let pos = self.cursor;
         self.insert_token_raw(pos, token);
         self.cursor += 1;
+        self.settle_paragraph_style(pos..pos + 1);
     }
 
     /// Insert a character (mapping `'\n'` to `HardReturn` and `'\t'` to `Tab`).
@@ -792,6 +826,7 @@ impl Document {
             let pos = self.cursor;
             self.splice_tokens_raw(pos, pos, batch);
             self.cursor += count;
+            self.settle_paragraph_style(pos..pos + count);
         } else {
             self.insert_char(first);
         }
@@ -1425,6 +1460,7 @@ impl Document {
         let pos = self.cursor;
         self.splice_tokens_raw(pos, pos, tokens);
         self.cursor += count;
+        self.settle_paragraph_style(pos..pos + count);
     }
 
     /// Copied text may hold one half of a pair of undo markers. Drop the markers and the hidden
@@ -1949,21 +1985,32 @@ impl Document {
         self.set_cursor(cursor + (self.tokens.len() - before));
     }
 
+    /// Insert a margin code at the cursor in place of the codes for the same margin beside it, one
+    /// of which would otherwise still decide the margin.
+    pub fn insert_margin(&mut self, margin: Token) {
+        let kind = std::mem::discriminant(&margin);
+        let is_setting = |t: &Token| matches!(t, Token::RawVariable(v) if matches!(v.group, 0xD1..=0xD4))
+            || matches!(&*t.typed(), Token::MarginLeft(_) | Token::MarginRight(_) | Token::MarginTop(_) | Token::MarginBottom(_));
+        self.leave_expansion();
+        let cursor = self.cursor.max(self.min_cursor());
+        let from = (self.min_cursor()..cursor).rev().take_while(|i| is_setting(&self.tokens[*i])).last();
+        let to = (cursor..self.tokens.len()).take_while(|i| is_setting(&self.tokens[*i])).last();
+        self.cursor = cursor;
+        for i in (from.unwrap_or(cursor)..to.map_or(cursor, |i| i + 1)).rev() {
+            if std::mem::discriminant(&*self.tokens[i].typed()) == kind {
+                self.remove_token_raw(i);
+                self.cursor -= usize::from(i < self.cursor);
+            }
+        }
+        self.insert_token(margin);
+    }
+
     /// Insert a Paper Size/Orientation (`0xD1 0x11`) token at the cursor.
     ///
-    /// Also updates `self.page` when inserted before the first printable text token.
+    /// Before the first printable text it also changes [`Self::page`].
     pub fn insert_paper_size(&mut self, width: Wpu, height: Wpu) {
         let w = width.0.clamp(1200, u16::MAX as i32);
         let h = height.0.clamp(1200, u16::MAX as i32);
-        let before_text = self
-            .tokens
-            .iter_range(0..self.cursor)
-            .all(|t| t.to_plain_text().is_none());
-        if before_text {
-            self.page.width = Wpu(w);
-            self.page.height = Wpu(h);
-            self.record_full_doc_dirty();
-        }
         self.insert_token(Token::RawVariable(RawVariableFunction::paper_size(w, h)));
     }
 
@@ -2126,6 +2173,7 @@ impl Document {
         if let Some(Token::RawVariable(code)) = stream.get_mut(first_row) {
             crate::native_table::place_first_row(code);
         }
+        self.end_paragraph_style_here();
         self.insert_tokens(&stream);
         true
     }
@@ -3693,10 +3741,14 @@ impl Document {
         self.insert_tokens(&seq);
     }
 
-    /// Insert a bullet at `level` (`1..=8`) as an expanded "Bullet N" paragraph style.
+    /// Give the paragraph at the cursor a bullet at `level` (`1..=8`) in place of its style, as
+    /// WP 8.1 does wherever in the paragraph the cursor is.
     pub fn insert_bullet_item(&mut self, level: u8) {
-        let style = self.ensure_wpd_prefix_mut().ensure_bullet_style(level);
-        self.insert_tokens(&RawVariableFunction::para_style_on_tokens(&style));
+        self.leave_expansion();
+        let pid = self.ensure_wpd_prefix_mut().ensure_bullet_style(level).pid;
+        self.cursor = self.cursor.max(self.min_cursor());
+        self.apply_style_to_range(pid, self.cursor, self.cursor);
+        self.enter_paragraph_style();
     }
 
     fn shift_outline_level_at_cursor(&mut self, delta: i8) -> bool {
@@ -5007,6 +5059,8 @@ impl Document {
             tokens: GapBuffer::from_vec(open_prefix),
             cursor: min_c,
             page: self.page,
+            base_page: self.page,
+            page_codes_len: self.page_codes_len,
             wpd_prefix: self.wpd_prefix.clone(),
             keep_short_codes: self.keep_short_codes,
             doc_id: next_doc_id(),

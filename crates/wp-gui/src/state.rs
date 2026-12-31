@@ -18,7 +18,7 @@ use wp_core::{
     FindOptions, FontEmbedMode, FootnoteOptions, GenerateReport, HeaderFooterKind,
     HeaderFooterOccurrence, HyperlinkDef, IncrementalLayoutCache, InlineNumberKind, Justification,
     LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport, NoteKind,
-    OutlinePreset, PageGeometry, PageNumberMethod, PageNumberPosition, Preferences,
+    OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences,
     RawVariableFunction, RecordedAction, RemoveMarkingsMode, StyleKind, TabAction, TabSetDef,
     TocPageFormat, Token, UndoLog, WatermarkKind, WpdPrefix, Wpu, DEFAULT_MAX_MACRO_STEPS,
 };
@@ -1004,27 +1004,17 @@ impl AppState {
         let old = *self.active().document.page();
         self.edit_with_undo(|doc, sel| {
             *sel = None;
-            if doc.cursor() == doc.min_cursor() {
-                doc.set_page_geometry(PageGeometry {
-                    width: old.width,
-                    height: old.height,
-                    margin_left: l,
-                    margin_right: r,
-                    margin_top: t,
-                    margin_bottom: b,
-                });
-            }
             if l != old.margin_left {
-                doc.insert_token(Token::MarginLeft(l));
+                doc.insert_margin(Token::MarginLeft(l));
             }
             if r != old.margin_right {
-                doc.insert_token(Token::MarginRight(r));
+                doc.insert_margin(Token::MarginRight(r));
             }
             if t != old.margin_top {
-                doc.insert_token(Token::MarginTop(t));
+                doc.insert_margin(Token::MarginTop(t));
             }
             if b != old.margin_bottom {
-                doc.insert_token(Token::MarginBottom(b));
+                doc.insert_margin(Token::MarginBottom(b));
             }
         });
         if l != old.margin_left {
@@ -2828,14 +2818,7 @@ impl AppState {
         let clamped = wpu.clamp(300, max_m);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
-            if doc.cursor() == doc.min_cursor() {
-                let old = *doc.page();
-                doc.set_page_geometry(PageGeometry {
-                    margin_left: Wpu(clamped),
-                    ..old
-                });
-            }
-            doc.insert_token(Token::MarginLeft(Wpu(clamped)));
+            doc.insert_margin(Token::MarginLeft(Wpu(clamped)));
         });
         self.macro_recorder.record(RecordedAction::Margin {
             side: 'l',
@@ -2855,14 +2838,7 @@ impl AppState {
         let clamped = wpu.clamp(300, max_m);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
-            if doc.cursor() == doc.min_cursor() {
-                let old = *doc.page();
-                doc.set_page_geometry(PageGeometry {
-                    margin_right: Wpu(clamped),
-                    ..old
-                });
-            }
-            doc.insert_token(Token::MarginRight(Wpu(clamped)));
+            doc.insert_margin(Token::MarginRight(Wpu(clamped)));
         });
         self.macro_recorder.record(RecordedAction::Margin {
             side: 'r',

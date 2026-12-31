@@ -2617,7 +2617,7 @@ impl Interpreter {
                         "margintop" => Token::MarginTop(w),
                         _ => Token::MarginBottom(w),
                     };
-                    host.document_mut().insert_token(tok);
+                    host.document_mut().insert_margin(tok);
                 }
             }
             "papersize" => {

@@ -1858,7 +1858,7 @@ impl JsonSession {
                     "bottom" => (Token::MarginBottom(wpu), 'b'),
                     other => return Err(format!("unknown margin side '{other}'").into()),
                 };
-                self.doc.insert_token(token);
+                self.doc.insert_margin(token);
                 self.macro_recorder
                     .record(RecordedAction::Margin { side: sc, inches });
                 self.preferred_x_wpu = None;
