@@ -3,6 +3,7 @@
 //! Handles the 16-byte prefix header, extended header (`file_size`), index table
 //! and prefix packets, and the linear document-area token stream.
 
+pub mod byte_characters;
 pub mod header;
 pub(crate) mod complete;
 pub(crate) mod legacy;
@@ -33,6 +34,7 @@ pub use stream::{
 };
 
 use crate::codes::Token;
+pub use byte_characters::ByteCharacters;
 use thiserror::Error;
 
 /// Errors produced when parsing a `.wpd` binary stream.
@@ -96,13 +98,22 @@ pub struct WpdFile {
 pub fn parse_wpd(bytes: &[u8]) -> Result<WpdFile, WpdError> {
     let mut prefix = WpdPrefix::parse(bytes)?;
     let doc_area = prefix.doc_area_slice(bytes)?;
-    let tokens = decode_document_area(doc_area)?;
+    let mut tokens = decode_document_area(doc_area)?;
     prefix.note_low_use_counts(&tokens, doc_area);
+    if let Some(characters) = ByteCharacters::of(&prefix) {
+        characters.decode(&mut tokens);
+    }
     Ok(WpdFile { prefix, tokens })
 }
 
 /// Serialize a complete WP 6/7/8 `.wpd` document into raw bytes.
 pub fn write_wpd(file: &WpdFile) -> Vec<u8> {
-    let doc_area = encode_document_area(&file.tokens);
+    let doc_area = match ByteCharacters::of(&file.prefix) {
+        Some(characters) => {
+            let tokens: Vec<Token> = file.tokens.iter().map(|t| characters.encode(t).into_owned()).collect();
+            encode_document_area(&tokens)
+        }
+        None => encode_document_area(&file.tokens),
+    };
     file.prefix.serialize_with_doc_area(&doc_area)
 }

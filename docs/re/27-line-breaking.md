@@ -1,0 +1,179 @@
+# 27: Line breaks, line heights and page ends
+
+How WP 8.1 fills lines and pages. All rules were read from WP itself: from its own PostScript prints,
+from the soft returns it stores when it lays a file out again, and from small documents made for one
+question each. Units are WPU (1/1200 inch); font size `s` is in 1/50 point (600 = 12 point); `W` is the
+width of the text area. All arithmetic is on integers.
+
+Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout/`. Tests:
+`crates/wp-core/tests/line_breaking.rs`, `note_pagination.rs`, `page_break_protection.rs`,
+`table_pagination.rs`, and the unit tests of the files named below.
+
+## 1. Widths
+
+- Advance of a character: `round(WX * s / 3000)`, with `WX` in 1/1000 em. No kerning.
+- Space of a proportional font: `round(s / 9)`, whatever the font says. A fixed-pitch font has its own space.
+- Letter and word spacing `D4 23` (letter % u16, word % u16): each letter grows by
+  `floor(B * (letter - 100) / 100)`, where `B` is the average letter width of the font (the weighted
+  average of a to z and space that TrueType calls `xAvgCharWidth`); a space grows by
+  `floor(space * (word - 100) / 100)`.
+- In a language other than the four kinds of English and "unset", WP 8.1 has no hyphenation module.
+
+## 2. Where a line ends
+
+- Left, right and centered text: a word fits if it ends at or before `W`.
+- Full and All justification: a word fits if it ends at or before `floor(W * (256 + z) / 256)`, where
+  `z` is the right hyphenation zone (`D3 03`, default 10). No further word follows a space that itself
+  ends beyond `W`.
+- Of several spaces at the margin two stay on the line and the others start the next one.
+- A word can be divided after a hyphen character (`84`) and at an em dash. Digits stay with the word they touch.
+- A line beside a graphics box is filled if at least 90 WPU are left for it. If not, text and empty
+  lines go below the box.
+
+### Tabs, indents and aligned text (`E0`)
+
+- A code with flag `40` has no effect; WP sets the flag itself. It passes over all of these codes in
+  centered and right-aligned text, over everything that follows Flush Right on a line, and over a
+  second Center on Margins.
+- A tab or indent with no stop left on the line goes to the next line and is measured from the margin.
+  An indent that finds no stop there either starts over at the margin of the paragraph.
+- An indent holds to the end of the paragraph, also across soft page and column ends. A hard page or a
+  hard return ends it. A double indent moves the right margin in by the same distance.
+- `E0 10` and `E0 12` are hard left tabs and stay left tabs at any stop; `E0 11` and `E0 13` take the
+  kind of the stop.
+- Right, center and decimal text that is too wide for its place goes back over the text before it. Text
+  set at the margins (`E0 40`, `E0 80`) goes back to the left margin and only then wraps.
+- `D3 0A` to `0D` (paragraph spacing, first line, left and right adjustment) take effect in the next paragraph.
+- Binding offset `D1 0F` (edge u8, width u16) adds to the margin of its edge and moves the tab stops with it.
+
+### Codes WP puts in itself
+
+| Code | Meaning |
+|------|---------|
+| `87` | A hard return hidden at the top of a page. It counts as a return again elsewhere |
+| `B9` | A return in front of a paragraph format code inside a line |
+| `BC` | In converted files: where the old line ended. No effect |
+| `E2 01`, `E2 02` | Bracket stored soft breaks. No effect |
+| `8D` .. `8E` | Text below the end of a table row of fixed height. Not shown, not counted |
+
+## 3. Height of a line
+
+- Proportional fonts: `floor(s / 3) + 24`. Fixed-pitch fonts: `floor(s / 3)`. Bold and italic do not count.
+- The baseline comes from the cap height and the depth of the font. In a line with several fonts the
+  greatest ascent and the greatest depth are added.
+- Superscript is raised by 39% of the size and subscript lowered by 21% (41% and 22.4% in the Times of a
+  PostScript printer). Both count in the height of the line.
+- Tabs and other `E0` codes do not count. A line that holds nothing else has the font at its end.
+- Fixed line height `D3 00` (u16, 0 = automatic): every line is that high, whatever its fonts, and the
+  baseline is at `floor(height * 3 / 4)`.
+- Line spacing multiplies the height and is rounded down. The added space is below the text, so the last
+  line of a page needs only its plain height. The last line of a table cell is never spaced.
+
+## 4. End of a page
+
+- A hard return that does not fit any more becomes dormant (`87`) and takes no room on the next page.
+  Only `E2` codes may stand between it and the return before it.
+- Widow/Orphan (`D1 06`) leaves no single line of a paragraph at the foot or the head of a page.
+- Block Protect (`D4 26`, `D4 27`) includes the whole line in which it ends. In a table it keeps the
+  rows together, unless they are taller than a page.
+- Force Page `D3 13` (u8): 0 even, 1 odd, 2 new page. The text goes on at the next page with such a
+  number, after an empty page if need be. A new page is not begun when the code is in the first line.
+- Paper size `D1 11`: without a printer WP lays landscape paper out as portrait; its print is landscape.
+  wordexact does as the print does.
+
+### Notes
+
+- Between the text and the first footnote: 192 above the line, 16 for it, 192 below it. Between notes:
+  200. `D1 0E` (above u16, below u16, 0, width of the line u16) and `D1 07`, `D1 08` (between notes) change this.
+- A note that does not fit goes on on the next page if two of its lines fit here. If not, the whole line
+  with its number moves.
+- After a table the footnotes can begin right below the text of the last row; its bottom margin (48) does not count.
+- Text that ends with a hard return has an empty line below it, in notes as in headers and footers.
+- Headers, footers, notes and watermarks begin with the side margins of the start of the document.
+- Footnotes of newspaper columns stand below the text of their own column, in its width. A line whose
+  note does not fit goes to the next column. Text after such columns starts a new page.
+
+### Paragraph borders (`D3 0F`)
+
+One frame goes around all paragraphs in a row with the same border. The top line and its inner space
+stand above the first line, the inner space at the bottom below every paragraph, and the bottom line at
+the end of the frame. Automatic inner space is 17 for lines up to 16 thick and 33 for thicker or double ones. The
+last line of a page needs room for the foot of the frame, and the frame opens again on the next page.
+
+## 5. State
+
+- Attributes are counted: after two On codes one Off leaves the attribute on. WP 5.x does not count, so
+  WP's converter writes an Off for every On.
+- What is set in a table cell (attributes, paragraph format, line spacing) holds after the cell, except justification.
+- Styles (`DD 00` .. `03`): at its end WP runs the Off codes of the style's packet `30`, whether or not
+  the document has them. Byte 27 of the packet has a flag `10`. If it is set, the Off codes hold as they
+  stand. If not, each brings back the value from before the style. Codes that the Off part does not name
+  stay in force. Paired paragraph styles (`DD 04` .. `07`) follow the codes stored in the document.
+  Code: `layout/style_end.rs`.
+
+## 6. The font a text is laid out with
+
+A descriptor (packet `55`) names a font that may not be installed. WP picks the installed face nearest to
+it by a score that is not known; `crates/wp-core/src/font_choice.rs` holds the choice for all
+descriptors in the test files and a guess by kind for others.
+
+- A descriptor with bytes 20 and 21 = `00 10` is a printer font. WP has only four kinds of these: Times,
+  Univers, Courier and a narrow fixed-pitch one (average width below `3C`).
+- WP writes the metrics of the chosen face and prints with it, so the choice decides the line breaks.
+
+The faces themselves are Corel's and cannot be shipped. So wordexact keeps the widths apart from the
+letters: `crates/wp-render/src/metrics_table.rs` reads a table of widths if there is one
+(`WORDEXACT_METRICS`, or the gitignored `reference/metrics/wp81.txt`), and any font can draw.
+Without a table the widths of the font that draws are used.
+
+How near the free fonts come (letters and digits, 62 in all, within 1/1000 em):
+
+| WP's face | Free source | Equal |
+|-----------|-------------|-------|
+| Roman-WP, Helve-WP, Courier-WP | TeX Gyre Termes, Heros, Cursor (bundled; GUST Font License) | all but 2 letters, except Helve-WP Bold |
+| Printer Times | Termes or Adobe Core 14 metrics (free with notice) | 46; bold 57, italic 49, bold italic 48 |
+| Printer Times | groff `devlj4` (GPL; HP LaserJet 4) | 62; bold 59, italic 50, bold italic 50 |
+| Printer Univers | Heros or Helvetica | 8 |
+| Printer Univers | groff `devlj4` | 42 at the best scale |
+
+## 7. WP 4.2 and 5.x files
+
+- The initial font is the first entry of the font list in the prefix: packet `0F` (WP 5.1, 86 bytes an
+  entry, names in packet `07`) or packet `30` (WP 5.1 for Windows, 171 bytes). `wp5_import/fonts.rs` has
+  the fields. A few Windows files lack two bytes in the first entry. WP then reads a wrong size, which
+  shows in the page number, and wordexact reads the same.
+- Bytes 5 to 22 of a Font code describe the font: byte 9 bit `04` fixed pitch, bit `10` serif; byte 11
+  bit `20` bold, bit `08` italic.
+- Paper size `D0 0B` holds the old form and then the new one from byte 95, height before width. WP writes nothing
+  if both are the same.
+- Footnote options `D2 03`, endnote options `D2 04`: 78 bytes old, 78 new. The new ones start with line spacing and
+  the space between notes. WP writes `D1 07` or `D1 08` before the next note if the space differs from 200.
+- Page Number Position is written with the font of its place.
+- Binding offset: word 6 of prefix packet 6 becomes `D1 0F`.
+- The index of the prefix can go on for thousands of blocks.
+
+## 8. Results
+
+`python3 scripts/compare_real_files.py compare` counts pages and soft line ends that are equal to WP's.
+Run without Corel's fonts, that is from a folder without `reference/`:
+
+| Widths from | Legacy: pages of 283, line ends of 133,383 | Native: of 49, of 20,307 | Shipped: of 99, of 406 |
+|---|---|---|---|
+| Before this work (native and shipped counted from 19,186 line ends) | 164, not counted | 33, 7,535 | 90, not counted |
+| Bundled fonts only (what a build has today) | 258, 103,613 (77.7 %) | 46, 13,787 (67.9 %) | 90, 264 |
+| and groff's HP metrics (GPL, test only) | 253, 119,644 (89.7 %) | 45, 16,164 (79.6 %) | 90, 266 |
+| and measured widths of the 6 printer faces | 254, 120,999 (90.7 %) | 45, 19,574 (96.4 %) | 90, 266 |
+| and measured widths of all 39 faces | 254, 121,105 (90.8 %) | 45, 19,874 (97.9 %) | 95, 296 |
+
+With the installed Corel faces in place of the table the last line is the same but for 96 shipped files.
+More files have the right number of pages without the table, because in some long files errors cancel.
+
+### Known differences
+
+- `planweek` prints 2 pages in WP and 1 here. `packing`, `qcashflw` and `sign4`: WP's print has 1 page as here; only
+  the page count in WP's window is 2.
+- Four long WP 5.x files (`a155`, `8a07`, `698f`, `1fb0`) make up most of the unequal line ends. For the
+  two that were printed, WP's print agrees with wordexact and not with the view WP saved.
+- Imported equations are 5 to 15% too high.
+- One file (`2be9`) has footnotes that WP prints as a single line running off the page. This is not imitated.
+- Bullets and symbols of sets 4, 5 and 6 come from fonts of other widths.

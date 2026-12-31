@@ -7,6 +7,7 @@ use crate::ft_ffi::{
     FT_LOAD_TARGET_MONO, FT_LOAD_TARGET_NORMAL, FT_PIXEL_MODE_GRAY_U8, FT_PIXEL_MODE_MONO_U8,
     FT_RENDER_MODE_MONO, FT_RENDER_MODE_NORMAL,
 };
+use crate::metrics_table::{variants, FaceWidths, MetricsTable};
 use crate::RenderError;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -16,8 +17,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wp_core::afm::{unicode_to_adobe_glyph_name, AfmHeader, AfmMetrics};
 use wp_core::export::{EmbeddedType1Font, FontEmbedProvider};
+use wp_core::font_choice::{LINE_PRINTER, PRINTER_TIMES, PRINTER_UNIVERS};
 use wp_core::layout::{
-    line_metrics_from_afm, FallbackMetrics, FontLineMetrics, FontMetricsProvider, FontStyle,
+    line_metrics_from_afm, line_metrics_from_em, FallbackMetrics, FontLineMetrics, FontMetricsProvider, FontStyle,
 };
 
 /// Deterministic monochrome load flags matching live WP 8.1 X11 1-bit rendering.
@@ -420,6 +422,12 @@ pub struct FontCatalog {
     entries: BTreeMap<(String, bool, bool), usize>,
     /// Keyed by lowercased `FontName` -> `slot_id`.
     by_font_name: BTreeMap<String, usize>,
+    /// Keyed by lowercased `FullName` -> `slot_id`.
+    by_full_name: BTreeMap<String, usize>,
+    /// First slot of the bundled fonts, which follow those found on disk.
+    first_bundled: usize,
+    /// Widths used instead of those of the drawing font.
+    metrics_table: MetricsTable,
     /// Deterministically sorted Corel `WP-*` / `Symbol` fallback slot IDs for missing non-ASCII glyphs.
     fallback_slots: Vec<usize>,
     default_family: Option<String>,
@@ -448,6 +456,9 @@ impl FontCatalog {
             slots: Vec::new(),
             entries: BTreeMap::new(),
             by_font_name: BTreeMap::new(),
+            by_full_name: BTreeMap::new(),
+            first_bundled: 0,
+            metrics_table: MetricsTable::default(),
             fallback_slots: Vec::new(),
             default_family: None,
             uses_bundled: false,
@@ -475,21 +486,20 @@ impl FontCatalog {
         for dir in dirs {
             catalog.scan_dir(dir);
         }
-        if catalog.slots.is_empty() {
-            catalog.add_bundled_faces();
-        }
+        catalog.uses_bundled = catalog.slots.is_empty();
         catalog.choose_default_family();
         catalog.build_fallback_slots();
+        catalog.add_bundled_faces();
         catalog
     }
 
     /// Index the bundled fallback faces, keeping slot order equal to `bundled_fonts::FACES`.
     fn add_bundled_faces(&mut self) {
+        self.first_bundled = self.slots.len();
         for face in &bundled_fonts::FACES {
             let header = face.header().expect("bundled AFM header is valid");
             self.add_slot(header, FontSource::Bundled(face));
         }
-        self.uses_bundled = true;
     }
 
     /// Whether text is drawn with the bundled fallback fonts because none were found on disk.
@@ -522,7 +532,9 @@ impl FontCatalog {
                 dirs.push(cand);
             }
         }
-        Self::from_dirs(&dirs)
+        let mut catalog = Self::from_dirs(&dirs);
+        catalog.metrics_table = MetricsTable::discover();
+        catalog
     }
 
     /// Number of indexed `(family, bold, italic)` face variants.
@@ -675,6 +687,7 @@ impl FontCatalog {
         let italic = header.is_italic();
         let fn_key = header.font_name.to_ascii_lowercase();
         let fam_key = header.family_name.to_ascii_lowercase();
+        let full_key = header.full_name.to_ascii_lowercase();
         if self.by_font_name.contains_key(&fn_key)
             && self.entries.contains_key(&(fam_key.clone(), bold, italic))
         {
@@ -687,25 +700,16 @@ impl FontCatalog {
             afm: RefCell::new(None),
         });
         self.by_font_name.entry(fn_key).or_insert(slot_id);
+        self.by_full_name.entry(full_key).or_insert(slot_id);
         self.entries
             .entry((fam_key, bold, italic))
             .or_insert(slot_id);
     }
 
     fn choose_default_family(&mut self) {
-        for pref in [
-            "roman-wp",
-            "itc galliard",
-            "bitstream charter",
-            "courier-wp",
-            "courier",
-        ] {
-            if self.entries.keys().any(|(f, _, _)| f == pref) {
-                self.default_family = Some(pref.to_string());
-                return;
-            }
+        if self.entries.keys().any(|(f, _, _)| f == "roman-wp") {
+            self.default_family = Some("roman-wp".to_string());
         }
-        self.default_family = self.entries.keys().next().map(|(f, _, _)| f.clone());
     }
 
     fn build_fallback_slots(&mut self) {
@@ -773,7 +777,7 @@ impl FontCatalog {
                 .entries
                 .get(&own)
                 .copied()
-                .or_else(|| Some(bundled_fonts::face_index(style)));
+                .or_else(|| Some(self.first_bundled + bundled_fonts::face_index(style)));
         }
         let raw = style.family.to_ascii_lowercase();
         if let Some(&slot_id) = self.by_font_name.get(&raw) {
@@ -782,18 +786,29 @@ impl FontCatalog {
             }
         }
 
+        if self.by_full_name.contains_key(&raw) {
+            let mut names = variants(&raw, style.bold, style.italic);
+            return names.find_map(|name| self.by_full_name.get(&name).copied());
+        }
+
+        let bold = style.bold || raw.contains("bold");
+        let italic = style.italic || raw.contains("italic") || raw.contains("oblique");
         for candidate in family_candidates(&raw) {
-            if let Some(slot_id) = self.lookup_family_slot(candidate, style.bold, style.italic) {
+            if let Some(slot_id) = self.lookup_family_slot(candidate, bold, italic) {
                 return Some(slot_id);
             }
         }
 
-        if let Some(def) = &self.default_family {
-            if let Some(slot_id) = self.lookup_family_slot(def, style.bold, style.italic) {
-                return Some(slot_id);
+        // An unknown face without serifs is not drawn with the default one.
+        let stand_in = bundled_fonts::face_index(style);
+        if bundled_fonts::is_serif(stand_in) {
+            if let Some(def) = &self.default_family {
+                if let Some(slot_id) = self.lookup_family_slot(def, bold, italic) {
+                    return Some(slot_id);
+                }
             }
         }
-        self.entries.values().next().copied()
+        (!self.slots.is_empty()).then_some(self.first_bundled + stand_in)
     }
 
     fn lookup_family_slot(&self, family: &str, bold: bool, italic: bool) -> Option<usize> {
@@ -825,6 +840,11 @@ impl FontCatalog {
     fn metrics_for(&self, style: &FontStyle) -> Option<Rc<AfmMetrics>> {
         let slot_id = self.resolve_slot(style)?;
         self.slots[slot_id].metrics()
+    }
+
+    /// Widths and line height of a style that do not come from the font it is drawn with.
+    fn table_face(&self, style: &FontStyle) -> Option<Rc<FaceWidths>> {
+        self.metrics_table.face(style)
     }
 
     /// Borrow a cached compact glyph bitmap directly without expanding 1-bit glyphs.
@@ -1099,8 +1119,32 @@ fn procedural_to_cached(
     })
 }
 
+/// Width of all characters of a line printer: 16.67 to the inch at 12 pt.
+const LINE_PRINTER_WIDTH_EM: i32 = 360;
+
+fn is_line_printer(style: &FontStyle) -> bool {
+    &*style.family == LINE_PRINTER
+}
+
+/// Cap height and descender depth that give the baselines WP uses for the fonts of a printer.
+fn printer_vertical(style: &FontStyle) -> Option<(i32, i32)> {
+    if style.family.starts_with(PRINTER_TIMES) {
+        Some((674, 217))
+    } else if style.family.starts_with(PRINTER_UNIVERS) {
+        Some((723, 207))
+    } else {
+        None
+    }
+}
+
 impl FontMetricsProvider for FontCatalog {
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
+        if let Some(width) = self.table_face(style).and_then(|face| face.width(ch)) {
+            return width;
+        }
+        if is_line_printer(style) {
+            return LINE_PRINTER_WIDTH_EM;
+        }
         match self.metrics_for(style) {
             Some(afm) => afm.char_width_em(ch),
             None => FallbackMetrics.char_width_em(style, ch),
@@ -1115,10 +1159,8 @@ impl FontMetricsProvider for FontCatalog {
     }
 
     fn char_advance_wpu(&self, style: &FontStyle, ch: char) -> i32 {
-        match self.metrics_for(style) {
-            Some(afm) => afm.char_advance_wpu(ch, style.size_50pt),
-            None => FallbackMetrics.char_advance_wpu(style, ch),
-        }
+        let sub = i64::from(self.char_width_em(style, ch)) * i64::from(style.size_50pt);
+        ((sub + 1500) / 3000) as i32
     }
 
     fn kern_wpu(&self, style: &FontStyle, left: char, right: char) -> i32 {
@@ -1129,9 +1171,33 @@ impl FontMetricsProvider for FontCatalog {
     }
 
     fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics {
+        let Some(afm) = self.metrics_for(style) else {
+            return FallbackMetrics.line_metrics_wpu(style);
+        };
+        let table = self.table_face(style);
+        let vertical = printer_vertical(style).or_else(|| table.as_ref().and_then(|face| face.vertical));
+        if vertical.is_none() && table.is_none() {
+            return line_metrics_from_afm(&afm, style.size_50pt);
+        }
+        let (cap, depth) = vertical.unwrap_or((afm.cap_height, afm.descender.abs()));
+        line_metrics_from_em(
+            style.size_50pt,
+            cap,
+            -depth,
+            afm.x_height,
+            afm.underline_position,
+            afm.underline_thickness,
+            self.is_fixed_pitch(style),
+        )
+    }
+
+    fn is_fixed_pitch(&self, style: &FontStyle) -> bool {
+        if let Some(face) = self.table_face(style) {
+            return face.fixed;
+        }
         match self.metrics_for(style) {
-            Some(afm) => line_metrics_from_afm(&afm, style.size_50pt),
-            None => FallbackMetrics.line_metrics_wpu(style),
+            Some(afm) => afm.is_fixed_pitch,
+            None => FallbackMetrics.is_fixed_pitch(style),
         }
     }
 }
@@ -1164,17 +1230,17 @@ fn family_candidates(raw_lower: &str) -> Vec<&str> {
         || trimmed.contains("roman")
         || trimmed.contains("dutch")
     {
-        out.extend(["roman-wp", "dutch 801", "dutch 823", "bitstream charter"]);
-    } else if trimmed.contains("courier") {
+        out.extend(["roman-wp", "dutch 801", "dutch 823"]);
+    } else if trimmed.contains("courier") || trimmed == "line printer" {
         out.extend(["courier-wp", "courier 10 pitch", "courier"]);
     } else if trimmed.contains("helve")
         || trimmed.contains("arial")
         || trimmed.contains("swiss")
         || trimmed.contains("univers")
     {
-        out.extend(["helve-wp", "swiss 721", "bitstream charter"]);
+        out.extend(["helve-wp", "swiss 721"]);
     } else if trimmed.contains("galliard") {
-        out.extend(["itc galliard", "roman-wp", "bitstream charter"]);
+        out.extend(["itc galliard", "roman-wp"]);
     } else if trimmed.contains("symbol") {
         out.extend(["symbol"]);
     } else if trimmed.contains("garamond") {

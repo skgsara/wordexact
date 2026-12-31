@@ -5,8 +5,10 @@
 //! decoder as a native one. The code table and its evidence are in
 //! `docs/re/22-real-file-comparison.md`.
 
+mod fonts;
 mod graphics;
 
+use fonts::{Font, Fonts};
 use std::collections::BTreeMap;
 
 use crate::codes::{
@@ -131,19 +133,11 @@ fn spacing_16_16(v: u16) -> u32 {
     hundredths * 65_536 / 100
 }
 
-struct FontEntry {
-    id: [u8; 3],
-    metrics: Vec<u8>,
-    name: String,
-}
-
 /// Prefix data of a WP 5.x file.
 struct Source<'a> {
     /// First packet of each type.
     packets: BTreeMap<u16, &'a [u8]>,
-    fonts: Vec<FontEntry>,
-    /// Font names of a WP 5.0 file, in order.
-    names: Vec<String>,
+    fonts: Fonts,
     pictures: Vec<&'a [u8]>,
 }
 
@@ -151,14 +145,11 @@ impl<'a> Source<'a> {
     /// Walk the chain of index blocks that starts at offset 16.
     fn parse(file: &'a [u8], doc_start: usize) -> Self {
         let mut packets: BTreeMap<u16, &'a [u8]> = BTreeMap::new();
-        let mut fonts = Vec::new();
-        let mut pool: &[u8] = &[];
-        let mut lists: &[u8] = &[];
         let mut pictures = Vec::new();
         let dword =
             |at: usize| Some(u32::from(word(file, at)?) | u32::from(word(file, at + 2)?) << 16);
         let mut pos = 16usize;
-        for _ in 0..64 {
+        for _ in 0..4096 {
             if pos < 16 || pos + 10 > doc_start.min(file.len()) || word(file, pos) != Some(0xFFFB) {
                 break;
             }
@@ -175,11 +166,8 @@ impl<'a> Source<'a> {
                     file.get(p..end)
                 });
                 if let Some(d) = data.filter(|d| !d.is_empty()) {
-                    match kind {
-                        0x07 => pool = d,
-                        0x0F => lists = d,
-                        0x08 => pictures = graphics::pictures(file, usize::try_from(ptr).unwrap_or(usize::MAX)),
-                        _ => {}
+                    if kind == 0x08 {
+                        pictures = graphics::pictures(file, usize::try_from(ptr).unwrap_or(usize::MAX));
                     }
                     packets.entry(kind).or_insert(d);
                 }
@@ -192,55 +180,13 @@ impl<'a> Source<'a> {
             }
             pos = next;
         }
-        for e in lists.chunks_exact(86) {
-            let at = usize::from(word(e, 18).unwrap_or(0));
-            fonts.push(FontEntry {
-                id: [e[20], e[21], e[22]],
-                metrics: e[27..45].to_vec(),
-                name: c_string(pool.get(at..).unwrap_or(&[])),
-            });
-        }
-        let names = pool.split(|&b| b == 0).map(c_string).collect();
+        let packet = |kind: u16| packets.get(&kind).copied().unwrap_or(&[]);
+        let fonts = Fonts::parse(packet(0x07), packet(0x0F), packet(0x30));
         Self {
             packets,
             fonts,
-            names,
             pictures,
         }
-    }
-
-    /// Typeface of a Font code (`0xD1 0x01`), without the weight and pitch words WP removes.
-    fn font_name(&self, body: &[u8]) -> String {
-        let listed = if body.len() >= 31 {
-            self.fonts
-                .iter()
-                .find(|f| f.id[..] == body[25..28])
-                .or_else(|| self.fonts.iter().find(|f| f.metrics[..] == body[5..23]))
-                .map(|f| f.name.as_str())
-        } else {
-            let at = if body.get(17) == Some(&0) { 19 } else { 25 };
-            body.get(at)
-                .and_then(|&i| self.names.get(usize::from(i)))
-                .map(String::as_str)
-        };
-        let mut name = listed.unwrap_or("");
-        name = name.split('(').next().unwrap_or("").trim_end();
-        while let Some((head, last)) = name.rsplit_once(' ') {
-            if !["Bold", "Italic", "Oblique", "Condensed", "Narrow"].contains(&last) {
-                break;
-            }
-            name = head.trim_end();
-        }
-        if !name.is_empty() {
-            return name.to_string();
-        }
-        // No name in the file: choose by the family the Font code describes.
-        match body.get(13..15) {
-            Some([0x04, 0x11]) => "Courier New",
-            Some([0x00, 0x10]) => "Arial",
-            _ => "Times New Roman",
-        }
-        .to_string()
     }
 }
 
@@ -256,8 +202,8 @@ fn font_size(body: &[u8]) -> Option<u16> {
 
 /// Automatic line height WP's converter assumes: 1/3 WPU per 1/50 point, 2 points more unless
 /// the font is a fixed-pitch one.
-fn line_height(body: &[u8], size: u16) -> u16 {
-    let fixed_pitch = body.get(16) == Some(&0x40);
+fn line_height(metrics: &[u8], size: u16) -> u16 {
+    let fixed_pitch = metrics.get(11) == Some(&0x40);
     (if fixed_pitch {
         size
     } else {
@@ -281,6 +227,13 @@ fn utf16z(s: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Space between two notes: as the last options code has it, and as last written to the document.
+#[derive(Clone, Copy)]
+struct NoteSpace {
+    now: u16,
+    written: u16,
+}
+
 struct TableRow {
     subgroup: u8,
     /// `(row height code, height)`.
@@ -292,7 +245,7 @@ struct TableRow {
 }
 
 struct Translator<'a> {
-    src: Source<'a>,
+    src: &'a Source<'a>,
     prefix: WpdPrefix,
     styles: BTreeMap<Vec<u8>, u16>,
     borders: BTreeMap<u8, u16>,
@@ -303,6 +256,8 @@ struct Translator<'a> {
     initial: Format,
     /// The formatting where the last Footnote/Endnote Options code stands, if there is one.
     note_format: Option<Format>,
+    /// Space between footnotes and between endnotes in WPU.
+    note_space: [NoteSpace; 2],
     box_options: [graphics::BoxOptions; 5],
 }
 
@@ -335,6 +290,8 @@ struct Stream {
     line: u16,
     /// Which style half the next `0xDB 0x03` closes.
     style_half: u8,
+    /// Prefix ID of the open style.
+    open_style: u16,
 }
 
 impl Stream {
@@ -349,6 +306,7 @@ impl Stream {
             page_used: false,
             line,
             style_half: 0,
+            open_style: 0,
         }
     }
 }
@@ -359,8 +317,9 @@ pub(crate) fn translate(file: &[u8], doc_start: usize) -> (WpdPrefix, Vec<u8>) {
     // The initial font packet holds a count, the font's packet number and its size.
     let font = prefix.packets.get(1).and_then(|p| last_words::<2>(&p.data));
     let [face, size] = font.unwrap_or([0, 600]);
+    let src = Source::parse(file, doc_start);
     let mut t = Translator {
-        src: Source::parse(file, doc_start),
+        src: &src,
         prefix,
         styles: BTreeMap::new(),
         borders: BTreeMap::new(),
@@ -377,6 +336,7 @@ pub(crate) fn translate(file: &[u8], doc_start: usize) -> (WpdPrefix, Vec<u8>) {
             attrs: [0; 16],
         },
         note_format: None,
+        note_space: [NoteSpace { now: 200, written: 200 }; 2],
         box_options: graphics::default_options(),
     };
     let mut out = encode_document_area(&open_style);
@@ -564,13 +524,21 @@ pub(crate) fn translate_mac_wp2(s: &[u8]) -> (WpdPrefix, Vec<u8>) {
 impl Translator<'_> {
     /// Document Initial Codes (prefix packet 3). WP 5.x starts fully justified; WP 6-8 does not.
     fn initial_codes(&mut self, out: &mut Vec<u8>) {
-        let codes = self.src.packets.get(&3).copied().unwrap_or(&[]);
-        let mut rest = codes;
+        let src = self.src;
+        if let Some((font, metrics, size)) = src.fonts.first() {
+            self.set_initial_font(&font, metrics, size);
+        }
+        let mut rest = src.packets.get(&3).copied().unwrap_or(&[]);
         let mut plain = Vec::new();
         let mut justified = false;
         while let Some((code, len)) = read_code(rest) {
             match code {
-                Code::Var(0xD1, 0x01, body) => self.set_initial_font(body),
+                Code::Var(0xD1, 0x01, body) => {
+                    if let Some(size) = font_size(body) {
+                        let font = self.src.fonts.of_code(body);
+                        self.set_initial_font(&font, body.get(5..23).unwrap_or(&[]), size);
+                    }
+                }
                 Code::Var(..) => {
                     justified |= matches!(code, Code::Var(0xD0, 0x06, _));
                     plain.extend_from_slice(&rest[..len]);
@@ -582,19 +550,21 @@ impl Translator<'_> {
         if !justified {
             put_nd(out, 0xD3, 0x05, &[1]);
         }
+        // The binding offset is a setting of the document in WP 5.x and a code in WP 6-8.
+        let offset = src.packets.get(&6).and_then(|d| word(d, 6)).unwrap_or(0);
+        if offset != 0 {
+            let [low, high] = offset.to_le_bytes();
+            put_nd(out, 0xD1, 0x0F, &[0, low, high]);
+        }
         let mut st = Stream::new(&self.initial, self.initial_line);
         self.stream(&plain, &mut st, out);
         self.initial = st.format;
     }
 
-    fn set_initial_font(&mut self, body: &[u8]) {
-        let Some(size) = font_size(body) else {
-            return;
-        };
-        let name = self.src.font_name(body);
-        self.initial_line = line_height(body, size);
+    fn set_initial_font(&mut self, font: &Font, metrics: &[u8], size: u16) {
+        self.initial_line = line_height(metrics, size);
         self.initial.size = size;
-        let pid = self.prefix.add_desired_font_packet(&name);
+        let pid = font.packet(&mut self.prefix);
         self.initial.face = pid;
         if let Some(pkt) = self.prefix.packets.get_mut(1) {
             pkt.data = [1u16, pid, size]
@@ -732,30 +702,36 @@ impl Translator<'_> {
             (0xD0, 0x07) if body.len() >= 2 => put_nd(out, 0xD1, 0x02, &body[1..2]),
             (0xD0, 0x08) if body.len() >= 4 => {
                 if let Some(pos) = PageNumberPosition::from_wpd_code(body[3]) {
-                    let size = self.prefix.initial_font().map_or(600, |(_, s)| s);
+                    // The number is printed in the font of this place.
+                    let mut code = RawVariableFunction::page_number_pos(pos, u32::from(st.format.size));
+                    code.body[2..4].copy_from_slice(&st.format.face.to_le_bytes());
                     let mut codes = Vec::new();
-                    put_token(&mut codes, RawVariableFunction::page_number_pos(pos, size));
+                    put_token(&mut codes, code);
                     self.page_code(true, st, &codes, out);
                 }
             }
             (0xD0, 0x0B) => {
-                // An undefined form (size 0) means the printer's standard letter page.
-                let (w, h) = match (word(body, 0), word(body, 2)) {
-                    (Some(w), Some(h)) if w >= 1200 && h >= 1200 => (w, h),
-                    _ => (10_200, 13_200),
-                };
-                put_token(
-                    out,
-                    RawVariableFunction::paper_size(i32::from(w), i32::from(h)),
-                );
+                // The old form comes first, then the new one, each of them twice. The height stands
+                // before the width. An undefined form (size 0) is the standard letter page.
+                let form = |at| (word(body, at), word(body, at + 2));
+                let (old, new) = (form(0), form(95));
+                if old != new {
+                    let (h, w) = match new {
+                        (Some(h), Some(w)) if w >= 1200 && h >= 1200 => (h, w),
+                        _ => (13_200, 10_200),
+                    };
+                    put_token(
+                        out,
+                        RawVariableFunction::paper_size(i32::from(w), i32::from(h)),
+                    );
+                }
             }
             // ---- Font ----
             (0xD1, 0x00) if body.len() >= 6 => put_nd(out, 0xD4, 0x18, &body[3..6]),
             (0xD1, 0x01) => {
                 if let Some(size) = font_size(body) {
-                    let name = self.src.font_name(body);
-                    let pid = self.prefix.add_desired_font_packet(&name);
-                    st.line = line_height(body, size);
+                    let pid = self.src.fonts.of_code(body).packet(&mut self.prefix);
+                    st.line = line_height(body.get(5..23).unwrap_or(&[]), size);
                     (st.format.size, st.format.face) = (size, pid);
                     put_token(out, RawVariableFunction::font_size(u32::from(size)));
                     put_token(out, RawVariableFunction::font_face(pid, u32::from(size)));
@@ -763,7 +739,14 @@ impl Translator<'_> {
             }
             // ---- Definitions ----
             (0xD2, 0x01) => st.column_def = column_def(body),
-            (0xD2, 0x03 | 0x04) => self.note_format = Some(st.format.clone()),
+            // Footnote and endnote options: the old ones in 78 bytes, then the new ones, which
+            // start with the line spacing and the space between notes.
+            (0xD2, 0x03 | 0x04) => {
+                self.note_format = Some(st.format.clone());
+                if let Some(between) = word(body, 78 + 2) {
+                    self.note_space[usize::from(sub - 3)].now = between;
+                }
+            }
             (0xD2, 0x0B) => {
                 self.table_def(body, out);
                 st.row = None;
@@ -819,6 +802,11 @@ impl Translator<'_> {
                 } else {
                     (NoteKind::Endnote, 7)
                 };
+                let space = &mut self.note_space[usize::from(sub)];
+                if space.now != space.written {
+                    space.written = space.now;
+                    put_nd(out, 0xD1, 0x07 + sub, &space.now.to_le_bytes());
+                }
                 let text = body.get(skip..).unwrap_or(&[]);
                 // A note that starts with its bare number takes the font and margins from the
                 // options code; only the tabs are those of its place.
@@ -923,6 +911,9 @@ impl Translator<'_> {
                 st.style_half = sub;
                 let (at, name_at) = if sub == 1 { (15, 18) } else { (9, 12) };
                 let pid = self.style(body.get(at).copied(), body.get(name_at..).unwrap_or(&[]));
+                if sub == 0 {
+                    st.open_style = pid;
+                }
                 let [p0, p1] = pid.to_le_bytes();
                 match sub {
                     0 => put_var(out, 0xDD, 0x00, &[0x82, 1, p0, p1, 3, 0, 0, 0, 0xFF]),
@@ -933,6 +924,16 @@ impl Translator<'_> {
             (0xDB, 0x03) => {
                 let sub = [0x01, 0x03, 0x0B][usize::from(st.style_half.min(2))];
                 put_var(out, 0xDD, sub, &[3, 0, 0]);
+                if st.style_half == 1 {
+                    let style = self.prefix.packet_by_id(st.open_style).and_then(|p| p.parse_style_data());
+                    for code in style.iter().flat_map(|s| &s.off_part1) {
+                        if let crate::codes::Token::AttrOff(attr) = code {
+                            if let Some(n) = st.format.attrs.get_mut(usize::from(attr.to_wpd_code())) {
+                                *n = n.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
             }
             // ---- Tables ----
             (0xDC, 0x01) | (0xDD, 0x01 | 0x03) => {
@@ -1037,11 +1038,15 @@ impl Translator<'_> {
         let (pid, _) = self.prefix.add_style_data_packet(
             &shown,
             StyleKind::Character,
-            &decode(&on_codes),
             &[],
+            &decode(&on_codes),
             &decode(&off_codes),
             &[],
         );
+        // The end of the style brings back what was in force before it.
+        if let Some(packet) = self.prefix.packets.iter_mut().find(|p| p.id == pid) {
+            packet.data[27] = 0;
+        }
         self.styles.insert(key, pid);
         pid
     }
@@ -1385,10 +1390,11 @@ fn fixed(b: u8, body: &[u8], st: &mut Stream, out: &mut Vec<u8>) {
         }
         (0xC4, &[attr]) if attr < 16 => {
             let n = &mut st.format.attrs[usize::from(attr)];
-            if *n > 0 || st.any_off {
-                *n = n.saturating_sub(1);
+            // One Off ends the attribute here; WP 6 counts, and needs an Off for every On.
+            for _ in 0..(*n).max(u8::from(st.any_off)) {
                 out.extend_from_slice(&[0xF3, attr, 0xF3]);
             }
+            *n = 0;
         }
         // Block Protect.
         (0xC5, &[off, ..]) => {
@@ -1525,6 +1531,7 @@ fn first_code(mut s: &[u8]) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codes::Token;
     use crate::convert::{detect_format, import_wp42, import_wp5, DocumentFormat};
     use crate::document::Document;
     use std::path::Path;
@@ -1584,14 +1591,101 @@ mod tests {
         assert_eq!(doc.reveal_codes_string().matches("Paper").count(), 0);
         assert!(doc.reveal_codes_string().contains("[Font Size:10pt]"));
 
-        let mut paper = words(&[10_200, 16_800]);
-        paper.resize(40, 0);
+        let mut paper = words(&[13_200, 10_200]);
+        paper.resize(95, 0);
+        paper.extend(words(&[16_800, 10_200]));
+        paper.resize(190, 0);
         let doc = import(&var(0xD0, 0x0B, &paper));
         assert!(
             doc.reveal_codes_string().contains("[Paper:8.50\"x14.00\"]"),
             "{}",
             doc.reveal_codes_string()
         );
+    }
+
+    /// WP 5.1 file whose prefix holds `packets` (type, data).
+    fn wp51_with(packets: &[(u16, Vec<u8>)], area: &[u8]) -> Vec<u8> {
+        let index = 10 * (packets.len() + 1);
+        let area_at = 16 + index + packets.iter().map(|p| p.1.len()).sum::<usize>();
+        let mut f = vec![0xFF, b'W', b'P', b'C'];
+        f.extend_from_slice(&(area_at as u32).to_le_bytes());
+        f.extend_from_slice(&[1, 10, 0, 1, 0, 0, 0, 0, 0xFB, 0xFF]);
+        f.extend_from_slice(&(packets.len() as u16 + 1).to_le_bytes());
+        f.extend_from_slice(&(index as u16).to_le_bytes());
+        f.extend_from_slice(&[0; 4]);
+        let mut at = 16 + index;
+        for (kind, data) in packets {
+            f.extend_from_slice(&kind.to_le_bytes());
+            f.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            f.extend_from_slice(&(at as u32).to_le_bytes());
+            at += data.len();
+        }
+        packets.iter().for_each(|p| f.extend_from_slice(&p.1));
+        f.extend_from_slice(area);
+        f
+    }
+
+    #[test]
+    fn a_text_without_font_codes_has_the_first_font_of_the_list() {
+        let mut dos = vec![0u8; 86];
+        dos[27 + 9] = 0x04;
+        dos[47..49].copy_from_slice(&500u16.to_le_bytes());
+        let file = wp51_with(&[(0x07, b"Courier 10cpi\0".to_vec()), (0x0F, dos)], b"text");
+        let doc = import_wp5(&file, None).expect("import");
+        let prefix = doc.wpd_prefix().expect("prefix");
+        assert_eq!(prefix.initial_font(), Some(("Courier 10cpi".to_owned(), 500)));
+        assert_eq!(prefix.initial_layout_face(), Some(("Printer Courier".to_owned(), 500)));
+
+        let mut windows = vec![0u8; 171];
+        windows[26..28].copy_from_slice(&550u16.to_le_bytes());
+        windows[53..53 + 9].copy_from_slice(b"CG Times\0");
+        let doc = import_wp5(&wp51_with(&[(0x30, windows)], b"text"), None).expect("import");
+        let font = doc.wpd_prefix().and_then(WpdPrefix::initial_font);
+        assert_eq!(font, Some(("CG Times".to_owned(), 550)));
+    }
+
+    #[test]
+    fn one_off_code_ends_an_attribute_that_is_on_twice() {
+        // WP 6-8 counts, WP 5.x does not, so WP writes an Off for every On.
+        let doc = import(b"\xC3\x0C\xC3\xC3\x0C\xC3aa\xC4\x0C\xC4bb");
+        let codes = doc.reveal_codes_string();
+        let (on, off) = codes.split_once("aa").expect("text");
+        assert_eq!((on.matches("[Bold").count(), off.matches("[Bold Off]").count()), (2, 2), "{codes}");
+        assert!(off.ends_with("bb"), "{codes}");
+    }
+
+    #[test]
+    fn note_options_set_the_space_between_notes() {
+        let options = |space: u16| {
+            let new = [words(&[256, space, 600]), vec![0; 72]].concat();
+            var(0xD2, 0x03, &[vec![0; 78], new].concat())
+        };
+        let note = || var(0xD6, 0x00, &[&[0; 3][..], b"note"].concat());
+        let spaces = |space: u16| {
+            let doc = import(&[options(space), b"x".to_vec(), note()].concat());
+            let codes: Vec<_> = doc.tokens().iter().cloned().collect();
+            codes
+                .iter()
+                .filter_map(|t| match t {
+                    Token::RawVariable(v) if (v.group, v.subgroup) == (0xD1, 0x07) => Some(v.body[3..5].to_vec()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spaces(100), [100u16.to_le_bytes().to_vec()]);
+        assert!(spaces(200).is_empty(), "200 is what WP 8.1 has anyway");
+    }
+
+    #[test]
+    fn page_numbers_have_the_font_of_the_place_of_their_code() {
+        let mut font = vec![0u8; 31];
+        font[28..30].copy_from_slice(&450u16.to_le_bytes());
+        let doc = import(&[var(0xD1, 0x01, &font), var(0xD0, 0x08, &[0, 0, 0, 6]), b"x".to_vec()].concat());
+        let size = doc.tokens().iter().find_map(|t| match t {
+            Token::RawVariable(v) => v.page_number_position().and_then(|p| p.2),
+            _ => None,
+        });
+        assert_eq!(size, Some(450));
     }
 
     #[test]

@@ -114,6 +114,15 @@ pub struct RawVariableFunction {
     pub body: Vec<u8>,
 }
 
+/// Page on which the text after a Force Page code goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForcedPage {
+    Even,
+    Odd,
+    /// The next page, unless this one is still empty.
+    New,
+}
+
 impl RawVariableFunction {
     /// Function flags byte (`body[0]`), if present.
     pub fn flags(&self) -> Option<u8> {
@@ -217,7 +226,13 @@ impl RawVariableFunction {
         if self.is_hard_page() {
             return Some(Token::HardPage);
         }
-        if !matches!(self.group, 0xD1 | 0xD2 | 0xE0) || self.flags() != Some(0) {
+        // The low bits of a margin code's flags vary in WP's own files and change nothing.
+        let ignored_flags = match self.group {
+            0xD1 | 0xD2 => 0x3F,
+            0xE0 => 0,
+            _ => return None,
+        };
+        if self.flags()? & !ignored_flags != 0 {
             return None;
         }
         let (non_del, _) = self.non_deletable_and_deletable()?;
@@ -1048,7 +1063,7 @@ impl RawVariableFunction {
         }
         if let Some(opt) = self.footnote_option() {
             return Some(match opt {
-                FootnoteOption::SeparatorWidth(_) => "Footnote Sep Ln".to_string(),
+                FootnoteOption::Separator { .. } => "Footnote Sep Ln".to_string(),
                 FootnoteOption::SpaceBetween(_) => "Footnote Space".to_string(),
                 FootnoteOption::RestartEachPage(_) => "Footnote Num Each Pg".to_string(),
             });
@@ -1558,7 +1573,7 @@ impl RawVariableFunction {
     /// Build a live-verified Tab Set (`0xD3 0x04`) variable function.
     ///
     /// Wire format verified against WP 8.1 (`p_tabtypes.wpd`):
-    /// `flags=0x00`, `nd = [rel: u8, origin_wpu: u16 LE, count: u16 LE, pos_0: u16 LE, (type: u8, pos: u16 LE) * (count - 1)]`,
+    /// `flags=0x00`, `nd = [rel: u8, origin_wpu: u16 LE, count: u8, (type: u8, pos: u16 LE) * count]`,
     /// followed by WP 8.1's standard 10-byte deletable trailer.
     pub fn tab_set(def: &TabSetDef) -> Self {
         let mut sorted = def.stops.clone();
@@ -1568,10 +1583,10 @@ impl RawVariableFunction {
         let mut nd = Vec::with_capacity(7 + sorted.len() * 3);
         nd.push(if def.relative { 1 } else { 0 });
         nd.extend_from_slice(&def.origin_wpu.to_le_bytes());
-        // WP 8.1 writes an implicit pos_0 = 0 slot followed by explicit `(type, pos)` triples.
-        let count = (sorted.len() + 1).min(u16::MAX as usize) as u16;
-        nd.extend_from_slice(&count.to_le_bytes());
-        nd.extend_from_slice(&0u16.to_le_bytes());
+        // WP 8.1 starts the list with a stop at position 0.
+        sorted.truncate(254);
+        nd.push(sorted.len() as u8 + 1);
+        nd.extend_from_slice(&[0, 0, 0]);
         for stop in &sorted {
             nd.push(stop.to_wpd_type_byte());
             nd.extend_from_slice(&stop.pos_wpu.to_le_bytes());
@@ -1596,21 +1611,16 @@ impl RawVariableFunction {
             return None;
         }
         let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 7 {
+        // Flag, origin (u16), number of entries (u8), then type (u8) and position (u16) of each.
+        if nd.len() < 4 {
             return None;
         }
         let relative = nd[0] != 0;
         let origin_wpu = u16::from_le_bytes([nd[1], nd[2]]);
-        let count = u16::from_le_bytes([nd[3], nd[4]]) as usize;
-        let first_pos = u16::from_le_bytes([nd[5], nd[6]]);
         let mut stops = Vec::new();
-        let mut cur_pos = first_pos;
+        let mut cur_pos = 0u16;
         let mut last_type = 0x00u8;
-        let mut off = 7usize;
-        // Skip implicit zero-origin stop if non-empty stops follow; otherwise record it if > 0.
-        if first_pos > 0 && count == 1 {
-            stops.push(TabStop::from_wpd(first_pos, 0x00));
-        }
+        let mut off = 4usize;
         while off + 3 <= nd.len() {
             let ty = nd[off];
             let val = u16::from_le_bytes([nd[off + 1], nd[off + 2]]);
@@ -1777,6 +1787,70 @@ impl RawVariableFunction {
             group: 0xD3,
             subgroup: 0x03,
             body: vec![0x00, 0x01, 0x00, val, 0x0A],
+        }
+    }
+
+    /// Right H-Zone (`0xD3 0x03`) as stored, in 1/256 of the line width.
+    pub fn hzone_right_256(&self) -> Option<u8> {
+        if (self.group, self.subgroup) != (0xD3, 0x03) {
+            return None;
+        }
+        self.non_deletable_and_deletable()?.0.first().copied()
+    }
+
+    /// Two-letter code of the language from here on (`0xD4 0x1C`).
+    pub fn language(&self) -> Option<[u8; 2]> {
+        if (self.group, self.subgroup) != (0xD4, 0x1C) {
+            return None;
+        }
+        match *self.non_deletable_and_deletable()?.0 {
+            [a, b, ..] => Some([a, b]),
+            _ => None,
+        }
+    }
+
+    /// Decode Letter and Word Spacing (`0xD4 0x23`): widths in percent of the normal ones.
+    pub fn letter_word_spacing(&self) -> Option<(u16, u16)> {
+        if (self.group, self.subgroup) != (0xD4, 0x23) {
+            return None;
+        }
+        match *self.non_deletable_and_deletable()?.0 {
+            [a, b, c, d, ..] => Some((u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]))),
+            _ => None,
+        }
+    }
+
+    /// Decode Force Page (`0xD3 0x13`).
+    pub fn force_page(&self) -> Option<ForcedPage> {
+        if (self.group, self.subgroup) != (0xD3, 0x13) {
+            return None;
+        }
+        Some(match self.non_deletable_and_deletable()?.0.first()? {
+            0 => ForcedPage::Even,
+            1 => ForcedPage::Odd,
+            _ => ForcedPage::New,
+        })
+    }
+
+    /// Decode Line Height (`0xD3 0x00`) in WPU; 0 = automatic.
+    pub fn fixed_line_height(&self) -> Option<i32> {
+        if (self.group, self.subgroup) != (0xD3, 0x00) {
+            return None;
+        }
+        match *self.non_deletable_and_deletable()?.0 {
+            [a, b, ..] => Some(i32::from(u16::from_le_bytes([a, b]))),
+            _ => None,
+        }
+    }
+
+    /// Decode a Binding Offset (`0xD1 0x0F`): the edge (0 = left) and its width.
+    pub fn binding_offset(&self) -> Option<(u8, i32)> {
+        if (self.group, self.subgroup) != (0xD1, 0x0F) {
+            return None;
+        }
+        match *self.non_deletable_and_deletable()?.0 {
+            [edge, lo, hi, ..] => Some((edge, i32::from(u16::from_le_bytes([lo, hi])))),
+            _ => None,
         }
     }
 
@@ -2378,7 +2452,7 @@ impl RawVariableFunction {
         Some(match self.subgroup {
             0x07 => FootnoteOption::SpaceBetween(word(0)?),
             0x0B => FootnoteOption::RestartEachPage(*nd.first()? != 0),
-            _ => FootnoteOption::SeparatorWidth(word(5)?),
+            _ => FootnoteOption::Separator { width: word(5)?, above: word(0)?, below: word(2)? },
         })
     }
 
@@ -2387,13 +2461,15 @@ impl RawVariableFunction {
         let word = |v: i32| (v.clamp(0, i32::from(u16::MAX)) as u16).to_le_bytes();
         let [w0, w1] = word(opts.separator_width_wpu);
         let [p0, p1] = line_pid.to_le_bytes();
+        let [a0, a1] = word(opts.space_above_separator_wpu);
+        let [b0, b1] = word(opts.space_below_separator_wpu);
         [
             Self {
                 group: 0xD1,
                 subgroup: 0x0E,
-                // WP 8.1 defaults: 0xC0 WPU above and below, line at the left margin.
+                // Space above and below, line at the left margin.
                 body: vec![
-                    0x80, 0x01, p0, p1, 0x09, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00, w0, w1, 0x00, 0x00,
+                    0x80, 0x01, p0, p1, 0x09, 0x00, a0, a1, b0, b1, 0x00, w0, w1, 0x00, 0x00,
                 ],
             },
             Self::from_nd(0xD1, 0x07, &word(opts.space_between_notes_wpu)),
@@ -2874,7 +2950,7 @@ impl CounterCode {
 /// One native footnote formatting code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FootnoteOption {
-    SeparatorWidth(i32),
+    Separator { width: i32, above: i32, below: i32 },
     SpaceBetween(i32),
     RestartEachPage(bool),
 }
@@ -2882,7 +2958,11 @@ pub enum FootnoteOption {
 impl FootnoteOptions {
     pub fn apply(&mut self, option: FootnoteOption) {
         match option {
-            FootnoteOption::SeparatorWidth(w) => self.separator_width_wpu = w,
+            FootnoteOption::Separator { width, above, below } => {
+                self.separator_width_wpu = width;
+                self.space_above_separator_wpu = above;
+                self.space_below_separator_wpu = below;
+            }
             FootnoteOption::SpaceBetween(w) => self.space_between_notes_wpu = w,
             FootnoteOption::RestartEachPage(r) => self.restart_each_page = r,
         }
@@ -2895,6 +2975,8 @@ pub struct FootnoteOptions {
     pub restart_each_page: bool,
     pub separator_width_wpu: i32,
     pub space_between_notes_wpu: i32,
+    pub space_above_separator_wpu: i32,
+    pub space_below_separator_wpu: i32,
 }
 
 impl Default for FootnoteOptions {
@@ -2902,7 +2984,9 @@ impl Default for FootnoteOptions {
         Self {
             restart_each_page: false,
             separator_width_wpu: 2400, // 2.0" WP 8.1 default footnote separator line
-            space_between_notes_wpu: 100,
+            space_between_notes_wpu: 200,
+            space_above_separator_wpu: 192,
+            space_below_separator_wpu: 192,
         }
     }
 }

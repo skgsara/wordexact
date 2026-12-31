@@ -604,6 +604,24 @@ impl PrefixPacket {
         }
         String::from_utf16(&units).ok()
     }
+
+    /// Full name of the installed face that WP 8.1 lays text out with for a Desired Font (`0x55`).
+    pub fn layout_face(&self) -> Option<String> {
+        if self.packet_type != PACKET_DESIRED_FONT {
+            return None;
+        }
+        crate::font_choice::layout_face(&self.data, self.desired_font_name().as_deref())
+    }
+}
+
+fn font_descriptor(start: &[u8], font_name: &str) -> Vec<u8> {
+    // Name with the end WP 8.1 writes for the fonts in its own list.
+    let mut tail: Vec<u8> = font_name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    tail.extend_from_slice(&[0; 8]);
+    let mut data = start.to_vec();
+    data.extend_from_slice(&u16::try_from(tail.len()).unwrap_or(u16::MAX).to_le_bytes());
+    data.extend_from_slice(&tail);
+    data
 }
 
 /// Complete parsed prefix area of a WordPerfect 6/7/8 document.
@@ -875,6 +893,17 @@ impl WpdPrefix {
     /// WP 6/7/8 stores the Initial Font packet payload as `[count_u16, font_pid_u16, size_50pt_u16]`,
     /// where `size_50pt = 600` represents `12.0 pt`.
     pub fn initial_font(&self) -> Option<(String, u32)> {
+        let (font_pkt, size_50pt) = self.initial_font_packet()?;
+        Some((font_pkt.desired_font_name()?, size_50pt))
+    }
+
+    /// The face that WP 8.1 lays out the initial font with, and its size.
+    pub fn initial_layout_face(&self) -> Option<(String, u32)> {
+        let (font_pkt, size_50pt) = self.initial_font_packet()?;
+        Some((font_pkt.layout_face()?, size_50pt))
+    }
+
+    fn initial_font_packet(&self) -> Option<(&PrefixPacket, u32)> {
         let pkt = self
             .packets
             .iter()
@@ -884,9 +913,7 @@ impl WpdPrefix {
         if size_50pt == 0 {
             return None;
         }
-        let font_pkt = self.packet_by_id(font_pid)?;
-        let name = font_pkt.desired_font_name()?;
-        Some((name, size_50pt))
+        Some((self.packet_by_id(font_pid)?, size_50pt))
     }
 
     /// Slice the document area from `bytes`, honoring the extended header `file_size` when valid.
@@ -1396,13 +1423,34 @@ impl WpdPrefix {
 
     /// Encode `tokens` as a type-`0x08` Subdocument packet and return its 1-based prefix ID.
     pub fn add_subdocument_packet(&mut self, tokens: &[Token]) -> u16 {
-        let inner = super::stream::encode_document_area(tokens);
-        let data = PrefixPacket::make_subdocument_data(&inner);
+        let data = PrefixPacket::make_subdocument_data(&self.encode_text(tokens));
         self.append_packet(0x02, PACKET_SUBDOCUMENT, 1, data)
+    }
+
+    /// The bytes of `tokens` in this file, whose bytes may stand for other characters than usual.
+    fn encode_text(&self, tokens: &[Token]) -> Vec<u8> {
+        match super::ByteCharacters::of(self) {
+            Some(characters) => {
+                let tokens: Vec<Token> = tokens.iter().map(|t| characters.encode(t).into_owned()).collect();
+                super::stream::encode_document_area(&tokens)
+            }
+            None => super::stream::encode_document_area(tokens),
+        }
+    }
+
+    /// The text of a type-`0x08` Subdocument packet.
+    pub fn subdocument_tokens(&self, pid: u16) -> Option<Vec<Token>> {
+        let stream = self.packet_by_id(pid)?.subdocument_stream_bytes()?;
+        let mut tokens = super::stream::decode_document_area(stream).ok()?;
+        if let Some(characters) = super::ByteCharacters::of(self) {
+            characters.decode(&mut tokens);
+        }
+        Some(tokens)
     }
 
     /// Replace the encoded token stream inside an existing type-`0x08` Subdocument packet.
     pub fn update_subdocument_packet(&mut self, pid: u16, tokens: &[Token]) -> bool {
+        let inner = self.encode_text(tokens);
         let Some(pkt) = self
             .packets
             .iter_mut()
@@ -1410,7 +1458,6 @@ impl WpdPrefix {
         else {
             return false;
         };
-        let inner = super::stream::encode_document_area(tokens);
         pkt.data = PrefixPacket::make_subdocument_data(&inner);
         true
     }
@@ -1433,10 +1480,6 @@ impl WpdPrefix {
             return existing.id;
         }
 
-        // Name with the end WP 8.1 writes for the fonts in its own list.
-        let mut tail: Vec<u8> = font_name.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        tail.extend_from_slice(&[0; 8]);
-
         // Average width, ascent, height of x, descent (all of 10000), slant, family, pitch and
         // weight. WP goes by the name, and by these if it does not have the font.
         const SANS: [&str; 16] = [
@@ -1444,30 +1487,33 @@ impl WpdPrefix {
             "verdana", "tahoma", "calibri", "geneva", "avant garde", "kabel", "segoe",
         ];
         let lower = font_name.to_ascii_lowercase();
-        let mut header: [u8; 24] = if lower.contains("courier") || lower.contains("mono") {
+        let header: [u8; 22] = if lower.contains("courier") || lower.contains("mono") {
             [
                 0x3C, 0x00, 0xA6, 0x18, 0xF4, 0x10, 0x04, 0x06, 0x00, 0x00, 0x01, 0x39, 0x10, 0x00,
-                0x70, 0x60, 0x00, 0x2B, 0x05, 0x00, 0x00, 0x14, 0x00, 0x00,
+                0x70, 0x60, 0x00, 0x2B, 0x05, 0x00, 0x00, 0x14,
             ]
         } else if SANS.iter().any(|s| lower.contains(s)) {
             [
                 0x2C, 0x00, 0x0C, 0x1C, 0x6E, 0x14, 0x16, 0x08, 0x00, 0x00, 0x16, 0x41, 0x10, 0x00,
-                0x70, 0x60, 0x00, 0x17, 0x08, 0x00, 0x00, 0x14, 0x00, 0x00,
+                0x70, 0x60, 0x00, 0x17, 0x08, 0x00, 0x00, 0x14,
             ]
         } else {
             [
                 0x29, 0x00, 0xEA, 0x1A, 0x62, 0x11, 0x34, 0x08, 0x00, 0x00, 0x11, 0x09, 0x10, 0x00,
-                0x70, 0x60, 0x00, 0x1B, 0x01, 0x00, 0x00, 0x14, 0x00, 0x00,
+                0x70, 0x60, 0x00, 0x1B, 0x01, 0x00, 0x00, 0x14,
             ]
         };
-        let tail_len = (tail.len() as u16).to_le_bytes();
-        header[22] = tail_len[0];
-        header[23] = tail_len[1];
+        self.append_packet(0x00, PACKET_DESIRED_FONT, 1, font_descriptor(&header, font_name))
+    }
 
-        let mut data = Vec::with_capacity(24 + tail.len());
-        data.extend_from_slice(&header);
-        data.extend_from_slice(&tail);
-        self.append_packet(0x00, PACKET_DESIRED_FONT, 1, data)
+    /// The Desired Font packet with the first 22 bytes and the name given.
+    pub(crate) fn add_font_descriptor(&mut self, start: &[u8], font_name: &str) -> u16 {
+        let data = font_descriptor(start, font_name);
+        let known = self.packets.iter().find(|p| p.packet_type == PACKET_DESIRED_FONT && p.data == data);
+        match known {
+            Some(p) => p.id,
+            None => self.append_packet(0x00, PACKET_DESIRED_FONT, 1, data),
+        }
     }
 
     /// Append a Style Data (`0x30`) packet and return `(pid, hash)`.

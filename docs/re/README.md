@@ -68,3 +68,6 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 - [24-native-merge.md](24-native-merge.md) — WP 8.1's own merge codes and what each command does in a merge, automatic dates and their formats, labels, subdivided pages and lines between columns.
 - [25-native-tables.md](25-native-tables.md) — WP 8.1's own codes for tables, rows, cells and floating cells, how WP draws and changes tables, calculation, and conversion of old wordexact files.
 - [26-native-refs.md](26-native-refs.md) — WP 8.1's own codes for links, marks, lists, indexes, tables of authorities, cross-references and subdocuments, what Generate writes, and conversion of old wordexact files.
+
+## Phase 13 (canvas and print fidelity)
+- [27-line-breaking.md](27-line-breaking.md) — How WP 8.1 fills lines and pages: widths, justified lines, tabs and indents, line heights, page ends, notes, styles, the choice of font, and the metrics table.

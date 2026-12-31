@@ -2,6 +2,7 @@
 
 pub mod buffer;
 mod bundled_fonts;
+mod metrics_table;
 pub mod fallback_glyphs;
 pub mod font;
 mod ft_ffi;

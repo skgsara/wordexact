@@ -24,7 +24,7 @@ Both long-standing deltas flagged at the end of Phase 5 M2/M3 were traced to exa
 | Subgroup(s) | Action | Reveal Label | Notes |
 |---|---|---|---|
 | `0x00` | `BackTab` | `[Hd Back Tab]` | Pops an immediately preceding plain tab, or outdents `first_line_hang_wpu` by one default tab interval |
-| `0x10`/`0x11`, `0x12`/`0x13` | `LeftTab` (plain / dot) | `[LTab]` / `[...LTab]` | Emits `0x11` (plain) or `0x12` (dot leader) |
+| `0x10`/`0x11`, `0x12`/`0x13` | `LeftTab` (plain / dot) | `[LTab]` / `[...LTab]` | `0x10`, `0x12` hard: a left tab at any stop. `0x11`, `0x13` soft: take the kind of the stop (see 27) |
 | `0x30` | `LeftIndent` | `[Hd Left Ind]` | Sets `temp_left_indent_wpu` to next tab stop |
 | `0x38` | `DoubleIndent` | `[Hd Left/Right Ind]` | Sets **both** `temp_left_indent_wpu` and `temp_right_indent_wpu`, and **immediately updates `line_margin_right` on line 1** |
 | `0x40`, `0x42` | `CenterOnMargins` (plain / dot) | `[Hd Center on Marg]` / `[...Center]` | Inline `TabTarget::MarginCenter` (`avail_sub / 2`) |

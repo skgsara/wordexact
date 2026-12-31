@@ -1,4 +1,4 @@
-//! Freely licensed Type 1 fonts compiled into the binary, used only when no font is found on disk.
+//! Freely licensed Type 1 fonts compiled into the binary, used where no font on disk will do.
 //!
 //! TeX Gyre Termes, Heros and Cursor (GUST Font License) share the advance widths of Times,
 //! Helvetica and Courier, so text laid out with them also fits the Base-14 fonts named in
@@ -124,6 +124,11 @@ pub(crate) fn extra_glyph_name(ch: char) -> Option<&'static str> {
 pub(crate) fn face_index(style: &FontStyle) -> usize {
     let base14 = base14_font_name(style);
     FACES.iter().position(|f| f.base14 == base14).unwrap_or(0)
+}
+
+/// Whether the face at an index of `FACES` stands in for faces with serifs.
+pub(crate) fn is_serif(index: usize) -> bool {
+    FACES[index].base14.starts_with("Times")
 }
 
 #[cfg(test)]

@@ -301,11 +301,7 @@ impl RegionBoxes {
 }
 
 fn subdocument(doc: &Document, pid: u16) -> Vec<Token> {
-    doc.wpd_prefix()
-        .and_then(|p| p.packet_by_id(pid))
-        .and_then(|p| p.subdocument_stream_bytes())
-        .and_then(|b| crate::wpd::decode_document_area(b).ok())
-        .unwrap_or_default()
+    doc.subdocument_tokens(pid).unwrap_or_default()
 }
 
 /// Lay out the text of a box or a caption in the document's initial font.
@@ -338,7 +334,7 @@ fn line_right(l: &LayoutLine) -> i32 {
 }
 
 /// Draw the parallel lines of a style, starting at `y0` (horizontal) or `x0` (vertical).
-fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical: bool, x: i32, y: i32, length: i32) {
+pub(super) fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical: bool, x: i32, y: i32, length: i32) {
     let mut at = 0;
     for l in &style.lines {
         let t = i32::from(l.width).max(1);
@@ -807,7 +803,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
 
 /// Equations have the document's initial font, whatever font is in use where they stand.
 fn equation_style(at: &Place) -> FontStyle {
-    let (family, size) = at.doc.wpd_prefix().and_then(|p| p.initial_font()).unwrap_or_else(|| {
+    let (family, size) = at.doc.wpd_prefix().and_then(|p| p.initial_layout_face()).unwrap_or_else(|| {
         (at.options.default_font_family.clone(), at.options.default_size_50pt)
     });
     FontStyle { family: family.into(), size_50pt: size.max(50), bold: false, italic: false }

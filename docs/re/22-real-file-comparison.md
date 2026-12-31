@@ -16,7 +16,7 @@ Phase 11, items 1 and 2. Reference: genuine WP 8.1 for Linux (`xwp` and its conv
   * `meta.json`: status and page counts. `printed_pages`, when present, is the `%%Pages` count
     of WP's own PostScript output (see below).
 * `compare` runs `wp-cli` on the original file and reports, as JSON and a table: import errors, text
-  equal, page count equal, raw codes, missing graphics, merge codes and, for legacy files, the
+  equal, page count equal, soft line ends with the same text on both sides, raw codes, missing graphics, merge codes and, for legacy files, the
   formatting codes in front of every letter compared with those in `cvt.wpd`.
 
 The script reads both sides with its own small WP 6-8 reader, so an error in wordexact's reader
@@ -44,6 +44,9 @@ Before = `main` when this work began, after = this work; both measured with the 
 | native, after | 49 | 0 | 49 | 26 | | 27,422 |
 | shipped, before | 99 | 0 | 48 | 86 | | 7,158 |
 | shipped, after | 99 | 0 | 99 | 86 | | 6,988 |
+
+This table is from phase 11. Page counts and equal soft line ends after the layout work of phase 13 are in
+[27-line-breaking.md](27-line-breaking.md), section 8.
 
 For native and shipped files the gain comes from leaving out Undo text (section 4).
 
@@ -93,6 +96,8 @@ wrong; WP ignores it.
 | `D6 00`, `D6 01` | `D7 00`, `D7 02` | footnote text from 15 + 2 x byte 3 (pages it runs on to), endnote from 7 |
 | `D7 00/01` | `D4 0A/0B`, from 20h `D4 0C/0D` | table of contents level, list number + 11h |
 | `D7 07`, `D7 08` | `D5 0C` text `D5 0D`, `D4 08` | cross-reference (only kind 1, paragraph, was seen), target |
+| `D0 0B` | `D1 11` | paper size: old form, then the new one from byte 95, height before width; nothing if both are equal |
+| `D2 03`, `D2 04` | `D1 07`, `D1 08` before the next note | space between notes, if not 200 |
 | `D8 00` | `D4 20` today's date `D4 21` | |
 | `D9 05` | `D3 07`, `D3 0A` | extra leading as paragraph spacing: 1 + extra / line, line = (size + 100) / 3, for fixed-pitch fonts size / 3 (size in 1/50 pt) |
 | `DB 00..03` | `DD` + packet 30h | style with the codes of the 5.x style packet |
@@ -101,8 +106,10 @@ wrong; WP ignores it.
 Tab class from `C1` flags: high three bits 0: `10`, 2: `D0` (with bit 3 `90`), 3: `80`, 4 and 5:
 `00`, 6: `48` (with bit 3 `50`), 7: `40`; `+2` for flag 10h (dot leader), `+1` for flag 02h.
 
-Two rules that are not one code for one code:
+Rules that are not one code for one code:
 
+* WP 5.x does not count how often an attribute is on; `cvt` writes an Off for every On.
+* The initial font and the binding offset come from the prefix: see [27-line-breaking.md](27-line-breaking.md).
 * A page code (margins top/bottom, page numbering, header, footer) after the first text of a page
   becomes a Delay Codes function `D1 15`, `80 01 <pid> 04 00 00 00 01 00`, whose subdocument packet holds the code.
 * A WP 5.x note or header goes on with the font, side margins and tabs in force where it stands; a
@@ -164,7 +171,9 @@ with the prefix of a file that has it, between letters.
 | `DD 04`-`DD 09` | Para Style | 805 / 46 | `82 01 <pid> ..` |
 
 wordexact already decoded some of these. The others now have WP's name in Reveal Codes instead of
-`[Var:....]`; they are kept unchanged in the file and have **no effect on layout yet**.
+`[Var:....]`; they are kept unchanged in the file. Those that change lines and pages (`D3 0A` to `0D`,
+`D3 0F`, `D3 13`, `D3 00` fixed line height, `D4 23`, `D1 0F` binding offset) now do so as in WP: see
+[27-line-breaking.md](27-line-breaking.md).
 
 ### Not shown by WP
 
@@ -177,15 +186,15 @@ These show nothing in WP's Reveal Codes. wordexact still shows them as raw codes
 | `E2 01`, `E2 02` | 227 / 24, 481 / 26 | `00 00 00` | empty |
 | `E2 0A` | 172 / 17 | `00 04 00 <pid> 00 00` | |
 | `D1 16`, `D1 17` | 89 / 19 | `03 07 00 01 <pid> <2> 02 00`; `03 00 00` | begin and end of delayed codes that have come due; same pid as their `D1 15` |
-| `D1 0F`, `D1 13` | 28 / 10, 23 / 8 | `00 03 00 00 00 00`; `00 01 00 <0/1>` | in front of a paper size |
-| `D4 10` | 178 / 6 | `03 02 00 FF FF` | unknown |
+| `D1 0F` | 28 / 10 | `00 03 00 <edge> <width>` | binding offset |
+| `D1 13` | 23 / 8 | `00 01 00 <0/1>` | in front of a paper size |
+| `D4 10` | 178 / 6 | `03 02 00 FF FF` | end of the visible part of a table row of fixed height; the text up to `8D` is hidden |
 | `D0 14`, `D0 16` | 307 / 54 | as other line ends | soft line end after a hyphen; no space |
 | `88` | 10,681 / 61 | | end of centred or aligned text |
 | `9B`, `9C`, `BC`, `B0`, `8C`, `8D`, `A2`, `A3`, `90` | 238, 47, 350, 261, 1,574, 444, 5, 5, 3 | | |
 | `F1 n id` | 4,152 / 74 | `F1 <0..3> <u16> F1` | Undo: 0..1 encloses deleted text, 2..3 inserted text |
 
-`87` (140 / 25 files; WP 5.x `99`) is a dormant hard return: WP shows `HRt` and starts a line, wordexact does not
-start one yet. That needs the rule for the top of a page and is left open.
+`87` (140 / 25 files; WP 5.x `99`) is a dormant hard return, see [27-line-breaking.md](27-line-breaking.md).
 
 `Document::plain_text` used to return text that is only kept for Undo ("desicred" for "desired").
 It no longer does.

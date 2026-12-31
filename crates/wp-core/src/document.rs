@@ -18,7 +18,7 @@ use crate::units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU,
 };
 use crate::wpd::{
-    decode_document_area, encode_paired_document_area, parse_wpd, StyleDefinition, StyleKind,
+    encode_paired_document_area, parse_wpd, ByteCharacters, StyleDefinition, StyleKind,
     WpdError, WpdPrefix, PACKET_MERGE_ASSOCIATED_FILE, PACKET_MERGE_FILE_KIND,
 };
 use serde::{Deserialize, Serialize};
@@ -360,7 +360,14 @@ impl Document {
             let added = second.next_if(|(at, _)| *at == i).map_or(&[][..], |(_, codes)| codes);
             std::iter::once(tok).chain(added)
         });
-        let mut doc_area = encode_paired_document_area(open_style.iter().chain(body));
+        let body = open_style.iter().chain(body);
+        let mut doc_area = match ByteCharacters::of(prefix) {
+            Some(characters) => {
+                let body: Vec<Token> = body.map(|tok| characters.encode(tok).into_owned()).collect();
+                encode_paired_document_area(body.iter())
+            }
+            None => encode_paired_document_area(body),
+        };
         if self.wpd_prefix.as_ref().is_none_or(|p| p.new_document) {
             crate::refs::store_begin_offsets(&mut doc_area);
         }
@@ -1938,9 +1945,7 @@ impl Document {
 
     /// Decode and return the token stream inside a referenced type-`0x08` Subdocument packet.
     pub fn subdocument_tokens(&self, pid: u16) -> Option<Vec<Token>> {
-        let pkt = self.wpd_prefix.as_ref()?.packet_by_id(pid)?;
-        let stream = pkt.subdocument_stream_bytes()?;
-        decode_document_area(stream).ok()
+        self.wpd_prefix.as_ref()?.subdocument_tokens(pid)
     }
 
     /// Return the decoded UTF-16LE format string from a type-`0x62` Page Number Format packet.
@@ -5233,9 +5238,11 @@ impl Document {
             changed += 1;
         }
         let mut packets = Vec::new();
-        for pkt in self.wpd_prefix.iter().flat_map(|p| &p.packets) {
-            let stream = pkt.subdocument_stream_bytes().and_then(|b| crate::wpd::stream::decode_document_area(b).ok());
-            let Some(mut tokens) = stream else { continue };
+        for (prefix, pkt) in self.wpd_prefix.iter().flat_map(|p| p.packets.iter().map(move |pkt| (p, pkt))) {
+            if pkt.subdocument_stream_bytes().is_none() {
+                continue;
+            }
+            let Some(mut tokens) = prefix.subdocument_tokens(pkt.id) else { continue };
             let dates = crate::dates::outdated_dates(tokens.iter(), now);
             changed += dates.len();
             for (range, text) in dates.iter().rev() {

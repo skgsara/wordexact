@@ -3325,6 +3325,7 @@ impl JsonSession {
                     restart_each_page,
                     separator_width_wpu,
                     space_between_notes_wpu,
+                    ..FootnoteOptions::default()
                 });
                 Ok(serde_json::json!({ "ok": true }))
             }

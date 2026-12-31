@@ -1,0 +1,176 @@
+//! Indents, back tabs and `0xE0` codes that have no effect. Rules checked with live WP 8.1; see
+//! `docs/re/27-line-breaking.md`.
+
+use super::{
+    indent_stop, max_sub_of, FontMetricsProvider, FontStyle, Justification, LayoutOptions, LayoutState, PendingItem,
+    PendingKind, PendingLine, TabTarget, SUB_WPU_PER_WPU,
+};
+use super::measure::space_sub;
+use crate::codes::{RawVariableFunction, TabAction};
+
+/// Leftmost place the default printer of WP can print at. A double indent to the first tab stop is
+/// measured from here.
+const PRINTER_LEFT_EDGE_WPU: i64 = 348;
+
+/// What the paragraph format codes (`0xD3 0x0A..=0x0D`) set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct ParagraphFormat {
+    /// Left and right margin adjustments.
+    pub(super) left: i32,
+    pub(super) right: i32,
+    /// Further indent of the first line, negative for one that hangs out.
+    pub(super) first: i32,
+    /// Spacing between paragraphs less one, in 1/65536 of the last line.
+    extra_fp16: i32,
+}
+
+impl ParagraphFormat {
+    /// Take over a paragraph format code. `false` for other codes.
+    pub(super) fn read(&mut self, rv: &RawVariableFunction) -> bool {
+        if rv.group != 0xD3 || !(0x0A..=0x0D).contains(&rv.subgroup) {
+            return false;
+        }
+        let Some((data, _)) = rv.non_deletable_and_deletable() else { return false };
+        match (rv.subgroup, data) {
+            (0x0A, &[a, b, c, d, ..]) => {
+                let spacing = u32::from_le_bytes([a, b, c, d]).min(0x7F_FFFF);
+                self.extra_fp16 = spacing as i32 - 0x1_0000;
+            }
+            (0x0B, &[lo, hi, ..]) => self.first = i32::from(i16::from_le_bytes([lo, hi])),
+            (0x0C, &[lo, hi, ..]) => self.left = i32::from(i16::from_le_bytes([lo, hi])),
+            (0x0D, &[lo, hi, ..]) => self.right = i32::from(i16::from_le_bytes([lo, hi])),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Space below the last line of a paragraph, besides that line of height `line_wpu`.
+    pub(super) fn space_below(&self, line_wpu: i32) -> i32 {
+        ((i64::from(line_wpu) * i64::from(self.extra_fp16)) >> 16) as i32
+    }
+}
+
+/// What moves the lines of a paragraph in from the margins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Indents {
+    pub(super) format: ParagraphFormat,
+    /// From indent codes; the left one counts from the first tab position.
+    pub(super) left: i32,
+    pub(super) right: i32,
+    /// The line being filled is the first of its paragraph.
+    pub(super) first_line: bool,
+}
+
+impl Default for Indents {
+    fn default() -> Self {
+        Self::of_paragraph(ParagraphFormat::default())
+    }
+}
+
+impl Indents {
+    pub(super) fn of_paragraph(format: ParagraphFormat) -> Self {
+        Self { format, left: 0, right: 0, first_line: true }
+    }
+
+    /// Left and right distances of the line from the margins.
+    pub(super) fn line(&self) -> (i32, i32) {
+        let first = if self.first_line { self.format.first } else { 0 };
+        (self.format.left + self.left + first, self.format.right + self.right)
+    }
+}
+
+/// Left and right margins of the line being filled, from the edges of the page.
+pub(super) struct LineMargins<'a> {
+    pub(super) left: &'a mut i32,
+    pub(super) right: &'a mut i32,
+}
+
+/// Whether WP passes over a tab, indent or alignment code. It marks such codes with flag `0x40`.
+/// In centered and right-aligned text that is all of them, and after Flush Right those on the same line.
+pub(super) fn is_ignored(rv: &RawVariableFunction, line: &[PendingItem], state: &LayoutState) -> bool {
+    if rv.group != 0xE0 {
+        return false;
+    }
+    if rv.flags().is_some_and(|flags| flags & 0x40 != 0)
+        || matches!(state.justification, Justification::Center | Justification::Right)
+    {
+        return true;
+    }
+    let has = |target: TabTarget| line.iter().any(|it| it.tab_meta.as_ref().is_some_and(|m| m.target == target));
+    has(TabTarget::MarginRight)
+        || (matches!(rv.tab_action(), Some(TabAction::CenterOnMargins { .. })) && has(TabTarget::MarginCenter))
+}
+
+/// Tab stops from the left margin, which is stop 0.
+fn stops(state: &LayoutState, options: &LayoutOptions) -> Vec<i64> {
+    let Some(set) = &state.tab_set else {
+        let step = i64::from(options.tab_interval_wpu.max(120));
+        return (-(i64::from(state.tab_zero_wpu()) / step)..=i64::from(state.page_width_wpu) / step)
+            .map(|n| n * step)
+            .collect();
+    };
+    let origin = i64::from(if set.relative { i32::from(set.origin_wpu) } else { state.tab_zero_wpu() });
+    set.stops.iter().map(|stop| i64::from(stop.pos_wpu) - origin).collect()
+}
+
+/// Apply an indent or back tab to the lines of its paragraph. Returns `true` if nothing is left to
+/// place on the line itself.
+pub(super) fn apply(
+    rv: &RawVariableFunction,
+    line: &mut PendingLine,
+    margins: LineMargins<'_>,
+    state: &mut LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+) -> bool {
+    let action = rv.tab_action();
+    if !matches!(action, Some(TabAction::LeftIndent | TabAction::DoubleIndent | TabAction::BackTab)) {
+        return false;
+    }
+    let avail_sub = max_sub_of(state.page_width_wpu, *margins.left, *margins.right);
+    let at = line.end_sub(None, avail_sub) / SUB_WPU_PER_WPU;
+    if action == Some(TabAction::BackTab) {
+        back_tab(at, line, margins.left, state, options);
+        return true;
+    }
+    let (_, style, _) = state.effective_style_and_offset(' ');
+    let space = space_sub(metrics, &FontStyle { bold: false, ..style }) / SUB_WPU_PER_WPU;
+    let on_next_line = at * SUB_WPU_PER_WPU >= avail_sub;
+    let (at, left) = if !on_next_line {
+        (at, *margins.left)
+    } else {
+        (0, state.line_margins().0)
+    };
+    let stop = indent_stop(at, space, left, state, options);
+    let widest = i64::from((state.page_width_wpu - state.tab_zero_wpu() - state.margin_right_wpu).max(0));
+    state.indents.left = stop.clamp(0, widest) as i32;
+    if action == Some(TabAction::DoubleIndent) {
+        let printer_edge = PRINTER_LEFT_EDGE_WPU - i64::from(state.tab_zero_wpu());
+        let before = stops(state, options).into_iter().filter(|&at| at < stop).max();
+        let by = (stop - before.unwrap_or(printer_edge)).max(0) as i32;
+        state.indents.right += by;
+        if !on_next_line {
+            *margins.right += by;
+        }
+    }
+    false
+}
+
+/// Move the start of the text on `line` back to the tab stop before position `at`.
+fn back_tab(at: i64, line: &mut PendingLine, left: &mut i32, state: &LayoutState, options: &LayoutOptions) {
+    let only_tabs = line.iter().all(|it| it.kind == PendingKind::Tab && it.tab_meta.is_none());
+    if !only_tabs {
+        return;
+    }
+    let at = at + i64::from(*left - state.tab_zero_wpu());
+    let page_edge = -i64::from(state.tab_zero_wpu());
+    let target = stops(state, options)
+        .into_iter()
+        .chain([0])
+        .filter(|&stop| stop < at)
+        .max()
+        .unwrap_or(at - i64::from(options.tab_interval_wpu))
+        .max(page_edge);
+    line.clear();
+    *left = state.tab_zero_wpu() + target as i32;
+}

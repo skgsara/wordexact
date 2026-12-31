@@ -258,7 +258,7 @@ fn read_line_style(prefix: &WpdPrefix, pid: u16) -> Option<LineStyle> {
     Some(LineStyle { lines })
 }
 
-fn read_border(prefix: &WpdPrefix, pid: u16) -> Option<Border> {
+pub(crate) fn read_border(prefix: &WpdPrefix, pid: u16) -> Option<Border> {
     let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_BORDER)?;
     let (kids, mut sections) = style_sections(pkt)?;
     let b = sections.nth(1)?;
@@ -295,7 +295,7 @@ pub(crate) fn line_between_columns(prefix: &WpdPrefix, pid: u16) -> Option<LineS
 }
 
 /// A fill style: its color, or its average color and how it is painted.
-fn read_fill(prefix: &WpdPrefix, pid: u16) -> Option<([u8; 3], Option<FillPattern>)> {
+pub(crate) fn read_fill(prefix: &WpdPrefix, pid: u16) -> Option<([u8; 3], Option<FillPattern>)> {
     let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_FILL)?;
     let b = style_sections(pkt)?.1.nth(1)?;
     let bg = tint([*b.get(5)?, *b.get(6)?, *b.get(7)?], *b.get(8)?);
@@ -1498,8 +1498,7 @@ pub(crate) fn caption_updates<'a>(
         let Some(s) = numbered_box(prefix, t).filter(|_| deleted == 0) else { continue };
         let count = &mut counts[usize::from(s.counter - 0x81)];
         *count += 1;
-        let Some(text) = prefix.packet_by_id(s.caption_pid).and_then(|p| p.subdocument_stream_bytes()) else { continue };
-        let Ok(mut text) = crate::wpd::decode_document_area(text) else { continue };
+        let Some(mut text) = prefix.subdocument_tokens(s.caption_pid) else { continue };
         let code = |sub: u8| move |t: &Token| matches!(t, Token::RawVariable(r) if r.group == 0xDA && r.subgroup == sub);
         let (Some(from), Some(to)) = (text.iter().position(code(2)), text.iter().position(code(3))) else { continue };
         let number = count.to_string();
@@ -1525,11 +1524,7 @@ fn numbered_box(prefix: &WpdPrefix, t: &Token) -> Option<BoxSpec> {
 pub(crate) fn upgrade_box(prefix: &mut WpdPrefix, rv: &RawVariableFunction) -> Option<RawVariableFunction> {
     let (def, content, caption) = rv.graphics_box_full()?;
     let text = |prefix: &WpdPrefix, pid: u16| {
-        let mut t = prefix
-            .packet_by_id(pid)
-            .and_then(|p| p.subdocument_stream_bytes())
-            .and_then(|b| crate::wpd::decode_document_area(b).ok())
-            .unwrap_or_default();
+        let mut t = prefix.subdocument_tokens(pid).unwrap_or_default();
         // The packet of a copied box may have been converted already.
         if matches!(t.first(), Some(Token::RawVariable(r)) if r.group == 0xDD && matches!(r.body.last(), Some(0x22 | 0x23))) {
             let is_off = |t: &Token| matches!(t, Token::RawVariable(r) if r.group == 0xDD && r.subgroup == 0x0B);

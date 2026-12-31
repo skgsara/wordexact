@@ -257,8 +257,10 @@ fn fmt_angle_centideg(italic_angle: f32) -> String {
 /// Map a WordPerfect `FontStyle` to a deterministic PDF/PostScript Base-14 font name.
 pub fn base14_font_name(style: &FontStyle) -> &'static str {
     let fam = style.family.to_ascii_lowercase();
-    if fam.contains("courier") || fam.contains("mono") {
-        match (style.bold, style.italic) {
+    let bold = style.bold || fam.contains("bold");
+    let italic = style.italic || fam.contains("italic") || fam.contains("oblique");
+    if fam.contains("courier") || fam.contains("mono") || fam == "line printer" {
+        match (bold, italic) {
             (false, false) => "Courier",
             (true, false) => "Courier-Bold",
             (false, true) => "Courier-Oblique",
@@ -269,15 +271,18 @@ pub fn base14_font_name(style: &FontStyle) -> &'static str {
         || fam.contains("swiss")
         || fam.contains("univers")
         || fam.contains("sans")
+        || fam.contains("zurich")
+        || fam.contains("humanist")
+        || fam.contains("gothic")
     {
-        match (style.bold, style.italic) {
+        match (bold, italic) {
             (false, false) => "Helvetica",
             (true, false) => "Helvetica-Bold",
             (false, true) => "Helvetica-Oblique",
             (true, true) => "Helvetica-BoldOblique",
         }
     } else {
-        match (style.bold, style.italic) {
+        match (bold, italic) {
             (false, false) => "Times-Roman",
             (true, false) => "Times-Bold",
             (false, true) => "Times-Italic",
