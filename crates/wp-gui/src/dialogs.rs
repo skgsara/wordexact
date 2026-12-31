@@ -1371,15 +1371,17 @@ pub fn show_zoom_dialog(current: crate::state::ZoomChoice) -> Option<crate::stat
         radios.push((r, choice));
     }
     let mut other = RadioRoundButton::new(16, 142, 60, 22, "Other:");
-    let mut pct = IntInput::new(80, 142, 50, 24, "");
     let known = radios.iter().any(|(r, _)| r.value());
     other.set_value(!known);
+    let _ = Frame::new(132, 142, 20, 24, "%");
+    group.end();
+    // Outside the group: Return in a field inside a group moves on to the next field instead of
+    // pressing OK.
+    let mut pct = IntInput::new(80, 142, 50, 24, "");
     pct.set_value(&match current {
         Z::Percent(p) => p.to_string(),
         _ => "100".to_string(),
     });
-    let _ = Frame::new(132, 142, 20, 24, "%");
-    group.end();
     let ok = ReturnButton::new(8, 198, 70, 26, "OK");
     let cancel = Button::new(152, 198, 70, 26, "Cancel");
     win.end();
@@ -1472,12 +1474,13 @@ pub fn show_word_letter_spacing_dialog(current: (u16, u16)) -> Option<(u16, u16)
         let mut normal = RadioRoundButton::new(x + 10, 26, 170, 22, "Normal");
         let mut optimal = RadioRoundButton::new(x + 10, 50, 170, 22, "WordPerfect Optimal");
         let mut percent = RadioRoundButton::new(x + 10, 74, 128, 22, "Percent of Optimal:");
-        let mut field = IntInput::new(x + 140, 74, 48, 24, "");
         normal.set_value(value == 0);
         optimal.set_value(value == 100);
         percent.set_value(value != 0 && value != 100);
-        field.set_value(&if value == 0 { 100 } else { value }.to_string());
         group.end();
+        // Outside the group, so that Return in the field presses OK.
+        let mut field = IntInput::new(x + 140, 74, 48, 24, "");
+        field.set_value(&if value == 0 { 100 } else { value }.to_string());
         (normal, optimal, field)
     };
     let word = side(8, "Word Spacing", current.1);
@@ -1509,12 +1512,13 @@ pub fn show_paragraph_format_dialog(
     win.make_modal(true);
     let mut first = Input::new(210, 12, 76, 24, "First Line Indent:");
     let mut spacing = FloatInput::new(210, 42, 76, 24, "Spacing Between Paragraphs:");
-    let mut group = Group::new(8, 88, 284, 78, "Paragraph Adjustments");
-    group.set_frame(FrameType::EngravedFrame);
-    group.set_align(Align::TopLeft);
+    // A frame, not a group: Return in a field inside a group moves on to the next field
+    // instead of pressing OK.
+    let mut border = Frame::new(8, 88, 284, 78, "Paragraph Adjustments");
+    border.set_frame(FrameType::EngravedFrame);
+    border.set_align(Align::TopLeft);
     let mut left = Input::new(210, 98, 76, 24, "Left Margin Adjustment:");
     let mut right = Input::new(210, 130, 76, 24, "Right Margin Adjustment:");
-    group.end();
     first.set_value(&wpu_to_inches(i32::from(current.first_line_wpu)));
     left.set_value(&wpu_to_inches(i32::from(current.left_adjust_wpu)));
     right.set_value(&wpu_to_inches(i32::from(current.right_adjust_wpu)));

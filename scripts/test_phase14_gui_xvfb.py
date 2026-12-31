@@ -360,14 +360,14 @@ class Phase14(Suite):
         wid = g.dialog("Paragraph Format", 5.0)
         self.fill(g, wid, 240, 24, "0.5")
         self.fill(g, wid, 240, 110, "0.75")
-        self.click_in(g, wid, 43, 191)
+        g.key("Return")  # Return presses OK from any field
         g.no_dialog()
         # Format > Typesetting > Word/Letter Spacing: letterspacing 120% of optimal.
         self.menu(g, "r", "t", sub=1)
         wid = g.dialog("Word Spacing", 5.0)
         self.click_in(g, wid, 232, 85)
         self.fill(g, wid, 374, 86, "120")
-        self.click_in(g, wid, 43, 155)
+        g.key("Return")
         g.no_dialog()
         # Format > Page > Force Page: Current Page Odd, on the third paragraph.
         g.key("Down")
