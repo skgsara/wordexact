@@ -181,6 +181,29 @@ While editing:
   code of a style takes the style from the text. The codes that end columns are deleted together.
 - Formatting applied from one table cell to another gets its own codes in each cell.
 
+### The end of centred text: `0x88`
+
+WP 8.1 writes the single byte `0x88` behind text that follows `[Hd Center on Marg]` (`E0 40`) or
+`[Hd Flush Right]` (`E0 80`), in front of the line end or of the next such code. A macro that typed
+a plain line, a centred line, a flush-right line and a line with all three gave
+
+`Plain[HRt]` `E0 40` `mid` `88` `[HRt]` `E0 80` `right` `88` `[HRt]` `left` `E0 40` `mid` `88` `E0 80` `right` `88` `[HRt]`
+
+and Reveal Codes showed `[Hd Center on Marg]mid[HRt]`, nothing for `0x88`. WP's converter `cvt`
+writes the same byte for the "end of centring or alignment" code `0x83` of WP 5.1. In the corpus
+it stands 10,156 times, mostly in front of `D0 04`, `D0 0A`, `E0 90` and `E0 91`.
+
+A Heading 1 line is centred, so it ends with `0x88` too. After "old" was typed and deleted at the
+end of such a line of a wordexact file, WP saved
+
+`Name` `DD 08` `F3 0C` `F3 01` `DD 09` `F1 00` `F1 02` `old` `F1 03` `F1 01` `88` `D0 04` `XY`
+
+that is: the text kept for undo stands behind the end codes of the style, then `0x88`, then the
+Hard Return. wordexact now hides `0x88` in Reveal Codes, Backspace passes over it, and Delete
+from the end of `Name` removes it together with the Hard Return, so one key joins the paragraphs
+(test `one_key_joins_paragraphs_over_wp_undo_text_and_the_end_of_centred_text`). wordexact does
+not write `0x88` itself yet.
+
 ### Attribute pairs (live WP 8.1, 2026-12-31)
 
 Macros typed the text, toggled Bold with `AttributeAppearanceToggle (Bold!)`, with or without a

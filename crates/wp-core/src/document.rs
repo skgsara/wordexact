@@ -990,7 +990,12 @@ impl Document {
 
     fn delete_backward_unsettled(&mut self) -> Option<Token> {
         let min = self.min_cursor();
-        let pos = self.skip_undo_text_backward(self.cursor);
+        let mut pos = self.skip_undo_text_backward(self.cursor);
+        // Backspace passes over the invisible end of centred text.
+        let end_mark = Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT);
+        while pos > min && self.tokens.get(pos - 1) == Some(&end_mark) {
+            pos = self.skip_undo_text_backward(pos - 1);
+        }
         if pos <= min {
             return None;
         }
@@ -1029,6 +1034,13 @@ impl Document {
         self.cursor -= 1;
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
+        if removed.is_paragraph_end() {
+            // The centred text goes on with the next line now.
+            while self.cursor > min && self.tokens.get(self.cursor - 1) == Some(&end_mark) {
+                self.cursor -= 1;
+                self.remove_token_raw(self.cursor);
+            }
+        }
         Some(removed)
     }
 
@@ -1044,9 +1056,20 @@ impl Document {
     }
 
     fn delete_forward_unsettled(&mut self) -> Option<Token> {
-        let pos = self.skip_undo_text_forward(self.cursor);
-        if pos >= self.tokens.len() {
+        let mut pos = self.skip_undo_text_forward(self.cursor);
+        // The invisible end of centred text is no stop: what follows it is deleted, and with the
+        // line end gone the text does not end there any more.
+        let is_end_mark = |t: Option<&Token>| t == Some(&Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT));
+        let mut after = pos;
+        while is_end_mark(self.tokens.get(after)) {
+            after = self.skip_undo_text_forward(after + 1);
+        }
+        if after >= self.tokens.len() {
             return None;
+        }
+        while is_end_mark(self.tokens.get(pos)) {
+            self.remove_token_raw(pos);
+            pos = self.skip_undo_text_forward(pos);
         }
         self.cursor = self.skip_table_codes_forward(pos)?;
         if self.cursor >= self.tokens.len() {
@@ -1090,6 +1113,13 @@ impl Document {
         }
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
+        if removed.is_paragraph_end() {
+            let min = self.min_cursor();
+            while self.cursor > min && is_end_mark(self.tokens.get(self.cursor - 1)) {
+                self.cursor -= 1;
+                self.remove_token_raw(self.cursor);
+            }
+        }
         Some(removed)
     }
 

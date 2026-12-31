@@ -212,8 +212,9 @@ fn raw_tokens(file: &[u8]) -> Vec<Token> {
     wp_core::wpd::decode_document_area(&file[area..]).unwrap()
 }
 
-/// WP keeps deleted text just before the end codes of a style. Backspace behind the paragraph used
-/// to remove the marker that ends that text, and the rest of the document vanished with it.
+/// Deleted text that WP keeps just before the end codes of a style. Backspace behind the paragraph
+/// used to remove the marker that ends that text, and the rest of the document vanished with it.
+/// Where live WP 8.1 really put such text is in `heading_with_wp_undo_text` below.
 #[test]
 fn backspace_behind_a_styled_line_that_ends_in_undo_text() {
     let doc = heading("Name");
@@ -465,4 +466,58 @@ fn toggling_over_the_text_of_a_bold_heading_leaves_the_style_codes() {
     doc.toggle_attribute_over(Attribute::Bold, lo - 1, hi + 1);
     assert_eq!(own_codes(&doc, Attribute::Bold), "Title");
     assert_eq!(style_codes(&doc), style);
+}
+
+/// What live WP 8.1 wrote after "old" was typed and deleted at the end of a Heading 1 line of a
+/// wordexact file (docs/re/18): the text it keeps for undo stands behind the end codes of the
+/// style, then the invisible end of the centred text (`0x88`), then the Hard Return.
+fn heading_with_wp_undo_text() -> Document {
+    let doc = heading("Name");
+    let mut tokens: Vec<Token> = doc.tokens().iter().cloned().collect();
+    let mark = |sub: u8, id: u8| Token::RawFixed { code: 0xF1, payload: Box::new(vec![sub, id, 0]) };
+    tokens.extend([mark(0, 2), mark(2, 1), Token::Char('o'), Token::Char('l'), Token::Char('d'), mark(3, 1), mark(1, 2)]);
+    tokens.extend([Token::RawSingleByte(0x88), Token::HardReturn, Token::Char('X'), Token::Char('Y')]);
+    let file = with_text(&doc.to_wpd_bytes(), &tokens);
+    let doc = Document::from_wpd_bytes(&file).unwrap();
+    assert_eq!(doc.to_wpd_bytes(), file, "WP's arrangement is kept");
+    doc
+}
+
+#[test]
+fn one_key_joins_paragraphs_over_wp_undo_text_and_the_end_of_centred_text() {
+    let whole = heading_with_wp_undo_text();
+    assert_eq!(whole.plain_text(), "Name\nXY");
+    assert!(!whole.reveal_codes_string().contains("0x88"), "WP shows nothing for 0x88");
+    let end_of_name = at(&whole, 'e') + 1;
+    let start_of_xy = at(&whole, 'X');
+    // Delete from the end of "Name", from every place between it and the Hard Return.
+    for pos in end_of_name..start_of_xy {
+        let mut doc = whole.clone();
+        doc.set_cursor(pos);
+        let removed = doc.delete_forward();
+        assert!(removed.as_ref().is_some_and(Token::is_paragraph_end), "at {pos}: {removed:?}");
+        assert_eq!(doc.plain_text(), "NameXY", "at {pos}");
+        assert!(!doc.tokens().iter().any(|t| *t == Token::RawSingleByte(0x88)), "at {pos}");
+        assert_eq!(styles(&doc, StyleMarkerKind::ParaEndOn), 1);
+    }
+    // Backspace at the start of "XY".
+    let mut doc = whole.clone();
+    doc.set_cursor(start_of_xy);
+    assert!(doc.delete_backward().as_ref().is_some_and(Token::is_paragraph_end));
+    assert_eq!(doc.plain_text(), "NameXY");
+    assert!(!doc.tokens().iter().any(|t| *t == Token::RawSingleByte(0x88)));
+    // Backspace just behind the invisible code takes a letter, not the code.
+    let mut doc = whole.clone();
+    doc.set_cursor(start_of_xy - 1);
+    assert_eq!(doc.delete_backward(), Some(Token::Char('e')));
+    assert_eq!(doc.plain_text(), "Nam\nXY");
+    // No single key loses more than one character.
+    for pos in whole.min_cursor()..=whole.tokens().len() {
+        for backward in [true, false] {
+            let mut doc = whole.clone();
+            doc.set_cursor(pos);
+            if backward { doc.delete_backward() } else { doc.delete_forward() };
+            assert!(doc.plain_text().chars().count() >= 6, "at {pos}, backward {backward}: {:?}", doc.plain_text());
+        }
+    }
 }
