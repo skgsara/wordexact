@@ -207,3 +207,22 @@ faces visible (95 shipped files without them); the lines above were counted befo
   to the next tab, centered, would begin, so more words can stay on the line, beyond the margin.
 - Dot leaders: WP puts the dots on a grid of the page (every 7.2 pt at 12 points), wordexact begins it at the text.
 - Bullets and symbols of sets 4, 5 and 6 come from fonts of other widths.
+
+## 9. Measuring with the cursor walk
+
+`python3 scripts/wp_line_probe.py --display N file.wpd ...` opens each file in live WP 8.1 and lets a
+PerfectScript macro walk down line by line. For each line it records `?Page`, `?Line` (top of the
+line) and `?Position` at the end and at the start of the line, converts inches to WPU, and prints them
+beside the lines of `wp-cli layout`; unequal rows are marked. It also keeps WP's reflowed copy
+(`--save-docs`), whose soft line ends are counted as in the comparison. About 20 seconds a document.
+
+Reading the result:
+
+- At the start of a line the cursor stands in front of indent and tab codes, so the first line of an
+  indented paragraph reads as starting at the margin.
+- `?Line` does not include a top or bottom binding offset.
+- Inside balanced columns `?Line` can be stale; use the codes of the reflowed copy there.
+- At a page end the walk can skip a line or two (seen once after many narrow lines); the stored soft
+  line ends are not affected.
+- Stored soft line and page ends are removed before WP opens a file, as in the comparison, because WP
+  keeps them where it sees no reason to lay out again. `--keep-soft-ends` leaves the file as it is.
