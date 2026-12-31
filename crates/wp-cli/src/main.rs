@@ -284,6 +284,33 @@ enum Subcommands {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Rasterize glyphs of a Type 1 font with wordexact's own rasterizer and print the bitmaps
+    /// as JSON, in the form `scripts/glyph_reference.py` stores WP's bitmaps.
+    GlyphDump {
+        /// The font file (.pfb or .pfa).
+        #[arg(long)]
+        pfb: PathBuf,
+        /// Whole pixels per em. Alternatively give --size-50pt and --dpi.
+        #[arg(long)]
+        ppem: Option<u32>,
+        /// Size in 1/50 pt (600 = 12 pt).
+        #[arg(long)]
+        size_50pt: Option<u32>,
+        #[arg(long, default_value_t = 300)]
+        dpi: u32,
+        /// Character codes, e.g. "33-126" or "65,66,200-210" (WP's Latin codes; default 33-126).
+        #[arg(long)]
+        codes: Option<String>,
+        /// Glyph names, comma separated, instead of codes.
+        #[arg(long)]
+        glyphs: Option<String>,
+        /// Synthetic italic (the face has no italic of its own).
+        #[arg(long)]
+        slanted: bool,
+        /// Also give the hinted outlines as polygons, in 1/65536 pixel.
+        #[arg(long)]
+        outlines: bool,
+    },
     /// Run clean-room spell checking (and optional Hunspell/wordlist loading) on a .wpd file.
     SpellCheck {
         #[arg(long)]
@@ -1138,6 +1165,49 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     "report": report,
                 }))?
             );
+        }
+        Subcommands::GlyphDump { pfb, ppem, size_50pt, dpi, codes, glyphs, slanted, outlines } => {
+            use wp_render::t1;
+            let bytes = fs::read(&pfb)?;
+            let font = t1::Font::parse(&bytes).ok_or("not a readable Type 1 font")?;
+            let ppem = match (ppem, size_50pt) {
+                (Some(p), _) => p,
+                (None, Some(s)) => t1::hints::Scale::ppem_for(s, dpi),
+                (None, None) => return Err("give --ppem or --size-50pt".into()),
+            };
+            let sized = t1::SizedFont::new(&font, ppem, slanted).ok_or("pixels per em out of range (1..=400)")?;
+            let mut wanted: Vec<(String, String)> = Vec::new();
+            if let Some(names) = glyphs {
+                wanted.extend(names.split(',').filter(|n| !n.is_empty()).map(|n| (n.to_string(), n.to_string())));
+            } else {
+                for part in codes.as_deref().unwrap_or("33-126").split(',') {
+                    let (a, b) = match part.split_once('-') {
+                        Some((a, b)) => (a.trim().parse::<u32>()?, b.trim().parse::<u32>()?),
+                        None => (part.trim().parse::<u32>()?, part.trim().parse::<u32>()?),
+                    };
+                    for code in a..=b.min(255) {
+                        if let Some(name) = t1::parse::wp_latin_glyph_name(code as u8) {
+                            wanted.push((code.to_string(), name.to_string()));
+                        }
+                    }
+                }
+            }
+            let mut out = serde_json::Map::new();
+            for (key, name) in wanted {
+                let Some(bm) = sized.rasterize(&name) else { continue };
+                let mut entry = serde_json::json!({
+                    "name": name, "w": bm.width, "h": bm.height, "left": bm.left, "top": bm.top,
+                    "rows": bm.hex_rows(),
+                });
+                if outlines {
+                    // Pixels as decimal text with 5 places would hide the last bit: give 1/65536 px.
+                    entry["polygons"] = serde_json::json!(sized.polygons(&name).unwrap_or_default());
+                }
+                out.insert(key, entry);
+            }
+            println!("{}", serde_json::to_string(&serde_json::json!({
+                "font_name": font.font_name, "ppem": ppem, "slanted": slanted, "glyphs": out,
+            }))?);
         }
         Subcommands::InspectGraphic { file } => {
             let bytes = fs::read(&file)?;
