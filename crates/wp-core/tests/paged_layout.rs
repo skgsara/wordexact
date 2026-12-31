@@ -25,7 +25,7 @@ fn chars(s: &str) -> Vec<Token> {
 
 fn edit(doc: &mut Document, undo: &mut UndoLog, r: &mut Rng) -> &'static str {
     let mut none = None;
-    let op = r.below(20);
+    let op = r.below(22);
     match op {
         0 => {
             undo.undo(doc, &mut none);
@@ -113,6 +113,17 @@ fn edit(doc: &mut Document, undo: &mut UndoLog, r: &mut Rng) -> &'static str {
             };
             doc.insert_text_box(&chars("Text in a box"), def, None);
             "box"
+        }
+        19 => {
+            let which = [0u8, 1, 2][r.below(3)];
+            let body = vec![0, 1, 0, which];
+            let code = codes::RawVariableFunction::new(0xD3, 0x13, body);
+            doc.insert_token(Token::RawVariable(code));
+            "force page"
+        }
+        20 => {
+            doc.insert_str(&"\n".repeat(r.below(70)));
+            "empty lines"
         }
         _ => {
             doc.insert_str(&"More text to push the lines down. ".repeat(r.below(12) + 1));
@@ -285,6 +296,76 @@ fn delayed_codes_still_apply_after_an_edit_on_the_page_before() {
     let edited = paged.full(&doc, &FallbackMetrics, &opts);
     assert_eq!(margin(&edited), 2400);
     assert_eq!(edited, layout_document_pages(&doc, &FallbackMetrics, &opts));
+}
+
+/// WP hides an empty line at the top of a page if the page before ends with a return, so a page also
+/// depends on the token in front of it.
+#[test]
+fn an_edit_right_before_a_page_can_show_the_empty_line_at_its_top() {
+    let opts = LayoutOptions::default();
+    let mut doc = Document::new();
+    doc.insert_str(&"\n".repeat(200));
+    let start = |l: &DocumentLayout| l.pages[1].lines[0].start_token;
+    let mut paged = PagedLayout::new();
+    let first = start(&paged.full(&doc, &FallbackMetrics, &opts));
+    for at in first - 4..first + 2 {
+        for text in ["x", "\n", " "] {
+            let (mut doc, mut paged) = (doc.clone(), paged.clone());
+            doc.set_cursor(at);
+            for step in 0..3 {
+                if step < 2 {
+                    doc.insert_str(text);
+                } else {
+                    doc.delete_backward();
+                }
+                let full = layout_document_pages(&doc, &FallbackMetrics, &opts);
+                assert_eq!(
+                    paged.full(&doc, &FallbackMetrics, &opts),
+                    full,
+                    "{text:?} at {at}, step {step}"
+                );
+            }
+        }
+    }
+}
+
+/// The state behind a Force Page code holds the number of that token, so that the code does not end
+/// a page twice. An edit before it must move the number, or another code can be taken for it.
+#[test]
+fn an_edit_moves_the_place_of_a_force_page_code_in_the_state_behind_it() {
+    let opts = LayoutOptions::default();
+    let mut doc = Document::new();
+    doc.insert_str("Some text on the first page");
+    let force = |which| {
+        let code = codes::RawVariableFunction::new(0xD3, 0x13, vec![0, 1, 0, which]);
+        Token::RawVariable(code)
+    };
+    // The code for an odd page leaves the pages 2 and 4 empty.
+    for text in ["x", "y"] {
+        doc.insert_token(Token::HardPage);
+        doc.insert_token(force(1));
+        doc.insert_str(text);
+    }
+    let mut paged = PagedLayout::new();
+    assert_eq!(paged.full(&doc, &FallbackMetrics, &opts).pages.len(), 5);
+    // The second code moves to where the first one was.
+    doc.delete_range(doc.min_cursor() + 5, doc.min_cursor() + 8);
+    let full = layout_document_pages(&doc, &FallbackMetrics, &opts);
+    assert_eq!(full.pages.len(), 5);
+    assert_eq!(paged.full(&doc, &FallbackMetrics, &opts), full);
+}
+
+/// Pages of one table share what an earlier one worked out; that must include attributes.
+#[test]
+fn an_attribute_set_in_a_cell_stays_on_for_the_pages_after_it() {
+    let mut cells = vec![chars("cell"); 200];
+    cells[2].insert(0, Token::AttrOn(Attribute::Bold));
+    let mut doc = Document::new();
+    doc.insert_table(1, 200, None, &cells, None);
+    let pages = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default()).pages;
+    assert!(pages.len() > 2);
+    let bold = |p: usize| pages[p].lines.iter().flat_map(|l| &l.glyphs).last().unwrap().style.bold;
+    assert!((0..3).all(bold));
 }
 
 fn long_text(paragraphs: usize) -> Document {

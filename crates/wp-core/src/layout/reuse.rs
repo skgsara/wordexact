@@ -283,18 +283,29 @@ impl LayoutScratch {
         *self.table_flow.borrow_mut() = Some(TableFlow { rows_tok, base, cell_tok, state });
     }
 
-    /// The cell and state remembered by `keep_table_flow`. Cells change only what
-    /// `LayoutState::apply_table_codes` applies; the rest may differ from page to page.
+    /// The cell and state remembered by `keep_table_flow`, with what [`region_state`] leaves out
+    /// as it is on this page.
     pub(super) fn table_flow(&self, rows_tok: usize, base: &LayoutState) -> Option<(usize, LayoutState)> {
         let kept = self.table_flow.borrow();
         let f = kept.as_ref().filter(|f| f.rows_tok == rows_tok && f.base == region_state(base))?;
+        let page = base.clone();
         let state = LayoutState {
-            base_family: f.state.base_family.clone(),
-            base_size_50pt: f.state.base_size_50pt,
-            line_spacing_fp16: f.state.line_spacing_fp16,
-            text_color_rgb: f.state.text_color_rgb,
-            tab_set: f.state.tab_set.clone(),
-            ..base.clone()
+            box_frame: page.box_frame,
+            margin_left_wpu: page.margin_left_wpu,
+            margin_right_wpu: page.margin_right_wpu,
+            displayed_page_number: page.displayed_page_number,
+            part_numbers: page.part_numbers,
+            text_numbers: page.text_numbers,
+            table_resume: page.table_resume,
+            parallel_resume: page.parallel_resume,
+            footnote_seq: page.footnote_seq,
+            endnote_seq: page.endnote_seq,
+            pending_endnotes: page.pending_endnotes,
+            footnote_carry: page.footnote_carry,
+            sheet: page.sheet,
+            sheet_index: page.sheet_index,
+            column_border: page.column_border,
+            ..f.state.clone()
         };
         Some((f.cell_tok, state))
     }
@@ -388,7 +399,8 @@ impl LayoutScratch {
 }
 
 /// `state` without the parts that differ from page to page but do not change how a region of
-/// fixed width is laid out: note numbers come from `BlockNotes`.
+/// fixed width is laid out: note numbers come from `BlockNotes`. `LayoutScratch::table_flow` puts the
+/// same parts back.
 fn region_state(state: &LayoutState) -> LayoutState {
     LayoutState {
         // Boxes and lines in a region can be placed by the margins of the page.
