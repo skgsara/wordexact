@@ -2484,7 +2484,10 @@ impl AppState {
             s.preferred_x_wpu = None;
         }
         self.note_activity();
-        self.re_render_at_caret();
+        self.pending = true;
+        if !self.defer {
+            self.flush_render();
+        }
     }
 
     pub fn move_left(&mut self, extend: bool) {
@@ -2931,13 +2934,13 @@ impl AppState {
         }
     }
 
-    /// Draw after an edit or a move of the caret, with the caret in view.
+    /// Draw after a command that edits, with the caret in view.
     fn re_render_at_caret(&mut self) {
         self.pending = true;
         self.flush_render();
     }
 
-    /// Draw what typing has changed since the last frame: once, with the caret in view.
+    /// Draw what typing and moves of the caret have changed since the last frame: once, with the caret in view.
     pub fn flush_render(&mut self) -> bool {
         if !std::mem::take(&mut self.pending) {
             return false;
@@ -2972,7 +2975,7 @@ impl AppState {
             .advance(pages, &s.document, self.renderer.catalog())
     }
 
-    /// Typed text waits to be drawn.
+    /// Typed text or a move of the caret waits to be drawn.
     pub fn frame_pending(&self) -> bool {
         self.pending
     }
@@ -4733,6 +4736,28 @@ mod tests {
             ..RenderConfig::default()
         };
         AppState::new(doc, cfg)
+    }
+
+    #[test]
+    fn moves_of_the_caret_wait_for_one_frame() {
+        let steps = |defer: bool| {
+            let mut state = test_state(&"A line of the ledger\n".repeat(120), true);
+            state.move_doc_start(false);
+            state.flush_render();
+            state.defer = defer;
+            for _ in 0..80 {
+                state.move_down(false);
+                state.move_right(false);
+            }
+            state.move_left(false);
+            let waits = state.frame_pending();
+            state.flush_render();
+            (waits, state.document().cursor(), state.scroll_metrics(), state.rendered().buffer.as_bytes().to_vec())
+        };
+        let (now, later) = (steps(false), steps(true));
+        assert!(!now.0 && later.0);
+        assert_eq!((now.1, now.2), (later.1, later.2));
+        assert!(now.3 == later.3, "another picture");
     }
 
     #[test]

@@ -1513,7 +1513,19 @@ fn main() {
                     | UiAction::MovePageDown(_)
                     | UiAction::SyncChrome
             );
-            if !typing {
+            // These need the picture only once they are done. Many of them may wait in the queue.
+            let stepping = matches!(
+                action,
+                UiAction::MoveLeft(_)
+                    | UiAction::MoveRight(_)
+                    | UiAction::MoveWordLeft(_)
+                    | UiAction::MoveWordRight(_)
+                    | UiAction::MoveUp(_)
+                    | UiAction::MoveDown(_)
+                    | UiAction::MoveDocStart(_)
+                    | UiAction::MoveDocEnd(_)
+            );
+            if !typing && !stepping {
                 st_rc.borrow_mut().flush_render();
             }
             if !typing && !moving {
@@ -3100,7 +3112,7 @@ fn main() {
                     let _ = canvas.take_focus();
                 }
             };
-            if typing && st_rc.borrow().frame_pending() {
+            if (typing || moving) && st_rc.borrow().frame_pending() {
                 schedule_frame(&st_rc, &chrome_rc);
                 let canvas = chrome_rc.borrow().as_ref().map(|h| h.canvas.clone());
                 if let Some(mut canvas) = canvas {
