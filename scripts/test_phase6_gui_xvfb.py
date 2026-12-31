@@ -15,6 +15,7 @@ All screenshots and scratch files live strictly inside gitignored reference/phas
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -128,6 +129,10 @@ def click_at(wid: str, x: int, y: int, button: int, env: dict[str, str]) -> None
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--display", type=int, default=90, help="X display number to use")
+    args = parser.parse_args()
+
     if not WP_GUI.is_file():
         print("Build wp-gui first: cargo build -p wp-gui", file=sys.stderr)
         return 1
@@ -154,7 +159,7 @@ def main() -> int:
     _, _, exp_rgb = rgb_bytes(dump_png)
     print(f"[1/5] Headless dump: {dump_meta['width']}x{dump_meta['height']} sha256={dump_meta['rgba_sha256'][:16]}...")
 
-    display_num = 90
+    display_num = args.display
     xvfb_log = open(OUT_DIR / "xvfb.log", "w")
     xvfb = subprocess.Popen(
         ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac"],
