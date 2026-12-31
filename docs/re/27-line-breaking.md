@@ -92,7 +92,9 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   with its number moves.
 - After a table the footnotes can begin right below the text of the last row; its bottom margin (48) does not count.
 - Text that ends with a hard return has an empty line below it, in notes as in headers and footers.
-- Headers, footers, notes and watermarks begin with the side margins of the start of the document.
+- Headers, footers, notes and watermarks begin with side margins of 1200, wherever the document sets
+  others: in its text, before its text or in its initial style. Only the line of a page number has the
+  margins in force.
 - Footnotes of newspaper columns, balanced or not, stand below the text of their own column, in its width,
   and all at the foot of the row of columns. A line whose note does not fit goes to the next column. Text
   after such a row, also another row of columns, starts a new page.

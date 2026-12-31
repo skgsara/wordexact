@@ -297,3 +297,29 @@ fn an_indent_on_the_next_line_counts_once() {
         assert!(found.len() < 8 && found.iter().all(|&at| at == x), "{stops:?} {indents}: {found:?}");
     }
 }
+
+/// WP 8.1 prints headers, footers and notes one inch from the edges of the page, also when a margin
+/// code stands at the very start of the document.
+#[test]
+fn margins_of_the_document_do_not_move_headers_and_notes() {
+    for codes_first in [true, false] {
+        let mut d = Document::new();
+        let margins = [Token::MarginLeft(Wpu(2400)), Token::MarginRight(Wpu(1800))];
+        if codes_first {
+            d.insert_tokens(&margins);
+        }
+        d.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, &chars("head"));
+        d.insert_header_footer(HeaderFooterKind::FooterA, HeaderFooterOccurrence::Every, &chars("foot"));
+        if !codes_first {
+            d.insert_tokens(&margins);
+        }
+        d.insert_tokens(&chars("body"));
+        d.insert_footnote(&chars("note"));
+        d.insert_endnote(&chars("end"));
+        let p = &layout(&d).pages[0];
+        assert_eq!(p.lines[0].glyphs[0].x_wpu, 2400);
+        for lines in [&p.header_lines, &p.footer_lines, &p.footnote_lines, &p.endnote_lines] {
+            assert_eq!((lines[0].margin_left_wpu, lines[0].glyphs[0].x_wpu), (1200, 1200));
+        }
+    }
+}

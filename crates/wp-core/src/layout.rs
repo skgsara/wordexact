@@ -3239,12 +3239,13 @@ fn layout_subdocument(
     uses_total_pages: &mut bool,
     note_num_override: Option<(crate::codes::NoteKind, u32, NoteNumbering)>,
 ) -> SubdocumentText {
+    let default_page = crate::document::PageGeometry::default();
     let mut state = LayoutState {
         page_width_wpu: page_state.page_width_wpu,
         page_height_wpu: page_state.page_height_wpu,
-        // WP 8.1 starts these texts with the margins of the document, not with those in force.
-        margin_left_wpu: doc.page().margin_left.0,
-        margin_right_wpu: doc.page().margin_right.0,
+        // WP 8.1 starts these texts with margins of 1 inch, whatever the document or its style sets.
+        margin_left_wpu: default_page.margin_left.0,
+        margin_right_wpu: default_page.margin_right.0,
         margin_top_wpu: page_state.margin_top_wpu,
         margin_bottom_wpu: page_state.margin_bottom_wpu,
         base_family: initial_font_family.into(),
