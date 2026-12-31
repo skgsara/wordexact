@@ -1,0 +1,749 @@
+//! Layout one page at a time, for the window.
+//!
+//! `layout_single_page` is used as a black box: a start token and the state in force there give
+//! one page and the start and state of the next. `head` holds pages known to equal those of
+//! `layout_document_pages`. `tail` holds pages from before the last edits, moved to today's token
+//! numbers, that wait to be confirmed or replaced. Lines and glyphs are kept only for the pages in
+//! the window and next to the caret; the others keep their size, number and entry state.
+//!
+//! What must stay true:
+//! - A page depends only on its entry, the tokens up to `max_inspected_tok`, the document's packets
+//!   and, if `page_uses_total_pages`, the page count.
+//! - The only token number in a `LayoutState` is `table_resume.table_start_tok`.
+//! - Lines of moved pages are thrown away, never renumbered.
+
+use super::*;
+use crate::wpd::complete::{needs_place, SaveLayout};
+use std::collections::VecDeque;
+use std::ops::Range;
+
+/// Pages kept with their lines while the layout runs through a document.
+const DETAILED_WHILE_RUNNING: usize = 4;
+
+/// What a page needs to be laid out: where it starts and the state it starts in.
+#[derive(Debug, Clone, PartialEq)]
+struct Entry {
+    tok: usize,
+    state: LayoutState,
+    f1_depth: usize,
+    /// The page exists even if no text is left for it.
+    force: bool,
+}
+
+/// What follows a page.
+#[derive(Debug, Clone)]
+enum After {
+    /// The next page in the list starts where this one ends. Always so in `head`, where the last
+    /// page is followed by `frontier`.
+    Next,
+    /// The next page in the list comes from an older layout; this is where the page really ended.
+    Exit(Box<Entry>),
+    EndOfDocument,
+}
+
+#[derive(Debug, Clone)]
+struct Slot {
+    entry: Entry,
+    max_inspected: usize,
+    uses_total: bool,
+    /// The tokens that this page read have not changed since it was laid out.
+    clean: bool,
+    /// Without lines unless `detailed`.
+    page: Arc<PageLayout>,
+    detailed: bool,
+    /// The caret on `page` stands in for one that no page showed.
+    lost_cursor: bool,
+    /// First and last token of the lines of the page.
+    text: Option<(usize, usize)>,
+    after: After,
+}
+
+impl Slot {
+    fn drop_detail(&mut self) {
+        if self.detailed {
+            self.page = Arc::new(outline_of(&self.page));
+            self.detailed = false;
+        }
+    }
+}
+
+/// The pages of a document, laid out as far as needed.
+#[derive(Debug, Clone)]
+pub struct PagedLayout {
+    head: Vec<Slot>,
+    /// Entry of the page after `head`; `None` once the document is laid out to its end.
+    frontier: Option<Entry>,
+    tail: VecDeque<Slot>,
+    options: LayoutOptions,
+    initial_font_family: FontName,
+    initial_size_50pt: u32,
+    revision: u64,
+    doc_id: u64,
+    /// The page count that pages laid out from now on print.
+    est_total: usize,
+    /// How often the page count turned out different since the last edit.
+    total_passes: u8,
+    laid_out: usize,
+}
+
+/// Formatting in force at the caret, for the property bar and the status line.
+#[derive(Debug, Clone)]
+pub struct CaretFormat {
+    state: Box<LayoutState>,
+}
+
+impl CaretFormat {
+    pub fn has(&self, attr: Attribute) -> bool {
+        self.state.has(attr)
+    }
+    pub fn family(&self) -> FontName {
+        self.state.base_family
+    }
+    pub fn size_50pt(&self) -> u32 {
+        self.state.base_size_50pt
+    }
+    pub fn justification(&self) -> Justification {
+        self.state.justification
+    }
+    pub fn line_spacing_fp16(&self) -> u32 {
+        self.state.line_spacing_fp16
+    }
+}
+
+impl Default for PagedLayout {
+    fn default() -> Self {
+        Self {
+            head: Vec::new(),
+            frontier: None,
+            tail: VecDeque::new(),
+            options: LayoutOptions::default(),
+            initial_font_family: DEFAULT_FONT_FAMILY.into(),
+            initial_size_50pt: DEFAULT_FONT_SIZE_50PT,
+            revision: 0,
+            doc_id: 0,
+            est_total: 1,
+            total_passes: 0,
+            laid_out: 0,
+        }
+    }
+}
+
+/// A page without its contents.
+fn outline_of(p: &PageLayout) -> PageLayout {
+    PageLayout {
+        header_lines: Vec::new(),
+        footer_lines: Vec::new(),
+        page_number_line: None,
+        lines: Vec::new(),
+        watermark_lines: Arc::default(),
+        footnote_lines: Vec::new(),
+        footnote_rules: Vec::new(),
+        endnote_lines: Vec::new(),
+        comments: Vec::new(),
+        hyperlinks: Vec::new(),
+        bookmark_targets: BTreeMap::new(),
+        table_fills: Vec::new(),
+        table_rules: Vec::new(),
+        graphics_boxes: Vec::new(),
+        cursor: None,
+        outline_draft_bounds: Some(p.draft_bounds_wpu()),
+        initial_font_family: String::new(),
+        ..*p
+    }
+}
+
+impl PagedLayout {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget everything, for a document that was replaced.
+    pub fn invalidate(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The layout has reached the end of the document.
+    pub fn is_complete(&self) -> bool {
+        self.frontier.is_none() && !self.head.is_empty()
+    }
+
+    /// Pages known exactly, counted from the first.
+    pub fn exact_pages(&self) -> usize {
+        self.head.len()
+    }
+
+    /// Pages laid out so far, repeated ones included: the work done.
+    pub fn laid_out(&self) -> usize {
+        self.laid_out
+    }
+
+    /// Token of the first text that `page` shows and the page before it does not, or the token
+    /// where the page starts. `None` if there is no such page.
+    pub fn page_start(
+        &mut self,
+        page: usize,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+    ) -> Option<usize> {
+        self.ensure_page(page, doc, metrics);
+        let start = self.head.get(page)?.entry.tok;
+        let shown = match page {
+            0 => 0,
+            _ => self.head[page - 1].text.map_or(0, |(_, last)| last),
+        };
+        self.detail(page, doc, metrics, None);
+        // A page that goes on with a table starts at the table's first token, and repeats its
+        // header rows.
+        let lines = self.head[page].page.lines.iter().map(|l| l.start_token);
+        Some(lines.filter(|&t| t >= shown).min().unwrap_or(start))
+    }
+
+    /// Formatting at `tok`, read from the start of its page instead of the start of the document.
+    pub fn format_at(&self, tok: usize, doc: &Document) -> Option<CaretFormat> {
+        if self.revision != doc.revision() || self.doc_id != doc.doc_id() {
+            return None;
+        }
+        let page = self
+            .head
+            .partition_point(|s| s.entry.tok <= tok)
+            .checked_sub(1)?;
+        let entry = &self.head[page].entry;
+        let mut state = Box::new(entry.state.clone());
+        for t in doc
+            .tokens()
+            .iter_range(entry.tok..tok.min(doc.tokens().len()))
+        {
+            if !matches!(t, Token::Char(_)) {
+                state.apply_inline_formatting_token(t, doc);
+            }
+        }
+        Some(CaretFormat { state })
+    }
+
+    /// Page count: exact when complete, else judged by the pages before the last edits or by the
+    /// text that is left.
+    pub fn page_count(&self, doc: &Document) -> usize {
+        let Some(f) = &self.frontier else {
+            return self.head.len();
+        };
+        let more = if self.tail.is_empty() {
+            let left = doc.tokens().len().saturating_sub(f.tok);
+            (left * self.head.len()).div_ceil(f.tok.max(1))
+        } else {
+            self.tail.iter().filter(|s| s.entry.tok >= f.tok).count()
+        };
+        self.head.len() + more.max(1)
+    }
+
+    /// Bring token numbers up to date and put aside what an edit made uncertain. Cheap; to be
+    /// called after each edit, because a document remembers only its last few edits.
+    pub fn sync(&mut self, doc: &Document, options: &LayoutOptions) {
+        let rev = doc.revision();
+        let same = !self.head.is_empty() && self.doc_id == doc.doc_id() && self.options == *options;
+        if same && rev == self.revision {
+            return;
+        }
+        let span = if same {
+            doc.dirty_since(self.revision)
+        } else {
+            None
+        };
+        let Some((lo, (old_end, delta))) =
+            span.and_then(|d| d.exact_span.map(|s| (d.min_dirty_tok, s)))
+        else {
+            let state = LayoutState::from_document(doc, options);
+            *self = Self {
+                initial_font_family: state.base_family,
+                initial_size_50pt: state.base_size_50pt,
+                frontier: Some(Entry {
+                    tok: 0,
+                    state,
+                    f1_depth: 0,
+                    force: false,
+                }),
+                options: options.clone(),
+                revision: rev,
+                doc_id: doc.doc_id(),
+                est_total: if same { self.est_total } else { 1 },
+                laid_out: self.laid_out,
+                ..Self::default()
+            };
+            return;
+        };
+        self.revision = rev;
+        self.total_passes = 0;
+        // The first page that read up to the edit must be laid out again; those after it wait.
+        let keep = self
+            .head
+            .iter()
+            .position(|s| s.max_inspected >= lo)
+            .unwrap_or(self.head.len());
+        if keep < self.head.len() {
+            let mut moved = self.head.split_off(keep);
+            // Nothing before this page has changed, so its entry is still exact.
+            let first = moved[0].entry.clone();
+            if let Some(last) = moved.last_mut() {
+                last.after = match self.frontier.take() {
+                    Some(f) => After::Exit(Box::new(f)),
+                    None => After::EndOfDocument,
+                };
+            }
+            self.frontier = Some(first);
+            moved.extend(self.tail.drain(..));
+            self.tail = moved.into();
+        } else if let Some(f) = &mut self.frontier {
+            if f.tok > old_end {
+                f.tok = f.tok.wrapping_add_signed(delta);
+            }
+        }
+        for s in self.tail.iter_mut() {
+            if s.max_inspected < lo {
+                continue;
+            }
+            if s.entry.tok > old_end {
+                shift_slot(s, old_end, delta);
+            } else {
+                s.clean = false;
+            }
+            s.drop_detail();
+        }
+    }
+
+    /// Take over old pages that are exact again at the frontier: the same start, the same state,
+    /// and nothing they read has changed. Clean pages that follow such a page are exact too.
+    fn confirm(&mut self) -> bool {
+        let Some(f) = &self.frontier else {
+            return false;
+        };
+        let behind = self
+            .tail
+            .iter()
+            .position(|s| s.entry.tok >= f.tok)
+            .unwrap_or(self.tail.len());
+        self.tail.drain(..behind);
+        let found = self
+            .tail
+            .iter()
+            .take_while(|s| s.entry.tok == f.tok)
+            .position(|s| s.clean && s.entry == *f);
+        let Some(found) = found else { return false };
+        self.tail.drain(..found);
+        while self.tail.front().is_some_and(|s| s.clean) {
+            let Some(mut s) = self.tail.pop_front() else {
+                break;
+            };
+            let index = self.head.len();
+            if s.page.page_index != index {
+                Arc::make_mut(&mut s.page).page_index = index;
+            }
+            let after = std::mem::replace(&mut s.after, After::Next);
+            self.head.push(s);
+            match after {
+                After::Next => self.frontier = self.tail.front().map(|n| n.entry.clone()),
+                After::Exit(e) => {
+                    self.frontier = Some(*e);
+                    break;
+                }
+                After::EndOfDocument => {
+                    self.frontier = None;
+                    break;
+                }
+            }
+        }
+        if self.frontier.is_none() {
+            self.tail.clear();
+            self.check_total();
+        }
+        true
+    }
+
+    fn lay_out(
+        &mut self,
+        page: usize,
+        entry: &Entry,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+        cursor: Option<usize>,
+        scratch: &LayoutScratch,
+    ) -> SinglePageOutcome {
+        self.laid_out += 1;
+        let mut out = layout_single_page(
+            doc,
+            doc.tokens(),
+            page,
+            entry.tok,
+            &entry.state,
+            entry.f1_depth,
+            &self.initial_font_family,
+            self.initial_size_50pt,
+            self.est_total,
+            metrics,
+            &self.options,
+            cursor,
+            scratch,
+        );
+        drop_foreign_cursor(&mut out, entry.tok, doc.tokens().len());
+        out
+    }
+
+    /// Lay out or confirm at least one more page.
+    fn step(
+        &mut self,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+        cursor: Option<usize>,
+        scratch: &LayoutScratch,
+    ) {
+        if self.confirm() {
+            return;
+        }
+        let Some(entry) = self.frontier.take() else {
+            return;
+        };
+        let out = self.lay_out(self.head.len(), &entry, doc, metrics, cursor, scratch);
+        let (next, more) = next_page_entry(doc, &out);
+        let text = text_span(&out.page_layout);
+        self.head.push(Slot {
+            entry,
+            max_inspected: out.max_inspected_tok,
+            uses_total: out.page_uses_total_pages,
+            clean: true,
+            page: Arc::new(out.page_layout),
+            detailed: true,
+            lost_cursor: false,
+            text,
+            after: After::Next,
+        });
+        if more.is_some() {
+            self.frontier = Some(Entry {
+                tok: out.next_page_start_tok,
+                state: next,
+                f1_depth: out.next_f1,
+                force: more == Some(true),
+            });
+        } else {
+            self.tail.clear();
+            self.check_total();
+        }
+    }
+
+    /// Lay the pages out again that printed another page count.
+    fn check_total(&mut self) {
+        let total = self.head.len();
+        let Some(first) = self.head.iter().position(|s| s.uses_total) else {
+            return;
+        };
+        if total == self.est_total || self.total_passes >= MAX_TOTAL_PAGE_PASSES {
+            return;
+        }
+        self.est_total = total;
+        self.total_passes += 1;
+        let mut moved = self.head.split_off(first);
+        for s in moved.iter_mut().filter(|s| s.uses_total) {
+            s.clean = false;
+        }
+        if let Some(last) = moved.last_mut() {
+            last.after = After::EndOfDocument;
+        }
+        self.frontier = Some(moved[0].entry.clone());
+        self.tail = moved.into();
+    }
+
+    /// Make the pages up to `page` exact.
+    pub fn ensure_page(&mut self, page: usize, doc: &Document, metrics: &dyn FontMetricsProvider) {
+        let scratch = LayoutScratch::default();
+        while self.head.len() <= page && self.frontier.is_some() {
+            self.step(doc, metrics, None, &scratch);
+            self.trim();
+        }
+    }
+
+    /// Make the pages up to the one that holds `tok` exact.
+    fn ensure_token(&mut self, tok: usize, doc: &Document, metrics: &dyn FontMetricsProvider) {
+        let scratch = LayoutScratch::default();
+        while self.frontier.as_ref().is_some_and(|f| f.tok <= tok) {
+            self.step(doc, metrics, Some(tok), &scratch);
+            self.trim();
+        }
+    }
+
+    /// Lay out at most `pages` more pages. `true` if there is more to do.
+    pub fn advance(
+        &mut self,
+        pages: usize,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+    ) -> bool {
+        if self.revision != doc.revision() || self.doc_id != doc.doc_id() {
+            return false;
+        }
+        let scratch = LayoutScratch::default();
+        let done = self.laid_out + pages;
+        while self.laid_out < done && self.frontier.is_some() {
+            self.step(doc, metrics, None, &scratch);
+            self.trim();
+        }
+        self.frontier.is_some()
+    }
+
+    /// Forget the lines of the page that is no longer among the last ones.
+    fn trim(&mut self) {
+        if let Some(i) = self.head.len().checked_sub(DETAILED_WHILE_RUNNING + 1) {
+            self.head[i].drop_detail();
+        }
+    }
+
+    /// Give an exact page its lines. `cursor` places the caret; without it the page has none.
+    fn detail(
+        &mut self,
+        page: usize,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+        cursor: Option<usize>,
+    ) {
+        let s = &mut self.head[page];
+        if s.detailed && cursor.is_none() {
+            if s.page.cursor.is_some() {
+                Arc::make_mut(&mut s.page).cursor = None;
+                s.lost_cursor = false;
+            }
+            return;
+        }
+        let entry = s.entry.clone();
+        let out = self.lay_out(
+            page,
+            &entry,
+            doc,
+            metrics,
+            cursor,
+            &LayoutScratch::default(),
+        );
+        self.head[page].page = Arc::new(out.page_layout);
+        self.head[page].detailed = true;
+        self.head[page].lost_cursor = false;
+    }
+
+    /// Place the caret on the page where the full layout places it.
+    fn place_cursor(
+        &mut self,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+    ) -> Option<DocumentCursor> {
+        let cur = doc.cursor();
+        self.ensure_token(cur, doc, metrics);
+        let last = self
+            .head
+            .partition_point(|s| s.entry.tok <= cur)
+            .saturating_sub(1);
+        // The pages of a divided table all start at the table, so the text can be on an earlier
+        // page than the last one that starts before it. The first page that shows it has the caret.
+        for p in 0..=last {
+            let s = &self.head[p];
+            let shows = s.text.is_some_and(|(a, b)| a <= cur && cur <= b);
+            // The end of the document is also on the page before those with only notes.
+            let ends = p < last && self.head[p + 1].entry.tok == cur && cur == doc.tokens().len();
+            if p < last && !shows && !ends {
+                continue;
+            }
+            let placed =
+                s.detailed && !s.lost_cursor && s.page.cursor.is_some_and(|c| c.token_index == cur);
+            if !placed {
+                self.detail(p, doc, metrics, Some(cur));
+            }
+            if let Some(cursor) = self.head[p].page.cursor {
+                return Some(self.head[p].page.document_cursor(cursor));
+            }
+        }
+        for p in (0..=last).rev() {
+            self.detail(p, doc, metrics, None);
+            if let Some(cursor) = place_lost_cursor(&mut self.head[p].page, cur) {
+                self.head[p].lost_cursor = true;
+                return Some(cursor);
+            }
+        }
+        None
+    }
+
+    /// The layout as a window needs it: exact up to the pages `want`, with lines only for those
+    /// and for the caret's page, each with a page to either side, and the caret where the full
+    /// layout has it. Pages not laid out yet are stand-ins.
+    pub fn view(
+        &mut self,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+        options: &LayoutOptions,
+        want: Range<usize>,
+    ) -> DocumentLayout {
+        self.sync(doc, options);
+        let cursor = loop {
+            let cursor = self.place_cursor(doc, metrics);
+            let at = cursor.map_or(0, |c| c.page_index);
+            let near =
+                |i: usize| i + 1 >= at && i <= at + 1 || i + 1 >= want.start && i <= want.end;
+            let mut need = want.end.max(at + 1);
+            // A page count on a page shown must be the real one: lay the document out to its end.
+            if self
+                .head
+                .iter()
+                .enumerate()
+                .any(|(i, s)| s.uses_total && near(i))
+            {
+                need = usize::MAX;
+            }
+            if self.frontier.is_some() && self.head.len() <= need {
+                // This can drop the lines of the caret's page or lay it out again.
+                self.ensure_page(need, doc, metrics);
+                continue;
+            }
+            for i in 0..self.head.len() {
+                if !near(i) {
+                    self.head[i].drop_detail();
+                } else if cursor.is_none_or(|c| c.page_index != i) {
+                    self.detail(i, doc, metrics, None);
+                }
+            }
+            break cursor;
+        };
+        let mut pages: Vec<_> = self.head.iter().map(|s| Arc::clone(&s.page)).collect();
+        let total_pages = self.page_count(doc);
+        if let (true, Some(last)) = (pages.len() < total_pages, pages.last()) {
+            let stand_in = Arc::new(outline_of(last));
+            pages.resize(total_pages, stand_in);
+        }
+        DocumentLayout {
+            pages,
+            cursor,
+            total_pages,
+        }
+    }
+
+    /// What saving needs to know, a page at a time: only pages with a code that is completed with
+    /// its place are given their lines.
+    pub fn save_layout(
+        &mut self,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+        options: &LayoutOptions,
+    ) -> SaveLayout {
+        self.sync(doc, options);
+        self.ensure_page(usize::MAX, doc, metrics);
+        let mut out = SaveLayout::default();
+        out.pages = self.head.len();
+        let tokens = doc.tokens().iter().enumerate();
+        let codes: Vec<usize> = tokens
+            .filter(|(_, t)| needs_place(t))
+            .map(|(i, _)| i)
+            .collect();
+        for p in 0..self.head.len() {
+            let Some((first, last)) = self.head[p].text else {
+                continue;
+            };
+            let next = codes.partition_point(|&i| i < first);
+            if codes.get(next).is_none_or(|&i| i > last) {
+                continue;
+            }
+            let kept = self.head[p].detailed;
+            if !kept {
+                self.detail(p, doc, metrics, None);
+            }
+            out.add_page(&self.head[p].page);
+            if !kept {
+                self.head[p].drop_detail();
+            }
+        }
+        out
+    }
+
+    /// Move the caret by `delta_lines` as `DocumentLayout::move_cursor_vertical` does, with as many
+    /// pages as that takes.
+    pub fn move_cursor_vertical(
+        &mut self,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+        options: &LayoutOptions,
+        delta_lines: isize,
+        preferred_x_wpu: Option<i32>,
+    ) -> Option<(usize, i32)> {
+        self.sync(doc, options);
+        let caret = self.place_cursor(doc, metrics);
+        if caret.is_none() {
+            self.ensure_page(usize::MAX, doc, metrics);
+        }
+        let at = caret.map_or(0, |c| c.page_index);
+        let mut want = if caret.is_some() {
+            at..at + 1
+        } else {
+            0..self.head.len()
+        };
+        loop {
+            let layout = self.view(doc, metrics, options, want.clone());
+            let ahead = if delta_lines < 0 {
+                0..at
+            } else {
+                at + 1..layout.pages.len()
+            };
+            let lines: usize = layout.pages[ahead].iter().map(|p| p.lines.len()).sum();
+            let at_edge = if delta_lines < 0 {
+                want.start == 0
+            } else {
+                want.end >= layout.pages.len()
+            };
+            if at_edge || lines >= delta_lines.unsigned_abs() {
+                return layout.move_cursor_vertical(
+                    doc.cursor(),
+                    delta_lines,
+                    preferred_x_wpu,
+                    doc.min_cursor(),
+                );
+            }
+            if delta_lines < 0 {
+                want.start = want.start.saturating_sub(4);
+            } else {
+                want.end += 4;
+            }
+        }
+    }
+
+    /// Everything, with lines. Equals `layout_document_pages`.
+    pub fn full(
+        &mut self,
+        doc: &Document,
+        metrics: &dyn FontMetricsProvider,
+        options: &LayoutOptions,
+    ) -> DocumentLayout {
+        self.sync(doc, options);
+        self.ensure_page(usize::MAX, doc, metrics);
+        self.view(doc, metrics, options, 0..self.head.len())
+    }
+}
+
+/// First and last token of the lines of a page.
+fn text_span(page: &PageLayout) -> Option<(usize, usize)> {
+    let first = page.lines.iter().map(|l| l.start_token).min()?;
+    let last = page.lines.iter().map(|l| l.end_token).max()?;
+    Some((first, last))
+}
+
+/// Move a page that starts after an edit of the tokens up to `old_end` by `delta` tokens.
+fn shift_slot(s: &mut Slot, old_end: usize, delta: isize) {
+    s.entry.tok = s.entry.tok.wrapping_add_signed(delta);
+    s.max_inspected = s.max_inspected.wrapping_add_signed(delta);
+    if let Some((first, last)) = &mut s.text {
+        *first = first.wrapping_add_signed(delta);
+        *last = last.wrapping_add_signed(delta);
+    }
+    if let After::Exit(e) = &mut s.after {
+        e.tok = e.tok.wrapping_add_signed(delta);
+        s.clean &= e.state.table_resume.is_none() && e.state.active_columns.is_none();
+    }
+    if let Some(tr) = &mut s.entry.state.table_resume {
+        if tr.table_start_tok > old_end {
+            tr.table_start_tok = tr.table_start_tok.wrapping_add_signed(delta);
+        } else {
+            s.clean = false;
+        }
+    }
+    if s.entry.state.active_columns.is_some() {
+        s.clean = false;
+    }
+}

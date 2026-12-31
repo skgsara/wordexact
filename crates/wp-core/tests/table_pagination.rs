@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use wp_core::{
     layout_document_pages, ColumnType, Document, DocumentLayout, FallbackMetrics, LayoutOptions,
-    IncrementalLayoutCache, RawVariableFunction, TableCellSpan, Token,
+    PagedLayout, RawVariableFunction, TableCellSpan, Token,
 };
 
 fn chars(s: &str) -> Vec<Token> {
@@ -332,7 +332,7 @@ fn table_inside_newspaper_columns_continues() {
 #[test]
 fn cursor_and_incremental_layout_follow_a_divided_row() {
     let mut doc = row_doc(5, &[numbered('A', 120), numbered('B', 3)], None);
-    let mut cache = IncrementalLayoutCache::new();
+    let mut cache = PagedLayout::new();
     let opts = LayoutOptions::default();
     let last_a = {
         let dl = layout(&doc);
@@ -340,11 +340,11 @@ fn cursor_and_incremental_layout_follow_a_divided_row() {
         line.start_token
     };
     doc.set_cursor(last_a);
-    let dl = cache.update(&doc, &FallbackMetrics, &opts).clone();
+    let dl = cache.full(&doc, &FallbackMetrics, &opts);
     assert_eq!(dl, layout(&doc));
     assert_eq!(dl.cursor.as_ref().unwrap().page_index, 3);
     doc.insert_char('x');
-    let dl = cache.update(&doc, &FallbackMetrics, &opts).clone();
+    let dl = cache.full(&doc, &FallbackMetrics, &opts);
     assert_eq!(dl, layout(&doc));
 }
 

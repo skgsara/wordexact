@@ -646,18 +646,19 @@ mod tests {
             for cursor in [doc.min_cursor(), doc.tokens().len() / 2, doc.tokens().len()] {
                 doc.set_cursor(cursor);
                 let options = LayoutOptions::default();
-                let (layout, checkpoints, _) =
-                    layout_all_pages_pass_with_checkpoints(doc, &FallbackMetrics, &options, 1);
+                let (layout, _) = layout_all_pages_pass(doc, &FallbackMetrics, &options, 1);
                 assert!(layout.pages.len() > 2);
                 let mut placed = false;
-                for (page, cp) in layout.pages.iter().zip(&checkpoints) {
+                let (mut start, mut depth) = (0, 0);
+                let mut state = LayoutState::from_document(doc, &options);
+                for page in &layout.pages {
                     let mut alone = layout_single_page(
                         doc,
                         doc.tokens(),
                         page.page_index,
-                        cp.page_start_tok,
-                        &cp.entry_state,
-                        cp.entry_f1_skip_depth,
+                        start,
+                        &state,
+                        depth,
                         &layout.pages[0].initial_font_family,
                         layout.pages[0].initial_size_50pt,
                         1,
@@ -666,12 +667,19 @@ mod tests {
                         (!placed).then_some(cursor),
                         &LayoutScratch::default(),
                     );
+                    drop_foreign_cursor(&mut alone, start, doc.tokens().len());
+                    state = next_page_entry(doc, &alone).0;
+                    (start, depth) = (alone.next_page_start_tok, alone.next_f1);
                     placed |= alone.page_layout.cursor.is_some();
                     if !placed {
                         // Set afterwards when no page holds the cursor.
                         alone.page_layout.cursor = page.cursor;
                     }
-                    assert!(alone.page_layout == *page, "page {} differs", page.page_index);
+                    assert!(
+                        alone.page_layout == **page,
+                        "page {} differs",
+                        page.page_index
+                    );
                 }
             }
         }
@@ -703,7 +711,14 @@ mod tests {
                         2 => TabTarget::CellDecimal(pos as i32),
                         _ => TabTarget::FixedWpu(pos as i32),
                     };
-                    build_tab_meta(align, false, target, 60, &state, &FallbackMetrics)
+                    Box::new(build_tab_meta(
+                        align,
+                        false,
+                        target,
+                        60,
+                        &state,
+                        &FallbackMetrics,
+                    ))
                 });
             }
             let avail = [18_000_000i64, 24_000_000][usize::from(rnd(20) == 0)];

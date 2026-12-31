@@ -243,6 +243,7 @@ pub fn compose_sheets<'a>(pages: &[&'a PageLayout]) -> Vec<Cow<'a, PageLayout>> 
 
 fn empty_sheet(page: &PageLayout, slot: &SheetSlot) -> PageLayout {
     PageLayout {
+        outline_draft_bounds: None,
         page_index: page.page_index,
         displayed_page_number: page.displayed_page_number,
         page_number_method: page.page_number_method,

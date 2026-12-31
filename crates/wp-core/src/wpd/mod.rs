@@ -3,14 +3,15 @@
 //! Handles the 16-byte prefix header, extended header (`file_size`), index table
 //! and prefix packets, and the linear document-area token stream.
 
-pub mod header;
 pub(crate) mod complete;
+pub mod header;
 mod legacy;
 mod legacy_refs;
 mod legacy_tables;
 pub mod prefix;
 pub mod stream;
 
+pub use complete::SaveLayout;
 pub use header::{
     parse_header, write_header, WpdHeader, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET,
     WPD_HEADER_LEN, WPD_MAGIC,

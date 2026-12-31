@@ -1,7 +1,7 @@
 //! Reveal Codes shows an automatic date as one code, as WP 8.1 does.
 
 use wp_core::dates::DateTime;
-use wp_core::{Document, IncrementalLayoutCache};
+use wp_core::{Document, PagedLayout};
 use wp_render::{PageRenderer, RenderConfig};
 
 /// Rows of the Reveal Codes pane for a document with the date `day`.
@@ -18,12 +18,7 @@ fn pane(day: &str) -> Vec<u8> {
         ..RenderConfig::default()
     };
     let mut view = None;
-    PageRenderer::new().render_with_cache_into(
-        &doc,
-        &cfg,
-        &mut IncrementalLayoutCache::new(),
-        &mut view,
-    );
+    PageRenderer::new().render_with_cache_into(&doc, &cfg, &mut PagedLayout::new(), &mut view);
     let view = view.unwrap();
     view.buffer.as_bytes()[view.split_y_px as usize * 850 * 4..].to_vec()
 }

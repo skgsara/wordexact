@@ -15,9 +15,8 @@ use wp_core::layout::FontStyle;
 use wp_core::{
     decode_wcm_source, encode_wcm_bytes, execute_macro, export_pdf_with_options,
     export_postscript_with_options, parse_header, parse_macro, sha256_hex, Attribute, Document,
-    ExportMetadata, ExportOptions, FontEmbedMode, HeadlessMacroHost, IncrementalLayoutCache,
-    LayoutOptions, PageSubset, Token, UndoLog, WpdHeader, Wpu, DEFAULT_MAX_MACRO_STEPS,
-    WPU_PER_INCH,
+    ExportMetadata, ExportOptions, FontEmbedMode, HeadlessMacroHost, LayoutOptions, PageSubset,
+    PagedLayout, Token, UndoLog, WpdHeader, Wpu, DEFAULT_MAX_MACRO_STEPS, WPU_PER_INCH,
 };
 use wp_render::{FontCatalog, PageRenderer, RasterMode, RenderConfig, RenderedView, ViewMode};
 
@@ -1548,20 +1547,24 @@ fn run_bench(font_dirs: &[PathBuf], pages: usize) -> Result<serde_json::Value, B
 
     // 4. Incremental layout cache vs cold full-document pagination.
     let layout_opts = LayoutOptions::default();
-    let mut cache = IncrementalLayoutCache::new();
+    let mut cache = PagedLayout::new();
     let t_cold = Instant::now();
-    let page_count = cache.update(&base_doc, renderer.catalog(), &layout_opts).pages.len();
+    cache.sync(&base_doc, &layout_opts);
+    while cache.advance(64, &base_doc, renderer.catalog()) {}
+    let page_count = cache.exact_pages();
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-    let cold_rebuilt_pages = cache.last_rebuilt_pages();
+    let cold_rebuilt_pages = cache.laid_out();
 
     // Choose a mid-document character position (near page `pages / 2`).
     let edit_pos = (base_doc.tokens().len() / 2).max(base_doc.min_cursor());
     base_doc.set_cursor(edit_pos);
     base_doc.insert_char('X');
     let t_inc = Instant::now();
-    let page_count_after = cache.update(&base_doc, renderer.catalog(), &layout_opts).pages.len();
+    let page_count_after = cache
+        .view(&base_doc, renderer.catalog(), &layout_opts, 0..0)
+        .total_pages;
     let incremental_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
-    let edit_rebuilt_pages = cache.last_rebuilt_pages();
+    let edit_rebuilt_pages = cache.laid_out() - cold_rebuilt_pages;
     let speedup = if incremental_ms > 0.0 {
         cold_ms / incremental_ms
     } else {
@@ -1577,7 +1580,7 @@ fn run_bench(font_dirs: &[PathBuf], pages: usize) -> Result<serde_json::Value, B
         show_cursor: true,
         ..RenderConfig::default()
     };
-    let mut render_cache = IncrementalLayoutCache::new();
+    let mut render_cache = PagedLayout::new();
     let mut rv_opt: Option<RenderedView> = None;
     let loaded_afm_pre_render = renderer.catalog().loaded_afm_count();
     let t_first_render = Instant::now();

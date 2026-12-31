@@ -1,0 +1,353 @@
+//! Laying out page by page must equal the full layout after any sequence of edits.
+//!
+//! `PAGED_DOCS` names other directories of documents, `PAGED_ROUNDS` sets the edits per document,
+//! `PAGED_SEEDS` how many random sequences each document gets, and `PAGED_FIRST_SEED` the first.
+use std::path::PathBuf;
+use wp_core::*;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+fn chars(s: &str) -> Vec<Token> {
+    s.chars().map(Token::Char).collect()
+}
+
+fn edit(doc: &mut Document, undo: &mut UndoLog, r: &mut Rng) -> &'static str {
+    let mut none = None;
+    let op = r.below(20);
+    match op {
+        0 => {
+            undo.undo(doc, &mut none);
+            return "undo";
+        }
+        1 => {
+            undo.redo(doc, &mut none);
+            return "redo";
+        }
+        _ => {}
+    }
+    let len = doc.tokens().len();
+    let pos = if r.below(3) > 0 {
+        doc.cursor()
+    } else {
+        r.below(len + 1)
+    };
+    doc.set_cursor(pos);
+    doc.begin_undo_capture();
+    let name = match op {
+        2..=6 => {
+            doc.insert_str(["a", " ", "word ", "Longer words here, ", "x"][r.below(5)]);
+            "text"
+        }
+        7 => {
+            doc.insert_str("\n");
+            "return"
+        }
+        8 => {
+            doc.insert_token(Token::HardPage);
+            "page break"
+        }
+        9 | 10 => {
+            doc.delete_backward();
+            "backspace"
+        }
+        11 => {
+            doc.delete_forward();
+            "delete"
+        }
+        12 => {
+            doc.delete_range(pos, (pos + r.below(400)).min(len));
+            "delete range"
+        }
+        13 => {
+            let a = r.below(len + 1);
+            let b = (a + r.below(600)).min(len);
+            let copied = doc.tokens_range(a, b);
+            doc.insert_tokens(&copied);
+            "copy"
+        }
+        14 => {
+            doc.toggle_attribute(Attribute::Bold);
+            "bold"
+        }
+        15 => {
+            let cells: Vec<_> = (0..12)
+                .map(|i| chars(&"cell ".repeat(i * 7 % 40)))
+                .collect();
+            doc.insert_table(3, 4, None, &cells, None);
+            "table"
+        }
+        16 => {
+            doc.insert_footnote(&chars("A note at the foot of the page."));
+            "footnote"
+        }
+        17 => {
+            let kind = [
+                ColumnType::Newspaper,
+                ColumnType::BalancedNewspaper,
+                ColumnType::Parallel,
+            ];
+            doc.insert_columns_define(kind[r.below(3)], 2, 300, None, 65_536);
+            doc.insert_str(&"text in columns ".repeat(r.below(90)));
+            doc.insert_column_break();
+            doc.insert_str("second column");
+            doc.insert_columns_off();
+            "columns"
+        }
+        18 => {
+            let def = GraphicsBoxDef {
+                width_wpu: 2400,
+                height_wpu: 1500,
+                ..GraphicsBoxDef::default()
+            };
+            doc.insert_text_box(&chars("Text in a box"), def, None);
+            "box"
+        }
+        _ => {
+            doc.insert_str(&"More text to push the lines down. ".repeat(r.below(12) + 1));
+            "paragraph"
+        }
+    };
+    if let Some(entry) = doc.finish_undo_capture(None, None) {
+        undo.push(entry);
+    }
+    name
+}
+
+/// The first few fields in which two pages differ.
+fn difference(a: &PageLayout, b: &PageLayout) -> String {
+    let (x, y) = (format!("{a:#?}"), format!("{b:#?}"));
+    let differ = x.lines().zip(y.lines()).filter(|(p, q)| p != q);
+    let shown: Vec<_> = differ
+        .take(4)
+        .map(|(p, q)| format!("{} / {}", p.trim(), q.trim()))
+        .collect();
+    format!(
+        "{} / {} lines; {}",
+        a.lines.len(),
+        b.lines.len(),
+        shown.join("; ")
+    )
+}
+
+fn fixtures() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures"))
+}
+
+fn setting(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Where the layout for a window, or the finished one, is not that of `layout_document_pages`.
+fn check(doc: &Document, paged: &mut PagedLayout, r: &mut Rng) -> Result<(), String> {
+    let opts = LayoutOptions::default();
+    let full = layout_document_pages(doc, &FallbackMetrics, &opts);
+    let want = r.below(full.pages.len());
+    let shown = paged.view(doc, &FallbackMetrics, &opts, want..want + 1);
+    if shown.cursor != full.cursor {
+        return Err(format!("caret {:?}, not {:?}", shown.cursor, full.cursor));
+    }
+    let caret = full.cursor.map_or(0, |c| c.page_index);
+    let around = |p: usize| p.saturating_sub(1)..(p + 2).min(full.pages.len());
+    for p in around(want).chain(around(caret)) {
+        if shown.pages[p] != full.pages[p] {
+            let what = difference(&shown.pages[p], &full.pages[p]);
+            return Err(format!("page {p} (window {want}, caret {caret}): {what}"));
+        }
+    }
+    let lines = [-30, -1, 1, 7, 45][r.below(5)];
+    let moved = paged
+        .clone()
+        .move_cursor_vertical(doc, &FallbackMetrics, &opts, lines, None);
+    let wanted = full.move_cursor_vertical(doc.cursor(), lines, None, doc.min_cursor());
+    if moved != wanted {
+        return Err(format!(
+            "{lines} lines from {}: {moved:?}, not {wanted:?}",
+            doc.cursor()
+        ));
+    }
+    // Now and then finish the work left for later, and compare everything.
+    if r.below(4) == 0 {
+        while paged.advance(3, doc, &FallbackMetrics) {}
+        let done = paged.full(doc, &FallbackMetrics, &opts);
+        if done.pages.len() != full.pages.len() {
+            return Err(format!(
+                "{} pages, not {}",
+                done.pages.len(),
+                full.pages.len()
+            ));
+        }
+        if let Some(p) = (0..full.pages.len()).find(|&p| done.pages[p] != full.pages[p]) {
+            let what = difference(&done.pages[p], &full.pages[p]);
+            return Err(format!("page {p} of the finished layout: {what}"));
+        }
+        if done != full {
+            return Err("finished layout differs".into());
+        }
+        let saved = doc.to_wpd_bytes_with_layout(paged.save_layout(doc, &FallbackMetrics, &opts));
+        if saved != doc.to_wpd_bytes_with_layout(&full) {
+            return Err("saved file differs".into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn paged_layout_equals_full_layout_after_edits() {
+    let rounds = setting("PAGED_ROUNDS", 25);
+    let first_seed = setting("PAGED_FIRST_SEED", 0);
+    let dirs = std::env::var("PAGED_DOCS").map_or_else(
+        |_| vec![fixtures()],
+        |d| d.split(':').map(PathBuf::from).collect(),
+    );
+    let mut paths: Vec<PathBuf> = dirs
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    paths.sort();
+    let (mut docs, mut checks, mut bad) = (0, 0, Vec::new());
+    for path in paths {
+        let bytes = std::fs::read(&path).unwrap();
+        let Ok(original) = Document::from_wpd_bytes(&bytes)
+            .map_err(|_| ())
+            .or_else(|_| convert::import_wp5(&bytes, None).map_err(|_| ()))
+        else {
+            continue;
+        };
+        if original.tokens().len() > setting("PAGED_MAX_TOKENS", 60_000) {
+            continue;
+        }
+        docs += 1;
+        for seed in first_seed..first_seed + setting("PAGED_SEEDS", 1) {
+            let mut doc = original.clone();
+            let mut undo = UndoLog::default();
+            let mut paged = PagedLayout::new();
+            let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ bytes.len() as u64 ^ ((seed as u64) << 32));
+            let mut last = "opened";
+            for round in 0..rounds {
+                if round > 0 {
+                    for _ in 0..=r.below(3) {
+                        last = edit(&mut doc, &mut undo, &mut r);
+                        paged.sync(&doc, &LayoutOptions::default());
+                    }
+                }
+                checks += 1;
+                if let Err(why) = check(&doc, &mut paged, &mut r) {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    let at = doc.cursor();
+                    bad.push(format!(
+                        "{name} seed {seed} round {round} ({last}), caret at {at}: {why}"
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    println!("{docs} documents, {checks} checks");
+    assert!(docs > 0);
+    assert!(
+        bad.is_empty(),
+        "{} runs differ:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// The older cache left Delay Codes out when it laid pages out again after an edit.
+#[test]
+fn delayed_codes_still_apply_after_an_edit_on_the_page_before() {
+    let mut doc = Document::new();
+    doc.insert_delay_codes(1, &[Token::MarginLeft(Wpu(2400))]);
+    doc.insert_str("first page");
+    doc.insert_token(Token::HardPage);
+    doc.insert_str("second page");
+    let opts = LayoutOptions::default();
+    let mut paged = PagedLayout::new();
+    let margin = |l: &DocumentLayout| l.pages[1].lines[0].margin_left_wpu;
+    assert_eq!(margin(&paged.full(&doc, &FallbackMetrics, &opts)), 2400);
+    doc.set_cursor(doc.min_cursor() + 4);
+    doc.insert_str("x");
+    let edited = paged.full(&doc, &FallbackMetrics, &opts);
+    assert_eq!(margin(&edited), 2400);
+    assert_eq!(edited, layout_document_pages(&doc, &FallbackMetrics, &opts));
+}
+
+fn long_text(paragraphs: usize) -> Document {
+    let mut doc = Document::new();
+    let sentence = "The quick brown fox jumps over the lazy dog while the committee reviews it. ";
+    for i in 0..paragraphs {
+        doc.insert_str(&format!("Paragraph {i}. {}\n\n", sentence.repeat(7)));
+    }
+    doc
+}
+
+/// Counts pages, not time, so that it does not depend on the machine.
+#[test]
+fn typing_in_a_long_document_lays_out_only_the_pages_shown() {
+    let mut doc = long_text(360);
+    let opts = LayoutOptions::default();
+    let mut paged = PagedLayout::new();
+    doc.set_cursor(doc.tokens().len() / 2);
+    let at = paged
+        .view(&doc, &FallbackMetrics, &opts, 0..0)
+        .cursor
+        .unwrap()
+        .page_index;
+    while paged.advance(50, &doc, &FallbackMetrics) {}
+    assert!(
+        paged.exact_pages() > 50 && at > 20,
+        "{} pages",
+        paged.exact_pages()
+    );
+    for i in 0..60 {
+        doc.insert_str(["word ", "a", "\n"][i % 3]);
+        let before = paged.laid_out();
+        let shown = paged.view(&doc, &FallbackMetrics, &opts, at..at + 1);
+        assert!(
+            paged.laid_out() - before <= 5,
+            "edit {i}: {} pages",
+            paged.laid_out() - before
+        );
+        assert!(shown.pages.iter().filter(|p| !p.lines.is_empty()).count() <= 5);
+    }
+}
+
+/// A page can read past its own end; the caret belongs to the page that shows the text.
+#[test]
+fn the_caret_is_on_the_page_that_shows_its_text() {
+    let mut doc = long_text(30);
+    let opts = LayoutOptions::default();
+    doc.set_cursor(doc.min_cursor());
+    doc.insert_token(Token::RawVariable(
+        codes::RawVariableFunction::widow_orphan_code(true),
+    ));
+    let pages = layout_document_pages(&doc, &FallbackMetrics, &opts).pages;
+    assert!(pages.len() > 3);
+    let breaks = pages.iter().map(|p| p.lines[0].start_token);
+    let near: Vec<usize> = breaks.flat_map(|b| b.saturating_sub(4)..b + 4).collect();
+    for tok in near.into_iter().filter(|&t| t >= 4) {
+        doc.set_cursor(tok);
+        let l = layout_document_pages(&doc, &FallbackMetrics, &opts);
+        let c = l.cursor.unwrap();
+        let line = &l.pages[c.page_index].lines[c.cursor.line_index];
+        assert!(
+            line.start_token <= tok && tok <= line.end_token,
+            "token {tok}"
+        );
+    }
+}
