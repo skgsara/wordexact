@@ -5603,46 +5603,68 @@ pub fn show_thesaurus_dialog(
     out
 }
 
-/// Action returned from the Mail Merge modal dialog.
+/// Action returned from the Merge dialog.
 #[derive(Debug, Clone)]
 pub enum MailMergeDialogResult {
-    InsertField(String),
-    InsertCode(RawVariableFunction),
+    /// Insert a merge command with the parameters typed for it.
+    InsertCommand { command: u8, params: String },
+    Display(wp_core::merge_codes::MergeDisplay),
     RunMerge {
         data_path: PathBuf,
         remove_blank_lines: bool,
     },
 }
 
-/// Classic Motif Mail Merge dialog (insert merge codes or run merge into a new MDI tab).
-pub fn show_mail_merge_dialog() -> Option<MailMergeDialogResult> {
-    let result: Rc<RefCell<Option<MailMergeDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(430, 260).with_label("Mail Merge");
+/// Merge dialog: insert merge codes, choose how they show, or run a merge into a new document.
+pub fn show_mail_merge_dialog(display: wp_core::merge_codes::MergeDisplay) -> Option<MailMergeDialogResult> {
+    use wp_core::merge_codes::{cmd, merge_command_by_name, merge_command_names};
+    type Answer = Rc<RefCell<Option<MailMergeDialogResult>>>;
+    let result: Answer = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(470, 330).with_label("Merge");
     win.make_modal(true);
 
-    let mut field_in = Input::new(110, 18, 200, 24, "Field Name:");
-    field_in.set_value("Name");
-    let mut btn_ins_field = Button::new(320, 18, 94, 24, "Insert Field");
+    let names = merge_command_names();
+    let mut command_ch = Choice::new(110, 18, 200, 24, "Merge Code:");
+    for name in &names {
+        command_ch.add_choice(name);
+    }
+    command_ch.set_value(names.iter().position(|n| *n == "FIELD").unwrap_or(0) as i32);
+    let params_in = Input::new(110, 50, 200, 24, "Parameters:");
+    let mut btn_insert = Button::new(322, 34, 130, 24, "Insert Code");
 
-    let mut btn_date = Button::new(16, 56, 94, 24, "DATE");
-    let mut btn_endf = Button::new(118, 56, 94, 24, "ENDFIELD");
-    let mut btn_endr = Button::new(220, 56, 94, 24, "ENDRECORD");
-    let mut btn_endif = Button::new(322, 56, 92, 24, "ENDIF");
+    let mut btn_endf = Button::new(16, 88, 140, 24, "End Field");
+    let mut btn_endr = Button::new(164, 88, 140, 24, "End Record");
+    let mut btn_names = Button::new(312, 88, 140, 24, "Field Names...");
 
-    let data_in = Input::new(110, 108, 220, 24, "Data File:");
-    let mut btn_browse = Button::new(338, 108, 76, 24, "Browse...");
-    let chk_blank = CheckButton::new(110, 140, 280, 22, "Remove blank lines for empty fields");
+    let mut display_ch = Choice::new(110, 126, 200, 24, "Display:");
+    display_ch.add_choice("Show Codes|Show Codes as Markers|Hide Codes");
+    display_ch.set_value(match display {
+        wp_core::merge_codes::MergeDisplay::Show => 0,
+        wp_core::merge_codes::MergeDisplay::Marker => 1,
+        wp_core::merge_codes::MergeDisplay::Hide => 2,
+    });
+
+    let data_in = Input::new(110, 180, 240, 24, "Data File:");
+    let mut btn_browse = Button::new(360, 180, 92, 24, "Browse...");
+    let chk_blank = CheckButton::new(110, 212, 320, 22, "Remove blank lines for empty fields");
     chk_blank.set_checked(true);
 
-    let mut btn_run = ReturnButton::new(220, 204, 96, 28, "Merge...");
-    let mut btn_cancel = Button::new(324, 204, 90, 28, "Cancel");
+    let mut btn_run = ReturnButton::new(252, 280, 100, 28, "Merge");
+    let mut btn_cancel = Button::new(360, 280, 92, 28, "Cancel");
 
+    let finish = |win: &Window| {
+        let (res, mut win) = (Rc::clone(&result), win.clone());
+        move |answer: MailMergeDialogResult| {
+            *res.borrow_mut() = Some(answer);
+            win.hide();
+        }
+    };
     {
         let mut di = data_in.clone();
         btn_browse.set_callback(move |_| {
             let mut fd = FileDialog::new(FileDialogType::BrowseFile);
             fd.set_title("Select Merge Data File");
-            fd.set_filter("Merge Data\t*.{wpd,csv,tsv,txt}\nAll Files\t*");
+            fd.set_filter("Merge Data\t*.{wpd,dat,csv,tsv,txt}\nAll Files\t*");
             fd.show();
             let p = fd.filename();
             if !p.as_os_str().is_empty() {
@@ -5651,72 +5673,52 @@ pub fn show_mail_merge_dialog() -> Option<MailMergeDialogResult> {
         });
     }
     {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let fi = field_in.clone();
-        btn_ins_field.set_callback(move |_| {
-            let name = fi.value().trim().to_string();
-            if !name.is_empty() {
-                *res.borrow_mut() = Some(MailMergeDialogResult::InsertField(name));
-                w.hide();
+        let mut done = finish(&win);
+        let (choice, params) = (command_ch.clone(), params_in.clone());
+        btn_insert.set_callback(move |_| {
+            if let Some(command) = choice.choice().and_then(|n| merge_command_by_name(&n)) {
+                let params = params.value();
+                done(MailMergeDialogResult::InsertCommand { command, params });
+            }
+        });
+    }
+    for (btn, command) in [(&mut btn_endf, cmd::ENDFIELD), (&mut btn_endr, cmd::ENDRECORD)] {
+        let mut done = finish(&win);
+        btn.set_callback(move |_| {
+            done(MailMergeDialogResult::InsertCommand { command, params: String::new() });
+        });
+    }
+    {
+        let mut done = finish(&win);
+        btn_names.set_callback(move |_| {
+            let names = fltk::dialog::input_default("Field names, separated by semicolons:", "");
+            if let Some(params) = names.filter(|n| !n.trim().is_empty()) {
+                done(MailMergeDialogResult::InsertCommand { command: cmd::FIELDNAMES, params });
             }
         });
     }
     {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        btn_date.set_callback(move |_| {
-            *res.borrow_mut() = Some(MailMergeDialogResult::InsertCode(
-                RawVariableFunction::merge_date(),
-            ));
-            w.hide();
+        let mut done = finish(&win);
+        display_ch.set_callback(move |choice| {
+            done(MailMergeDialogResult::Display(match choice.value() {
+                1 => wp_core::merge_codes::MergeDisplay::Marker,
+                2 => wp_core::merge_codes::MergeDisplay::Hide,
+                _ => wp_core::merge_codes::MergeDisplay::Show,
+            }));
         });
     }
     {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        btn_endf.set_callback(move |_| {
-            *res.borrow_mut() = Some(MailMergeDialogResult::InsertCode(
-                RawVariableFunction::merge_end_field(),
-            ));
-            w.hide();
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        btn_endr.set_callback(move |_| {
-            *res.borrow_mut() = Some(MailMergeDialogResult::InsertCode(
-                RawVariableFunction::merge_end_record(),
-            ));
-            w.hide();
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        btn_endif.set_callback(move |_| {
-            *res.borrow_mut() = Some(MailMergeDialogResult::InsertCode(
-                RawVariableFunction::merge_endif(),
-            ));
-            w.hide();
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let di = data_in.clone();
+        let mut done = finish(&win);
         btn_run.set_callback(move |_| {
-            let p = di.value().trim().to_string();
+            let p = data_in.value().trim().to_string();
             if p.is_empty() {
                 show_error_dialog("Please choose a merge data file.");
                 return;
             }
-            *res.borrow_mut() = Some(MailMergeDialogResult::RunMerge {
+            done(MailMergeDialogResult::RunMerge {
                 data_path: PathBuf::from(p),
                 remove_blank_lines: chk_blank.is_checked(),
             });
-            w.hide();
         });
     }
     {
@@ -5731,6 +5733,24 @@ pub fn show_mail_merge_dialog() -> Option<MailMergeDialogResult> {
     }
     let out = result.borrow().clone();
     out
+}
+
+/// What a merge asks the person: `KEYBOARD` and `GETSTRING`. Files come from `folder`.
+pub struct DialogMergeHost(pub wp_core::merge_engine::FolderMergeHost);
+
+impl wp_core::merge_engine::MergeHost for DialogMergeHost {
+    fn read_document(&mut self, name: &str) -> Option<wp_core::Document> {
+        self.0.read_document(name)
+    }
+
+    fn keyboard(&mut self, prompt: &str) -> Option<String> {
+        self.get_string(prompt, "")
+    }
+
+    fn get_string(&mut self, prompt: &str, _title: &str) -> Option<String> {
+        let prompt = if prompt.trim().is_empty() { "Enter text for the merge:" } else { prompt };
+        fltk::dialog::input_default(&prompt.replace('@', "@@"), "")
+    }
 }
 
 /// Result returned from the Envelope modal dialog.
@@ -5804,6 +5824,9 @@ pub fn show_envelope_dialog(detected_mailing: Option<&str>) -> Option<EnvelopeDi
 #[derive(Debug, Clone)]
 pub struct LabelsDialogResult {
     pub spec: wp_core::LabelSpec,
+    /// Make a new document with `entries`, or else use `form` from the current page on.
+    pub new_document: bool,
+    pub form: Option<wp_core::sheet::LabelForm>,
     pub entries: Vec<String>,
 }
 
@@ -5820,21 +5843,35 @@ pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
     let mut entries_in = MultilineInput::new(115, 52, 294, 196, "Labels (blank line\nseparates):");
     entries_in.set_value("Alice Smith\n123 Main St\nAnytown, CA 90210\n\nBob Jones\n456 Oak Ave\nPortland, OR 97201");
 
+    let mut here = Button::new(16, 264, 120, 28, "Use in Document");
+    let mut off = Button::new(144, 264, 80, 28, "Off");
     let mut ok = ReturnButton::new(236, 264, 80, 28, "Create");
     let mut cancel = Button::new(326, 264, 80, 28, "Cancel");
+    fn preset(choice: &Choice) -> wp_core::LabelPreset {
+        match choice.value() {
+            1 => wp_core::LabelPreset::Avery5161,
+            2 => wp_core::LabelPreset::Avery5162,
+            3 => wp_core::LabelPreset::Avery5163,
+            4 => wp_core::LabelPreset::Avery5164,
+            5 => wp_core::LabelPreset::Avery5167,
+            _ => wp_core::LabelPreset::Avery5160,
+        }
+    }
+    for (button, on) in [(&mut here, true), (&mut off, false)] {
+        let (res, mut w, choice) = (Rc::clone(&result), win.clone(), preset_ch.clone());
+        button.set_callback(move |_| {
+            let spec = preset(&choice).spec();
+            let form = on.then(|| spec.form());
+            *res.borrow_mut() =
+                Some(LabelsDialogResult { spec, new_document: false, form, entries: Vec::new() });
+            w.hide();
+        });
+    }
 
     {
         let res = Rc::clone(&result);
         let mut w = win.clone();
         ok.set_callback(move |_| {
-            let preset = match preset_ch.value() {
-                1 => wp_core::LabelPreset::Avery5161,
-                2 => wp_core::LabelPreset::Avery5162,
-                3 => wp_core::LabelPreset::Avery5163,
-                4 => wp_core::LabelPreset::Avery5164,
-                5 => wp_core::LabelPreset::Avery5167,
-                _ => wp_core::LabelPreset::Avery5160,
-            };
             let raw = entries_in.value().replace("\r\n", "\n");
             let entries: Vec<String> = raw
                 .split("\n\n")
@@ -5842,7 +5879,9 @@ pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
                 .filter(|s| !s.is_empty())
                 .collect();
             *res.borrow_mut() = Some(LabelsDialogResult {
-                spec: preset.spec(),
+                spec: preset(&preset_ch).spec(),
+                new_document: true,
+                form: None,
                 entries,
             });
             w.hide();
@@ -5853,6 +5892,120 @@ pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
         cancel.set_callback(move |_| w.hide());
     }
 
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = result.borrow().clone();
+    out
+}
+
+/// Subdivide Page dialog. Returns columns and rows; 1 by 1 ends the subdivision.
+pub fn show_subdivide_dialog(current: (u8, u8)) -> Option<(u8, u8)> {
+    let result: Rc<RefCell<Option<(u8, u8)>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(320, 140).with_label("Subdivide Page");
+    win.make_modal(true);
+    let mut cols_in = IntInput::new(170, 18, 70, 24, "Number of columns:");
+    cols_in.set_value(&current.0.max(1).to_string());
+    let mut rows_in = IntInput::new(170, 50, 70, 24, "Number of rows:");
+    rows_in.set_value(&current.1.max(1).to_string());
+    let mut ok = ReturnButton::new(30, 96, 80, 28, "OK");
+    let mut off = Button::new(120, 96, 80, 28, "Off");
+    let mut cancel = Button::new(210, 96, 80, 28, "Cancel");
+    {
+        let (res, mut w) = (Rc::clone(&result), win.clone());
+        ok.set_callback(move |_| {
+            let count = |s: String| s.trim().parse::<u8>().ok().filter(|n| (1..=50).contains(n));
+            match (count(cols_in.value()), count(rows_in.value())) {
+                (Some(cols), Some(rows)) => {
+                    *res.borrow_mut() = Some((cols, rows));
+                    w.hide();
+                }
+                _ => show_error_dialog("Columns and rows must be from 1 to 50."),
+            }
+        });
+    }
+    {
+        let (res, mut w) = (Rc::clone(&result), win.clone());
+        off.set_callback(move |_| {
+            *res.borrow_mut() = Some((1, 1));
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let out = *result.borrow();
+    out
+}
+
+/// Date/Time dialog result.
+#[derive(Debug, Clone)]
+pub struct DateDialogResult {
+    pub format: Vec<u16>,
+    pub automatic: bool,
+}
+
+/// Date/Time dialog: a format, and whether the date stays up to date.
+pub fn show_date_dialog(current: &[u16]) -> Option<DateDialogResult> {
+    use wp_core::dates::{date_format_from_text, date_format_to_text, DateTime};
+    const FORMATS: [&str; 10] = [
+        "[Month] [Day(#)], [Year(4#)]",
+        "[Weekday], [Month] [Day(#)], [Year(4#)]",
+        "[Day(#)] [Month], [Year(4#)]",
+        "[Month(#)]/[Day(#)]/[Year(2#)]",
+        "[Month(#)]/[Day(#)]/[Year(4#)]",
+        "[Mth] [Day(#)], [Year(4#)]",
+        "[Month] [Year(4#)]",
+        "[Hour(12)]:[Minute(0#)] [AM]",
+        "[Hour(24)]:[Minute(0#)]",
+        "[Month] [Day(#)], [Year(4#)] [Hour(12)]:[Minute(0#)] [AM]",
+    ];
+    let now = DateTime::now();
+    let result: Rc<RefCell<Option<DateDialogResult>>> = Rc::new(RefCell::new(None));
+    let mut win = Window::default().with_size(440, 330).with_label("Date/Time");
+    win.make_modal(true);
+    let mut list = HoldBrowser::new(16, 16, 408, 170, "");
+    for format in FORMATS {
+        list.add(&now.format(&date_format_from_text(format)));
+    }
+    let mut custom = Input::new(90, 200, 334, 24, "Format:");
+    custom.set_value(&date_format_to_text(current));
+    let auto = CheckButton::new(90, 236, 300, 22, "Automatic update");
+    let mut ok = ReturnButton::new(252, 284, 80, 28, "Insert");
+    let mut cancel = Button::new(344, 284, 80, 28, "Cancel");
+    {
+        let mut custom = custom.clone();
+        list.set_callback(move |b| {
+            let row = usize::try_from(b.value() - 1).ok();
+            if let Some(format) = row.and_then(|i| FORMATS.get(i)) {
+                custom.set_value(format);
+            }
+        });
+    }
+    {
+        let (res, mut w) = (Rc::clone(&result), win.clone());
+        ok.set_callback(move |_| {
+            let format = date_format_from_text(&custom.value());
+            if format.is_empty() {
+                show_error_dialog("Please choose a date format.");
+                return;
+            }
+            *res.borrow_mut() = Some(DateDialogResult { format, automatic: auto.is_checked() });
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
     win.end();
     win.show();
     while win.shown() {

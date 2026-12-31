@@ -383,6 +383,9 @@ fn region_state(state: &LayoutState) -> LayoutState {
         endnote_seq: 0,
         pending_endnotes: Vec::new(),
         footnote_carry: Vec::new(),
+        sheet: None,
+        sheet_index: 0,
+        column_border: false,
         ..state.clone()
     }
 }

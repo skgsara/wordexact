@@ -346,6 +346,16 @@ pub fn rasterize_fallback_glyph(ch: char, size_50pt: u32, dpi: u32) -> Option<Pr
                 fill(&mut cov, (bw / 3 + i).min(bw - 1), y, (bw / 3 + i + 1).min(bw), y + 1);
             }
         }
+        // Star with four points: WP's marker for a merge code.
+        '\u{2726}' => {
+            let (rx, ry) = ((bw / 2).max(1), (bh * 6 / 13).max(1));
+            for y in 0..=2 * ry {
+                let rest = ry - y.abs_diff(ry);
+                let half = rx * rest * rest / (ry * ry);
+                let left = rx.saturating_sub(half);
+                fill(&mut cov, left, y, (rx + half + 1).min(bw), y + 1);
+            }
+        }
         _ => {
             // Clean hollow tofu rectangle for unmapped glyphs with zero font coverage.
             fill(&mut cov, 0, 0, bw, 1);

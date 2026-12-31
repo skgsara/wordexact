@@ -64,4 +64,5 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 ## Phase 11 foundation (native file compatibility)
 - [21-lossless-round-trip.md](21-lossless-round-trip.md) — How every byte of a WP file survives open and save, what a new document contains, and rules for adding typed codes.
 - [22-real-file-comparison.md](22-real-file-comparison.md) — Automated comparison with live WP 8.1 over the three real-file sets, the WP 4.2/5.x conversion tables and raw-code names.
+- [24-native-merge.md](24-native-merge.md) — WP 8.1's own merge codes and what each command does in a merge, automatic dates and their formats, labels, subdivided pages and lines between columns.
 - [25-native-tables.md](25-native-tables.md) — WP 8.1's own codes for tables, rows, cells and floating cells, how WP draws and changes tables, calculation, and conversion of old wordexact files.

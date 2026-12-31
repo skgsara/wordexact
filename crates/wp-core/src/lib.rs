@@ -10,6 +10,7 @@ pub mod chart;
 pub mod codes;
 pub mod compare;
 pub mod convert;
+pub mod dates;
 pub mod document;
 pub mod equation;
 pub mod export;
@@ -25,6 +26,8 @@ mod macro_tables;
 pub mod merge;
 pub mod native_formula;
 pub mod native_table;
+pub mod merge_codes;
+pub mod merge_engine;
 pub mod outline;
 mod portable_math;
 pub mod prefs;
@@ -32,6 +35,7 @@ pub mod print;
 pub mod proofing;
 mod table_edit;
 pub mod table_formula;
+pub mod sheet;
 pub mod undo;
 pub mod units;
 mod wp5_import;
@@ -122,7 +126,8 @@ pub use macro_engine::{
 };
 pub use merge::{
     append_envelope_to_document, build_envelope_document, build_labels_document,
-    detect_mailing_address, encode_postnet_wpg2, execute_mail_merge, extract_zip_digits,
+    detect_mailing_address, encode_postnet_wpg2, execute_mail_merge, execute_mail_merge_with_host,
+    extract_zip_digits,
     sort_document, EnvelopeSize, EnvelopeSpec, LabelPreset, LabelSpec, MergeDataSource,
     MergeError, MergeOptions, MergeRecord, MergeReport, SortKey, SortKeyType, SortOptions,
     SortOrder, SortRecordType,

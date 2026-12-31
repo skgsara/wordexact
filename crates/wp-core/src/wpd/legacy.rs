@@ -3,7 +3,7 @@
 //! Early versions stored outlines, bullets and counters as `0xDC 0x50..=0x55`, footnote options
 //! as `0xD4 0x60` and private `WEO1`/`WEC1` packets. WP 8.1 hangs on some of them and drops text
 //! after others, so they are replaced while loading and can never be written again.
-//! See `docs/re/18-native-outline-encoding.md`.
+//! See `docs/re/18-native-outline-encoding.md`. The merge codes `0xDB 0x90..=0x9B` are replaced here too.
 
 use super::legacy_tables::{is_legacy_table_code, upgrade_table_codes};
 use super::prefix::{
@@ -14,6 +14,7 @@ use crate::codes::{
     Attribute, CounterCode, FootnoteOptions, InlineNumberKind, NoteKind, PageNumberMethod,
     RawVariableFunction, Token,
 };
+use crate::merge_codes::upgrade_legacy_merge_code;
 use crate::outline::{outline_item_tokens, CounterState, OutlinePreset, OutlineState};
 use std::collections::BTreeMap;
 
@@ -146,7 +147,7 @@ pub(crate) fn has_legacy_tables(tokens: &[Token]) -> bool {
 fn has_legacy(tokens: &[Token]) -> bool {
     has_legacy_tables(tokens) || tokens.iter().enumerate().any(|(i, t)| {
         matches!(t, Token::RawVariable(rv)
-            if legacy_code(rv).is_some() || bare_note_ref(&tokens[i..]).is_some())
+            if legacy_code(rv).is_some() || upgrade_legacy_merge_code(rv).is_some() || bare_note_ref(&tokens[i..]).is_some())
     })
 }
 
@@ -195,6 +196,11 @@ fn upgrade_stream(
             out.push(Token::RawVariable(RawVariableFunction::note_ref_style_off()));
             out.push(tokens[i + 5].clone());
             i += 6;
+            continue;
+        }
+        if let Some(codes) = upgrade_legacy_merge_code(rv) {
+            out.extend(codes);
+            i += 1;
             continue;
         }
         let Some(code) = legacy_code(rv) else {

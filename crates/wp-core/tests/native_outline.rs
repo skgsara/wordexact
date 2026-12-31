@@ -192,7 +192,7 @@ fn counters_are_native_and_restart_deeper_levels_at_one() {
     assert_no_private_codes(&rt);
     let idx = collect_layout_index(&rt, &FallbackMetrics, &LayoutOptions::default());
     assert_eq!(idx.targets["here"].counter_values["A counter name "], "6");
-    assert!(!rt.tokens().iter().any(|t| matches!(t, Token::RawVariable(v) if v.merge_field_name().is_some())));
+    assert!(!rt.tokens().iter().any(|t| matches!(t, Token::RawVariable(v) if v.merge_code().is_some())));
     let packets = &rt.wpd_prefix().unwrap().packets;
     assert!(packets.iter().filter(|p| p.packet_type == 0x11).all(|p| p.data.len() == 198));
 }

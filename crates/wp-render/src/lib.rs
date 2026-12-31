@@ -5,7 +5,9 @@ mod bundled_fonts;
 pub mod fallback_glyphs;
 pub mod font;
 mod ft_ffi;
+pub mod local_time;
 pub mod renderer;
+mod sheet;
 
 pub use buffer::PixelBuffer;
 pub use fallback_glyphs::is_box_drawing_char;
@@ -1007,7 +1009,7 @@ mod tests {
             0,
             "default show_spell_as_you_go=false must draw zero red squiggle pixels"
         );
-        assert!(doc.reveal_codes_string().contains("[MRG:FIELD(Name)]"));
+        assert!(doc.reveal_codes_string().contains("[MRG: FIELD]Name[MRG: FIELD]"));
 
         cfg.show_spell_as_you_go = true;
         renderer.render_with_cache_into(&doc, &cfg, &mut cache, &mut view);

@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use wp_core::layout::FontStyle;
 use wp_core::{
@@ -497,6 +497,7 @@ fn run_json_stream<R: BufRead>(
 }
 
 fn main() {
+    wp_render::local_time::use_local_time();
     let handle = std::thread::Builder::new()
         .name("wp-cli-main".to_string())
         .stack_size(8 * 1024 * 1024)
@@ -1223,29 +1224,18 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(d) = delimiter {
                 conv_prefs.field_delimiter = d;
             }
-            let ds = if let Ok((data_doc, _)) =
-                wp_core::import_document(&data_bytes, None, Some(&data), None)
-            {
-                if data_doc.tokens().iter().any(|t| {
-                    matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
-                }) || data_doc.first_table_grid_text().is_some()
-                {
-                    wp_core::MergeDataSource::from_wpd_data_doc(&data_doc)
-                } else {
-                    let text = String::from_utf8_lossy(&data_bytes);
-                    wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
-                }
-            } else {
-                let text = String::from_utf8_lossy(&data_bytes);
-                wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
-            };
+            let ds = wp_core::MergeDataSource::from_file_bytes(&data_bytes, Some(&data), &conv_prefs);
             let opts = wp_core::MergeOptions {
                 remove_blank_lines_from_empty_fields: !keep_blank_lines,
                 fixed_date,
                 ..wp_core::MergeOptions::default()
             };
-            let (merged, report) = wp_core::execute_mail_merge(&form_doc, &ds, &opts)?;
-            let out_bytes = merged.to_wpd_bytes();
+            // A form may name other files; they are looked for beside the form.
+            let folder = form.parent().map(Path::to_path_buf).unwrap_or_default();
+            let mut host = wp_core::merge_engine::FolderMergeHost(folder);
+            let (merged, report) =
+                wp_core::execute_mail_merge_with_host(&form_doc, &ds, &opts, &mut host)?;
+            let out_bytes = merged.to_wpd_bytes_laid_out();
             write_file_with_parent(&out, &out_bytes)?;
             println!(
                 "{}",
@@ -2548,7 +2538,8 @@ mod tests {
         assert!(sess.doc.plain_text().contains("wordexact"));
         let toks = sess.doc.tokens().to_vec();
         let (_, counts) = diff::canonicalize_tokens(&toks);
-        assert_eq!(counts.db_90_9b_canonicalized, 5);
+        // The off codes of FIELD, IF and the FIELD in its condition hold a position.
+        assert_eq!(counts.merge_codes_canonicalized, 3);
         assert!(sess.renderer.spell_dictionary().check_word("recieve"));
 
         // Envelope & Labels & Sort smoke checks.

@@ -5,6 +5,7 @@
 //! zero timestamps, and zero random IDs so output bytes are bit-for-bit
 //! identical across Linux, macOS, and Windows.
 
+use crate::sheet::compose_sheets;
 use crate::afm::AfmMetrics;
 use crate::codes::PageNumberMethod;
 use crate::graphics::{DecodedGraphic, DecodedRaster, SharedGraphic};
@@ -1178,6 +1179,8 @@ pub fn export_postscript(layout: &PageLayout) -> Vec<u8> {
 /// Export all pages of a `DocumentLayout` as deterministic PostScript (DSC 3.0) bytes (Base-14).
 pub fn export_postscript_document(layout: &DocumentLayout) -> Vec<u8> {
     let refs: Vec<&PageLayout> = layout.pages.iter().collect();
+    let sheets = compose_sheets(&refs);
+    let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     export_postscript_pages(&refs, &ExportOptions::default(), None)
 }
 
@@ -1191,6 +1194,8 @@ pub fn export_postscript_with_options(
         .page_subset
         .select_indices(layout.pages.len(), options.reverse_order)?;
     let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &layout.pages[i]).collect();
+    let sheets = compose_sheets(&refs);
+    let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     Ok(export_postscript_pages(&refs, options, fonts))
 }
 
@@ -2503,6 +2508,8 @@ pub fn export_pdf(layout: &PageLayout) -> Vec<u8> {
 /// Export all pages of a `DocumentLayout` as deterministic PDF 1.4 bytes (Base-14).
 pub fn export_pdf_document(layout: &DocumentLayout) -> Vec<u8> {
     let refs: Vec<&PageLayout> = layout.pages.iter().collect();
+    let sheets = compose_sheets(&refs);
+    let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     export_pdf_pages(&refs, &ExportOptions::default(), None)
 }
 
@@ -2516,6 +2523,8 @@ pub fn export_pdf_with_options(
         .page_subset
         .select_indices(layout.pages.len(), options.reverse_order)?;
     let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &layout.pages[i]).collect();
+    let sheets = compose_sheets(&refs);
+    let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     Ok(export_pdf_pages(&refs, options, fonts))
 }
 

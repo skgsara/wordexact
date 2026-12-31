@@ -18,6 +18,9 @@ pub const WPD_INDEX_ENTRY_LEN: usize = 14;
 
 /// Common WP 6/7/8 prefix packet type identifiers.
 pub const PACKET_DOCUMENT_SETTINGS: u8 = 0x02;
+/// Settings that WP gives a new document.
+pub(crate) const DOCUMENT_SETTINGS: [u8; 15] =
+    [0x00, 0x33, 0x7C, 0x00, 0x78, 0x00, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0x03];
 pub const PACKET_SUBDOCUMENT: u8 = 0x08;
 pub const PACKET_BOOKMARK_DATA: u8 = 0x09;
 pub const PACKET_PAGE_COUNT: u8 = 0x10;
@@ -935,12 +938,9 @@ impl WpdPrefix {
         full.append_packet(0x08, PACKET_FORMATTER_UNDO_STATE, 1, vec![0; 4]);
         // WP leaves memory remains in bytes 8..20, different on every run.
         full.append_packet(0x08, PACKET_DOCUMENT_DATES, 1, vec![0; 20]);
-        full.append_packet(
-            0x08,
-            PACKET_DOCUMENT_SETTINGS,
-            1,
-            vec![0x00, 0x33, 0x7C, 0x00, 0x78, 0x00, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0x03],
-        );
+        if !full.packets.iter().any(|p| p.packet_type == PACKET_DOCUMENT_SETTINGS) {
+            full.append_packet(0x08, PACKET_DOCUMENT_SETTINGS, 1, DOCUMENT_SETTINGS.to_vec());
+        }
         full.append_packet(0x08, PACKET_PAGE_COUNT, 1, pages.to_le_bytes().to_vec());
         let mut view = vec![0; 23];
         view[0] = 0x02;

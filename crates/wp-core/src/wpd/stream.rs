@@ -392,6 +392,7 @@ pub fn encode_document_area_iter<'a>(tokens: impl IntoIterator<Item = &'a Token>
             }
         }
     }
+    crate::merge_codes::complete_merge_codes(&mut out);
     out
 }
 
