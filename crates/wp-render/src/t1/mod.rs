@@ -5,6 +5,7 @@
 //! pixels per em.
 
 pub mod charstring;
+pub mod cleanup;
 pub mod eexec;
 pub mod fixed;
 pub mod flatten;
@@ -275,6 +276,8 @@ fn outline(prog: &Program, fh: &FontHints, spread: bool) -> Option<Vec<Vec<DPt>>
 pub struct SizedFont<'a> {
     pub font: &'a Font,
     pub hints: FontHints,
+    /// Run the clean-up of small sizes (note 29, section 4.4).
+    pub clean: bool,
 }
 
 impl<'a> SizedFont<'a> {
@@ -284,7 +287,7 @@ impl<'a> SizedFont<'a> {
             return None;
         }
         let scale = Scale::new(ppem, slanted)?;
-        Some(SizedFont { font, hints: FontHints::new(&font.private, scale) })
+        Some(SizedFont { font, hints: FontHints::new(&font.private, scale), clean: true })
     }
 
     fn simple(&self, prog: &Program) -> Bitmap {
@@ -293,11 +296,11 @@ impl<'a> SizedFont<'a> {
             .unwrap_or_default();
         let thin = scan::Thin(self.hints.thin.then_some(self.hints.std_width));
         let scanned = scan::scan(&contours, thin);
-        let mut rows = scanned.spans();
-        for (c, r) in gaps::close_gaps(&scanned, self.hints.scale.dense) {
-            rows.entry(r).or_default().push((c, c + 1));
+        let mut closed = gaps::close_gaps(&scanned, self.hints.scale.dense);
+        if self.hints.scale.small && self.clean {
+            cleanup::clean(&mut closed);
         }
-        Bitmap::from_rows(&rows)
+        Bitmap::from_rows(&closed.rows())
     }
 
     /// The hinted outline of a simple glyph as closed polygons in pixels (for study and tests).
@@ -443,6 +446,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// One number for all ASCII glyphs of the three bundled regular faces at sizes of every mode.
+    /// It is the same on every platform; a change means the bitmaps changed.
+    #[test]
+    fn bitmaps_of_the_bundled_fonts_are_pinned() {
+        let mut text = String::new();
+        for face in [0usize, 4, 8] {
+            let font = bundled(face);
+            for ppem in [5u32, 12, 14, 16, 25, 33, 50, 120] {
+                let sized = SizedFont::new(&font, ppem, false).unwrap();
+                for code in 33u8..=126 {
+                    let name = parse::wp_latin_glyph_name(code).unwrap();
+                    let bm = sized.rasterize(name).unwrap();
+                    text.push_str(&format!("{face} {ppem} {code} {} {} {}\n", bm.left, bm.top, bm.hex_rows().join("/")));
+                }
+            }
+        }
+        // A slanted face too.
+        let font = bundled(0);
+        let sized = SizedFont::new(&font, 16, true).unwrap();
+        for name in ["H", "o", "g"] {
+            let bm = sized.rasterize(name).unwrap();
+            text.push_str(&format!("slanted {name} {} {} {}\n", bm.left, bm.top, bm.hex_rows().join("/")));
+        }
+        assert_eq!(wp_core::sha256_hex(text.as_bytes()), "16d248dc49235c84640aeea841a176fbea5bf7c42e3499f010c7a608cbdcb16d");
+    }
+
+    #[test]
+    fn small_sizes_are_cleaned_up() {
+        // With the clean-up off, small sizes keep corner pixels; large sizes never differ.
+        let font = bundled(0);
+        let count = |ppem: u32, clean: bool| -> u32 {
+            let mut sized = SizedFont::new(&font, ppem, false).unwrap();
+            sized.clean = clean;
+            (33u8..=126)
+                .map(|code| {
+                    let bm = sized.rasterize(parse::wp_latin_glyph_name(code).unwrap()).unwrap();
+                    bm.bits.iter().map(|b| b.count_ones()).sum::<u32>()
+                })
+                .sum()
+        };
+        assert_ne!(count(14, true), count(14, false));
+        assert_eq!(count(25, true), count(25, false));
     }
 
     #[test]

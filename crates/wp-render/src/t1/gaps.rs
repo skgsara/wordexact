@@ -110,11 +110,41 @@ fn height_near(list: &[Node], x: Fx, ia: usize, ib: usize) -> Option<Fx> {
     best.map(|(_, y)| y)
 }
 
-/// The pixels to add to the spans of `sc`.
-pub fn close_gaps(sc: &Scanned, all_vertices: bool) -> BTreeSet<(i32, i32)> {
+/// One run of ink in a row: pixel columns `start..end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub row: i32,
+    pub start: i32,
+    pub end: i32,
+}
+
+/// The spans of a glyph after the gaps are closed, and which of them the outline joins.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Closed {
+    pub spans: Vec<Span>,
+    /// Pairs of indices into `spans`, smaller first.
+    pub links: BTreeSet<(u32, u32)>,
+}
+
+impl Closed {
+    /// The ink by row, for making a bitmap.
+    pub fn rows(&self) -> std::collections::BTreeMap<i32, Vec<(i32, i32)>> {
+        let mut out: std::collections::BTreeMap<i32, Vec<(i32, i32)>> = Default::default();
+        for s in &self.spans {
+            if s.start < s.end {
+                out.entry(s.row).or_default().push((s.start, s.end));
+            }
+        }
+        out
+    }
+}
+
+/// Close the gaps of `sc`: spans grow, and single pixels are added as spans of their own.
+pub fn close_gaps(sc: &Scanned, all_vertices: bool) -> Closed {
     let mut extra: BTreeSet<(i32, i32)> = BTreeSet::new();
+    // Added pixels with the two crossings whose outline they belong to.
+    let added_by: std::cell::RefCell<Vec<(i32, i32, usize, usize)>> = Default::default();
     let lists = lists(sc, all_vertices);
-    let dbg = std::env::var_os("WX_GAPDBG").is_some();
     let total = sc.crossings.len();
     // Where each crossing stands in its list, and its neighbours on the contour.
     let mut pos = vec![0usize; total];
@@ -158,11 +188,9 @@ pub fn close_gaps(sc: &Scanned, all_vertices: bool) -> BTreeSet<(i32, i32)> {
             }
             let Some(y1) = height_near(list, centre(c), ia, ib) else { continue };
             let Some(r) = row_for(&lists, c, y1) else { continue };
-            if dbg {
-                eprintln!("gap rows {} {} col {} y1 {}/65536 -> row {}", sc.crossings[a].row, sc.crossings[b].row, c, y1, r);
-            }
             extra.insert((c, r));
             added.push((c, r));
+            added_by.borrow_mut().push((c, r, a, b));
         }
         // A column beside the span at either end of the piece becomes part of that span.
         let mut changed = true;
@@ -294,10 +322,8 @@ pub fn close_gaps(sc: &Scanned, all_vertices: bool) -> BTreeSet<(i32, i32)> {
                 };
                 let (Some(lo), Some(hi)) = (walk(false), walk(true)) else { continue };
                 let r = floor_int(((lo as i64 + hi as i64) >> 1) as Fx);
-                if dbg {
-                    eprintln!("extremum at {:?} min {} spans {:?} {:?} col {} heights {} {} (1/65536) -> row {}", cur, is_min, sa, sb, c, lo, hi, r);
-                }
                 extra.insert((c, r));
+                added_by.borrow_mut().push((c, r, xa, xb));
                 for x in [xa, xb] {
                     let sp = &mut spans[sid(x)];
                     if sc.crossings[x].row == r {
@@ -311,5 +337,121 @@ pub fn close_gaps(sc: &Scanned, all_vertices: bool) -> BTreeSet<(i32, i32)> {
             }
         }
     }
-    extra
+    // The result: every span with its final extent, the added pixels that no span took in as
+    // spans of their own, and the joins the outline makes.
+    let mut out = Closed::default();
+    let mut index = vec![u32::MAX; total];
+    for (i, c) in sc.crossings.iter().enumerate() {
+        if c.left_end {
+            index[i] = out.spans.len() as u32;
+            out.spans.push(Span { row: c.row, start: spans[i].0, end: spans[i].1 });
+        }
+    }
+    let of = |i: usize| index[sid(i)];
+    let link = |a: u32, b: u32, links: &mut BTreeSet<(u32, u32)>| {
+        if a != b && a != u32::MAX && b != u32::MAX {
+            links.insert((a.min(b), a.max(b)));
+        }
+    };
+    for i in 0..total {
+        if range_of(i).1 > 1 {
+            link(of(i), of(next_cross(i)), &mut out.links);
+        }
+    }
+    for &(c, r, a, b) in added_by.borrow().iter() {
+        let covered = out.spans.iter().position(|s| s.row == r && s.start <= c && c < s.end);
+        let id = match covered {
+            Some(id) => id as u32,
+            None => {
+                out.spans.push(Span { row: r, start: c, end: c + 1 });
+                out.spans.len() as u32 - 1
+            }
+        };
+        link(id, of(a), &mut out.links);
+        link(id, of(b), &mut out.links);
+    }
+    let _ = extra;
+    // Spans of neighbouring rows that touch although the outline never passes from one to the
+    // other between two row centres: they are one stroke if the place where they meet is ink.
+    {
+        let n = out.spans.len();
+        for a in 0..n {
+            for b in 0..n {
+                let (sa, sb) = (out.spans[a], out.spans[b]);
+                if sa.row != sb.row + 1 || sa.start >= sa.end || sb.start >= sb.end {
+                    continue;
+                }
+                let key = ((a.min(b)) as u32, (a.max(b)) as u32);
+                if out.links.contains(&key) || sa.end < sb.start || sb.end < sa.start {
+                    continue;
+                }
+                // The shared corner, or the middle of the shared edge, in 1/65536 pixel.
+                let x = if sa.end == sb.start {
+                    (sa.end as i64) << 16
+                } else if sb.end == sa.start {
+                    (sa.start as i64) << 16
+                } else {
+                    ((sa.start.max(sb.start) as i64 + sa.end.min(sb.end) as i64) << 16) / 2
+                };
+                let y = (sa.row as i64) << 16;
+                let below = column_crossings(&lists, x as Fx).iter().filter(|&&h| (h as i64) < y).count();
+                if below % 2 == 1 {
+                    out.links.insert(key);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::t1::fixed::ONE;
+    use crate::t1::scan::{scan, Thin};
+
+    fn px(v: i32, sixteenths: i32) -> Fx {
+        v * ONE + sixteenths * (ONE / 16)
+    }
+
+    #[test]
+    fn a_thin_shallow_stroke_gets_one_pixel_in_every_column() {
+        // A band 0.25 px high rising 3 px over 12 px: its rows hold one pixel each, far apart.
+        let band = vec![(px(0, 0), px(0, 4)), (px(12, 0), px(3, 4)), (px(12, 0), px(3, 8)), (px(0, 0), px(0, 8))];
+        let sc = scan(&[band], Thin(None));
+        let before: usize = sc.spans().values().map(|s| s.iter().map(|&(a, b)| (b - a) as usize).sum::<usize>()).sum();
+        assert!(before <= 4, "{before}");
+        let rows = close_gaps(&sc, true).rows();
+        for c in 0..12 {
+            let n = rows.values().flatten().filter(|&&(a, b)| a <= c && c < b).count();
+            assert_eq!(n, 1, "column {c}: {rows:?}");
+        }
+        // Each column's pixel is in the row its ink passes through.
+        for (&r, spans) in &rows {
+            for &(a, b) in spans {
+                for c in a..b {
+                    assert_eq!(r, (c + 2) / 4, "column {c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tip_beyond_the_spans_is_added() {
+        // A triangle pointing right whose tip lies between two row centres.
+        let tri = vec![(px(0, 0), px(0, 2)), (px(6, 0), px(1, 0)), (px(0, 0), px(1, 14))];
+        let sc = scan(&[tri], Thin(None));
+        assert_eq!(sc.spans()[&0], vec![(0, 3)]);
+        let rows = close_gaps(&sc, true).rows();
+        let reach = |r: i32| rows.get(&r).map_or(0, |s| s.iter().map(|&(_, b)| b).max().unwrap_or(0));
+        // Columns up to, but not including, round(x max) = 6.
+        assert_eq!(reach(0).max(reach(1)), 6, "{rows:?}");
+    }
+
+    #[test]
+    fn solid_shapes_stay_as_they_are() {
+        let square = vec![(px(1, 4), px(1, 4)), (px(5, 4), px(1, 4)), (px(5, 4), px(5, 4)), (px(1, 4), px(5, 4))];
+        let sc = scan(&[square], Thin(None));
+        assert_eq!(close_gaps(&sc, true).rows(), sc.spans());
+    }
 }
