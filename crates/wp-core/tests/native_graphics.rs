@@ -3,7 +3,8 @@
 
 use wp_core::native_graphics::{is_graphics_code, BoxSpec, LineSpec, STYLE_FIGURE, STYLE_TEXT};
 use wp_core::{
-    decode_wpg2, layout_document_pages, BoxAnchor, BoxHorizAlign, Document, DocumentLayout, FallbackMetrics, GraphicsBoxDef,
+    decode_wpg2, layout_document_pages, BoxAnchor, BoxHorizAlign, Document, DocumentLayout, FallbackMetrics, FontLineMetrics,
+    FontMetricsProvider, FontStyle, GraphicsBoxDef,
     GraphicsBoxKind, LayoutBoxContent, LayoutOptions, RawVariableFunction, Token, VectorPrimitive,
 };
 
@@ -411,6 +412,40 @@ fn boxes_in_headers_are_laid_out() {
     assert_eq!(out.pages.iter().map(|p| p.graphics_boxes.len()).collect::<Vec<_>>(), [1, 1]);
 }
 
+/// Metrics that count how often the layout asks for them: a measure of its work that does not
+/// depend on the speed of the machine. Too much work fails the test.
+struct CountedMetrics {
+    asked: std::cell::Cell<u64>,
+    limit: u64,
+}
+
+impl CountedMetrics {
+    fn new(limit: u64) -> Self {
+        Self { asked: 0.into(), limit }
+    }
+
+    fn ask(&self) -> &FallbackMetrics {
+        self.asked.set(self.asked.get() + 1);
+        assert!(self.asked.get() <= self.limit, "the layout does too much work");
+        &FallbackMetrics
+    }
+}
+
+impl FontMetricsProvider for CountedMetrics {
+    fn char_advance_wpu(&self, style: &FontStyle, ch: char) -> i32 {
+        self.ask().char_advance_wpu(style, ch)
+    }
+    fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
+        self.ask().char_width_em(style, ch)
+    }
+    fn kern_wpu(&self, style: &FontStyle, left: char, right: char) -> i32 {
+        self.ask().kern_wpu(style, left, right)
+    }
+    fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics {
+        self.ask().line_metrics_wpu(style)
+    }
+}
+
 /// A text box whose text holds the same box again must not be laid out for ever.
 #[test]
 fn a_box_inside_itself_is_bounded() {
@@ -424,9 +459,8 @@ fn a_box_inside_itself_is_bounded() {
     for _ in 0..20 {
         doc.insert_token(again.clone());
     }
-    let started = std::time::Instant::now();
-    assert!(layout(&doc).pages.len() < 200);
-    assert!(started.elapsed().as_secs() < 20);
+    let metrics = CountedMetrics::new(400_000);
+    assert!(layout_document_pages(&doc, &metrics, &LayoutOptions::default()).pages.len() < 200);
 }
 
 /// Damaged codes are read as far as they go, and never panic.
