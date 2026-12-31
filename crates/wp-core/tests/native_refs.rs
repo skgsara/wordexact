@@ -379,6 +379,39 @@ fn blocks_keep_both_ends_of_marks_links_and_subdocuments() {
     }
 }
 
+/// Codes that cross the edge of the old generated text, or stand before it, survive generating.
+#[test]
+fn generating_keeps_the_codes_around_the_old_text() {
+    let mut doc = Document::new();
+    doc.insert_str("Title\n");
+    doc.insert_def_toc(&Default::default());
+    doc.insert_str("tail\n");
+    let has = |t: &Token, sub| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xD3, sub));
+    let find = |doc: &Document, sub| doc.tokens().iter().position(|t| has(t, sub)).unwrap();
+    let (begin, end) = (find(&doc, 0x08), find(&doc, 0x09));
+    doc.apply_attribute_to_range(wp_core::Attribute::Bold, begin + 5, end + 3);
+    let title = doc.min_cursor();
+    let link = wp_core::HyperlinkDef { target: "x.wpd".into(), bookmark: String::new() };
+    doc.apply_hyperlink_to_range(&link, title, find(&doc, 0x08));
+    let count = |doc: &Document, f: &dyn Fn(&Token) -> bool| doc.tokens().iter().filter(|t| f(t)).count();
+    wp_core::generate_document(&mut doc, &wp_core::FallbackMetrics, &Default::default());
+    for doc in [&doc, &reload(&doc)] {
+        assert_eq!(count(doc, &|t| has(t, 0x08)), 1);
+        assert_eq!(count(doc, &|t| has(t, 0x09)), 1);
+        assert_eq!(doc.hyperlinks().len(), 1);
+        for attr in [wp_core::Attribute::Bold, wp_core::Attribute::Underline] {
+            assert_eq!(
+                count(doc, &|t| *t == Token::AttrOn(attr)),
+                count(doc, &|t| *t == Token::AttrOff(attr)),
+                "{attr:?}"
+            );
+        }
+        assert_eq!(count(doc, &|t| *t == Token::AttrOn(wp_core::Attribute::Bold)), 1);
+        let link_ends = |t: &Token| matches!(t, Token::RawVariable(v) if v.group == 0xD4 && (0x34..=0x37).contains(&v.subgroup));
+        assert_eq!(count(doc, &link_ends), 4);
+    }
+}
+
 /// The style of a link is not confused with a character style in it.
 #[test]
 fn a_block_over_the_end_of_a_link_with_a_style_in_it() {

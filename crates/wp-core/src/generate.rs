@@ -408,7 +408,9 @@ pub fn generate_document(
 
         let mut next_body = Vec::with_capacity(prev_body.len());
         let mut gen_depth = 0usize;
-        let mut generated = false;
+        // Place of the end code of the text just generated, until the old text has been passed.
+        let mut generated: Option<usize> = None;
+        let mut old_text = OpenAttributes::default();
         let mut i = 0usize;
         let mut toc_total = 0usize;
         let mut index_total = 0usize;
@@ -435,18 +437,22 @@ pub fn generate_document(
                 if rv.is_gen_txt_end() {
                     gen_depth = gen_depth.saturating_sub(1);
                     i += 1;
-                    if let (0, true, Some(end)) = (gen_depth, generated, next_body.last_mut()) {
-                        *end = tok.clone(); // the end code of the file itself
+                    if let (0, Some(end)) = (gen_depth, generated) {
+                        next_body[end] = tok.clone(); // the end code of the file itself
+                    }
+                    if gen_depth == 0 {
+                        next_body.extend(std::mem::take(&mut old_text).0);
                     }
                     // WP leaves an empty line after the generated text.
                     let next = prev_body.get(i);
-                    if gen_depth == 0 && generated && next.is_some_and(|t| !t.is_line_break()) {
+                    if gen_depth == 0 && generated.is_some() && next.is_some_and(|t| !t.is_line_break()) {
                         next_body.push(Token::HardReturn);
                     }
-                    generated = false;
+                    generated = None;
                     continue;
                 }
                 if gen_depth > 0 {
+                    old_text.add(tok);
                     i += 1;
                     continue;
                 }
@@ -505,13 +511,14 @@ pub fn generate_document(
                         next_body.push(crate::refs::generated_begin());
                         next_body.extend(text);
                         next_body.push(crate::refs::generated_end());
-                        generated = true;
+                        generated = Some(next_body.len() - 1);
                         i += 1;
                         continue;
                     }
                     _ => {}
                 }
             } else if gen_depth > 0 {
+                old_text.add(tok);
                 i += 1;
                 continue;
             }
@@ -537,6 +544,26 @@ pub fn generate_document(
     }
 
     report
+}
+
+/// Attribute codes of a text whose other half is outside it, without those of links.
+#[derive(Default)]
+struct OpenAttributes(Vec<Token>, crate::refs::LinkCodes);
+
+impl OpenAttributes {
+    fn add(&mut self, tok: &Token) {
+        match tok {
+            _ if self.1.holds(tok) => {}
+            Token::AttrOn(_) => self.0.push(tok.clone()),
+            Token::AttrOff(attr) => {
+                match self.0.iter().rposition(|t| *t == Token::AttrOn(*attr)) {
+                    Some(on) => drop(self.0.remove(on)),
+                    None => self.0.push(tok.clone()),
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn expand_tokens_recursive(
