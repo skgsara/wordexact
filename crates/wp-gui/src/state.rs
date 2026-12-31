@@ -245,6 +245,8 @@ pub struct AppState {
     last_activity: Instant,
     status_message: Option<String>,
     preferences: Preferences,
+    /// Color and shading in percent for Tools > Highlight.
+    pub highlight_color: ([u8; 3], u8),
     macro_recorder: MacroRecorder,
     last_find: String,
     last_replace: String,
@@ -295,6 +297,7 @@ impl AppState {
             last_activity: Instant::now(),
             status_message: failure.map(str::to_string),
             preferences,
+            highlight_color: wp_core::DEFAULT_HIGHLIGHT,
             macro_recorder: MacroRecorder::new(),
             last_find: String::new(),
             last_replace: String::new(),
@@ -993,6 +996,35 @@ impl AppState {
         self.note_activity();
         self.re_render();
         self.ensure_cursor_visible();
+    }
+
+    /// Highlight the selected text. Returns `false` when nothing is selected.
+    pub fn highlight_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.normalized_selection() else { return false };
+        let color = self.highlight_color;
+        self.set_highlight(lo, hi, Some(color));
+        self.macro_recorder.record(RecordedAction::Highlight { rgb: color.0, shade: color.1 });
+        true
+    }
+
+    /// Take highlighting from the selected text, or from all of the highlighted text at the cursor.
+    pub fn remove_highlight(&mut self) {
+        let doc = &self.active().document;
+        let at_cursor = || doc.highlight_at(doc.cursor()).map(|r| (r.start, r.end));
+        let Some((lo, hi)) = self.normalized_selection().or_else(at_cursor) else { return };
+        self.set_highlight(lo, hi, None);
+        self.macro_recorder.record(RecordedAction::RemoveHighlight);
+    }
+
+    fn set_highlight(&mut self, lo: usize, hi: usize, color: Option<([u8; 3], u8)>) {
+        self.edit_with_undo(|doc, sel| {
+            doc.set_highlight(lo, hi, color);
+            *sel = None;
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render();
     }
 
     pub fn insert_margins(&mut self, left_in: f64, right_in: f64, top_in: f64, bottom_in: f64) {

@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod block_edit;
 pub(crate) use block_edit::nested_tables_as_text;
+pub use block_edit::DEFAULT_HIGHLIGHT;
 
 const EDIT_RING_CAP: usize = 64;
 const FULL_DOC_DIRTY_SENTINEL: isize = isize::MIN;

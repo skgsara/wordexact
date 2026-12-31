@@ -11,7 +11,7 @@
 //! * Deleting part of a merge command only deletes text; Backspace or Delete at one of its codes
 //!   removes both and leaves the parameters. A copy that holds only its start is completed, and
 //!   one that holds only its end is made without it.
-//! * Marks for lists and generated text follow the same rule. So do links and subdocuments, but a
+//! * Marks for lists, highlighting and generated text follow the same rule. So do links and subdocuments, but a
 //!   copy of part of one is plain text. (WP itself stops responding after pasting the start of a
 //!   subdocument, and underlines the text after a copied link end.)
 
@@ -23,6 +23,12 @@ use std::ops::Range;
 
 /// THRt: the paragraph end WP 8.1 puts in front of a table that starts in the middle of a line.
 const TABLE_HARD_RETURN: Token = Token::RawSingleByte(0xB9);
+
+const HIGHLIGHT_ON: u8 = 0xFB;
+const HIGHLIGHT_OFF: u8 = 0xFC;
+
+/// WP 8.1's highlight color (red, green, blue) and shading in percent before another is chosen.
+pub const DEFAULT_HIGHLIGHT: ([u8; 3], u8) = ([255, 255, 0], 100);
 
 #[derive(Clone)]
 struct StyleHalf {
@@ -862,10 +868,94 @@ impl Document {
         pairs
     }
 
+    /// The start and end of each highlighted text. Highlights do not nest in WP 8.1.
+    fn highlight_pairs(&self) -> Vec<CodePair> {
+        let mut undo = UndoText::default();
+        let mut open = None;
+        let mut pairs = Vec::new();
+        for (i, tok) in self.tokens.iter_range(0..self.tokens.len()).enumerate() {
+            match tok {
+                _ if undo.hides(tok) => {}
+                Token::RawFixed { code: HIGHLIGHT_ON, .. } => open = Some(i),
+                Token::RawFixed { code: HIGHLIGHT_OFF, .. } => {
+                    if let Some(on) = open.take() {
+                        pairs.push(CodePair { on: on..on + 1, off: i..i + 1, completes: true });
+                    }
+                }
+                _ => {}
+            }
+        }
+        pairs
+    }
+
+    /// The highlighted text at token boundary `pos`, without its codes.
+    pub fn highlight_at(&self, pos: usize) -> Option<Range<usize>> {
+        let pairs = self.highlight_pairs();
+        pairs.into_iter().map(|p| p.on.end..p.off.start).find(|r| r.start <= pos && pos <= r.end)
+    }
+
+    /// Highlight `[start, end)` in `rgb` at `shade` percent, or with `None` take highlighting away
+    /// from it, as WP 8.1's Tools > Highlight does.
+    pub fn set_highlight(&mut self, start: usize, end: usize, color: Option<([u8; 3], u8)>) {
+        let shift = self.ensure_initial_codes();
+        let (min, len) = (self.min_cursor(), self.tokens.len());
+        let lo = start.min(end).saturating_add(shift).clamp(min, len);
+        let hi = start.max(end).saturating_add(shift).clamp(min, len);
+        let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
+        for (lo, hi) in self.cell_parts(lo, hi).into_iter().rev() {
+            if lo < hi {
+                self.set_highlight_in_part(lo, hi, color);
+            }
+        }
+    }
+
+    fn set_highlight_in_part(&mut self, lo: usize, hi: usize, color: Option<([u8; 3], u8)>) {
+        let is = |i: usize, code: u8| matches!(self.tokens.get(i), Some(Token::RawFixed { code: c, .. }) if *c == code);
+        // A highlight that starts or ends exactly here is replaced, not left empty.
+        let lo = if lo > self.min_cursor() && is(lo - 1, HIGHLIGHT_ON) { lo - 1 } else { lo };
+        let hi = if is(hi, HIGHLIGHT_OFF) { hi + 1 } else { hi };
+        let code = |code: u8, payload: &[u8]| Token::RawFixed { code, payload: payload.to_vec() };
+        let around = |at: usize, pairs: &[CodePair]| {
+            let pair = pairs.iter().find(|p| p.on.start < at && at <= p.off.start)?;
+            match &self.tokens[pair.on.start] {
+                Token::RawFixed { payload, .. } => Some(payload.clone()),
+                _ => None,
+            }
+        };
+        let pairs = self.highlight_pairs();
+        let (before, after) = (around(lo, &pairs), around(hi, &pairs));
+        let mut new: Vec<Token> = Vec::with_capacity(hi - lo + 4);
+        new.extend(before.as_ref().map(|p| code(HIGHLIGHT_OFF, p)));
+        let payload = color.map(|([r, g, b], shade)| [r, g, b, shade.min(100)]);
+        new.extend(payload.as_ref().map(|p| code(HIGHLIGHT_ON, p)));
+        let added = new.len();
+        let mut cursor = self.cursor.min(hi).max(lo) - lo + added;
+        let mut undo = UndoText::at_depth(self.undo_depth_at(lo));
+        for (i, tok) in self.tokens.iter_range(lo..hi).enumerate() {
+            let is_highlight = matches!(tok, Token::RawFixed { code: HIGHLIGHT_ON | HIGHLIGHT_OFF, .. });
+            if !undo.hides(tok) && is_highlight {
+                cursor -= usize::from(lo + i < self.cursor);
+            } else {
+                new.push(tok.clone());
+            }
+        }
+        new.extend(payload.as_ref().map(|p| code(HIGHLIGHT_OFF, p)));
+        new.extend(after.as_ref().map(|p| code(HIGHLIGHT_ON, p)));
+        let cursor = match self.cursor {
+            c if c < lo => c,
+            c if c > hi => c + new.len() - (hi - lo),
+            _ => lo + cursor,
+        };
+        self.splice_tokens_raw(lo, hi, new);
+        self.cursor = cursor;
+    }
+
     /// Pairs with codes in `[lo, hi)` and also outside.
     fn split_code_pairs(&self, lo: usize, hi: usize) -> Vec<CodePair> {
         let mut pairs = self.merge_pairs();
         pairs.extend(self.reference_pairs());
+        pairs.extend(self.highlight_pairs());
         pairs.sort_by_key(|p| p.off.start);
         pairs.retain(|p| {
             let codes = || p.on.clone().chain(p.off.clone());
@@ -893,12 +983,14 @@ impl Document {
     /// If token `pos` is one of the codes around a mark, generated text or subdocument, delete
     /// both, leaving the text between them, and return the token that was at `pos`.
     pub(super) fn delete_mark_at(&mut self, pos: usize) -> Option<Token> {
-        let removed = match self.tokens.get(pos)? {
-            Token::RawVariable(v) if v.enclosing_pair().is_some() => self.tokens[pos].clone(),
+        let removed = self.tokens.get(pos)?.clone();
+        let pairs = match &removed {
+            Token::RawVariable(v) if v.enclosing_pair().is_some() => self.reference_pairs(),
+            Token::RawFixed { code: HIGHLIGHT_ON | HIGHLIGHT_OFF, .. } => self.highlight_pairs(),
             _ => return None,
         };
         let has_pos = |p: &CodePair| p.on.contains(&pos) || p.off.contains(&pos);
-        let pair = self.reference_pairs().into_iter().find(has_pos)?;
+        let pair = pairs.into_iter().find(has_pos)?;
         self.cursor = if pair.on.contains(&pos) { pair.on.start } else { pair.off.start - pair.on.len() };
         self.splice_tokens_raw(pair.off.start, pair.off.end, Vec::new());
         self.splice_tokens_raw(pair.on.start, pair.on.end, Vec::new());

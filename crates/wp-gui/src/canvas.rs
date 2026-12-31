@@ -97,6 +97,9 @@ pub enum UiAction {
     NextPage,
 
     ToggleAttr(Attribute),
+    Highlight,
+    RemoveHighlight,
+    ShowHighlightColorDialog,
     SetFontFace(String),
     SetFontSizePt(f64),
     ApplyQuickStyle(String),

@@ -2364,6 +2364,22 @@ fn main() {
                     st_rc.borrow_mut().toggle_attribute(attr);
                     need_redraw = true;
                 }
+                UiAction::Highlight => {
+                    if !st_rc.borrow_mut().highlight_selection() {
+                        dialogs::show_error_dialog("Select the text to highlight first.");
+                    }
+                    need_redraw = true;
+                }
+                UiAction::RemoveHighlight => {
+                    st_rc.borrow_mut().remove_highlight();
+                    need_redraw = true;
+                }
+                UiAction::ShowHighlightColorDialog => {
+                    let current = st_rc.borrow().highlight_color;
+                    if let Some(color) = dialogs::show_highlight_color_dialog(current) {
+                        st_rc.borrow_mut().highlight_color = color;
+                    }
+                }
                 UiAction::ShowFontDialog => {
                     let (family, size_50pt, resolved, active_attrs) = {
                         let st = st_rc.borrow();
@@ -4050,6 +4066,13 @@ fn main() {
         MenuFlag::MenuDivider,
         UiAction::DemoteOutline,
     );
+    for (label, action) in [
+        ("&Tools/&Highlight/&On", UiAction::Highlight),
+        ("&Tools/&Highlight/&Remove", UiAction::RemoveHighlight),
+        ("&Tools/&Highlight/&Color...", UiAction::ShowHighlightColorDialog),
+    ] {
+        add_item(&mut menu, label, Shortcut::None, MenuFlag::Normal, action);
+    }
     add_item(
         &mut menu,
         "&Tools/&Reference \\/ Mark Text...",

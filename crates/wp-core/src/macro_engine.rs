@@ -1469,6 +1469,8 @@ struct Interpreter {
     call_depth: usize,
     on_error: Option<String>,
     last_selection: Option<(usize, usize)>,
+    /// Color and shading of `HighlightToggle`.
+    highlight: ([u8; 3], u8),
     search_string: String,
     replace_string: String,
     search_matches: usize,
@@ -1492,6 +1494,7 @@ impl Interpreter {
             call_depth: 0,
             on_error: None,
             last_selection: None,
+            highlight: crate::DEFAULT_HIGHLIGHT,
             search_string: String::new(),
             replace_string: String::new(),
             search_matches: 0,
@@ -2414,6 +2417,35 @@ impl Interpreter {
                         (val * 50.0).round() as u32
                     };
                     host.document_mut().insert_font_size(sz_50pt.max(50));
+                }
+            }
+            "highlightcolor" => {
+                let (rgb, shade) = self.highlight;
+                let part = |names: &[&str], at: usize, old: u8, max: i64| {
+                    Self::arg(&args, names, at).map_or(old, |v| v.as_i64().clamp(0, max) as u8)
+                };
+                self.highlight = (
+                    [
+                        part(&["red", "r"], 0, rgb[0], 255),
+                        part(&["green", "g"], 1, rgb[1], 255),
+                        part(&["blue", "b"], 2, rgb[2], 255),
+                    ],
+                    part(&["shade"], 3, shade, 100),
+                );
+            }
+            "highlighttoggle" | "highlightremove" => {
+                let color = (lower == "highlighttoggle").then_some(self.highlight);
+                let cursor = host.document().cursor();
+                let selected = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor)));
+                let selected = selected.filter(|(lo, hi)| lo != hi);
+                if let Some((lo, hi)) = selected {
+                    self.last_selection = selected;
+                    host.set_selection_anchor(None);
+                    host.document_mut().set_highlight(lo, hi, color);
+                } else if color.is_none() {
+                    if let Some(r) = host.document().highlight_at(cursor) {
+                        host.document_mut().set_highlight(r.start, r.end, None);
+                    }
                 }
             }
             "textcolor" => {
@@ -4222,6 +4254,8 @@ pub enum RecordedAction {
     FontFace { family: String, size_pt: Option<f64> },
     FontSize(f64),
     TextColor { r: u8, g: u8, b: u8 },
+    Highlight { rgb: [u8; 3], shade: u8 },
+    RemoveHighlight,
     RevealCodes(bool),
     DeleteBackward,
     DeleteForward,
@@ -4383,6 +4417,12 @@ impl MacroRecorder {
                 RecordedAction::FontSize(sz) => {
                     out.push_str(&format!("FontSize (FontSize: {sz:.1})\n"));
                 }
+                RecordedAction::Highlight { rgb: [r, g, b], shade } => {
+                    out.push_str(&format!(
+                        "HighlightColor (Red: {r}; Green: {g}; Blue: {b}; Shade: {shade})\nHighlightToggle ()\n"
+                    ));
+                }
+                RecordedAction::RemoveHighlight => out.push_str("HighlightRemove ()\n"),
                 RecordedAction::TextColor { r, g, b } => {
                     out.push_str(&format!("TextColor (Red: {r}; Green: {g}; Blue: {b})\n"));
                 }

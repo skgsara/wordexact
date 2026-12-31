@@ -104,7 +104,9 @@ pub use wp_charsets::{
     unicode_to_wp_extended_char, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode,
     WpCharsetInfo, WP_CHARSET_COUNT,
 };
-pub use document::{CaseMode, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext};
+pub use document::{
+    CaseMode, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext, DEFAULT_HIGHLIGHT,
+};
 pub use gap_buffer::GapBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{

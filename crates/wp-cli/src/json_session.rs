@@ -138,6 +138,24 @@ pub enum Command {
         #[serde(default)]
         height_wpu: Option<i32>,
     },
+    /// Highlight `[start, end)`, or the selection.
+    Highlight {
+        #[serde(default)]
+        start: Option<usize>,
+        #[serde(default)]
+        end: Option<usize>,
+        #[serde(default)]
+        rgb: Option<[u8; 3]>,
+        #[serde(default)]
+        shade: Option<u8>,
+    },
+    /// Take highlighting from `[start, end)`, the selection, or the highlighted text at the cursor.
+    RemoveHighlight {
+        #[serde(default)]
+        start: Option<usize>,
+        #[serde(default)]
+        end: Option<usize>,
+    },
     InsertTextColor {
         r: u8,
         g: u8,
@@ -1069,6 +1087,10 @@ impl JsonSession {
         } else {
             Some((anchor.min(cursor), anchor.max(cursor)))
         }
+    }
+
+    fn range_or_selection(&self, start: Option<usize>, end: Option<usize>) -> Option<(usize, usize)> {
+        start.zip(end).or_else(|| self.normalized_selection())
     }
 
     fn delete_active_selection(&mut self) -> Option<usize> {
@@ -2069,6 +2091,28 @@ impl JsonSession {
                     "cursor": self.doc.cursor(),
                     "token_count": self.doc.tokens().len(),
                 }))
+            }
+            Command::Highlight { start, end, rgb, shade } => {
+                let (lo, hi) = self.range_or_selection(start, end).ok_or("nothing is selected")?;
+                let rgb = rgb.unwrap_or(wp_core::DEFAULT_HIGHLIGHT.0);
+                let shade = shade.unwrap_or(wp_core::DEFAULT_HIGHLIGHT.1).min(100);
+                self.doc.set_highlight(lo, hi, Some((rgb, shade)));
+                self.selection_anchor = None;
+                self.sync_render_selection();
+                self.macro_recorder.record(RecordedAction::Highlight { rgb, shade });
+                Ok(serde_json::json!({"ok": true, "cursor": self.doc.cursor(), "token_count": self.doc.tokens().len()}))
+            }
+            Command::RemoveHighlight { start, end } => {
+                let at_cursor = || self.doc.highlight_at(self.doc.cursor()).map(|r| (r.start, r.end));
+                let (lo, hi) = self
+                    .range_or_selection(start, end)
+                    .or_else(at_cursor)
+                    .ok_or("the cursor is not in highlighted text")?;
+                self.doc.set_highlight(lo, hi, None);
+                self.selection_anchor = None;
+                self.sync_render_selection();
+                self.macro_recorder.record(RecordedAction::RemoveHighlight);
+                Ok(serde_json::json!({"ok": true, "cursor": self.doc.cursor(), "token_count": self.doc.tokens().len()}))
             }
             Command::InsertTextColor { r, g, b } => {
                 self.delete_active_selection();
