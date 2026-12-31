@@ -11,6 +11,7 @@ mod canvas;
 mod dialogs;
 mod icons;
 mod mdi;
+mod menus;
 mod ruler;
 #[cfg(test)]
 mod paint_fuzz;
@@ -20,7 +21,7 @@ mod table_dialogs;
 use canvas::{DocumentCanvas, UiAction, CANVAS_BEZEL_PX};
 use fltk::app;
 use fltk::button::{Button, ToggleButton};
-use fltk::enums::{Align, Color, Event, Font, FrameType, Key, Shortcut};
+use fltk::enums::{Align, Color, Event, Font, FrameType, Shortcut};
 use fltk::frame::Frame;
 use fltk::group::{Flex, Group};
 use fltk::menu::{Choice, MenuBar, MenuFlag};
@@ -37,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 use wp_core::{
-    Attribute, CondenseOptions, Document, InlineNumberKind, Justification, PartNumber, Token,
+    Attribute, CondenseOptions, Document, Justification, Token,
 };
 use wp_render::{PageRenderer, RenderConfig, ViewMode};
 
@@ -248,20 +249,9 @@ fn parse_cli_args() -> Result<CliOptions, String> {
     Ok(opts)
 }
 
+/// The document of a start without a file: blank, as in WP.
 fn seed_document() -> Document {
-    let mut doc = Document::new();
-    doc.insert_token(Token::AttrOn(Attribute::Bold));
-    doc.insert_str("wordexact");
-    doc.insert_token(Token::AttrOff(Attribute::Bold));
-    doc.insert_str(" — WordPerfect 8.1 Hybrid Desktop Shell");
-    doc.insert_char('\n');
-    doc.insert_char('\n');
-    doc.insert_str(
-        "Type directly on the page, drag to select text, or press Alt+F3 to toggle Reveal Codes.",
-    );
-    doc.insert_char('\n');
-    doc.insert_str("Shortcuts: F6 Bold, F7 Italic, F8 Underline, Ctrl+S Save, Ctrl+O Open.");
-    doc
+    Document::new()
 }
 
 fn json_escape(s: &str) -> String {
@@ -386,8 +376,13 @@ fn save_png_creating_parent(state: &AppState, out: &Path) -> Result<(), String> 
         .map_err(|e| format!("Failed to write {}: {e}", out.display()))
 }
 
+/// FLTK finds a menu item only by its path as it was added, `&` marks included.
+fn find_menu_item(menu: &MenuBar, path: &str) -> Option<fltk::menu::MenuItem> {
+    menu.find_item(&menus::real_path(path))
+}
+
 fn set_menu_checked(menu: &mut MenuBar, path: &str, checked: bool) {
-    if let Some(mut item) = menu.find_item(path) {
+    if let Some(mut item) = find_menu_item(menu, path) {
         if checked {
             item.set();
         } else {
@@ -397,7 +392,7 @@ fn set_menu_checked(menu: &mut MenuBar, path: &str, checked: bool) {
 }
 
 fn set_menu_active(menu: &mut MenuBar, path: &str, active: bool) {
-    if let Some(mut item) = menu.find_item(path) {
+    if let Some(mut item) = find_menu_item(menu, path) {
         if active {
             item.activate();
         } else {
@@ -716,7 +711,7 @@ impl ChromeHandles {
             return;
         };
 
-        let (vis_tb, vis_pb, vis_rl, vis_ab) = self.bar_vis.get();
+        let (_, _, vis_rl, _) = self.bar_vis.get();
 
         let scroll_sig = [
             scroll.max_y,
@@ -943,18 +938,16 @@ impl ChromeHandles {
         set_menu_active(&mut self.menu, "Edit/Redo", can_redo);
         set_menu_active(&mut self.menu, "Tools/Macro/Pause", macro_recording);
         set_menu_checked(&mut self.menu, "Tools/Macro/Pause", macro_paused);
-        set_menu_checked(&mut self.menu, "Tools/Spell-As-You-Go", spell_ayg);
-        set_menu_checked(&mut self.menu, "View/Toolbar", vis_tb);
-        set_menu_checked(&mut self.menu, "View/Property Bar", vis_pb);
-        set_menu_checked(&mut self.menu, "View/Ruler Bar", vis_rl);
-        set_menu_checked(&mut self.menu, "View/Document Tabs", tabs_override || tabs_vis);
-        set_menu_checked(&mut self.menu, "View/Application Bar", vis_ab);
+        set_menu_checked(&mut self.menu, "Tools/Proofread/Off", !spell_ayg);
+        set_menu_checked(&mut self.menu, "Tools/Proofread/Spell-As-You-Go", spell_ayg);
+        set_menu_checked(&mut self.menu, "View/Ruler", vis_rl);
+        set_menu_checked(&mut self.menu, "Window/Document Tabs", tabs_override || tabs_vis);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
-        set_menu_checked(&mut self.menu, "View/Margin Guides", show_guides);
+        set_menu_checked(&mut self.menu, "View/Guidelines", show_guides);
         set_menu_checked(&mut self.menu, "View/Show Comments", show_comments);
         set_menu_checked(
             &mut self.menu,
-            "View/Page View",
+            "View/Page",
             view_mode == ViewMode::PageDirect,
         );
         set_menu_checked(
@@ -964,18 +957,18 @@ impl ChromeHandles {
         );
         set_menu_checked(
             &mut self.menu,
-            "View/Fit Page",
+            "View/Full Page",
             view_mode == ViewMode::FitPage,
         );
         set_menu_checked(
             &mut self.menu,
-            "View/Two Page",
+            "View/Two Pages",
             view_mode == ViewMode::TwoPage,
         );
         set_menu_checked(&mut self.menu, "Window/Cascade", mdi_mode == MdiMode::Cascaded);
         set_menu_checked(
             &mut self.menu,
-            "Window/Maximize \\/ Tabs",
+            "Window/Maximize",
             mdi_mode == MdiMode::Maximized,
         );
         set_menu_active(&mut self.menu, "Window/Next Document", tab_labels.len() > 1);
@@ -984,16 +977,6 @@ impl ChromeHandles {
             "Window/Previous Document",
             tab_labels.len() > 1,
         );
-        set_menu_checked(&mut self.menu, "Format/Bold", bold);
-        set_menu_checked(&mut self.menu, "Format/Italic", italic);
-        set_menu_checked(&mut self.menu, "Format/Underline", underline);
-        set_menu_checked(&mut self.menu, "Format/Double Underline", dbl_und);
-        set_menu_checked(&mut self.menu, "Format/Strikeout", strike);
-        set_menu_checked(&mut self.menu, "Format/Redline", redline);
-        set_menu_checked(&mut self.menu, "Format/Small Caps", sm_caps);
-        set_menu_checked(&mut self.menu, "Format/Superscript", sup);
-        set_menu_checked(&mut self.menu, "Format/Subscript", sub);
-
         // Rebuild dynamic numbered Window/1 <name> document list when labels or active doc change.
         let mut win_sig = tab_labels.clone();
         win_sig.push(format!("#{active_doc_idx}"));
@@ -1002,7 +985,7 @@ impl ChromeHandles {
             for old_i in 0..self.last_window_menu_sig.borrow().len() {
                 if let Some(prev) = self.last_window_menu_sig.borrow().get(old_i) {
                     if !prev.starts_with('#') {
-                        let path = format!("Window/{} {}", old_i + 1, escape_fltk_choice(prev));
+                        let path = format!("&Window/{} {}", old_i + 1, escape_fltk_choice(prev));
                         let idx = self.menu.find_index(&path);
                         if idx >= 0 {
                             self.menu.remove(idx);
@@ -1019,7 +1002,7 @@ impl ChromeHandles {
                 });
                 set_menu_checked(
                     &mut self.menu,
-                    &format!("Window/{} {}", i + 1, escape_fltk_choice(lbl)),
+                    &format!("&Window/{} {}", i + 1, escape_fltk_choice(lbl)),
                     i == active_doc_idx,
                 );
             }
@@ -1828,39 +1811,9 @@ fn main() {
                     st_rc.borrow_mut().toggle_margin_guides();
                     need_redraw = true;
                 }
-                UiAction::ToggleToolbar => {
-                    let (mut tb, pb, rl, ab) = bar_vis_cb.get();
-                    tb = !tb;
-                    bar_vis_cb.set((tb, pb, rl, ab));
-                    if let Some(mut handles) = chrome_rc.borrow().clone() {
-                        handles.apply_bar_visibility(&st_rc);
-                        handles.sync(&st_rc);
-                    }
-                    return;
-                }
-                UiAction::TogglePropertyBar => {
-                    let (tb, mut pb, rl, ab) = bar_vis_cb.get();
-                    pb = !pb;
-                    bar_vis_cb.set((tb, pb, rl, ab));
-                    if let Some(mut handles) = chrome_rc.borrow().clone() {
-                        handles.apply_bar_visibility(&st_rc);
-                        handles.sync(&st_rc);
-                    }
-                    return;
-                }
                 UiAction::ToggleRulerBar => {
                     let (tb, pb, mut rl, ab) = bar_vis_cb.get();
                     rl = !rl;
-                    bar_vis_cb.set((tb, pb, rl, ab));
-                    if let Some(mut handles) = chrome_rc.borrow().clone() {
-                        handles.apply_bar_visibility(&st_rc);
-                        handles.sync(&st_rc);
-                    }
-                    return;
-                }
-                UiAction::ToggleAppBar => {
-                    let (tb, pb, rl, mut ab) = bar_vis_cb.get();
-                    ab = !ab;
                     bar_vis_cb.set((tb, pb, rl, ab));
                     if let Some(mut handles) = chrome_rc.borrow().clone() {
                         handles.apply_bar_visibility(&st_rc);
@@ -2933,10 +2886,6 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowWordCount => {
-                    let stats = st_rc.borrow().word_count_stats();
-                    dialogs::show_word_count_dialog(stats);
-                }
                 UiAction::ShowDocumentInfo => {
                     let (path, stats, wpu_info) = {
                         let st = st_rc.borrow();
@@ -2960,7 +2909,6 @@ fn main() {
                     };
                     dialogs::show_document_info_dialog(path.as_deref(), stats, &wpu_info);
                 }
-                UiAction::ShowShortcutsDialog => dialogs::show_shortcuts_dialog(),
                 UiAction::ShowAboutDialog => dialogs::show_about_dialog(),
                 UiAction::SaveDocEncrypted => {
                     if let Some(pw) = dialogs::show_password_dialog(
@@ -2979,9 +2927,23 @@ fn main() {
                         }
                     }
                 }
-                UiAction::ToggleSpellAsYouGo => {
-                    st_rc.borrow_mut().toggle_spell_as_you_go();
+                UiAction::SetSpellAsYouGo(on) => {
+                    let now = st_rc.borrow().preferences().proofing.spell_as_you_go;
+                    if now != on {
+                        st_rc.borrow_mut().toggle_spell_as_you_go();
+                    }
                     need_full_redraw = true;
+                }
+                UiAction::ShowToolbarsDialog => {
+                    let (tb, pb, rl, ab) = bar_vis_cb.get();
+                    if let Some((tb, pb, ab)) = dialogs::show_toolbars_dialog((tb, pb, ab)) {
+                        bar_vis_cb.set((tb, pb, rl, ab));
+                        if let Some(mut handles) = chrome_rc.borrow().clone() {
+                            handles.apply_bar_visibility(&st_rc);
+                            handles.sync(&st_rc);
+                        }
+                    }
+                    return;
                 }
                 UiAction::SpellReplace {
                     start,
@@ -3183,10 +3145,20 @@ fn main() {
     root_col.set_margin(0);
     root_col.set_pad(0);
 
-    let mut menu = MenuBar::new(0, 0, win_w, MENU_H, "");
-    menu.set_frame(FrameType::UpBox);
+    // One bar to the eye: File to Window on the left, Help at the right edge as in WP.
+    let mut menu_row = Flex::default().row();
+    menu_row.set_frame(FrameType::UpBox);
+    menu_row.set_margins(2, 2, 2, 2);
+    menu_row.set_pad(0);
+    let mut menu = MenuBar::default();
+    menu.set_frame(FrameType::FlatBox);
     menu.set_text_size(12);
-    root_col.fixed(&menu, MENU_H);
+    let mut help_menu = MenuBar::default();
+    help_menu.set_frame(FrameType::FlatBox);
+    help_menu.set_text_size(12);
+    menu_row.fixed(&help_menu, 44);
+    menu_row.end();
+    root_col.fixed(&menu_row, MENU_H);
 
     // Classic WP 8.1 22-icon Motif Toolbar with etched vertical separators and QuickTips.
     let mut toolbar = Group::new(0, MENU_H, win_w, TOOLBAR_H, "");
@@ -3487,1014 +3459,20 @@ fn main() {
         menu.add(label, shortcut, flags, move |_| d(action.clone()));
     };
 
-    add_item(&mut menu, "&File/&New", accel | 'n', MenuFlag::Normal, UiAction::NewDoc);
-    add_item(&mut menu, "&File/&Open...", Shortcut::from_key(Key::F4), MenuFlag::Normal, UiAction::OpenDoc);
-    add_item(
-        &mut menu,
-        "&File/&Close",
-        accel | Shortcut::from_key(Key::F4),
-        MenuFlag::MenuDivider,
-        UiAction::CloseDoc,
-    );
-    add_item(&mut menu, "&File/&Save", accel | 's', MenuFlag::Normal, UiAction::SaveDoc);
-    add_item(
-        &mut menu,
-        "&File/Save &As...",
-        Shortcut::from_key(Key::F3),
-        MenuFlag::Normal,
-        UiAction::SaveDocAs,
-    );
-    add_item(
-        &mut menu,
-        "&File/Save Password-&Protected...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::SaveDocEncrypted,
-    );
-    add_item(
-        &mut menu,
-        "&File/&Print \\/ Export...",
-        Shortcut::from_key(Key::F5),
-        MenuFlag::Normal,
-        UiAction::ShowPrintExportDialog,
-    );
-    add_item(
-        &mut menu,
-        "&File/Export &PDF...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ExportPdf,
-    );
-    add_item(
-        &mut menu,
-        "&File/Export Post&Script...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ExportPostScript,
-    );
-    add_item(
-        &mut menu,
-        "&File/Properties/Document &Summary...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowDocumentSummaryDialog,
-    );
-    add_item(
-        &mut menu,
-        "&File/Properties/Document &Info...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowDocumentInfo,
-    );
-    add_item(
-        &mut menu,
-        "&File/&Document/Add Compare &Markings...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowCompareDialog,
-    );
-    add_item(
-        &mut menu,
-        "&File/&Document/&Remove Compare Markings (Accept All)",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::RemoveCompareMarkings(wp_core::RemoveMarkingsMode::RemoveRedlineAndStrikeout),
-    );
-    add_item(
-        &mut menu,
-        "&File/&Document/Remove &Strikeout Only",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::RemoveCompareMarkings(wp_core::RemoveMarkingsMode::RemoveStrikeoutOnly),
-    );
-    add_item(
-        &mut menu,
-        "&File/&Document/Re&ject Compare Changes",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::RemoveCompareMarkings(wp_core::RemoveMarkingsMode::RejectChanges),
-    );
-    add_item(
-        &mut menu,
-        "&File/Pre&ferences...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowPreferencesDialog,
-    );
-    add_item(&mut menu, "&File/&Exit", Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F4), MenuFlag::Normal, UiAction::ExitApp);
-
-    add_item(&mut menu, "&Edit/&Undo", accel | 'z', MenuFlag::Normal, UiAction::Undo);
-    add_item(&mut menu, "&Edit/&Redo", Shortcut::Ctrl | Shortcut::Shift | 'r', MenuFlag::MenuDivider, UiAction::Redo);
-    add_item(&mut menu, "&Edit/Cu&t", accel | 'x', MenuFlag::Normal, UiAction::Cut);
-    add_item(&mut menu, "&Edit/&Copy", accel | 'c', MenuFlag::Normal, UiAction::Copy);
-    add_item(
-        &mut menu,
-        "&Edit/&Paste",
-        accel | 'v',
-        MenuFlag::MenuDivider,
-        UiAction::RequestPaste,
-    );
-    add_item(
-        &mut menu,
-        "&Edit/&Find and Replace...",
-        accel | Shortcut::from_key(Key::F2),
-        MenuFlag::Normal,
-        UiAction::ShowFindReplaceDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Edit/&Go To...",
-        accel | 'g',
-        MenuFlag::Normal,
-        UiAction::ShowGoToDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Edit/Convert Case/&Uppercase",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ConvertCase(wp_core::CaseMode::Upper),
-    );
-    add_item(
-        &mut menu,
-        "&Edit/Convert Case/&Lowercase",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ConvertCase(wp_core::CaseMode::Lower),
-    );
-    add_item(
-        &mut menu,
-        "&Edit/Convert Case/&Initial Caps",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ConvertCase(wp_core::CaseMode::InitialCap),
-    );
-    add_item(
-        &mut menu,
-        "&Edit/Select &All",
-        accel | 'a',
-        MenuFlag::Normal,
-        UiAction::SelectAll,
-    );
-
-    add_item(
-        &mut menu,
-        "&View/&Toolbar",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleToolbar,
-    );
-    add_item(
-        &mut menu,
-        "&View/Propert&y Bar",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::TogglePropertyBar,
-    );
-    add_item(
-        &mut menu,
-        "&View/Ruler &Bar",
-        Shortcut::Alt | Shortcut::Shift | Shortcut::from_key(Key::F3),
-        MenuFlag::Toggle,
-        UiAction::ToggleRulerBar,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Document Tabs",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleDocTabs,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Application Bar",
-        Shortcut::None,
-        MenuFlag::Toggle | MenuFlag::MenuDivider,
-        UiAction::ToggleAppBar,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Reveal Codes",
-        Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F3),
-        MenuFlag::Toggle,
-        UiAction::ToggleRevealCodes,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Margin Guides",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleMarginGuides,
-    );
-    add_item(
-        &mut menu,
-        "&View/Show &Comments",
-        Shortcut::None,
-        MenuFlag::Toggle | MenuFlag::MenuDivider,
-        UiAction::ToggleShowComments,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Draft",
-        Shortcut::Ctrl | Shortcut::from_key(Key::F5),
-        MenuFlag::Radio,
-        UiAction::SetDraftView,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Page View",
-        Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F5),
-        MenuFlag::Radio,
-        UiAction::SetPageDirectView,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Fit Page",
-        Shortcut::None,
-        MenuFlag::Radio,
-        UiAction::SetFitPageView,
-    );
-    add_item(
-        &mut menu,
-        "&View/T&wo Page",
-        Shortcut::None,
-        MenuFlag::Radio | MenuFlag::MenuDivider,
-        UiAction::SetTwoPageView,
-    );
-    add_item(
-        &mut menu,
-        "&View/Reset &View",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ResetView,
-    );
-
-    add_item(
-        &mut menu,
-        "&Insert/&Hard Return",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertHardReturn,
-    );
-    add_item(&mut menu, "&Insert/&Tab", Shortcut::None, MenuFlag::Normal, UiAction::InsertTab);
-    add_item(
-        &mut menu,
-        "&Insert/Hard &Space",
-        accel | ' ',
-        MenuFlag::Normal,
-        UiAction::InsertHardSpace,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Hard &Page",
-        accel | Shortcut::from_key(Key::Enter),
-        MenuFlag::MenuDivider,
-        UiAction::InsertHardPage,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/S&ymbol...",
-        accel | 'w',
-        MenuFlag::Normal,
-        UiAction::ShowWpCharsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Header\\/&Footer...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowHeaderFooterDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Table...",
-        Shortcut::from_key(Key::F12),
-        MenuFlag::MenuDivider,
-        UiAction::ShowCreateTableDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Foot&note...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowFootnoteDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Endnote...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowEndnoteDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Endnote &Placement",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::InsertEndnotePlacement,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Watermark...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowWatermarkDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Comment...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowCommentDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Bookmark...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowBookmarkDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Set &QuickMark",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::SetQuickMark,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Find Q&uickMark",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::FindQuickMark,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Hyper&link...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowHyperlinkDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Outline \\/ Bullets...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowOutlineBulletsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Cou&nter...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowCounterDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Image from File...",
-        Shortcut::from_key(Key::F11),
-        MenuFlag::Normal,
-        UiAction::ShowInsertImageBoxDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Text Box...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowTextBoxDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Edit Box...",
-        Shortcut::Shift | Shortcut::from_key(Key::F11),
-        MenuFlag::Normal,
-        UiAction::EditBox(None),
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Horizontal Line",
-        Shortcut::Ctrl | Key::F11,
-        MenuFlag::Normal,
-        UiAction::InsertGraphicsLine(false),
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Vertical Line",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::InsertGraphicsLine(true),
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Draw Vector...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowVectorDrawDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Chart...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowChartDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/E&quation...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowEquationDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/F&loating Cell...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowFloatingCellDialog,
-    );
-
-    add_item(
-        &mut menu,
-        "&Format/&Font...",
-        Shortcut::from_key(Key::F9),
-        MenuFlag::Normal,
-        UiAction::ShowFontDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Margins...",
-        Shortcut::Ctrl | Shortcut::from_key(Key::F8),
-        MenuFlag::Normal,
-        UiAction::ShowMarginsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Page Si&ze...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowPageSizeDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Envelope...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowEnvelopeDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Labels...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowLabelsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/S&ubdivide Page...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowSubdivideDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Date &Time...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowDateDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Line &Spacing...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowLineSpacingDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/Tab &Set...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowTabSetDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/&Center",
-        Shortcut::Shift | Shortcut::from_key(Key::F7),
-        MenuFlag::Normal,
-        UiAction::InsertTabAction(wp_core::TabAction::CenterOnMargins {
-            dot_leader: false,
-        }),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/&Flush Right",
-        Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F7),
-        MenuFlag::MenuDivider,
-        UiAction::InsertTabAction(wp_core::TabAction::FlushRight {
-            dot_leader: false,
-        }),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/&Hyphenation...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowHyphenationDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/Breakable &Hyphen",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertHardHyphen,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/Soft H&yphen",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertSoftHyphen,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/Hyphenation Soft &Return",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertHyphSoftReturn,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/Cancel Hyphenat&ion",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertCancelHyph,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Paragraph/&Indent",
-        Shortcut::from_key(Key::F7),
-        MenuFlag::Normal,
-        UiAction::InsertTabAction(wp_core::TabAction::LeftIndent),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Paragraph/&Hanging Indent",
-        accel | Shortcut::from_key(Key::F7),
-        MenuFlag::Normal,
-        UiAction::InsertHangingIndent,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Paragraph/&Double Indent",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertTabAction(wp_core::TabAction::DoubleIndent),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Paragraph/&Back Tab",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertTabAction(wp_core::TabAction::BackTab),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Pa&ge/&Center...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowCenterPageDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Pa&ge/&Delay Codes...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowDelayCodesDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Keep Text Together...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowKeepTogetherDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Typesetting/&Advance...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowAdvanceDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Justification/&Left",
-        Shortcut::Ctrl | 'l',
-        MenuFlag::Normal,
-        UiAction::InsertJustification(wp_core::Justification::Left),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Justification/&Full",
-        Shortcut::Ctrl | 'j',
-        MenuFlag::Normal,
-        UiAction::InsertJustification(wp_core::Justification::Full),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Justification/&Center",
-        Shortcut::Ctrl | 'e',
-        MenuFlag::Normal,
-        UiAction::InsertJustification(wp_core::Justification::Center),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Justification/&Right",
-        Shortcut::Ctrl | 'r',
-        MenuFlag::Normal,
-        UiAction::InsertJustification(wp_core::Justification::Right),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Justification/&All",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertJustification(wp_core::Justification::All),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Colu&mns...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowColumnsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Styles...",
-        accel | Shortcut::Shift | Shortcut::from_key(Key::F8),
-        MenuFlag::Normal,
-        UiAction::ShowStylesDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Page &Numbering...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowPageNumberingDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Number &Values...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowNumberValuesDialog,
-    );
-    for (label, kind) in [
-        ("&Page Number", InlineNumberKind::PageNumber),
-        ("&Secondary Number", InlineNumberKind::Part(PartNumber::SecondaryPage)),
-        ("&Chapter Number", InlineNumberKind::Part(PartNumber::Chapter)),
-        ("&Volume Number", InlineNumberKind::Part(PartNumber::Volume)),
-        ("&Total Pages", InlineNumberKind::TotalPages),
-    ] {
-        add_item(
-            &mut menu,
-            &format!("&Format/&Insert Page Number/{label}"),
-            Shortcut::None,
-            MenuFlag::Normal,
-            UiAction::InsertNumber(kind),
-        );
+    for entry in menus::menu_entries() {
+        let bar = if entry.path.starts_with("&Help/") {
+            &mut help_menu
+        } else {
+            &mut menu
+        };
+        // The Ctrl of WP's menus is the Command key on a Mac.
+        let key = if accel != Shortcut::Ctrl && entry.key.contains(Shortcut::Ctrl) {
+            (entry.key ^ Shortcut::Ctrl) | accel
+        } else {
+            entry.key
+        };
+        add_item(bar, entry.path, key, entry.flags, entry.action);
     }
-    add_item(
-        &mut menu,
-        "&Format/&Suppress...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowSuppressDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/Insert &Row",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::TableInsertRow,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/Delete Ro&w",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::TableDeleteRow,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/Insert &Column",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::TableInsertCol,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/Delete Co&lumn",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::TableDeleteCol,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/&Merge Cells",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::TableMergeCells,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/&Split Cell",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::TableSplitCell,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/Toggle &Header Row",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::TableToggleHeaderRow,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/F&ormat...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowTableFormatDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/&Borders\\/Fill...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowTableBordersShadingDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/&Formula...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowTableFormulaDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/&Recalculate All",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::RecalculateTables,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Bold",
-        Shortcut::from_key(Key::F6),
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Bold),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Italic",
-        accel | 'i',
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Italic),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Underline",
-        accel | 'u',
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Underline),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Double &Underline",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::DoubleUnderline),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Strikeout",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Strikeout),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Red&line",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Redline),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Small &Caps",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::SmallCaps),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Super&script",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Superscript),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Su&bscript",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Subscript),
-    );
-
-    add_item(
-        &mut menu,
-        "&Tools/&Spell Check...",
-        accel | Shortcut::from_key(Key::F1),
-        MenuFlag::Normal,
-        UiAction::ShowSpellCheckerDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/Spell-As-You-&Go",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleSpellAsYouGo,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Thesaurus...",
-        Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F1),
-        MenuFlag::Normal,
-        UiAction::ShowThesaurusDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&QuickCorrect...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowQuickCorrectDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Merge...",
-        Shortcut::Shift | Shortcut::from_key(Key::F9),
-        MenuFlag::Normal,
-        UiAction::ShowMailMergeDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/So&rt...",
-        Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F9),
-        MenuFlag::MenuDivider,
-        UiAction::ShowSortDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Macro/&Play...",
-        accel | Shortcut::Shift | Shortcut::from_key(Key::F10),
-        MenuFlag::Normal,
-        UiAction::ShowMacroPlayDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Macro/&Record...",
-        accel | Shortcut::from_key(Key::F10),
-        MenuFlag::Normal,
-        UiAction::ShowMacroRecordDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Macro/Pa&use",
-        Shortcut::None,
-        MenuFlag::Inactive,
-        UiAction::ToggleMacroPause,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Macro/&Edit...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowMacroEditorDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/Outline &Promote",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::PromoteOutline,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/Outline &Demote",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::DemoteOutline,
-    );
-    for (label, action) in [
-        ("&Tools/&Highlight/&On", UiAction::Highlight),
-        ("&Tools/&Highlight/&Remove", UiAction::RemoveHighlight),
-        ("&Tools/&Highlight/&Color...", UiAction::ShowHighlightColorDialog),
-    ] {
-        add_item(&mut menu, label, Shortcut::None, MenuFlag::Normal, action);
-    }
-    add_item(
-        &mut menu,
-        "&Tools/&Reference \\/ Mark Text...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowMarkTextDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Generate",
-        Shortcut::Ctrl | Shortcut::from_key(Key::F9),
-        MenuFlag::Normal,
-        UiAction::RunGenerate,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/Master &Document...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowMasterDocDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Word Count...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowWordCount,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Document Information...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowDocumentInfo,
-    );
-
-    add_item(
-        &mut menu,
-        "&Window/&Cascade",
-        Shortcut::None,
-        MenuFlag::Radio,
-        UiAction::SetMdiCascade,
-    );
-    add_item(
-        &mut menu,
-        "&Window/&Maximize \\/ Tabs",
-        Shortcut::None,
-        MenuFlag::Radio | MenuFlag::MenuDivider,
-        UiAction::SetMdiMaximized,
-    );
-    add_item(
-        &mut menu,
-        "&Window/&Next Document",
-        accel | Shortcut::from_key(Key::F6),
-        MenuFlag::Normal,
-        UiAction::NextDocument,
-    );
-    add_item(
-        &mut menu,
-        "&Window/&Previous Document",
-        accel | Shortcut::Shift | Shortcut::from_key(Key::F6),
-        MenuFlag::Normal,
-        UiAction::PrevDocument,
-    );
-    add_item(
-        &mut menu,
-        "&Window/&Close Document",
-        accel | Shortcut::from_key(Key::F4),
-        MenuFlag::MenuDivider,
-        UiAction::CloseDoc,
-    );
-    add_item(
-        &mut menu,
-        "&Window/&Reset Layout",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ResetView,
-    );
-
-    add_item(
-        &mut menu,
-        "&Help/&Keyboard Shortcuts...",
-        Shortcut::from_key(Key::F1),
-        MenuFlag::Normal,
-        UiAction::ShowShortcutsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Help/&About wordexact...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowAboutDialog,
-    );
 
     // Wire toolbar callbacks.
     let bind_btn = |btn: &mut Button, action: UiAction| {

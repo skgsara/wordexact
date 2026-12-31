@@ -1238,9 +1238,10 @@ pub fn show_font_dialog(
     out
 }
 
-pub fn show_word_count_dialog(stats: DocumentStats) {
+pub fn show_document_info_dialog(path: Option<&str>, stats: DocumentStats, wpu_info: &str) {
+    let p = path.unwrap_or("(unsaved buffer)");
     let msg = format!(
-        "Pages: {}\nWords: {}\nCharacters: {}\nVisual lines: {}\nTokens: {}\nFormatting codes: {}\nWPD prefix packets: {}",
+        "File: {p}\n{wpu_info}\n\nPages: {}\nWords: {}\nCharacters: {}\nLines: {}\n\nTokens: {}  |  Codes: {}  |  Packets: {}",
         stats.pages,
         stats.words,
         stats.characters,
@@ -1249,16 +1250,56 @@ pub fn show_word_count_dialog(stats: DocumentStats) {
         stats.formatting_codes,
         stats.packet_count
     );
-    show_info_window("Word Count", &msg, 280, 195);
+    show_info_window("Document Information", &msg, 440, 240);
 }
 
-pub fn show_document_info_dialog(path: Option<&str>, stats: DocumentStats, wpu_info: &str) {
-    let p = path.unwrap_or("(unsaved buffer)");
-    let msg = format!(
-        "File: {p}\n{wpu_info}\n\nPages: {}  |  Tokens: {}  |  Codes: {}  |  Packets: {}",
-        stats.pages, stats.tokens, stats.formatting_codes, stats.packet_count
-    );
-    show_info_window("Document Information", &msg, 440, 175);
+/// View > Toolbars: which bars are shown. The names are those of WP's list; "WordPerfect 8" is
+/// its toolbar.
+pub fn show_toolbars_dialog(shown: (bool, bool, bool)) -> Option<(bool, bool, bool)> {
+    let mut win = Window::default().with_size(260, 170).with_label("Toolbars");
+    win.make_modal(true);
+    let _ = Frame::new(12, 8, 200, 20, "Available toolbars")
+        .with_align(Align::Left | Align::Inside);
+    let mut list = Frame::new(12, 30, 236, 84, "");
+    list.set_frame(FrameType::DownBox);
+    list.set_color(Color::White);
+    let mut checks = Vec::new();
+    for (i, (label, on)) in [
+        ("Property Bar", shown.1),
+        ("Application Bar", shown.2),
+        ("WordPerfect 8", shown.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut c = CheckButton::new(18, 36 + 24 * i as i32, 220, 22, label);
+        c.set_color(Color::White);
+        c.set_value(on);
+        checks.push(c);
+    }
+    let mut ok = ReturnButton::new(12, 130, 78, 26, "OK");
+    let mut cancel = Button::new(170, 130, 78, 26, "Cancel");
+    let accepted = Rc::new(Cell::new(false));
+    {
+        let mut w = win.clone();
+        let a = Rc::clone(&accepted);
+        ok.set_callback(move |_| {
+            a.set(true);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    accepted
+        .get()
+        .then(|| (checks[2].value(), checks[0].value(), checks[1].value()))
 }
 
 pub fn show_shortcuts_dialog() {

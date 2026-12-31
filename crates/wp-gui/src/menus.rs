@@ -1,0 +1,523 @@
+//! The menus, in the order and with the names of WP 8.1 for Linux's own
+//! (docs/re/30-menu-inventory.md). Commands WP has and wordexact lacks are left out; the few
+//! wordexact has and WP's menus do not are marked `ours` below and listed in that note.
+
+use crate::canvas::UiAction;
+use fltk::enums::{Key, Shortcut};
+use fltk::menu::MenuFlag;
+use wp_core::{
+    CaseMode, InlineNumberKind, Justification, PartNumber, RemoveMarkingsMode,
+    TabAction,
+};
+
+/// One menu command: its path, the key the menu shows, its kind and what it does.
+pub struct MenuEntry {
+    pub path: &'static str,
+    pub key: Shortcut,
+    pub flags: MenuFlag,
+    pub action: UiAction,
+}
+
+fn f(n: u8) -> Shortcut {
+    Shortcut::from_key(match n {
+        1 => Key::F1,
+        2 => Key::F2,
+        3 => Key::F3,
+        4 => Key::F4,
+        5 => Key::F5,
+        6 => Key::F6,
+        7 => Key::F7,
+        8 => Key::F8,
+        9 => Key::F9,
+        10 => Key::F10,
+        11 => Key::F11,
+        _ => Key::F12,
+    })
+}
+
+/// The path of a command without the `&` marks.
+pub fn plain_path(path: &str) -> String {
+    path.replace('&', "")
+}
+
+/// The path a command was added under, for one written without `&` marks. `MenuBar::find_item`
+/// compares the marks too, so a plain path finds nothing. Paths that are not in the table (the
+/// document list of the Window menu) come back unchanged.
+pub fn real_path(path: &str) -> String {
+    thread_local! {
+        static PATHS: std::collections::HashMap<String, &'static str> = menu_entries()
+            .iter()
+            .map(|e| (plain_path(e.path), e.path))
+            .collect();
+    }
+    PATHS.with(|m| m.get(path).map(|p| (*p).to_string()).unwrap_or_else(|| path.to_string()))
+}
+
+/// Every command of the menu bar, top to bottom. Help comes last and goes into its own bar at
+/// the right edge, where WP has it.
+pub fn menu_entries() -> Vec<MenuEntry> {
+    let none = Shortcut::None;
+    let ctrl = Shortcut::Ctrl;
+    let shift = Shortcut::Shift;
+    let sc = Shortcut::Shift | Shortcut::Ctrl;
+    let normal = MenuFlag::Normal;
+    let div = MenuFlag::MenuDivider;
+    let toggle = MenuFlag::Toggle;
+    let radio = MenuFlag::Radio;
+    let mut v: Vec<MenuEntry> = Vec::new();
+    let mut add = |path: &'static str, key: Shortcut, flags: MenuFlag, action: UiAction| {
+        v.push(MenuEntry {
+            path,
+            key,
+            flags,
+            action,
+        });
+    };
+    use UiAction as A;
+
+    // File
+    add("&File/&New", none, div, A::NewDoc);
+    add("&File/&Open...", none, normal, A::OpenDoc);
+    add("&File/&Close", ctrl | f(4), normal, A::CloseDoc);
+    add("&File/&Save", ctrl | 's', normal, A::SaveDoc);
+    add("&File/Save &As...", f(3), normal, A::SaveDocAs);
+    // ours: WP asks for the password in its Save As dialog.
+    add("&File/Save Password-Protected...", none, normal, A::SaveDocEncrypted);
+    add("&File/Save A&ll", sc | 's', div, A::SaveAll);
+    add("&File/Propert&ies/Document &Summary...", none, normal, A::ShowDocumentSummaryDialog);
+    add("&File/Propert&ies/Document &Info...", none, normal, A::ShowDocumentInfo);
+    add("&File/&Document/&Subdocument...", none, normal, A::ShowMasterDocDialog);
+    add("&File/&Document/&Expand Master...", none, normal, A::ShowMasterDocDialog);
+    add("&File/&Document/&Condense Master...", none, div, A::ShowMasterDocDialog);
+    add("&File/&Document/&Add Compare Markings...", none, normal, A::ShowCompareDialog);
+    add(
+        "&File/&Document/&Remove Compare Markings",
+        none,
+        normal,
+        A::RemoveCompareMarkings(RemoveMarkingsMode::RemoveRedlineAndStrikeout),
+    );
+    // ours: WP offers these two as choices of its Remove Compare Markings dialog.
+    add(
+        "&File/&Document/Remove Strikeout Only",
+        none,
+        normal,
+        A::RemoveCompareMarkings(RemoveMarkingsMode::RemoveStrikeoutOnly),
+    );
+    add(
+        "&File/&Document/Reject Compare Changes",
+        none,
+        normal,
+        A::RemoveCompareMarkings(RemoveMarkingsMode::RejectChanges),
+    );
+    add("&File/Pa&ge Setup/Page &Size...", none, normal, A::ShowPageSizeDialog);
+    add("&File/Pa&ge Setup/Sub&divide Page...", none, normal, A::ShowSubdivideDialog);
+    add("&File/Pa&ge Setup/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
+    add("&File/&Print...", f(5), normal, A::ShowPrintExportDialog);
+    // ours: WP 8.1 for Linux has no PDF export, and its PostScript goes through Print.
+    add("&File/Export PDF...", none, normal, A::ExportPdf);
+    add("&File/Export PostScript...", none, div, A::ExportPostScript);
+    // ours: in WP these two are in the control window (Preferences button, Program > Exit).
+    add("&File/Preferences...", none, normal, A::ShowPreferencesDialog);
+    add("&File/E&xit", sc | f(4), normal, A::ExitApp);
+
+    // Edit
+    add("&Edit/&Undo", none, normal, A::Undo);
+    add("&Edit/&Redo", none, normal, A::Redo);
+    // item4: add("&Edit/Undo\\/Redo &History...", none, div, A::ShowUndoHistoryDialog);
+    add("&Edit/Cu&t", ctrl | 'x', normal, A::Cut);
+    add("&Edit/&Copy", ctrl | 'c', normal, A::Copy);
+    add("&Edit/&Paste", ctrl | 'v', normal, A::RequestPaste);
+    // item4: add("&Edit/Paste &Special...", none, div, A::ShowPasteSpecialDialog);
+    // item4: add("&Edit/Appe&nd", none, normal, A::AppendToClipboard);
+    // item4: add("&Edit/Repeat Next Acti&on...", none, normal, A::ShowRepeatDialog);
+    add("&Edit/Con&vert Case/&lowercase", none, normal, A::ConvertCase(CaseMode::Lower));
+    add("&Edit/Con&vert Case/&UPPERCASE", none, normal, A::ConvertCase(CaseMode::Upper));
+    add(
+        "&Edit/Con&vert Case/&Initial Capitals",
+        none,
+        normal,
+        A::ConvertCase(CaseMode::InitialCap),
+    );
+    // item4: add("&Edit/Se&lect/&Sentence", none, normal, A::SelectSentence);
+    // item4: add("&Edit/Se&lect/&Paragraph", none, normal, A::SelectParagraph);
+    // item4: add("&Edit/Se&lect/Pa&ge", none, normal, A::SelectPage);
+    add("&Edit/Se&lect/&All", none, div, A::SelectAll);
+    add("&Edit/Edit Graphic Bo&x...", shift | f(11), div, A::EditBox(None));
+    add("&Edit/&Find and Replace...", ctrl | f(2), normal, A::ShowFindReplaceDialog);
+    add("&Edit/&Go To...", ctrl | 'g', normal, A::ShowGoToDialog);
+
+    // View
+    add("&View/&Draft", ctrl | f(5), radio, A::SetDraftView);
+    add("&View/&Page", sc | f(5), radio, A::SetPageDirectView);
+    // ours: WP 8.1 for Linux has no two-page view.
+    add("&View/Two Pages", none, radio, A::SetTwoPageView);
+    // ours until the Zoom dialog offers it; Shift+F5 switches it on and off as in WP.
+    add("&View/Full Page", none, radio | div, A::SetFitPageView);
+    add("&View/&Toolbars...", none, normal, A::ShowToolbarsDialog);
+    add("&View/&Ruler", none, toggle | div, A::ToggleRulerBar);
+    add("&View/&Guidelines", none, toggle | div, A::ToggleMarginGuides);
+    // ours: WP shows comments always.
+    add("&View/Show Comments", none, toggle, A::ToggleShowComments);
+    // item4: add("&View/&Hidden Text", none, toggle, A::ToggleHiddenText);
+    // item4: add("&View/&Show \u{b6}", none, toggle, A::ToggleShowSymbols);
+    add("&View/Reveal &Codes", sc | f(3), toggle | div, A::ToggleRevealCodes);
+    // item4: add("&View/&Zoom...", none, normal, A::ShowZoomDialog);
+
+    // Insert
+    add("&Insert/&Symbol...", ctrl | 'w', normal, A::ShowWpCharsDialog);
+    add("&Insert/&Date\\/Time...", none, normal, A::ShowDateDialog);
+    add("&Insert/Bullets && &Numbering...", none, normal, A::ShowOutlineBulletsDialog);
+    add("&Insert/&Table...", f(12), normal, A::ShowCreateTableDialog);
+    // ours: WP offers the floating cell as a choice of its Create Table dialog.
+    add("&Insert/Floating Cell...", none, div, A::ShowFloatingCellDialog);
+    add("&Insert/&Header\\/Footer...", none, normal, A::ShowHeaderFooterDialog);
+    add("&Insert/&Footnote/&Create", none, normal, A::ShowFootnoteDialog);
+    add("&Insert/&Endnote/&Create", none, normal, A::ShowEndnoteDialog);
+    add("&Insert/&Endnote/&Placement...", none, normal, A::InsertEndnotePlacement);
+    add("&Insert/&Watermark...", none, div, A::ShowWatermarkDialog);
+    add("&Insert/&Graphics/&From File...", none, normal, A::ShowInsertImageBoxDialog);
+    add("&Insert/&Graphics/&Draw Picture", none, normal, A::ShowVectorDrawDialog);
+    add("&Insert/&Graphics/C&hart...", none, normal, A::ShowChartDialog);
+    add("&Insert/Sha&pe/&Horizontal Line", ctrl | f(11), normal, A::InsertGraphicsLine(false));
+    add("&Insert/Sha&pe/&Vertical Line", none, normal, A::InsertGraphicsLine(true));
+    add("&Insert/Te&xt Box", none, div, A::ShowTextBoxDialog);
+    add("&Insert/Co&mment/&Create", none, normal, A::ShowCommentDialog);
+    add("&Insert/E&quation...", none, div, A::ShowEquationDialog);
+    // item4: add("&Insert/&Other/&Filename", none, normal, A::InsertFilename(false));
+    // item4: add("&Insert/&Other/&Path and Filename", none, normal, A::InsertFilename(true));
+    add("&Insert/&Other/&Counter...", none, normal, A::ShowCounterDialog);
+    // item4: add("&Insert/F&ile...", none, div, A::InsertFile);
+    add("&Insert/New P&age", none, normal, A::InsertHardPage);
+
+    // Format
+    add("F&ormat/&Font...", f(9), normal, A::ShowFontDialog);
+    add("F&ormat/&Line/&Tab Set...", none, normal, A::ShowTabSetDialog);
+    add("F&ormat/&Line/&Spacing...", none, div, A::ShowLineSpacingDialog);
+    add(
+        "F&ormat/&Line/&Center",
+        shift | f(7),
+        normal,
+        A::InsertTabAction(TabAction::CenterOnMargins { dot_leader: false }),
+    );
+    add(
+        "F&ormat/&Line/&Flush Right",
+        sc | f(7),
+        normal,
+        A::InsertTabAction(TabAction::FlushRight { dot_leader: false }),
+    );
+    add(
+        "F&ormat/&Line/Flush &Right with Dot Leaders",
+        none,
+        normal,
+        A::InsertTabAction(TabAction::FlushRight { dot_leader: true }),
+    );
+    // WP opens one Other Codes dialog; these are the codes of it that wordexact can insert.
+    add("F&ormat/&Line/&Other Codes/Hard Space", none, normal, A::InsertHardSpace);
+    add("F&ormat/&Line/&Other Codes/Hyphen", none, normal, A::InsertHardHyphen);
+    add("F&ormat/&Line/&Other Codes/Soft Hyphen", none, normal, A::InsertSoftHyphen);
+    add(
+        "F&ormat/&Line/&Other Codes/Hyphenation Soft Return",
+        none,
+        normal,
+        A::InsertHyphSoftReturn,
+    );
+    add("F&ormat/&Line/&Other Codes/Cancel Hyphenation of Word", none, normal, A::InsertCancelHyph);
+    add(
+        "F&ormat/&Paragraph/&Indent",
+        f(7),
+        normal,
+        A::InsertTabAction(TabAction::LeftIndent),
+    );
+    add("F&ormat/&Paragraph/&Hanging Indent", ctrl | f(7), normal, A::InsertHangingIndent);
+    add(
+        "F&ormat/&Paragraph/&Double Indent",
+        none,
+        normal,
+        A::InsertTabAction(TabAction::DoubleIndent),
+    );
+    add(
+        "F&ormat/&Paragraph/&Back Tab",
+        none,
+        normal,
+        A::InsertTabAction(TabAction::BackTab),
+    );
+    add("F&ormat/&Columns...", none, normal, A::ShowColumnsDialog);
+    add("F&ormat/Pa&ge/Page Set&up/Page &Size...", none, normal, A::ShowPageSizeDialog);
+    add("F&ormat/Pa&ge/Page Set&up/Sub&divide Page...", none, normal, A::ShowSubdivideDialog);
+    add("F&ormat/Pa&ge/Page Set&up/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
+    add("F&ormat/Pa&ge/&Center...", none, normal, A::ShowCenterPageDialog);
+    add("F&ormat/Pa&ge/S&uppress...", none, normal, A::ShowSuppressDialog);
+    add("F&ormat/Pa&ge/&Delay Codes...", none, normal, A::ShowDelayCodesDialog);
+    add("F&ormat/Pa&ge/Page &Numbering/&Numbering...", none, normal, A::ShowPageNumberingDialog);
+    // ours: WP sets the values inside its Numbering dialog.
+    add("F&ormat/Pa&ge/Page &Numbering/Number Values...", none, normal, A::ShowNumberValuesDialog);
+    add(
+        "F&ormat/Pa&ge/Page &Numbering/&Insert Page Number/&Page Number",
+        ctrl | 'p',
+        normal,
+        A::InsertNumber(InlineNumberKind::PageNumber),
+    );
+    add(
+        "F&ormat/Pa&ge/Page &Numbering/&Insert Page Number/&Secondary Number",
+        none,
+        normal,
+        A::InsertNumber(InlineNumberKind::Part(PartNumber::SecondaryPage)),
+    );
+    add(
+        "F&ormat/Pa&ge/Page &Numbering/&Insert Page Number/&Chapter Number",
+        none,
+        normal,
+        A::InsertNumber(InlineNumberKind::Part(PartNumber::Chapter)),
+    );
+    add(
+        "F&ormat/Pa&ge/Page &Numbering/&Insert Page Number/&Volume Number",
+        none,
+        normal,
+        A::InsertNumber(InlineNumberKind::Part(PartNumber::Volume)),
+    );
+    add(
+        "F&ormat/Pa&ge/Page &Numbering/&Insert Page Number/&Total Pages",
+        none,
+        normal,
+        A::InsertNumber(InlineNumberKind::TotalPages),
+    );
+    add(
+        "F&ormat/&Justification/&Left",
+        ctrl | 'l',
+        normal,
+        A::InsertJustification(Justification::Left),
+    );
+    add(
+        "F&ormat/&Justification/&Right",
+        ctrl | 'r',
+        normal,
+        A::InsertJustification(Justification::Right),
+    );
+    add(
+        "F&ormat/&Justification/&Center",
+        ctrl | 'e',
+        normal,
+        A::InsertJustification(Justification::Center),
+    );
+    add(
+        "F&ormat/&Justification/&Full",
+        ctrl | 'j',
+        normal,
+        A::InsertJustification(Justification::Full),
+    );
+    add(
+        "F&ormat/&Justification/&All",
+        none,
+        normal,
+        A::InsertJustification(Justification::All),
+    );
+    add("F&ormat/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
+    add("F&ormat/&Keep Text Together...", none, normal, A::ShowKeepTogetherDialog);
+    add("F&ormat/&Typesetting/&Advance...", none, div, A::ShowAdvanceDialog);
+    add("F&ormat/En&velope...", none, normal, A::ShowEnvelopeDialog);
+    add("F&ormat/La&bels...", none, div, A::ShowLabelsDialog);
+    add("F&ormat/&Styles...", sc | f(8), div, A::ShowStylesDialog);
+    // ours: in WP the table commands are on the table's QuickMenu and property bar.
+    add("F&ormat/Table/Insert Row", none, normal, A::TableInsertRow);
+    add("F&ormat/Table/Delete Row", none, normal, A::TableDeleteRow);
+    add("F&ormat/Table/Insert Column", none, normal, A::TableInsertCol);
+    add("F&ormat/Table/Delete Column", none, div, A::TableDeleteCol);
+    add("F&ormat/Table/Join Cells", none, normal, A::TableMergeCells);
+    add("F&ormat/Table/Split Cell", none, normal, A::TableSplitCell);
+    add("F&ormat/Table/Header Row", none, div, A::TableToggleHeaderRow);
+    add("F&ormat/Table/Format...", none, normal, A::ShowTableFormatDialog);
+    add("F&ormat/Table/Borders\\/Fill...", none, normal, A::ShowTableBordersShadingDialog);
+    add("F&ormat/Table/Formula...", none, normal, A::ShowTableFormulaDialog);
+    add("F&ormat/Table/Calculate", none, normal, A::RecalculateTables);
+
+    // Tools
+    add("&Tools/&Spell Check...", ctrl | f(1), normal, A::ShowSpellCheckerDialog);
+    add("&Tools/&Thesaurus...", sc | f(1), normal, A::ShowThesaurusDialog);
+    add("&Tools/&QuickCorrect...", none, normal, A::ShowQuickCorrectDialog);
+    add("&Tools/Proof&read/&Off", none, radio, A::SetSpellAsYouGo(false));
+    add("&Tools/Proof&read/&Spell-As-You-Go", none, radio, A::SetSpellAsYouGo(true));
+    add("&Tools/&Language/&Hyphenation...", none, div, A::ShowHyphenationDialog);
+    add("&Tools/&Macro/&Play...", sc | f(10), normal, A::ShowMacroPlayDialog);
+    add("&Tools/&Macro/&Record...", ctrl | f(10), normal, A::ShowMacroRecordDialog);
+    add("&Tools/&Macro/Pa&use", none, MenuFlag::Inactive, A::ToggleMacroPause);
+    add("&Tools/&Macro/&Edit...", none, div, A::ShowMacroEditorDialog);
+    add("&Tools/M&erge...", shift | f(9), normal, A::ShowMailMergeDialog);
+    add("&Tools/So&rt...", sc | f(9), normal, A::ShowSortDialog);
+    add("&Tools/Define &Outline...", none, normal, A::ShowOutlineBulletsDialog);
+    // ours: in WP these two are on the outline property bar.
+    add("&Tools/Outline Promote", none, normal, A::PromoteOutline);
+    add("&Tools/Outline Demote", none, normal, A::DemoteOutline);
+    add("&Tools/&Highlight/&On", none, normal, A::Highlight);
+    add("&Tools/&Highlight/&Remove", none, normal, A::RemoveHighlight);
+    add("&Tools/&Highlight/&Color...", none, div, A::ShowHighlightColorDialog);
+    add("&Tools/H&yperlink...", none, normal, A::ShowHyperlinkDialog);
+    add("&Tools/&Bookmark...", none, normal, A::ShowBookmarkDialog);
+    // ours: in WP the QuickMark is set and found from the Bookmark dialog and with these keys.
+    add("&Tools/Set QuickMark", sc | 'q', normal, A::SetQuickMark);
+    add("&Tools/Find QuickMark", ctrl | 'q', normal, A::FindQuickMark);
+    add("&Tools/Re&ference/&List", none, normal, A::ShowMarkTextDialog);
+    add("&Tools/Re&ference/&Index", none, normal, A::ShowMarkTextDialog);
+    add("&Tools/Re&ference/&Cross-Reference", none, normal, A::ShowMarkTextDialog);
+    add("&Tools/Re&ference/&Table of Contents", none, normal, A::ShowMarkTextDialog);
+    add("&Tools/Re&ference/Table of &Authorities", none, div, A::ShowMarkTextDialog);
+    add("&Tools/Re&ference/&Generate...", ctrl | f(9), normal, A::RunGenerate);
+
+    // Window
+    add("&Window/&Cascade", none, radio, A::SetMdiCascade);
+    // item4: add("&Window/&Tile Top to Bottom", none, normal, A::TileWindows(false));
+    // item4: add("&Window/Tile &Side by Side", none, div, A::TileWindows(true));
+    // item4: add("&Window/&Minimize All", none, normal, A::MinimizeAll);
+    // item4: add("&Window/Close &All", none, div, A::CloseAll);
+    // ours: one frame holds all documents, so these four have no counterpart in WP.
+    add("&Window/Maximize", none, radio, A::SetMdiMaximized);
+    add("&Window/Document Tabs", none, toggle, A::ToggleDocTabs);
+    add("&Window/Next Document", ctrl | f(6), normal, A::NextDocument);
+    add("&Window/Previous Document", sc | f(6), normal, A::PrevDocument);
+    add("&Window/Reset Layout", none, div, A::ResetView);
+
+    // Help
+    add("&Help/&Contents...", f(1), div, A::ShowHelpContents);
+    add("&Help/&About wordexact...", none, normal, A::ShowAboutDialog);
+
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_of(entries: &[MenuEntry], path: &str) -> Option<Shortcut> {
+        entries
+            .iter()
+            .find(|e| plain_path(e.path) == path)
+            .map(|e| e.key)
+    }
+
+    #[test]
+    fn the_menu_bar_has_wps_titles_in_wps_order() {
+        let mut titles: Vec<String> = Vec::new();
+        for e in menu_entries() {
+            let top = plain_path(e.path.split('/').next().unwrap());
+            if titles.last() != Some(&top) {
+                titles.push(top);
+            }
+        }
+        assert_eq!(
+            titles,
+            ["File", "Edit", "View", "Insert", "Format", "Tools", "Window", "Help"]
+        );
+    }
+
+    /// The keys WP 8.1 shows in its menus, read from captures of the live program.
+    #[test]
+    fn the_menus_show_the_keys_wps_menus_show() {
+        let entries = menu_entries();
+        let ctrl = Shortcut::Ctrl;
+        let sc = Shortcut::Shift | Shortcut::Ctrl;
+        let rows = [
+            ("File/Close", ctrl | f(4)),
+            ("File/Save", ctrl | 's'),
+            ("File/Save As...", f(3)),
+            ("File/Page Setup/Margins...", ctrl | f(8)),
+            ("File/Print...", f(5)),
+            ("Edit/Cut", ctrl | 'x'),
+            ("Edit/Edit Graphic Box...", Shortcut::Shift | f(11)),
+            ("Edit/Find and Replace...", ctrl | f(2)),
+            ("Edit/Go To...", ctrl | 'g'),
+            ("View/Draft", ctrl | f(5)),
+            ("View/Page", sc | f(5)),
+            ("View/Reveal Codes", sc | f(3)),
+            ("Insert/Symbol...", ctrl | 'w'),
+            ("Insert/Table...", f(12)),
+            ("Insert/Shape/Horizontal Line", ctrl | f(11)),
+            ("Format/Font...", f(9)),
+            ("Format/Line/Center", Shortcut::Shift | f(7)),
+            ("Format/Line/Flush Right", sc | f(7)),
+            ("Format/Paragraph/Indent", f(7)),
+            ("Format/Paragraph/Hanging Indent", ctrl | f(7)),
+            ("Format/Page/Page Numbering/Insert Page Number/Page Number", ctrl | 'p'),
+            ("Format/Justification/Left", ctrl | 'l'),
+            ("Format/Justification/Right", ctrl | 'r'),
+            ("Format/Justification/Center", ctrl | 'e'),
+            ("Format/Justification/Full", ctrl | 'j'),
+            ("Format/Margins...", ctrl | f(8)),
+            ("Format/Styles...", sc | f(8)),
+            ("Tools/Spell Check...", ctrl | f(1)),
+            ("Tools/Thesaurus...", sc | f(1)),
+            ("Tools/Macro/Play...", sc | f(10)),
+            ("Tools/Macro/Record...", ctrl | f(10)),
+            ("Tools/Merge...", Shortcut::Shift | f(9)),
+            ("Tools/Sort...", sc | f(9)),
+            ("Tools/Reference/Generate...", ctrl | f(9)),
+            ("File/Exit", sc | f(4)),
+            ("Help/Contents...", f(1)),
+        ];
+        for (path, key) in rows {
+            assert_eq!(key_of(&entries, path), Some(key), "{path}");
+        }
+        // WP's menus show no key for these.
+        for path in ["File/New", "File/Open...", "Edit/Undo", "Tools/QuickCorrect...", "Insert/New Page"] {
+            assert_eq!(key_of(&entries, path), Some(Shortcut::None), "{path}");
+        }
+    }
+
+    /// Commands WP's menus do not have were moved out where a key, a bar or a dialog does the same.
+    #[test]
+    fn commands_wp_has_elsewhere_are_not_menu_items() {
+        let entries = menu_entries();
+        for gone in [
+            "Insert/Hard Return",
+            "Insert/Tab",
+            "Format/Bold",
+            "Format/Italic",
+            "View/Toolbar",
+            "View/Property Bar",
+            "Tools/Word Count...",
+            "Help/Keyboard Shortcuts...",
+        ] {
+            assert_eq!(key_of(&entries, gone), None, "{gone}");
+        }
+    }
+
+    #[test]
+    fn a_plain_path_finds_the_path_with_its_marks() {
+        assert_eq!(real_path("View/Reveal Codes"), "&View/Reveal &Codes");
+        assert_eq!(real_path("Tools/Proofread/Off"), "&Tools/Proof&read/&Off");
+        assert_eq!(real_path("&Window/1 Document1"), "&Window/1 Document1");
+    }
+
+    /// The paths whose check mark or grey state the window keeps up to date (`ChromeHandles::sync`).
+    #[test]
+    fn every_path_the_window_updates_is_in_the_table() {
+        for path in [
+            "Edit/Undo",
+            "Edit/Redo",
+            "Tools/Macro/Pause",
+            "Tools/Proofread/Off",
+            "Tools/Proofread/Spell-As-You-Go",
+            "View/Draft",
+            "View/Page",
+            "View/Two Pages",
+            "View/Full Page",
+            "View/Ruler",
+            "View/Guidelines",
+            "View/Show Comments",
+            "View/Reveal Codes",
+            "Window/Cascade",
+            "Window/Maximize",
+            "Window/Document Tabs",
+            "Window/Next Document",
+            "Window/Previous Document",
+        ] {
+            assert!(real_path(path).contains('&'), "{path}");
+        }
+    }
+
+    #[test]
+    fn no_path_is_there_twice() {
+        let mut seen = std::collections::BTreeSet::new();
+        for e in menu_entries() {
+            assert!(seen.insert(plain_path(e.path)), "{}", e.path);
+        }
+    }
+}

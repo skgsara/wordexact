@@ -56,16 +56,16 @@ pub enum UiAction {
     /// Ctrl+D in WP: today's date as text.
     InsertDateText,
     ShowHelpContents,
+    /// View > Toolbars: choose which bars are shown.
+    ShowToolbarsDialog,
+    SetSpellAsYouGo(bool),
     ShowFindReplaceDialog,
     ShowGoToDialog,
     ConvertCase(CaseMode),
 
     ToggleRevealCodes,
     ToggleMarginGuides,
-    ToggleToolbar,
-    TogglePropertyBar,
     ToggleRulerBar,
-    ToggleAppBar,
     ToggleDocTabs,
     SetPageDirectView,
     SetFitPageView,
@@ -181,13 +181,10 @@ pub enum UiAction {
     ShowMacroRecordDialog,
     ToggleMacroPause,
     ShowMacroEditorDialog,
-    ShowWordCount,
     ShowDocumentInfo,
-    ShowShortcutsDialog,
     ShowAboutDialog,
 
     SaveDocEncrypted,
-    ToggleSpellAsYouGo,
     ShowSpellCheckerDialog,
     SpellReplace {
         start: usize,

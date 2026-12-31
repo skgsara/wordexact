@@ -97,7 +97,7 @@ the subject of the other notes.
 | Draft | Ctrl+F5 | working |  |
 | Page | Shift+Ctrl+F5 | working | Alt+F5 too |
 | Web Page |  | missing |  |
-| Toolbars... |  | shallow | three separate toggles, no chooser dialog |
+| Toolbars... |  | shallow | a dialog with three bars: Property Bar, Application Bar and the toolbar (WP lists more toolbars) |
 | Ruler |  | working | Alt+Shift+F3 in WP (pressed live), not shown in the menu |
 | Guidelines... |  | shallow | margin guides toggle only |
 | Shadow Cursor |  | missing |  |
@@ -170,8 +170,8 @@ the subject of the other notes.
 | Line > Numbering... |  | missing |  |
 | Line > Center | Shift+F7 | working |  |
 | Line > Flush Right | Shift+Ctrl+F7 | working | Alt+F7 too |
-| Line > Flush Right with Dot Leaders |  | shallow | no menu command |
-| Line > Other Codes... |  | shallow | four hyphenation codes as menu items; WP opens it with Ctrl+F6 too |
+| Line > Flush Right with Dot Leaders |  | working |  |
+| Line > Other Codes... |  | shallow | a submenu with five of its codes; no dialog |
 | Paragraph > Format... |  | missing |  |
 | Paragraph > Drop Cap |  | missing |  |
 | Paragraph > Border/Fill... |  | missing |  |
@@ -238,7 +238,7 @@ the subject of the other notes.
 | Address Book... |  | missing |  |
 | Merge... | Shift+F9 | shallow | about 29 merge commands only warn |
 | Sort... | Shift+Ctrl+F9 | working | Alt+F9 too |
-| Define Outline... |  | shallow |  |
+| Define Outline... |  | shallow | opens the Bullets & Numbering dialog |
 | Highlight > On |  | working |  |
 | Highlight > Print/Show |  | missing |  |
 | Highlight > Remove |  | working |  |
@@ -266,7 +266,7 @@ the subject of the other notes.
 
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
-| Contents... | F1 | missing |  |
+| Contents... | F1 | shallow | F1 shows the list of keys; there is no help text |
 | Search for Help on... |  | missing |  |
 | PerfectExpert |  | missing |  |
 | Macros... |  | missing |  |
@@ -280,10 +280,10 @@ the subject of the other notes.
 | New Window | Ctrl+N | shallow | a new document in the same window |
 | Open Window... |  | shallow | File > Open |
 | Remote Window... |  | missing |  |
-| Save All | Shift+Ctrl+S | missing |  |
+| Save All | Shift+Ctrl+S | working | File > Save All |
 | File Manager... |  | missing |  |
 | Printer Control... |  | missing |  |
-| Exit | Shift+Ctrl+F4 | working |  |
+| Exit | Shift+Ctrl+F4 | working | File > Exit |
 | Preferences (button) |  | working | File > Preferences |
 
 ## Totals
@@ -294,15 +294,46 @@ the subject of the other notes.
 | Edit | 23 | 12 | 0 | 11 |
 | View | 13 | 4 | 4 | 5 |
 | Insert | 46 | 15 | 7 | 24 |
-| Format | 51 | 33 | 4 | 14 |
+| Format | 51 | 34 | 3 | 14 |
 | Tools | 32 | 15 | 9 | 8 |
 | Window | 5 | 1 | 0 | 4 |
-| Help | 6 | 1 | 0 | 5 |
-| Program (control window) | 8 | 2 | 2 | 4 |
-| **All** | 216 | 96 | 32 | 88 |
+| Help | 6 | 1 | 1 | 4 |
+| Program (control window) | 8 | 3 | 2 | 3 |
+| **All** | 216 | 98 | 32 | 86 |
 
 Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
 places, because both are in WP's menus.
+
+## What wordexact's menus have and WP's do not
+
+The menu bar follows the order and names above (`crates/wp-gui/src/menus.rs`). Commands WP lacks in
+its menus stay where removing them would lose a function:
+
+| Command | Why it stays |
+|---|---|
+| File > Save Password-Protected... | WP asks for the password in its own Save As dialog; wordexact uses the system's file dialog |
+| File > Export PDF..., Export PostScript... | WP 8.1 for Linux has no PDF export |
+| File > Preferences..., Exit, Save All | in WP's control window; wordexact has one window |
+| File > Document > Remove Strikeout Only, Reject Compare Changes | choices of WP's Remove Compare Markings dialog |
+| View > Two Pages, Full Page | Full Page is a choice of WP's Zoom dialog (Shift+F5 switches it as in WP) |
+| View > Show Comments | |
+| Insert > Floating Cell... | a choice of WP's Create Table dialog |
+| Format > Page > Page Numbering > Number Values... | part of WP's Numbering dialog |
+| Format > Table > ... | on the table's QuickMenu and property bar in WP |
+| Tools > Outline Promote, Outline Demote | on WP's outline property bar |
+| Tools > Set QuickMark, Find QuickMark | in WP's Bookmark dialog, and on the same keys |
+| Window > Maximize, Document Tabs, Next Document, Previous Document, Reset Layout | all documents share one frame |
+
+Removed from the menus, because a key, a bar or a dialog does the same: Insert > Hard Return, Tab
+and Hard Space (keys; Hard Space is also under Format > Line > Other Codes); the nine character
+attributes of the Format menu (Font dialog, property bar, keys); View > Toolbar, Property Bar and
+Application Bar (View > Toolbars...); Tools > Word Count and Document Information (File >
+Properties > Document Info now shows words, characters and lines); Window > Close Document (File >
+Close); Help > Keyboard Shortcuts (Help > Contents).
+
+The check marks and the grey state of menu items were never updated before 2026-12-31: FLTK finds
+an item only by its path with the `&` marks, and the window asked without them. The Window menu
+listed a document twice after its name changed, for the same reason.
 
 ## Keys pressed in live WP
 
