@@ -9,6 +9,7 @@ mod ft_ffi;
 pub mod local_time;
 pub mod renderer;
 mod sheet;
+pub mod t1;
 
 pub use buffer::PixelBuffer;
 pub use fallback_glyphs::is_box_drawing_char;
