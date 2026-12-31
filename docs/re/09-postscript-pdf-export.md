@@ -49,7 +49,7 @@ PostScript with wordexact's PDF and with window captures, not with WP's print ou
    the printing itself).
 
 Measured on 2026-12-31: `passpost.prs` is the same file on every setup; `.wpc8x.set` differs from
-run to run in a few bytes, without effect on the output. `minimal_hello.wpd` printed after two
+run to run (485 of its 1,417 bytes between two setups), without effect on the output. `minimal_hello.wpd` printed after two
 independent setups gave byte-identical PostScript (31,944 B).
 
 ### 1.4 What the PostScript holds
