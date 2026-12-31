@@ -30,6 +30,7 @@ pub(super) enum Graphics {
 }
 
 /// Where a graphics code stands.
+#[derive(Clone, Copy)]
 pub(super) struct Place<'a> {
     pub doc: &'a Document,
     pub state: &'a LayoutState,
@@ -40,6 +41,8 @@ pub(super) struct Place<'a> {
     /// Top and bottom of the page area.
     pub page: (i32, i32),
     pub depth: usize,
+    /// Sides of the room beside other boxes, for a box as wide as that.
+    pub room: Option<(i32, i32)>,
 }
 
 pub(super) struct Placed {
@@ -48,7 +51,23 @@ pub(super) struct Placed {
     pub exclusion: Option<BoxExclusion>,
     /// Size on the text line of a box or line that stands in it.
     inline: Option<(FontLineMetrics, i32)>,
+    flow: Option<Flow>,
 }
+
+/// How a box or its text goes beside the boxes before it.
+#[derive(Clone, Copy)]
+struct Flow {
+    /// 0 left, 1 right, 2 center, 3 full width.
+    align: u8,
+    offset: i32,
+    /// Sides of the column the box stands in.
+    sides: (i32, i32),
+    /// How far the caption reaches out of the box: left, right, top, bottom.
+    reach: [i32; 4],
+}
+
+/// Narrower room beside a box is left empty. WP 8.1 uses 170 and leaves 150.
+const MIN_BOX_ROOM_WPU: i32 = 160;
 
 impl Graphics {
     pub(super) fn read(rv: &RawVariableFunction, doc: &Document) -> Option<Self> {
@@ -98,21 +117,39 @@ impl Placed {
         })
     }
 
-    /// Move the box beside or below the boxes in `others` that it would cover.
-    pub(super) fn avoid(&mut self, others: &[BoxExclusion], (left, right): (i32, i32)) {
-        for _ in 0..4 {
-            let Some(own) = &self.exclusion else { return };
+    /// Move the box beside or below the boxes in `others`, as WP 8.1 does: it is aligned within the
+    /// first room from the left that the others leave. Without room, the place of its paragraph
+    /// goes down line by line.
+    pub(super) fn avoid(&mut self, others: &[BoxExclusion], g: &Graphics, at: &Place) {
+        let Some(Flow { align, offset, sides, reach }) = self.flow else { return };
+        let line = default_metrics_for(at.state, at.metrics).line_height_wpu.max(60);
+        for _ in 0..=others.len() {
             let b = &self.layout;
-            let over = others.iter().find(|o| {
-                o.y0_wpu < own.y1_wpu && o.y1_wpu > own.y0_wpu && o.x0_wpu < own.x1_wpu && o.x1_wpu > own.x0_wpu
-            });
-            let dx = over.and_then(|o| {
-                let to_left = o.x0_wpu - b.x_wpu - b.width_wpu;
-                let to_right = o.x1_wpu - b.x_wpu;
-                let fits = |dx: i32| b.x_wpu + dx >= left && b.x_wpu + b.width_wpu + dx <= right;
-                [to_left, to_right].into_iter().find(|&dx| fits(dx))
-            });
-            if let Some(dx) = dx.filter(|_| own.wrap != BoxWrapType::NeitherSide) {
+            let (top, foot) = (b.y_wpu - reach[2], b.y_wpu + b.height_wpu + reach[3]);
+            let beside = others.iter().filter(|o| o.y0_wpu < foot && o.y1_wpu > top);
+            let taken = |o: &BoxExclusion| o.taken(sides);
+            let mut start = sides.0;
+            while let Some(next) = beside.clone().map(taken).find(|t| t.0 <= start && t.1 > start) {
+                start = next.1;
+            }
+            let end = beside.clone().map(|o| taken(o).0).filter(|&x| x > start).fold(sides.1, i32::min);
+            if (start, end) == sides {
+                return;
+            }
+            if end - start >= MIN_BOX_ROOM_WPU {
+                if align == 3 {
+                    let y = b.y_wpu;
+                    *self = g.place(&Place { room: Some((start, end)), ..*at });
+                    self.shift_y(y - self.layout.y_wpu);
+                    return;
+                }
+                let width = b.width_wpu + reach[0] + reach[1];
+                let x = match align {
+                    1 => end - width,
+                    2 => start + (end - start - width) / 2,
+                    _ => start,
+                } + offset;
+                let dx = x.min(end - width).max(start) + reach[0] - b.x_wpu;
                 self.layout.shift(dx, 0);
                 if let Some(e) = &mut self.exclusion {
                     e.x0_wpu += dx;
@@ -120,19 +157,8 @@ impl Placed {
                 }
                 return;
             }
-            let below = others
-                .iter()
-                .filter(|o| {
-                    o.y0_wpu < own.y1_wpu
-                        && o.y1_wpu > own.y0_wpu
-                        && (own.wrap == BoxWrapType::NeitherSide || o.x0_wpu < own.x1_wpu && o.x1_wpu > own.x0_wpu)
-                })
-                .map(|o| o.y1_wpu)
-                .max();
-            match below {
-                Some(y) => self.shift_y(y - own.y0_wpu),
-                None => return,
-            }
+            let Some(free) = beside.map(|o| o.y1_wpu).min() else { return };
+            self.shift_y((free - top + line - 1) / line * line);
         }
     }
 
@@ -209,6 +235,8 @@ pub(super) struct RegionBoxes {
     boxes: Vec<(usize, LayoutGraphicsBox)>,
     exclusions: Vec<BoxExclusion>,
     bottom: i32,
+    /// Line count and top of the line that begins with boxes, before it made room for them.
+    top: Option<(usize, i32)>,
 }
 
 impl RegionBoxes {
@@ -217,10 +245,16 @@ impl RegionBoxes {
         if at.depth >= 8 || at.depth > 2 && self.boxes.len() >= MAX_NESTED_BOXES {
             return None;
         }
+        let line_top = match self.top {
+            Some((n, y)) if n == lines.len() && line_is_empty => y,
+            _ => y_top,
+        };
+        self.top = Some((lines.len(), line_top));
+        let at = &Place { paragraph_top: paragraph_top(lines, line_top), ..*at };
         let mut placed = g.place(at);
         let item = placed.inline_item(at.state, None);
         if item.is_none() {
-            placed.avoid(&self.exclusions, page_sides(at, 2, [0; 2]));
+            placed.avoid(&self.exclusions, g, at);
         }
         let mut line = lines.len();
         if at.paragraph_top < y_top {
@@ -401,6 +435,7 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
         (lm.ascender_wpu, lm.descender_wpu, lm.line_height_wpu) = (above, below, above + below);
     }
     Placed {
+        flow: None,
         // Text runs through a line at a set position.
         exclusion: None,
         layout: LayoutGraphicsBox {
@@ -456,7 +491,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     let (left, right) = if anchor == BoxAnchor::Page {
         page_sides(at, s.h_flags, s.columns)
     } else {
-        page_sides(at, 2, [0; 2])
+        at.room.unwrap_or_else(|| page_sides(at, 2, [0; 2]))
     };
     let room = (right - left).max(120);
 
@@ -730,7 +765,14 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
         }
         inline_size = Some((lm, (total_w + outside[0] + outside[1]).max(60)));
     }
+    let flow = (anchor == BoxAnchor::Paragraph && s.h_flags & 3 != 0).then_some(Flow {
+        align: s.h_flags >> 2 & 3,
+        offset: dx,
+        sides: (left, right),
+        reach,
+    });
     Placed {
+        flow,
         exclusion: (!inline && !through).then_some(BoxExclusion {
             x0_wpu: x - reach[0] - outside[0],
             y0_wpu: y - reach[2] - if anchor == BoxAnchor::Page { outside[2] } else { 0 },

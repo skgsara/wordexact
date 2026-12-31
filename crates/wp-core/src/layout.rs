@@ -2985,6 +2985,7 @@ fn layout_subdocument_lines(
                     paragraph_top: boxes::paragraph_top(&lines, y_top_wpu),
                     page: (state.margin_top_wpu, state.page_height_wpu - state.margin_bottom_wpu),
                     depth: 2,
+                    room: None,
                 };
                 if let Some(item) = boxes.add(&g, &at, &lines, current.is_empty(), y_top_wpu) {
                     cur_sub_wpu += item.sub_wpu_width;
@@ -4061,6 +4062,7 @@ fn layout_region_lines(
                     paragraph_top: boxes::paragraph_top(&lines, y_top_wpu),
                     page: (state.margin_top_wpu, state.page_height_wpu - state.margin_bottom_wpu),
                     depth: nest_depth,
+                    room: None,
                 };
                 if let Some(item) = boxes.add(&g, &at, &lines, current.is_empty(), y_top_wpu) {
                     current.push(item);
@@ -6266,6 +6268,8 @@ fn layout_single_page(
         // Empty lines before the end of the page stay beside the boxes when there is no room below.
         let mut empty_to_page_end = false;
         let mut active_exclusions: Vec<BoxExclusion> = page_boxes.values().copied().collect();
+        // Line count and top of the line that begins with boxes, before it made room for them.
+        let mut boxes_top: Option<(usize, i32)> = None;
         let mut endnote_lines: Vec<LayoutLine> = Vec::new();
         let mut comments: Vec<LayoutComment> = Vec::new();
         let mut hyperlinks: Vec<LayoutHyperlink> = Vec::new();
@@ -6934,15 +6938,21 @@ fn layout_single_page(
             }
             if let Token::RawVariable(rv) = tok {
                 if let Some(g) = boxes::Graphics::read(rv, doc) {
+                    let line_top = match boxes_top {
+                        Some((n, y)) if n == lines.len() && current.is_empty() => y,
+                        _ => y_top_wpu,
+                    };
+                    boxes_top = Some((lines.len(), line_top));
                     let at = boxes::Place {
                         doc,
                         state: &state,
                         metrics,
                         options,
                         token: idx,
-                        paragraph_top: boxes::paragraph_top(&lines, y_top_wpu),
+                        paragraph_top: boxes::paragraph_top(&lines, line_top),
                         page: (chrome.body_top_wpu, chrome.body_bottom_wpu),
                         depth: 0,
+                        room: None,
                     };
                     let mut placed = g.place(&at);
                     if let Some(item) = placed.inline_item(&state, active_hyperlink_slot) {
@@ -6964,15 +6974,12 @@ fn layout_single_page(
                         continue;
                     }
                     let in_paragraph = placed.layout.anchor == crate::codes::BoxAnchor::Paragraph;
-                    let at_start = current.is_empty() && at.paragraph_top == y_top_wpu;
+                    let at_start = current.is_empty() && at.paragraph_top == line_top;
                     let known = page_boxes.contains_key(&idx);
                     if in_paragraph {
-                        if !known {
-                            placed.avoid(
-                                &active_exclusions,
-                                (state.margin_left_wpu, page_width_wpu - state.margin_right_wpu),
-                            );
-                        }
+                        let mut before: Vec<BoxExclusion> = page_boxes.range(..idx).map(|(_, e)| *e).collect();
+                        before.extend(active_exclusions.iter().skip(page_boxes.len()));
+                        placed.avoid(&before, &g, &at);
                         // A box that does not fit moves up, also above its paragraph; text that
                         // stands before the code then runs beside it.
                         let over = placed.foot() - chrome.body_bottom_wpu;
@@ -9344,6 +9351,20 @@ struct BoxExclusion {
     wrap: crate::codes::BoxWrapType,
 }
 
+impl BoxExclusion {
+    /// Left and right end of what the box takes from a line between `sides`. A box with text on
+    /// one side only takes the other side too.
+    fn taken(&self, sides: (i32, i32)) -> (i32, i32) {
+        use crate::codes::BoxWrapType;
+        match self.wrap {
+            BoxWrapType::NeitherSide => sides,
+            BoxWrapType::SquareLeft => (self.x0_wpu, sides.1.max(self.x1_wpu)),
+            BoxWrapType::SquareRight => (sides.0.min(self.x0_wpu), self.x1_wpu),
+            _ => (self.x0_wpu, self.x1_wpu),
+        }
+    }
+}
+
 fn constrain_margins_for_exclusions(
     exclusions: &[BoxExclusion],
     y_top_wpu: &mut i32,
@@ -9357,46 +9378,42 @@ fn constrain_margins_for_exclusions(
         return (base_ml, base_mr);
     }
     let lh = line_h_wpu.max(120);
+    let (left, right) = (base_ml, page_w_wpu - base_mr);
     for _ in 0..8 {
         let y0 = *y_top_wpu;
         let y1 = y0 + lh;
-        let mut ml = base_ml;
-        let mut mr = base_mr;
         let mut jumped_to: Option<i32> = None;
+        // WP 8.1 goes down line by line until there is room.
+        let below = |foot: i32| y0 + (foot - y0 + lh - 1) / lh * lh;
 
+        let mut taken: Vec<(i32, i32)> = Vec::new();
         for ex in exclusions {
             if ex.y1_wpu <= y0 || ex.y0_wpu >= y1 {
                 continue;
             }
             match ex.wrap {
-                BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront => continue,
+                BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront => {}
                 BoxWrapType::NeitherSide => {
                     jumped_to = Some(jumped_to.unwrap_or(ex.y1_wpu).max(ex.y1_wpu));
                 }
-                BoxWrapType::SquareLeft => {
-                    // Wrap text on the left side of the box.
-                    mr = mr.max(page_w_wpu - ex.x0_wpu);
-                }
-                BoxWrapType::SquareRight => {
-                    // Wrap text on the right side of the box.
-                    ml = ml.max(ex.x1_wpu);
-                }
-                BoxWrapType::SquareBoth
-                | BoxWrapType::SquareLargest
-                | BoxWrapType::ContourBoth => {
-                    let left_space = (ex.x0_wpu - ml).max(0);
-                    let right_space = (page_w_wpu - mr - ex.x1_wpu).max(0);
-                    if left_space >= right_space {
-                        mr = mr.max(page_w_wpu - ex.x0_wpu);
-                    } else {
-                        ml = ml.max(ex.x1_wpu);
-                    }
-                }
+                _ => taken.push(ex.taken((left, right))),
             }
+        }
+        // The widest room between the boxes, the first of equal ones.
+        taken.sort_unstable();
+        let (mut ml, mut mr) = (base_ml, base_mr);
+        let mut widest = i32::MIN;
+        let mut start = left;
+        for (x0, x1) in taken.into_iter().chain([(right, right)]) {
+            if x0.min(right) - start > widest {
+                widest = x0.min(right) - start;
+                (ml, mr) = (start, page_w_wpu - x0.min(right));
+            }
+            start = start.max(x1);
         }
         if let Some(ny) = jumped_to {
             if ny > *y_top_wpu {
-                *y_top_wpu = ny;
+                *y_top_wpu = below(ny);
                 continue;
             }
         }
@@ -9415,7 +9432,7 @@ fn constrain_margins_for_exclusions(
                 .min();
             if let Some(ny) = next_y {
                 if ny > *y_top_wpu {
-                    *y_top_wpu = ny;
+                    *y_top_wpu = below(ny);
                     continue;
                 }
             }

@@ -134,6 +134,22 @@ The page counts of 26 files changed; 12 are closer to WP, 1 is as far and 13 are
   traced for `119250` and `513105` and is assumed for the others.
 - `824431`: lines in a header and 12 paragraph boxes; not traced further.
 
+## Boxes beside each other
+
+Measured in 88 documents with two or three paragraph boxes, all placed alike by wordexact now:
+
+- A box is aligned, with its offset, within the first room from the left that the boxes before it
+  leave in its column over its whole height. Offsets do not take it out of that room, but a box wider
+  than the room starts at its left and reaches into the margin. A box of full width gets the width of
+  the room.
+- Space around the boxes before it counts, that around the box itself does not.
+- If the first room is narrower than about 160 WPU (150 is too narrow, 170 is not), or there is none, the
+  box goes down by whole lines of text until there is room, also if there is room further right.
+- A box with text on one side only takes the other side as well; one with text on neither side takes
+  all of it. Boxes over or behind the text are moved too, but take no room themselves.
+- A box at a fixed distance from the edge of the page is not moved.
+- Text that finds no room also goes down by whole lines.
+
 ## Boxes near the end of a page
 
 Measured in live WP 8.1 with boxes 3600 high after 35, 41 and 45 lines of text:
@@ -177,8 +193,8 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 
 - Fill patterns 19 to 24, 26, 30 and 31 (tiles, shingles, waves and other pictures) are drawn as
   a tint of the same darkness. Gradients and patterns in tables and paragraph borders are not read.
-- A paragraph box centered next to an earlier one: WP centers it in the space that is left, wordexact
-  puts it below. In `phase9_m3_graphics_tables_eq.wpd` WP has one table row fewer on page 2.
+- Text goes on one side of a box or between two boxes, on the widest; WP fills every room from the
+  left in turn, from about 160 WPU on.
 - A box as high as the page with text in the same paragraph: wordexact puts the text below the margin.
 - Graphics were compared with WP on screen only. Our PS and PDF agree with each other but were not compared with
   WP's own PostScript output.
@@ -203,8 +219,7 @@ at a time of the fill in a shipped template and looking at live WP 8.1:
 - The foreground color is at the center and the background color at the farthest edge, on each side
   for itself. Radial gradients reach the background at the farthest corner.
 - Positive angles turn counterclockwise. `n` steps are drawn as `n + 1` bands.
-- Patterns are drawn with one dot for a screen pixel at 100 %. The
-  numbers: 1-3 are 50, 25 and 12 % dots, 4-5 grids, 6-7 diagonal grids, 8-9 horizontal, 10-11
+- Patterns are drawn with one dot for a screen pixel at 100 %. The numbers: 1-3 are 50, 25 and 12 % dots, 4-5 grids, 6-7 diagonal grids, 8-9 horizontal, 10-11
   vertical, 12-15 diagonal lines, 16-17 checks, 18 bricks, 25 plaid, 27 squares, 28 crosses, 29
   triangles. wordexact draws these from rules in `crates/wp-core/src/fill.rs`.
 - Only the shipped templates use gradients ("Gradient 1" and "Gradient 2"). Printed to PostScript,

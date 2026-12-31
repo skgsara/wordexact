@@ -228,6 +228,60 @@ fn gradient_and_pattern_fills_are_read() {
     assert_eq!(read(&[1, 3, 0, 2, 8, 0]), ([0; 3], None));
 }
 
+/// Left edges and tops of paragraph boxes, all from the PostScript that WP 8.1 prints. Margins 1200,
+/// page 10200 wide, boxes 1200 high from 1200 on.
+#[test]
+fn boxes_are_aligned_in_the_room_beside_earlier_ones() {
+    use BoxHorizAlign::{Center, Full, Left, Right};
+    type Case<'a> = (&'a [(BoxHorizAlign, i32, i32)], &'a [(i32, i32)]);
+    let cases: [Case; 12] = [
+        (&[(Left, 2400, 0), (Center, 2400, 0)], &[(1200, 1200), (5100, 1200)]),
+        (&[(Left, 3600, 0), (Center, 4800, 0)], &[(1200, 1200), (4800, 1200)]),
+        (&[(Center, 2400, 0), (Center, 2400, 0)], &[(3900, 1200), (1350, 1200)]),
+        (&[(Center, 2400, 0), (Right, 2400, 0)], &[(3900, 1200), (1500, 1200)]),
+        (&[(Center, 2400, 0), (Left, 2400, 3000)], &[(3900, 1200), (1500, 1200)]),
+        (&[(Left, 2400, 0), (Left, 2400, 300)], &[(1200, 1200), (3900, 1200)]),
+        (&[(Right, 2400, 0), (Right, 2400, -1000)], &[(6600, 1200), (3200, 1200)]),
+        (&[(Left, 7500, 0), (Left, 600, 0)], &[(1200, 1200), (8700, 1200)]),
+        // Too narrow: five or six lines of 224 further down.
+        (&[(Left, 2400, 100), (Center, 2400, 0)], &[(1300, 1200), (3900, 2544)]),
+        (&[(Left, 7800, 0), (Center, 7800, 0)], &[(1200, 1200), (1200, 2544)]),
+        (&[(Left, 2400, 0), (Full, 1200, 0)], &[(1200, 1200), (3600, 1200)]),
+        (
+            &[(Left, 1200, 0), (Center, 2400, 0), (Center, 1200, 0)],
+            &[(1200, 1200), (4500, 1200), (2850, 1200)],
+        ),
+    ];
+    for (boxes, places) in cases {
+        let mut doc = Document::new();
+        for &(align, width, offset) in boxes {
+            let d = GraphicsBoxDef {
+                anchor: BoxAnchor::Paragraph,
+                horiz_align: align,
+                x_offset_wpu: offset,
+                outside_space_wpu: 0,
+                ..def(GraphicsBoxKind::TextBox, width, 1200)
+            };
+            doc.insert_text_box(&chars("x"), d, None);
+        }
+        let line = layout(&{
+            let mut d = Document::new();
+            d.insert_str("x");
+            d
+        });
+        let line = line.pages[0].lines[0].line_height_wpu;
+        let found = layout(&doc).pages[0].graphics_boxes.clone();
+        for (b, &(x, y)) in found.iter().zip(places) {
+            // The line height depends on the font of the test.
+            let y = if y == 1200 { y } else { 1200 + (1200 + line - 1) / line * line };
+            assert!((b.x_wpu - x).abs() <= 1 && b.y_wpu == y, "{boxes:?}: {} {}, not {x} {y}", b.x_wpu, b.y_wpu);
+        }
+        if boxes[1].0 == Full {
+            assert_eq!(found[1].width_wpu, 5400);
+        }
+    }
+}
+
 /// WP keeps the layout of an equation in a packet of its own. Equations without one all showed
 /// the last formula.
 #[test]
