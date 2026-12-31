@@ -76,3 +76,6 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 
 ## Phase 12 (speed and memory)
 - [28-performance.md](28-performance.md) — Page-by-page layout, drawing once per frame, the random tests that compare with work done from scratch, and the measured comparison with WP 8.1.
+
+## Phase 14 (features and interface)
+- [30-menu-inventory.md](30-menu-inventory.md) — Every command in the menus of live WP 8.1 with its key, mapped to working, shallow or missing in wordexact, and the keys pressed in the live program.

@@ -1,0 +1,372 @@
+# WP 8.1 menu inventory (Phase 14 checklist)
+
+Every command in the menus of WordPerfect 8.1 for Linux, as seen in the running program, and what
+wordexact has for it. This is the list Phase 14 works through.
+
+## How it was observed
+
+`xwp` ran in Docker against `Xvfb` at 1024x768 (see [reference/NOTES.md](../../reference/NOTES.md)).
+Each menu title was clicked with `xdotool`, each cascade item clicked in turn, and the screen was
+captured after each click. A document with some text was open, so that fewer items were greyed.
+The names below are read from those captures; three dots mean the command opens a dialog.
+
+WP 8.1 for Linux has two windows: a small control window (Program, Preferences, Window, Help) and
+one window per document (File to Help). The Window and Help menus are the same in both.
+
+The third column is a hand classification, from wordexact's menu table and the code behind it:
+
+- **working**: the command exists and does what WP's does, even if its dialog is simpler.
+- **shallow**: something exists, but less than WP's command (the note says what).
+- **missing**: no equivalent.
+
+It says nothing about how exactly a working command matches WP in layout or in the file; that is
+the subject of the other notes.
+
+## Menus of the document window
+
+
+### File
+
+| Command | Key shown in the menu | wordexact | Note |
+|---|---|---|---|
+| New |  | working | File > New |
+| ExpressDocs... |  | missing |  |
+| Open... | F4 | working | native file chooser, not WP's file manager dialog |
+| Close | Ctrl+F4 | working |  |
+| Save | Ctrl+S | working |  |
+| Save As... | F3 | working |  |
+| Remote Open... |  | missing |  |
+| Remote Save... |  | missing |  |
+| Properties > Document Summary... |  | working |  |
+| Properties > Document Info... |  | working |  |
+| Version Control > Save Current... |  | missing |  |
+| Version Control > Retrieve Current... |  | missing |  |
+| Version Control > Retrieve Document... |  | missing |  |
+| Version Control > Preferences... |  | missing |  |
+| Document > Subdocument... |  | shallow | one Master Document dialog serves all three |
+| Document > Expand Master... |  | shallow | same dialog |
+| Document > Condense Master... |  | shallow | same dialog |
+| Document > Default Font... |  | missing |  |
+| Document > Current Document Style... |  | missing |  |
+| Document > Redline Method... |  | shallow | only in Preferences |
+| Document > Add Compare Markings... |  | working |  |
+| Document > Remove Compare Markings... |  | working | three menu items instead of one dialog |
+| Page Setup > Page Size... |  | working |  |
+| Page Setup > Subdivide Page... |  | working |  |
+| Page Setup > Margins... | Ctrl+F8 | working |  |
+| Page Setup > Two-Sided Printing... |  | shallow | a duplex choice in the print dialog |
+| Print... | F5 | working | export-oriented dialog, not WP's control set |
+| Print Document |  | missing |  |
+| Internet Publisher... |  | missing |  |
+| Send to > Novell GroupWise... |  | missing |  |
+| Send to > Mail... |  | missing |  |
+| Send to > HTML... |  | shallow | converter only (wp-cli convert, Save As type) |
+
+### Edit
+
+| Command | Key shown in the menu | wordexact | Note |
+|---|---|---|---|
+| Undo |  | working | Ctrl+Z works in WP though the menu shows no key |
+| Redo |  | working |  |
+| Undo/Redo History... |  | missing |  |
+| Cut | Ctrl+X | working |  |
+| Copy | Ctrl+C | working |  |
+| Paste | Ctrl+V | working |  |
+| Paste Special... |  | missing |  |
+| Append |  | missing |  |
+| Repeat Next Action... |  | missing |  |
+| Convert Case > lowercase |  | working |  |
+| Convert Case > UPPERCASE |  | working |  |
+| Convert Case > Initial Capitals |  | working |  |
+| Select > Sentence |  | missing |  |
+| Select > Paragraph |  | missing |  |
+| Select > Page |  | missing |  |
+| Select > All |  | working | Ctrl+A in WP too (pressed live) |
+| Select > Tabular Column |  | missing |  |
+| Select > Rectangle |  | missing |  |
+| Select > Table |  | missing |  |
+| Edit Graphic Box... | Shift+F11 | working |  |
+| Edit Graphic Line... |  | missing |  |
+| Find and Replace... | Ctrl+F2 | working | F2 opens it too in WP |
+| Go To... | Ctrl+G | working |  |
+
+### View
+
+| Command | Key shown in the menu | wordexact | Note |
+|---|---|---|---|
+| Draft | Ctrl+F5 | working |  |
+| Page | Shift+Ctrl+F5 | working | Alt+F5 too |
+| Web Page |  | missing |  |
+| Toolbars... |  | shallow | three separate toggles, no chooser dialog |
+| Ruler |  | working | Alt+Shift+F3 in WP (pressed live), not shown in the menu |
+| Guidelines... |  | shallow | margin guides toggle only |
+| Shadow Cursor |  | missing |  |
+| Graphics |  | missing |  |
+| Table Gridlines |  | shallow | only in Preferences |
+| Hidden Text |  | missing |  |
+| Show ¶ |  | missing |  |
+| Reveal Codes | Shift+Ctrl+F3 | working | Alt+F3 too |
+| Zoom... |  | shallow | property bar list only, no dialog |
+
+### Insert
+
+| Command | Key shown in the menu | wordexact | Note |
+|---|---|---|---|
+| Symbol... | Ctrl+W | working |  |
+| Date/Time... |  | working | Ctrl+D inserts the date text in WP |
+| Bullets & Numbering... |  | working |  |
+| Table... | F12 | working |  |
+| Header/Footer... |  | shallow | create only; existing ones cannot be edited |
+| Footnote > Create |  | working |  |
+| Footnote > Edit... |  | missing |  |
+| Footnote > New Number... |  | missing |  |
+| Footnote > Options... |  | missing |  |
+| Endnote > Create |  | working |  |
+| Endnote > Edit... |  | missing |  |
+| Endnote > New Number... |  | missing |  |
+| Endnote > Options... |  | missing |  |
+| Endnote > Placement... |  | working |  |
+| Watermark... |  | shallow | create only |
+| Graphics > From File... | F11 | working |  |
+| Graphics > Draw Picture |  | shallow | own vector format |
+| Graphics > Chart... |  | shallow | own chart format |
+| Graphics > Custom Box... |  | shallow |  |
+| Shape > Draw Line |  | missing |  |
+| Shape > Horizontal Line | Ctrl+F11 | working |  |
+| Shape > Vertical Line |  | working |  |
+| Shape > Custom Line... |  | missing |  |
+| Shape > Polyline |  | missing |  |
+| Shape > Polygon |  | missing |  |
+| Shape > Rectangle |  | missing |  |
+| Shape > Rounded Rectangle |  | missing |  |
+| Shape > Circle |  | missing |  |
+| Shape > Ellipse |  | missing |  |
+| Shape > Arrow |  | missing |  |
+| Text Box |  | working | Alt+F11 and Shift+Ctrl+F11 in WP |
+| Comment > Create |  | working |  |
+| Comment > Edit |  | working | double click on the comment mark |
+| Comment > Convert to Text |  | shallow |  |
+| Equation... |  | shallow | own equation format |
+| Spreadsheet/Database > Import... |  | missing |  |
+| Spreadsheet/Database > Create Link... |  | missing |  |
+| Spreadsheet/Database > Edit Link... |  | missing |  |
+| Spreadsheet/Database > Update... |  | missing |  |
+| Spreadsheet/Database > Options... |  | missing |  |
+| Other > Filename |  | missing |  |
+| Other > Path and Filename |  | missing |  |
+| Other > Counter... |  | working |  |
+| Other > Bar Code... |  | missing |  |
+| File... |  | missing |  |
+| New Page |  | working | Ctrl+Enter |
+
+### Format
+
+| Command | Key shown in the menu | wordexact | Note |
+|---|---|---|---|
+| Font... | F9 | working | simplified dialog |
+| Line > Tab Set... |  | working |  |
+| Line > Height... |  | missing |  |
+| Line > Spacing... |  | working |  |
+| Line > Numbering... |  | missing |  |
+| Line > Center | Shift+F7 | working |  |
+| Line > Flush Right | Shift+Ctrl+F7 | working | Alt+F7 too |
+| Line > Flush Right with Dot Leaders |  | shallow | no menu command |
+| Line > Other Codes... |  | shallow | four hyphenation codes as menu items; WP opens it with Ctrl+F6 too |
+| Paragraph > Format... |  | missing |  |
+| Paragraph > Drop Cap |  | missing |  |
+| Paragraph > Border/Fill... |  | missing |  |
+| Paragraph > Indent | F7 | working |  |
+| Paragraph > Hanging Indent | Ctrl+F7 | working |  |
+| Paragraph > Double Indent |  | working |  |
+| Paragraph > Back Tab |  | working |  |
+| Columns... |  | working |  |
+| Page > Page Setup > Page Size... |  | working | same four commands as File > Page Setup |
+| Page > Page Setup > Subdivide Page... |  | working |  |
+| Page > Page Setup > Margins... | Ctrl+F8 | working |  |
+| Page > Page Setup > Two-Sided Printing... |  | shallow |  |
+| Page > Center... |  | working |  |
+| Page > Suppress... |  | working |  |
+| Page > Delay Codes... |  | working |  |
+| Page > Force Page... |  | missing |  |
+| Page > Page Numbering > Numbering... |  | working |  |
+| Page > Page Numbering > Insert Page Number > Page Number | Ctrl+P | working |  |
+| Page > Page Numbering > Insert Page Number > Secondary Number |  | working |  |
+| Page > Page Numbering > Insert Page Number > Chapter Number |  | working |  |
+| Page > Page Numbering > Insert Page Number > Volume Number |  | working |  |
+| Page > Page Numbering > Insert Page Number > Total Pages |  | working |  |
+| Page > Page Numbering > Count Pages... |  | shallow |  |
+| Page > Border/Fill... |  | missing |  |
+| Justification > Left | Ctrl+L | working |  |
+| Justification > Right | Ctrl+R | working |  |
+| Justification > Center | Ctrl+E | working |  |
+| Justification > Full | Ctrl+J | working |  |
+| Justification > All |  | working |  |
+| Margins... | Ctrl+F8 | working |  |
+| Make It Fit... |  | missing |  |
+| Keep Text Together... |  | working |  |
+| Typesetting > Advance... |  | working |  |
+| Typesetting > Overstrike... |  | missing |  |
+| Typesetting > Printer Command... |  | missing |  |
+| Typesetting > Word/Letter Spacing... |  | missing |  |
+| Typesetting > Manual Kerning... |  | missing |  |
+| Envelope... |  | working |  |
+| Labels... |  | working |  |
+| QuickFormat... |  | missing |  |
+| Graphics Styles... |  | missing |  |
+| Styles... | Shift+Ctrl+F8 | working | Alt+F8 too |
+
+### Tools
+
+| Command | Key shown in the menu | wordexact | Note |
+|---|---|---|---|
+| Spell Check... | Ctrl+F1 | working |  |
+| Thesaurus... | Shift+Ctrl+F1 | working | Alt+F1 too |
+| Grammatik... |  | missing | Alt+Shift+F1 in WP |
+| QuickCorrect... |  | working |  |
+| Proofread > Off |  | working |  |
+| Proofread > Spell-As-You-Go |  | working |  |
+| Proofread > Grammar-As-You-Go |  | missing |  |
+| Proofread > Prompt-As-You-Go |  | missing |  |
+| Language > Settings... |  | missing |  |
+| Language > Hyphenation... |  | working |  |
+| Language > Character Mapping... |  | missing |  |
+| Macro > Play... | Shift+Ctrl+F10 | shallow | Alt+F10 and Shift+F10 too; many macro commands are not implemented |
+| Macro > Record... | Ctrl+F10 | shallow |  |
+| Macro > Pause |  | working |  |
+| Macro > Edit... |  | working |  |
+| Macro > Macro Toolbar |  | missing |  |
+| Address Book... |  | missing |  |
+| Merge... | Shift+F9 | shallow | about 29 merge commands only warn |
+| Sort... | Shift+Ctrl+F9 | working | Alt+F9 too |
+| Define Outline... |  | shallow |  |
+| Highlight > On |  | working |  |
+| Highlight > Print/Show |  | missing |  |
+| Highlight > Remove |  | working |  |
+| Highlight > Color... |  | working |  |
+| Hyperlink... |  | working |  |
+| Bookmark... |  | working | Ctrl+Q finds and Shift+Ctrl+Q sets the QuickMark in WP |
+| Reference > List |  | shallow | one Mark Text dialog serves all five |
+| Reference > Index |  | shallow |  |
+| Reference > Cross-Reference |  | shallow |  |
+| Reference > Table of Contents |  | shallow |  |
+| Reference > Table of Authorities |  | shallow |  |
+| Reference > Generate... | Ctrl+F9 | working |  |
+
+### Window
+
+| Command | Key shown in the menu | wordexact | Note |
+|---|---|---|---|
+| Cascade |  | working |  |
+| Tile Top to Bottom |  | missing |  |
+| Tile Side by Side |  | missing |  |
+| Minimize All |  | missing |  |
+| Close All |  | missing |  |
+
+### Help
+
+| Command | Key shown in the menu | wordexact | Note |
+|---|---|---|---|
+| Contents... | F1 | missing |  |
+| Search for Help on... |  | missing |  |
+| PerfectExpert |  | missing |  |
+| Macros... |  | missing |  |
+| Online Help |  | missing |  |
+| About Corel WordPerfect... |  | working | Help > About wordexact |
+
+### Program (control window)
+
+| Command | Key shown in the menu | wordexact | Note |
+|---|---|---|---|
+| New Window | Ctrl+N | shallow | a new document in the same window |
+| Open Window... |  | shallow | File > Open |
+| Remote Window... |  | missing |  |
+| Save All | Shift+Ctrl+S | missing |  |
+| File Manager... |  | missing |  |
+| Printer Control... |  | missing |  |
+| Exit | Shift+Ctrl+F4 | working |  |
+| Preferences (button) |  | working | File > Preferences |
+
+## Totals
+
+| Menu | Commands | Working | Shallow | Missing |
+|---|---:|---:|---:|---:|
+| File | 32 | 13 | 6 | 13 |
+| Edit | 23 | 12 | 0 | 11 |
+| View | 13 | 4 | 4 | 5 |
+| Insert | 46 | 15 | 7 | 24 |
+| Format | 51 | 33 | 4 | 14 |
+| Tools | 32 | 15 | 9 | 8 |
+| Window | 5 | 1 | 0 | 4 |
+| Help | 6 | 1 | 0 | 5 |
+| Program (control window) | 8 | 2 | 2 | 4 |
+| **All** | 216 | 96 | 32 | 88 |
+
+Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
+places, because both are in WP's menus.
+
+## Keys pressed in live WP
+
+The menus show only some of the keys. Each key below was pressed in the running program
+(`xdotool key`), and the result was read from the window that opened, from a capture, or from the
+codes of the document saved afterwards. "No effect seen" means no window opened and no code was
+written in a document with one line of text.
+
+| Key | WP 8.1 for Linux |
+|---|---|
+| F1 | Help (starts `hyperhelp`) |
+| F2, Ctrl+F2, Ctrl+F | Find and Replace Text |
+| F3 | Save As |
+| F4 | Open |
+| F5 | Print |
+| F6 | Bold |
+| F7 | Indent (`[Hd Left Ind]`) |
+| F8 | Select mode (`[Select]` in Reveal Codes) |
+| F9 | Font |
+| F10, Shift+F3 | Save (the Save As dialog for an unnamed document) |
+| F11 | Insert Image |
+| F12 | Create Table |
+| Shift+F4, Ctrl+T | a new document |
+| Shift+F5 | Zoom to the full page, and back |
+| Shift+F6, Shift+F7 | Center line (`[Hd Center on Marg]`) |
+| Shift+F9 | Merge |
+| Shift+F10, Alt+F10, Shift+Ctrl+F10 | Play Macro |
+| Ctrl+F1 | Spell Checker |
+| Alt+F1, Shift+Ctrl+F1 | Thesaurus |
+| Alt+Shift+F1 | Grammatik |
+| Alt+F3, Shift+Ctrl+F3 | Reveal Codes on and off |
+| Alt+Shift+F3 | Ruler on and off |
+| Ctrl+F4 | Close |
+| Ctrl+F5 | Draft view |
+| Alt+F5, Shift+Ctrl+F5 | Page view |
+| Ctrl+F6 | Other Codes |
+| Alt+F6, Shift+Ctrl+F6, Alt+F7, Shift+Ctrl+F7 | Flush Right (`[Hd Flush Right]`) |
+| Alt+Shift+F7 | Decimal tab |
+| Ctrl+F8 | Margins |
+| Alt+F8, Shift+Ctrl+F8 | Style List |
+| Ctrl+F9 | Generate |
+| Alt+F9, Shift+Ctrl+F9 | Sort |
+| Ctrl+F10 | Record Macro |
+| Ctrl+F11 | Horizontal line |
+| Alt+F11, Shift+Ctrl+F11 | Text box (opens the Text Box Editor) |
+| Ctrl+A | Select all |
+| Ctrl+B, Ctrl+I, Ctrl+U | Bold, Italic, Underline |
+| Ctrl+L, Ctrl+R, Ctrl+E, Ctrl+J | Justification Left, Right, Center, Full |
+| Ctrl+D | the date as text |
+| Ctrl+G | Go To |
+| Ctrl+H | Outline: the paragraph becomes a numbered item |
+| Ctrl+N | a new document window |
+| Ctrl+P | page number code (`[Pg Num]`) |
+| Ctrl+Q | Find QuickMark ("Bookmark not found" when none is set) |
+| Shift+Ctrl+Q | Set QuickMark |
+| Ctrl+W | Symbols |
+| Ctrl+Z | Undo |
+| Shift+Ctrl+Z | Undelete |
+| Shift+Ctrl+B | a bullet paragraph |
+| Shift+Ctrl+S | Save All (the Save As dialog for an unnamed document) |
+| Ctrl+O, Ctrl+Y, Shift+Ctrl+P | not bound: WP looks for a macro `ctrlo.wcm`, `ctrly.wcm`, ... and reports "File not found" |
+| Shift+F2, Shift+F8, Shift+F11, Shift+F12, Ctrl+F3, Ctrl+F12, Alt+F2, Alt+F12, Ctrl+K, Shift+Ctrl+F2, Shift+Ctrl+F12, Alt+Shift+F5, Alt+Shift+F6, Alt+Shift+F9 | no effect seen |
+| Ctrl+F7 | no effect seen in the middle of a line (the menu names it Hanging Indent) |
+| Shift+F1 | not known: `xwp` ended shortly after it under `Xvfb`, twice |
+
+Alt+F*n* and Shift+Ctrl+F*n* did the same thing for every *n* tried (1, 3, 5, 6, 7, 8, 9, 10, 11).
+Not pressed: Shift+Ctrl+F4 (Exit, from the Program menu) and Ctrl+S, Ctrl+X, Ctrl+C, Ctrl+V (shown in the menus).
