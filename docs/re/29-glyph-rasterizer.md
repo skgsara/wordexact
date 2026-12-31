@@ -60,6 +60,8 @@ Installed faces at 3.5, 6 and 8.4 pt (14, 25 and 35 pixels per em): WP printed 2
 | 35 | 25,077 / 25,158 (99.68 %) |
 | all | 72,274 / 73,970 (97.71 %), 51 faces complete |
 
+The clean-up of small sizes (4.4, 9.7) is what carries the 14-pixel row: with it left out (`glyph_reference.py compare --no-cleanup`) 20,022 of all 24,111 glyphs printed at that size are equal (83.0 %), with it 22,183 (92.0 %; both figures include the character-set faces).
+
 At 25 and 35 pixels per em the 217 differences lie in 55 faces, mostly scripts and display faces (Charlesworth Bold 20, Flemish Script 17, Lucian 14, Embassy 10); they were not analysed.
 
 First unexplained difference: glyphs above 400 pixels per em (100 pt at 300 dpi) come out about one pixel larger. WP does not use this rasterizer there (section 7).

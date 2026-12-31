@@ -184,9 +184,12 @@ def ink(g: dict) -> frozenset:
     return frozenset(pts)
 
 
+EXTRA_ARGS: list[str] = []
+
+
 def ours(cli: Path, face: dict, size: int, slanted: bool = False) -> dict:
     cmd = [str(cli), "glyph-dump", "--pfb", face["pfb"], "--size-50pt", str(size),
-           "--codes", f"{CODES[0]}-{CODES[-1]}"] + (["--slanted"] if slanted else [])
+           "--codes", f"{CODES[0]}-{CODES[-1]}"] + (["--slanted"] if slanted else []) + EXTRA_ARGS
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         return {"glyphs": {}, "error": r.stderr.strip()[-200:]}
@@ -284,11 +287,14 @@ def main() -> int:
     m.add_argument("--show", type=int, default=0, help="list this many differing glyphs")
     m.add_argument("--quiet", action="store_true", help="only faces with differences")
     m.add_argument("--misses", type=Path, help="write the differing (face, size, code) as JSON")
+    m.add_argument("--no-cleanup", action="store_true", help="rasterize without the clean-up of small sizes")
     s = sub.add_parser("show")
     s.add_argument("face")
     s.add_argument("size")
     s.add_argument("codes", nargs="+", type=int)
     args = ap.parse_args()
+    if getattr(args, "no_cleanup", False):
+        EXTRA_ARGS.append("--no-cleanup")
     if args.step == "faces":
         for f in faces().values():
             print(f"{f['key']:12} {f['full_name']:44} {f['font_name']}")

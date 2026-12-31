@@ -310,6 +310,9 @@ enum Subcommands {
         /// Also give the hinted outlines as polygons, in 1/65536 pixel.
         #[arg(long)]
         outlines: bool,
+        /// Leave out the clean-up of small sizes (note 29, section 4.4), to see what it does.
+        #[arg(long)]
+        no_cleanup: bool,
     },
     /// Run clean-room spell checking (and optional Hunspell/wordlist loading) on a .wpd file.
     SpellCheck {
@@ -1166,7 +1169,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 }))?
             );
         }
-        Subcommands::GlyphDump { pfb, ppem, size_50pt, dpi, codes, glyphs, slanted, outlines } => {
+        Subcommands::GlyphDump { pfb, ppem, size_50pt, dpi, codes, glyphs, slanted, outlines, no_cleanup } => {
             use wp_render::t1;
             let bytes = fs::read(&pfb)?;
             let font = t1::Font::parse(&bytes).ok_or("not a readable Type 1 font")?;
@@ -1175,7 +1178,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 (None, Some(s)) => t1::hints::Scale::ppem_for(s, dpi),
                 (None, None) => return Err("give --ppem or --size-50pt".into()),
             };
-            let sized = t1::SizedFont::new(&font, ppem, slanted).ok_or("pixels per em out of range (1..=400)")?;
+            let mut sized = t1::SizedFont::new(&font, ppem, slanted).ok_or("pixels per em out of range (1..=400)")?;
+            sized.clean = !no_cleanup;
             let mut wanted: Vec<(String, String)> = Vec::new();
             if let Some(names) = glyphs {
                 wanted.extend(names.split(',').filter(|n| !n.is_empty()).map(|n| (n.to_string(), n.to_string())));
