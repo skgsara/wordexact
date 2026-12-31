@@ -1094,6 +1094,7 @@ impl RawVariableFunction {
             (0xD1, 0x12) => "Labels Form",
             (0xD1, 0x14) => "Subdivided Pg",
             (0xD2, 0x03) => "Col Border",
+            (0xD3, 0x00) => "Ln Height",
             (0xD3, 0x0A) => "Para Spacing",
             (0xD3, 0x0B) => "First Ln Ind",
             (0xD3, 0x0C) => "Lft Mar Adj",
