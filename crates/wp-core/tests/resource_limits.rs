@@ -108,3 +108,28 @@ fn glyphs_share_the_name_of_their_font() {
     assert!(glyphs.all(|g| std::sync::Arc::ptr_eq(&g.style.family, first)));
     assert_eq!(doc.plain_text().len(), 5_000);
 }
+
+/// A merge code is one token but is shown as a long text. In large type it can need more lines than
+/// a column or page has; layout still has to go on behind it.
+#[test]
+fn a_merge_code_taller_than_the_page_does_not_repeat_forever() {
+    use wp_core::codes::ColumnType;
+    use wp_core::merge_codes::cmd;
+    for columns in [None, Some(ColumnType::Newspaper), Some(ColumnType::BalancedNewspaper), Some(ColumnType::Parallel)] {
+        let mut doc = Document::new();
+        doc.insert_margin(Token::MarginLeft(Wpu(4200)));
+        doc.insert_margin(Token::MarginRight(Wpu(4200)));
+        doc.insert_margin(Token::MarginTop(Wpu(6000)));
+        doc.insert_margin(Token::MarginBottom(Wpu(6000)));
+        if let Some(kind) = columns {
+            doc.insert_columns_define(kind, 2, 600, None, 65_536);
+        }
+        doc.insert_font_size(3600);
+        doc.insert_merge_command(cmd::GETSTRING, "a long prompt for the user;Title");
+        doc.insert_str("END");
+        let layout = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+        assert!(layout.pages.len() < 100, "{columns:?}: {} pages", layout.pages.len());
+        let text: String = layout.pages.iter().flat_map(|p| &p.lines).map(|l| l.text()).collect();
+        assert!(text.ends_with("END"), "{columns:?}: {text:?}");
+    }
+}

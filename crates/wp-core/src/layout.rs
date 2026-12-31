@@ -5311,6 +5311,10 @@ fn layout_columns_on_page(
                         0,
                         notes,
                     );
+                    // The text of one code, such as a merge command, may need more lines than a column
+                    // has. The rest is left out: starting again with the code would never end.
+                    let code_is_cut =
+                        out.stopped_at_tok <= pos && !out.lines.is_empty() && out.table_resume.is_none();
                     let base_li = out_lines.len();
                     for (k, mut l) in out.lines.into_iter().enumerate() {
                         l.line_index = base_li + k;
@@ -5341,7 +5345,7 @@ fn layout_columns_on_page(
                             }
                         }
                         RegionStopReason::OverflowY => {
-                            pos = out.stopped_at_tok;
+                            pos = if code_is_cut { pos + 1 } else { out.stopped_at_tok };
                             overflowed = ci + 1 == num_cols && pos < region_end;
                         }
                     }
@@ -5609,7 +5613,7 @@ fn balanced_row(
         rules: flow.rules,
         end_y_wpu: max_y,
         cursor,
-        next_tok: if overflowed { flow.lines[placed].start_token } else { (row_end + 1).min(range.end) },
+        next_tok: if overflowed { flow.lines[placed].start_token.max(range.start + 1) } else { (row_end + 1).min(range.end) },
         overflowed,
         turn_off_columns: false,
         table_resume: None,
