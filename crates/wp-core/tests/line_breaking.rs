@@ -237,3 +237,33 @@ fn a_typed_tab_does_what_its_saved_code_does() {
         assert_eq!(lines(&typed) == lines(&make(&[])), ignored, "{just:?}");
     }
 }
+
+/// As WP 8.1 prints it: a tab whose stop is at the right margin or beyond starts the next line, and
+/// the last word before it does not go with it.
+#[test]
+fn a_tab_without_room_starts_the_next_line() {
+    use wp_core::codes::{TabAlign, TabSetDef, TabStop};
+    let wrapped = |align, pos_wpu| {
+        let mut d = Document::new();
+        let stop = |align, pos_wpu| TabStop { pos_wpu, align, dot_leader: false };
+        let stops = vec![stop(TabAlign::Left, 2400), stop(align, pos_wpu)];
+        d.insert_tab_set(&TabSetDef { relative: false, stops, ..Default::default() });
+        d.insert_tokens(&[chars("a"), vec![Token::Tab], chars("sparrow kettle"), vec![Token::Tab], chars("not")].concat());
+        let p = &layout(&d).pages[0];
+        let place = |c: char| {
+            let line = p.lines.iter().position(|l| l.glyphs.iter().any(|g| g.ch == c)).unwrap();
+            (line, p.lines[line].glyphs.iter().find(|g| g.ch == c).unwrap().x_wpu)
+        };
+        assert_eq!(place('k').0, 0, "{align:?} at {pos_wpu}");
+        place('n') == (1, 2400)
+    };
+    // The right margin is at 9000.
+    for align in [TabAlign::Left, TabAlign::Center, TabAlign::Decimal] {
+        assert!(wrapped(align, 9000), "{align:?}");
+    }
+    assert!(!wrapped(TabAlign::Right, 9000));
+    for align in [TabAlign::Left, TabAlign::Center, TabAlign::Right, TabAlign::Decimal] {
+        assert!(wrapped(align, 9200), "{align:?}");
+        assert!(!wrapped(align, 8400), "{align:?}");
+    }
+}

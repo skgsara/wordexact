@@ -43,7 +43,7 @@ use page_end::LineStart;
 pub use paged::{CaretFormat, PagedLayout};
 use style_end::OpenStyle;
 use measure::{
-    advance_sub, overflows, space_sub, spacing_extra, spaced, spaces_end_line, DEFAULT_HZONE_RIGHT_256,
+    advance_sub, overflows, space_sub, spacing_extra, spaced, spaces_end_line, tab_starts_line, DEFAULT_HZONE_RIGHT_256,
 };
 
 /// Sub-unit divisor for exact integer width accumulation (`3000 sub_wpu == 1 WPU`).
@@ -3362,6 +3362,11 @@ fn layout_subdocument(
             &current,
             state.hzone_right_256,
         );
+        let tab_starts_line = tab_starts_line(&item, current, max_sub);
+        if tab_starts_line {
+            *last_break_after = Some(current.len() - 1);
+        }
+        let would_overflow = would_overflow || tab_starts_line;
         let ends_line = spaces_end_line(&item, current, max_sub);
         if ends_line {
             *last_break_after = Some(current.len());
@@ -4981,6 +4986,11 @@ fn layout_region_lines(
                 &current,
                 state.hzone_right_256,
             );
+            let tab_starts_line = tab_starts_line(&item, &mut current, max_sub);
+            if tab_starts_line {
+                last_break_after = Some(current.len() - 1);
+            }
+            let would_overflow = would_overflow || tab_starts_line;
             let ends_line = spaces_end_line(&item, &mut current, max_sub);
             if ends_line {
                 last_break_after = Some(current.len());
@@ -8659,6 +8669,14 @@ fn layout_single_page(
                 &current,
                 state.hzone_right_256,
             );
+            let tab_starts_line = tab_starts_line(&item, &mut current, max_sub);
+            if tab_starts_line {
+                last_break_after = Some(current.len() - 1);
+                last_break_state = state.clone();
+                last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
+            }
+            let would_overflow = would_overflow || tab_starts_line;
 
             // Spaces at the right margin stay on the current line, but only two that do not fit.
             let ends_line = spaces_end_line(&item, &mut current, max_sub);

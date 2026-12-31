@@ -36,6 +36,8 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   centered and right-aligned text, over everything that follows Flush Right on a line, and over a
   second Center on Margins.
 - A tab or indent with no stop left on the line goes to the next line and is measured from the margin.
+  The text before it stays, also its last word. A stop exactly at the right margin counts as no stop,
+  except for a right tab.
   An indent that finds no stop there either starts over at the margin of the paragraph.
 - An indent holds to the end of the paragraph, also across soft page and column ends. A hard page or a
   hard return ends it. A double indent moves the right margin in by the same distance.
@@ -187,4 +189,7 @@ More files have the right number of pages without the table, because in some lon
   two that were printed, WP's print agrees with wordexact and not with the view WP saved.
 - Imported equations are 5 to 15% too high.
 - One file (`2be9`) has footnotes that WP prints as a single line running off the page. This is not imitated.
+- Text at a center tab that runs over the right margin: WP breaks it as if it began where all the text up
+  to the next tab, centered, would begin, so more words can stay on the line, beyond the margin.
+- Dot leaders: WP puts the dots on a grid of the page (every 7.2 pt at 12 points), wordexact begins it at the text.
 - Bullets and symbols of sets 4, 5 and 6 come from fonts of other widths.

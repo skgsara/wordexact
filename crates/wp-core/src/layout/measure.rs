@@ -173,6 +173,25 @@ pub(super) fn overflows(
         })
 }
 
+/// Whether a tab starts a new line because its stop is at the right margin or beyond.
+///
+/// The text before it stays on the line, also if it ends right at the margin.
+pub(super) fn tab_starts_line(item: &PendingItem, line: &mut PendingLine, avail_sub: i64) -> bool {
+    use crate::codes::TabAlign;
+    if item.kind != PendingKind::Tab || line.is_empty() || line.end_sub(None, avail_sub) > avail_sub {
+        return false;
+    }
+    match item.tab_meta.as_deref() {
+        // Text can end at the margin, but not begin there.
+        Some(TabMeta { target: target @ TabTarget::FixedWpu(_), align, .. }) => {
+            let stop = resolve_tab_target_sub(*target, avail_sub);
+            stop > avail_sub || stop == avail_sub && *align != TabAlign::Right
+        }
+        Some(_) => false,
+        None => item.sub_wpu_width > 0 && line.end_sub(Some(item), avail_sub) >= avail_sub,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
