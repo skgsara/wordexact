@@ -3354,9 +3354,14 @@ impl Document {
     }
 
     /// Insert a Footnote (`0xD9 0x03`) or Endnote (`0xD9 0x04`) Numbering Method token at the cursor.
-    pub fn set_note_method(&mut self, kind: crate::codes::NoteKind, method: PageNumberMethod) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::note_method_code(
-            kind, method,
+    pub fn set_note_method(
+        &mut self,
+        kind: crate::codes::NoteKind,
+        method: impl Into<crate::codes::NoteNumbering>,
+    ) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::note_numbering_code(
+            kind,
+            method.into(),
         )));
     }
 

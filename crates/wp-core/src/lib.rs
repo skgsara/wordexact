@@ -59,7 +59,7 @@ pub use codes::{
     BoxVertAlign, BoxWrapType, CaptionPosition, CenterPageMode, ColumnDef, ColumnType,
     ColumnWidthSpec, CrossRefKind, DefList, DefToa, DefToc, DelayCodesSpec, FloatingCellDef,
     FootnoteOptions, GraphicsBoxDef, GraphicsBoxKind, HeaderFooterKind, HeaderFooterOccurrence,
-    HyperlinkDef, InlineNumberKind, KeepTogetherKind, NoteKind, PageNumberMethod,
+    HyperlinkDef, InlineNumberKind, KeepTogetherKind, NoteKind, NoteNumbering, PageNumberMethod,
     PageNumberPosition, RawVariableFunction, StyleMarkerKind, TabAction, TabAlign, TabSetDef,
     TabStop, TableCellMeta, TableCellSpan, TableCellStyle, TableColDef, TableProMeta,
     TableRowMeta, TableVertAlign, TocPageFormat, Token, WatermarkKind, HYPH_CANCEL, HYPH_HARD,

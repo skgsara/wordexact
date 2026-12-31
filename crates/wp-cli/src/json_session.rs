@@ -482,7 +482,10 @@ pub enum Command {
     },
     SetNoteMethod {
         kind: String,
+        /// `characters` takes the characters in `characters` in turn.
         method: String,
+        #[serde(default)]
+        characters: String,
     },
     SetFootnoteOptions {
         #[serde(default)]
@@ -3225,9 +3228,13 @@ impl JsonSession {
                 self.doc.set_note_number(k, value);
                 Ok(serde_json::json!({ "ok": true, "value": value }))
             }
-            Command::SetNoteMethod { kind, method } => {
+            Command::SetNoteMethod { kind, method, characters } => {
                 let k = parse_note_kind(&kind)?;
-                let m = parse_page_method(&method)?;
+                let m = match method.as_str() {
+                    "characters" => wp_core::NoteNumbering::characters(characters.chars())
+                        .ok_or("no characters are given")?,
+                    _ => parse_page_method(&method)?.into(),
+                };
                 self.doc.set_note_method(k, m);
                 Ok(serde_json::json!({ "ok": true }))
             }

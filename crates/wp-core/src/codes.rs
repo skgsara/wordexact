@@ -973,8 +973,12 @@ impl RawVariableFunction {
         if let Some((kind, val)) = self.note_set_number() {
             return Some(format!("{} Num Set:{val}", kind.short_name()));
         }
-        if let Some((kind, method)) = self.note_method() {
-            return Some(format!("{} Num Meth:{}", kind.short_name(), method.reveal_name()));
+        if let Some((kind, numbering)) = self.note_numbering() {
+            let method = match numbering {
+                NoteNumbering::Method(method) => method.reveal_name(),
+                NoteNumbering::Characters(_) => "Characters",
+            };
+            return Some(format!("{} Num Meth:{method}", kind.short_name()));
         }
         if let Some(opt) = self.footnote_option() {
             return Some(match opt {
@@ -2236,6 +2240,53 @@ impl RawVariableFunction {
         } else {
             None
         }
+    }
+
+    /// Like `note_method`, also with the method `0x05`: characters of the user's choice, stored as
+    /// a list of WP characters that ends with 0.
+    pub fn note_numbering(&self) -> Option<(NoteKind, NoteNumbering)> {
+        if let Some((kind, method)) = self.note_method() {
+            return Some((kind, method.into()));
+        }
+        let kind = match (self.group, self.subgroup) {
+            (0xD9, 0x07) => NoteKind::Footnote,
+            (0xD9, 0x08) => NoteKind::Endnote,
+            _ => return None,
+        };
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let [0x00, 0x05, list @ ..] = nd else { return None };
+        let chars = list
+            .chunks_exact(2)
+            .take_while(|c| c != &[0, 0])
+            .filter_map(|c| match c {
+                [ascii, 0] => Some(char::from(*ascii)),
+                [number, set] => crate::wp_charsets::wp_extended_char_to_unicode(*set, *number),
+                _ => None,
+            });
+        NoteNumbering::characters(chars).map(|n| (kind, n))
+    }
+
+    /// Build a Footnote or Endnote Numbering Method for [`NoteNumbering`].
+    pub fn note_numbering_code(kind: NoteKind, numbering: NoteNumbering) -> Self {
+        let mut code = match numbering {
+            NoteNumbering::Method(method) => return Self::note_method_code(kind, method),
+            NoteNumbering::Characters(_) => Self::note_method_code(kind, PageNumberMethod::Arabic),
+        };
+        let mut list = vec![0x00, 0x05];
+        for c in numbering.chars() {
+            list.extend(match c {
+                ' '..='~' => [c as u8, 0],
+                _ => match crate::wp_charsets::unicode_to_wp_extended_char(c) {
+                    Some((set, number)) => [number, set],
+                    None => continue,
+                },
+            });
+        }
+        list.extend([0, 0]);
+        code.body = vec![0x00];
+        code.body.extend((list.len() as u16).to_le_bytes());
+        code.body.extend(list);
+        code
     }
 
     /// Build Footnote (`0xD9 0x07`) or Endnote (`0xD9 0x08`) Numbering Method.
@@ -3671,6 +3722,61 @@ impl PageNumberMethod {
             Self::UpperAlpha => format_alpha(n, true),
             Self::LowerRoman => format_roman(n, false),
             Self::UpperRoman => format_roman(n, true),
+        }
+    }
+}
+
+/// How footnotes or endnotes are numbered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteNumbering {
+    Method(PageNumberMethod),
+    /// These characters (up to the first `'\0'`) in turn, then each twice, and so on.
+    Characters([char; NOTE_CHARACTERS]),
+}
+
+const NOTE_CHARACTERS: usize = 10;
+
+impl Default for NoteNumbering {
+    fn default() -> Self {
+        Self::Method(PageNumberMethod::Arabic)
+    }
+}
+
+impl From<PageNumberMethod> for NoteNumbering {
+    fn from(method: PageNumberMethod) -> Self {
+        Self::Method(method)
+    }
+}
+
+impl NoteNumbering {
+    /// `None` when there is no character.
+    pub fn characters(chars: impl IntoIterator<Item = char>) -> Option<Self> {
+        let mut list = ['\0'; NOTE_CHARACTERS];
+        for (slot, c) in list.iter_mut().zip(chars.into_iter().filter(|c| *c != '\0')) {
+            *slot = c;
+        }
+        (list[0] != '\0').then_some(Self::Characters(list))
+    }
+
+    fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        let list: &[char] = match self {
+            Self::Characters(list) => list,
+            Self::Method(_) => &[],
+        };
+        list.iter().copied().take_while(|c| *c != '\0')
+    }
+
+    /// Label of the `n`th note, counted from 1.
+    pub fn format_number(&self, n: u32) -> String {
+        match self {
+            Self::Method(method) => method.format_number(n),
+            Self::Characters(_) => {
+                let index = n.saturating_sub(1) as usize;
+                let count = self.chars().count().max(1);
+                let label = self.chars().nth(index % count).unwrap_or('*');
+                // A file can ask for a very high number.
+                std::iter::repeat_n(label, (index / count + 1).min(100)).collect()
+            }
         }
     }
 }

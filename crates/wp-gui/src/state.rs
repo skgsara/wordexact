@@ -1722,7 +1722,7 @@ impl AppState {
         });
     }
 
-    pub fn set_note_method(&mut self, kind: NoteKind, method: PageNumberMethod) {
+    pub fn set_note_method(&mut self, kind: NoteKind, method: wp_core::NoteNumbering) {
         let lbl = match kind {
             NoteKind::Footnote => "Footnote",
             NoteKind::Endnote => "Endnote",

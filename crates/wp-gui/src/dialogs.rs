@@ -3432,7 +3432,7 @@ pub fn show_delay_codes_dialog() -> Option<DelayCodesDialogResult> {
 pub struct NoteDialogResult {
     pub body_text: Option<String>,
     pub set_number: Option<u16>,
-    pub method: Option<PageNumberMethod>,
+    pub method: Option<wp_core::NoteNumbering>,
     pub footnote_options: Option<FootnoteOptions>,
 }
 
@@ -3452,8 +3452,10 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> 
 
     let num_in = IntInput::new(165, 134, 80, 24, "Set number (opt):");
     let mut method_ch = Choice::new(165, 166, 200, 24, "Numbering method:");
-    method_ch.add_choice("(Unchanged)|Numbers (1, 2, 3)|Lowercase Letters (a, b, c)|Uppercase Letters (A, B, C)|Lowercase Roman (i, ii)|Uppercase Roman (I, II)");
+    method_ch.add_choice("(Unchanged)|Numbers (1, 2, 3)|Lowercase Letters (a, b, c)|Uppercase Letters (A, B, C)|Lowercase Roman (i, ii)|Uppercase Roman (I, II)|Characters");
     method_ch.set_value(0);
+    let mut chars_in = Input::new(315, 134, 70, 24, "Chars:");
+    chars_in.set_value("*");
 
     let mut opt_restart = CheckButton::new(14, 200, 200, 22, "Restart footnotes each page");
     let mut opt_sep = FloatInput::new(165, 226, 80, 24, "Separator width (in):");
@@ -3477,11 +3479,12 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<NoteDialogResult> 
             let body_text = if txt.is_empty() { None } else { Some(txt) };
             let set_number = num_in.value().trim().parse::<u16>().ok().filter(|&v| v > 0);
             let method = match method_ch.value() {
-                1 => Some(PageNumberMethod::Arabic),
-                2 => Some(PageNumberMethod::LowerAlpha),
-                3 => Some(PageNumberMethod::UpperAlpha),
-                4 => Some(PageNumberMethod::LowerRoman),
-                5 => Some(PageNumberMethod::UpperRoman),
+                1 => Some(PageNumberMethod::Arabic.into()),
+                2 => Some(PageNumberMethod::LowerAlpha.into()),
+                3 => Some(PageNumberMethod::UpperAlpha.into()),
+                4 => Some(PageNumberMethod::LowerRoman.into()),
+                5 => Some(PageNumberMethod::UpperRoman.into()),
+                6 => wp_core::NoteNumbering::characters(chars_in.value().trim().chars()),
                 _ => None,
             };
             let footnote_options = if kind == NoteKind::Footnote && opt_restart.is_checked() {

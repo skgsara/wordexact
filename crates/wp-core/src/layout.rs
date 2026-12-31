@@ -6,7 +6,7 @@
 use crate::afm::{AfmMetrics, WP81_AUTO_LEADING_WPU};
 use crate::codes::{
     Attribute, ColumnDef, ColumnType, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind,
-    PageNumberMethod, PageNumberPosition, Token, SUPPRESS_PAGE_NUMBER,
+    NoteNumbering, PageNumberMethod, PageNumberPosition, Token, SUPPRESS_PAGE_NUMBER,
     SUPPRESS_PRINT_BOTTOM_CENTER,
 };
 use crate::document::Document;
@@ -1164,8 +1164,8 @@ struct LayoutState {
     text_shading_pct: u8,
     footnote_seq: u32,
     endnote_seq: u32,
-    footnote_method: PageNumberMethod,
-    endnote_method: PageNumberMethod,
+    footnote_method: NoteNumbering,
+    endnote_method: NoteNumbering,
     footnote_options: crate::codes::FootnoteOptions,
     pending_endnotes: Vec<PendingEndnote>,
     /// Footnote lines that did not fit on the previous page and continue at the foot of this one.
@@ -1308,8 +1308,8 @@ impl LayoutState {
             text_shading_pct: 100,
             footnote_seq: 1,
             endnote_seq: 1,
-            footnote_method: PageNumberMethod::Arabic,
-            endnote_method: PageNumberMethod::Arabic,
+            footnote_method: NoteNumbering::default(),
+            endnote_method: NoteNumbering::default(),
             footnote_options: crate::codes::FootnoteOptions::default(),
             pending_endnotes: Vec::new(),
             footnote_carry: Vec::new(),
@@ -1577,7 +1577,7 @@ impl LayoutState {
                     let elsewhere = rv.typed_equivalent().is_some()
                         || rv.block_protect().is_some()
                         || rv.note_set_number().is_some()
-                        || rv.note_method().is_some();
+                        || rv.note_numbering().is_some();
                     if elsewhere || self.outline.apply(rv) {
                         continue;
                     }
@@ -1694,7 +1694,7 @@ impl LayoutState {
                     }
                     handled = true;
                 }
-                if let Some((kind, method)) = raw.note_method() {
+                if let Some((kind, method)) = raw.note_numbering() {
                     match kind {
                         crate::codes::NoteKind::Footnote => self.footnote_method = method,
                         crate::codes::NoteKind::Endnote => self.endnote_method = method,
@@ -2714,7 +2714,7 @@ fn layout_subdocument_lines(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     uses_total_pages: &mut bool,
-    note_num_override: Option<(crate::codes::NoteKind, u32, PageNumberMethod)>,
+    note_num_override: Option<(crate::codes::NoteKind, u32, NoteNumbering)>,
 ) -> Vec<LayoutLine> {
     let mut state = LayoutState {
         page_width_wpu: page_state.page_width_wpu,
@@ -3236,8 +3236,8 @@ fn build_page_number_line(
         text_shading_pct: 100,
         footnote_seq: 1,
         endnote_seq: 1,
-        footnote_method: PageNumberMethod::Arabic,
-        endnote_method: PageNumberMethod::Arabic,
+        footnote_method: NoteNumbering::default(),
+        endnote_method: NoteNumbering::default(),
         footnote_options: crate::codes::FootnoteOptions::default(),
         pending_endnotes: Vec::new(),
         footnote_carry: Vec::new(),
@@ -5804,7 +5804,7 @@ struct BlockNote {
     kind: crate::codes::NoteKind,
     pid: u16,
     num: u32,
-    method: PageNumberMethod,
+    method: NoteNumbering,
 }
 
 /// Numbered note references of a table or column region, keyed by the token of their On code.
@@ -5849,7 +5849,7 @@ fn walk_note_refs(
                     let num = *seq;
                     *seq = num.saturating_add(1);
                     f(idx, BlockNote { kind, pid, num, method });
-                } else if rv.note_set_number().is_some() || rv.note_method().is_some() {
+                } else if rv.note_set_number().is_some() || rv.note_numbering().is_some() {
                     state.apply_inline_formatting_token(tok, doc);
                 }
             }
