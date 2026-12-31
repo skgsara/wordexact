@@ -249,8 +249,15 @@ def print_files(files: list[Path], out_dir: Path, timeout: int = 300, name: str 
                                  (WPRC.resolve(), "/wprc", "ro")], {})
         cmd.insert(2, "--rm")
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        subprocess.run(cmd + [DOCKER_IMAGE, "sh", "-c", PRINT_SH % (timeout, PRINTER)],
-                       capture_output=True, timeout=timeout * len(files) + 120)
+        run = subprocess.run(cmd + [DOCKER_IMAGE, "sh", "-c", PRINT_SH % (timeout, PRINTER)],
+                             capture_output=True, text=True, timeout=timeout * len(files) + 120)
+        # "WP printed nothing" is only true for a file WP was given: a container that did not
+        # start or stopped early must not be read as empty print jobs.
+        done_file = work / "out" / ".done"
+        done = set(done_file.read_text().split()) if done_file.is_file() else set()
+        if len(done) < len(files):
+            sys.exit(f"print: the WP container handled {len(done)} of {len(files)} files "
+                     f"(exit {run.returncode}): {run.stderr.strip()[-300:]}")
         result: dict[Path, Path | None] = {}
         for i, f in enumerate(files, 1):
             ps = work / "out" / f"{i:0{width}d}.ps"
