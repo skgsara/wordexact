@@ -4,6 +4,7 @@
 //! or OS-specific rendering dependencies.
 
 use crate::afm::{AfmMetrics, WP81_AUTO_LEADING_WPU};
+use crate::native_graphics::LineStyle;
 use crate::codes::{
     Attribute, ColumnDef, ColumnType, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind,
     NoteNumbering, PageNumberMethod, PageNumberPosition, PartNumber, PartNumberOp, PartNumbers, Token,
@@ -1190,7 +1191,7 @@ struct LayoutState {
     /// Place of the current page on its sheet.
     sheet_index: u16,
     /// A Col Border code draws lines between the columns.
-    column_border: bool,
+    column_border: Option<LineStyle>,
     /// Page margins (left and right edge) while the margins above are those of a column or cell.
     box_frame: Option<(i32, i32)>,
 }
@@ -1353,7 +1354,7 @@ impl LayoutState {
             merge: MergeView::new(doc.wpd_prefix()),
             sheet: None,
             sheet_index: 0,
-            column_border: false,
+            column_border: None,
             box_frame: None,
         }
     }
@@ -2814,7 +2815,7 @@ fn layout_subdocument_lines(
         merge: MergeView::new(doc.wpd_prefix()),
         sheet: None,
         sheet_index: 0,
-        column_border: false,
+        column_border: None,
         box_frame: None,
     };
 
@@ -3294,7 +3295,7 @@ fn build_page_number_line(
         merge: MergeView::default(),
         sheet: None,
         sheet_index: 0,
-        column_border: false,
+        column_border: None,
         box_frame: None,
     };
 
@@ -5634,11 +5635,20 @@ fn layout_columns_with_notes(
     })
 }
 
-/// `true` if one of the codes in `range` is WP's Col Border (`0xD2 0x03`) with a border packet.
-fn has_column_border(tokens: &GapBuffer<Token>, range: std::ops::Range<usize>) -> bool {
-    tokens.iter_range(range).any(|t| {
-        matches!(t, Token::RawVariable(rv)
-            if rv.group == 0xD2 && rv.subgroup == 0x03 && !rv.prefix_ids().is_empty())
+/// The line between columns that the last Col Border code (`0xD2 0x03`) in `range` asks for.
+fn column_border(
+    doc: &Document,
+    tokens: &GapBuffer<Token>,
+    range: std::ops::Range<usize>,
+) -> Option<Option<LineStyle>> {
+    let border = |t: &Token| match t {
+        Token::RawVariable(rv) if rv.group == 0xD2 && rv.subgroup == 0x03 => rv.prefix_ids().first().copied(),
+        _ => None,
+    };
+    let pid = tokens.iter_range(range).filter_map(border).last()?;
+    Some(match doc.wpd_prefix().filter(|p| p.packet_by_id(pid).is_some()) {
+        Some(prefix) => crate::native_graphics::line_between_columns(prefix, pid),
+        None => Some(LineStyle::system(0)),
     })
 }
 
@@ -5654,21 +5664,25 @@ fn last_block_protect(tokens: &GapBuffer<Token>, range: std::ops::Range<usize>) 
 }
 
 /// Lines in the middle of the space between columns.
-fn column_border_rules(columns: &[(i32, i32)], top: i32, bottom: i32) -> Vec<LayoutRule> {
-    columns
-        .windows(2)
-        .map(|pair| {
-            let x = (pair[0].0 + pair[0].1 + pair[1].0) / 2;
-            LayoutRule {
-                x0_wpu: x,
+fn column_border_rules(style: &LineStyle, columns: &[(i32, i32)], top: i32, bottom: i32) -> Vec<LayoutRule> {
+    let mut rules = Vec::new();
+    for pair in columns.windows(2) {
+        let mut x = (pair[0].0 + pair[0].1 + pair[1].0 - style.thickness()) / 2;
+        for line in &style.lines {
+            let mid = x + i32::from(line.width) / 2;
+            rules.push(LayoutRule {
+                x0_wpu: mid,
                 y0_wpu: top,
-                x1_wpu: x,
+                x1_wpu: mid,
                 y1_wpu: bottom,
-                thickness_wpu: 12,
-                rgb: [0; 3],
-            }
-        })
-        .collect()
+                // The usual thin line is as thick as those of tables.
+                thickness_wpu: if line.width <= 0x10 { 12 } else { i32::from(line.width) },
+                rgb: line.rgb,
+            });
+            x += i32::from(line.width) + i32::from(line.gap);
+        }
+    }
+    rules
 }
 
 struct SinglePageOutcome {
@@ -6454,14 +6468,16 @@ fn layout_single_page(
                 }
                 table_fills.extend(out.fills);
                 table_rules.extend(out.rules);
-                state.column_border |= has_column_border(tokens, columns_tok..out.next_tok);
-                if state.column_border {
+                if let Some(style) = column_border(doc, tokens, columns_tok..out.next_tok) {
+                    state.column_border = style;
+                }
+                if let Some(style) = &state.column_border {
                     let columns = active_col.resolve_columns(
                         state.margin_left_wpu,
                         state.margin_right_wpu,
                         state.page_width_wpu,
                     );
-                    table_rules.extend(column_border_rules(&columns, y_top_wpu, out.end_y_wpu));
+                    table_rules.extend(column_border_rules(style, &columns, y_top_wpu, out.end_y_wpu));
                 }
                 y_top_wpu = out.end_y_wpu;
                 if out.overflowed {
@@ -6481,7 +6497,7 @@ fn layout_single_page(
                 } else {
                     if out.turn_off_columns {
                         state.active_columns = None;
-                        state.column_border = false;
+                        state.column_border = None;
                     }
                     idx = out.next_tok;
                     walk_note_refs(doc, tokens, columns_tok..idx, &mut state, |_, _| {});
@@ -7220,14 +7236,16 @@ fn layout_single_page(
                     }
                     table_fills.extend(out.fills);
                     table_rules.extend(out.rules);
-                    state.column_border |= has_column_border(tokens, columns_tok..out.next_tok);
-                    if state.column_border {
+                    if let Some(style) = column_border(doc, tokens, columns_tok..out.next_tok) {
+                    state.column_border = style;
+                }
+                    if let Some(style) = &state.column_border {
                         let columns = col_def.resolve_columns(
                             state.margin_left_wpu,
                             state.margin_right_wpu,
                             state.page_width_wpu,
                         );
-                        table_rules.extend(column_border_rules(&columns, y_top_wpu, out.end_y_wpu));
+                        table_rules.extend(column_border_rules(style, &columns, y_top_wpu, out.end_y_wpu));
                     }
                     y_top_wpu = out.end_y_wpu;
                     if out.overflowed {
@@ -7244,7 +7262,7 @@ fn layout_single_page(
                     }
                     if out.turn_off_columns {
                         state.active_columns = None;
-                        state.column_border = false;
+                        state.column_border = None;
                     }
                     idx = out.next_tok;
                     walk_note_refs(doc, tokens, columns_tok..idx, &mut state, |_, _| {});

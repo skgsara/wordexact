@@ -278,6 +278,19 @@ fn read_border(prefix: &WpdPrefix, pid: u16) -> Option<Border> {
     Some(Border { edges, inside: space(4), outside: space(12), exact_spacing: flags & 2 != 0, shadow })
 }
 
+/// The line between columns in the border `pid`. It is the fifth edge, after the four of a box.
+pub(crate) fn line_between_columns(prefix: &WpdPrefix, pid: u16) -> Option<LineStyle> {
+    const BETWEEN: u8 = 0x10;
+    let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_BORDER)?;
+    let (kids, mut sections) = style_sections(pkt)?;
+    let mask = *sections.nth(1)?.first()?;
+    if mask & BETWEEN == 0 {
+        return None;
+    }
+    let edge = (mask & (BETWEEN - 1)).count_ones() as usize;
+    read_line_style(prefix, *kids.get(edge)?)
+}
+
 fn read_fill(prefix: &WpdPrefix, pid: u16) -> Option<[u8; 3]> {
     let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_FILL)?;
     let b = style_sections(pkt)?.1.nth(1)?;

@@ -180,11 +180,14 @@ of a sheet together and PostScript/PDF export prints them on one page (`crates/w
 
 The type of column is the first byte of `0xD2 0x02`: 0 newspaper, 1 balanced, 2 parallel, 3 parallel
 with block protect. `0xD2 0x03` is no column type but **Col Border**: with a border packet (type
-`0x44`) WP draws lines between the columns. wordexact draws thin black lines and does not read the
-style in the packet.
+`0x44`) WP draws lines between the columns. The packet is
+that of boxes (see [23](23-native-graphics.md)) with a fifth edge, bit `10`: the line between columns.
+wordexact draws that line with its thickness, colors and parallel lines, but not dashed. Borders with
+outer edges ("Column All" and all box styles) show in WP half the column spacing outside the outer
+columns, and its window then shows no line between them. wordexact does not draw outer edges.
 
 ## What remains
 
 - After a loop whose start is past its end, WP leaves another value in the variable than wordexact.
-- Other styles, and borders around columns, in the Col Border packet.
+- Outer edges and dashes of column borders.
 - Draft and Two-Page view show each label as a page.

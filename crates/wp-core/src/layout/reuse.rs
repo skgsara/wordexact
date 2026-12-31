@@ -407,7 +407,7 @@ fn region_state(state: &LayoutState) -> LayoutState {
         footnote_carry: Vec::new(),
         sheet: None,
         sheet_index: 0,
-        column_border: false,
+        column_border: None,
         ..state.clone()
     }
 }

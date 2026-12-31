@@ -483,3 +483,33 @@ fn a_merge_can_change_its_data_file_and_make_merge_codes() {
     assert!(has(&area(&out), &[0xDE, 0x4C]));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The line of a column border is its fifth edge, with the thickness of its line style.
+#[test]
+fn the_line_between_columns_has_the_style_of_the_border() {
+    let border_lines = |mask: u8| {
+        let mut doc = Document::new();
+        let prefix = doc.ensure_wpd_prefix_mut();
+        let line = |width: u16| {
+            let mut data = vec![0, 0, 0x19, 0, 4, 0, 0, 0, 0, 0, 0x11, 0, 0, 0x10, 0, 1, 0x0B, 0, 0];
+            data.extend(width.to_le_bytes());
+            data.extend([0x10, 0, 0, 0, 0xFF, 100, 0, 0]);
+            data
+        };
+        let thin = prefix.append_packet(9, 0x42, 1, line(0x10));
+        let thick = prefix.append_packet(9, 0x42, 1, line(0x60));
+        let [t, k] = [thin.to_le_bytes(), thick.to_le_bytes()];
+        let mut data = vec![2, 0, t[0], t[1], k[0], k[1], 0x27, 0, 4, 0, 0, 0, 0, 0, 0x1F, 0, mask, 0];
+        data.extend([0; 29]);
+        let border = prefix.append_packet(9, 0x44, 1, data).to_le_bytes();
+        doc.insert_columns_define(wp_core::ColumnType::Newspaper, 2, 600, None, 0x10000);
+        doc.insert_token(raw(0xD2, 0x03, &[0x80, 1, border[0], border[1], 0, 0]));
+        doc.insert_str("text");
+        let rules = layout(&reload(&doc)).pages[0].table_rules.clone();
+        rules.iter().map(|r| (r.x0_wpu, r.thickness_wpu, r.rgb)).collect::<Vec<_>>()
+    };
+    // Left edge and between.
+    assert_eq!(border_lines(0x11), [(5100, 0x60, [0, 0, 0xFF])]);
+    // Left and right edge only.
+    assert_eq!(border_lines(0x03), []);
+}
