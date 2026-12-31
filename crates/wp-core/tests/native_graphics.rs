@@ -819,3 +819,29 @@ fn changing_a_copied_box_leaves_the_original() {
     assert_eq!(doc.part_text(at).unwrap().1, "one");
     assert_eq!(doc.part_text(at + 1).unwrap().1, "two");
 }
+
+/// A box that begins its line stays on the page when only the rest of the line finds no room below
+/// it. Both heights were printed with WP 8.1: 5000 stays and 5300, which is too high, goes on.
+#[test]
+fn a_box_that_fits_stays_when_the_text_of_its_line_goes_on() {
+    let pages = |height: i32| {
+        let mut doc = Document::new();
+        for h in [5000, height] {
+            doc.insert_token(Token::HardReturn);
+            let d = GraphicsBoxDef {
+                kind: GraphicsBoxKind::TextBox,
+                horiz_align: BoxHorizAlign::Left,
+                width_wpu: 7800,
+                height_wpu: h,
+                outside_space_wpu: 0,
+                ..GraphicsBoxDef::default()
+            };
+            doc.insert_text_box(&chars("x"), d, None);
+        }
+        doc.insert_tokens(&chars("word"));
+        let count = |p: &wp_core::PageLayout| (p.graphics_boxes.len(), p.lines.iter().any(|l| l.text() == "word"));
+        layout(&doc).pages.iter().map(count).collect::<Vec<_>>()
+    };
+    assert_eq!(pages(5000), [(2, false), (0, true)]);
+    assert_eq!(pages(5300), [(1, false), (1, true)]);
+}

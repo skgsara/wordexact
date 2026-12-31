@@ -159,6 +159,9 @@ Measured in live WP 8.1 with boxes 3600 high after 35, 41 and 45 lines of text:
   only if the line with its code does.
 - Empty lines before a hard page or the end of the text stay on the page of the box, over it, when
   there is no room below it. When text follows, the lines go below the box or to the next page.
+- When a box begins its line and still fits on the page, but the line finds no room below it, the box
+  stays and the text or return after it starts the next page (21 documents with two boxes, the second
+  4500 to 5300 high after one of 5000). If the box does not fit either, both go to the next page.
 
 ## Boxes in watermarks
 

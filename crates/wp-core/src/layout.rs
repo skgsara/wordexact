@@ -7514,6 +7514,7 @@ fn layout_single_page(
                     }
                     let in_paragraph = placed.layout.anchor == crate::codes::BoxAnchor::Paragraph;
                     let at_start = current.is_empty() && at.paragraph_top == line_top;
+                    let mut fits = in_paragraph;
                     let known = page_boxes.contains_key(&idx);
                     if in_paragraph {
                         let mut before: Vec<BoxExclusion> = page_boxes.range(..idx).map(|(_, e)| *e).collect();
@@ -7535,6 +7536,7 @@ fn layout_single_page(
                             }
                             placed.shift_y(-over.min(above));
                         }
+                        fits = over <= 0;
                     }
                     let covers_text = placed.exclusion.as_ref().is_some_and(|e| e.y0_wpu < y_top_wpu);
                     let text_before = !current.is_empty()
@@ -7557,6 +7559,7 @@ fn layout_single_page(
                     boxes::push_box(placed.layout, &mut graphics_boxes);
                     if current.is_empty() && !active_exclusions.is_empty() && !empty_to_page_end {
                         let fb = default_metrics_for(&state, metrics);
+                        let box_line_top = y_top_wpu;
                         match line_start_beside_boxes(
                             &active_exclusions,
                             &mut y_top_wpu,
@@ -7569,6 +7572,18 @@ fn layout_single_page(
                         ) {
                             Some(m) => (line_margin_left, line_margin_right) = m,
                             None => empty_to_page_end = true,
+                        }
+                        // A box that fits stays here when the rest of its line finds no room below it.
+                        if fits
+                            && !empty_to_page_end
+                            && y_top_wpu > box_line_top
+                            && y_top_wpu + fb.line_height_wpu > chrome.body_bottom_wpu
+                        {
+                            page_ended_by_overflow = true;
+                            next_page_start_tok = idx + 1;
+                            next_page_state = state.clone();
+                            next_page_f1 = f1_skip_depth;
+                            break;
                         }
                     }
                     idx += 1;
