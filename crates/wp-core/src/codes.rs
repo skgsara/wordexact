@@ -2347,10 +2347,23 @@ impl RawVariableFunction {
         let mut out = vec![Token::RawVariable(Self::style_para_begin_on1(style.pid, style.hash))];
         out.extend_from_slice(&style.on_part1);
         out.push(Token::RawVariable(Self::style_para_begin_off1()));
-        out.push(Token::RawVariable(Self::style_on_marker(0x06, 0x82, style.pid, style.hash, &[])));
-        out.extend_from_slice(&style.on_part2);
+        out.extend(Self::para_style_second_codes(style.pid, style.hash, &style.on_part2));
+        out
+    }
+
+    /// The second pair of the start codes of a paragraph style (`0xDD 0x06`, `0x07`) around `codes`.
+    pub(crate) fn para_style_second_codes(pid: u16, hash: u16, codes: &[Token]) -> Vec<Token> {
+        let mut out = vec![Token::RawVariable(Self::style_on_marker(0x06, 0x82, pid, hash, &[]))];
+        out.extend_from_slice(codes);
         out.push(Token::RawVariable(Self::style_off_marker(0x07)));
         out
+    }
+
+    /// Style packet and hash in a start code of a style.
+    pub(crate) fn style_pid_and_hash(&self) -> Option<(u16, u16)> {
+        let pid = *self.prefix_ids().first()?;
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        Some((pid, u16::from_le_bytes(non_del.get(..2)?.try_into().ok()?)))
     }
 
     /// Build Counter Display (`0xDA 0x00` .. cached number .. `0xDA 0x01`).

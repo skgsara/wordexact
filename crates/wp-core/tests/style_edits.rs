@@ -129,3 +129,39 @@ fn an_outline_definition_in_columns_holds_behind_them() {
     let last = layout.pages.iter().flat_map(|p| &p.lines).last().unwrap().text();
     assert!(last.starts_with(&text), "{last:?} {text:?}");
 }
+
+/// Early versions left out the codes `0xDD 0x06` and `0x07`, on which WP 8.1 can hang.
+#[test]
+fn a_heading_with_half_its_start_codes_is_completed_on_opening() {
+    let doc = heading("Title");
+    let good = doc.to_wpd_bytes();
+    let half: Vec<Token> = {
+        let mut skip = false;
+        doc.tokens()
+            .iter()
+            .filter(|t| {
+                let kind = match t {
+                    Token::RawVariable(v) => v.style_marker().map(|m| m.0),
+                    _ => None,
+                };
+                skip |= kind == Some(StyleMarkerKind::ParaBeginOn2);
+                let keep = !skip;
+                skip &= kind != Some(StyleMarkerKind::ParaBeginOff2);
+                keep
+            })
+            .cloned()
+            .collect()
+    };
+    let area = u32::from_le_bytes(good[4..8].try_into().unwrap()) as usize;
+    let mut old = good[..area].to_vec();
+    old.extend(wp_core::wpd::encode_document_area(&half));
+    let len = old.len() as u32;
+    old[20..24].copy_from_slice(&len.to_le_bytes());
+
+    let mut opened = Document::from_wpd_bytes(&old).unwrap();
+    assert_eq!(styles(&opened, StyleMarkerKind::ParaBeginOn2), 1);
+    assert_eq!(styles(&opened, StyleMarkerKind::ParaBeginOff2), 1);
+    assert_eq!(opened.plain_text(), "Title");
+    opened.set_cursor(opened.tokens().len());
+    assert_eq!(Document::from_wpd_bytes(&opened.to_wpd_bytes()).unwrap().tokens().len(), opened.tokens().len());
+}
