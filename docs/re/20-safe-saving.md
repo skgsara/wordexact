@@ -103,4 +103,7 @@ the end, save and close, and compares the text before and after with an independ
 tries `tests/fixtures/*.wpd`, the same files after an edit and save in wordexact, and five
 documents made with `wp-cli json` (outline with bullets and a counter, notes, a table, styles, all
 together). Exit code 0 means every file was saved by WP with the marker once and no other change
-of the text. Run of 2026-12-31: 33 of 33 files passed, each saved in 2.4 to 2.9 s.
+of the text, or with nothing but note numbers added. Run of 2026-12-31: 33 of 33 files passed,
+each saved in 2.4 to 2.9 s; the text was equal in 29, and in the 4 files made from the two old
+fixtures with notes WP added the note numbers that older wordexact files lack
+([18](18-native-outline-encoding.md), section 4).
