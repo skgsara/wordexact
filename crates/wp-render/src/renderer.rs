@@ -851,6 +851,7 @@ impl PageRenderer {
                     let top = r.y + px(c.cursor.y_top_wpu - r.content_y_offset_wpu);
                     Some((top, top + px(c.cursor.line_height_wpu).max(8)))
                 });
+                paged.keep_window(want);
                 return (layout, caret);
             }
             // Only ever more pages, so that this ends.
@@ -3568,6 +3569,39 @@ fn unpaired_reveal_label(doc: &Document, tok: &Token) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the caret far away, every frame of a scroll laid the pages in the window out again.
+    #[test]
+    fn scrolling_away_from_the_caret_keeps_the_lines_of_the_pages_shown() {
+        let renderer = PageRenderer::new();
+        let mut doc = Document::new();
+        let sentence = "The quick brown fox jumps over the lazy dog while the committee reviews. ";
+        for i in 0..150 {
+            doc.insert_str(&format!("Paragraph {i}. {}\n\n", sentence.repeat(6)));
+        }
+        let mut config = RenderConfig::default();
+        let mut paged = PagedLayout::new();
+        renderer.visible_layout(&doc, &config, &mut paged);
+        while paged.advance(50, &doc, renderer.catalog()) {}
+        assert!(paged.exact_pages() > 12, "{} pages", paged.exact_pages());
+        let before = paged.laid_out();
+        let mut shown = std::collections::BTreeSet::new();
+        for step in 0..60 {
+            config.scroll_y_px = step * 24;
+            let (layout, _) = renderer.visible_layout(&doc, &config, &mut paged);
+            let with_lines = |p: &std::sync::Arc<wp_core::PageLayout>| !p.lines.is_empty();
+            shown.extend((0..layout.pages.len()).filter(|&i| with_lines(&layout.pages[i])));
+            let whole = layout_document_pages(&doc, renderer.catalog(), &PageRenderer::layout_options(&config));
+            for (i, page) in layout.pages.iter().enumerate().filter(|(_, p)| with_lines(p)) {
+                assert!(**page == *whole.pages[i], "step {step}, page {i}");
+            }
+        }
+        // The caret's page and its neighbours are laid out once; so is each page that comes
+        // into the window.
+        let work = paged.laid_out() - before;
+        assert!(shown.len() < 12, "{shown:?}");
+        assert!(work <= shown.len() + 2, "{work} pages laid out for {shown:?}");
+    }
 
     #[test]
     fn characters_no_font_can_draw_are_hollow_boxes() {

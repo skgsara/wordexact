@@ -86,6 +86,9 @@ pub struct PagedLayout {
     /// How often the page count turned out different since the last edit.
     total_passes: u8,
     laid_out: usize,
+    /// The pages of the last window. They keep the lines they have until the window has moved
+    /// on, so that scrolling does not lay them out for every frame.
+    window: Range<usize>,
 }
 
 /// Formatting in force at the caret, for the property bar and the status line.
@@ -126,6 +129,7 @@ impl Default for PagedLayout {
             est_total: 1,
             total_passes: 0,
             laid_out: 0,
+            window: 0..0,
         }
     }
 }
@@ -594,6 +598,12 @@ impl PagedLayout {
         None
     }
 
+    /// Tell which pages the window shows now. `view` leaves their lines alone the next time,
+    /// whatever it is asked for, and forgets the lines of the window before.
+    pub fn keep_window(&mut self, pages: Range<usize>) {
+        self.window = pages;
+    }
+
     /// The layout as a window needs it: exact up to the pages `want`, with lines only for those
     /// and for the caret's page, each with a page to either side, and the caret where the full
     /// layout has it. Pages not laid out yet are stand-ins.
@@ -625,8 +635,10 @@ impl PagedLayout {
                 self.ensure_page(need, doc, metrics);
                 continue;
             }
+            let kept = self.window.start.saturating_sub(1)..self.window.end + 1;
             for i in 0..self.head.len() {
-                if !near(i) {
+                let held = !self.window.is_empty() && kept.contains(&i) && self.head[i].detailed;
+                if !near(i) && !held {
                     self.head[i].drop_detail();
                 } else if cursor.is_none_or(|c| c.page_index != i) {
                     self.detail(i, doc, metrics, None);
