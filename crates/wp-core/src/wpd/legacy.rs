@@ -147,13 +147,16 @@ pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, mut tokens: Vec<Token
 }
 
 /// Tokens behind which the second pair of start codes of a paragraph style (`0xDD 0x06`, `0x07`)
-/// is missing. Early versions of wordexact left it out, and such a heading can hang WP 8.1.
-fn incomplete_paragraph_styles(tokens: &[Token]) -> Vec<(usize, u16, u16)> {
+/// is missing, with its style packet and hash. Early versions of wordexact left it out, and an edit
+/// between the two pairs can separate them. Such a heading can hang WP 8.1.
+pub(crate) fn incomplete_paragraph_styles<'a>(
+    tokens: impl IntoIterator<Item = &'a Token>,
+) -> Vec<(usize, u16, u16)> {
     let mut found = Vec::new();
     // Style and, once seen, the end of its first pair of codes.
     let mut open: Option<(u16, u16, Option<usize>)> = None;
     let mut undo_depth = 0usize;
-    for (i, tok) in tokens.iter().enumerate() {
+    for (i, tok) in tokens.into_iter().enumerate() {
         let rv = match tok {
             Token::RawFixed { code: 0xF1, payload } => {
                 match payload.first() {

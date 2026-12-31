@@ -346,12 +346,20 @@ impl Document {
             completed.extend(self.outdated_cell_numbers().into_iter().map(|(at, tok, _)| (at, tok)));
             completed.sort_by_key(|(at, _)| *at);
         }
+        // An edit between the two pairs of start codes of a paragraph style may leave a paragraph
+        // without the second pair.
+        let second_codes: Vec<(usize, Vec<Token>)> =
+            crate::wpd::legacy::incomplete_paragraph_styles(self.tokens.iter())
+                .into_iter()
+                .map(|(at, pid, hash)| (at, RawVariableFunction::para_style_second_codes(pid, hash, &[])))
+                .collect();
         let mut next = completed.iter().peekable();
-        let body = self
-            .tokens
-            .iter()
-            .enumerate()
-            .map(move |(i, tok)| next.next_if(|(at, _)| *at == i).map_or(tok, |(_, t)| t));
+        let mut second = second_codes.iter().peekable();
+        let body = self.tokens.iter().enumerate().flat_map(move |(i, tok)| {
+            let tok = next.next_if(|(at, _)| *at == i).map_or(tok, |(_, t)| t);
+            let added = second.next_if(|(at, _)| *at == i).map_or(&[][..], |(_, codes)| codes);
+            std::iter::once(tok).chain(added)
+        });
         let mut doc_area = encode_paired_document_area(open_style.iter().chain(body));
         if self.wpd_prefix.as_ref().is_none_or(|p| p.new_document) {
             crate::refs::store_begin_offsets(&mut doc_area);

@@ -1,5 +1,5 @@
 //! Edits around styles, columns and table cells keep every code pair whole, as live WP 8.1 does
-//! (docs/re/18-native-formatting.md).
+//! (docs/re/18-native-outline-encoding.md).
 
 use wp_core::codes::{ColumnType, StyleMarkerKind};
 use wp_core::layout::{layout_document_pages, FallbackMetrics, LayoutOptions};
@@ -24,6 +24,16 @@ fn heading(text: &str) -> Document {
     let (lo, hi) = (doc.min_cursor() + start, doc.tokens().len());
     doc.apply_style_to_range(pid, lo.min(hi), hi);
     doc
+}
+
+/// The file `good` with other tokens as its text.
+fn with_text(good: &[u8], tokens: &[Token]) -> Vec<u8> {
+    let area = u32::from_le_bytes(good[4..8].try_into().unwrap()) as usize;
+    let mut file = good[..area].to_vec();
+    file.extend(wp_core::wpd::encode_document_area(tokens));
+    let len = file.len() as u32;
+    file[20..24].copy_from_slice(&len.to_le_bytes());
+    file
 }
 
 /// Attributes on in the main text after the last code.
@@ -152,11 +162,7 @@ fn a_heading_with_half_its_start_codes_is_completed_on_opening() {
             .cloned()
             .collect()
     };
-    let area = u32::from_le_bytes(good[4..8].try_into().unwrap()) as usize;
-    let mut old = good[..area].to_vec();
-    old.extend(wp_core::wpd::encode_document_area(&half));
-    let len = old.len() as u32;
-    old[20..24].copy_from_slice(&len.to_le_bytes());
+    let old = with_text(&good, &half);
 
     let mut opened = Document::from_wpd_bytes(&old).unwrap();
     assert_eq!(styles(&opened, StyleMarkerKind::ParaBeginOn2), 1);
@@ -164,4 +170,44 @@ fn a_heading_with_half_its_start_codes_is_completed_on_opening() {
     assert_eq!(opened.plain_text(), "Title");
     opened.set_cursor(opened.tokens().len());
     assert_eq!(Document::from_wpd_bytes(&opened.to_wpd_bytes()).unwrap().tokens().len(), opened.tokens().len());
+}
+
+/// WP 8.1 puts tabs and fonts at the start of a heading between its two pairs of start codes. A
+/// page break there makes two headings, and both are saved with both pairs.
+#[test]
+fn a_break_between_the_start_codes_of_a_heading_saves_two_whole_headings() {
+    let doc = heading("Title");
+    let mut tokens: Vec<Token> = doc.tokens().iter().cloned().collect();
+    let second = tokens
+        .iter()
+        .position(|t| matches!(t, Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == StyleMarkerKind::ParaBeginOn2)))
+        .unwrap();
+    tokens.insert(second, Token::Tab);
+    tokens.insert(second, Token::Tab);
+    let file = with_text(&doc.to_wpd_bytes(), &tokens);
+
+    let mut doc = Document::from_wpd_bytes(&file).unwrap();
+    assert_eq!(doc.to_wpd_bytes(), file, "WP's order of the codes is kept");
+    doc.set_cursor(second + 1);
+    doc.insert_token(Token::HardPage);
+    let saved = doc.to_wpd_bytes();
+    let opened = raw_tokens(&saved);
+    for kind in [
+        StyleMarkerKind::ParaBeginOn1,
+        StyleMarkerKind::ParaBeginOff1,
+        StyleMarkerKind::ParaBeginOn2,
+        StyleMarkerKind::ParaBeginOff2,
+        StyleMarkerKind::ParaEndOn,
+        StyleMarkerKind::ParaEndOff,
+    ] {
+        let of_kind = |t: &&Token| matches!(t, Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == kind));
+        assert_eq!(opened.iter().filter(of_kind).count(), 2, "{kind:?}");
+    }
+    assert_eq!(Document::from_wpd_bytes(&saved).unwrap().to_wpd_bytes(), saved);
+}
+
+/// The codes of a file as they are, without the repairs made on opening.
+fn raw_tokens(file: &[u8]) -> Vec<Token> {
+    let area = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+    wp_core::wpd::decode_document_area(&file[area..]).unwrap()
 }

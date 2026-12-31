@@ -5,7 +5,7 @@
 
 pub mod header;
 pub(crate) mod complete;
-mod legacy;
+pub(crate) mod legacy;
 mod legacy_refs;
 mod legacy_tables;
 pub mod prefix;

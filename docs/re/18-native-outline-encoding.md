@@ -158,6 +158,9 @@ While editing:
 
 - Enter, a hard page or pasted paragraphs inside a heading give each paragraph its own codes at once.
   A table in a heading ends the heading before it.
+- WP keeps tabs, indents and fonts at the start of a heading between `DD 05` and `DD 06`. A break there
+  leaves one heading without `DD 06`/`DD 07`; saving adds an empty pair (none of WP's own files that
+  were checked lacks it).
 - A bullet replaces the paragraph's style wherever the cursor stands in the paragraph.
 - Backspace and Delete step over the end codes of a character style and of a bullet; deleting the start
   code of a style takes the style from the text. The codes that end columns are deleted together.
