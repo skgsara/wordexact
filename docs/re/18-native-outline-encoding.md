@@ -95,6 +95,21 @@ Without the wrapper WP adds its own styled number beside ours, which gave "11".
 For a document style that the user made, the number is `0xFF`. The hash must be the one in the style
 packet: WP finds the style by it, and `0x0002` turned a bold style into numbered, indented text.
 
+**The number is text between the number codes.** In WP's own files a reference is
+`DA 0E` (11 bytes: `DA 0E 0B 00 03 01 00 00 0B 00 DA`), the digits as plain characters, `DA 0F`;
+the note itself starts with the same three items (620 references and 779 notes in the corpus, all
+of this form; a page number `DA 04` is 13 bytes long). wordexact used to write 13 bytes and no
+digits; WP 8.1 then added "1", "2" on its next save, so the text of the file changed (seen in 6 of
+33 files of the Phase 10 gate). Now `Document::renumber_notes` writes the digits whenever a note,
+a set-number code, a numbering method or an endnote placement comes or goes, counting as the
+layout does (start value, method, restart at an endnote placement). After that, WP's save of a
+new document with two footnotes and an endnote leaves the text equal
+(`scripts/gate_phase10_live.py --only 'notes|combo'`).
+
+Not covered: footnotes that restart at 1 on each page keep the digits they have (the count
+needs the layout), and an edit that does not touch a note leaves all digits alone, so a file
+written by an older wordexact gets them only when a note is added or removed.
+
 ## 5. Footnote options
 
 | Code | Contents |

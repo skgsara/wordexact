@@ -132,6 +132,10 @@ pub struct Document {
     /// Whether the text holds WP's own undo markers (`0xF1`); `None` until looked up.
     #[serde(skip, default)]
     has_undo_marks: Option<bool>,
+    /// A note, or a code that sets the numbers of notes, came or went since the numbers written
+    /// in the text were last brought up to date.
+    #[serde(skip, default)]
+    notes_changed: bool,
 }
 
 /// Page settings of a text that starts with `tokens`, and the number of tokens that decide them.
@@ -189,6 +193,7 @@ impl Clone for Document {
             edit_ring_len: self.edit_ring_len,
             undo_capture: None,
             has_undo_marks: None,
+            notes_changed: false,
             kept_numbers: self.kept_numbers.clone(),
             subdoc_digests: self.subdoc_digests.clone(),
         }
@@ -260,6 +265,7 @@ impl Document {
             edit_ring_len: 0,
             undo_capture: None,
             has_undo_marks: None,
+            notes_changed: false,
             kept_numbers: Default::default(),
             subdoc_digests: Default::default(),
         }
@@ -293,6 +299,7 @@ impl Document {
             edit_ring_len: 0,
             undo_capture: None,
             has_undo_marks: None,
+            notes_changed: false,
             kept_numbers: Default::default(),
             subdoc_digests: Default::default(),
         };
@@ -705,6 +712,7 @@ impl Document {
             }
         }
         self.note_undo_marks(std::slice::from_ref(&token));
+        self.notes_changed |= Self::numbers_notes(&token);
         self.tokens.insert(p, token.clone());
         self.record_token_edit(p, p, 1);
         self.renumber_captions([&token]);
@@ -720,6 +728,7 @@ impl Document {
             });
         }
         self.record_token_edit(pos, pos + 1, -1);
+        self.notes_changed |= Self::numbers_notes(&removed);
         self.renumber_captions([&removed]);
         removed
     }
@@ -735,7 +744,9 @@ impl Document {
             .filter(|t| matches!(t, Token::RawVariable(rv) if rv.group == 0xDF))
             .cloned()
             .collect();
+        self.notes_changed |= replacement.iter().any(Self::numbers_notes);
         let removed = self.splice_tokens_only(start, end, replacement);
+        self.notes_changed |= removed.iter().any(Self::numbers_notes);
         self.renumber_captions(boxes.iter().chain(&removed));
         removed
     }
@@ -915,6 +926,7 @@ impl Document {
         self.insert_token_raw(pos, token);
         self.cursor += 1;
         self.settle_paragraph_style(pos..pos + 1);
+        self.settle_note_numbers();
     }
 
     /// Insert a character (mapping `'\n'` to `HardReturn` and `'\t'` to `Tab`).
@@ -971,6 +983,12 @@ impl Document {
     /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner,
     /// and so does deleting one of the two codes of a merge command.
     pub fn delete_backward(&mut self) -> Option<Token> {
+        let removed = self.delete_backward_unsettled();
+        self.settle_note_numbers();
+        removed
+    }
+
+    fn delete_backward_unsettled(&mut self) -> Option<Token> {
         let min = self.min_cursor();
         let pos = self.skip_undo_text_backward(self.cursor);
         if pos <= min {
@@ -986,12 +1004,12 @@ impl Document {
         }
         if let Some(codes) = self.style_end_at(self.cursor - 1) {
             self.cursor = codes.start;
-            return self.delete_backward();
+            return self.delete_backward_unsettled();
         }
         if let Some(codes) = self.columns_end_at(self.cursor - 1) {
             if codes.end > self.cursor {
                 self.cursor = codes.start;
-                return self.delete_backward();
+                return self.delete_backward_unsettled();
             }
             self.cursor = codes.start;
             return self.splice_tokens_raw(codes.start, codes.end, Vec::new()).pop();
@@ -1020,6 +1038,12 @@ impl Document {
     /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner,
     /// and so does deleting one of the two codes of a merge command.
     pub fn delete_forward(&mut self) -> Option<Token> {
+        let removed = self.delete_forward_unsettled();
+        self.settle_note_numbers();
+        removed
+    }
+
+    fn delete_forward_unsettled(&mut self) -> Option<Token> {
         let pos = self.skip_undo_text_forward(self.cursor);
         if pos >= self.tokens.len() {
             return None;
@@ -1033,7 +1057,7 @@ impl Document {
         }
         if let Some(codes) = self.paragraph_style_end_at(self.cursor) {
             self.cursor = codes.end;
-            let removed = self.delete_forward();
+            let removed = self.delete_forward_unsettled();
             // A paragraph joined to a styled one loses its own style.
             if removed.as_ref().is_some_and(Token::is_paragraph_end) {
                 let begins_style = matches!(self.tokens.get(self.cursor), Some(Token::RawVariable(v))
@@ -1046,7 +1070,7 @@ impl Document {
         }
         if let Some(codes) = self.char_style_end_at(self.cursor) {
             self.cursor = codes.end;
-            return self.delete_forward();
+            return self.delete_forward_unsettled();
         }
         if let Some(codes) = self.columns_end_at(self.cursor) {
             self.cursor = codes.start;
@@ -1869,7 +1893,7 @@ impl Document {
         if has_attr {
             // Copied text may switch off an attribute of the style it came from.
             self.drop_orphan_attribute_codes(pos.min(self.cursor), self.cursor);
-        }
+        }        self.settle_note_numbers();
     }
 
     /// Copied text may hold one half of a pair of undo markers. Drop the markers and the hidden
@@ -1934,6 +1958,131 @@ impl Document {
         self.insert_tokens(&tokens);
     }
 
+    /// Whether `token` takes part in the numbering of notes.
+    fn numbers_notes(token: &Token) -> bool {
+        matches!(token, Token::RawVariable(rv)
+            if rv.note_on().is_some()
+                || rv.note_set_number().is_some()
+                || rv.note_numbering().is_some()
+                || rv.endnote_placement().is_some())
+    }
+
+    /// After an edit that added or removed a note, write the numbers of all notes anew.
+    fn settle_note_numbers(&mut self) {
+        if std::mem::take(&mut self.notes_changed) {
+            self.renumber_notes();
+            self.notes_changed = false;
+        }
+    }
+
+    /// Write the number of each note as text between its number codes, in the reference and at
+    /// the start of the note, as WP 8.1 does when it saves (docs/re/18): `[Ftn Num Disp]` is
+    /// `DA 0E`, the digits, `DA 0F`. The page layout does not read these digits; it counts
+    /// itself. Footnotes that start at 1 on every page are left as they are: their numbers are
+    /// known only after layout.
+    fn renumber_notes(&mut self) {
+        use crate::codes::{InlineNumberKind, NoteKind};
+        let slot = |kind: NoteKind| usize::from(kind == NoteKind::Endnote);
+        let number_kind = |kind: NoteKind| kind.inline_number();
+        let mut seq = [0u32; 2];
+        let mut methods = [crate::codes::NoteNumbering::default(); 2];
+        let mut by_page = false;
+        let (mut hidden, mut generated) = (0usize, 0usize);
+        // The note that is open, and where its number code started.
+        let mut open: Option<(NoteKind, String)> = None;
+        let mut number_on: Option<usize> = None;
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut notes: Vec<(u16, NoteKind, String)> = Vec::new();
+        for (i, tok) in self.tokens.iter().enumerate() {
+            match Self::undo_mark(tok) {
+                Some(0) => hidden += 1,
+                Some(1) => hidden = hidden.saturating_sub(1),
+                _ => {}
+            }
+            let Token::RawVariable(rv) = tok else { continue };
+            if hidden > 0 {
+                continue;
+            }
+            if rv.is_gen_txt_begin() {
+                generated += 1;
+            } else if rv.is_gen_txt_end() {
+                generated = generated.saturating_sub(1);
+            }
+            if generated > 0 {
+                continue;
+            }
+            if let Some(opts) = rv.footnote_option() {
+                if let crate::codes::FootnoteOption::RestartEachPage(r) = opts {
+                    by_page = r;
+                }
+            } else if let Some((kind, value)) = rv.note_set_number() {
+                seq[slot(kind)] = value.saturating_sub(1);
+            } else if let Some((kind, method)) = rv.note_numbering() {
+                methods[slot(kind)] = method;
+            } else if rv.endnote_placement() == Some(true) {
+                seq[1] = 0;
+            } else if let Some((kind, pid)) = rv.note_on() {
+                seq[slot(kind)] += 1;
+                let text = methods[slot(kind)].format_number(seq[slot(kind)]);
+                open = Some((kind, text.clone())).filter(|_| !(by_page && kind == NoteKind::Footnote));
+                if open.is_some() {
+                    notes.push((pid, kind, text));
+                }
+                number_on = None;
+            } else if rv.note_off().is_some() {
+                open = None;
+            } else if let Some((kind, text)) = &open {
+                if rv.inline_number_on() == Some(number_kind(*kind)) {
+                    number_on = Some(i);
+                } else if rv.inline_number_off() == Some(number_kind(*kind)) {
+                    if let Some(on) = number_on.take() {
+                        edits.push((on + 1, i, text.clone()));
+                    }
+                }
+            }
+        }
+        let is_number = |kind: InlineNumberKind, on: bool| {
+            move |t: &Token| matches!(t, Token::RawVariable(rv)
+                if (if on { rv.inline_number_on() } else { rv.inline_number_off() }) == Some(kind))
+        };
+        // The same number at the start of the note itself.
+        let mut bodies = Vec::new();
+        for (pid, kind, text) in notes {
+            let Some(mut body) = self.subdocument_tokens(pid) else { continue };
+            let Some(on) = body.iter().position(is_number(number_kind(kind), true)) else { continue };
+            let Some(len) = body[on + 1..].iter().position(is_number(number_kind(kind), false)) else { continue };
+            let digits: Vec<Token> = text.chars().map(Token::Char).collect();
+            if body[on + 1..on + 1 + len] != digits[..] && body[on + 1..on + 1 + len].iter().all(|t| matches!(t, Token::Char(_))) {
+                body.splice(on + 1..on + 1 + len, digits);
+                bodies.push((pid, body));
+            }
+        }
+        if !bodies.is_empty() {
+            self.snapshot_prefix_replace_if_capturing();
+            if let Some(prefix) = self.wpd_prefix.as_mut() {
+                for (pid, body) in &bodies {
+                    prefix.update_subdocument_packet(*pid, body);
+                }
+            }
+            self.note_prefix_mutated();
+        }
+        for (start, end, text) in edits.into_iter().rev() {
+            let digits: Vec<Token> = text.chars().map(Token::Char).collect();
+            let old = start..end;
+            let same = old.len() == digits.len() && old.clone().zip(&digits).all(|(i, d)| &self.tokens[i] == d);
+            if same || !old.clone().all(|i| matches!(self.tokens[i], Token::Char(_))) {
+                continue;
+            }
+            let new_len = digits.len();
+            self.splice_tokens_raw(start, end, digits);
+            if self.cursor >= end {
+                self.cursor = self.cursor - (end - start) + new_len;
+            } else if self.cursor > start {
+                self.cursor = start + new_len;
+            }
+        }
+    }
+
     /// Number the captions of boxes again after `changed` tokens came or went.
     fn renumber_captions<'a>(&mut self, changed: impl IntoIterator<Item = &'a Token>) {
         let is_box = |t: &Token| matches!(t, Token::RawVariable(rv) if rv.group == 0xDF && rv.subgroup < 3);
@@ -1964,6 +2113,12 @@ impl Document {
     /// - Styles, tables and merge commands that are partly inside keep their codes (see
     ///   `block_edit`).
     pub fn delete_range(&mut self, start: usize, end: usize) -> Vec<Token> {
+        let removed = self.delete_range_unsettled(start, end);
+        self.settle_note_numbers();
+        removed
+    }
+
+    fn delete_range_unsettled(&mut self, start: usize, end: usize) -> Vec<Token> {
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
@@ -5655,6 +5810,7 @@ impl Document {
             edit_ring_len: 0,
             undo_capture: None,
             has_undo_marks: None,
+            notes_changed: false,
             kept_numbers: Default::default(),
             subdoc_digests: Default::default(),
         };

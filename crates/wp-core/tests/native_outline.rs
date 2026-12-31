@@ -508,7 +508,8 @@ fn pasting_brings_the_packets_along() {
     let entry = dst.finish_undo_capture(None, None).unwrap();
     let pasted = dst.to_wpd_bytes();
     let mut rt = reload(&dst);
-    assert_eq!(note_texts(&rt), [" own note", " citation"]);
+    // Each note starts with its number, as in WP's own files.
+    assert_eq!(note_texts(&rt), ["1 own note", "2 citation"]);
     assert_eq!(lines(&rt), ["hello1", "•Clause22"]);
     assert_references_match(&rt);
 
@@ -791,4 +792,101 @@ fn find_and_replace_skips_generated_numbers() {
         lines(&reload(&doc)),
         ["1.First item", "2.Second item, one page", "see2below"]
     );
+}
+
+/// The numbers written between the number codes of the notes of `kind`: in the references, and
+/// at the start of the notes themselves.
+fn note_numbers(doc: &Document, kind: NoteKind) -> (Vec<String>, Vec<String>) {
+    let (on, off) = match kind {
+        NoteKind::Footnote => (0x0E, 0x0F),
+        NoteKind::Endnote => (0x10, 0x11),
+    };
+    let between = |tokens: &[Token]| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut open: Option<String> = None;
+        for t in tokens {
+            match t {
+                Token::RawVariable(v) if (v.group, v.subgroup) == (0xDA, on) => open = Some(String::new()),
+                Token::RawVariable(v) if (v.group, v.subgroup) == (0xDA, off) => out.extend(open.take()),
+                Token::Char(c) => {
+                    if let Some(text) = open.as_mut() {
+                        text.push(*c);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    };
+    let main: Vec<Token> = doc.tokens().iter().cloned().collect();
+    let bodies = doc
+        .list_notes(Some(kind))
+        .into_iter()
+        .flat_map(|(_, _, pid, _)| between(&doc.subdocument_tokens(pid).unwrap()))
+        .collect();
+    (between(&main), bodies)
+}
+
+/// WP 8.1 writes the number of a note as text between `DA 0E` and `DA 0F`, in the reference and
+/// in the note (620 references in the corpus; its own save of a wordexact file added "1", "2").
+/// A file without them changes its text the first time WP saves it.
+#[test]
+fn note_numbers_are_written_between_their_codes() {
+    let mut doc = Document::new();
+    doc.insert_str("one");
+    doc.insert_footnote(&[Token::Char('a')]);
+    doc.insert_str(" two");
+    doc.insert_footnote(&[Token::Char('b')]);
+    doc.insert_str(" three");
+    doc.insert_endnote(&[Token::Char('c')]);
+    let numbers = |doc: &Document| (note_numbers(doc, NoteKind::Footnote), note_numbers(doc, NoteKind::Endnote));
+    let strings = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let expected = ((strings(&["1", "2"]), strings(&["1", "2"])), (strings(&["1"]), strings(&["1"])));
+    assert_eq!(numbers(&doc), expected);
+    // The form of the code and the digit behind it, as in WP's own files.
+    let bytes = doc.to_wpd_bytes();
+    let wp_form = [0xDA, 0x0E, 0x0B, 0x00, 0x03, 0x01, 0x00, 0x00, 0x0B, 0x00, 0xDA, b'2', 0xDA, 0x0F];
+    assert!(bytes.windows(wp_form.len()).any(|w| w == wp_form));
+    let again = reload(&doc);
+    assert_eq!(numbers(&again), expected);
+    assert_eq!(again.to_wpd_bytes(), bytes);
+
+    // A note in front of the others moves their numbers on; deleting it moves them back.
+    let mut doc = again;
+    doc.set_cursor(doc.min_cursor());
+    doc.insert_footnote(&[Token::Char('z')]);
+    assert_eq!(note_numbers(&doc, NoteKind::Footnote).0, strings(&["1", "2", "3"]));
+    assert_eq!(note_numbers(&doc, NoteKind::Footnote).1, strings(&["1", "2", "3"]));
+    assert!(doc.delete_backward().is_some());
+    assert_eq!(numbers(&doc), expected);
+    assert_eq!(numbers(&reload(&doc)), expected);
+}
+
+#[test]
+fn note_numbers_follow_the_numbering_codes() {
+    let mut doc = Document::new();
+    doc.set_note_method(NoteKind::Footnote, PageNumberMethod::LowerRoman);
+    doc.set_note_number(NoteKind::Footnote, 3);
+    doc.insert_str("x");
+    doc.insert_footnote(&[Token::Char('a')]);
+    doc.insert_footnote(&[Token::Char('b')]);
+    assert_eq!(note_numbers(&doc, NoteKind::Footnote).0, ["iii", "iv"]);
+    assert_eq!(note_numbers(&reload(&doc), NoteKind::Footnote).1, ["iii", "iv"]);
+}
+
+/// Numbers that are in a file are not touched by edits that have nothing to do with notes: WP
+/// may have written a number this count would not give, as with numbers that restart on a page.
+#[test]
+fn typing_leaves_the_numbers_of_a_file_alone() {
+    let mut doc = Document::new();
+    doc.insert_str("one");
+    doc.insert_footnote(&[Token::Char('a')]);
+    let mut tokens: Vec<Token> = doc.tokens().iter().cloned().collect();
+    let digit = tokens.iter().position(|t| *t == Token::Char('1')).unwrap();
+    tokens[digit] = Token::Char('7');
+    doc.replace_body_tokens_preserving_prefix(tokens);
+    let mut doc = reload(&doc);
+    doc.move_cursor_doc_end();
+    doc.insert_str(" more");
+    assert_eq!(note_numbers(&doc, NoteKind::Footnote).0, ["7"]);
 }
