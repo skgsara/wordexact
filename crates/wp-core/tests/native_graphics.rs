@@ -3,7 +3,7 @@
 
 use wp_core::native_graphics::{is_graphics_code, BoxSpec, LineSpec, STYLE_FIGURE, STYLE_TEXT};
 use wp_core::{
-    decode_wpg2, layout_document_pages, Document, DocumentLayout, FallbackMetrics, GraphicsBoxDef,
+    decode_wpg2, layout_document_pages, BoxAnchor, BoxHorizAlign, Document, DocumentLayout, FallbackMetrics, GraphicsBoxDef,
     GraphicsBoxKind, LayoutBoxContent, LayoutOptions, RawVariableFunction, Token, VectorPrimitive,
 };
 
@@ -624,4 +624,49 @@ fn the_wpg_start_record_counts_its_attribute_records_only() {
     let wpg = scene.to_wpg2_bytes();
     let start = u32::from_le_bytes(wpg[4..8].try_into().unwrap()) as usize;
     assert_eq!(wpg[start..start + 3], [4, 1, 1]);
+}
+
+/// WP 8.1 draws an arc record that ends in 0 as a wedge and one that ends in 1 with a chord. The
+/// arc runs counterclockwise, also where its end angle is the smaller one.
+#[test]
+fn the_wedges_of_a_pie_chart_survive_as_wedges() {
+    let chart = wp_core::ChartSpec {
+        chart_type: wp_core::ChartType::Pie,
+        categories: ["A", "B", "C"].map(String::from).to_vec(),
+        series: vec![wp_core::ChartSeries { name: "S".into(), values_milli: vec![1000, 3000, 2000], rgb: [0; 3] }],
+        title: String::new(),
+        x_label: String::new(),
+        y_label: String::new(),
+        width_wpu: 3000,
+        height_wpu: 2000,
+    };
+    let drawn = decode_wpg2(&chart.to_wpg2_bytes()).unwrap();
+    let sweeps: Vec<_> = drawn
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            VectorPrimitive::Arc { start_deg10, end_deg10, pie, .. } => Some((end_deg10 - start_deg10, *pie)),
+            _ => None,
+        })
+        .collect();
+    // The file has points instead of angles, in 1/1200 inch.
+    let near = |(got, pie): &(i32, bool), want: i32| *pie && (got - want).abs() <= 10;
+    assert!(sweeps.len() == 3 && [600, 1800, 1200].iter().zip(&sweeps).all(|(w, g)| near(g, *w)), "{sweeps:?}");
+}
+
+/// Seen on pages printed by WP 8.1.
+#[test]
+fn a_box_in_the_text_has_no_space_around_it_and_stands_beside_other_boxes() {
+    let mut doc = Document::new();
+    let def = GraphicsBoxDef { width_wpu: 1500, height_wpu: 600, ..Default::default() };
+    let left = GraphicsBoxDef { anchor: BoxAnchor::Paragraph, horiz_align: BoxHorizAlign::Left, ..def.clone() };
+    doc.insert_text_box(&[Token::Char('u')], left, None);
+    doc.insert_text_box(&[Token::Char('c')], GraphicsBoxDef { anchor: BoxAnchor::Character, ..def }, None);
+    doc.insert_str("x");
+    let page = &layout(&doc).pages[0];
+    let find = |a: BoxAnchor| page.graphics_boxes.iter().find(|b| b.anchor == a).unwrap();
+    let (user, inline) = (find(BoxAnchor::Paragraph), find(BoxAnchor::Character));
+    assert!(inline.x_wpu >= user.x_wpu + user.width_wpu, "{} {}", inline.x_wpu, user.x_wpu);
+    let x = page.lines.iter().flat_map(|l| &l.glyphs).find(|g| g.ch == 'x').unwrap();
+    assert_eq!(x.x_wpu, inline.x_wpu + inline.width_wpu);
 }

@@ -470,7 +470,8 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             [value; 4]
         }
     };
-    let outside = auto(border.outside, AUTO_OUTSIDE_WPU);
+    // WP 8.1 leaves no space around a box that stands in a line of text, whatever its codes say.
+    let outside = if inline { [0; 4] } else { auto(border.outside, AUTO_OUTSIDE_WPU) };
     let mut pad = auto(border.inside, if text { AUTO_INSIDE_WPU } else { 0 });
     for (p, e) in pad.iter_mut().zip(&border.edges) {
         *p += e.as_ref().map_or(0, LineStyle::thickness);

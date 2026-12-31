@@ -490,8 +490,12 @@ impl Decoder {
     ) {
         let whole = from == to;
         let (start, end) = if whole { (0, 3600) } else { (angle(from, radii), angle(to, radii)) };
-        let pie = !whole && kind == 1;
-        if o.m.b == 0 && o.m.c == 0 && o.m.a > 0 && o.m.d > 0 && self.compound.is_none() {
+        // The low bit closes the arc with a chord (WP 8.1 prints), else lines go to the center.
+        let pie = !whole && o.closed && kind & 1 == 0;
+        let chord = !whole && o.closed && !pie;
+        // From the start counterclockwise to the end.
+        let end = if end <= start { end + 3600 } else { end };
+        if !chord && o.m.b == 0 && o.m.c == 0 && o.m.a > 0 && o.m.d > 0 && self.compound.is_none() {
             let center = self.place(&o.m, c);
             let edge = self.place(&o.m, (c.0 + radii.0, c.1 + radii.1));
             let (rx, ry) = ((edge[0] - center[0]).abs(), (edge[1] - center[1]).abs());
@@ -513,7 +517,7 @@ impl Decoder {
             .into_iter()
             .map(|[x, y]| self.place(&o.m, (c.0 + i64::from(x) * ONE, c.1 - i64::from(y) * ONE)))
             .collect();
-        self.path(points, whole || pie, fill, stroke, stroke_wpu);
+        self.path(points, whole || o.closed, fill, stroke, stroke_wpu);
     }
 
     fn bitmap_data(&mut self, rec: &[u8], [x0, y0, x1, y1]: [i64; 4], m: Matrix) {
@@ -774,7 +778,7 @@ impl Writer {
         }
     }
 
-    fn arc(&self, data: &mut Vec<u8>, c: [i32; 2], rx: i32, ry: i32, angles: Option<(i32, i32)>, pie: bool) {
+    fn arc(&self, data: &mut Vec<u8>, c: [i32; 2], rx: i32, ry: i32, angles: Option<(i32, i32)>, chord: bool) {
         self.points(data, [c]);
         push_words(data, &[rx, ry]);
         let at = |a: i32| {
@@ -785,7 +789,7 @@ impl Writer {
         let (from, to) = angles.unwrap_or((0, 0));
         push_words(data, &at(from));
         push_words(data, &at(to));
-        data.extend([u8::from(pie), 0]);
+        data.extend([u8::from(chord), 0]);
     }
 
     fn primitive(&mut self, p: &VectorPrimitive) {
@@ -809,7 +813,7 @@ impl Writer {
             }
             VectorPrimitive::Arc { cx, cy, rx, ry, start_deg10, end_deg10, pie, fill_rgb, stroke_rgb, stroke_wpu } => {
                 let mut d = self.style(*fill_rgb, *stroke_rgb, *stroke_wpu, false, *pie);
-                self.arc(&mut d, [*cx, *cy], *rx, *ry, Some((*start_deg10, *end_deg10)), *pie);
+                self.arc(&mut d, [*cx, *cy], *rx, *ry, Some((*start_deg10, *end_deg10)), !*pie);
                 self.record(4, 0x19, 0, &d);
             }
             VectorPrimitive::Polygon { points, closed, fill_rgb, stroke_rgb, stroke_wpu } => {

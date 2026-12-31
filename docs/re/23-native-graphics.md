@@ -62,6 +62,9 @@ Horizontal flags: bits 0-1 from the page edge, margins or columns; bits 2-3 left
 full. Vertical flags are alike; for a character box, bits 2-3 select top, bottom, center or
 baseline.
 
+WP 8.1 prints a character box without space around it, also where its border data gives outside space.
+A character box that begins a line stands beside the other boxes there, as text does.
+
 Rendering begins with `8000` (mask, data), which tells what PIDs there are. Pictures: packet `40`,
 which refers to the data packet `6F`; `4000` native size, `2000` flags, `1000` scale (16.16),
 `0800` shift. Text: packet `08`; `4000` quarter turns in bits 2-3. Equations: `03 03`, packet `08`
@@ -105,6 +108,8 @@ pictures (PNG, BMP, TIFF, JPEG, EPS) are converted to WPG 2; the original file i
 The third byte of a record is the number of records of class 3 after it that belong to it, so it is
 1 for the start record, which only `0x39` follows. With the number of objects there, WP 8.1 took the
 drawing for attributes and showed an empty box (barcode, charts, drawings).
+Record `19` (ellipse or arc) ends with a word whose low bit is 1 if a closed arc is closed with a chord
+and 0 if it is a wedge. The arc runs counterclockwise from its first to its second point.
 
 ## WP 5.x
 

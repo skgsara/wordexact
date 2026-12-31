@@ -6813,6 +6813,17 @@ fn layout_single_page(
                     };
                     let mut placed = g.place(&at);
                     if let Some(item) = placed.inline_item(&state, active_hyperlink_slot) {
+                        if current.is_empty() && !active_exclusions.is_empty() {
+                            // A box that begins a line stands beside other boxes, as text does.
+                            (line_margin_left, line_margin_right) = constrain_margins_for_exclusions(
+                                &active_exclusions,
+                                &mut y_top_wpu,
+                                default_metrics_for(&state, metrics).line_height_wpu,
+                                page_width_wpu,
+                                state.margin_left_wpu + state.temp_left_indent_wpu,
+                                state.margin_right_wpu + state.temp_right_indent_wpu,
+                            );
+                        }
                         cur_sub_wpu += item.sub_wpu_width;
                         current.push(item);
                         boxes::push_box(placed.layout, &mut graphics_boxes);
