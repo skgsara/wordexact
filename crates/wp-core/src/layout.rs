@@ -4645,7 +4645,7 @@ fn layout_region_lines(
                 continue;
             }
             MergeShown::Text(text) => {
-                if text != ")" && !current.is_empty() {
+                if !current.is_empty() {
                     last_break_after = Some(current.len() - 1);
                 }
                 Some(text)
@@ -7752,8 +7752,8 @@ fn layout_single_page(
                         continue;
                     }
                     MergeShown::Text(text) => {
-                        // A line can end before the name of a command.
-                        if text != ")" && !current.is_empty() {
+                        // A line can end before the name of a command and before its closing bracket.
+                        if !current.is_empty() {
                             last_break_after = Some(current.len() - 1);
                             last_break_state = state.clone();
                             last_break_f1 = f1_skip_depth;
