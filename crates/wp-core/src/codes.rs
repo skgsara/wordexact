@@ -1724,6 +1724,17 @@ impl RawVariableFunction {
         }
     }
 
+    /// Decode Letter and Word Spacing (`0xD4 0x23`): widths in percent of the normal ones.
+    pub fn letter_word_spacing(&self) -> Option<(u16, u16)> {
+        if (self.group, self.subgroup) != (0xD4, 0x23) {
+            return None;
+        }
+        match *self.non_deletable_and_deletable()?.0 {
+            [a, b, c, d, ..] => Some((u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]))),
+            _ => None,
+        }
+    }
+
     /// Decode a Binding Offset (`0xD1 0x0F`): the edge (0 = left) and its width.
     pub fn binding_offset(&self) -> Option<(u8, i32)> {
         if (self.group, self.subgroup) != (0xD1, 0x0F) {

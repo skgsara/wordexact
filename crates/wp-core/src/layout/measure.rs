@@ -20,6 +20,36 @@ pub(super) fn space_sub(metrics: &dyn FontMetricsProvider, style: &FontStyle) ->
     div_round_i64(i64::from(style.size_50pt), 9) * SUB_WPU_PER_WPU
 }
 
+/// Average width of small letters and spaces in English text, in 1/1000 em. The weights are those
+/// of the average width in TrueType fonts; WP's own figures differ from it by 3% at most.
+fn average_width_em(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> i32 {
+    const WEIGHTS: [i32; 26] = [
+        64, 14, 27, 35, 100, 20, 14, 42, 63, 3, 6, 35, 20, 56, 56, 17, 4, 49, 56, 71, 31, 10, 18, 3, 18, 2,
+    ];
+    if metrics.is_fixed_pitch(style) {
+        return metrics.char_width_em(style, 'n');
+    }
+    let letters: i32 = ('a'..='z').zip(WEIGHTS).map(|(c, w)| w * metrics.char_width_em(style, c)).sum();
+    (letters + 166 * 333 + 500) / 1000
+}
+
+/// What Letter and Word Spacing add to a character, in WPU. Both are percentages: of the font's
+/// average letter, and of the space of [`space_sub`]. WP 8.1 rounds down.
+pub(super) fn spacing_extra(
+    (letter, word): (u16, u16),
+    metrics: &dyn FontMetricsProvider,
+    style: &FontStyle,
+    is_space: bool,
+) -> i32 {
+    let (percent, normal) = if is_space {
+        (word, space_sub(metrics, style))
+    } else {
+        (letter, advance_sub(average_width_em(metrics, style), style.size_50pt))
+    };
+    let normal = (normal / SUB_WPU_PER_WPU) as i32;
+    (normal * (i32::from(percent) - 100)).div_euclid(100)
+}
+
 /// Space above the baseline and below it for a face with cap height `cap_em` and descender depth
 /// `desc_em` (both positive, in 1/1000 em).
 pub(super) fn line_split(size_50pt: u32, cap_em: i32, desc_em: i32, fixed_pitch: bool) -> (i32, i32) {

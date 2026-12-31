@@ -37,7 +37,7 @@ use column_notes::ColumnNotes;
 use indent::{Indents, ParagraphFormat};
 use page_end::LineStart;
 use measure::{
-    advance_sub, line_metrics, overflows, space_sub, spaced, spaces_end_line, DEFAULT_HZONE_RIGHT_256,
+    advance_sub, line_metrics, overflows, space_sub, spacing_extra, spaced, spaces_end_line, DEFAULT_HZONE_RIGHT_256,
 };
 
 /// Sub-unit divisor for exact integer width accumulation (`3000 sub_wpu == 1 WPU`).
@@ -1176,6 +1176,8 @@ struct LayoutState {
     hzone_right_256: u8,
     /// Binding offset, already part of the left margin.
     binding_wpu: i32,
+    /// Widths of letters and spaces in percent of the normal ones.
+    letter_word_spacing: (u16, u16),
     widow_orphan: bool,
     center_current_page: bool,
     center_pages: bool,
@@ -1329,6 +1331,7 @@ impl LayoutState {
             hzone_left_pct: 10,
             hzone_right_256: DEFAULT_HZONE_RIGHT_256,
             binding_wpu: 0,
+            letter_word_spacing: (100, 100),
             widow_orphan: false,
             center_current_page: false,
             center_pages: false,
@@ -1745,6 +1748,10 @@ impl LayoutState {
                     let width = if edge == 0 { width } else { 0 };
                     self.margin_left_wpu += width - self.binding_wpu;
                     self.binding_wpu = width;
+                    handled = true;
+                }
+                if let Some(percent) = raw.letter_word_spacing() {
+                    self.letter_word_spacing = percent;
                     handled = true;
                 }
                 if let Some(zone) = raw.hzone_right_256() {
@@ -2615,7 +2622,31 @@ fn make_tab_pending_item(
     make_tab_pending_item_with_action(token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, None)
 }
 
+/// The next part of the line that `tok` gives, if any.
 fn make_token_pending_item(
+    tok: &Token,
+    token_index: usize,
+    cur_sub_wpu: i64,
+    line_left_wpu: i32,
+    state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    last_char: Option<&(char, FontStyle)>,
+) -> Option<PendingItem> {
+    let mut item =
+        unspaced_token_item(tok, token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, last_char)?;
+    if state.letter_word_spacing != (100, 100) {
+        if let Some((ch, style, _)) = &item.glyph {
+            let extra = spacing_extra(state.letter_word_spacing, metrics, style, *ch == ' ');
+            let width = (item.advance_wpu + extra).max(0);
+            item.advance_wpu = width;
+            item.sub_wpu_width = i64::from(width) * SUB_WPU_PER_WPU;
+        }
+    }
+    Some(item)
+}
+
+fn unspaced_token_item(
     tok: &Token,
     token_index: usize,
     cur_sub_wpu: i64,
@@ -2964,6 +2995,7 @@ fn layout_subdocument(
         hzone_left_pct: 10,
         hzone_right_256: DEFAULT_HZONE_RIGHT_256,
         binding_wpu: page_state.binding_wpu,
+        letter_word_spacing: (100, 100),
         widow_orphan: false,
         center_current_page: false,
         center_pages: false,
@@ -3527,6 +3559,7 @@ fn build_page_number_line(
         hzone_left_pct: 10,
         hzone_right_256: DEFAULT_HZONE_RIGHT_256,
         binding_wpu: 0,
+        letter_word_spacing: (100, 100),
         widow_orphan: false,
         center_current_page: false,
         center_pages: false,
