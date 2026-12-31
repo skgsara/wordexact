@@ -2849,13 +2849,11 @@ fn main() {
                 UiAction::ShowLabelsDialog => {
                     let req = dialogs::show_labels_dialog();
                     if let Some(req) = &req {
-                        if !req.new_document {
-                            st_rc.borrow_mut().insert_labels(req.form.as_ref());
-                        } else if let Err(err) = st_rc
-                            .borrow_mut()
-                            .create_labels_into_new_tab(&req.spec, &req.entries)
-                        {
-                            dialogs::show_error_dialog(&err);
+                        match &req.form {
+                            Some(form) if req.new_document => {
+                                st_rc.borrow_mut().create_labels_into_new_tab(form, &req.entries);
+                            }
+                            form => st_rc.borrow_mut().insert_labels(form.as_ref()),
                         }
                         need_full_redraw = true;
                     }

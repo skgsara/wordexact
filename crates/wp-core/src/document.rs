@@ -11,7 +11,7 @@ use crate::native_table::{
     self, row_format, CellCode, ColumnFormat, FloatingCell, NumberType, RowFormat, TableFormat,
     UndoText, MIN_COLUMN_WPU,
 };
-use crate::merge_codes;
+use crate::merge_codes::{self, MergeFileKind};
 use crate::sheet::{LabelForm, SheetCode};
 use crate::undo::{PrefixDelta, TokenPatch, UndoEntry};
 use crate::units::{
@@ -19,7 +19,7 @@ use crate::units::{
 };
 use crate::wpd::{
     decode_document_area, encode_paired_document_area, parse_wpd, StyleDefinition, StyleKind,
-    WpdError, WpdPrefix,
+    WpdError, WpdPrefix, PACKET_MERGE_ASSOCIATED_FILE, PACKET_MERGE_FILE_KIND,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5032,21 +5032,25 @@ impl Document {
 
     /// Insert `FIELD(name)`.
     pub fn insert_merge_field(&mut self, name: &str) {
+        self.make_merge_file(MergeFileKind::Form);
         self.insert_tokens(&merge_codes::merge_field(name));
     }
 
     /// Insert `ENDFIELD` and, as WP does, a hard return.
     pub fn insert_merge_end_field(&mut self) {
+        self.make_merge_file(MergeFileKind::TextData);
         self.insert_tokens(&[merge_codes::merge_single(merge_codes::cmd::ENDFIELD), Token::HardReturn]);
     }
 
     /// Insert `ENDRECORD` and, as WP does, a hard page.
     pub fn insert_merge_end_record(&mut self) {
+        self.make_merge_file(MergeFileKind::TextData);
         self.insert_tokens(&[merge_codes::merge_single(merge_codes::cmd::ENDRECORD), Token::HardPage]);
     }
 
     /// Insert the names of the fields at the start of a data file.
     pub fn insert_merge_field_names(&mut self, names: &[&str]) {
+        self.make_merge_file(MergeFileKind::TextData);
         self.insert_tokens(&merge_codes::merge_field_names(names));
     }
 
@@ -5057,8 +5061,47 @@ impl Document {
             merge_codes::cmd::ENDFIELD => self.insert_merge_end_field(),
             merge_codes::cmd::ENDRECORD => self.insert_merge_end_record(),
             merge_codes::cmd::FIELDNAMES => self.insert_merge_field_names(&[params]),
-            _ => self.insert_tokens(&merge_codes::merge_command_from_text(command, params)),
+            _ => {
+                self.make_merge_file(MergeFileKind::Form);
+                self.insert_tokens(&merge_codes::merge_command_from_text(command, params));
+            }
         }
+    }
+
+    /// Make this a merge file of `kind`, unless it is one already.
+    fn make_merge_file(&mut self, kind: MergeFileKind) {
+        if self.merge_file_kind().is_none() {
+            self.set_merge_file(Some(kind), None);
+        }
+    }
+
+    pub fn merge_file_kind(&self) -> Option<MergeFileKind> {
+        let packets = &self.wpd_prefix()?.packets;
+        let packet = packets.iter().find(|p| p.packet_type == PACKET_MERGE_FILE_KIND)?;
+        match packet.data.first()? {
+            1 => Some(MergeFileKind::Form),
+            2 => Some(MergeFileKind::TableData),
+            4 => Some(MergeFileKind::TextData),
+            _ => None,
+        }
+    }
+
+    /// Say what kind of merge file this is and which data file goes with a form.
+    pub fn set_merge_file(&mut self, kind: Option<MergeFileKind>, associated: Option<&str>) {
+        let types = [PACKET_MERGE_FILE_KIND, PACKET_MERGE_ASSOCIATED_FILE];
+        if self.wpd_prefix().is_some_and(|p| p.packets.iter().any(|p| types.contains(&p.packet_type))) {
+            self.snapshot_prefix_replace_if_capturing();
+        }
+        let prefix = self.ensure_wpd_prefix_mut();
+        prefix.clear_packets(&types);
+        if let Some(kind) = kind {
+            prefix.append_packet(0x08, PACKET_MERGE_FILE_KIND, 1, vec![kind as u8, 0]);
+        }
+        if let Some(name) = associated {
+            let data = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            prefix.append_packet(0x08, PACKET_MERGE_ASSOCIATED_FILE, 1, data);
+        }
+        self.mark_prefix_dirty();
     }
 
     /// How the merge codes of this document are displayed.

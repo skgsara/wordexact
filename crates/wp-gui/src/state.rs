@@ -3683,11 +3683,10 @@ impl AppState {
 
     pub fn create_labels_into_new_tab(
         &mut self,
-        spec: &wp_core::LabelSpec,
+        form: &wp_core::sheet::LabelForm,
         entries: &[String],
-    ) -> Result<usize, String> {
-        let lbl_doc = wp_core::build_labels_document(spec, entries)
-            .map_err(|e| format!("Failed to build labels: {e}"))?;
+    ) -> usize {
+        let lbl_doc = wp_core::labels_document(form, entries);
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
         base_cfg.scroll_y_px = 0;
@@ -3703,7 +3702,7 @@ impl AppState {
         }
         self.set_status_message(format!("Created {} label(s)", entries.len()));
         self.re_render();
-        Ok(self.active_session)
+        self.active_session
     }
 
     pub fn sort_active_document(
@@ -5363,10 +5362,9 @@ mod tests {
         );
         assert_eq!(sdoc.document_count(), before_tabs + 1);
         sdoc.create_labels_into_new_tab(
-            &wp_core::LabelPreset::Avery5160.spec(),
+            &wp_core::LabelPreset::Avery5160.spec().form(),
             &["Alice".into(), "Bob".into()],
-        )
-        .expect("labels");
+        );
         assert_eq!(sdoc.document_count(), before_tabs + 2);
 
         // Multi-format RTF, HTML, and encrypted WPD open/save round-trip.

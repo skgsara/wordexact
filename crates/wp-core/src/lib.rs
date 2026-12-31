@@ -132,7 +132,7 @@ pub use macro_engine::{
     DEFAULT_MAX_MACRO_STEPS, MAX_MACRO_CALL_DEPTH,
 };
 pub use merge::{
-    append_envelope_to_document, build_envelope_document, build_labels_document,
+    append_envelope_to_document, build_envelope_document, build_labels_document, labels_document,
     detect_mailing_address, encode_postnet_wpg2, execute_mail_merge, execute_mail_merge_with_host,
     extract_zip_digits,
     sort_document, EnvelopeSize, EnvelopeSpec, LabelPreset, LabelSpec, MergeDataSource,

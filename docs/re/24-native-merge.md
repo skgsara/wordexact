@@ -43,13 +43,17 @@ show: `02` as text, `06` as red markers (a star with four points), `00` not at a
 the parameters do not show either.
 
 **File type.** Packet `0x56` (2 bytes): 1 form file, 2 data in a table, 4 data as text. Packet `0x59`
-names the associated file. Both are kept; wordexact does not write them.
+names the associated file. Without `0x56` WP does not show its merge bar. The first merge code that
+wordexact inserts makes a document a form or a data file (index flags `08`, use count 1). A merged document
+has neither packet.
 
 **Not merge codes.** `0xDB 0x00` is Counter Increase. `0xDB 0x01`-`0x09` raise the numbers WP keeps
 itself: box, page, secondary page, chapter, volume, paragraph, footnote, endnote and line number
 (`Box Num Inc`, `Pg Num Inc` and so on in Reveal Codes); `0xDC 0x01`-`0x09` lower them. Earlier
 versions of wordexact read `0xDB 0x01` and `0x02` as ends of fields and records. That was wrong. No
-file seen uses any of the 18. They have names now; the numbers do not change.
+file seen uses any of the 18. They have names now. The page,
+secondary page, chapter and volume numbers follow them (see
+[07](07-multipage-headers-pagenum.md)); the others do not change.
 
 ### What a merge does
 
@@ -63,16 +67,24 @@ file seen uses any of the 18. They have names now; the numbers do not change.
   Text without quotes is not a value: the test fails.
 - `IFBLANK(x)` and `IFNOTBLANK(x)` take a field name.
 - Records end with a hard page, unless `PAGEOFF`. `NEXTRECORD` after the last record ends the merge.
-- `NESTDATA` is in force until the form ends. `SUBSTDATA` and `CHAINDATA` never ended in WP; wordexact
-  does not run them.
+- `NESTDATA` is in force until the form ends. After `SUBSTDATA` the form goes on with the first record of
+  the other file, which replaces the data file. After `CHAINDATA` the records of the other file follow
+  those of the data file. A form that runs either for every record never ends in WP; wordexact stops it.
+- `MRGCMND` puts its parameters into the result as they are, codes included, without running them.
+- `LOOK` leaves its variable empty when no key is pressed.
+- `PRINT` prints the text made so far and takes it out of the result. wordexact leaves it there and warns.
+- `ONERROR` and `ONCANCEL` have no effect in a merge without errors. With the name of a label that does not
+  exist WP stops the merge with an error.
+- A label form or subdivision at the start of a form is written once, not for every record.
 
-Supported: ASSIGN, ASSIGNLOCAL, BREAK, CALL, CAPS, CASEOF, CHAINFORM, CHAR, CODES, COMMENT, CTON, DATE,
+Supported: ASSIGN, ASSIGNLOCAL, BREAK, CALL, CAPS, CASEOF, CHAINDATA, CHAINFORM, CHAR, CODES, COMMENT, CTON, DATE,
 DEFAULT, DOCUMENT, FIELD, FIRSTCAP, FOREACH, FORNEXT, GETSTRING, GO, the four IFs, INSERT, KEYBOARD,
-LABEL, NESTDATA, NESTFORM, NEXT, NEXTRECORD, NTOC, PAGEOFF, PAGEON, POSTNET, QUIT, the three RETURNs,
-STOP, STRLEN, STRPOS, SUBSTFORM, SUBSTR, SWITCH, TOLOWER, TOUPPER, VARIABLE, WHILE.
+LABEL, LOOK, MRGCMND, NESTDATA, NESTFORM, NEXT, NEXTRECORD, NTOC, PAGEOFF, PAGEON, POSTNET, QUIT, the three RETURNs,
+STOP, STRLEN, STRPOS, SUBSTDATA, SUBSTFORM, SUBSTR, SWITCH, TOLOWER, TOUPPER, VARIABLE, WHILE.
 
-All other commands do nothing and add a warning to the report. Commands that run macros are left out
-on purpose. Files named by a form are only looked for in the folder of the form. Work, output and
+PRINT, SYSTEM, CHAINMACRO, EMBEDMACRO and NESTMACRO do nothing and add a warning to the report: a form
+must not start programs or macros. The commands about the screen, the keys and the speed of a merge that
+someone watches do nothing; WP's results without anybody at the keys are the same. Files named by a form are only looked for in the folder of the form. Work, output and
 depth are limited, so a form that never ends stops with a warning.
 
 **Checked:** Corel's `form.ltr` merged with its address data file gives 8 records whose 187 lines of
@@ -154,6 +166,13 @@ document window shows the sheet in grey (`#C8C8C8`) and in white only the labels
 parts, each a page with the margins of the document. 1 by 1 ends it. WP then fills the old sheet with
 `0xD0 0x1C` codes (`THPg`), also when it opens a file without them.
 
+Places left empty when labels or a subdivision end count as pages: after 5 parts of 2 by 2 pages the next
+page is 9. WP also prints page numbers, headers and footers on the empty places; wordexact does not.
+
+WP's label files (`.lab`, product type `01 44`) have an index at `0x200` like that of a document. Type `02`
+packets are a u16 for the kind of printer (1 or 2) and a form of 100 bytes as above. The Labels dialog and
+the json commands `list_label_file` and `insert_labels` read them. wordexact brings seven Avery forms.
+
 In both cases `PageLayout::sheet` holds the place on the sheet. The document window draws the pages
 of a sheet together and PostScript/PDF export prints them on one page (`crates/wp-core/src/sheet.rs`).
 
@@ -166,12 +185,6 @@ style in the packet.
 
 ## What remains
 
-- Commands without support in a merge: BEEP, CANCELOFF/ON, CHAINDATA, CHAINMACRO, DISPLAYSTOP,
-  EMBEDMACRO, FEPOFF/ON, LOOK, MRGCMND, NESTMACRO, ONCANCEL, ONERROR, PRINT, PROCESSOFF/ON, PROMPT,
-  REPEATROW, REWRITE, STATUSPROMPT, STEPOFF/ON, SUBSTDATA, SYSTEM, WAIT.
 - After a loop whose start is past its end, WP leaves another value in the variable than wordexact.
-- Packets `0x56` and `0x59` are not written, so WP does not show its merge bar for our new forms.
-- Page numbers after a subdivided page or labels that end early: WP counts the unused places.
-- WP's own label file (`.lab`) is not read; wordexact has seven Avery forms.
 - Other styles, and borders around columns, in the Col Border packet.
 - Draft and Two-Page view show each label as a page.

@@ -190,6 +190,8 @@ struct Output {
     after_return: bool,
     blank_field: bool,
     in_table: bool,
+    /// Labels or subdivision in force. Like WP, the form for every record does not repeat it.
+    sheet: Option<crate::sheet::SheetCode>,
 }
 
 struct Merge<'a> {
@@ -201,13 +203,31 @@ struct Merge<'a> {
     date: String,
     page_off: bool,
     remove_blank_lines: bool,
+    /// The form to go on with after the last record.
     chain: Option<String>,
+    /// The data file to go on with after the last record.
+    chain_data: Option<String>,
     steps: u64,
     /// `steps` at the start of the record.
     record_steps: u64,
     made: usize,
     warnings: BTreeSet<String>,
     report: MergeReport,
+}
+
+/// Make the codes in the fields of `data` refer to packets of `doc`.
+fn adopt_fields(doc: &mut Document, data: &mut MergeDataSource) {
+    let Some(prefix) = data.prefix.take() else { return };
+    let mut all: Vec<Token> = Vec::new();
+    for field in data.records.iter_mut().flat_map(|r| &mut r.fields) {
+        all.append(field);
+        all.push(Token::RawSingleByte(0));
+    }
+    doc.ensure_wpd_prefix_mut().clone_and_remap_from(&prefix, &mut all);
+    let mut parts = all.split(|t| *t == Token::RawSingleByte(0));
+    for field in data.records.iter_mut().flat_map(|r| &mut r.fields) {
+        *field = parts.next().unwrap_or_default().to_vec();
+    }
 }
 
 /// Merge `form` with `data`, asking `host` for what the form needs besides.
@@ -219,19 +239,12 @@ pub fn run_merge(
     host: &mut dyn MergeHost,
 ) -> Result<(Document, MergeReport), MergeError> {
     let mut doc = form.clone_shell_for_output();
-    let mut data = data.clone();
-    if let Some(prefix) = data.prefix.take() {
-        let mut all: Vec<Token> = Vec::new();
-        for field in data.records.iter_mut().flat_map(|r| &mut r.fields) {
-            all.append(field);
-            all.push(Token::RawSingleByte(0));
-        }
-        doc.ensure_wpd_prefix_mut().clone_and_remap_from(&prefix, &mut all);
-        let mut parts = all.split(|t| *t == Token::RawSingleByte(0));
-        for field in data.records.iter_mut().flat_map(|r| &mut r.fields) {
-            *field = parts.next().unwrap_or_default().to_vec();
-        }
+    if doc.merge_file_kind().is_some() {
+        // The result is no merge file.
+        doc.set_merge_file(None, None);
     }
+    let mut data = data.clone();
+    adopt_fields(&mut doc, &mut data);
     let total_records = data.records.len();
     let copies = opts.copies_per_record.max(1);
     let mut merge = Merge {
@@ -244,6 +257,7 @@ pub fn run_merge(
         page_off: !opts.separate_pages,
         remove_blank_lines: opts.remove_blank_lines_from_empty_fields,
         chain: None,
+        chain_data: None,
         steps: 0,
         record_steps: 0,
         made: 0,
@@ -255,7 +269,7 @@ pub fn run_merge(
     let mut emitted = false;
     'forms: for _ in 0..MAX_DEPTH {
         merge.sources[0].record = 0;
-        while merge.sources[0].record < merge.sources[0].selected.len() {
+        while merge.sources[0].record < merge.sources[0].selected.len() || merge.next_data_file() {
             let first = merge.sources[0].record;
             for _ in 0..copies {
                 merge.sources[0].record = first;
@@ -307,6 +321,15 @@ impl Merge<'_> {
 
     fn push(&mut self, out: &mut Output, tok: Token) {
         self.made += 1;
+        if let Token::RawVariable(rv) = &tok {
+            let code = rv.sheet_code();
+            if code.is_some() {
+                if code == out.sheet {
+                    return;
+                }
+                out.sheet = code;
+            }
+        }
         let page = is_hard_page(&tok);
         if !page && !is_hard_return(&tok) {
             let table = match &tok {
@@ -375,6 +398,27 @@ impl Merge<'_> {
             self.warnings.insert(format!("file \"{key}\" was not found"));
         }
         self.files.insert(key, found.clone());
+        found
+    }
+
+    /// All records of the data file named by a command.
+    fn data_file(&mut self, name: &str) -> Option<Source> {
+        let (_, doc) = self.file(name)?;
+        // Copies its records: count them as work.
+        self.step(doc.tokens().len());
+        let mut data = MergeDataSource::from_wpd_data_doc(&doc);
+        adopt_fields(&mut self.prefix, &mut data);
+        let selected = (0..data.records.len()).collect();
+        Some(Source { data: Rc::new(data), record: 0, selected })
+    }
+
+    /// Go on with the data file of the last `CHAINDATA` after the end of the main one.
+    fn next_data_file(&mut self) -> bool {
+        let Some(source) = self.chain_data.take().and_then(|name| self.data_file(&name)) else {
+            return false;
+        };
+        let found = !source.selected.is_empty() && self.step(1);
+        self.sources[0] = source;
         found
     }
 
@@ -740,10 +784,11 @@ impl Merge<'_> {
                     if let Some(source) = self.sources.last_mut() {
                         source.record += 1;
                         if source.record >= source.selected.len() {
-                            if !nested {
+                            if nested {
+                                self.sources.pop();
+                            } else if !self.next_data_file() {
                                 return Flow::Stop;
                             }
-                            self.sources.pop();
                         }
                     }
                 }
@@ -753,16 +798,27 @@ impl Merge<'_> {
                     let name = plain(&self.params(prog, on, depth));
                     if self.sources.len() >= MAX_DEPTH {
                         self.warn(command, "is nested too deeply");
-                    } else if let Some((_, doc)) = self.file(&name) {
-                        // Copies its records: count them as work.
-                        if !self.step(doc.tokens().len()) {
-                            return Flow::Stop;
-                        }
-                        let data = MergeDataSource::from_wpd_data_doc(&doc);
-                        let selected = (0..data.records.len()).collect();
-                        self.sources.push(Source { data: Rc::new(data), record: 0, selected });
+                    } else if let Some(source) = self.data_file(&name) {
+                        self.sources.push(source);
+                    }
+                    if !self.step(0) {
+                        return Flow::Stop;
                     }
                 }
+                // The form goes on with the first record of the other file.
+                cmd::SUBSTDATA => {
+                    let name = plain(&self.params(prog, on, depth));
+                    if let Some(source) = self.data_file(&name) {
+                        self.sources.pop();
+                        self.sources.push(source);
+                    }
+                    if !self.step(0) {
+                        return Flow::Stop;
+                    }
+                }
+                cmd::CHAINDATA => self.chain_data = Some(plain(&self.params(prog, on, depth))),
+                // Commands for the document that the merge makes.
+                cmd::MRGCMND => self.push_all(out, prog.tokens[prog.params(on)].to_vec()),
                 cmd::NESTFORM | cmd::SUBSTFORM => {
                     let name = plain(&self.params(prog, on, depth));
                     if depth >= MAX_DEPTH {
@@ -792,6 +848,15 @@ impl Merge<'_> {
                     let rest = prog.tokens[at..end].to_vec();
                     self.push_all(out, rest);
                     return Flow::Stop;
+                }
+                cmd::SYSTEM => self.warn(command, "is not run: a form cannot start programs"),
+                cmd::CHAINMACRO | cmd::EMBEDMACRO | cmd::NESTMACRO => {
+                    self.warn(command, "is not run: a form cannot start macros");
+                }
+                // Nobody presses a key while the merge runs.
+                cmd::LOOK => {
+                    let name = plain(&self.params(prog, on, depth));
+                    self.assign(&name, Vec::new());
                 }
                 cmd::PRINT => self.warn(command, "is not supported; the text stays in the document"),
                 // Commands about the screen, the keys and the speed of a merge.

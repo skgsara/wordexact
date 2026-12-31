@@ -1431,6 +1431,13 @@ impl LayoutState {
         let old = self.sheet;
         self.sheet = grid_after(code, old.as_ref(), page, margins);
         if self.sheet != old {
+            // WP 8.1 counts the places that stay empty on the old sheet as pages.
+            let used = self.sheet_index;
+            if let Some(old) = old.filter(|_| used > 0) {
+                let unused = u32::from(old.pages().saturating_sub(used));
+                self.displayed_page_number = self.displayed_page_number.saturating_add(unused);
+                self.part_numbers.add_pages(unused);
+            }
             self.sheet_index = 0;
         }
         let new_margins = match code {

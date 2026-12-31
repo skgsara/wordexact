@@ -848,6 +848,12 @@ pub enum Command {
     InsertMergeField {
         name: String,
     },
+    /// `kind`: `form`, `data` (text), `table_data` or `none`; `data_file`: the file merged with a form.
+    SetMergeFile {
+        kind: String,
+        #[serde(default)]
+        data_file: Option<String>,
+    },
     InsertMergeEndField,
     InsertMergeEndRecord,
     InsertMergeFieldNames {
@@ -889,10 +895,17 @@ pub enum Command {
     },
     /// Bring automatic dates up to date, as WP does when it opens a document.
     RefreshDates,
-    /// Put labels on the pages from the current one; no preset ends them.
+    /// Put labels on the pages from the current one; no preset ends them. With `file`, `preset` is
+    /// the name of a label in that label file (`.lab`) of WP 8.1.
     InsertLabels {
         #[serde(default)]
         preset: Option<String>,
+        #[serde(default)]
+        file: Option<PathBuf>,
+    },
+    /// Names of the labels in a label file of WP 8.1.
+    ListLabelFile {
+        path: PathBuf,
     },
     /// Divide the pages from the current one; 1 by 1 ends it.
     SubdividePage {
@@ -3881,6 +3894,18 @@ impl JsonSession {
                 self.doc.insert_merge_field(&name);
                 Ok(serde_json::json!({ "ok": true }))
             }
+            Command::SetMergeFile { kind, data_file } => {
+                use merge_codes::MergeFileKind as Kind;
+                let kind = match kind.as_str() {
+                    "form" => Some(Kind::Form),
+                    "data" => Some(Kind::TextData),
+                    "table_data" => Some(Kind::TableData),
+                    "none" => None,
+                    other => return Err(format!("unknown kind of merge file '{other}'").into()),
+                };
+                self.doc.set_merge_file(kind, data_file.as_deref());
+                Ok(serde_json::json!({ "ok": true }))
+            }
             Command::InsertMergeEndField => {
                 self.doc.insert_merge_end_field();
                 Ok(serde_json::json!({ "ok": true }))
@@ -3973,8 +3998,20 @@ impl JsonSession {
                 let changed = self.doc.refresh_dates(&self.now());
                 Ok(serde_json::json!({ "ok": true, "changed": changed }))
             }
-            Command::InsertLabels { preset } => {
-                let form = preset.map(|name| wp_core::LabelPreset::from_name(&name).spec().form());
+            Command::ListLabelFile { path } => {
+                let forms = read_label_file(&path)?;
+                let names: Vec<_> = forms.iter().map(|f| &f.name).collect();
+                Ok(serde_json::json!({ "ok": true, "labels": names }))
+            }
+            Command::InsertLabels { preset, file } => {
+                let form = match (preset, file) {
+                    (Some(name), Some(file)) => {
+                        let forms = read_label_file(&file)?;
+                        let found = forms.into_iter().find(|f| f.name.eq_ignore_ascii_case(&name));
+                        Some(found.ok_or_else(|| format!("no label '{name}' in the file"))?)
+                    }
+                    (name, _) => name.map(|n| wp_core::LabelPreset::from_name(&n).spec().form()),
+                };
                 self.doc.insert_labels(form.as_ref());
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -4138,6 +4175,11 @@ impl JsonSession {
             Command::GetState => Ok(self.state_json()),
         }
     }
+}
+
+fn read_label_file(path: &Path) -> Result<Vec<wp_core::sheet::LabelForm>, Box<dyn std::error::Error>> {
+    wp_core::sheet::read_label_file(&std::fs::read(path)?)
+        .ok_or_else(|| format!("{} is not a label file", path.display()).into())
 }
 
 fn parse_number_kind(part: &str) -> Result<InlineNumberKind, Box<dyn std::error::Error>> {

@@ -17,6 +17,7 @@ use fltk::window::Window;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use wp_core::sheet::LabelForm;
 use wp_core::{
     parse_macro, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode, AdvanceKind,
     Attribute, CenterPageMode, ColorScheme, ColumnType, CompareGranularity, CompareOptions,
@@ -45,6 +46,11 @@ pub struct PageNumberingDialogResult {
     pub method: PageNumberMethod,
     pub new_page_number: Option<u16>,
     pub format: Option<String>,
+}
+
+/// `text` as one entry of a menu: these characters would divide it or mark a letter.
+fn menu_text(text: &str) -> String {
+    text.replace('|', " ").replace('\\', "\\\\").replace('/', "\\/").replace('&', "&&")
 }
 
 /// Prompt to open a WordPerfect or convertible document file.
@@ -6001,22 +6007,30 @@ pub fn show_envelope_dialog(detected_mailing: Option<&str>) -> Option<EnvelopeDi
 /// Result returned from the Labels modal dialog.
 #[derive(Debug, Clone)]
 pub struct LabelsDialogResult {
-    pub spec: wp_core::LabelSpec,
     /// Make a new document with `entries`, or else use `form` from the current page on.
     pub new_document: bool,
-    pub form: Option<wp_core::sheet::LabelForm>,
+    /// `None` ends the labels.
+    pub form: Option<LabelForm>,
     pub entries: Vec<String>,
 }
 
-/// Classic Motif Labels dialog with Avery presets.
+/// Labels dialog. Offers the built-in Avery forms or those of one of WP 8.1's label files.
 pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
+    use wp_core::LabelPreset as P;
     let result: Rc<RefCell<Option<LabelsDialogResult>>> = Rc::new(RefCell::new(None));
+    let built_in = [
+        P::Avery5160, P::Avery5161, P::Avery5162, P::Avery5163, P::Avery5164, P::Avery5167, P::Avery5371,
+    ];
+    let forms = Rc::new(RefCell::new(built_in.map(|p| p.spec().form()).to_vec()));
     let mut win = Window::default().with_size(430, 310).with_label("Labels");
     win.make_modal(true);
 
-    let mut preset_ch = Choice::new(115, 16, 294, 24, "Preset:");
-    preset_ch.add_choice("Avery 5160 (3x10 Address)|Avery 5161 (2x10 Address)|Avery 5162 (2x7 Address)|Avery 5163 (2x5 Shipping)|Avery 5164 (2x3 Shipping)|Avery 5167 (4x20 Return)");
-    preset_ch.set_value(0);
+    let mut choice = Choice::new(115, 16, 198, 24, "Label:");
+    for form in forms.borrow().iter() {
+        choice.add_choice(&menu_text(&form.name));
+    }
+    choice.set_value(0);
+    let mut file = Button::new(321, 16, 88, 24, "Label File...");
 
     let mut entries_in = MultilineInput::new(115, 52, 294, 196, "Labels (blank line\nseparates):");
     entries_in.set_value("Alice Smith\n123 Main St\nAnytown, CA 90210\n\nBob Jones\n456 Oak Ave\nPortland, OR 97201");
@@ -6025,46 +6039,64 @@ pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
     let mut off = Button::new(144, 264, 80, 28, "Off");
     let mut ok = ReturnButton::new(236, 264, 80, 28, "Create");
     let mut cancel = Button::new(326, 264, 80, 28, "Cancel");
-    fn preset(choice: &Choice) -> wp_core::LabelPreset {
-        match choice.value() {
-            1 => wp_core::LabelPreset::Avery5161,
-            2 => wp_core::LabelPreset::Avery5162,
-            3 => wp_core::LabelPreset::Avery5163,
-            4 => wp_core::LabelPreset::Avery5164,
-            5 => wp_core::LabelPreset::Avery5167,
-            _ => wp_core::LabelPreset::Avery5160,
-        }
-    }
-    for (button, on) in [(&mut here, true), (&mut off, false)] {
-        let (res, mut w, choice) = (Rc::clone(&result), win.clone(), preset_ch.clone());
-        button.set_callback(move |_| {
-            let spec = preset(&choice).spec();
-            let form = on.then(|| spec.form());
-            *res.borrow_mut() =
-                Some(LabelsDialogResult { spec, new_document: false, form, entries: Vec::new() });
-            w.hide();
-        });
-    }
 
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
+    file.set_callback({
+        let (forms, mut choice) = (Rc::clone(&forms), choice.clone());
+        move |_| {
+            let mut dlg = FileDialog::new(FileDialogType::BrowseFile);
+            dlg.set_title("Label File");
+            dlg.set_filter("Label Files\t*.{lab,LAB}\nAll Files\t*");
+            dlg.show();
+            let path = dlg.filename();
+            if path.as_os_str().is_empty() {
+                return;
+            }
+            let read = std::fs::read(&path).ok().and_then(|b| wp_core::sheet::read_label_file(&b));
+            let Some(found) = read.filter(|f| !f.is_empty()) else {
+                return show_error_dialog("The file holds no labels.");
+            };
+            choice.clear();
+            for form in &found {
+                choice.add_choice(&menu_text(&form.name));
+            }
+            choice.set_value(0);
+            choice.redraw();
+            *forms.borrow_mut() = found;
+        }
+    });
+    let chosen = {
+        let choice = choice.clone();
+        move || forms.borrow().get(usize::try_from(choice.value()).ok()?).cloned()
+    };
+    here.set_callback({
+        let (res, mut w, chosen) = (Rc::clone(&result), win.clone(), chosen.clone());
+        move |_| {
+            let form = chosen();
+            *res.borrow_mut() = Some(LabelsDialogResult { new_document: false, form, entries: Vec::new() });
+            w.hide();
+        }
+    });
+    off.set_callback({
+        let (res, mut w) = (Rc::clone(&result), win.clone());
+        move |_| {
+            *res.borrow_mut() =
+                Some(LabelsDialogResult { new_document: false, form: None, entries: Vec::new() });
+            w.hide();
+        }
+    });
+    ok.set_callback({
+        let (res, mut w) = (Rc::clone(&result), win.clone());
+        move |_| {
             let raw = entries_in.value().replace("\r\n", "\n");
             let entries: Vec<String> = raw
                 .split("\n\n")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            *res.borrow_mut() = Some(LabelsDialogResult {
-                spec: preset(&preset_ch).spec(),
-                new_document: true,
-                form: None,
-                entries,
-            });
+            *res.borrow_mut() = Some(LabelsDialogResult { new_document: true, form: chosen(), entries });
             w.hide();
-        });
-    }
+        }
+    });
     {
         let mut w = win.clone();
         cancel.set_callback(move |_| w.hide());

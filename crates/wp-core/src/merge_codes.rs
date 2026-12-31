@@ -47,12 +47,15 @@ pub mod cmd {
     pub const CAPS: u8 = 0x34;
     pub const SWITCH: u8 = 0x36;
     pub const CASEOF: u8 = 0x38;
+    pub const CHAINMACRO: u8 = 0x3A;
+    pub const CHAINDATA: u8 = 0x3C;
     pub const CHAINFORM: u8 = 0x3E;
     pub const CHAR: u8 = 0x40;
     pub const CODES: u8 = 0x42;
     pub const COMMENT: u8 = 0x44;
     pub const CTON: u8 = 0x46;
     pub const DOCUMENT: u8 = 0x48;
+    pub const EMBEDMACRO: u8 = 0x4A;
     pub const FIELD: u8 = 0x4C;
     pub const FIELDNAMES: u8 = 0x4E;
     pub const FIRSTCAP: u8 = 0x50;
@@ -68,14 +71,18 @@ pub mod cmd {
     pub const KEYBOARD: u8 = 0x64;
     pub const LABEL: u8 = 0x66;
     pub const ASSIGNLOCAL: u8 = 0x68;
+    pub const LOOK: u8 = 0x6A;
     pub const MRGCMND: u8 = 0x6C;
     pub const NESTDATA: u8 = 0x6E;
     pub const NESTFORM: u8 = 0x70;
+    pub const NESTMACRO: u8 = 0x72;
     pub const NTOC: u8 = 0x74;
     pub const STRLEN: u8 = 0x7E;
     pub const STRPOS: u8 = 0x80;
+    pub const SUBSTDATA: u8 = 0x82;
     pub const SUBSTFORM: u8 = 0x84;
     pub const SUBSTR: u8 = 0x86;
+    pub const SYSTEM: u8 = 0x88;
     pub const TOLOWER: u8 = 0x8A;
     pub const TOUPPER: u8 = 0x8C;
     pub const VARIABLE: u8 = 0x8E;
@@ -115,6 +122,15 @@ impl MergeCode {
         let (Self::Single(c) | Self::On(c) | Self::Off(c)) = self;
         c
     }
+}
+
+/// What WP 8.1 takes a merge file for. It shows the buttons for that kind above the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MergeFileKind {
+    Form = 1,
+    TableData = 2,
+    TextData = 4,
 }
 
 /// How merge codes appear in the document window (WP keeps this in the document).

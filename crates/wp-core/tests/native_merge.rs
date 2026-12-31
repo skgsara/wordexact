@@ -2,7 +2,7 @@
 //! codes. See `docs/re/24-native-merge.md`.
 
 use wp_core::dates::DateTime;
-use wp_core::merge_codes::{cmd, merge_command_from_text, MergeDisplay};
+use wp_core::merge_codes::{cmd, merge_command_from_text, MergeDisplay, MergeFileKind};
 use wp_core::{
     execute_mail_merge, export_pdf_document, layout_document_pages, DocumentLayout,
     Document, FallbackMetrics, LabelPreset, LayoutOptions, MergeDataSource, MergeOptions,
@@ -395,4 +395,91 @@ fn tables_and_merge_codes_work_on_labels() {
         let right = page.table_rules.iter().map(|r| r.x1_wpu).max().unwrap();
         assert!(right <= page.page_width_wpu, "{right} > {}", page.page_width_wpu);
     }
+}
+
+/// A file as WP's own label files: an index at 0x200, then the forms after the kind of printer.
+fn label_file(forms: &[(&str, [u16; 11])]) -> Vec<u8> {
+    let mut file = vec![0; 0x200];
+    file[..4].copy_from_slice(&[0xFF, b'W', b'P', b'C']);
+    file[8..10].copy_from_slice(&[1, 0x44]);
+    let count = forms.len() + 1;
+    file.extend([2, 0, count as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    for i in 0..forms.len() {
+        file.extend([0, 2, 1, 0, 0, 0, 102, 0, 0, 0]);
+        file.extend((0x200 + 14 * count as u32 + 102 * i as u32).to_le_bytes());
+    }
+    for (name, [w, h, cols_rows, rest @ ..]) in forms {
+        let start = file.len();
+        let words = [&[1, *w, *h, *cols_rows], &rest[..], &[0, 0]].concat();
+        file.extend(words.iter().flat_map(|n| n.to_le_bytes()));
+        file.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        file.resize(start + 102, 0);
+    }
+    file
+}
+
+#[test]
+fn label_files_are_read() {
+    let form = [10_200, 13_200, 0x0A03, 3150, 1200, 226, 600, 150, 0, 0, 0];
+    let file = label_file(&[("Mine 3 x 10", form), ("Broken", [0; 11])]);
+    let forms = wp_core::sheet::read_label_file(&file).unwrap();
+    assert_eq!(forms.len(), 1);
+    let mut want = LabelPreset::Avery5160.spec().form();
+    want.name = "Mine 3 x 10".into();
+    assert_eq!(forms[0], want);
+    for cut in 0..file.len() {
+        let _ = wp_core::sheet::read_label_file(&file[..cut]);
+    }
+    assert!(wp_core::sheet::read_label_file(&Document::new().to_wpd_bytes()).is_none());
+}
+
+#[test]
+fn page_numbers_count_the_empty_places_of_a_sheet() {
+    let mut doc = Document::new();
+    doc.insert_subdivided_page(2, 2);
+    for _ in 0..5 {
+        doc.insert_str("Part");
+        doc.insert_token(Token::HardPage);
+    }
+    doc.insert_subdivided_page(1, 1);
+    doc.insert_str("Whole");
+    let numbers: Vec<_> = layout(&doc).pages.iter().map(|p| p.displayed_page_number).collect();
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 9]);
+}
+
+#[test]
+fn a_merge_can_change_its_data_file_and_make_merge_codes() {
+    let dir = std::env::temp_dir().join(format!("wx_merge_data_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("more.wpd"), people(&[["Xe", "Lima"], ["Yo", "Kiev"]]).to_wpd_bytes()).unwrap();
+    let main = MergeDataSource::from_wpd_data_doc(&people(&[["Ann", "Rome"], ["Bob", "Oslo"], ["Cy", "Bern"]]));
+    let run = |command: u8, params: &str| {
+        let mut form = Document::new();
+        form.insert_merge_field("Name");
+        // Only once: else WP and wordexact start the other file again for every record.
+        form.insert_tokens(&merge_command_from_text(cmd::IFEXISTS, "done"));
+        form.insert_merge_command(cmd::ELSE, "");
+        form.insert_merge_command(cmd::ASSIGN, "done;1");
+        form.insert_merge_command(command, params);
+        form.insert_merge_command(cmd::ENDIF, "");
+        form.insert_str("-");
+        form.insert_merge_field("Name");
+        let mut host = wp_core::merge_engine::FolderMergeHost(dir.clone());
+        let selected = (0..main.records.len()).collect();
+        let options = MergeOptions::default();
+        let (out, report) =
+            wp_core::merge_engine::run_merge(&form, &main, selected, &options, &mut host).unwrap();
+        assert_eq!(report.warnings, Vec::<String>::new());
+        assert_eq!((form.merge_file_kind(), out.merge_file_kind()), (Some(MergeFileKind::Form), None));
+        out
+    };
+    let pages = |doc: &Document| -> Vec<String> {
+        layout(doc).pages.iter().map(|p| p.lines.iter().map(|l| l.text()).collect()).collect()
+    };
+    // What WP 8.1 makes of the same files.
+    assert_eq!(pages(&run(cmd::SUBSTDATA, "more.wpd")), ["Ann-Xe", "Yo-Yo"]);
+    assert_eq!(pages(&run(cmd::CHAINDATA, "more.wpd")), ["Ann-Ann", "Bob-Bob", "Cy-Cy", "Xe-Xe", "Yo-Yo"]);
+    let out = run(cmd::MRGCMND, "FIELD(City)");
+    assert!(has(&area(&out), &[0xDE, 0x4C]));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

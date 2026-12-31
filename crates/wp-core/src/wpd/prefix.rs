@@ -27,6 +27,9 @@ pub const PACKET_DOCUMENT_SETTINGS: u8 = 0x02;
 /// Settings that WP gives a new document.
 pub(crate) const DOCUMENT_SETTINGS: [u8; 15] =
     [0x00, 0x33, 0x7C, 0x00, 0x78, 0x00, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0x03];
+/// Kind of merge file, and the file it is merged with.
+pub const PACKET_MERGE_FILE_KIND: u8 = 0x56;
+pub const PACKET_MERGE_ASSOCIATED_FILE: u8 = 0x59;
 pub const PACKET_SUBDOCUMENT: u8 = 0x08;
 pub const PACKET_BOOKMARK_DATA: u8 = 0x09;
 pub const PACKET_PAGE_COUNT: u8 = 0x10;
@@ -1579,8 +1582,13 @@ impl WpdPrefix {
     /// Empty any compiled macro bytecode/metadata packets (`0x0A`, `0x13`, `0x15`) so live
     /// WordPerfect 8.1 recompiles edited `.wcm` source cleanly on play.
     pub fn strip_compiled_macro_packets(&mut self) {
+        self.clear_packets(&[0x0A, 0x13, 0x15]);
+    }
+
+    /// Empty the slots of all packets of the given types.
+    pub(crate) fn clear_packets(&mut self, types: &[u8]) {
         for pkt in &mut self.packets {
-            if matches!(pkt.packet_type, 0x0A | 0x13 | 0x15) {
+            if types.contains(&pkt.packet_type) {
                 pkt.data.clear();
                 pkt.packet_type = 0x00;
                 pkt.flags = 0x00;
