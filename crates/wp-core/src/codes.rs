@@ -264,6 +264,12 @@ impl RawVariableFunction {
         self.group == 0xD0 && matches!(self.subgroup, 0x01..=0x03 | 0x14..=0x16)
     }
 
+    /// Returns `true` for a soft end-of-line (`0xD0 0x14..=0x16`) that does not stand for a space:
+    /// WP 8.1 writes it where a line ends after a hyphen, a tab or the edge of a box.
+    pub fn is_soft_eol_without_space(&self) -> bool {
+        self.group == 0xD0 && matches!(self.subgroup, 0x14..=0x16)
+    }
+
     /// Returns `true` for a variable-length soft end-of-line that also triggers a soft page break (`0xD0 0x03` / `0x16`).
     pub fn is_soft_eol_soft_page(&self) -> bool {
         self.group == 0xD0 && matches!(self.subgroup, 0x03 | 0x16)
@@ -4068,7 +4074,7 @@ impl Token {
             }
             Token::RawSingleByte(0x84) => Some('-'),
             Token::RawVariable(v) if v.is_hard_eol() || v.is_hard_page() => Some('\n'),
-            Token::RawVariable(v) if v.is_soft_eol() => Some(' '),
+            Token::RawVariable(v) if v.is_soft_eol() && !v.is_soft_eol_without_space() => Some(' '),
             Token::AttrOn(_)
             | Token::AttrOff(_)
             | Token::MarginLeft(_)

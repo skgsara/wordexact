@@ -3204,7 +3204,7 @@ impl JsonSession {
                 let k = parse_wmk_kind(&kind)?;
                 let occ = parse_occ(&occurrence)?;
                 let toks = Self::parse_hf_tokens(&text);
-                let pid = self.doc.insert_watermark(k, occ, &toks, shading_pct);
+                let pid = self.doc.insert_watermark(k, occ, &toks, shading_pct.or(Some(25)));
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
             Command::DiscontinueWatermark { kind } => {

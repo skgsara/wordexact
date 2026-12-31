@@ -2592,6 +2592,7 @@ fn make_token_pending_item(
                 hyperlink_slot: None,
             })
         }
+        Token::RawVariable(raw) if raw.is_soft_eol_without_space() => None,
         Token::RawVariable(raw) if raw.is_soft_eol() || raw.is_soft_eol_soft_page() => {
             let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(' ');
             let metric_style = FontStyle {
@@ -2679,7 +2680,6 @@ fn layout_subdocument_lines(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     uses_total_pages: &mut bool,
-    default_shading_pct: u8,
     note_num_override: Option<(crate::codes::NoteKind, u32, PageNumberMethod)>,
 ) -> Vec<LayoutLine> {
     let mut state = LayoutState {
@@ -2725,7 +2725,7 @@ fn layout_subdocument_lines(
         first_line_hang_wpu: 0,
         in_block_protect: false,
         watermarks: [None; 2],
-        text_shading_pct: default_shading_pct.min(100),
+        text_shading_pct: 100,
         footnote_seq: 1,
         endnote_seq: 1,
         footnote_method: page_state.footnote_method,
@@ -3303,7 +3303,6 @@ fn compute_page_chrome(
                         metrics,
                         options,
                         uses_total_pages,
-                        100,
                         None,
                     );
                     if let Some(last) = hlines.last() {
@@ -3342,7 +3341,6 @@ fn compute_page_chrome(
                         metrics,
                         options,
                         uses_total_pages,
-                        100,
                         None,
                     );
                     if let Some(last) = flines.last() {
@@ -3402,7 +3400,8 @@ fn compute_page_chrome(
         body_bottom_wpu = body_bottom_wpu.min(sep_y);
     }
 
-    // Active watermarks (Watermark A, Watermark B), centered vertically without altering body bounds.
+    // Active watermarks (Watermark A, Watermark B). They start at the top margin and are black, like
+    // any text, unless codes in them say otherwise; WP 8.1 puts a shade and Center Page into new ones.
     let watermark_pids: Vec<u16> =
         [crate::codes::WatermarkKind::WatermarkA, crate::codes::WatermarkKind::WatermarkB]
             .into_iter()
@@ -3426,15 +3425,24 @@ fn compute_page_chrome(
                 metrics,
                 options,
                 uses_total_pages,
-                25,
                 None,
             );
-            if let Some(last) = wlines.last() {
-                let block_h = (last.y_top_wpu + last.line_height_wpu).max(0);
-                let avail_top = state.margin_top_wpu;
-                let avail_bot = (state.page_height_wpu - state.margin_bottom_wpu).max(avail_top);
-                let dy = avail_top + ((avail_bot - avail_top - block_h).max(0)) / 2;
+            shift_lines_y(&mut wlines, state.margin_top_wpu);
+            let centered = sub_toks.iter().fold(false, |on, t| match t {
+                Token::RawVariable(rv) => rv.center_page_mode().map_or(on, |m| {
+                    use crate::codes::CenterPageMode::{CurrentOn, PagesOn};
+                    matches!(m, CurrentOn | PagesOn)
+                }),
+                _ => on,
+            });
+            if centered {
+                let boxes = wlines.iter().flat_map(|l| &l.boxes).map(|b| b.y_wpu + b.height_wpu);
+                let text = wlines.iter().map(|l| l.y_top_wpu + l.line_height_wpu);
+                let foot = text.chain(boxes).max().unwrap_or(0);
+                let dy = (state.page_height_wpu - state.margin_bottom_wpu - foot).max(0) / 2;
                 shift_lines_y(&mut wlines, dy);
+                let page_boxes = wlines.iter_mut().flat_map(|l| &mut l.boxes);
+                page_boxes.filter(|b| b.anchor == crate::codes::BoxAnchor::Page).for_each(|b| b.shift(0, dy));
             }
             lines.append(&mut wlines);
         }
@@ -5659,7 +5667,6 @@ fn layout_pending_endnotes_into(
                 metrics,
                 options,
                 uses_total_pages,
-                100,
                 Some((crate::codes::NoteKind::Endnote, note.num, state.endnote_method)),
             )
         } else {
@@ -5831,7 +5838,6 @@ impl<'a> BlockNotes<'a> {
             self.metrics,
             self.options,
             uses_total_pages,
-            100,
             Some((note.kind, note.num, note.method)),
         )
     }
@@ -6067,6 +6073,8 @@ fn layout_single_page(
         let mut table_fills: Vec<LayoutRect> = Vec::new();
         let mut table_rules: Vec<LayoutRule> = Vec::new();
         let mut graphics_boxes: Vec<LayoutGraphicsBox> = Vec::new();
+        // Empty lines before the end of the page stay beside the boxes when there is no room below.
+        let mut empty_to_page_end = false;
         let mut active_exclusions: Vec<BoxExclusion> = page_boxes.values().copied().collect();
         let mut endnote_lines: Vec<LayoutLine> = Vec::new();
         let mut comments: Vec<LayoutComment> = Vec::new();
@@ -6462,7 +6470,6 @@ fn layout_single_page(
                                     metrics,
                                     options,
                                     &mut page_uses_total_pages,
-                                    100,
                                     Some((crate::codes::NoteKind::Footnote, num, state.footnote_method)),
                                 );
                                 page_footnotes.push(flines);
@@ -6745,24 +6752,30 @@ fn layout_single_page(
                                 (state.margin_left_wpu, page_width_wpu - state.margin_right_wpu),
                             );
                         }
-                        let over = placed.exclusion.as_ref().map_or(0, |e| e.y1_wpu)
-                            - chrome.body_bottom_wpu;
-                        if over > 0 && at_start && !lines.is_empty() {
-                            page_ended_by_overflow = true;
-                            next_page_start_tok = idx;
-                            next_page_state = state.clone();
-                            next_page_f1 = f1_skip_depth;
-                            break;
-                        }
-                        // A box that does not fit below the start of its paragraph moves up.
-                        let above = placed.exclusion.as_ref().map_or(0, |e| e.y0_wpu)
+                        // A box that does not fit moves up, also above its paragraph; text that
+                        // stands before the code then runs beside it.
+                        let over = placed.foot() - chrome.body_bottom_wpu;
+                        let above = placed.exclusion.as_ref().map_or(placed.layout.y_wpu, |e| e.y0_wpu)
                             - chrome.body_top_wpu;
                         if over > 0 && above > 0 {
+                            if at_start && !lines.is_empty() && late_boxes.contains(&idx) {
+                                // That would push the code itself to the next page.
+                                page_ended_by_overflow = true;
+                                next_page_start_tok = idx;
+                                next_page_state = state.clone();
+                                next_page_f1 = f1_skip_depth;
+                                break;
+                            }
                             placed.shift_y(-over.min(above));
                         }
                     }
+                    let covers_text = placed.exclusion.as_ref().is_some_and(|e| e.y0_wpu < y_top_wpu);
                     let text_before = !current.is_empty()
-                        || if in_paragraph { !at_start } else { !lines.is_empty() };
+                        || if in_paragraph {
+                            !at_start || covers_text && !lines.is_empty()
+                        } else {
+                            !lines.is_empty()
+                        };
                     if let Some(area) = placed.exclusion.take().filter(|_| !known) {
                         if text_before && !late_boxes.contains(&idx) && box_retries < MAX_BOX_RETRIES {
                             // Text that stands beside the box was laid out before its code.
@@ -6775,18 +6788,21 @@ fn layout_single_page(
                         active_exclusions.push(area);
                     }
                     boxes::push_box(placed.layout, &mut graphics_boxes);
-                    if current.is_empty() && !active_exclusions.is_empty() {
+                    if current.is_empty() && !active_exclusions.is_empty() && !empty_to_page_end {
                         let fb = default_metrics_for(&state, metrics);
-                        let (eml, emr) = constrain_margins_for_exclusions(
+                        match line_start_beside_boxes(
                             &active_exclusions,
                             &mut y_top_wpu,
                             fb.line_height_wpu,
                             page_width_wpu,
                             state.margin_left_wpu + state.temp_left_indent_wpu,
                             state.margin_right_wpu + state.temp_right_indent_wpu,
-                        );
-                        line_margin_left = eml;
-                        line_margin_right = emr;
+                            chrome.body_bottom_wpu,
+                            (tokens, idx + 1),
+                        ) {
+                            Some(m) => (line_margin_left, line_margin_right) = m,
+                            None => empty_to_page_end = true,
+                        }
                     }
                     idx += 1;
                     continue;
@@ -7528,18 +7544,21 @@ fn layout_single_page(
                 _ => {}
             }
 
-            if current.is_empty() && !active_exclusions.is_empty() {
+            if current.is_empty() && !active_exclusions.is_empty() && !empty_to_page_end {
                 let fb = default_metrics_for(&state, metrics);
-                let (eml, emr) = constrain_margins_for_exclusions(
+                match line_start_beside_boxes(
                     &active_exclusions,
                     &mut y_top_wpu,
                     fb.line_height_wpu,
                     page_width_wpu,
                     state.margin_left_wpu + state.temp_left_indent_wpu,
                     state.margin_right_wpu + state.temp_right_indent_wpu,
-                );
-                line_margin_left = eml;
-                line_margin_right = emr;
+                    chrome.body_bottom_wpu,
+                    (tokens, idx),
+                ) {
+                    Some(m) => (line_margin_left, line_margin_right) = m,
+                    None => empty_to_page_end = true,
+                }
             }
             let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(600) as i64
                 * SUB_WPU_PER_WPU;
@@ -9142,6 +9161,55 @@ fn constrain_margins_for_exclusions(
         return (ml, mr);
     }
     (base_ml, base_mr)
+}
+
+/// `constrain_margins_for_exclusions` for a new line, or `None` if there is no room below the boxes
+/// and only empty lines follow on the page, from token `next.1` on. WP 8.1 leaves those lines where
+/// they are.
+#[allow(clippy::too_many_arguments)]
+fn line_start_beside_boxes(
+    exclusions: &[BoxExclusion],
+    y_top_wpu: &mut i32,
+    line_h_wpu: i32,
+    page_w_wpu: i32,
+    base_ml: i32,
+    base_mr: i32,
+    bottom_wpu: i32,
+    next: (&GapBuffer<Token>, usize),
+) -> Option<(i32, i32)> {
+    let top = *y_top_wpu;
+    let margins =
+        constrain_margins_for_exclusions(exclusions, y_top_wpu, line_h_wpu, page_w_wpu, base_ml, base_mr);
+    if *y_top_wpu > top
+        && *y_top_wpu + line_h_wpu > bottom_wpu
+        && only_empty_lines_follow(next.0, next.1)
+    {
+        *y_top_wpu = top;
+        return None;
+    }
+    Some(margins)
+}
+
+/// `true` if nothing is shown between token `from` and the next hard page or the end.
+fn only_empty_lines_follow(tokens: &GapBuffer<Token>, from: usize) -> bool {
+    let mut deleted = 0usize;
+    for t in tokens.iter_range(from..tokens.len()) {
+        match t {
+            Token::RawFixed { code: 0xF1, payload } => match payload.first() {
+                Some(0) => deleted += 1,
+                Some(1) => deleted = deleted.saturating_sub(1),
+                _ => {}
+            },
+            _ if deleted > 0 => {}
+            Token::HardPage => return true,
+            Token::RawVariable(rv) if rv.is_hard_page() => return true,
+            Token::RawVariable(rv) if rv.is_table_def_on() => return false,
+            t if t.is_line_break() => {}
+            t if t.is_tab() || t.to_plain_text().is_some() => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Shared pure-integer origin `(x_wpu, y_wpu)` for an equation inside its `LayoutGraphicsBox` content rect.

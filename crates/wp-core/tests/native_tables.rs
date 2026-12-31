@@ -305,7 +305,7 @@ fn numbers_and_formulas_are_stored_for_wp() {
 
 #[test]
 fn private_codes_of_older_versions_become_native() {
-    let old = include_bytes!("../../../tests/fixtures/phase9_m3_graphics_tables_eq.wpd");
+    let old = include_bytes!("../../../tests/fixtures/phase9_m3_old_boxes.wpd");
     let private = |t: &Token| matches!(t, Token::RawVariable(v) if v.group == 0xDB && (0x82..=0x86).contains(&v.subgroup));
     let d = Document::from_wpd_bytes(old).unwrap();
     assert!(!d.tokens().iter().any(private));

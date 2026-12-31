@@ -1327,14 +1327,30 @@ pub(crate) fn write_box(
 }
 
 /// Set the numbers shown in captions to the order of the boxes in the text.
-pub(crate) fn number_captions<'a>(prefix: &mut WpdPrefix, tokens: impl IntoIterator<Item = &'a Token>) {
+pub(crate) fn number_captions(prefix: &mut WpdPrefix, tokens: &[Token]) {
+    for (pid, text) in caption_updates(prefix, tokens) {
+        prefix.update_subdocument_packet(pid, &text);
+    }
+}
+
+/// Caption packets whose number is not that of the box in the text, with their new text.
+pub(crate) fn caption_updates<'a>(
+    prefix: &WpdPrefix,
+    tokens: impl IntoIterator<Item = &'a Token>,
+) -> Vec<(u16, Vec<Token>)> {
     let mut counts = [0u32; 5];
+    let mut deleted = 0usize;
+    let mut updates = Vec::new();
     for t in tokens {
-        let Token::RawVariable(rv) = t else { continue };
-        if rv.group != 0xDF {
-            continue;
+        // Boxes that are kept only for Undo have no number.
+        if let Token::RawFixed { code: 0xF1, payload } = t {
+            match payload.first() {
+                Some(0) => deleted += 1,
+                Some(1) => deleted = deleted.saturating_sub(1),
+                _ => {}
+            }
         }
-        let Some(s) = BoxSpec::read(rv, prefix).filter(|s| (0x81..=0x85).contains(&s.counter)) else { continue };
+        let Some(s) = numbered_box(prefix, t).filter(|_| deleted == 0) else { continue };
         let count = &mut counts[usize::from(s.counter - 0x81)];
         *count += 1;
         let Some(text) = prefix.packet_by_id(s.caption_pid).and_then(|p| p.subdocument_stream_bytes()) else { continue };
@@ -1346,7 +1362,39 @@ pub(crate) fn number_captions<'a>(prefix: &mut WpdPrefix, tokens: impl IntoItera
             continue;
         }
         text.splice(from + 1..to, number.chars().map(Token::Char));
-        prefix.update_subdocument_packet(s.caption_pid, &text);
+        updates.push((s.caption_pid, text));
+    }
+    updates
+}
+
+fn numbered_box(prefix: &WpdPrefix, t: &Token) -> Option<BoxSpec> {
+    let Token::RawVariable(rv) = t else { return None };
+    if rv.group != 0xDF {
+        return None;
+    }
+    BoxSpec::read(rv, prefix).filter(|s| (0x81..=0x85).contains(&s.counter))
+}
+
+/// Give every box in `new` a caption of its own when its caption is also that of an earlier box in
+/// `new` or of one in `old`, because the captions show different numbers.
+pub(crate) fn separate_captions<'a>(
+    prefix: &mut WpdPrefix,
+    old: impl IntoIterator<Item = &'a Token>,
+    new: &mut [Token],
+) {
+    if !new.iter().any(|t| numbered_box(prefix, t).is_some_and(|s| s.caption_pid != 0)) {
+        return;
+    }
+    let caption = |prefix: &WpdPrefix, t: &Token| numbered_box(prefix, t).map(|s| s.caption_pid).filter(|&p| p != 0);
+    let mut used: std::collections::BTreeSet<u16> =
+        old.into_iter().filter_map(|t| caption(prefix, t)).collect();
+    for t in new {
+        let Some(pid) = caption(prefix, t).filter(|&p| !used.insert(p)) else { continue };
+        let Some(p) = prefix.packet_by_id(pid).cloned() else { continue };
+        let copy = prefix.append_packet(p.flags, p.packet_type, p.use_count, p.data);
+        if let Token::RawVariable(rv) = t {
+            rv.remap_prefix_ids(&[(pid, copy)].into());
+        }
     }
 }
 

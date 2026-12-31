@@ -114,6 +114,35 @@ options of a kind into its box style; wordexact writes them as overrides in each
 Many legal forms draw the vertical rulings of their paper as horizontal lines 12 WPU long and 13200
 thick, in a header.
 
+## Boxes near the end of a page
+
+Measured in live WP 8.1 with boxes 3600 high after 35, 41 and 45 lines of text:
+
+- A paragraph box that would reach below the text moves up until its foot is at the bottom margin,
+  also above its own paragraph. The text there then runs beside it. The box goes to the next page
+  only if the line with its code does.
+- Empty lines before a hard page or the end of the text stay on the page of the box, over it, when
+  there is no room below it. When text follows, the lines go below the box or to the next page.
+
+## Boxes in watermarks
+
+Measured in live WP 8.1 (on screen) with a picture and a text box in a watermark:
+
+- A watermark is black and starts at the top margin. Its shade comes from `D4 19` and its place in
+  the middle of the page from `D1 04`, both of which the Watermark macro of WP writes.
+- Center Page moves the boxes with the text. The free space is counted from the foot of the lowest box.
+- `D4 19` shades neither pictures nor the text in text boxes.
+- Text of the page runs over all of it, and is not moved by the boxes.
+
+wordexact drew all watermarks centered in 25 % gray before. New ones get both codes, so they look as
+before, now also in WP. Watermarks that older versions wrote without the codes appear as WP shows them.
+
+## Copying
+
+Boxes copied to another document take their picture, text, caption and style packets with them. Boxes
+copied within a document share them, except for the caption, which holds the number of the box. Captions
+are numbered again when a box is inserted, pasted, cut or restored.
+
 ## Reveal Codes
 
 WP shows `[Box]` and `[Graph Line]` for all kinds. Only with the cursor on the code does it show
@@ -130,7 +159,9 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
   metafile (WMF): the box has its size and border but no picture.
 - Gradient and pattern fills are drawn in one average color.
 - The GUI has commands to insert boxes and lines, but none to edit, move or resize an existing one.
-- `fax4.wpt`: a box at the foot of the page goes to a second page.
+- A paragraph box centered next to an earlier one: WP centers it in the space that is left, wordexact
+  puts it below. In `phase9_m3_graphics_tables_eq.wpd` WP has one table row fewer on page 2.
+- A box as high as the page with text in the same paragraph: wordexact puts the text below the margin.
 - Graphics were compared with WP on screen only. Our PS and PDF agree with each other but were not compared with
   WP's own PostScript output.
 - WP shows a text box with a fixed height of 700 WPU with its second row cut off; wordexact shows

@@ -413,7 +413,10 @@ fn region_state(state: &LayoutState) -> LayoutState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codes::{ColumnType, HeaderFooterOccurrence, TabAlign, TableCellSpan, WatermarkKind};
+    use crate::codes::{
+        BoxAnchor, ColumnType, GraphicsBoxDef, GraphicsBoxKind, HeaderFooterOccurrence, TabAlign,
+        TableCellSpan, WatermarkKind,
+    };
     use std::cell::Cell;
 
     /// Counts how many characters are measured.
@@ -598,6 +601,46 @@ mod tests {
             doc.insert_columns_off();
             docs.push(doc);
         }
+
+        // Boxes in header rows, in cells across pages, beside tables, in columns and a watermark.
+        let mut doc = Document::new();
+        let text_box = |doc: &mut Document, width, height, anchor| {
+            let def = GraphicsBoxDef {
+                kind: GraphicsBoxKind::TextBox,
+                width_wpu: width,
+                height_wpu: height,
+                anchor,
+                ..GraphicsBoxDef::default()
+            };
+            doc.insert_text_box(&text(2), def, None);
+            doc.set_cursor(doc.tokens().len());
+            let last = doc.tokens().iter().rposition(|t| matches!(t, Token::RawVariable(r) if r.group == 0xDF));
+            doc.tokens()[last.expect("box")].clone()
+        };
+        let small = text_box(&mut doc, 900, 500, BoxAnchor::Paragraph);
+        let inline = text_box(&mut doc, 700, 400, BoxAnchor::Character);
+        let page = text_box(&mut doc, 2000, 3000, BoxAnchor::Page);
+        let mark = [text(3), vec![inline.clone()]].concat();
+        doc.insert_watermark(WatermarkKind::WatermarkA, HeaderFooterOccurrence::Every, &mark, None);
+        let cells: Vec<Vec<Token>> = (0..180)
+            .map(|i| match i {
+                1 => [vec![inline.clone()], text(1)].concat(),
+                61 => [text(200), vec![small.clone()], text(500), vec![inline.clone()], text(300)].concat(),
+                _ if i % 7 == 0 => [vec![small.clone()], text(1 + i % 11)].concat(),
+                _ => text(1 + (i * 5) % 17),
+            })
+            .collect();
+        doc.insert_table(3, 60, None, &cells, None);
+        doc.set_cursor(doc.tokens().len());
+        doc.insert_token(page.clone());
+        doc.insert_tokens(&text(300));
+        doc.insert_columns_define(ColumnType::Newspaper, 2, 300, None, 65_536);
+        for i in 0..4 {
+            doc.insert_tokens(&[vec![small.clone()], text(20 + 150 * i)].concat());
+            doc.insert_column_break();
+        }
+        doc.insert_columns_off();
+        docs.push(doc);
 
         for doc in &mut docs {
             for cursor in [doc.min_cursor(), doc.tokens().len() / 2, doc.tokens().len()] {

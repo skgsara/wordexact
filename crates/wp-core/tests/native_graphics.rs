@@ -411,3 +411,199 @@ fn turned_text_is_exported_turned() {
     let ps = wp_core::export_postscript_document(&out);
     assert!(String::from_utf8_lossy(ps.as_ref()).contains("gsave [0 1 -1 0 "));
 }
+
+fn page_box(anchor: wp_core::BoxAnchor, y: i32, width: i32, height: i32) -> GraphicsBoxDef {
+    let base = def(GraphicsBoxKind::TextBox, width, height);
+    GraphicsBoxDef { anchor, y_offset_wpu: y, ..base }
+}
+
+/// WP 8.1 moves a paragraph box that reaches below the text up, also above its paragraph. With 35,
+/// 41 or 45 lines before it and an offset of 3000 or 0 the box stands at the same place.
+#[test]
+fn a_paragraph_box_that_does_not_fit_moves_up() {
+    for (lines, offset) in [(35, 3000), (41, 3000), (45, 0)] {
+        let mut doc = Document::new();
+        for i in 0..lines {
+            doc.insert_str(&format!("Line {i}"));
+            doc.insert_token(Token::HardReturn);
+        }
+        doc.insert_text_box(&chars("Box"), page_box(wp_core::BoxAnchor::Paragraph, offset, 2400, 3600), None);
+        doc.insert_str("text of the paragraph");
+        let out = layout(&doc);
+        assert_eq!(out.pages[0].graphics_boxes.len(), 1, "{lines} {offset}");
+        let b = &out.pages[0].graphics_boxes[0];
+        assert_eq!(b.y_wpu + b.height_wpu, out.pages[0].body_bottom_wpu, "{lines} {offset}");
+    }
+}
+
+/// Empty lines before a hard page stay on the page of a box that leaves no room for text.
+#[test]
+fn empty_lines_beside_a_full_box_do_not_make_a_page() {
+    let mut doc = Document::new();
+    doc.insert_text_box(&chars("Box"), page_box(wp_core::BoxAnchor::Page, 0, 9840, 13_400), None);
+    doc.insert_token(Token::HardReturn);
+    doc.insert_token(Token::HardPage);
+    doc.insert_str("after");
+    let out = layout(&doc);
+    assert_eq!(out.pages.len(), 2);
+    assert_eq!(out.pages[1].lines[0].text(), "after");
+
+    // Text has to go to the next page, though.
+    let mut doc = Document::new();
+    doc.insert_text_box(&chars("Box"), page_box(wp_core::BoxAnchor::Page, 0, 9840, 13_400), None);
+    doc.insert_token(Token::HardReturn);
+    doc.insert_str("text");
+    let out = layout(&doc);
+    assert!(out.pages[0].lines.iter().all(|l| l.text() != "text"));
+    assert_eq!((out.pages.len(), out.pages[1].lines[0].text()), (2, "text".to_string()));
+}
+
+/// Pages with boxes in the text, a header and a watermark are the same whether they are laid out
+/// again after each change or all at once.
+#[test]
+fn boxes_are_placed_the_same_after_each_change() {
+    let mut doc = Document::new();
+    let mut boxes = Document::new();
+    boxes.insert_image_box(&png(), def(GraphicsBoxKind::Image, 1000, 500), None).unwrap();
+    let picture: Vec<Token> = codes(&boxes).into_iter().map(Token::RawVariable).collect();
+    *doc.ensure_wpd_prefix_mut() = boxes.wpd_prefix().unwrap().clone();
+    let every = wp_core::HeaderFooterOccurrence::Every;
+    doc.insert_header_footer(wp_core::HeaderFooterKind::HeaderA, every, &picture);
+    doc.insert_watermark(wp_core::WatermarkKind::WatermarkA, every, &[chars("Draft"), picture.clone()].concat(), None);
+    for i in 0..6 {
+        doc.insert_str(&"words and more words ".repeat(60 + 90 * i));
+        doc.insert_text_box(&chars("Beside"), def(GraphicsBoxKind::TextBox, 2400, 1500), Some(&chars("caption")));
+        doc.insert_token(Token::HardReturn);
+    }
+    let mut cache = wp_core::IncrementalLayoutCache::new();
+    let options = LayoutOptions::default();
+    let mut check = |doc: &Document, step: usize| {
+        let kept = cache.update(doc, &FallbackMetrics, &options).clone();
+        assert!(kept == layout(doc), "step {step}");
+    };
+    check(&doc, 0);
+    let marks = layout(&doc);
+    assert!(marks.pages.len() > 3);
+    let first = &marks.pages[0].watermark_lines;
+    assert!(marks.pages.iter().all(|p| std::sync::Arc::ptr_eq(&p.watermark_lines, first)));
+    for step in 1..60 {
+        let at = doc.min_cursor() + (step * 977) % (doc.tokens().len() - doc.min_cursor());
+        doc.set_cursor(at);
+        match step % 5 {
+            0 => drop(doc.delete_range(at, at + 40)),
+            1 => {
+                doc.insert_text_box(&chars("New"), def(GraphicsBoxKind::TextBox, 1500, 800), Some(&chars("x")));
+            }
+            2 => doc.insert_tokens(&picture),
+            _ => doc.insert_str("more text "),
+        }
+        check(&doc, step);
+    }
+}
+
+/// Copying to another document takes the picture, text and caption packets along; a second copy in
+/// the same document gets a caption of its own, and cutting numbers the rest again.
+#[test]
+fn boxes_keep_their_packets_when_copied_and_cut() {
+    let caption = |doc: &Document| -> Vec<String> {
+        codes(doc)
+            .iter()
+            .map(|c| {
+                let pid = BoxSpec::read(c, doc.wpd_prefix().unwrap()).unwrap().caption_pid;
+                doc.subdocument_tokens(pid).unwrap().iter().filter_map(Token::to_plain_text).collect()
+            })
+            .collect()
+    };
+    let shown = |doc: &Document| {
+        let out = layout(&reload(doc));
+        let all: Vec<_> = out.pages.iter().flat_map(|p| &p.graphics_boxes).map(|b| b.content.clone()).collect();
+        assert!(!all.is_empty());
+        all.iter().all(|c| match c {
+            LayoutBoxContent::TextBox { lines } => lines.iter().any(|l| l.text() == "Inside"),
+            c => c.graphic().is_some_and(|g| match &*g {
+                wp_core::DecodedGraphic::Raster(r) => r.composite_over_white_rgb888().starts_with(&[200, 30, 30]),
+                wp_core::DecodedGraphic::Vector(v) => !v.primitives.is_empty(),
+            }),
+        })
+    };
+    let mut from = Document::new();
+    from.insert_str("before ");
+    from.insert_image_box(&png(), def(GraphicsBoxKind::Image, 1000, 500), Some(&chars("Picture"))).unwrap();
+    from.insert_text_box(&chars("Inside"), def(GraphicsBoxKind::Image, 1200, 700), Some(&chars("Text")));
+    let copied = from.tokens_range(0, from.tokens().len());
+    let packets = |d: &Document, kind: u8| d.wpd_prefix().unwrap().packets.iter().filter(|p| p.packet_type == kind).count();
+
+    // The other document has packets of its own with the same numbers.
+    let mut to = Document::new();
+    to.insert_text_box(&chars("Inside"), def(GraphicsBoxKind::TextBox, 900, 400), None);
+    to.set_cursor(to.tokens().len());
+    to.insert_tokens_from(from.wpd_prefix(), &copied);
+    assert_eq!(packets(&to, 0x6F), packets(&from, 0x6F));
+    assert_eq!(codes(&to).len(), 3);
+    assert!(shown(&to));
+    for (a, b) in codes(&to)[1..].iter().zip(codes(&from)) {
+        let (a, b) = (BoxSpec::read(a, to.wpd_prefix().unwrap()).unwrap(), BoxSpec::read(&b, from.wpd_prefix().unwrap()).unwrap());
+        assert_eq!((a.kind(), a.width, a.height), (b.kind(), b.width, b.height));
+    }
+
+    // Twice in the same document.
+    from.set_cursor(from.tokens().len());
+    let prefix = from.wpd_prefix().cloned();
+    from.begin_undo_capture();
+    from.insert_tokens_from(prefix.as_ref(), &copied);
+    let entry = from.finish_undo_capture(None, None).unwrap();
+    let four = ["Figure 1 Picture", "1 Text", "Figure 2 Picture", "2 Text"];
+    assert_eq!(caption(&from), four);
+    assert_eq!(caption(&reload(&from)), four);
+    from.apply_undo(&entry);
+    assert_eq!(caption(&from), four[..2]);
+    from.apply_redo(&entry);
+    assert_eq!(caption(&from), four);
+
+    // Cut the first one.
+    let first = from.tokens().iter().position(|t| matches!(t, Token::RawVariable(r) if is_graphics_code(r))).unwrap();
+    from.begin_undo_capture();
+    from.delete_range(first, first + 1);
+    let entry = from.finish_undo_capture(None, None).unwrap();
+    assert_eq!(caption(&from), ["1 Text", "Figure 1 Picture", "2 Text"]);
+    from.apply_undo(&entry);
+    assert_eq!(caption(&from), four);
+}
+
+/// Live WP 8.1: a watermark without codes is black and starts at the top margin. Shade and Center
+/// Page come from codes in it; the shade is not for its pictures and text boxes, the center is.
+#[test]
+fn watermarks_are_shaded_and_centered_by_their_codes_only() {
+    use wp_core::{CenterPageMode, HeaderFooterOccurrence, WatermarkKind};
+    let mut boxes = Document::new();
+    boxes.insert_image_box(&png(), page_box(wp_core::BoxAnchor::Page, 4000, 3000, 2000), None).unwrap();
+    boxes.insert_text_box(&chars("Box"), page_box(wp_core::BoxAnchor::Page, 7000, 4000, 1500), None);
+    let boxed: Vec<Token> = codes(&boxes).into_iter().map(Token::RawVariable).collect();
+    let page = |codes: Vec<RawVariableFunction>| {
+        let mut doc = Document::new();
+        *doc.ensure_wpd_prefix_mut() = boxes.wpd_prefix().unwrap().clone();
+        let text = [codes.into_iter().map(Token::RawVariable).collect(), chars("Draft"), boxed.clone()].concat();
+        doc.insert_watermark(WatermarkKind::WatermarkA, HeaderFooterOccurrence::Every, &text, None);
+        let mut page = layout(&doc).pages.remove(0);
+        page.graphics_boxes.sort_by_key(|b| b.y_wpu);
+        page
+    };
+    let shade = RawVariableFunction::text_shading(25);
+    let center = RawVariableFunction::center_page_code(CenterPageMode::CurrentOn);
+    let plain = page(vec![]);
+    let top = |p: &wp_core::PageLayout| p.watermark_lines[0].y_top_wpu;
+    let color = |p: &wp_core::PageLayout| p.watermark_lines[0].glyphs[0].color_rgb;
+    assert_eq!((top(&plain), color(&plain)), (1200, [0; 3]));
+    assert_eq!(plain.graphics_boxes[0].y_wpu, 5200);
+
+    let both = page(vec![shade, center]);
+    let moved = top(&both) - top(&plain);
+    assert!((1000..1200).contains(&moved), "WP moves this one by about 1090: {moved}");
+    assert_eq!(color(&both), [191; 3]);
+    for (a, b) in plain.graphics_boxes.iter().zip(&both.graphics_boxes) {
+        assert_eq!(b.y_wpu - a.y_wpu, moved);
+    }
+    assert_eq!(both.graphics_boxes[0].content, plain.graphics_boxes[0].content);
+    let LayoutBoxContent::TextBox { lines } = &both.graphics_boxes[1].content else { panic!() };
+    assert_eq!(lines[0].glyphs[0].color_rgb, [0; 3]);
+}

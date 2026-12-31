@@ -3273,7 +3273,7 @@ impl Interpreter {
                     .map(|v| v.as_i64().clamp(1, 100) as u8);
                 let toks: Vec<Token> = text.chars().map(Token::Char).collect();
                 host.document_mut()
-                    .insert_watermark(kind, HeaderFooterOccurrence::Every, &toks, shading);
+                    .insert_watermark(kind, HeaderFooterOccurrence::Every, &toks, shading.or(Some(25)));
             }
             "commentcreate" => {
                 let text = Self::arg(&args, &["text"], 0)

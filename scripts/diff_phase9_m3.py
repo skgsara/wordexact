@@ -543,7 +543,7 @@ def build_fixture(wp_cli: Path, fixture: Path, font_dirs: list[Path]) -> dict:
             "cmd": "table_set_cell_formula",
             "row": pmt_r,
             "col": 3,
-            "formula": "PMT(0.05/12, 12, -1000)",
+            "formula": "PMT(0.05/12, 1000, 12, 0)",
             "num_format": {"currency": 2},
         })
         s.send({
@@ -554,21 +554,21 @@ def build_fixture(wp_cli: Path, fixture: Path, font_dirs: list[Path]) -> dict:
             "num_format": {"percent": 1},
         })
 
-        # Add inline Floating Cells after Table1 on Page 3.
+        # Add inline Floating Cells after the table on Page 3.
         s.send({"cmd": "move_cursor", "direction": "doc_end"})
         s.send({"cmd": "press_key", "key": "enter"})
         s.send({"cmd": "insert_text", "text": "Executive Summary — Total Order Value: "})
         s.send({
             "cmd": "insert_floating_cell",
             "name": "TotalAmt",
-            "formula": f"Table1.D{sub_r + 1}",
+            "formula": f"TABLE_A.D{sub_r + 1}",
             "num_format": {"currency": 2},
         })
         s.send({"cmd": "insert_text", "text": " | Estimated Tax (8%): "})
         s.send({
             "cmd": "insert_floating_cell",
             "name": "TaxAmt",
-            "formula": f"Table1.D{sub_r + 1}*0.08",
+            "formula": f"TABLE_A.D{sub_r + 1}*0.08",
             "num_format": {"currency": 2},
         })
         s.send({"cmd": "recalculate_tables"})
@@ -611,8 +611,7 @@ def verify_fixture(wp_cli: Path, fixture: Path, out_dir: Path, font_dirs: list[P
     for fd in font_dirs:
         font_args.extend(["--font-dir", str(fd)])
 
-    # 1. Canonical WPD round-trip. The fixture holds the private table codes (0xDB 0x82..0x86) that
-    # wordexact wrote before it knew WP's own; the first save converts them, further ones change nothing.
+    # 1. Canonical WPD round-trip.
     native = out_dir / "native.wpd"
     rt_wpd = out_dir / "roundtrip.wpd"
     for src, dst in ((fixture, native), (native, rt_wpd)):

@@ -13,7 +13,7 @@ Verified directly against native `xwp` probe captures (`p_wmk2.wpd`, `p_ftn2.wpd
 | **Inline Note Number** | `0xDA 0x0E`/`0x0F` (FN), `0x10`/`0x11` (EN) | `InlineNumberKind::{FootnoteNumber, EndnoteNumber}` | Displayed superscript/inline ref inside note wrapper |
 | **Endnote Placement** | `0xD3 0x14` / `0xD3 0x15` | `22 B` (restart flag `body[4]`) + `14 B` | Flushes pending endnotes at marker |
 | **Watermark A / B** | `0xD6 0x04` / `0xD6 0x05` | `21 B` framing → `0x08` subdoc (`0` = discontinue) | `HeaderFooterOccurrence` (`Every`/`Odd`/`Even`) |
-| **Text Shading** | `0xD4 0x19` | Shading percentage byte | `25%` default → RGB `[191, 191, 191]` |
+| **Text Shading** | `0xD4 0x19` | Shading percentage byte | `25%` → RGB `[191, 191, 191]`; black without the code, see [23](23-native-graphics.md) |
 | **Page Suppress Mask** | `0xD1 0x08` (`Suppress`) | `SUPPRESS_WATERMARK_A = 0x40` (64), `SUPPRESS_WATERMARK_B = 0x80` (128) | Empirically verified on Page 2 (`p_wmk2.wpd`) |
 | **Comment** | `0xD4 0x1D` | `27 B` → Packet `0x1B` (`flags=0x01`, `[01 00 <pid_le> 00]`) → `0x08` subdoc | Excluded from PDF body text / `pdftotext` |
 | **Bookmark / QuickMark** | `0xD4 0x25` | `13 B` → Packet `0x09` (`0x08` point, `0x48` QuickMark, `0x88`/`0xC8` paired start/end) | Selected bookmarks wrap range |

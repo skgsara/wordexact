@@ -539,8 +539,9 @@ impl Document {
             }
         }
         self.note_undo_marks(std::slice::from_ref(&token));
-        self.tokens.insert(p, token);
+        self.tokens.insert(p, token.clone());
         self.record_edit(p, p, 1);
+        self.renumber_captions([&token]);
     }
 
     fn remove_token_raw(&mut self, pos: usize) -> Token {
@@ -553,10 +554,27 @@ impl Document {
             });
         }
         self.record_edit(pos, pos + 1, -1);
+        self.renumber_captions([&removed]);
         removed
     }
 
     fn splice_tokens_raw(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: Vec<Token>,
+    ) -> Vec<Token> {
+        let boxes: Vec<Token> = replacement
+            .iter()
+            .filter(|t| matches!(t, Token::RawVariable(rv) if rv.group == 0xDF))
+            .cloned()
+            .collect();
+        let removed = self.splice_tokens_only(start, end, replacement);
+        self.renumber_captions(boxes.iter().chain(&removed));
+        removed
+    }
+
+    fn splice_tokens_only(
         &mut self,
         start: usize,
         end: usize,
@@ -1427,7 +1445,31 @@ impl Document {
                 self.ensure_wpd_prefix_mut().adopt_packets(source, &mut tokens);
             }
         }
+        if let Some(prefix) = self.wpd_prefix.as_mut() {
+            crate::native_graphics::separate_captions(prefix, self.tokens.iter(), &mut tokens);
+        }
         self.insert_tokens(&tokens);
+    }
+
+    /// Number the captions of boxes again after `changed` tokens came or went.
+    fn renumber_captions<'a>(&mut self, changed: impl IntoIterator<Item = &'a Token>) {
+        let is_box = |t: &Token| matches!(t, Token::RawVariable(rv) if rv.group == 0xDF && rv.subgroup < 3);
+        if !changed.into_iter().any(is_box) {
+            return;
+        }
+        let Some(prefix) = &self.wpd_prefix else { return };
+        let updates = crate::native_graphics::caption_updates(prefix, self.tokens.iter());
+        if updates.is_empty() {
+            return;
+        }
+        self.snapshot_prefix_replace_if_capturing();
+        if let Some(prefix) = self.wpd_prefix.as_mut() {
+            for (pid, text) in updates {
+                prefix.update_subdocument_packet(pid, &text);
+            }
+        }
+        // Pages with these boxes can stand anywhere in the document.
+        self.note_prefix_mutated();
     }
 
     /// Delete tokens within `[start, end)` while keeping paired attributes balanced across boundaries.
@@ -3192,8 +3234,8 @@ impl Document {
         ok
     }
 
-    /// Append a Watermark A/B (`0xD6 0x04/0x05`) subdocument packet (defaulting to 25% shading
-    /// if `shading_pct` is provided and no shading token is already present) and insert its code.
+    /// Insert a Watermark A/B (`0xD6 0x04/0x05`). With `shading_pct` its text gets that shade, if it
+    /// has none yet, and is centered on the page; otherwise WP shows it black, from the top margin.
     pub fn insert_watermark(
         &mut self,
         kind: crate::codes::WatermarkKind,
@@ -3209,6 +3251,9 @@ impl Document {
             if !has_shading {
                 sub_toks.push(Token::RawVariable(RawVariableFunction::text_shading(pct)));
             }
+            // The Watermark macro of WP 8.1 writes both codes.
+            let center = RawVariableFunction::center_page_code(crate::codes::CenterPageMode::CurrentOn);
+            sub_toks.push(Token::RawVariable(center));
         }
         sub_toks.extend(content_tokens.iter().cloned());
         let pid = self
@@ -3872,9 +3917,6 @@ impl Document {
 
     fn insert_box_code(&mut self, code: RawVariableFunction) {
         self.insert_token(Token::RawVariable(code));
-        if let Some(prefix) = self.wpd_prefix.as_mut() {
-            crate::native_graphics::number_captions(prefix, self.tokens.iter());
-        }
     }
 
     /// Insert a graphics line (`0xDF 0x03`).
@@ -4505,6 +4547,15 @@ impl Document {
             })
         });
         if done {
+            // A single number is typed text to WP, not a formula to calculate.
+            let (row, index) = (row.unwrap_or(ctx.row), col.unwrap_or(ctx.col));
+            let number = crate::native_formula::literal_number(&crate::native_formula::encode_formula(formula, 0, 0));
+            let text = number.and_then(|v| native_table::NumberType::encode(num_format).format(v));
+            let tables = scan_doc_tables(&self.tokens);
+            let cell = tables.get(ctx.table_index).and_then(|t| t.rows.get(row)?.cells.get(index));
+            if let (Some(text), Some(cell)) = (text, cell) {
+                self.replace_cell_text(cell.body_start, cell.end_tok, &text);
+            }
             let _ = self.recalculate_tables();
             self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
         }

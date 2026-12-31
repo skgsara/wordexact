@@ -136,6 +136,13 @@ impl Placed {
         }
     }
 
+    /// Bottom of the box and its caption.
+    pub(super) fn foot(&self) -> i32 {
+        let b = &self.layout;
+        let lines = b.caption_lines.iter().map(|l| l.y_top_wpu + l.line_height_wpu);
+        lines.fold(b.y_wpu + b.height_wpu, i32::max)
+    }
+
     pub(super) fn shift_y(&mut self, dy: i32) {
         self.layout.shift(0, dy);
         if let Some(e) = &mut self.exclusion {
@@ -272,7 +279,6 @@ fn box_text(at: &Place, tokens: Vec<Token>, width: i32) -> RegionLayoutOutput {
     let mut state = LayoutState::from_document(at.doc, at.options);
     state.page_width_wpu = at.state.page_width_wpu;
     state.page_height_wpu = at.state.page_height_wpu;
-    state.text_shading_pct = at.state.text_shading_pct;
     let tokens = GapBuffer::from_vec(tokens);
     layout_region_lines(
         at.doc,
@@ -556,8 +562,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
                     let high = fit(iw, nh, nw);
                     size = Some(if high <= ih { (iw, high) } else { (fit(ih, nw, nh), ih) });
                 }
-                let shade = state.text_shading_pct;
-                LayoutBoxContent::Graphic(if shade < 100 { g.tinted(shade) } else { g })
+                LayoutBoxContent::Graphic(g)
             }
             None => LayoutBoxContent::TextBox { lines: Vec::new() },
         }

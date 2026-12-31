@@ -321,7 +321,6 @@ static DECODED_CACHE: Mutex<Vec<CachedGraphic>> = Mutex::new(Vec::new());
 
 struct CachedGraphic {
     encoded: Arc<[u8]>,
-    shade: u8,
     decoded: Arc<DecodedGraphic>,
     bytes: usize,
 }
@@ -335,49 +334,36 @@ pub struct SharedGraphic(GraphicSource);
 
 #[derive(Debug, Clone)]
 enum GraphicSource {
-    /// Bytes that are known to decode, and the percentage of color to show.
-    Encoded(Arc<[u8]>, u8),
+    /// Bytes that are known to decode.
+    Encoded(Arc<[u8]>),
     Decoded(Arc<DecodedGraphic>),
 }
 
 impl SharedGraphic {
     /// `None` if `bytes` cannot be decoded.
     pub fn from_encoded(bytes: &[u8]) -> Option<Self> {
-        let encoded = match cached_graphic(bytes, 100) {
+        let encoded = match cached_graphic(bytes) {
             Some((encoded, _)) => encoded,
             None => {
                 let decoded = decode_graphic(bytes).ok()?;
                 let encoded: Arc<[u8]> = bytes.into();
-                cache_graphic(encoded.clone(), 100, decoded);
+                cache_graphic(encoded.clone(), decoded);
                 encoded
             }
         };
-        Some(Self(GraphicSource::Encoded(encoded, 100)))
-    }
-
-    /// The picture mixed with white, as watermarks show it.
-    pub(crate) fn tinted(self, percent: u8) -> Self {
-        match self.0 {
-            GraphicSource::Encoded(bytes, _) => Self(GraphicSource::Encoded(bytes, percent.min(100))),
-            GraphicSource::Decoded(d) => {
-                let mut d = d.as_ref().clone();
-                tint_graphic(&mut d, percent.min(100));
-                d.into()
-            }
-        }
+        Some(Self(GraphicSource::Encoded(encoded)))
     }
 
     /// The decoded picture. Drop it after use so that its memory can be reclaimed.
     pub fn decoded(&self) -> Arc<DecodedGraphic> {
         match &self.0 {
             GraphicSource::Decoded(d) => d.clone(),
-            GraphicSource::Encoded(bytes, shade) => match cached_graphic(bytes, *shade) {
+            GraphicSource::Encoded(bytes) => match cached_graphic(bytes) {
                 Some((_, decoded)) => decoded,
                 None => {
                     // `from_encoded` decoded the same bytes, and decoding is deterministic.
-                    let mut decoded = decode_graphic(bytes).expect("bytes decoded before");
-                    tint_graphic(&mut decoded, *shade);
-                    cache_graphic(bytes.clone(), *shade, decoded)
+                    let decoded = decode_graphic(bytes).expect("bytes decoded before");
+                    cache_graphic(bytes.clone(), decoded)
                 }
             },
         }
@@ -386,44 +372,9 @@ impl SharedGraphic {
     /// `true` if both are certainly the same picture, without decoding it.
     pub(crate) fn same_source(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            (GraphicSource::Encoded(a, s), GraphicSource::Encoded(b, t)) => {
-                s == t && (Arc::ptr_eq(a, b) || a == b)
-            }
+            (GraphicSource::Encoded(a), GraphicSource::Encoded(b)) => Arc::ptr_eq(a, b) || a == b,
             (GraphicSource::Decoded(a), GraphicSource::Decoded(b)) => Arc::ptr_eq(a, b),
             _ => false,
-        }
-    }
-}
-
-fn tint_graphic(graphic: &mut DecodedGraphic, percent: u8) {
-    if percent >= 100 {
-        return;
-    }
-    let mix = |c: &mut u8| {
-        *c = ((u32::from(*c) * u32::from(percent) + 255 * (100 - u32::from(percent)) + 50) / 100) as u8;
-    };
-    let raster = |r: &mut DecodedRaster| {
-        r.rgba.chunks_exact_mut(4).for_each(|px| px[..3].iter_mut().for_each(mix));
-    };
-    let color = |c: &mut [u8; 3]| c.iter_mut().for_each(mix);
-    match graphic {
-        DecodedGraphic::Raster(r) => raster(r),
-        DecodedGraphic::Vector(v) => {
-            v.bg_rgb.iter_mut().for_each(color);
-            for p in &mut v.primitives {
-                match p {
-                    VectorPrimitive::Line { stroke_rgb, .. } => color(stroke_rgb),
-                    VectorPrimitive::Text { rgb, .. } => color(rgb),
-                    VectorPrimitive::Raster { raster: r, .. } => raster(r),
-                    VectorPrimitive::Rect { fill_rgb, stroke_rgb, .. }
-                    | VectorPrimitive::Ellipse { fill_rgb, stroke_rgb, .. }
-                    | VectorPrimitive::Polygon { fill_rgb, stroke_rgb, .. }
-                    | VectorPrimitive::PolyCurve { fill_rgb, stroke_rgb, .. }
-                    | VectorPrimitive::Arc { fill_rgb, stroke_rgb, .. } => {
-                        fill_rgb.iter_mut().chain(stroke_rgb).for_each(color);
-                    }
-                }
-            }
         }
     }
 }
@@ -464,9 +415,9 @@ fn lock_decoded_cache() -> MutexGuard<'static, Vec<CachedGraphic>> {
     DECODED_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn cached_graphic(encoded: &[u8], shade: u8) -> Option<(Arc<[u8]>, Arc<DecodedGraphic>)> {
+fn cached_graphic(encoded: &[u8]) -> Option<(Arc<[u8]>, Arc<DecodedGraphic>)> {
     let mut cache = lock_decoded_cache();
-    let i = cache.iter().rposition(|c| c.shade == shade && *c.encoded == *encoded)?;
+    let i = cache.iter().rposition(|c| *c.encoded == *encoded)?;
     let hit = cache.remove(i);
     let found = (hit.encoded.clone(), hit.decoded.clone());
     cache.push(hit);
@@ -474,15 +425,14 @@ fn cached_graphic(encoded: &[u8], shade: u8) -> Option<(Arc<[u8]>, Arc<DecodedGr
 }
 
 /// Remember a decoded picture and forget the least recently used ones that no longer fit.
-fn cache_graphic(encoded: Arc<[u8]>, shade: u8, decoded: DecodedGraphic) -> Arc<DecodedGraphic> {
+fn cache_graphic(encoded: Arc<[u8]>, decoded: DecodedGraphic) -> Arc<DecodedGraphic> {
     let decoded = Arc::new(decoded);
     let bytes = encoded.len() + decoded.heap_bytes();
     let mut cache = lock_decoded_cache();
     // Another thread may have decoded the same picture.
-    cache.retain(|c| c.shade != shade || *c.encoded != *encoded);
+    cache.retain(|c| *c.encoded != *encoded);
     cache.push(CachedGraphic {
         encoded,
-        shade,
         decoded: decoded.clone(),
         bytes,
     });
@@ -3722,11 +3672,11 @@ mod tests {
         let source = |n: u8| -> Arc<[u8]> { vec![n; 9].into() };
         for n in 0..6 {
             let raster = DecodedRaster::try_new(4000, 3000, vec![0; 48_000_000]).unwrap();
-            cache_graphic(source(n), 100, DecodedGraphic::Raster(raster));
+            cache_graphic(source(n), DecodedGraphic::Raster(raster));
             let held: usize = lock_decoded_cache().iter().map(|c| c.bytes).sum();
             assert!(held <= DECODED_CACHE_BYTES, "{held} bytes after {n}");
         }
-        assert!(cached_graphic(&source(0), 100).is_none());
+        assert!(cached_graphic(&source(0)).is_none());
     }
 
     #[test]
