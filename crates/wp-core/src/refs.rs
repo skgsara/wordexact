@@ -718,6 +718,27 @@ pub(crate) fn generated_entry(
     out
 }
 
+/// Tells which tokens are part of the codes at an end of a link (`0xD4 0x34`..`0x35` and
+/// `0x36`..`0x37`), when it sees the tokens one after the other.
+#[derive(Debug, Default)]
+pub(crate) struct LinkCodes(bool);
+
+impl LinkCodes {
+    pub(crate) fn holds(&mut self, tok: &Token) -> bool {
+        match tok {
+            Token::RawVariable(v) if v.group == 0xD4 && (0x34..=0x37).contains(&v.subgroup) => {
+                self.0 = v.subgroup & 1 == 0;
+                true
+            }
+            // A line end cannot be in them: this one has lost its other half.
+            tok => {
+                self.0 &= !tok.is_line_break();
+                self.0
+            }
+        }
+    }
+}
+
 /// Tells which tokens Reveal Codes does not show because they belong to a code before them: WP
 /// shows each end of a link and a whole cross-reference as one code.
 #[derive(Debug, Default)]

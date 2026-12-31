@@ -211,6 +211,16 @@ impl Document {
         }
     }
 
+    /// `style_kind` without the character style that belongs to the codes of a link: it has its own
+    /// two ends, whatever styles are in the link.
+    fn text_style_kind(&self, i: usize) -> Option<StyleMarkerKind> {
+        let of_link = i.checked_sub(1).is_some_and(|k| {
+            matches!(&self.tokens[k], Token::RawVariable(v)
+                if matches!((v.group, v.subgroup), (0xD4, 0x34 | 0x36)))
+        });
+        if of_link { None } else { self.style_kind(i) }
+    }
+
     /// End (exclusive) of the style codes that start at token `start`.
     fn style_codes_end(&self, start: usize) -> Option<usize> {
         let off = match self.style_kind(start)? {
@@ -276,7 +286,7 @@ impl Document {
                     _ => {}
                 }
             }
-            let half = match self.style_kind(i) {
+            let half = match self.text_style_kind(i) {
                 Some(StyleMarkerKind::ParaBeginOn1) => Some((true, true)),
                 Some(StyleMarkerKind::ParaEndOn) => Some((false, true)),
                 Some(StyleMarkerKind::CharBeginOn) => Some((true, false)),
@@ -315,7 +325,7 @@ impl Document {
                 i = after;
                 continue;
             }
-            match self.style_kind(i) {
+            match self.text_style_kind(i) {
                 Some(kind) if kind == start => return None,
                 Some(kind) if kind == end => return Some(i),
                 _ => i += 1,
@@ -326,7 +336,7 @@ impl Document {
 
     /// Whether a style of the given type is open just before token `pos`.
     fn style_open_at(&self, pos: usize, is_para: bool) -> bool {
-        let half = |i: usize| match self.style_kind(i) {
+        let half = |i: usize| match self.text_style_kind(i) {
             Some(StyleMarkerKind::ParaBeginOn1) if is_para => Some(true),
             Some(StyleMarkerKind::ParaEndOn) if is_para => Some(false),
             Some(StyleMarkerKind::CharBeginOn) if !is_para => Some(true),

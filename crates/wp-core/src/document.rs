@@ -1341,6 +1341,7 @@ impl Document {
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
+        let (lo, hi) = self.cover_whole_units(lo, hi);
         self.insert_token_raw(hi, Token::AttrOff(attr));
         self.insert_token_raw(lo, Token::AttrOn(attr));
         if self.cursor >= hi {
@@ -1452,8 +1453,10 @@ impl Document {
         let range_len = hi - lo;
         let mut keep = self.undo_text_to_keep(lo, hi);
 
+        // The underline of a link belongs to its codes, which stay or go together.
+        let mut link = crate::refs::LinkCodes::default();
         let mut open_before = [0usize; 18];
-        for tok in self.tokens.iter_range(min..lo) {
+        for tok in self.tokens.iter_range(min..lo).filter(|t| !link.holds(t)) {
             match tok {
                 Token::AttrOn(attr) => {
                     let slot = attr.to_wpd_code() as usize;
@@ -1471,6 +1474,7 @@ impl Document {
         for (offset, tok) in self.tokens.iter_range(lo..hi).enumerate() {
             let i = lo + offset;
             match tok {
+                _ if link.holds(tok) => {}
                 Token::AttrOn(attr) => {
                     inside_on_stack[attr.to_wpd_code() as usize].push(i);
                 }
@@ -1487,7 +1491,7 @@ impl Document {
 
         let mut nested_on_after = [0usize; 18];
         let mut unmatched_off_after = [0usize; 18];
-        for tok in self.tokens.iter_range(hi..len) {
+        for tok in self.tokens.iter_range(hi..len).filter(|t| !link.holds(t)) {
             match tok {
                 Token::AttrOn(attr) => {
                     let slot = attr.to_wpd_code() as usize;

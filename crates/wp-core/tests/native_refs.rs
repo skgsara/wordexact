@@ -379,6 +379,34 @@ fn blocks_keep_both_ends_of_marks_links_and_subdocuments() {
     }
 }
 
+/// The style of a link is not confused with a character style in it.
+#[test]
+fn a_block_over_the_end_of_a_link_with_a_style_in_it() {
+    let mut doc = enclosed("link");
+    let italic = [Token::AttrOn(wp_core::Attribute::Italic)];
+    let pid = doc.create_style("Emph", wp_core::wpd::StyleKind::Character, &italic, &[]);
+    let at = |doc: &Document, c: char, n: usize| {
+        let is = |t: &Token| *t == Token::Char(c);
+        doc.tokens().iter().enumerate().filter(|(_, t)| is(t)).nth(n).unwrap().0
+    };
+    let b = at(&doc, 'b', 1);
+    assert!(doc.apply_style_to_range(pid, b, b + 1));
+    for (lo, hi) in [(('b', 3), ('c', 1)), (('a', 2), ('b', 0)), (('b', 2), ('c', 0)), (('a', 1), ('b', 3))] {
+        let mut d = doc.clone();
+        let (lo, hi) = (at(&d, lo.0, lo.1), at(&d, hi.0, hi.1));
+        d.delete_range(lo, hi);
+        let text = show_doc(&d);
+        assert!(text.contains('<') && text.contains('>'), "{text}");
+        let open = d.tokens().iter().fold(0i32, |n, t| match t {
+            Token::AttrOn(_) => n + 1,
+            Token::AttrOff(_) => n - 1,
+            _ => n,
+        });
+        assert_eq!(open, 0, "{text}");
+        assert_eq!(show_doc(&reload(&d)), text);
+    }
+}
+
 /// A block that holds just one of the codes leaves both, as in live WP 8.1; Backspace and Delete
 /// remove both.
 #[test]
