@@ -1,7 +1,7 @@
 //! What WP does with returns at the end of a page. See `docs/re/27-line-breaking.md`.
 
 use super::LayoutState;
-use crate::codes::Token;
+use crate::codes::{ForcedPage, Token};
 use crate::gap_buffer::GapBuffer;
 
 /// WP turns a hard return into this code when it hides it at the top of a page, and back when the
@@ -88,6 +88,15 @@ pub(super) fn lines_to_move(soft: usize, one_left: bool) -> usize {
     }
     let moved = usize::from(one_left);
     moved + usize::from(soft - moved == 1)
+}
+
+/// Whether the text after a Force Page code in the first or a later line leaves page `number`.
+pub(super) fn must_leave(wanted: ForcedPage, number: u32, first_line: bool) -> bool {
+    match wanted {
+        ForcedPage::Even => number % 2 == 1,
+        ForcedPage::Odd => number % 2 == 0,
+        ForcedPage::New => !first_line,
+    }
 }
 
 #[cfg(test)]

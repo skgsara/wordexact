@@ -5,7 +5,7 @@
 
 use crate::afm::{AfmMetrics, WP81_AUTO_LEADING_WPU};
 use crate::codes::{
-    Attribute, ColumnDef, ColumnType, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind,
+    Attribute, ColumnDef, ColumnType, ForcedPage, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind,
     PageNumberMethod, PageNumberPosition, Token, SUPPRESS_PAGE_NUMBER,
     SUPPRESS_PRINT_BOTTOM_CENTER,
 };
@@ -1150,6 +1150,8 @@ struct LayoutState {
     line_spacing_fp16: u32,
     attr_counts: [u16; 18],
     open_styles: Vec<OpenStyle>,
+    /// Force Page code that ended an empty page; it is not to do that again.
+    forced_page_at: Option<usize>,
     header_distance_wpu: i32,
     footer_distance_wpu: i32,
     headers_footers: [Option<(HeaderFooterOccurrence, u16)>; 4],
@@ -1313,6 +1315,7 @@ impl LayoutState {
             line_spacing_fp16: 65_536, // 1.0x
             attr_counts: [0u16; 18],
             open_styles: Vec::new(),
+            forced_page_at: None,
             header_distance_wpu: DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
             footer_distance_wpu: DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
             headers_footers: [None; 4],
@@ -2986,6 +2989,7 @@ fn layout_subdocument(
         line_spacing_fp16: 65_536,
         attr_counts: [0u16; 18],
         open_styles: Vec::new(),
+        forced_page_at: None,
         header_distance_wpu: page_state.header_distance_wpu,
         footer_distance_wpu: page_state.footer_distance_wpu,
         headers_footers: [None; 4],
@@ -3551,6 +3555,7 @@ fn build_page_number_line(
         line_spacing_fp16: 65_536,
         attr_counts: [0u16; 18],
         open_styles: Vec::new(),
+        forced_page_at: None,
         header_distance_wpu: state.header_distance_wpu,
         footer_distance_wpu: state.footer_distance_wpu,
         headers_footers: [None; 4],
@@ -6659,6 +6664,7 @@ fn layout_single_page(
                         || rv.advance_spec().is_some()
                         || rv.cond_eop_lines().is_some()
                         || rv.block_protect().is_some()
+                        || rv.force_page().is_some()
                         || rv.note_on().is_some()
                         || rv.endnote_placement().is_some()
                         || rv.comment_pid().is_some()
@@ -8183,6 +8189,46 @@ fn layout_single_page(
                     page_ended_by_hpg = true;
                     state.start_paragraph();
                     next_page_start_tok = idx + 1;
+                    next_page_state = state.clone();
+                    next_page_f1 = f1_skip_depth;
+                    break;
+                }
+                Token::RawVariable(raw) if raw.force_page().is_some() => {
+                    let wanted = raw.force_page().unwrap_or(ForcedPage::New);
+                    let empty = current.is_empty()
+                        && lines.is_empty()
+                        && table_rules.is_empty()
+                        && graphics_boxes.is_empty();
+                    let first_line = empty || (lines.is_empty() && table_rules.is_empty());
+                    if !page_end::must_leave(wanted, displayed_page_number, first_line)
+                        || (empty && state.forced_page_at == Some(idx))
+                    {
+                        idx += 1;
+                        continue;
+                    }
+                    if !current.is_empty() {
+                        finalize_line_core(
+                            &mut lines,
+                            &mut y_top_wpu,
+                            page_width_wpu,
+                            std::mem::take(&mut current),
+                            line_start_tok,
+                            idx,
+                            line_margin_left,
+                            line_margin_right,
+                            line_just,
+                            line_spacing_fp16,
+                            LineBreakKind::HardPage,
+                            default_metrics_for(&state, metrics),
+                            if cursor_pos.is_none() { cursor_tok } else { None },
+                            &mut cursor_pos,
+                            Some((&mut hyperlinks, &hyperlink_defs)),
+                        );
+                        state.start_paragraph();
+                    }
+                    page_ended_by_hpg = true;
+                    state.forced_page_at = empty.then_some(idx);
+                    next_page_start_tok = idx;
                     next_page_state = state.clone();
                     next_page_f1 = f1_skip_depth;
                     break;

@@ -114,6 +114,15 @@ pub struct RawVariableFunction {
     pub body: Vec<u8>,
 }
 
+/// Page on which the text after a Force Page code goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForcedPage {
+    Even,
+    Odd,
+    /// The next page, unless this one is still empty.
+    New,
+}
+
 impl RawVariableFunction {
     /// Function flags byte (`body[0]`), if present.
     pub fn flags(&self) -> Option<u8> {
@@ -1733,6 +1742,18 @@ impl RawVariableFunction {
             [a, b, c, d, ..] => Some((u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]))),
             _ => None,
         }
+    }
+
+    /// Decode Force Page (`0xD3 0x13`).
+    pub fn force_page(&self) -> Option<ForcedPage> {
+        if (self.group, self.subgroup) != (0xD3, 0x13) {
+            return None;
+        }
+        Some(match self.non_deletable_and_deletable()?.0.first()? {
+            0 => ForcedPage::Even,
+            1 => ForcedPage::Odd,
+            _ => ForcedPage::New,
+        })
     }
 
     /// Decode Line Height (`0xD3 0x00`) in WPU; 0 = automatic.
