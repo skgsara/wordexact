@@ -814,7 +814,8 @@ pub(crate) fn caret_from_lines(
                 .all(|t| matches!(t, Token::Char(' ')));
             let ends = match tokens.get(cur)? {
                 Token::Char(' ') => true,
-                t => t.is_line_break(),
+                // A page can begin with a return that ends no line of it.
+                t => t.is_line_break() && cur == line.end_token,
             };
             if !spaces || !ends {
                 return None;
@@ -870,7 +871,11 @@ mod tests {
     /// Carets read from the lines of a page against carets from a layout of that page, for the
     /// tokens of every page. `PAGED_DOCS` names other folders, `PAGED_CARETS` the tokens tried
     /// per page. Returns how many were read and how many were tried.
-    fn carets_of(path: &std::path::Path, per_page: usize) -> Option<(usize, usize)> {
+    fn carets_of(
+        path: &std::path::Path,
+        per_page: usize,
+        bad: &mut Vec<String>,
+    ) -> Option<(usize, usize)> {
         let bytes = std::fs::read(path).ok()?;
         let doc = Document::from_wpd_bytes(&bytes)
             .ok()
@@ -898,12 +903,10 @@ mod tests {
                 read += 1;
                 let scratch = LayoutScratch::default();
                 let slow = paged.lay_out(p, &entry, &doc, &FallbackMetrics, Some(tok), &scratch);
-                assert_eq!(
-                    Some(fast),
-                    slow.page_layout.cursor,
-                    "{} page {p} token {tok}",
-                    path.display()
-                );
+                if Some(fast) != slow.page_layout.cursor {
+                    let (name, slow) = (path.display(), slow.page_layout.cursor);
+                    bad.push(format!("{name} page {p} token {tok}: {fast:?}, not {slow:?}"));
+                }
             }
             paged.head[p].drop_detail();
         }
@@ -924,14 +927,15 @@ mod tests {
             .filter(|p| p.is_file())
             .collect();
         paths.sort();
-        let (mut read, mut tried) = (0, 0);
+        let (mut read, mut tried, mut bad) = (0, 0, Vec::new());
         for path in paths {
-            if let Some((r, t)) = carets_of(&path, per_page.unwrap_or(40)) {
+            if let Some((r, t)) = carets_of(&path, per_page.unwrap_or(40), &mut bad) {
                 read += r;
                 tried += t;
             }
         }
         println!("{read} of {tried} carets read from the lines");
+        assert!(bad.is_empty(), "{} carets differ:\n{}", bad.len(), bad.join("\n"));
         assert!(read * 2 > tried, "{read} of {tried}");
     }
 
