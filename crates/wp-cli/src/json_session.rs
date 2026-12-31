@@ -1850,7 +1850,7 @@ impl JsonSession {
             }
             Command::ToggleAttr { attr } => {
                 if let Some((lo, hi)) = self.normalized_selection() {
-                    self.doc.apply_attribute_to_range(attr, lo, hi);
+                    self.doc.toggle_attribute_over(attr, lo, hi);
                     self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
                     self.selection_anchor = None;
                     self.sync_render_selection();

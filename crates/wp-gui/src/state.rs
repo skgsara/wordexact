@@ -1009,7 +1009,7 @@ impl AppState {
         let maybe_sel = self.normalized_selection();
         self.edit_with_undo(|doc, sel| {
             if let Some((lo, hi)) = maybe_sel {
-                doc.apply_attribute_to_range(attr, lo, hi);
+                doc.toggle_attribute_over(attr, lo, hi);
                 *sel = None;
             } else {
                 *sel = None;

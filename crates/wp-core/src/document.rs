@@ -230,6 +230,18 @@ fn visible_text<'a>(tokens: impl Iterator<Item = &'a Token>) -> String {
     out
 }
 
+/// What `Document::scan_attribute` finds about one attribute in a stretch of text.
+struct AttrScan {
+    /// On codes without their Off code in front of the stretch, and behind it.
+    before: usize,
+    after: usize,
+    /// Every letter of the stretch has the attribute.
+    all_on: bool,
+    has_text: bool,
+    /// The codes of the attribute in the stretch.
+    own: Vec<usize>,
+}
+
 impl Document {
     /// Create an empty document with default US Letter geometry and 1" margins.
     pub fn new() -> Self {
@@ -1231,6 +1243,13 @@ impl Document {
         let kept = self.unpaired_undo_marks(start, end);
         self.splice_tokens_raw(start, end, kept);
         self.cursor = start;
+        if para_style.is_some() {
+            // Without the style, pairs that switched its attributes off have nothing to do.
+            let len = self.tokens.len();
+            let end = (start..len).find(|&i| self.tokens[i].is_paragraph_end()).unwrap_or(len);
+            self.drop_orphan_attribute_codes(start, end);
+            self.cursor = start;
+        }
         removed
     }
 
@@ -1357,53 +1376,119 @@ impl Document {
         }
     }
 
-    fn remove_matching_attr_partner(&mut self, removed_idx: usize, removed: &Token) {
+    /// The partner of an attribute code that was just removed at `removed_idx`: for an On code
+    /// the Off code that ended it (`forward`), for an Off code the On code that started it.
+    ///
+    /// The codes a style brings with it and the text WP keeps for its undo are never partners:
+    /// they belong to the style or are not part of the document. The search stays inside the
+    /// paragraph or character style that holds the removed code, because the end of a style ends
+    /// its attributes. With `reversed` it looks for the other half of an Off/On pair instead, the
+    /// form that switches an attribute off for some words inside a longer run.
+    fn attr_partner(
+        &self,
+        removed_idx: usize,
+        attr: Attribute,
+        forward: bool,
+        reversed: bool,
+        in_style: bool,
+    ) -> Result<usize, bool> {
+        use StyleMarkerKind as K;
         let min = self.min_cursor();
-        match removed {
-            Token::AttrOn(attr) => {
-                let mut depth = 0usize;
-                let mut target = None;
-                for (off, tok) in self.tokens.iter_range(removed_idx..self.tokens.len()).enumerate() {
-                    match tok {
-                        Token::AttrOn(a) if a == attr => depth += 1,
-                        Token::AttrOff(a) if a == attr => {
-                            if depth == 0 {
-                                target = Some(removed_idx + off);
-                                break;
-                            }
-                            depth -= 1;
-                        }
-                        _ => {}
-                    }
+        let len = self.tokens.len();
+        let wanted_on = forward == reversed;
+        let (mut depth, mut hidden, mut in_codes, mut styles) = (0usize, 0usize, false, 0usize);
+        let mut step = |i: usize| -> Option<bool> {
+            let tok = &self.tokens[i];
+            match Self::undo_mark(tok) {
+                Some(m @ (0 | 1)) => {
+                    // Seen backward, the end marker comes first.
+                    if (m == 0) == forward { hidden += 1 } else { hidden = hidden.saturating_sub(1) }
+                    return Some(false);
                 }
-                if let Some(i) = target {
-                    self.remove_token_raw(i);
+                _ if hidden > 0 => return Some(false),
+                _ => {}
+            }
+            if let Token::RawVariable(v) = tok {
+                if let Some((kind, _)) = v.style_marker() {
+                    let opens = matches!(kind, K::ParaBeginOn1 | K::ParaBeginOn2 | K::ParaEndOn
+                        | K::CharBeginOn | K::CharEndOn | K::OpenOn);
+                    in_codes = opens == forward;
+                    let (begin, end) = (
+                        matches!(kind, K::ParaBeginOn1 | K::CharBeginOn),
+                        matches!(kind, K::ParaEndOn | K::CharEndOn),
+                    );
+                    let (enters, leaves) = if forward { (begin, end) } else { (end, begin) };
+                    if enters {
+                        styles += 1;
+                    } else if leaves {
+                        if styles == 0 && in_style {
+                            return None;
+                        }
+                        styles = styles.saturating_sub(1);
+                    }
+                    return Some(false);
                 }
             }
-            Token::AttrOff(attr) => {
-                let mut depth = 0usize;
-                let mut target = None;
-                for (rev_off, tok) in self.tokens.iter_range(min..removed_idx).rev().enumerate() {
-                    match tok {
-                        Token::AttrOff(a) if a == attr => depth += 1,
-                        Token::AttrOn(a) if a == attr => {
-                            if depth == 0 {
-                                target = Some(removed_idx - 1 - rev_off);
-                                break;
-                            }
-                            depth -= 1;
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(i) = target {
-                    self.remove_token_raw(i);
-                    if self.cursor > i {
-                        self.cursor -= 1;
-                    }
-                }
+            if in_codes {
+                return Some(false);
             }
-            _ => {}
+            let (is_on, same) = match tok {
+                Token::AttrOn(a) => (true, *a == attr),
+                Token::AttrOff(a) => (false, *a == attr),
+                _ => return Some(false),
+            };
+            if !same {
+                return Some(false);
+            }
+            if reversed {
+                // Only the nearest code can be the other half.
+                return (is_on == wanted_on).then_some(true);
+            }
+            if is_on == wanted_on {
+                if depth == 0 {
+                    return Some(true);
+                }
+                depth -= 1;
+            } else {
+                depth += 1;
+            }
+            Some(false)
+        };
+        let mut visit = |i: usize| match step(i) {
+            Some(true) => Some(Ok(i)),
+            Some(false) => None,
+            None => Some(Err(true)),
+        };
+        let found = if forward {
+            (removed_idx..len).find_map(&mut visit)
+        } else {
+            (min..removed_idx).rev().find_map(&mut visit)
+        };
+        found.unwrap_or(Err(false))
+    }
+
+    fn remove_matching_attr_partner(&mut self, removed_idx: usize, removed: &Token) {
+        let (attr, is_on) = match removed {
+            Token::AttrOn(attr) => (*attr, true),
+            Token::AttrOff(attr) => (*attr, false),
+            _ => return,
+        };
+        // An On code ends at the next Off code behind it, an Off code belongs to the On code
+        // before it. Where a style has switched the attribute on, the pair is Off then On.
+        let target = match self.attr_partner(removed_idx, attr, is_on, false, true) {
+            Ok(i) => Some(i),
+            Err(true) => self
+                .attr_partner(removed_idx, attr, !is_on, true, true)
+                // A pair may also start in front of a styled paragraph and end inside it.
+                .or_else(|_| self.attr_partner(removed_idx, attr, is_on, false, false))
+                .ok(),
+            Err(false) => None,
+        };
+        if let Some(i) = target {
+            self.remove_token_raw(i);
+            if self.cursor > i {
+                self.cursor -= 1;
+            }
         }
         self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
     }
@@ -1531,23 +1616,61 @@ impl Document {
 
     /// Return the list of character attributes currently active at the cursor.
     pub fn active_attributes(&self) -> Vec<Attribute> {
-        let mut active: Vec<Attribute> = Vec::new();
-        for tok in self.tokens.iter_range(0..self.cursor.min(self.tokens.len())) {
+        self.active_attributes_at(self.cursor)
+    }
+
+    /// Attributes that are on at token boundary `pos`, in the order they came on. Codes in the
+    /// text WP keeps for its undo do not count: they are not part of the document.
+    ///
+    /// Pairs may be nested: live WP 8.1 shows `[Bold On]a[Bold On]b[Bold Off]c[Bold Off]` with a
+    /// bold `c` (docs/re/18), so an attribute is on until every On code has had its Off code.
+    fn active_attributes_at(&self, pos: usize) -> Vec<Attribute> {
+        let mut active: Vec<(Attribute, usize)> = Vec::new();
+        let mut hidden = 0usize;
+        for tok in self.tokens.iter_range(0..pos.min(self.tokens.len())) {
             match tok {
-                Token::AttrOn(attr) => {
-                    if !active.contains(attr) {
-                        active.push(*attr);
-                    }
-                }
+                Token::RawFixed { code: 0xF1, .. } => match Self::undo_mark(tok) {
+                    Some(0) => hidden += 1,
+                    Some(1) => hidden = hidden.saturating_sub(1),
+                    _ => {}
+                },
+                _ if hidden > 0 => {}
+                Token::AttrOn(attr) => match active.iter_mut().find(|(a, _)| a == attr) {
+                    Some((_, n)) => *n += 1,
+                    None => active.push((*attr, 1)),
+                },
                 Token::AttrOff(attr) => {
-                    if let Some(pos) = active.iter().rposition(|a| a == attr) {
-                        active.remove(pos);
+                    if let Some(k) = active.iter().position(|(a, _)| a == attr) {
+                        active[k].1 -= 1;
+                        if active[k].1 == 0 {
+                            active.remove(k);
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        active
+        active.into_iter().map(|(a, _)| a).collect()
+    }
+
+    /// How many On codes of `attr` are without their Off code at token boundary `pos`.
+    fn attribute_depth_at(&self, attr: Attribute, pos: usize) -> usize {
+        let mut hidden = 0usize;
+        let mut depth = 0usize;
+        for tok in self.tokens.iter_range(0..pos.min(self.tokens.len())) {
+            match tok {
+                Token::RawFixed { code: 0xF1, .. } => match Self::undo_mark(tok) {
+                    Some(0) => hidden += 1,
+                    Some(1) => hidden = hidden.saturating_sub(1),
+                    _ => {}
+                },
+                _ if hidden > 0 => {}
+                Token::AttrOn(a) if *a == attr => depth += 1,
+                Token::AttrOff(a) if *a == attr => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        depth
     }
 
     /// Returns `true` if `attr` is currently active at the cursor position.
@@ -1557,16 +1680,23 @@ impl Document {
 
     /// Toggle a paired character attribute at the cursor using WordPerfect semantics.
     ///
-    /// - If inactive, inserts `[AttrOn, AttrOff]` and leaves the cursor between them.
+    /// - If inactive and immediately before `AttrOn`, steps past it into the existing run.
+    /// - If inactive otherwise, inserts `[AttrOn, AttrOff]` and leaves the cursor between them.
     /// - If active and immediately before `AttrOff`, steps past `AttrOff`.
     /// - If active inside a span, splits it by inserting `[AttrOff, AttrOn]` with cursor between.
     pub fn toggle_attribute(&mut self, attr: Attribute) {
-        self.leave_undo_text();
+        // Not inside the codes of a style, a note reference or a number: WP writes those anew.
+        self.leave_expansion();
+        let next = self.tokens.get(self.cursor);
         if !self.is_attribute_active(attr) {
+            if next == Some(&Token::AttrOn(attr)) {
+                self.cursor += 1;
+                return;
+            }
             let pos = self.cursor.max(self.min_cursor());
             self.splice_tokens_raw(pos, pos, vec![Token::AttrOn(attr), Token::AttrOff(attr)]);
             self.cursor = pos + 1;
-        } else if self.tokens.get(self.cursor) == Some(&Token::AttrOff(attr)) {
+        } else if next == Some(&Token::AttrOff(attr)) {
             self.cursor += 1;
         } else {
             let pos = self.cursor.max(self.min_cursor());
@@ -1594,6 +1724,127 @@ impl Document {
         }
     }
 
+    /// Toggle `attr` over the block `[start, end)` as WP 8.1 does (docs/re/18).
+    ///
+    /// The block gets the attribute unless all of its text has it already; then it loses it.
+    /// Codes of the same attribute inside the block go away, and a code is written at an edge
+    /// only where the state changes there: a block that ends inside a bold run needs no Off code
+    /// of its own, and taking bold from words inside a bold run writes Off before and On behind.
+    pub fn toggle_attribute_over(&mut self, attr: Attribute, start: usize, end: usize) {
+        let min = self.min_cursor();
+        let len = self.tokens.len();
+        let lo = start.min(end).clamp(min, len);
+        let hi = start.max(end).clamp(min, len);
+        let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
+        // The codes of a style end the attributes of its text, so the text of each styled
+        // paragraph and each stretch between styles gets codes of its own.
+        let mut parts = Vec::new();
+        for (lo, hi) in self.cell_parts(lo, hi) {
+            let mut from = None;
+            let mut i = lo;
+            while i < hi {
+                use StyleMarkerKind as K;
+                let style_codes = matches!(
+                    self.style_kind(i),
+                    Some(K::ParaBeginOn1 | K::ParaBeginOn2 | K::ParaEndOn | K::CharBeginOn | K::CharEndOn | K::OpenOn)
+                );
+                if style_codes {
+                    if let Some(start) = from.take() {
+                        parts.push((start, i));
+                    }
+                    i = self.style_codes_end(i).unwrap_or(i + 1).min(hi);
+                    continue;
+                }
+                from.get_or_insert(i);
+                // A note reference, a number or a date is one code.
+                i = self.expansion_end(i).filter(|&end| end > i).unwrap_or(i + 1).min(hi);
+            }
+            if let Some(start) = from {
+                parts.push((start, hi));
+            }
+        }
+        let scans: Vec<AttrScan> = parts.iter().map(|&(lo, hi)| self.scan_attribute(attr, lo, hi)).collect();
+        let has_text = scans.iter().any(|s| s.has_text);
+        let all_on = scans.iter().filter(|s| s.has_text).all(|s| s.all_on);
+        let target = match scans.first() {
+            _ if has_text => !all_on,
+            Some(first) => first.before == 0,
+            None => return,
+        };
+        for (&(lo, hi), scan) in parts.iter().zip(&scans).rev() {
+            if !scan.has_text && has_text {
+                continue;
+            }
+            let mut hi = hi;
+            for &i in scan.own.iter().rev() {
+                self.remove_token_raw(i);
+                hi -= 1;
+                if self.cursor > i {
+                    self.cursor -= 1;
+                }
+            }
+            // Without its own codes the stretch is as deep in On codes as the text before it.
+            let inside = if target { scan.before.max(1) } else { 0 };
+            let mut put = |doc: &mut Self, at: usize, from: usize, to: usize| {
+                let code = if to > from { Token::AttrOn(attr) } else { Token::AttrOff(attr) };
+                for _ in 0..from.abs_diff(to) {
+                    doc.insert_token_raw(at, code.clone());
+                    if doc.cursor >= at {
+                        doc.cursor += 1;
+                    }
+                }
+            };
+            put(self, hi, inside, scan.after);
+            put(self, lo, scan.before, inside);
+        }
+    }
+
+    /// How `attr` stands in `[lo, hi)`, a stretch of text without style codes.
+    fn scan_attribute(&self, attr: Attribute, lo: usize, hi: usize) -> AttrScan {
+        let before = self.attribute_depth_at(attr, lo);
+        let mut scan = AttrScan { before, after: before, all_on: true, has_text: false, own: Vec::new() };
+        let mut hidden = self.undo_depth_at(lo);
+        let mut unit_end = lo;
+        for i in lo..hi {
+            let tok = &self.tokens[i];
+            match Self::undo_mark(tok) {
+                Some(0) => hidden += 1,
+                Some(1) => hidden = hidden.saturating_sub(1),
+                _ => {}
+            }
+            if hidden > 0 {
+                continue;
+            }
+            // The codes inside a note reference, a number or a date are not the text's own.
+            if i >= unit_end {
+                unit_end = self.expansion_end(i).filter(|&end| end > i).unwrap_or(i);
+            }
+            let in_unit = i < unit_end;
+            match tok {
+                Token::AttrOn(a) | Token::AttrOff(a) if *a == attr && in_unit => {
+                    scan.after = match tok {
+                        Token::AttrOn(_) => scan.after + 1,
+                        _ => scan.after.saturating_sub(1),
+                    };
+                }
+                Token::AttrOn(a) | Token::AttrOff(a) if *a == attr => {
+                    scan.after = match tok {
+                        Token::AttrOn(_) => scan.after + 1,
+                        _ => scan.after.saturating_sub(1),
+                    };
+                    scan.own.push(i);
+                }
+                _ if tok.to_plain_text().is_some_and(|c| !c.is_whitespace()) => {
+                    scan.has_text = true;
+                    scan.all_on &= scan.after > 0;
+                }
+                _ => {}
+            }
+        }
+        scan
+    }
+
     /// Insert a slice of tokens sequentially at the cursor position. Copies of notes, headers,
     /// comments and boxes that are in the text already get packets of their own.
     pub fn insert_tokens(&mut self, tokens: &[Token]) {
@@ -1611,9 +1862,14 @@ impl Document {
         }
         let count = tokens.len();
         let pos = self.cursor;
+        let has_attr = tokens.iter().any(|t| matches!(t, Token::AttrOn(_) | Token::AttrOff(_)));
         self.splice_tokens_raw(pos, pos, tokens);
         self.cursor += count;
         self.settle_paragraph_style(pos..pos + count);
+        if has_attr {
+            // Copied text may switch off an attribute of the style it came from.
+            self.drop_orphan_attribute_codes(pos.min(self.cursor), self.cursor);
+        }
     }
 
     /// Copied text may hold one half of a pair of undo markers. Drop the markers and the hidden
@@ -1723,37 +1979,71 @@ impl Document {
         let mut keep = self.undo_text_to_keep(lo, hi);
 
         // The underline of a link and the attributes of a style belong to their codes, which stay
-        // or go together.
+        // or go together. The attributes of a style are still on for its text: an Off code there
+        // is one half of a pair that switches such an attribute off for some words.
         let mut link = crate::refs::LinkCodes::default();
         let mut style = block_edit::StyleCodes::default();
         let mut open_before = [0usize; 18];
-        for tok in self.tokens.iter_range(min..lo).filter(|t| !link.holds(t) & !style.holds(t)) {
+        // Attributes that styles have switched on.
+        let mut by_style = [0usize; 18];
+        for tok in self.tokens.iter_range(min..lo).filter(|t| !link.holds(t)) {
+            let depth = if style.holds(tok) { &mut by_style } else { &mut open_before };
             match tok {
                 Token::AttrOn(attr) => {
                     let slot = attr.to_wpd_code() as usize;
-                    open_before[slot] = open_before[slot].saturating_add(1);
+                    depth[slot] = depth[slot].saturating_add(1);
                 }
                 Token::AttrOff(attr) => {
                     let slot = attr.to_wpd_code() as usize;
-                    open_before[slot] = open_before[slot].saturating_sub(1);
+                    depth[slot] = depth[slot].saturating_sub(1);
                 }
                 _ => {}
             }
         }
 
         let mut inside_on_stack: [Vec<usize>; 18] = std::array::from_fn(|_| Vec::new());
+        let mut kept_off: [Vec<usize>; 18] = std::array::from_fn(|_| Vec::new());
         for (offset, tok) in self.tokens.iter_range(lo..hi).enumerate() {
             let i = lo + offset;
+            let in_style = style.holds(tok);
             match tok {
-                _ if link.holds(tok) | style.holds(tok) => {}
+                _ if link.holds(tok) => {}
+                Token::AttrOn(attr) if in_style => {
+                    let slot = attr.to_wpd_code() as usize;
+                    by_style[slot] = by_style[slot].saturating_add(1);
+                }
+                Token::AttrOff(attr) if in_style => {
+                    let slot = attr.to_wpd_code() as usize;
+                    // The end of the style ends an On code that had its Off code in front of
+                    // the block.
+                    match inside_on_stack[slot].pop() {
+                        Some(on) => keep[on - lo] = true,
+                        None => by_style[slot] = by_style[slot].saturating_sub(1),
+                    }
+                }
+                _ if in_style => {}
                 Token::AttrOn(attr) => {
-                    inside_on_stack[attr.to_wpd_code() as usize].push(i);
+                    let slot = attr.to_wpd_code() as usize;
+                    // Off then On inside the block, for an attribute of the style: the whole
+                    // pair goes.
+                    if let Some(off) = kept_off[slot].pop() {
+                        keep[off] = false;
+                        by_style[slot] += 1;
+                    } else {
+                        inside_on_stack[slot].push(i);
+                    }
                 }
                 Token::AttrOff(attr) => {
                     let slot = attr.to_wpd_code() as usize;
-                    if inside_on_stack[slot].pop().is_none() && open_before[slot] > 0 {
+                    if inside_on_stack[slot].pop().is_some() {
+                    } else if open_before[slot] > 0 {
                         keep[offset] = true;
                         open_before[slot] -= 1;
+                    } else if by_style[slot] > 0 {
+                        // One half of a pair that switches an attribute of the style off.
+                        keep[offset] = true;
+                        kept_off[slot].push(offset);
+                        by_style[slot] -= 1;
                     }
                 }
                 _ => {}
@@ -1762,7 +2052,7 @@ impl Document {
 
         let mut nested_on_after = [0usize; 18];
         let mut unmatched_off_after = [0usize; 18];
-        for tok in self.tokens.iter_range(hi..len).filter(|t| !link.holds(t) & !style.holds(t)) {
+        for tok in self.tokens.iter_range(hi..len).filter(|t| !link.holds(t)) {
             match tok {
                 Token::AttrOn(attr) => {
                     let slot = attr.to_wpd_code() as usize;
@@ -1814,6 +2104,11 @@ impl Document {
         }
         self.splice_tokens_raw(lo, hi, kept);
         self.cursor = (lo + kept_before_first_on).clamp(self.min_cursor(), self.tokens.len());
+        // Text that came into a paragraph with another style may hold pairs that switched off
+        // an attribute of its old style.
+        let len = self.tokens.len();
+        let end = (lo..len).find(|&i| self.tokens[i].is_paragraph_end()).unwrap_or(len);
+        self.drop_orphan_attribute_codes(lo, end);
         removed
     }
 
@@ -2849,7 +3144,59 @@ impl Document {
         } else if self.cursor >= para.start {
             self.cursor = para.start + cursor;
         }
+        let new_len = new.len();
         self.splice_tokens_raw(para.start, para.end, new);
+        self.drop_orphan_attribute_codes(para.start, para.start + new_len);
+    }
+
+    /// Take from `[lo, hi)` every Off code of the text that has no On code before it, together
+    /// with the On code that followed it. Such a pair switched off an attribute of a paragraph
+    /// style; when the style goes or changes, the pair has nothing to switch.
+    pub(crate) fn drop_orphan_attribute_codes(&mut self, lo: usize, hi: usize) {
+        let hi = hi.min(self.tokens.len());
+        let mut depth = [0usize; 32];
+        let mut hidden = 0usize;
+        let mut codes = block_edit::StyleCodes::default();
+        let mut pending = [0usize; 32];
+        let mut drop = Vec::new();
+        for (i, tok) in self.tokens.iter_range(0..hi).enumerate() {
+            match Self::undo_mark(tok) {
+                Some(0) => hidden += 1,
+                Some(1) => hidden = hidden.saturating_sub(1),
+                _ => {}
+            }
+            let own = !codes.holds(tok) && i >= lo;
+            if hidden > 0 {
+                continue;
+            }
+            match tok {
+                Token::AttrOn(a) => {
+                    let slot = a.to_wpd_code() as usize & 31;
+                    if own && pending[slot] > 0 {
+                        pending[slot] -= 1;
+                        drop.push(i);
+                    } else {
+                        depth[slot] += 1;
+                    }
+                }
+                Token::AttrOff(a) => {
+                    let slot = a.to_wpd_code() as usize & 31;
+                    if depth[slot] > 0 {
+                        depth[slot] -= 1;
+                    } else if own {
+                        pending[slot] += 1;
+                        drop.push(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &i in drop.iter().rev() {
+            self.remove_token_raw(i);
+            if self.cursor > i {
+                self.cursor -= 1;
+            }
+        }
     }
 
     /// Apply a Character, Paragraph, or Open style to `[start, end)` using live WP 8.1's inline

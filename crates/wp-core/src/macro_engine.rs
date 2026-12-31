@@ -2238,7 +2238,10 @@ impl Interpreter {
             .filter(|(lo, hi)| lo != hi);
         if let Some((lo, hi)) = sel {
             self.last_selection = Some((lo, hi));
-            host.document_mut().apply_attribute_to_range(attr, lo, hi);
+            match mode {
+                None => host.document_mut().toggle_attribute_over(attr, lo, hi),
+                Some(_) => host.document_mut().apply_attribute_to_range(attr, lo, hi),
+            }
             host.set_selection_anchor(None);
             return;
         }

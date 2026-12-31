@@ -289,7 +289,7 @@ impl Document {
         }
     }
 
-    fn style_kind(&self, i: usize) -> Option<StyleMarkerKind> {
+    pub(super) fn style_kind(&self, i: usize) -> Option<StyleMarkerKind> {
         match self.tokens.get(i) {
             Some(Token::RawVariable(v)) => v.style_marker().map(|m| m.0),
             _ => None,
@@ -307,7 +307,7 @@ impl Document {
     }
 
     /// End (exclusive) of the style codes that start at token `start`.
-    fn style_codes_end(&self, start: usize) -> Option<usize> {
+    pub(super) fn style_codes_end(&self, start: usize) -> Option<usize> {
         let off = match self.style_kind(start)? {
             StyleMarkerKind::CharBeginOn => StyleMarkerKind::CharBeginOff,
             StyleMarkerKind::CharEndOn => StyleMarkerKind::CharEndOff,
@@ -470,6 +470,19 @@ impl Document {
         let has_text = |t: &[Item]| t.iter().flatten().any(is_typed_text);
         let is_bullet = has_text(&begin);
         let mut new: Vec<Item> = Vec::with_capacity(end - start);
+        let count = paragraphs.len();
+        type Depths = Vec<(Attribute, i32)>;
+        fn depth_of(depths: &Depths, attr: Attribute) -> i32 {
+            depths.iter().find(|(a, _)| *a == attr).map_or(0, |d| d.1)
+        }
+        fn add_depth(depths: &mut Depths, attr: Attribute, by: i32) {
+            match depths.iter_mut().find(|(a, _)| *a == attr) {
+                Some((_, n)) => *n += by,
+                None => depths.push((attr, by)),
+            }
+            depths.retain(|&(_, n)| n != 0);
+        }
+        let (mut flow, mut actual) = (Depths::new(), Depths::new());
         for (k, par) in paragraphs.into_iter().enumerate() {
             let (open, close) = match par.style {
                 Some(own) if k > 0 => own,
@@ -481,6 +494,49 @@ impl Document {
             let mut content = par.content;
             if k > 0 && content.first().is_some_and(is_columns) {
                 new.push(content.remove(0));
+            }
+            // The end codes of a style end its attributes. A pair that the break has cut in two
+            // is closed in front of it and opened again behind, so that each paragraph is whole.
+            // `flow` is how deep the text is in such pairs, `actual` what the codes written so
+            // far give.
+            let styled = !open.is_empty();
+            let codes = |from: &Depths, to: &Depths| -> Vec<Item> {
+                let mut out = Vec::new();
+                for &attr in from.iter().chain(to.iter()).map(|(a, _)| a) {
+                    let (a, b) = (depth_of(from, attr), depth_of(to, attr));
+                    let code = if b > a { Token::AttrOn(attr) } else { Token::AttrOff(attr) };
+                    let n = out.iter().filter(|t| **t == Some(code.clone())).count();
+                    out.extend(std::iter::repeat_n(Some(code), ((b - a).unsigned_abs() as usize).saturating_sub(n)));
+                }
+                out
+            };
+            let reopen = codes(&actual, &flow);
+            let mut undo = UndoText::default();
+            for tok in content.iter().flatten() {
+                match tok {
+                    _ if undo.hides(tok) => {}
+                    Token::AttrOn(a) => add_depth(&mut flow, *a, 1),
+                    Token::AttrOff(a) => add_depth(&mut flow, *a, -1),
+                    _ => {}
+                }
+            }
+            content.splice(0..0, reopen);
+            actual = flow.clone();
+            if styled && k + 1 < count {
+                for close in codes(&flow, &Depths::new()).into_iter().rev() {
+                    let opened = match &close {
+                        Some(Token::AttrOff(a)) => Some(Token::AttrOn(*a)),
+                        Some(Token::AttrOn(a)) => Some(Token::AttrOff(*a)),
+                        _ => None,
+                    };
+                    // A code that switched the attribute just before the break goes instead.
+                    if content.last() == Some(&opened) {
+                        content.pop();
+                    } else {
+                        content.push(close);
+                    }
+                }
+                actual.clear();
             }
             new.extend(open.into_iter().chain(content).chain(close).chain(par.end));
         }
@@ -494,6 +550,8 @@ impl Document {
             None if old_cursor >= end => old_cursor - end + start + len,
             None => old_cursor,
         };
+        // A paragraph that lost the style has no use for pairs that switched its attributes off.
+        self.drop_orphan_attribute_codes(start, start + len);
     }
 
     /// End the paragraph style that is open at the cursor and take it from the rest of its

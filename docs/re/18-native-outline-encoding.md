@@ -166,6 +166,60 @@ While editing:
   code of a style takes the style from the text. The codes that end columns are deleted together.
 - Formatting applied from one table cell to another gets its own codes in each cell.
 
+### Attribute pairs (live WP 8.1, 2026-12-31)
+
+Macros typed the text, toggled Bold with `AttributeAppearanceToggle (Bold!)`, with or without a
+block made by `SelectMode (On!)`, and saved. The codes below are what WP wrote, without the text
+it keeps for its own undo (`F1 00` .. `F1 01`).
+
+| Case | Before | Action | WP's result |
+|---|---|---|---|
+| e2 | `[Bold On]aaa bbb ccc[Bold Off]` | cursor before `bbb`, toggle, type `X` | `[Bold On]aaa [Bold Off]X[Bold On]bbb ccc[Bold Off]` |
+| e9 | as e2 | toggle, `X`, toggle, `Y` | `[Bold On]aaa [Bold Off]X[Bold On]Ybbb ccc[Bold Off]`: the second toggle steps over `[Bold On]` |
+| e3 | `plain [Bold On]bold[Bold Off] more` | block over the line, toggle | `[Bold On]plain bold more[Bold Off]`: the inner pair is gone |
+| e4 | as e3 | block `ain bo`, toggle | `pl[Bold On]ain bold[Bold Off] more`: no new Off code inside the bold word |
+| e7 | as e3 | block `bold more`, toggle | `plain [Bold On]bold more[Bold Off]` |
+| e5 | `[Bold On]aaa bbb ccc[Bold Off]` | block over the line, toggle | no Bold code left |
+| e6 | as e5 | block `bbb`, toggle | `[Bold On]aaa [Bold Off]bbb[Bold On] ccc[Bold Off]` |
+| nested | `[Bold On]aaaa [Bold On]bbbb[Bold Off] cccc[Bold Off] dddd` (written by wordexact) | open, save | `cccc` is drawn bold; WP saves the inner pair as `F2 8C` .. `F3 8C` (attribute byte with bit 7 set) |
+| delete | `[Bold On]ab[Bold Off]cd[Bold On]ef[Bold Off]` | block `bcde`, `SelectDelete ()` | `[Bold On]a[Bold Off][Bold On]f[Bold Off]`: codes between stay |
+| heading | Heading 1 over `Title words` | cursor after `Ti`, toggle, type `X` | see below |
+
+So: a block gets the attribute unless all of its text has it already, and then loses it; codes of
+the attribute inside the block go; a code is written at an edge of the block only where the state
+changes there. Pairs nest: an attribute stays on until every On code has had its Off code.
+`Document::toggle_attribute_over` and `toggle_attribute` follow this.
+
+**Inside a heading WP changes the style, not the text.** Heading 1 is an automatic style ("Para
+Style: Auto Heading 1"). Toggling Bold inside it wrote no Bold code into the text. WP rewrote the
+style itself (new hash in `DD 04/06/08`; the begin codes now hold `F2 0C` and, behind `D4 0A`,
+`F3 0C`), so every Heading 1 paragraph changed, and it left an invisible `D4 54` code at the cursor
+that names two packets: the style (`0x30`) and a new packet of type `0x7B` with a copy of the
+style. A second toggle gave a second `D4 54` and a second `0x7B` packet. Reveal Codes shows
+nothing for `D4 54`.
+
+wordexact does not do that. It writes `[Bold Off]..[Bold On]` around the words inside the heading
+(an Off/On pair, the reverse of the usual order) and draws those words without bold. WP 8.1 opens
+such a file and saves the pair unchanged, but **draws the words bold**: an Off code in the text does
+not end an attribute that the style switched on (case e8, `Ti[Bold Off]X[Bold On]tle words` in
+Heading 2). So the two programs show such a heading differently. Open: update the automatic style
+as WP does, and draw an Off/On pair inside a style as WP does.
+
+Rules that keep such pairs whole in wordexact (tests `style_edits.rs`, `attr_fuzz.rs`):
+
+- The codes inside a style's begin and end codes are never taken as the partner of a code in the
+  text, nor are codes in WP's undo text.
+- Deleting one half of an Off/On pair in a styled paragraph deletes the other half.
+- Enter inside such a pair closes it in the first paragraph and opens it again in the second.
+- When the style goes or another one is applied, when paragraphs are joined, and after a paste,
+  an Off code that no On code precedes is removed together with the On code that followed it.
+
+Random-edit check (`cargo test -p wp-core --test attr_fuzz`, see its header for the settings):
+20,000 sessions of 60 edits with headings and without paste gave no unpaired code and no changed
+style code. With copy and paste of random ranges, 4 of 8,000 sessions still end with an Off code
+without On; all four first paste text between the end codes of a style and the paragraph end, or
+a second style into a styled paragraph.
+
 ## 8. Live verification
 
 Each document was opened in `xwp`, its CPU use sampled, text typed at the start, after moving the
