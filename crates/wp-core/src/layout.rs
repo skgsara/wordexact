@@ -8805,7 +8805,8 @@ fn layout_single_page(
                 .iter()
                 .chain(&endnote_lines)
                 .map(line_bottom)
-                .chain(table_rules.iter().map(|r| r.y1_wpu + r.thickness_wpu))
+                // The notes may begin in the space below the text of the last table row.
+                .chain(table_rules.iter().map(|r| r.y1_wpu - crate::native_table::DEFAULT_ROW_MARGIN_BOTTOM))
                 .fold(chrome.body_top_wpu, i32::max);
             let (placed, rest) = fit_footnotes(
                 std::mem::take(&mut page_footnotes),
