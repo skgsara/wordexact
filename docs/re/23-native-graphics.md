@@ -1,0 +1,286 @@
+# 23. Native graphics boxes and lines (`0xDF`)
+
+WP 6-8 stores graphics boxes and lines in function `DF`. Earlier versions of wordexact used an
+invented code (`DB 80`), which WP 8.1 shows as unknown. This page describes WP's form. It was
+established from files made by live WP 8.1 (dialogs and macros), from single-byte changes to them,
+from WP's converter `cvt`, and from corpus and shipped files. Statements that were not proved are
+marked.
+
+Code: `native_graphics.rs` (codes and packets), `layout/boxes.rs` (placing), `wpg2.rs` (pictures),
+`wp5_import/graphics.rs` (WP 5.x), `macro_graphics.rs` (macros).
+
+## Result
+
+| Check | Before | After |
+| --- | --- | --- |
+| Native files (49): box and line codes laid out | 0 | 242 of 242 |
+| Shipped files (99): the same | 0 | 79 of 79 |
+| WP 5.x files: graphics codes that `cvt` writes and we do not | 366 | 0 |
+| WP 5.x boxes with all fields as in the output of `cvt` | 0 of 339 | 327 of 339 |
+| Files with WP's page count: native / shipped / legacy | 29 / 90 / 165 | 33 / 90 / 162 |
+| Text equal: native / shipped / legacy | 49 / 99 / 281 | 49 / 99 / 281 |
+
+Counts are for the main text, without the codes that WP keeps only for Undo (`F1 00`..`F1 01`; 4 in
+native and 23 in shipped files). Laid out does not mean at the same place: of 346 boxes and lines
+whose place WP stores in the file, 175 are within 40-60 WPU of it and 44 more have only the right
+size. Most of the others stand in text that breaks differently.
+
+In live WP 8.1, eight files written by wordexact (all box kinds, five picture formats, converted old
+files, macro output, three imported WP 5.x files) opened, took typing in four places and were saved,
+without an unknown code, a hang or lost text.
+
+## The code
+
+    DF sub size(2) 80 nPID pid(2).. ndSize(2) nd.. [deletable data] size(2) sub DF
+
+`sub` is 0 for a character box, 1 paragraph, 2 page, 3 graphics line. Unknown data stays in place.
+
+### Boxes
+
+The first PID is the box style (packet `41`). The rest follow in the order of the flag bits.
+
+| nd | Meaning |
+| --- | --- |
+| 0 | sequence number (u16), then 12 zero bytes |
+| 14 | size of what follows (u16), then the same less 4 (u16) |
+| 18 | override flags (u16), then one section (u16 size, data) for each set bit, high to low |
+
+Each section starts with its own flag word, again with fields from the high bit down.
+
+| Bit | Section | Fields |
+| --- | --- | --- |
+| 8000 | counter | PID, packet `11` |
+| 4000 | position | `4000` general (mask, data): bits 0-2 anchor, 08 page offset, 10 overlap; `2000` horizontal: flags, i16 offset, first and last column; `1000` vertical: flags, i16 offset; `0800` width and `0400` height: 0 fixed or 1 automatic, u16 |
+| 2000 | content | `4000` type: 0 empty, 1 text, 2 linked, 3 picture, 4 equation; `2000` rendering, see below; `1000` alignment (mask, data) |
+| 1000 | caption | `8000` PID, packet `08`; `4000` side and offset; `2000` width |
+| 0800 | border | `8000` PID, packet `44`; `4000` edges, see below; `1000` inside and `0800` outside space, 4 x u16 |
+| 0400 | fill | `8000` PID, packet `43`; `4000` colors: `0A 00 00 80`, then R G B shade twice |
+| 0200 | wrap | `4000` (mask, data) |
+| 0100 | hypertext | kept, not used |
+
+Horizontal flags: bits 0-1 from the page edge, margins or columns; bits 2-3 left, right, center,
+full. Vertical flags are alike; for a character box, bits 2-3 select top, bottom, center or
+baseline.
+
+WP 8.1 prints a character box without space around it, also where its border data gives outside space.
+A character box that begins a line stands beside the other boxes there, as text does.
+
+Rendering begins with `8000` (mask, data), which tells what PIDs there are. Pictures: packet `40`,
+which refers to the data packet `6F`; `4000` native size, `2000` flags, `1000` scale (16.16),
+`0800` shift. Text: packet `08`; `4000` quarter turns in bits 2-3. Equations: `03 03`, packet `08`
+with the source and packet `64`.
+
+**Border edges.** Section `4000` of a border is a block with its own flags. In it `8000` (mask, data)
+has bits for left, right, top and bottom. Set in both: the edge takes the next PID of the code, a
+line style (`42`). Set only in the mask: no line at this edge.
+
+**Equation packet `64`.** WP keeps the laid out formula here. If boxes have none, WP shows the last
+formula of the document in all of them. `cvt` writes one packet for each equation with only
+`01 00 0A 00 00 00 00 00 00 00`, and WP fills it; wordexact does the same. The content of a filled
+packet is only partly understood and is not used.
+
+### Style packets
+
+Packets `42`, `43` and `44` have a name field: a flag word, then an i16 which is zero or negative
+for one of WP's own styles, or else the length in bytes of the UTF-16 name that follows. WP finds
+styles by name: when the length was missing, every box took the fill of the last one.
+
+### Graphics lines
+
+PIDs: line style, and its companion packet. nd is 14 zero bytes, `10 00`, and
+
+| At | Meaning |
+| --- | --- |
+| 16 | bit 0 vertical, bit 1 the stored thickness is used |
+| 17 | horizontal flags, i16 position, column |
+| 21 | vertical flags (low bits 2: on the baseline of the text line), i16 position |
+| 24 | thickness, length, space before, space after (u16 each) |
+| 32 | `05 00`, then 1 if the stored color is used, 0 for that of the style; R G B shade; 2 bytes |
+
+A text line that holds only a line on its baseline is as high as that line and its spacing. Text
+runs through a line at a set position: tested with six lines of different size and place.
+
+### WPG 2 pictures
+
+WP 8.1 draws no bitmap, and fills shapes in black, unless the start record is followed by the class
+3 record `39` with `06 03 00 00 01`. Brush colors in class 3 records are not used for filling. New
+pictures (PNG, BMP, TIFF, JPEG, EPS) are converted to WPG 2; the original file is not kept.
+The third byte of a record is the number of records of class 3 after it that belong to it, so it is
+1 for the start record, which only `0x39` follows. With the number of objects there, WP 8.1 took the
+drawing for attributes and showed an empty box (barcode, charts, drawings) or left out the first
+objects. The count of such files is corrected when they are opened.
+Record `19` (ellipse or arc) ends with a word whose low bit is 1 if a closed arc is closed with a chord
+and 0 if it is a wedge. The arc runs counterclockwise from its first to its second point.
+
+## WP 5.x
+
+`DA 00`..`DA 04` are boxes (figure, table, text, user, equation), `DA 05` and `DA 06` horizontal and
+vertical lines. The options for each kind are in `D2 05`..`D2 09`: 62 old and 62 new bytes with the
+caption side (0), gray shade in percent (1), line kinds (2: top, bottom; 3: left, right; four bits
+each), outside space (6) and inside space (14). Pictures are in the prefix. `cvt` turns the first
+options of a kind into its box style; wordexact writes them as overrides in each box.
+
+Many legal forms draw the vertical rulings of their paper as horizontal lines 12 WPU long and 13200
+thick, in a header.
+
+The page counts of 26 files changed; 12 are closer to WP, 1 is as far and 13 are further away:
+
+- `448901`, `190550`: imported equations were 5 to 15 % higher than in WP; now laid out with WP's sizes, see below.
+- `229988`, `339576`: the boxes have WP's size (and in `229988` its place), but the text around them
+  had too many pages already.
+- `294919`, `181520`: the boxes have WP's size, but stand elsewhere because the text before them breaks
+  differently.
+- `011118`, `119250`, `513105`, `483912`, `186698`, `285797`: a line in the header of every page changes
+  the room for text. That row is as low as in live WP, so older errors no longer cancel out. This was
+  traced for `119250` and `513105` and is assumed for the others.
+- `824431`: lines in a header and 12 paragraph boxes; not traced further.
+
+## Boxes beside each other
+
+Measured in 88 documents with two or three paragraph boxes, all placed alike by wordexact now:
+
+- A box is aligned, with its offset, within the first room from the left that the boxes before it
+  leave in its column over its whole height. Offsets do not take it out of that room, but a box wider
+  than the room starts at its left and reaches into the margin. A box of full width gets the width of
+  the room.
+- Space around the boxes before it counts, that around the box itself does not.
+- If the first room is narrower than about 160 WPU (150 is too narrow, 170 is not), or there is none, the
+  box goes down by whole lines of text until there is room, also if there is room further right.
+- A box with text on one side only takes the other side as well; one with text on neither side takes
+  all of it. Boxes over or behind the text are moved too, but take no room themselves.
+- A box at a fixed distance from the edge of the page is not moved.
+- Text that finds no room also goes down by whole lines.
+
+## Boxes near the end of a page
+
+Measured in live WP 8.1 with boxes 3600 high after 35, 41 and 45 lines of text:
+
+- A paragraph box that would reach below the text moves up until its foot is at the bottom margin,
+  also above its own paragraph. The text there then runs beside it. The box goes to the next page
+  only if the line with its code does.
+- Empty lines before a hard page or the end of the text stay on the page of the box, over it, when
+  there is no room below it. When text follows, the lines go below the box or to the next page.
+- When a box begins its line and still fits on the page, but the line finds no room below it, the box
+  stays and the text or return after it starts the next page (21 documents with two boxes, the second
+  4500 to 5300 high after one of 5000). If the box does not fit either, both go to the next page.
+
+## Captions
+
+Above or below its box, on the outside, a caption stands 22 WPU away from it, and the box takes that room
+too: text wraps around box, gap and caption (measured with boxes of 970 to 1390 WPU in WP's PostScript).
+
+## Boxes in watermarks
+
+Measured in live WP 8.1 (on screen) with a picture and a text box in a watermark:
+
+- A watermark is black and starts at the top margin. Its shade comes from `D4 19` and its place in
+  the middle of the page from `D1 04`, both of which the Watermark macro of WP writes.
+- Center Page moves the boxes with the text. The free space is counted from the foot of the lowest box.
+- `D4 19` shades neither pictures nor the text in text boxes.
+- Text of the page runs over all of it, and is not moved by the boxes.
+
+wordexact drew all watermarks centered in 25 % gray before. New ones get both codes, so they look as
+before, now also in WP. Watermarks that older versions wrote without the codes appear as WP shows them.
+
+## Copying
+
+Boxes copied to another document take their picture, text, caption and style packets with them. Boxes
+copied within a document share them, except for the caption, which holds the number of the box. Captions
+are numbered again when a box is inserted, pasted, cut or restored.
+
+## Reveal Codes
+
+WP shows `[Box]` and `[Graph Line]` for all kinds. Only with the cursor on the code does it show
+more, such as `Box (Char Anc.): Edit Num 4;Button`. wordexact always shows the short form.
+
+## Old files of wordexact
+
+Codes `DB 80` become `DF` when a file is opened. A box whose picture cannot be decoded keeps the old
+code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
+
+## Open
+
+- Fill patterns 19 to 24, 26, 30 and 31 (tiles, shingles, waves and other pictures) are drawn as
+  a tint of the same darkness. Gradients and patterns in tables and paragraph borders are not read.
+- Text goes on one side of a box or between two boxes, on the widest; WP fills every room from the
+  left in turn, from about 160 WPU on.
+- WP makes the first row of a table higher when its cell stands behind a paragraph box, so that the text
+  of the cell begins below the box. wordexact draws box and table over each other.
+- A box as high as the page with text in the same paragraph: wordexact puts the text below the margin.
+- Graphics were compared with WP on screen only. Our PS and PDF agree with each other but were not compared with
+  WP's own PostScript output.
+- WP shows a text box with a fixed height of 700 WPU with its second row cut off; wordexact shows
+  both rows.
+- Boxes with linked content (type 2) and hypertext on boxes are kept but have no function.
+- Text in pictures is drawn in the default font; only its size, color and boldness are followed.
+- WP crowds the letters of small text in a picture that is dark gray instead of black; charts
+  therefore write all their text in black.
+
+## Gradients and patterns
+
+A fill packet (`0x43`) has in its second section `00`, foreground (R G B shade), background
+(R G B shade), a kind and the length of the data that follows. Worked out by changing one byte
+at a time of the fill in a shipped template and looking at live WP 8.1:
+
+| Kind | Data |
+| --- | --- |
+| 0 | `00 n`: pattern `n`, 1 to 31; 0 and above 31 are plain foreground |
+| 1 | shape (0 linear, 1 radial, 2 rectangular), steps u16 (0 smooth), angle in degrees with the fraction in the first word (2 × u16), center from the left and from the top (u16, 65535 is 100 %) |
+
+- The foreground color is at the center and the background color at the farthest edge, on each side
+  for itself. Radial gradients reach the background at the farthest corner.
+- Positive angles turn counterclockwise. `n` steps are drawn as `n + 1` bands.
+- Patterns are drawn with one dot for a screen pixel at 100 %. The numbers: 1-3 are 50, 25 and 12 % dots, 4-5 grids, 6-7 diagonal grids, 8-9 horizontal, 10-11
+  vertical, 12-15 diagonal lines, 16-17 checks, 18 bricks, 25 plaid, 27 squares, 28 crosses, 29
+  triangles. wordexact draws these from rules in `crates/wp-core/src/fill.rs`.
+- Only the shipped templates use gradients ("Gradient 1" and "Gradient 2"). Printed to PostScript,
+  "Gradient 1" becomes plain black, while the screen shows it from white at the top to black;
+  wordexact prints what the screen shows.
+
+## Pictures of OLE objects
+
+The picture of an OLE object is a WPG 2.0 packet with a capsule: record `21` (flags, two corners) and
+one or two records `12` (a zero word, then the data). The data is WPG 2.0 records or a Windows
+metafile, with or without the placeable header. When both are there, the WPG version is used.
+
+Five metafiles are in the native files of the corpus, four of them without a WPG version. WP 8.1 for
+Linux leaves the box of these four empty, on the screen and in PostScript. wordexact draws them
+(`wmf.rs`): the picture is in the file (presumably the Windows versions of WP show it). Clipping, raster
+operations and turned text are not followed. Metafiles can also be inserted from disk.
+
+## Sizes in equations
+
+Measured in WP's PostScript, in WPU for 12-point type (an em of 200). An equation has the initial
+font of the document (12 points), not the font where it stands. Scripts have 2/3 of the size, scripts
+of scripts 1/2.
+
+- Margins 22. A line of text reaches 154 above and 43 below the baseline (110 and 25 in a script, 88
+  and 16 below that). Nothing is put between neighbours. `+ - = <=` are 120 wide, `<` and `TIMES` 113.
+- Fraction: 16 from the numerator to the bar, 42 from the top of the bar to the denominator, the bar
+  44 above the baseline; 16 free on both sides, and the bar 24 and 8 longer than its contents.
+- Superscript: bottom 44 above the baseline, or 119 below the top of something higher than a line;
+  32 to the right after a letter. Subscript: top 51 above the baseline, or 94 above the bottom.
+  With both: 11 between them.
+- `SUM`: 165 above and 55 below the baseline, 220 wide and 55 after it. `INT`: 198, 132, 125. Limits
+  stand 11 above and below, centered, also at `INT FROM TO`; those of `INT SUB SUP` stand beside it.
+- `SQRT`: sign 111 wide, 11 higher than its contents, and 38 free above.
+- `STACK`: 11 between rows; `MATRIX`: 110 between rows, 132 between columns. Their middle is 55 above
+  the baseline.
+- `LEFT` `RIGHT`: one piece up to one line of text, else 418 + n * 66 high, standing on the bottom of
+  the contents. 43 and 51 wide, large round ones 111 and 119.
+- `BAR`, `HAT`, `VEC`, `DOT` are written after their letter and do not change its height; `OVERLINE`
+  and `UNDERLINE` are written before and add 33.
+- Function names in capitals (`LIM`) are variables.
+
+Open: sizes other than 12 points are scaled, not measured. A fraction without braces around it stands
+8 further right in WP.
+
+## Moving and resizing with the mouse
+
+Measured by dragging boxes in WP 8.1. The alignment stays: only the offset grows by the distance
+(a box at the right margin gets a negative one), and resizing writes a fixed width and height. Both
+set the overlap bit `10` of the general flags. wordexact does the same, by changing only the parts
+of the code that differ (`native_graphics::change_box`). A paragraph box dragged above its paragraph
+goes to the paragraph there, and a character box to the place in the text; what WP does in these two
+cases was not looked at.
+

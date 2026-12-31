@@ -5,28 +5,48 @@
 //! Strictly free of GUI, FreeType, X11, and OS-specific rendering dependencies.
 
 pub mod afm;
+pub mod atomic_file;
 pub mod chart;
 pub mod codes;
 pub mod compare;
 pub mod convert;
+pub mod dates;
 pub mod document;
 pub mod equation;
 pub mod export;
+pub mod font_choice;
 pub mod gap_buffer;
 pub mod generate;
 pub mod graphics;
 pub mod hash;
 pub mod hyphen;
 pub mod layout;
+mod lexicon;
 pub mod macro_engine;
+mod macro_graphics;
+mod macro_tables;
 pub mod merge;
+pub mod merge_codes;
+pub mod merge_engine;
+pub mod native_formula;
+pub mod native_graphics;
+pub mod native_table;
 pub mod outline;
+mod portable_math;
+pub mod part_text;
 pub mod prefs;
 pub mod print;
 pub mod proofing;
+pub mod refs;
+mod table_edit;
 pub mod table_formula;
+pub mod sheet;
 pub mod undo;
 pub mod units;
+pub mod fill;
+mod wmf;
+mod wp5_import;
+mod wpg2;
 pub mod wp_charsets;
 pub mod wpd;
 
@@ -34,15 +54,17 @@ pub use afm::{
     adobe_glyph_name_to_unicode, unicode_to_adobe_glyph_name, AfmError, AfmHeader, AfmMetrics,
     WP81_AUTO_LEADING_WPU,
 };
+pub use atomic_file::{atomic_write, atomic_write_private, backup_original};
 pub use chart::{
     ChartSeries, ChartSpec, ChartType, VectorScene, VectorShape, DEFAULT_CHART_PALETTE,
 };
 pub use codes::{
     AdvanceKind, Attribute, BorderEdgeStyle, BorderLineStyle, BoxAnchor, BoxHorizAlign,
     BoxVertAlign, BoxWrapType, CaptionPosition, CenterPageMode, ColumnDef, ColumnType,
-    ColumnWidthSpec, CrossRefKind, DefToa, DefToc, DelayCodesSpec, FloatingCellDef,
+    ColumnWidthSpec, CrossRefKind, DefList, DefToa, DefToc, DelayCodesSpec, FloatingCellDef,
     FootnoteOptions, GraphicsBoxDef, GraphicsBoxKind, HeaderFooterKind, HeaderFooterOccurrence,
-    HyperlinkDef, InlineNumberKind, KeepTogetherKind, NoteKind, PageNumberMethod,
+    HyperlinkDef, InlineNumberKind, KeepTogetherKind, NoteKind, NoteNumbering, PageNumberMethod,
+    text_with_numbers, NUMBER_NAMES, PartNumber, PartNumberOp,
     PageNumberPosition, RawVariableFunction, StyleMarkerKind, TabAction, TabAlign, TabSetDef,
     TabStop, TableCellMeta, TableCellSpan, TableCellStyle, TableColDef, TableProMeta,
     TableRowMeta, TableVertAlign, TocPageFormat, Token, WatermarkKind, HYPH_CANCEL, HYPH_HARD,
@@ -51,7 +73,7 @@ pub use codes::{
     SUPPRESS_WATERMARK_B, WP_INTL_SHORTHANDS,
 };
 pub use convert::{
-    decrypt_wpd_bytes, detect_format, encrypt_wpd_bytes, export_document, export_html,
+    decrypt_wpd_bytes, detect_format, encrypt_wpd_bytes, export_document, export_document_with_layout, export_html,
     export_plain_text, export_rtf, extract_ole2_wpd_stream, import_document, import_html,
     import_plain_text, import_rtf, import_wp42, import_wp5, wp_password_checksum, wp_xor_crypt,
     wrap_ole2_wpd_stream, ConvertError, DocumentFormat, WP42_ENCRYPTED_MAGIC,
@@ -62,9 +84,10 @@ pub use graphics::{
     decode_jpeg, decode_png, decode_tiff, decode_wpg1, decode_wpg2, detect_image_format,
     ellipse_polygon_points, encode_baseline_jpeg_rgb, encode_wpg1, encode_wpg2,
     integer_sin_cos_1024, rounded_rect_polygon_points, subdivide_cubic_bezier, DecodedGraphic,
-    DecodedRaster, GraphicsError, ImageFormat, VectorGraphic, VectorPrimitive, MAX_GRAPHIC_DIM,
+    DecodedRaster, GraphicsError, ImageFormat, SharedGraphic, VectorGraphic, VectorPrimitive, MAX_GRAPHIC_DIM,
     WPG_META_MAGIC,
 };
+pub use native_table::{CellJustify, ColumnFormat, RowFormat, TableFormat, TablePosition};
 pub use table_formula::{
     eval_formula, format_cell_number, parse_numeric_cell_text, shift_formula_refs, CalcTable,
     CellNumberFormat, FormulaEnv, RecalcReport,
@@ -74,7 +97,7 @@ pub use compare::{
     RemoveMarkingsMode,
 };
 pub use generate::{
-    collapse_page_ranges, condense_master_document, expand_master_document, generate_document,
+    collapse_page_ranges, condense_master_document, condense_master_document_with, CondenseOptions, expand_master_document, generate_document, note_subdocument_files,
     GenerateReport, MasterDocReport,
 };
 pub use hyphen::hyphenate_word;
@@ -86,7 +109,10 @@ pub use wp_charsets::{
     unicode_to_wp_extended_char, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode,
     WpCharsetInfo, WP_CHARSET_COUNT,
 };
-pub use document::{CaseMode, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext};
+pub use document::{
+    CaseMode, CopiedText, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext,
+    DEFAULT_HIGHLIGHT,
+};
 pub use gap_buffer::GapBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{
@@ -97,12 +123,12 @@ pub use export::{
 };
 pub use hash::sha256_hex;
 pub use layout::{
-    collect_layout_index, layout_document, layout_document_pages, AfmMetricsProvider,
+    collect_layout_index, layout_document, layout_document_pages, AfmMetricsProvider, CaretFormat,
     CrossRefTargetValue, DocumentCursor, DocumentLayout, FallbackMetrics, FontLineMetrics,
-    FontMetricsProvider, FontStyle, IncrementalLayoutCache, IndexMarkEntry, Justification,
-    LayoutBoxContent, LayoutComment, LayoutCursor, LayoutGraphicsBox, LayoutHyperlink,
-    LayoutIndexData, LayoutLine, LayoutOptions, LayoutRect, LayoutRule, LineBreakKind, PageLayout, PositionedGlyph, SelectionRectWpu,
-    ToaMarkEntry, TocIndexEntry, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
+    FontMetricsProvider, FontName, FontStyle, IndexMarkEntry, Justification, LayoutBoxContent,
+    LayoutComment, LayoutCursor, LayoutGraphicsBox, LayoutHyperlink, LayoutIndexData, LayoutLine,
+    LayoutOptions, LayoutRect, LayoutRule, LineBreakKind, PageLayout, PagedLayout, PositionedGlyph,
+    SelectionRectWpu, ToaMarkEntry, TocIndexEntry, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
     DEFAULT_HEADER_FOOTER_DISTANCE_WPU, DEFAULT_TAB_INTERVAL_WPU,
 };
 pub use macro_engine::{
@@ -111,8 +137,9 @@ pub use macro_engine::{
     DEFAULT_MAX_MACRO_STEPS, MAX_MACRO_CALL_DEPTH,
 };
 pub use merge::{
-    append_envelope_to_document, build_envelope_document, build_labels_document,
-    detect_mailing_address, encode_postnet_wpg2, execute_mail_merge, extract_zip_digits,
+    append_envelope_to_document, build_envelope_document, build_labels_document, labels_document,
+    detect_mailing_address, encode_postnet_wpg2, execute_mail_merge, execute_mail_merge_with_host,
+    extract_zip_digits,
     sort_document, EnvelopeSize, EnvelopeSpec, LabelPreset, LabelSpec, MergeDataSource,
     MergeError, MergeOptions, MergeRecord, MergeReport, SortKey, SortKeyType, SortOptions,
     SortOrder, SortRecordType,
@@ -139,7 +166,7 @@ pub use wpd::{
     compute_style_hash, decode_document_area, encode_document_area, fixed_function_len,
     parse_header, parse_wpd, system_style_id_for_name, system_style_name, write_header, write_wpd,
     BookmarkPacketData, CounterPacketDef, DocumentSummary, OutlineStylePacket, PrefixPacket,
-    StyleDefinition, StyleKind, SummaryDate, WpdError, WpdFile, WpdHeader, WpdPrefix,
+    SaveLayout, StyleDefinition, StyleKind, SummaryDate, WpdError, WpdFile, WpdHeader, WpdPrefix,
     OLE_COMPOUND_MAGIC, PACKET_BOOKMARK_DATA, PACKET_BORDER_STYLE, PACKET_COMMENT_REF,
     PACKET_COUNTERS_DATA, PACKET_DESIRED_FONT, PACKET_DOCUMENT_DATES, PACKET_DOCUMENT_SETTINGS,
     PACKET_EXTENDED_DOC_SUMMARY, PACKET_FILL_STYLE, PACKET_FORMATTER_UNDO_STATE,
@@ -315,7 +342,7 @@ mod tests {
         assert_eq!(&bytes[14..16], &[0x00, 0x02]);
 
         let reparsed = parse_wpd(&bytes).expect("reparsing should succeed");
-        assert_eq!(reparsed.prefix.packets.len(), 5);
+        assert_eq!(reparsed.prefix.packets.len(), 5 + 5);
         assert!(reparsed.prefix.packet_by_id(3).unwrap().data.is_empty());
         assert_eq!(reparsed.prefix.packet_by_id(4).unwrap().packet_type, PACKET_STYLE_DATA);
         assert_eq!(reparsed.tokens, open_style);
@@ -757,11 +784,7 @@ EndFontMetrics
         assert_eq!(Token::RawVariable(ls).to_string(), "[Ln Spacing:1.50]");
 
         // Variable Hard Page (0xD0 0x09) breaks page 1 and displays as [HPg].
-        let hpg = RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x09,
-            body: vec![0x00, 0x00, 0x00],
-        };
+        let hpg = RawVariableFunction::new(0xD0, 0x09, vec![0x00, 0x00, 0x00]);
         assert!(hpg.is_hard_page());
         assert!(!hpg.is_hard_eol());
         assert!(Token::RawVariable(hpg.clone()).is_line_break());
@@ -1062,11 +1085,7 @@ EndFontMetrics
         nd[5..7].copy_from_slice(&9921u16.to_le_bytes()); // width
         let mut body = vec![0x00, nd.len() as u8, 0x00];
         body.extend_from_slice(&nd);
-        let a4_raw = RawVariableFunction {
-            group: 0xD1,
-            subgroup: 0x11,
-            body,
-        };
+        let a4_raw = RawVariableFunction::new(0xD1, 0x11, body);
         assert_eq!(a4_raw.paper_size_wpu(), Some((9921, 14031)));
 
         let mut d_a4 = Document::new();
@@ -1168,14 +1187,14 @@ EndFontMetrics
         assert_eq!(dl.page_count(), 1);
         let p = &dl.pages[0];
         assert!(!p.table_rules.is_empty());
-        // Vertical rules should sit at 1200, 3800, 6400, 9000 WPU (sum = 7800).
+        // Columns meet at 3800 and 6400 WPU; WP draws the outer right line (16 WPU) inside 9000.
         let xs: std::collections::BTreeSet<i32> = p
             .table_rules
             .iter()
             .filter(|r| r.x0_wpu == r.x1_wpu)
             .map(|r| r.x0_wpu)
             .collect();
-        assert_eq!(xs.into_iter().collect::<Vec<_>>(), vec![1200, 3800, 6400, 9000]);
+        assert_eq!(xs.into_iter().collect::<Vec<_>>(), vec![1200, 3800, 6400, 9000 - 16]);
         // Row 1 height = 372 WPU (100 + 224 + 48). Row 2 wraps into 3 lines => 820 WPU (100 + 672 + 48).
         let ys: Vec<i32> = p
             .table_rules
@@ -1188,7 +1207,8 @@ EndFontMetrics
         assert!(ys.len() >= 4, "expected 4 horizontal borders, got {ys:?}");
         assert_eq!(ys[1] - ys[0], 372);
         assert_eq!(ys[2] - ys[1], 820);
-        assert_eq!(ys[3] - ys[2], 372);
+        // The line below the last row lies inside it as well.
+        assert_eq!(ys[3] - ys[2], 372 - 16);
 
         // Vector PS and PDF exports include filled rects and remain valid.
         let ps = String::from_utf8(export_postscript_document(&dl)).unwrap();
@@ -1217,7 +1237,7 @@ EndFontMetrics
         let m_bytes = merged.to_wpd_bytes();
         let m_parsed = Document::from_wpd_bytes(&m_bytes).expect("round-trip merged table");
         let mdl = layout_document_pages(&m_parsed, &FallbackMetrics, &LayoutOptions::default());
-        assert!(mdl.pages[0].table_rules.iter().any(|r| r.y0_wpu == r.y1_wpu && r.x0_wpu == 1200 && r.x1_wpu == 6400));
+        assert!(mdl.pages[0].table_rules.iter().any(|r| r.y0_wpu == r.y1_wpu && r.x0_wpu == 1200 && r.x1_wpu == 6400 - 16));
 
         // Multi-page split table: 43 blank lines + 5-row table splits cleanly across 2 pages.
         let mut split = Document::new();
@@ -1265,11 +1285,11 @@ EndFontMetrics
         let mut scol = Document::new();
         scol.insert_columns_define(ColumnType::BalancedNewspaper, 2, 600, None, 0x0001_0000);
         scol.insert_str("twelve");
-        scol.insert_token(Token::RawVariable(RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x02,
-            body: vec![0x00, 0x00, 0x00],
-        }));
+        scol.insert_token(Token::RawVariable(RawVariableFunction::new(
+            0xD0,
+            0x02,
+            vec![0x00, 0x00, 0x00],
+        )));
         scol.insert_str("thirteen");
         scol.insert_columns_off();
         let scdl = layout_document_pages(&scol, &FallbackMetrics, &LayoutOptions::default());
@@ -1589,10 +1609,10 @@ NOT VALID AT ALL \x7f\x7f
     }
 
     #[test]
-    fn incremental_layout_cache_matches_cold_layout_and_rebuilds_locally() {
+    fn paged_layout_matches_cold_layout_and_rebuilds_locally() {
         let metrics = FallbackMetrics;
         let opts = LayoutOptions::default();
-        let mut cache = IncrementalLayoutCache::new();
+        let mut cache = PagedLayout::new();
         let mut doc = Document::new();
         let mut undo = UndoLog::default();
         let mut sel: Option<usize> = None;
@@ -1605,14 +1625,26 @@ NOT VALID AT ALL \x7f\x7f
             }
         }
 
-        let assert_exact = |doc: &Document, cache: &mut IncrementalLayoutCache, step: &str| {
-            let inc = cache.update(doc, &metrics, &opts).clone();
+        // The window's pages, then everything. Returns the pages laid out for the window.
+        let assert_exact = |doc: &Document, cache: &mut PagedLayout, step: &str| {
             let cold = layout_document_pages(doc, &metrics, &opts);
-            assert_eq!(inc, cold, "mismatch at step: {step}");
+            let at = cold.cursor.as_ref().unwrap().page_index;
+            let before = cache.laid_out();
+            let shown = cache.view(doc, &metrics, &opts, at..at + 1);
+            let laid_out = cache.laid_out() - before;
+            assert_eq!(shown.cursor, cold.cursor, "caret at step: {step}");
+            assert_eq!(shown.pages[at], cold.pages[at], "window at step: {step}");
+            assert_eq!(
+                cache.clone().full(doc, &metrics, &opts),
+                cold,
+                "mismatch at step: {step}"
+            );
+            laid_out
         };
+        let cached = |doc: &Document, cache: &PagedLayout| cache.clone().full(doc, &metrics, &opts);
 
         assert_exact(&doc, &mut cache, "initial 10-page doc");
-        assert_eq!(cache.cached_layout().unwrap().page_count(), 10);
+        assert_eq!(cached(&doc, &cache).page_count(), 10);
 
         // Helper performing an edit wrapped in delta undo capture.
         let do_edit = |doc: &mut Document,
@@ -1627,34 +1659,26 @@ NOT VALID AT ALL \x7f\x7f
             }
         };
 
-        // 1. Local typing on Page 0 (20 edits) — must rebuild <= 2 pages per edit!
+        // 1. Local typing on Page 0 (20 edits): the page and its neighbour, not the document.
         let p0_pos = doc.min_cursor() + 6;
         doc.set_cursor(p0_pos);
         assert_exact(&doc, &mut cache, "cursor to page 0");
         for i in 0..20 {
             let ch = (b'a' + (i % 26) as u8) as char;
             do_edit(&mut doc, &mut undo, &mut sel, &|d| d.insert_char(ch));
-            assert_exact(&doc, &mut cache, &format!("page0 type {i}"));
-            assert!(
-                cache.last_rebuilt_pages() <= 2,
-                "page 0 edit {i} rebuilt {} pages",
-                cache.last_rebuilt_pages()
-            );
+            let laid_out = assert_exact(&doc, &mut cache, &format!("page0 type {i}"));
+            assert!(laid_out <= 3, "page 0 edit {i}: {laid_out} pages laid out");
         }
 
-        // 2. Local typing on Page 5 (25 edits) — must rebuild <= 2 pages per edit!
-        let p5_start = cache.cached_layout().unwrap().pages[5].lines[0].start_token + 4;
+        // 2. Local typing on Page 5 (25 edits): the page and one to either side.
+        let p5_start = cached(&doc, &cache).pages[5].lines[0].start_token + 4;
         doc.set_cursor(p5_start);
         assert_exact(&doc, &mut cache, "cursor to page 5");
         for i in 0..25 {
             let ch = (b'A' + (i % 26) as u8) as char;
             do_edit(&mut doc, &mut undo, &mut sel, &|d| d.insert_char(ch));
-            assert_exact(&doc, &mut cache, &format!("page5 type {i}"));
-            assert!(
-                cache.last_rebuilt_pages() <= 2,
-                "page 5 edit {i} rebuilt {} pages",
-                cache.last_rebuilt_pages()
-            );
+            let laid_out = assert_exact(&doc, &mut cache, &format!("page5 type {i}"));
+            assert!(laid_out <= 3, "page 5 edit {i}: {laid_out} pages laid out");
         }
 
         // 3. Local typing on Page 9 (15 edits).
@@ -1668,9 +1692,7 @@ NOT VALID AT ALL \x7f\x7f
         }
 
         // 4. Cursor sweeps across every page boundary (exact page_start_tok and neighbors).
-        let boundary_toks: Vec<usize> = cache
-            .cached_layout()
-            .unwrap()
+        let boundary_toks: Vec<usize> = cached(&doc, &cache)
             .pages
             .iter()
             .flat_map(|p| {
@@ -1685,7 +1707,7 @@ NOT VALID AT ALL \x7f\x7f
         }
 
         // 5. Deletes on Page 5 and deleting a HardPage break (merges pages).
-        let p5_mid = cache.cached_layout().unwrap().pages[5].lines[0].start_token + 6;
+        let p5_mid = cached(&doc, &cache).pages[5].lines[0].start_token + 6;
         doc.set_cursor(p5_mid);
         for i in 0..10 {
             do_edit(&mut doc, &mut undo, &mut sel, &|d| {
@@ -1731,7 +1753,7 @@ NOT VALID AT ALL \x7f\x7f
         });
         assert_exact(&doc, &mut cache, "insert [Total Pgs] header");
 
-        let p3_start = cache.cached_layout().unwrap().pages[3].lines[0].start_token;
+        let p3_start = cached(&doc, &cache).pages[3].lines[0].start_token;
         doc.set_cursor(p3_start);
         do_edit(&mut doc, &mut undo, &mut sel, &|d| {
             d.insert_token(Token::HardPage);
@@ -1780,9 +1802,8 @@ NOT VALID AT ALL \x7f\x7f
             assert_exact(&doc, &mut cache, &format!("redo {r}"));
         }
 
-        // 8. Exact cache hit returns 0 rebuilt pages.
-        let _ = cache.update(&doc, &metrics, &opts);
-        assert_eq!(cache.last_rebuilt_pages(), 0);
+        // 8. Nothing is laid out again when nothing has changed.
+        assert_eq!(assert_exact(&doc, &mut cache, "unchanged"), 0);
     }
 
     #[test]
@@ -1854,7 +1875,7 @@ NOT VALID AT ALL \x7f\x7f
         assert_eq!(a_lay.pages[0].lines[1].text(), "After");
 
         // M3: fixed-pitch fonts use 0 WPU auto leading and truncating size_50pt / 3;
-        // proportional fonts keep +24 WPU auto leading.
+        // proportional fonts add 24 WPU to the same truncated third (live WP 8.1: 190 at 10 pt).
         let mut fixed_doc = Document::new();
         fixed_doc.insert_font_face("Courier-WP", Some(500)); // 10pt
         let f10 = layout_document_pages(&fixed_doc, &FallbackMetrics, &LayoutOptions::default());
@@ -1866,7 +1887,7 @@ NOT VALID AT ALL \x7f\x7f
         let mut prop10 = Document::new();
         prop10.insert_font_face("Roman-WP", Some(500)); // 10pt
         let p10 = layout_document_pages(&prop10, &FallbackMetrics, &LayoutOptions::default());
-        assert_eq!(p10.pages[0].lines[0].line_height_wpu, 191);
+        assert_eq!(p10.pages[0].lines[0].line_height_wpu, 190);
         let mut prop12 = Document::new();
         prop12.insert_font_face("Roman-WP", Some(600)); // 12pt
         let prop12 = layout_document_pages(&prop12, &FallbackMetrics, &LayoutOptions::default());
@@ -2027,6 +2048,7 @@ NOT VALID AT ALL \x7f\x7f
             restart_each_page: true,
             separator_width_wpu: 2400,
             space_between_notes_wpu: 120,
+            ..FootnoteOptions::default()
         });
         fdoc.set_note_method(NoteKind::Footnote, PageNumberMethod::LowerRoman);
         fdoc.insert_str("Body1");
@@ -2137,14 +2159,13 @@ NOT VALID AT ALL \x7f\x7f
             &HyperlinkDef {
                 target: "https://example.org".to_string(),
                 bookmark: String::new(),
-                is_button: true,
             },
             "VeryLongClickableHyperlinkLabel TextHere",
         );
         let h_rt = Document::from_wpd_bytes(&hdoc.to_wpd_bytes()).expect("hl roundtrip");
         let hlay = layout_document_pages(&h_rt, &FallbackMetrics, &LayoutOptions::default());
         assert!(hlay.pages[0].hyperlinks.len() >= 1);
-        assert!(hlay.pages[0].hyperlinks.iter().all(|h| h.target == "https://example.org" && h.is_button));
+        assert!(hlay.pages[0].hyperlinks.iter().all(|h| h.target == "https://example.org"));
 
         // 6. Outlines, promote/demote, Bullets & multi-level Counters
         let mut odoc = Document::new();
@@ -2173,9 +2194,10 @@ NOT VALID AT ALL \x7f\x7f
         assert!(otext.iter().any(|t| t.contains("1.") && t.contains("Top")), "got {otext:?}");
         assert!(otext.iter().any(|t| t.contains("2.") && t.contains("Sub")), "got {otext:?}");
         assert!(otext.iter().any(|t| t.contains("•")), "got {otext:?}");
-        assert!(otext.iter().any(|t| t.contains("2.0")), "got {otext:?}");
+        // WP 8.1 restarts deeper counter levels at 1, not 0.
+        assert!(otext.iter().any(|t| t.contains("2.1")), "got {otext:?}");
 
-        // 7. Generated Lists (TOC, Index w/ range collapsing 2-4, TOA w/ passim, Cross-Ref) + idempotency
+        // 7. Generated Lists (TOC, Index w/ range collapsing 2-4, TOA, Cross-Ref) + idempotency
         assert_eq!(
             collapse_page_ranges(&[2u32, 3, 4, 7].into_iter().collect()),
             "2-4, 7"
@@ -2187,11 +2209,9 @@ NOT VALID AT ALL \x7f\x7f
         gdoc.insert_def_index(TocPageFormat::FollowsEntry);
         gdoc.insert_str("\nTOA:\n");
         gdoc.insert_def_toa(&DefToa {
-            section: 1,
+            section: "Cases".to_string(),
             format: TocPageFormat::FollowsEntry,
-            use_passim: true,
-            underlining_allowed: true,
-            blank_line_between: false,
+            ..DefToa::default()
         });
         gdoc.insert_str("\nREF: ");
         gdoc.insert_cross_ref(&CrossRefKind::Page, "sec_one");
@@ -2202,7 +2222,7 @@ NOT VALID AT ALL \x7f\x7f
         gdoc.mark_toc_range(1, h_start, h_end);
         gdoc.insert_cross_ref_target("sec_one");
         gdoc.insert_index_mark("Topic", "");
-        gdoc.insert_toa_full(1, "Smith", &[Token::Char('S'), Token::Char('m'), Token::Char('i'), Token::Char('t'), Token::Char('h'), Token::Char(' '), Token::Char('v'), Token::Char('.'), Token::Char(' '), Token::Char('D'), Token::Char('o'), Token::Char('e')]);
+        gdoc.insert_toa_full("Cases", "Smith", &[Token::Char('S'), Token::Char('m'), Token::Char('i'), Token::Char('t'), Token::Char('h'), Token::Char(' '), Token::Char('v'), Token::Char('.'), Token::Char(' '), Token::Char('D'), Token::Char('o'), Token::Char('e')]);
         for p in 3..=7u32 {
             gdoc.insert_token(Token::HardPage);
             if p <= 4 {
@@ -2216,7 +2236,7 @@ NOT VALID AT ALL \x7f\x7f
         let snap1 = gdoc.plain_text();
         assert!(snap1.contains("Heading One"), "missing TOC entry in {snap1}");
         assert!(snap1.contains("2-4"), "missing collapsed index range in {snap1}");
-        assert!(snap1.contains("passim"), "missing passim in {snap1}");
+        assert!(snap1.contains("Smith v. Doe 2-7"), "missing authority in {snap1}");
         assert!(snap1.contains("REF: 2"), "missing xref page 2 in {snap1}");
         let _rep2 = generate_document(&mut gdoc, &FallbackMetrics, &LayoutOptions::default());
         assert_eq!(gdoc.plain_text(), snap1, "generate_document must be idempotent");

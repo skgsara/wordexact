@@ -1,0 +1,68 @@
+# 20 — Safe Saving, Backups and Format Prompts
+
+Behaviour observed in the live WP 8.1 reference binary (`xwp` in Xvfb) and how wordexact follows it.
+
+## Observed in WP 8.1
+
+| Situation | Live behaviour |
+| --- | --- |
+| Close a modified document | `Save changes to /work/old.wp?` with **Yes** (default), **No**, **Cancel**. |
+| `Ctrl+S` on an opened WP 5.1 file | `File: old.wp was originally in WordPerfect 5.1/5.2 format. Save file in:` with **WordPerfect 6.x/7/8** (default), **WordPerfect 5.1/5.2**, **Other**, and OK / Cancel / Help. The file is unchanged until answered. |
+| Original format chosen, then saved again | The question is asked again on every save. |
+| WordPerfect 6.x/7/8 chosen | Same file name, WP 6-8 header; later saves do not ask. |
+| Timed Document Backup | On, every 10 minutes, in `/tmp/` by default. File name `wp_bk<n>.<pid>_<user>`, mode `0600`. The user's document is not written. |
+| Start after `kill -9` | `One or more backup files exist...` with **File Manager...** and **Continue**; controlled by "Show Timed Backup Files at Startup". |
+| Original Document Backup | Off by default. The previous version is kept as `<name>BK!` (`old.wp` gives `old.wpBK!`) in the document's own folder, even with a Backup Directory set. |
+| File replaced on disk while open, then `Ctrl+S` | Overwritten with no visible prompt. |
+
+The format prompt was only observed for a WP 5.1 file, not for RTF, HTML or text files.
+
+## wordexact
+
+- **Writing files:** `wp_core::atomic_write` writes a temporary file in the same folder, syncs it and
+  renames it over the target, so a failed or interrupted save leaves the old version intact. It
+  follows symbolic links and keeps the permission bits and owner. Files with several hard links,
+  or in a folder where no file can be created, are updated in place, writing the part that grows
+  first. ACLs and extended attributes are not copied.
+- **Save:** a file in any format other than WordPerfect 6/7/8 asks for the format. WP 4.2/5.x cannot
+  be written, so that choice is shown disabled. Password-protected files stay protected; Save As
+  in a format that has no password asks first.
+- **Changed files:** Save compares the file with what the document last read or wrote (SHA-256).
+  If another window or program changed it, it asks: Save As (default), Overwrite, Cancel. This is
+  on purpose stricter than WP 8.1.
+- **Preferences:** `~/.wprc/wordexact.ini` is loaded at the start unless `--prefs` names another
+  file. A damaged file is reported and the defaults are used. `--dump-canvas` and
+  `--smoke-exit-ms` runs ignore it.
+- **Timed Backup:** copies go to the Backup Directory, or to `~/.wprc/backup` when none is set or it
+  cannot be used. This differs from WP's `/tmp/`, which other users can list and which is often
+  cleared at boot. A record and a lock file per running instance in `~/.wprc/backup` tell crashed
+  instances from live ones.
+- **Recovery:** the next start offers Open (default), Delete or Later. The document opens under
+  "... (recovered)" and is never tied to the user's file: Save asks for a name. A complete backup
+  that cannot be found (its drive is not connected) is reported and offered again next time.
+- **Macro files:** the Macro Editor closes only after its text is written, and asks before it
+  replaces a file it did not load. A recording that cannot be written can be saved elsewhere.
+- **Subdocuments:** condensing with "save subdocuments" keeps everything in the existing file that
+  the master does not hold (Document Summary, initial style, unknown packets).
+  A subdocument stays expanded, and is reported, when its `[Subdoc End]` code is missing, when the
+  same file is linked more than once and the copies differ, or when the file is not the version
+  that was expanded. WP's `[Subdoc Begin]` code has no place for that version, so the first 16 hex
+  digits of the SHA-256 of the file are kept in memory while the master is open. Once it was closed,
+  the file is replaced only if expanding it again would give the text the master holds; any other
+  file counts as changed. The GUI then offers to overwrite;
+  elsewhere pass `overwrite_changed` (JSON) or `Overwrite: Yes!` (`MasterDocumentCondense`).
+  When a master is opened, the files that match its expanded text are noted, so that later edits in
+  the master are not taken for changes of those files.
+  "Save subdocuments when condensing" is on by default, as both choices of WP 8.1's Condense dialog
+  are. When it is off, a subdocument whose text is not in its file stays expanded and is reported;
+  the GUI asks whether to save or discard it, elsewhere pass `discard_unsaved` (JSON) or
+  `Discard: Yes!`.
+- **Macros:** a failing `FileOpen`, `FileSave`, `ExportPdf`, `ExportPostScript`, `MergeRun`,
+  `LabelsCreate`, `DocumentCompare`, `MasterDocumentExpand`, `MasterDocumentCondense` or `Print`
+  ends the macro with an error unless `OnError` handles it. In the GUI, `FileOpen` and `FileNew`
+  use a document window of their own. `FileSave` makes the Original Document Backup, keeps the
+  document's password unless `Password: ""` is given, and fails if the file was changed by
+  something else.
+
+`scripts/test_safe_saving_xvfb.py` drives the real GUI through these cases, including a full
+tmpfs and `kill -9`.

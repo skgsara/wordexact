@@ -24,7 +24,7 @@ Both long-standing deltas flagged at the end of Phase 5 M2/M3 were traced to exa
 | Subgroup(s) | Action | Reveal Label | Notes |
 |---|---|---|---|
 | `0x00` | `BackTab` | `[Hd Back Tab]` | Pops an immediately preceding plain tab, or outdents `first_line_hang_wpu` by one default tab interval |
-| `0x10`/`0x11`, `0x12`/`0x13` | `LeftTab` (plain / dot) | `[LTab]` / `[...LTab]` | Emits `0x11` (plain) or `0x12` (dot leader) |
+| `0x10`/`0x11`, `0x12`/`0x13` | `LeftTab` (plain / dot) | `[LTab]` / `[...LTab]` | `0x10`, `0x12` hard: a left tab at any stop. `0x11`, `0x13` soft: take the kind of the stop (see 27) |
 | `0x30` | `LeftIndent` | `[Hd Left Ind]` | Sets `temp_left_indent_wpu` to next tab stop |
 | `0x38` | `DoubleIndent` | `[Hd Left/Right Ind]` | Sets **both** `temp_left_indent_wpu` and `temp_right_indent_wpu`, and **immediately updates `line_margin_right` on line 1** |
 | `0x40`, `0x42` | `CenterOnMargins` (plain / dot) | `[Hd Center on Marg]` / `[...Center]` | Inline `TabTarget::MarginCenter` (`avail_sub / 2`) |
@@ -52,6 +52,7 @@ Both long-standing deltas flagged at the end of Phase 5 M2/M3 were traced to exa
 - **Center Current Page (`0xD1 0x04`) / Center Pages (`0xD1 0x05`):** `body = [0x00, 0x01, 0x00, on, prev]`; centers body block vertically inside page content bounds (`CurrentOn` applies only to the current page).
 - **Conditional End of Page (`0xD4 0x1F`):** `body = [0x00, 0x01, 0x00, lines.max(1)]`.
 - **Block Protect On (`0xD4 0x26`) / Off (`0xD4 0x27`):** `0x26` `body = [0x01, 0x02, 0x00, 0xE0, 0x00]`; `0x27` `body = [0x01, 0x02, 0x00, 0xE0, 0x00, 0x03, 0x90, 0x05, 0xE8, 0x00, 0x00, 0x00]`.
+  A block that does not fit moves to the next page from the start of the line that holds the On code, also when it is longer than a page; a block that starts at the top of a page runs on. Only the part up to the Off code counts, so a block that ends in a table cell leaves the later rows where they are (WP 8.1 print of six synthetic files and of `6a570d9e5d49`). Neither this nor Widow/Orphan may move a line of parallel columns or a table on its own (`crates/wp-core/tests/page_break_protection.rs`).
 - **Advance (`0xD4 0x04` horizontal / `0xD4 0x05` vertical, all 6 modes live-verified):**
   - `mode = 0x00`: signed `i16` LE relative delta (`Left`/`Up` negative, `Right`/`Down` positive).
   - `mode = 0x01`: unsigned `u16` LE absolute position (`FromLeftEdge` / `FromTopEdge`).
@@ -100,3 +101,31 @@ Verified by unpacking Corel's `.pfb` files (`WP-BoxDrawing`, `WP-Math`, `WP-Math
 | Live WP 8.1 M2 & M3 oracles (`diff_phase5_m2.py`, `diff_phase5_m3.py`) | **Both `[PASS]`**; `phase2_gate f1_1px=0.9335`, `phase5_multipage f1_1px=0.9905`, `phase5_m2 f1_1px=0.8863`, `phase5_m3 f1_1px=0.8765` (up from `0.7100`), all GS `[0,0,0]` |
 | GUI `Xvfb` suites | `test_phase3_gui_xvfb.py` (`diff_pixels=0`), `test_phase6_gui_xvfb.py` (5/5, `diff_px=0`), `test_phase7_mdi_xvfb.py` (5/5), `diff_phase9_m1.py --gui-xvfb` (`--draft` rc=0 matching `wp-cli` digest `a4a76a88c864`, `--two-page` rc=0, `Ctrl+W` dialog `diff_px=117297`, `Escape`+`Ctrl+Q` rc=0) — **all PASS** |
 | Corpus stress tests (`corpus-v1`) | `wp60` **6/6**, `wp61_81_bare` **43/43**, `0` failures, `0` panics, `286/286` pre-WP6 rejected; **49/49** WP 6.0–8.1 `--embed-fonts` PDF export (`1,331` pages, `0` failures) |
+
+## 6. Character sets 1, 4, 5 and 6 read from WP 8.1 (2026-12)
+
+The tables for sets 1, 4 and 5 had been written from memory and were wrong for many codes, both
+ways: WP's `(4,32)` `“` and `(4,31)` `”` showed as `„` and `‚`; a typed `Œ` was saved as `(1,88)`,
+which WP shows as `Þ`; a typed `°` became a small square. Codes without an entry, such as the ring
+`(1,14)` in `52° C`, were dropped.
+
+The tables now follow a chart of every code printed by the real WP 8.1 (`wprint`, "Passthru
+PostScript"): set 1 codes 0-239, set 4 codes 0-103, set 5 codes 0-254, set 6 codes 0-238.
+
+- Set 5 follows Zapf Dingbats from code 33 on.
+- `°` is saved as `(6,36)`, the degree sign. `(1,14)` from a file also shows as `°` and is saved
+  unchanged.
+- WP 8.1 has no euro sign. wordexact keeps `(4,72)`, which WP 8.1 draws as a circled U.
+- Codes with no single Unicode character, and set 6 codes above 122 except 136-139, have no entry.
+  A character without an entry shows as `□` on the page and in exported text instead of vanishing.
+  It is saved unchanged.
+- `(4,54)` and `(4,55)` (`ﬁ`, `ﬂ`) and `(1,152)` and `(1,153)` (`Ł`, `ł`) printed blank in the chart; their
+  entries are not confirmed by it.
+
+Sets 2, 7 and 9-14 were not checked. Files saved by earlier wordexact versions hold the old codes, so
+some symbols in them now show as they always did in WP.
+
+The fixture `phase5_m3_export_layout.wpd` held the old codes for `“`, `”` and `‘`; its three code bytes
+were corrected.
+
+Regression tests: `crates/wp-core/tests/wp_characters.rs`.

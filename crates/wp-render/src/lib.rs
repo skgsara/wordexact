@@ -1,10 +1,14 @@
 //! Pure-Rust software rendering and FreeType Type 1 font loading for `wordexact`.
 
 pub mod buffer;
+mod bundled_fonts;
+mod metrics_table;
 pub mod fallback_glyphs;
 pub mod font;
 mod ft_ffi;
+pub mod local_time;
 pub mod renderer;
+mod sheet;
 
 pub use buffer::PixelBuffer;
 pub use fallback_glyphs::is_box_drawing_char;
@@ -63,7 +67,7 @@ mod tests {
             let catalog = FontCatalog::from_dirs(&[sys_type1]);
             assert!(catalog.face_count() > 0, "expected system Type 1 fonts to load");
             let style = FontStyle {
-                family: "bitstream charter".to_string(),
+                family: "bitstream charter".into(),
                 bold: false,
                 italic: false,
                 size_50pt: 600,
@@ -329,7 +333,7 @@ mod tests {
                 ..RenderConfig::default()
             },
         );
-        // Check black vertical table borders at x = 100, 317, 533, 750 px (1200, 3800, 6400, 9000 WPU).
+        // Black vertical table borders; the outer right one lies inside the last cell, as in WP.
         let top_y = view
             .layout
             .table_rules
@@ -338,7 +342,7 @@ mod tests {
             .min()
             .unwrap();
         let top_py = wp_core::Wpu(top_y).to_pixels(100) as u32;
-        for wpu_x in [1200, 3800, 6400, 9000] {
+        for wpu_x in [1200, 3800, 6400, 9000 - 16] {
             let px_x = wp_core::Wpu(wpu_x).to_pixels(100) as u32;
             assert_eq!(
                 view.buffer.get_pixel(px_x, top_py + 10),
@@ -350,7 +354,7 @@ mod tests {
         // Horizontal top border spans continuously across table width (including corners).
         assert_eq!(view.buffer.get_pixel(100, top_py), [0, 0, 0, 255]);
         assert_eq!(view.buffer.get_pixel(400, top_py), [0, 0, 0, 255]);
-        assert_eq!(view.buffer.get_pixel(750, top_py), [0, 0, 0, 255]);
+        assert_eq!(view.buffer.get_pixel(749, top_py), [0, 0, 0, 255]);
 
         // Reveal Codes must NOT emit hitboxes for internal 0xD4 0x2C/2B or 0xDD off/sub tokens.
         for hb in &view.reveal_hits {
@@ -537,7 +541,7 @@ mod tests {
         assert_eq!(catalog.face_cache_len(), 0);
 
         let style = FontStyle {
-            family: "bitstream charter".to_string(),
+            family: "bitstream charter".into(),
             bold: false,
             italic: false,
             size_50pt: 600,
@@ -570,7 +574,7 @@ mod tests {
         doc.set_cursor(doc.min_cursor() + 10);
 
         let renderer = PageRenderer::new();
-        let mut cache = wp_core::IncrementalLayoutCache::new();
+        let mut cache = wp_core::PagedLayout::new();
         let mut view: Option<RenderedView> = None;
 
         let mut cfg = RenderConfig {
@@ -583,7 +587,7 @@ mod tests {
 
         let assert_matches_cold = |doc: &Document,
                                    cfg: &RenderConfig,
-                                   cache: &mut wp_core::IncrementalLayoutCache,
+                                   cache: &mut wp_core::PagedLayout,
                                    view: &mut Option<RenderedView>,
                                    step: &str|
          -> DirtyRect {
@@ -668,6 +672,41 @@ mod tests {
         );
     }
 
+    /// In Draft view a box that reached below the last line stayed on the screen when deleted.
+    #[test]
+    fn draft_view_shows_and_clears_boxes_below_the_text() {
+        let renderer = PageRenderer::new();
+        let cfg = RenderConfig { view_mode: ViewMode::Draft, show_reveal_codes: false, ..RenderConfig::default() };
+        let line = |doc: &mut Document| doc.insert_str("a line\n");
+        for page_break in [false, true] {
+            let mut doc = Document::new();
+            line(&mut doc);
+            let def = wp_core::GraphicsBoxDef { width_wpu: 2400, height_wpu: 3000, ..Default::default() };
+            doc.insert_text_box(&"text in the box".chars().map(Token::Char).collect::<Vec<_>>(), def, None);
+            line(&mut doc);
+            if page_break {
+                doc.insert_token(Token::HardPage);
+                line(&mut doc);
+            }
+            let mut cache = wp_core::PagedLayout::new();
+            let mut view = None;
+            let mut check = |doc: &Document, step: &str| {
+                renderer.render_with_cache_into(doc, &cfg, &mut cache, &mut view);
+                let cold = renderer.render(doc, &cfg);
+                assert_eq!(view.as_ref().unwrap().buffer.as_bytes(), cold.as_bytes(), "{step}");
+                view.as_ref().unwrap().page_rects.clone()
+            };
+            let with_box = check(&doc, "with the box");
+            // The strip of the page holds the whole box.
+            assert!(with_box[0].h >= wp_core::Wpu(3000).to_pixels(cfg.dpi));
+            let is_box = |t: &Token| matches!(t, Token::RawVariable(v) if v.group == 0xDF);
+            doc.set_cursor(doc.tokens().iter().position(is_box).unwrap());
+            doc.delete_forward();
+            let without = check(&doc, "without the box");
+            assert!(without[0].h < with_box[0].h);
+        }
+    }
+
     #[test]
     fn phase8_bundled_freetype_version_integer_scaling_and_overflow_guards() {
         let engine = FontEngine::new().expect("FreeType initializes");
@@ -727,7 +766,7 @@ mod tests {
         // Box Drawing procedural fallback must produce crisp 1-bit ink pixels with zero fonts.
         let empty_cat = FontCatalog::empty();
         let style = FontStyle {
-            family: "Courier-WP".to_string(),
+            family: "Courier-WP".into(),
             bold: false,
             italic: false,
             size_50pt: 600,
@@ -818,7 +857,6 @@ mod tests {
             &wp_core::HyperlinkDef {
                 target: "https://example.org".to_string(),
                 bookmark: String::new(),
-                is_button: true,
             },
             "Link",
         );
@@ -872,7 +910,6 @@ mod tests {
         let hy = rect.y + wp_core::Wpu((hl.y0_wpu + hl.y1_wpu) / 2).to_pixels(100);
         let hit_hl = view.hyperlink_at_px(hx, hy).expect("expected hyperlink hit");
         assert_eq!(hit_hl.target, "https://example.org");
-        assert!(hit_hl.is_button);
 
         // Verify Reveal Codes renders paired chips without crashing on M2 off/end tokens.
         let rv = renderer.render_with_metrics(
@@ -998,7 +1035,7 @@ mod tests {
                 .count()
         };
 
-        let mut cache = wp_core::IncrementalLayoutCache::new();
+        let mut cache = wp_core::PagedLayout::new();
         let mut view = None;
         renderer.render_with_cache_into(&doc, &cfg, &mut cache, &mut view);
         assert_eq!(
@@ -1006,7 +1043,7 @@ mod tests {
             0,
             "default show_spell_as_you_go=false must draw zero red squiggle pixels"
         );
-        assert!(doc.reveal_codes_string().contains("[MRG:FIELD(Name)]"));
+        assert!(doc.reveal_codes_string().contains("[MRG: FIELD]Name[MRG: FIELD]"));
 
         cfg.show_spell_as_you_go = true;
         renderer.render_with_cache_into(&doc, &cfg, &mut cache, &mut view);

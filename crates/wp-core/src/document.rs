@@ -6,16 +6,30 @@ use crate::codes::{
     Token,
 };
 use crate::gap_buffer::GapBuffer;
+use crate::wpd::SaveLayout;
+use crate::native_table::{
+    self, row_format, CellCode, ColumnFormat, FloatingCell, NumberType, RowFormat, TableFormat,
+    UndoText, MIN_COLUMN_WPU,
+};
+use crate::merge_codes::{self, MergeFileKind};
+use crate::sheet::{LabelForm, SheetCode};
 use crate::undo::{PrefixDelta, TokenPatch, UndoEntry};
 use crate::units::{
     Wpu, DEFAULT_MARGIN_WPU, PAGE_LETTER_HEIGHT_WPU, PAGE_LETTER_WIDTH_WPU,
 };
 use crate::wpd::{
-    decode_document_area, encode_document_area_iter, parse_wpd, StyleDefinition, StyleKind,
-    WpdError, WpdPrefix,
+    encode_paired_document_area, parse_wpd, ByteCharacters, StyleDefinition, StyleKind,
+    WpdError, WpdPrefix, PACKET_MERGE_ASSOCIATED_FILE, PACKET_MERGE_FILE_KIND,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod block_edit;
+pub(crate) use block_edit::nested_tables_as_text;
+pub use block_edit::DEFAULT_HIGHLIGHT;
+mod copied_text;
+pub use copied_text::CopiedText;
 
 const EDIT_RING_CAP: usize = 64;
 const FULL_DOC_DIRTY_SENTINEL: isize = isize::MIN;
@@ -83,9 +97,19 @@ impl Default for PageGeometry {
 pub struct Document {
     tokens: GapBuffer<Token>,
     cursor: usize,
+    /// Page settings at the start of the text: `base_page` changed by the codes before the text.
     page: PageGeometry,
+    /// Page settings that no code sets.
+    #[serde(skip, default)]
+    base_page: PageGeometry,
+    /// Number of tokens up to and including the first text, which decide [`Self::page`].
+    #[serde(skip, default)]
+    page_codes_len: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wpd_prefix: Option<WpdPrefix>,
+    /// The loaded file holds codes in wordexact's short form, so saving leaves all of them alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep_short_codes: bool,
     #[serde(skip, default = "next_doc_id")]
     doc_id: u64,
     #[serde(skip, default = "default_revision")]
@@ -98,6 +122,54 @@ pub struct Document {
     edit_ring_len: usize,
     #[serde(skip, default)]
     undo_capture: Option<ActiveUndoCapture>,
+    /// Cells of the loaded file whose stored number did not match their text ([`cell_key`]); WP
+    /// keeps such cells, so they stay as they are until they are edited.
+    #[serde(skip, default)]
+    kept_numbers: std::sync::Arc<std::collections::HashSet<u64>>,
+    /// Versions of the subdocument files expanded since the document was opened.
+    #[serde(skip, default)]
+    pub(crate) subdoc_digests: crate::generate::SubdocDigests,
+    /// Whether the text holds WP's own undo markers (`0xF1`); `None` until looked up.
+    #[serde(skip, default)]
+    has_undo_marks: Option<bool>,
+}
+
+/// Page settings of a text that starts with `tokens`, and the number of tokens that decide them.
+fn page_settings<'a>(mut page: PageGeometry, tokens: impl Iterator<Item = &'a Token>) -> (PageGeometry, usize) {
+    let mut len = 0;
+    for tok in tokens {
+        len += 1;
+        if tok.to_plain_text().is_some() {
+            break;
+        }
+        apply_page_code(&mut page, tok);
+    }
+    (page, len)
+}
+
+/// Change `page` as `tok` says. Returns `false` if it is not a page setting.
+fn apply_page_code(page: &mut PageGeometry, tok: &Token) -> bool {
+    match &*tok.typed() {
+        Token::MarginLeft(w) => page.margin_left = *w,
+        Token::MarginRight(w) => page.margin_right = *w,
+        Token::MarginTop(w) => page.margin_top = *w,
+        Token::MarginBottom(w) => page.margin_bottom = *w,
+        Token::RawVariable(v) => {
+            let Some((w, h)) = v.paper_size_wpu() else { return false };
+            page.width = Wpu(w);
+            page.height = Wpu(h);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Identifies a cell by its code and its text.
+fn cell_key(code: &RawVariableFunction, text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (&code.body, text).hash(&mut h);
+    h.finish()
 }
 
 impl Clone for Document {
@@ -106,13 +178,19 @@ impl Clone for Document {
             tokens: self.tokens.clone(),
             cursor: self.cursor,
             page: self.page,
+            base_page: self.base_page,
+            page_codes_len: self.page_codes_len,
             wpd_prefix: self.wpd_prefix.clone(),
+            keep_short_codes: self.keep_short_codes,
             doc_id: next_doc_id(),
             revision: self.revision,
             edit_ring: self.edit_ring,
             edit_ring_head: self.edit_ring_head,
             edit_ring_len: self.edit_ring_len,
             undo_capture: None,
+            has_undo_marks: None,
+            kept_numbers: self.kept_numbers.clone(),
+            subdoc_digests: self.subdoc_digests.clone(),
         }
     }
 }
@@ -134,6 +212,24 @@ impl Default for Document {
     }
 }
 
+/// Text of a token run, without what WP keeps only for Undo (`0xF1 0x00` .. `0xF1 0x01`).
+fn visible_text<'a>(tokens: impl Iterator<Item = &'a Token>) -> String {
+    let mut out = String::new();
+    let mut undone = 0u32;
+    for tok in tokens {
+        if let Token::RawFixed { code: 0xF1, payload } = tok {
+            match payload.first() {
+                Some(0) => undone += 1,
+                Some(1) => undone = undone.saturating_sub(1),
+                _ => {}
+            }
+        } else if undone == 0 {
+            out.extend(tok.to_plain_text());
+        }
+    }
+    out
+}
+
 impl Document {
     /// Create an empty document with default US Letter geometry and 1" margins.
     pub fn new() -> Self {
@@ -141,13 +237,19 @@ impl Document {
             tokens: GapBuffer::new(),
             cursor: 0,
             page: PageGeometry::default(),
+            base_page: PageGeometry::default(),
+            page_codes_len: 0,
             wpd_prefix: None,
+            keep_short_codes: false,
             doc_id: next_doc_id(),
             revision: 1,
             edit_ring: [(0, 0, 0, 0); EDIT_RING_CAP],
             edit_ring_head: 0,
             edit_ring_len: 0,
             undo_capture: None,
+            has_undo_marks: None,
+            kept_numbers: Default::default(),
+            subdoc_digests: Default::default(),
         }
     }
 
@@ -159,39 +261,40 @@ impl Document {
 
     /// Decode a WP 6/7/8 `.wpd` byte buffer into a `Document`, preserving its prefix packets.
     pub fn from_wpd_bytes(bytes: &[u8]) -> Result<Self, WpdError> {
-        let file = parse_wpd(bytes)?;
-        let mut page = PageGeometry::default();
-        for tok in &file.tokens {
-            if tok.to_plain_text().is_some() {
-                break;
-            }
-            match tok {
-                Token::MarginLeft(w) => page.margin_left = *w,
-                Token::MarginRight(w) => page.margin_right = *w,
-                Token::MarginTop(w) => page.margin_top = *w,
-                Token::MarginBottom(w) => page.margin_bottom = *w,
-                Token::RawVariable(v) => {
-                    if let Some((w, h)) = v.paper_size_wpu() {
-                        page.width = Wpu(w);
-                        page.height = Wpu(h);
-                    }
-                }
-                _ => {}
-            }
-        }
+        let mut file = parse_wpd(bytes)?;
+        let private_tables = crate::wpd::has_legacy_tables(&file.tokens);
+        file.tokens = crate::wpd::upgrade_legacy_codes(&mut file.prefix, file.tokens);
+        let (page, page_codes_len) = page_settings(PageGeometry::default(), file.tokens.iter());
+        let keep_short_codes = file.tokens.iter().any(crate::wpd::complete::is_short_code);
         let mut doc = Self {
             tokens: GapBuffer::from_vec(file.tokens),
             cursor: 0,
             page,
+            base_page: PageGeometry::default(),
+            page_codes_len,
             wpd_prefix: Some(file.prefix),
+            keep_short_codes,
             doc_id: next_doc_id(),
             revision: 1,
             edit_ring: [(0, 0, 0, 0); EDIT_RING_CAP],
             edit_ring_head: 0,
             edit_ring_len: 0,
             undo_capture: None,
+            has_undo_marks: None,
+            kept_numbers: Default::default(),
+            subdoc_digests: Default::default(),
         };
         doc.cursor = doc.min_cursor();
+        if private_tables {
+            // The private codes had no stored numbers, and WP calculates with nothing else.
+            for (at, tok, _) in doc.outdated_cell_numbers() {
+                if let Some(old) = doc.tokens.get_mut(at) {
+                    *old = tok;
+                }
+            }
+        }
+        let kept = doc.outdated_cell_numbers().into_iter().filter(|(_, _, key)| key.1).map(|(_, _, key)| key.0);
+        doc.kept_numbers = std::sync::Arc::new(kept.collect());
         Ok(doc)
     }
 
@@ -199,23 +302,84 @@ impl Document {
     ///
     /// Preserves the loaded `WpdPrefix` when present; otherwise generates a minimal
     /// WP 8.1 prefix and prepends matching InitialStyle Open Style tokens if absent.
+    /// Codes keep wordexact's short form; see [`Self::to_wpd_bytes_with_layout`].
     pub fn to_wpd_bytes(&self) -> Vec<u8> {
-        if let Some(prefix) = &self.wpd_prefix {
-            let doc_area = encode_document_area_iter(self.tokens.iter());
-            prefix.serialize_with_doc_area(&doc_area)
-        } else {
-            let (prefix, open_style) = WpdPrefix::minimal_wp81();
-            let has_open_style = matches!(
-                self.tokens.first(),
-                Some(Token::RawVariable(v)) if v.is_open_style_on()
-            );
-            let doc_area = if has_open_style {
-                encode_document_area_iter(self.tokens.iter())
-            } else {
-                encode_document_area_iter(open_style.iter().chain(self.tokens.iter()))
-            };
-            prefix.serialize_with_doc_area(&doc_area)
+        self.encode_wpd(None)
+    }
+
+    /// [`Self::to_wpd_bytes_with_layout`] with a layout that does not depend on installed fonts.
+    pub fn to_wpd_bytes_laid_out(&self) -> Vec<u8> {
+        let options = crate::layout::LayoutOptions::default();
+        let metrics = &crate::layout::FallbackMetrics;
+        self.to_wpd_bytes_with_layout(&crate::layout::layout_document_pages(self, metrics, &options))
+    }
+
+    /// Serialize this document with new tabs, hard pages, margins and font changes in the form
+    /// that WP 8.1 writes, which includes their position in `layout` (the layout of this
+    /// document). Codes that came from a file are never changed.
+    pub fn to_wpd_bytes_with_layout(&self, layout: impl Into<SaveLayout>) -> Vec<u8> {
+        self.encode_wpd(Some(&layout.into()))
+    }
+
+    /// Returns `true` if saving in WP format benefits from a layout: for a new document (page
+    /// count) or when codes were added since the document was loaded.
+    pub fn save_needs_layout(&self) -> bool {
+        self.wpd_prefix.as_ref().is_none_or(|p| p.new_document)
+            || (!self.keep_short_codes && self.tokens.iter().any(crate::wpd::complete::is_short_code))
+    }
+
+    pub(crate) fn encode_wpd(&self, layout: Option<&SaveLayout>) -> Vec<u8> {
+        let minimal;
+        let (prefix, open_style) = match &self.wpd_prefix {
+            Some(prefix) => (prefix, &[][..]),
+            None => {
+                minimal = WpdPrefix::minimal_wp81();
+                let has_open_style = matches!(
+                    self.tokens.first(),
+                    Some(Token::RawVariable(v)) if v.is_open_style_on()
+                );
+                (&minimal.0, if has_open_style { &[][..] } else { &minimal.1[..] })
+            }
+        };
+        let mut completed = match layout {
+            Some(layout) if !self.keep_short_codes => crate::wpd::complete::complete_codes(
+                self.tokens.iter(),
+                prefix.initial_font_id_and_size(),
+                layout,
+            ),
+            _ => Vec::new(),
+        };
+        // An unchanged file is written back as it was.
+        if self.revision > 1 && !self.keep_short_codes {
+            completed.extend(self.outdated_cell_numbers().into_iter().map(|(at, tok, _)| (at, tok)));
+            completed.sort_by_key(|(at, _)| *at);
         }
+        // An edit between the two pairs of start codes of a paragraph style may leave a paragraph
+        // without the second pair.
+        let second_codes: Vec<(usize, Vec<Token>)> =
+            crate::wpd::legacy::incomplete_paragraph_styles(self.tokens.iter())
+                .into_iter()
+                .map(|(at, pid, hash)| (at, RawVariableFunction::para_style_second_codes(pid, hash, &[])))
+                .collect();
+        let mut next = completed.iter().peekable();
+        let mut second = second_codes.iter().peekable();
+        let body = self.tokens.iter().enumerate().flat_map(move |(i, tok)| {
+            let tok = next.next_if(|(at, _)| *at == i).map_or(tok, |(_, t)| t);
+            let added = second.next_if(|(at, _)| *at == i).map_or(&[][..], |(_, codes)| codes);
+            std::iter::once(tok).chain(added)
+        });
+        let body = open_style.iter().chain(body);
+        let mut doc_area = match ByteCharacters::of(prefix) {
+            Some(characters) => {
+                let body: Vec<Token> = body.map(|tok| characters.encode(tok).into_owned()).collect();
+                encode_paired_document_area(body.iter())
+            }
+            None => encode_paired_document_area(body),
+        };
+        if self.wpd_prefix.as_ref().is_none_or(|p| p.new_document) {
+            crate::refs::store_begin_offsets(&mut doc_area);
+        }
+        prefix.serialize_with_page_count(&doc_area, layout.map(|l| l.pages))
     }
 
     /// Load a bare, OLE2-wrapped, or XOR-encrypted WP 6/7/8 `.wpd` buffer.
@@ -313,6 +477,46 @@ impl Document {
         }
     }
 
+    /// Record a changed token range, and a change of the page settings that follows from it.
+    fn record_token_edit(&mut self, min_tok: usize, old_end: usize, net_delta: isize) {
+        self.record_edit(min_tok, old_end, net_delta);
+        let decided = self.page_codes_len;
+        if min_tok > decided {
+            return;
+        }
+        let inserted = usize::try_from(net_delta).ok().filter(|&n| n > 0 && old_end == min_tok);
+        if let Some(count) = inserted {
+            // Codes in front of the first text, added one by one: do not read all of them again.
+            let has_text = decided > 0 && self.tokens[decided - 1].to_plain_text().is_some();
+            if min_tok == decided {
+                if !has_text {
+                    let (page, len) = page_settings(self.page, self.tokens.iter_range(decided..self.tokens.len()));
+                    self.take_page_settings(page, decided + len);
+                }
+                return;
+            }
+            let decides = |t: &Token| t.to_plain_text().is_some() || apply_page_code(&mut PageGeometry::default(), t);
+            if !self.tokens.iter_range(min_tok..min_tok + count).any(decides) {
+                self.page_codes_len += count;
+                return;
+            }
+        }
+        self.refresh_page_settings();
+    }
+
+    fn refresh_page_settings(&mut self) {
+        let (page, len) = page_settings(self.base_page, self.tokens.iter());
+        self.take_page_settings(page, len);
+    }
+
+    fn take_page_settings(&mut self, page: PageGeometry, len: usize) {
+        self.page_codes_len = len;
+        if self.page != page {
+            self.page = page;
+            self.record_full_doc_dirty();
+        }
+    }
+
     fn record_full_doc_dirty(&mut self) {
         self.record_edit(0, 0, FULL_DOC_DIRTY_SENTINEL);
     }
@@ -323,7 +527,7 @@ impl Document {
         self.undo_capture = Some(ActiveUndoCapture {
             token_patches: Vec::new(),
             cursor_before: self.cursor,
-            page_before: self.page,
+            page_before: self.base_page,
             prefix_orig_len,
             prefix_delta: PrefixDelta::Unchanged,
         });
@@ -363,7 +567,7 @@ impl Document {
             other => other,
         };
         let changed = !cap.token_patches.is_empty()
-            || cap.page_before != self.page
+            || cap.page_before != self.base_page
             || !matches!(prefix_delta, PrefixDelta::Unchanged);
         if !changed {
             return None;
@@ -377,7 +581,7 @@ impl Document {
             selection_before,
             selection_after,
             page_before: cap.page_before,
-            page_after: self.page,
+            page_after: self.base_page,
             prefix_delta,
         })
     }
@@ -385,16 +589,86 @@ impl Document {
     fn snapshot_prefix_replace_if_capturing(&mut self) {
         if let Some(cap) = self.undo_capture.as_mut() {
             if !matches!(cap.prefix_delta, PrefixDelta::Replace { .. }) {
-                cap.prefix_delta = PrefixDelta::Replace {
-                    before: self.wpd_prefix.clone().map(Box::new),
-                    after: None,
-                };
+                // Packets the same edit added before are not part of the state to go back to.
+                let mut before = self.wpd_prefix.clone();
+                if let (Some(p), Some(len)) = (before.as_mut(), cap.prefix_orig_len) {
+                    p.packets.truncate(len);
+                }
+                cap.prefix_delta = PrefixDelta::Replace { before: before.map(Box::new), after: None };
             }
         }
     }
 
     fn note_prefix_mutated(&mut self) {
         self.record_full_doc_dirty();
+    }
+
+    /// The prefix, for changing packets it already has.
+    pub(crate) fn wpd_prefix_for_edit(&mut self) -> &mut crate::wpd::prefix::WpdPrefix {
+        self.snapshot_prefix_replace_if_capturing();
+        self.ensure_wpd_prefix_mut()
+    }
+
+    /// Put another code in place of the one at `at`, without moving the cursor.
+    pub(crate) fn replace_code(&mut self, at: usize, code: Token) {
+        let cursor = self.cursor;
+        self.splice_tokens_raw(at, at + 1, vec![code]);
+        self.cursor = cursor;
+        self.note_prefix_mutated();
+    }
+
+    /// Change the settings of the graphics box at `at`, all but its content and caption.
+    pub fn change_box(&mut self, at: usize, change: impl FnOnce(&mut crate::native_graphics::BoxSpec)) -> bool {
+        let Some(Token::RawVariable(rv)) = self.tokens.get(at).map(|t| t.clone()) else { return false };
+        let prefix = self.wpd_prefix_for_edit();
+        let Some(code) = crate::native_graphics::change_box(prefix, &rv, change) else { return false };
+        if code != rv {
+            self.replace_code(at, Token::RawVariable(code));
+        }
+        true
+    }
+
+    /// Move the code at `from` to `to`, a position in the present tokens. Returns its new place.
+    pub fn move_code(&mut self, from: usize, to: usize) -> usize {
+        let cursor = self.cursor;
+        let removed = self.splice_tokens_raw(from, from + 1, Vec::new());
+        let to = if to > from { to - 1 } else { to };
+        self.splice_tokens_raw(to, to, removed);
+        // The cursor stays at the same text.
+        let without = if cursor > from { cursor - 1 } else { cursor };
+        self.cursor = if without >= to { without + 1 } else { without };
+        self.note_prefix_mutated();
+        to
+    }
+
+    /// The settings of the graphics box at `at`.
+    pub fn box_at(&self, at: usize) -> Option<crate::native_graphics::BoxSpec> {
+        match &*self.tokens.get(at)? {
+            Token::RawVariable(rv) => crate::native_graphics::BoxSpec::read(rv, self.wpd_prefix.as_ref()?),
+            _ => None,
+        }
+    }
+
+    /// Put `text` into the caption of the box at `at`, adding or removing the caption if needed.
+    pub fn set_box_caption(&mut self, at: usize, text: &str) -> bool {
+        let Some(spec) = self.box_at(at) else { return false };
+        if spec.caption_pid != 0 && !text.is_empty() {
+            return self.set_caption_text(at, text);
+        }
+        let mut pid = 0;
+        if !text.is_empty() {
+            let prefix = self.wpd_prefix_for_edit();
+            pid = crate::native_graphics::add_caption(prefix, spec.counter, &crate::codes::text_with_numbers(text));
+        }
+        self.change_box(at, |b| b.caption_pid = pid)
+    }
+
+    /// Delete the code at `at`.
+    pub fn remove_code(&mut self, at: usize) {
+        let cursor = self.cursor;
+        self.splice_tokens_raw(at, at + 1, Vec::new());
+        self.cursor = if cursor > at { cursor - 1 } else { cursor };
+        self.note_prefix_mutated();
     }
 
     fn insert_token_raw(&mut self, pos: usize, token: Token) {
@@ -418,8 +692,10 @@ impl Document {
                 });
             }
         }
-        self.tokens.insert(p, token);
-        self.record_edit(p, p, 1);
+        self.note_undo_marks(std::slice::from_ref(&token));
+        self.tokens.insert(p, token.clone());
+        self.record_token_edit(p, p, 1);
+        self.renumber_captions([&token]);
     }
 
     fn remove_token_raw(&mut self, pos: usize) -> Token {
@@ -431,11 +707,28 @@ impl Document {
                 inserted: Vec::new(),
             });
         }
-        self.record_edit(pos, pos + 1, -1);
+        self.record_token_edit(pos, pos + 1, -1);
+        self.renumber_captions([&removed]);
         removed
     }
 
     fn splice_tokens_raw(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: Vec<Token>,
+    ) -> Vec<Token> {
+        let boxes: Vec<Token> = replacement
+            .iter()
+            .filter(|t| matches!(t, Token::RawVariable(rv) if rv.group == 0xDF))
+            .cloned()
+            .collect();
+        let removed = self.splice_tokens_only(start, end, replacement);
+        self.renumber_captions(boxes.iter().chain(&removed));
+        removed
+    }
+
+    fn splice_tokens_only(
         &mut self,
         start: usize,
         end: usize,
@@ -449,6 +742,7 @@ impl Document {
         if lo == hi && ins_len == 0 {
             return Vec::new();
         }
+        self.note_undo_marks(&replacement);
         if let Some(cap) = self.undo_capture.as_mut() {
             let can_coalesce = rem_len == 0
                 && cap
@@ -460,7 +754,7 @@ impl Document {
                     last.inserted.extend(replacement.iter().cloned());
                 }
                 let removed = self.tokens.splice_range(lo, hi, replacement);
-                self.record_edit(lo, hi, ins_len as isize - rem_len as isize);
+                self.record_token_edit(lo, hi, ins_len as isize - rem_len as isize);
                 return removed;
             }
             let removed = self.tokens.splice_range(lo, hi, replacement.clone());
@@ -469,11 +763,11 @@ impl Document {
                 removed: removed.clone(),
                 inserted: replacement,
             });
-            self.record_edit(lo, hi, ins_len as isize - rem_len as isize);
+            self.record_token_edit(lo, hi, ins_len as isize - rem_len as isize);
             removed
         } else {
             let removed = self.tokens.splice_range(lo, hi, replacement);
-            self.record_edit(lo, hi, ins_len as isize - rem_len as isize);
+            self.record_token_edit(lo, hi, ins_len as isize - rem_len as isize);
             removed
         }
     }
@@ -481,12 +775,13 @@ impl Document {
     /// Revert a recorded `UndoEntry` in reverse patch order.
     pub fn apply_undo(&mut self, entry: &UndoEntry) {
         self.undo_capture = None;
+        self.has_undo_marks = None;
         for patch in entry.token_patches.iter().rev() {
             let end = patch.pos + patch.inserted.len();
             self.tokens
                 .splice_range(patch.pos, end, patch.removed.iter().cloned());
             let delta = patch.removed.len() as isize - patch.inserted.len() as isize;
-            self.record_edit(patch.pos, end, delta);
+            self.record_token_edit(patch.pos, end, delta);
         }
         let mut full_dirty = false;
         match &entry.prefix_delta {
@@ -502,10 +797,8 @@ impl Document {
                 full_dirty = true;
             }
         }
-        if self.page != entry.page_before {
-            self.page = entry.page_before;
-            full_dirty = true;
-        }
+        self.base_page = entry.page_before;
+        self.refresh_page_settings();
         if full_dirty {
             self.record_full_doc_dirty();
         }
@@ -515,12 +808,13 @@ impl Document {
     /// Re-apply a previously undone `UndoEntry` in forward patch order.
     pub fn apply_redo(&mut self, entry: &UndoEntry) {
         self.undo_capture = None;
+        self.has_undo_marks = None;
         for patch in &entry.token_patches {
             let end = patch.pos + patch.removed.len();
             self.tokens
                 .splice_range(patch.pos, end, patch.inserted.iter().cloned());
             let delta = patch.inserted.len() as isize - patch.removed.len() as isize;
-            self.record_edit(patch.pos, end, delta);
+            self.record_token_edit(patch.pos, end, delta);
         }
         let mut full_dirty = false;
         match &entry.prefix_delta {
@@ -537,10 +831,8 @@ impl Document {
                 full_dirty = true;
             }
         }
-        if self.page != entry.page_after {
-            self.page = entry.page_after;
-            full_dirty = true;
-        }
+        self.base_page = entry.page_after;
+        self.refresh_page_settings();
         if full_dirty {
             self.record_full_doc_dirty();
         }
@@ -557,11 +849,11 @@ impl Document {
         &self.page
     }
 
-    /// Replace the document's page geometry metadata.
+    /// Replace the page settings used where no code before the text sets them.
     pub fn set_page_geometry(&mut self, page: PageGeometry) {
-        if self.page != page {
-            self.page = page;
-            self.record_full_doc_dirty();
+        if self.base_page != page {
+            self.base_page = page;
+            self.refresh_page_settings();
         }
     }
 
@@ -602,6 +894,7 @@ impl Document {
 
     /// Insert a single token at the cursor and advance the cursor by 1.
     pub fn insert_token(&mut self, token: Token) {
+        self.leave_expansion();
         let min = self.min_cursor();
         if self.cursor < min {
             self.cursor = min;
@@ -609,6 +902,7 @@ impl Document {
         let pos = self.cursor;
         self.insert_token_raw(pos, token);
         self.cursor += 1;
+        self.settle_paragraph_style(pos..pos + 1);
     }
 
     /// Insert a character (mapping `'\n'` to `HardReturn` and `'\t'` to `Tab`).
@@ -626,6 +920,7 @@ impl Document {
         if text.is_empty() {
             return;
         }
+        self.leave_expansion();
         let mut chars = text.chars();
         let first = chars.next().unwrap();
         if let Some(second) = chars.next() {
@@ -648,6 +943,7 @@ impl Document {
             let pos = self.cursor;
             self.splice_tokens_raw(pos, pos, batch);
             self.cursor += count;
+            self.settle_paragraph_style(pos..pos + count);
         } else {
             self.insert_char(first);
         }
@@ -655,11 +951,50 @@ impl Document {
 
     /// Delete the token immediately before the cursor, if allowed.
     ///
-    /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner.
+    /// Text WP keeps for its own undo is invisible and is stepped over: deleting one of its
+    /// `0xF1` markers would hide everything up to the next one.
+    ///
+    /// Codes that make up a table are stepped over too and never deleted, as in WP 8.1.
+    ///
+    /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner,
+    /// and so does deleting one of the two codes of a merge command.
     pub fn delete_backward(&mut self) -> Option<Token> {
         let min = self.min_cursor();
-        if self.cursor <= min {
+        let pos = self.skip_undo_text_backward(self.cursor);
+        if pos <= min {
             return None;
+        }
+        self.cursor = pos;
+        if let Some(before) = self.step_over_table_code_backward(pos) {
+            self.cursor = before;
+            return None;
+        }
+        if let Some(removed) = self.delete_return_in_style_codes(true) {
+            return removed;
+        }
+        if let Some(codes) = self.style_end_at(self.cursor - 1) {
+            self.cursor = codes.start;
+            return self.delete_backward();
+        }
+        if let Some(codes) = self.columns_end_at(self.cursor - 1) {
+            if codes.end > self.cursor {
+                self.cursor = codes.start;
+                return self.delete_backward();
+            }
+            self.cursor = codes.start;
+            return self.splice_tokens_raw(codes.start, codes.end, Vec::new()).pop();
+        }
+        if let Some(removed) = self.delete_char_style_at(self.cursor - 1) {
+            return Some(removed);
+        }
+        if let Some(removed) = self.delete_expansion_at(self.cursor - 1) {
+            return Some(removed);
+        }
+        if let Some(removed) = self.delete_merge_command_at(self.cursor - 1) {
+            return Some(removed);
+        }
+        if let Some(removed) = self.delete_mark_at(self.cursor - 1) {
+            return Some(removed);
         }
         self.cursor -= 1;
         let removed = self.remove_token_raw(self.cursor);
@@ -667,16 +1002,359 @@ impl Document {
         Some(removed)
     }
 
-    /// Delete the token immediately at the cursor, if any.
+    /// Delete the token immediately at the cursor, if any, stepping over WP's undo text. Codes that
+    /// make up a table are not deleted.
     ///
-    /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner.
+    /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner,
+    /// and so does deleting one of the two codes of a merge command.
     pub fn delete_forward(&mut self) -> Option<Token> {
+        let pos = self.skip_undo_text_forward(self.cursor);
+        if pos >= self.tokens.len() {
+            return None;
+        }
+        self.cursor = self.skip_table_codes_forward(pos)?;
         if self.cursor >= self.tokens.len() {
             return None;
+        }
+        if let Some(removed) = self.delete_return_in_style_codes(false) {
+            return removed;
+        }
+        if let Some(codes) = self.paragraph_style_end_at(self.cursor) {
+            self.cursor = codes.end;
+            let removed = self.delete_forward();
+            // A paragraph joined to a styled one loses its own style.
+            if removed.as_ref().is_some_and(Token::is_paragraph_end) {
+                let begins_style = matches!(self.tokens.get(self.cursor), Some(Token::RawVariable(v))
+                    if matches!(v.style_marker(), Some((StyleMarkerKind::ParaBeginOn1, _))));
+                if begins_style {
+                    self.delete_expansion_at(self.cursor);
+                }
+            }
+            return removed;
+        }
+        if let Some(codes) = self.char_style_end_at(self.cursor) {
+            self.cursor = codes.end;
+            return self.delete_forward();
+        }
+        if let Some(codes) = self.columns_end_at(self.cursor) {
+            self.cursor = codes.start;
+            return self.splice_tokens_raw(codes.start, codes.end, Vec::new()).pop();
+        }
+        if let Some(removed) = self.delete_char_style_at(self.cursor) {
+            return Some(removed);
+        }
+        if let Some(removed) = self.delete_expansion_at(self.cursor) {
+            return Some(removed);
+        }
+        if let Some(removed) = self.delete_merge_command_at(self.cursor) {
+            return Some(removed);
+        }
+        if let Some(removed) = self.delete_mark_at(self.cursor) {
+            return Some(removed);
         }
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
         Some(removed)
+    }
+
+    /// Second byte of a `0xF1` undo marker: `0`/`1` start and end text WP deleted (hidden),
+    /// `2`/`3` start and end text it inserted (shown).
+    fn undo_mark(token: &Token) -> Option<u8> {
+        match token {
+            Token::RawFixed { code: 0xF1, payload } => payload.first().copied(),
+            _ => None,
+        }
+    }
+
+    fn note_undo_marks(&mut self, inserted: &[Token]) {
+        if inserted.iter().any(|t| Self::undo_mark(t).is_some()) {
+            self.has_undo_marks = Some(true);
+        }
+    }
+
+    fn has_undo_marks(&mut self) -> bool {
+        let tokens = &self.tokens;
+        *self
+            .has_undo_marks
+            .get_or_insert_with(|| tokens.iter().any(|t| Self::undo_mark(t).is_some()))
+    }
+
+    /// Nesting depth of hidden undo text before token `pos`, counted as the layout counts it.
+    fn undo_depth_at(&self, pos: usize) -> usize {
+        self.tokens.iter_range(0..pos).fold(0usize, |d, t| match Self::undo_mark(t) {
+            Some(0) => d + 1,
+            Some(1) => d.saturating_sub(1),
+            _ => d,
+        })
+    }
+
+    /// Nearest position at or before `pos` whose previous token is visible text or a code.
+    fn skip_undo_text_backward(&mut self, mut pos: usize) -> usize {
+        if !self.has_undo_marks() {
+            return pos;
+        }
+        let min = self.min_cursor();
+        let mut depth = self.undo_depth_at(pos);
+        while pos > min {
+            match Self::undo_mark(&self.tokens[pos - 1]) {
+                Some(0) => depth = depth.saturating_sub(1),
+                Some(1) => depth += 1,
+                Some(_) => {}
+                None if depth == 0 => break,
+                None => {}
+            }
+            pos -= 1;
+        }
+        pos
+    }
+
+    /// Nearest position at or after `pos` that holds visible text or a code.
+    fn skip_undo_text_forward(&mut self, mut pos: usize) -> usize {
+        if !self.has_undo_marks() {
+            return pos;
+        }
+        let mut depth = self.undo_depth_at(pos);
+        while let Some(tok) = self.tokens.get(pos) {
+            match Self::undo_mark(tok) {
+                Some(0) => depth += 1,
+                Some(1) => depth = depth.saturating_sub(1),
+                Some(_) => {}
+                None if depth == 0 => break,
+                None => {}
+            }
+            pos += 1;
+        }
+        pos
+    }
+
+    /// Move the cursor out of hidden undo text, where typed text would not show.
+    fn leave_undo_text(&mut self) {
+        if self.has_undo_marks() && self.undo_depth_at(self.cursor) > 0 {
+            let mut depth = self.undo_depth_at(self.cursor);
+            let end = (self.cursor..self.tokens.len()).find(|&i| {
+                match Self::undo_mark(&self.tokens[i]) {
+                    Some(0) => depth += 1,
+                    Some(1) => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            if let Some(end) = end {
+                self.cursor = end + 1;
+            }
+        }
+    }
+
+    /// Which tokens of `[lo, hi)` must survive a deletion so that every remaining undo marker
+    /// keeps its partner: markers paired with one outside, and hidden text that starts or ends
+    /// outside.
+    fn undo_text_to_keep(&mut self, lo: usize, hi: usize) -> Vec<bool> {
+        let mut keep = vec![false; hi - lo];
+        if !self.has_undo_marks() {
+            return keep;
+        }
+        let mut open_hidden: Vec<usize> = Vec::new();
+        let mut open_shown: Vec<usize> = Vec::new();
+        let mut outer = self.undo_depth_at(lo);
+        for i in lo..hi {
+            let mark = Self::undo_mark(&self.tokens[i]);
+            keep[i - lo] = outer > 0;
+            match mark {
+                Some(0) => open_hidden.push(i),
+                Some(1) if open_hidden.pop().is_none() => outer = outer.saturating_sub(1),
+                Some(2) => open_shown.push(i),
+                Some(3) if open_shown.pop().is_none() => keep[i - lo] = true,
+                _ => {}
+            }
+        }
+        for i in open_shown {
+            keep[i - lo] = true;
+        }
+        if let Some(&first) = open_hidden.first() {
+            keep[first - lo..].fill(true);
+        }
+        keep
+    }
+
+    /// Tokens of `[lo, hi)` that `undo_text_to_keep` selects.
+    fn unpaired_undo_marks(&mut self, lo: usize, hi: usize) -> Vec<Token> {
+        let keep = self.undo_text_to_keep(lo, hi);
+        self.tokens
+            .iter_range(lo..hi)
+            .zip(keep)
+            .filter(|(_, k)| *k)
+            .map(|(t, _)| t.clone())
+            .collect()
+    }
+
+    /// If token `pos` belongs to a paragraph number, counter display, note reference, date or the
+    /// expansion that starts a paragraph style, delete that whole unit as WP 8.1 does and
+    /// return the token that was at `pos`. A half-deleted unit makes WP 8.1 hang.
+    fn delete_expansion_at(&mut self, pos: usize) -> Option<Token> {
+        let unit = self.expansion_containing(pos)?;
+        let removed = self.tokens.get(pos).cloned();
+        let para_style = match self.tokens.get(unit.start) {
+            Some(Token::RawVariable(v)) => match v.style_marker() {
+                Some((StyleMarkerKind::ParaBeginOn1, pid)) => pid,
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(pid) = para_style {
+            // The end codes of the same paragraph style go with it.
+            let is_end = |t: &Token| {
+                matches!(t, Token::RawVariable(v)
+                    if v.style_marker() == Some((StyleMarkerKind::ParaEndOn, Some(pid))))
+            };
+            let is_start = |t: &Token| {
+                matches!(t, Token::RawVariable(v)
+                    if matches!(v.style_marker(), Some((StyleMarkerKind::ParaBeginOn1, _))))
+            };
+            let end = (unit.end..self.tokens.len())
+                .take_while(|&i| !is_start(&self.tokens[i]))
+                .find(|&i| is_end(&self.tokens[i]))
+                .and_then(|i| Some(i..self.expansion_end(i)?));
+            if let Some(end) = end {
+                let kept = self.unpaired_undo_marks(end.start, end.end);
+                self.splice_tokens_raw(end.start, end.end, kept);
+            }
+        }
+        let mut start = unit.start;
+        if let Some(other) = self.other_link_end(&unit) {
+            let kept = self.unpaired_undo_marks(other.start, other.end);
+            if other.start < start {
+                start -= other.len() - kept.len();
+            }
+            self.splice_tokens_raw(other.start, other.end, kept);
+        }
+        let end = start + unit.len();
+        let kept = self.unpaired_undo_marks(start, end);
+        self.splice_tokens_raw(start, end, kept);
+        self.cursor = start;
+        removed
+    }
+
+    /// The codes at the other end of the hypertext link of which `unit` is one end.
+    fn other_link_end(&self, unit: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        let code = |i: usize| match self.tokens.get(i) {
+            Some(Token::RawVariable(v)) if v.group == 0xD4 => Some(v.subgroup),
+            _ => None,
+        };
+        let is_end = |&i: &usize| matches!(code(i), Some(0x34 | 0x36));
+        let other = match code(unit.start)? {
+            0x34 => (unit.end..self.tokens.len()).find(is_end).filter(|&i| code(i) == Some(0x36))?,
+            0x36 => (0..unit.start).rev().find(is_end).filter(|&i| code(i) == Some(0x34))?,
+            _ => return None,
+        };
+        Some(other..self.expansion_end(other)?)
+    }
+
+    /// Outermost unit (see `delete_expansion_at`) that contains token `pos`.
+    fn expansion_containing(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        // Units are a few dozen tokens long; the limit keeps typing in long paragraphs fast.
+        const MAX_UNIT: usize = 256;
+        let limit = self.min_cursor().max(pos.saturating_sub(MAX_UNIT));
+        (limit..=pos)
+            .rev()
+            .take_while(|&i| {
+                let in_style = || matches!(i.checked_sub(1).map(|k| &self.tokens[k]),
+                    Some(Token::RawVariable(v)) if (v.group, v.subgroup) == (0xDD, 0x04));
+                i == pos || !self.tokens.get(i).is_some_and(Token::is_line_break) || in_style()
+            })
+            .filter(|&i| matches!(self.tokens.get(i), Some(Token::RawVariable(_))))
+            .filter_map(|i| Some(i..self.expansion_end(i)?))
+            .filter(|unit| unit.end > pos)
+            .last()
+    }
+
+    /// Move the cursor from behind the end codes of a paragraph style to the end of its text.
+    pub fn enter_paragraph_style(&mut self) {
+        let before = self.cursor.checked_sub(1);
+        if let Some(codes) = before.and_then(|pos| self.paragraph_style_end_at(pos)) {
+            if !codes.clone().any(|i| self.tokens[i].is_paragraph_end()) {
+                self.cursor = codes.start;
+            }
+        }
+    }
+
+    fn style_end_at(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        self.paragraph_style_end_at(pos).or_else(|| self.char_style_end_at(pos))
+    }
+
+    /// The end codes of a paragraph style at token `pos`. WP 8.1 steps over them: without them the
+    /// style would run on through the document.
+    fn paragraph_style_end_at(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        self.expansion_containing(pos).filter(|unit| {
+            matches!(&self.tokens[unit.start], Token::RawVariable(v)
+                if matches!(v.style_marker(), Some((StyleMarkerKind::ParaEndOn, _))))
+        })
+    }
+
+    /// Extend the clamped range `[lo, hi)` so that it covers units (see `delete_expansion_at`)
+    /// completely: in WP 8.1 each of them is one code that a block cannot split.
+    fn cover_whole_units(&self, lo: usize, hi: usize) -> (usize, usize) {
+        if lo == hi {
+            return (lo, hi);
+        }
+        let mut start = self.expansion_containing(lo).map_or(lo, |unit| unit.start);
+        let mut end = match self.expansion_containing(hi) {
+            Some(unit) if unit.start < hi => unit.end,
+            _ => hi,
+        };
+        if let Some(codes) = self.columns_end_at(start).filter(|codes| codes.start < start) {
+            start = if end >= codes.end { codes.start } else { end };
+        }
+        if let Some(codes) = self.columns_end_at(end).filter(|codes| (start..end).contains(&codes.start)) {
+            end = codes.start;
+        }
+        (start, end)
+    }
+
+    /// Move the cursor out of the inside of a unit: WP 8.1 regenerates the contents and would
+    /// drop whatever is typed there.
+    fn leave_expansion(&mut self) {
+        self.leave_undo_text();
+        if let Some(unit) = self.expansion_containing(self.cursor) {
+            if unit.start < self.cursor {
+                self.cursor = unit.end;
+            }
+        }
+        self.cursor = self.leave_style_codes(self.cursor);
+        self.cursor = self.leave_table_definition(self.cursor);
+        self.cursor = self.leave_columns_end(self.cursor);
+    }
+
+    /// End (exclusive) of the unit whose first code is token `start`; see `delete_expansion_at`.
+    fn expansion_end(&self, start: usize) -> Option<usize> {
+        let code = |i: usize| match self.tokens.get(i) {
+            Some(Token::RawVariable(v)) => v.expansion_pair(),
+            _ => None,
+        };
+        let close = |start: usize| {
+            let (group, on, is_on) = code(start)?;
+            if !is_on {
+                return None;
+            }
+            (start + 1..self.tokens.len())
+                // The first part of some styles is a blank line.
+                .take_while(|&i| !self.tokens[i].is_line_break() || code(i - 1) == Some((0xDD, 4, true)))
+                .find(|&i| code(i) == Some((group, on, false)))
+                .map(|i| i + 1)
+        };
+        if let Some(end) = crate::dates::date_code_end(&self.tokens, start) {
+            return Some(end + 1);
+        }
+        match code(start)? {
+            (0xDD, 0x04, true) => {
+                let end = close(start)?;
+                match code(end) {
+                    Some((0xDD, 0x06, true)) => close(end),
+                    _ => Some(end),
+                }
+            }
+            (0xD4 | 0xD5 | 0xD7 | 0xDA, ..) | (0xDD, 0x08 | 0x0A, true) => close(start),
+            _ => None,
+        }
     }
 
     fn remove_matching_attr_partner(&mut self, removed_idx: usize, removed: &Token) {
@@ -883,6 +1561,7 @@ impl Document {
     /// - If active and immediately before `AttrOff`, steps past `AttrOff`.
     /// - If active inside a span, splits it by inserting `[AttrOff, AttrOn]` with cursor between.
     pub fn toggle_attribute(&mut self, attr: Attribute) {
+        self.leave_undo_text();
         if !self.is_attribute_active(attr) {
             let pos = self.cursor.max(self.min_cursor());
             self.splice_tokens_raw(pos, pos, vec![Token::AttrOn(attr), Token::AttrOff(attr)]);
@@ -902,28 +1581,122 @@ impl Document {
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
-        self.insert_token_raw(hi, Token::AttrOff(attr));
-        self.insert_token_raw(lo, Token::AttrOn(attr));
-        if self.cursor >= hi {
-            self.cursor += 2;
-        } else if self.cursor >= lo {
-            self.cursor += 1;
+        let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
+        for (lo, hi) in self.cell_parts(lo, hi).into_iter().rev() {
+            self.insert_token_raw(hi, Token::AttrOff(attr));
+            self.insert_token_raw(lo, Token::AttrOn(attr));
+            if self.cursor >= hi {
+                self.cursor += 2;
+            } else if self.cursor >= lo {
+                self.cursor += 1;
+            }
         }
     }
 
-    /// Insert a slice of tokens sequentially at the cursor position.
+    /// Insert a slice of tokens sequentially at the cursor position. Copies of notes, headers,
+    /// comments and boxes that are in the text already get packets of their own.
     pub fn insert_tokens(&mut self, tokens: &[Token]) {
         if tokens.is_empty() {
             return;
         }
+        self.leave_expansion();
         let min = self.min_cursor();
         if self.cursor < min {
             self.cursor = min;
         }
+        let mut tokens = self.fit_into_table(Self::without_split_undo_text(tokens));
+        if let Some(prefix) = self.wpd_prefix.as_mut() {
+            prefix.separate_own_packets(self.tokens.iter(), &mut tokens);
+        }
         let count = tokens.len();
         let pos = self.cursor;
-        self.splice_tokens_raw(pos, pos, tokens.to_vec());
+        self.splice_tokens_raw(pos, pos, tokens);
         self.cursor += count;
+        self.settle_paragraph_style(pos..pos + count);
+    }
+
+    /// Copied text may hold one half of a pair of undo markers. Drop the markers and the hidden
+    /// text then, so they cannot hide what follows the insertion.
+    fn without_split_undo_text(tokens: &[Token]) -> Vec<Token> {
+        let (mut hidden, mut shown, mut split) = (0i32, 0i32, false);
+        for t in tokens {
+            match Self::undo_mark(t) {
+                Some(0) => hidden += 1,
+                Some(1) => hidden -= 1,
+                Some(2) => shown += 1,
+                Some(3) => shown -= 1,
+                _ => {}
+            }
+            split |= hidden < 0 || shown < 0;
+        }
+        if !split && hidden == 0 && shown == 0 {
+            return tokens.to_vec();
+        }
+        // An end marker without a start means the copied text began inside hidden text.
+        let mut depth = 0i32;
+        let mut lowest = 0i32;
+        for t in tokens {
+            match Self::undo_mark(t) {
+                Some(0) => depth += 1,
+                Some(1) => depth -= 1,
+                _ => {}
+            }
+            lowest = lowest.min(depth);
+        }
+        let mut depth = -lowest;
+        let mut out = Vec::with_capacity(tokens.len());
+        for t in tokens {
+            match Self::undo_mark(t) {
+                Some(0) => depth += 1,
+                Some(1) => depth -= 1,
+                Some(_) => {}
+                None if depth == 0 => out.push(t.clone()),
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// Insert `tokens` copied from a document whose prefix was `source`, as `insert_tokens` does.
+    ///
+    /// Notes, styles, counters and other codes refer to prefix packets by number. Packets that
+    /// this document does not hold under the same number are copied into it, so that no code ends
+    /// up pointing at an unrelated packet.
+    pub fn insert_tokens_from(&mut self, source: Option<&WpdPrefix>, tokens: &[Token]) {
+        let mut tokens = tokens.to_vec();
+        if let Some(source) = source {
+            let has_refs = |t: &Token| {
+                matches!(t, Token::RawVariable(v) if v.prefix_ids().iter().any(|&p| p != 0))
+            };
+            let held = |p: &WpdPrefix| p.holds_packets_of(source, &tokens);
+            if tokens.iter().any(has_refs) && !self.wpd_prefix.as_ref().is_some_and(held) {
+                self.snapshot_prefix_replace_if_capturing();
+                self.ensure_wpd_prefix_mut().adopt_packets(source, &mut tokens);
+            }
+        }
+        self.insert_tokens(&tokens);
+    }
+
+    /// Number the captions of boxes again after `changed` tokens came or went.
+    fn renumber_captions<'a>(&mut self, changed: impl IntoIterator<Item = &'a Token>) {
+        let is_box = |t: &Token| matches!(t, Token::RawVariable(rv) if rv.group == 0xDF && rv.subgroup < 3);
+        if !changed.into_iter().any(is_box) {
+            return;
+        }
+        let Some(prefix) = &self.wpd_prefix else { return };
+        let updates = crate::native_graphics::caption_updates(prefix, self.tokens.iter());
+        if updates.is_empty() {
+            return;
+        }
+        self.snapshot_prefix_replace_if_capturing();
+        if let Some(prefix) = self.wpd_prefix.as_mut() {
+            for (pid, text) in updates {
+                prefix.update_subdocument_packet(pid, &text);
+            }
+        }
+        // Pages with these boxes can stand anywhere in the document.
+        self.note_prefix_mutated();
     }
 
     /// Delete tokens within `[start, end)` while keeping paired attributes balanced across boundaries.
@@ -931,21 +1704,30 @@ impl Document {
     /// - Paired `AttrOn`/`AttrOff` tokens with both ends inside `[lo, hi)` are removed together.
     /// - An unmatched `AttrOff` inside `[lo, hi)` matching an open `AttrOn` before `lo` is kept.
     /// - An unmatched `AttrOn` inside `[lo, hi)` matching a closing `AttrOff` at or after `hi` is kept.
+    /// - A number, counter display or note that is partly inside `[lo, hi)` is removed as a whole.
+    /// - Styles, tables and merge commands that are partly inside keep their codes (see
+    ///   `block_edit`).
     pub fn delete_range(&mut self, start: usize, end: usize) -> Vec<Token> {
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
+        let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
         if lo == hi {
             self.cursor = lo;
             return Vec::new();
         }
 
         let range_len = hi - lo;
-        let mut keep = vec![false; range_len];
+        let mut keep = self.undo_text_to_keep(lo, hi);
 
+        // The underline of a link and the attributes of a style belong to their codes, which stay
+        // or go together.
+        let mut link = crate::refs::LinkCodes::default();
+        let mut style = block_edit::StyleCodes::default();
         let mut open_before = [0usize; 18];
-        for tok in self.tokens.iter_range(min..lo) {
+        for tok in self.tokens.iter_range(min..lo).filter(|t| !link.holds(t) & !style.holds(t)) {
             match tok {
                 Token::AttrOn(attr) => {
                     let slot = attr.to_wpd_code() as usize;
@@ -963,6 +1745,7 @@ impl Document {
         for (offset, tok) in self.tokens.iter_range(lo..hi).enumerate() {
             let i = lo + offset;
             match tok {
+                _ if link.holds(tok) | style.holds(tok) => {}
                 Token::AttrOn(attr) => {
                     inside_on_stack[attr.to_wpd_code() as usize].push(i);
                 }
@@ -979,7 +1762,7 @@ impl Document {
 
         let mut nested_on_after = [0usize; 18];
         let mut unmatched_off_after = [0usize; 18];
-        for tok in self.tokens.iter_range(hi..len) {
+        for tok in self.tokens.iter_range(hi..len).filter(|t| !link.holds(t) & !style.holds(t)) {
             match tok {
                 Token::AttrOn(attr) => {
                     let slot = attr.to_wpd_code() as usize;
@@ -1006,6 +1789,8 @@ impl Document {
             }
         }
 
+        let style_end = self.keep_split_groups(lo, hi, &mut keep);
+
         let mut removed = Vec::with_capacity(range_len);
         let mut kept = Vec::new();
         let mut kept_before_first_on = 0usize;
@@ -1013,7 +1798,7 @@ impl Document {
 
         for (offset, tok) in self.tokens.iter_range(lo..hi).enumerate() {
             if keep[offset] {
-                if matches!(tok, Token::AttrOn(_)) {
+                if matches!(tok, Token::AttrOn(_) | Token::RawVariable(_)) {
                     saw_kept_on = true;
                 } else if !saw_kept_on && matches!(tok, Token::AttrOff(_)) {
                     kept_before_first_on += 1;
@@ -1024,6 +1809,9 @@ impl Document {
             }
         }
 
+        if let Some((at, codes)) = style_end {
+            self.splice_tokens_raw(at.start, at.end, codes);
+        }
         self.splice_tokens_raw(lo, hi, kept);
         self.cursor = (lo + kept_before_first_on).clamp(self.min_cursor(), self.tokens.len());
         removed
@@ -1035,23 +1823,34 @@ impl Document {
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
-        let mut out = String::new();
-        for tok in self.tokens.iter_range(lo..hi) {
-            if let Some(ch) = tok.to_plain_text() {
-                out.push(ch);
-            }
-        }
+        visible_text(self.tokens.iter_range(lo..hi))
+    }
+
+    /// Return a self-contained copy of `[start, end)` with balanced paired attributes. It covers
+    /// the same tokens that `delete_range` removes, but parts of styles and tables are copied
+    /// without their codes (see `block_edit`).
+    pub fn tokens_range(&self, start: usize, end: usize) -> Vec<Token> {
+        let mut out = Vec::new();
+        self.copy_range(start, end, &mut |t| out.push(t));
         out
     }
 
-    /// Return a self-contained copy of `[start, end)` with balanced paired attributes.
-    pub fn tokens_range(&self, start: usize, end: usize) -> Vec<Token> {
+    /// The same as [`Self::tokens_range`] for the clipboard, in much less memory.
+    pub fn copied_range(&self, start: usize, end: usize) -> CopiedText {
+        let mut out = CopiedText::default();
+        self.copy_range(start, end, &mut |t| out.push(t));
+        out
+    }
+
+    fn copy_range(&self, start: usize, end: usize, out: &mut impl FnMut(Token)) {
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
+        let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
         if lo == hi {
-            return Vec::new();
+            return;
         }
 
         let mut open_attrs: Vec<Attribute> = Vec::new();
@@ -1067,26 +1866,32 @@ impl Document {
             }
         }
 
-        let mut out: Vec<Token> = open_attrs.iter().copied().map(Token::AttrOn).collect();
-        for tok in self.tokens.iter_range(lo..hi) {
-            match tok {
+        open_attrs.iter().copied().map(Token::AttrOn).for_each(&mut *out);
+        let mut in_open_style = false;
+        self.tokens_without_split_groups(lo, hi, &mut |tok| {
+            match &tok {
+                Token::RawVariable(v) if v.is_open_style_on() || v.is_open_style_off() => {
+                    in_open_style = v.is_open_style_on();
+                    out(tok);
+                }
+                // Nothing ends the attributes of an open style.
+                Token::AttrOn(_) | Token::AttrOff(_) if in_open_style => out(tok),
                 Token::AttrOn(attr) => {
                     open_attrs.push(*attr);
-                    out.push(tok.clone());
+                    out(tok);
                 }
                 Token::AttrOff(attr) => {
                     if let Some(pos) = open_attrs.iter().rposition(|a| a == attr) {
                         open_attrs.remove(pos);
-                        out.push(tok.clone());
+                        out(tok);
                     }
                 }
-                _ => out.push(tok.clone()),
+                _ => out(tok),
             }
-        }
+        });
         for attr in open_attrs.into_iter().rev() {
-            out.push(Token::AttrOff(attr));
+            out(Token::AttrOff(attr));
         }
-        out
     }
 
     /// Return token bounds `(start, end)` for the word, whitespace run, or token at `pos`.
@@ -1139,19 +1944,14 @@ impl Document {
 
     /// Extract plain text content without inline formatting codes.
     pub fn plain_text(&self) -> String {
-        let mut out = String::new();
-        for tok in &self.tokens {
-            if let Some(ch) = tok.to_plain_text() {
-                out.push(ch);
-            }
-        }
-        out
+        visible_text(self.tokens.iter())
     }
 
     /// Render the linear token stream as a Reveal Codes representation.
     pub fn reveal_codes_string(&self) -> String {
         let mut out = String::new();
-        for tok in &self.tokens {
+        let mut hidden = crate::refs::HiddenCodes::default();
+        for tok in self.tokens.iter().filter(|t| !hidden.hides(t)) {
             out.push_str(&tok.to_string());
         }
         out
@@ -1178,11 +1978,17 @@ impl Document {
         self.wpd_prefix.as_mut().expect("just initialized")
     }
 
+    /// Like `ensure_wpd_prefix_mut`, but return how many tokens were inserted at the start of the
+    /// document. Token positions taken before the call must be moved by that amount.
+    pub fn ensure_initial_codes(&mut self) -> usize {
+        let before = self.tokens.len();
+        self.ensure_wpd_prefix_mut();
+        self.tokens.len() - before
+    }
+
     /// Decode and return the token stream inside a referenced type-`0x08` Subdocument packet.
     pub fn subdocument_tokens(&self, pid: u16) -> Option<Vec<Token>> {
-        let pkt = self.wpd_prefix.as_ref()?.packet_by_id(pid)?;
-        let stream = pkt.subdocument_stream_bytes()?;
-        decode_document_area(stream).ok()
+        self.wpd_prefix.as_ref()?.subdocument_tokens(pid)
     }
 
     /// Return the decoded UTF-16LE format string from a type-`0x62` Page Number Format packet.
@@ -1247,14 +2053,34 @@ impl Document {
         ));
     }
 
+    /// Set or change a secondary page, chapter or volume number (or with `None` step the page
+    /// number) at the cursor.
+    pub fn insert_part_number_code(
+        &mut self,
+        part: Option<crate::codes::PartNumber>,
+        op: crate::codes::PartNumberOp,
+    ) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::part_number_code(part, op)));
+    }
+
+    /// Show a page, secondary page, chapter or volume number or the number of pages at the cursor.
+    pub fn insert_inline_number(&mut self, kind: crate::codes::InlineNumberKind) {
+        self.insert_tokens(&kind.tokens());
+    }
+
     /// Store a page number format string in packet `0x62` and insert `0xD1 0x18` at the cursor.
     ///
-    /// Normalizes `"[Pg #]"` and `"^B"` to `'\u{F920}'` and `"[Total Pgs]"` to `'\u{F924}'`.
+    /// Knows `[Pg #]` (or `^B`), `[Total Pgs]` and WP 8.1's `[SPg #]`, `[Chp #]`, `[Vol #]` and
+    /// `[Tot Pages #]`.
     pub fn insert_page_number_format(&mut self, format_str: &str) -> u16 {
         let normalized = format_str
             .replace("[Pg #]", "\u{F920}")
             .replace("^B", "\u{F920}")
-            .replace("[Total Pgs]", "\u{F924}");
+            .replace("[Total Pgs]", "\u{F926}")
+            .replace("[Tot Pages #]", "\u{F926}")
+            .replace("[SPg #]", "\u{F921}")
+            .replace("[Chp #]", "\u{F922}")
+            .replace("[Vol #]", "\u{F923}");
         let pid = self
             .ensure_wpd_prefix_mut()
             .add_page_num_format_packet(&normalized);
@@ -1288,21 +2114,95 @@ impl Document {
         self.insert_token(Token::RawVariable(RawVariableFunction::text_color(r, g, b)));
     }
 
+    /// Label form and subdivision in force at the cursor.
+    pub fn sheet_at_cursor(&self) -> (Option<LabelForm>, (u8, u8)) {
+        let mut state = (None, (1, 1));
+        for tok in self.tokens.iter_range(0..self.cursor) {
+            let Token::RawVariable(rv) = tok else { continue };
+            state = match rv.sheet_code() {
+                Some(SheetCode::Labels(form)) => (Some(form), (1, 1)),
+                Some(SheetCode::LabelsOff) => (None, state.1),
+                Some(SheetCode::Subdivide(cols, rows)) => (None, (cols.max(1), rows.max(1))),
+                None => continue,
+            };
+        }
+        state
+    }
+
+    /// Width between the margins of the page, or of the label or part of a page at the cursor.
+    fn text_width_on_sheet(&self) -> i32 {
+        let page = &self.page;
+        match self.sheet_at_cursor() {
+            (Some(form), _) => {
+                let [left, right, ..] = form.page_margins();
+                form.label.0 - left - right
+            }
+            (None, (cols, _)) => {
+                page.width.0 / i32::from(cols.max(1)) - page.margin_left.0 - page.margin_right.0
+            }
+        }
+    }
+
+    /// Start labels from the current page, or end them with `None`.
+    pub fn insert_labels(&mut self, form: Option<&LabelForm>) {
+        let (old, _) = self.sheet_at_cursor();
+        let page = &self.page;
+        let margins =
+            [page.margin_left.0, page.margin_right.0, page.margin_top.0, page.margin_bottom.0];
+        let code = RawVariableFunction::labels_code(form, old.as_ref(), margins);
+        self.insert_page_code(Token::RawVariable(code));
+    }
+
+    /// Divide the pages from the current one into `cols` by `rows` pages; 1 by 1 ends it.
+    pub fn insert_subdivided_page(&mut self, cols: u8, rows: u8) {
+        let (_, old) = self.sheet_at_cursor();
+        let code = RawVariableFunction::subdivide_code(cols, rows, old);
+        self.insert_page_code(Token::RawVariable(code));
+    }
+
+    /// Insert `token` after the last hard page before the cursor, where WP puts page codes.
+    fn insert_page_code(&mut self, token: Token) {
+        let cursor = self.cursor;
+        let start = (0..cursor).rev().find(|i| match self.tokens.get(*i) {
+            Some(Token::HardPage) => true,
+            Some(Token::RawVariable(rv)) => {
+                rv.is_hard_page() || rv.group == 0xD4 && rv.subgroup == 0x5F || rv.sheet_code().is_some()
+            }
+            _ => false,
+        });
+        // The cursor may be past the codes at the start, but stays behind the new one.
+        self.set_cursor(start.map_or(0, |i| i + 1));
+        let before = self.tokens.len();
+        self.insert_token(token);
+        self.set_cursor(cursor + (self.tokens.len() - before));
+    }
+
+    /// Insert a margin code at the cursor in place of the codes for the same margin beside it, one
+    /// of which would otherwise still decide the margin.
+    pub fn insert_margin(&mut self, margin: Token) {
+        let kind = std::mem::discriminant(&margin);
+        let is_setting = |t: &Token| matches!(t, Token::RawVariable(v) if matches!(v.group, 0xD1..=0xD4))
+            || matches!(&*t.typed(), Token::MarginLeft(_) | Token::MarginRight(_) | Token::MarginTop(_) | Token::MarginBottom(_));
+        self.leave_expansion();
+        let cursor = self.cursor.max(self.min_cursor());
+        let from = (self.min_cursor()..cursor).rev().take_while(|i| is_setting(&self.tokens[*i])).last();
+        let to = (cursor..self.tokens.len()).take_while(|i| is_setting(&self.tokens[*i])).last();
+        self.cursor = cursor;
+        for i in (from.unwrap_or(cursor)..to.map_or(cursor, |i| i + 1)).rev() {
+            if std::mem::discriminant(&*self.tokens[i].typed()) == kind {
+                self.remove_token_raw(i);
+                self.cursor -= usize::from(i < self.cursor);
+            }
+        }
+        self.insert_token(margin);
+    }
+
     /// Insert a Paper Size/Orientation (`0xD1 0x11`) token at the cursor.
     ///
-    /// Also updates `self.page` when inserted before the first printable text token.
+    /// Before the first printable text it also changes [`Self::page`].
     pub fn insert_paper_size(&mut self, width: Wpu, height: Wpu) {
         let w = width.0.clamp(1200, u16::MAX as i32);
         let h = height.0.clamp(1200, u16::MAX as i32);
-        let before_text = self
-            .tokens
-            .iter_range(0..self.cursor)
-            .all(|t| t.to_plain_text().is_none());
-        if before_text {
-            self.page.width = Wpu(w);
-            self.page.height = Wpu(h);
-            self.record_full_doc_dirty();
-        }
         self.insert_token(Token::RawVariable(RawVariableFunction::paper_size(w, h)));
     }
 
@@ -1354,6 +2254,9 @@ impl Document {
     /// Equal column widths default to filling the current page content width. Horizontally merged
     /// cells omit absorbed column boundaries; vertically covered cells emit `covered_from_above`
     /// placeholder boundaries matching WP 8.1 corpus files.
+    ///
+    /// Returns `false` and does nothing when the cursor is in a table: WP 8.1 has no tables inside
+    /// tables and disables the command there.
     pub fn insert_table(
         &mut self,
         cols: usize,
@@ -1361,11 +2264,14 @@ impl Document {
         col_widths_wpu: Option<&[i32]>,
         cells: &[Vec<Token>],
         spans: Option<&[TableCellSpan]>,
-    ) {
+    ) -> bool {
+        self.leave_expansion();
+        if self.is_inside_table(self.cursor) {
+            return false;
+        }
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let content_w = (self.page.width.0 - self.page.margin_left.0 - self.page.margin_right.0)
-            .max(cols as i32 * 120);
+        let content_w = self.text_width_on_sheet().max(cols as i32 * 120);
         let widths: Vec<i32> = if let Some(custom) = col_widths_wpu {
             if custom.len() == cols {
                 custom.iter().map(|&w| w.max(120)).collect()
@@ -1376,15 +2282,16 @@ impl Document {
             equal_widths(content_w, cols)
         };
 
-        let border_pid = self
-            .ensure_wpd_prefix_mut()
-            .add_default_table_border_packet();
+        let prefix = self.ensure_wpd_prefix_mut();
+        let line_pid = prefix.add_line_style_packet(crate::codes::BorderEdgeStyle::default());
+        let (number_pid, name_pid) = prefix.add_table_identity_packets();
 
         let mut stream = Vec::new();
         stream.push(Token::RawVariable(RawVariableFunction::table_def_on(
             cols.min(u8::MAX as usize) as u8,
-            border_pid,
+            [number_pid, 0, line_pid, name_pid],
         )));
+        let first_row = 2 + widths.len();
         for &w in &widths {
             stream.push(Token::RawVariable(RawVariableFunction::table_col_def_fn(
                 w, 100, 100,
@@ -1455,7 +2362,12 @@ impl Document {
         }
 
         stream.push(Token::RawVariable(RawVariableFunction::table_off()));
+        if let Some(Token::RawVariable(code)) = stream.get_mut(first_row) {
+            crate::native_table::place_first_row(code);
+        }
+        self.end_paragraph_style_here();
         self.insert_tokens(&stream);
+        true
     }
 
     // ---- Columns (Phase 5 M2) ----
@@ -1499,12 +2411,33 @@ impl Document {
         self.insert_token(Token::RawVariable(RawVariableFunction::hard_column()));
     }
 
+    /// `true` if columns are defined and not yet turned off at the cursor.
+    pub fn in_columns(&self) -> bool {
+        self.tokens
+            .iter_range(0..self.cursor.min(self.tokens.len()))
+            .rev()
+            .find_map(|t| match t {
+                Token::RawVariable(rv) => rv.column_def_info(),
+                _ => None,
+            })
+            .is_some_and(|def| def.is_some())
+    }
+
+    /// The code that Ctrl+Enter inserts: a column break inside columns, else a page break.
+    pub fn break_token_at_cursor(&self) -> Token {
+        if self.in_columns() && self.table_context_at_cursor().is_none() {
+            Token::RawVariable(RawVariableFunction::hard_column())
+        } else {
+            Token::HardPage
+        }
+    }
+
     /// Discontinue columns (`[THCol]` `0xD0 0x1A` + `0xD2 0x02` `num_cols = 1`).
     pub fn insert_columns_off(&mut self) {
-        self.insert_token(Token::RawVariable(
-            RawVariableFunction::terminating_hard_column(),
-        ));
-        self.insert_token(Token::RawVariable(RawVariableFunction::column_off()));
+        self.insert_tokens(&[
+            Token::RawVariable(RawVariableFunction::terminating_hard_column()),
+            Token::RawVariable(RawVariableFunction::column_off()),
+        ]);
     }
 
     // ---- Styles (Phase 5 M2) ----
@@ -1533,7 +2466,8 @@ impl Document {
     /// Format a Reveal Codes label for `tok` using document prefix metadata (such as style names,
     /// bookmark names, comment previews, note previews, counter names, and outline styles).
     pub fn reveal_label_for_token(&self, tok: &Token) -> Option<String> {
-        let Token::RawVariable(v) = tok else {
+        let typed = tok.typed();
+        let Token::RawVariable(v) = &*typed else {
             return None;
         };
         if let Some(pid) = v.bookmark_pid() {
@@ -1575,32 +2509,38 @@ impl Document {
                 format!("[{}: {trimmed}]", kind.reveal_name())
             });
         }
-        if let Some((preset, pid_opt)) = v.outline_define() {
-            if let Some(style) = pid_opt
-                .and_then(|pid| self.wpd_prefix.as_ref().and_then(|p| p.outline_style_by_pid(pid)))
-            {
-                return Some(format!("[Outline: {}]", style.name));
-            }
-            return Some(format!("[Outline: {}]", preset.display_name()));
+        if let Some((pid, _)) = v.outline_define() {
+            let style = pid.and_then(|p| self.wpd_prefix.as_ref()?.outline_style_by_pid(p));
+            return Some(match style {
+                Some(style) => format!("[Outline: {}]", style.name),
+                None => "[Outline]".to_string(),
+            });
         }
-        if let Some((pid, levels)) = v.counter_define() {
-            if let Some(def) = self.wpd_prefix.as_ref().and_then(|p| p.counter_by_pid(pid)) {
-                return Some(format!("[Count Def: {} ({levels} lvl)]", def.name));
-            }
-            return Some(format!("[Count Def:{levels} lvl]"));
+        if let Some((pid, op)) = v.counter_op() {
+            let def = self.wpd_prefix.as_ref().and_then(|p| p.counter_by_pid(pid))?;
+            return Some(format!("[{}: {}]", op.label(), def.name));
         }
-        if let Some(hl) = v.hyperlink_begin() {
-            let label = if hl.is_button {
-                "Hyperlink Btn"
-            } else {
-                "Hyperlink"
+        if let Some((name, ..)) = v.ref_reveal_name() {
+            use crate::refs::{RefCode, RefDefinition};
+            let detail = match self.ref_code(v) {
+                Some(RefCode::TocMark(level)) => level.to_string(),
+                Some(RefCode::ListMark(s) | RefCode::ToaShort(s) | RefCode::Target(s)) => s,
+                Some(RefCode::Subdoc(s) | RefCode::SubdocBegin(s) | RefCode::CrossRef(_, s)) => s,
+                Some(RefCode::ToaFull { section, short_form, .. }) => format!("{section}; {short_form}"),
+                Some(RefCode::IndexMark { heading, subheading }) if subheading.is_empty() => heading,
+                Some(RefCode::IndexMark { heading, subheading }) => format!("{heading}; {subheading}"),
+                Some(RefCode::Define(RefDefinition::Toc(d))) => format!("ToC,{}", d.num_levels),
+                Some(RefCode::Define(RefDefinition::List(d))) => format!("List,{}", d.name),
+                Some(RefCode::Define(RefDefinition::Index { .. })) => "Index".to_string(),
+                Some(RefCode::Define(RefDefinition::Toa(d))) => format!("ToA,{}", d.section),
+                Some(RefCode::LinkBegin(d)) if d.bookmark.is_empty() => d.target,
+                Some(RefCode::LinkBegin(d)) => format!("{}#{}", d.target, d.bookmark),
+                _ => String::new(),
             };
-            return Some(if !hl.target.is_empty() {
-                format!("[{label}:{}]", hl.target)
-            } else if !hl.bookmark.is_empty() {
-                format!("[{label}:#{}]", hl.bookmark)
+            return Some(if detail.is_empty() {
+                format!("[{name}]")
             } else {
-                format!("[{label}]")
+                format!("[{name}: {detail}]")
             });
         }
         let (kind, pid) = v.style_marker()?;
@@ -1709,8 +2649,214 @@ impl Document {
         pid
     }
 
-    /// Wrap `[start, end)` with a Character, Paragraph, or Open style matching live WP 8.1's
-    /// inline expanded formatting layout (`0xDD 0x00..0x0B`).
+    /// End (exclusive) of the codes that start a paragraph style at `start`, or of those that end
+    /// one. Unlike `expansion_end` this allows paragraph ends inside: WP 8.1 puts the paragraph's
+    /// own Hard Return between `0xDD 0x08` and `0xDD 0x09`.
+    fn para_style_codes_end(&self, start: usize) -> Option<usize> {
+        let marker = |i: usize| match self.tokens.get(i) {
+            Some(Token::RawVariable(v)) => v.style_marker().map(|m| m.0),
+            _ => None,
+        };
+        let after = |from: usize, kind: StyleMarkerKind| {
+            let end = (from..self.tokens.len()).find(|&i| marker(i) == Some(kind))?;
+            Some(end + 1)
+        };
+        match marker(start)? {
+            StyleMarkerKind::ParaBeginOn1 => {
+                let end = after(start, StyleMarkerKind::ParaBeginOff1)?;
+                match marker(end) {
+                    Some(StyleMarkerKind::ParaBeginOn2) => after(end, StyleMarkerKind::ParaBeginOff2),
+                    _ => Some(end),
+                }
+            }
+            StyleMarkerKind::ParaEndOn => after(start, StyleMarkerKind::ParaEndOff),
+            _ => None,
+        }
+    }
+
+    /// End (exclusive) of the deleted text that WP 8.1 keeps for its own undo from token `start`,
+    /// between `0xF1 0x00` and `0xF1 0x01`. It is not part of the document.
+    fn undo_text_end(&self, start: usize) -> Option<usize> {
+        let mark = |i: usize| match self.tokens.get(i) {
+            Some(Token::RawFixed { code: 0xF1, payload }) => payload.first().copied(),
+            _ => None,
+        };
+        if mark(start) != Some(0) {
+            return None;
+        }
+        let mut depth = 0usize;
+        for i in start..self.tokens.len() {
+            match mark(i) {
+                Some(0) => depth += 1,
+                Some(1) => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        None
+    }
+
+    /// Paragraphs touched by `[lo, hi)`: the range of each up to its end code, extended over
+    /// style end codes that reach beyond it. When there are several, only those with visible
+    /// text are returned.
+    fn paragraphs_in(&self, lo: usize, hi: usize) -> Vec<std::ops::Range<usize>> {
+        let len = self.tokens.len();
+        // An empty range at the start of a paragraph, as on an empty line, is in that paragraph.
+        let hi = hi.max(lo + 1);
+        let mut out = Vec::new();
+        let mut start = self.min_cursor();
+        let mut i = start;
+        loop {
+            if let Some(after) = self.undo_text_end(i) {
+                i = after;
+                continue;
+            }
+            let codes = self.para_style_codes_end(i);
+            let ends = |i: usize| self.tokens.get(i).is_none_or(Token::is_paragraph_end);
+            let is_end = matches!(self.tokens.get(i), Some(Token::RawVariable(v))
+                if v.subgroup == 0x08);
+            // Text before and behind a generated list, or before the definition of one, is on
+            // lines of its own. WP 8.1 hangs on a style that reaches over such a definition.
+            let list_edge = match self.tokens.get(i) {
+                Some(Token::RawVariable(v)) if v.group == 0xD3 && v.subgroup == 0x16 => Some(i),
+                Some(Token::RawVariable(v)) if v.group == 0xD3 && v.subgroup == 0x09 => Some(i + 1),
+                _ => None,
+            };
+            let list_edge = list_edge.filter(|&at| {
+                let text = |t: &Token| t.to_plain_text().is_some_and(|c| c != '\n');
+                let end = (at..len).find(|&k| self.tokens[k].is_paragraph_end()).unwrap_or(len);
+                let style_kind = |t: &Token| match t {
+                    Token::RawVariable(v) => v.style_marker().map(|m| m.0),
+                    _ => None,
+                };
+                let open = self.tokens.iter_range(start..at).filter_map(style_kind).fold(false, |open, kind| match kind {
+                    StyleMarkerKind::ParaBeginOn1 => true,
+                    StyleMarkerKind::ParaEndOff => false,
+                    _ => open,
+                });
+                !open && self.tokens.iter_range(start..at).any(text) && (at == i || self.tokens.iter_range(at..end).any(text))
+            });
+            let (end, next) = match codes {
+                _ if list_edge.is_some() => (list_edge.unwrap_or(i), list_edge.unwrap_or(i)),
+                Some(after) if is_end && (i..after).any(ends) => (after, after),
+                Some(after) => {
+                    i = after;
+                    continue;
+                }
+                None if ends(i) => (i, i + 1),
+                None => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if next > lo || next > len {
+                out.push(start..end);
+            }
+            if next >= hi || next > len {
+                break;
+            }
+            start = next;
+            i = next;
+        }
+        let has_text = |p: &std::ops::Range<usize>| {
+            self.tokens
+                .iter_range(p.clone())
+                .any(|t| t.to_plain_text().is_some_and(|c| c != '\n'))
+        };
+        if out.iter().any(has_text) {
+            out.retain(has_text);
+        } else {
+            out.truncate(1);
+        }
+        out
+    }
+
+    /// Put `open` .. `close` around one paragraph, replacing any paragraph style it already has.
+    /// Page, column, line and number setting codes before its text stay in front, where WP 8.1 has
+    /// them: it drops the document's last character if an outline definition is inside.
+    fn set_paragraph_style(
+        &mut self,
+        para: std::ops::Range<usize>,
+        open: &[Token],
+        close: &[Token],
+    ) {
+        let is_setting = |t: &Token| match t {
+            Token::MarginLeft(_) | Token::MarginRight(_) => true,
+            Token::MarginTop(_) | Token::MarginBottom(_) => true,
+            Token::RawVariable(v) => matches!(v.group, 0xD1 | 0xD2 | 0xD3 | 0xD6 | 0xD8),
+            _ => false,
+        };
+        // The style starts after the last setting code that precedes all text.
+        let mut style_start = para.start;
+        let mut i = para.start;
+        while i < para.end {
+            match (&self.tokens[i], self.undo_text_end(i).or(self.para_style_codes_end(i))) {
+                (_, Some(after)) => i = after,
+                (Token::RawVariable(v), None) if v.expansion_pair().is_some() => break,
+                (t, None) if t.to_plain_text().is_some() => break,
+                (t, None) => {
+                    i += 1;
+                    if is_setting(t) {
+                        style_start = i;
+                    }
+                }
+            }
+        }
+        let mut new = Vec::new();
+        let mut opened = false;
+        let mut cursor = 0;
+        let mut end_codes = Vec::new();
+        let mut i = para.start;
+        while i < para.end {
+            let undo_text = self.undo_text_end(i);
+            let old_style = self.para_style_codes_end(i);
+            let next = undo_text.or(old_style).unwrap_or(i + 1).min(para.end);
+            if !opened && i >= style_start {
+                new.extend_from_slice(open);
+                opened = true;
+                if self.cursor >= i {
+                    cursor = new.len();
+                }
+            }
+            match old_style {
+                None => new.extend(self.tokens.iter_range(i..next).cloned()),
+                Some(_) if next == para.end => {
+                    end_codes = (i..next)
+                        .map(|k| self.tokens[k].clone())
+                        .filter(Token::is_paragraph_end)
+                        .collect();
+                }
+                Some(_) => {}
+            }
+            if self.cursor >= next {
+                cursor = new.len();
+            }
+            i = next;
+        }
+        if !opened {
+            new.extend_from_slice(open);
+        }
+        // On an empty line the cursor stays inside the style, where typing goes on.
+        if para.is_empty() {
+            cursor = new.len();
+        }
+        new.extend_from_slice(close);
+        new.append(&mut end_codes);
+        if self.cursor > para.end || (self.cursor == para.end && !para.is_empty()) {
+            self.cursor = self.cursor - para.len() + new.len();
+        } else if self.cursor >= para.start {
+            self.cursor = para.start + cursor;
+        }
+        self.splice_tokens_raw(para.start, para.end, new);
+    }
+
+    /// Apply a Character, Paragraph, or Open style to `[start, end)` using live WP 8.1's inline
+    /// expanded formatting layout (`0xDD 0x00..0x0B`).
+    ///
+    /// A Paragraph style is applied to every paragraph touched by the range, each with its own
+    /// codes: WP 8.1 hangs on or drops text from one such style around several paragraphs.
     pub fn apply_style_to_range(&mut self, pid: u16, start: usize, end: usize) -> bool {
         let Some(def) = self
             .wpd_prefix
@@ -1753,14 +2899,7 @@ impl Document {
                 ));
             }
             StyleKind::Paragraph => {
-                open_seq.push(Token::RawVariable(
-                    RawVariableFunction::style_para_begin_on1(pid, def.hash),
-                ));
-                open_seq.extend(def.on_part1);
-                open_seq.extend(def.on_part2);
-                open_seq.push(Token::RawVariable(
-                    RawVariableFunction::style_para_begin_off1(),
-                ));
+                open_seq = RawVariableFunction::para_style_on_tokens(&def);
                 close_seq.push(Token::RawVariable(
                     RawVariableFunction::style_para_end_on(pid, def.hash),
                 ));
@@ -1773,14 +2912,30 @@ impl Document {
             StyleKind::Open => unreachable!(),
         }
 
+        if def.kind == StyleKind::Paragraph {
+            for para in self.paragraphs_in(lo, hi).into_iter().rev() {
+                self.set_paragraph_style(para, &open_seq, &close_seq);
+            }
+            return true;
+        }
+
         let open_len = open_seq.len();
         let close_len = close_seq.len();
-        self.splice_tokens_raw(hi, hi, close_seq);
-        self.splice_tokens_raw(lo, lo, open_seq);
-        if self.cursor >= hi {
-            self.cursor += open_len + close_len;
-        } else if self.cursor >= lo {
-            self.cursor += open_len;
+        let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
+        for (lo, hi) in self.cell_parts(lo, hi).into_iter().rev() {
+            // The end codes of a heading stay behind those of the text in it.
+            let hi = match self.paragraph_style_end_at(hi.saturating_sub(1)) {
+                Some(codes) if codes.start > lo => codes.start,
+                _ => hi,
+            };
+            self.splice_tokens_raw(hi, hi, close_seq.clone());
+            self.splice_tokens_raw(lo, lo, open_seq.clone());
+            if self.cursor >= hi {
+                self.cursor += open_len + close_len;
+            } else if self.cursor >= lo {
+                self.cursor += open_len;
+            }
         }
         true
     }
@@ -1798,10 +2953,10 @@ impl Document {
         let sys_num = def
             .system_id
             .map(|id| (id.saturating_sub(0x80)) as u8)
-            .unwrap_or(0);
+            .unwrap_or(0xFF);
         let mut seq = Vec::new();
         seq.push(Token::RawVariable(RawVariableFunction::style_open_on(
-            pid, sys_num,
+            pid, def.hash, sys_num,
         )));
         seq.extend(def.on_part1);
         seq.extend(def.on_part2);
@@ -1856,6 +3011,10 @@ impl Document {
                 }
                 Some((StyleMarkerKind::ParaBeginOn1, Some(p))) if p == pid => {
                     (StyleMarkerKind::ParaBeginOff1, on_tokens)
+                }
+                // The packet's second On part was just cleared.
+                Some((StyleMarkerKind::ParaBeginOn2, Some(p))) if p == pid => {
+                    (StyleMarkerKind::ParaBeginOff2, [].as_slice())
                 }
                 Some((StyleMarkerKind::ParaEndOn, Some(p))) if p == pid => {
                     (StyleMarkerKind::ParaEndOff, resolved_off.as_slice())
@@ -2067,7 +3226,8 @@ impl Document {
 
     // ---- Find, Replace & Case Conversion (Phase 5 M4) ----
 
-    /// Search visible document text across formatting tokens starting from `start_pos`.
+    /// Search visible document text across formatting tokens starting from `start_pos`. Numbers
+    /// and bullets that WP 8.1 generates are not text and never match.
     /// Returns exact `(start_tok, end_tok)` token bounds covering the match.
     pub fn find_text(
         &self,
@@ -2078,98 +3238,75 @@ impl Document {
         if needle.is_empty() {
             return None;
         }
-        let min = self.min_cursor();
-        let len = self.tokens.len();
-        let mut visible: Vec<(usize, char)> = Vec::new();
-        for idx in min..len {
-            if let Some(ch) = self.tokens[idx].to_plain_text() {
-                visible.push((idx, ch));
-            }
-        }
-        if visible.is_empty() {
-            return None;
-        }
-
-        let needle_chars: Vec<char> = if opts.case_sensitive {
-            needle.chars().collect()
-        } else {
-            needle
-                .chars()
-                .map(|c| c.to_lowercase().next().unwrap_or(c))
-                .collect()
+        let fold = |c: char| match opts.case_sensitive {
+            true => c,
+            false => c.to_lowercase().next().unwrap_or(c),
         };
-        let n_len = needle_chars.len();
-        if n_len == 0 || n_len > visible.len() {
-            return None;
-        }
-
-        let vis_chars: Vec<char> = if opts.case_sensitive {
-            visible.iter().map(|&(_, c)| c).collect()
-        } else {
-            visible
-                .iter()
-                .map(|&(_, c)| c.to_lowercase().next().unwrap_or(c))
-                .collect()
-        };
-
+        let needle: Vec<char> = needle.chars().map(fold).collect();
         let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
-        let match_at = |i: usize| -> Option<(usize, usize)> {
-            if i + n_len > vis_chars.len() {
-                return None;
-            }
-            if vis_chars[i..i + n_len] != needle_chars[..] {
-                return None;
-            }
-            if opts.whole_word {
-                if i > 0 && is_word_char(visible[i - 1].1) {
-                    return None;
-                }
-                if i + n_len < visible.len() && is_word_char(visible[i + n_len].1) {
-                    return None;
-                }
-            }
-            let start_tok = visible[i].0;
-            let end_tok = visible[i + n_len - 1].0 + 1;
-            Some((start_tok, end_tok))
-        };
 
-        if opts.backward {
-            let max_vis = visible
-                .iter()
-                .rposition(|&(tok_idx, _)| tok_idx < start_pos)
-                .map(|p| p + 1)
-                .unwrap_or(0);
-            for i in (0..max_vis).rev() {
-                if let Some(span) = match_at(i) {
-                    return Some(span);
-                }
+        // The last characters read, as many as are searched for, and the one in front of them. The
+        // whole text of a long document would take many times its size.
+        let mut window: VecDeque<(usize, char)> = VecDeque::with_capacity(needle.len() + 1);
+        let mut before: Option<char> = None;
+        // The match to take if there is none on the wanted side of `start_pos`, and the last one
+        // in front of it.
+        let mut other_side = None;
+        let mut last_in_front = None;
+        let mut text = self.visible_chars().peekable();
+        while let Some(item) = text.next() {
+            window.push_back(item);
+            if window.len() > needle.len() {
+                before = window.pop_front().map(|w| w.1);
             }
-            if opts.wrap {
-                for i in (max_vis..visible.len()).rev() {
-                    if let Some(span) = match_at(i) {
-                        return Some(span);
-                    }
-                }
+            let first = window[0].0;
+            if opts.backward && first >= start_pos && last_in_front.is_some() {
+                return last_in_front;
             }
-        } else {
-            let first_vis = visible
-                .iter()
-                .position(|&(tok_idx, _)| tok_idx >= start_pos)
-                .unwrap_or(visible.len());
-            for i in first_vis..visible.len() {
-                if let Some(span) = match_at(i) {
-                    return Some(span);
-                }
+            if window.len() < needle.len() || !window.iter().map(|w| fold(w.1)).eq(needle.iter().copied()) {
+                continue;
             }
-            if opts.wrap {
-                for i in 0..first_vis {
-                    if let Some(span) = match_at(i) {
-                        return Some(span);
-                    }
-                }
+            let after = text.peek().map(|t| t.1);
+            if opts.whole_word && (before.is_some_and(is_word_char) || after.is_some_and(is_word_char)) {
+                continue;
+            }
+            let span = Some((first, item.0 + 1));
+            match (opts.backward, first < start_pos) {
+                (false, false) => return span,
+                (false, true) if other_side.is_none() => other_side = span,
+                (false, true) => {}
+                (true, true) => last_in_front = span,
+                (true, false) => other_side = span,
             }
         }
-        None
+        last_in_front.or(other_side.filter(|_| opts.wrap))
+    }
+
+    /// The characters of the text as they are searched, with their tokens. A number that WP 8.1
+    /// shows separates the text before it from the text after it and is given as one `\0`.
+    fn visible_chars(&self) -> impl Iterator<Item = (usize, char)> + '_ {
+        let len = self.tokens.len();
+        let mut idx = self.min_cursor();
+        std::iter::from_fn(move || {
+            while idx < len {
+                let at = idx;
+                // Deleted text that WP keeps for its own undo is not part of the document.
+                if Self::undo_mark(&self.tokens[at]) == Some(0) {
+                    idx = self.undo_text_end(at).unwrap_or(len);
+                } else if let Some(end) = self.expansion_end(at) {
+                    idx = end;
+                    if self.tokens.iter_range(at..end).any(|t| t.to_plain_text().is_some()) {
+                        return Some((at, '\0'));
+                    }
+                } else {
+                    idx += 1;
+                    if let Some(ch) = self.tokens[at].to_plain_text() {
+                        return Some((at, ch));
+                    }
+                }
+            }
+            None
+        })
     }
 
     /// Replace `[start, end)` with plain text while keeping surrounding paired attributes balanced.
@@ -2200,9 +3337,12 @@ impl Document {
         let mut count = 0usize;
         let mut pos = self.min_cursor();
         while let Some((lo, hi)) = self.find_text(needle, pos, fwd_opts) {
-            let (_, new_end) = self.replace_range_with_text(lo, hi, replacement);
+            let len_before = self.tokens.len();
+            let (start, new_end) = self.replace_range_with_text(lo, hi, replacement);
             count += 1;
-            pos = new_end;
+            // Never search the same text again, even if nothing could be deleted.
+            let kept_all = self.tokens.len() == len_before + (new_end - start);
+            pos = if kept_all { hi + (new_end - start) } else { new_end };
             if pos >= self.tokens.len() {
                 break;
             }
@@ -2251,7 +3391,7 @@ impl Document {
                     updated.push(Token::Char(new_ch));
                 }
                 other => {
-                    if other.is_line_break() || matches!(other, Token::Tab | Token::HardSpace) {
+                    if other.is_line_break() || other.is_tab() || matches!(other, Token::HardSpace) {
                         at_word_start = true;
                     }
                     updated.push(other.clone());
@@ -2285,10 +3425,7 @@ impl Document {
     }
 
     fn insert_note_internal(&mut self, kind: crate::codes::NoteKind, body_tokens: &[Token]) -> u16 {
-        let num_kind = match kind {
-            crate::codes::NoteKind::Footnote => crate::codes::InlineNumberKind::FootnoteNumber,
-            crate::codes::NoteKind::Endnote => crate::codes::InlineNumberKind::EndnoteNumber,
-        };
+        let num_kind = kind.inline_number();
         let has_inline_num = body_tokens.iter().any(|t| {
             matches!(t, Token::RawVariable(rv) if rv.inline_number_on() == Some(num_kind))
         });
@@ -2304,12 +3441,15 @@ impl Document {
         let pid = self
             .ensure_wpd_prefix_mut()
             .add_subdocument_packet(&sub_toks);
+        let style = self.ensure_wpd_prefix_mut().ensure_note_ref_style(kind);
         let seq = [
             Token::RawVariable(RawVariableFunction::note_on_code(kind, pid)),
+            Token::RawVariable(RawVariableFunction::note_ref_style_on(kind, style)),
             Token::AttrOn(Attribute::Superscript),
             Token::RawVariable(RawVariableFunction::inline_number_on_code(num_kind)),
             Token::RawVariable(RawVariableFunction::inline_number_off_code(num_kind)),
             Token::AttrOff(Attribute::Superscript),
+            Token::RawVariable(RawVariableFunction::note_ref_style_off()),
             Token::RawVariable(RawVariableFunction::note_off_code(kind)),
         ];
         self.insert_tokens(&seq);
@@ -2342,17 +3482,23 @@ impl Document {
     }
 
     /// Insert a Footnote (`0xD9 0x03`) or Endnote (`0xD9 0x04`) Numbering Method token at the cursor.
-    pub fn set_note_method(&mut self, kind: crate::codes::NoteKind, method: PageNumberMethod) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::note_method_code(
-            kind, method,
+    pub fn set_note_method(
+        &mut self,
+        kind: crate::codes::NoteKind,
+        method: impl Into<crate::codes::NoteNumbering>,
+    ) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::note_numbering_code(
+            kind,
+            method.into(),
         )));
     }
 
-    /// Insert Footnote Options (`0xD4 0x60`) at the cursor.
+    /// Insert Footnote Options (`0xD1 0x0E` / `0x07` / `0x0B`) at the cursor.
     pub fn set_footnote_options(&mut self, opts: crate::codes::FootnoteOptions) {
-        self.insert_token(Token::RawVariable(
-            RawVariableFunction::footnote_options_code(opts),
-        ));
+        let line = self.ensure_wpd_prefix_mut().add_default_table_border_packet();
+        self.insert_tokens(
+            &RawVariableFunction::footnote_options_codes(opts, line).map(Token::RawVariable),
+        );
     }
 
     /// Enumerate all Footnotes/Endnotes in document order as `(token_idx, kind, subdoc_pid, plain_text)`.
@@ -2390,8 +3536,8 @@ impl Document {
         ok
     }
 
-    /// Append a Watermark A/B (`0xD6 0x04/0x05`) subdocument packet (defaulting to 25% shading
-    /// if `shading_pct` is provided and no shading token is already present) and insert its code.
+    /// Insert a Watermark A/B (`0xD6 0x04/0x05`). With `shading_pct` its text gets that shade, if it
+    /// has none yet, and is centered on the page; otherwise WP shows it black, from the top margin.
     pub fn insert_watermark(
         &mut self,
         kind: crate::codes::WatermarkKind,
@@ -2407,6 +3553,9 @@ impl Document {
             if !has_shading {
                 sub_toks.push(Token::RawVariable(RawVariableFunction::text_shading(pct)));
             }
+            // The Watermark macro of WP 8.1 writes both codes.
+            let center = RawVariableFunction::center_page_code(crate::codes::CenterPageMode::CurrentOn);
+            sub_toks.push(Token::RawVariable(center));
         }
         sub_toks.extend(content_tokens.iter().cloned());
         let pid = self
@@ -2523,10 +3672,11 @@ impl Document {
 
     /// Wrap `[start, end)` in paired Selected Bookmark start/end tokens (`0x88`/`0xC8`).
     pub fn insert_selected_bookmark(&mut self, name: &str, start: usize, end: usize) -> (u16, u16) {
+        let shift = self.ensure_initial_codes();
         let min = self.min_cursor();
         let len = self.tokens.len();
-        let lo = start.min(end).clamp(min, len);
-        let hi = start.max(end).clamp(min, len);
+        let lo = start.min(end).saturating_add(shift).clamp(min, len);
+        let hi = start.max(end).saturating_add(shift).clamp(min, len);
         let prefix = self.ensure_wpd_prefix_mut();
         let start_pid = prefix.add_bookmark_packet(&crate::wpd::BookmarkPacketData {
             name: name.to_string(),
@@ -2633,151 +3783,234 @@ impl Document {
         true
     }
 
-    /// Insert a Hyperlink (`0xDB 0x40..0x41`) with visible `label` text at the cursor.
-    pub fn insert_hyperlink(&mut self, def: &crate::codes::HyperlinkDef, label: &str) {
-        let mut seq = Vec::with_capacity(label.len() + 2);
-        seq.push(Token::RawVariable(RawVariableFunction::hyperlink_begin_code(def)));
-        for ch in label.chars() {
-            seq.push(Token::Char(ch));
+    /// What the link or reference code `code` of this document means.
+    pub fn ref_code(&self, code: &RawVariableFunction) -> Option<crate::refs::RefCode> {
+        crate::refs::decode(self.wpd_prefix.as_ref(), code)
+    }
+
+    /// Put the codes that `make` returns before and after `[start, end)`.
+    fn wrap_range<T: IntoIterator<Item = Token>>(
+        &mut self,
+        start: usize,
+        end: usize,
+        make: impl FnOnce(&mut WpdPrefix) -> [T; 2],
+    ) {
+        let shift = self.ensure_initial_codes();
+        let (min, len) = (self.min_cursor(), self.tokens.len());
+        let lo = start.min(end).saturating_add(shift).clamp(min, len);
+        let hi = start.max(end).saturating_add(shift).clamp(min, len);
+        let (lo, hi) = self.cover_whole_units(lo, hi);
+        let (lo, hi) = self.cover_style_codes(lo, hi);
+        // A mark or link that begins in a table cell ends there.
+        let Some(&(lo, hi)) = self.cell_parts(lo, hi).first() else { return };
+        let [open, close] =
+            make(self.ensure_wpd_prefix_mut()).map(|t| t.into_iter().collect::<Vec<_>>());
+        if self.cursor >= hi {
+            self.cursor += open.len() + close.len();
+        } else if self.cursor >= lo {
+            self.cursor += open.len();
         }
-        seq.push(Token::RawVariable(RawVariableFunction::hyperlink_end_code()));
+        self.splice_tokens_raw(hi, hi, close);
+        self.splice_tokens_raw(lo, lo, open);
+    }
+
+    /// Insert a hypertext link (`0xD4 0x34`..`0x37`) with visible `label` text at the cursor.
+    pub fn insert_hyperlink(&mut self, def: &crate::codes::HyperlinkDef, label: &str) {
+        let [mut seq, close] = self.ensure_wpd_prefix_mut().hyperlink(def);
+        seq.extend(label.chars().map(Token::Char));
+        seq.extend(close);
         self.insert_tokens(&seq);
     }
 
-    /// Wrap `[start, end)` in a Hyperlink (`0xDB 0x40..0x41`) pair.
+    /// Make `[start, end)` a hypertext link.
     pub fn apply_hyperlink_to_range(
         &mut self,
         def: &crate::codes::HyperlinkDef,
         start: usize,
         end: usize,
     ) {
-        let min = self.min_cursor();
-        let len = self.tokens.len();
-        let lo = start.min(end).clamp(min, len);
-        let hi = start.max(end).clamp(min, len);
-        self.insert_token_raw(
-            hi,
-            Token::RawVariable(RawVariableFunction::hyperlink_end_code()),
-        );
-        self.insert_token_raw(
-            lo,
-            Token::RawVariable(RawVariableFunction::hyperlink_begin_code(def)),
-        );
-        if self.cursor >= hi {
-            self.cursor += 2;
-        } else if self.cursor >= lo {
-            self.cursor += 1;
-        }
+        self.wrap_range(start, end, |prefix| prefix.hyperlink(def));
     }
 
-    /// Enumerate all Hyperlink spans as `(begin_idx, end_idx, def, label)`.
+    /// Enumerate all hypertext links as `(begin_idx, end_idx, def, label)`; `end_idx` is the
+    /// last code of the link.
     pub fn hyperlinks(&self) -> Vec<(usize, usize, crate::codes::HyperlinkDef, String)> {
-        let mut out = Vec::new();
         let len = self.tokens.len();
+        let code = |i: usize| match &self.tokens[i] {
+            Token::RawVariable(v) => self.ref_code(v),
+            _ => None,
+        };
+        let mut out = Vec::new();
         let mut i = 0usize;
         while i < len {
-            if let Token::RawVariable(rv) = &self.tokens[i] {
-                if let Some(def) = rv.hyperlink_begin() {
-                    let mut end = i + 1;
-                    let mut label = String::new();
-                    while end < len {
-                        if matches!(
-                            &self.tokens[end],
-                            Token::RawVariable(r) if r.is_hyperlink_end()
-                        ) {
-                            break;
-                        }
-                        if let Some(ch) = self.tokens[end].to_plain_text() {
-                            label.push(ch);
-                        }
-                        end += 1;
-                    }
-                    out.push((i, end, def, label));
-                    i = (end + 1).min(len);
-                    continue;
-                }
-            }
-            i += 1;
+            let Some(crate::refs::RefCode::LinkBegin(def)) = code(i) else {
+                i += 1;
+                continue;
+            };
+            let text = self.expansion_end(i).unwrap_or(i + 1);
+            let stop = (text..len)
+                .find(|&k| {
+                    use crate::refs::RefCode::{LinkBegin, LinkEnd};
+                    matches!(code(k), Some(LinkEnd | LinkBegin(_)))
+                })
+                .unwrap_or(len);
+            let label = self.tokens.iter_range(text..stop).filter_map(Token::to_plain_text).collect();
+            let end = self.expansion_end(stop).map_or(stop, |e| e - 1).max(i);
+            out.push((i, end, def, label));
+            i = end + 1;
         }
         out
     }
 
-    /// Remove the Hyperlink wrapper surrounding token index `pos`, preserving visible label text.
+    /// Remove the hypertext link around token `pos`, keeping its text.
     pub fn remove_hyperlink_at(&mut self, pos: usize) -> bool {
-        let found = self
-            .hyperlinks()
-            .into_iter()
-            .find(|&(b, e, _, _)| pos >= b && pos <= e);
-        let Some((b, e, _, _)) = found else {
+        let found = self.hyperlinks().into_iter().find(|&(b, e, ..)| pos >= b && pos <= e);
+        let Some((begin, ..)) = found else {
             return false;
         };
-        if e < self.tokens.len() {
-            self.remove_token_raw(e);
-        }
-        self.remove_token_raw(b);
-        self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
+        let cursor = self.cursor;
+        let before = self.tokens.len();
+        self.delete_expansion_at(begin);
+        // Everything removed so far that lay before the cursor.
+        self.cursor = cursor
+            .saturating_sub(before - self.tokens.len())
+            .clamp(self.min_cursor(), self.tokens.len());
         true
     }
 
-    /// Insert an Outline Definition (`0xDC 0x50` referencing a `0x31` Outline Style packet).
+    /// Start a new outline at the cursor: definition (`0xD3 0x0E`, `0x31` packet) and number reset.
     pub fn insert_outline_define(
         &mut self,
         preset: crate::outline::OutlinePreset,
         style_name: Option<&str>,
     ) -> u16 {
         let name = style_name.unwrap_or_else(|| preset.display_name());
-        let pid = self
-            .ensure_wpd_prefix_mut()
-            .add_outline_style_packet(&crate::wpd::OutlineStylePacket {
-                name: name.to_string(),
-                preset,
-            });
-        self.insert_token(Token::RawVariable(RawVariableFunction::outline_define_code(
-            pid, preset,
-        )));
+        let style = crate::outline::OutlineStylePacket::from_preset(preset, name);
+        let pid = self.ensure_wpd_prefix_mut().add_outline_style_packet(&style);
+        self.insert_tokens(
+            &RawVariableFunction::outline_start_codes(pid, &style).map(Token::RawVariable),
+        );
         pid
     }
 
-    /// Insert an Outline or Bullet item marker (`0xDC 0x51 .. cached .. 0xDC 0x52 [Tab]`).
-    pub fn insert_outline_item(&mut self, level: u8, is_bullet: bool, cached_marker: &str) {
-        let lvl = level.clamp(1, 8);
-        let mut seq = Vec::with_capacity(cached_marker.len() + 3);
-        seq.push(Token::RawVariable(RawVariableFunction::outline_item_on_code(
-            lvl, is_bullet,
-        )));
-        for ch in cached_marker.chars() {
-            seq.push(Token::Char(ch));
+    /// Outline definition and running paragraph numbers in force before token `pos`.
+    fn outline_state_at(&self, pos: usize) -> crate::outline::OutlineState {
+        let mut state = crate::outline::OutlineState::default();
+        for tok in self.tokens.iter_range(0..pos) {
+            if let Token::RawVariable(rv) = tok {
+                state.apply(rv);
+            }
         }
-        seq.push(Token::RawVariable(RawVariableFunction::outline_item_off_code()));
+        state
+    }
+
+    /// Tokens of a `level` item placed at `pos`, or `None` when no outline is defined there.
+    fn outline_item_at(&self, pos: usize, level: u8) -> Option<Vec<Token>> {
+        let mut state = self.outline_state_at(pos);
+        let style = self.wpd_prefix.as_ref()?.outline_style_by_pid(state.pid?)?;
+        crate::outline::advance_outline_counts(&mut state.counts, level);
+        Some(crate::outline::outline_item_tokens(&state, &style, level))
+    }
+
+    /// Insert an Outline item (`0xD4 0x32` .. number .. `0xD4 0x33` `[Tab]`) or a bullet.
+    ///
+    /// The number is computed from the outline in force at the cursor; without one, WP 8.1's
+    /// default Paragraph outline is defined first. `_marker` is accepted for older callers.
+    pub fn insert_outline_item(&mut self, level: u8, is_bullet: bool, _marker: &str) {
+        let level = level.clamp(1, 8);
+        if is_bullet {
+            return self.insert_bullet_item(level);
+        }
+        self.leave_expansion();
+        let pos = self.cursor.max(self.min_cursor());
+        let mut seq = match self.outline_item_at(pos, level) {
+            Some(seq) => seq,
+            None => {
+                self.insert_outline_define(crate::outline::OutlinePreset::Paragraph, None);
+                self.outline_item_at(self.cursor, level).unwrap_or_default()
+            }
+        };
         seq.push(Token::Tab);
         self.insert_tokens(&seq);
     }
 
-    /// Insert a Bullet item marker at `level` (`1..=8`).
+    /// Give the paragraph at the cursor a bullet at `level` (`1..=8`) in place of its style, as
+    /// WP 8.1 does wherever in the paragraph the cursor is.
     pub fn insert_bullet_item(&mut self, level: u8) {
-        let ch = crate::outline::OutlinePreset::bullet_for_level(level);
-        self.insert_outline_item(level, true, &ch.to_string());
+        self.leave_expansion();
+        let pid = self.ensure_wpd_prefix_mut().ensure_bullet_style(level).pid;
+        self.cursor = self.cursor.max(self.min_cursor());
+        self.apply_style_to_range(pid, self.cursor, self.cursor);
+        self.enter_paragraph_style();
     }
 
     fn shift_outline_level_at_cursor(&mut self, delta: i8) -> bool {
         let (line_start, line_end) = self.line_bounds(self.cursor);
         let scan_end = (line_end + 1).min(self.tokens.len());
+        let shifted = |level: u8| (level as i8 + delta).clamp(1, 8) as u8;
+        let mut found = None;
         for idx in line_start..scan_end {
-            if let Some(Token::RawVariable(rv)) = self.tokens.get(idx) {
-                if let Some((lvl, is_bullet)) = rv.outline_item_on() {
-                    let next_lvl = (lvl as i8 + delta).clamp(1, 8) as u8;
-                    if next_lvl == lvl {
-                        return false;
-                    }
-                    let new_tok = Token::RawVariable(RawVariableFunction::outline_item_on_code(
-                        next_lvl, is_bullet,
-                    ));
-                    self.splice_tokens_raw(idx, idx + 1, vec![new_tok]);
-                    return true;
+            let Some(Token::RawVariable(rv)) = self.tokens.get(idx) else {
+                continue;
+            };
+            if let Some(level) = rv.outline_item_on() {
+                found = Some((idx, level, None));
+                break;
+            }
+            if let Some((StyleMarkerKind::ParaBeginOn1, Some(pid))) = rv.style_marker() {
+                let name = self.style_name_by_pid(pid);
+                let bullet = |l: &u8| name.as_deref() == Some(&*crate::wpd::bullet_style_name(*l));
+                if let Some(level) = (1..=8).find(bullet) {
+                    found = Some((idx, level, Some(pid)));
+                    break;
                 }
             }
         }
-        false
+        let Some((start, level, bullet_pid)) = found else {
+            return false;
+        };
+        let next = shifted(level);
+        if next == level {
+            return false;
+        }
+        let is_end = |t: &Token| match t {
+            Token::RawVariable(v) if bullet_pid.is_some() => {
+                matches!(v.style_marker(), Some((StyleMarkerKind::ParaBeginOff2, _)))
+            }
+            Token::RawVariable(v) => v.is_outline_item_off(),
+            _ => false,
+        };
+        let Some(len) = self.tokens.iter_range(start..scan_end).position(is_end) else {
+            return false;
+        };
+        let end = start + len + 1;
+        let new = match bullet_pid {
+            Some(old_pid) => {
+                let style = self.ensure_wpd_prefix_mut().ensure_bullet_style(next);
+                // Keep an optional end-of-paragraph style code on the same style.
+                for i in end..scan_end {
+                    let ends_old = matches!(self.tokens.get(i), Some(Token::RawVariable(v))
+                        if v.style_marker() == Some((StyleMarkerKind::ParaEndOn, Some(old_pid))));
+                    if ends_old {
+                        let code = RawVariableFunction::style_para_end_on(style.pid, style.hash);
+                        self.splice_tokens_raw(i, i + 1, vec![Token::RawVariable(code)]);
+                    }
+                }
+                RawVariableFunction::para_style_on_tokens(&style)
+            }
+            None => match self.outline_item_at(start, next) {
+                Some(new) => new,
+                None => return false,
+            },
+        };
+        let new_end = start + new.len();
+        self.splice_tokens_raw(start, end, new);
+        if self.cursor >= end {
+            self.cursor = self.cursor - end + new_end;
+        } else if self.cursor > start {
+            self.cursor = new_end;
+        }
+        true
     }
 
     /// Promote the Outline/Bullet item on the current line (decrement level toward 1).
@@ -2790,167 +4023,233 @@ impl Document {
         self.shift_outline_level_at_cursor(1)
     }
 
-    /// Define a named multi-level Counter (`0x11` packet + `0xDC 0x53` token).
+    /// Define a named multi-level Counter (`0x11` packet) and set its initial values (`0xD8 0x00`).
     pub fn define_counter(&mut self, def: &crate::wpd::CounterPacketDef) -> u16 {
         let pid = self.ensure_wpd_prefix_mut().add_counter_packet(def);
-        self.insert_token(Token::RawVariable(RawVariableFunction::counter_define_code(
-            pid, def.levels,
-        )));
+        let set = crate::codes::CounterCode::set(def.levels, &def.initial_values);
+        self.insert_token(Token::RawVariable(RawVariableFunction::counter_code(pid, &set)));
         pid
     }
 
-    /// Insert a Counter Action (`0xDC 0x54`), wrapping a cached `'0'` between Begin/End for
-    /// displaying actions.
+    /// Insert Counter codes (`0xD8`/`0xDB`/`0xDC`/`0xDA` `0x00`), with the current number as
+    /// cached text for displaying actions. An unknown counter is defined first.
     pub fn insert_counter_op(
         &mut self,
         name: &str,
         level: u8,
         action: crate::outline::CounterAction,
     ) {
-        let code = Token::RawVariable(RawVariableFunction::counter_action_code(
-            name, level, action,
-        ));
-        if matches!(
-            action,
-            crate::outline::CounterAction::Display
-                | crate::outline::CounterAction::IncreaseAndDisplay
-        ) {
-            self.insert_tokens(&[
-                code,
-                Token::Char('0'),
-                Token::RawVariable(RawVariableFunction::counter_display_off_code()),
-            ]);
-        } else {
-            self.insert_token(code);
+        use crate::codes::CounterCode;
+        use crate::outline::CounterAction;
+        let level = level.clamp(1, 5);
+        let known = self.wpd_prefix.as_ref().and_then(|p| p.counter_by_name(name));
+        let (pid, def) = match known {
+            Some((pid, def)) if level <= def.levels => (pid, def),
+            _ => {
+                let mut def = known.map(|k| k.1).unwrap_or_else(|| crate::wpd::CounterPacketDef {
+                    name: crate::outline::counter_name(name),
+                    levels: level,
+                    methods: Default::default(),
+                    initial_values: [1; 5],
+                });
+                def.levels = def.levels.max(level);
+                self.snapshot_prefix_replace_if_capturing();
+                let pid = self.ensure_wpd_prefix_mut().add_counter_packet(&def);
+                self.note_prefix_mutated();
+                (pid, def)
+            }
+        };
+        let mut state = crate::outline::CounterState::new();
+        state.define(&def.name, def.levels, def.methods, def.initial_values);
+        self.leave_expansion();
+        let pos = self.cursor.max(self.min_cursor());
+        for tok in self.tokens.iter_range(0..pos) {
+            if let Token::RawVariable(rv) = tok {
+                if let Some((_, op)) = rv.counter_op().filter(|(p, _)| *p == pid) {
+                    state.apply(&def, &op);
+                }
+            }
         }
+        let op = match action {
+            CounterAction::Set { value } => {
+                state.set(&def.name, level, value);
+                Some(CounterCode::set(def.levels, &state.entries[&def.name].values))
+            }
+            CounterAction::Increase | CounterAction::IncreaseAndDisplay => {
+                Some(CounterCode::Increase(level))
+            }
+            CounterAction::Decrease => Some(CounterCode::Decrease(level)),
+            CounterAction::Display => None,
+        };
+        let mut seq = Vec::new();
+        if let Some(op) = op {
+            state.apply(&def, &op);
+            seq.push(Token::RawVariable(RawVariableFunction::counter_code(pid, &op)));
+        }
+        if matches!(action, CounterAction::Display | CounterAction::IncreaseAndDisplay) {
+            let text = state.display(&def.name, level);
+            seq.extend(RawVariableFunction::counter_display_tokens(pid, level, &text));
+        }
+        self.insert_tokens(&seq);
     }
 
-    /// Wrap `[start, end)` in Table of Contents mark tokens (`0xDB 0x50..0x51`).
+    /// Mark `[start, end)` as a Table of Contents entry (`0xD4 0x0A`..`0x0B`).
     pub fn mark_toc_range(&mut self, level: u8, start: usize, end: usize) {
-        let min = self.min_cursor();
-        let len = self.tokens.len();
-        let lo = start.min(end).clamp(min, len);
-        let hi = start.max(end).clamp(min, len);
-        self.insert_token_raw(hi, Token::RawVariable(RawVariableFunction::mark_toc_end_code()));
-        self.insert_token_raw(
-            lo,
-            Token::RawVariable(RawVariableFunction::mark_toc_begin_code(level)),
-        );
-        if self.cursor >= hi {
-            self.cursor += 2;
-        } else if self.cursor >= lo {
-            self.cursor += 1;
+        self.wrap_range(start, end, |_| crate::refs::toc_mark(level).map(Some));
+    }
+
+    /// Mark `[start, end)` as an entry of the list `name` (`0xD4 0x0C`..`0x0D`).
+    pub fn mark_list_range(&mut self, name: &str, start: usize, end: usize) {
+        self.wrap_range(start, end, |prefix| prefix.list_mark(name).map(Some));
+    }
+
+    fn insert_ref_code(&mut self, code: &crate::refs::RefCode) {
+        if let Some(tok) = self.ensure_wpd_prefix_mut().ref_code(code) {
+            self.insert_token(tok);
         }
     }
 
-    /// Insert an Index mark (`0xDB 0x52`) at the cursor.
+    /// Insert an Index mark (`0xD4 0x06`) at the cursor.
     pub fn insert_index_mark(&mut self, heading: &str, subheading: &str) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::mark_index_code(
-            heading, subheading,
-        )));
+        self.insert_ref_code(&crate::refs::RefCode::IndexMark {
+            heading: heading.to_string(),
+            subheading: subheading.to_string(),
+        });
     }
 
-    /// Insert a Table of Authorities Full Form mark (`0xDB 0x53`) backed by a `0x08` subdocument.
-    pub fn insert_toa_full(&mut self, section: u8, short_form: &str, full_tokens: &[Token]) -> u16 {
-        let pid = self
-            .ensure_wpd_prefix_mut()
-            .add_subdocument_packet(full_tokens);
-        self.insert_token(Token::RawVariable(RawVariableFunction::mark_toa_full_code(
-            section, short_form, pid,
-        )));
-        pid
+    /// Insert a Table of Authorities full form (`0xD4 0x07`) for the section of this name.
+    pub fn insert_toa_full(&mut self, section: &str, short_form: &str, full_tokens: &[Token]) -> u16 {
+        let text_pid = self.ensure_wpd_prefix_mut().toa_text_packet(full_tokens);
+        self.insert_ref_code(&crate::refs::RefCode::ToaFull {
+            section: section.to_string(),
+            short_form: short_form.to_string(),
+            text_pid,
+        });
+        text_pid
     }
 
-    /// Insert a Table of Authorities Short Form mark (`0xDB 0x54`).
+    /// Insert a Table of Authorities short form (`0xD4 0x07`).
     pub fn insert_toa_short(&mut self, short_form: &str) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::mark_toa_short_code(
-            short_form,
-        )));
+        self.insert_ref_code(&crate::refs::RefCode::ToaShort(short_form.to_string()));
     }
 
-    /// Insert a Cross-Reference Target (`0xDB 0x58`) at the cursor.
+    /// Insert a cross-reference target (`0xD4 0x08`) at the cursor.
     pub fn insert_cross_ref_target(&mut self, name: &str) {
-        self.insert_token(Token::RawVariable(
-            RawVariableFunction::cross_ref_target_code(name),
-        ));
+        self.insert_ref_code(&crate::refs::RefCode::Target(name.to_string()));
     }
 
-    /// Insert a Cross-Reference field (`0xDB 0x59 '?' 0xDB 0x5A`) at the cursor.
+    /// Insert a cross-reference (`0xD5`) at the cursor; it shows `?` until it is generated.
     pub fn insert_cross_ref(&mut self, kind: &crate::codes::CrossRefKind, target: &str) {
-        self.insert_tokens(&[
-            Token::RawVariable(RawVariableFunction::cross_ref_begin_code(kind, target)),
-            Token::Char('?'),
-            Token::RawVariable(RawVariableFunction::cross_ref_end_code()),
-        ]);
+        let codes = self.ensure_wpd_prefix_mut().cross_ref(kind, target, "?");
+        self.insert_tokens(&codes);
     }
 
-    /// Insert a Table of Contents definition (`0xDB 0x60`).
+    /// Insert the definition of a table or list (`0xD3 0x16`), followed by the place of its
+    /// text (`0xD3 0x08`..`0x09`) with WP's own note in it and a line break, all as WP does.
+    fn insert_definition(&mut self, def: crate::refs::RefDefinition) {
+        use crate::refs::{generated_begin, generated_end, RefDefinition};
+        let what = match def {
+            RefDefinition::Toc(_) => "Table of Contents",
+            RefDefinition::List(_) => "List",
+            RefDefinition::Index { .. } => "Index",
+            RefDefinition::Toa(_) => "Table of Authorities",
+        };
+        self.insert_ref_code(&crate::refs::RefCode::Define(def));
+        let mut seq = vec![generated_begin()];
+        seq.extend(format!("<< {what} will generate here >>").chars().map(Token::Char));
+        seq.extend([generated_end(), Token::HardReturn]);
+        self.insert_tokens(&seq);
+    }
+
+    /// Insert a Table of Contents definition.
     pub fn insert_def_toc(&mut self, def: &crate::codes::DefToc) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::def_toc_code(def)));
+        self.insert_definition(crate::refs::RefDefinition::Toc(*def));
     }
 
-    /// Insert an Index definition (`0xDB 0x61`).
+    /// Insert the definition of a named list.
+    pub fn insert_def_list(&mut self, def: &crate::codes::DefList) {
+        self.insert_definition(crate::refs::RefDefinition::List(def.clone()));
+    }
+
+    /// Insert an Index definition.
     pub fn insert_def_index(&mut self, format: crate::codes::TocPageFormat) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::def_index_code(
-            format,
-        )));
+        self.insert_definition(crate::refs::RefDefinition::Index { format, combine: true });
     }
 
-    /// Insert a Table of Authorities section definition (`0xDB 0x62`).
+    /// Insert the definition of a Table of Authorities section.
     pub fn insert_def_toa(&mut self, def: &crate::codes::DefToa) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::def_toa_code(def)));
+        self.insert_definition(crate::refs::RefDefinition::Toa(def.clone()));
     }
 
-    /// Insert a Master Document subdocument link (`0xDB 0x70`).
+    /// Insert a subdocument link (`0xD4 0x09`).
     pub fn insert_subdoc_link(&mut self, path: &str) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::subdoc_link_code(
-            path,
-        )));
+        self.insert_ref_code(&crate::refs::RefCode::Subdoc(path.to_string()));
     }
 
     // ---- Graphics Boxes, Vector/Chart & Equation Boxes (Phase 9 M3) ----
 
-    /// Decode a Graphics Data (`0x6F`) packet (or resolve a `0x40` ref packet).
-    pub fn decode_graphics_packet(&self, pid: u16) -> Option<crate::graphics::DecodedGraphic> {
+    /// The picture in a Graphics Data (`0x6F`) packet (or behind a `0x40` ref packet), or `None`
+    /// if it cannot be decoded.
+    pub fn graphics_packet(&self, pid: u16) -> Option<crate::graphics::SharedGraphic> {
         let prefix = self.wpd_prefix.as_ref()?;
         let data_pid = prefix.graphics_ref_data_pid(pid)?;
         let bytes = prefix.graphics_data_bytes(data_pid)?;
-        crate::graphics::decode_graphic(bytes).ok()
+        crate::graphics::SharedGraphic::from_encoded(bytes)
     }
 
-    /// Insert an Image Graphics Box (`0xDB 0x80` + `0x6F` graphic bytes + optional `0x08` caption).
+    /// Insert a graphics box as WP 8.1 stores it, and number the captions again.
+    fn insert_box(
+        &mut self,
+        def: &crate::codes::GraphicsBoxDef,
+        content: crate::native_graphics::NewContent,
+        caption: Option<&[Token]>,
+    ) -> Option<u16> {
+        let prefix = self.ensure_wpd_prefix_mut();
+        let caption = caption.unwrap_or_default();
+        let (code, pid) = crate::native_graphics::new_box(prefix, def, content, caption, (0, 0))?;
+        self.insert_box_code(code);
+        Some(pid)
+    }
+
+    /// Insert a graphics box that is described by WP's own settings.
+    pub(crate) fn insert_box_spec(
+        &mut self,
+        spec: crate::native_graphics::BoxSpec,
+        content: Option<crate::native_graphics::NewContent>,
+        caption: &[Token],
+    ) {
+        let prefix = self.ensure_wpd_prefix_mut();
+        if let Some((code, _)) = crate::native_graphics::write_box(prefix, spec, content, caption, (0, 0)) {
+            self.insert_box_code(code);
+        }
+    }
+
+    fn insert_box_code(&mut self, code: RawVariableFunction) {
+        self.insert_token(Token::RawVariable(code));
+    }
+
+    /// Insert a graphics line (`0xDF 0x03`).
+    pub fn insert_graphics_line(&mut self, line: &crate::native_graphics::LineSpec) {
+        let code = line.write(self.ensure_wpd_prefix_mut());
+        self.insert_token(Token::RawVariable(code));
+    }
+
+    /// Insert a box with a picture, converted to WPG 2. Returns the ID of its packet.
     pub fn insert_image_box(
         &mut self,
         image_bytes: &[u8],
         mut def: crate::codes::GraphicsBoxDef,
         caption_tokens: Option<&[Token]>,
     ) -> Result<u16, crate::graphics::GraphicsError> {
-        let decoded = crate::graphics::decode_graphic(image_bytes)?;
-        let (nat_w, nat_h) = decoded.natural_size_wpu();
         if def.width_wpu <= 0 {
+            let (nat_w, _) = crate::graphics::decode_graphic(image_bytes)?.natural_size_wpu();
             def.width_wpu = nat_w.min(6000);
         }
-        if def.height_wpu <= 0 {
-            def.height_wpu = ((def.width_wpu as i64 * nat_h as i64) / nat_w.max(1) as i64)
-                .clamp(120, 9600) as i32;
-        }
-        let content_pid = self
-            .ensure_wpd_prefix_mut()
-            .add_graphics_data_packet(image_bytes);
-        let caption_pid = if let Some(ct) = caption_tokens.filter(|s| !s.is_empty()) {
-            self.ensure_wpd_prefix_mut().add_subdocument_packet(ct)
-        } else {
-            0
-        };
-        self.insert_token(Token::RawVariable(RawVariableFunction::graphics_box_code(
-            &def,
-            content_pid,
-            caption_pid,
-        )));
-        Ok(content_pid)
+        self.insert_box(&def, crate::native_graphics::NewContent::Image(image_bytes), caption_tokens)
+            .ok_or(crate::graphics::GraphicsError::UnsupportedFormat)
     }
 
-    /// Insert a Text Box (`0xDB 0x80` + `0x08` body subdoc + optional `0x08` caption).
+    /// Insert a text box. Returns the ID of its text packet.
     pub fn insert_text_box(
         &mut self,
         body_tokens: &[Token],
@@ -2958,23 +4257,11 @@ impl Document {
         caption_tokens: Option<&[Token]>,
     ) -> u16 {
         def.kind = crate::codes::GraphicsBoxKind::TextBox;
-        let content_pid = self
-            .ensure_wpd_prefix_mut()
-            .add_subdocument_packet(body_tokens);
-        let caption_pid = if let Some(ct) = caption_tokens.filter(|s| !s.is_empty()) {
-            self.ensure_wpd_prefix_mut().add_subdocument_packet(ct)
-        } else {
-            0
-        };
-        self.insert_token(Token::RawVariable(RawVariableFunction::graphics_box_code(
-            &def,
-            content_pid,
-            caption_pid,
-        )));
-        content_pid
+        self.insert_box(&def, crate::native_graphics::NewContent::Text(body_tokens), caption_tokens)
+            .unwrap_or(0)
     }
 
-    /// Insert a Vector Drawing Box compiled to WPG 2.0 in packet `0x6F`.
+    /// Insert a box with a drawing, stored as WPG 2.
     pub fn insert_vector_box(
         &mut self,
         scene: &crate::chart::VectorScene,
@@ -2985,21 +4272,11 @@ impl Document {
         def.width_wpu = if def.width_wpu > 0 { def.width_wpu } else { scene.width_wpu };
         def.height_wpu = if def.height_wpu > 0 { def.height_wpu } else { scene.height_wpu };
         let wpg = scene.to_wpg2_bytes();
-        let content_pid = self.ensure_wpd_prefix_mut().add_graphics_data_packet(&wpg);
-        let caption_pid = if let Some(ct) = caption_tokens.filter(|s| !s.is_empty()) {
-            self.ensure_wpd_prefix_mut().add_subdocument_packet(ct)
-        } else {
-            0
-        };
-        self.insert_token(Token::RawVariable(RawVariableFunction::graphics_box_code(
-            &def,
-            content_pid,
-            caption_pid,
-        )));
-        content_pid
+        self.insert_box(&def, crate::native_graphics::NewContent::Image(&wpg), caption_tokens)
+            .unwrap_or(0)
     }
 
-    /// Insert a Chart Box compiled to WPG 2.0 in packet `0x6F`.
+    /// Insert a box with a chart, stored as WPG 2.
     pub fn insert_chart_box(
         &mut self,
         chart: &crate::chart::ChartSpec,
@@ -3010,21 +4287,11 @@ impl Document {
         def.width_wpu = if def.width_wpu > 0 { def.width_wpu } else { chart.width_wpu };
         def.height_wpu = if def.height_wpu > 0 { def.height_wpu } else { chart.height_wpu };
         let wpg = chart.to_wpg2_bytes();
-        let content_pid = self.ensure_wpd_prefix_mut().add_graphics_data_packet(&wpg);
-        let caption_pid = if let Some(ct) = caption_tokens.filter(|s| !s.is_empty()) {
-            self.ensure_wpd_prefix_mut().add_subdocument_packet(ct)
-        } else {
-            0
-        };
-        self.insert_token(Token::RawVariable(RawVariableFunction::graphics_box_code(
-            &def,
-            content_pid,
-            caption_pid,
-        )));
-        content_pid
+        self.insert_box(&def, crate::native_graphics::NewContent::Image(&wpg), caption_tokens)
+            .unwrap_or(0)
     }
 
-    /// Insert a WP Equation Box (Display or Inline).
+    /// Insert an equation box, or an equation in the text line.
     pub fn insert_equation_box(
         &mut self,
         source: &str,
@@ -3032,7 +4299,6 @@ impl Document {
         inline: bool,
         caption_tokens: Option<&[Token]>,
     ) -> u16 {
-        def.inline_source = source.to_string();
         if inline {
             def.kind = crate::codes::GraphicsBoxKind::InlineEquation;
             def.anchor = crate::codes::BoxAnchor::Character;
@@ -3042,43 +4308,33 @@ impl Document {
         } else {
             def.kind = crate::codes::GraphicsBoxKind::Equation;
         }
-        let content_pid = self
-            .ensure_wpd_prefix_mut()
-            .add_graphics_data_packet(source.as_bytes());
-        let caption_pid = if !inline {
-            if let Some(ct) = caption_tokens.filter(|s| !s.is_empty()) {
-                self.ensure_wpd_prefix_mut().add_subdocument_packet(ct)
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        self.insert_token(Token::RawVariable(RawVariableFunction::graphics_box_code(
+        self.insert_box(
             &def,
-            content_pid,
-            caption_pid,
-        )));
-        content_pid
+            crate::native_graphics::NewContent::Equation(source),
+            caption_tokens.filter(|_| !inline),
+        )
+        .unwrap_or(0)
     }
 
     // ---- Table Pro Cursor Context, Navigation, Structure, Styling & Formulas ----
 
+    /// Put `replacement`, which holds everything that is to stay, in place of `[start, end)`.
+    /// Unlike `delete_range`, this keeps no codes of its own accord.
     fn replace_tok_span(&mut self, start: usize, end: usize, replacement: &[Token]) {
         let s = start.min(self.tokens.len());
         let e = end.max(s).min(self.tokens.len());
         let old_cursor = self.cursor;
-        if e > s {
-            self.delete_range(s, e);
-        }
-        self.cursor = s;
-        if !replacement.is_empty() {
-            self.insert_tokens(replacement);
-        }
+        let replacement = if self.unpaired_undo_marks(s, e).is_empty() {
+            Self::without_split_undo_text(replacement)
+        } else {
+            replacement.to_vec()
+        };
+        let inserted = replacement.len();
+        self.splice_tokens_raw(s, e, replacement);
         let next_cursor = if old_cursor >= e {
-            old_cursor.saturating_sub(e - s).saturating_add(replacement.len())
+            old_cursor.saturating_sub(e - s).saturating_add(inserted)
         } else if old_cursor > s {
-            s.saturating_add(replacement.len())
+            s.saturating_add(inserted)
         } else {
             old_cursor
         };
@@ -3105,7 +4361,8 @@ impl Document {
     pub fn table_context_at_cursor(&self) -> Option<TableCursorContext> {
         let tables = scan_doc_tables(&self.tokens);
         for (ti, t) in tables.iter().enumerate() {
-            if self.cursor >= t.table_start && self.cursor < t.table_end {
+            // A damaged file may hold a table definition without any rows.
+            if !t.rows.is_empty() && self.cursor >= t.table_start && self.cursor < t.table_end {
                 let mut cur_r = 0usize;
                 let mut cur_c = 0usize;
                 let mut cstart = self.cursor;
@@ -3128,8 +4385,8 @@ impl Document {
                 }
                 return Some(TableCursorContext {
                     table_index: ti,
-                    table_name: t.pro_meta.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| format!("Table{}", ti + 1)),
-                    table_start_tok: t.meta_tok.unwrap_or(t.table_start),
+                    table_name: self.table_name_at(t.table_start, ti),
+                    table_start_tok: t.table_start,
                     table_def_tok: t.table_start,
                     table_end_tok: t.table_end,
                     row: cur_r,
@@ -3142,6 +4399,30 @@ impl Document {
             }
         }
         None
+    }
+
+    /// Table, row and grid column of the cell that holds position `pos`.
+    pub(crate) fn table_cell_at(&self, pos: usize) -> Option<(usize, usize, usize)> {
+        scan_doc_tables(&self.tokens).iter().enumerate().find_map(|(ti, t)| {
+            t.rows.iter().enumerate().find_map(|(r, row)| {
+                let cell = row.cells.iter().find(|c| (c.body_start..=c.end_tok).contains(&pos))?;
+                Some((ti, r, cell.col_idx))
+            })
+        })
+    }
+
+    /// Start of every cell in the row (or column) of the cursor.
+    pub(crate) fn table_line(&self, row: bool) -> Option<Vec<usize>> {
+        let (table, r, col) = self.table_cell_at(self.cursor)?;
+        let tables = scan_doc_tables(&self.tokens);
+        let rows = &tables.get(table)?.rows;
+        Some(match row {
+            true => rows.get(r)?.cells.iter().map(|c| c.body_start).collect(),
+            false => {
+                let holds = |c: &&ScannedCell| (c.col_idx..c.col_idx + usize::from(c.col_span.max(1))).contains(&col);
+                rows.iter().filter_map(|r| r.cells.iter().find(holds)).map(|c| c.body_start).collect()
+            }
+        })
     }
 
     pub fn is_in_table(&self) -> bool {
@@ -3246,65 +4527,27 @@ impl Document {
         let Some(ctx) = self.table_context_at_cursor() else {
             return false;
         };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut t = tables[ctx.table_index].clone();
-        let insert_r = if above { ctx.row } else { ctx.row + 1 };
-        let cols = t.col_widths.len().max(1);
-        let mut cells = Vec::with_capacity(cols);
-        for c in 0..cols {
-            cells.push(EditableCell {
-                col_idx: c,
-                col_span: 1,
-                row_span: 1,
-                covered_from_above: false,
-                style: None,
-                content: Vec::new(),
-            });
+        let at = if above { ctx.row } else { ctx.row + 1 };
+        self.edit_table_at_cursor(|t, ctx, _| {
+            shift_table_formulas(t, true, at, 1);
+            t.insert_row(at, ctx.row);
+            true
+        }) && {
+            self.restore_table_cursor(ctx.table_index, at, 0);
+            true
         }
-        shift_table_formulas(&mut t, true, insert_r, 1);
-        let row_new = EditableRow {
-            meta: None,
-            cells,
-        };
-        let mut ed = t.into_editable(&self.tokens);
-        let ir = insert_r.min(ed.rows.len());
-        ed.rows.insert(ir, row_new);
-        let rebuilt = ed.to_tokens();
-        let start = ctx.table_start_tok;
-        let end = ctx.table_end_tok;
-        self.replace_tok_span(start, end, &rebuilt);
-        if let Some(nt) = scan_doc_tables(&self.tokens).get(ctx.table_index) {
-            if let Some(cell) = nt.rows.get(ir).and_then(|r| r.cells.first()) {
-                self.cursor = cell.content_start();
-            }
-        }
-        true
     }
 
     /// Delete the cursor's current row (refuses to delete the last remaining row).
     pub fn delete_table_row(&mut self) -> bool {
-        let Some(ctx) = self.table_context_at_cursor() else {
-            return false;
-        };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut t = tables[ctx.table_index].clone();
-        if t.rows.len() <= 1 {
-            return false;
-        }
-        shift_table_formulas(&mut t, true, ctx.row, -1);
-        let mut ed = t.into_editable(&self.tokens);
-        if ctx.row < ed.rows.len() {
-            ed.rows.remove(ctx.row);
-        }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        if let Some(nt) = scan_doc_tables(&self.tokens).get(ctx.table_index) {
-            let nr = ctx.row.min(nt.rows.len() - 1);
-            if let Some(cell) = nt.rows.get(nr).and_then(|r| r.cells.first()) {
-                self.cursor = cell.content_start();
+        self.edit_table_at_cursor(|t, ctx, _| {
+            if t.rows.len() <= 1 || ctx.row >= t.rows.len() {
+                return false;
             }
-        }
-        true
+            shift_table_formulas(t, true, ctx.row, -1);
+            t.delete_row(ctx.row);
+            true
+        })
     }
 
     /// Insert a column to the left or right of the cursor's column.
@@ -3312,61 +4555,26 @@ impl Document {
         let Some(ctx) = self.table_context_at_cursor() else {
             return false;
         };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut t = tables[ctx.table_index].clone();
-        let insert_c = if left { ctx.col } else { ctx.col + 1 };
-        shift_table_formulas(&mut t, false, insert_c, 1);
-        let total_w: i32 = t.col_widths.iter().sum::<i32>().max(1200);
-        let new_cols = t.col_widths.len() + 1;
-        let mut ed = t.into_editable(&self.tokens);
-        ed.col_widths = equal_widths(total_w, new_cols);
-        for row in &mut ed.rows {
-            let ic = insert_c.min(row.cells.len());
-            row.cells.insert(
-                ic,
-                EditableCell {
-                    col_idx: ic,
-                    col_span: 1,
-                    row_span: 1,
-                    covered_from_above: false,
-                    style: None,
-                    content: Vec::new(),
-                },
-            );
-            for (i, cl) in row.cells.iter_mut().enumerate() {
-                cl.col_idx = i;
-            }
+        self.edit_table_at_cursor(|t, ctx, _| {
+            let Some(col) = t.grid_column(ctx.row, ctx.col, !left) else { return false };
+            shift_table_formulas(t, false, if left { col } else { col + 1 }, 1);
+            t.insert_column(col, left)
+        }) && {
+            self.restore_table_cursor(ctx.table_index, ctx.row, if left { ctx.col } else { ctx.col + 1 });
+            true
         }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        self.restore_table_cursor(ctx.table_index, ctx.row, insert_c);
-        true
     }
 
     /// Delete the cursor's current column (refuses to delete the last remaining column).
     pub fn delete_table_col(&mut self) -> bool {
-        let Some(ctx) = self.table_context_at_cursor() else {
-            return false;
-        };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut t = tables[ctx.table_index].clone();
-        if t.col_widths.len() <= 1 {
-            return false;
-        }
-        shift_table_formulas(&mut t, false, ctx.col, -1);
-        let total_w: i32 = t.col_widths.iter().sum::<i32>().max(1200);
-        let new_cols = t.col_widths.len() - 1;
-        let mut ed = t.into_editable(&self.tokens);
-        ed.col_widths = equal_widths(total_w, new_cols);
-        for row in &mut ed.rows {
-            if ctx.col < row.cells.len() {
-                row.cells.remove(ctx.col);
-            }
-        }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col.min(new_cols.saturating_sub(1)));
-        true
+        self.edit_table_at_cursor(|t, ctx, _| {
+            let Some(col) = t.grid_column(ctx.row, ctx.col, false).filter(|_| t.col_widths.len() > 1) else {
+                return false;
+            };
+            shift_table_formulas(t, false, col, -1);
+            t.delete_column(col);
+            true
+        })
     }
 
     /// Merge rectangular range `(r0..=r1, c0..=c1)` inside the current table.
@@ -3385,16 +4593,18 @@ impl Document {
         }
         let cs = (cb - ca + 1) as u8;
         let rs = (rb - ra + 1) as u8;
+        // As in WP: the cells of a row are joined as they are, those of different rows on lines
+        // of their own.
         let mut merged_content = Vec::new();
         for r in ra..=rb {
-            for cell in &ed.rows[r].cells {
-                if cell.col_idx >= ca && cell.col_idx <= cb && !cell.content.is_empty() {
-                    if !merged_content.is_empty() {
-                        merged_content.push(Token::Char(' '));
-                    }
-                    merged_content.extend(cell.content.iter().cloned());
-                }
+            let mut row_content = Vec::new();
+            for cell in ed.rows[r].cells.iter().filter(|c| (ca..=cb).contains(&c.col_idx)) {
+                row_content.extend(cell.content.iter().cloned());
             }
+            if !row_content.is_empty() && !merged_content.is_empty() {
+                merged_content.push(Token::HardReturn);
+            }
+            merged_content.extend(row_content);
         }
         for r in ra..=rb {
             let mut next_cells = Vec::new();
@@ -3406,8 +4616,9 @@ impl Document {
                             col_span: cs,
                             row_span: rs,
                             covered_from_above: false,
-                            style: cell.style,
+                            formula: cell.formula,
                             content: merged_content.clone(),
+                            code: cell.code,
                         });
                     } else {
                         next_cells.push(EditableCell {
@@ -3415,8 +4626,9 @@ impl Document {
                             col_span: cs,
                             row_span: 1,
                             covered_from_above: true,
-                            style: None,
+                            formula: None,
                             content: Vec::new(),
+                            code: None,
                         });
                     }
                 } else if cell.col_idx > ca && cell.col_idx <= cb {
@@ -3434,7 +4646,7 @@ impl Document {
     }
 
     /// Split the cursor's current cell into `split_cols` x `split_rows` (unmerging spans first).
-    pub fn split_table_cell(&mut self, split_cols: usize, _split_rows: usize) -> bool {
+    pub fn split_table_cell(&mut self, split_cols: usize, split_rows: usize) -> bool {
         let Some(ctx) = self.table_context_at_cursor() else {
             return false;
         };
@@ -3458,8 +4670,9 @@ impl Document {
                             col_span: 1,
                             row_span: 1,
                             covered_from_above: false,
-                            style: if r == ctx.row { c.style.clone() } else { None },
+                            formula: if r == ctx.row { c.formula.clone() } else { None },
                             content: if r == ctx.row { c.content.clone() } else { Vec::new() },
+                            code: existing.code,
                         });
                         for k in 1..cs {
                             rebuilt_row.push(EditableCell {
@@ -3467,8 +4680,9 @@ impl Document {
                                 col_span: 1,
                                 row_span: 1,
                                 covered_from_above: false,
-                                style: None,
+                                formula: None,
                                 content: Vec::new(),
+                                code: None,
                             });
                         }
                     } else {
@@ -3482,67 +4696,144 @@ impl Document {
             self.restore_table_cursor(ctx.table_index, ctx.row, base_col);
             return true;
         }
-        if split_cols >= 2 {
-            return self.insert_table_col(false);
-        }
-        false
+        self.edit_table_at_cursor(|t, ctx, _| {
+            let mut changed = false;
+            if let (Some(extra), Some(col)) = (split_cols.checked_sub(1), t.grid_column(ctx.row, ctx.col, false)) {
+                if extra > 0 && t.split_column(ctx.row, ctx.col, extra) {
+                    shift_table_formulas(t, false, col + 1, extra as isize);
+                    changed = true;
+                }
+            }
+            if let Some(extra) = split_rows.checked_sub(1).filter(|n| *n > 0) {
+                shift_table_formulas(t, true, ctx.row + 1, extra as isize);
+                t.split_row(ctx.row, ctx.col, extra);
+                changed = true;
+            }
+            changed
+        })
     }
 
-    /// Set or update table-level Table Pro metadata (`0xDB 0x82`) on the cursor's table.
+    /// Change the table at the cursor and keep the cursor in its cell.
+    fn edit_table_at_cursor(
+        &mut self,
+        f: impl FnOnce(&mut EditableTable, &TableCursorContext, &mut WpdPrefix) -> bool,
+    ) -> bool {
+        let Some(ctx) = self.table_context_at_cursor() else {
+            return false;
+        };
+        let tables = scan_doc_tables(&self.tokens);
+        let mut ed = tables[ctx.table_index].clone().into_editable(&self.tokens);
+        if !f(&mut ed, &ctx, self.ensure_wpd_prefix_mut()) {
+            return false;
+        }
+        let rebuilt = ed.to_tokens();
+        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
+        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
+        true
+    }
+
+    /// Change the name, position, border, default line or fill of the cursor's table.
+    pub fn set_table_format(&mut self, format: &TableFormat) -> bool {
+        self.edit_table_at_cursor(|t, _, prefix| t.set_format(format, prefix))
+    }
+
+    /// Set the default line and name of the cursor's table, the number of header rows, and fills
+    /// for the header rows and for every other row below them.
     pub fn set_table_pro_meta(&mut self, meta: crate::codes::TableProMeta) -> bool {
-        let Some(ctx) = self.table_context_at_cursor() else {
-            return false;
-        };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut ed = tables[ctx.table_index].clone().into_editable(&self.tokens);
-        ed.pro_meta = Some(meta);
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
-        true
+        self.edit_table_at_cursor(|t, _, prefix| t.set_borders_and_shading(&meta, prefix))
     }
 
-    /// Mark or unmark the cursor's table row as a repeating header row (`0xDB 0x83`).
+    /// Format of row `row` (or the cursor's row).
+    pub fn table_row_format(&self, row: Option<usize>) -> Option<RowFormat> {
+        let ctx = self.table_context_at_cursor()?;
+        let code = self.table_code_at(ctx.table_index, row.unwrap_or(ctx.row), 0)?;
+        Some(row_format(code))
+    }
+
+    /// Set height, margins, header and page break attributes of row `row` (or the cursor's row).
+    pub fn set_table_row_format(&mut self, row: Option<usize>, format: &RowFormat) -> bool {
+        self.edit_table_at_cursor(|t, ctx, _| {
+            t.edit_cell(row.unwrap_or(ctx.row), 0, |c, _| c.set_row_format(format))
+        })
+    }
+
+    /// Mark or unmark the cursor's table row as a repeating header row.
     pub fn set_table_row_header(&mut self, is_header: bool) -> bool {
-        let Some(ctx) = self.table_context_at_cursor() else {
-            return false;
-        };
-        let tables = scan_doc_tables(&self.tokens);
-        let mut ed = tables[ctx.table_index].clone().into_editable(&self.tokens);
-        if let Some(row) = ed.rows.get_mut(ctx.row) {
-            let mut m = row.meta.unwrap_or_default();
-            m.is_header = is_header;
-            row.meta = Some(m);
-        }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
-        true
+        let format = self.table_row_format(None).unwrap_or_default();
+        self.set_table_row_format(None, &RowFormat { is_header, ..format })
     }
 
-    /// Set cell border/shading/alignment/formula metadata (`0xDB 0x84`) on `(row, col)` (or cursor cell).
+    /// Format of column `col` (or the cursor's column).
+    pub fn table_column_format(&self, col: Option<usize>) -> Option<ColumnFormat> {
+        let ctx = self.table_context_at_cursor()?;
+        self.tokens
+            .iter_range(ctx.table_def_tok..ctx.table_end_tok)
+            .filter_map(|t| match t {
+                Token::RawVariable(v) => ColumnFormat::parse(v),
+                _ => None,
+            })
+            .nth(col.unwrap_or_else(|| self.cursor_table_column(&ctx)))
+    }
+
+    /// Set width, margins, alignment, attributes and number type of column `col` (or the
+    /// cursor's column).
+    pub fn set_table_column_format(&mut self, col: Option<usize>, format: &ColumnFormat) -> bool {
+        self.edit_table_at_cursor(|t, ctx, _| {
+            let at_cursor = || t.rows.get(ctx.row).and_then(|r| r.cells.get(ctx.col)).map(|c| c.col_idx);
+            let Some(col) = col.or_else(at_cursor) else {
+                return false;
+            };
+            let (Some(code), Some(width)) = (t.col_codes.get_mut(col), t.col_widths.get_mut(col)) else {
+                return false;
+            };
+            let code = code.get_or_insert_with(|| RawVariableFunction::table_col_def_fn(*width, 100, 100));
+            format.apply(code);
+            *width = i32::from(format.width_wpu).max(MIN_COLUMN_WPU);
+            true
+        })
+    }
+
+    fn cursor_table_column(&self, ctx: &TableCursorContext) -> usize {
+        let tables = scan_doc_tables(&self.tokens);
+        let cell = tables.get(ctx.table_index).and_then(|t| t.rows.get(ctx.row)?.cells.get(ctx.col));
+        cell.map_or(ctx.col, |c| c.col_idx)
+    }
+
+    fn table_code_at(&self, table: usize, row: usize, col: usize) -> Option<&RawVariableFunction> {
+        let tables = scan_doc_tables(&self.tokens);
+        let at = tables.get(table)?.rows.get(row)?.cells.get(col)?.marker_tok;
+        match self.tokens.get(at)? {
+            Token::RawVariable(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Attributes of cell `(row, col)` (or the cursor's cell).
+    pub fn table_cell_style(
+        &self,
+        row: Option<usize>,
+        col: Option<usize>,
+    ) -> Option<crate::codes::TableCellStyle> {
+        let ctx = self.table_context_at_cursor()?;
+        let (row, col) = (row.unwrap_or(ctx.row), col.unwrap_or(ctx.col));
+        let tables = scan_doc_tables(&self.tokens);
+        let col_idx = tables.get(ctx.table_index)?.rows.get(row)?.cells.get(col)?.col_idx;
+        let code = CellCode::parse(self.table_code_at(ctx.table_index, row, col)?)?;
+        Some(code.style(self.wpd_prefix.as_ref(), row, col_idx))
+    }
+
+    /// Set the lines, fill, alignment, formula and number type of cell `(row, col)` (or the
+    /// cursor's cell).
     pub fn set_table_cell_style(
         &mut self,
         row: Option<usize>,
         col: Option<usize>,
         style: crate::codes::TableCellStyle,
     ) -> bool {
-        let Some(ctx) = self.table_context_at_cursor() else {
-            return false;
-        };
-        let rr = row.unwrap_or(ctx.row);
-        let cc = col.unwrap_or(ctx.col);
-        let tables = scan_doc_tables(&self.tokens);
-        let mut ed = tables[ctx.table_index].clone().into_editable(&self.tokens);
-        if let Some(cl) = ed.rows.get_mut(rr).and_then(|r| r.cells.get_mut(cc)) {
-            cl.style = Some(style);
-        } else {
-            return false;
-        }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
-        true
+        self.edit_table_at_cursor(|t, ctx, prefix| {
+            let (row, index) = (row.unwrap_or(ctx.row), col.unwrap_or(ctx.col));
+            t.edit_cell(row, index, |c, col| c.set_style(&style, prefix, row, col))
+        })
     }
 
     /// Set a formula & number format on a table cell and immediately recalculate.
@@ -3556,26 +4847,31 @@ impl Document {
         let Some(ctx) = self.table_context_at_cursor() else {
             return false;
         };
-        let rr = row.unwrap_or(ctx.row);
-        let cc = col.unwrap_or(ctx.col);
-        let tables = scan_doc_tables(&self.tokens);
-        let mut ed = tables[ctx.table_index].clone().into_editable(&self.tokens);
-        if let Some(cl) = ed.rows.get_mut(rr).and_then(|r| r.cells.get_mut(cc)) {
-            let mut st = cl.style.clone().unwrap_or_default();
-            st.formula = Some(formula.to_string());
-            st.num_format = num_format;
-            cl.style = Some(st);
-        } else {
-            return false;
+        let formula = formula.trim();
+        let done = self.edit_table_at_cursor(|t, ctx, _| {
+            let (row, index) = (row.unwrap_or(ctx.row), col.unwrap_or(ctx.col));
+            t.edit_cell(row, index, |c, col| {
+                c.set_number_format(num_format);
+                c.set_formula(Some(formula).filter(|f| !f.is_empty()), row, col);
+            })
+        });
+        if done {
+            // A single number is typed text to WP, not a formula to calculate.
+            let (row, index) = (row.unwrap_or(ctx.row), col.unwrap_or(ctx.col));
+            let number = crate::native_formula::literal_number(&crate::native_formula::encode_formula(formula, 0, 0));
+            let text = number.and_then(|v| native_table::NumberType::encode(num_format).format(v));
+            let tables = scan_doc_tables(&self.tokens);
+            let cell = tables.get(ctx.table_index).and_then(|t| t.rows.get(row)?.cells.get(index));
+            if let (Some(text), Some(cell)) = (text, cell) {
+                self.replace_cell_text(cell.body_start, cell.end_tok, &text);
+            }
+            let _ = self.recalculate_tables();
+            self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
         }
-        let rebuilt = ed.to_tokens();
-        self.replace_tok_span(ctx.table_start_tok, ctx.table_end_tok, &rebuilt);
-        let _ = self.recalculate_tables();
-        self.restore_table_cursor(ctx.table_index, ctx.row, ctx.col);
-        true
+        done
     }
 
-    /// Insert an inline Floating Cell (`0xDB 0x85` + cached formatted text + `0xDB 0x86`).
+    /// Insert a Floating Cell: a formula in body text.
     pub fn insert_floating_cell(
         &mut self,
         name: &str,
@@ -3587,180 +4883,410 @@ impl Document {
             formula: formula.to_string(),
             num_format,
         };
-        let mut toks = vec![Token::RawVariable(RawVariableFunction::floating_cell_begin_code(&def))];
-        toks.push(Token::Char('0'));
-        toks.push(Token::RawVariable(RawVariableFunction::floating_cell_end_code()));
-        self.insert_tokens(&toks);
+        let begin = native_table::floating_cell_begin(&def, self.ensure_wpd_prefix_mut());
+        self.insert_tokens(&[
+            Token::RawVariable(begin),
+            Token::Char('0'),
+            Token::RawVariable(native_table::floating_cell_end()),
+        ]);
         let _ = self.recalculate_tables();
     }
 
+    /// Colour the lines of the cursor's cell.
+    pub fn set_table_cell_line_color(&mut self, rgb: [u8; 3]) -> bool {
+        self.edit_table_at_cursor(|t, ctx, _| t.edit_cell(ctx.row, ctx.col, |c, _| c.set_line_color(rgb)))
+    }
+
+    /// Change the floating cell the cursor stands in or behind, and recalculate.
+    pub fn edit_floating_cell_at_cursor(&mut self, f: impl FnOnce(&mut crate::codes::FloatingCellDef)) -> bool {
+        let begin = |t: &Token| matches!(t, Token::RawVariable(v) if FloatingCell::parse(v).is_some());
+        let Some(at) = (0..self.cursor.min(self.tokens.len())).rev().find(|&i| begin(&self.tokens[i])) else {
+            return false;
+        };
+        let Some(Token::RawVariable(rv)) = self.tokens.get(at) else { return false };
+        let mut rv = rv.clone();
+        let Some(old) = native_table::floating_cell_def(&rv, self.wpd_prefix.as_ref()) else {
+            return false;
+        };
+        let mut new = old.clone();
+        f(&mut new);
+        let cursor = self.cursor;
+        native_table::change_floating_cell(&mut rv, &old, &new, self.ensure_wpd_prefix_mut());
+        self.replace_tok_span(at, at + 1, &[Token::RawVariable(rv)]);
+        self.cursor = cursor.min(self.tokens.len());
+        let _ = self.recalculate_tables();
+        true
+    }
+
+    fn table_name_at(&self, define_tok: usize, index: usize) -> String {
+        let name = match (self.tokens.get(define_tok), &self.wpd_prefix) {
+            (Some(Token::RawVariable(v)), Some(prefix)) => prefix.table_name(v),
+            _ => None,
+        };
+        name.unwrap_or_else(|| format!("Table{}", index + 1))
+    }
+
+    /// Row and Cell codes whose stored number no longer matches the text of their cell. WP
+    /// calculates with the stored numbers. The last part is the key for `kept_numbers`, and whether
+    /// the code comes from WP itself.
+    fn outdated_cell_numbers(&self) -> Vec<(usize, Token, (u64, bool))> {
+        let mut out = Vec::new();
+        for t in scan_doc_tables(&self.tokens) {
+            let columns = &t.number_types;
+            for cell in t.rows.iter().flat_map(|r| &r.cells).filter(|c| !c.covered_from_above) {
+                let Some(Token::RawVariable(rv)) = self.tokens.get(cell.marker_tok) else { continue };
+                let Some(mut code) = CellCode::parse(rv) else { continue };
+                let text = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
+                if code.sync_number(&text, columns.get(cell.col_idx).copied().unwrap_or_default()) {
+                    let key = cell_key(rv, &text);
+                    if !self.kept_numbers.contains(&key) {
+                        out.push((cell.marker_tok, Token::RawVariable(code.to_code(rv)), (key, !code.is_from_wordexact(rv))));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Replace the text at `start..end` by `text`, keeping the codes around it.
+    fn replace_cell_text(&mut self, start: usize, end: usize, text: &str) {
+        let end = end.min(self.tokens.len());
+        if tokens_plain_text_slice(&self.tokens, start, end) == text {
+            return;
+        }
+        let mut new = Vec::new();
+        let mut placed = false;
+        for tok in self.tokens.iter_range(start..end) {
+            if tok.to_plain_text().is_none() {
+                new.push(tok.clone());
+            } else if !placed {
+                new.extend(text.chars().map(crate::merge::char_to_token));
+                placed = true;
+            }
+        }
+        if !placed {
+            new.extend(text.chars().map(crate::merge::char_to_token));
+        }
+        self.replace_tok_span(start, end, &new);
+    }
+
     /// Recalculate all table formulas and floating cells across the entire document.
+    ///
+    /// A formula that uses something wordexact cannot calculate keeps the result it has.
     pub fn recalculate_tables(&mut self) -> crate::table_formula::RecalcReport {
         use crate::table_formula::{
-            eval_formula, format_cell_number, parse_numeric_cell_text, CalcTable, FormulaEnv,
-            RecalcReport,
+            eval_formula, needs_another_pass, parse_numeric_cell_text, CalcTable, FormulaEnv,
+            RecalcReport, NOT_CALCULATED,
         };
         use std::collections::{BTreeMap, BTreeSet};
+        /// Largest table that is calculated (rows times columns).
+        const MAX_CELLS: usize = 1 << 20;
 
         let mut report = RecalcReport::default();
+        for (at, tok, _) in self.outdated_cell_numbers() {
+            self.replace_tok_span(at, at + 1, &[tok]);
+        }
         let scanned = scan_doc_tables(&self.tokens);
-        let mut calc_tables: Vec<CalcTable> = scanned
-            .iter()
-            .enumerate()
-            .map(|(ti, t)| {
-                let rows = t.rows.len();
-                let cols = t.col_widths.len().max(1);
-                let mut values = vec![vec![None; cols]; rows];
-                let mut formulas = vec![vec![None; cols]; rows];
-                for (r, row) in t.rows.iter().enumerate() {
-                    for cell in &row.cells {
-                        let c = cell.col_idx.min(cols - 1);
-                        let txt = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
-                        values[r][c] = parse_numeric_cell_text(&txt);
-                        if let Some(f) = cell.style.as_ref().and_then(|s| s.formula.clone()) {
-                            formulas[r][c] = Some(f);
-                        }
+        // Formula cells: table, row, scanned cell and number type.
+        let mut cells = Vec::new();
+        let mut calc_tables = Vec::with_capacity(scanned.len());
+        for (ti, t) in scanned.iter().enumerate() {
+            let cols = t.col_widths.len().max(1);
+            let rows = if t.rows.len() * cols > MAX_CELLS { 0 } else { t.rows.len() };
+            let mut values = vec![vec![None; cols]; rows];
+            let mut formulas = vec![vec![None; cols]; rows];
+            let columns = &t.number_types;
+            for (r, row) in t.rows.iter().enumerate().take(rows) {
+                for cell in &row.cells {
+                    let Some(Token::RawVariable(rv)) = self.tokens.get(cell.marker_tok) else { continue };
+                    let Some(code) = CellCode::parse(rv).filter(|_| cell.col_idx < cols) else { continue };
+                    let c = cell.col_idx;
+                    if !code.text_format().ignore_calc {
+                        values[r][c] = code.value().or_else(|| {
+                            let txt = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
+                            parse_numeric_cell_text(&txt)
+                        });
+                    }
+                    if code.has_formula() {
+                        // One that cannot be read counts as a function that is not known here.
+                        formulas[r][c] = Some(code.formula(r, c).unwrap_or_else(|| "\"".into()));
+                        let column = columns.get(c).copied().unwrap_or_default();
+                        cells.push((ti, r, cell.clone(), code.number_type().unwrap_or(column)));
                     }
                 }
-                CalcTable {
-                    name: t
-                        .pro_meta
-                        .as_ref()
-                        .map(|m| m.name.clone())
-                        .unwrap_or_else(|| format!("Table{}", ti + 1)),
-                    rows,
-                    cols,
-                    values,
-                    formulas,
-                }
-            })
-            .collect();
+            }
+            calc_tables.push(CalcTable { name: self.table_name_at(t.table_start, ti), rows, cols, values, formulas });
+        }
 
-        // Collect floating cell names/formulas.
         let mut floating_map: BTreeMap<String, (Option<String>, Option<f64>)> = BTreeMap::new();
-        let mut flt_spans: Vec<(usize, usize, crate::codes::FloatingCellDef)> = Vec::new();
-        let mut i = 0usize;
-        while i < self.tokens.len() {
-            if let Token::RawVariable(rv) = &self.tokens[i] {
-                if let Some(def) = rv.floating_cell_begin() {
-                    let mut end = i + 1;
-                    while end < self.tokens.len() {
-                        if let Token::RawVariable(ev) = &self.tokens[end] {
-                            if ev.is_floating_cell_end() {
-                                break;
-                            }
-                        }
-                        end += 1;
-                    }
-                    let txt = tokens_plain_text_slice(&self.tokens, i + 1, end);
-                    floating_map.insert(
-                        def.name.clone(),
-                        (Some(def.formula.clone()), parse_numeric_cell_text(&txt)),
-                    );
-                    flt_spans.push((i + 1, end, def));
-                    i = end + 1;
+        let mut floating = Vec::new();
+        let mut open = None;
+        for i in 0..self.tokens.len() {
+            let Token::RawVariable(rv) = &self.tokens[i] else { continue };
+            if let Some(cell) = FloatingCell::parse(rv) {
+                // WP writes the code twice when the cell has a formula or value.
+                open = Some((i, cell));
+            } else if native_table::is_floating_cell_end(rv) {
+                let Some((begin, cell)) = open.take() else { continue };
+                let name = cell.name(self.wpd_prefix.as_ref()).unwrap_or_default();
+                let txt = tokens_plain_text_slice(&self.tokens, begin + 1, i);
+                floating_map.insert(name.clone(), (cell.formula(), parse_numeric_cell_text(&txt)));
+                if let Some(formula) = cell.formula() {
+                    floating.push((begin, i, name, formula, cell.number()));
+                }
+            }
+        }
+
+        let mut env = FormulaEnv {
+            tables: &mut calc_tables,
+            floating: &floating_map,
+            cur_table: None,
+            cur_row: 0,
+            cur_col: 0,
+            visiting: BTreeSet::new(),
+            results: BTreeMap::new(),
+            cells_read: 0,
+        };
+        let mut results: Vec<Option<Result<f64, String>>> = vec![None; cells.len()];
+        // Long chains of cells that refer to cells further down need several passes.
+        for _ in 0..64 {
+            let mut progress = false;
+            let mut waiting = false;
+            for (slot, (ti, r, cell, _)) in results.iter_mut().zip(&cells) {
+                if slot.as_ref().is_some_and(|res| !needs_another_pass(res)) {
                     continue;
                 }
+                let key = (*ti, *r, cell.col_idx);
+                env.cur_table = Some(*ti);
+                env.cur_row = *r;
+                env.cur_col = cell.col_idx;
+                env.visiting = BTreeSet::from([key]);
+                let formula = env.tables[*ti].formulas[*r][cell.col_idx].clone().unwrap_or_default();
+                let res = eval_formula(&formula, &mut env);
+                env.remember(key, &res);
+                if let Ok(v) = res {
+                    env.tables[*ti].values[*r][cell.col_idx] = Some(v);
+                }
+                progress |= !needs_another_pass(&res);
+                waiting |= needs_another_pass(&res);
+                *slot = Some(res);
             }
-            i += 1;
+            if !waiting || !progress {
+                break;
+            }
         }
 
-        // Compute table formula replacement strings (back-to-front safe).
-        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-        for (ti, t) in scanned.iter().enumerate() {
-            let mut touched = false;
-            for (r, row) in t.rows.iter().enumerate() {
-                for cell in &row.cells {
-                    let Some(style) = &cell.style else { continue };
-                    let Some(formula) = &style.formula else { continue };
-                    touched = true;
-                    let mut visiting = BTreeSet::new();
-                    visiting.insert((ti, r, cell.col_idx));
-                    let mut env = FormulaEnv {
-                        tables: &mut calc_tables,
-                        floating: &floating_map,
-                        cur_table: Some(ti),
-                        cur_row: r,
-                        cur_col: cell.col_idx,
-                        visiting,
-                    };
-                    let text = match eval_formula(formula, &mut env) {
-                        Ok(v) => {
-                            if r < env.tables[ti].rows && cell.col_idx < env.tables[ti].cols {
-                                env.tables[ti].values[r][cell.col_idx] = Some(v);
-                            }
-                            format_cell_number(v, style.num_format)
-                        }
-                        Err(e) => {
-                            report.errors.push(format!("{}.{}{}: {e}", env.tables[ti].name, CalcTable::col_label(cell.col_idx), r + 1));
-                            e
-                        }
-                    };
-                    report.cells_evaluated += 1;
-                    replacements.push((cell.body_start, cell.end_tok, text));
-                }
-            }
-            if touched {
+        // (code, text start, text end, result, number type), changed from the back.
+        let mut changes = Vec::new();
+        let mut last_table = None;
+        for (res, (ti, r, cell, number)) in results.into_iter().zip(&cells) {
+            if last_table != Some(*ti) {
+                last_table = Some(*ti);
                 report.tables_recalculated += 1;
             }
+            report.cells_evaluated += 1;
+            let res = res.unwrap_or_else(|| Err(NOT_CALCULATED.into()));
+            if let Err(e) = &res {
+                let label = CalcTable::col_label(cell.col_idx);
+                report.errors.push(format!("{}.{label}{}: {e}", env.tables[*ti].name, r + 1));
+            }
+            changes.push((cell.marker_tok, cell.body_start, cell.end_tok, res, *number));
         }
-
-        for (start, end, def) in &flt_spans {
-            let mut env = FormulaEnv {
-                tables: &mut calc_tables,
-                floating: &floating_map,
-                cur_table: None,
-                cur_row: 0,
-                cur_col: 0,
-                visiting: BTreeSet::new(),
-            };
-            let text = match eval_formula(&def.formula, &mut env) {
-                Ok(v) => format_cell_number(v, def.num_format),
-                Err(e) => {
-                    report.errors.push(format!("Floating {}: {e}", def.name));
-                    e
-                }
-            };
+        env.cur_table = None;
+        for (begin, end, name, formula, number) in floating {
+            env.visiting = BTreeSet::new();
+            let res = eval_formula(&formula, &mut env);
+            if let Err(e) = &res {
+                report.errors.push(format!("Floating {name}: {e}"));
+            }
             report.floating_cells_evaluated += 1;
-            replacements.push((*start, *end, text));
+            changes.push((begin, begin + 1, end, res, number));
         }
 
-        replacements.sort_by(|a, b| b.0.cmp(&a.0));
-        for (start, end, text) in replacements {
-            let toks: Vec<Token> = text.chars().map(Token::Char).collect();
-            self.replace_tok_span(start, end, &toks);
+        changes.sort_by_key(|c| std::cmp::Reverse(c.0));
+        for (code_tok, start, end, res, number) in changes {
+            let (stored, text) = match res {
+                Ok(v) => (Ok(v), number.format(v)),
+                // WP's error numbers; the names are those of other spreadsheets.
+                Err(e) => match e.as_str() {
+                    "#DIV/0!" => (Err(0x01), Some("??".to_string())),
+                    "#CYCLE!" => (Err(0x19), Some("ERR".to_string())),
+                    "#VALUE!" => (Err(0x16), Some("??".to_string())),
+                    "#ERR!" => (Err(0x1D), Some("??".to_string())),
+                    "#REF!" => (Err(0x0D), Some("??".to_string())),
+                    _ => continue,
+                },
+            };
+            // A date or another currency: the text would be wrong, so the cell stays as it is.
+            let Some(text) = text else { continue };
+            self.replace_cell_text(start, end, &text);
+            let Some(Token::RawVariable(rv)) = self.tokens.get(code_tok) else { continue };
+            let mut new = rv.clone();
+            match CellCode::parse(rv) {
+                Some(mut code) => {
+                    code.set_result(stored);
+                    new = code.to_code(rv);
+                }
+                None => native_table::set_floating_result(&mut new, stored),
+            }
+            if new != *rv {
+                self.replace_tok_span(code_tok, code_tok + 1, &[Token::RawVariable(new)]);
+            }
         }
         report
     }
 
     // ---- Mail Merge & Sort Helpers (Phase 9 M4) ----
 
-    /// Insert a Merge `FIELD(name)` code (`0xDB 0x90`).
+    /// Insert `FIELD(name)`.
     pub fn insert_merge_field(&mut self, name: &str) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::merge_field(name)));
+        self.make_merge_file(MergeFileKind::Form);
+        self.insert_tokens(&merge_codes::merge_field(name));
     }
 
-    /// Insert a Merge `ENDFIELD` code (`0xDB 0x91`).
+    /// Insert `ENDFIELD` and, as WP does, a hard return.
     pub fn insert_merge_end_field(&mut self) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::merge_end_field()));
+        self.make_merge_file(MergeFileKind::TextData);
+        self.insert_tokens(&[merge_codes::merge_single(merge_codes::cmd::ENDFIELD), Token::HardReturn]);
     }
 
-    /// Insert a Merge `ENDRECORD` code (`0xDB 0x92`).
+    /// Insert `ENDRECORD` and, as WP does, a hard page.
     pub fn insert_merge_end_record(&mut self) {
-        self.insert_token(Token::RawVariable(RawVariableFunction::merge_end_record()));
+        self.make_merge_file(MergeFileKind::TextData);
+        self.insert_tokens(&[merge_codes::merge_single(merge_codes::cmd::ENDRECORD), Token::HardPage]);
     }
 
-    /// Insert a Merge `FIELDNAMES(...)` declaration (`0xDB 0x99`).
+    /// Insert the names of the fields at the start of a data file.
     pub fn insert_merge_field_names(&mut self, names: &[&str]) {
-        let owned: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-        self.insert_token(Token::RawVariable(
-            RawVariableFunction::merge_field_names_code(&owned),
-        ));
+        self.make_merge_file(MergeFileKind::TextData);
+        self.insert_tokens(&merge_codes::merge_field_names(names));
     }
 
-    /// Insert any `RawVariableFunction` merge code at the cursor.
-    pub fn insert_merge_code(&mut self, rv: RawVariableFunction) {
-        self.insert_token(Token::RawVariable(rv));
+    /// Insert any merge command. `params` may hold other commands, such as `FIELD(Name)`.
+    /// The commands of data files get the line and page ends that WP inserts with them.
+    pub fn insert_merge_command(&mut self, command: u8, params: &str) {
+        match command {
+            merge_codes::cmd::ENDFIELD => self.insert_merge_end_field(),
+            merge_codes::cmd::ENDRECORD => self.insert_merge_end_record(),
+            merge_codes::cmd::FIELDNAMES => self.insert_merge_field_names(&[params]),
+            _ => {
+                self.make_merge_file(MergeFileKind::Form);
+                self.insert_tokens(&merge_codes::merge_command_from_text(command, params));
+            }
+        }
+    }
+
+    /// Make this a merge file of `kind`, unless it is one already.
+    fn make_merge_file(&mut self, kind: MergeFileKind) {
+        if self.merge_file_kind().is_none() {
+            self.set_merge_file(Some(kind), None);
+        }
+    }
+
+    pub fn merge_file_kind(&self) -> Option<MergeFileKind> {
+        let packets = &self.wpd_prefix()?.packets;
+        let packet = packets.iter().find(|p| p.packet_type == PACKET_MERGE_FILE_KIND)?;
+        match packet.data.first()? {
+            1 => Some(MergeFileKind::Form),
+            2 => Some(MergeFileKind::TableData),
+            4 => Some(MergeFileKind::TextData),
+            _ => None,
+        }
+    }
+
+    /// Say what kind of merge file this is and which data file goes with a form.
+    pub fn set_merge_file(&mut self, kind: Option<MergeFileKind>, associated: Option<&str>) {
+        let types = [PACKET_MERGE_FILE_KIND, PACKET_MERGE_ASSOCIATED_FILE];
+        if self.wpd_prefix().is_some_and(|p| p.packets.iter().any(|p| types.contains(&p.packet_type))) {
+            self.snapshot_prefix_replace_if_capturing();
+        }
+        let prefix = self.ensure_wpd_prefix_mut();
+        prefix.clear_packets(&types);
+        if let Some(kind) = kind {
+            prefix.append_packet(0x08, PACKET_MERGE_FILE_KIND, 1, vec![kind as u8, 0]);
+        }
+        if let Some(name) = associated {
+            let data = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            prefix.append_packet(0x08, PACKET_MERGE_ASSOCIATED_FILE, 1, data);
+        }
+        self.mark_prefix_dirty();
+    }
+
+    /// How the merge codes of this document are displayed.
+    pub fn merge_display(&self) -> merge_codes::MergeDisplay {
+        merge_codes::merge_display(self.wpd_prefix())
+    }
+
+    pub fn set_merge_display(&mut self, display: merge_codes::MergeDisplay) {
+        if self.merge_display() != display {
+            merge_codes::set_merge_display(self.ensure_wpd_prefix_mut(), display);
+            self.mark_prefix_dirty();
+        }
+    }
+
+    /// Insert a date that WP and [`Self::refresh_dates`] bring up to date.
+    pub fn insert_date_code(&mut self, now: &crate::dates::DateTime) {
+        let text = now.format(&self.date_format_at_cursor());
+        self.insert_tokens(&crate::dates::date_code_tokens(&text));
+    }
+
+    /// The date format in force at the cursor.
+    pub fn date_format_at_cursor(&self) -> Vec<u16> {
+        let before = (0..self.cursor.min(self.tokens.len())).rev();
+        before
+            .filter_map(|i| match &self.tokens[i] {
+                Token::RawVariable(rv) => crate::dates::date_format(rv),
+                _ => None,
+            })
+            .next()
+            .unwrap_or_else(|| crate::dates::DEFAULT_DATE_FORMAT.to_vec())
+    }
+
+    /// Set the format of the dates after the cursor.
+    pub fn insert_date_format(&mut self, items: &[u16]) {
+        let old = self.date_format_at_cursor();
+        self.insert_token(Token::RawVariable(crate::dates::date_format_code(items, Some(&old))));
+    }
+
+    /// Bring the date codes of the text, headers, footers and notes up to date. Returns the
+    /// number of dates changed. This is no edit of the user's: it cannot be undone.
+    pub fn refresh_dates(&mut self, now: &crate::dates::DateTime) -> usize {
+        let capture = self.undo_capture.take();
+        let mut changed = 0;
+        for (range, text) in crate::dates::outdated_dates(self.tokens.iter(), now).into_iter().rev() {
+            let new: Vec<Token> = text.chars().map(Token::Char).collect();
+            let (len, cursor) = (new.len(), self.cursor);
+            self.splice_tokens_raw(range.start, range.end, new);
+            self.cursor = if cursor >= range.end {
+                cursor - range.len() + len
+            } else {
+                cursor.min(range.start)
+            };
+            changed += 1;
+        }
+        let mut packets = Vec::new();
+        for (prefix, pkt) in self.wpd_prefix.iter().flat_map(|p| p.packets.iter().map(move |pkt| (p, pkt))) {
+            if pkt.subdocument_stream_bytes().is_none() {
+                continue;
+            }
+            let Some(mut tokens) = prefix.subdocument_tokens(pkt.id) else { continue };
+            let dates = crate::dates::outdated_dates(tokens.iter(), now);
+            changed += dates.len();
+            for (range, text) in dates.iter().rev() {
+                tokens.splice(range.clone(), text.chars().map(Token::Char));
+            }
+            if !dates.is_empty() {
+                packets.push((pkt.id, tokens));
+            }
+        }
+        if let (Some(prefix), false) = (&mut self.wpd_prefix, packets.is_empty()) {
+            for (pid, tokens) in &packets {
+                prefix.update_subdocument_packet(*pid, tokens);
+            }
+            self.mark_prefix_dirty();
+        }
+        self.undo_capture = capture;
+        changed
     }
 
     /// Create an empty document preserving this document's prefix packets and open style prefix.
@@ -3771,13 +5297,19 @@ impl Document {
             tokens: GapBuffer::from_vec(open_prefix),
             cursor: min_c,
             page: self.page,
+            base_page: self.page,
+            page_codes_len: self.page_codes_len,
             wpd_prefix: self.wpd_prefix.clone(),
+            keep_short_codes: self.keep_short_codes,
             doc_id: next_doc_id(),
             revision: 1,
             edit_ring: [(0, 0, 0, 0); EDIT_RING_CAP],
             edit_ring_head: 0,
             edit_ring_len: 0,
             undo_capture: None,
+            has_undo_marks: None,
+            kept_numbers: Default::default(),
+            subdoc_digests: Default::default(),
         };
         out.cursor = out.min_cursor();
         out
@@ -3827,16 +5359,11 @@ impl Document {
         let ctx = self.table_context_at_cursor()?;
         let tables = scan_doc_tables(&self.tokens);
         let t = tables[ctx.table_index].clone();
-        let header_count = t
-            .pro_meta
-            .as_ref()
-            .map(|m| m.header_rows as usize)
-            .unwrap_or(0);
         let mut ed = t.into_editable(&self.tokens);
         let mut headers = Vec::new();
         let mut data_rows = Vec::new();
-        for (i, row) in ed.rows.into_iter().enumerate() {
-            let is_hdr = i < header_count || row.meta.as_ref().is_some_and(|m| m.is_header);
+        for row in ed.rows {
+            let is_hdr = row.code.as_ref().is_some_and(|c| row_format(c).is_header);
             if is_hdr && data_rows.is_empty() {
                 headers.push(row);
             } else {
@@ -3897,7 +5424,6 @@ struct ScannedCell {
     col_span: u8,
     row_span: u8,
     covered_from_above: bool,
-    style: Option<crate::codes::TableCellStyle>,
 }
 
 impl ScannedCell {
@@ -3908,52 +5434,79 @@ impl ScannedCell {
 
 #[derive(Debug, Clone)]
 struct ScannedRow {
-    meta: Option<crate::codes::TableRowMeta>,
     cells: Vec<ScannedCell>,
 }
 
 #[derive(Debug, Clone)]
 struct ScannedTable {
-    meta_tok: Option<usize>,
-    pro_meta: Option<crate::codes::TableProMeta>,
-    border_pid: u16,
     table_start: usize,
     table_end: usize,
     col_widths: Vec<i32>,
+    /// Number type of each column definition.
+    number_types: Vec<NumberType>,
     rows: Vec<ScannedRow>,
 }
 
 #[derive(Debug, Clone)]
-struct EditableCell {
-    col_idx: usize,
-    col_span: u8,
-    row_span: u8,
-    covered_from_above: bool,
-    style: Option<crate::codes::TableCellStyle>,
-    content: Vec<Token>,
+pub(crate) struct EditableCell {
+    pub(crate) col_idx: usize,
+    pub(crate) col_span: u8,
+    pub(crate) row_span: u8,
+    pub(crate) covered_from_above: bool,
+    /// Formula with references to the cells of this table as they were when it was read.
+    pub(crate) formula: Option<String>,
+    pub(crate) content: Vec<Token>,
+    /// The original Table Row/Cell code (`None` for a new cell).
+    pub(crate) code: Option<RawVariableFunction>,
 }
 
 #[derive(Debug, Clone)]
-struct EditableRow {
-    meta: Option<crate::codes::TableRowMeta>,
-    cells: Vec<EditableCell>,
+pub(crate) struct EditableRow {
+    /// The original Table Row code (`None` for a new row).
+    pub(crate) code: Option<RawVariableFunction>,
+    pub(crate) cells: Vec<EditableCell>,
 }
 
 #[derive(Debug, Clone)]
-struct EditableTable {
-    pro_meta: Option<crate::codes::TableProMeta>,
-    border_pid: u16,
-    col_widths: Vec<i32>,
-    rows: Vec<EditableRow>,
+pub(crate) struct EditableTable {
+    pub(crate) col_widths: Vec<i32>,
+    /// The original column code for each entry of `col_widths` (`None` for a new column).
+    pub(crate) col_codes: Vec<Option<RawVariableFunction>>,
+    /// Original codes from Table Define up to the first row.
+    pub(crate) definition: Vec<Token>,
+    pub(crate) off_code: RawVariableFunction,
+    pub(crate) rows: Vec<EditableRow>,
 }
 
 impl ScannedTable {
     fn into_editable(self, tokens: &crate::gap_buffer::GapBuffer<Token>) -> EditableTable {
+        let raw = |i: usize| match tokens.get(i) {
+            Some(Token::RawVariable(v)) => Some(v.clone()),
+            _ => None,
+        };
+        let first_row = self.rows.first().and_then(|r| r.cells.first());
+        let definition_end = first_row.map_or(self.table_end.saturating_sub(1), |c| c.marker_tok);
+        let definition: Vec<Token> =
+            tokens.iter_range(self.table_start..definition_end).cloned().collect();
+        let mut undo = UndoText::default();
+        let mut col_codes: Vec<_> = definition
+            .iter()
+            .filter(|t| !undo.hides(t))
+            .filter_map(|t| match t {
+                Token::RawVariable(v) if v.table_col_def().is_some() => Some(Some(v.clone())),
+                _ => None,
+            })
+            .collect();
+        col_codes.resize(self.col_widths.len(), None);
+        let off_code = raw(self.table_end.saturating_sub(1))
+            .filter(|v| v.is_table_off())
+            .unwrap_or_else(RawVariableFunction::table_off);
         let rows = self
             .rows
             .into_iter()
-            .map(|r| EditableRow {
-                meta: r.meta,
+            .enumerate()
+            .map(|(row_idx, r)| EditableRow {
+                code: r.cells.first().and_then(|c| raw(c.marker_tok)),
                 cells: r
                     .cells
                     .into_iter()
@@ -3962,22 +5515,29 @@ impl ScannedTable {
                         for i in c.body_start..c.end_tok.min(tokens.len()) {
                             content.push(tokens[i].clone());
                         }
+                        let code = raw(c.marker_tok);
+                        let formula = code
+                            .as_ref()
+                            .and_then(CellCode::parse)
+                            .and_then(|code| code.formula(row_idx, c.col_idx));
                         EditableCell {
                             col_idx: c.col_idx,
                             col_span: c.col_span,
                             row_span: c.row_span,
                             covered_from_above: c.covered_from_above,
-                            style: c.style,
+                            formula,
                             content,
+                            code,
                         }
                     })
                     .collect(),
             })
             .collect();
         EditableTable {
-            pro_meta: self.pro_meta,
-            border_pid: self.border_pid,
             col_widths: self.col_widths,
+            col_codes,
+            definition,
+            off_code,
             rows,
         }
     }
@@ -3986,23 +5546,38 @@ impl ScannedTable {
 impl EditableTable {
     fn to_tokens(&self) -> Vec<Token> {
         let mut out = Vec::new();
-        if let Some(m) = &self.pro_meta {
-            out.push(Token::RawVariable(RawVariableFunction::table_pro_meta_code(m)));
+        let ncols = self.col_widths.len().clamp(1, usize::from(u8::MAX)) as u8;
+        let mut columns = self.col_widths.iter().zip(&self.col_codes).map(|(&w, code)| {
+            let w = w.max(MIN_COLUMN_WPU);
+            Token::RawVariable(match code {
+                Some(code) if code.table_col_def().is_some_and(|d| d.width_wpu == w) => code.clone(),
+                Some(code) => {
+                    let mut code = code.clone();
+                    let w = w.min(i32::from(u16::MAX)) as u16;
+                    code.patch_non_deletable(1, &w.to_le_bytes());
+                    code
+                }
+                None => RawVariableFunction::table_col_def_fn(w, 100, 100),
+            })
+        });
+        let mut undo = UndoText::default();
+        for tok in &self.definition {
+            match tok {
+                tok if undo.hides(tok) => out.push(tok.clone()),
+                Token::RawVariable(v) if v.is_table_def_on() => {
+                    let mut v = v.clone();
+                    v.set_table_column_count(ncols);
+                    out.push(Token::RawVariable(v));
+                }
+                Token::RawVariable(v) if v.is_table_col_def() => out.extend(columns.next()),
+                Token::RawVariable(v) if v.is_table_def_off() => {
+                    out.extend(columns.by_ref());
+                    out.push(tok.clone());
+                }
+                _ => out.push(tok.clone()),
+            }
         }
-        let ncols = self.col_widths.len().max(1);
-        out.push(Token::RawVariable(RawVariableFunction::table_def_on(
-            ncols.min(u8::MAX as usize) as u8,
-            self.border_pid,
-        )));
-        for &w in &self.col_widths {
-            out.push(Token::RawVariable(RawVariableFunction::table_col_def_fn(
-                w.max(120),
-                100,
-                100,
-            )));
-        }
-        out.push(Token::RawVariable(RawVariableFunction::table_def_off()));
-        for row in &self.rows {
+        for (ri, row) in self.rows.iter().enumerate() {
             for (ci, cell) in row.cells.iter().enumerate() {
                 let sp = if cell.col_span > 1 || cell.row_span > 1 || cell.covered_from_above {
                     Some(TableCellSpan {
@@ -4013,40 +5588,145 @@ impl EditableTable {
                 } else {
                     None
                 };
-                if ci == 0 {
-                    out.push(Token::RawVariable(RawVariableFunction::table_row(sp)));
-                    if let Some(rm) = &row.meta {
-                        out.push(Token::RawVariable(RawVariableFunction::table_row_meta_code(rm)));
-                    }
-                } else {
-                    out.push(Token::RawVariable(RawVariableFunction::table_cell(sp)));
+                // A row that lost its first cell keeps its row attributes.
+                let own_row_code = cell.code.as_ref().filter(|c| c.is_table_row());
+                let original = match ci {
+                    0 => own_row_code.or(row.code.as_ref()).or(cell.code.as_ref()),
+                    _ => cell.code.as_ref(),
+                };
+                let mut code = match original {
+                    Some(code) => code.table_boundary_with(ci == 0, sp),
+                    None if ci == 0 => RawVariableFunction::table_row(sp),
+                    None => RawVariableFunction::table_cell(sp),
+                };
+                if let (Some(f), Some(mut c)) = (&cell.formula, CellCode::parse(&code)) {
+                    c.rewrite_formula(f, ri, cell.col_idx);
+                    code = c.to_code(&code);
                 }
-                if let Some(st) = &cell.style {
-                    out.push(Token::RawVariable(RawVariableFunction::table_cell_style_code(st)));
+                if (ri, ci) == (0, 0) {
+                    crate::native_table::place_first_row(&mut code);
                 }
+                out.push(Token::RawVariable(code));
                 out.extend(cell.content.iter().cloned());
             }
         }
-        out.push(Token::RawVariable(RawVariableFunction::table_off()));
+        out.push(Token::RawVariable(self.off_code.clone()));
         out
+    }
+
+    fn set_format(&mut self, format: &TableFormat, prefix: &mut WpdPrefix) -> bool {
+        for tok in &mut self.definition {
+            if let Token::RawVariable(v) = tok {
+                if v.is_table_def_on() {
+                    format.apply(v, prefix);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// See [`Document::set_table_pro_meta`].
+    fn set_borders_and_shading(
+        &mut self,
+        meta: &crate::codes::TableProMeta,
+        prefix: &mut WpdPrefix,
+    ) -> bool {
+        let format = TableFormat {
+            name: Some(meta.name.clone()).filter(|n| n != "Table1"),
+            default_line: Some(meta.default_border),
+            ..TableFormat::default()
+        };
+        let done = self.set_format(&format, prefix);
+        let headers = usize::from(meta.header_rows);
+        let shade = |pct: u8| if pct == 0 { 100 } else { pct };
+        for r in 0..self.rows.len() {
+            let format = self.rows[r].code.as_ref().map(row_format).unwrap_or_default();
+            self.edit_cell(r, 0, |c, _| {
+                c.set_row_format(&RowFormat { is_header: r < headers, ..format });
+            });
+            let fill = if r < headers {
+                meta.header_fill_rgb.map(|rgb| (rgb, shade(meta.header_shading_pct)))
+            } else if (r - headers) % 2 == 1 {
+                meta.alt_row_fill_rgb.map(|rgb| (rgb, shade(meta.alt_row_shading_pct)))
+            } else {
+                None
+            };
+            if fill.is_some() {
+                for i in 0..self.rows[r].cells.len() {
+                    self.edit_cell(r, i, |c, _| c.set_fill(fill, prefix));
+                }
+            }
+        }
+        done
+    }
+
+    /// Change the attributes of cell `(row, index)`.
+    fn edit_cell(&mut self, row: usize, index: usize, f: impl FnOnce(&mut CellCode, usize)) -> bool {
+        let row_code = self.rows.get(row).and_then(|r| r.code.clone());
+        let Some(cell) = self.rows.get_mut(row).and_then(|r| r.cells.get_mut(index)) else {
+            return false;
+        };
+        let code = cell.code.take().or(row_code.filter(|_| index == 0));
+        let code = code.unwrap_or_else(|| match index {
+            0 => RawVariableFunction::table_row(None),
+            _ => RawVariableFunction::table_cell(None),
+        });
+        let mut attrs = CellCode::parse(&code);
+        if let Some(c) = &mut attrs {
+            f(c, cell.col_idx);
+            cell.formula = c.formula(row, cell.col_idx);
+        }
+        let code = attrs.map_or_else(|| code.clone(), |c| c.to_code(&code));
+        if index == 0 {
+            self.rows[row].code = Some(code.clone());
+        }
+        self.rows[row].cells[index].code = Some(code);
+        // The next code describes the attributes this cell had; WP does not need that copy.
+        let next = match self.rows[row].cells.get_mut(index + 1) {
+            Some(c) => c.code.as_mut(),
+            None => match self.rows.get_mut(row + 1) {
+                Some(r) => {
+                    if let Some(code) = &mut r.code {
+                        forget_previous_cell(code);
+                    }
+                    r.cells.first_mut().and_then(|c| c.code.as_mut())
+                }
+                None => {
+                    self.off_code = RawVariableFunction::table_off();
+                    None
+                }
+            },
+        };
+        if let Some(code) = next {
+            forget_previous_cell(code);
+        }
+        true
     }
 }
 
-fn shift_table_formulas(t: &mut ScannedTable, is_row: bool, at_idx: usize, delta: isize) {
-    for row in &mut t.rows {
-        for cell in &mut row.cells {
-            if let Some(st) = cell.style.as_mut() {
-                if let Some(f) = st.formula.as_mut() {
-                    *f = crate::table_formula::shift_formula_refs(f, is_row, at_idx, delta);
-                }
-            }
+fn forget_previous_cell(code: &mut RawVariableFunction) {
+    if let Some(mut c) = CellCode::parse(code) {
+        c.drop_previous_cell();
+        *code = c.to_code(code);
+    }
+}
+
+fn shift_table_formulas(t: &mut EditableTable, is_row: bool, at_idx: usize, delta: isize) {
+    for cell in t.rows.iter_mut().flat_map(|r| &mut r.cells) {
+        if let Some(f) = &mut cell.formula {
+            *f = crate::table_formula::shift_formula_refs(f, is_row, at_idx, delta);
         }
     }
 }
 
 fn tokens_plain_text_slice(tokens: &crate::gap_buffer::GapBuffer<Token>, start: usize, end: usize) -> String {
     let mut s = String::new();
+    let mut undo = UndoText::default();
     for i in start..end.min(tokens.len()) {
+        if undo.hides(&tokens[i]) {
+            continue;
+        }
         if let Some(txt) = tokens[i].to_plain_text() {
             s.push(txt);
         }
@@ -4056,29 +5736,30 @@ fn tokens_plain_text_slice(tokens: &crate::gap_buffer::GapBuffer<Token>, start: 
 
 fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedTable> {
     let mut tables = Vec::new();
+    // Most documents have no table.
+    if !tokens.iter().any(|t| matches!(t, Token::RawVariable(v) if v.is_table_def_on())) {
+        return tables;
+    }
     let mut i = 0usize;
-    let mut pending_meta: Option<(usize, crate::codes::TableProMeta)> = None;
+    let mut undo = UndoText::default();
     while i < tokens.len() {
+        if undo.hides(&tokens[i]) {
+            i += 1;
+            continue;
+        }
         if let Token::RawVariable(rv) = &tokens[i] {
-            if let Some(m) = rv.table_pro_meta() {
-                pending_meta = Some((i, m));
-                i += 1;
-                continue;
-            }
             if rv.is_table_def_on() {
-                let border_pid = rv.prefix_ids().get(2).copied().unwrap_or(0);
                 let table_start = i;
-                let (meta_tok, pro_meta) = match pending_meta.take() {
-                    Some((mt, m)) => (Some(mt), Some(m)),
-                    None => (None, None),
-                };
                 i += 1;
                 let mut col_widths = Vec::new();
+                let mut number_types = Vec::new();
                 while i < tokens.len() {
                     match &tokens[i] {
+                        tok if undo.hides(tok) => i += 1,
                         Token::RawVariable(v) if v.is_table_col_def() => {
                             if let Some(cd) = v.table_col_def() {
-                                col_widths.push(cd.width_wpu.max(120));
+                                col_widths.push(cd.width_wpu.max(MIN_COLUMN_WPU));
+                                number_types.push(ColumnFormat::number_type(v));
                             }
                             i += 1;
                         }
@@ -4092,12 +5773,15 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                 }
                 let mut rows: Vec<ScannedRow> = Vec::new();
                 let mut cur_cells: Vec<ScannedCell> = Vec::new();
-                let mut cur_meta: Option<crate::codes::TableRowMeta> = None;
                 let mut cur_open: Option<ScannedCell> = None;
                 let mut depth = 1usize;
                 let mut table_end = tokens.len();
 
                 while i < tokens.len() {
+                    if undo.hides(&tokens[i]) {
+                        i += 1;
+                        continue;
+                    }
                     if let Token::RawVariable(v) = &tokens[i] {
                         if v.is_table_def_on() {
                             depth += 1;
@@ -4115,10 +5799,7 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                                 cur_cells.push(c);
                             }
                             if !cur_cells.is_empty() {
-                                rows.push(ScannedRow {
-                                    meta: cur_meta.take(),
-                                    cells: std::mem::take(&mut cur_cells),
-                                });
+                                rows.push(ScannedRow { cells: std::mem::take(&mut cur_cells) });
                             }
                             table_end = i + 1;
                             i += 1;
@@ -4130,31 +5811,10 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                                 cur_cells.push(c);
                             }
                             if !cur_cells.is_empty() {
-                                rows.push(ScannedRow {
-                                    meta: cur_meta.take(),
-                                    cells: std::mem::take(&mut cur_cells),
-                                });
+                                rows.push(ScannedRow { cells: std::mem::take(&mut cur_cells) });
                             }
                             let sp = v.table_cell_meta().span;
-                            let mut bs = i + 1;
-                            let mut rm = None;
-                            let mut cs = None;
-                            while bs < tokens.len() {
-                                if let Token::RawVariable(mv) = &tokens[bs] {
-                                    if let Some(m) = mv.table_row_meta() {
-                                        rm = Some(m);
-                                        bs += 1;
-                                        continue;
-                                    }
-                                    if let Some(s) = mv.table_cell_style() {
-                                        cs = Some(s);
-                                        bs += 1;
-                                        continue;
-                                    }
-                                }
-                                break;
-                            }
-                            cur_meta = rm;
+                            let bs = i + 1;
                             cur_open = Some(ScannedCell {
                                 marker_tok: i,
                                 body_start: bs,
@@ -4163,7 +5823,6 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                                 col_span: sp.col_span.max(1),
                                 row_span: sp.row_span.max(1),
                                 covered_from_above: sp.covered_from_above,
-                                style: cs,
                             });
                             i = bs;
                             continue;
@@ -4178,14 +5837,7 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                                 0
                             };
                             let sp = v.table_cell_meta().span;
-                            let mut bs = i + 1;
-                            let mut cs = None;
-                            if let Some(Token::RawVariable(mv)) = tokens.get(bs) {
-                                if let Some(s) = mv.table_cell_style() {
-                                    cs = Some(s);
-                                    bs += 1;
-                                }
-                            }
+                            let bs = i + 1;
                             cur_open = Some(ScannedCell {
                                 marker_tok: i,
                                 body_start: bs,
@@ -4194,7 +5846,6 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                                 col_span: sp.col_span.max(1),
                                 row_span: sp.row_span.max(1),
                                 covered_from_above: sp.covered_from_above,
-                                style: cs,
                             });
                             i = bs;
                             continue;
@@ -4211,21 +5862,58 @@ fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedT
                     col_widths = equal_widths(9600, max_c);
                 }
                 tables.push(ScannedTable {
-                    meta_tok,
-                    pro_meta,
-                    border_pid,
                     table_start,
                     table_end,
                     col_widths,
+                    number_types,
                     rows,
                 });
                 continue;
             }
         }
-        pending_meta = None;
         i += 1;
     }
     tables
+}
+
+/// Apply the table-wide attributes of files that old wordexact versions wrote to the tables with
+/// the given numbers.
+pub(crate) fn apply_legacy_table_meta(
+    tokens: Vec<Token>,
+    metas: &[(usize, crate::codes::TableProMeta)],
+    prefix: &mut WpdPrefix,
+) -> Vec<Token> {
+    let tokens = GapBuffer::from_vec(tokens);
+    let tables = scan_doc_tables(&tokens);
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut at = 0;
+    for (index, meta) in metas {
+        let Some(t) = tables.get(*index).filter(|t| t.table_start >= at) else { continue };
+        out.extend(tokens.iter_range(at..t.table_start).cloned());
+        at = t.table_end;
+        let mut t = t.clone().into_editable(&tokens);
+        // A fill of its own takes precedence over that of the row.
+        let own: Vec<Vec<bool>> = (t.rows.iter())
+            .map(|r| r.cells.iter().map(|c| c.code.as_ref().is_some_and(has_own_fill)).collect())
+            .collect();
+        let before = t.clone();
+        t.set_borders_and_shading(meta, prefix);
+        for (r, row) in own.iter().enumerate() {
+            for (i, _) in row.iter().enumerate().filter(|(_, own)| **own) {
+                let Some(old) = before.rows[r].cells[i].code.as_ref().and_then(CellCode::parse) else {
+                    continue;
+                };
+                t.edit_cell(r, i, |c, _| c.copy_fill(&old));
+            }
+        }
+        out.extend(t.to_tokens());
+    }
+    out.extend(tokens.iter_range(at..tokens.len()).cloned());
+    out
+}
+
+fn has_own_fill(code: &RawVariableFunction) -> bool {
+    CellCode::parse(code).is_some_and(|c| c.has_fill())
 }
 
 /// Options controlling `Document::find_text` and `Document::replace_all`.

@@ -149,12 +149,10 @@ pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> DocumentFormat {
             "html" | "htm" | "xhtml" => return DocumentFormat::Html,
             "txt" | "md" | "csv" | "tsv" | "log" => return DocumentFormat::PlainText,
             "wp4" | "wp42" => return DocumentFormat::Wp42,
-            "wp5" => return DocumentFormat::Wp50,
-            "wp" => return DocumentFormat::Wp51,
             _ => {}
         }
     }
-    // Check for WP 4.2 control markers (e.g. 0xCB/0xC0/0xCE/0xD0/0x9D/0x9E) in non-UTF-8 binary blobs.
+    // Check for WP 4.2 control markers (e.g. 0xCB/0xC0/0xCE/0xD0/0x9D/0x9C) in non-UTF-8 binary blobs.
     if looks_like_wp42(bytes) {
         return DocumentFormat::Wp42;
     }
@@ -194,12 +192,12 @@ fn looks_like_wp42(bytes: &[u8]) -> bool {
         return false;
     }
     // WP 4.2 files start with paired high-byte formatting codes (`0xCB`, `0xC0`, `0xCE`, `0xD0`)
-    // or contain non-UTF-8 paired codes like 0x9D..0x9E / 0x94..0x95.
+    // or contain non-UTF-8 paired codes like 0x9D..0x9C / 0x94..0x95.
     if std::str::from_utf8(bytes).is_ok() {
         return false;
     }
     let has_wp42_head = matches!(bytes[0], 0xCB | 0xCE | 0xD0 | 0xD8 | 0xC0);
-    let has_pair = bytes.contains(&0x9D) && bytes.contains(&0x9E)
+    let has_pair = bytes.contains(&0x9D) && bytes.contains(&0x9C)
         || (bytes.contains(&0x94) && bytes.contains(&0x95));
     has_wp42_head || has_pair
 }
@@ -280,7 +278,8 @@ const CFBF_ENDOFCHAIN: u32 = 0xFFFF_FFFE;
 const CFBF_FREESECT: u32 = 0xFFFF_FFFF;
 const CFBF_FATSECT: u32 = 0xFFFF_FFFD;
 const CFBF_DIFSECT: u32 = 0xFFFF_FFFC;
-const CFBF_MAX_STEPS: usize = 1_000_000;
+/// Streams of unknown name whose content is read in full while looking for a WordPerfect document.
+const CFBF_MAX_CANDIDATES: usize = 64;
 
 /// Extract the WordPerfect document stream (`PerfectOffice_MAIN` / `WordPerfect` / `0xFF "WPC"`)
 /// from an OLE2 Compound File Binary Format (CFBF v3 512 B or v4 4096 B) container.
@@ -331,6 +330,9 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
         Ok(&bytes[off..end])
     };
 
+    // No chain or table can use more sectors than the file holds; this bounds every loop below.
+    let file_sectors = bytes.len() / sector_size;
+
     // 1. Collect FAT sector IDs from inline DIFAT (109 entries) + DIFAT chain.
     let mut fat_sids: Vec<u32> = Vec::with_capacity(num_fat_sectors.min(4096));
     for i in 0..109usize {
@@ -344,7 +346,7 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
     let mut difat_seen = 0usize;
     while first_difat_sector < CFBF_DIFSECT && difat_seen < num_difat_sectors.max(1) {
         difat_seen += 1;
-        if difat_seen > CFBF_MAX_STEPS {
+        if difat_seen > file_sectors {
             return Err(ConvertError::InvalidOle2("DIFAT chain cycle".to_string()));
         }
         let sec = sector_slice(first_difat_sector)?;
@@ -359,6 +361,9 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
     }
     if fat_sids.len() > num_fat_sectors && num_fat_sectors > 0 {
         fat_sids.truncate(num_fat_sectors);
+    }
+    if fat_sids.len() > file_sectors {
+        return Err(ConvertError::InvalidOle2("more FAT sectors than file sectors".to_string()));
     }
 
     // 2. Build FAT table.
@@ -377,7 +382,7 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
         let mut steps = 0usize;
         while sid != CFBF_ENDOFCHAIN && sid < CFBF_DIFSECT {
             steps += 1;
-            if steps > CFBF_MAX_STEPS || steps > fat.len() + 1 {
+            if steps > file_sectors {
                 return Err(ConvertError::InvalidOle2("FAT chain cycle".to_string()));
             }
             let sec = sector_slice(sid)?;
@@ -460,19 +465,21 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
         }
     }
 
-    let read_entry = |entry: &DirEntry| -> Result<Vec<u8>, ConvertError> {
+    // Reads at most `max` leading bytes of a stream.
+    let read_entry = |entry: &DirEntry, max: usize| -> Result<Vec<u8>, ConvertError> {
         let want = usize::try_from(entry.size)
-            .map_err(|_| ConvertError::InvalidOle2("stream size overflow".to_string()))?;
+            .map_err(|_| ConvertError::InvalidOle2("stream size overflow".to_string()))?
+            .min(max);
         if want == 0 {
             return Ok(Vec::new());
         }
         if entry.size < mini_cutoff && !mini_stream.is_empty() && !minifat.is_empty() {
-            let mut out = Vec::with_capacity(want);
+            let mut out = Vec::with_capacity(want.min(mini_stream.len()));
             let mut msid = entry.start_sector;
             let mut steps = 0usize;
             while msid != CFBF_ENDOFCHAIN && msid < CFBF_DIFSECT && out.len() < want {
                 steps += 1;
-                if steps > CFBF_MAX_STEPS || steps > minifat.len() + 1 {
+                if steps > mini_stream.len().div_ceil(mini_size) {
                     return Err(ConvertError::InvalidOle2("MiniFAT cycle".to_string()));
                 }
                 let off = (msid as usize)
@@ -503,15 +510,17 @@ pub fn extract_ole2_wpd_stream(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
             .iter()
             .find(|e| e.obj_type == 2 && e.name.eq_ignore_ascii_case(target))
         {
-            return read_entry(entry);
+            return read_entry(entry, usize::MAX);
         }
     }
     // Priority 2: First stream starting with 0xFF "WPC"
-    for entry in entries.iter().filter(|e| e.obj_type == 2) {
-        if let Ok(data) = read_entry(entry) {
-            if data.starts_with(&WPD_MAGIC) {
-                return Ok(data);
-            }
+    let candidates = entries.iter().filter(|e| {
+        e.obj_type == 2
+            && read_entry(e, WPD_MAGIC.len()).is_ok_and(|head| head.starts_with(&WPD_MAGIC))
+    });
+    for entry in candidates.take(CFBF_MAX_CANDIDATES) {
+        if let Ok(data) = read_entry(entry, usize::MAX) {
+            return Ok(data);
         }
     }
     Err(ConvertError::MissingOle2Stream)
@@ -651,209 +660,8 @@ pub fn import_wp5(bytes: &[u8], password: Option<&str>) -> Result<Document, Conv
         )));
     }
 
-    let mut doc = Document::new();
-    let stream = &dec[start..];
-    let mut i = 0usize;
-    let n = stream.len();
-
-    while i < n {
-        let b = stream[i];
-        match b {
-            0x20..=0x7E => {
-                doc.insert_char(b as char);
-                i += 1;
-            }
-            0x09 => {
-                doc.insert_token(Token::Tab);
-                i += 1;
-            }
-            0x0A | 0x8C => {
-                doc.insert_token(Token::HardReturn);
-                i += 1;
-            }
-            0x0C => {
-                doc.insert_token(Token::HardPage);
-                i += 1;
-            }
-            0x0D | 0x8D => {
-                doc.insert_token(Token::SoftReturn);
-                i += 1;
-            }
-            0xA0 => {
-                doc.insert_token(Token::HardSpace);
-                i += 1;
-            }
-            0xA9 => {
-                doc.insert_soft_hyphen();
-                i += 1;
-            }
-            0xAA => {
-                doc.insert_hard_hyphen();
-                i += 1;
-            }
-            0xC0..=0xCF => {
-                let flen = wp5_fixed_len(b);
-                if i.checked_add(flen).is_some_and(|e| e <= n && stream[e - 1] == b) {
-                    match b {
-                        0xC0 if flen == 4 => {
-                            let char_num = stream[i + 1];
-                            let set = stream[i + 2];
-                            if let Some(ch) = wp_extended_char_to_unicode(set, char_num) {
-                                doc.insert_char(ch);
-                            } else {
-                                doc.insert_token(Token::ExtendedChar { set, char_num });
-                            }
-                        }
-                        0xC1 if flen == 9 => {
-                            let kind = stream[i + 1];
-                            if kind == 0x18 || kind == 0x00 || kind == 0x08 {
-                                doc.insert_token(Token::Tab);
-                            } else {
-                                doc.insert_token(Token::Tab);
-                            }
-                        }
-                        0xC2 if flen == 11 => {
-                            doc.insert_token(Token::RawVariable(
-                                RawVariableFunction::hard_left_indent(),
-                            ));
-                        }
-                        0xC3 if flen == 3 => {
-                            if let Some(attr) = wp5_attr_to_wp8(stream[i + 1]) {
-                                doc.insert_token(Token::AttrOn(attr));
-                            }
-                        }
-                        0xC4 if flen == 3 => {
-                            if let Some(attr) = wp5_attr_to_wp8(stream[i + 1]) {
-                                doc.insert_token(Token::AttrOff(attr));
-                            }
-                        }
-                        _ => {}
-                    }
-                    i += flen;
-                } else {
-                    i += 1;
-                }
-            }
-            0xD0..=0xDF => {
-                if i.checked_add(4).is_some_and(|e| e <= n) {
-                    let sub = stream[i + 1];
-                    let sz = u16::from_le_bytes([stream[i + 2], stream[i + 3]]) as usize;
-                    if let Some(end) = i.checked_add(sz).and_then(|e| e.checked_add(4)) {
-                        if sz >= 4 && end <= n && stream[end - 1] == b && stream[end - 2] == sub {
-                            let body = &stream[i + 4..end - 4];
-                            apply_wp5_variable(&mut doc, b, sub, body);
-                            i = end;
-                            continue;
-                        }
-                    }
-                }
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    doc.move_cursor_doc_start();
-    Ok(doc)
-}
-
-fn wp5_fixed_len(code: u8) -> usize {
-    match code {
-        0xC0 => 4,
-        0xC1 => 9,
-        0xC2 => 11,
-        0xC3 | 0xC4 => 3,
-        0xC5 => 5,
-        0xC6 => 6,
-        0xC7 => 7,
-        0xC8 => 4,
-        0xC9 => 5,
-        0xCA => 6,
-        0xCB => 7,
-        0xCC => 8,
-        0xCD => 9,
-        0xCE => 10,
-        _ => 11,
-    }
-}
-
-fn wp5_attr_to_wp8(code: u8) -> Option<Attribute> {
-    match code {
-        0 => Some(Attribute::ExtraLarge),
-        1 => Some(Attribute::VeryLarge),
-        2 => Some(Attribute::Large),
-        3 => Some(Attribute::SmallPrint),
-        4 => Some(Attribute::FinePrint),
-        5 => Some(Attribute::Superscript),
-        6 => Some(Attribute::Subscript),
-        7 => Some(Attribute::Outline),
-        8 => Some(Attribute::Italic),
-        9 => Some(Attribute::Shadow),
-        10 => Some(Attribute::Redline),
-        11 => Some(Attribute::DoubleUnderline),
-        12 => Some(Attribute::Bold),
-        13 => Some(Attribute::Strikeout),
-        14 => Some(Attribute::Underline),
-        15 => Some(Attribute::SmallCaps),
-        _ => None,
-    }
-}
-
-fn apply_wp5_variable(doc: &mut Document, group: u8, sub: u8, body: &[u8]) {
-    match (group, sub) {
-        // Line Format: Left/Right Margins ([old_l, old_r, new_l, new_r] in WPU)
-        (0xD0, 0x01) if body.len() >= 8 => {
-            let nl = u16::from_le_bytes([body[4], body[5]]) as i32;
-            let nr = u16::from_le_bytes([body[6], body[7]]) as i32;
-            if (0..=14_400).contains(&nl) {
-                doc.insert_token(Token::MarginLeft(Wpu(nl)));
-            }
-            if (0..=14_400).contains(&nr) {
-                doc.insert_token(Token::MarginRight(Wpu(nr)));
-            }
-        }
-        // Line Format: Justification ([old_just, new_just])
-        (0xD0, 0x06) if body.len() >= 2 => {
-            let j = match body[1] {
-                0 => Justification::Left,
-                1 => Justification::Full,
-                2 => Justification::Center,
-                3 => Justification::Right,
-                _ => Justification::Left,
-            };
-            doc.insert_justification(j);
-        }
-        // Page Format: Top/Bottom Margins ([old_t, old_b, new_t, new_b] in WPU)
-        (0xD0, 0x05) if body.len() >= 8 => {
-            let nt = u16::from_le_bytes([body[4], body[5]]) as i32;
-            let nb = u16::from_le_bytes([body[6], body[7]]) as i32;
-            if (0..=14_400).contains(&nt) {
-                doc.insert_token(Token::MarginTop(Wpu(nt)));
-            }
-            if (0..=14_400).contains(&nb) {
-                doc.insert_token(Token::MarginBottom(Wpu(nb)));
-            }
-        }
-        // Line Format: Line Spacing ([old_fp16, new_fp16])
-        (0xD0, 0x00) if body.len() >= 4 => {
-            let raw = u16::from_le_bytes([body[2], body[3]]) as u32;
-            if raw > 0 {
-                // WP 5.x stores spacing as 16-bit fixed-point (raw * 256 -> WP 6+ fp16).
-                doc.insert_token(Token::RawVariable(RawVariableFunction::line_spacing(raw << 8)));
-            }
-        }
-        // Page Format: Paper Size (0xD1 0x01 or 0xD1 0x00)
-        (0xD1, 0x01) if body.len() >= 8 => {
-            let pw = u16::from_le_bytes([body[0], body[1]]) as i32;
-            let ph = u16::from_le_bytes([body[2], body[3]]) as i32;
-            if (2400..=30_000).contains(&pw) && (2400..=30_000).contains(&ph) {
-                doc.insert_paper_size(Wpu(pw), Wpu(ph));
-            }
-        }
-        _ => {}
-    }
+    let (prefix, area) = crate::wp5_import::translate(&dec, start);
+    Ok(Document::from_wpd_bytes(&prefix.serialize_with_doc_area(&area))?)
 }
 
 // ---- WordPerfect 4.2 Importer (plus graceful Mac WP 1/2/3 detection) ----
@@ -863,10 +671,16 @@ pub fn import_wp42(bytes: &[u8], password: Option<&str>) -> Result<Document, Con
     if bytes.len() >= 16 && bytes[0..4] == WPD_MAGIC {
         let hdr = parse_header(bytes)?;
         if hdr.product_type == 1 && hdr.file_type == 44 {
-            return Err(ConvertError::UnsupportedLegacyFormat(format!(
-                "Macintosh WordPerfect v{}.{} container is recognized but not yet imported",
-                hdr.major_version, hdr.minor_version
-            )));
+            let start = usize::try_from(hdr.doc_area_ptr).unwrap_or(usize::MAX);
+            let area = bytes.get(start..).filter(|_| hdr.major_version == 2 && hdr.encryption_key == 0);
+            let Some(area) = area else {
+                return Err(ConvertError::UnsupportedLegacyFormat(format!(
+                    "Macintosh WordPerfect v{}.{} container is recognized but not imported",
+                    hdr.major_version, hdr.minor_version
+                )));
+            };
+            let (prefix, area) = crate::wp5_import::translate_mac_wp2(area);
+            return Ok(Document::from_wpd_bytes(&prefix.serialize_with_doc_area(&area))?);
         }
     }
 
@@ -886,107 +700,8 @@ pub fn import_wp42(bytes: &[u8], password: Option<&str>) -> Result<Document, Con
         (bytes.to_vec(), false)
     };
 
-    let mut doc = Document::new();
-    let mut i = 0usize;
-    let n = stream.len();
-    while i < n {
-        let b = stream[i];
-        match b {
-            0x20..=0x7E => {
-                doc.insert_char(b as char);
-                i += 1;
-            }
-            0x09 => {
-                doc.insert_token(Token::Tab);
-                i += 1;
-            }
-            0x0A => {
-                doc.insert_token(Token::HardReturn);
-                i += 1;
-            }
-            0x0C => {
-                doc.insert_token(Token::HardPage);
-                i += 1;
-            }
-            0x0D => {
-                doc.insert_token(Token::SoftReturn);
-                i += 1;
-            }
-            0x83 => {
-                doc.insert_token(Token::RawVariable(RawVariableFunction::tab_action_code(
-                    crate::codes::TabAction::CenterOnMargins { dot_leader: false },
-                )));
-                i += 1;
-            }
-            0x84 => {
-                doc.insert_token(Token::RawVariable(RawVariableFunction::tab_action_code(
-                    crate::codes::TabAction::FlushRight { dot_leader: false },
-                )));
-                i += 1;
-            }
-            0x90 => {
-                doc.insert_token(Token::AttrOn(Attribute::Redline));
-                i += 1;
-            }
-            0x91 => {
-                doc.insert_token(Token::AttrOff(Attribute::Redline));
-                i += 1;
-            }
-            0x92 => {
-                doc.insert_token(Token::AttrOn(Attribute::Strikeout));
-                i += 1;
-            }
-            0x93 => {
-                doc.insert_token(Token::AttrOff(Attribute::Strikeout));
-                i += 1;
-            }
-            0x94 => {
-                doc.insert_token(Token::AttrOn(Attribute::Underline));
-                i += 1;
-            }
-            0x95 => {
-                doc.insert_token(Token::AttrOff(Attribute::Underline));
-                i += 1;
-            }
-            0x9D => {
-                doc.insert_token(Token::AttrOn(Attribute::Bold));
-                i += 1;
-            }
-            0x9E => {
-                doc.insert_token(Token::AttrOff(Attribute::Bold));
-                i += 1;
-            }
-            0xA0 => {
-                doc.insert_token(Token::HardSpace);
-                i += 1;
-            }
-            0xA9 => {
-                doc.insert_soft_hyphen();
-                i += 1;
-            }
-            0xAA => {
-                doc.insert_hard_hyphen();
-                i += 1;
-            }
-            0xC0..=0xFE => {
-                // WP 4.2 multi-byte gates begin and end with the same byte; bound scan to 128 B.
-                let limit = (i + 128).min(n);
-                if let Some(pos) = (i + 1..limit).find(|&k| stream[k] == b) {
-                    i = pos + 1;
-                } else {
-                    i += 1;
-                }
-            }
-            0x80..=0xBF => {
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    doc.move_cursor_doc_start();
-    Ok(doc)
+    let (prefix, area) = crate::wp5_import::translate_wp42(&stream);
+    Ok(Document::from_wpd_bytes(&prefix.serialize_with_doc_area(&area))?)
 }
 
 // ---- Bidirectional Plain Text ----
@@ -995,15 +710,19 @@ pub fn import_wp42(bytes: &[u8], password: Option<&str>) -> Result<Document, Con
 pub fn import_plain_text(bytes: &[u8]) -> Document {
     let text = decode_text_bytes(bytes);
     let mut doc = Document::new();
-    for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
-        match ch {
-            '\n' => doc.insert_token(Token::HardReturn),
-            '\t' => doc.insert_token(Token::Tab),
-            '\u{000C}' => doc.insert_token(Token::HardPage),
-            '\u{00A0}' => doc.insert_token(Token::HardSpace),
-            other => doc.insert_char(other),
-        }
-    }
+    let tokens: Vec<Token> = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .map(|ch| match ch {
+            '\n' => Token::HardReturn,
+            '\t' => Token::Tab,
+            '\u{000C}' => Token::HardPage,
+            '\u{00A0}' => Token::HardSpace,
+            other => Token::Char(other),
+        })
+        .collect();
+    doc.insert_tokens(&tokens);
     doc.move_cursor_doc_start();
     doc
 }
@@ -1037,7 +756,7 @@ fn decode_text_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| cp1252_to_char(b)).collect()
 }
 
-fn cp1252_to_char(b: u8) -> char {
+pub(crate) fn cp1252_to_char(b: u8) -> char {
     match b {
         0x80 => '\u{20AC}',
         0x82 => '\u{201A}',
@@ -1068,6 +787,26 @@ fn cp1252_to_char(b: u8) -> char {
         0x9F => '\u{0178}',
         other => other as char,
     }
+}
+
+/// Whether padding a ragged table to `rows * cols` stays proportionate to the cells in the file.
+///
+/// One very wide row next to many short rows would otherwise multiply a small file into gigabytes.
+fn table_grid_is_sane(rows: usize, cols: usize, actual_cells: usize) -> bool {
+    const FREE_CELLS: usize = 1 << 18;
+    rows.checked_mul(cols)
+        .is_some_and(|grid| grid <= actual_cells.max(FREE_CELLS))
+}
+
+/// Keep the content of a table row that cannot be imported as a table: tab-separated on one line.
+fn insert_row_as_text(doc: &mut Document, cells: &[Vec<Token>]) {
+    for (i, cell) in cells.iter().enumerate() {
+        if i > 0 {
+            doc.insert_token(Token::Tab);
+        }
+        doc.insert_tokens(cell);
+    }
+    doc.insert_token(Token::HardReturn);
 }
 
 // ---- Bidirectional RTF 1.5 ----
@@ -1140,6 +879,12 @@ pub fn import_rtf(bytes: &[u8]) -> Result<Document, ConvertError> {
         }
         let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
         let rcnt = rows.len();
+        if !table_grid_is_sane(rcnt, cols, rows.iter().map(Vec::len).sum()) {
+            for row in rows.drain(..) {
+                insert_row_as_text(doc, &row);
+            }
+            return;
+        }
         let mut flat = Vec::with_capacity(cols * rcnt);
         for row in rows.drain(..) {
             for c in 0..cols {
@@ -1385,6 +1130,8 @@ pub fn import_rtf(bytes: &[u8]) -> Result<Document, ConvertError> {
                                 .ok()
                                 .and_then(|s| s.parse::<i64>().ok())
                                 .map(|v| if neg { -v } else { v })
+                                // RTF parameters are at most 32-bit; clamping keeps later math in range.
+                                .map(|v| v.clamp(i32::MIN.into(), i32::MAX.into()))
                         } else {
                             None
                         };
@@ -1451,7 +1198,7 @@ pub fn import_rtf(bytes: &[u8]) -> Result<Document, ConvertError> {
                             }
                             "fs" => {
                                 if let Some(half_pt) = param {
-                                    st.font_size_50pt = (half_pt.max(4) as u32) * 25;
+                                    st.font_size_50pt = (half_pt.max(4) as u32).saturating_mul(25);
                                 }
                             }
                             "f" => {
@@ -1766,7 +1513,7 @@ pub fn export_rtf(doc: &Document) -> Vec<u8> {
     let mut row_open = false;
 
     while i < tokens.len() {
-        match &tokens[i] {
+        match &*tokens[i].typed() {
             Token::Char(ch) => out.push_str(&escape_rtf_char(*ch)),
             Token::HardReturn => out.push_str("\\par\n"),
             Token::HardPage => out.push_str("\\page\n"),
@@ -1776,9 +1523,8 @@ pub fn export_rtf(doc: &Document) -> Vec<u8> {
             Token::AttrOn(a) => out.push_str(rtf_attr_code(*a, true)),
             Token::AttrOff(a) => out.push_str(rtf_attr_code(*a, false)),
             Token::ExtendedChar { set, char_num } => {
-                if let Some(ch) = wp_extended_char_to_unicode(*set, *char_num) {
-                    out.push_str(&escape_rtf_char(ch));
-                }
+                let ch = wp_extended_char_to_unicode(*set, *char_num).unwrap_or('□');
+                out.push_str(&escape_rtf_char(ch));
             }
             Token::RawVariable(rv) => {
                 if rv.is_table_def_on() {
@@ -1947,6 +1693,8 @@ pub fn import_html(bytes: &[u8]) -> Document {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     let n = chars.len();
+    // A `<` after the last `>` cannot open a tag and is ordinary text.
+    let last_gt = chars.iter().rposition(|&c| c == '>').unwrap_or(0);
     let mut skip_tag: Option<String> = None;
     let mut in_title = false;
     let mut title_buf = String::new();
@@ -1961,6 +1709,7 @@ pub fn import_html(bytes: &[u8]) -> Document {
     let mut cur_span = TableCellSpan::default();
     let mut in_cell = false;
     let mut active_hyperlink: Option<String> = None;
+    let mut link_end: Vec<Token> = Vec::new();
 
     let emit_tok = |doc: &mut Document, in_cell: bool, cur_cell: &mut Vec<Token>, tok: Token| {
         if in_cell {
@@ -1971,7 +1720,7 @@ pub fn import_html(bytes: &[u8]) -> Document {
     };
 
     while i < n {
-        if chars[i] == '<' {
+        if chars[i] == '<' && i < last_gt {
             if let Some(gt_rel) = chars[i..].iter().position(|&c| c == '>') {
                 let raw_tag: String = chars[i + 1..i + gt_rel].iter().collect();
                 i += gt_rel + 1;
@@ -2038,9 +1787,10 @@ pub fn import_html(bytes: &[u8]) -> Document {
                     }
                     (true, "h1" | "h2" | "h3" | "h4" | "h5") => {
                         if let Some(lvl) = heading_level.take() {
+                            let start = heading_start + doc.ensure_initial_codes();
                             let end = doc.cursor();
                             let pid = doc.ensure_builtin_heading_style(lvl);
-                            doc.apply_style_to_range(pid, heading_start, end);
+                            doc.apply_style_to_range(pid, start, end);
                             doc.move_cursor_doc_end();
                         }
                         doc.insert_token(Token::HardReturn);
@@ -2145,21 +1895,19 @@ pub fn import_html(bytes: &[u8]) -> Document {
                     (false, "a") => {
                         if let Some(href) = html_attr(attrs_str, "href") {
                             active_hyperlink = Some(href.clone());
-                            let def = HyperlinkDef {
-                                target: href,
-                                bookmark: String::new(),
-                                is_button: false,
+                            let (target, bookmark) = match href.strip_prefix('#') {
+                                Some(name) => (String::new(), name.to_string()),
+                                None => (href, String::new()),
                             };
-                            doc.insert_token(Token::RawVariable(
-                                RawVariableFunction::hyperlink_begin_code(&def),
-                            ));
+                            let def = HyperlinkDef { target, bookmark };
+                            let [begin, end] = doc.ensure_wpd_prefix_mut().hyperlink(&def);
+                            doc.insert_tokens(&begin);
+                            link_end = end;
                         }
                     }
                     (true, "a") => {
                         if active_hyperlink.take().is_some() {
-                            doc.insert_token(Token::RawVariable(
-                                RawVariableFunction::hyperlink_end_code(),
-                            ));
+                            doc.insert_tokens(&std::mem::take(&mut link_end));
                         }
                     }
                     (false, "ul") => {
@@ -2233,6 +1981,13 @@ pub fn import_html(bytes: &[u8]) -> Document {
                                 .max()
                                 .unwrap_or(1)
                                 .max(1);
+                            if !table_grid_is_sane(rows, cols, tables.iter().map(Vec::len).sum()) {
+                                for row in tables.drain(..) {
+                                    let cells: Vec<_> = row.into_iter().map(|(t, _)| t).collect();
+                                    insert_row_as_text(&mut doc, &cells);
+                                }
+                                continue;
+                            }
                             let mut flat_cells = Vec::with_capacity(rows * cols);
                             let mut flat_spans = Vec::with_capacity(rows * cols);
                             for row in tables.drain(..) {
@@ -2258,7 +2013,8 @@ pub fn import_html(bytes: &[u8]) -> Document {
         }
 
         let start = i;
-        while i < n && chars[i] != '<' {
+        i += 1;
+        while i < n && (chars[i] != '<' || i >= last_gt) {
             i += 1;
         }
         let raw_txt: String = chars[start..i].iter().collect();
@@ -2336,14 +2092,14 @@ fn apply_inline_css(doc: &mut Document, style: &str) {
             "font-size" => {
                 let low = val.to_ascii_lowercase();
                 if let Some(pt_s) = low.strip_suffix("pt") {
-                    if let Ok(pt) = pt_s.trim().parse::<f64>() {
+                    if let Some(pt) = pt_s.trim().parse::<f64>().ok().filter(|p| !p.is_nan()) {
                         doc.insert_font_size((pt * 50.0).round().clamp(100.0, 7200.0) as u32);
                     }
                 }
             }
             "color" => {
                 if let Some(hex) = val.strip_prefix('#') {
-                    if hex.len() == 6 {
+                    if hex.len() == 6 && hex.is_ascii() {
                         if let (Ok(r), Ok(g), Ok(b)) = (
                             u8::from_str_radix(&hex[0..2], 16),
                             u8::from_str_radix(&hex[2..4], 16),
@@ -2433,7 +2189,7 @@ pub fn export_html(doc: &Document) -> Vec<u8> {
     let mut in_link = false;
 
     for tok in &tokens {
-        match tok {
+        match &*tok.typed() {
             Token::Char(ch) => out.push_str(&escape_html_char(*ch)),
             Token::HardSpace => out.push_str("&nbsp;"),
             Token::Tab => out.push_str("&#9;"),
@@ -2449,9 +2205,8 @@ pub fn export_html(doc: &Document) -> Vec<u8> {
             Token::AttrOn(a) => out.push_str(html_attr_tag(*a, true)),
             Token::AttrOff(a) => out.push_str(html_attr_tag(*a, false)),
             Token::ExtendedChar { set, char_num } => {
-                if let Some(ch) = wp_extended_char_to_unicode(*set, *char_num) {
-                    out.push_str(&escape_html_char(ch));
-                }
+                let ch = wp_extended_char_to_unicode(*set, *char_num).unwrap_or('□');
+                out.push_str(&escape_html_char(ch));
             }
             Token::RawVariable(rv) => {
                 if rv.is_table_def_on() {
@@ -2500,10 +2255,12 @@ pub fn export_html(doc: &Document) -> Vec<u8> {
                     }
                     out.push('>');
                     cell_open = true;
-                } else if let Some(hl) = rv.hyperlink_begin() {
-                    out.push_str(&format!("<a href=\"{}\">", escape_html(&hl.target)));
+                } else if let Some(crate::refs::RefCode::LinkBegin(hl)) = doc.ref_code(rv) {
+                    let bookmark = if hl.bookmark.is_empty() { "" } else { "#" };
+                    let href = format!("{}{bookmark}{}", hl.target, hl.bookmark);
+                    out.push_str(&format!("<a href=\"{}\">", escape_html(&href)));
                     in_link = true;
-                } else if rv.is_hyperlink_end() && in_link {
+                } else if (rv.group, rv.subgroup) == (0xD4, 0x36) && in_link {
                     out.push_str("</a>");
                     in_link = false;
                 } else if let Some((NoteKind::Footnote, pid)) = rv.note_on() {
@@ -2616,12 +2373,23 @@ pub fn export_document(
     format: DocumentFormat,
     password: Option<&str>,
 ) -> Result<Vec<u8>, ConvertError> {
+    export_document_with_layout(doc, format, password, None)
+}
+
+/// Like [`export_document`]; WP formats use `layout` as [`Document::to_wpd_bytes_with_layout`].
+pub fn export_document_with_layout(
+    doc: &Document,
+    format: DocumentFormat,
+    password: Option<&str>,
+    layout: Option<&crate::wpd::SaveLayout>,
+) -> Result<Vec<u8>, ConvertError> {
+    let wpd_bytes = || doc.encode_wpd(layout);
     match format {
-        DocumentFormat::Wpd68 => Ok(doc.to_wpd_bytes()),
-        DocumentFormat::WpdOle2 => Ok(wrap_ole2_wpd_stream(&doc.to_wpd_bytes())),
+        DocumentFormat::Wpd68 => Ok(wpd_bytes()),
+        DocumentFormat::WpdOle2 => Ok(wrap_ole2_wpd_stream(&wpd_bytes())),
         DocumentFormat::WpdEncrypted => {
             let pw = password.filter(|s| !s.is_empty()).ok_or(ConvertError::EmptyPassword)?;
-            encrypt_wpd_bytes(&doc.to_wpd_bytes(), pw)
+            encrypt_wpd_bytes(&wpd_bytes(), pw)
         }
         DocumentFormat::Rtf => Ok(export_rtf(doc)),
         DocumentFormat::Html => Ok(export_html(doc)),
@@ -2719,9 +2487,12 @@ mod tests {
 
     #[test]
     fn wp42_encrypted_and_plain_import() {
-        let mut plain = vec![0x9D, b'H', b'i', 0x9E, 0x0A, b'O', b'K'];
+        let mut plain = vec![0x9D, b'H', b'i', 0x9C, 0x0A, b'O', b'K'];
         let doc = import_wp42(&plain, None).expect("wp42 import");
-        assert_eq!(doc.reveal_codes_string(), "[Bold On]Hi[Bold Off][HRt]OK");
+        assert_eq!(
+            doc.reveal_codes_string(),
+            "[Open Style: InitialStyle][Bold On]Hi[Bold Off][HRt]OK"
+        );
 
         let chk = wp_password_checksum("KEY");
         let [lo, hi] = chk.to_le_bytes();

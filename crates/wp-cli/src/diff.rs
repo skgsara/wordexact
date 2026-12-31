@@ -38,7 +38,8 @@ pub struct VolatileCounts {
     pub d1_15_opaque_id_normalized: usize,
     pub e0_tab_action_stripped: usize,
     pub db_80_86_canonicalized: usize,
-    pub db_90_9b_canonicalized: usize,
+    pub merge_codes_canonicalized: usize,
+    pub tab_margin_tail_stripped: usize,
 }
 
 /// Strip accounted-for WP 8.1 runtime/formatter volatile codes and normalize equivalent EOL/formatting tokens.
@@ -117,6 +118,13 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
             }
         }
 
+        // Tabs and margins: compare the meaning, not the stored position or previous value.
+        let typed = tok.typed();
+        if let (Token::RawVariable(_), Token::Tab | Token::MarginLeft(_) | Token::MarginRight(_) | Token::MarginTop(_) | Token::MarginBottom(_)) = (tok, &*typed) {
+            counts.tab_margin_tail_stripped += 1;
+            out.push(typed.into_owned());
+            continue;
+        }
         match tok {
             Token::RawVariable(v) if v.group == 0xD4 && v.subgroup == 0x5F => {
                 counts.d4_5f_spellcheck += 1;
@@ -269,7 +277,7 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
             }
             Token::RawVariable(v)
                 if v.group == 0xD0
-                    && matches!(v.subgroup, 0x0A | 0x0B | 0x0C | 0x0D | 0x0E | 0x11 | 0x07 | 0x1A) =>
+                    && matches!(v.subgroup, 0x0A..=0x13 | 0x07 | 0x1A) =>
             {
                 counts.d0_boundary_canonicalized += 1;
                 let normalized = if v.is_table_cell() {
@@ -281,7 +289,12 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                     let sp = v.table_cell_meta().span;
                     let opt = (sp.col_span > 1 || sp.row_span > 1 || sp.covered_from_above)
                         .then_some(sp);
-                    RawVariableFunction::table_row(opt)
+                    let mut row = RawVariableFunction::table_row(opt);
+                    if v.is_table_row_hard_page() {
+                        // A hard page break before the row is content, not cached layout.
+                        row.subgroup = v.subgroup;
+                    }
+                    row
                 } else if v.is_table_off() {
                     RawVariableFunction::table_off()
                 } else if v.subgroup == 0x07 {
@@ -388,11 +401,11 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                     let [p0, p1] = spec.subdoc_pid.to_le_bytes();
                     let [d0, d1] = spec.pages_to_delay.max(1).to_le_bytes();
                     counts.d1_15_opaque_id_normalized += 1;
-                    out.push(Token::RawVariable(RawVariableFunction {
-                        group: 0xD1,
-                        subgroup: 0x15,
-                        body: vec![0x80, 0x01, p0, p1, 0x04, 0x00, 0x00, 0x00, d0, d1],
-                    }));
+                    out.push(Token::RawVariable(RawVariableFunction::new(
+                        0xD1,
+                        0x15,
+                        vec![0x80, 0x01, p0, p1, 0x04, 0x00, 0x00, 0x00, d0, d1],
+                    )));
                     continue;
                 }
                 out.push(tok.clone());
@@ -424,32 +437,14 @@ pub fn canonicalize_tokens(tokens: &[Token]) -> (Vec<Token>, VolatileCounts) {
                     out.push(tok.clone());
                 }
             }
-            Token::RawVariable(v) if v.group == 0xDB && (0x90..=0x9B).contains(&v.subgroup) => {
-                let canon = match v.subgroup {
-                    0x90 => v.merge_field_name().map(|n| RawVariableFunction::merge_field(&n)),
-                    0x91 => Some(RawVariableFunction::merge_end_field()),
-                    0x92 => Some(RawVariableFunction::merge_end_record()),
-                    0x93 => Some(RawVariableFunction::merge_date()),
-                    0x94 => v.merge_if_expr().map(|e| RawVariableFunction::merge_if(&e)),
-                    0x95 => Some(RawVariableFunction::merge_else()),
-                    0x96 => Some(RawVariableFunction::merge_endif()),
-                    0x97 => v.merge_if_blank_field().map(|f| RawVariableFunction::merge_if_blank(&f)),
-                    0x98 => v
-                        .merge_if_not_blank_field()
-                        .map(|f| RawVariableFunction::merge_if_not_blank(&f)),
-                    0x99 => v
-                        .merge_field_names()
-                        .map(|ns| RawVariableFunction::merge_field_names_code(&ns)),
-                    0x9A => Some(RawVariableFunction::merge_next_record()),
-                    0x9B => v.merge_comment_text().map(|t| RawVariableFunction::merge_comment(&t)),
-                    _ => None,
-                };
-                if let Some(c) = canon {
-                    counts.db_90_9b_canonicalized += 1;
-                    out.push(Token::RawVariable(c));
-                } else {
-                    out.push(tok.clone());
-                }
+            // Positions and counts that WP stores in merge codes and works out again.
+            Token::RawVariable(v) if v.merge_code().is_some() && v.body.len() > 3 => {
+                counts.merge_codes_canonicalized += 1;
+                out.push(Token::RawVariable(RawVariableFunction::new(
+                    v.group,
+                    v.subgroup,
+                    vec![v.body[0], 0, 0],
+                )));
             }
             other => out.push(other.clone()),
         }
@@ -483,7 +478,7 @@ pub fn extract_visual_lines(tokens: &[Token]) -> Vec<String> {
         if deleted_depth > 0 {
             continue;
         }
-        match tok {
+        match &*tok.typed() {
             Token::AttrOn(Attribute::SmallCaps) => {
                 small_caps_depth = small_caps_depth.saturating_add(1);
             }

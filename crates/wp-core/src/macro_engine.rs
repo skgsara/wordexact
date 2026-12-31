@@ -5,20 +5,29 @@
 //! in the document area. Writing uncompiled `.wcm` files (no `0x0A`/`0x13`/`0x15` packets) allows
 //! live `xwp -macro` to auto-compile and execute them in place with zero proprietary bytecode.
 
+use crate::atomic_file::{atomic_write, backup_original};
 use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
-    Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefToa, DefToc,
+    InlineNumberKind, PartNumber, PartNumberOp,
+    Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefList, DefToa, DefToc,
     GraphicsBoxDef, HeaderFooterKind, HeaderFooterOccurrence, HyperlinkDef, NoteKind,
     PageNumberMethod, PageNumberPosition, RawVariableFunction, TabAlign, TabSetDef, TabStop,
-    TableCellStyle, TocPageFormat, Token, WatermarkKind,
+    TocPageFormat, Token, WatermarkKind,
 };
 use crate::compare::{compare_documents, remove_compare_markings, CompareOptions, RemoveMarkingsMode};
-use crate::convert::{export_document, import_document, DocumentFormat};
+use crate::convert::{detect_format, export_document, import_document, DocumentFormat};
 use crate::document::{CaseMode, Document, FindOptions};
-use crate::generate::{condense_master_document, expand_master_document, generate_document};
+use crate::generate::{condense_master_document_with, CondenseOptions, expand_master_document, generate_document};
 use crate::layout::{layout_document_pages, FallbackMetrics, Justification, LayoutOptions};
+use crate::dates::{date_format_from_text, DateTime};
+use crate::merge_codes::{
+    cmd as merge_cmd, merge_command, merge_command_by_name, merge_command_name,
+    merge_params_from_text, MergeDisplay,
+};
+use crate::merge_engine::FolderMergeHost;
 use crate::merge::{
-    build_envelope_document, build_labels_document, execute_mail_merge, sort_document,
+    build_envelope_document, build_labels_document, execute_mail_merge, execute_mail_merge_with_host,
+    sort_document,
     EnvelopeSize, EnvelopeSpec, LabelPreset, MergeDataSource, MergeOptions, SortKey, SortKeyType,
     SortOptions, SortOrder, SortRecordType,
 };
@@ -1307,7 +1316,23 @@ pub trait MacroHost {
     fn set_document(&mut self, doc: Document) {
         *self.document_mut() = doc;
     }
+    /// The current document now is exactly the file at `path` (opened or saved), or a new
+    /// document when `None`.
     fn set_doc_path(&mut self, _path: Option<String>) {}
+    /// Password of that file, reported just before `set_doc_path`.
+    fn set_doc_password(&mut self, _password: Option<String>) {}
+    /// Password the file at `doc_path` is protected with.
+    fn doc_password(&self) -> Option<&str> {
+        None
+    }
+    /// Whether something else changed the file at `doc_path` since it was opened or saved.
+    fn doc_changed_on_disk(&self) -> bool {
+        false
+    }
+    /// A document was saved, but not everything went as asked.
+    fn on_save_warning(&mut self, msg: &str) {
+        self.log_message(msg);
+    }
 }
 
 /// Self-contained headless `MacroHost` wrapping a `&mut Document`.
@@ -1317,6 +1342,7 @@ pub struct HeadlessMacroHost<'a> {
     pub show_reveal_codes: bool,
     pub prefs: Preferences,
     pub doc_path: Option<String>,
+    pub doc_password: Option<String>,
     pub clipboard: String,
     pub messages: Vec<String>,
     pub beeps: usize,
@@ -1335,6 +1361,7 @@ impl<'a> HeadlessMacroHost<'a> {
             show_reveal_codes: false,
             prefs: Preferences::default(),
             doc_path: None,
+            doc_password: None,
             clipboard: String::new(),
             messages: Vec::new(),
             beeps: 0,
@@ -1405,6 +1432,12 @@ impl MacroHost for HeadlessMacroHost<'_> {
     fn set_doc_path(&mut self, path: Option<String>) {
         self.doc_path = path;
     }
+    fn set_doc_password(&mut self, password: Option<String>) {
+        self.doc_password = password;
+    }
+    fn doc_password(&self) -> Option<&str> {
+        self.doc_password.as_deref()
+    }
 }
 
 /// Summary returned after executing a macro.
@@ -1437,11 +1470,15 @@ struct Interpreter {
     call_depth: usize,
     on_error: Option<String>,
     last_selection: Option<(usize, usize)>,
+    /// Color and shading of `HighlightToggle`.
+    highlight: ([u8; 3], u8),
     search_string: String,
     replace_string: String,
     search_matches: usize,
     replacements: usize,
+    graphics: Option<crate::macro_graphics::Draft>,
     messages: Vec<String>,
+    keep_blank_merge_lines: bool,
 }
 
 impl Interpreter {
@@ -1458,11 +1495,14 @@ impl Interpreter {
             call_depth: 0,
             on_error: None,
             last_selection: None,
+            highlight: crate::DEFAULT_HIGHLIGHT,
             search_string: String::new(),
             replace_string: String::new(),
             search_matches: 0,
             replacements: 0,
+            graphics: None,
             messages: Vec::new(),
+            keep_blank_merge_lines: false,
         }
     }
 
@@ -1682,6 +1722,16 @@ impl Interpreter {
             ));
         }
         Ok(out)
+    }
+
+    /// Section of a table of authorities: its name, or a number as older macros have it.
+    fn toa_section(args: &[(Option<String>, MacroValue)]) -> String {
+        let name = Self::arg(args, &["section"], 0).map(MacroValue::as_string).unwrap_or_default();
+        match name.trim().parse::<u8>() {
+            Ok(n) => DefToa::section_name(n),
+            Err(_) if name.trim().is_empty() => DefToa::section_name(1),
+            Err(_) => name,
+        }
     }
 
     fn arg<'a>(
@@ -1966,7 +2016,7 @@ impl Interpreter {
                 if cur <= min {
                     return MacroValue::Int(0);
                 }
-                match tokens.get(cur - 1) {
+                match tokens.get(cur - 1).map(Token::typed).as_deref() {
                     // Empirically matched against shipped transpos.wcm:
                     // 0 = regular character, 132 = breakable hyphen (0x84).
                     Some(Token::Char(' ')) => MacroValue::Int(128),
@@ -1982,7 +2032,7 @@ impl Interpreter {
                 if cur >= tokens.len() {
                     return MacroValue::Int(0);
                 }
-                match tokens.get(cur) {
+                match tokens.get(cur).map(Token::typed).as_deref() {
                     Some(Token::Char(' ')) => MacroValue::Int(128),
                     Some(Token::Char(_)) => MacroValue::Int(1),
                     Some(Token::RawSingleByte(0x84)) => MacroValue::Int(132),
@@ -2095,7 +2145,8 @@ impl Interpreter {
             "graphicsboxcount" => {
                 let n = tokens
                     .iter_range(min..tokens.len())
-                    .filter(|t| matches!(t, Token::RawVariable(rv) if rv.graphics_box_full().is_some()))
+                    .filter(|t| matches!(t, Token::RawVariable(rv) if rv.graphics_box_full().is_some()
+                        || rv.group == 0xDF && rv.subgroup <= 2))
                     .count();
                 MacroValue::Int(n as i64)
             }
@@ -2208,7 +2259,18 @@ impl Interpreter {
     ) -> Result<(), MacroError> {
         let lower = name.to_ascii_lowercase();
         let args = self.eval_args(raw_args, host)?;
+        if crate::macro_tables::run(&lower, &args, host.document_mut(), Self::parse_attr_enum) {
+            return Ok(());
+        }
+        if crate::macro_tables::run_grid(&lower, &args, host) {
+            return Ok(());
+        }
 
+        if !creates_box_from_file(&args)
+            && crate::macro_graphics::run(&mut self.graphics, &lower, &args, host.document_mut())
+        {
+            return Ok(());
+        }
         match lower.as_str() {
             "application" | "comment" | "macrocommandinserter" | "local" | "global" => {}
             "type" => {
@@ -2229,7 +2291,12 @@ impl Interpreter {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::HardSpace);
             }
-            "hardpagebreak" | "hardpage" => {
+            "hardpagebreak" | "hardpage" | "hardpagebreakkey" => {
+                self.delete_active_selection(host);
+                let token = host.document().break_token_at_cursor();
+                host.document_mut().insert_token(token);
+            }
+            "hardpagebreakinsert" => {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::HardPage);
             }
@@ -2351,6 +2418,35 @@ impl Interpreter {
                         (val * 50.0).round() as u32
                     };
                     host.document_mut().insert_font_size(sz_50pt.max(50));
+                }
+            }
+            "highlightcolor" => {
+                let (rgb, shade) = self.highlight;
+                let part = |names: &[&str], at: usize, old: u8, max: i64| {
+                    Self::arg(&args, names, at).map_or(old, |v| v.as_i64().clamp(0, max) as u8)
+                };
+                self.highlight = (
+                    [
+                        part(&["red", "r"], 0, rgb[0], 255),
+                        part(&["green", "g"], 1, rgb[1], 255),
+                        part(&["blue", "b"], 2, rgb[2], 255),
+                    ],
+                    part(&["shade"], 3, shade, 100),
+                );
+            }
+            "highlighttoggle" | "highlightremove" => {
+                let color = (lower == "highlighttoggle").then_some(self.highlight);
+                let cursor = host.document().cursor();
+                let selected = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor)));
+                let selected = selected.filter(|(lo, hi)| lo != hi);
+                if let Some((lo, hi)) = selected {
+                    self.last_selection = selected;
+                    host.set_selection_anchor(None);
+                    host.document_mut().set_highlight(lo, hi, color);
+                } else if color.is_none() {
+                    if let Some(r) = host.document().highlight_at(cursor) {
+                        host.document_mut().set_highlight(r.start, r.end, None);
+                    }
                 }
             }
             "textcolor" => {
@@ -2554,7 +2650,7 @@ impl Interpreter {
                         "margintop" => Token::MarginTop(w),
                         _ => Token::MarginBottom(w),
                     };
-                    host.document_mut().insert_token(tok);
+                    host.document_mut().insert_margin(tok);
                 }
             }
             "papersize" => {
@@ -2614,15 +2710,47 @@ impl Interpreter {
             }
             "pagenumbermethod" => {
                 if let Some(v) = Self::arg(&args, &["method"], 0) {
-                    let m = match v.as_string().to_ascii_lowercase().as_str() {
-                        "loweralpha" | "lower_alpha" => PageNumberMethod::LowerAlpha,
-                        "upperalpha" | "upper_alpha" => PageNumberMethod::UpperAlpha,
-                        "lowerroman" | "lower_roman" => PageNumberMethod::LowerRoman,
-                        "upperroman" | "upper_roman" => PageNumberMethod::UpperRoman,
-                        _ => PageNumberMethod::Arabic,
-                    };
-                    host.document_mut().insert_page_number_method(m);
+                    host.document_mut().insert_page_number_method(number_method(&v.as_string()));
                 }
+            }
+            "secondarypagenumbermethod" | "chapternumbermethod" | "volumenumbermethod"
+            | "pagenumbertotalpagesmethod" => {
+                if let Some(v) = Self::arg(&args, &["numberingmethod", "method"], 0) {
+                    let method = number_method(&v.as_string());
+                    let doc = host.document_mut();
+                    match part_number_command(&lower) {
+                        Some((Some(part), _)) => doc.insert_part_number_code(Some(part), PartNumberOp::Method(method)),
+                        _ => doc.insert_token(Token::RawVariable(
+                            RawVariableFunction::total_pages_method_code(method),
+                        )),
+                    }
+                }
+            }
+            "pagenumber" | "secondarypagenumber" | "chapternumber" | "volumenumber" => {
+                if let (Some((part, _)), Some(v)) = (
+                    part_number_command(&lower),
+                    Self::arg(&args, &["page", "chapter", "volume"], 0),
+                ) {
+                    let value = v.as_i64().clamp(i64::from(part.is_none()), i64::from(u16::MAX)) as u16;
+                    host.document_mut().insert_part_number_code(part, PartNumberOp::Set(value));
+                }
+            }
+            "pagenumberincrement" | "secondarypagenumberincrement" | "chapternumberincrement"
+            | "volumenumberincrement" | "pagenumberdecrement" | "secondarypagenumberdecrement"
+            | "chapternumberdecrement" | "volumenumberdecrement" => {
+                if let Some((part, action)) = part_number_command(&lower) {
+                    let op = if action == "increment" { PartNumberOp::Increase } else { PartNumberOp::Decrease };
+                    host.document_mut().insert_part_number_code(part, op);
+                }
+            }
+            "pagenumberdisplay" | "secondarypagenumberdisplay" | "chapternumberdisplay"
+            | "volumenumberdisplay" | "pagenumbertotalpagesdisplay" => {
+                let kind = match part_number_command(&lower) {
+                    Some((Some(part), _)) => InlineNumberKind::Part(part),
+                    Some((None, "display")) => InlineNumberKind::PageNumber,
+                    _ => InlineNumberKind::TotalPages,
+                };
+                host.document_mut().insert_inline_number(kind);
             }
             "pagenumberset" => {
                 if let Some(v) = Self::arg(&args, &["value"], 0) {
@@ -2644,10 +2772,10 @@ impl Interpreter {
                 let cols = Self::arg(&args, &["columns", "cols"], 0).map(|v| v.as_i64().clamp(1, 32) as usize).unwrap_or(2);
                 let rows = Self::arg(&args, &["rows"], 1).map(|v| v.as_i64().clamp(1, 100) as usize).unwrap_or(2);
                 let cells = vec![Vec::new(); cols * rows];
-                host.document_mut().insert_table(cols, rows, None, &cells, None);
                 let doc = host.document_mut();
+                let created = doc.insert_table(cols, rows, None, &cells, None);
                 let end = doc.cursor();
-                let min = doc.min_cursor();
+                let min = if created { doc.min_cursor() } else { end };
                 for i in (min..end).rev() {
                     if matches!(doc.tokens().get(i), Some(Token::RawVariable(rv)) if rv.is_table_def_off()) {
                         let a1 = (i + 2).min(end);
@@ -2662,6 +2790,7 @@ impl Interpreter {
                     .map(|v| match v.as_string().to_ascii_lowercase().as_str() {
                         "balanced" | "balancednewspaper" => ColumnType::BalancedNewspaper,
                         "parallel" => ColumnType::Parallel,
+                        "parallelblockprotect" => ColumnType::ParallelBlockProtect,
                         _ => ColumnType::Newspaper,
                     })
                     .unwrap_or(ColumnType::Newspaper);
@@ -2671,12 +2800,26 @@ impl Interpreter {
                 host.document_mut()
                     .insert_columns_define(ctype, n, gutter.0, None, 0x0001_0000);
             }
+            "subdividepage" => {
+                let count = |names, at| {
+                    Self::arg(&args, names, at).map_or(1, |v| v.as_i64().clamp(1, 255) as u8)
+                };
+                let (cols, rows) = (count(&["columns"], 0), count(&["rows"], 1));
+                host.document_mut().insert_subdivided_page(cols, rows);
+            }
+            "subdividepageoff" => host.document_mut().insert_subdivided_page(1, 1),
+            "labelsselect" => {
+                let name = Self::arg(&args, &["labelname", "name"], 1).map(MacroValue::as_string);
+                let form = LabelPreset::from_name(&name.unwrap_or_default()).spec().form();
+                host.document_mut().insert_labels(Some(&form));
+            }
+            "labelsoff" => host.document_mut().insert_labels(None),
             "columnsoff" => host.document_mut().insert_columns_off(),
-            "columnbreak" => host.document_mut().insert_column_break(),
+            "hardcolumnbreak" | "columnbreak" => host.document_mut().insert_column_break(),
             "heading" => {
                 let lvl = Self::arg(&args, &["level"], 0).map(|v| v.as_i64().clamp(1, 5) as u8).unwrap_or(1);
-                let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
                 let pid = host.document_mut().ensure_builtin_heading_style(lvl);
+                let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
                 host.document_mut().apply_style_to_range(pid, lo, hi);
             }
             "styleon" => {
@@ -2970,7 +3113,7 @@ impl Interpreter {
                 if i > min {
                     i -= 1;
                 }
-                while i > min && !matches!(doc.tokens().get(i - 1), Some(Token::HardReturn | Token::HardPage)) {
+                while i > min && !matches!(doc.tokens().get(i - 1).map(Token::typed).as_deref(), Some(Token::HardReturn | Token::HardPage)) {
                     i -= 1;
                 }
                 doc.set_cursor(i);
@@ -2981,7 +3124,7 @@ impl Interpreter {
                 let len = doc.tokens().len();
                 let mut i = doc.cursor();
                 while i < len {
-                    let is_brk = matches!(doc.tokens().get(i), Some(Token::HardReturn | Token::HardPage));
+                    let is_brk = matches!(doc.tokens().get(i).map(Token::typed).as_deref(), Some(Token::HardReturn | Token::HardPage));
                     i += 1;
                     if is_brk {
                         break;
@@ -3016,7 +3159,7 @@ impl Interpreter {
                 let cur = doc.cursor();
                 let mut s = cur;
                 while s > min {
-                    match doc.tokens().get(s - 1) {
+                    match doc.tokens().get(s - 1).map(Token::typed).as_deref() {
                         Some(Token::HardReturn | Token::HardPage) => break,
                         Some(Token::Char('.' | '!' | '?')) => break,
                         _ => s -= 1,
@@ -3027,7 +3170,7 @@ impl Interpreter {
                 }
                 let mut e = cur;
                 while e < len {
-                    match doc.tokens().get(e) {
+                    match doc.tokens().get(e).map(Token::typed).as_deref() {
                         Some(Token::HardReturn | Token::HardPage) => break,
                         Some(Token::Char('.' | '!' | '?')) => {
                             e += 1;
@@ -3057,8 +3200,25 @@ impl Interpreter {
                 }
             }
             "datetext" => {
-                let d = host.fixed_date().unwrap_or("2026-01-01").to_string();
+                let format = host.document().date_format_at_cursor();
+                let d = match host.fixed_date() {
+                    Some(d) => d.to_string(),
+                    None => DateTime::now().format(&format),
+                };
                 host.document_mut().insert_str(&d);
+            }
+            "datecode" => {
+                let now = host.fixed_date().and_then(DateTime::parse).unwrap_or_else(DateTime::now);
+                host.document_mut().insert_date_code(&now);
+            }
+            "dateformat" => {
+                let format = Self::arg(&args, &["format", "dateformat"], 0)
+                    .map(MacroValue::as_string)
+                    .unwrap_or_default();
+                let items = date_format_from_text(&format);
+                if !items.is_empty() {
+                    host.document_mut().insert_date_format(&items);
+                }
             }
             "documentsummaryset" => {
                 let mut sum = host.document().document_summary().unwrap_or_default();
@@ -3183,7 +3343,7 @@ impl Interpreter {
                     .map(|v| v.as_i64().clamp(1, 100) as u8);
                 let toks: Vec<Token> = text.chars().map(Token::Char).collect();
                 host.document_mut()
-                    .insert_watermark(kind, HeaderFooterOccurrence::Every, &toks, shading);
+                    .insert_watermark(kind, HeaderFooterOccurrence::Every, &toks, shading.or(Some(25)));
             }
             "commentcreate" => {
                 let text = Self::arg(&args, &["text"], 0)
@@ -3230,14 +3390,10 @@ impl Interpreter {
                 let bookmark = Self::arg(&args, &["bookmark"], 2)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
-                let is_button = Self::arg(&args, &["button"], 3)
-                    .map(MacroValue::as_bool)
-                    .unwrap_or(false);
                 host.document_mut().insert_hyperlink(
                     &HyperlinkDef {
                         target,
                         bookmark,
-                        is_button,
                     },
                     &label,
                 );
@@ -3302,7 +3458,7 @@ impl Interpreter {
                 };
                 host.document_mut().insert_counter_op(&name, level, action);
             }
-            "marktexttoc" => {
+            "tocmark" | "marktexttoc" => {
                 let level = Self::arg(&args, &["level"], 0)
                     .map(|v| v.as_i64().clamp(1, 5) as u8)
                     .unwrap_or(1);
@@ -3315,7 +3471,21 @@ impl Interpreter {
                     host.document_mut().mark_toc_range(level, lo, hi);
                 }
             }
-            "marktextindex" => {
+            "listmark" => {
+                let name = Self::arg(&args, &["name"], 0).map(MacroValue::as_string).unwrap_or_default();
+                let cursor = host.document().cursor();
+                let (lo, hi) = match host.selection_anchor() {
+                    Some(a) => (a, cursor),
+                    None => host.document().line_token_bounds(cursor),
+                };
+                host.document_mut().mark_list_range(&name, lo, hi);
+                host.set_selection_anchor(None);
+            }
+            "listdefinition" => {
+                let name = Self::arg(&args, &["name"], 0).map(MacroValue::as_string).unwrap_or_default();
+                host.document_mut().insert_def_list(&DefList { name, ..DefList::default() });
+            }
+            "indexmark" | "marktextindex" => {
                 let heading = Self::arg(&args, &["heading"], 0)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
@@ -3325,9 +3495,7 @@ impl Interpreter {
                 host.document_mut().insert_index_mark(&heading, &sub);
             }
             "marktexttoa" => {
-                let sec = Self::arg(&args, &["section"], 0)
-                    .map(|v| v.as_i64().clamp(1, 16) as u8)
-                    .unwrap_or(1);
+                let sec = Self::toa_section(&args);
                 let short = Self::arg(&args, &["shortform", "short"], 1)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
@@ -3335,7 +3503,11 @@ impl Interpreter {
                     .map(MacroValue::as_string)
                     .unwrap_or_else(|| short.clone());
                 let toks: Vec<Token> = full.chars().map(Token::Char).collect();
-                host.document_mut().insert_toa_full(sec, &short, &toks);
+                host.document_mut().insert_toa_full(&sec, &short, &toks);
+            }
+            "toamarkshortform" => {
+                let short = Self::arg(&args, &["shortform"], 0).map(MacroValue::as_string);
+                host.document_mut().insert_toa_short(&short.unwrap_or_default());
             }
             "definetoc" => {
                 let levels = Self::arg(&args, &["levels"], 0)
@@ -3353,15 +3525,13 @@ impl Interpreter {
                 host.document_mut().insert_def_index(fmt);
             }
             "definetoa" => {
-                let sec = Self::arg(&args, &["section"], 0)
-                    .map(|v| v.as_i64().clamp(1, 16) as u8)
-                    .unwrap_or(1);
+                let sec = Self::toa_section(&args);
                 host.document_mut().insert_def_toa(&DefToa {
                     section: sec,
                     ..DefToa::default()
                 });
             }
-            "crossreftarget" => {
+            "crossrefmarktarget" | "crossreftarget" => {
                 let name = Self::arg(&args, &["name", "target"], 0)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
@@ -3385,14 +3555,14 @@ impl Interpreter {
                 };
                 host.document_mut().insert_cross_ref(&kind, &target);
             }
-            "generate" => {
+            "generatedoc" | "generate" => {
                 let _ = generate_document(
                     host.document_mut(),
                     &FallbackMetrics,
                     &LayoutOptions::default(),
                 );
             }
-            "subdocumentinclude" => {
+            "subdocinclude" | "subdocumentinclude" => {
                 if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
                     host.document_mut().insert_subdoc_link(&v.as_string());
                 }
@@ -3401,7 +3571,7 @@ impl Interpreter {
                 let dir = Self::arg(&args, &["basedir", "dir"], 0)
                     .map(MacroValue::as_string)
                     .unwrap_or_else(|| ".".to_string());
-                let _ = expand_master_document(host.document_mut(), Path::new(&dir));
+                expand_master_document(host.document_mut(), Path::new(&dir))?;
             }
             "masterdocumentcondense" => {
                 let dir = Self::arg(&args, &["basedir", "dir"], 0)
@@ -3410,18 +3580,42 @@ impl Interpreter {
                 let save = Self::arg(&args, &["save"], 1)
                     .map(MacroValue::as_bool)
                     .unwrap_or(false);
-                let _ = condense_master_document(host.document_mut(), Path::new(&dir), save);
+                let overwrite = Self::arg(&args, &["overwrite"], 2)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(false);
+                let discard = Self::arg(&args, &["discard"], 3)
+                    .map(MacroValue::as_bool)
+                    .unwrap_or(false);
+                let options = CondenseOptions {
+                    save_subdocs: save,
+                    overwrite_changed: overwrite,
+                    discard_unsaved: discard,
+                };
+                let rep = condense_master_document_with(host.document_mut(), Path::new(&dir), options)?;
+                if !rep.missing_paths.is_empty() {
+                    return Err(MacroError::RuntimeError(format!(
+                        "MasterDocumentCondense: left expanded: {}",
+                        rep.problems.join("; ")
+                    )));
+                }
             }
             "documentcompare" => {
                 if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
                     let p_str = v.as_string();
                     let p = Path::new(&p_str);
-                    if let Ok(bytes) = std::fs::read(p) {
-                        if let Ok((orig, _)) = import_document(&bytes, None, Some(p), None) {
-                            let (marked, _sum) =
-                                compare_documents(&orig, host.document(), CompareOptions::default());
-                            host.set_document(marked);
-                        }
+                    let bytes = read_macro_file("DocumentCompare", &p_str)?;
+                    let (orig, _) = import_document(&bytes, None, Some(p), None)
+                        .map_err(|e| file_error("DocumentCompare", &p_str, e))?;
+                    let (marked, _sum) =
+                        compare_documents(&orig, host.document(), CompareOptions::default());
+                    // Same document with markings added, not a new one (keeps path and undo).
+                    let prefix = marked.wpd_prefix().cloned();
+                    let body = marked.tokens().to_vec();
+                    match prefix {
+                        Some(pref) => host.document_mut().replace_wpd_prefix_and_body(pref, body),
+                        None => host
+                            .document_mut()
+                            .replace_body_tokens_preserving_prefix(body),
                     }
                 }
             }
@@ -3495,14 +3689,9 @@ impl Interpreter {
                 let fmt = Self::arg(&args, &["format"], 0)
                     .map(|v| parse_cell_format(&v.as_string()))
                     .unwrap_or(CellNumberFormat::General);
-                host.document_mut().set_table_cell_style(
-                    None,
-                    None,
-                    TableCellStyle {
-                        num_format: fmt,
-                        ..TableCellStyle::default()
-                    },
-                );
+                let mut style = host.document().table_cell_style(None, None).unwrap_or_default();
+                style.num_format = fmt;
+                host.document_mut().set_table_cell_style(None, None, style);
             }
             "tablerecalculate" | "tablecalculateall" => {
                 let _ = host.document_mut().recalculate_tables();
@@ -3510,17 +3699,18 @@ impl Interpreter {
             "floatingcellcreate" => {
                 let fc_name = Self::arg(&args, &["name"], 0)
                     .map(MacroValue::as_string)
-                    .unwrap_or_else(|| "Total".to_string());
+                    .unwrap_or_default();
                 let formula = Self::arg(&args, &["formula"], 1)
                     .map(MacroValue::as_string)
-                    .unwrap_or_else(|| "0".to_string());
+                    .unwrap_or_default();
                 let num_format = Self::arg(&args, &["format"], 2)
                     .map(|v| parse_cell_format(&v.as_string()))
                     .unwrap_or(CellNumberFormat::General);
                 host.document_mut()
                     .insert_floating_cell(&fc_name, &formula, num_format);
             }
-            "boxcreate" => {
+            // Older wordexact macros: a file name instead of a box style.
+            "boxcreate" if creates_box_from_file(&args) => {
                 if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
                     let p_str = v.as_string();
                     let p = Path::new(&p_str);
@@ -3661,72 +3851,102 @@ impl Interpreter {
                 let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                 host.document_mut().insert_merge_field_names(&refs);
             }
-            "mergedate" => {
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_date());
-            }
-            "mergeif" => {
-                let expr = Self::arg(&args, &["expr", "condition"], 0)
+            "mergedate" => host.document_mut().insert_merge_command(merge_cmd::DATE, ""),
+            "mergeif" | "mergeelse" | "mergeendif" | "mergeifblank" | "mergeifnotblank" => {
+                let params = Self::arg(&args, &["expr", "condition", "field", "name"], 0)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_if(&expr));
+                if let Some(command) = merge_command_by_name(&lower["merge".len()..]) {
+                    host.document_mut().insert_merge_command(command, &params);
+                }
             }
-            "mergeelse" => {
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_else());
-            }
-            "mergeendif" => {
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_endif());
-            }
-            "mergeifblank" => {
-                let field = Self::arg(&args, &["field", "name"], 0)
+            // WP: MergeCode (Code: enumeration; Parameters: string)
+            "mergecode" => {
+                let code = Self::arg(&args, &["code", "mergecode"], 0);
+                let command = match code {
+                    Some(MacroValue::Int(n)) => u8::try_from(*n).ok(),
+                    Some(v) => merge_command_by_name(&v.as_string()),
+                    None => None,
+                }
+                .filter(|c| merge_command_name(*c).is_some())
+                .ok_or_else(|| MacroError::RuntimeError("MergeCode: unknown merge command".into()))?;
+                let params = Self::arg(&args, &["parameters", "parameter", "string"], 1)
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_if_blank(&field));
+                let doc = host.document_mut();
+                match command {
+                    merge_cmd::ENDFIELD => doc.insert_merge_end_field(),
+                    merge_cmd::ENDRECORD => doc.insert_merge_end_record(),
+                    merge_cmd::FIELDNAMES => doc.insert_merge_field_names(&[&params]),
+                    _ => doc.insert_tokens(&merge_command(command, merge_params_from_text(&params))),
+                }
             }
-            "mergeifnotblank" => {
-                let field = Self::arg(&args, &["field", "name"], 0)
-                    .map(MacroValue::as_string)
+            "mergecodesdisplayedit" | "mergecodesdisplay" => {
+                let mode = Self::arg(&args, &["state", "display"], 0)
+                    .map(|v| v.as_string().to_ascii_lowercase())
                     .unwrap_or_default();
-                host.document_mut()
-                    .insert_merge_code(RawVariableFunction::merge_if_not_blank(&field));
+                host.document_mut().set_merge_display(match mode.trim_end_matches('!') {
+                    "hide" | "hidecodes" => MergeDisplay::Hide,
+                    "marker" | "markers" | "showasmarkers" => MergeDisplay::Marker,
+                    _ => MergeDisplay::Show,
+                });
             }
+            "mergeblankfield" => {
+                let leave = Self::arg(&args, &["state", "action"], 0)
+                    .is_some_and(|v| v.as_string().to_ascii_lowercase().starts_with("leave"));
+                self.keep_blank_merge_lines = leave;
+            }
+            // WP: MergeRun (FormFile!; "form"; DataFile!; "data"; ToNewDoc!)
             "mergerun" => {
-                let data_path = Self::arg(&args, &["data", "datafile"], 0)
-                    .map(MacroValue::as_string)
-                    .unwrap_or_default();
-                let out_path = Self::arg(&args, &["out", "output"], 1)
-                    .map(MacroValue::as_string);
-                if let Ok(bytes) = std::fs::read(&data_path) {
-                    let ds = if let Ok((data_doc, _)) =
-                        import_document(&bytes, None, Some(Path::new(&data_path)), None)
-                    {
-                        if data_doc.tokens().iter().any(|t| {
-                            matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
-                        }) {
-                            MergeDataSource::from_wpd_data_doc(&data_doc)
-                        } else {
-                            let text = String::from_utf8_lossy(&bytes);
-                            MergeDataSource::from_delimited_text(&text, &host.preferences().convert)
-                        }
-                    } else {
-                        let text = String::from_utf8_lossy(&bytes);
-                        MergeDataSource::from_delimited_text(&text, &host.preferences().convert)
-                    };
-                    let opts = MergeOptions {
-                        fixed_date: host.fixed_date().map(str::to_string),
-                        ..MergeOptions::default()
-                    };
-                    if let Ok((merged, _rep)) = execute_mail_merge(host.document(), &ds, &opts) {
-                        if let Some(op) = out_path {
-                            let _ = std::fs::write(op, merged.to_wpd_bytes());
-                        } else {
-                            host.set_document(merged);
-                        }
+                let native = matches!(args.first(), Some((_, MacroValue::Enum(_))));
+                let path = |v: Option<&MacroValue>| v.map(MacroValue::as_string).filter(|p| !p.is_empty());
+                let (form_path, data_path, out_path) = if native {
+                    (path(args.get(1).map(|a| &a.1)), path(args.get(3).map(|a| &a.1)), None)
+                } else {
+                    let data = Self::arg(&args, &["data", "datafile"], 0);
+                    let out = Self::arg(&args, &["out", "output"], 1);
+                    (path(Self::arg(&args, &["form", "formfile"], 2)), path(data), path(out))
+                };
+                let data_path = data_path.unwrap_or_default();
+                let bytes = read_macro_file("MergeRun", &data_path)?;
+                let data = MergeDataSource::from_file_bytes(
+                    &bytes,
+                    Some(Path::new(&data_path)),
+                    &host.preferences().convert,
+                );
+                let form = match &form_path {
+                    Some(p) => {
+                        let bytes = read_macro_file("MergeRun", p)?;
+                        let (doc, _) = import_document(&bytes, None, Some(Path::new(p)), None)
+                            .map_err(|e| MacroError::RuntimeError(format!("MergeRun: {e}")))?;
+                        Some(doc)
                     }
+                    None => None,
+                };
+                let opts = MergeOptions {
+                    fixed_date: host.fixed_date().map(str::to_string),
+                    remove_blank_lines_from_empty_fields: !self.keep_blank_merge_lines,
+                    ..MergeOptions::default()
+                };
+                let folder = form_path
+                    .as_deref()
+                    .and_then(|p| Path::new(p).parent())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                let mut files = FolderMergeHost(folder);
+                let form = form.as_ref().unwrap_or(host.document());
+                let result = if form_path.is_some() {
+                    execute_mail_merge_with_host(form, &data, &opts, &mut files)
+                } else {
+                    execute_mail_merge(form, &data, &opts)
+                };
+                let (merged, _rep) =
+                    result.map_err(|e| MacroError::RuntimeError(format!("MergeRun: {e}")))?;
+                if let Some(op) = out_path {
+                    atomic_write(&op, &merged.to_wpd_bytes())
+                        .map_err(|e| file_error("MergeRun", &op, e))?;
+                } else {
+                    host.set_document(merged);
                 }
             }
             "envelopecreate" => {
@@ -3759,9 +3979,9 @@ impl Interpreter {
                     .map(MacroValue::as_string)
                     .unwrap_or_default();
                 let entries: Vec<String> = text.split('|').map(|s| s.to_string()).collect();
-                if let Ok(lbl_doc) = build_labels_document(&preset.spec(), &entries) {
-                    host.set_document(lbl_doc);
-                }
+                let lbl_doc = build_labels_document(&preset.spec(), &entries)
+                    .map_err(|e| MacroError::RuntimeError(format!("LabelsCreate: {e}")))?;
+                host.set_document(lbl_doc);
             }
             "sort" => {
                 let record_type = Self::arg(&args, &["type", "recordtype"], 0)
@@ -3800,38 +4020,59 @@ impl Interpreter {
             "filenew" => {
                 host.set_selection_anchor(None);
                 host.set_document(Document::new());
+                host.set_doc_password(None);
                 host.set_doc_path(None);
             }
             "fileopen" => {
-                if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
-                    let p = v.as_string();
-                    let pw = Self::arg(&args, &["password"], 1).map(MacroValue::as_string);
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        if let Ok((opened, _)) =
-                            import_document(&bytes, None, Some(Path::new(&p)), pw.as_deref())
-                        {
-                            host.set_selection_anchor(None);
-                            host.set_document(opened);
-                            host.set_doc_path(Some(p));
-                        }
-                    }
-                }
+                let p = Self::arg(&args, &["filename", "path"], 0)
+                    .map(MacroValue::as_string)
+                    .ok_or_else(|| {
+                        MacroError::RuntimeError("FileOpen: no file name given".to_string())
+                    })?;
+                let pw = Self::arg(&args, &["password"], 1).map(MacroValue::as_string);
+                let bytes = read_macro_file("FileOpen", &p)?;
+                let (opened, fmt) =
+                    import_document(&bytes, None, Some(Path::new(&p)), pw.as_deref())
+                        .map_err(|e| file_error("FileOpen", &p, e))?;
+                host.set_selection_anchor(None);
+                host.set_document(opened);
+                host.set_doc_password(pw.filter(|_| fmt == DocumentFormat::WpdEncrypted));
+                host.set_doc_path(Some(p));
             }
             "filesave" => {
                 let target = Self::arg(&args, &["filename", "path"], 0)
                     .map(MacroValue::as_string)
                     .or_else(|| host.doc_path().map(str::to_string));
-                let pw = Self::arg(&args, &["password"], 1).map(MacroValue::as_string);
-                if let Some(p) = target {
-                    let fmt = DocumentFormat::from_name(
-                        Path::new(&p).extension().and_then(|e| e.to_str()).unwrap_or("wpd"),
-                    )
-                    .unwrap_or(DocumentFormat::Wpd68);
-                    if let Ok(bytes) = export_document(host.document(), fmt, pw.as_deref()) {
-                        let _ = std::fs::write(&p, bytes);
-                        host.set_doc_path(Some(p));
+                // Without a password argument the document keeps the one it has; an empty one
+                // asks for an unprotected file.
+                let pw = Self::arg(&args, &["password"], 1)
+                    .map(MacroValue::as_string)
+                    .or_else(|| host.doc_password().map(str::to_string))
+                    .filter(|s| !s.is_empty());
+                let p = target.ok_or_else(|| {
+                    MacroError::RuntimeError("FileSave: the document has no file name".to_string())
+                })?;
+                let fmt = macro_save_format(&p, host.doc_path(), pw.is_some())?;
+                let bytes = export_document(host.document(), fmt, pw.as_deref())
+                    .map_err(|e| file_error("FileSave", &p, e))?;
+                if host.doc_path() == Some(p.as_str()) && host.doc_changed_on_disk() {
+                    return Err(file_error(
+                        "FileSave",
+                        &p,
+                        "the file was changed by something else since it was opened; \
+                         save under a new name",
+                    ));
+                }
+                if host.preferences().files.original_doc_backup {
+                    if let Err(e) = backup_original(Path::new(&p)) {
+                        host.on_save_warning(&format!(
+                            "{p} was saved, but no backup of the original could be made: {e}"
+                        ));
                     }
                 }
+                atomic_write(&p, &bytes).map_err(|e| file_error("FileSave", &p, e))?;
+                host.set_doc_password(pw);
+                host.set_doc_path(Some(p));
             }
             "exportpdf" | "exportpostscript" => {
                 if let Some(v) = Self::arg(&args, &["filename", "path", "out"], 0) {
@@ -3846,7 +4087,7 @@ impl Interpreter {
                     } else {
                         crate::export::export_postscript_document(&dl)
                     };
-                    let _ = std::fs::write(p, bytes);
+                    atomic_write(&p, &bytes).map_err(|e| file_error(name, &p, e))?;
                 }
             }
             "print" => {
@@ -3864,7 +4105,7 @@ impl Interpreter {
                     &FallbackMetrics,
                     &LayoutOptions::default(),
                 );
-                let _ = print_document_layout(
+                print_document_layout(
                     &dl,
                     None,
                     &PrintJobOptions {
@@ -3875,7 +4116,8 @@ impl Interpreter {
                         payload_format: PrintPayloadFormat::PostScript,
                         ..PrintJobOptions::default()
                     },
-                );
+                )
+                .map_err(|e| MacroError::RuntimeError(format!("Print: {e}")))?;
             }
             _ => {
                 // Unknown UI-specific commands are safely ignored for forward compatibility
@@ -3883,6 +4125,62 @@ impl Interpreter {
             }
         }
         Ok(())
+    }
+}
+
+fn file_error(command: &str, path: &str, err: impl std::fmt::Display) -> MacroError {
+    MacroError::RuntimeError(format!("{command}: {path}: {err}"))
+}
+
+fn read_macro_file(command: &str, path: &str) -> Result<Vec<u8>, MacroError> {
+    std::fs::read(path).map_err(|e| file_error(command, path, e))
+}
+
+/// Pick the format `FileSave` writes. Saving a document back over its own file keeps that
+/// file's format, and is refused when the format can only be read or would lose its password.
+/// Any other name selects the format by extension. A password is never dropped silently.
+fn macro_save_format(
+    path: &str,
+    doc_path: Option<&str>,
+    has_password: bool,
+) -> Result<DocumentFormat, MacroError> {
+    let named = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(DocumentFormat::from_name);
+    let has_name = named.is_some();
+    let by_name = named.unwrap_or(DocumentFormat::Wpd68);
+    let on_disk = if doc_path == Some(path) {
+        std::fs::read(path)
+            .ok()
+            .map(|b| detect_format(&b, Some(Path::new(path))))
+    } else {
+        None
+    };
+    let fmt = match (on_disk, has_name) {
+        // Plain text is also the answer for "nothing recognised", so a known extension wins.
+        (None, _) | (Some(DocumentFormat::PlainText), true) => by_name,
+        (Some(f), _) => f,
+    };
+    match fmt {
+        DocumentFormat::Wp51 | DocumentFormat::Wp50 | DocumentFormat::Wp42 => {
+            Err(MacroError::RuntimeError(format!(
+                "FileSave: {path} is in {} format, which cannot be written; save it under a new name",
+                fmt.display_name()
+            )))
+        }
+        DocumentFormat::WpdEncrypted if !has_password => Err(MacroError::RuntimeError(format!(
+            "FileSave: {path} is password-protected; give its password or a new name"
+        ))),
+        DocumentFormat::Wpd68 if has_password => Ok(DocumentFormat::WpdEncrypted),
+        other if has_password && other != DocumentFormat::WpdEncrypted => {
+            Err(MacroError::RuntimeError(format!(
+                "FileSave: {path}: {} files cannot be password-protected; use a .wpd name, or \
+                 Password: \"\" to save without protection",
+                other.display_name()
+            )))
+        }
+        other => Ok(other),
     }
 }
 
@@ -3905,10 +4203,13 @@ fn parse_cell_format(s: &str) -> CellNumberFormat {
         "percent2" => CellNumberFormat::Percent(2),
         "fixed" | "fixed2" => CellNumberFormat::Fixed(2),
         "commas" | "commas2" => CellNumberFormat::Commas(2),
-        "integer" | "int" => CellNumberFormat::Integer,
-        "accounting" => CellNumberFormat::Accounting(2),
-        _ => CellNumberFormat::General,
+        "int" => CellNumberFormat::Integer,
+        other => crate::macro_tables::number_format(other).unwrap_or_default(),
     }
+}
+
+fn creates_box_from_file(args: &[(Option<String>, MacroValue)]) -> bool {
+    matches!(args.first(), Some((_, MacroValue::Str(s))) if Path::new(s).extension().is_some())
 }
 
 fn val_to_wpu(v: &MacroValue) -> Wpu {
@@ -3986,6 +4287,8 @@ pub enum RecordedAction {
     FontFace { family: String, size_pt: Option<f64> },
     FontSize(f64),
     TextColor { r: u8, g: u8, b: u8 },
+    Highlight { rgb: [u8; 3], shade: u8 },
+    RemoveHighlight,
     RevealCodes(bool),
     DeleteBackward,
     DeleteForward,
@@ -4147,6 +4450,12 @@ impl MacroRecorder {
                 RecordedAction::FontSize(sz) => {
                     out.push_str(&format!("FontSize (FontSize: {sz:.1})\n"));
                 }
+                RecordedAction::Highlight { rgb: [r, g, b], shade } => {
+                    out.push_str(&format!(
+                        "HighlightColor (Red: {r}; Green: {g}; Blue: {b}; Shade: {shade})\nHighlightToggle ()\n"
+                    ));
+                }
+                RecordedAction::RemoveHighlight => out.push_str("HighlightRemove ()\n"),
                 RecordedAction::TextColor { r, g, b } => {
                     out.push_str(&format!("TextColor (Red: {r}; Green: {g}; Blue: {b})\n"));
                 }
@@ -4188,7 +4497,7 @@ impl MacroRecorder {
                 }
                 RecordedAction::MergeField(name) => {
                     let en = name.replace('"', "\"\"");
-                    out.push_str(&format!("MergeField (Field: \"{en}\")\n"));
+                    out.push_str(&format!("MergeCode (Field!; \"{en}\")\n"));
                 }
                 RecordedAction::QuickCorrectAdd { from, to } => {
                     let ef = from.replace('"', "\"\"");
@@ -4210,6 +4519,29 @@ impl MacroRecorder {
     /// Encode recorded actions directly into an uncompiled WP 8.1-compatible `.wcm` binary.
     pub fn to_wcm_bytes(&self) -> Vec<u8> {
         encode_wcm_bytes(&self.to_source())
+    }
+}
+
+/// The number that a macro command such as `ChapterNumberIncrement` is about, and what follows its
+/// name.
+fn part_number_command(lower: &str) -> Option<(Option<PartNumber>, &str)> {
+    [
+        ("secondarypagenumber", Some(PartNumber::SecondaryPage)),
+        ("chapternumber", Some(PartNumber::Chapter)),
+        ("volumenumber", Some(PartNumber::Volume)),
+        ("pagenumber", None),
+    ]
+    .into_iter()
+    .find_map(|(name, part)| Some((part, lower.strip_prefix(name)?)))
+}
+
+fn number_method(name: &str) -> PageNumberMethod {
+    match name.trim_end_matches('!').to_ascii_lowercase().as_str() {
+        "lowerletters" | "loweralpha" | "lower_alpha" => PageNumberMethod::LowerAlpha,
+        "upperletters" | "upperalpha" | "upper_alpha" => PageNumberMethod::UpperAlpha,
+        "lowerroman" | "lower_roman" => PageNumberMethod::LowerRoman,
+        "upperroman" | "upper_roman" => PageNumberMethod::UpperRoman,
+        _ => PageNumberMethod::Arabic,
     }
 }
 
@@ -4477,8 +4809,8 @@ Type (\" l=\" + StrLeft(\"abcd\"; 2) + \" r=\" + StrRight(\"abcd\"; 2) + \" mn=\
         assert!(text.contains("l=ab r=cd mn=3 mx=7 md=3"), "text={text}");
         assert!(codes.contains("[Footnote"), "codes={codes}");
         assert!(codes.contains("[Bookmark"), "codes={codes}");
-        assert!(codes.contains("[Hyperlink"), "codes={codes}");
-        assert!(codes.contains("[MRG:FIELD(Name)]"), "codes={codes}");
+        assert!(codes.contains("[Hypertext"), "codes={codes}");
+        assert!(codes.contains("[MRG: FIELD]Name[MRG: FIELD]"), "codes={codes}");
         assert!(doc.table_context_at_cursor().is_none());
 
         // Verify SpellAsYouGo + SpellAddWord + Sort commands work cleanly.
@@ -4498,5 +4830,92 @@ Sort (Type: \"line\"; Order: \"asc\"; KeyType: \"alpha\")
         assert!(host2.show_spell_as_you_go());
         assert!(host2.spell_dict.check_word("zxqword"));
         assert_eq!(doc2.plain_text(), "apple\nbanana\ncherry");
+    }
+
+    #[test]
+    fn file_command_failures_are_errors() {
+        let dir = std::env::temp_dir().join(format!("wx_macro_files_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.display().to_string().replace('\\', "/");
+        let run = |src: &str, doc_path: Option<String>| {
+            let mut doc = Document::new();
+            doc.insert_str("text");
+            let mut host = HeadlessMacroHost::new(&mut doc);
+            host.doc_path = doc_path;
+            execute_macro(src, &mut host, DEFAULT_MAX_MACRO_STEPS)
+        };
+        for src in [
+            format!("FileSave (Filename: \"{d}/none/x.wpd\")"),
+            "FileSave ()".to_string(),
+            format!("FileOpen (Filename: \"{d}/none.wpd\")"),
+            format!("ExportPdf (Filename: \"{d}/none/x.pdf\")"),
+            format!("ExportPostScript (Filename: \"{d}/none/x.ps\")"),
+            format!("MergeRun (Data: \"{d}/none.csv\")"),
+            format!("DocumentCompare (Filename: \"{d}/none.wpd\")"),
+            format!("Print (OutFile: \"{d}/none/x.ps\")"),
+        ] {
+            let res = run(&src, None);
+            assert!(matches!(res, Err(MacroError::RuntimeError(_))), "{src}: {res:?}");
+        }
+        // OnError can still handle them.
+        let ok = run(
+            &format!(
+                "OnError (Failed@)\nFileSave (Filename: \"{d}/none/x.wpd\")\nQuit\nLabel (Failed@)\nType (\"handled\")\n"
+            ),
+            None,
+        );
+        assert!(ok.is_ok(), "{ok:?}");
+
+        // Saving over a WP 5.1 original without naming a new file is refused.
+        let old = dir.join("old.wp");
+        let legacy = [
+            &[0xFF, b'W', b'P', b'C', 16, 0, 0, 0, 1, 10, 0, 1, 0, 0, 0, 0][..],
+            b"legacy",
+        ]
+        .concat();
+        std::fs::write(&old, &legacy).unwrap();
+        assert!(run("FileSave ()", Some(format!("{d}/old.wp"))).is_err());
+        assert_eq!(std::fs::read(&old).unwrap(), legacy);
+        run(&format!("FileSave (Filename: \"{d}/new.wpd\")"), Some(format!("{d}/old.wp")))
+            .unwrap();
+        // Original Document Backup is honoured, as it is for Save.
+        let new = dir.join("new.wpd");
+        let v1 = std::fs::read(&new).unwrap();
+        let mut doc = Document::new();
+        doc.insert_str("second version");
+        let mut host = HeadlessMacroHost::new(&mut doc);
+        host.prefs.files.original_doc_backup = true;
+        let save_new = format!("FileSave (Filename: \"{d}/new.wpd\")");
+        execute_macro(&save_new, &mut host, DEFAULT_MAX_MACRO_STEPS).unwrap();
+        assert_ne!(std::fs::read(&new).unwrap(), v1);
+        assert_eq!(std::fs::read(dir.join("new.wpdBK!")).unwrap(), v1);
+
+        // A password is honoured, not dropped.
+        run(&format!("FileSave (Filename: \"{d}/enc.wpd\"; Password: \"pw\")"), None).unwrap();
+        let enc = std::fs::read(dir.join("enc.wpd")).unwrap();
+        assert_eq!(detect_format(&enc, None), DocumentFormat::WpdEncrypted);
+        // Nor is the one a document was opened with, whatever the new name is.
+        let open = format!("FileOpen (Filename: \"{d}/enc.wpd\"; Password: \"pw\")\n");
+        let format_of = |name: &str| {
+            std::fs::read(dir.join(name))
+                .ok()
+                .map(|b| detect_format(&b, Some(Path::new(name))))
+        };
+        run(&format!("{open}FileSave (Filename: \"{d}/copy.wpd\")\nFileSave ()"), None).unwrap();
+        assert_eq!(format_of("copy.wpd"), Some(DocumentFormat::WpdEncrypted));
+        assert!(run(&format!("{open}FileSave (Filename: \"{d}/copy.rtf\")"), None).is_err());
+        assert_eq!(format_of("copy.rtf"), None);
+        // Dropping it takes an explicit empty password.
+        run(
+            &format!("{open}FileSave (Filename: \"{d}/clear.wpd\"; Password: \"\")"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(format_of("clear.wpd"), Some(DocumentFormat::Wpd68));
+        // It belongs to that document only.
+        run(&format!("{open}FileNew ()\nFileSave (Filename: \"{d}/other.wpd\")"), None).unwrap();
+        assert_eq!(format_of("other.wpd"), Some(DocumentFormat::Wpd68));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

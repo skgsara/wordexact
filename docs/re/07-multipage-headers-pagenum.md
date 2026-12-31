@@ -26,7 +26,13 @@ Empirically verified across 57 WP 6.0–8.1 files in the corpus and live 32-bit 
 ### Prefix Packets
 - **`0x08` Subdocument (`PACKET_SUBDOCUMENT`):** 10-byte header `<count:u16=1, inner_off:u32=10, inner_len:u32>` followed by the inner token stream. Live WP 8.1 wraps the start of an inner stream in `[Open Style]` (`0xDD 0x0A` system style `0x27` = Header A, `0x28` = Header B, `0x29` = Footer A, `0x2A` = Footer B, closed by `0xDD 0x0B`), though live WP 8.1 renders clean-room `0x08` streams without that wrapper identically (confirmed in `--cross-open-check`).
 - **`0x10` Page Count (`PACKET_PAGE_COUNT`):** Stored page-count packet constant.
-- **`0x62` Page Number Format (`PACKET_PAGE_NUM_FORMAT`):** UTF-16LE format string referenced by `0xD1 0x18`, using `\u{F920}` for `[Pg #]` and `\u{F924}` for `[Total Pgs]`.
+- **`0x62` Page Number Format (`PACKET_PAGE_NUM_FORMAT`):** UTF-16LE format string referenced by `0xD1 0x18`, using `\u{F920}` for `[Pg #]`, `F921` secondary page, `F922` chapter, `F923` volume and `F926` for the total (WP's own dialog, saved files). Early wordexact files have `F924` for the total; it is still read.
+- **Numbers of long documents** (live WP 8.1, Format > Page > Page Numbering > Value and Options). Subgroups `02` page, `03` secondary page, `04` chapter, `05` volume in four groups: `D8` set (`01 00` + u16), `D9` method (`00` + method; `D9 0A` = method of the total), `DB` add one, `DC` take one (nd = `00`). Shown in text by `DA 06/07`, `08/09`, `0A/0B`.
+  - The secondary page number grows with each page. Chapter and volume only change by codes; both may be 0.
+  - In the text a number is the one at that place. The page number line, headers and footers show the ones at the end of the page, also at the top of the page.
+  - The total is the number of the last page, not the count of pages: 1 for pages 20, 21, 1.
+  - Not followed: WP writes the total on every page with the last method in the document; wordexact uses the method in force at that place.
+  - Macro commands: `PageNumber`, `SecondaryPageNumber`, `ChapterNumber`, `VolumeNumber` with `Increment`, `Decrement`, `Display`, `Method`; `PageNumberTotalPagesDisplay`, `PageNumberTotalPagesMethod`.
 
 ### Variable Function Codes
 - **`0xD6 0x00..=0x03`:** Header A (`0x00`), Header B (`0x01`), Footer A (`0x02`), Footer B (`0x03`), referencing a `0x08` subdocument packet ID (or discontinuing the slot).

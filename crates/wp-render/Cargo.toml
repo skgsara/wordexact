@@ -8,6 +8,7 @@ description = "Type 1 (.pfb/.afm) font loader via FreeType and pure-Rust RGBA pi
 [dependencies]
 wp-core.workspace = true
 freetype-sys-nopng.workspace = true
+flate2.workspace = true
 png.workspace = true
 thiserror.workspace = true
 

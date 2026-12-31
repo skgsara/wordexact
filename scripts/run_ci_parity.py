@@ -75,7 +75,7 @@ def main() -> int:
     env_fallback = dict(os.environ, WORDEXACT_FONT_DIR=str(empty_font_dir.resolve()))
     results: dict[str, dict] = {}
 
-    # 1. Fallback metrics (pure Rust, zero font files on disk).
+    # 1. Bundled TeX Gyre fallback fonts (zero font files on disk).
     for label, reveal_flag in [
         ("fallback_plain", "--no-reveal-codes"),
         ("fallback_reveal", "--reveal-codes"),

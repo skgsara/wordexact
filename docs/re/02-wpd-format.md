@@ -50,14 +50,14 @@ Followed by `num_indices - 1` 14-byte packet index records:
 **Empirical observations across all 9 reference `.wpd` files:**
 - Every single file had `non_sequential = 0`, `overflows_doc_area = 0`, and `end_delta = 0` (packet payloads are packed contiguously from `index_area_ptr + num_indices * 14` directly up to `doc_area_ptr`).
 - Empty/deleted index slots (`data_size == 0`, `packet_type == 0x00`) appear in 6 of the 9 files (`license.wpd`: 5, `address`: 1, `form.ltr`: 5, `letter`: 4, `newsletter`: 1, `report`: 16). Preserving slot positions is mandatory because document-area Prefix IDs (PIDs) are **1-based slot indices**.
-- Legacy WP files retain stale pre-deletion `data_offset` values on empty (`data_size == 0`) index slots (e.g., `samples/address` PID 6 holds `0x2fe` while the running cursor is `0x30e`). `wp-core` writes canonical `0` (accepted cleanly by live WP 8.1; accounts for the 2-byte-per-empty-slot diffs on `address`, `form.ltr`, and `letter`, while `outline` and `tables` are byte-for-byte identical).
+- An index slot without data still has an offset: slots of type 0 repeat the offset of the previous slot, other types hold the next free offset, and a few files deviate. `wp-core` keeps all of them (see [21-lossless-round-trip.md](21-lossless-round-trip.md)).
 
 ### Minimal WP 8.1 Prefix (`WpdPrefix::minimal_wp81`)
-For brand-new documents created by `wordexact`, `wp-core` emits a 512-byte header/extended header (`extended_header[0] = 5`) plus 4 core packets:
+For brand-new documents created by `wordexact`, `wp-core` emits a 512-byte header/extended header (`extended_header[0] = 5`) plus these 4 packets, and 5 closing packets on saving (see [21-lossless-round-trip.md](21-lossless-round-trip.md)):
 1. PID 1 (`0x55`, flags `0x00`, 80B): Desired Font Descriptor (`"Times New Roman Regular"`, UTF-16LE starting at payload offset 24)
 2. PID 2 (`0x25`, flags `0x09`, 6B): Initial Font referencing PID 1, 12pt (`600 WPU` = `0x0258`)
 3. PID 3 (`0x30`, flags `0x0B`, 40B, `use_count = 2`): Style Data (InitialStyle)
-4. PID 4 (`0x5E`, flags `0x08`, 12B): Prefix Time Stamp (zeroed)
+4. PID 4 (`0x23`, flags `0x08`, 134B): Printer Selection (`WordPerfect Default Printer`)
 
 ## 3. Document-Area Token Stream
 
@@ -67,7 +67,7 @@ For brand-new documents created by `wordexact`, `wp-core` emits a 512-byte heade
 - `0x21..=0x7F`: ASCII printable characters
 - `0x80`: Soft Space (`' '`) — spaces MUST always be encoded as `0x80`
 - `0x81`: Hard Space (`[HSpc]`)
-- `0xC7`: Hard End of Page (`[HPg]`)
+- `0xC7`: Hard End of Page (`[HPg]`); WP 8.1 itself writes `0xD0 0x09`
 - `0xCC`: Hard End of Line (`[HRt]`)
 - `0xCF`: Soft End of Line (`[SRt]`)
 - Any other `0x82..=0xCE`: preserved verbatim as `RawSingleByte(b)`
@@ -97,8 +97,8 @@ Key decoded functions (verified in `phase1_oracle.wpd` and `license.wpd`):
 
 ### Fixed-Length Multi-Byte Range (`0xF0..=0xFE`)
 Every fixed function opens and closes with the same byte (`0xFF` is invalid):
-- `0xF0` (4B): Extended Character — byte order is **`<0xF0> <char_num> <set> <0xF0>`** (`char_num` first, `set` second). Mapped via clean-room Multinational (set 1) and Typographic Symbols (set 4) tables.
-- `0xF1` (5B): Undo markers (preserved verbatim as `RawFixed`).
+- `0xF0` (4B): Extended Character — byte order is **`<0xF0> <char_num> <set> <0xF0>`** (`char_num` first, `set` second). Tables: [14](14-typography-layout-charsets.md), section 6.
+- `0xF1` (5B): Undo markers (preserved verbatim as `RawFixed`). `00`..`01` enclose deleted, hidden text and `02`..`03` inserted text. A marker without its partner hides everything up to the next one, and WP 8.1 fails on such a file (a synthetic one crashed `xwp` and stopped `wprint`). Backspace and Delete therefore step over hidden text, and deleting a range keeps markers whose partner is outside it (`crates/wp-core/tests/undo_text.rs`).
 - `0xF2` / `0xF3` (3B): Attribute On / Off for codes `0..=17` (verified: Italic = `0x08`, Bold = `0x0C`, Underline = `0x0E`). Values with bit 7 set (`>= 18`, "ignore enclosed duplicate") are preserved verbatim as `RawFixed`.
 - `0xF4`/`0xF5` (3B), `0xF6..=0xF8` (4B), `0xF9`/`0xFA` (5B), `0xFB`/`0xFC` (6B), `0xFD`/`0xFE` (8B): preserved verbatim.
 

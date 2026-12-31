@@ -2,15 +2,18 @@
 
 use crate::buffer::PixelBuffer;
 use crate::font::{FontCatalog, RasterMode};
+use crate::sheet::{
+    page_offset_px, paint_sheets, same_sheet, sheet_size_wpu, SheetColors, LABEL_SHEET,
+};
+use wp_core::merge_codes::MergeCode;
 use std::path::PathBuf;
 use wp_core::layout::{
     equation_origin_wpu, layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle,
-    IncrementalLayoutCache, LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions,
-    PageLayout,
+    LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions, PageLayout, PagedLayout,
 };
 use wp_core::{
     arc_polygon_points, rounded_rect_polygon_points, subdivide_cubic_bezier, Attribute,
-    BoxWrapType, Document, StyleMarkerKind, Token, VectorPrimitive, Wpu, DEFAULT_FONT_FAMILY,
+    BoxWrapType, DecodedGraphic, Document, StyleMarkerKind, Token, VectorPrimitive, Wpu, DEFAULT_FONT_FAMILY,
 };
 
 /// Exact WP 8.1 Page View vertical gap between stacked pages at 100 DPI:
@@ -290,7 +293,7 @@ impl Default for RenderConfig {
             page_origin_x_px: None,
             page_origin_y_px: None,
             page_index: None,
-            enable_kerning: true,
+            enable_kerning: false,
             selection: None,
             show_table_gridlines: true,
             reveal_wrap_lines: true,
@@ -366,7 +369,7 @@ pub enum CanvasHit {
 /// Rendered RGBA framebuffer bundled with layout and exact coordinate-mapping metadata.
 pub struct RenderedView {
     pub buffer: PixelBuffer,
-    pub layout: PageLayout,
+    pub layout: std::sync::Arc<PageLayout>,
     pub document_layout: DocumentLayout,
     pub page_rects: Vec<PageScreenRect>,
     pub total_content_w_px: i32,
@@ -386,6 +389,8 @@ pub struct RenderedView {
     pub(crate) last_doc_id: u64,
     pub(crate) last_doc_revision: u64,
     pub(crate) last_spell_dict_rev: u64,
+    /// The misspelled text that is underlined.
+    spell_spans: Vec<(usize, usize)>,
 }
 
 impl RenderedView {
@@ -587,6 +592,26 @@ impl RenderedView {
         None
     }
 
+    /// Every graphics box of the text on the screen: its token and its place in canvas pixels, the
+    /// topmost box last.
+    pub fn boxes_px(&self) -> Vec<(usize, DirtyRect)> {
+        let px = |wpu: i32| self.scale.scale_i32(Wpu(wpu).to_pixels(self.dpi));
+        let on_page = |r: &PageScreenRect| {
+            let page = self.document_layout.pages.get(r.page_index);
+            let (x, y, top) = (r.x, r.y, r.content_y_offset_wpu);
+            page.into_iter().flat_map(|p| &p.graphics_boxes).filter(|b| b.token_index > 0).map(move |b| {
+                let rect = DirtyRect {
+                    x: x + px(b.x_wpu),
+                    y: y + px(b.y_wpu - top),
+                    w: px(b.width_wpu),
+                    h: px(b.height_wpu),
+                };
+                (b.token_index, rect)
+            })
+        };
+        self.page_rects.iter().flat_map(on_page).collect()
+    }
+
     /// Return the `LayoutComment` whose left-margin Motif bubble contains `(px_x, px_y)`, if any.
     pub fn comment_at_px(&self, px_x: i32, px_y: i32) -> Option<wp_core::LayoutComment> {
         if self.show_reveal_codes && px_y >= self.split_y_px as i32 {
@@ -708,6 +733,7 @@ impl PageRenderer {
             .pages
             .into_iter()
             .next()
+            .map(|p| (*p).clone())
             .expect("document layout always has at least one page")
     }
 
@@ -755,19 +781,92 @@ impl PageRenderer {
 
     /// Render the document and return both the RGBA pixel buffer and exact hit-test metadata.
     pub fn render_with_metrics(&self, doc: &Document, config: &RenderConfig) -> RenderedView {
-        let mut cache = IncrementalLayoutCache::new();
+        let layout = self.layout_document_for(doc, config);
         let mut view = None;
-        let _ = self.render_with_cache_into(doc, config, &mut cache, &mut view);
-        view.expect("render_with_cache_into always populates view")
+        self.render_layout_into(doc, config, &layout, &mut view);
+        view.expect("render_layout_into always populates view")
     }
 
-    /// Incrementally render `doc` into a persistent `RenderedView` reusing `layout_cache` and
-    /// its existing `PixelBuffer`, returning the pixel `DirtyRect` that changed.
+    fn layout_document_for(&self, doc: &Document, config: &RenderConfig) -> DocumentLayout {
+        layout_document_pages(doc, &self.catalog, &Self::layout_options(config))
+    }
+
+    /// Render `doc` into a persistent `RenderedView`, laying out only what the window shows and
+    /// painting only what changed. Returns the part of the picture that changed.
     pub fn render_with_cache_into(
         &self,
         doc: &Document,
         config: &RenderConfig,
-        layout_cache: &mut IncrementalLayoutCache,
+        paged: &mut PagedLayout,
+        view: &mut Option<RenderedView>,
+    ) -> DirtyRect {
+        let layout = self.visible_layout(doc, config, paged).0;
+        self.render_layout_into(doc, config, &layout, view)
+    }
+
+    pub fn layout_options(config: &RenderConfig) -> LayoutOptions {
+        LayoutOptions {
+            enable_kerning: config.enable_kerning,
+            size_ratios: config.size_ratios,
+            ..LayoutOptions::default()
+        }
+    }
+
+    /// Layout with lines for the pages in the window, and the caret's `(top, bottom)` in pixels.
+    pub fn visible_layout(
+        &self,
+        doc: &Document,
+        config: &RenderConfig,
+        paged: &mut PagedLayout,
+    ) -> (DocumentLayout, Option<(i32, i32)>) {
+        let opts = Self::layout_options(config);
+        let split_y = if config.show_reveal_codes {
+            reveal_codes_split_y(config.height_px, config.reveal_codes_ratio_bps)
+        } else {
+            config.height_px
+        };
+        // Which pages the window shows depends on the sizes of those above, so look again until
+        // the pages shown are among those laid out.
+        let mut want = 0..0;
+        loop {
+            let layout = paged.view(doc, &self.catalog, &opts, want.clone());
+            let (rects, _, scale, ..) = compute_page_geometry(&layout, config, split_y);
+            let shown = |r: &&PageScreenRect| r.y + r.h > -16 && r.y < split_y as i32 + 16;
+            let first = rects.iter().find(shown).map_or(0, |r| r.page_index);
+            let last = rects
+                .iter()
+                .rev()
+                .find(shown)
+                .map_or(first, |r| r.page_index);
+            // Text that is left for later can be longer than thought, and reach into the window.
+            let short = !paged.is_complete()
+                && matches!(config.view_mode, ViewMode::PageDirect | ViewMode::Draft)
+                && rects.last().is_none_or(|r| r.y + r.h < split_y as i32 + 16);
+            let last = if short { layout.pages.len() } else { last };
+            let exact = paged.is_complete() || paged.exact_pages() > last;
+            if want.start <= first && last < want.end && exact {
+                let caret = layout.cursor.and_then(|c| {
+                    let r = rects.iter().find(|r| r.page_index == c.page_index)?;
+                    let px = |wpu: i32| scale.scale_i32(Wpu(wpu).to_pixels(config.dpi));
+                    let top = r.y + px(c.cursor.y_top_wpu - r.content_y_offset_wpu);
+                    Some((top, top + px(c.cursor.line_height_wpu).max(8)))
+                });
+                return (layout, caret);
+            }
+            // Only ever more pages, so that this ends.
+            want = if want.is_empty() {
+                first..last + 1
+            } else {
+                want.start.min(first)..want.end.max(last + 1)
+            };
+        }
+    }
+
+    fn render_layout_into(
+        &self,
+        doc: &Document,
+        config: &RenderConfig,
+        doc_layout: &DocumentLayout,
         view: &mut Option<RenderedView>,
     ) -> DirtyRect {
         let w = config.width_px as i32;
@@ -801,26 +900,24 @@ impl PageRenderer {
             }
         }
 
-        let layout_opts = LayoutOptions {
-            enable_kerning: config.enable_kerning,
-            size_ratios: config.size_ratios,
-            ..LayoutOptions::default()
-        };
-        let doc_layout = layout_cache.update(doc, &self.catalog, &layout_opts);
         let (page_rects, primary_rect, scale, primary_idx, total_content_w_px, total_content_h_px) =
             compute_page_geometry(doc_layout, config, split_y);
 
         let doc_id = doc.doc_id();
         let rev = doc.revision();
-        let spell_spans: Vec<(usize, usize)> = if config.show_spell_as_you_go {
-            self.spell_dict
-                .check_document(doc)
-                .into_iter()
-                .map(|iss| (iss.start_tok, iss.end_tok))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut spell_spans: Vec<(usize, usize)> = Vec::new();
+        if config.show_spell_as_you_go {
+            // One page at a time: the caret can be far from the pages in the window.
+            for r in page_rects.iter().filter(|r| r.y + r.h > -2 && r.y < split_y as i32 + 2) {
+                let glyphs = || doc_layout.pages[r.page_index].lines.iter().flat_map(|l| &l.glyphs);
+                let tokens = || glyphs().map(|g| g.token_index);
+                if let (Some(a), Some(b)) = (tokens().min(), tokens().max()) {
+                    spell_spans.extend(self.spell_dict.issue_spans_in(doc, a..b + 1));
+                }
+            }
+            spell_spans.sort_unstable();
+            spell_spans.dedup();
+        }
         let spell_opt: Option<&[(usize, usize)]> = if config.show_spell_as_you_go {
             Some(&spell_spans)
         } else {
@@ -883,6 +980,7 @@ impl PageRenderer {
                         rect,
                         gap_after,
                         prev_sel != sel,
+                        [&rv.spell_spans, &spell_spans],
                         config.dpi,
                         scale,
                         split_y as i32,
@@ -986,6 +1084,7 @@ impl PageRenderer {
             rv.last_doc_id = doc_id;
             rv.last_doc_revision = rev;
             rv.last_spell_dict_rev = self.spell_dict_rev;
+            rv.spell_spans = spell_spans;
             return dirty.clamp_to(config.width_px, config.height_px);
         }
 
@@ -1057,6 +1156,7 @@ impl PageRenderer {
             last_doc_id: doc_id,
             last_doc_revision: rev,
             last_spell_dict_rev: self.spell_dict_rev,
+            spell_spans,
         });
         DirtyRect::full(config.width_px, config.height_px)
     }
@@ -1117,15 +1217,22 @@ impl PageRenderer {
         let is_multipage_direct = config.view_mode == ViewMode::PageDirect && page_count > 1;
         let is_multipage_draft = is_draft && page_count > 1;
 
+        if config.view_mode == ViewMode::PageDirect {
+            let colors = SheetColors { paper, border: paper_border, ink, gap: gap_mid };
+            paint_sheets(buf, doc_layout, page_rects, config.dpi, scale, &colors, doc_clip);
+        }
+
         for rect in page_rects {
             let page = &doc_layout.pages[rect.page_index];
+            let shares_sheet = config.view_mode == ViewMode::PageDirect && page.sheet.is_some();
             let sheet_x = rect.x;
             let sheet_y = rect.y;
             let sheet_w = rect.w;
             let sheet_h = rect.h;
             let y_off_wpu = rect.content_y_offset_wpu;
 
-            let draw_gap_after = is_multipage_direct && rect.page_index + 1 < page_count;
+            let draw_gap_after =
+                is_multipage_direct && !shares_sheet && rect.page_index + 1 < page_count;
             let draw_draft_break = is_multipage_draft && rect.page_index + 1 < page_count;
             let gap_after_px = if draw_gap_after {
                 INTER_PAGE_GAP_PX
@@ -1147,7 +1254,7 @@ impl PageRenderer {
                 sheet_h
             };
             buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, paper_h, paper, doc_clip);
-            if sheet_w > 0 && paper_h > 0 {
+            if sheet_w > 0 && paper_h > 0 && !shares_sheet {
                 buf.fill_rect_clipped(sheet_x - 1, sheet_y, 1, paper_h, paper_border, doc_clip);
                 buf.fill_rect_clipped(
                     sheet_x + sheet_w,
@@ -1205,7 +1312,12 @@ impl PageRenderer {
             };
 
             // Subtle #CCCCCC margin guidelines (left/right only in Draft View).
-            if config.show_margin_guides {
+            let is_label = shares_sheet && page.sheet.is_some_and(|s| s.labels);
+            if is_label {
+                // Labels that touch are told apart by a line.
+                buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, 1, LABEL_SHEET, doc_clip);
+                buf.fill_rect_clipped(sheet_x, sheet_y + sheet_h - 1, sheet_w, 1, LABEL_SHEET, doc_clip);
+            } else if config.show_margin_guides {
                 let ml_x = wpu_to_screen_x(page.margin_left_wpu);
                 let mr_x = wpu_to_screen_x(page.page_width_wpu - page.margin_right_wpu);
                 buf.fill_rect_clipped(ml_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
@@ -1225,6 +1337,11 @@ impl PageRenderer {
                         buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
                     }
                 }
+            }
+
+            if shares_sheet && !is_label && config.show_margin_guides {
+                buf.fill_rect_clipped(sheet_x + sheet_w, sheet_y, 1, sheet_h, margin_guide, doc_clip);
+                buf.fill_rect_clipped(sheet_x, sheet_y + sheet_h, sheet_w, 1, margin_guide, doc_clip);
             }
 
             // Watermark underlay (centered, shaded; omitted in Draft View and before table/body layers).
@@ -1523,27 +1640,6 @@ impl PageRenderer {
                     buf.fill_rect_clipped(bx + 3, by + 8, bw - 9, 1, bubble_border, doc_clip);
                 }
             }
-
-            // Subtle 1px raised Motif bevel around button-style hyperlinks.
-            if !page.hyperlinks.is_empty() {
-                let hi_bevel = [224, 224, 224, 255];
-                let lo_bevel = [112, 112, 112, 255];
-                for hl in &page.hyperlinks {
-                    if !hl.is_button {
-                        continue;
-                    }
-                    let x0 = wpu_to_screen_x(hl.x0_wpu) - 2;
-                    let x1 = wpu_to_screen_x(hl.x1_wpu) + 2;
-                    let y0 = wpu_to_screen_y(hl.y0_wpu) - 1;
-                    let y1 = wpu_to_screen_y(hl.y1_wpu) + 1;
-                    let bw = (x1 - x0).max(4);
-                    let bh = (y1 - y0).max(4);
-                    buf.fill_rect_clipped(x0, y0, bw, 1, hi_bevel, doc_clip);
-                    buf.fill_rect_clipped(x0, y0, 1, bh, hi_bevel, doc_clip);
-                    buf.fill_rect_clipped(x0, y0 + bh - 1, bw, 1, lo_bevel, doc_clip);
-                    buf.fill_rect_clipped(x0 + bw - 1, y0, 1, bh, lo_bevel, doc_clip);
-                }
-            }
         }
     }
 
@@ -1589,14 +1685,24 @@ impl PageRenderer {
             let fy = wpu_to_screen_y(fill.y_wpu);
             let fw = (wpu_to_screen_x(fill.x_wpu + fill.width_wpu) - fx).max(1);
             let fh = (wpu_to_screen_y(fill.y_wpu + fill.height_wpu) - fy).max(1);
-            buf.fill_rect_clipped(
-                fx,
-                fy,
-                fw,
-                fh,
-                [fill.rgb[0], fill.rgb[1], fill.rgb[2], 255],
-                doc_clip,
-            );
+            if let Some(pattern) = gbox.fill_pattern {
+                let painter = pattern.painter(fw, fh);
+                for y in fy.max(doc_clip[1])..(fy + fh).min(doc_clip[3]) {
+                    for x in fx.max(doc_clip[0])..(fx + fw).min(doc_clip[2]) {
+                        let [r, g, b] = painter.color(x - fx, y - fy);
+                        buf.fill_rect_clipped(x, y, 1, 1, [r, g, b, 255], doc_clip);
+                    }
+                }
+            } else {
+                buf.fill_rect_clipped(
+                    fx,
+                    fy,
+                    fw,
+                    fh,
+                    [fill.rgb[0], fill.rgb[1], fill.rgb[2], 255],
+                    doc_clip,
+                );
+            }
         }
 
         // 2. Content rectangle & clip.
@@ -1612,11 +1718,13 @@ impl PageRenderer {
         ];
 
         // 3. Content payload.
-        match &gbox.content {
-            LayoutBoxContent::Raster(r) => {
+        let graphic = gbox.content.graphic();
+        match (&gbox.content, graphic.as_deref()) {
+            (LayoutBoxContent::Graphic(_), None) => {}
+            (_, Some(DecodedGraphic::Raster(r))) => {
                 buf.blit_rgba_scaled_clipped(cx, cy, cw, ch, r.width, r.height, &r.rgba, content_clip);
             }
-            LayoutBoxContent::Vector(vg) => {
+            (_, Some(DecodedGraphic::Vector(vg))) => {
                 if let Some(bg) = vg.bg_rgb {
                     buf.fill_rect_clipped(cx, cy, cw, ch, [bg[0], bg[1], bg[2], 255], content_clip);
                 }
@@ -1890,7 +1998,7 @@ impl PageRenderer {
                                 / vh)
                                 .clamp(200, 12_000) as u32;
                             let style = FontStyle {
-                                family: DEFAULT_FONT_FAMILY.to_string(),
+                                family: DEFAULT_FONT_FAMILY.into(),
                                 size_50pt: scaled_50pt,
                                 bold: *bold,
                                 italic: false,
@@ -1916,10 +2024,11 @@ impl PageRenderer {
                                         })
                                         .is_some();
                                     if !drawn {
-                                        buf.fill_rect_clipped(
+                                        draw_missing_glyph_box(
+                                            buf,
                                             pen_x,
-                                            base_y - 7,
-                                            (adv_px - 1).max(2),
+                                            base_y,
+                                            adv_px - 1,
                                             7,
                                             fg,
                                             content_clip,
@@ -1954,7 +2063,50 @@ impl PageRenderer {
                     }
                 }
             }
-            LayoutBoxContent::TextBox { lines } => {
+            (LayoutBoxContent::TextBox { lines }, None) if gbox.text_turns & 3 != 0 => {
+                // Draw the text upright and copy it turned.
+                let sideways = gbox.text_turns & 1 == 1;
+                let (tw, th) = if sideways { (ch, cw) } else { (cw, ch) };
+                let size = |v: i32| u32::try_from(v).unwrap_or(0).min(16_384);
+                if u64::from(size(tw)) * u64::from(size(th)) > 1 << 25 {
+                    return;
+                }
+                let Some(mut upright) = PixelBuffer::try_new(size(tw), size(th)) else {
+                    return;
+                };
+                let bg = gbox.fill_rect.map_or(paper, |f| [f.rgb[0], f.rgb[1], f.rgb[2], 255]);
+                upright.clear(bg);
+                self.draw_layout_lines(
+                    &mut upright,
+                    lines,
+                    None,
+                    -scale.scale_i32(Wpu(gbox.content_x_wpu).to_pixels(dpi)),
+                    0,
+                    gbox.content_y_wpu,
+                    scale,
+                    dpi,
+                    render_dpi,
+                    raster_mode,
+                    [0, 0, tw, th],
+                    ink,
+                    paper,
+                    redline_ink,
+                );
+                for (v, row) in (0..th).zip(upright.as_bytes().chunks_exact(size(tw).max(1) as usize * 4)) {
+                    for (u, px) in (0..tw).zip(row.as_chunks::<4>().0) {
+                        if *px == bg {
+                            continue;
+                        }
+                        let (x, y) = match gbox.text_turns & 3 {
+                            1 => (cx + v, cy + ch - 1 - u),
+                            2 => (cx + cw - 1 - u, cy + ch - 1 - v),
+                            _ => (cx + cw - 1 - v, cy + u),
+                        };
+                        buf.fill_rect_clipped(x, y, 1, 1, *px, content_clip);
+                    }
+                }
+            }
+            (LayoutBoxContent::TextBox { lines }, None) => {
                 self.draw_layout_lines(
                     buf,
                     lines,
@@ -1972,7 +2124,7 @@ impl PageRenderer {
                     redline_ink,
                 );
             }
-            LayoutBoxContent::Equation(eq) => {
+            (LayoutBoxContent::Equation(eq), None) => {
                 let (ox, oy) = equation_origin_wpu(gbox, eq);
                 for rule in &eq.rules {
                     let thick = scale
@@ -2029,7 +2181,7 @@ impl PageRenderer {
                             })
                             .is_some();
                         if !drawn {
-                            buf.fill_rect_clipped(gx, gy - 8, (adv_px - 1).max(2), 8, fg, doc_clip);
+                            draw_missing_glyph_box(buf, gx, gy, adv_px - 1, 8, fg, doc_clip);
                         }
                     }
                     if g.underline || g.double_underline {
@@ -2134,6 +2286,10 @@ impl PageRenderer {
                 let adv_px = scale.scale_i32(Wpu(g.advance_wpu).to_pixels(dpi)).max(1);
 
                 let in_sel = sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi);
+                if let Some([r, g_, b]) = g.highlight_rgb.filter(|_| !in_sel && !g.reverse_video) {
+                    let height = (line_bot_px - line_top_px).max(1);
+                    buf.fill_rect_clipped(gx, line_top_px, adv_px, height, [r, g_, b, 255], doc_clip);
+                }
                 let fg = if in_sel {
                     if g.reverse_video {
                         buf.fill_rect_clipped(
@@ -2180,8 +2336,7 @@ impl PageRenderer {
                         })
                         .is_some();
                     if !drawn {
-                        // Minimal ink fallback when no Type 1 font exists on the machine.
-                        buf.fill_rect_clipped(gx, gy - 8, (adv_px - 1).max(2), 8, fg, doc_clip);
+                        draw_missing_glyph_box(buf, gx, gy, adv_px - 1, 8, fg, doc_clip);
                     }
                 }
 
@@ -2339,6 +2494,8 @@ impl PageRenderer {
             *cx = pad_x;
         };
 
+        let mut after_date = 0;
+        let mut hidden = wp_core::refs::HiddenCodes::default();
         for idx in win_start..=tokens.len() {
             if let Some((anchor, _)) = sel_pair {
                 if idx == anchor {
@@ -2375,6 +2532,16 @@ impl PageRenderer {
                 break;
             }
             let tok = &tokens[idx];
+            // An automatic date is one code in WP, without its text.
+            if idx < after_date {
+                continue;
+            }
+            if let Some(end) = wp_core::dates::date_code_end(tokens, idx) {
+                after_date = end + 1;
+            }
+            if hidden.hides(tok) {
+                continue;
+            }
             if matches!(
                 tok,
                 Token::RawVariable(v)
@@ -2386,8 +2553,9 @@ impl PageRenderer {
                         || v.is_endnote_placement_off()
                         || v.is_outline_item_off()
                         || v.is_counter_display_off()
-                        || v.is_mark_toc_end()
-                        || v.is_cross_ref_end()
+                        || v.is_para_number_display_off()
+                        // WP 8.1 shows a note reference as one code.
+                        || matches!(v.open_style_system_number(), Some(0x10 | 0x11))
                         || matches!(
                             v.style_marker(),
                             Some((
@@ -2425,22 +2593,16 @@ impl PageRenderer {
                             .trim_matches(|c| c == '[' || c == ']')
                             .to_string();
                         Some((lbl, true, false))
-                    } else if v.hyperlink_begin().is_some() {
-                        Some(("Hyperlink".to_string(), false, true))
-                    } else if v.is_hyperlink_end() {
-                        Some(("Hyperlink".to_string(), true, false))
-                    } else if v.is_gen_txt_begin() {
-                        Some(("Gen Txt".to_string(), false, true))
-                    } else if v.is_gen_txt_end() {
-                        Some(("Gen Txt".to_string(), true, false))
-                    } else if v.subdoc_expanded_begin().is_some() {
-                        Some(("Subdoc".to_string(), false, true))
-                    } else if v.subdoc_expanded_end().is_some() {
-                        Some(("Subdoc".to_string(), true, false))
-                    } else if let Some(fc) = v.floating_cell_begin() {
-                        Some((format!("Flt Cell:{}", fc.name), false, true))
-                    } else if v.is_floating_cell_end() {
-                        Some(("Flt Cell".to_string(), true, false))
+                    } else if let Some((name, starts @ true, _) | (name, starts, true)) =
+                        v.ref_reveal_name()
+                    {
+                        Some((name.to_string(), !starts, starts))
+                    } else if v.group == 0xD4 && matches!(v.subgroup, 0x44 | 0x45) {
+                        Some(("Flt Cell".to_string(), v.subgroup == 0x45, v.subgroup == 0x44))
+                    } else if let Some(MergeCode::On(_) | MergeCode::Off(_)) = v.merge_code() {
+                        let label = v.merge_reveal_label().unwrap_or_default();
+                        let off = matches!(v.merge_code(), Some(MergeCode::Off(_)));
+                        Some((label, off, !off))
                     } else if let Some(pid) = v.bookmark_pid() {
                         doc.wpd_prefix()
                             .and_then(|p| p.bookmark_by_pid(pid))
@@ -2458,6 +2620,9 @@ impl PageRenderer {
                     } else {
                         None
                     }
+                }
+                Token::RawFixed { code: code @ (0xFB | 0xFC), .. } => {
+                    Some(("Highlight".to_string(), *code == 0xFC, *code == 0xFB))
                 }
                 _ => None,
             };
@@ -2640,10 +2805,11 @@ impl PageRenderer {
                             })
                             .is_some();
                         if !drawn {
-                            buf.fill_rect_clipped(
+                            draw_missing_glyph_box(
+                                buf,
                                 placed.x,
-                                ry + 5,
-                                (placed.w - 1).max(2),
+                                ry + 14,
+                                placed.w - 1,
                                 9,
                                 ink,
                                 pane_clip,
@@ -2669,7 +2835,10 @@ impl PageRenderer {
                         );
                         let mut lx = placed.x + if *left_pointed { 8 } else { 4 };
                         for ch in label.chars() {
-                            let _ = self.catalog.with_cached_glyph(
+                            let adv_px = Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
+                                .to_pixels(dpi)
+                                .max(1);
+                            let drawn = self.catalog.with_cached_glyph(
                                 &chip_style,
                                 dpi,
                                 RasterMode::Monochrome,
@@ -2684,9 +2853,18 @@ impl PageRenderer {
                                     );
                                 },
                             );
-                            lx += Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
-                                .to_pixels(dpi)
-                                .max(1);
+                            if drawn.is_none() && ch != ' ' {
+                                draw_missing_glyph_box(
+                                    buf,
+                                    lx,
+                                    chip_baseline,
+                                    adv_px - 1,
+                                    7,
+                                    chip_ink,
+                                    pane_clip,
+                                );
+                            }
+                            lx += adv_px;
                         }
                     }
                     RevealItem::SelectChip => {
@@ -2720,7 +2898,10 @@ impl PageRenderer {
                         );
                         let mut lx = placed.x + 4;
                         for ch in "Select".chars() {
-                            let _ = self.catalog.with_cached_glyph(
+                            let adv_px = Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
+                                .to_pixels(dpi)
+                                .max(1);
+                            let drawn = self.catalog.with_cached_glyph(
                                 &chip_style,
                                 dpi,
                                 RasterMode::Monochrome,
@@ -2735,9 +2916,18 @@ impl PageRenderer {
                                     );
                                 },
                             );
-                            lx += Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
-                                .to_pixels(dpi)
-                                .max(1);
+                            if drawn.is_none() && ch != ' ' {
+                                draw_missing_glyph_box(
+                                    buf,
+                                    lx,
+                                    chip_baseline,
+                                    adv_px - 1,
+                                    7,
+                                    select_red,
+                                    pane_clip,
+                                );
+                            }
+                            lx += adv_px;
                         }
                     }
                     RevealItem::Cursor => {
@@ -2749,6 +2939,25 @@ impl PageRenderer {
         }
         (divider_h, hit_boxes)
     }
+}
+
+/// Outline a hollow box standing on `baseline` for a character no available font can draw.
+fn draw_missing_glyph_box(
+    buf: &mut PixelBuffer,
+    x: i32,
+    baseline: i32,
+    w: i32,
+    h: i32,
+    rgba: [u8; 4],
+    clip: [i32; 4],
+) {
+    // Below 3 px a 1 px outline would have no hole left.
+    let (w, h) = (w.max(3), h.max(3));
+    let y = baseline - h;
+    buf.fill_rect_clipped(x, y, w, 1, rgba, clip);
+    buf.fill_rect_clipped(x, baseline - 1, w, 1, rgba, clip);
+    buf.fill_rect_clipped(x, y, 1, h, rgba, clip);
+    buf.fill_rect_clipped(x + w - 1, y, 1, h, rgba, clip);
 }
 
 fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
@@ -2831,47 +3040,6 @@ fn draw_spell_squiggles(
     }
 }
 
-fn draft_page_bounds_wpu(p: &PageLayout) -> (i32, i32) {
-    let mut y_start = p.body_top_wpu.max(0);
-    let mut y_end = y_start;
-    let mut saw_content = false;
-    for line in p
-        .lines
-        .iter()
-        .chain(p.footnote_lines.iter())
-        .chain(p.endnote_lines.iter())
-    {
-        if !saw_content {
-            y_start = y_start.min(line.y_top_wpu.max(0));
-            saw_content = true;
-        }
-        y_end = y_end.max(line.y_top_wpu + line.line_height_wpu.max(0));
-    }
-    for fill in &p.table_fills {
-        if !saw_content {
-            y_start = y_start.min(fill.y_wpu.max(0));
-            saw_content = true;
-        }
-        y_end = y_end.max(fill.y_wpu + fill.height_wpu.max(0));
-    }
-    for rule in &p.table_rules {
-        let ry0 = rule.y0_wpu.min(rule.y1_wpu).max(0);
-        let ry1 = rule.y0_wpu.max(rule.y1_wpu) + rule.thickness_wpu.max(12);
-        if !saw_content {
-            y_start = y_start.min(ry0);
-            saw_content = true;
-        }
-        y_end = y_end.max(ry1);
-    }
-    if !saw_content {
-        y_end = y_start + 400;
-    } else {
-        y_end = y_end.max(y_start + 400) + 120;
-    }
-    y_end = y_end.min(p.page_height_wpu.max(y_start + 200));
-    (y_start, y_end)
-}
-
 fn compute_page_geometry(
     doc_layout: &DocumentLayout,
     config: &RenderConfig,
@@ -2903,11 +3071,16 @@ fn compute_page_geometry(
     let mut stack_y: Vec<i32> = Vec::with_capacity(page_count);
     for (i, p) in doc_layout.pages.iter().enumerate() {
         if i > 0 {
+            if same_sheet(&doc_layout.pages[i - 1], p) {
+                stack_y.push(stack_y[i - 1]);
+                continue;
+            }
             total_content_h_px += INTER_PAGE_GAP_PX;
         }
         stack_y.push(total_content_h_px);
-        let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
-        let ph_raw = Wpu(p.page_height_wpu).to_pixels(config.dpi).max(1);
+        let (sheet_w_wpu, sheet_h_wpu) = sheet_size_wpu(p);
+        let pw_raw = Wpu(sheet_w_wpu).to_pixels(config.dpi).max(1);
+        let ph_raw = Wpu(sheet_h_wpu).to_pixels(config.dpi).max(1);
         let (pw, ph) = if zoom_scale.is_one() {
             (pw_raw, ph_raw)
         } else {
@@ -2938,10 +3111,15 @@ fn compute_page_geometry(
                         zoom_scale.scale_i32(ph_raw).max(1),
                     )
                 };
-                let default_x = ((config.width_px as i32) - pw) / 2;
-                let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px;
+                let paper_w = zoom_scale
+                    .scale_i32(Wpu(sheet_size_wpu(p).0).to_pixels(config.dpi).max(1))
+                    .max(1);
+                let (dx, dy) = page_offset_px(p, config.dpi, zoom_scale);
+                let default_x = ((config.width_px as i32) - paper_w) / 2;
+                let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px + dx;
                 let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px
                     + stack_y[i]
+                    + dy
                     - target_origin_offset;
                 rects.push(PageScreenRect {
                     page_index: i,
@@ -2966,7 +3144,7 @@ fn compute_page_geometry(
                     draft_h_px += DRAFT_BREAK_GAP_PX;
                 }
                 draft_stack_y.push(draft_h_px);
-                let (y_start_wpu, y_end_wpu) = draft_page_bounds_wpu(p);
+                let (y_start_wpu, y_end_wpu) = p.draft_bounds_wpu();
                 let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
                 let sh_raw = Wpu(y_end_wpu - y_start_wpu).to_pixels(config.dpi).max(24);
                 let (pw, sh) = if zoom_scale.is_one() {
@@ -3111,6 +3289,23 @@ fn compute_page_geometry(
     )
 }
 
+/// Compare what is painted: an edit changes the token numbers of everything after it.
+fn same_but_for_token<T: Clone + PartialEq>(
+    a: &[T],
+    b: &[T],
+    token: fn(&mut T) -> &mut usize,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x == y || {
+                let (mut x, mut y) = (x.clone(), y.clone());
+                *token(&mut x) = 0;
+                *token(&mut y) = 0;
+                x == y
+            }
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn page_diff_vertical_band(
     old_p: &PageLayout,
@@ -3118,6 +3313,7 @@ fn page_diff_vertical_band(
     rect: &PageScreenRect,
     gap_after: i32,
     selection_changed: bool,
+    [old_spell, new_spell]: [&[(usize, usize)]; 2],
     dpi: u32,
     scale: ScaleRatio,
     split_y: i32,
@@ -3152,15 +3348,32 @@ fn page_diff_vertical_band(
         || old_p.footnote_lines != new_p.footnote_lines
         || old_p.footnote_rules != new_p.footnote_rules
         || old_p.endnote_lines != new_p.endnote_lines
-        || old_p.comments != new_p.comments
+        || !same_but_for_token(&old_p.comments, &new_p.comments, |c| &mut c.token_index)
         || old_p.hyperlinks != new_p.hyperlinks
-        || old_p.graphics_boxes != new_p.graphics_boxes
+        || !same_but_for_token(&old_p.graphics_boxes, &new_p.graphics_boxes, |b| {
+            &mut b.token_index
+        })
     {
         return page_span();
     }
-    if old_p.lines == new_p.lines {
-        return None;
-    }
+    // Token numbers after an edit change on every line; only what is painted matters here.
+    let marked = |spans: &[(usize, usize)], g: &wp_core::PositionedGlyph| {
+        spans
+            .iter()
+            .any(|&(lo, hi)| (lo..hi).contains(&g.token_index))
+    };
+    let same = |a: &LayoutLine, b: &LayoutLine| {
+        a.y_top_wpu == b.y_top_wpu
+            && a.line_height_wpu == b.line_height_wpu
+            && a.glyphs.len() == b.glyphs.len()
+            && a.glyphs.iter().zip(&b.glyphs).all(|(x, y)| {
+                wp_core::PositionedGlyph {
+                    token_index: y.token_index,
+                    ..x.clone()
+                } == *y
+                    && marked(old_spell, x) == marked(new_spell, y)
+            })
+    };
 
     let mut min_y = i32::MAX;
     let mut max_y = i32::MIN;
@@ -3175,7 +3388,7 @@ fn page_diff_vertical_band(
         max_lh = max_lh.max(lh);
     };
     for i in 0..common {
-        if old_p.lines[i] != new_p.lines[i] {
+        if !same(&old_p.lines[i], &new_p.lines[i]) {
             record(&old_p.lines[i]);
             record(&new_p.lines[i]);
         }
@@ -3307,7 +3520,7 @@ fn unpaired_reveal_label(doc: &Document, tok: &Token) -> (String, bool) {
             return (resolved.trim_matches(|c| c == '[' || c == ']').to_string(), false);
         }
     }
-    match tok {
+    match &*tok.typed() {
         Token::HardReturn => ("HRt".to_string(), true),
         Token::SoftReturn => ("SRt".to_string(), true),
         Token::HardPage => ("HPg".to_string(), true),
@@ -3349,5 +3562,41 @@ fn unpaired_reveal_label(doc: &Document, tok: &Token) -> (String, bool) {
             }
         }
         other => (other.to_string().trim_matches(|c| c == '[' || c == ']').to_string(), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn characters_no_font_can_draw_are_hollow_boxes() {
+        let mut renderer = PageRenderer::with_font_dirs(&[]);
+        renderer.catalog = FontCatalog::empty();
+        let mut doc = Document::new();
+        doc.insert_str("HHHH");
+        doc.insert_token(Token::AttrOn(Attribute::Bold));
+        let config = RenderConfig {
+            show_reveal_codes: true,
+            ..RenderConfig::default()
+        };
+        let buffer = renderer.render(&doc, &config);
+        let w = buffer.width() as usize;
+        let px = buffer.as_bytes();
+        let black = |x: usize, y: usize| px[(y * w + x) * 4..][..4] == [0, 0, 0, 255];
+        let mut boxes = 0;
+        for y in 0..buffer.height() as usize - 5 {
+            for x in 0..w - 5 {
+                assert!(
+                    !(0..9).all(|i| black(x + i % 3, y + i / 3)),
+                    "solid black at ({x}, {y})"
+                );
+                // Top-left corner of an outline whose inside is empty.
+                let corner = (0..4).all(|i| black(x + i, y) && black(x, y + i));
+                boxes += usize::from(corner && !black(x + 1, y + 1));
+            }
+        }
+        // Four letters on the page and in the pane, plus the Bold chip label.
+        assert!(boxes >= 8, "{boxes} hollow boxes");
     }
 }

@@ -1,9 +1,11 @@
 //! Clean-room proofing engine: Spell Checker, QuickCorrect, and Thesaurus.
 //!
 //! Zero external crates, zero OS/GUI dependencies, and 100% deterministic output.
-//! All built-in wordlists, QuickCorrect entries, and thesaurus clusters are clean-room.
+//! QuickCorrect entries and thesaurus clusters are clean-room; the built-in word list is SCOWL
+//! (see `lexicon.rs`), never anything taken from WordPerfect.
 
 use crate::document::Document;
+use crate::lexicon;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -59,6 +61,9 @@ struct AffixRule {
 /// Clean-room Spell Dictionary with built-in English lexicon, morphology, and Hunspell `.dic`/`.aff` loading.
 #[derive(Debug, Clone)]
 pub struct SpellDictionary {
+    /// The static SCOWL list in `lexicon` is consulted when set.
+    builtin: bool,
+    /// Words loaded from external word lists / Hunspell dictionaries.
     words: BTreeSet<String>,
     user_words: BTreeSet<String>,
     skip_all: BTreeSet<String>,
@@ -73,20 +78,18 @@ impl Default for SpellDictionary {
 }
 
 impl SpellDictionary {
-    /// Construct a dictionary preloaded with the built-in clean-room English lexicon.
+    /// Construct a dictionary backed by the built-in English lexicon.
     pub fn new() -> Self {
-        let mut dict = Self::empty();
-        for group in BUILTIN_WORD_GROUPS {
-            for w in group.split_whitespace() {
-                dict.words.insert(w.to_ascii_lowercase());
-            }
+        Self {
+            builtin: true,
+            ..Self::empty()
         }
-        dict
     }
 
     /// Construct an empty dictionary (useful for deterministic unit tests or custom-only dicts).
     pub fn empty() -> Self {
         Self {
+            builtin: false,
             words: BTreeSet::new(),
             user_words: BTreeSet::new(),
             skip_all: BTreeSet::new(),
@@ -97,7 +100,8 @@ impl SpellDictionary {
 
     /// Total base word count (excluding user words).
     pub fn base_word_count(&self) -> usize {
-        self.words.len()
+        let builtin = if self.builtin { lexicon::word_count() } else { 0 };
+        builtin + self.words.len()
     }
 
     /// Read-only view of the user supplementary dictionary.
@@ -107,7 +111,7 @@ impl SpellDictionary {
 
     /// Add a word to the user supplementary dictionary.
     pub fn add_user_word(&mut self, word: &str) -> bool {
-        let norm = word.trim().to_ascii_lowercase();
+        let norm = normalize_key(word);
         if norm.is_empty() {
             return false;
         }
@@ -116,7 +120,7 @@ impl SpellDictionary {
 
     /// Remove a word from the user supplementary dictionary.
     pub fn remove_user_word(&mut self, word: &str) -> bool {
-        self.user_words.remove(&word.trim().to_ascii_lowercase())
+        self.user_words.remove(&normalize_key(word))
     }
 
     /// Export user supplementary dictionary words deterministically (`LF`-only).
@@ -146,7 +150,7 @@ impl SpellDictionary {
 
     /// Ignore a word for the remainder of the current session.
     pub fn skip_all_word(&mut self, word: &str) {
-        let norm = word.trim().to_ascii_lowercase();
+        let norm = normalize_key(word);
         if !norm.is_empty() {
             self.skip_all.insert(norm);
         }
@@ -202,11 +206,11 @@ impl SpellDictionary {
                 Some((s, f)) => (s, f),
                 None => (entry, ""),
             };
-            let stem = stem_raw.to_ascii_lowercase();
+            let stem = normalize_key(stem_raw);
             if stem.is_empty() || !stem.chars().any(|c| c.is_alphabetic()) {
                 continue;
             }
-            if self.words.insert(stem.clone()) {
+            if self.insert_base_word(stem.clone()) {
                 added += 1;
             }
             if !flags.is_empty() {
@@ -214,7 +218,7 @@ impl SpellDictionary {
                     if let Some(rules) = prefixes.get(&ch) {
                         for r in rules {
                             if let Some(derived) = apply_prefix_rule(&stem, r) {
-                                if self.words.insert(derived) {
+                                if self.insert_base_word(derived) {
                                     added += 1;
                                 }
                             }
@@ -223,7 +227,7 @@ impl SpellDictionary {
                     if let Some(rules) = suffixes.get(&ch) {
                         for r in rules {
                             if let Some(derived) = apply_suffix_rule(&stem, r) {
-                                if self.words.insert(derived) {
+                                if self.insert_base_word(derived) {
                                     added += 1;
                                 }
                             }
@@ -233,6 +237,14 @@ impl SpellDictionary {
             }
         }
         added
+    }
+
+    /// Add an external word unless the built-in list already has it.
+    fn insert_base_word(&mut self, lower: String) -> bool {
+        if self.builtin && lexicon::accepts(&lower) {
+            return false;
+        }
+        self.words.insert(lower)
     }
 
     /// Load an external dictionary file (`.dic` or plain wordlist), auto-loading sibling `.aff`.
@@ -283,7 +295,7 @@ impl SpellDictionary {
     /// Return `true` if `word` is accepted as spelled correctly under current dictionary + rules.
     pub fn check_word(&self, word: &str) -> bool {
         let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
-        if trimmed.is_empty() || trimmed.len() == 1 {
+        if trimmed.chars().count() <= 1 {
             return true;
         }
         if self.options.ignore_words_with_numbers && trimmed.chars().any(|c| c.is_ascii_digit()) {
@@ -297,57 +309,70 @@ impl SpellDictionary {
         if !has_alpha {
             return true;
         }
-        if self.options.ignore_all_caps && is_all_caps_word(trimmed) {
-            return true;
-        }
-        // Ignore pure non-ASCII/extended symbol words when using an ASCII-centric dictionary.
-        if trimmed.chars().any(|c| !c.is_ascii() && c.is_alphabetic()) {
-            let lower_u = trimmed.to_lowercase();
-            if self.contains_exact_lower(&lower_u) {
-                return true;
-            }
-            // Allow common loanwords if diacritics are stripped and base matches.
-            let stripped = strip_common_diacritics(&lower_u);
-            if self.contains_exact_lower(&stripped) || self.is_morph_valid(&stripped) {
-                return true;
-            }
-            return false;
-        }
-
-        let lower = trimmed.to_ascii_lowercase();
-        if self.contains_exact_lower(&lower) {
+        // The word list is ASCII: accented letters match their plain letter.
+        let folded = fold_word(trimmed);
+        if self.contains_exact_lower(&normalize_key(trimmed)) || self.check_plain(&folded) {
             return true;
         }
 
         // Possessives and common contractions.
-        if let Some(stem) = lower.strip_suffix("'s").or_else(|| lower.strip_suffix("’s")) {
-            return !stem.is_empty() && self.check_lower_or_morph(stem);
-        }
-        if let Some(stem) = lower.strip_suffix('\'').or_else(|| lower.strip_suffix('’')) {
-            if stem.ends_with('s') && self.check_lower_or_morph(stem) {
-                return true;
-            }
-        }
-        if is_known_contraction(&lower) {
+        if is_known_contraction(&folded.to_ascii_lowercase()) {
             return true;
         }
-
-        // Hyphenated compounds: accept if every component is valid.
-        if lower.contains('-') {
-            let parts: Vec<&str> = lower.split('-').filter(|p| !p.is_empty()).collect();
-            if parts.len() >= 2 && parts.iter().all(|p| self.check_lower_or_morph(p)) {
-                return true;
-            }
+        if let Some(stem) = strip_possessive(&folded) {
+            return self.check_compound(stem);
         }
-
-        self.is_morph_valid(&lower)
+        self.check_compound(&folded)
     }
 
-    fn check_lower_or_morph(&self, lower: &str) -> bool {
-        if lower.len() <= 1 || lower.chars().all(|c| c.is_ascii_digit()) {
+    /// Check a word without `'s`; hyphenated compounds are accepted if every component is valid.
+    fn check_compound(&self, word: &str) -> bool {
+        if self.check_plain(word) {
             return true;
         }
-        self.contains_exact_lower(lower) || self.is_morph_valid(lower)
+        // co-ordinator is as good as coordinator.
+        if let Some((first, rest)) = word.split_once('-') {
+            if is_combining_prefix(first)
+                && !rest.contains('-')
+                && self.check_plain(&format!("{first}{}", rest.to_ascii_lowercase()))
+            {
+                return true;
+            }
+        }
+        let mut parts = word.split('-').filter(|p| !p.is_empty()).peekable();
+        word.contains('-')
+            && parts.peek().is_some()
+            && parts.all(|p| is_combining_prefix(p) || self.check_plain(p))
+    }
+
+    /// Check one plain word (accents already folded, original casing).
+    fn check_plain(&self, word: &str) -> bool {
+        if word.len() <= 1 || word.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        if self.options.ignore_all_caps && (is_all_caps_word(word) || is_acronym_plural(word)) {
+            return true;
+        }
+        let lower = word.to_ascii_lowercase();
+        if self.contains_exact_lower(&lower) {
+            return true;
+        }
+        if self.builtin {
+            if lexicon::accepts(word) {
+                return true;
+            }
+            // The list has all regular inflections, so only prefixes that combine freely are
+            // stripped, and only from long words ("inthe" must not pass as in + the).
+            for prefix in ["non", "un", "re", "pre", "anti", "multi", "semi", "super", "inter"] {
+                if let Some(rest) = lower.strip_prefix(prefix) {
+                    if rest.len() >= 5 && lexicon::accepts(rest) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // Inflections of loaded and user words.
+        self.is_morph_valid(&lower)
     }
 
     fn is_morph_valid(&self, lower: &str) -> bool {
@@ -511,22 +536,118 @@ impl SpellDictionary {
         false
     }
 
-    /// Scan all words inside a `Document` and return `(start_tok, end_tok, word)`.
+    /// Find every spelling issue in a `Document`, with suggestions.
     pub fn check_document(&self, doc: &Document) -> Vec<SpellIssue> {
-        self.check_document_range(doc, 0)
+        self.check_document_range(doc, 0, usize::MAX, true)
     }
 
     /// Find the first spelling issue at or after token index `from_tok`.
     pub fn check_document_from(&self, doc: &Document, from_tok: usize) -> Option<SpellIssue> {
-        self.check_document_range(doc, from_tok).into_iter().next()
+        self.check_document_range(doc, from_tok, 1, true)
+            .into_iter()
+            .next()
     }
 
-    fn check_document_range(&self, doc: &Document, from_tok: usize) -> Vec<SpellIssue> {
-        let words = scan_document_words(doc);
+    /// Find every issue, but compute suggestions for the first one only (for stepping dialogs).
+    pub fn check_document_stepwise(&self, doc: &Document) -> Vec<SpellIssue> {
+        let mut issues = self.check_document_range(doc, 0, usize::MAX, false);
+        self.fill_suggestions(issues.first_mut());
+        issues
+    }
+
+    /// The issue covering token `tok`, with suggestions.
+    pub fn issue_at_token(&self, doc: &Document, tok: usize) -> Option<SpellIssue> {
+        let mut found = self
+            .check_document_range(doc, 0, usize::MAX, false)
+            .into_iter()
+            .find(|iss| (iss.start_tok..=iss.end_tok).contains(&tok));
+        self.fill_suggestions(found.as_mut());
+        found
+    }
+
+    fn fill_suggestions(&self, issue: Option<&mut SpellIssue>) {
+        if let Some(iss) = issue {
+            if iss.kind == SpellIssueKind::Misspelled {
+                iss.suggestions = self.suggest(&iss.word, 8);
+            }
+        }
+    }
+
+    /// Token spans of all issues without computing suggestions (for as-you-go marking).
+    pub fn issue_spans(&self, doc: &Document) -> Vec<(usize, usize)> {
+        self.check_document_range(doc, 0, usize::MAX, false)
+            .into_iter()
+            .map(|iss| (iss.start_tok, iss.end_tok))
+            .collect()
+    }
+
+    /// `issue_spans` for the text shown in a window: tokens `range`, widened to the nearest codes
+    /// or line ends that no word and no pair of repeated words can cross.
+    pub fn issue_spans_in(
+        &self,
+        doc: &Document,
+        range: std::ops::Range<usize>,
+    ) -> Vec<(usize, usize)> {
+        use crate::codes::Token;
+        let t = doc.tokens();
+        let stops = |i: usize| {
+            matches!(
+                t.get(i),
+                None | Some(
+                    Token::HardReturn | Token::HardPage | Token::Tab | Token::RawVariable(_)
+                )
+            )
+        };
+        let lo = (0..range.start.min(t.len()))
+            .rev()
+            .find(|&i| stops(i))
+            .map_or(0, |i| i + 1);
+        let hi = (range.end..t.len()).find(|&i| stops(i)).unwrap_or(t.len());
+        self.check_words(
+            doc,
+            scan_words_in(doc, lo.max(doc.min_cursor())..hi),
+            0,
+            usize::MAX,
+            false,
+        )
+        .into_iter()
+        .map(|iss| (iss.start_tok, iss.end_tok))
+        .collect()
+    }
+
+    fn check_document_range(
+        &self,
+        doc: &Document,
+        from_tok: usize,
+        max_issues: usize,
+        with_suggestions: bool,
+    ) -> Vec<SpellIssue> {
+        self.check_words(
+            doc,
+            scan_document_words(doc),
+            from_tok,
+            max_issues,
+            with_suggestions,
+        )
+    }
+
+    fn check_words(
+        &self,
+        doc: &Document,
+        words: Vec<(usize, usize, String)>,
+        from_tok: usize,
+        max_issues: usize,
+        with_suggestions: bool,
+    ) -> Vec<SpellIssue> {
         let mut issues = Vec::new();
         let mut prev_word: Option<(usize, String)> = None;
+        // Unknown words usually repeat, and a suggestion search walks the whole list.
+        let mut suggested: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
         for (start_tok, end_tok, word) in words {
+            if issues.len() >= max_issues {
+                break;
+            }
             if end_tok <= from_tok {
                 prev_word = Some((end_tok, word));
                 continue;
@@ -551,7 +672,8 @@ impl SpellDictionary {
             }
             if self.options.check_irregular_caps && has_irregular_two_caps(&word) {
                 let fixed = fix_two_caps(&word);
-                if self.check_word(&fixed) {
+                let known = self.contains_exact_lower(&normalize_key(&word));
+                if !known && self.check_word(&fixed) {
                     issues.push(SpellIssue {
                         start_tok,
                         end_tok,
@@ -564,7 +686,14 @@ impl SpellDictionary {
                 }
             }
             if !self.check_word(&word) {
-                let suggestions = self.suggest(&word, 8);
+                let suggestions = if with_suggestions {
+                    suggested
+                        .entry(word.clone())
+                        .or_insert_with(|| self.suggest(&word, 8))
+                        .clone()
+                } else {
+                    Vec::new()
+                };
                 issues.push(SpellIssue {
                     start_tok,
                     end_tok,
@@ -579,7 +708,10 @@ impl SpellDictionary {
         issues
     }
 
-    /// Generate up to `max_results` deterministic spelling suggestions ranked by Damerau-Levenshtein distance.
+    /// Generate up to `max_results` deterministic spelling suggestions, best first.
+    ///
+    /// Candidates are at most two edits away (one for short words) and are ranked by how likely
+    /// the edit is as a typing error, then by how common the word is.
     pub fn suggest(&self, word: &str, max_results: usize) -> Vec<String> {
         if max_results == 0 {
             return Vec::new();
@@ -588,119 +720,373 @@ impl SpellDictionary {
         if trimmed.is_empty() {
             return Vec::new();
         }
-        let target = trimmed.to_ascii_lowercase();
-        let t_chars: Vec<char> = target.chars().collect();
-        let t_len = t_chars.len();
-        let max_dist = if t_len <= 3 { 1 } else { 2 };
-
-        let mut scored: Vec<(usize, u8, usize, &str)> = Vec::new();
-        let t_first = t_chars[0];
-
-        for w in self.words.iter().chain(self.user_words.iter()) {
-            let cand = w.as_str();
-            if cand == target {
-                continue;
+        let folded = fold_word(trimmed);
+        if let Some(stem) = strip_possessive(&folded) {
+            let tail = &folded[stem.len()..];
+            if self.check_compound(stem) {
+                return Vec::new();
             }
-            let c_len = cand.chars().count();
-            let len_diff = t_len.abs_diff(c_len);
-            if len_diff > max_dist {
-                continue;
-            }
-            let dist = damerau_levenshtein(&t_chars, cand, max_dist);
-            if dist <= max_dist {
-                let first_mismatch = u8::from(cand.chars().next() != Some(t_first));
-                scored.push((dist, first_mismatch, len_diff, cand));
+            return self
+                .suggest(stem, max_results)
+                .into_iter()
+                .map(|s| s + tail)
+                .collect();
+        }
+        // Correct only the wrong component of a compound.
+        if folded.contains('-') {
+            let parts: Vec<&str> = folded.split('-').collect();
+            let mut bad = (0..parts.len()).filter(|&i| !self.check_compound(parts[i]));
+            if let (Some(i), None) = (bad.next(), bad.next()) {
+                let (before, after) = (parts[..i].join("-"), parts[i + 1..].join("-"));
+                return self
+                    .suggest(parts[i], max_results)
+                    .into_iter()
+                    .map(|s| {
+                        let mut out = before.clone();
+                        for piece in [s.as_str(), after.as_str()] {
+                            if !out.is_empty() && !piece.is_empty() {
+                                out.push('-');
+                            }
+                            out.push_str(piece);
+                        }
+                        out
+                    })
+                    .collect();
             }
         }
 
+        let target = folded.to_lowercase();
+        let max_dist = if target.chars().count() <= 3 { 1 } else { 2 };
+        let is_name = trimmed.chars().next().is_some_and(char::is_uppercase);
+        let mut scored: Vec<(u32, String)> = Vec::new();
+        self.for_each_candidate(&target, max_dist, |cand, tier, lower_ok, dist| {
+            let mut cost = typing_cost(target.as_bytes(), cand.as_bytes());
+            cost += 2 * u32::from(tier);
+            if dist == 0 {
+                cost = 0; // Only the capital is missing: "london".
+            } else if !lower_ok {
+                cost += if is_name { 2 } else { 10 };
+            }
+            let text = if lower_ok {
+                cand.to_string()
+            } else {
+                lexicon::find(cand).map_or_else(|| cand.to_string(), |e| e.preferred_case(cand))
+            };
+            scored.push((cost, text));
+        });
+        if let Some((a, b, tier)) = split_joined_words(&target) {
+            scored.push((12 + 2 * u32::from(tier), format!("{a} {b}")));
+        }
+        if let Some(known) = known_typo(&target) {
+            scored.push((0, known.to_string()));
+        }
         scored.sort();
-        scored.dedup_by(|a, b| a.3 == b.3);
-        scored
-            .into_iter()
-            .take(max_results)
-            .map(|(_, _, _, cand)| match_word_case(trimmed, cand))
-            .collect()
+
+        let mut out: Vec<String> = Vec::new();
+        for (_, cand) in scored {
+            if out.len() >= max_results {
+                break;
+            }
+            let cased = match_word_case(trimmed, &cand);
+            if !out.contains(&cased) {
+                out.push(cased);
+            }
+        }
+        out
     }
+
+    /// Visit `(word, tier, may be lowercase, edit distance)` for all candidates near `target`.
+    fn for_each_candidate(
+        &self,
+        target: &str,
+        max_dist: u8,
+        mut visit: impl FnMut(&str, u8, bool, u8),
+    ) {
+        if self.builtin {
+            lexicon::for_each_near(target.as_bytes(), max_dist, |w, e, d| {
+                visit(w, e.tier, e.has_lowercase_form(), d);
+            });
+        }
+        let chars: Vec<char> = target.chars().collect();
+        for (set, tier) in [(&self.words, 3u8), (&self.user_words, 1u8)] {
+            for w in set {
+                let d = damerau_levenshtein(&chars, w, max_dist.into());
+                if (1..=usize::from(max_dist)).contains(&d) {
+                    visit(w, tier, true, d as u8);
+                }
+            }
+        }
+    }
+
+    /// Corrections that are safe to apply without asking, in document order.
+    ///
+    /// Everything doubtful is left alone: a word is changed only if it is a well-known typing
+    /// error, or if swapping two neighbouring letters or fixing one doubled letter gives a common
+    /// word and nothing else in the dictionary is as close. Names, words with digits, accents or codes inside,
+    /// abbreviations, parts of paths and addresses, repeated unknown terms, doubled words, words
+    /// next to another unknown word (a foreign phrase or a reference) and text that does not look
+    /// like English are never changed.
+    pub fn auto_corrections(&self, doc: &Document) -> Vec<(SpellIssue, String)> {
+        let words = scan_document_words(doc);
+        let issues = self.check_document_range(doc, 0, usize::MAX, false);
+        let mut occurrences: BTreeMap<&str, usize> = BTreeMap::new();
+        for iss in &issues {
+            *occurrences.entry(&iss.word).or_default() += 1;
+        }
+        if words.len() >= 20 && issues.len() * 4 > words.len() {
+            return Vec::new();
+        }
+        let mut fixes: Vec<(SpellIssue, String)> = Vec::new();
+        // Start positions of misspelled words that stay as they are.
+        let mut unresolved: BTreeSet<usize> = BTreeSet::new();
+        for iss in &issues {
+            match self.auto_correction(doc, iss, occurrences[iss.word.as_str()]) {
+                Some(text) => fixes.push((iss.clone(), text)),
+                None if iss.kind == SpellIssueKind::Misspelled => {
+                    unresolved.insert(iss.start_tok);
+                }
+                None => {}
+            }
+        }
+        fixes.retain(|(iss, _)| {
+            let i = words.partition_point(|w| w.0 < iss.start_tok);
+            let next_to = |n: usize| words.get(n).is_some_and(|w| unresolved.contains(&w.0));
+            !next_to(i + 1) && !i.checked_sub(1).is_some_and(next_to)
+        });
+        fixes
+    }
+
+    fn auto_correction(&self, doc: &Document, iss: &SpellIssue, times: usize) -> Option<String> {
+        use crate::codes::Token;
+
+        let word = iss.word.as_str();
+        let char_at = |i: usize| match doc.tokens().get(i) {
+            Some(Token::Char(c)) => Some(*c),
+            _ => None,
+        };
+        // The span must be exactly the letters of the word: no codes that a replacement would drop.
+        if !word.bytes().all(|b| b.is_ascii_alphabetic())
+            || iss.end_tok - iss.start_tok != word.len()
+            || self.skip_all.contains(&word.to_ascii_lowercase())
+        {
+            return None;
+        }
+        let before = iss.start_tok.checked_sub(1).and_then(char_at);
+        let after = char_at(iss.end_tok);
+        let glued = |c: char| matches!(c, '@' | '/' | '\\' | '_' | ':' | '.' | '~' | '=' | '&' | '-');
+        if before.is_some_and(glued)
+            || after.is_some_and(|c| {
+                glued(c) && char_at(iss.end_tok + 1).is_some_and(|n| !n.is_whitespace())
+            })
+        {
+            return None;
+        }
+
+        let lower = word.to_ascii_lowercase();
+        if iss.kind == SpellIssueKind::IrregularCase {
+            let common = lexicon::find(&lower)
+                .is_some_and(|e| e.has_lowercase_form() && e.tier <= 3);
+            return common.then(|| fix_two_caps(word));
+        }
+        if iss.kind != SpellIssueKind::Misspelled {
+            return None;
+        }
+        // An unknown capitalized word may be a name, even at the start of a sentence ("Teh").
+        if word != lower {
+            return None;
+        }
+        if let Some(known) = known_typo(&lower) {
+            // Very short ones could be abbreviations unless letters are merely swapped.
+            let sure = lower.len() > 3 || (lower.len() == 3 && same_letters(&lower, known));
+            return sure.then(|| known.to_string());
+        }
+        if lower.len() < 6
+            || times > 2
+            || split_joined_words(&lower).is_some()
+            || (after == Some('.') && lower.len() <= 6)
+        {
+            return None;
+        }
+        let mut found: Option<(String, u8, bool)> = None;
+        let mut count = 0usize;
+        self.for_each_candidate(&lower, 1, |cand, tier, lower_ok, _| {
+            count += 1;
+            found = Some((cand.to_string(), tier, lower_ok));
+        });
+        match found {
+            Some((cand, tier, true)) if count == 1 && tier <= 2 && is_swap_or_doubling(&lower, &cand) => {
+                Some(cand)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `true` if `good` is `bad` with two neighbouring letters swapped, or one consonant wrongly
+/// doubled or not doubled. Edits that touch the last letter do not count: that is how inflections
+/// differ. Other single edits too often turn a rare but correct word into another one
+/// (`epoxides` / `epoxies`, `mortalities` / `moralities`), and so do doubled vowels
+/// (`vaccinees` / `vaccines`) and swaps in short words (`lettres` / `letters`) or in the ending
+/// `-aire` (`luminaires` / `luminaries`). `ie` for `ei` is an error at any length.
+fn is_swap_or_doubling(bad: &str, good: &str) -> bool {
+    let (a, b) = (bad.as_bytes(), good.as_bytes());
+    let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    if a.len() == b.len() {
+        let swapped = a[head..].len() >= 3
+            && a[head] == b[head + 1]
+            && a[head + 1] == b[head]
+            && a[head + 2..] == b[head + 2..];
+        let french = bad.ends_with("aire") || bad.ends_with("aires");
+        return swapped
+            && (matches!(&a[head..head + 2], b"ie" | b"ei") || (a.len() >= 9 && !french));
+    }
+    // The run of equal letters differs in length by one, so `head` is just past the shorter run.
+    let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
+    long.len() == short.len() + 1
+        && head > 0
+        && head < short.len()
+        && !is_vowel(long[head])
+        && long[head] == long[head - 1]
+        && long[head + 1..] == short[head..]
+}
+
+/// `true` if the two words are anagrams.
+fn same_letters(a: &str, b: &str) -> bool {
+    let (mut a, mut b) = (a.as_bytes().to_vec(), b.as_bytes().to_vec());
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
+}
+
+fn is_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+}
+
+/// Well-known typing errors with a fixed correction (shared with QuickCorrect).
+fn known_typo(lower: &str) -> Option<&'static str> {
+    BUILTIN_QUICK_CORRECT
+        .iter()
+        .find(|(from, to)| *from == lower && from != to && from.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(|(_, to)| *to)
+}
+
+/// `ofthe` -> `of the`: both halves must be very common words. Returns the rarer half's tier.
+fn split_joined_words(lower: &str) -> Option<(&str, &str, u8)> {
+    let tier_of = |w: &str| match w {
+        "a" | "i" => Some(0),
+        _ if w.len() < 2 => None,
+        _ => lexicon::find(w)
+            .filter(|e| e.has_lowercase_form() && e.tier <= 1)
+            .map(|e| e.tier),
+    };
+    if !lower.is_ascii() {
+        return None;
+    }
+    (1..lower.len())
+        .filter_map(|i| {
+            let (a, b) = lower.split_at(i);
+            Some((a, b, tier_of(a)?.max(tier_of(b)?)))
+        })
+        .min_by_key(|&(a, _, tier)| (tier, std::cmp::Reverse(a.len())))
+}
+
+/// Weighted edit cost of typing `bad` when `good` was meant: swapped neighbours, wrong doubling,
+/// a missing apostrophe and confused vowels are cheaper than other slips.
+fn typing_cost(bad: &[u8], good: &[u8]) -> u32 {
+    let (m, n) = (bad.len(), good.len());
+    let width = n + 1;
+    let mut d = vec![0u32; (m + 1) * width];
+    let omit = |j: usize| match good[j] {
+        b'\'' => 2,
+        c if j > 0 && good[j - 1] == c => 5,
+        _ => 10,
+    };
+    let extra = |i: usize| if i > 0 && bad[i - 1] == bad[i] { 5 } else { 10 };
+    for i in 0..=m {
+        for j in 0..=n {
+            if i == 0 && j == 0 {
+                continue;
+            }
+            let mut v = u32::MAX;
+            if j > 0 {
+                v = v.min(d[i * width + j - 1] + omit(j - 1));
+            }
+            if i > 0 {
+                v = v.min(d[(i - 1) * width + j] + extra(i - 1));
+            }
+            if i > 0 && j > 0 {
+                let (x, y) = (bad[i - 1], good[j - 1]);
+                let sub = match x == y {
+                    true => 0,
+                    false if is_vowel(x) && is_vowel(y) => 8,
+                    false => 12,
+                };
+                v = v.min(d[(i - 1) * width + j - 1] + sub);
+                if i > 1 && j > 1 && x == good[j - 2] && bad[i - 2] == y {
+                    v = v.min(d[(i - 2) * width + j - 2] + 6);
+                }
+            }
+            d[i * width + j] = v;
+        }
+    }
+    // The first letter is rarely wrong, the last one not often ("tomatos" is a plural).
+    let first = u32::from(bad.first() != good.first()) * 6;
+    let last = u32::from(bad.last() != good.last()) * 3;
+    d[m * width + n] + first + last
 }
 
 /// Scan a `Document`'s token stream into `(start_tok, end_tok, word)` triples.
 pub fn scan_document_words(doc: &Document) -> Vec<(usize, usize, String)> {
-    use crate::codes::Token;
+    scan_words_in(doc, doc.min_cursor()..doc.tokens().len())
+}
+
+fn scan_words_in(doc: &Document, range: std::ops::Range<usize>) -> Vec<(usize, usize, String)> {
+    use crate::codes::{Token, HYPH_CANCEL, HYPH_HARD, HYPH_SOFT, HYPH_SOFT_RETURN};
 
     let mut out = Vec::new();
     let tokens = doc.tokens();
-    let min_c = doc.min_cursor();
-    let len = tokens.len();
 
-    let mut cur_word = String::new();
-    let mut word_start = 0usize;
-    let mut word_end = 0usize;
+    // Current word as (token index, char), so trimmed spans stay exact when codes interleave.
+    let mut cur: Vec<(usize, char)> = Vec::new();
 
-    let flush = |out: &mut Vec<(usize, usize, String)>,
-                 cur: &mut String,
-                 start: usize,
-                 end: usize| {
-        if cur.is_empty() {
-            return;
-        }
-        // Trim leading/trailing apostrophes/hyphens accurately adjusting token spans.
-        let mut s = start;
-        let mut e = end;
-        let chars: Vec<char> = cur.chars().collect();
-        let mut l = 0usize;
-        let mut r = chars.len();
-        while l < r && matches!(chars[l], '\'' | '’' | '-') {
-            l += 1;
-            s += 1;
-        }
-        while r > l && matches!(chars[r - 1], '\'' | '’' | '-') {
-            r -= 1;
-            e = e.saturating_sub(1);
-        }
-        if l < r {
-            let trimmed: String = chars[l..r].iter().collect();
-            if trimmed.chars().any(|c| c.is_alphanumeric()) {
-                out.push((s, e, trimmed));
-            }
+    fn is_joiner(c: char) -> bool {
+        matches!(c, '\'' | '’' | '-')
+    }
+    let flush = |out: &mut Vec<(usize, usize, String)>, cur: &mut Vec<(usize, char)>| {
+        // Trim leading/trailing apostrophes/hyphens.
+        let first = cur.iter().position(|&(_, c)| !is_joiner(c));
+        let last = cur.iter().rposition(|&(_, c)| !is_joiner(c));
+        if let (Some(l), Some(r)) = (first, last) {
+            let word: String = cur[l..=r].iter().map(|&(_, c)| c).collect();
+            out.push((cur[l].0, cur[r].0 + 1, word));
         }
         cur.clear();
     };
 
-    for idx in min_c..len {
+    for idx in range {
         let Some(tok) = tokens.get(idx) else {
             break;
         };
-        match tok {
-            Token::Char(ch) if ch.is_alphanumeric() || matches!(ch, '\'' | '’' | '-') => {
-                if cur_word.is_empty() {
-                    word_start = idx;
-                }
-                cur_word.push(*ch);
-                word_end = idx + 1;
-            }
+        let ch = match tok {
+            Token::Char(ch) => Some(*ch),
             Token::ExtendedChar { set, char_num } => {
-                if let Some(ch) = crate::wp_charsets::wp_extended_char_to_unicode(*set, *char_num) {
-                    if ch.is_alphanumeric() {
-                        if cur_word.is_empty() {
-                            word_start = idx;
-                        }
-                        cur_word.push(ch);
-                        word_end = idx + 1;
-                    } else {
-                        flush(&mut out, &mut cur_word, word_start, word_end);
-                    }
-                } else {
-                    flush(&mut out, &mut cur_word, word_start, word_end);
-                }
+                crate::wp_charsets::wp_extended_char_to_unicode(*set, *char_num)
             }
-            // Paired visual attributes (Bold, Italic, etc.) inside a word don't break it.
-            Token::AttrOn(_) | Token::AttrOff(_) => {}
-            _ => {
-                flush(&mut out, &mut cur_word, word_start, word_end);
-            }
+            // WP's breakable typed hyphen joins compounds like a plain one.
+            Token::RawSingleByte(HYPH_HARD) => Some('-'),
+            // Paired visual attributes (Bold, Italic, etc.) and invisible hyphenation codes
+            // inside a word don't break it.
+            Token::AttrOn(_)
+            | Token::AttrOff(_)
+            | Token::RawSingleByte(HYPH_SOFT | HYPH_SOFT_RETURN | HYPH_CANCEL) => continue,
+            _ => None,
+        };
+        match ch {
+            Some(c) if c.is_alphanumeric() || is_joiner(c) => cur.push((idx, c)),
+            _ => flush(&mut out, &mut cur),
         }
     }
-    flush(&mut out, &mut cur_word, word_start, word_end);
+    flush(&mut out, &mut cur);
     out
 }
 
@@ -755,6 +1141,56 @@ fn has_irregular_two_caps(word: &str) -> bool {
     chars[0].is_ascii_uppercase()
         && chars[1].is_ascii_uppercase()
         && chars[2..].iter().all(|c| c.is_ascii_lowercase())
+        // PCs, TVs, IDs and similar are correct as written.
+        && !is_acronym_plural(word)
+        && !lexicon::has_exact_case(word)
+}
+
+/// `CDs`, `VCRs`, `NGOs`: two or more capitals followed by a single lowercase `s`.
+fn is_acronym_plural(word: &str) -> bool {
+    word.strip_suffix('s')
+        .is_some_and(|stem| stem.chars().count() >= 2 && stem.chars().all(char::is_uppercase))
+}
+
+/// Dictionary key: lowercase, with the typographic apostrophe written as `'`.
+fn normalize_key(word: &str) -> String {
+    word.trim().to_lowercase().replace('’', "'")
+}
+
+/// Fold accents and the typographic apostrophe to ASCII, keeping the casing.
+fn fold_word(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
+        let lower: String = c.to_lowercase().collect();
+        let plain = strip_common_diacritics(&lower);
+        if plain != lower && c.is_uppercase() {
+            out.push_str(&plain.to_ascii_uppercase());
+        } else if plain != lower {
+            out.push_str(&plain);
+        } else {
+            out.push(if c == '’' { '\'' } else { c });
+        }
+    }
+    out
+}
+
+fn is_combining_prefix(part: &str) -> bool {
+    COMBINING_PREFIXES.contains(&part.to_ascii_lowercase().as_str())
+}
+
+/// `teacher's` -> `teacher`, `teachers'` -> `teachers`.
+fn strip_possessive(word: &str) -> Option<&str> {
+    word.strip_suffix("'s")
+        .or_else(|| word.strip_suffix("'S"))
+        .or_else(|| {
+            word.strip_suffix('\'')
+                .filter(|stem| stem.ends_with(['s', 'S']))
+        })
+        .filter(|stem| !stem.is_empty())
 }
 
 fn fix_two_caps(word: &str) -> String {
@@ -883,7 +1319,7 @@ fn match_word_case(source: &str, replacement: &str) -> String {
 }
 
 /// Optimal string alignment (Damerau-Levenshtein) distance with early threshold exit.
-fn damerau_levenshtein(a: &[char], b_str: &str, max_dist: usize) -> usize {
+pub(crate) fn damerau_levenshtein(a: &[char], b_str: &str, max_dist: usize) -> usize {
     let b: Vec<char> = b_str.chars().collect();
     let m = a.len();
     let n = b.len();
@@ -1138,7 +1574,7 @@ impl QuickCorrectEngine {
         // Smart quotes when typing `"` or `'`.
         if self.options.smart_quotes && (trigger_char == '"' || trigger_char == '\'') {
             let prev = if cursor >= min_c + 2 {
-                doc.tokens().get(cursor - 2).cloned()
+                doc.tokens().get(cursor - 2).map(|t| t.typed().into_owned())
             } else {
                 None
             };
@@ -1283,19 +1719,55 @@ impl QuickCorrectEngine {
     }
 }
 
+/// Abbreviations (lowercase, without the full stop) that are usually followed by more of the
+/// same sentence. WP 8.1 has such a list too: it leaves the word after `vs.`, `dr.`, `etc.` and
+/// `approx.` alone, although not the word after `mr.` or `vol.`.
+const ABBREVIATIONS: &[&str] = &[
+    "al", "approx", "apr", "aug", "ave", "blvd", "bros", "ca", "capt", "cf", "ch", "cir",
+    "co", "col", "corp", "ct", "dec", "dept", "dr", "ed", "eds", "est", "etc", "ext", "feb", "fig",
+    "figs", "ft", "gen", "gov", "hon", "hr", "hrs", "inc", "jan", "jr", "jul", "jun", "lb",
+    "lbs", "lt", "ltd", "messrs", "min", "misc", "mr", "mrs", "ms", "mt", "no", "nos", "nov",
+    "oct", "oz", "para", "pl", "pp", "pres", "prof", "pt", "rd", "ref", "rep", "rev", "sec", "sen",
+    "sept", "seq", "sgt", "sr", "st", "supp", "tel", "thu", "tue", "univ", "viz", "vol", "vols",
+    "vs", "yr", "yrs",
+];
+
+/// `true` if the full stop at `dot` belongs to an abbreviation: a listed one, a single letter
+/// (`v.`, `J.`) or letters with stops between them (`e.g.`, `p.m.`, also `...`).
+fn is_abbreviation_stop(doc: &Document, min_c: usize, dot: usize) -> bool {
+    use crate::codes::Token;
+    let mut letters = String::new();
+    let mut i = dot;
+    while i > min_c {
+        i -= 1;
+        match doc.tokens().get(i) {
+            Some(Token::Char('.')) => return letters.chars().count() <= 1,
+            Some(Token::Char(c)) if c.is_alphabetic() => letters.insert(0, *c),
+            Some(Token::Char(c)) if c.is_ascii_digit() => return false,
+            Some(Token::AttrOn(_)) | Some(Token::AttrOff(_)) => {}
+            _ => break,
+        }
+    }
+    let lower = letters.to_lowercase();
+    (letters.chars().count() == 1 && lower != "i") || ABBREVIATIONS.contains(&lower.as_str())
+}
+
 fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize) -> bool {
     use crate::codes::Token;
     let mut i = word_start;
     let mut saw_space = false;
     while i > min_c {
         i -= 1;
-        match doc.tokens().get(i) {
+        match doc.tokens().get(i).map(Token::typed).as_deref() {
             Some(Token::Char(' ')) | Some(Token::HardSpace) | Some(Token::Tab) => {
                 saw_space = true;
             }
             Some(Token::HardReturn) | Some(Token::HardPage) => return true,
             Some(Token::AttrOn(_)) | Some(Token::AttrOff(_)) => {}
-            Some(Token::Char('.' | '!' | '?')) => return saw_space,
+            Some(Token::Char('.')) => {
+                return saw_space && !is_abbreviation_stop(doc, min_c, i);
+            }
+            Some(Token::Char('!' | '?')) => return saw_space,
             Some(_) => return false,
             None => return false,
         }
@@ -1472,61 +1944,14 @@ fn morph_candidates(word: &str) -> Vec<String> {
 
 // ---- Clean-Room Built-In Data Tables ----
 
-const BUILTIN_WORD_GROUPS: &[&str] = &[
-    // Function words, pronouns, determiners, prepositions, conjunctions
-    "a an the and or but nor for yet so if then else when while where which who whom whose what that this these those is am are was were be been being have has had do does did will would shall should can could may might must ought to of in on at by with from into onto upon over under above below between among through during before after since until till against within without about around across behind beside beyond near off out up down per via vs hello hi hey bye yes no thanks sincerely regards",
-    "i me my mine myself you your yours yourself he him his himself she her hers herself it its itself we us our ours ourselves they them their theirs themselves one someone anyone everyone nobody nothing something anything everything each every either neither both all some any many much more most few fewer fewest little less least several other another such same own only just also too very quite rather almost already always never often sometimes usually seldom ever still even",
-    // Numbers, time, calendar
-    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion first second third fourth fifth sixth seventh eighth ninth tenth once twice",
-    "monday tuesday wednesday thursday friday saturday sunday january february march april may june july august september october november december day night morning afternoon evening today tomorrow yesterday week month year decade century hour minute second moment time date schedule deadline calendar agenda annual monthly weekly daily quarterly",
-    // Core verbs
-    "accept access achieve acquire act add address adjust admit adopt advance advise affect afford agree allow alter announce answer appear apply appoint appreciate approach approve argue arrange arrive ask assert assess assign assist assume assure attach attempt attend avoid award balance bear become begin behave believe belong benefit bind block break bring build buy calculate call cancel capture carry catch cause celebrate center challenge change charge check choose claim clarify clean clear close collect combine come comfort command comment commit communicate compare compete complain complete comply compose compute conceal concentrate conclude confirm connect consider consist construct consult contact contain continue contribute control convert convince copy correct count cover create cross cut",
-    "damage deal debate decide declare decline decorate decrease dedicate define delay delegate delete deliver demand demonstrate deny depend describe design desire destroy detail detect determine develop differ direct disagree disappear discover discuss display distribute divide draw dream drive drop earn edit educate effect elect eliminate enable encourage end enforce engage enhance enjoy ensure enter entertain equal escape establish estimate evaluate examine exceed exchange exclude execute exist expand expect explain explore express extend face fail fall favor fear feel fight fill final find finish fit fix flow focus follow forbid force forget forgive form forward found free gain gather generate get give go govern grant grasp greet grow guarantee guard guess guide handle happen harm hear help hesitate hide highlight hold hope hunt hurt identify ignore illustrate imagine impact implement imply import impose improve include incorporate increase indicate influence inform inhibit initiate inject inspect inspire install instruct insure integrate intend interact interpret interrupt introduce invent invest investigate invite involve isolate issue join judge jump keep kick kill know",
-    "lack land last laugh launch lay lead learn leave lend let lie lift like limit link listen live load locate lock look lose love lower maintain make manage manufacture map mark match matter mean measure meet melt mention merge might mind minimize miss mix model modify monitor motivate move multiply name navigate need negotiate note notice notify obey object observe obtain occupy occur offer omit open operate oppose optimize order organize origin originate outline overcome owe own pack page paint park participate pass pause pay perform permit persuade pick place plan play please point polish possess post pour practice praise predict prefer prepare present preserve press pretend prevent print prioritize proceed process produce program progress project promise promote prompt proof propose protect prove provide publish pull purchase pursue push put",
-    "qualify question quit quote raise reach react read realize receive recognize recommend record recover reduce refer reflect reform refuse regard register regret regulate reinforce reject relate relax release rely remain remember remind remove render renew rent repair repeat replace reply report represent request require rescue research reserve reside resolve respect respond restore restrict result retain retire return reveal review revise ride ring rise risk roll round ruin rule run rush save say scale scan scatter schedule score scratch screen scroll seal search secure see seek seem select sell send sense separate serve set settle shake shape share shift shine shoot show shrink shut sign signal simplify sing sit skip sleep slide slip smile smooth solve sort sound speak specify spend split sponsor spread stand start state stay steal step stick stop store straighten strengthen stretch strike strip strive structure struggle study submit subscribe substitute succeed suffer suggest suit summarize supply support suppose suppress surprise surround survey survive suspect suspend sustain swear switch symbol",
-    "take talk target taste teach tear tell tend term test thank think threaten throw tie toggle tolerate touch trace track trade train transfer transform translate transmit transport trap travel treat trim trouble trust try turn type understand undertake undo unify unite unlock update upgrade urge use utilize validate value vary verify view visit volunteer wait wake walk want warn wash waste watch wave wear welcome widen win wipe wish withdraw witness wonder work worry wrap write yield zoom",
-    // Core nouns
-    "ability absence abuse academy accent access accident account accuracy achievement acid action activity actor actual addition address administration adult advance advantage adventure advice affair age agency agent agreement aid aim air airport alarm album alcohol alert alias alignment alloy alternative amount analysis ancestor angle animal anniversary answer anxiety apartment apology appeal appearance apple application appointment approach approval archive area argument arm army arrangement arrival arrow article artist aspect assembly assessment asset assignment assistance association assumption atmosphere atom attack attempt attention attitude attorney audience author authority auto average award awareness",
-    "baby back background badge bag balance ball ban band bank bar bargain barrier base basis basket bath battery battle bay beach beam bean bear beat beauty bed bedroom beer beginning behavior belief bell belt bench bend benefit best bet bias bid bike bill bin bind bird birth bit bite blade blame blanket blast blend blessing blind block blog blood board boat body bomb bond bone bonus book boot border boss bottom boundary bowl box boy bracket brain branch brand breach bread break breakfast breath brick bridge brief brightness brother brush bubble bucket budget buffer bug building bulb bulk bullet bundle burden bureau bus business button buyer",
-    "cab cabin cabinet cable cafe cage cake calendar call camera camp campaign campus can canal cancel candidate candle candy canvas cap capability capacity capital captain caption car carbon card care career cargo carpet carriage carrier cart case cash cast castle cat catalog catch category cause caution cave ceiling celebration cell cellar center century cereal ceremony chain chair chairman challenge chamber champion chance change channel chaos chapter character characteristic charge charity charm chart charter chase chat check cheek cheese chef chemical chemistry chest chicken chief child childhood chin chip choice choir chord circle circuit circumstance citation citizen city claim clamp clarity class classic clause clay client cliff climate clinic clip clock clone close cloth cloud club clue cluster coach coal coast coat code coffee coil coin cold collapse collar colleague collection collector college colony color column comb combat combination comfort comic command comment commerce commission commitment committee common communication community company comparison compartment compassion compensation competition competitor complaint complement completion complex complexity compliance component composite compound compromise computer concept concern concert conclusion concrete condition conduct conference confidence conflict confusion congress connection conscience consensus consequence conservation consideration consistency console conspiracy constant constraint construction consultant consumer contact container content context continent contract contradiction contrast contribution control controversy convention conversation conversion cookie copy copyright cord core corn corner corporation correction corridor cost cottage cotton council counsel count counter country county couple courage course court courtesy cousin cover coverage crack craft crash crate cream creation creative creature credit crew crime crisis criterion critic criticism crop cross crowd crown cruise crush crystal cube cue culture cup curb cure curiosity currency current curriculum cursor curve cushion custom customer cycle",
-    "dad daily damage damp dance danger dare dark darkness dash data database date daughter dawn day daylight deal dealer debate debt decade decay deceit decimal decision deck declaration decline decoration decrease decree dedication deed default defeat defect defense deficit definition degree delay delegate deletion delight delivery demand democracy demonstration denial density department departure dependent deposit depression depth deputy description desert design designer desire desk desktop detail detection detective developer development device devil diagram dial dialogue diamond diary dictionary difference difficulty digit dignity dilemma dimension dinner dip direction director directory dirt disability disadvantage disagreement disaster disc discipline discount discourse discovery discretion disease dish disk dismissal disorder display dispute distance distinction distribution district ditch dive diversity dividend division dock doctor doctrine document domain donation donor door dose dot doubt draft drag dragon drain drama drawer dream dress drift drill drink drive driver drop drought drum duck dust duty dynamic",
-    "eagle ear earth earthquake ease east echo economy edge edition editor education effect efficiency effort egg ego elbow elder election electricity element elephant elevator elite email embassy embrace emergency emotion emphasis empire employee employer employment empty enclosure encounter encouragement end enemy energy enforcement engine engineer engineering enterprise enthusiasm entity entrance entry envelope environment epic episode epoch equality equation equipment equity era error escape essay essence estate estimate ethic evaluation eve evening event evidence evil evolution exact exam example exception excerpt excess exchange excitement excuse execution executive exercise exhibit exhibition exile exit expansion expectation expedition expense experience experiment expert explanation export exposure expression extension extent extra extract extreme eye eyebrow",
-    "fabric face facility fact factor factory faculty failure faint fair faith fall fame family fan fancy fantasy fare farm farmer fashion fat fate father fault favor favorite fear feast feather feature fee feed feedback feel feeling fellow female fence festival fever fiber fiction field fig fight figure file film filter final finance finding fine finger finish fire firm first fish fist fit flag flame flank flash flat flavor flaw fleet flesh flight float flood floor flora flour flow flower fluid flush fly foam focus fog fold folder folk follow font food fool foot football footprint force forecast forehead forest fork form format formation formula fort fortune forum forward fossil foundation founder fountain fox fraction frame framework fraud freedom freeze frequency friction friend friendship frog front frontier frost fruit fuel fun function fund fundamental funeral fur furnace furniture fury fuse future",
-    "gain galaxy gallery game gap garage garden garlic gas gate gather gauge gear gem gender gene general generation generosity genius genre gentle gesture ghost giant gift girl glance glass globe gloom glory glove glow glue goal goat gold golf good goodbye grace grade gradient grain gram grammar grand grant grape graph grasp grass gratitude grave gravity gray grease great greed green greenhouse greeting grief grid grill grin grip grocery groove ground group grove growth guarantee guard guardian guess guest guidance guide guideline guilt guitar gulf gum gun gut guy gym habit habitat hail hair half hall hallway hammer hand handful handle harbor hard hardware harmony harvest hat hatch hate hazard head headache headline headquarters health heap heart heat heaven hedge heel height heir helicopter hell helmet help herb herd heritage hero hesitation hide hierarchy high highlight highway hill hint hip hire history hit hobby hold hole holiday hollow home homeland homework honey honor hood hook hope horizon horn horror horse hospital host hostage hotel hour house household housing hub hug hull human humor hunger hunt hunter hurry hurt husband hut hybrid hydrogen hymn",
-    "ice icon idea ideal identity ideology idiom idiot idol image imagination imitation impact implementation implication import importance impression impulse incentive incident inclination inclusion income increase increment index indicator individual industry infant infection inference inflation influence info information ingredient inhabitant inheritance inhibition initial initiative injection injury ink inlet inn inner innocence innovation input inquiry insect insert inside insight insistence inspection inspector inspiration instance instant instinct institute institution instruction instructor instrument insurance integrity intellect intelligence intent intention interaction interest interface interior internet interpretation interval intervention interview intimacy introduction intuition invasion invention inventory investigation investor invitation involvement iron irony island isolation issue item",
-    "jacket jail jam jar jaw jazz jeans jelly jet jewel jewelry job join joint joke journal journalism journey joy judge judgment juice jump junction jungle junior junk jury justice justification keep keeper kernel kettle key keyboard kick kid kidney killer kilogram kind king kingdom kiss kit kitchen kite knee knife knight knot knowledge lab label labor laboratory lace lack ladder lady lake lamb lamp land landing landlord landmark landscape lane language lap laptop large laser last latch late laugh laughter launch laundry law lawn lawsuit lawyer lay layer layout lead leader leadership leaf league leak lean leap learning lease leather leave lecture left leg legacy legend legislation legislature lemon length lens lesson letter level lever liability liberty library license lid lie life lifetime lift light lightning limb lime limit limitation line linear linen liner link lion lip liquid list listener literal literature liver load loan lobby local location lock lodge log logic login logo loop lord loss lot lounge love lover luck luggage lumber lunch lung luxury",
-    "machine machinery magazine magic magnet mail mailbox main maintenance major majority maker makeup male mall mammal man management manager mandate manner mansion manual manufacturer manufacturing map maple marble march margin marine mark marker market marketing marriage marrow mask mass master mat match mate material math mathematics matrix matter mattress maximum mayor maze meadow meal meaning measure meat mechanic mechanism medal media median medication medicine medium meeting melody melon member membership memo memo memorial memory menu mercy merge merit mess message metal meter method metric microphone microscope middle midnight might mile military milk mill million mind mine mineral minimum minister ministry minor minority miracle mirror misery mission mistake mix mixture mobile mode model moderation module moisture molecule moment monastery money monitor monk monkey monster month monument mood moon moral morality morning mortgage mosquito moss mother motion motive motor mount mountain mouse mouth move movement movie mud mug multiple multitude murder muscle museum music musician mystery myth",
-    "nail name nap napkin narrative nation native nature navigation navy neck need needle negative neglect negotiation neighbor neighborhood nerve nest net network neutral news newsletter newspaper niche nickname night nightmare node noise nomination none noodle noon norm normal north nose notch note notebook notice notion noun novel novelty number numeral nurse nursery nut oak oar oasis oath obedience object objection objective obligation observation observer obstacle occasion occupation ocean odd offense offer office officer official oil okay olive omission onion onset opening opera operation operator opinion opponent opportunity opposition option orange orbit orchard orchestra order ordinary organ organism organization orientation origin ornament orphan other outcome outdoor outline output outrage outside oven overall overflow overhead overlap overload overview owner ownership oxygen",
-    "pace pack package packet pad page pain paint painter painting pair palace pale palm pan panel panic pants paper parade paragraph parallel parcel parent park parliament part participant participation particle partner partnership party pass passage passenger passion passport password pasta paste patch path patience patient patrol pattern pause pawn pay payment peace peach peak peanut pear pearl peasant pebble pedal peel peer pen penalty pencil penny people pepper percentage perception perfection performance perfume peril period permission permit persistence person personality perspective persuasion pest pet petal phase phenomenon philosophy phone photo photograph phrase physical physician physics piano pick picnic picture pie piece pier pig pigeon pile pill pillar pillow pilot pin pine pink pioneer pipe pipeline pirate pit pitch pity pixel pizza place placement plague plain plan plane planet plank planner planning plant plate platform play player plaza plea pleasure pledge plot plow plug plum plumber pocket poem poet poetry point pointer poison pole police policy polish politics poll pollution pond pool poor pop population porch pork port portion portrait pose position possession possibility post postcard poster pot potato potential pouch pound powder power practice praise prayer precaution precedent precision prediction preference prefix prejudice preliminary premise premium preparation presence presentation preservation president press pressure prestige prevention preview price pride priest primary prime prince princess principle print printer priority prison prisoner privacy privilege prize probability probe problem procedure process processor producer product production profession professional professor profile profit program progress prohibition project projection promise promotion prompt proof propaganda property prophet proportion proposal prose prospect protection protest protocol proud province provision psychology pub public publication publicity publisher puddle pull pulse pump pumpkin punch punishment pupil puppy purchase purity purple purpose purse pursuit puzzle pyramid",
-    "qualification quality quantity quarter queen quest question queue quick quiet quilt quote rabbit race rack radar radiation radical radio radius raft rag rage raid rail railroad rain rainbow raise rally ranch range rank rape rapid rare rash rat rate ratio rationale raw ray reach reaction reader readiness reading reality realm rear reason receipt receiver reception recess recipe recipient recognition recommendation record recorder recovery recreation recruit rectangle recycling red reduction reef reel reference referendum reflection reform refrigerator refuge refund refusal regard regime region register registration regret regular regulation rehearsal reign rejection relation relationship relative relaxation relay release relevance reliability relief religion remainder remedy reminder remote removal render renewal rent repair repayment repetition replacement reply report reporter repository representation representative reproduction republic reputation request requirement rescue research researcher resemblance reservation reserve reservoir residence resident residue resistance resolution resort resource respect respondent response responsibility rest restaurant restoration restriction result retail retention retirement retreat return reunion reveal revelation revenge revenue reversal reverse review revision revival revolution reward rhythm rib ribbon rice riddle ride rider ridge rifle right rim ring riot rip ripple rise risk ritual rival river road roar roast robot rock rocket rod role roll romance roof room root rope rose rot rotation route routine row royal rubber rubbish ruby rude rug ruin rule ruler rumor run runner runway rural rush rust",
-    "sack sacrifice saddle safe safety sail sailor salad salary sale salmon salt salute sample sand sandwich satellite satisfaction sauce sausage saving scale scandal scan scar scare scarf scenario scene scenery schedule scheme scholar scholarship school science scientist scissor scoop scope score scorn scout scrap scratch scream screen script scroll scrub sculpture sea seal seam search season seat secret secretary section sector security seed seek segment selection self seller seminar senate senator sensation sense sensitivity sentence sentiment separation sequence series sermon servant service session set setting settlement setup seven shade shadow shaft shake shame shape share shareholder shark sharp shave shed sheep sheet shelf shell shelter shepherd shield shift shine ship shirt shock shoe shop shore short shortage shortcut shot shoulder shout shovel show shower shrink shrub shuffle shut shutter sibling sick side sidewalk siege sigh sight sign signal signature significance silence silhouette silk silver similarity simplicity sin singer sink sir sister site situation size skeleton sketch ski skill skin skirt skull sky slab slack slam slap slate slave sled sleep sleeve slice slide slight slime slip slit slope slot slum smell smile smoke smooth snack snail snake snap snare snapshot sneak sniff snow soap soccer society sock socket soda sofa soil soldier sole solid solution solvent son song sort soul sound soup source south space span spark sparrow spatial speaker spear species specification specimen spectacle speech speed spell spelling sphere spice spider spike spill spin spine spiral spirit spit splash splendid split spoil spoke sponge sponsor spoon sport spot spouse spray spread spring spy square squash squeeze squirrel stab stability stack stadium staff stage stain stair stake stalk stall stamp stance stand standard staple star starch stare start startup state statement station statistic statue status stay steak steam steel steep steer stem step stereo stick sticker stiff stimulus sting stir stitch stock stomach stone stool stop storage store storm story stove strain strand stranger strap straw strawberry stream street strength stress stretch stride strike string strip stripe stroke structure struggle stub studio study stuff stump style subject submarine submission subscription subset substance substitute suburb success successor sugar suggestion suit suite sum summary summer summit sun sunflower sunlight sunrise sunset supervision supervisor supplement supply support surface surgeon surgery surplus surprise surrender survey survival survivor suspect suspicion swallow swamp swan swap swarm sweat sweater sweep sweet swell swift swim swing switch sword symbol symmetry sympathy symptom syndrome synergy syntax synthesis syrup system",
-    "tab table tablet tackle tag tail tailor take tale talent talk tank tap tape target task taste tax taxi tea teacher team tear tech technique technology teen telephone telescope television temple tempo temptation tenant tendency tennis tent tenure term terminal termination terrain territory terror test testimony text textbook texture thank theater theft theme theory therapy thesis thief thigh thing thinker thirst thorn thought thread threat threshold throat throne thumb thunder ticket tide tie tiger tile timber time timer tin tip tire tissue title toast toe token tolerance toll tomato tomb tomorrow ton tone tongue tool tooth top topic torch tornado torture toss total touch tour tournament towel tower town toxic toy trace track tract tractor trade trademark tradition traffic tragedy trail train trainer training trait transaction transcript transfer transformation transit transition translation transmission transport trap trash travel tray treasure treat treatment treaty tree trek trend trial triangle tribe tribute trick trigger trim trio trip triumph troop trophy trouble truck trumpet trunk trust truth tub tube tuck tuft tug tulip tumble tune tunnel turbine turkey turn turtle tutor twig twilight twin twist type typical typo",
-    "umbrella uncle underwear unemployed union unique unit universe university update upgrade upload upper urban urge usage user utility vacation vacuum valley valuation value valve van vanity vapor variable variation variety vault vegetable vehicle veil vein velocity velvet vendor venture verb verdict verge verse version vessel vest veteran veto vice victim victory video view viewer village villain vine vinegar vineyard vintage violation violin virgin virtue virus visa vision visit visitor vitamin vocabulary voice void volcano volume volunteer vote voter voucher vowel voyage wage wagon waist wait waiter wake walk wall wallet walnut wand wander want war ward warehouse warmth warning warp warrant warrior wash wasp waste watch water waterfall wave wax way wealth weapon wear weather web website wedding wedge weed week weekend weight welcome welfare well west whale wharf wheat wheel wheelchair whip whisper whistle whole width wife wilderness wildlife will willow win wind window wine wing winner winter wire wisdom wish wit witch witness wolf woman wonder wood wool word work worker workflow workload workout workplace workshop world worm worry worship worth wound wrap wrath wreath wreck wrench wrist writer writing wrong yard yarn yawn year yeast yellow yield yogurt youth zeal zebra zero zone zoo",
-    // Core adjectives & adverbs
-    "able absent absolute abstract absurd academic acceptable accessible accurate active actual additional adequate administrative admirable adorable advanced adverse aesthetic affordable afraid aggressive agile agreeable ahead alive allergic alone aloud alternative amazing ambitious ancient angry annual anonymous anxious apparent appropriate approximate arbitrary arctic artificial artistic ashamed asleep assertive athletic atomic attractive authentic automatic available average awake aware awesome awful",
-    "bad bald bare basic beautiful beige best better big bitter bizarre black blank bleak blind blond bloody blue blunt blurred bold bony boring both bottom bound brave brief bright brilliant broad broken bronze brown brutal bubbly bulky busy calm candid capable careful careless casual cautious central certain charming cheap cheerful chemical chief chilly chronic circular civic civil classic clean clear clever climate clinical close cloudy clumsy coarse coastal cognitive coherent cold collective colonial colorful colossal comfortable commercial common compact comparable compassionate compatible compelling competent competitive complex complicated comprehensive compulsory conceptual concrete confident confidential conflicting confused conscious consecutive conservative considerable consistent constant constitutional constructive consumer contemporary content continuous contrary convenient conventional cool cooperative coordinate corporate correct corresponding corrupt cosmic costly cozy crazy creative credible criminal crisp critical crooked crowded crucial cruel cultural curious current curved cute",
-    "daily damp dangerous daring dark dead deadly deaf dear decent decimal decisive decorative deep defensive deficient definite delicate delicious delightful democratic dense dental dependent depressing desperate detailed determined devastating diagonal different difficult digital diligent dim diplomatic direct dirty disabled disappointed disastrous discrete discriminating dishonest dismal distinct distinguished diverse divine dizzy domestic dominant double doubtful downtown dramatic drastic dreadful dried dry dual dull dumb durable dusty eager early earnest earthy easy eccentric economic edible editorial educational effective efficient elaborate elastic elderly electric electronic elegant elementary eligible elite embarrassed emotional empty encouraging endless energetic enormous enough entire environmental equal equivalent erect erratic essential eternal ethical ethnic European even eventual everyday evil exact exaggerated excellent exceptional excessive excited exciting exclusive exotic expected expensive experienced experimental explicit explosive exponential external extra extraordinary extreme",
-    "fabulous faint fair faithful fake false familiar famous fancy fantastic far fast fat fatal favorable favorite fearful fearless federal feeble female fierce fiery filthy final financial fine firm first fiscal fit fixed flat flexible floral fluent fluffy fluid focused foggy fond foolish foreign formal former formidable fortunate forward foul fragile fragrant frank frantic free frequent fresh friendly frightened front frozen frugal full fun functional fundamental funny furious furry fuzzy",
-    "general generous gentle genuine geographic geometric giant gifted glad glamorous global gloomy glorious glossy glowing golden good gorgeous graceful gracious gradual grand grateful grave gray great greedy green gross growing guilty gutsy hairy handsome handy happy hard hardy harmful harmless harsh hasty hateful hazardous hazy healthy hearty heavy helpful helpless heroic hesitant hidden hideous high hilarious historic hollow holy honest honorable hopeful horrible hostile hot huge humble humid humorous hungry hurried hurt hydraulic hygienic",
-    "ideal identical ideological idle illegal illegible illogical imaginative immediate immense imminent immune impartial impatient imperial implicit important impossible impressive improper improved impulsive inaccurate inadequate inappropriate incapable incomplete inconvenient incorrect incredible independent indirect indispensable individual indoor industrial inefficient inexpensive inferior infinite informal informative ingenious inherent initial innocent innovative insane insecure inside insightful insistent inspiring instant intact integral intellectual intelligent intense intensive interactive interesting interim internal international intimate intricate invalid invaluable inverse invisible involved ironic irregular irrelevant irresponsible irritated isolated itchy",
-    "jealous jolly joyful joyous judicial juicy junior just keen key kind knowing knowledgeable labeled lacks lame large lasting late later Latin leading leaky lean learned legal legendary legitimate lengthy lenient lesser lethal level liberal licensed lifeless light likely limited limp linear linguistic liquid literal literary little live lively local logical lonely long loose loud lovely loving low lower loyal lucky luminous lush luxury",
-    "mad magical magnetic magnificent main majestic major male malicious mandatory manual marine maritime marked married marvelous masculine massive mature maximum mean meaningful mechanical medical medieval medium mellow melodic melted memorable mental merciful mere merry messy metallic micro mid middle mighty mild military milky minimal minimum minor minute miraculous miserable misleading missing mistaken mixed mobile mock moderate modern modest moist molecular momentary monetary monthly moody moral mortal mossy motherly mounted muddy multicultural multiple municipal musical mutual mysterious mystic",
-    "naive naked narrow nasty national native natural naval near nearby neat necessary negative negligent neighboring nervous net neutral new next nice noble noisy nominal non nonstop normal northern notable noted noteworthy noticeable novel nuclear null numb numeric numerous nutritious obedient objective obscure obsolete obvious occasional odd offensive official okay old olympic ongoing online open operational opposing opposite optimal optimistic oral orange orbital ordinary organic original ornamental orthodox other outdoor outer outgoing outline outstanding oval overall overdue overhead overnight overseas overwhelming",
-    "pacific painful painless pale parallel paranoid parental partial particular passionate passive past patient patriotic peaceful peculiar pedestrian peerless pending perfect periodic permanent permissible perpendicular persistent personal persuasive pessimistic petty phenomenal philosophical physical picturesque pink pious plain plastic plausible playful pleasant pleased plentiful plump plural poetic poignant pointed polar polite political poor popular portable positive possible postal potent potential powerful practical pragmatic precious precise predictable predominant preferable pregnant preliminary premature premier premium present presidential pressing prestigious pretty previous priceless primary prime primitive principal prior private privileged probable procedural productive professional profitable profound progressive prominent promising prompt prone proper proportional proposed prospective prosperous proud proven prudent public punctual pure purple purposeful puzzling",
-    "qualified qualitative quantitative quarterly queer quick quiet quirky rabid racial radiant radical rainy random rapid rare rash rational raw reactive ready real realistic reasonable reassuring rebellious recent receptive reciprocal reckless recognizable recommended rectangular recycled red redundant refined reflective regional regular regulatory reinforced rejected related relative relaxed relevant reliable relieved religious reluctant remaining remarkable remedial remote renewed renowned rental repetitive replacement representative republican reputable required residential residual resilient resistant resolute resonant respected respective responsible responsive restful restless restricted retail retired reverse revised revolutionary rich ridiculous right righteous rigid rigorous ripe risky rival robust rocky romantic roomy rosy rotten rough round royal rubber rude rugged ruined rural rusty",
-    "sacred sad safe salty sane sanitary sarcastic satisfied satisfying savage savvy scared scary scattered scenic skeptical scholarly scientific scorched scrap scratchy scared screaming seamless seasonal second secondary secret secular secure seductive selective self selfish semantic senior sensational sensible sensitive sensual separate sequential serene serious severe shabby shaded shady shallow shameless sharp shattered sheer shiny shocking short shortsighted shy sick sideways sightly silent silly silver similar simple simultaneous sincere single singular sinister sizable skeptical skilled skillful skinny slack slanted sleek sleepy slender slick slight slim slippery sloppy slow small smart smash smelly smiling smoky smooth smug sneaky snowy snug sober social soft solar sole solemn solid solitary solo soluble solvent somber some sophisticated sore sorry sound sour southern spare sparkling sparse spatial special specific spectacular speedy spicy spinal splendid split spoken spooky sporty spotless spotted square squeaky stable stacked stainless stale standard stark startling static statistical steady stealthy steep stellar stern sticky stiff still stingy stinging stormy stout straight strange strategic stray strict striking stringent striped strong structural stubborn stuck stunning stupid sturdy stylish subjective sublime submerged submissive subordinate subsequent subtle suburban successful successive succinct sudden sufficient sugary suitable sulky sunny super superb superficial superior supportive supposed supreme sure surface surgical surplus surprising surrounding suspicious sustainable sweaty sweet swell swift swollen symbolic symmetrical sympathetic symptom synchronous synthetic systematic",
-    "taboo tacit tactical tailored tall tame tan tangled tangy tangible tart tasty tattooed taut taxable technical tedious teen telling temporal temporary tempting tender tense tentative terminal terrible terrific territorial terse thankful thermal thick thin thirsty thorough thoughtful thoughtless threatening thrifty thrilling thriving tidy tight timely timid tiny tired tireless tiresome titanic toasted tobacco tolerable tolerant tonal top topical topical torn torrid tortuous total touchy tough towering toxic traditional tragic trained tranquil transactional transcendental transfer transient transitional transparent trapped traumatic treacherous treasured tremendous trendy tribal tricky trifling trim trivial tropical troubled troublesome true trusting trustworthy truthful trying tubular turbulent turning twin twisted typical ugly ultimate unable unanimous unbiased unbound uncertain unchanged unclear uncomfortable uncommon unconditional unconscious unconstitutional unconventional unconvincing uncoordinated uncovered undecided undeniable under underground underlying understanding understated understood undesirable undeveloped undisturbed undone undoubtedly uneasy unemployed unethical uneven unexpected unfair unfaithful unfamiliar unfavorable unfinished unfit unforgettable unfortunate unfriendly ungrateful unhappy unhealthy unhelpful unholy uniform unilateral unimportant uninhabited uninspired union unique united universal unjust unkind unknown unlawful unlikely unlimited unlined unlucky unmanageable unmarried unmatched unmistakable unnatural unnecessary unneeded unnoticed unoccupied unofficial unpack unorthodox unpaid unpleasant unpredictable unproductive unqualified unquestionable unreachable unreadable unrealistic unreasonable unrelated unreliable unresolved unrest unrestrained unrestricted unruly unsafe unsatisfactory unsatisfied unscathed unscrupulous unselfish unsettled unshakable unsightly unsigned unskilled unsmiling unsolved unsorted sound unspecified unstable unsteady unstoppable unsuccessful unsure unsuspecting unsustainable untouched untrained untreated untrusted unused unusual unwanted unwelcome unwilling unworthy up upcoming updated uphill upper upright upset upstairs upstream urban urgent usable used useful useless usual utter vacant vaccinated vague vain valid valuable vanished variable varied varying vast vegetarian vehement veiled velvety vendor venerable vengeful venomous ventral venturesome verbal verbose verdant verified versatile vertical very veteran vexed viable vibrant vicious victorious video vigilant vigorous vile villa vintage violent violet virtual virtuous virulent visible visionary visual vital vivid vocal volatile volcanic voluntary voluptuous voracious vulnerable",
-    "wacky wacky wading waif waiting wakeful waking walkable walking wallowing wandering waning wanting wanton warlike warm warming warmth warped warring warranted wary washable washed wasting watchful waterlogged waterproof watertight watery waving wavy waxen waxy wayward weak weakened weakening wealthy wearable wearing weary weathered wedged weekly weeping weightless weighty weird welcome welcoming well westbound western wet whacky wheezing whimsical whining whipping whirring whistling white wholesale wholesome wicked wide widespread wifely wild willful willing wily wimpy winding windowless windy winged winning winsome winter wintry wiry wise wishful wistful withdrawn withering witty wobbly woeful wolfish womanly wonderful wondrous wooden wooly woolly woozy wordless wordy workable workday working workmanlike worldly worn worried worrisome worrying worse worsening worshipful worst worth worthless worthwhile worthy would wounded wounding woven wrathful wretched wriggling wrinkly wrinkled wristy written wrong wrongful wrought wry yearly yearning yelling yellow yielding young younger youngest youthful yucky yummy zany zealous zesty zigzag zippy zonal zoned",
-    // Document, legal, technical, computing, WP-specific terms
-    "abstract acronym addin adobe afm alias align alignment alpha anchor annex annotation ansi antonym appendix arabic archive arial ascii aspect asterisk attach attachment auto autocomplete autocorrect autofill autogenerate backup barcode baseline baud bezier bibliography binary bitmap blockquote bold bookmark boolean border bottom box brace bracket bullet button byte cache caption caret carousel carriage cascade case cell centipt charset chart checkbox checklist checksum chrome cipher citation clause clipart clipboard code codec collate colon column comma comment compiler component compress concat config configure console constant container contrast convert converter cookie coordinate copy copyright courier create crop crossref css csv cups cursor cyan",
-    "dash debug decimal decode decrypt default delimiter demote descendant descender desktop dialog dictionary diff digit directory disable discard disk display ditto doc document docx dot dotted dpi draft draw dropdown duplex edit editor element ellipsis email embed embedded encode encrypt encryption endnote engine enroll enter entity enumerate enum envelope eps equation error escape ethernet euro exact excel exclude execute exit expand export extension extract facsimile fallback faq favicon feedback field fieldset filename filesystem filter firefox fixme footnote footer format formatter formula forward frame freetype full fullscreen function",
-    "gallery generate generic geometry ghostscript glyph goto grammar graphic graphics grayscale grid gridline group gui gutter header heading helvetica hex hexadecimal highlight history html http https hyphen hyphenate hyphenation icon idempotent identifier iframe indent index info inherit inline input insert install instance integer interface internet interp interpreter invalid italic italics itemize jpeg jpg json justify justification kerning keyboard keystroke keyword label landscape laser layout leader leading ledger legal letter lexer libc libreoffice license ligature linux line listbox llvm loader locale logger login logout loop lowercase lpr lpstat lto macro macos magenta mail mailmerge margin markdown marker markup matrix max maximum menu merge metadata metric microsoft middleware min minimum minor minus modal mode model module mono monochrome motif mouse multibyte multiline multipage multiple mutex",
-    "namespace navbar newline next node noise nominal nonbreaking nonce normal normalize notary notepad notification nullable number numeric offset ole ole2 opacity opaque open openoffice operand operator option orange ordinal orient orientation orphan outline output overflow overlay override overview overwrite owner packet pad padding page pagenum pagination palette pane pango paragraph param parameter parent parity parse parser partial password paste path payload pdf percent perfectscript periodic permission pixel pixmap placeholder plaintext plugin png pointer polygon polyline poppler popup port portrait postnet postscript pragma precision prefix preload preset preview primary print printer printf priority private probe proc process profile progress project promote prompt proofing proportional protocol proxy prune punctuation query quickcorrect quickmark quickmenu quickstyle quicktip quote",
-    "radio radix range raster ratio raw readme recalc receipt record recorder recursive redline redo reduce refactor ref reference regex region register render renderer reorder repaint replace replay repo repository reset resize resolve resource response restore resume return reveal revision rgb ribbon right roman rotate round roundtrip row rtf ruler runtime rust save scalar scale scan scanner scatter schema scroll scrollbar search section seek segment select selection selector semicolon separator serif server session setting sha256 shade shading shadow shape shell shortcut sidebar signature simplex single skew slash slice slider slot smallcaps smart smtp snapshot snippet socket soft software sort source space spacer spacing span spell spellcheck spelling spool spooler spreadsheet sql square squiggle stack staging standalone start startup static status statusbar stdout stderr stem stemmer sticky strikeout strikethrough string stroke struct style stylesheet subdoc subdocument submenu subscript subtitle subtract suffix summary superscript suppress svg swap swatch symbol symmetric synonym syntax tab table tabbed tabset tag target task template terminal text textbox tfm theme thesaurus thumbnail tick tiff tilde timeout timestamp title toggle token tokenizer toolbar tooltip trace track trailing transform translate trim true truncate tuple two typo typography underline undo unicode unit unlock unmerge unpack untitled unzip uppercase uri url utf8 utility validate validator value vector vendor verbatim version vertical viewport visual vpu wait watermark wcm web white whitespace widget width wikipedia win32 winansi windows word wordcount wordexact wordperfect workspace wpd wpg wpu wrap wrapper x11 xml xobject xor xwp xvfb zlib zoom",
-    // Proper nouns & common test fixture words
-    "alice bob carol dave eve frank grace henry isaac jack kate liam maria noah olivia paul quinn rachel samuel tina victor wendy xavier yvonne zach smith jones brown johnson williams miller davis garcia rodriguez wilson martinez anderson taylor thomas hernandez moore martin lee perez thompson white harris sanchez clark ramirez lewis robinson walker young allen king wright scott torres nguyen hill flores green adams nelson baker hall rivera campbell mitchell carter roberts usa uk canada france germany spain italy japan china brazil mexico india orem utah provo california texas florida york boston chicago seattle denver austin atlanta phoenix portland miami corel novell unix linux macos windows adobe microsoft",
+/// First parts of hyphenated compounds that are not words of their own.
+const COMBINING_PREFIXES: &[&str] = &[
+    "anti", "bi", "co", "counter", "cross", "de", "ex", "extra", "inter", "intra", "macro", "mega",
+    "micro", "mid", "mini", "mis", "multi", "neo", "non", "post", "pre", "pro", "pseudo", "quasi",
+    "re", "semi", "socio", "sub", "super", "trans", "tri", "ultra", "un",
 ];
 
+/// Entries also apply to words in capitals, so none may be an abbreviation (`NW`, `SI`, `yr`).
 const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("teh", "the"),
     ("adn", "and"),
@@ -1617,18 +2042,14 @@ const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("bakc", "back"),
     ("brign", "bring"),
     ("buisness", "business"),
-    ("cna", "can"),
     ("comapny", "company"),
     ("coudl", "could"),
     ("diffrent", "different"),
     ("docuemnt", "document"),
-    ("docus", "documents"),
     ("donig", "doing"),
-    ("ehr", "her"),
     ("eror", "error"),
     ("fiel", "file"),
     ("fiels", "files"),
-    ("fo", "of"),
     ("fomr", "from"),
     ("form", "form"),
     ("frome", "from"),
@@ -1646,12 +2067,9 @@ const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("littel", "little"),
     ("mkae", "make"),
     ("moer", "more"),
-    ("nad", "and"),
     ("nmae", "name"),
     ("nto", "not"),
-    ("nw", "now"),
     ("ocde", "code"),
-    ("ot", "to"),
     ("owrk", "work"),
     ("peopel", "people"),
     ("plesae", "please"),
@@ -1659,7 +2077,6 @@ const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("progarm", "program"),
     ("saerch", "search"),
     ("shoudl", "should"),
-    ("si", "is"),
     ("sned", "send"),
     ("somethign", "something"),
     ("soem", "some"),
@@ -1676,7 +2093,6 @@ const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("usign", "using"),
     ("woudl", "would"),
     ("yuo", "you"),
-    ("yr", "your"),
     ("(c)", "©"),
     ("(r)", "®"),
     ("(tm)", "™"),
@@ -2142,6 +2558,130 @@ mod tests {
     }
 
     #[test]
+    fn spell_dictionary_accepts_ordinary_english() {
+        let dict = SpellDictionary::new();
+        // The words from the audit that the old 5,347-word list flagged, and more of their kind.
+        let good = "because not than now how made done came along fully except built somebody \
+            especially breathe abandoned furnished spacious ounce hamper illuminate acres personnel \
+            accomplish contradict children mice went written running happiest studies wives \
+            colour realise organisation theatre travelling center traveled \
+            isn't doesn't they'll would've o'clock teacher's teachers' James's children's IBM's \
+            well-known twenty-one mother-in-law co-operate co-ordinator non-European pre-existing \
+            London Monday Thomas NASA PCs VCRs McDonald iii vitro résumé café";
+        for w in good.split_whitespace() {
+            assert!(dict.check_word(w), "{w} was flagged");
+            assert!(dict.check_word(&w.replace('\'', "’")), "{w} with a curly apostrophe");
+        }
+        let bad = "xqzzt inthe infrom writting occured refered beautifull comming begining runned \
+            london monday goverment's well-recieved dont wich";
+        for w in bad.split_whitespace() {
+            assert!(!dict.check_word(w), "{w} was accepted");
+        }
+        // Without the built-in list nothing leaks in.
+        assert!(!SpellDictionary::empty().check_word("because"));
+    }
+
+    #[test]
+    fn suggestions_put_the_likely_word_first() {
+        let dict = SpellDictionary::new();
+        for (bad, good) in [
+            ("teh", "the"),
+            ("Teh", "The"),
+            ("thta", "that"),
+            ("recieve", "receive"),
+            ("becuse", "because"),
+            ("freindly", "friendly"),
+            ("dont", "don't"),
+            ("ocurred", "occurred"),
+            ("tomatos", "tomatoes"),
+            ("ofthe", "of the"),
+            ("london", "London"),
+            ("Wensday", "Wednesday"),
+            ("goverment's", "government's"),
+            ("well-recieved", "well-received"),
+        ] {
+            let got = dict.suggest(bad, 5);
+            assert_eq!(got.first().map(String::as_str), Some(good), "{bad}: {got:?}");
+        }
+        assert!(dict.suggest("xqzztkkqp", 5).is_empty());
+    }
+
+    fn auto_fixed(text: &str) -> String {
+        let mut doc = Document::new();
+        doc.insert_str(text);
+        for (iss, fixed) in SpellDictionary::new().auto_corrections(&doc).into_iter().rev() {
+            doc.replace_range_with_text(iss.start_tok, iss.end_tok, &fixed);
+        }
+        doc.plain_text()
+    }
+
+    #[test]
+    fn auto_corrections_fix_only_unambiguous_errors() {
+        assert_eq!(
+            auto_fixed("Their freinds were begining a corelated study of the enviromnent."),
+            "Their friends were beginning a correlated study of the environment."
+        );
+        assert_eq!(
+            auto_fixed("We saw teh goverment recieved adn claculated it. THe occurences were reported."),
+            "We saw the government received and calculated it. The occurrences were reported."
+        );
+        for unchanged in [
+            // The audit text: 19 of these correct words used to be rewritten.
+            "because not than now how made done came along fully except built somebody especially \
+             breathe abandoned furnished spacious ounce hamper illuminate acres personnel \
+             accomplish contradict xqzzt",
+            // Doubled words can be correct.
+            "He had had enough of that that was.",
+            // Names, technical terms, abbreviations, codes, addresses.
+            "Mr. Teh met Dr. Recieve at Libary House. Teh agreed.",
+            "The epoxide and its epoxides raised mortalities.",
+            "Read x9teh and C:\\recieve\\file or http://seperate.example.com now.",
+            "Its title is La santé dans deux entreprises françaises as printed.",
+            // Joined words have two readings.
+            "It is inthe box.",
+            // Correct words outside the dictionary that are one slip away from a common one.
+            "The bargees and the invitees met the enshrinees, hareems and all, by the queest.",
+            "Two capillaires and the libraires were satining it with nerols and sholas.",
+            // Correct words that the dictionary used to lack.
+            "The vaccinees and releasees saw the luminaires, the delegatees and the sheepherding.",
+            "He saidst nought of belles lettres in the galant style with reagins and secretaires.",
+            // Abbreviations.
+            "The nad levels of a yr ago, the si units, the nw wind.",
+            // A term used again and again is not a slip.
+            "The claculation, a claculation and one more claculation.",
+        ] {
+            assert_eq!(auto_fixed(unchanged), unchanged);
+        }
+        // Not English: leave the whole text alone.
+        let dutch = "de gemiddelde neerslag voor het gebied zijn een deel van alle metingen die wij \
+            hebben verricht en teh nog niet gepubliceerd";
+        assert_eq!(auto_fixed(dutch), dutch);
+    }
+
+    #[test]
+    fn word_scan_handles_wordperfect_apostrophes_and_hyphens() {
+        use crate::codes::{Attribute, Token, HYPH_HARD, HYPH_SOFT};
+        let mut doc = Document::new();
+        doc.insert_str("don");
+        doc.insert_tokens(&[Token::ExtendedChar { set: 4, char_num: 28 }]);
+        doc.insert_str("t docu");
+        doc.insert_tokens(&[Token::RawSingleByte(HYPH_SOFT)]);
+        doc.insert_str("ment well");
+        doc.insert_tokens(&[Token::RawSingleByte(HYPH_HARD)]);
+        doc.insert_str("known '");
+        doc.insert_tokens(&[Token::AttrOn(Attribute::Bold)]);
+        doc.insert_str("bold");
+        let base = doc.min_cursor();
+        let words = scan_document_words(&doc);
+        let texts: Vec<&str> = words.iter().map(|w| w.2.as_str()).collect();
+        assert_eq!(texts, ["don’t", "document", "well-known", "bold"]);
+        // The span of `bold` starts after the quote and the code.
+        assert_eq!(doc.tokens().get(words[3].0), Some(&Token::Char('b')));
+        assert_eq!(words[0].0, base);
+        assert!(SpellDictionary::new().check_document(&doc).is_empty());
+    }
+
+    #[test]
     fn spell_dictionary_loads_hunspell_dic_and_aff() {
         let mut dict = SpellDictionary::empty();
         let aff = "SFX S Y 1\nSFX S 0 s .\nPFX U Y 1\nPFX U 0 un .\n";
@@ -2151,6 +2691,40 @@ mod tests {
         assert!(dict.check_word("gadgets"));
         assert!(dict.check_word("happy"));
         assert!(dict.check_word("unhappy"));
+    }
+
+    /// Type `text` with QuickCorrect on, as the GUI does.
+    fn quick_typed(text: &str) -> String {
+        let qc = QuickCorrectEngine::new();
+        let mut doc = Document::new();
+        for c in text.chars() {
+            doc.insert_char(c);
+            qc.apply_on_boundary(&mut doc, c);
+        }
+        doc.plain_text()
+    }
+
+    #[test]
+    fn quick_correct_leaves_abbreviations_alone() {
+        for text in [
+            // Checked in live WP 8.1, which leaves all of these unchanged.
+            "1200 NW 5 Avenue uses SI units and EHR data. A 5 yr old v. the state, vs. the two. ",
+            "X nw si ehr nad ot fo yr NAD OT FO YR CNA Nw Si Ehr Nad Ot Fo Yr cna ",
+            "X fruit, e.g. apples, i.e. the usual, etc. and so on, 5 p.m. on the corner, U.S. senator ",
+            "X Dr. van Berg, no. seven, Inc. and Co. or approx. five, J. smith ",
+            // WP 8.1 writes `Mr. De` and `vol. Ii`; that is not worth copying.
+            "X Mr. de Gaulle, vol. ii, fig. four, Ltd. entities ",
+        ] {
+            assert_eq!(quick_typed(text), text);
+        }
+        assert_eq!(quick_typed("x TEH ADN. test. the end! he said? she "), "X THE AND. Test. The end! He said? She ");
+        assert_eq!(quick_typed("X so do I. the end of 1999. the "), "X so do I. The end of 1999. The ");
+
+        let mut doc = Document::new();
+        let text = "1200 NW 5th Avenue uses SI units; the EHR data for a 5 yr old. NAD noted.";
+        doc.insert_str(text);
+        assert_eq!(QuickCorrectEngine::new().apply_to_document(&mut doc), 0);
+        assert_eq!(doc.plain_text(), text);
     }
 
     #[test]
@@ -2181,5 +2755,35 @@ mod tests {
         assert!(res[0].synonyms.contains(&"fast".to_string()));
         assert!(res[0].antonyms.contains(&"slow".to_string()));
         assert!(th.indexed_word_count() >= 1000);
+    }
+
+    /// Checking only what a window shows finds what checking everything finds there.
+    #[test]
+    fn a_window_has_the_same_misspellings_as_the_whole_document() {
+        use crate::codes::{Attribute, Token};
+        let dict = SpellDictionary::new();
+        let mut doc = Document::new();
+        for i in 0..6 {
+            doc.insert_str("The the qick brown ");
+            doc.toggle_attribute(Attribute::Bold);
+            doc.insert_str("fxo fxo jumps");
+            doc.toggle_attribute(Attribute::Bold);
+            doc.insert_str(" over it");
+            doc.insert_token([Token::HardReturn, Token::Tab, Token::HardPage][i % 3].clone());
+            doc.insert_str("it was so. so");
+        }
+        let all = dict.issue_spans(&doc);
+        assert!(all.len() > 12);
+        let end = doc.tokens().len();
+        for a in 0..end {
+            for b in [a + 1, a + 9, a + 40] {
+                let b = b.min(end);
+                let shown = |s: &&(usize, usize)| s.0 < b && a < s.1;
+                let part = dict.issue_spans_in(&doc, a..b);
+                let (want, got): (Vec<_>, Vec<_>) =
+                    (all.iter().filter(shown).collect(), part.iter().filter(shown).collect());
+                assert_eq!(got, want, "tokens {a}..{b}");
+            }
+        }
     }
 }

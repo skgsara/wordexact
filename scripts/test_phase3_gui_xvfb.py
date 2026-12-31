@@ -7,6 +7,7 @@ All screenshots, scratch .wpd files, and diffs stay inside gitignored reference/
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -102,6 +103,10 @@ def count_color_pixels(rgb: bytes, target: tuple[int, int, int]) -> int:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--display", type=int, default=89, help="X display number to use")
+    args = parser.parse_args()
+
     if not WP_GUI.is_file() or not WP_CLI.is_file():
         print("Build wp-gui and wp-cli first: cargo build -p wp-gui -p wp-cli", file=sys.stderr)
         return 1
@@ -127,7 +132,7 @@ def main() -> int:
     assert dump_meta["ok"] is True
     print(f"[1/4] Headless dump: {dump_meta['width']}x{dump_meta['height']} sha256={dump_meta['rgba_sha256'][:16]}...")
 
-    display_num = 89
+    display_num = args.display
     xvfb_log = open(OUT_DIR / "xvfb.log", "w")
     xvfb = subprocess.Popen(
         ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac"],

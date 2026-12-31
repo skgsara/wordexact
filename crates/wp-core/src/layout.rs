@@ -4,16 +4,47 @@
 //! or OS-specific rendering dependencies.
 
 use crate::afm::{AfmMetrics, WP81_AUTO_LEADING_WPU};
+use crate::native_graphics::LineStyle;
 use crate::codes::{
-    Attribute, ColumnDef, ColumnType, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind,
-    PageNumberMethod, PageNumberPosition, Token, SUPPRESS_PAGE_NUMBER,
+    Attribute, ColumnDef, ColumnType, ForcedPage, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind,
+    NoteNumbering, PageNumberMethod, PageNumberPosition, PartNumber, PartNumberOp, PartNumbers, Token,
+    SUPPRESS_PAGE_NUMBER,
     SUPPRESS_PRINT_BOTTOM_CENTER,
 };
 use crate::document::Document;
 use crate::gap_buffer::GapBuffer;
+use crate::native_table::{
+    CellCode, CellFrame, CellJustify, CellLook, CellText, ColumnFormat, RowFormat, Side, TableLook,
+    TablePosition, UndoText, BOTTOM, DEFAULT_ROW_MARGIN_BOTTOM, DEFAULT_ROW_MARGIN_TOP, LEFT,
+    MIN_COLUMN_WPU, MIN_ROW_WPU, RIGHT, TOP,
+};
+use crate::sheet::{grid_after, SheetCode, SheetGrid, SheetSlot};
+use crate::merge_codes::{MergeShown, MergeView, HIDDEN_TEXT_OFF, HIDDEN_TEXT_ON, MERGE_CODE_RGB};
 use crate::units::Wpu;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+mod reuse;
+use reuse::{LayoutScratch, LineTops, PendingLine, WatermarkText};
+
+mod boxes;
+mod column_notes;
+mod indent;
+mod measure;
+mod page_end;
+mod paged;
+mod para_border;
+mod style_end;
+use column_notes::ColumnNotes;
+use indent::{Indents, ParagraphFormat};
+use page_end::LineStart;
+pub use paged::{CaretFormat, PagedLayout};
+use style_end::OpenStyle;
+use measure::{
+    advance_sub, overflows, space_sub, spacing_extra, spaced, spaces_end_line, tab_starts_line, DEFAULT_HZONE_RIGHT_256,
+};
 
 /// Sub-unit divisor for exact integer width accumulation (`3000 sub_wpu == 1 WPU`).
 const SUB_WPU_PER_WPU: i64 = 3000;
@@ -33,6 +64,8 @@ pub const DEFAULT_HEADER_FOOTER_DISTANCE_WPU: i32 = 200;
 
 /// Maximum per-page mid-page formatting hoist retries to prevent oscillation.
 const MAX_HOIST_RETRIES_PER_PAGE: usize = 4;
+/// Maximum number of times a page is laid out again to fit text beside boxes.
+const MAX_BOX_RETRIES: usize = 8;
 
 /// WP 8.1 paragraph justification mode (`0xD3 0x05`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -68,10 +101,103 @@ impl Justification {
     }
 }
 
+/// A font family name. Interned, so a glyph or a layout state copies a pointer, not the text.
+#[derive(Clone, Copy)]
+pub struct FontName(&'static str);
+
+impl FontName {
+    pub fn new(name: &str) -> Self {
+        use std::cell::RefCell;
+        use std::collections::BTreeSet;
+        use std::sync::Mutex;
+        static ALL: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+        thread_local!(static LAST: RefCell<&'static str> = const { RefCell::new("") });
+        LAST.with(|last| {
+            if *last.borrow() == name {
+                return Self(*last.borrow());
+            }
+            let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+            let found = all.get(name).copied().unwrap_or_else(|| {
+                let s: &'static str = Box::leak(name.into());
+                all.insert(s);
+                s
+            });
+            *last.borrow_mut() = found;
+            Self(found)
+        })
+    }
+    pub fn as_str(&self) -> &'static str {
+        self.0
+    }
+}
+impl std::ops::Deref for FontName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0
+    }
+}
+impl PartialEq for FontName {
+    fn eq(&self, o: &Self) -> bool {
+        // Interned: the same text is the same address.
+        std::ptr::eq(self.0, o.0) || self.0 == o.0
+    }
+}
+impl Eq for FontName {}
+impl PartialOrd for FontName {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for FontName {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.0.cmp(o.0)
+    }
+}
+impl std::hash::Hash for FontName {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.0.hash(h)
+    }
+}
+impl std::fmt::Debug for FontName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::fmt::Display for FontName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl From<&str> for FontName {
+    fn from(s: &str) -> Self {
+        Self::new(s)
+    }
+}
+impl From<String> for FontName {
+    fn from(s: String) -> Self {
+        Self::new(&s)
+    }
+}
+impl From<FontName> for String {
+    fn from(n: FontName) -> Self {
+        n.0.to_string()
+    }
+}
+impl Serialize for FontName {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.0)
+    }
+}
+impl<'de> Deserialize<'de> for FontName {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Self::new(&String::deserialize(d)?))
+    }
+}
+
 /// Resolved style key passed to `FontMetricsProvider` and `wp-render`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FontStyle {
-    pub family: String,
+    pub family: FontName,
     pub bold: bool,
     pub italic: bool,
     /// Font size in 1/50th points (`600` = `12.0 pt`).
@@ -81,7 +207,7 @@ pub struct FontStyle {
 impl Default for FontStyle {
     fn default() -> Self {
         Self {
-            family: DEFAULT_FONT_FAMILY.to_string(),
+            family: DEFAULT_FONT_FAMILY.into(),
             bold: false,
             italic: false,
             size_50pt: DEFAULT_FONT_SIZE_50PT,
@@ -122,6 +248,12 @@ pub trait FontMetricsProvider {
 
     /// Vertical line metrics in WPU.
     fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics;
+
+    /// Whether all characters of the face are equally wide.
+    fn is_fixed_pitch(&self, style: &FontStyle) -> bool {
+        let fam = style.family.to_ascii_lowercase();
+        fam.contains("courier") || fam.contains("mono")
+    }
 }
 
 /// Pure-Rust fallback metrics approximating standard serif/sans/mono Type 1 faces
@@ -174,9 +306,7 @@ impl FontMetricsProvider for FallbackMetrics {
     }
 
     fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics {
-        let fam = style.family.to_ascii_lowercase();
-        let is_fixed_pitch = fam.contains("courier") || fam.contains("mono");
-        line_metrics_from_em(style.size_50pt, 689, -210, 445, -133, 50, is_fixed_pitch)
+        line_metrics_from_em(style.size_50pt, 662, -210, 445, -133, 50, self.is_fixed_pitch(style))
     }
 }
 
@@ -246,13 +376,20 @@ impl FontMetricsProvider for AfmMetricsProvider {
             None => FallbackMetrics.line_metrics_wpu(style),
         }
     }
+
+    fn is_fixed_pitch(&self, style: &FontStyle) -> bool {
+        match self.resolve(style) {
+            Some(afm) => afm.is_fixed_pitch,
+            None => FallbackMetrics.is_fixed_pitch(style),
+        }
+    }
 }
 
 /// Compute WP 8.1 line metrics in WPU directly from an `AfmMetrics` face.
 pub fn line_metrics_from_afm(afm: &AfmMetrics, size_50pt: u32) -> FontLineMetrics {
     line_metrics_from_em(
         size_50pt,
-        afm.ascender,
+        afm.cap_height,
         afm.descender,
         afm.x_height,
         afm.underline_position,
@@ -261,9 +398,11 @@ pub fn line_metrics_from_afm(afm: &AfmMetrics, size_50pt: u32) -> FontLineMetric
     )
 }
 
-fn line_metrics_from_em(
+/// Line metrics from the measures of a face in 1/1000 em. The ascent and descent are those of
+/// WP's line, with its leading, not of the letters.
+pub fn line_metrics_from_em(
     size_50pt: u32,
-    ascender_em: i32,
+    cap_height_em: i32,
     descender_em: i32,
     x_height_em: i32,
     underline_pos_em: i32,
@@ -271,14 +410,10 @@ fn line_metrics_from_em(
     is_fixed_pitch: bool,
 ) -> FontLineMetrics {
     let s = size_50pt as i64;
-    let ascender_wpu = div_round_i64(ascender_em as i64 * s, SUB_WPU_PER_WPU) as i32;
-    let descender_wpu = div_round_i64(descender_em as i64 * s, SUB_WPU_PER_WPU) as i32;
-    let (font_size_wpu, auto_leading_wpu) = if is_fixed_pitch {
-        ((s / 3) as i32, 0)
-    } else {
-        (div_round_i64(s, 3) as i32, WP81_AUTO_LEADING_WPU)
-    };
-    let line_height_wpu = (font_size_wpu + auto_leading_wpu).max(1);
+    let (above, below) =
+        measure::line_split(size_50pt, cap_height_em, descender_em.abs(), is_fixed_pitch);
+    let (ascender_wpu, descender_wpu) = (above, -below);
+    let line_height_wpu = (above + below).max(1);
     let underline_offset_wpu =
         div_round_i64((-underline_pos_em.min(-60)) as i64 * s, SUB_WPU_PER_WPU) as i32;
     let underline_thickness_wpu =
@@ -305,7 +440,7 @@ pub struct LayoutOptions {
     pub default_size_50pt: u32,
     /// Default tab stop spacing relative to left margin (in WPU).
     pub tab_interval_wpu: i32,
-    /// Apply AFM kerning pairs when present (`false` matches Corel `Roman-WP` default).
+    /// Apply AFM kerning pairs when present (WP 8.1 does not, unless told to).
     pub enable_kerning: bool,
     /// Relative size attribute ratios (`Preferences -> Font`, defaults match live WP 8.1).
     #[serde(default)]
@@ -315,10 +450,10 @@ pub struct LayoutOptions {
 impl Default for LayoutOptions {
     fn default() -> Self {
         Self {
-            default_font_family: DEFAULT_FONT_FAMILY.to_string(),
+            default_font_family: DEFAULT_FONT_FAMILY.into(),
             default_size_50pt: DEFAULT_FONT_SIZE_50PT,
             tab_interval_wpu: DEFAULT_TAB_INTERVAL_WPU,
-            enable_kerning: true,
+            enable_kerning: false,
             size_ratios: crate::prefs::SizeAttributeRatios::default(),
         }
     }
@@ -357,6 +492,9 @@ pub struct PositionedGlyph {
     pub strikeout_offset_wpu: i32,
     #[serde(default, skip_serializing_if = "is_black_rgb")]
     pub color_rgb: [u8; 3],
+    /// Color behind highlighted text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_rgb: Option<[u8; 3]>,
 }
 
 fn is_black_rgb(rgb: &[u8; 3]) -> bool {
@@ -379,6 +517,12 @@ pub struct LayoutLine {
     pub justification: Justification,
     pub ended_by: LineBreakKind,
     pub glyphs: Vec<PositionedGlyph>,
+    /// Token index and end position of each plain left tab, for saving (`wpd::complete`).
+    #[serde(skip)]
+    pub tab_ends: Vec<(usize, i32)>,
+    /// Graphics boxes that stand at this line until the page is complete.
+    #[serde(skip)]
+    pub(crate) boxes: Vec<LayoutGraphicsBox>,
 }
 
 impl LayoutLine {
@@ -448,14 +592,23 @@ pub struct LayoutHyperlink {
     pub y1_wpu: i32,
     pub target: String,
     pub bookmark: String,
-    pub is_button: bool,
 }
 
 /// Collected TOC mark emitted during `collect_layout_index()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TocIndexEntry {
     pub level: u8,
-    pub text: String,
+    /// The marked text with all codes in it.
+    pub text: Vec<Token>,
+    pub page_number: u32,
+    pub page_method: PageNumberMethod,
+}
+
+/// Collected mark for a named list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListIndexEntry {
+    pub list: String,
+    pub text: Vec<Token>,
     pub page_number: u32,
     pub page_method: PageNumberMethod,
 }
@@ -466,22 +619,28 @@ pub struct IndexMarkEntry {
     pub heading: String,
     pub subheading: String,
     pub page_number: u32,
+    pub page_method: PageNumberMethod,
 }
 
 /// Collected Table of Authorities mark emitted during `collect_layout_index()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToaMarkEntry {
-    pub section: u8,
+    /// Section of a full form; `None` for a short form.
+    pub section: Option<String>,
     pub short_form: String,
-    pub full_text: String,
+    pub full_text: Vec<Token>,
     pub page_number: u32,
+    pub page_method: PageNumberMethod,
 }
 
-/// Resolved snapshot captured at a `[Target: name]` (`0xDB 0x58`) token.
+/// Resolved snapshot captured at a `[Target: name]` (`0xD4 0x08`) token.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrossRefTargetValue {
     pub page: u32,
     pub page_method: PageNumberMethod,
+    /// The secondary page, chapter and volume number, as written.
+    #[serde(default)]
+    pub part_numbers: [String; 3],
     pub footnote_number: u32,
     pub endnote_number: u32,
     pub paragraph_number: String,
@@ -492,6 +651,7 @@ pub struct CrossRefTargetValue {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutIndexData {
     pub toc_entries: Vec<TocIndexEntry>,
+    pub list_entries: Vec<ListIndexEntry>,
     pub index_entries: Vec<IndexMarkEntry>,
     pub toa_entries: Vec<ToaMarkEntry>,
     pub targets: BTreeMap<String, CrossRefTargetValue>,
@@ -529,7 +689,7 @@ pub struct PageLayout {
     pub page_number_line: Option<LayoutLine>,
     pub lines: Vec<LayoutLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub watermark_lines: Vec<LayoutLine>,
+    pub watermark_lines: Arc<Vec<LayoutLine>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub footnote_lines: Vec<LayoutLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -550,16 +710,32 @@ pub struct PageLayout {
     pub graphics_boxes: Vec<LayoutGraphicsBox>,
     #[serde(default)]
     pub ended_by_hard_page: bool,
+    /// Place on the sheet of a label or of a cell of a subdivided page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<SheetSlot>,
     pub cursor: Option<LayoutCursor>,
+    /// [`Self::draft_bounds_wpu`] of a page that was left without its contents to save memory.
+    pub(crate) outline_draft_bounds: Option<(i32, i32)>,
 }
 
-/// Content rendered inside a laid-out Graphics Box (`0xDB 0x80`).
+/// Content rendered inside a laid-out graphics box.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayoutBoxContent {
-    Raster(crate::graphics::DecodedRaster),
-    Vector(crate::graphics::VectorGraphic),
     TextBox { lines: Vec<LayoutLine> },
     Equation(crate::equation::LaidOutEquation),
+    /// A picture, serialized as `{"Raster": ..}` or `{"Vector": ..}`.
+    #[serde(untagged)]
+    Graphic(crate::graphics::SharedGraphic),
+}
+
+impl LayoutBoxContent {
+    /// The decoded picture, if this is one. Drop it after use: the pixels can be large.
+    pub fn graphic(&self) -> Option<std::sync::Arc<crate::graphics::DecodedGraphic>> {
+        match self {
+            Self::Graphic(g) => Some(g.decoded()),
+            _ => None,
+        }
+    }
 }
 
 /// Positioned Graphics Box ready for `wp-render` and `wp-core::export`.
@@ -578,9 +754,49 @@ pub struct LayoutGraphicsBox {
     pub content_w_wpu: i32,
     pub content_h_wpu: i32,
     pub fill_rect: Option<LayoutRect>,
+    /// Gradient or pattern in `fill_rect`, whose color is then the average.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_pattern: Option<crate::fill::FillPattern>,
     pub border_rules: Vec<LayoutRule>,
     pub caption_lines: Vec<LayoutLine>,
     pub content: LayoutBoxContent,
+    /// Quarter turns of the text around the content rectangle, counterclockwise.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub text_turns: u8,
+    /// Where the text line has the start and baseline of a character box, for `boxes`.
+    #[serde(skip)]
+    inline_origin: (i32, i32),
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+impl LayoutGraphicsBox {
+    /// The gradient or pattern behind the box as a picture.
+    pub(crate) fn fill_graphic(&self) -> Option<crate::graphics::SharedGraphic> {
+        let area = self.fill_rect.as_ref()?;
+        let size = (area.width_wpu, area.height_wpu);
+        Some(crate::graphics::SharedGraphic::from_fill(self.fill_pattern?, size))
+    }
+
+    /// Move the box and all that is in it.
+    pub(crate) fn shift(&mut self, dx: i32, dy: i32) {
+        self.x_wpu += dx;
+        self.y_wpu += dy;
+        self.content_x_wpu += dx;
+        self.content_y_wpu += dy;
+        shift_rects_rules(self.fill_rect.as_mut_slice(), &mut self.border_rules, dx, dy);
+        let text = match &mut self.content {
+            LayoutBoxContent::TextBox { lines } => lines.as_mut_slice(),
+            _ => &mut [],
+        };
+        for lines in [&mut self.caption_lines[..], text] {
+            for (k, line) in lines.iter_mut().enumerate() {
+                shift_line_xy(line, dx, dy, k);
+            }
+        }
+    }
 }
 
 fn default_displayed_page_number() -> u32 {
@@ -598,7 +814,7 @@ pub struct DocumentCursor {
 /// Complete multi-page layout for a document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentLayout {
-    pub pages: Vec<PageLayout>,
+    pub pages: Vec<Arc<PageLayout>>,
     pub cursor: Option<DocumentCursor>,
     pub total_pages: usize,
 }
@@ -614,8 +830,44 @@ impl DocumentLayout {
         self.pages.iter().map(|p| p.lines.len()).sum()
     }
 
+    /// Count visible glyphs placed outside the paper: they reach the canvas and PS/PDF output but
+    /// can never be seen. Returns `(glyph_count, page_indices)`.
+    pub fn off_page_glyphs(&self) -> (usize, Vec<usize>) {
+        let mut count = 0usize;
+        let mut pages = Vec::new();
+        for page in &self.pages {
+            let off = page
+                .all_drawable_lines()
+                .iter()
+                .flat_map(|l| l.glyphs.iter())
+                .filter(|g| !g.is_space && !g.ch.is_whitespace())
+                .filter(|g| {
+                    !(0..=page.page_height_wpu).contains(&g.baseline_y_wpu)
+                        || !(0..=page.page_width_wpu).contains(&g.x_wpu)
+                })
+                .count();
+            if off > 0 {
+                count += off;
+                pages.push(page.page_index);
+            }
+        }
+        (count, pages)
+    }
+
+    /// Human-readable warning when any text lies outside the page, for export and print reports.
+    pub fn off_page_warning(&self) -> Option<String> {
+        let (count, pages) = self.off_page_glyphs();
+        let first = pages.first()?;
+        Some(format!(
+            "{count} character(s) on {} page(s) lie outside the paper and will not be visible \
+             (first on page {})",
+            pages.len(),
+            first + 1
+        ))
+    }
+
     /// Return the first page layout.
-    pub fn first_page(&self) -> &PageLayout {
+    pub fn first_page(&self) -> &Arc<PageLayout> {
         &self.pages[0]
     }
 
@@ -637,6 +889,12 @@ impl DocumentLayout {
     pub fn page_and_line_for_cursor(&self, cursor_token: usize) -> (usize, usize) {
         if self.pages.is_empty() {
             return (0, 0);
+        }
+        // The caret itself is on the line where it is drawn.
+        if let Some(c) = self.cursor.filter(|c| c.cursor.token_index == cursor_token) {
+            if let Some(page) = self.pages.get(c.page_index).filter(|p| !p.lines.is_empty()) {
+                return (c.page_index, page.line_index_for_cursor(cursor_token));
+            }
         }
         for (pi, page) in self.pages.iter().enumerate() {
             for (li, line) in page.lines.iter().enumerate() {
@@ -728,6 +986,70 @@ impl DocumentLayout {
 }
 
 impl PageLayout {
+    /// Top and bottom of the part of the page that Draft view shows. A page without its contents
+    /// keeps the values it had with them.
+    pub fn draft_bounds_wpu(&self) -> (i32, i32) {
+        if let Some(bounds) = self.outline_draft_bounds {
+            return bounds;
+        }
+        let p = self;
+        let mut y_start = p.body_top_wpu.max(0);
+        let mut y_end = y_start;
+        let mut saw_content = false;
+        for line in p
+            .lines
+            .iter()
+            .chain(p.footnote_lines.iter())
+            .chain(p.endnote_lines.iter())
+        {
+            if !saw_content {
+                y_start = y_start.min(line.y_top_wpu.max(0));
+                saw_content = true;
+            }
+            y_end = y_end.max(line.y_top_wpu + line.line_height_wpu.max(0));
+        }
+        for fill in &p.table_fills {
+            if !saw_content {
+                y_start = y_start.min(fill.y_wpu.max(0));
+                saw_content = true;
+            }
+            y_end = y_end.max(fill.y_wpu + fill.height_wpu.max(0));
+        }
+        for rule in &p.table_rules {
+            let ry0 = rule.y0_wpu.min(rule.y1_wpu).max(0);
+            let ry1 = rule.y0_wpu.max(rule.y1_wpu) + rule.thickness_wpu.max(12);
+            if !saw_content {
+                y_start = y_start.min(ry0);
+                saw_content = true;
+            }
+            y_end = y_end.max(ry1);
+        }
+        // Boxes can reach below the last line, or stand above the first.
+        for b in &p.graphics_boxes {
+            let lines = b.caption_lines.iter().map(|l| (l.y_top_wpu, l.line_height_wpu));
+            for (y, height) in std::iter::once((b.y_wpu, b.height_wpu)).chain(lines) {
+                y_start = y_start.min(y.max(0));
+                y_end = y_end.max(y + height.max(0));
+            }
+            saw_content = true;
+        }
+        if !saw_content {
+            y_end = y_start + 400;
+        } else {
+            y_end = y_end.max(y_start + 400) + 120;
+        }
+        y_end = y_end.min(p.page_height_wpu.max(y_start + 200));
+        (y_start, y_end)
+    }
+
+    fn document_cursor(&self, cursor: LayoutCursor) -> DocumentCursor {
+        DocumentCursor {
+            page_index: self.page_index,
+            displayed_page_number: self.displayed_page_number,
+            cursor,
+        }
+    }
+
     /// Return all drawable foreground lines on this page (headers, body, footnotes, endnotes, footers, page number).
     /// Note: `watermark_lines` are intentionally excluded so callers render them underneath rules/fills/text.
     pub fn all_drawable_lines(&self) -> Vec<&LayoutLine> {
@@ -961,8 +1283,40 @@ impl PageLayout {
 struct TableResume {
     table_start_tok: usize,
     next_row_idx: usize,
-    /// Height deficit carried from a split `row_span` across pages (`(col_start, remaining_wpu)`).
-    col_span_open_cols: Vec<(usize, usize)>,
+    /// `true` when `next_row_idx` was started on an earlier page and only its `carry` cells remain.
+    row_continued: bool,
+    /// Cells with content still to place: `(origin_row, cell_index, consumed_wpu)`.
+    carry: Vec<(usize, usize, i32)>,
+}
+
+/// Vertical limits for content that may continue on another page or column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageFit {
+    max_y_wpu: i32,
+    /// Nothing has been placed yet, so deferring to a fresh page cannot gain space.
+    page_is_empty: bool,
+    /// Usable height of an empty page body.
+    body_height_wpu: i32,
+    /// Height taken at the foot of the page by the footnotes already on it.
+    footnotes_h_wpu: i32,
+}
+
+impl PageFit {
+    /// Lowest position usable for content above the footnotes.
+    fn bottom_wpu(&self) -> i32 {
+        self.max_y_wpu.saturating_sub(self.footnotes_h_wpu)
+    }
+}
+
+/// An endnote waiting to be placed, or a footnote of parallel columns: WP 8.1 puts those at the end
+/// of the document too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingEndnote {
+    kind: crate::codes::NoteKind,
+    num: u32,
+    pid: u16,
+    /// Lines still to place when the note was started on an earlier page.
+    rest: Vec<LayoutLine>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -973,11 +1327,14 @@ struct LayoutState {
     margin_right_wpu: i32,
     margin_top_wpu: i32,
     margin_bottom_wpu: i32,
-    base_family: String,
+    base_family: FontName,
     base_size_50pt: u32,
     justification: Justification,
     line_spacing_fp16: u32,
     attr_counts: [u16; 18],
+    open_styles: Vec<OpenStyle>,
+    /// Force Page code that ended an empty page; it is not to do that again.
+    forced_page_at: Option<usize>,
     header_distance_wpu: i32,
     footer_distance_wpu: i32,
     headers_footers: [Option<(HeaderFooterOccurrence, u16)>; 4],
@@ -987,9 +1344,17 @@ struct LayoutState {
     page_number_method: PageNumberMethod,
     page_number_format: Option<String>,
     displayed_page_number: u32,
+    /// The secondary page, chapter and volume number that headers and page numbers show: like the
+    /// page number, the last ones set on the page.
+    part_numbers: PartNumbers,
+    /// The page number and the others as they are at this place in the text.
+    text_numbers: (u32, PartNumbers),
     active_columns: Option<ColumnDef>,
     table_resume: Option<TableResume>,
+    /// Content heights already placed for each cell of a parallel-column row split across pages.
+    parallel_resume: Vec<i32>,
     text_color_rgb: [u8; 3],
+    highlight_rgb: Option<[u8; 3]>,
     size_ratios: crate::prefs::SizeAttributeRatios,
     // Phase 9 M1 state:
     tab_set: Option<crate::codes::TabSetDef>,
@@ -997,30 +1362,83 @@ struct LayoutState {
     dot_leader_char: char,
     dot_leader_spaces: u8,
     hyphenation_enabled: bool,
+    /// Text in another language than English. WP 8.1 has no hyphenation for those.
+    foreign_language: bool,
     hzone_left_pct: u8,
-    hzone_right_pct: u8,
+    /// Right hyphenation zone in 1/256 of the line width.
+    hzone_right_256: u8,
+    /// Binding offset, already part of the left margin.
+    /// Binding offset for odd pages: the edge (0 left, 1 right, 2 top, 3 bottom) and its width.
+    binding: (u8, i32),
+    /// What the binding offset adds to the margins now, in the same order.
+    bound: [i32; 4],
+    /// Widths of letters and spaces in percent of the normal ones.
+    letter_word_spacing: (u16, u16),
+    /// Line height set by a code instead of the font's; 0 = automatic.
+    fixed_line_wpu: i32,
     widow_orphan: bool,
     center_current_page: bool,
     center_pages: bool,
     delayed_codes: Vec<(u16, u16)>,
-    temp_left_indent_wpu: i32,
-    temp_right_indent_wpu: i32,
-    first_line_hang_wpu: i32,
+    /// Paragraph format codes read last. They take effect where the next paragraph starts.
+    para_format: ParagraphFormat,
+    border: Option<Arc<para_border::ParagraphBorder>>,
+    /// Left edge and width of the column whose footnote this is. Such notes have no margins of their own.
+    note_column: Option<(i32, i32)>,
+    /// The border whose frame is open at this place of the page.
+    open_border: Option<Arc<para_border::ParagraphBorder>>,
+    /// What moves the lines of the current paragraph in from the margins.
+    indents: Indents,
     in_block_protect: bool,
     // Phase 9 M2 state:
     watermarks: [Option<(HeaderFooterOccurrence, u16)>; 2],
     text_shading_pct: u8,
     footnote_seq: u32,
     endnote_seq: u32,
-    footnote_method: PageNumberMethod,
-    endnote_method: PageNumberMethod,
+    footnote_method: NoteNumbering,
+    endnote_method: NoteNumbering,
     footnote_options: crate::codes::FootnoteOptions,
-    pending_endnotes: Vec<(u32, u16)>,
+    pending_endnotes: Vec<PendingEndnote>,
+    /// Footnote lines that did not fit on the previous page and continue at the foot of this one.
+    footnote_carry: Vec<Vec<LayoutLine>>,
     active_hyperlink: Option<crate::codes::HyperlinkDef>,
-    active_outline_preset: crate::outline::OutlinePreset,
-    outline_counts: [u32; 8],
+    outline: crate::outline::OutlineState,
     counters: crate::outline::CounterState,
     last_outline_marker: String,
+    /// Set while the text of a table cell is laid out.
+    table_cell: Option<TableCellFlow>,
+    merge: MergeView,
+    sheet: Option<SheetGrid>,
+    /// Place of the current page on its sheet.
+    sheet_index: u16,
+    /// A Col Border code draws lines between the columns.
+    column_border: Option<LineStyle>,
+    /// Page margins (left and right edge) while the margins above are those of a column or cell.
+    box_frame: Option<(i32, i32)>,
+}
+
+/// Rules for text in a table cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TableCellFlow {
+    /// Position of the decimal point from the left of the text area, for decimal alignment.
+    decimal_wpu: Option<i32>,
+}
+
+impl LayoutState {
+    /// Apply a Counter code and return the text a display code shows.
+    fn apply_counter(
+        &mut self,
+        doc: &Document,
+        pid: u16,
+        op: &crate::codes::CounterCode,
+    ) -> Option<String> {
+        let def = doc.wpd_prefix()?.counter_by_pid(pid)?;
+        self.counters.apply(&def, op);
+        match op {
+            crate::codes::CounterCode::Display(level) => Some(self.counters.display(&def.name, *level)),
+            _ => None,
+        }
+    }
 }
 
 fn hf_slot(kind: HeaderFooterKind) -> usize {
@@ -1039,8 +1457,29 @@ fn wmk_slot(kind: crate::codes::WatermarkKind) -> usize {
     }
 }
 
+/// Whether a code changes the page, secondary page, chapter or volume number or the way it or the
+/// number of pages is written. The method of the page number is not one of them.
+fn is_number_code(raw: &crate::codes::RawVariableFunction) -> bool {
+    raw.part_number_op().is_some() || raw.total_pages_method().is_some()
+}
+
+fn apply_number_code(raw: &crate::codes::RawVariableFunction, page: &mut u32, parts: &mut PartNumbers) -> bool {
+    match raw.part_number_op() {
+        Some((None, PartNumberOp::Set(num))) => *page = u32::from(num),
+        Some((None, PartNumberOp::Increase)) => *page = page.saturating_add(1),
+        Some((None, PartNumberOp::Decrease)) => *page = page.saturating_sub(1).max(1),
+        _ => return parts.apply(raw),
+    }
+    true
+}
+
+/// The number shown for "total pages": WP 8.1 shows the number of the last page.
+fn shown_total_pages(pages: &[Arc<PageLayout>]) -> usize {
+    pages.last().map_or(1, |p| p.displayed_page_number as usize)
+}
+
 fn is_page_level_token(token: &Token) -> bool {
-    match token {
+    match &*token.typed() {
         Token::MarginTop(_) | Token::MarginBottom(_) => true,
         Token::RawVariable(raw) => {
             raw.header_footer_def().is_some()
@@ -1051,11 +1490,12 @@ fn is_page_level_token(token: &Token) -> bool {
                 || raw.page_number_position().is_some()
                 || raw.page_number_format_pid().is_some()
                 || raw.page_number_method().is_some()
-                || raw.new_page_number().is_some()
+                || is_number_code(raw)
                 || raw.paper_size_wpu().is_some()
                 || raw.widow_orphan().is_some()
                 || raw.center_page_mode().is_some()
                 || raw.delay_codes_spec().is_some()
+                || raw.sheet_code().is_some()
         }
         _ => false,
     }
@@ -1065,7 +1505,7 @@ impl LayoutState {
     fn from_document(doc: &Document, options: &LayoutOptions) -> Self {
         let (init_family, init_size) = doc
             .wpd_prefix()
-            .and_then(|p| p.initial_font())
+            .and_then(|p| p.initial_layout_face())
             .unwrap_or_else(|| {
                 (
                     options.default_font_family.clone(),
@@ -1081,11 +1521,13 @@ impl LayoutState {
             margin_right_wpu: page.margin_right.0,
             margin_top_wpu: page.margin_top.0,
             margin_bottom_wpu: page.margin_bottom.0,
-            base_family: init_family,
+            base_family: init_family.into(),
             base_size_50pt: size,
             justification: Justification::Left,
             line_spacing_fp16: 65_536, // 1.0x
             attr_counts: [0u16; 18],
+            open_styles: Vec::new(),
+            forced_page_at: None,
             header_distance_wpu: DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
             footer_distance_wpu: DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
             headers_footers: [None; 4],
@@ -1095,45 +1537,59 @@ impl LayoutState {
             page_number_method: PageNumberMethod::Arabic,
             page_number_format: None,
             displayed_page_number: 1,
+            part_numbers: PartNumbers::default(),
+            text_numbers: (1, PartNumbers::default()),
             active_columns: None,
             table_resume: None,
+            parallel_resume: Vec::new(),
             text_color_rgb: [0, 0, 0],
+            highlight_rgb: None,
             size_ratios: options.size_ratios,
             tab_set: None,
             decimal_align_char: '.',
             dot_leader_char: '.',
             dot_leader_spaces: 1,
             hyphenation_enabled: false,
+            foreign_language: false,
             hzone_left_pct: 10,
-            hzone_right_pct: 4,
+            hzone_right_256: DEFAULT_HZONE_RIGHT_256,
+            binding: (0, 0),
+            bound: [0; 4],
+            letter_word_spacing: (100, 100),
+            fixed_line_wpu: 0,
             widow_orphan: false,
             center_current_page: false,
             center_pages: false,
             delayed_codes: Vec::new(),
-            temp_left_indent_wpu: 0,
-            temp_right_indent_wpu: 0,
-            first_line_hang_wpu: 0,
+            para_format: ParagraphFormat::default(),
+            border: None,
+            open_border: None,
+            note_column: None,
+            indents: Indents::default(),
             in_block_protect: false,
             watermarks: [None; 2],
             text_shading_pct: 100,
             footnote_seq: 1,
             endnote_seq: 1,
-            footnote_method: PageNumberMethod::Arabic,
-            endnote_method: PageNumberMethod::Arabic,
+            footnote_method: NoteNumbering::default(),
+            endnote_method: NoteNumbering::default(),
             footnote_options: crate::codes::FootnoteOptions::default(),
             pending_endnotes: Vec::new(),
+            footnote_carry: Vec::new(),
             active_hyperlink: None,
-            active_outline_preset: crate::outline::OutlinePreset::Outline,
-            outline_counts: [0u32; 8],
+            outline: crate::outline::OutlineState::default(),
             counters: crate::outline::CounterState::new(),
             last_outline_marker: String::new(),
+            table_cell: None,
+            merge: MergeView::new(doc.wpd_prefix()),
+            sheet: None,
+            sheet_index: 0,
+            column_border: None,
+            box_frame: None,
         }
     }
 
     fn effective_text_color(&self) -> [u8; 3] {
-        if self.active_hyperlink.is_some() {
-            return [0, 0, 255];
-        }
         if self.text_shading_pct < 100 {
             let pct = self.text_shading_pct.clamp(0, 100) as u32;
             let blend = |c: u8| -> u8 { ((c as u32 * pct + 255 * (100 - pct) + 50) / 100).min(255) as u8 };
@@ -1151,6 +1607,19 @@ impl LayoutState {
     }
 
     fn effective_style_and_offset(&self, ch: char) -> (char, FontStyle, i32) {
+        if self.attr_counts == [0; 18] {
+            let size_50pt = self.base_size_50pt.max(50);
+            return (
+                ch,
+                FontStyle {
+                    family: self.base_family,
+                    bold: false,
+                    italic: false,
+                    size_50pt,
+                },
+                0,
+            );
+        }
         let mut draw_ch = ch;
         let mut pct = 100u32;
         let mut y_shift_wpu = 0i32;
@@ -1175,14 +1644,15 @@ impl LayoutState {
             pct = (pct * 80) / 100;
         }
 
+        // WP 8.1 raises by 39 and lowers by 21 percent of the font size (Roman-WP, 10 to 48 pt).
         let base_wpu = div_round_i64(self.base_size_50pt as i64, 3) as i32;
         let super_sub = self.size_ratios.super_sub_pct.clamp(25, 400) as u32;
         if self.has(Attribute::Superscript) {
             pct = (pct * super_sub) / 100;
-            y_shift_wpu = -div_round_i64(base_wpu as i64 * 30, 100) as i32;
+            y_shift_wpu = -div_round_i64(base_wpu as i64 * 39, 100) as i32;
         } else if self.has(Attribute::Subscript) {
             pct = (pct * super_sub) / 100;
-            y_shift_wpu = div_round_i64(base_wpu as i64 * 12, 100) as i32;
+            y_shift_wpu = div_round_i64(base_wpu as i64 * 21, 100) as i32;
         }
 
         let size_50pt = ((self.base_size_50pt as u64 * pct as u64 + 50) / 100).max(50) as u32;
@@ -1195,14 +1665,70 @@ impl LayoutState {
         (draw_ch, style, y_shift_wpu)
     }
 
+    /// Add the binding offset to the margin of its edge, on even pages of the opposite one.
+    fn bind(&mut self) {
+        let (edge, width) = self.binding;
+        let edge = usize::from(edge) ^ usize::from(self.displayed_page_number % 2 == 0);
+        let margins = [
+            &mut self.margin_left_wpu,
+            &mut self.margin_right_wpu,
+            &mut self.margin_top_wpu,
+            &mut self.margin_bottom_wpu,
+        ];
+        for (i, margin) in margins.into_iter().enumerate() {
+            let new = if i == edge { width } else { 0 };
+            *margin += new - std::mem::replace(&mut self.bound[i], new);
+        }
+    }
+
+    fn apply_sheet_code(&mut self, code: &SheetCode) {
+        let page = (self.page_width_wpu, self.page_height_wpu);
+        let margins = [
+            self.margin_left_wpu,
+            self.margin_right_wpu,
+            self.margin_top_wpu,
+            self.margin_bottom_wpu,
+        ];
+        let old = self.sheet;
+        self.sheet = grid_after(code, old.as_ref(), page, margins);
+        if self.sheet != old {
+            // WP 8.1 counts the places that stay empty on the old sheet as pages.
+            let used = self.sheet_index;
+            if let Some(old) = old.filter(|_| used > 0) {
+                let unused = u32::from(old.pages().saturating_sub(used));
+                self.displayed_page_number = self.displayed_page_number.saturating_add(unused);
+                self.part_numbers.add_pages(unused);
+            }
+            self.sheet_index = 0;
+        }
+        let new_margins = match code {
+            SheetCode::Labels(form) => Some(form.page_margins()),
+            _ => old.filter(|g| g.labels).map(|g| g.outer_margins),
+        };
+        if let Some([left, right, top, bottom]) = new_margins {
+            self.margin_left_wpu = left;
+            self.margin_right_wpu = right;
+            self.margin_top_wpu = top;
+            self.margin_bottom_wpu = bottom;
+            self.bound = [0; 4];
+            self.bind();
+        }
+        let size = match (code, &self.sheet) {
+            (SheetCode::Labels(form), _) => form.label,
+            (_, Some(grid)) => grid.step,
+            _ => old.map_or(page, |g| g.sheet),
+        };
+        (self.page_width_wpu, self.page_height_wpu) = size;
+    }
+
     fn apply_page_token(&mut self, token: &Token, suppress_mask: &mut u8, doc: &Document) -> bool {
-        match token {
+        match &*token.typed() {
             Token::MarginTop(w) => {
-                self.margin_top_wpu = w.0;
+                self.margin_top_wpu = w.0 + self.bound[2];
                 true
             }
             Token::MarginBottom(w) => {
-                self.margin_bottom_wpu = w.0;
+                self.margin_bottom_wpu = w.0 + self.bound[3];
                 true
             }
             Token::RawVariable(raw) => {
@@ -1251,7 +1777,7 @@ impl LayoutState {
                             if let Some(name) = doc
                                 .wpd_prefix()
                                 .and_then(|p| p.packet_by_id(pid))
-                                .and_then(|pkt| pkt.desired_font_name())
+                                .and_then(|pkt| pkt.layout_face())
                             {
                                 self.page_number_font_family = Some(name);
                             }
@@ -1269,15 +1795,17 @@ impl LayoutState {
                     self.page_number_method = method;
                     handled = true;
                 }
-                if let Some(num) = raw.new_page_number() {
-                    self.displayed_page_number = num;
-                    handled = true;
-                }
+                handled |= apply_number_code(raw, &mut self.displayed_page_number, &mut self.part_numbers);
+
                 if let Some((w, h)) = raw.paper_size_wpu() {
                     if w >= 1200 && h >= 1200 {
                         self.page_width_wpu = w;
                         self.page_height_wpu = h;
                     }
+                    handled = true;
+                }
+                if let Some(code) = raw.sheet_code() {
+                    self.apply_sheet_code(&code);
                     handled = true;
                 }
                 if let Some(on) = raw.widow_orphan() {
@@ -1305,19 +1833,115 @@ impl LayoutState {
         }
     }
 
+    /// Apply the codes in table cells that stay in force after their cell.
+    fn apply_table_codes(&mut self, doc: &Document, tokens: &GapBuffer<Token>, range: std::ops::Range<usize>) {
+        let mut undo_depth = 0usize;
+        for tok in tokens.iter_range(range.start..range.end.min(tokens.len())) {
+            match tok {
+                Token::RawFixed { code: 0xF1, payload } => match payload.first() {
+                    Some(0) => undo_depth += 1,
+                    Some(1) => undo_depth = undo_depth.saturating_sub(1),
+                    _ => {}
+                },
+                Token::AttrOn(_) | Token::AttrOff(_) if undo_depth == 0 => {
+                    self.apply_inline_formatting_token(tok, doc);
+                }
+                Token::RawVariable(rv)
+                    if undo_depth == 0
+                        && (ParagraphFormat::default().read(rv)
+                            || rv.font_face_pid().is_some()
+                            || rv.font_size_50pt().is_some()
+                            || rv.line_spacing_fp16().is_some()
+                            || rv.text_color_rgb().is_some()
+                            || rv.tab_set_def().is_some()) =>
+                {
+                    self.apply_inline_formatting_token(tok, doc);
+                }
+                _ => {}
+            }
+        }
+        self.start_paragraph();
+    }
+
+    /// Go over columns that have been laid out: the codes in them also apply to what follows.
+    fn pass_columns(
+        &mut self,
+        doc: &Document,
+        tokens: &GapBuffer<Token>,
+        range: std::ops::Range<usize>,
+        indents: Option<Indents>,
+    ) {
+        let margins = (self.margin_left_wpu, self.margin_right_wpu);
+        walk_codes(doc, tokens, range, true, self, |_, _| {});
+        (self.margin_left_wpu, self.margin_right_wpu) = margins;
+        match indents {
+            Some(indents) => self.indents = indents,
+            None => self.start_paragraph(),
+        }
+    }
+
+    /// Indents last to the end of their paragraph, where new paragraph format codes take over.
+    fn start_paragraph(&mut self) {
+        self.indents = Indents::of_paragraph(self.para_format);
+    }
+
+    /// Space below a paragraph that ends with the last of `lines`.
+    fn space_below_paragraph(&self, lines: &[LayoutLine]) -> i32 {
+        lines.last().map_or(0, |line| self.para_format.space_below(line.line_height_wpu)) + self.space_in_frame()
+    }
+
+    /// Take over formatting codes that stand before the text of a line.
+    fn before_line(&mut self) {
+        if self.indents.first_line {
+            self.start_paragraph();
+        }
+    }
+
+    /// Where the tab stops are counted from.
+    fn tab_zero_wpu(&self) -> i32 {
+        self.margin_left_wpu + self.indents.format.left
+    }
+
+    /// Left and right margins of the line that starts here.
+    fn line_margins(&self) -> (i32, i32) {
+        let (left, right) = self.indents.line();
+        (self.margin_left_wpu + left, self.margin_right_wpu + right)
+    }
+
     fn apply_inline_formatting_token(&mut self, token: &Token, doc: &Document) -> bool {
-        match token {
+        if let Token::RawVariable(rv) = token {
+            if let Some(border) = para_border::ParagraphBorder::read(rv, doc) {
+                self.border = border;
+                return true;
+            }
+        }
+        match &*token.typed() {
+            Token::RawVariable(rv) if self.para_format.read(rv) => true,
+            Token::MarginLeft(_) | Token::MarginRight(_) if self.note_column.is_some() => true,
             Token::MarginLeft(w) => {
-                self.margin_left_wpu = w.0;
+                self.margin_left_wpu = w.0 + self.bound[0];
                 true
             }
             Token::MarginRight(w) => {
-                self.margin_right_wpu = w.0;
+                self.margin_right_wpu = w.0 + self.bound[1];
                 true
             }
             Token::AttrOn(attr) => {
                 let slot = &mut self.attr_counts[attr.to_wpd_code() as usize];
                 *slot = slot.saturating_add(1);
+                true
+            }
+            Token::RawFixed { code: 0xFB, payload } => {
+                // Highlight: color and its strength in percent.
+                if let [r, g, b, shade] = payload[..] {
+                    let pct = u32::from(shade.min(100));
+                    let mix = |c: u8| ((u32::from(c) * pct + 255 * (100 - pct) + 50) / 100) as u8;
+                    self.highlight_rgb = Some([mix(r), mix(g), mix(b)]);
+                }
+                true
+            }
+            Token::RawFixed { code: 0xFC, .. } => {
+                self.highlight_rgb = None;
                 true
             }
             Token::AttrOff(attr) => {
@@ -1327,13 +1951,14 @@ impl LayoutState {
             }
             Token::RawVariable(raw) => {
                 let mut handled = false;
+                self.follow_style(raw, doc);
                 if let Some(pid) = raw.font_face_pid() {
                     if let Some(name) = doc
                         .wpd_prefix()
                         .and_then(|p| p.packet_by_id(pid))
-                        .and_then(|pkt| pkt.desired_font_name())
+                        .and_then(|pkt| pkt.layout_face())
                     {
-                        self.base_family = name;
+                        self.base_family = name.into();
                         handled = true;
                     }
                 }
@@ -1368,6 +1993,10 @@ impl LayoutState {
                     self.dot_leader_spaces = sp;
                     handled = true;
                 }
+                if let Some(language) = raw.language() {
+                    self.foreign_language = !crate::hyphen::ENGLISH.contains(&language);
+                    handled = true;
+                }
                 if let Some(on) = raw.hyphenation_enabled() {
                     self.hyphenation_enabled = on;
                     handled = true;
@@ -1376,8 +2005,21 @@ impl LayoutState {
                     self.hzone_left_pct = pct;
                     handled = true;
                 }
-                if let Some(pct) = raw.hzone_right_pct() {
-                    self.hzone_right_pct = pct;
+                if let Some(binding) = raw.binding_offset() {
+                    self.binding = binding;
+                    self.bind();
+                    handled = true;
+                }
+                if let Some(percent) = raw.letter_word_spacing() {
+                    self.letter_word_spacing = percent;
+                    handled = true;
+                }
+                if let Some(height) = raw.fixed_line_height() {
+                    self.fixed_line_wpu = height;
+                    handled = true;
+                }
+                if let Some(zone) = raw.hzone_right_256() {
+                    self.hzone_right_256 = zone;
                     handled = true;
                 }
                 if let Some(on) = raw.block_protect() {
@@ -1395,30 +2037,23 @@ impl LayoutState {
                     }
                     handled = true;
                 }
-                if let Some((kind, method)) = raw.note_method() {
+                if let Some((kind, method)) = raw.note_numbering() {
                     match kind {
                         crate::codes::NoteKind::Footnote => self.footnote_method = method,
                         crate::codes::NoteKind::Endnote => self.endnote_method = method,
                     }
                     handled = true;
                 }
-                if let Some(opts) = raw.footnote_options() {
-                    self.footnote_options = opts;
+                if let Some(opt) = raw.footnote_option() {
+                    self.footnote_options.apply(opt);
                     handled = true;
                 }
-                if let Some((preset, pid_opt)) = raw.outline_define() {
-                    self.active_outline_preset = pid_opt
-                        .and_then(|pid| doc.wpd_prefix().and_then(|p| p.outline_style_by_pid(pid)))
-                        .map(|s| s.preset)
-                        .unwrap_or(preset);
-                    self.outline_counts = [0u32; 8];
+                if raw.outline_define().is_some() || raw.para_number_set().is_some() {
+                    self.outline.apply(raw);
                     handled = true;
                 }
-                if let Some((pid, _levels)) = raw.counter_define() {
-                    if let Some(def) = doc.wpd_prefix().and_then(|p| p.counter_by_pid(pid)) {
-                        self.counters
-                            .define(&def.name, def.levels, def.methods, def.initial_values);
-                    }
+                if let Some((pid, op @ crate::codes::CounterCode::Set(..))) = raw.counter_op() {
+                    self.apply_counter(doc, pid, &op);
                     handled = true;
                 }
                 handled
@@ -1431,14 +2066,29 @@ impl LayoutState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabTarget {
     FixedWpu(i32),
+    /// Place of the decimal point in a decimal-aligned table cell. No code stands for this tab.
+    CellDecimal(i32),
     MarginCenter,
     MarginRight,
+}
+
+impl TabTarget {
+    /// Where text begins that would have to begin at `start_sub` to be aligned, on a line filled up to
+    /// `before_sub`. Text that is too wide goes back over the text before it, at the margins no
+    /// further than the left one.
+    fn aligned_start_sub(self, start_sub: i64, before_sub: i64) -> i64 {
+        match self {
+            Self::FixedWpu(_) => start_sub,
+            Self::CellDecimal(_) => start_sub.max(before_sub),
+            Self::MarginCenter | Self::MarginRight => start_sub.max(0),
+        }
+    }
 }
 
 #[inline]
 fn resolve_tab_target_sub(target: TabTarget, avail_sub: i64) -> i64 {
     match target {
-        TabTarget::FixedWpu(pos) => pos as i64 * SUB_WPU_PER_WPU,
+        TabTarget::FixedWpu(pos) | TabTarget::CellDecimal(pos) => pos as i64 * SUB_WPU_PER_WPU,
         TabTarget::MarginCenter => avail_sub / 2,
         TabTarget::MarginRight => avail_sub,
     }
@@ -1470,8 +2120,16 @@ struct PendingItem {
     suppress_at_wrap: bool,
     /// When `kind == Glyph`, holds styled glyph info.
     glyph: Option<(char, FontStyle, Decorations)>,
-    tab_meta: Option<TabMeta>,
+    tab_meta: Option<Box<TabMeta>>,
     hyperlink_slot: Option<usize>,
+}
+
+impl PendingItem {
+    /// Whether the item takes part in the height of its line. Tabs and codes that center text or
+    /// move it to the right margin do not.
+    fn has_height(&self) -> bool {
+        self.kind != PendingKind::Tab
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1492,12 +2150,21 @@ struct Decorations {
     outline: bool,
     shadow: bool,
     color_rgb: [u8; 3],
+    highlight_rgb: Option<[u8; 3]>,
 }
 
 impl Decorations {
     fn from_state(state: &LayoutState) -> Self {
+        if state.attr_counts == [0; 18] {
+            let color_rgb = state.effective_text_color();
+            return Self {
+                color_rgb,
+                highlight_rgb: state.highlight_rgb,
+                ..Self::default()
+            };
+        }
         Self {
-            underline: state.has(Attribute::Underline) || state.active_hyperlink.is_some(),
+            underline: state.has(Attribute::Underline),
             double_underline: state.has(Attribute::DoubleUnderline),
             strikeout: state.has(Attribute::Strikeout),
             redline: state.has(Attribute::Redline),
@@ -1505,13 +2172,14 @@ impl Decorations {
             outline: state.has(Attribute::Outline),
             shadow: state.has(Attribute::Shadow),
             color_rgb: state.effective_text_color(),
+            highlight_rgb: state.highlight_rgb,
         }
     }
 }
 
 fn default_metrics_for(state: &LayoutState, metrics: &dyn FontMetricsProvider) -> FontLineMetrics {
     let (_, style, _) = state.effective_style_and_offset('M');
-    metrics.line_metrics_wpu(&style)
+    state.line_metrics(metrics, &style)
 }
 
 fn compute_line_height_and_baseline(
@@ -1522,7 +2190,7 @@ fn compute_line_height_and_baseline(
     let mut max_asc = 0i32;
     let mut max_desc_abs = 0i32;
     let mut max_lh = 0i32;
-    for it in items {
+    for it in items.iter().filter(|it| it.has_height()) {
         if it.line_metrics.ascender_wpu > max_asc {
             max_asc = it.line_metrics.ascender_wpu;
         }
@@ -1534,15 +2202,15 @@ fn compute_line_height_and_baseline(
             max_lh = it.line_metrics.line_height_wpu;
         }
     }
+    // A line that mixes faces is as high as their largest ascent and descent together.
+    max_lh = max_lh.max(max_asc + max_desc_abs);
     if max_lh == 0 {
         max_asc = fallback_metrics.ascender_wpu;
-        max_desc_abs = fallback_metrics.descender_wpu.abs();
         max_lh = fallback_metrics.line_height_wpu;
     }
-    let line_height_wpu =
-        div_round_i64(max_lh as i64 * spacing_fp16 as i64, 65_536).max(1) as i32;
-    let baseline_rel_wpu = (line_height_wpu - max_desc_abs).max(max_asc);
-    (line_height_wpu, baseline_rel_wpu, max_lh)
+    let line_height_wpu = spaced(max_lh, spacing_fp16);
+    // Line spacing adds its space below the text.
+    (line_height_wpu, max_asc, max_lh)
 }
 
 fn compute_tab_widths_override(
@@ -1618,7 +2286,7 @@ fn compute_tab_widths_override(
                 }
                 crate::codes::TabAlign::Left => 0,
             };
-            let w = (target_sub - prefix_sub - seg_w_sub).max(0);
+            let w = tm.target.aligned_start_sub(target_sub - seg_w_sub, prefix_sub) - prefix_sub;
             overrides[i] = Some(w);
             had_override = true;
             prefix_sub += w;
@@ -1629,33 +2297,12 @@ fn compute_tab_widths_override(
     overrides
 }
 
-fn effective_line_end_sub(items: &[PendingItem], extra: Option<&PendingItem>, avail_sub: i64) -> i64 {
-    let has_tab_meta =
-        items.iter().any(|it| it.tab_meta.is_some()) || extra.is_some_and(|e| e.tab_meta.is_some());
-    if !has_tab_meta {
-        let base: i64 = items.iter().map(|it| it.sub_wpu_width).sum();
-        return base + extra.map_or(0, |e| e.sub_wpu_width);
-    }
-    let total = items.len() + usize::from(extra.is_some());
-    let overrides = compute_tab_widths_override(items, extra, total, avail_sub);
-    let mut sum = 0i64;
-    for i in 0..total {
-        let raw = if i < items.len() {
-            items[i].sub_wpu_width
-        } else {
-            extra.unwrap().sub_wpu_width
-        };
-        sum += overrides[i].unwrap_or(raw);
-    }
-    sum
-}
-
 #[allow(clippy::too_many_arguments)]
 fn finalize_line_into(
     lines: &mut Vec<LayoutLine>,
     y_top_wpu: &mut i32,
     page_width_wpu: i32,
-    items: Vec<PendingItem>,
+    items: PendingLine,
     start_tok: usize,
     end_tok: usize,
     ml: i32,
@@ -1686,12 +2333,16 @@ fn finalize_line_into(
     );
 }
 
+/// Justifying widens the spaces of a line by up to this much. What is left then goes between all
+/// characters. Measured in WP's PostScript: 400 (Courier) to 427 (24-point Times).
+const MAX_SPACE_STRETCH_WPU: i64 = 415;
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_line_core(
     lines: &mut Vec<LayoutLine>,
     y_top_wpu: &mut i32,
     page_width_wpu: i32,
-    items: Vec<PendingItem>,
+    items: PendingLine,
     start_tok: usize,
     end_tok: usize,
     ml: i32,
@@ -1723,6 +2374,8 @@ fn finalize_line_core(
     let avail_w_wpu = (page_width_wpu - ml - mr).max(0);
     let avail_sub = avail_w_wpu as i64 * SUB_WPU_PER_WPU;
     let slack_wpu = (avail_w_wpu - vis_w_wpu).max(0);
+    // The spaces of a justified line can also be narrower than usual.
+    let just_slack_sub = i64::from(avail_w_wpu - vis_w_wpu) * SUB_WPU_PER_WPU;
 
     let has_margin_align = items[..vis_end].iter().any(|it| {
         matches!(
@@ -1750,6 +2403,7 @@ fn finalize_line_core(
 
     let mut x_offset_wpu = 0i32;
     let mut extra_per_space_sub = 0i64;
+    let mut extra_per_letter_sub = 0i64;
     let mut extra_space_rem = 0i64;
     let space_count = items[..vis_end]
         .iter()
@@ -1761,24 +2415,25 @@ fn finalize_line_core(
             Justification::Left => {}
             Justification::Center => x_offset_wpu = slack_wpu / 2,
             Justification::Right => x_offset_wpu = slack_wpu,
-            Justification::Full
-                if matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage)
-                    && space_count > 0 =>
-            {
-                let slack_sub = slack_wpu as i64 * SUB_WPU_PER_WPU;
-                extra_per_space_sub = slack_sub / space_count;
-                extra_space_rem = slack_sub % space_count;
+            Justification::Full if !matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage) => {}
+            Justification::Full | Justification::All => {
+                let mut slack_sub = just_slack_sub;
+                let between = items[..vis_end].iter().filter(|it| it.glyph.is_some()).count().saturating_sub(1) as i64;
+                let over = slack_sub - space_count * MAX_SPACE_STRETCH_WPU * SUB_WPU_PER_WPU;
+                if over > 0 && between > 0 {
+                    extra_per_letter_sub = over / between;
+                    slack_sub -= extra_per_letter_sub * between;
+                }
+                if space_count > 0 {
+                    extra_per_space_sub = slack_sub.div_euclid(space_count);
+                    extra_space_rem = slack_sub.rem_euclid(space_count);
+                }
             }
-            Justification::All if space_count > 0 => {
-                let slack_sub = slack_wpu as i64 * SUB_WPU_PER_WPU;
-                extra_per_space_sub = slack_sub / space_count;
-                extra_space_rem = slack_sub % space_count;
-            }
-            _ => {}
         }
     }
 
     let mut glyphs = Vec::with_capacity(items.len());
+    let mut tab_ends = Vec::new();
     let mut run_sub = x_offset_wpu as i64 * SUB_WPU_PER_WPU;
     let mut seen_spaces = 0i64;
     let line_idx = lines.len();
@@ -1793,7 +2448,15 @@ fn finalize_line_core(
     for (i, it) in items.iter().enumerate() {
         let gx = ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32;
         if let Some(ctok) = cursor_tok {
-            if cursor_pos.is_none() && it.token_index >= ctok && it.token_index >= start_tok {
+            let is_code = !it
+                .tab_meta
+                .as_ref()
+                .is_some_and(|t| matches!(t.target, TabTarget::CellDecimal(_)));
+            if cursor_pos.is_none()
+                && is_code
+                && it.token_index >= ctok
+                && it.token_index >= start_tok
+            {
                 *cursor_pos = Some(LayoutCursor {
                     token_index: ctok,
                     line_index: line_idx,
@@ -1811,12 +2474,16 @@ fn finalize_line_core(
             it.sub_wpu_width
         };
         let mut stretched = false;
-        if i < vis_end && it.kind == PendingKind::Space && extra_per_space_sub > 0 {
+        if i < vis_end && it.kind == PendingKind::Space && extra_per_space_sub != 0 {
             step += extra_per_space_sub;
             if seen_spaces < extra_space_rem {
                 step += 1;
             }
             seen_spaces += 1;
+            stretched = true;
+        }
+        if i + 1 < vis_end && extra_per_letter_sub > 0 && it.glyph.is_some() {
+            step += extra_per_letter_sub;
             stretched = true;
         }
 
@@ -1847,6 +2514,7 @@ fn finalize_line_core(
                             underline_thickness_wpu: tm.dot_lm.underline_thickness_wpu,
                             strikeout_offset_wpu: tm.dot_lm.strikeout_offset_wpu,
                             color_rgb: tm.dot_dec.color_rgb,
+                            highlight_rgb: tm.dot_dec.highlight_rgb,
                         });
                         dx += tm.dot_step_wpu;
                     }
@@ -1854,7 +2522,7 @@ fn finalize_line_core(
             } else if let Some((ch, ref style, dec)) = it.glyph {
                 let advance_wpu = if stretched {
                     let next_gx = ml + div_round_i64(run_sub + step, SUB_WPU_PER_WPU) as i32;
-                    (next_gx - gx).max(it.advance_wpu)
+                    (next_gx - gx).max(0)
                 } else {
                     it.advance_wpu
                 };
@@ -1877,11 +2545,15 @@ fn finalize_line_core(
                     underline_thickness_wpu: it.line_metrics.underline_thickness_wpu,
                     strikeout_offset_wpu: it.line_metrics.strikeout_offset_wpu,
                     color_rgb: dec.color_rgb,
+                    highlight_rgb: dec.highlight_rgb,
                 });
             }
         }
         if i < vis_end {
             run_sub += step;
+            if it.kind == PendingKind::Tab && it.tab_meta.is_none() {
+                tab_ends.push((it.token_index, ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32));
+            }
         }
     }
 
@@ -1925,7 +2597,7 @@ fn finalize_line_core(
             } else {
                 it.sub_wpu_width
             };
-            if it.kind == PendingKind::Space && extra_per_space_sub > 0 {
+            if it.kind == PendingKind::Space && extra_per_space_sub != 0 {
                 step += extra_per_space_sub;
                 if hseen < extra_space_rem {
                     step += 1;
@@ -1948,7 +2620,6 @@ fn finalize_line_core(
                                 y1_wpu: line_y_top + line_height_wpu,
                                 target: def.target.clone(),
                                 bookmark: def.bookmark.clone(),
-                                is_button: def.is_button,
                             });
                         }
                     }
@@ -1970,7 +2641,6 @@ fn finalize_line_core(
                         y1_wpu: line_y_top + line_height_wpu,
                         target: def.target.clone(),
                         bookmark: def.bookmark.clone(),
-                        is_button: def.is_button,
                     });
                 }
             }
@@ -1991,9 +2661,28 @@ fn finalize_line_core(
         justification: reported_just,
         ended_by,
         glyphs,
+        tab_ends,
+        boxes: Vec::new(),
     });
 
     *y_top_wpu += line_height_wpu;
+}
+
+/// One character of the name of a merge command.
+fn make_merge_pending_item(
+    token_index: usize,
+    ch: char,
+    state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+) -> PendingItem {
+    let mut item = make_char_pending_item(token_index, ch, state, metrics, options, None);
+    if let Some((_, _, dec)) = &mut item.glyph {
+        dec.color_rgb = MERGE_CODE_RGB;
+    }
+    // A line can also end before the parameters.
+    item.can_break_after |= ch == '(';
+    item
 }
 
 fn make_char_pending_item(
@@ -2015,16 +2704,20 @@ fn make_char_pending_item(
     } else {
         style.clone()
     };
-    let mut em = metrics.char_width_em(&metric_style, draw_ch) as i64;
+    let mut em = metrics.char_width_em(&metric_style, draw_ch);
     if options.enable_kerning && !is_space {
         if let Some((prev_ch, prev_style)) = last_char {
             if prev_style == &style {
-                em += metrics.kern_em(&style, *prev_ch, draw_ch) as i64;
+                em += metrics.kern_em(&style, *prev_ch, draw_ch);
             }
         }
     }
-    let sub_w = (em * style.size_50pt as i64).max(0);
-    let lm = metrics.line_metrics_wpu(&style);
+    let sub_w = if is_space {
+        space_sub(metrics, &metric_style)
+    } else {
+        advance_sub(em, style.size_50pt)
+    };
+    let lm = state.line_metrics(metrics, &style);
     let dec = Decorations::from_state(state);
     PendingItem {
         token_index,
@@ -2046,28 +2739,57 @@ fn make_char_pending_item(
     }
 }
 
+/// Position given to a tab behind the last tab stop, so that it does not fit on its line.
+const TAB_ON_NEXT_LINE_WPU: i64 = 1_000_000;
+
+/// Next tab stop at least a space to the right of `cur_wpu`. Positions count from the left end of
+/// the line, which is at `line_left_wpu` on the page. `None` when all stops are to the left: the
+/// tab then goes to the next line.
 fn resolve_next_tab_stop(
     cur_wpu: i64,
     sp_wpu: i64,
+    line_left_wpu: i32,
     state: &LayoutState,
     options: &LayoutOptions,
-) -> (i64, crate::codes::TabAlign, bool) {
-    let interval_wpu = options.tab_interval_wpu.max(120) as i64;
-    let min_target = cur_wpu + sp_wpu;
+) -> Option<(i64, crate::codes::TabAlign, bool)> {
+    let indent = i64::from(line_left_wpu - state.tab_zero_wpu());
+    let min_target = cur_wpu + indent + sp_wpu;
     if let Some(ref ts) = state.tab_set {
-        for stop in &ts.stops {
-            let eff_wpu = if ts.relative {
-                stop.pos_wpu as i64
-            } else {
-                stop.pos_wpu as i64 - state.margin_left_wpu as i64
-            };
-            if eff_wpu >= min_target {
-                return (eff_wpu, stop.align, stop.dot_leader);
-            }
+        let origin = i64::from(if ts.relative { i32::from(ts.origin_wpu) } else { state.tab_zero_wpu() });
+        let next = ts
+            .stops
+            .iter()
+            .map(|stop| (i64::from(stop.pos_wpu) - origin, stop))
+            .find(|&(at, _)| at >= min_target)
+            .map(|(at, stop)| (at - indent, stop.align, stop.dot_leader));
+        if next.is_some() || cur_wpu > 0 {
+            return next;
         }
     }
-    let next_stop_wpu = (min_target / interval_wpu + 1) * interval_wpu;
-    (next_stop_wpu, crate::codes::TabAlign::Left, false)
+    let interval_wpu = i64::from(options.tab_interval_wpu.max(120));
+    let next = (min_target / interval_wpu + 1) * interval_wpu;
+    Some((next - indent, crate::codes::TabAlign::Left, false))
+}
+
+/// Where the lines after an indent begin, from the left margin.
+fn indent_stop(
+    cur_wpu: i64,
+    sp_wpu: i64,
+    line_left_wpu: i32,
+    state: &LayoutState,
+    options: &LayoutOptions,
+) -> i64 {
+    let from = |cur: i64, left: i32| {
+        let (stop, _, _) = resolve_next_tab_stop(cur, sp_wpu, left, state, options)?;
+        Some(stop + i64::from(left - state.tab_zero_wpu()))
+    };
+    let width = i64::from(state.page_width_wpu - state.tab_zero_wpu() - state.margin_right_wpu);
+    from(cur_wpu, line_left_wpu)
+        .filter(|&stop| stop < width)
+        .or_else(|| from(0, state.line_margins().0).filter(|&stop| stop < width))
+        // An indent that finds no more room starts over at the margin of the paragraph.
+        .or_else(|| from(0, state.tab_zero_wpu() + state.indents.format.left).filter(|&stop| stop < width))
+        .unwrap_or(0)
 }
 
 fn build_tab_meta(
@@ -2083,7 +2805,7 @@ fn build_tab_meta(
     let dot_adv_wpu = div_round_i64(dot_em * dot_style.size_50pt as i64, SUB_WPU_PER_WPU) as i32;
     let dot_step_wpu =
         (dot_adv_wpu + sp_wpu as i32 * state.dot_leader_spaces as i32).max(dot_adv_wpu.max(24));
-    let dot_lm = metrics.line_metrics_wpu(&dot_style);
+    let dot_lm = state.line_metrics(metrics, &dot_style);
     let dot_dec = Decorations::from_state(state);
     TabMeta {
         align,
@@ -2112,8 +2834,7 @@ fn make_margin_align_pending_item(
         bold: false,
         ..sp_style
     };
-    let sp_em = metrics.char_width_em(&sp_metric_style, ' ') as i64;
-    let sp_wpu = div_round_i64(sp_em * sp_metric_style.size_50pt as i64, SUB_WPU_PER_WPU);
+    let sp_wpu = space_sub(metrics, &sp_metric_style) / SUB_WPU_PER_WPU;
     let lm = default_metrics_for(state, metrics);
     PendingItem {
         token_index,
@@ -2125,7 +2846,9 @@ fn make_margin_align_pending_item(
         can_break_after: true,
         suppress_at_wrap: false,
         glyph: None,
-        tab_meta: Some(build_tab_meta(align, dot_leader, target, sp_wpu, state, metrics)),
+        tab_meta: Some(Box::new(build_tab_meta(
+            align, dot_leader, target, sp_wpu, state, metrics,
+        ))),
         hyperlink_slot: None,
     }
 }
@@ -2133,6 +2856,7 @@ fn make_margin_align_pending_item(
 fn make_tab_pending_item_with_action(
     token_index: usize,
     cur_sub_wpu: i64,
+    line_left_wpu: i32,
     state: &LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
@@ -2143,10 +2867,11 @@ fn make_tab_pending_item_with_action(
         bold: false,
         ..sp_style
     };
-    let sp_em = metrics.char_width_em(&sp_metric_style, ' ') as i64;
-    let sp_wpu = div_round_i64(sp_em * sp_metric_style.size_50pt as i64, SUB_WPU_PER_WPU);
+    let sp_wpu = space_sub(metrics, &sp_metric_style) / SUB_WPU_PER_WPU;
     let cur_wpu = div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU);
-    let (next_stop_wpu, stop_align, stop_dot) = resolve_next_tab_stop(cur_wpu, sp_wpu, state, options);
+    let (next_stop_wpu, stop_align, stop_dot) =
+        resolve_next_tab_stop(cur_wpu, sp_wpu, line_left_wpu, state, options)
+            .unwrap_or((TAB_ON_NEXT_LINE_WPU, crate::codes::TabAlign::Left, false));
     let (align, dot_leader) = match override_align {
         Some((a, d)) => (a, d || stop_dot),
         None => (stop_align, stop_dot),
@@ -2154,14 +2879,14 @@ fn make_tab_pending_item_with_action(
     let tab_sub = (next_stop_wpu * SUB_WPU_PER_WPU - cur_sub_wpu).max(0);
     let lm = default_metrics_for(state, metrics);
     let tab_meta = if align != crate::codes::TabAlign::Left || dot_leader {
-        Some(build_tab_meta(
+        Some(Box::new(build_tab_meta(
             align,
             dot_leader,
             TabTarget::FixedWpu(next_stop_wpu as i32),
             sp_wpu,
             state,
             metrics,
-        ))
+        )))
     } else {
         None
     };
@@ -2183,26 +2908,65 @@ fn make_tab_pending_item_with_action(
 fn make_tab_pending_item(
     token_index: usize,
     cur_sub_wpu: i64,
+    line_left_wpu: i32,
     state: &LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> PendingItem {
-    make_tab_pending_item_with_action(token_index, cur_sub_wpu, state, metrics, options, None)
+    make_tab_pending_item_with_action(token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, None)
 }
 
+/// The next part of the line that `tok` gives, if any.
 fn make_token_pending_item(
     tok: &Token,
     token_index: usize,
     cur_sub_wpu: i64,
+    line_left_wpu: i32,
     state: &LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     last_char: Option<&(char, FontStyle)>,
 ) -> Option<PendingItem> {
-    match tok {
+    let mut item =
+        unspaced_token_item(tok, token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, last_char)?;
+    if state.letter_word_spacing != (100, 100) {
+        if let Some((ch, style, _)) = &item.glyph {
+            let extra = spacing_extra(state.letter_word_spacing, metrics, style, *ch == ' ');
+            let width = (item.advance_wpu + extra).max(0);
+            item.advance_wpu = width;
+            item.sub_wpu_width = i64::from(width) * SUB_WPU_PER_WPU;
+        }
+    }
+    Some(item)
+}
+
+fn unspaced_token_item(
+    tok: &Token,
+    token_index: usize,
+    cur_sub_wpu: i64,
+    line_left_wpu: i32,
+    state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    last_char: Option<&(char, FontStyle)>,
+) -> Option<PendingItem> {
+    // A hard left tab (`0x10`, with dots `0x12`) stays one at stops of another kind. The soft ones
+    // that the Tab key makes (`0x11`, `0x13`) follow the kind of their stop.
+    let tab = match tok {
+        Token::RawVariable(v) if v.group == 0xE0 => Some(v.subgroup),
+        _ => None,
+    };
+    if let Some(sub @ (0x10 | 0x12)) = tab {
+        let hard = Some((crate::codes::TabAlign::Left, sub & 2 != 0));
+        return Some(make_tab_pending_item_with_action(
+            token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, hard,
+        ));
+    }
+    match &*tok.typed() {
         Token::Tab => Some(make_tab_pending_item(
             token_index,
             cur_sub_wpu,
+            line_left_wpu,
             state,
             metrics,
             options,
@@ -2212,6 +2976,7 @@ fn make_token_pending_item(
                 Some(make_tab_pending_item_with_action(
                     token_index,
                     cur_sub_wpu,
+                    line_left_wpu,
                     state,
                     metrics,
                     options,
@@ -2222,6 +2987,7 @@ fn make_token_pending_item(
                 Some(make_tab_pending_item_with_action(
                     token_index,
                     cur_sub_wpu,
+                    line_left_wpu,
                     state,
                     metrics,
                     options,
@@ -2232,6 +2998,7 @@ fn make_token_pending_item(
                 Some(make_tab_pending_item_with_action(
                     token_index,
                     cur_sub_wpu,
+                    line_left_wpu,
                     state,
                     metrics,
                     options,
@@ -2242,6 +3009,7 @@ fn make_token_pending_item(
                 Some(make_tab_pending_item_with_action(
                     token_index,
                     cur_sub_wpu,
+                    line_left_wpu,
                     state,
                     metrics,
                     options,
@@ -2269,13 +3037,17 @@ fn make_token_pending_item(
                 ))
             }
             Some(crate::codes::TabAction::LeftIndent | crate::codes::TabAction::DoubleIndent) => {
-                Some(make_tab_pending_item(
-                    token_index,
-                    cur_sub_wpu,
-                    state,
-                    metrics,
-                    options,
-                ))
+                let mut item =
+                    make_tab_pending_item(token_index, cur_sub_wpu, line_left_wpu, state, metrics, options);
+                let (left, right) = state.line_margins();
+                let room = max_sub_of(state.page_width_wpu, line_left_wpu, right);
+                if cur_sub_wpu == 0 && (!state.indents.first_line || item.sub_wpu_width >= room) {
+                    // The left margin of the line can have the indent in it already.
+                    let by = if state.indents.first_line { 0 } else { (left - line_left_wpu).max(0) };
+                    item.sub_wpu_width = i64::from(by) * SUB_WPU_PER_WPU;
+                    (item.advance_wpu, item.tab_meta) = (by, None);
+                }
+                Some(item)
             }
             _ => None,
         },
@@ -2285,9 +3057,8 @@ fn make_token_pending_item(
                 bold: false,
                 ..style.clone()
             };
-            let em = metrics.char_width_em(&metric_style, draw_ch) as i64;
-            let sub_w = em * style.size_50pt as i64;
-            let lm = metrics.line_metrics_wpu(&style);
+            let sub_w = space_sub(metrics, &metric_style);
+            let lm = state.line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -2309,9 +3080,8 @@ fn make_token_pending_item(
                 bold: false,
                 ..style.clone()
             };
-            let em = metrics.char_width_em(&metric_style, draw_ch) as i64;
-            let sub_w = em * style.size_50pt as i64;
-            let lm = metrics.line_metrics_wpu(&style);
+            let sub_w = space_sub(metrics, &metric_style);
+            let lm = state.line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -2327,15 +3097,15 @@ fn make_token_pending_item(
                 hyperlink_slot: None,
             })
         }
+        Token::RawVariable(raw) if raw.is_soft_eol_without_space() => None,
         Token::RawVariable(raw) if raw.is_soft_eol() || raw.is_soft_eol_soft_page() => {
             let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(' ');
             let metric_style = FontStyle {
                 bold: false,
                 ..style.clone()
             };
-            let em = metrics.char_width_em(&metric_style, draw_ch) as i64;
-            let sub_w = em * style.size_50pt as i64;
-            let lm = metrics.line_metrics_wpu(&style);
+            let sub_w = space_sub(metrics, &metric_style);
+            let lm = state.line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -2354,16 +3124,16 @@ fn make_token_pending_item(
         Token::RawSingleByte(crate::codes::HYPH_HARD) => {
             // WP 6/7/8 breakable hyphen (`- Hyphen`); ASCII 0x2D is non-breaking (`[-]`).
             let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset('-');
-            let mut em = metrics.char_width_em(&style, draw_ch) as i64;
+            let mut em = metrics.char_width_em(&style, draw_ch);
             if options.enable_kerning {
                 if let Some((prev_ch, prev_style)) = last_char {
                     if prev_style == &style {
-                        em += metrics.kern_em(&style, *prev_ch, draw_ch) as i64;
+                        em += metrics.kern_em(&style, *prev_ch, draw_ch);
                     }
                 }
             }
-            let sub_w = (em * style.size_50pt as i64).max(0);
-            let lm = metrics.line_metrics_wpu(&style);
+            let sub_w = advance_sub(em, style.size_50pt);
+            let lm = state.line_metrics(metrics, &style);
             let dec = Decorations::from_state(state);
             Some(PendingItem {
                 token_index,
@@ -2401,6 +3171,47 @@ fn make_token_pending_item(
     }
 }
 
+/// Narrowest line that takes text. Beside a graphics box WP 8.1 fills a gap of 90 WPU, letter by
+/// letter if need be, and leaves one of 85 empty.
+const MIN_LINE_WPU: i32 = 90;
+
+/// Width between the margins, never less than `MIN_LINE_WPU`.
+fn max_sub_of(page_width_wpu: i32, left_wpu: i32, right_wpu: i32) -> i64 {
+    i64::from((page_width_wpu - left_wpu - right_wpu).max(MIN_LINE_WPU)) * SUB_WPU_PER_WPU
+}
+
+/// Measure a tab again that did not fit on its line and now follows `current` on the next one.
+#[allow(clippy::too_many_arguments)]
+fn move_tab(
+    item: &mut PendingItem,
+    tok: &Token,
+    current: &mut PendingLine,
+    avail_sub: i64,
+    line_left_wpu: i32,
+    state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+) {
+    if item.kind != PendingKind::Tab {
+        return;
+    }
+    let at = current.end_sub(None, avail_sub);
+    let moved = make_token_pending_item(tok, item.token_index, at, line_left_wpu, state, metrics, options, None);
+    if let Some(moved) = moved {
+        *item = PendingItem { hyperlink_slot: item.hyperlink_slot, ..moved };
+    }
+}
+
+/// Laid-out text of a header, footer, note or watermark.
+#[derive(Default)]
+struct SubdocumentText {
+    lines: Vec<LayoutLine>,
+    /// Lines and shades of its tables.
+    rules: Vec<LayoutRule>,
+    fills: Vec<LayoutRect>,
+    end_y_wpu: i32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_subdocument_lines(
     doc: &Document,
@@ -2414,21 +3225,56 @@ fn layout_subdocument_lines(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     uses_total_pages: &mut bool,
-    default_shading_pct: u8,
-    note_num_override: Option<(crate::codes::NoteKind, u32, PageNumberMethod)>,
+    note_num_override: Option<(crate::codes::NoteKind, u32, NoteNumbering)>,
 ) -> Vec<LayoutLine> {
+    layout_subdocument(
+        doc,
+        sub_tokens,
+        page_state,
+        initial_font_family,
+        initial_size_50pt,
+        displayed_page_num,
+        total_pages,
+        start_y_wpu,
+        metrics,
+        options,
+        uses_total_pages,
+        note_num_override,
+    )
+    .lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_subdocument(
+    doc: &Document,
+    sub_tokens: &[Token],
+    page_state: &LayoutState,
+    initial_font_family: &str,
+    initial_size_50pt: u32,
+    displayed_page_num: u32,
+    total_pages: usize,
+    start_y_wpu: i32,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    uses_total_pages: &mut bool,
+    note_num_override: Option<(crate::codes::NoteKind, u32, NoteNumbering)>,
+) -> SubdocumentText {
+    let default_page = crate::document::PageGeometry::default();
     let mut state = LayoutState {
         page_width_wpu: page_state.page_width_wpu,
         page_height_wpu: page_state.page_height_wpu,
-        margin_left_wpu: page_state.margin_left_wpu,
-        margin_right_wpu: page_state.margin_right_wpu,
+        // WP 8.1 starts these texts with margins of 1 inch, whatever the document or its style sets.
+        margin_left_wpu: default_page.margin_left.0 + page_state.bound[0],
+        margin_right_wpu: default_page.margin_right.0 + page_state.bound[1],
         margin_top_wpu: page_state.margin_top_wpu,
         margin_bottom_wpu: page_state.margin_bottom_wpu,
-        base_family: initial_font_family.to_string(),
+        base_family: initial_font_family.into(),
         base_size_50pt: initial_size_50pt.max(50),
         justification: Justification::Left,
         line_spacing_fp16: 65_536,
         attr_counts: [0u16; 18],
+        open_styles: Vec::new(),
+        forced_page_at: None,
         header_distance_wpu: page_state.header_distance_wpu,
         footer_distance_wpu: page_state.footer_distance_wpu,
         headers_footers: [None; 4],
@@ -2438,46 +3284,67 @@ fn layout_subdocument_lines(
         page_number_method: page_state.page_number_method,
         page_number_format: None,
         displayed_page_number: displayed_page_num,
+        part_numbers: page_state.part_numbers,
+        text_numbers: (displayed_page_num, page_state.part_numbers),
         active_columns: None,
         table_resume: None,
+        parallel_resume: Vec::new(),
         text_color_rgb: [0, 0, 0],
+        highlight_rgb: None,
         size_ratios: options.size_ratios,
         tab_set: None,
         decimal_align_char: '.',
         dot_leader_char: '.',
         dot_leader_spaces: 1,
         hyphenation_enabled: false,
+        foreign_language: false,
         hzone_left_pct: 10,
-        hzone_right_pct: 4,
+        hzone_right_256: DEFAULT_HZONE_RIGHT_256,
+        binding: page_state.binding,
+        bound: page_state.bound,
+        letter_word_spacing: (100, 100),
+        fixed_line_wpu: 0,
         widow_orphan: false,
         center_current_page: false,
         center_pages: false,
         delayed_codes: Vec::new(),
-        temp_left_indent_wpu: 0,
-        temp_right_indent_wpu: 0,
-        first_line_hang_wpu: 0,
+        para_format: ParagraphFormat::default(),
+        border: None,
+        open_border: None,
+        note_column: page_state.note_column,
+        indents: Indents::default(),
         in_block_protect: false,
         watermarks: [None; 2],
-        text_shading_pct: default_shading_pct.min(100),
+        text_shading_pct: 100,
         footnote_seq: 1,
         endnote_seq: 1,
         footnote_method: page_state.footnote_method,
         endnote_method: page_state.endnote_method,
         footnote_options: page_state.footnote_options,
         pending_endnotes: Vec::new(),
+        footnote_carry: Vec::new(),
         active_hyperlink: None,
-        active_outline_preset: crate::outline::OutlinePreset::Outline,
-        outline_counts: [0u32; 8],
+        outline: crate::outline::OutlineState::default(),
         counters: crate::outline::CounterState::new(),
         last_outline_marker: String::new(),
+        table_cell: None,
+        merge: MergeView::new(doc.wpd_prefix()),
+        sheet: None,
+        sheet_index: 0,
+        column_border: None,
+        box_frame: None,
     };
+
+    if let Some((x, width)) = state.note_column {
+        state.margin_left_wpu = x;
+        state.margin_right_wpu = state.page_width_wpu - x - width;
+    }
 
     let mut y_top_wpu = start_y_wpu;
     let mut lines: Vec<LayoutLine> = Vec::new();
-    let mut current: Vec<PendingItem> = Vec::new();
+    let mut current = PendingLine::default();
     let mut cur_sub_wpu = 0i64;
-    let mut line_margin_left = state.margin_left_wpu;
-    let mut line_margin_right = state.margin_right_wpu;
+    let (mut line_margin_left, mut line_margin_right) = state.line_margins();
     let mut line_just = state.justification;
     let mut line_spacing_fp16 = state.line_spacing_fp16;
     let mut last_char: Option<(char, FontStyle)> = None;
@@ -2485,9 +3352,14 @@ fn layout_subdocument_lines(
     let mut f1_skip_depth = 0usize;
     let mut skip_inline_number: Option<InlineNumberKind> = None;
     let mut dummy_cursor = None;
+    let mut boxes = boxes::RegionBoxes::default();
+    let mut art = SubdocumentText::default();
+    let mut table_tokens: Option<GapBuffer<Token>> = None;
+    let mut table_end = 0;
 
-    let push_pending = |item: PendingItem,
-                        current: &mut Vec<PendingItem>,
+    let push_pending = |mut item: PendingItem,
+                        tok: &Token,
+                        current: &mut PendingLine,
                         cur_sub_wpu: &mut i64,
                         last_char: &mut Option<(char, FontStyle)>,
                         last_break_after: &mut Option<usize>,
@@ -2497,20 +3369,39 @@ fn layout_subdocument_lines(
                         line_margin_right: &mut i32,
                         line_just: &mut Justification,
                         line_spacing_fp16: &mut u32,
-                        state: &LayoutState,
+                        state: &mut LayoutState,
                         dummy_cursor: &mut Option<LayoutCursor>| {
         if item.kind == PendingKind::Tab {
             *last_char = None;
         } else if let Some((ch, ref st, _)) = item.glyph {
             *last_char = Some((ch, st.clone()));
         }
-        let max_sub = (state.page_width_wpu - *line_margin_left - *line_margin_right).max(600) as i64
+        let max_sub = (state.page_width_wpu - *line_margin_left - *line_margin_right).max(MIN_LINE_WPU) as i64
             * SUB_WPU_PER_WPU;
-        let would_overflow = effective_line_end_sub(current, Some(&item), max_sub) > max_sub;
-        if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
+        let would_overflow = overflows(
+            current.end_sub(Some(&item), max_sub),
+            current.end_sub(None, max_sub),
+            max_sub,
+            *line_just,
+            *last_break_after,
+            &current,
+            state.hzone_right_256,
+        );
+        let tab_starts_line = tab_starts_line(&item, current, max_sub);
+        if tab_starts_line {
+            *last_break_after = Some(current.len() - 1);
+        }
+        let would_overflow = would_overflow || tab_starts_line;
+        let ends_line = spaces_end_line(&item, current, max_sub);
+        if ends_line {
+            *last_break_after = Some(current.len());
+            current.push(item.clone());
+        }
+        if would_overflow && (ends_line || !item.suppress_at_wrap) && !current.is_empty() {
+            state.indents.first_line = false;
             let fb = default_metrics_for(state, metrics);
             if let Some(break_after) = *last_break_after {
-                let tail: Vec<PendingItem> = current.drain(break_after + 1..).collect();
+                let tail = current.split_off(break_after + 1);
                 finalize_line_into(
                     lines,
                     y_top_wpu,
@@ -2527,8 +3418,7 @@ fn layout_subdocument_lines(
                     None,
                     dummy_cursor,
                 );
-                *line_margin_left = state.margin_left_wpu;
-                *line_margin_right = state.margin_right_wpu;
+                (*line_margin_left, *line_margin_right) = state.line_margins();
                 *line_just = state.justification;
                 *line_spacing_fp16 = state.line_spacing_fp16;
                 *current = tail;
@@ -2553,11 +3443,17 @@ fn layout_subdocument_lines(
                 );
                 *cur_sub_wpu = 0;
                 *last_break_after = None;
-                *line_margin_left = state.margin_left_wpu;
-                *line_margin_right = state.margin_right_wpu;
+                (*line_margin_left, *line_margin_right) = state.line_margins();
                 *line_just = state.justification;
                 *line_spacing_fp16 = state.line_spacing_fp16;
             }
+        }
+        if ends_line {
+            return;
+        }
+        if would_overflow {
+            let max_sub = max_sub_of(state.page_width_wpu, *line_margin_left, *line_margin_right);
+            move_tab(&mut item, tok, current, max_sub, *line_margin_left, state, metrics, options);
         }
         *cur_sub_wpu += item.sub_wpu_width;
         if item.can_break_after {
@@ -2566,7 +3462,10 @@ fn layout_subdocument_lines(
         current.push(item);
     };
 
-    for tok in sub_tokens {
+    for (tok_index, tok) in sub_tokens.iter().map(page_end::wake).enumerate() {
+        if tok_index < table_end {
+            continue;
+        }
         if let Token::RawFixed { code: 0xF1, payload } = tok {
             if let Some(&sub) = payload.first() {
                 if sub == 0x00 {
@@ -2581,7 +3480,98 @@ fn layout_subdocument_lines(
             continue;
         }
 
+        match state.merge.show(tok) {
+            MergeShown::NotMerge => {}
+            MergeShown::Nothing => continue,
+            MergeShown::Text(text) => {
+                for ch in text.chars() {
+                    push_pending(
+                        make_merge_pending_item(0, ch, &state, metrics, options),
+                        tok,
+                        &mut current,
+                        &mut cur_sub_wpu,
+                        &mut last_char,
+                        &mut last_break_after,
+                        &mut lines,
+                        &mut y_top_wpu,
+                        &mut line_margin_left,
+                        &mut line_margin_right,
+                        &mut line_just,
+                        &mut line_spacing_fp16,
+                        &mut state,
+                        &mut dummy_cursor,
+                    );
+                }
+                continue;
+            }
+        }
+
         if let Token::RawVariable(raw) = tok {
+            if raw.is_table_def_on() {
+                let fb = default_metrics_for(&state, metrics);
+                if !current.is_empty() {
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        state.page_width_wpu,
+                        std::mem::take(&mut current),
+                        0,
+                        0,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::HardReturn,
+                        fb,
+                        None,
+                        &mut dummy_cursor,
+                    );
+                    (cur_sub_wpu, last_char, last_break_after) = (0, None, None);
+                }
+                let tokens = &*table_tokens.get_or_insert_with(|| GapBuffer::from_vec(sub_tokens.to_vec()));
+                let width = state.page_width_wpu - state.margin_left_wpu - state.margin_right_wpu;
+                let table = parse_table_at(doc, tokens, tok_index, width.max(120)).into();
+                let notes = BlockNotes::none(doc, &state, metrics, options);
+                let out = layout_table_on_page(
+                    doc, tokens, &table, None, y_top_wpu, None, &state, metrics, options, None, 1, &notes,
+                );
+                lines.extend(out.lines);
+                art.rules.extend(out.rules);
+                art.fills.extend(out.fills);
+                y_top_wpu = out.end_y_wpu;
+                table_end = table.end_tok.max(tok_index + 1);
+                state.apply_table_codes(doc, tokens, tok_index..table_end.min(tokens.len()));
+                continue;
+            }
+            if let Some(g) = boxes::Graphics::read(raw, doc) {
+                let at = boxes::Place {
+                    doc,
+                    state: &state,
+                    metrics,
+                    options,
+                    // Text here has token index 0, so this one finds the place in the line.
+                    token: tok_index + 1,
+                    paragraph_top: boxes::paragraph_top(&lines, y_top_wpu),
+                    page: (state.margin_top_wpu, state.page_height_wpu - state.margin_bottom_wpu),
+                    depth: 2,
+                    room: None,
+                };
+                if let Some(item) = boxes.add(&g, &at, &lines, current.is_empty(), y_top_wpu) {
+                    cur_sub_wpu += item.sub_wpu_width;
+                    current.push(item);
+                }
+                if !boxes.is_empty() && current.is_empty() {
+                    let h = default_metrics_for(&state, metrics).line_height_wpu;
+                    (line_margin_left, line_margin_right) = boxes.margins(
+                        &mut y_top_wpu,
+                        h,
+                        state.page_width_wpu,
+                        state.margin_left_wpu,
+                        state.margin_right_wpu,
+                    );
+                }
+                continue;
+            }
             if let Some(off_kind) = raw.inline_number_off() {
                 if skip_inline_number == Some(off_kind) {
                     skip_inline_number = None;
@@ -2594,9 +3584,10 @@ fn layout_subdocument_lines(
                     InlineNumberKind::PageNumber => {
                         state.page_number_method.format_number(displayed_page_num)
                     }
+                    InlineNumberKind::Part(part) => page_state.part_numbers.text(part),
                     InlineNumberKind::TotalPages => {
                         *uses_total_pages = true;
-                        total_pages.to_string()
+                        page_state.part_numbers.total_pages_text(total_pages)
                     }
                     InlineNumberKind::FootnoteNumber => match note_num_override {
                         Some((crate::codes::NoteKind::Footnote, n, m)) => m.format_number(n),
@@ -2618,6 +3609,7 @@ fn layout_subdocument_lines(
                     );
                     push_pending(
                         it,
+                        tok,
                         &mut current,
                         &mut cur_sub_wpu,
                         &mut last_char,
@@ -2628,7 +3620,7 @@ fn layout_subdocument_lines(
                         &mut line_margin_right,
                         &mut line_just,
                         &mut line_spacing_fp16,
-                        &state,
+                        &mut state,
                         &mut dummy_cursor,
                     );
                 }
@@ -2659,11 +3651,12 @@ fn layout_subdocument_lines(
                 None,
                 &mut dummy_cursor,
             );
+            y_top_wpu += state.space_below_paragraph(&lines);
             cur_sub_wpu = 0;
             last_char = None;
             last_break_after = None;
-            line_margin_left = state.margin_left_wpu;
-            line_margin_right = state.margin_right_wpu;
+            state.start_paragraph();
+            (line_margin_left, line_margin_right) = state.line_margins();
             line_just = state.justification;
             line_spacing_fp16 = state.line_spacing_fp16;
             continue;
@@ -2696,8 +3689,7 @@ fn layout_subdocument_lines(
                     cur_sub_wpu = 0;
                     last_char = None;
                     last_break_after = None;
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_spacing_fp16 = state.line_spacing_fp16;
                 }
             }
@@ -2705,9 +3697,9 @@ fn layout_subdocument_lines(
 
         if state.apply_inline_formatting_token(tok, doc) {
             if current.is_empty() {
+                state.before_line();
                 line_just = state.justification;
-                line_margin_left = state.margin_left_wpu;
-                line_margin_right = state.margin_right_wpu;
+                (line_margin_left, line_margin_right) = state.line_margins();
                 line_spacing_fp16 = state.line_spacing_fp16;
             }
             continue;
@@ -2717,14 +3709,27 @@ fn layout_subdocument_lines(
             continue;
         }
 
-        let eff_max_sub = (state.page_width_wpu - line_margin_left - line_margin_right).max(600)
+        if indent::is_ignored(tok, &current, &state) {
+            continue;
+        }
+        if let Token::RawVariable(rv) = tok {
+            let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
+            if indent::apply(rv, &mut current, margins, &mut state, metrics, options) {
+                cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
+                last_break_after = current.iter().rposition(|it| it.can_break_after);
+                continue;
+            }
+        }
+
+        let eff_max_sub = (state.page_width_wpu - line_margin_left - line_margin_right).max(MIN_LINE_WPU)
             as i64
             * SUB_WPU_PER_WPU;
-        let eff_cur_sub = effective_line_end_sub(&current, None, eff_max_sub);
+        let eff_cur_sub = current.end_sub(None, eff_max_sub);
         if let Some(it) = make_token_pending_item(
             tok,
             0,
             eff_cur_sub,
+            line_margin_left,
             &state,
             metrics,
             options,
@@ -2732,6 +3737,7 @@ fn layout_subdocument_lines(
         ) {
             push_pending(
                 it,
+                tok,
                 &mut current,
                 &mut cur_sub_wpu,
                 &mut last_char,
@@ -2742,13 +3748,16 @@ fn layout_subdocument_lines(
                 &mut line_margin_right,
                 &mut line_just,
                 &mut line_spacing_fp16,
-                &state,
+                &mut state,
                 &mut dummy_cursor,
             );
         }
     }
 
-    if !current.is_empty() || lines.is_empty() {
+    // Text that ends with a hard return or a table has an empty line below it.
+    let open_line = table_end == sub_tokens.len()
+        || lines.last().is_some_and(|line| line.ended_by == LineBreakKind::HardReturn);
+    if !current.is_empty() || lines.is_empty() || open_line {
         let fb = default_metrics_for(&state, metrics);
         finalize_line_into(
             &mut lines,
@@ -2768,7 +3777,13 @@ fn layout_subdocument_lines(
         );
     }
 
-    lines
+    boxes.finish(&mut lines);
+    for g in lines.iter_mut().flat_map(|l| &mut l.glyphs) {
+        g.token_index = 0;
+    }
+    let lines_end = lines.last().map_or(start_y_wpu, |l| l.y_top_wpu + l.line_height_wpu);
+    let end_y_wpu = if table_end > 0 { y_top_wpu.max(lines_end) } else { lines_end };
+    SubdocumentText { lines, end_y_wpu, ..art }
 }
 
 fn shift_lines_y(lines: &mut [LayoutLine], dy_wpu: i32) {
@@ -2778,6 +3793,7 @@ fn shift_lines_y(lines: &mut [LayoutLine], dy_wpu: i32) {
     for line in lines {
         line.y_top_wpu += dy_wpu;
         line.baseline_y_wpu += dy_wpu;
+        shift_boxes(line, 0, dy_wpu);
         for g in &mut line.glyphs {
             g.baseline_y_wpu += dy_wpu;
         }
@@ -2797,14 +3813,17 @@ fn build_page_number_line(
     uses_total_pages: &mut bool,
 ) -> LayoutLine {
     let fmt = state.page_number_format.as_deref().unwrap_or("\u{F920}");
-    if fmt.contains('\u{F924}') {
+    if fmt.contains(crate::wpd::FORMAT_TOTAL_PAGES) {
         *uses_total_pages = true;
     }
     let page_str = state.page_number_method.format_number(displayed_page_num);
-    let total_str = total_pages.to_string();
-    let expanded = fmt
+    let total_str = state.part_numbers.total_pages_text(total_pages);
+    let mut expanded = fmt
         .replace('\u{F920}', &page_str)
-        .replace('\u{F924}', &total_str);
+        .replace(crate::wpd::FORMAT_TOTAL_PAGES, &total_str);
+    for (part, mark) in PartNumber::ALL.into_iter().zip(crate::wpd::FORMAT_PARTS) {
+        expanded = expanded.replace(mark, &state.part_numbers.text(part));
+    }
 
     let pn_family = state
         .page_number_font_family
@@ -2817,7 +3836,7 @@ fn build_page_number_line(
         margin_right_wpu: state.margin_right_wpu,
         margin_top_wpu: state.margin_top_wpu,
         margin_bottom_wpu: state.margin_bottom_wpu,
-        base_family: pn_family.to_string(),
+        base_family: pn_family.into(),
         base_size_50pt: state.page_number_size_50pt.max(50),
         justification: match effective_pos {
             PageNumberPosition::TopLeft | PageNumberPosition::BottomLeft => Justification::Left,
@@ -2836,6 +3855,8 @@ fn build_page_number_line(
         },
         line_spacing_fp16: 65_536,
         attr_counts: [0u16; 18],
+        open_styles: Vec::new(),
+        forced_page_at: None,
         header_distance_wpu: state.header_distance_wpu,
         footer_distance_wpu: state.footer_distance_wpu,
         headers_footers: [None; 4],
@@ -2845,38 +3866,55 @@ fn build_page_number_line(
         page_number_method: state.page_number_method,
         page_number_format: None,
         displayed_page_number: displayed_page_num,
+        part_numbers: state.part_numbers,
+        text_numbers: (displayed_page_num, state.part_numbers),
         active_columns: None,
         table_resume: None,
+        parallel_resume: Vec::new(),
         text_color_rgb: [0, 0, 0],
+        highlight_rgb: None,
         size_ratios: options.size_ratios,
         tab_set: None,
         decimal_align_char: '.',
         dot_leader_char: '.',
         dot_leader_spaces: 1,
         hyphenation_enabled: false,
+        foreign_language: false,
         hzone_left_pct: 10,
-        hzone_right_pct: 4,
+        hzone_right_256: DEFAULT_HZONE_RIGHT_256,
+        binding: (0, 0),
+        bound: [0; 4],
+        letter_word_spacing: (100, 100),
+        fixed_line_wpu: 0,
         widow_orphan: false,
         center_current_page: false,
         center_pages: false,
         delayed_codes: Vec::new(),
-        temp_left_indent_wpu: 0,
-        temp_right_indent_wpu: 0,
-        first_line_hang_wpu: 0,
+        para_format: ParagraphFormat::default(),
+        border: None,
+        open_border: None,
+        note_column: None,
+        indents: Indents::default(),
         in_block_protect: false,
         watermarks: [None; 2],
         text_shading_pct: 100,
         footnote_seq: 1,
         endnote_seq: 1,
-        footnote_method: PageNumberMethod::Arabic,
-        endnote_method: PageNumberMethod::Arabic,
+        footnote_method: NoteNumbering::default(),
+        endnote_method: NoteNumbering::default(),
         footnote_options: crate::codes::FootnoteOptions::default(),
         pending_endnotes: Vec::new(),
+        footnote_carry: Vec::new(),
         active_hyperlink: None,
-        active_outline_preset: crate::outline::OutlinePreset::Outline,
-        outline_counts: [0u32; 8],
+        outline: crate::outline::OutlineState::default(),
         counters: crate::outline::CounterState::new(),
         last_outline_marker: String::new(),
+        table_cell: None,
+        merge: MergeView::default(),
+        sheet: None,
+        sheet_index: 0,
+        column_border: None,
+        box_frame: None,
     };
 
     let mut items = Vec::with_capacity(expanded.len());
@@ -2896,7 +3934,7 @@ fn build_page_number_line(
         &mut lines,
         &mut y,
         pn_state.page_width_wpu,
-        items,
+        items.into(),
         0,
         0,
         pn_state.margin_left_wpu,
@@ -2918,8 +3956,11 @@ struct PageChrome {
     footer_separator_y_wpu: Option<i32>,
     header_lines: Vec<LayoutLine>,
     footer_lines: Vec<LayoutLine>,
+    /// Lines and shades of tables in headers and footers.
+    rules: Vec<LayoutRule>,
+    fills: Vec<LayoutRect>,
     page_number_line: Option<LayoutLine>,
-    watermark_lines: Vec<LayoutLine>,
+    watermark: WatermarkText,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2933,6 +3974,7 @@ fn compute_page_chrome(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     uses_total_pages: &mut bool,
+    scratch: &LayoutScratch,
 ) -> PageChrome {
     let disp_num = state.displayed_page_number;
     let mut body_top_wpu = state.margin_top_wpu;
@@ -2942,6 +3984,7 @@ fn compute_page_chrome(
 
     // Active headers (Header A, Header B).
     let mut header_lines = Vec::new();
+    let (mut rules, mut fills) = (Vec::new(), Vec::new());
     let mut hdr_y = state.margin_top_wpu;
     for kind in [HeaderFooterKind::HeaderA, HeaderFooterKind::HeaderB] {
         if (suppress_mask & kind.suppress_bit()) != 0 {
@@ -2950,7 +3993,7 @@ fn compute_page_chrome(
         if let Some((occ, pid)) = state.headers_footers[hf_slot(kind)] {
             if occ.matches_page(disp_num) {
                 if let Some(sub_toks) = doc.subdocument_tokens(pid) {
-                    let mut hlines = layout_subdocument_lines(
+                    let mut header = layout_subdocument(
                         doc,
                         &sub_toks,
                         state,
@@ -2962,13 +4005,12 @@ fn compute_page_chrome(
                         metrics,
                         options,
                         uses_total_pages,
-                        100,
                         None,
                     );
-                    if let Some(last) = hlines.last() {
-                        hdr_y = last.y_top_wpu + last.line_height_wpu;
-                    }
-                    header_lines.append(&mut hlines);
+                    hdr_y = header.end_y_wpu;
+                    header_lines.append(&mut header.lines);
+                    rules.append(&mut header.rules);
+                    fills.append(&mut header.fills);
                 }
             }
         }
@@ -2981,6 +4023,7 @@ fn compute_page_chrome(
 
     // Active footers (Footer A, Footer B), measured from y=0 and shifted flush above bottom margin.
     let mut footer_lines = Vec::new();
+    let (mut footer_rules, mut footer_fills) = (Vec::new(), Vec::new());
     let mut ftr_h = 0i32;
     for kind in [HeaderFooterKind::FooterA, HeaderFooterKind::FooterB] {
         if (suppress_mask & kind.suppress_bit()) != 0 {
@@ -2989,7 +4032,7 @@ fn compute_page_chrome(
         if let Some((occ, pid)) = state.headers_footers[hf_slot(kind)] {
             if occ.matches_page(disp_num) {
                 if let Some(sub_toks) = doc.subdocument_tokens(pid) {
-                    let mut flines = layout_subdocument_lines(
+                    let mut footer = layout_subdocument(
                         doc,
                         &sub_toks,
                         state,
@@ -3001,13 +4044,12 @@ fn compute_page_chrome(
                         metrics,
                         options,
                         uses_total_pages,
-                        100,
                         None,
                     );
-                    if let Some(last) = flines.last() {
-                        ftr_h = last.y_top_wpu + last.line_height_wpu;
-                    }
-                    footer_lines.append(&mut flines);
+                    ftr_h = footer.end_y_wpu;
+                    footer_lines.append(&mut footer.lines);
+                    footer_rules.append(&mut footer.rules);
+                    footer_fills.append(&mut footer.fills);
                 }
             }
         }
@@ -3056,52 +4098,68 @@ fn compute_page_chrome(
     if !footer_lines.is_empty() {
         let footer_top_y = state.page_height_wpu - state.margin_bottom_wpu - ftr_h;
         shift_lines_y(&mut footer_lines, footer_top_y);
+        shift_rects_rules(&mut footer_fills, &mut footer_rules, 0, footer_top_y);
+        rules.append(&mut footer_rules);
+        fills.append(&mut footer_fills);
         let sep_y = footer_top_y - state.footer_distance_wpu;
         footer_separator_y_wpu = Some(sep_y);
         body_bottom_wpu = body_bottom_wpu.min(sep_y);
     }
 
-    // Active watermarks (Watermark A, Watermark B), centered vertically without altering body bounds.
-    let mut watermark_lines = Vec::new();
-    for kind in [
-        crate::codes::WatermarkKind::WatermarkA,
-        crate::codes::WatermarkKind::WatermarkB,
-    ] {
-        if (suppress_mask & kind.suppress_bit()) != 0 {
-            continue;
-        }
-        if let Some((occ, pid)) = state.watermarks[wmk_slot(kind)] {
-            if occ.matches_page(disp_num) {
-                if let Some(sub_toks) = doc.subdocument_tokens(pid) {
-                    let mut wlines = layout_subdocument_lines(
-                        doc,
-                        &sub_toks,
-                        state,
-                        initial_font_family,
-                        initial_size_50pt,
-                        disp_num,
-                        total_pages,
-                        0,
-                        metrics,
-                        options,
-                        uses_total_pages,
-                        25,
-                        None,
-                    );
-                    if let Some(last) = wlines.last() {
-                        let block_h = (last.y_top_wpu + last.line_height_wpu).max(0);
-                        let avail_top = state.margin_top_wpu;
-                        let avail_bot = (state.page_height_wpu - state.margin_bottom_wpu).max(avail_top);
-                        let dy = avail_top + ((avail_bot - avail_top - block_h).max(0)) / 2;
-                        shift_lines_y(&mut wlines, dy);
-                    }
-                    watermark_lines.append(&mut wlines);
-                }
+    // Active watermarks (Watermark A, Watermark B). They start at the top margin and are black, like
+    // any text, unless codes in them say otherwise; WP 8.1 puts a shade and Center Page into new ones.
+    let watermark_pids: Vec<u16> =
+        [crate::codes::WatermarkKind::WatermarkA, crate::codes::WatermarkKind::WatermarkB]
+            .into_iter()
+            .filter(|kind| (suppress_mask & kind.suppress_bit()) == 0)
+            .filter_map(|kind| state.watermarks[wmk_slot(kind)])
+            .filter(|(occ, _)| occ.matches_page(disp_num))
+            .map(|(_, pid)| pid)
+            .collect();
+    let lay_watermarks = |uses_total_pages: &mut bool| {
+        let mut lines = Vec::new();
+        for sub_toks in watermark_pids.iter().filter_map(|&pid| doc.subdocument_tokens(pid)) {
+            let mut wlines = layout_subdocument_lines(
+                doc,
+                &sub_toks,
+                state,
+                initial_font_family,
+                initial_size_50pt,
+                disp_num,
+                total_pages,
+                0,
+                metrics,
+                options,
+                uses_total_pages,
+                None,
+            );
+            shift_lines_y(&mut wlines, state.margin_top_wpu);
+            let centered = sub_toks.iter().fold(false, |on, t| match t {
+                Token::RawVariable(rv) => rv.center_page_mode().map_or(on, |m| {
+                    use crate::codes::CenterPageMode::{CurrentOn, PagesOn};
+                    matches!(m, CurrentOn | PagesOn)
+                }),
+                _ => on,
+            });
+            if centered {
+                let boxes = wlines.iter().flat_map(|l| &l.boxes).map(|b| b.y_wpu + b.height_wpu);
+                let text = wlines.iter().map(|l| l.y_top_wpu + l.line_height_wpu);
+                let foot = text.chain(boxes).max().unwrap_or(0);
+                let dy = (state.page_height_wpu - state.margin_bottom_wpu - foot).max(0) / 2;
+                shift_lines_y(&mut wlines, dy);
+                let page_boxes = wlines.iter_mut().flat_map(|l| &mut l.boxes);
+                page_boxes.filter(|b| b.anchor == crate::codes::BoxAnchor::Page).for_each(|b| b.shift(0, dy));
             }
+            lines.append(&mut wlines);
         }
-    }
+        lines
+    };
+    let watermark =
+        scratch.watermark(doc, state, &watermark_pids, total_pages, uses_total_pages, lay_watermarks);
 
     PageChrome {
+        rules,
+        fills,
         body_top_wpu,
         body_bottom_wpu,
         header_separator_y_wpu,
@@ -3109,68 +4167,60 @@ fn compute_page_chrome(
         header_lines,
         footer_lines,
         page_number_line,
-        watermark_lines,
+        watermark,
     }
 }
 
 struct ParsedCell {
+    /// The Row or Cell code of the cell.
+    code_tok: usize,
     start_tok: usize,
     end_tok: usize,
     col_idx: usize,
     col_span: usize,
     row_span: usize,
     covered_from_above: bool,
-    style: Option<crate::codes::TableCellStyle>,
 }
 
 struct ParsedRow {
-    meta: Option<crate::codes::TableRowMeta>,
     cells: Vec<ParsedCell>,
+    hard_page_before: bool,
+    format: RowFormat,
 }
 
 struct ParsedTable {
-    pro_meta: Option<crate::codes::TableProMeta>,
-    col_widths: Vec<i32>,
-    col_pads_lr: Vec<(i32, i32)>,
-    pad_top: i32,
-    pad_bottom: i32,
+    look: TableLook,
+    columns: Vec<ColumnFormat>,
     rows: Vec<ParsedRow>,
+    /// First and last row of each Block Protect in the table.
+    protected: Vec<(usize, usize)>,
+    /// First code after the table definition.
+    rows_tok: usize,
     end_tok: usize,
 }
 
-fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w: i32) -> ParsedTable {
+fn parse_table_at(
+    doc: &Document,
+    tokens: &GapBuffer<Token>,
+    start_idx: usize,
+    default_content_w: i32,
+) -> ParsedTable {
     let mut i = start_idx;
-    // Check immediately preceding token for Table Pro metadata (`0xDB 0x82`).
-    let pro_meta = if start_idx > 0 {
-        match tokens.get(start_idx - 1) {
-            Some(Token::RawVariable(rv)) => rv.table_pro_meta(),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let mut pad_l_def = 100i32;
-    let mut pad_r_def = 100i32;
-    let mut pad_top = 100i32;
-    let mut pad_bottom = 48i32;
-    let mut col_widths = Vec::new();
-    let mut col_pads_lr = Vec::new();
-
+    let mut columns: Vec<ColumnFormat> = Vec::new();
+    let mut look = TableLook::default();
+    let mut undo = UndoText::default();
     if let Some(Token::RawVariable(r)) = tokens.get(i) {
         if r.is_table_def_on() {
-            let (l, rr, t, b) = r.table_def_cell_margins();
-            pad_l_def = l;
-            pad_r_def = rr;
-            pad_top = t;
-            pad_bottom = b;
+            look = TableLook::parse(r, doc.wpd_prefix());
             i += 1;
             while i < tokens.len() {
+                if undo.hides(&tokens[i]) {
+                    i += 1;
+                    continue;
+                }
                 match &tokens[i] {
                     Token::RawVariable(rv) if rv.is_table_col_def() => {
-                        if let Some(cdef) = rv.table_col_def() {
-                            col_widths.push(cdef.width_wpu.max(120));
-                            col_pads_lr.push((cdef.margin_left_wpu, cdef.margin_right_wpu));
-                        }
+                        columns.extend(ColumnFormat::parse(rv));
                         i += 1;
                     }
                     Token::RawVariable(rv) if rv.is_table_def_off() => {
@@ -3191,263 +4241,131 @@ fn parse_table_at(tokens: &GapBuffer<Token>, start_idx: usize, default_content_w
             }
         }
     }
+    let rows_tok = i;
 
     let mut rows: Vec<ParsedRow> = Vec::new();
-    let mut cur_cells: Vec<ParsedCell> = Vec::new();
-    let mut cur_row_meta: Option<crate::codes::TableRowMeta> = None;
-    let mut cur_open_cell: Option<ParsedCell> = None;
+    let mut open = false;
     let mut depth = 1usize;
     let mut end_tok = tokens.len();
+    let close = |rows: &mut Vec<ParsedRow>, open: &mut bool, end: usize| {
+        if std::mem::take(open) {
+            if let Some(c) = rows.last_mut().and_then(|r| r.cells.last_mut()) {
+                c.end_tok = end;
+            }
+        }
+    };
 
     while i < tokens.len() {
-        if let Token::RawVariable(rv) = &tokens[i] {
-            if rv.is_table_def_on() {
-                depth += 1;
+        let rv = match &tokens[i] {
+            tok if undo.hides(tok) => {
                 i += 1;
                 continue;
             }
-            if rv.is_table_off() {
-                if depth > 1 {
-                    depth -= 1;
-                    i += 1;
-                    continue;
-                }
-                if let Some(mut c) = cur_open_cell.take() {
-                    c.end_tok = i;
-                    cur_cells.push(c);
-                }
-                if !cur_cells.is_empty() {
-                    rows.push(ParsedRow {
-                        meta: cur_row_meta.take(),
-                        cells: std::mem::take(&mut cur_cells),
-                    });
-                }
+            Token::RawVariable(rv) => rv,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if rv.is_table_def_on() {
+            depth += 1;
+        } else if rv.is_table_off() {
+            depth -= 1;
+            if depth == 0 {
+                close(&mut rows, &mut open, i);
                 end_tok = i + 1;
                 break;
             }
-            if depth == 1 && rv.is_table_row() {
-                if let Some(mut c) = cur_open_cell.take() {
-                    c.end_tok = i;
-                    cur_cells.push(c);
-                }
-                if !cur_cells.is_empty() {
-                    rows.push(ParsedRow {
-                        meta: cur_row_meta.take(),
-                        cells: std::mem::take(&mut cur_cells),
-                    });
-                }
-                let meta = rv.table_cell_meta();
-                let mut bs = i + 1;
-                let mut rm = None;
-                let mut cs = None;
-                while bs < tokens.len() {
-                    if let Token::RawVariable(mv) = &tokens[bs] {
-                        if let Some(m) = mv.table_row_meta() {
-                            rm = Some(m);
-                            bs += 1;
-                            continue;
-                        }
-                        if let Some(s) = mv.table_cell_style() {
-                            cs = Some(s);
-                            bs += 1;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                cur_row_meta = rm;
-                cur_open_cell = Some(ParsedCell {
-                    start_tok: bs,
-                    end_tok: bs,
-                    col_idx: 0,
-                    col_span: meta.span.col_span.max(1) as usize,
-                    row_span: meta.span.row_span.max(1) as usize,
-                    covered_from_above: meta.span.covered_from_above,
-                    style: cs,
+        } else if depth == 1 && (rv.is_table_row() || rv.is_table_cell()) {
+            close(&mut rows, &mut open, i);
+            if rv.is_table_row() || rows.is_empty() {
+                rows.push(ParsedRow {
+                    cells: Vec::new(),
+                    hard_page_before: rv.is_table_row_hard_page(),
+                    format: crate::native_table::row_format(rv),
                 });
-                i = bs;
-                continue;
             }
-            if depth == 1 && rv.is_table_cell() {
-                let next_col = if let Some(mut c) = cur_open_cell.take() {
-                    c.end_tok = i;
-                    let nc = c.col_idx + c.col_span;
-                    cur_cells.push(c);
-                    nc
-                } else {
-                    0
-                };
-                let meta = rv.table_cell_meta();
-                let mut bs = i + 1;
-                let mut cs = None;
-                if let Some(Token::RawVariable(mv)) = tokens.get(bs) {
-                    if let Some(s) = mv.table_cell_style() {
-                        cs = Some(s);
-                        bs += 1;
-                    }
-                }
-                cur_open_cell = Some(ParsedCell {
-                    start_tok: bs,
-                    end_tok: bs,
-                    col_idx: next_col,
-                    col_span: meta.span.col_span.max(1) as usize,
-                    row_span: meta.span.row_span.max(1) as usize,
-                    covered_from_above: meta.span.covered_from_above,
-                    style: cs,
+            let span = rv.table_cell_meta().span;
+            if let Some(row) = rows.last_mut() {
+                row.cells.push(ParsedCell {
+                    code_tok: i,
+                    start_tok: i + 1,
+                    end_tok: tokens.len(),
+                    col_idx: row.cells.last().map_or(0, |c| c.col_idx + c.col_span),
+                    col_span: span.col_span.max(1) as usize,
+                    row_span: span.row_span.max(1) as usize,
+                    covered_from_above: span.covered_from_above,
                 });
-                i = bs;
-                continue;
+                open = true;
             }
         }
         i += 1;
     }
 
-    if let Some(mut c) = cur_open_cell.take() {
-        c.end_tok = i.min(tokens.len());
-        cur_cells.push(c);
-    }
-    if !cur_cells.is_empty() {
-        rows.push(ParsedRow {
-            meta: cur_row_meta.take(),
-            cells: cur_cells,
-        });
-    }
-
     let max_cols = rows
         .iter()
-        .flat_map(|r| r.cells.iter().map(|c| c.col_idx + c.col_span))
+        .flat_map(|r| r.cells.last().map(|c| c.col_idx + c.col_span))
         .max()
         .unwrap_or(1)
         .max(1);
-    if col_widths.is_empty() {
-        let base = (default_content_w.max(max_cols as i32 * 120) / max_cols as i32).max(120);
-        col_widths = vec![base; max_cols];
-        let used = base * (max_cols as i32 - 1);
-        col_widths[max_cols - 1] = (default_content_w - used).max(120);
-    } else if col_widths.len() < max_cols {
-        while col_widths.len() < max_cols {
-            col_widths.push(*col_widths.last().unwrap_or(&600));
-        }
+    if columns.is_empty() {
+        let width = (default_content_w / max_cols as i32).clamp(MIN_COLUMN_WPU, i32::from(u16::MAX));
+        columns.resize(max_cols, ColumnFormat { width_wpu: width as u16, ..ColumnFormat::default() });
+    } else if columns.len() < max_cols {
+        let last = columns[columns.len() - 1].clone();
+        columns.resize(max_cols, last);
     }
-    while col_pads_lr.len() < col_widths.len() {
-        col_pads_lr.push((pad_l_def, pad_r_def));
-    }
-
-    ParsedTable {
-        pro_meta,
-        col_widths,
-        col_pads_lr,
-        pad_top,
-        pad_bottom,
-        rows,
-        end_tok,
-    }
+    let protected = protected_rows(tokens, &rows, rows_tok, end_tok);
+    ParsedTable { look, columns, rows, protected, rows_tok, end_tok }
 }
 
-fn blend_tint_rgb(rgb: [u8; 3], pct: u8) -> [u8; 3] {
-    let p = pct.min(100) as u32;
-    let inv = 100 - p;
-    [
-        ((rgb[0] as u32 * p + 255 * inv + 50) / 100) as u8,
-        ((rgb[1] as u32 * p + 255 * inv + 50) / 100) as u8,
-        ((rgb[2] as u32 * p + 255 * inv + 50) / 100) as u8,
-    ]
-}
-
-fn emit_styled_border_segment(
-    rs: &mut BTreeSet<LayoutRule>,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    edge: crate::codes::BorderEdgeStyle,
-) {
-    use crate::codes::BorderLineStyle;
-    let t = (edge.thickness_wpu as i32).max(12);
-    let rgb = edge.rgb;
-    let horiz = y0 == y1;
-    let add_seg = |set: &mut BTreeSet<LayoutRule>, ax0: i32, ay0: i32, ax1: i32, ay1: i32, th: i32| {
-        set.insert(LayoutRule {
-            x0_wpu: ax0,
-            y0_wpu: ay0,
-            x1_wpu: ax1,
-            y1_wpu: ay1,
-            thickness_wpu: th,
-            rgb,
-        });
+/// Rows that Block Protect codes in a table keep together. One without end goes to the last row.
+fn protected_rows(tokens: &GapBuffer<Token>, rows: &[ParsedRow], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut open = None;
+    let row_of = |tok: usize| {
+        rows.partition_point(|r| r.cells.first().is_some_and(|c| c.start_tok <= tok)).saturating_sub(1)
     };
-    match edge.style {
-        BorderLineStyle::None => {}
-        BorderLineStyle::Single => add_seg(rs, x0, y0, x1, y1, t),
-        BorderLineStyle::Thick => add_seg(rs, x0, y0, x1, y1, (t * 2).max(24)),
-        BorderLineStyle::Double => {
-            let off = (t * 2).max(24);
-            if horiz {
-                add_seg(rs, x0, y0 - off / 2, x1, y1 - off / 2, t);
-                add_seg(rs, x0, y0 + off / 2, x1, y1 + off / 2, t);
-            } else {
-                add_seg(rs, x0 - off / 2, y0, x1 - off / 2, y1, t);
-                add_seg(rs, x0 + off / 2, y0, x1 + off / 2, y1, t);
+    for (i, tok) in tokens.iter_range(from..to.min(tokens.len())).enumerate() {
+        match (tok, open) {
+            (Token::RawVariable(rv), None) if rv.block_protect() == Some(true) => open = Some(row_of(from + i)),
+            (Token::RawVariable(rv), Some(first)) if rv.block_protect() == Some(false) => {
+                found.push((first, row_of(from + i)));
+                open = None;
             }
-        }
-        BorderLineStyle::ThinThick => {
-            let off = (t * 2).max(24);
-            if horiz {
-                add_seg(rs, x0, y0 - off / 2, x1, y1 - off / 2, t);
-                add_seg(rs, x0, y0 + off / 2, x1, y1 + off / 2, t * 2);
-            } else {
-                add_seg(rs, x0 - off / 2, y0, x1 - off / 2, y1, t);
-                add_seg(rs, x0 + off / 2, y0, x1 + off / 2, y1, t * 2);
-            }
-        }
-        BorderLineStyle::ThickThin => {
-            let off = (t * 2).max(24);
-            if horiz {
-                add_seg(rs, x0, y0 - off / 2, x1, y1 - off / 2, t * 2);
-                add_seg(rs, x0, y0 + off / 2, x1, y1 + off / 2, t);
-            } else {
-                add_seg(rs, x0 - off / 2, y0, x1 - off / 2, y1, t * 2);
-                add_seg(rs, x0 + off / 2, y0, x1 + off / 2, y1, t);
-            }
-        }
-        BorderLineStyle::Dashed | BorderLineStyle::Dotted => {
-            let dash = if edge.style == BorderLineStyle::Dashed { 96 } else { 24 };
-            let gap = if edge.style == BorderLineStyle::Dashed { 60 } else { 48 };
-            let step = dash + gap;
-            if horiz {
-                let mut cx = x0.min(x1);
-                let ex = x0.max(x1);
-                while cx < ex {
-                    add_seg(rs, cx, y0, (cx + dash).min(ex), y0, t);
-                    cx += step;
-                }
-            } else {
-                let mut cy = y0.min(y1);
-                let ey = y0.max(y1);
-                while cy < ey {
-                    add_seg(rs, x0, cy, x0, (cy + dash).min(ey), t);
-                    cy += step;
-                }
-            }
+            _ => {}
         }
     }
+    found.extend(open.map(|first| (first, rows.len().saturating_sub(1))));
+    found
 }
 
-fn emit_styled_box_rules(
-    rs: &mut BTreeSet<LayoutRule>,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    edge: crate::codes::BorderEdgeStyle,
-) {
-    emit_styled_border_segment(rs, x0, y0, x1, y0, edge);
-    emit_styled_border_segment(rs, x0, y1, x1, y1, edge);
-    emit_styled_border_segment(rs, x0, y0, x0, y1, edge);
-    emit_styled_border_segment(rs, x1, y0, x1, y1, edge);
+/// Left edge of every column and the right edge of the last one.
+fn table_column_edges(tbl: &ParsedTable, state: &LayoutState) -> Vec<i32> {
+    let widths = || tbl.columns.iter().map(|c| i32::from(c.width_wpu).max(MIN_COLUMN_WPU));
+    let total: i64 = widths().map(i64::from).sum();
+    let room = i64::from(state.page_width_wpu - state.margin_left_wpu - state.margin_right_wpu);
+    let left = i64::from(state.margin_left_wpu);
+    let stretch = tbl.look.position == TablePosition::Full && room > 0;
+    let start = match tbl.look.position {
+        TablePosition::Left | TablePosition::Full => left,
+        TablePosition::Right => (left + room - total).max(0),
+        TablePosition::Center => (left + (room - total) / 2).max(0),
+        TablePosition::Absolute(at) => i64::from(at),
+    };
+    // Far beyond any page; keeps the sums of damaged files in range.
+    const LIMIT: i64 = 1 << 24;
+    let mut edges = vec![start.clamp(-LIMIT, LIMIT) as i32];
+    let mut x = edges[0];
+    for w in widths() {
+        let w = if stretch { (i64::from(w) * room / total) as i32 } else { w };
+        x = (x + w.max(MIN_COLUMN_WPU)).min(LIMIT as i32);
+        edges.push(x);
+    }
+    edges
 }
 
-fn shift_line_xy(line: &mut LayoutLine, dx_wpu: i32, dy_wpu: i32, new_index: usize) {
+pub(crate) fn shift_line_xy(line: &mut LayoutLine, dx_wpu: i32, dy_wpu: i32, new_index: usize) {
     line.line_index = new_index;
     line.x_start_wpu += dx_wpu;
     line.margin_left_wpu += dx_wpu;
@@ -3458,9 +4376,17 @@ fn shift_line_xy(line: &mut LayoutLine, dx_wpu: i32, dy_wpu: i32, new_index: usi
         g.x_wpu += dx_wpu;
         g.baseline_y_wpu += dy_wpu;
     }
+    shift_boxes(line, dx_wpu, dy_wpu);
 }
 
-fn shift_rects_rules(
+/// Boxes placed on the page itself do not move with the text.
+fn shift_boxes(line: &mut LayoutLine, dx_wpu: i32, dy_wpu: i32) {
+    for b in line.boxes.iter_mut().filter(|b| b.anchor != crate::codes::BoxAnchor::Page) {
+        b.shift(dx_wpu, dy_wpu);
+    }
+}
+
+pub(crate) fn shift_rects_rules(
     fills: &mut [LayoutRect],
     rules: &mut [LayoutRule],
     dx_wpu: i32,
@@ -3487,9 +4413,136 @@ struct RegionLayoutOutput {
     rules: Vec<LayoutRule>,
     end_y_wpu: i32,
     cursor: Option<LayoutCursor>,
-    /// First token index not placed when stopped early by `stop_at_y` or `break_on_hcol`.
+    /// First token index not placed when stopped early by `fit` or `break_on_hcol`.
     stopped_at_tok: usize,
     stopped_reason: RegionStopReason,
+    /// Set when a table starting at `stopped_at_tok` must continue in the next column or page.
+    table_resume: Option<TableResume>,
+    line_tops: LineTops,
+    /// Left and right indents of the paragraph that goes on at `stopped_at_tok`.
+    indents: Indents,
+}
+
+/// Part of a region's content that fits into one page segment, shifted so the segment starts at 0.
+struct RegionSlice {
+    lines: Vec<LayoutLine>,
+    fills: Vec<LayoutRect>,
+    rules: Vec<LayoutRule>,
+    cursor: Option<LayoutCursor>,
+    /// Content offset where the next segment starts, or `None` when everything is placed.
+    next_from: Option<i32>,
+}
+
+/// Cut region content (laid out from y = 0) to the segment `from..from + avail` without splitting
+/// any line. With `force`, at least one line is placed even when none fits.
+fn slice_region(out: &RegionLayoutOutput, from: i32, avail: i32, force: bool) -> RegionSlice {
+    let bottom = |l: &LayoutLine| l.y_top_wpu + l.line_height_wpu;
+    let whole = out.end_y_wpu.saturating_sub(from) <= avail;
+    // Look only at the lines around this segment: the region can run over thousands of pages.
+    let first = out.line_tops.first_from(&out.lines, from);
+    let end = |cut: i32| out.line_tops.end_before(&out.lines, cut).max(first);
+    let mut cut = i32::MAX;
+    if !whole {
+        cut = from.saturating_add(avail.max(0));
+        while let Some(y) = out.lines[first..end(cut)]
+            .iter()
+            .filter(|l| l.y_top_wpu >= from && l.y_top_wpu < cut && bottom(l) > cut)
+            .map(|l| l.y_top_wpu)
+            .min()
+        {
+            cut = y;
+        }
+        let placed = out.lines[first..end(cut)]
+            .iter()
+            .any(|l| l.y_top_wpu >= from && l.y_top_wpu < cut);
+        if force && !placed {
+            // Nothing starts between `from` and `cut`: the next line down is the first one.
+            let next = out.line_tops.next_top(&out.lines, first, from);
+            if let Some(first) = next.and_then(|y| {
+                out.lines[first..end(y.saturating_add(1))]
+                    .iter()
+                    .filter(|l| l.y_top_wpu == y)
+                    .min_by_key(|l| bottom(l))
+            }) {
+                cut = bottom(first).max(from.saturating_add(avail)).max(first.y_top_wpu + 1);
+            }
+        }
+    }
+    let next_from = out.line_tops.any_from(&out.lines, cut).then_some(cut);
+    let last = next_from.is_none();
+    if last && !whole {
+        // Only trailing rules or fills are left over: clamp them to this segment.
+        cut = out.end_y_wpu.min(from.saturating_add(avail)).max(from);
+    }
+    let keep = |y: i32| y >= from && (last || y < cut);
+
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    let end = if last { out.lines.len() } else { end(cut) };
+    for (i, l) in out.lines.iter().enumerate().take(end).skip(first) {
+        if !keep(l.y_top_wpu) {
+            continue;
+        }
+        let new_index = lines.len();
+        if let Some(mut c) = out.cursor.filter(|c| c.line_index == i) {
+            c.line_index = new_index;
+            c.y_top_wpu -= from;
+            c.baseline_y_wpu -= from;
+            cursor = Some(c);
+        }
+        let mut l = l.clone();
+        shift_line_xy(&mut l, 0, -from, new_index);
+        lines.push(l);
+    }
+    let mut fills = Vec::new();
+    for f in &out.fills {
+        let y0 = f.y_wpu.max(from);
+        let y1 = f.y_wpu.saturating_add(f.height_wpu).min(cut);
+        if y1 > y0 {
+            let mut f = f.clone();
+            f.y_wpu = y0 - from;
+            f.height_wpu = y1 - y0;
+            fills.push(f);
+        }
+    }
+    let mut rules = Vec::new();
+    for r in &out.rules {
+        let (y0, y1) = if r.y0_wpu == r.y1_wpu {
+            if !keep(r.y0_wpu) {
+                continue;
+            }
+            (r.y0_wpu.min(cut), r.y0_wpu.min(cut))
+        } else {
+            let (y0, y1) = (r.y0_wpu.max(from), r.y1_wpu.min(cut));
+            if y1 <= y0 {
+                continue;
+            }
+            (y0, y1)
+        };
+        let mut r = r.clone();
+        r.y0_wpu = y0 - from;
+        r.y1_wpu = y1 - from;
+        rules.push(r);
+    }
+    RegionSlice {
+        lines,
+        fills,
+        rules,
+        cursor,
+        next_from,
+    }
+}
+
+/// `true` if the text of a column ends with a return, so that one empty line follows its `lines`.
+fn ends_in_empty_line(tokens: &GapBuffer<Token>, lines: &[LayoutLine]) -> bool {
+    lines.last().is_some_and(|l| {
+        l.ended_by == LineBreakKind::HardReturn
+            && tokens.get(l.end_token).map(page_end::wake).is_some_and(|t| match t {
+                Token::HardReturn => true,
+                Token::RawVariable(rv) => rv.is_hard_eol() || rv.is_hard_eol_soft_page(),
+                _ => false,
+            })
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3509,16 +4562,30 @@ fn layout_region_lines(
     x_left_wpu: i32,
     x_right_wpu: i32,
     start_y_wpu: i32,
-    stop_at_y: Option<i32>,
+    fit: Option<PageFit>,
     break_on_hcol: bool,
     base_state: &LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     cursor_tok: Option<usize>,
     nest_depth: usize,
+    notes: &BlockNotes,
 ) -> RegionLayoutOutput {
+    let stop_at_y = fit.map(|f| f.bottom_wpu());
     let mut state = base_state.clone();
+    let mut table_resume_in = state.table_resume.take();
+    let mut table_resume_out: Option<TableResume> = None;
     let mr = (state.page_width_wpu - x_right_wpu).max(0);
+    state
+        .box_frame
+        .get_or_insert((state.margin_left_wpu, state.page_width_wpu - state.margin_right_wpu));
+    let mut boxes = boxes::RegionBoxes::default();
+    let mut margins_line = 0;
+    if !break_on_hcol {
+        state.start_paragraph();
+    }
+    // Indents in force where the line at `line_start_tok` begins.
+    let mut line_indents = state.indents;
     state.margin_left_wpu = x_left_wpu;
     state.margin_right_wpu = mr;
 
@@ -3526,22 +4593,33 @@ fn layout_region_lines(
     let mut lines: Vec<LayoutLine> = Vec::new();
     let mut fills: Vec<LayoutRect> = Vec::new();
     let mut rules: Vec<LayoutRule> = Vec::new();
-    let mut current: Vec<PendingItem> = Vec::new();
+    let mut current = PendingLine::default();
     let mut line_start_tok = start_tok;
-    let line_margin_left = x_left_wpu;
-    let line_margin_right = mr;
+    state.before_line();
+    let (mut line_margin_left, mut line_margin_right) = state.line_margins();
     let mut line_just = state.justification;
+    let table_cell = state.table_cell.take();
     let mut line_spacing_fp16 = state.line_spacing_fp16;
     let mut last_char: Option<(char, FontStyle)> = None;
     let mut last_break_after: Option<usize> = None;
     let mut f1_skip_depth = 0usize;
     let mut cursor_pos: Option<LayoutCursor> = None;
-    let mut idx = start_tok;
+    let mut idx = page_end::text_start(tokens, start_tok);
     let mut stopped_reason = RegionStopReason::EndOfSlice;
     let mut stopped_at_tok = end_tok;
+    let mut note_label: Option<String> = None;
+    let mut skip_note_number = false;
 
-    while idx < end_tok {
-        let tok = &tokens[idx];
+    let decimal_tab = |state: &LayoutState, idx: usize| {
+        let target = TabTarget::CellDecimal(table_cell?.decimal_wpu?);
+        let align = crate::codes::TabAlign::Decimal;
+        let mut tab = make_margin_align_pending_item(idx, align, target, false, state, metrics);
+        tab.can_break_after = false;
+        Some(tab)
+    };
+
+    'tokens: while idx < end_tok {
+        let tok = page_end::wake(&tokens[idx]);
 
         if let Token::RawFixed { code: 0xF1, payload } = tok {
             if let Some(&sub) = payload.first() {
@@ -3559,9 +4637,76 @@ fn layout_region_lines(
             continue;
         }
 
+        let merge_text = match state.merge.show(tok) {
+            MergeShown::NotMerge => None,
+            MergeShown::Nothing => {
+                idx += 1;
+                continue;
+            }
+            MergeShown::Text(text) => {
+                if text != ")" && !current.is_empty() {
+                    last_break_after = Some(current.len() - 1);
+                }
+                Some(text)
+            }
+        };
+
+        // Note references show their live number instead of the text cached in the file.
+        if skip_note_number {
+            let ends = tok.is_line_break()
+                || matches!(tok, Token::RawVariable(rv)
+                    if rv.note_off().is_some() || matches!(rv.inline_number_off(),
+                        Some(InlineNumberKind::FootnoteNumber | InlineNumberKind::EndnoteNumber)));
+            if !ends {
+                idx += 1;
+                continue;
+            }
+            skip_note_number = false;
+        }
         if let Token::RawVariable(rv) = tok {
+            if rv.note_on().is_some() {
+                note_label = notes.label(idx);
+                idx += 1;
+                continue;
+            }
+            if rv.note_off().is_some() {
+                note_label = None;
+                idx += 1;
+                continue;
+            }
+        }
+        let note_text = match tok {
+            Token::RawVariable(rv)
+                if matches!(rv.inline_number_on(),
+                    Some(InlineNumberKind::FootnoteNumber | InlineNumberKind::EndnoteNumber)) =>
+            {
+                note_label.take()
+            }
+            _ => None,
+        };
+        skip_note_number = note_text.is_some();
+
+        if let Token::RawVariable(rv) = tok {
+            if let Some(g) = boxes::Graphics::read(rv, doc) {
+                let at = boxes::Place {
+                    doc,
+                    state: &state,
+                    metrics,
+                    options,
+                    token: idx,
+                    paragraph_top: boxes::paragraph_top(&lines, y_top_wpu),
+                    page: (state.margin_top_wpu, state.page_height_wpu - state.margin_bottom_wpu),
+                    depth: nest_depth,
+                    room: None,
+                };
+                if let Some(item) = boxes.add(&g, &at, &lines, current.is_empty(), y_top_wpu) {
+                    current.push(item);
+                }
+                idx += 1;
+                continue;
+            }
             if break_on_hcol && rv.group == 0xD0 && rv.subgroup == 0x1A {
-                if !current.is_empty() {
+                if !current.is_empty() || ends_in_empty_line(tokens, &lines) {
                     let fb = default_metrics_for(&state, metrics);
                     finalize_line_into(
                         &mut lines,
@@ -3585,7 +4730,7 @@ fn layout_region_lines(
                 break;
             }
             if break_on_hcol && rv.is_hard_column() {
-                if !current.is_empty() || lines.is_empty() {
+                if !current.is_empty() || lines.is_empty() || ends_in_empty_line(tokens, &lines) {
                     let fb = default_metrics_for(&state, metrics);
                     finalize_line_into(
                         &mut lines,
@@ -3630,23 +4775,36 @@ fn layout_region_lines(
                     last_char = None;
                     last_break_after = None;
                 }
-                let tbl = parse_table_at(tokens, idx, (x_right_wpu - x_left_wpu).max(120));
+                let content_w = (x_right_wpu - x_left_wpu).max(120);
+                let tbl = match notes.scratch.filter(|_| fit.is_some()) {
+                    Some(scratch) => scratch.table(doc, tokens, idx, content_w),
+                    None => parse_table_at(doc, tokens, idx, content_w).into(),
+                };
                 let tbl_end = tbl.end_tok.min(end_tok);
+                let resume = table_resume_in.take().filter(|tr| tr.table_start_tok == idx);
                 let out = layout_table_on_page(
                     doc,
                     tokens,
                     &tbl,
-                    0,
-                    &[],
+                    resume.as_ref(),
                     y_top_wpu,
-                    None,
-                    true,
+                    fit.map(|f| PageFit {
+                        page_is_empty: f.page_is_empty && lines.is_empty(),
+                        ..f
+                    }),
                     &state,
                     metrics,
                     options,
                     if cursor_pos.is_none() { cursor_tok } else { None },
                     nest_depth + 1,
+                    notes,
                 );
+                if out.deferred_to_next_page {
+                    stopped_reason = RegionStopReason::OverflowY;
+                    stopped_at_tok = idx;
+                    table_resume_out = resume;
+                    break;
+                }
                 let base_li = lines.len();
                 for (k, mut l) in out.lines.into_iter().enumerate() {
                     l.line_index = base_li + k;
@@ -3661,8 +4819,18 @@ fn layout_region_lines(
                 fills.extend(out.fills);
                 rules.extend(out.rules);
                 y_top_wpu = out.end_y_wpu;
+                if let Some(mut tr) = out.resume {
+                    tr.table_start_tok = idx;
+                    table_resume_out = Some(tr);
+                    stopped_reason = RegionStopReason::OverflowY;
+                    stopped_at_tok = idx;
+                    break;
+                }
+                let table_tok = idx;
                 idx = tbl_end.max(idx + 1);
+                state.apply_table_codes(doc, tokens, table_tok..idx);
                 line_start_tok = idx;
+                line_spacing_fp16 = state.line_spacing_fp16;
                 continue;
             }
         }
@@ -3713,6 +4881,10 @@ fn layout_region_lines(
             // Keep cell/column horizontal bounds fixed inside this region.
             state.margin_left_wpu = x_left_wpu;
             state.margin_right_wpu = mr;
+            if current.is_empty() {
+                state.before_line();
+                (line_margin_left, line_margin_right) = state.line_margins();
+            }
             idx += 1;
             continue;
         }
@@ -3722,12 +4894,25 @@ fn layout_region_lines(
             continue;
         }
 
+        if indent::is_ignored(tok, &current, &state) {
+            idx += 1;
+            continue;
+        }
+        if let Token::RawVariable(rv) = tok {
+            let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
+            if indent::apply(rv, &mut current, margins, &mut state, metrics, options) {
+                last_break_after = current.iter().rposition(|it| it.can_break_after);
+                idx += 1;
+                continue;
+            }
+        }
+
         let is_brk = matches!(tok, Token::HardReturn | Token::HardPage)
             || matches!(tok, Token::RawVariable(r) if r.is_hard_eol() || r.is_hard_page() || r.is_hard_eol_soft_page());
         if is_brk {
             let fb = default_metrics_for(&state, metrics);
             if let Some(max_y) = stop_at_y {
-                let (lh, _, _) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
+                let (_, _, lh) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
                 if !lines.is_empty() && y_top_wpu + lh > max_y {
                     stopped_reason = RegionStopReason::OverflowY;
                     stopped_at_tok = line_start_tok;
@@ -3751,8 +4936,13 @@ fn layout_region_lines(
                 cursor_tok,
                 &mut cursor_pos,
             );
+            y_top_wpu += state.space_below_paragraph(&lines);
             last_char = None;
             last_break_after = None;
+            state.start_paragraph();
+            (line_margin_left, line_margin_right) = state.line_margins();
+            margins_line = usize::MAX;
+            line_indents = state.indents;
             line_start_tok = idx + 1;
             line_just = state.justification;
             line_spacing_fp16 = state.line_spacing_fp16;
@@ -3760,107 +4950,206 @@ fn layout_region_lines(
             continue;
         }
 
-        let max_sub = (x_right_wpu - x_left_wpu).max(120) as i64 * SUB_WPU_PER_WPU;
-        let eff_cur_sub = effective_line_end_sub(&current, None, max_sub);
-        let Some(item) = make_token_pending_item(
-            tok,
-            idx,
-            eff_cur_sub,
-            &state,
-            metrics,
-            options,
-            last_char.as_ref(),
-        ) else {
-            idx += 1;
-            continue;
-        };
-        if item.kind == PendingKind::Tab {
-            last_char = None;
-        } else if let Some((ch, ref st, _)) = item.glyph {
-            last_char = Some((ch, st.clone()));
+        if !boxes.is_empty() && (margins_line != lines.len() || current.is_empty()) {
+            margins_line = lines.len();
+            let h = default_metrics_for(&state, metrics).line_height_wpu;
+            (line_margin_left, line_margin_right) =
+                boxes.margins(
+                    &mut y_top_wpu,
+                    h,
+                    state.page_width_wpu,
+                    state.line_margins().0,
+                    state.line_margins().1,
+                );
         }
+        let mut max_sub = (state.page_width_wpu - line_margin_right - line_margin_left).max(120)
+            as i64
+            * SUB_WPU_PER_WPU;
+        let eff_cur_sub = current.end_sub(None, max_sub);
+        let items: Vec<PendingItem> = match note_text {
+            _ if merge_text.is_some() => merge_text
+                .iter()
+                .flat_map(|t| t.chars())
+                .map(|ch| make_merge_pending_item(idx, ch, &state, metrics, options))
+                .collect(),
+            Some(text) => {
+                let mut prev = last_char.clone();
+                text.chars()
+                    .map(|ch| {
+                        let it = make_char_pending_item(idx, ch, &state, metrics, options, prev.as_ref());
+                        prev = it.glyph.as_ref().map(|(c, st, _)| (*c, st.clone()));
+                        it
+                    })
+                    .collect()
+            }
+            None => make_token_pending_item(
+                tok,
+                idx,
+                eff_cur_sub,
+                line_margin_left,
+                &state,
+                metrics,
+                options,
+                last_char.as_ref(),
+            )
+            .into_iter()
+            .collect(),
+        };
+        for mut item in items {
+            if item.kind == PendingKind::Tab {
+                last_char = None;
+            } else if let Some((ch, ref st, _)) = item.glyph {
+                last_char = Some((ch, st.clone()));
+            }
 
-        let would_overflow = effective_line_end_sub(&current, Some(&item), max_sub) > max_sub;
-        if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
-            let fb = default_metrics_for(&state, metrics);
-            let head_len = last_break_after.map(|b| b + 1).unwrap_or(current.len());
-            if let Some(max_y) = stop_at_y {
-                let (lh, _, _) =
-                    compute_line_height_and_baseline(&current[..head_len], line_spacing_fp16, fb);
-                if !lines.is_empty() && y_top_wpu + lh > max_y {
-                    stopped_reason = RegionStopReason::OverflowY;
-                    stopped_at_tok = line_start_tok;
-                    current.clear();
-                    break;
+            let current_line = lines.len();
+            let would_overflow = overflows(
+                current.end_sub(Some(&item), max_sub),
+                current.end_sub(None, max_sub),
+                max_sub,
+                line_just,
+                last_break_after,
+                &current,
+                state.hzone_right_256,
+            );
+            let tab_starts_line = tab_starts_line(&item, &mut current, max_sub);
+            if tab_starts_line {
+                last_break_after = Some(current.len() - 1);
+            }
+            let would_overflow = would_overflow || tab_starts_line;
+            let ends_line = spaces_end_line(&item, &mut current, max_sub);
+            if ends_line {
+                last_break_after = Some(current.len());
+                current.push(item.clone());
+            }
+            if would_overflow && (ends_line || !item.suppress_at_wrap) && !current.is_empty() {
+                state.indents.first_line = false;
+                let fb = default_metrics_for(&state, metrics);
+                let head_len = last_break_after.map(|b| b + 1).unwrap_or(current.len());
+                if let Some(max_y) = stop_at_y {
+                    let (_, _, lh) =
+                        compute_line_height_and_baseline(&current[..head_len], line_spacing_fp16, fb);
+                    if !lines.is_empty() && y_top_wpu + lh > max_y {
+                        stopped_reason = RegionStopReason::OverflowY;
+                        stopped_at_tok = line_start_tok;
+                        current.clear();
+                        break 'tokens;
+                    }
+                }
+                if let Some(break_after) = last_break_after {
+                    let resume_tok = current[break_after].token_index + 1;
+                    let tail = current.split_off(break_after + 1);
+                    let line_end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        state.page_width_wpu,
+                        std::mem::take(&mut current),
+                        line_start_tok,
+                        line_end_tok,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::SoftReturn,
+                        fb,
+                        cursor_tok,
+                        &mut cursor_pos,
+                    );
+                    line_indents = state.indents;
+                    line_start_tok = tail
+                        .first()
+                        .map_or(idx + usize::from(ends_line), |it| it.token_index)
+                        .min(resume_tok);
+                    line_just = state.justification;
+                    line_spacing_fp16 = state.line_spacing_fp16;
+                    current = tail;
+                    if let (Some(tab), Some(first)) = (decimal_tab(&state, idx), current.first()) {
+                        if first.kind != PendingKind::Tab {
+                            current.insert(0, tab);
+                        }
+                    }
+                    last_break_after = current.iter().rposition(|it| it.can_break_after);
+                } else {
+                    let line_end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
+                    finalize_line_into(
+                        &mut lines,
+                        &mut y_top_wpu,
+                        state.page_width_wpu,
+                        std::mem::take(&mut current),
+                        line_start_tok,
+                        line_end_tok,
+                        line_margin_left,
+                        line_margin_right,
+                        line_just,
+                        line_spacing_fp16,
+                        LineBreakKind::SoftReturn,
+                        fb,
+                        cursor_tok,
+                        &mut cursor_pos,
+                    );
+                    last_break_after = None;
+                    line_indents = state.indents;
+                    line_start_tok = line_end_tok.min(item.token_index);
+                    line_just = state.justification;
+                    line_spacing_fp16 = state.line_spacing_fp16;
                 }
             }
-            if let Some(break_after) = last_break_after {
-                let resume_tok = current[break_after].token_index + 1;
-                let tail: Vec<PendingItem> = current.drain(break_after + 1..).collect();
-                let line_end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
-                finalize_line_into(
-                    &mut lines,
-                    &mut y_top_wpu,
-                    state.page_width_wpu,
-                    std::mem::take(&mut current),
-                    line_start_tok,
-                    line_end_tok,
-                    line_margin_left,
-                    line_margin_right,
-                    line_just,
-                    line_spacing_fp16,
-                    LineBreakKind::SoftReturn,
-                    fb,
-                    cursor_tok,
-                    &mut cursor_pos,
-                );
-                line_start_tok = tail
-                    .first()
-                    .map(|it| it.token_index)
-                    .unwrap_or(idx)
-                    .min(resume_tok);
-                line_just = state.justification;
-                line_spacing_fp16 = state.line_spacing_fp16;
-                current = tail;
-                last_break_after = current.iter().rposition(|it| it.can_break_after);
-            } else {
-                let line_end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
-                finalize_line_into(
-                    &mut lines,
-                    &mut y_top_wpu,
-                    state.page_width_wpu,
-                    std::mem::take(&mut current),
-                    line_start_tok,
-                    line_end_tok,
-                    line_margin_left,
-                    line_margin_right,
-                    line_just,
-                    line_spacing_fp16,
-                    LineBreakKind::SoftReturn,
-                    fb,
-                    cursor_tok,
-                    &mut cursor_pos,
-                );
-                last_break_after = None;
-                line_start_tok = item.token_index;
-                line_just = state.justification;
-                line_spacing_fp16 = state.line_spacing_fp16;
+            if boxes.is_empty() && would_overflow && current_line != lines.len() {
+                (line_margin_left, line_margin_right) = state.line_margins();
+                max_sub = (state.page_width_wpu - line_margin_right - line_margin_left).max(120) as i64
+                    * SUB_WPU_PER_WPU;
             }
+            if !boxes.is_empty() && margins_line != lines.len() {
+                margins_line = lines.len();
+                let h = default_metrics_for(&state, metrics).line_height_wpu;
+                (line_margin_left, line_margin_right) =
+                    boxes.margins(
+                    &mut y_top_wpu,
+                    h,
+                    state.page_width_wpu,
+                    state.line_margins().0,
+                    state.line_margins().1,
+                );
+                max_sub = (state.page_width_wpu - line_margin_right - line_margin_left).max(120)
+                    as i64
+                    * SUB_WPU_PER_WPU;
+            }
+            if ends_line {
+                continue;
+            }
+            if would_overflow {
+                move_tab(&mut item, tok, &mut current, max_sub, line_margin_left, &state, metrics, options);
+            }
+            if current.is_empty() && item.kind != PendingKind::Tab {
+                if let Some(tab) = decimal_tab(&state, idx) {
+                    current.push(tab);
+                }
+            }
+            if item.can_break_after {
+                last_break_after = Some(current.len());
+            }
+            current.push(item);
         }
-        if item.can_break_after {
-            last_break_after = Some(current.len());
-        }
-        current.push(item);
         idx += 1;
     }
 
-    if stopped_reason == RegionStopReason::EndOfSlice && (!current.is_empty() || lines.is_empty()) {
+    if stopped_reason == RegionStopReason::EndOfSlice
+        && (!current.is_empty()
+            || lines.is_empty()
+            || ((break_on_hcol || table_cell.is_some()) && ends_in_empty_line(tokens, &lines)))
+    {
+        // The last line of a table cell is never spaced.
+        if table_cell.is_some() {
+            line_spacing_fp16 = 65_536;
+        }
         let fb = default_metrics_for(&state, metrics);
         if let Some(max_y) = stop_at_y {
-            let (lh, _, _) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
+            let (_, _, lh) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
             if !lines.is_empty() && y_top_wpu + lh > max_y {
                 stopped_reason = RegionStopReason::OverflowY;
                 stopped_at_tok = line_start_tok;
+                y_top_wpu += boxes.finish(&mut lines);
                 return RegionLayoutOutput {
                     lines,
                     fills,
@@ -3869,6 +5158,9 @@ fn layout_region_lines(
                     cursor: cursor_pos,
                     stopped_at_tok,
                     stopped_reason,
+                    table_resume: None,
+                    line_tops: LineTops::default(),
+                    indents: line_indents,
                 };
             }
         }
@@ -3890,6 +5182,7 @@ fn layout_region_lines(
         );
     }
 
+    y_top_wpu += boxes.finish(&mut lines);
     RegionLayoutOutput {
         lines,
         fills,
@@ -3898,6 +5191,53 @@ fn layout_region_lines(
         cursor: cursor_pos,
         stopped_at_tok,
         stopped_reason,
+        table_resume: table_resume_out,
+        line_tops: LineTops::default(),
+        indents: line_indents,
+    }
+}
+
+/// Collects everything one page segment of a table draws, and what is left for the next page.
+#[derive(Default)]
+struct TableSink {
+    lines: Vec<LayoutLine>,
+    fills: Vec<LayoutRect>,
+    rules: BTreeSet<LayoutRule>,
+    cursor: Option<LayoutCursor>,
+    carry: Vec<(usize, usize, i32)>,
+}
+
+impl TableSink {
+    /// Place the part of cell `(row, cell_index)` that fits in `avail` at `dy`.
+    fn place(
+        &mut self,
+        out: &RegionLayoutOutput,
+        (row, cell_index): (usize, usize),
+        from: i32,
+        avail: i32,
+        dy: i32,
+        force: bool,
+    ) {
+        let mut part = slice_region(out, from, avail, force);
+        if let Some(next) = part.next_from {
+            self.carry.push((row, cell_index, next));
+        }
+        let base_li = self.lines.len();
+        for (k, mut l) in part.lines.into_iter().enumerate() {
+            shift_line_xy(&mut l, 0, dy, base_li + k);
+            self.lines.push(l);
+        }
+        shift_rects_rules(&mut part.fills, &mut part.rules, 0, dy);
+        self.fills.extend(part.fills);
+        self.rules.extend(part.rules);
+        if self.cursor.is_none() {
+            if let Some(mut c) = part.cursor {
+                c.line_index += base_li;
+                c.y_top_wpu += dy;
+                c.baseline_y_wpu += dy;
+                self.cursor = Some(c);
+            }
+        }
     }
 }
 
@@ -3907,9 +5247,176 @@ struct TablePageOutput {
     rules: Vec<LayoutRule>,
     end_y_wpu: i32,
     cursor: Option<LayoutCursor>,
-    next_row_idx: Option<usize>,
+    /// Leading entries of `lines` that repeat the header rows of an earlier page.
+    repeated_lines: usize,
+    /// Set when the table continues on the next page.
+    resume: Option<TableResume>,
     deferred_to_next_page: bool,
-    open_spans: Vec<(usize, usize)>,
+}
+
+/// The attributes a cell is laid out with: those of its own, else those of its column.
+fn table_cell_state(
+    flow: &LayoutState,
+    column: &ColumnFormat,
+    text: &CellText,
+    width_wpu: i32,
+    metrics: &dyn FontMetricsProvider,
+) -> LayoutState {
+    let mut state = flow.clone();
+    let justify = text.justify.unwrap_or(column.justify);
+    state.justification = justify.paragraph();
+    let own = text.attributes.map(crate::native_table::attribute_list);
+    for attr in own.as_ref().unwrap_or(&column.attributes) {
+        let slot = &mut state.attr_counts[attr.to_wpd_code() as usize];
+        *slot = slot.saturating_add(1);
+    }
+    let decimal_wpu = (justify == CellJustify::Decimal).then(|| {
+        let after_point = match column.decimal_distance_wpu {
+            Some(distance) => i64::from(distance),
+            None => {
+                let (_, style, _) = state.effective_style_and_offset('0');
+                let em = metrics.char_width_em(&style, '0') as i64;
+                let digit = div_round_i64(em * style.size_50pt as i64, SUB_WPU_PER_WPU);
+                (i64::from(column.decimal_digits) + 1) * digit
+            }
+        };
+        (i64::from(width_wpu) - after_point).max(0) as i32
+    });
+    state.table_cell = Some(TableCellFlow { decimal_wpu });
+    state
+}
+
+/// Keep only the lines that end above `bottom_wpu`; the first line always stays.
+fn clip_cell(cell: &mut Rc<RegionLayoutOutput>, bottom_wpu: i32) {
+    let fits = |l: &LayoutLine| l.y_top_wpu + l.line_height_wpu <= bottom_wpu;
+    let keep = cell.lines.iter().skip(1).position(|l| !fits(l)).map_or(cell.lines.len(), |n| n + 1);
+    if keep >= cell.lines.len() {
+        return;
+    }
+    // The whole cell may be kept for other pages, so the cut one is a new one.
+    let lines = cell.lines[..keep].to_vec();
+    let Some(last) = lines.last() else { return };
+    let end_y_wpu = last.y_top_wpu + last.line_height_wpu;
+    let mut cursor = cell.cursor;
+    if let Some(c) = cursor.as_mut().filter(|c| c.line_index >= keep) {
+        // The cursor stands in text that is not shown: put it at the last line that is.
+        c.line_index = keep - 1;
+        c.y_top_wpu = last.y_top_wpu;
+        c.baseline_y_wpu = last.baseline_y_wpu;
+        c.line_height_wpu = last.line_height_wpu;
+    }
+    *cell = Rc::new(RegionLayoutOutput {
+        fills: cell.fills.iter().filter(|f| f.y_wpu < end_y_wpu).cloned().collect(),
+        rules: cell.rules.iter().filter(|r| r.y1_wpu < end_y_wpu).cloned().collect(),
+        lines,
+        end_y_wpu,
+        cursor,
+        stopped_at_tok: cell.stopped_at_tok,
+        stopped_reason: cell.stopped_reason,
+        table_resume: cell.table_resume.clone(),
+        indents: cell.indents,
+        line_tops: LineTops::default(),
+    });
+}
+
+/// The cells of the rows on one page, for finding neighbours.
+struct TableGrid {
+    /// Rows from top to bottom.
+    rows: Vec<usize>,
+    /// For every cell of every row: the row and index of the cell it is part of.
+    origins: Vec<Vec<(usize, usize)>>,
+    looks: BTreeMap<(usize, usize), CellLook>,
+}
+
+impl TableGrid {
+    fn new(tbl: &ParsedTable, rows: Vec<usize>, tokens: &GapBuffer<Token>, doc: &Document) -> Self {
+        let mut grid = Self { origins: Vec::with_capacity(rows.len()), looks: BTreeMap::new(), rows };
+        for (k, &r) in grid.rows.iter().enumerate() {
+            let mut above = match k.checked_sub(1) {
+                Some(p) if grid.rows[p] + 1 == r => {
+                    tbl.rows[r - 1].cells.iter().zip(&grid.origins[p]).peekable()
+                }
+                _ => [].iter().zip(&[]).peekable(),
+            };
+            let mut origins = Vec::with_capacity(tbl.rows[r].cells.len());
+            for (ci, cell) in tbl.rows[r].cells.iter().enumerate() {
+                while above.next_if(|(c, _)| c.col_idx < cell.col_idx).is_some() {}
+                let upper = above.peek().filter(|(c, _)| c.col_idx == cell.col_idx).map(|(_, o)| **o);
+                origins.push(match (cell.covered_from_above, upper) {
+                    (false, _) => (r, ci),
+                    (true, Some(origin)) => origin,
+                    // The cell starts on an earlier page.
+                    (true, None) => span_origin(tbl, r, cell.col_idx).unwrap_or((r, ci)),
+                });
+            }
+            for &(r, ci) in &origins {
+                grid.looks.entry((r, ci)).or_insert_with(|| match &tokens[tbl.rows[r].cells[ci].code_tok] {
+                    Token::RawVariable(rv) => {
+                        CellCode::parse(rv).map(|c| c.look(doc.wpd_prefix())).unwrap_or_default()
+                    }
+                    _ => CellLook::default(),
+                });
+            }
+            grid.origins.push(origins);
+        }
+        grid
+    }
+
+    /// Last grid row of the cell that starts or continues at grid row `k`.
+    fn span_end(&self, tbl: &ParsedTable, k: usize, ci: usize) -> usize {
+        let origin = self.origins[k][ci];
+        let col = tbl.rows[self.rows[k]].cells[ci].col_idx;
+        let mut end = k;
+        while let Some(&r) = self.rows.get(end + 1) {
+            let at = tbl.rows[r].cells.partition_point(|c| c.col_idx < col);
+            if r != self.rows[end] + 1 || self.origins[end + 1].get(at) != Some(&origin) {
+                break;
+            }
+            end += 1;
+        }
+        end
+    }
+
+    /// The pieces of a horizontal side between the columns `c0..c1` next to grid row `k`.
+    fn row_sides(
+        &self,
+        tbl: &ParsedTable,
+        k: Option<usize>,
+        (c0, c1): (usize, usize),
+        x_edges: &[i32],
+        side: usize,
+    ) -> Vec<(i32, i32, Option<&Side>)> {
+        let mut out = Vec::new();
+        let mut at = c0;
+        if let Some(k) = k.filter(|&k| k < self.rows.len()) {
+            let cells = &tbl.rows[self.rows[k]].cells;
+            let first = cells.partition_point(|c| c.col_idx + c.col_span <= c0);
+            for (cell, origin) in cells.iter().zip(&self.origins[k]).skip(first) {
+                if cell.col_idx >= c1 {
+                    break;
+                }
+                let end = (cell.col_idx + cell.col_span).min(c1);
+                out.push((x_edges[at], x_edges[end], self.looks.get(origin).map(|l| &l.sides[side])));
+                at = end;
+            }
+        }
+        if at < c1 {
+            out.push((x_edges[at], x_edges[c1], None));
+        }
+        out
+    }
+}
+
+/// The cell above `row` that covers column `col`.
+fn span_origin(tbl: &ParsedTable, row: usize, col: usize) -> Option<(usize, usize)> {
+    for r in (row.saturating_sub(255)..row).rev() {
+        let ci = tbl.rows[r].cells.binary_search_by_key(&col, |c| c.col_idx).ok()?;
+        let cell = &tbl.rows[r].cells[ci];
+        if !cell.covered_from_above {
+            return (r + cell.row_span > row).then_some((r, ci));
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3917,376 +5424,439 @@ fn layout_table_on_page(
     doc: &Document,
     tokens: &GapBuffer<Token>,
     tbl: &ParsedTable,
-    start_row: usize,
-    incoming_open_spans: &[(usize, usize)],
+    resume: Option<&TableResume>,
     start_y_wpu: i32,
-    stop_at_y: Option<i32>,
-    page_lines_empty: bool,
+    fit: Option<PageFit>,
     base_state: &LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     cursor_tok: Option<usize>,
     nest_depth: usize,
+    notes: &BlockNotes,
 ) -> TablePageOutput {
-    let num_cols = tbl.col_widths.len().max(1);
-    let mut x_edges = Vec::with_capacity(num_cols + 1);
-    let mut x = base_state.margin_left_wpu;
-    x_edges.push(x);
-    for &w in &tbl.col_widths {
-        x += w.max(120);
-        x_edges.push(x);
-    }
+    let start_row = resume.map_or(0, |tr| tr.next_row_idx);
+    let row_continued = resume.is_some_and(|tr| tr.row_continued);
+    let carry_in: &[(usize, usize, i32)] = resume.map_or(&[], |tr| &tr.carry);
+    let carried_from = |r: usize, ci: usize| -> Option<i32> {
+        carry_in.iter().find(|c| c.0 == r && c.1 == ci).map(|c| c.2)
+    };
+    let page_lines_empty = fit.map_or(true, |f| f.page_is_empty);
+    let stop_at_y = fit.map(|f| f.bottom_wpu());
 
+    let x_edges = table_column_edges(tbl, base_state);
+    let num_cols = tbl.columns.len();
     let fb = default_metrics_for(base_state, metrics);
-    let min_cell_h = (tbl.pad_top + fb.line_height_wpu + tbl.pad_bottom).max(120);
     let num_rows = tbl.rows.len();
+    let margins = |r: usize| -> (i32, i32) {
+        let f = &tbl.rows[r].format;
+        (
+            f.margin_top_wpu.map_or(DEFAULT_ROW_MARGIN_TOP, i32::from),
+            f.margin_bottom_wpu.map_or(DEFAULT_ROW_MARGIN_BOTTOM, i32::from),
+        )
+    };
+    let fixed_height =
+        |r: usize| tbl.rows[r].format.fixed_height_wpu.map(|h| i32::from(h).max(MIN_ROW_WPU));
 
-    // Lay out all rows >= start_row relative to y=0 to compute exact row heights (incl. row_span).
-    let has_pro = tbl.pro_meta.is_some()
-        || tbl
-            .rows
-            .iter()
-            .any(|r| r.meta.is_some() || r.cells.iter().any(|c| c.style.is_some()));
-
-    // Determine leading repeating header rows when Table Pro is active.
-    let mut header_row_count = 0usize;
-    if has_pro {
-        if let Some(pm) = &tbl.pro_meta {
-            header_row_count = (pm.header_rows as usize).min(num_rows);
-        }
-        if header_row_count == 0 {
-            for r in &tbl.rows {
-                if r.meta.is_some_and(|m| m.is_header) {
-                    header_row_count += 1;
-                } else {
-                    break;
-                }
-            }
-        }
+    // Every header row above the first row of this page is repeated.
+    let mut header_rows: Vec<usize> =
+        (0..start_row.min(num_rows)).filter(|&r| tbl.rows[r].format.is_header).collect();
+    if carry_in.iter().any(|c| tbl.rows[c.0].format.is_header) {
+        header_rows.clear();
     }
-    let repeat_headers_here = has_pro && start_row > 0 && header_row_count > 0 && header_row_count <= start_row;
 
-    let mut cell_outs: Vec<Vec<Option<RegionLayoutOutput>>> = Vec::with_capacity(num_rows);
-    let mut row_heights = vec![min_cell_h; num_rows];
+    // Lay out the rows relative to y=0 to compute exact row heights (incl. row_span).
+    let mut cell_outs: Vec<Vec<Option<Rc<RegionLayoutOutput>>>> = Vec::with_capacity(num_rows);
+    let mut row_heights = vec![MIN_ROW_WPU; num_rows];
+    let mut cursor_claimed = false;
+    // Fonts, line spacing, colours and tabs set in a cell stay in force in the cells after it.
+    let mut flow = base_state.clone();
+    let mut flow_tok = tbl.rows_tok;
+    // What an earlier page has laid out is not laid out again.
+    let scratch = notes.scratch.filter(|_| fit.is_some());
+    let mut earlier_flow = scratch.and_then(|s| s.table_flow(tbl.rows_tok, base_state));
+    let mut row_flows: Vec<(usize, usize, LayoutState)> = Vec::new();
+    let mut header_h = 0;
+    let mut body_h = 0;
+    let mut open_until = 0;
+    // Cells that span rows: last row, first row and index.
+    let mut open_spans: Vec<(usize, usize, usize)> = Vec::new();
 
     for (r, row) in tbl.rows.iter().enumerate() {
         let mut row_outs = Vec::with_capacity(row.cells.len());
-        let is_repeated_hdr = repeat_headers_here && r < header_row_count;
-        if r < start_row && !is_repeated_hdr {
+        let is_repeated_hdr = header_rows.binary_search(&r).is_ok();
+        let row_done = r < start_row && !is_repeated_hdr;
+        if row_done && !carry_in.iter().any(|c| c.0 == r) {
             cell_outs.push(row_outs);
             continue;
         }
-        if let Some(rm) = &row.meta {
-            row_heights[r] = row_heights[r].max(rm.min_height_wpu);
+        if let Some(f) = fit {
+            // Rows that cannot start on this page are not needed.
+            if r > start_row && body_h > f.body_height_wpu && r >= open_until {
+                break;
+            }
+            // Headers that fill the page would block all progress.
+            if is_repeated_hdr && header_h > f.body_height_wpu {
+                header_rows.clear();
+                cell_outs.push(row_outs);
+                continue;
+            }
         }
-        for cell in &row.cells {
-            if cell.covered_from_above {
+        let (pad_top, pad_bottom) = margins(r);
+        let mut height = MIN_ROW_WPU;
+        let mut has_text = false;
+        for (ci, cell) in row.cells.iter().enumerate() {
+            // Cells finished on an earlier page are not laid out again.
+            let started_earlier = row_done || (r == start_row && row_continued);
+            let from = carried_from(r, ci);
+            if cell.covered_from_above || (started_earlier && from.is_none()) {
                 row_outs.push(None);
                 continue;
             }
             let c0 = cell.col_idx.min(num_cols - 1);
             let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
-            let (pad_l, _) = tbl.col_pads_lr.get(c0).copied().unwrap_or((100, 100));
-            let (_, pad_r) = tbl.col_pads_lr.get(c1 - 1).copied().unwrap_or((100, 100));
-            let x0 = x_edges[c0] + pad_l;
-            let x1 = (x_edges[c1] - pad_r).max(x0 + 120);
-            let out = layout_region_lines(
-                doc,
-                tokens,
-                cell.start_tok,
-                cell.end_tok,
-                x0,
-                x1,
-                tbl.pad_top,
-                None,
-                false,
-                base_state,
-                metrics,
-                options,
-                if is_repeated_hdr { None } else { cursor_tok },
-                nest_depth,
-            );
-            let cell_h = (out.end_y_wpu + tbl.pad_bottom).max(min_cell_h);
+            let x0 = x_edges[c0] + i32::from(tbl.columns[c0].margin_left_wpu);
+            let x1 = (x_edges[c1] - i32::from(tbl.columns[c1 - 1].margin_right_wpu)).max(x0 + 12);
+            if !is_repeated_hdr {
+                if let Some((tok, state)) = earlier_flow.take().filter(|e| e.0 <= cell.start_tok) {
+                    (flow_tok, flow) = (tok, state);
+                }
+            }
+            flow.apply_table_codes(doc, tokens, flow_tok..cell.start_tok);
+            flow_tok = cell.start_tok;
+            if scratch.is_some() && row_flows.last().is_none_or(|f| f.0 != r) {
+                row_flows.push((r, flow_tok, flow.clone()));
+            }
+            let text = match &tokens[cell.code_tok] {
+                Token::RawVariable(rv) => crate::native_table::text_format(rv),
+                _ => CellText::default(),
+            };
+            let state = table_cell_state(&flow, &tbl.columns[c0], &text, x1 - x0, metrics);
+            let cursor = if is_repeated_hdr || cursor_claimed { None } else { cursor_tok };
+            let lay = || {
+                layout_region_lines(
+                    doc,
+                    tokens,
+                    cell.start_tok,
+                    cell.end_tok,
+                    x0,
+                    x1,
+                    pad_top,
+                    None,
+                    false,
+                    &state,
+                    metrics,
+                    options,
+                    cursor,
+                    nest_depth,
+                    notes,
+                )
+            };
+            let mut out = match scratch {
+                Some(s) => {
+                    let key = (cell.start_tok, cell.end_tok, x0, x1, pad_top, cursor);
+                    s.region(key, &state, notes, lay)
+                }
+                None => Rc::new(lay()),
+            };
+            // Only one cell owns the cursor, even when its line is placed on a later page.
+            cursor_claimed |= out.cursor.is_some();
+            if row.format.single_line {
+                clip_cell(&mut out, 0);
+            } else if let Some(h) = fixed_height(r).filter(|_| cell.row_span <= 1) {
+                clip_cell(&mut out, h - pad_bottom);
+            }
             if cell.row_span <= 1 {
-                row_heights[r] = row_heights[r].max(cell_h);
+                has_text = true;
+                height = height.max(out.end_y_wpu - from.unwrap_or(0) + pad_bottom);
             }
             row_outs.push(Some(out));
         }
-        cell_outs.push(row_outs);
-    }
-
-    // Apply row_span height deficits to the last row of each vertical span.
-    for (r, row) in tbl.rows.iter().enumerate() {
-        let is_repeated_hdr = repeat_headers_here && r < header_row_count;
-        if r < start_row && !is_repeated_hdr {
-            continue;
+        if !has_text && !(r == start_row && row_continued) {
+            height = height.max(pad_top + fb.line_height_wpu + pad_bottom);
         }
-        for (ci, cell) in row.cells.iter().enumerate() {
-            if !cell.covered_from_above && cell.row_span > 1 {
-                if let Some(Some(out)) = cell_outs.get(r).and_then(|v| v.get(ci)) {
-                    let cell_h = (out.end_y_wpu + tbl.pad_bottom).max(min_cell_h);
-                    let r_end = (r + cell.row_span).min(num_rows);
-                    let span_h: i32 = row_heights[r..r_end].iter().sum();
-                    if span_h < cell_h && r_end > r {
-                        row_heights[r_end - 1] += cell_h - span_h;
-                    }
+        row_heights[r] = match fixed_height(r) {
+            Some(h) if !(r == start_row && row_continued) => h,
+            _ => height,
+        };
+        cell_outs.push(row_outs);
+
+        // Apply the deficits of vertical spans that end here to the last row that can grow.
+        for (ci, c) in row.cells.iter().enumerate() {
+            open_until = open_until.max(r + c.row_span);
+            if c.row_span > 1 && !c.covered_from_above {
+                open_spans.push(((r + c.row_span).min(num_rows) - 1, r, ci));
+            }
+        }
+        let first_of_page = if is_repeated_hdr { r } else { start_row };
+        let ending: Vec<_> = open_spans.iter().filter(|s| s.0 == r).copied().collect();
+        open_spans.retain(|s| s.0 != r);
+        for (_, or, oci) in ending {
+            let Some(Some(out)) = cell_outs.get_mut(or).and_then(|v| v.get_mut(oci)) else {
+                continue;
+            };
+            let bottom_pad = margins(or).1;
+            let need = out.end_y_wpu - carried_from(or, oci).unwrap_or(0) + bottom_pad;
+            let first = or.max(first_of_page).min(r);
+            let have: i32 = row_heights[first..=r].iter().sum();
+            if have < need {
+                match (first..=r).rev().find(|&k| fixed_height(k).is_none()) {
+                    Some(k) => row_heights[k] += need - have,
+                    None => clip_cell(out, carried_from(or, oci).unwrap_or(0) + have - bottom_pad),
                 }
             }
         }
+        if is_repeated_hdr {
+            header_h += row_heights[r];
+        } else if r >= start_row {
+            body_h += row_heights[r];
+        }
     }
+    cell_outs.resize_with(num_rows, Vec::new);
 
     let mut cur_y = start_y_wpu;
     let mut row_y_pos = vec![0i32; num_rows];
     let mut end_row = start_row;
-    let mut deferred_to_next_page = false;
 
-    let repeated_hdr_h: i32 = if repeat_headers_here {
-        row_heights[..header_row_count].iter().sum()
-    } else {
-        0
-    };
-    if repeat_headers_here {
-        let mut hy = start_y_wpu;
-        for r in 0..header_row_count {
-            row_y_pos[r] = hy;
-            hy += row_heights[r];
+    if !header_rows.is_empty() {
+        let next_h = row_heights.get(start_row).copied().unwrap_or(0);
+        let one_line = fb.line_height_wpu + DEFAULT_ROW_MARGIN_TOP + DEFAULT_ROW_MARGIN_BOTTOM;
+        if stop_at_y.is_some_and(|max_y| start_y_wpu + header_h + next_h.min(one_line) > max_y) {
+            // Headers that leave no room for a body row would block all progress.
+            header_rows.clear();
+        } else {
+            for &r in &header_rows {
+                row_y_pos[r] = cur_y;
+                cur_y += row_heights[r];
+            }
         }
-        cur_y = hy;
     }
 
+    // Rows joined by a vertical span move to the next page together when they fit on one.
+    let group_end = |r: usize| -> usize {
+        let mut end = r + 1;
+        let mut k = r;
+        while k < end {
+            for cell in tbl.rows[k].cells.iter().filter(|c| !c.covered_from_above) {
+                end = end.max((k + cell.row_span).min(num_rows));
+            }
+            k += 1;
+        }
+        // So do rows under Block Protect.
+        let protected = tbl.protected.iter().filter(|p| p.0 == r).map(|p| (p.1 + 1).min(num_rows)).max();
+        match (protected, fit) {
+            (Some(to), Some(f)) if to > end && row_heights[r..to].iter().sum::<i32>() <= f.body_height_wpu => to,
+            _ => end,
+        }
+    };
+    let mut cur_group_end = start_row;
+    let mut force_slice = false;
+    // Footnotes referred to in the rows placed so far take their room from the rows below.
+    let note_gap = NoteSpace::of(&base_state.footnote_options);
+    let mut footnotes_h = fit.map_or(0, |f| f.footnotes_h_wpu);
+    let row_footnotes = |rows: std::ops::Range<usize>| -> Vec<Vec<LayoutLine>> {
+        let cells = || tbl.rows[rows.clone()].iter().flat_map(|r| r.cells.iter());
+        let first = cells().map(|c| c.start_tok).min().unwrap_or(0);
+        let last = cells().map(|c| c.end_tok).max().unwrap_or(0);
+        notes.footnotes_in(first..last.max(first))
+    };
     for r in start_row..num_rows {
         let rh = row_heights[r];
-        if let Some(max_y) = stop_at_y {
-            let can_break = end_row > start_row || !page_lines_empty;
-            if can_break && cur_y + rh > max_y {
-                if end_row == start_row {
-                    deferred_to_next_page = true;
+        let pad_bottom = margins(r).1;
+        if let Some(f) = fit {
+            let bottom = f.max_y_wpu.saturating_sub(footnotes_h);
+            let can_break = r > start_row || !page_lines_empty;
+            if tbl.rows[r].hard_page_before && r > start_row {
+                break;
+            }
+            // A row taller than a page is divided; every other row stays whole.
+            let mut must_divide = rh > f.body_height_wpu;
+            if r >= cur_group_end {
+                cur_group_end = group_end(r);
+                let group_h: i32 = row_heights[r..cur_group_end].iter().sum();
+                let start_in_place =
+                    must_divide && tbl.rows[r].format.divide_across_pages && cur_group_end == r + 1;
+                let group_fits = footnotes_allow_line(
+                    footnotes_h,
+                    &row_footnotes(r..cur_group_end),
+                    note_gap,
+                    f.max_y_wpu.saturating_sub(cur_y + group_h),
+                );
+                if can_break && !start_in_place && !group_fits {
+                    break;
                 }
+            }
+            if cur_y + rh > bottom {
+                must_divide |= !can_break;
+                let mut avail = bottom - cur_y;
+                if must_divide {
+                    // Leave up to half of the space to the notes of the part placed here.
+                    let mut part_notes = Vec::new();
+                    for (ci, o) in cell_outs[r].iter().enumerate() {
+                        let Some(o) = o else { continue };
+                        let from = carried_from(r, ci).unwrap_or(0);
+                        let part = slice_region(o, from, avail - pad_bottom, false);
+                        notes.add_to_page(&part.lines, &mut part_notes, &mut Vec::new(), &mut false);
+                    }
+                    let notes_h = footnote_block_add(footnotes_h, &part_notes, note_gap) - footnotes_h;
+                    avail -= notes_h.min(avail.max(0) / 2);
+                }
+                let line_fits = |out: &RegionLayoutOutput, from: i32| {
+                    !slice_region(out, from, avail - pad_bottom, false).lines.is_empty()
+                };
+                let any_fits = cell_outs[r].iter().enumerate().any(|(ci, o)| {
+                    o.as_ref().is_some_and(|o| line_fits(o, carried_from(r, ci).unwrap_or(0)))
+                });
+                if can_break && (!must_divide || !any_fits) {
+                    break;
+                }
+                force_slice = r == start_row && !any_fits;
+                row_heights[r] = avail.max(120);
+                row_y_pos[r] = cur_y;
+                cur_y += row_heights[r];
+                end_row = r + 1;
                 break;
             }
         }
         row_y_pos[r] = cur_y;
         cur_y += rh;
         end_row = r + 1;
+        // Notes of a continued row may stand on an earlier page already.
+        if fit.is_some() && !(r == start_row && row_continued) {
+            footnotes_h = footnote_block_add(footnotes_h, &row_footnotes(r..r + 1), note_gap);
+        }
     }
 
-    // If continuation page cannot fit repeated header + at least one body row when body already has lines, defer.
-    if repeat_headers_here && end_row == start_row && !page_lines_empty && num_rows > start_row {
-        deferred_to_next_page = true;
-    }
-    let _ = repeated_hdr_h;
-
-    if deferred_to_next_page || end_row == start_row && num_rows > start_row {
+    if end_row == start_row && num_rows > start_row {
         return TablePageOutput {
             lines: Vec::new(),
             fills: Vec::new(),
             rules: Vec::new(),
             end_y_wpu: start_y_wpu,
             cursor: None,
-            next_row_idx: None,
+            repeated_lines: 0,
+            resume: None,
             deferred_to_next_page: true,
-            open_spans: incoming_open_spans.to_vec(),
         };
     }
 
-    let mut lines: Vec<LayoutLine> = Vec::new();
-    let mut fills: Vec<LayoutRect> = Vec::new();
-    let mut rule_set: BTreeSet<LayoutRule> = BTreeSet::new();
-    let mut cursor_pos: Option<LayoutCursor> = None;
-    let add_box_rules = |rs: &mut BTreeSet<LayoutRule>, x0: i32, y0: i32, x1: i32, y1: i32| {
-        let black = [0u8, 0u8, 0u8];
-        let t = 12;
-        rs.insert(LayoutRule {
-            x0_wpu: x0,
-            y0_wpu: y0,
-            x1_wpu: x1,
-            y1_wpu: y0,
-            thickness_wpu: t,
-            rgb: black,
-        });
-        rs.insert(LayoutRule {
-            x0_wpu: x0,
-            y0_wpu: y1,
-            x1_wpu: x1,
-            y1_wpu: y1,
-            thickness_wpu: t,
-            rgb: black,
-        });
-        rs.insert(LayoutRule {
-            x0_wpu: x0,
-            y0_wpu: y0,
-            x1_wpu: x0,
-            y1_wpu: y1,
-            thickness_wpu: t,
-            rgb: black,
-        });
-        rs.insert(LayoutRule {
-            x0_wpu: x1,
-            y0_wpu: y0,
-            x1_wpu: x1,
-            y1_wpu: y1,
-            thickness_wpu: t,
-            rgb: black,
-        });
-    };
+    let mut sink = TableSink::default();
+    let first_body = header_rows.len();
+    let mut page_rows = header_rows;
+    page_rows.extend(start_row..end_row);
+    let grid = TableGrid::new(tbl, page_rows, tokens, doc);
 
-    let default_edge = tbl
-        .pro_meta
-        .as_ref()
-        .map(|pm| pm.default_border)
-        .unwrap_or_default();
-
-    let mut row_order: Vec<usize> = Vec::new();
-    if repeat_headers_here {
-        row_order.extend(0..header_row_count);
-    }
-    row_order.extend(start_row..end_row);
-
-    for r in row_order {
-        let row = &tbl.rows[r];
+    let mut repeated_lines = 0usize;
+    for k in 0..grid.rows.len() {
+        let r = grid.rows[k];
+        if k == first_body {
+            repeated_lines = sink.lines.len();
+        }
         let ry = row_y_pos[r];
-        let is_hdr_row = r < header_row_count || row.meta.is_some_and(|m| m.is_header);
-        let is_alt_row = !is_hdr_row && ((r.saturating_sub(header_row_count)) % 2 == 1);
-        let row_outs = &mut cell_outs[r];
-        for (ci, cell) in row.cells.iter().enumerate() {
-            let c0 = cell.col_idx.min(num_cols - 1);
-            let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
-            let bx0 = x_edges[c0];
-            let bx1 = x_edges[c1];
-
-            if cell.covered_from_above {
-                if r == start_row {
-                    let mut span_end_r = r;
-                    while span_end_r + 1 < end_row
-                        && tbl.rows[span_end_r + 1].cells.iter().any(|nc| {
-                            nc.col_idx == cell.col_idx
-                                && nc.col_span == cell.col_span
-                                && nc.covered_from_above
-                        })
-                    {
-                        span_end_r += 1;
-                    }
-                    let by1 = row_y_pos[span_end_r] + row_heights[span_end_r];
-                    if has_pro {
-                        emit_styled_box_rules(&mut rule_set, bx0, ry, bx1, by1, default_edge);
-                    } else {
-                        add_box_rules(&mut rule_set, bx0, ry, bx1, by1);
-                    }
-                }
+        for (ci, cell) in tbl.rows[r].cells.iter().enumerate() {
+            let origin = grid.origins[k][ci];
+            let is_continued = k == first_body && cell.covered_from_above;
+            if cell.covered_from_above && !is_continued {
                 continue;
             }
+            let c0 = cell.col_idx.min(num_cols - 1);
+            let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
+            let end = grid.span_end(tbl, k, ci);
+            let end_r = grid.rows[end];
+            let by1 = row_y_pos[end_r] + row_heights[end_r];
+            let rect = [x_edges[c0], ry, x_edges[c1], by1];
+            let Some(look) = grid.looks.get(&origin) else { continue };
+            if let Some(rgb) = look.fill.unwrap_or(tbl.look.fill) {
+                sink.fills.push(LayoutRect {
+                    x_wpu: rect[0],
+                    y_wpu: ry,
+                    width_wpu: (rect[2] - rect[0]).max(1),
+                    height_wpu: (by1 - ry).max(1),
+                    rgb,
+                });
+            }
 
-            let span_limit = if repeat_headers_here && r < header_row_count {
-                header_row_count - 1
-            } else {
-                end_row - 1
+            let mut neighbors: [Vec<(i32, i32, Option<&Side>)>; 4] = Default::default();
+            neighbors[TOP] = grid.row_sides(tbl, k.checked_sub(1), (c0, c1), &x_edges, BOTTOM);
+            neighbors[BOTTOM] = grid.row_sides(tbl, Some(end + 1), (c0, c1), &x_edges, TOP);
+            for kk in k..=end {
+                let row = &tbl.rows[grid.rows[kk]].cells;
+                let at = row.partition_point(|c| c.col_idx < cell.col_idx);
+                let y = row_y_pos[grid.rows[kk]];
+                let y1 = y + row_heights[grid.rows[kk]];
+                let side = |i: Option<usize>, side: usize| {
+                    grid.looks.get(grid.origins[kk].get(i?)?).map(|l| &l.sides[side])
+                };
+                neighbors[LEFT].push((y, y1, side(at.checked_sub(1), RIGHT)));
+                neighbors[RIGHT].push((y, y1, side(Some(at + 1), LEFT)));
+            }
+            tbl.look.draw_lines(&CellFrame { rect, look, neighbors }, &mut sink.rules);
+
+            // A cell that started on an earlier page goes on where it stopped.
+            let from = carried_from(origin.0, origin.1);
+            if is_continued && from.is_none() {
+                continue;
+            }
+            let Some(out) = cell_outs[origin.0].get_mut(origin.1).and_then(Option::take) else {
+                continue;
             };
-            let span_end_r = (r + cell.row_span - 1).min(span_limit);
-            let by1 = row_y_pos[span_end_r] + row_heights[span_end_r];
-            let cell_h_total = (by1 - ry).max(1);
-
-            if has_pro {
-                // Cell shading: explicit cell fill -> header row fill -> alternating row fill.
-                let fill_spec = cell
-                    .style
-                    .as_ref()
-                    .and_then(|s| s.fill_rgb.map(|rgb| (rgb, if s.shading_pct > 0 { s.shading_pct } else { 100 })))
-                    .or_else(|| {
-                        if is_hdr_row {
-                            tbl.pro_meta.as_ref().and_then(|pm| {
-                                pm.header_fill_rgb.map(|rgb| {
-                                    (rgb, if pm.header_shading_pct > 0 { pm.header_shading_pct } else { 100 })
-                                })
-                            })
-                        } else if is_alt_row {
-                            tbl.pro_meta.as_ref().and_then(|pm| {
-                                pm.alt_row_fill_rgb.map(|rgb| {
-                                    (rgb, if pm.alt_row_shading_pct > 0 { pm.alt_row_shading_pct } else { 100 })
-                                })
-                            })
-                        } else {
-                            None
-                        }
-                    });
-                if let Some((rgb, pct)) = fill_spec {
-                    fills.push(LayoutRect {
-                        x_wpu: bx0,
-                        y_wpu: ry,
-                        width_wpu: (bx1 - bx0).max(1),
-                        height_wpu: cell_h_total,
-                        rgb: blend_tint_rgb(rgb, pct),
-                    });
-                }
-
-                let bt = cell.style.as_ref().and_then(|s| s.border_top).unwrap_or(default_edge);
-                let bb = cell.style.as_ref().and_then(|s| s.border_bottom).unwrap_or(default_edge);
-                let bl = cell.style.as_ref().and_then(|s| s.border_left).unwrap_or(default_edge);
-                let br = cell.style.as_ref().and_then(|s| s.border_right).unwrap_or(default_edge);
-                emit_styled_border_segment(&mut rule_set, bx0, ry, bx1, ry, bt);
-                emit_styled_border_segment(&mut rule_set, bx0, by1, bx1, by1, bb);
-                emit_styled_border_segment(&mut rule_set, bx0, ry, bx0, by1, bl);
-                emit_styled_border_segment(&mut rule_set, bx1, ry, bx1, by1, br);
-            } else {
-                add_box_rules(&mut rule_set, bx0, ry, bx1, by1);
+            let pad_bottom = margins(origin.0).1;
+            let from = from.unwrap_or(0);
+            let mut dy = ry;
+            let spare = by1 - ry - pad_bottom - out.end_y_wpu;
+            if from == 0 && spare > 0 {
+                dy += match look.text.vert_align {
+                    crate::codes::TableVertAlign::Top => 0,
+                    crate::codes::TableVertAlign::Center => spare / 2,
+                    crate::codes::TableVertAlign::Bottom => spare,
+                };
             }
-
-            if let Some(mut out) = row_outs.get_mut(ci).and_then(Option::take) {
-                let mut dy = ry;
-                if has_pro {
-                    let va = cell.style.as_ref().map(|s| s.vert_align).unwrap_or_default();
-                    let text_h = (out.end_y_wpu - tbl.pad_top).max(0);
-                    let inner_h = (cell_h_total - tbl.pad_top - tbl.pad_bottom).max(0);
-                    if inner_h > text_h {
-                        dy += match va {
-                            crate::codes::TableVertAlign::Top => 0,
-                            crate::codes::TableVertAlign::Center => (inner_h - text_h) / 2,
-                            crate::codes::TableVertAlign::Bottom => inner_h - text_h,
-                        };
-                    }
-                }
-                let base_li = lines.len();
-                for (k, mut l) in out.lines.into_iter().enumerate() {
-                    shift_line_xy(&mut l, 0, dy, base_li + k);
-                    lines.push(l);
-                }
-                shift_rects_rules(&mut out.fills, &mut out.rules, 0, dy);
-                fills.extend(out.fills);
-                for rule in out.rules {
-                    rule_set.insert(rule);
-                }
-                if cursor_pos.is_none() {
-                    if let Some(mut c) = out.cursor {
-                        c.line_index += base_li;
-                        c.y_top_wpu += dy;
-                        c.baseline_y_wpu += dy;
-                        cursor_pos = Some(c);
-                    }
-                }
-            }
+            let is_cut = fit.is_some() && by1 - dy < out.end_y_wpu - from + pad_bottom;
+            // The first line of a row with a fixed height is shown even if it does not fit.
+            let is_whole = fixed_height(origin.0).is_some() && row_heights[r] == fixed_height(r).unwrap_or(0);
+            let avail = if is_cut && !is_whole { by1 - dy - pad_bottom } else { i32::MAX };
+            sink.place(&out, origin, from, avail, dy, force_slice);
         }
     }
 
-    let (next_row_idx, open_spans) = if end_row < num_rows {
-        let opens = tbl.rows[end_row]
-            .cells
+    // The last row stays open while a cell that ends in it still has content to place.
+    let last_row_open = end_row > start_row
+        && sink
+            .carry
             .iter()
-            .filter(|c| c.covered_from_above)
-            .map(|c| (c.col_idx, c.col_span))
-            .collect();
-        (Some(end_row), opens)
-    } else {
-        (None, Vec::new())
-    };
+            .any(|&(r, ci, _)| r + tbl.rows[r].cells[ci].row_span <= end_row || end_row == num_rows);
+    let resume = (last_row_open || end_row < num_rows).then(|| TableResume {
+        table_start_tok: 0,
+        next_row_idx: if last_row_open { end_row - 1 } else { end_row },
+        row_continued: last_row_open,
+        carry: sink.carry,
+    });
+    if let Some(s) = scratch {
+        // Keep the cells later pages show again, and the state before the first one still open.
+        let mut keep = BTreeSet::new();
+        let mut first = usize::MAX;
+        if let Some(res) = &resume {
+            let next = res.carry.iter().map(|c| c.0).fold(res.next_row_idx, usize::min);
+            let at = row_flows.partition_point(|f| f.0 <= next);
+            if let Some((_, tok, flow)) = row_flows.drain(..at).next_back() {
+                s.keep_table_flow(tbl.rows_tok, base_state, tok, flow);
+            }
+            first = tbl.rows.get(end_row).and_then(|r| r.cells.first()).map_or(first, |c| c.start_tok);
+            let headers = tbl.rows[..end_row].iter().filter(|r| r.format.is_header);
+            keep.extend(headers.flat_map(|r| r.cells.iter()).map(|c| c.start_tok));
+            keep.extend(res.carry.iter().map(|&(r, ci, _)| tbl.rows[r].cells[ci].start_tok));
+        }
+        s.retain_regions(|tok| tok >= first || keep.contains(&tok));
+    }
 
     TablePageOutput {
-        lines,
-        fills,
-        rules: rule_set.into_iter().collect(),
+        lines: sink.lines,
+        fills: sink.fills,
+        rules: sink.rules.into_iter().collect(),
         end_y_wpu: cur_y,
-        cursor: cursor_pos,
-        next_row_idx,
+        cursor: sink.cursor,
+        repeated_lines,
+        resume,
         deferred_to_next_page: false,
-        open_spans,
     }
 }
 
@@ -4299,6 +5869,25 @@ struct ColumnsPageOutput {
     next_tok: usize,
     overflowed: bool,
     turn_off_columns: bool,
+    /// Table split at `next_tok` that continues on the next page.
+    table_resume: Option<TableResume>,
+    /// Consumed heights of a parallel row split at `next_tok` (empty when the row starts fresh).
+    parallel_resume: Vec<i32>,
+    /// Indents of the paragraph that goes on at `next_tok`.
+    indents: Indents,
+    /// Footnotes that stand below the columns, not at the foot of the page.
+    notes: ColumnNotes,
+}
+
+/// End of the column text that starts at `start_tok` (next Column Define/Off, HardPage, or EOF).
+fn columns_region_end(tokens: &GapBuffer<Token>, start_tok: usize) -> usize {
+    (start_tok..tokens.len())
+        .find(|&i| match &tokens[i] {
+            Token::HardPage => true,
+            Token::RawVariable(rv) => rv.is_hard_page() || rv.column_def_info().is_some(),
+            _ => false,
+        })
+        .unwrap_or(tokens.len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4308,12 +5897,14 @@ fn layout_columns_on_page(
     start_tok: usize,
     def: &ColumnDef,
     start_y_wpu: i32,
-    body_bottom_wpu: i32,
+    fit: PageFit,
     base_state: &LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     cursor_tok: Option<usize>,
+    notes: &BlockNotes,
 ) -> ColumnsPageOutput {
+    let body_bottom_wpu = fit.bottom_wpu();
     // Find end of this column region (next Column Define/Off, HardPage, or EOF).
     let mut region_end = start_tok;
     let mut turn_off_columns = false;
@@ -4355,160 +5946,186 @@ fn layout_columns_on_page(
     let mut out_fills = Vec::new();
     let mut out_rules = Vec::new();
     let mut cursor_pos: Option<LayoutCursor> = None;
+    let fb = default_metrics_for(base_state, metrics);
+    // Space below each row of columns, also below the last one when other text follows: lines in the
+    // font at the end of the row.
+    let row_gap_wpu = |at_end: &LayoutState| {
+        let line = default_metrics_for(at_end, metrics).line_height_wpu;
+        div_round_i64(line as i64 * def.row_spacing_fp16 as i64, 65_536).max(0) as i32
+    };
+    let ends_with_code = tokens.get(region_end).is_some_and(
+        |t| matches!(t, Token::RawVariable(rv) if !rv.is_hard_page()),
+    );
+    let below_last_row = |y: i32, at_end: &LayoutState| {
+        if ends_with_code { (y + row_gap_wpu(at_end)).min(body_bottom_wpu.max(y)) } else { y }
+    };
 
     match def.col_type {
-        ColumnType::Newspaper => {
+        ColumnType::Newspaper | ColumnType::BalancedNewspaper => {
             let mut pos = start_tok;
-            let mut max_y = start_y_wpu;
+            let mut cur_y = start_y_wpu;
             let mut overflowed = false;
-            for (ci, &(cx, cw)) in cols.iter().enumerate() {
-                if pos >= region_end {
+            let mut table_resume = base_state.table_resume.clone();
+            let mut col_state = base_state.clone();
+            let mut column_notes = ColumnNotes::default();
+            // A break behind the last column starts a new row of columns below the longest one.
+            while pos < region_end {
+                let row_fit = PageFit { page_is_empty: fit.page_is_empty && out_lines.is_empty(), ..fit };
+                if !row_fit.page_is_empty && cur_y + fb.line_height_wpu > body_bottom_wpu && cur_y > start_y_wpu {
+                    overflowed = true;
                     break;
                 }
-                let out = layout_region_lines(
-                    doc,
-                    tokens,
-                    pos,
-                    region_end,
-                    cx,
-                    cx + cw,
-                    start_y_wpu,
-                    Some(body_bottom_wpu),
-                    true,
-                    base_state,
-                    metrics,
-                    options,
-                    if cursor_pos.is_none() { cursor_tok } else { None },
-                    0,
-                );
-                let base_li = out_lines.len();
-                for (k, mut l) in out.lines.into_iter().enumerate() {
-                    l.line_index = base_li + k;
-                    out_lines.push(l);
-                }
-                out_fills.extend(out.fills);
-                out_rules.extend(out.rules);
-                if cursor_pos.is_none() {
-                    if let Some(mut c) = out.cursor {
-                        c.line_index += base_li;
-                        cursor_pos = Some(c);
-                    }
-                }
-                max_y = max_y.max(out.end_y_wpu);
-                match out.stopped_reason {
-                    RegionStopReason::EndOfSlice => {
-                        pos = region_end;
-                        break;
-                    }
-                    RegionStopReason::TerminatingHardColumn => {
-                        pos = region_end;
-                        break;
-                    }
-                    RegionStopReason::HardColumn | RegionStopReason::OverflowY => {
-                        pos = out.stopped_at_tok;
-                        if ci + 1 == num_cols && pos < region_end {
+                if def.col_type == ColumnType::BalancedNewspaper {
+                    // Here every break ends the row.
+                    let row = balanced_row(
+                        doc, tokens, pos..region_end, &cols, cur_y, row_fit, &col_state, metrics, options,
+                        if cursor_pos.is_none() { cursor_tok } else { None }, notes, &mut column_notes,
+                    );
+                    if let Some(row) = row {
+                        let base_li = out_lines.len();
+                        out_lines.extend(row.lines.into_iter().map(|mut l| {
+                            l.line_index += base_li;
+                            l
+                        }));
+                        out_fills.extend(row.fills);
+                        out_rules.extend(row.rules);
+                        cursor_pos = cursor_pos.or(row.cursor.map(|mut c| {
+                            c.line_index += base_li;
+                            c
+                        }));
+                        col_state.pass_columns(doc, tokens, pos..row.next_tok, Some(row.indents));
+                        pos = row.next_tok;
+                        let empty = row.end_y_wpu <= cur_y;
+                        cur_y = row.end_y_wpu;
+                        if row.overflowed {
+                            column_notes.finish_row(cur_y);
                             overflowed = true;
+                            break;
+                        }
+                        column_notes.finish_row(cur_y);
+                        if pos < region_end && !column_notes.is_empty() {
+                            // As behind the columns, other text starts on the next page.
+                            overflowed = true;
+                            break;
+                        }
+                        if !empty {
+                            cur_y = if pos < region_end { cur_y + row_gap_wpu(&col_state) } else { below_last_row(cur_y, &col_state) };
+                        }
+                        continue;
+                    }
+                }
+                col_state.table_resume = table_resume.take();
+                let mut max_y = cur_y;
+                for (ci, &(cx, cw)) in cols.iter().enumerate() {
+                    if pos >= region_end {
+                        break;
+                    }
+                    let fill = |fit: PageFit| {
+                        layout_region_lines(
+                            doc,
+                            tokens,
+                            pos,
+                            region_end,
+                            cx,
+                            cx + cw,
+                            cur_y,
+                            Some(fit),
+                            true,
+                            &col_state,
+                            metrics,
+                            options,
+                            if cursor_pos.is_none() { cursor_tok } else { None },
+                            0,
+                            notes,
+                        )
+                    };
+                    let out = column_notes.fill((cx, cw), row_fit, notes, fill);
+                    // The text of one code, such as a merge command, may need more lines than a column
+                    // has. The rest is left out: starting again with the code would never end.
+                    let code_is_cut =
+                        out.stopped_at_tok <= pos && !out.lines.is_empty() && out.table_resume.is_none();
+                    let base_li = out_lines.len();
+                    for (k, mut l) in out.lines.into_iter().enumerate() {
+                        l.line_index = base_li + k;
+                        out_lines.push(l);
+                    }
+                    out_fills.extend(out.fills);
+                    out_rules.extend(out.rules);
+                    if cursor_pos.is_none() {
+                        if let Some(mut c) = out.cursor {
+                            c.line_index += base_li;
+                            cursor_pos = Some(c);
                         }
                     }
+                    max_y = max_y.max(out.end_y_wpu);
+                    let from = pos;
+                    let indents = out.indents;
+                    col_state.table_resume = out.table_resume;
+                    match out.stopped_reason {
+                        RegionStopReason::EndOfSlice | RegionStopReason::TerminatingHardColumn => {
+                            pos = region_end;
+                        }
+                        RegionStopReason::HardColumn => {
+                            pos = out.stopped_at_tok;
+                            if def.col_type == ColumnType::BalancedNewspaper {
+                                break;
+                            }
+                        }
+                        RegionStopReason::OverflowY => {
+                            pos = if code_is_cut { pos + 1 } else { out.stopped_at_tok };
+                            overflowed = ci + 1 == num_cols && pos < region_end;
+                        }
+                    }
+                    col_state.pass_columns(doc, tokens, from..pos, Some(indents));
+                }
+                table_resume = col_state.table_resume.take();
+                let empty = max_y <= cur_y;
+                cur_y = max_y;
+                column_notes.finish_row(cur_y);
+                overflowed |= pos < region_end && !column_notes.is_empty();
+                if overflowed {
+                    break;
+                }
+                if !empty {
+                    cur_y = if pos < region_end { cur_y + row_gap_wpu(&col_state) } else { below_last_row(cur_y, &col_state) };
+                }
+            }
+            if !column_notes.is_empty() {
+                if fit.footnotes_h_wpu > 0 {
+                    // Notes of the page and of a column do not stand on one page.
+                    return ColumnsPageOutput {
+                        lines: Vec::new(),
+                        fills: Vec::new(),
+                        rules: Vec::new(),
+                        end_y_wpu: start_y_wpu,
+                        cursor: None,
+                        next_tok: start_tok,
+                        overflowed: true,
+                        turn_off_columns: false,
+                        table_resume: base_state.table_resume.clone(),
+                        parallel_resume: Vec::new(),
+                        indents: base_state.indents,
+                        notes: ColumnNotes::default(),
+                    };
+                }
+                if region_end < tokens.len() {
+                    // Text after the columns starts on the next page.
+                    cur_y = body_bottom_wpu;
                 }
             }
             ColumnsPageOutput {
                 lines: out_lines,
                 fills: out_fills,
                 rules: out_rules,
-                end_y_wpu: max_y,
+                end_y_wpu: cur_y,
                 cursor: cursor_pos,
                 next_tok: if overflowed { pos } else { region_end_after },
                 overflowed,
                 turn_off_columns: !overflowed && turn_off_columns,
-            }
-        }
-        ColumnType::BalancedNewspaper => {
-            // Strip trailing `[THCol]` token if present before laying out the balanced flow.
-            let mut eff_end = region_end;
-            while eff_end > start_tok {
-                if matches!(&tokens[eff_end - 1], Token::RawVariable(rv) if rv.group == 0xD0 && rv.subgroup == 0x1A)
-                {
-                    eff_end -= 1;
-                } else {
-                    break;
-                }
-            }
-            let (col0_x, col0_w) = cols[0];
-            let mut flow = layout_region_lines(
-                doc,
-                tokens,
-                start_tok,
-                eff_end,
-                col0_x,
-                col0_x + col0_w,
-                0,
-                None,
-                false,
-                base_state,
-                metrics,
-                options,
-                cursor_tok,
-                0,
-            );
-            if flow.lines.len() > 1
-                && flow
-                    .lines
-                    .last()
-                    .is_some_and(|l| l.glyphs.is_empty() && l.ended_by == LineBreakKind::EndOfDocument)
-            {
-                flow.lines.pop();
-            }
-            let fb = default_metrics_for(base_state, metrics);
-            let avg_lh = fb.line_height_wpu.max(1);
-            let max_per_col = ((body_bottom_wpu - start_y_wpu).max(avg_lh) / avg_lh).max(1) as usize;
-            let total = flow.lines.len();
-            let capacity = max_per_col * num_cols;
-            let (place_count, overflowed, next_tok) = if total <= capacity {
-                (total, false, region_end_after)
-            } else {
-                (capacity, true, flow.lines[capacity].start_token)
-            };
-            let per_col = (place_count + num_cols - 1) / num_cols;
-            let mut max_y = start_y_wpu;
-            for (ci, &(cx, _cw)) in cols.iter().enumerate() {
-                let lo = (ci * per_col).min(place_count);
-                let hi = ((ci + 1) * per_col).min(place_count);
-                let dx = cx - col0_x;
-                let mut cy = start_y_wpu;
-                for old_li in lo..hi {
-                    let mut l = flow.lines[old_li].clone();
-                    let dy = cy - l.y_top_wpu;
-                    let new_li = out_lines.len();
-                    shift_line_xy(&mut l, dx, dy, new_li);
-                    if cursor_pos.is_none() {
-                        if let Some(c) = flow.cursor {
-                            if c.line_index == old_li {
-                                cursor_pos = Some(LayoutCursor {
-                                    token_index: c.token_index,
-                                    line_index: new_li,
-                                    x_wpu: c.x_wpu + dx,
-                                    y_top_wpu: c.y_top_wpu + dy,
-                                    baseline_y_wpu: c.baseline_y_wpu + dy,
-                                    line_height_wpu: c.line_height_wpu,
-                                });
-                            }
-                        }
-                    }
-                    cy += l.line_height_wpu;
-                    out_lines.push(l);
-                }
-                max_y = max_y.max(cy);
-            }
-            ColumnsPageOutput {
-                lines: out_lines,
-                fills: flow.fills,
-                rules: flow.rules,
-                end_y_wpu: max_y,
-                cursor: cursor_pos,
-                next_tok,
-                overflowed,
-                turn_off_columns: !overflowed && turn_off_columns,
+                table_resume,
+                parallel_resume: Vec::new(),
+                indents: col_state.indents,
+                notes: column_notes,
             }
         }
         ColumnType::Parallel | ColumnType::ParallelBlockProtect => {
@@ -4533,56 +6150,96 @@ fn layout_columns_on_page(
             if cs < region_end {
                 cells.push((cs, region_end));
             }
-            let fb = default_metrics_for(base_state, metrics);
-            let row_gap_wpu =
-                div_round_i64(fb.line_height_wpu as i64 * def.row_spacing_fp16 as i64, 65_536)
-                    .max(0) as i32;
-
             let mut cur_y = start_y_wpu;
             let mut overflowed = false;
             let mut next_tok = region_end_after;
             let num_rows = (cells.len() + num_cols - 1) / num_cols;
+            let mut parallel_resume: Vec<i32> = Vec::new();
+            let mut cursor_claimed = false;
+            let mut col_state = base_state.clone();
+            let mut passed = start_tok;
             for ri in 0..num_rows {
                 let row_slice = &cells[ri * num_cols..((ri + 1) * num_cols).min(cells.len())];
                 let mut row_outs = Vec::with_capacity(row_slice.len());
                 let mut row_h = fb.line_height_wpu;
                 for (ci, &(s, e)) in row_slice.iter().enumerate() {
                     let (cx, cw) = cols[ci];
-                    let out = layout_region_lines(
-                        doc,
-                        tokens,
-                        s,
-                        e,
-                        cx,
-                        cx + cw,
-                        0,
-                        None,
-                        false,
-                        base_state,
-                        metrics,
-                        options,
-                        cursor_tok,
-                        0,
-                    );
+                    let cursor = if cursor_claimed { None } else { cursor_tok };
+                    col_state.pass_columns(doc, tokens, passed..s, None);
+                    passed = s;
+                    let lay = || {
+                        layout_region_lines(
+                            doc,
+                            tokens,
+                            s,
+                            e,
+                            cx,
+                            cx + cw,
+                            0,
+                            None,
+                            true,
+                            &col_state,
+                            metrics,
+                            options,
+                            cursor,
+                            0,
+                            notes,
+                        )
+                    };
+                    let out = match notes.scratch {
+                        Some(scr) => scr.region((s, e, cx, cx + cw, 0, cursor), &col_state, notes, lay),
+                        None => Rc::new(lay()),
+                    };
                     row_h = row_h.max(out.end_y_wpu);
+                    cursor_claimed |= out.cursor.is_some();
                     row_outs.push(out);
                 }
-                if ri > 0 && cur_y + row_h > body_bottom_wpu {
-                    overflowed = true;
-                    next_tok = row_slice[0].0;
-                    break;
+                // Content heights already placed on earlier pages.
+                let consumed: &[i32] = if ri == 0 { &base_state.parallel_resume } else { &[] };
+                let from = |ci: usize| consumed.get(ci).copied().unwrap_or(0);
+                if !consumed.is_empty() {
+                    row_h = row_outs
+                        .iter()
+                        .enumerate()
+                        .map(|(ci, o)| (o.end_y_wpu - from(ci)).max(0))
+                        .max()
+                        .unwrap_or(0);
                 }
-                for mut out in row_outs {
+                let mut split_avail = i32::MAX;
+                let mut force = false;
+                if cur_y + row_h > body_bottom_wpu {
+                    let can_break = ri > 0 || !fit.page_is_empty;
+                    let avail = body_bottom_wpu - cur_y;
+                    let any_fits = row_outs.iter().enumerate().any(|(ci, o)| {
+                        !slice_region(o, from(ci), avail, false).lines.is_empty()
+                    });
+                    // WP 8.1 lets parallel columns run on to the next page; block-protected rows
+                    // move down whole and are divided only when taller than a page.
+                    let protect = def.col_type == ColumnType::ParallelBlockProtect;
+                    if can_break && (protect || !any_fits) {
+                        overflowed = true;
+                        next_tok = row_slice[0].0;
+                        break;
+                    }
+                    split_avail = avail;
+                    force = !any_fits;
+                }
+                let mut nexts = Vec::with_capacity(row_outs.len());
+                let mut row_unfinished = false;
+                for (ci, out) in row_outs.iter().enumerate() {
+                    let mut part = slice_region(out, from(ci), split_avail, force);
+                    row_unfinished |= part.next_from.is_some();
+                    nexts.push(part.next_from.unwrap_or(i32::MAX));
                     let base_li = out_lines.len();
-                    for (k, mut l) in out.lines.into_iter().enumerate() {
+                    for (k, mut l) in part.lines.into_iter().enumerate() {
                         shift_line_xy(&mut l, 0, cur_y, base_li + k);
                         out_lines.push(l);
                     }
-                    shift_rects_rules(&mut out.fills, &mut out.rules, 0, cur_y);
-                    out_fills.extend(out.fills);
-                    out_rules.extend(out.rules);
+                    shift_rects_rules(&mut part.fills, &mut part.rules, 0, cur_y);
+                    out_fills.extend(part.fills);
+                    out_rules.extend(part.rules);
                     if cursor_pos.is_none() {
-                        if let Some(mut c) = out.cursor {
+                        if let Some(mut c) = part.cursor {
                             c.line_index += base_li;
                             c.y_top_wpu += cur_y;
                             c.baseline_y_wpu += cur_y;
@@ -4590,10 +6247,21 @@ fn layout_columns_on_page(
                         }
                     }
                 }
-                cur_y += row_h;
-                if ri + 1 < num_rows {
-                    cur_y += row_gap_wpu;
+                if row_unfinished {
+                    overflowed = true;
+                    next_tok = row_slice[0].0;
+                    parallel_resume = nexts;
+                    cur_y = body_bottom_wpu;
+                    break;
                 }
+                cur_y += row_h;
+                let row_end = row_slice.last().map_or(passed, |cell| cell.1);
+                col_state.pass_columns(doc, tokens, passed..row_end, None);
+                passed = row_end;
+                cur_y = if ri + 1 < num_rows { cur_y + row_gap_wpu(&col_state) } else { below_last_row(cur_y, &col_state) };
+            }
+            if let Some(scr) = notes.scratch {
+                scr.retain_regions(|tok| overflowed && tok >= next_tok);
             }
             ColumnsPageOutput {
                 lines: out_lines,
@@ -4604,9 +6272,225 @@ fn layout_columns_on_page(
                 next_tok,
                 overflowed,
                 turn_off_columns: !overflowed && turn_off_columns,
+                table_resume: None,
+                parallel_resume,
+                indents: Indents::default(),
+                notes: ColumnNotes::default(),
             }
         }
     }
+}
+
+/// Lay out the row of balanced columns that starts at `range.start` and ends at the next column
+/// break. As in WP 8.1, each column takes lines until it is as high as the average of what is left
+/// for it and the columns behind it, or until the page is full. Footnotes count with their column.
+/// `None` if the columns have to be filled one after the other instead, because a table has to be split.
+#[allow(clippy::too_many_arguments)]
+fn balanced_row(
+    doc: &Document,
+    tokens: &GapBuffer<Token>,
+    range: std::ops::Range<usize>,
+    cols: &[(i32, i32)],
+    start_y_wpu: i32,
+    fit: PageFit,
+    base_state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    cursor_tok: Option<usize>,
+    notes: &BlockNotes,
+    column_notes: &mut ColumnNotes,
+) -> Option<ColumnsPageOutput> {
+    let variable = |i: usize| match &tokens[i] {
+        Token::RawVariable(rv) => Some(rv),
+        _ => None,
+    };
+    let is_break =
+        |i: &usize| variable(*i).is_some_and(|rv| rv.is_hard_column() || (rv.group, rv.subgroup) == (0xD0, 0x1A));
+    let row_end = range.clone().find(is_break).unwrap_or(range.end);
+    if base_state.table_resume.is_some()
+        || (range.start..row_end).any(|i| variable(i).is_some_and(|rv| rv.is_table_def_on()))
+    {
+        return None;
+    }
+    let (col0_x, col0_w) = cols[0];
+    // The code that ends the row is included, so that an empty line before it counts.
+    let flow_end = (row_end + 1).min(range.end);
+    let flow_to = |bottom_wpu: i32| {
+        layout_region_lines(
+            doc,
+            tokens,
+            range.start,
+            flow_end,
+            col0_x,
+            col0_x + col0_w,
+            0,
+            Some(PageFit { max_y_wpu: bottom_wpu, footnotes_h_wpu: 0, ..fit }),
+            true,
+            base_state,
+            metrics,
+            options,
+            cursor_tok,
+            0,
+            notes,
+        )
+    };
+    let room = (fit.bottom_wpu() - start_y_wpu).max(1);
+    let count = i32::try_from(cols.len()).unwrap_or(1).max(1);
+    // Text that cannot get on this page does not change where the columns end.
+    let flow = flow_to(room.saturating_mul(count.saturating_add(1)));
+    let total = flow.lines.len();
+    let height = |i: usize| match flow.lines.get(i + 1) {
+        Some(next) => next.y_top_wpu - flow.lines[i].y_top_wpu,
+        None => flow.lines[i].line_height_wpu,
+    };
+    let space = NoteSpace::of(&notes.page_state.footnote_options);
+    let notes_at = |i: usize, column: (i32, i32)| notes.in_column(std::slice::from_ref(&flow.lines[i]), column);
+    let mut left = (0..total).fold(0i32, |sum, i| sum.saturating_add(height(i)));
+    left = left.saturating_add((0..total).fold(0, |block, i| footnote_block_add(block, &notes_at(i, cols[0]), space)));
+
+    let mut lines = Vec::with_capacity(total);
+    let mut cursor = None;
+    let mut max_y = start_y_wpu;
+    let mut from = 0;
+    for (ci, &(cx, cw)) in cols.iter().enumerate() {
+        if from >= total {
+            break;
+        }
+        let target = match count - ci as i32 {
+            ..=1 => i32::MAX,
+            n => left.saturating_add(n - 1) / n,
+        };
+        let (mut to, mut used, mut block) = (from, 0i32, 0);
+        while to < total && used.saturating_add(block) < target {
+            used = used.saturating_add(height(to));
+            block = footnote_block_add(block, &notes_at(to, (cx, cw)), space);
+            to += 1;
+        }
+        // On an empty page a line stands even if it is higher than the page.
+        let force = fit.page_is_empty && ci == 0;
+        let fill = |fit: PageFit| {
+            let mut placed: Vec<LayoutLine> = Vec::new();
+            let mut y = start_y_wpu;
+            for (li, line) in flow.lines.iter().enumerate().take(to).skip(from) {
+                if y + line.line_height_wpu > fit.bottom_wpu() && !(force && placed.is_empty()) {
+                    break;
+                }
+                let mut l = line.clone();
+                shift_line_xy(&mut l, cx - col0_x, y - line.y_top_wpu, 0);
+                y += height(li);
+                placed.push(l);
+            }
+            RegionLayoutOutput {
+                lines: placed,
+                fills: Vec::new(),
+                rules: Vec::new(),
+                end_y_wpu: y,
+                cursor: None,
+                stopped_at_tok: range.start,
+                stopped_reason: RegionStopReason::EndOfSlice,
+                table_resume: None,
+                line_tops: LineTops::default(),
+                indents: Indents::default(),
+            }
+        };
+        let out = column_notes.fill((cx, cw), fit, notes, fill);
+        let next = from + out.lines.len();
+        if let Some(c) = flow.cursor.filter(|c| (from..next).contains(&c.line_index)) {
+            let dy = out.lines[c.line_index - from].y_top_wpu - flow.lines[c.line_index].y_top_wpu;
+            cursor = Some(LayoutCursor {
+                line_index: lines.len() + c.line_index - from,
+                x_wpu: c.x_wpu + cx - col0_x,
+                y_top_wpu: c.y_top_wpu + dy,
+                baseline_y_wpu: c.baseline_y_wpu + dy,
+                ..c
+            });
+        }
+        left = left.saturating_sub(out.end_y_wpu - start_y_wpu);
+        max_y = max_y.max(out.end_y_wpu);
+        for mut l in out.lines {
+            l.line_index = lines.len();
+            lines.push(l);
+        }
+        from = next;
+    }
+    let mut out = ColumnsPageOutput {
+        lines,
+        fills: flow.fills,
+        rules: flow.rules,
+        end_y_wpu: max_y,
+        cursor,
+        next_tok: flow_end,
+        overflowed: false,
+        turn_off_columns: false,
+        table_resume: None,
+        parallel_resume: Vec::new(),
+        indents: Indents::default(),
+        notes: ColumnNotes::default(),
+    };
+    if from < total {
+        let next = &flow.lines[from];
+        out.overflowed = true;
+        out.next_tok = if from == 0 { range.start } else { next.start_token.max(range.start + 1) };
+        if from > 0 {
+            // Only a line that does not fit tells how far its paragraph is indented.
+            out.indents = flow_to(next.y_top_wpu).indents;
+        }
+    } else if flow.stopped_reason == RegionStopReason::OverflowY {
+        out.overflowed = true;
+        out.next_tok = flow.stopped_at_tok.max(range.start + 1);
+        out.indents = flow.indents;
+    }
+    Some(out)
+}
+
+/// The line between columns that the last Col Border code (`0xD2 0x03`) in `range` asks for.
+fn column_border(
+    doc: &Document,
+    tokens: &GapBuffer<Token>,
+    range: std::ops::Range<usize>,
+) -> Option<Option<LineStyle>> {
+    let border = |t: &Token| match t {
+        Token::RawVariable(rv) if rv.group == 0xD2 && rv.subgroup == 0x03 => rv.prefix_ids().first().copied(),
+        _ => None,
+    };
+    let pid = tokens.iter_range(range).filter_map(border).last()?;
+    Some(match doc.wpd_prefix().filter(|p| p.packet_by_id(pid).is_some()) {
+        Some(prefix) => crate::native_graphics::line_between_columns(prefix, pid),
+        None => Some(LineStyle::system(0)),
+    })
+}
+
+/// The last Block Protect code among `range`, for blocks that end or start inside columns.
+fn last_block_protect(tokens: &GapBuffer<Token>, range: std::ops::Range<usize>) -> Option<bool> {
+    tokens
+        .iter_range(range.start..range.end.min(tokens.len()))
+        .filter_map(|t| match t {
+            Token::RawVariable(rv) => rv.block_protect(),
+            _ => None,
+        })
+        .last()
+}
+
+/// Lines in the middle of the space between columns.
+fn column_border_rules(style: &LineStyle, columns: &[(i32, i32)], top: i32, bottom: i32) -> Vec<LayoutRule> {
+    let mut rules = Vec::new();
+    for pair in columns.windows(2) {
+        let mut x = (pair[0].0 + pair[0].1 + pair[1].0 - style.thickness()) / 2;
+        for line in &style.lines {
+            let mid = x + i32::from(line.width) / 2;
+            rules.push(LayoutRule {
+                x0_wpu: mid,
+                y0_wpu: top,
+                x1_wpu: mid,
+                y1_wpu: bottom,
+                // The usual thin line is as thick as those of tables.
+                thickness_wpu: if line.width <= 0x10 { 12 } else { i32::from(line.width) },
+                rgb: line.rgb,
+            });
+            x += i32::from(line.width) + i32::from(line.gap);
+        }
+    }
+    rules
 }
 
 struct SinglePageOutcome {
@@ -4620,45 +6504,134 @@ struct SinglePageOutcome {
     page_uses_total_pages: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CachedPageCheckpoint {
-    page_start_tok: usize,
-    entry_state: LayoutState,
-    entry_f1_skip_depth: usize,
-    entry_force_next_page: bool,
-    max_inspected_tok: usize,
-    page_uses_total_pages: bool,
+/// How thick the line above the footnotes is drawn.
+const NOTE_LINE_THICKNESS_WPU: i32 = 12;
+
+/// Room for the line above the footnotes.
+const NOTE_SEPARATOR_WPU: i32 = 16;
+
+/// Space around footnotes.
+#[derive(Clone, Copy)]
+struct NoteSpace {
+    /// Between two notes.
+    between: i32,
+    /// Above the first note, with the separator line.
+    head: i32,
 }
 
-const FOOTNOTE_SEP_HEADER_WPU: i32 = 312; // 200 gap above rule + 12 rule + 100 gap below rule
-
-fn footnote_block_height_wpu(notes: &[Vec<LayoutLine>], space_between_wpu: i32) -> i32 {
-    if notes.is_empty() {
-        return 0;
+impl NoteSpace {
+    fn of(options: &crate::codes::FootnoteOptions) -> Self {
+        let head = options
+            .space_above_separator_wpu
+            .saturating_add(options.space_below_separator_wpu)
+            .saturating_add(NOTE_SEPARATOR_WPU);
+        Self { between: options.space_between_notes_wpu.max(0), head }
     }
-    let gap = space_between_wpu.max(0);
-    let mut sum = FOOTNOTE_SEP_HEADER_WPU;
-    for (i, nlines) in notes.iter().enumerate() {
-        if i > 0 {
-            sum = sum.saturating_add(gap);
+}
+
+/// Height of the footnote area once `notes` are added to one that is `block_h_wpu` tall.
+fn footnote_block_add(block_h_wpu: i32, notes: &[Vec<LayoutLine>], space: NoteSpace) -> i32 {
+    notes.iter().fold(block_h_wpu, |h, note| {
+        let top = if h == 0 { space.head } else { h.saturating_add(space.between) };
+        top.saturating_add(note_height_wpu(note))
+    })
+}
+
+fn footnote_block_height_wpu(notes: &[Vec<LayoutLine>], space: NoteSpace) -> i32 {
+    footnote_block_add(0, notes, space)
+}
+
+fn note_height_wpu(lines: &[LayoutLine]) -> i32 {
+    lines
+        .last()
+        .map(|l| (l.y_top_wpu + l.line_height_wpu).max(0))
+        .unwrap_or(0)
+}
+
+/// Fewest lines of a note WP 8.1 starts at the foot of a page before continuing it on the next.
+const MIN_NOTE_LINES: usize = 2;
+
+/// Cut a note (laid out from y = 0) after the last line that fits in `avail_wpu`. With `force`
+/// at least one line is placed. The second part is shifted to start at y = 0 again.
+fn split_note(
+    mut lines: Vec<LayoutLine>,
+    avail_wpu: i32,
+    min_lines: usize,
+    force: bool,
+) -> (Vec<LayoutLine>, Vec<LayoutLine>) {
+    let mut fitting = lines
+        .iter()
+        .take_while(|l| l.y_top_wpu + l.line_height_wpu <= avail_wpu)
+        .count();
+    if force {
+        fitting = fitting.max(1);
+    } else if fitting < min_lines.min(lines.len()) {
+        fitting = 0;
+    }
+    let mut rest = lines.split_off(fitting.min(lines.len()));
+    if let Some(top) = rest.first().map(|l| l.y_top_wpu) {
+        shift_lines_y(&mut rest, -top);
+    }
+    (lines, rest)
+}
+
+/// Whether a line referring to the footnotes `new` may stand on a page that already needs
+/// `block_h_wpu` for footnotes and has `avail_wpu` left below that line. As in WP 8.1 the first
+/// note that does not fit must still get `MIN_NOTE_LINES`; later ones may all move on.
+fn footnotes_allow_line(block_h_wpu: i32, new: &[Vec<LayoutLine>], space: NoteSpace, avail_wpu: i32) -> bool {
+    let mut used = block_h_wpu;
+    if used > avail_wpu {
+        return false;
+    }
+    for note in new {
+        let top = if used == 0 { space.head } else { used + space.between };
+        let end = top.saturating_add(note_height_wpu(note));
+        if end > avail_wpu {
+            let least = &note[..MIN_NOTE_LINES.min(note.len())];
+            return top + note_height_wpu(least) <= avail_wpu;
         }
-        let nh = nlines
-            .last()
-            .map(|l| (l.y_top_wpu + l.line_height_wpu).max(0))
-            .unwrap_or(0);
-        sum = sum.saturating_add(nh);
+        used = end;
     }
-    sum
+    true
 }
 
+/// Divide footnotes into the part that fits in `avail_wpu` and the part for the next page.
+fn fit_footnotes(
+    notes: Vec<Vec<LayoutLine>>,
+    space: NoteSpace,
+    avail_wpu: i32,
+    force: bool,
+) -> (Vec<Vec<LayoutLine>>, Vec<Vec<LayoutLine>>) {
+    let mut placed: Vec<Vec<LayoutLine>> = Vec::new();
+    let mut rest: Vec<Vec<LayoutLine>> = Vec::new();
+    let mut top = space.head;
+    for note in notes {
+        if !rest.is_empty() {
+            rest.push(note);
+            continue;
+        }
+        let (head, tail) = split_note(note, avail_wpu - top, 1, force && placed.is_empty());
+        if !head.is_empty() {
+            top = top.saturating_add(note_height_wpu(&head)).saturating_add(space.between);
+            placed.push(head);
+        }
+        if !tail.is_empty() {
+            rest.push(tail);
+        }
+    }
+    (placed, rest)
+}
+
+/// Place pending endnotes from `y_top_wpu` down. Returns `true` when some must continue on the
+/// next page. An empty page always takes at least one line, so repeated calls make progress.
 #[allow(clippy::too_many_arguments)]
 fn layout_pending_endnotes_into(
     doc: &Document,
-    pending: &mut Vec<(u32, u16)>,
+    pending: &mut Vec<PendingEndnote>,
     out_lines: &mut Vec<LayoutLine>,
     y_top_wpu: &mut i32,
     eff_body_bottom_wpu: i32,
-    allow_first_overflow: bool,
+    mut page_is_empty: bool,
     state: &LayoutState,
     initial_font_family: &str,
     initial_size_50pt: u32,
@@ -4667,43 +6640,293 @@ fn layout_pending_endnotes_into(
     options: &LayoutOptions,
     uses_total_pages: &mut bool,
 ) -> bool {
-    let mut placed_any = !allow_first_overflow;
     let gap = state.footnote_options.space_between_notes_wpu.max(60);
     while !pending.is_empty() {
-        let (num, pid) = pending[0];
-        let Some(sub_toks) = doc.subdocument_tokens(pid) else {
-            pending.remove(0);
+        let mut note = pending.remove(0);
+        let elines = if !note.rest.is_empty() {
+            std::mem::take(&mut note.rest)
+        } else if let Some(sub_toks) = doc.subdocument_tokens(note.pid) {
+            let method = match note.kind {
+                crate::codes::NoteKind::Footnote => state.footnote_method,
+                crate::codes::NoteKind::Endnote => state.endnote_method,
+            };
+            layout_subdocument_lines(
+                doc,
+                &sub_toks,
+                state,
+                initial_font_family,
+                initial_size_50pt,
+                state.displayed_page_number,
+                estimated_total_pages,
+                0,
+                metrics,
+                options,
+                uses_total_pages,
+                Some((note.kind, note.num, method)),
+            )
+        } else {
             continue;
         };
-        let mut elines = layout_subdocument_lines(
-            doc,
-            &sub_toks,
-            state,
-            initial_font_family,
-            initial_size_50pt,
-            state.displayed_page_number,
-            estimated_total_pages,
-            0,
-            metrics,
-            options,
-            uses_total_pages,
-            100,
-            Some((crate::codes::NoteKind::Endnote, num, state.endnote_method)),
-        );
-        let eh = elines
-            .last()
-            .map(|l| (l.y_top_wpu + l.line_height_wpu).max(0))
-            .unwrap_or(0);
-        if placed_any && *y_top_wpu + eh > eff_body_bottom_wpu {
-            return true; // overflowed; caller continues remaining pending endnotes on next page
+        let avail = eff_body_bottom_wpu - *y_top_wpu;
+        let (mut head, rest) = split_note(elines, avail, MIN_NOTE_LINES, page_is_empty);
+        let eh = note_height_wpu(&head);
+        shift_lines_y(&mut head, *y_top_wpu);
+        out_lines.append(&mut head);
+        if !rest.is_empty() {
+            note.rest = rest;
+            pending.insert(0, note);
+            return true;
         }
-        shift_lines_y(&mut elines, *y_top_wpu);
-        out_lines.append(&mut elines);
         *y_top_wpu = y_top_wpu.saturating_add(eh).saturating_add(gap);
-        pending.remove(0);
-        placed_any = true;
+        page_is_empty = false;
     }
     false
+}
+
+/// One footnote or endnote reference inside a table or a column region.
+struct BlockNote {
+    kind: crate::codes::NoteKind,
+    pid: u16,
+    num: u32,
+    method: NoteNumbering,
+}
+
+/// Numbered note references of a table or column region, keyed by the token of their On code.
+///
+/// Cells and columns are laid out independently of each other, so the numbers are assigned in
+/// document order up front.
+struct BlockNotes<'a> {
+    notes: BTreeMap<usize, BlockNote>,
+    doc: &'a Document,
+    page_state: LayoutState,
+    initial_font_family: &'a str,
+    initial_size_50pt: u32,
+    total_pages: usize,
+    metrics: &'a dyn FontMetricsProvider,
+    options: &'a LayoutOptions,
+    scratch: Option<&'a LayoutScratch>,
+}
+
+/// Call `f` for every live note reference in `range`, keeping the note counters of `state`.
+fn walk_note_refs(
+    doc: &Document,
+    tokens: &GapBuffer<Token>,
+    range: std::ops::Range<usize>,
+    state: &mut LayoutState,
+    f: impl FnMut(usize, BlockNote),
+) {
+    walk_codes(doc, tokens, range, false, state, f);
+}
+
+/// Like [`walk_note_refs`]. With `all`, every formatting code changes `state`.
+fn walk_codes(
+    doc: &Document,
+    tokens: &GapBuffer<Token>,
+    range: std::ops::Range<usize>,
+    all: bool,
+    state: &mut LayoutState,
+    mut f: impl FnMut(usize, BlockNote),
+) {
+    let mut undo_depth = 0usize;
+    // Text below the end of a row of fixed height is hidden, with its notes.
+    let mut hidden = false;
+    for idx in range.start..range.end.min(tokens.len()) {
+        match &tokens[idx] {
+            Token::RawFixed { code: 0xF1, payload } => match payload.first() {
+                Some(0x00) => undo_depth += 1,
+                Some(0x01) => undo_depth = undo_depth.saturating_sub(1),
+                _ => {}
+            },
+            _ if undo_depth > 0 => {}
+            Token::RawSingleByte(byte @ (HIDDEN_TEXT_ON | HIDDEN_TEXT_OFF)) => hidden = *byte == HIDDEN_TEXT_ON,
+            tok @ Token::RawVariable(rv) => {
+                if let Some((kind, pid)) = rv.note_on() {
+                    if hidden {
+                        continue;
+                    }
+                    let (seq, method) = match kind {
+                        crate::codes::NoteKind::Footnote => (&mut state.footnote_seq, state.footnote_method),
+                        crate::codes::NoteKind::Endnote => (&mut state.endnote_seq, state.endnote_method),
+                    };
+                    let num = *seq;
+                    *seq = num.saturating_add(1);
+                    f(idx, BlockNote { kind, pid, num, method });
+                } else if all {
+                    // Paragraph and counter numbers go on behind the text.
+                    if let Some((pid, op)) = rv.counter_op() {
+                        state.apply_counter(doc, pid, &op);
+                    } else if !state.outline.apply(rv) {
+                        state.apply_inline_formatting_token(tok, doc);
+                    }
+                } else if rv.note_set_number().is_some() || rv.note_numbering().is_some() {
+                    state.apply_inline_formatting_token(tok, doc);
+                }
+            }
+            tok if all => {
+                state.apply_inline_formatting_token(tok, doc);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'a> BlockNotes<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn collect(
+        doc: &'a Document,
+        tokens: &GapBuffer<Token>,
+        range: std::ops::Range<usize>,
+        state: &LayoutState,
+        initial_font_family: &'a str,
+        initial_size_50pt: u32,
+        total_pages: usize,
+        metrics: &'a dyn FontMetricsProvider,
+        options: &'a LayoutOptions,
+        scratch: &'a LayoutScratch,
+    ) -> Self {
+        let mut page_state = state.clone();
+        let mut notes = BTreeMap::new();
+        walk_note_refs(doc, tokens, range, &mut page_state, |idx, note| {
+            notes.insert(idx, note);
+        });
+        Self {
+            notes,
+            doc,
+            page_state,
+            initial_font_family,
+            initial_size_50pt,
+            total_pages,
+            metrics,
+            options,
+            scratch: Some(scratch),
+        }
+    }
+
+    /// For regions that cannot refer to notes, such as text boxes.
+    fn none(
+        doc: &'a Document,
+        state: &LayoutState,
+        metrics: &'a dyn FontMetricsProvider,
+        options: &'a LayoutOptions,
+    ) -> Self {
+        Self {
+            notes: BTreeMap::new(),
+            doc,
+            page_state: state.clone(),
+            initial_font_family: "",
+            initial_size_50pt: 0,
+            total_pages: 0,
+            metrics,
+            options,
+            scratch: None,
+        }
+    }
+
+    /// Number footnotes from 1 again, counting only those from token `first` on.
+    fn restart_footnotes_at(&mut self, first: usize) {
+        let mut num = 0;
+        for (_, n) in self
+            .notes
+            .range_mut(first..)
+            .filter(|(_, n)| n.kind == crate::codes::NoteKind::Footnote)
+        {
+            num += 1;
+            n.num = num;
+        }
+    }
+
+    /// Reference text shown for the note whose On code is token `idx`.
+    fn label(&self, idx: usize) -> Option<String> {
+        self.notes.get(&idx).map(|n| n.method.format_number(n.num))
+    }
+
+    /// Reference texts of all notes in `range`.
+    fn labels_in(&self, range: std::ops::Range<usize>) -> Vec<String> {
+        self.notes.range(range).map(|(_, n)| n.method.format_number(n.num)).collect()
+    }
+
+    /// Lines of a footnote, laid out from y = 0. `column` is the place of the column it belongs to.
+    fn footnote_lines(
+        &self,
+        note: &BlockNote,
+        uses_total_pages: &mut bool,
+        column: Option<(i32, i32)>,
+    ) -> Vec<LayoutLine> {
+        let Some(sub_toks) = self.doc.subdocument_tokens(note.pid) else {
+            return Vec::new();
+        };
+        let page_state = LayoutState { note_column: column, ..self.page_state.clone() };
+        layout_subdocument_lines(
+            self.doc,
+            &sub_toks,
+            &page_state,
+            self.initial_font_family,
+            self.initial_size_50pt,
+            self.page_state.displayed_page_number,
+            self.total_pages,
+            0,
+            self.metrics,
+            self.options,
+            uses_total_pages,
+            Some((note.kind, note.num, note.method)),
+        )
+    }
+
+    /// Laid-out footnotes referred to between two tokens.
+    fn footnotes_in(&self, range: std::ops::Range<usize>) -> Vec<Vec<LayoutLine>> {
+        if self.notes.is_empty() || range.is_empty() {
+            return Vec::new();
+        }
+        self.notes
+            .range(range)
+            .filter(|(_, n)| n.kind == crate::codes::NoteKind::Footnote)
+            .map(|(_, n)| self.footnote_lines(n, &mut false, None))
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+
+    /// The notes referred to on `lines`.
+    fn on_lines(&self, lines: &[LayoutLine]) -> Vec<&BlockNote> {
+        if self.notes.is_empty() {
+            return Vec::new();
+        }
+        let placed: BTreeSet<usize> = lines
+            .iter()
+            .filter(|l| l.start_token < l.end_token)
+            .flat_map(|l| self.notes.range(l.start_token..l.end_token).map(|(&i, _)| i))
+            .collect();
+        placed.iter().map(|idx| &self.notes[idx]).collect()
+    }
+
+    /// Hand the notes referred to on `lines` over to the page.
+    fn add_to_page(
+        &self,
+        lines: &[LayoutLine],
+        page_footnotes: &mut Vec<Vec<LayoutLine>>,
+        pending_endnotes: &mut Vec<PendingEndnote>,
+        uses_total_pages: &mut bool,
+    ) {
+        let columns = self.page_state.active_columns.as_ref().map(|def| def.col_type);
+        let at_end = matches!(columns, Some(ColumnType::Parallel | ColumnType::ParallelBlockProtect));
+        for note in self.on_lines(lines) {
+            match note.kind {
+                crate::codes::NoteKind::Footnote if !at_end => {
+                    let flines = self.footnote_lines(note, uses_total_pages, None);
+                    if !flines.is_empty() {
+                        page_footnotes.push(flines);
+                    }
+                }
+                kind => {
+                    // The other column can have placed later notes on an earlier page.
+                    let later = |p: &PendingEndnote| {
+                        kind == crate::codes::NoteKind::Footnote && p.kind == kind && p.num > note.num
+                    };
+                    let at = pending_endnotes.iter().rposition(|p| !later(p)).map_or(0, |i| i + 1);
+                    pending_endnotes.insert(at, PendingEndnote { kind, num: note.num, pid: note.pid, rest: Vec::new() });
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4720,10 +6943,15 @@ fn layout_single_page(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     cursor_tok: Option<usize>,
+    scratch: &LayoutScratch,
 ) -> SinglePageOutcome {
     let mut accepted_hoists: BTreeSet<usize> = BTreeSet::new();
     let mut reverted_hoists: BTreeSet<usize> = BTreeSet::new();
     let mut retries = 0usize;
+    // Boxes whose code comes after text that they stand beside.
+    let mut page_boxes: BTreeMap<usize, BoxExclusion> = BTreeMap::new();
+    let mut late_boxes: BTreeSet<usize> = BTreeSet::new();
+    let mut box_retries = 0usize;
     let mut max_inspected_tok = page_start_tok;
     let mut page_uses_total_pages = false;
 
@@ -4735,12 +6963,42 @@ fn layout_single_page(
         // Pre-scan leading non-visible formatting tokens before the first content token or break
         // so page chrome (headers, footers, page numbers, top/bottom margins, paper size) takes
         // effect immediately on this page without requiring a hoist retry.
-        let mut pre_idx = page_start_tok;
+        let mut pre_idx = page_end::text_start(tokens, page_start_tok);
         let mut pre_f1 = f1_skip_depth;
-        if state.table_resume.is_none() {
+        // Footnotes continued from the previous page stand at the foot of this one. When they
+        // leave no room for text, the page holds only notes and the text goes on after it.
+        let mut page_footnotes = std::mem::take(&mut state.footnote_carry);
+        let mut column_notes = ColumnNotes::default();
+        let mut only_footnotes = false;
+        if !page_footnotes.is_empty() {
+            let chrome = compute_page_chrome(
+                doc,
+                &state,
+                suppress_mask,
+                initial_font_family,
+                initial_size_50pt,
+                estimated_total_pages,
+                metrics,
+                options,
+                &mut page_uses_total_pages,
+                scratch,
+            );
+            let text_h = if page_start_tok < tokens.len() {
+                default_metrics_for(&state, metrics).line_height_wpu
+            } else {
+                0
+            };
+            let notes_h = footnote_block_height_wpu(
+                &page_footnotes,
+                NoteSpace::of(&state.footnote_options),
+            );
+            only_footnotes =
+                notes_h.saturating_add(text_h) > chrome.body_bottom_wpu - chrome.body_top_wpu;
+        }
+        if !only_footnotes && state.table_resume.is_none() && state.parallel_resume.is_empty() {
             while pre_idx < tokens.len() {
                 max_inspected_tok = max_inspected_tok.max(pre_idx);
-                let tok = &tokens[pre_idx];
+                let tok = page_end::wake(&tokens[pre_idx]);
                 if let Token::RawFixed { code: 0xF1, payload } = tok {
                     if let Some(&sub) = payload.first() {
                         if sub == 0x00 {
@@ -4760,8 +7018,7 @@ fn layout_single_page(
                     || tok.to_plain_text().is_some()
                     || matches!(
                         tok,
-                        Token::Tab
-                            | Token::RawSingleByte(
+                        Token::RawSingleByte(
                                 crate::codes::HYPH_SOFT
                                     | crate::codes::HYPH_HARD
                                     | crate::codes::HYPH_SOFT_RETURN
@@ -4779,18 +7036,19 @@ fn layout_single_page(
                         || rv.advance_spec().is_some()
                         || rv.cond_eop_lines().is_some()
                         || rv.block_protect().is_some()
+                        || rv.force_page().is_some()
                         || rv.note_on().is_some()
                         || rv.endnote_placement().is_some()
                         || rv.comment_pid().is_some()
                         || rv.bookmark_pid().is_some()
-                        || rv.hyperlink_begin().is_some()
+                        || (rv.group, rv.subgroup) == (0xD4, 0x34)
                         || rv.outline_item_on().is_some()
-                        || rv.counter_action().is_some()
+                        || rv.para_number_display_on().is_some()
+                        || rv.counter_op().is_some_and(|(_, op)| !matches!(op, crate::codes::CounterCode::Set(..)))
                         || rv.inline_number_on().is_some()
                         || rv.graphics_box_full().is_some()
-                        || rv.table_pro_meta().is_some()
-                        || rv.floating_cell_begin().is_some()
-                        || rv.is_merge_code()
+                        || crate::native_graphics::is_graphics_code(rv)
+                        || rv.merge_code().is_some()
                     {
                         break;
                     }
@@ -4813,6 +7071,7 @@ fn layout_single_page(
             }
         }
 
+        state.text_numbers = (state.displayed_page_number, state.part_numbers);
         // Apply mid-page hoisted page-level tokens after the leading pre-scan so later
         // tokens on the same page override earlier leading tokens before computing chrome.
         for &h_idx in &accepted_hoists {
@@ -4822,12 +7081,15 @@ fn layout_single_page(
             }
         }
 
+        // The page has its number now, which decides the side of the binding offset.
+        state.bind();
+
         if state.footnote_options.restart_each_page {
             state.footnote_seq = 1;
         }
 
         let mut chrome_uses_total = false;
-        let chrome = compute_page_chrome(
+        let mut chrome = compute_page_chrome(
             doc,
             &state,
             suppress_mask,
@@ -4837,6 +7099,7 @@ fn layout_single_page(
             metrics,
             options,
             &mut chrome_uses_total,
+            scratch,
         );
         page_uses_total_pages |= chrome_uses_total;
 
@@ -4846,6 +7109,7 @@ fn layout_single_page(
         let page_margin_bottom = state.margin_bottom_wpu;
         let page_width_wpu = state.page_width_wpu;
         let page_height_wpu = state.page_height_wpu;
+        let sheet_slot = state.sheet.map(|g| g.slot(state.sheet_index));
         let displayed_page_number = state.displayed_page_number;
         let page_number_method = state.page_number_method;
 
@@ -4854,8 +7118,11 @@ fn layout_single_page(
         let mut table_fills: Vec<LayoutRect> = Vec::new();
         let mut table_rules: Vec<LayoutRule> = Vec::new();
         let mut graphics_boxes: Vec<LayoutGraphicsBox> = Vec::new();
-        let mut active_exclusions: Vec<BoxExclusion> = Vec::new();
-        let mut page_footnotes: Vec<Vec<LayoutLine>> = Vec::new();
+        // Empty lines before the end of the page stay beside the boxes when there is no room below.
+        let mut empty_to_page_end = false;
+        let mut active_exclusions: Vec<BoxExclusion> = page_boxes.values().copied().collect();
+        // Line count and top of the line that begins with boxes, before it made room for them.
+        let mut boxes_top: Option<(usize, i32)> = None;
         let mut endnote_lines: Vec<LayoutLine> = Vec::new();
         let mut comments: Vec<LayoutComment> = Vec::new();
         let mut hyperlinks: Vec<LayoutHyperlink> = Vec::new();
@@ -4867,18 +7134,20 @@ fn layout_single_page(
         let mut bookmark_log: Vec<(usize, String, i32)> = Vec::new();
         let mut current_note_ref: Option<(crate::codes::NoteKind, u32)> = None;
         let mut skip_inline_number: Option<InlineNumberKind> = None;
-        let mut skip_outline_off = false;
+        let mut skip_para_number = false;
         let mut skip_counter_off = false;
         let mut skip_endnote_place_off = false;
 
-        let mut current: Vec<PendingItem> = Vec::new();
+        let mut current = PendingLine::default();
         let mut line_start_tok = page_start_tok;
         let mut line_start_state = state.clone();
         let mut line_start_f1 = f1_skip_depth_at_page_start;
-        let mut line_start_footnotes_len = 0usize;
-        let mut last_break_footnotes_len = 0usize;
-        let mut line_margin_left = state.margin_left_wpu;
-        let mut line_margin_right = state.margin_right_wpu;
+        let mut paragraph_lines = page_end::LastLines::default();
+        let mut line_start_footnotes_len = page_footnotes.len();
+        let mut last_break_footnotes_len = page_footnotes.len();
+        state.before_line();
+        state.open_border = None;
+        let (mut line_margin_left, mut line_margin_right) = state.line_margins();
         let mut line_just = state.justification;
         let mut line_spacing_fp16 = state.line_spacing_fp16;
         let mut cur_sub_wpu = 0i64;
@@ -4898,31 +7167,85 @@ fn layout_single_page(
         let mut next_page_state = state.clone();
         let mut next_page_f1 = f1_skip_depth;
         let mut deferred_page_tokens: Vec<usize> = Vec::new();
-        let mut block_protect_start_tok: Option<usize> = None;
-        let mut block_protect_start_line_idx: usize = 0;
+        // Start of the line where Block Protect was turned on: token, state and skip depth.
+        let mut block_protect_start: Option<(usize, LayoutState, usize)> = None;
+        let mut block_protect_end: Option<usize> = None;
+        // Paragraph borders on this page.
+        let mut frames: Vec<para_border::Frame> = Vec::new();
+        // Lines, rules, fills and footnotes on the page above that line.
+        let mut above_block_protect = [0usize; 4];
         let mut cancel_next_hyphen = false;
+        // Characters of a merge command still to be placed, last one first, with its token.
+        let mut merge_text: Option<(usize, Vec<char>)> = None;
+        // The number that is shown at a token, with its characters still to come in reverse.
+        let mut number_text: Option<(usize, Vec<char>)> = None;
+
+        if only_footnotes {
+            page_ended_by_overflow = true;
+            next_page_start_tok = page_start_tok;
+            next_page_state = page_entry_state.clone();
+            next_page_state.footnote_carry.clear();
+            next_page_f1 = f1_skip_depth_at_page_start;
+            idx = tokens.len();
+        }
 
         // Resume a multi-page split table before normal token dispatch.
-        if let Some(tr) = state.table_resume.take() {
+        let body_height_wpu = chrome.body_bottom_wpu - chrome.body_top_wpu;
+        let note_gap = |state: &LayoutState| NoteSpace::of(&state.footnote_options);
+        // A split table inside columns is resumed by the column layout below.
+        let page_table_resume = if state.active_columns.is_none() && !only_footnotes {
+            state.table_resume.take()
+        } else {
+            None
+        };
+        if let Some(tr) = page_table_resume {
             let default_cw =
                 (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu).max(120);
-            let tbl = parse_table_at(tokens, tr.table_start_tok, default_cw);
+            let tbl = scratch.table(doc, tokens, tr.table_start_tok, default_cw);
             max_inspected_tok = max_inspected_tok.max(tbl.end_tok);
+            let mut notes = BlockNotes::collect(
+                doc,
+                tokens,
+                tr.table_start_tok..tbl.end_tok,
+                &state,
+                initial_font_family,
+                initial_size_50pt,
+                estimated_total_pages,
+                metrics,
+                options,
+                scratch,
+            );
+            if state.footnote_options.restart_each_page {
+                let first_cell = tbl.rows.get(tr.next_row_idx).and_then(|r| r.cells.first());
+                notes.restart_footnotes_at(first_cell.map_or(0, |c| c.start_tok));
+            }
             let out = layout_table_on_page(
                 doc,
                 tokens,
                 &tbl,
-                tr.next_row_idx,
-                &tr.col_span_open_cols,
+                Some(&tr),
                 y_top_wpu,
-                Some(chrome.body_bottom_wpu),
-                true,
+                Some(PageFit {
+                    max_y_wpu: chrome.body_bottom_wpu,
+                    page_is_empty: page_footnotes.is_empty(),
+                    body_height_wpu,
+                    footnotes_h_wpu: footnote_block_height_wpu(&page_footnotes, note_gap(&state)),
+                }),
                 &state,
                 metrics,
                 options,
                 cursor_tok,
                 0,
+                &notes,
             );
+            notes.add_to_page(
+                &out.lines[out.repeated_lines..],
+                &mut page_footnotes,
+                &mut state.pending_endnotes,
+                &mut page_uses_total_pages,
+            );
+            line_start_footnotes_len = page_footnotes.len();
+            last_break_footnotes_len = page_footnotes.len();
             let base_li = lines.len();
             for (k, mut l) in out.lines.into_iter().enumerate() {
                 l.line_index = base_li + k;
@@ -4937,19 +7260,27 @@ fn layout_single_page(
             table_fills.extend(out.fills);
             table_rules.extend(out.rules);
             y_top_wpu = out.end_y_wpu;
-            if let Some(next_row) = out.next_row_idx {
+            // Nothing fitted above continued footnotes: go on where this page should have started.
+            let next_resume = if out.deferred_to_next_page { Some(tr.clone()) } else { out.resume };
+            if let Some(next_resume) = next_resume {
                 page_ended_by_overflow = true;
                 next_page_start_tok = tr.table_start_tok;
                 next_page_state = state.clone();
                 next_page_state.table_resume = Some(TableResume {
                     table_start_tok: tr.table_start_tok,
-                    next_row_idx: next_row,
-                    col_span_open_cols: out.open_spans,
+                    ..next_resume
                 });
                 next_page_f1 = f1_skip_depth;
                 idx = tokens.len();
             } else {
                 idx = tbl.end_tok.max(tr.table_start_tok + 1);
+                walk_note_refs(doc, tokens, tr.table_start_tok..idx, &mut state, |_, _| {});
+                state.apply_table_codes(doc, tokens, tr.table_start_tok..idx);
+                if let Some(on) = last_block_protect(tokens, tr.table_start_tok..idx) {
+                    state.in_block_protect = on;
+                    block_protect_start = None;
+                }
+                line_spacing_fp16 = state.line_spacing_fp16;
                 line_start_tok = idx;
                 line_start_state = state.clone();
                 line_start_f1 = f1_skip_depth;
@@ -4961,18 +7292,54 @@ fn layout_single_page(
         if !page_ended_by_overflow && idx < tokens.len() {
             if let Some(active_col) = state.active_columns.clone() {
                 max_inspected_tok = tokens.len();
+                let columns_tok = idx;
+                let notes = BlockNotes::collect(
+                    doc,
+                    tokens,
+                    columns_tok..columns_region_end(tokens, columns_tok),
+                    &state,
+                    initial_font_family,
+                    initial_size_50pt,
+                    estimated_total_pages,
+                    metrics,
+                    options,
+                    scratch,
+                );
                 let out = layout_columns_on_page(
                     doc,
                     tokens,
-                    idx,
+                    columns_tok,
                     &active_col,
                     y_top_wpu,
-                    chrome.body_bottom_wpu,
+                    PageFit {
+                        max_y_wpu: chrome.body_bottom_wpu,
+                        page_is_empty: lines.is_empty() && page_footnotes.is_empty(),
+                        body_height_wpu,
+                        footnotes_h_wpu: footnote_block_height_wpu(&page_footnotes, note_gap(&state)),
+                    },
                     &state,
                     metrics,
                     options,
                     if cursor_pos.is_none() { cursor_tok } else { None },
+                    &notes,
                 );
+                let placed_to = out.lines.iter().map(|l| l.end_token).fold(out.next_tok, usize::max);
+                if let Some(on) = last_block_protect(tokens, columns_tok..placed_to) {
+                    state.in_block_protect = on;
+                    block_protect_start = None;
+                }
+                let mut below_columns = Vec::new();
+                let own_notes = !out.notes.is_empty();
+                notes.add_to_page(
+                    &out.lines,
+                    if own_notes { &mut below_columns } else { &mut page_footnotes },
+                    &mut state.pending_endnotes,
+                    &mut page_uses_total_pages,
+                );
+                line_start_footnotes_len = page_footnotes.len();
+                last_break_footnotes_len = page_footnotes.len();
+                state.table_resume = None;
+                state.parallel_resume.clear();
                 let base_li = lines.len();
                 for (k, mut l) in out.lines.into_iter().enumerate() {
                     l.line_index = base_li + k;
@@ -4986,19 +7353,41 @@ fn layout_single_page(
                 }
                 table_fills.extend(out.fills);
                 table_rules.extend(out.rules);
+                column_notes.lines.extend(out.notes.lines);
+                column_notes.rules.extend(out.notes.rules);
+                column_notes.rest.extend(out.notes.rest);
+                if let Some(style) = column_border(doc, tokens, columns_tok..out.next_tok) {
+                    state.column_border = style;
+                }
+                if let Some(style) = &state.column_border {
+                    let columns = active_col.resolve_columns(
+                        state.margin_left_wpu,
+                        state.margin_right_wpu,
+                        state.page_width_wpu,
+                    );
+                    table_rules.extend(column_border_rules(style, &columns, y_top_wpu, out.end_y_wpu));
+                }
                 y_top_wpu = out.end_y_wpu;
                 if out.overflowed {
                     page_ended_by_overflow = true;
-                    next_page_start_tok = out.next_tok.max(idx + 1).min(tokens.len());
+                    // Skip a token only when this empty page could not place anything at all.
+                    let min_next =
+                        if lines.is_empty() && page_footnotes.is_empty() { idx + 1 } else { idx };
+                    next_page_start_tok = out.next_tok.max(min_next).min(tokens.len());
+                    state.pass_columns(doc, tokens, columns_tok..next_page_start_tok, Some(out.indents));
                     next_page_state = state.clone();
                     next_page_state.active_columns = Some(active_col);
+                    next_page_state.table_resume = out.table_resume;
+                    next_page_state.parallel_resume = out.parallel_resume;
                     next_page_f1 = f1_skip_depth;
                     idx = tokens.len();
                 } else {
                     if out.turn_off_columns {
                         state.active_columns = None;
+                        state.column_border = None;
                     }
                     idx = out.next_tok;
+                    state.pass_columns(doc, tokens, columns_tok..idx, None);
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
@@ -5012,18 +7401,27 @@ fn layout_single_page(
                               items: &[PendingItem],
                               spacing_fp16: u32,
                               fb: FontLineMetrics,
-                              body_bottom: i32|
+                              footnotes: &[Vec<LayoutLine>],
+                              earlier_footnotes: usize,
+                              state: &LayoutState|
          -> bool {
             if lines_empty {
                 return false;
             }
-            let (lh, _, _) = compute_line_height_and_baseline(items, spacing_fp16, fb);
-            y_top + lh > body_bottom
+            let (_, _, lh) = compute_line_height_and_baseline(items, spacing_fp16, fb);
+            let (earlier, new) = footnotes.split_at(earlier_footnotes.min(footnotes.len()));
+            let gap = NoteSpace::of(&state.footnote_options);
+            !footnotes_allow_line(
+                footnote_block_height_wpu(earlier, gap),
+                new,
+                gap,
+                chrome.body_bottom_wpu - (y_top + lh) - state.open_border.as_ref().map_or(0, |b| b.foot()),
+            )
         };
 
         while idx < tokens.len() {
             max_inspected_tok = max_inspected_tok.max(idx);
-            let tok = &tokens[idx];
+            let tok = page_end::wake(&tokens[idx]);
 
             if let Token::RawFixed { code: 0xF1, payload } = tok {
                 if let Some(&sub) = payload.first() {
@@ -5045,14 +7443,14 @@ fn layout_single_page(
             let is_hard_brk = tok.is_line_break();
             if is_hard_brk {
                 skip_inline_number = None;
-                skip_outline_off = false;
+                skip_para_number = false;
                 skip_counter_off = false;
                 skip_endnote_place_off = false;
             }
             if let Token::RawVariable(rv) = tok {
-                if skip_outline_off {
-                    if rv.is_outline_item_off() {
-                        skip_outline_off = false;
+                if skip_para_number {
+                    if rv.is_para_number_display_off() {
+                        skip_para_number = false;
                     }
                     idx += 1;
                     continue;
@@ -5081,7 +7479,7 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-            } else if skip_outline_off || skip_counter_off || skip_endnote_place_off || skip_inline_number.is_some() {
+            } else if skip_para_number || skip_counter_off || skip_endnote_place_off || skip_inline_number.is_some() {
                 idx += 1;
                 continue;
             }
@@ -5114,7 +7512,7 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if let Some(def) = rv.hyperlink_begin() {
+                if let Some(crate::refs::RefCode::LinkBegin(def)) = doc.ref_code(rv) {
                     let slot = hyperlink_defs.len();
                     hyperlink_defs.push(def.clone());
                     state.active_hyperlink = Some(def);
@@ -5122,7 +7520,7 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if rv.is_hyperlink_end() {
+                if (rv.group, rv.subgroup) == (0xD4, 0x36) {
                     state.active_hyperlink = None;
                     active_hyperlink_slot = None;
                     idx += 1;
@@ -5145,44 +7543,10 @@ fn layout_single_page(
                                     metrics,
                                     options,
                                     &mut page_uses_total_pages,
-                                    100,
                                     Some((crate::codes::NoteKind::Footnote, num, state.footnote_method)),
                                 );
-                                // Check whether adding this footnote would exceed available space.
-                                let mut prov_h = footnote_block_height_wpu(
-                                    &page_footnotes,
-                                    state.footnote_options.space_between_notes_wpu,
-                                );
-                                let this_h = flines
-                                    .last()
-                                    .map(|l| (l.y_top_wpu + l.line_height_wpu).max(0))
-                                    .unwrap_or(0);
-                                if page_footnotes.is_empty() {
-                                    prov_h = prov_h.saturating_add(FOOTNOTE_SEP_HEADER_WPU);
-                                } else {
-                                    prov_h = prov_h.saturating_add(
-                                        state.footnote_options.space_between_notes_wpu.max(0),
-                                    );
-                                }
-                                prov_h = prov_h.saturating_add(this_h);
-                                let fb = default_metrics_for(&state, metrics);
-                                let (lh, _, _) =
-                                    compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
-                                if !lines.is_empty()
-                                    && y_top_wpu + lh > chrome.body_bottom_wpu - prov_h
-                                {
-                                    page_footnotes.truncate(line_start_footnotes_len);
-                                    page_ended_by_overflow = true;
-                                    next_page_start_tok = if line_start_tok <= page_start_tok {
-                                        idx + 1
-                                    } else {
-                                        line_start_tok
-                                    };
-                                    next_page_state = line_start_state.clone();
-                                    next_page_f1 = line_start_f1;
-                                    break;
-                                }
                                 page_footnotes.push(flines);
+                                // Whether the line may stay with this note shows when the line is full.
                             }
                             state.footnote_seq = state.footnote_seq.saturating_add(1);
                             current_note_ref = Some((crate::codes::NoteKind::Footnote, num));
@@ -5190,7 +7554,12 @@ fn layout_single_page(
                         crate::codes::NoteKind::Endnote => {
                             let num = state.endnote_seq;
                             state.endnote_seq = state.endnote_seq.saturating_add(1);
-                            state.pending_endnotes.push((num, pid));
+                            state.pending_endnotes.push(PendingEndnote {
+                                kind: crate::codes::NoteKind::Endnote,
+                                num,
+                                pid,
+                                rest: Vec::new(),
+                            });
                             current_note_ref = Some((crate::codes::NoteKind::Endnote, num));
                         }
                     }
@@ -5202,14 +7571,21 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if let Some(on_kind) = rv.inline_number_on() {
+                let number_left = number_text.as_ref().filter(|n| n.0 == idx).map(|n| n.1.len());
+                if let (Some(on_kind), None | Some(0)) = (rv.inline_number_on(), number_left) {
+                    if number_left.is_some() {
+                        skip_inline_number = Some(on_kind);
+                        idx += 1;
+                        continue;
+                    }
                     let expanded = match on_kind {
                         InlineNumberKind::PageNumber => {
-                            state.page_number_method.format_number(displayed_page_number)
+                            state.page_number_method.format_number(state.text_numbers.0)
                         }
+                        InlineNumberKind::Part(part) => state.text_numbers.1.text(part),
                         InlineNumberKind::TotalPages => {
                             page_uses_total_pages = true;
-                            estimated_total_pages.to_string()
+                            state.part_numbers.total_pages_text(estimated_total_pages)
                         }
                         InlineNumberKind::FootnoteNumber => {
                             let n = match current_note_ref {
@@ -5226,25 +7602,7 @@ fn layout_single_page(
                             state.endnote_method.format_number(n)
                         }
                     };
-                    for ch in expanded.chars() {
-                        let mut it = make_char_pending_item(
-                            idx,
-                            ch,
-                            &state,
-                            metrics,
-                            options,
-                            last_char.as_ref(),
-                        );
-                        it.hyperlink_slot = active_hyperlink_slot;
-                        if let Some((c, ref st, _)) = it.glyph {
-                            last_char = Some((c, st.clone()));
-                        }
-                        cur_sub_wpu += it.sub_wpu_width;
-                        current.push(it);
-                    }
-                    skip_inline_number = Some(on_kind);
-                    idx += 1;
-                    continue;
+                    number_text = Some((idx, expanded.chars().rev().collect()));
                 }
                 if let Some(restart) = rv.endnote_placement() {
                     if !current.is_empty() {
@@ -5277,7 +7635,7 @@ fn layout_single_page(
                     let eff_bot = (chrome.body_bottom_wpu
                         - footnote_block_height_wpu(
                             &page_footnotes,
-                            state.footnote_options.space_between_notes_wpu,
+                            NoteSpace::of(&state.footnote_options),
                         ))
                     .max(chrome.body_top_wpu);
                     let mut pending_tmp = std::mem::take(&mut state.pending_endnotes);
@@ -5287,7 +7645,7 @@ fn layout_single_page(
                         &mut endnote_lines,
                         &mut y_top_wpu,
                         eff_bot,
-                        !lines.is_empty(),
+                        lines.is_empty() && page_footnotes.is_empty(),
                         &state,
                         initial_font_family,
                         initial_size_50pt,
@@ -5301,21 +7659,18 @@ fn layout_single_page(
                         state.endnote_seq = 1;
                     }
                     skip_endnote_place_off = true;
-                    if overflowed_en {
+                    let after_place = (idx + 1..tokens.len())
+                        .take_while(|&i| !tokens[i].is_line_break())
+                        .find(|&i| matches!(&tokens[i], Token::RawVariable(r) if r.is_endnote_placement_off()))
+                        .map_or(idx + 1, |off| off + 1);
+                    let page_full = lines.is_empty()
+                        && !endnote_lines.is_empty()
+                        && after_place < tokens.len()
+                        && y_top_wpu + default_metrics_for(&state, metrics).line_height_wpu > eff_bot;
+                    if overflowed_en || page_full {
+                        // The next page starts at this code again until all endnotes are placed.
                         page_ended_by_overflow = true;
-                        // Advance past Endnote Place On/Off so next page flushes remaining endnotes.
-                        let mut resume_idx = idx + 1;
-                        while resume_idx < tokens.len() {
-                            if matches!(
-                                &tokens[resume_idx],
-                                Token::RawVariable(r) if r.is_endnote_placement_off()
-                            ) {
-                                resume_idx += 1;
-                                break;
-                            }
-                            resume_idx += 1;
-                        }
-                        next_page_start_tok = resume_idx.min(tokens.len());
+                        next_page_start_tok = if overflowed_en { idx } else { after_place };
                         next_page_state = state.clone();
                         next_page_f1 = f1_skip_depth;
                         break;
@@ -5324,84 +7679,41 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if let Some((lvl, is_bullet)) = rv.outline_item_on() {
-                    let marker = if is_bullet {
-                        crate::outline::OutlinePreset::bullet_for_level(lvl).to_string()
-                    } else {
-                        crate::outline::advance_outline_counts(&mut state.outline_counts, lvl);
-                        crate::outline::format_outline_marker(
-                            state.active_outline_preset,
-                            lvl,
-                            &state.outline_counts,
-                        )
-                    };
-                    state.last_outline_marker = marker.clone();
-                    for ch in marker.chars() {
-                        let mut it = make_char_pending_item(
-                            idx,
-                            ch,
-                            &state,
-                            metrics,
-                            options,
-                            last_char.as_ref(),
-                        );
-                        it.hyperlink_slot = active_hyperlink_slot;
-                        if let Some((c, ref st, _)) = it.glyph {
-                            last_char = Some((c, st.clone()));
-                        }
-                        cur_sub_wpu += it.sub_wpu_width;
-                        current.push(it);
-                    }
-                    skip_outline_off = true;
+                if rv.outline_item_on().is_some() {
+                    state.outline.apply(rv);
+                    state.last_outline_marker =
+                        state.outline.marker_text(tokens.iter_range(idx + 1..tokens.len()));
                     idx += 1;
                     continue;
                 }
-                if let Some((name, lvl, action)) = rv.counter_action() {
-                    let emit = match action {
-                        crate::outline::CounterAction::Set { value } => {
-                            state.counters.set(&name, lvl, value);
-                            None
-                        }
-                        crate::outline::CounterAction::Increase => {
-                            state.counters.increment(&name, lvl);
-                            None
-                        }
-                        crate::outline::CounterAction::Decrease => {
-                            state.counters.decrement(&name, lvl);
-                            None
-                        }
-                        crate::outline::CounterAction::Display => {
-                            Some(state.counters.display(&name, lvl))
-                        }
-                        crate::outline::CounterAction::IncreaseAndDisplay => {
-                            Some(state.counters.increment_and_display(&name, lvl))
-                        }
-                    };
-                    if let Some(txt) = emit {
-                        for ch in txt.chars() {
-                            let mut it = make_char_pending_item(
-                                idx,
-                                ch,
-                                &state,
-                                metrics,
-                                options,
-                                last_char.as_ref(),
-                            );
-                            it.hyperlink_slot = active_hyperlink_slot;
-                            if let Some((c, ref st, _)) = it.glyph {
-                                last_char = Some((c, st.clone()));
-                            }
-                            cur_sub_wpu += it.sub_wpu_width;
-                            current.push(it);
-                        }
-                        skip_counter_off = true;
-                    }
+                let para_number = rv.para_number_display_on().map(|l| state.outline.format_level(l));
+                let counter = rv.counter_op();
+                if number_left == Some(0) {
+                    skip_para_number = para_number.is_some();
+                    skip_counter_off = !skip_para_number;
                     idx += 1;
                     continue;
+                }
+                if number_left.is_none() && (para_number.is_some() || counter.is_some()) {
+                    let is_counter = para_number.is_none();
+                    let shown = para_number.or_else(|| {
+                        let (pid, op) = counter.as_ref()?;
+                        state.apply_counter(doc, *pid, op)
+                    });
+                    let Some(txt) = shown else {
+                        skip_para_number = !is_counter;
+                        idx += 1;
+                        continue;
+                    };
+                    number_text = Some((idx, txt.chars().rev().collect()));
                 }
             }
 
             if is_page_level_token(tok) {
+                if let Token::RawVariable(raw) = tok {
+                    let (page, parts) = &mut state.text_numbers;
+                    apply_number_code(raw, page, parts);
+                }
                 if accepted_hoists.contains(&idx) || reverted_hoists.contains(&idx) {
                     if reverted_hoists.contains(&idx) {
                         deferred_page_tokens.push(idx);
@@ -5431,235 +7743,135 @@ fn layout_single_page(
             }
 
             // Dispatch Tables (0xD4 0x2A), Columns (0xD2 0x02), and Phase 9 M3 Graphics Boxes / Table Pro meta.
-            if let Token::RawVariable(rv) = tok {
-                if rv.table_pro_meta().is_some()
-                    || rv.table_row_meta().is_some()
-                    || rv.table_cell_style().is_some()
-                    || rv.floating_cell_begin().is_some()
-                    || rv.is_floating_cell_end()
-                {
-                    idx += 1;
-                    continue;
-                }
-                if rv.is_merge_code() {
-                    let placeholder = if let Some(name) = rv.merge_field_name() {
-                        Some(format!("FIELD({name})"))
-                    } else if rv.is_merge_date() {
-                        Some("DATE".to_string())
-                    } else {
-                        None
-                    };
-                    if let Some(label) = placeholder {
-                        let (_, style, y_shift_wpu) = state.effective_style_and_offset('F');
-                        let lm = metrics.line_metrics_wpu(&style);
-                        let dec = Decorations {
-                            underline: false,
-                            double_underline: false,
-                            strikeout: false,
-                            redline: false,
-                            reverse_video: false,
-                            outline: false,
-                            shadow: false,
-                            color_rgb: [0x99, 0x00, 0x00],
-                        };
-                        for ch in label.chars() {
-                            let adv_sub =
-                                metrics.char_width_em(&style, ch) as i64 * style.size_50pt as i64;
-                            let adv_wpu = div_round_i64(adv_sub, SUB_WPU_PER_WPU) as i32;
-                            if current.is_empty() && !active_exclusions.is_empty() {
-                                let (cl, cr) = constrain_margins_for_exclusions(
-                                    &active_exclusions,
-                                    &mut y_top_wpu,
-                                    lm.line_height_wpu,
-                                    page_width_wpu,
-                                    state.margin_left_wpu,
-                                    state.margin_right_wpu,
-                                );
-                                line_margin_left = cl;
-                                line_margin_right = cr;
-                            }
-                            current.push(PendingItem {
-                                token_index: idx,
-                                kind: PendingKind::Glyph,
-                                sub_wpu_width: adv_sub,
-                                advance_wpu: adv_wpu,
-                                y_shift_wpu,
-                                line_metrics: lm,
-                                can_break_after: false,
-                                suppress_at_wrap: false,
-                                glyph: Some((ch, style.clone(), dec)),
-                                tab_meta: None,
-                                hyperlink_slot: None,
-                            });
-                        }
-                    }
-                    idx += 1;
-                    continue;
-                }
-                if let Some((bdef, cpid, cap_pid)) = rv.graphics_box_full() {
-                    let cur_style = state.effective_style_and_offset(' ').1;
-                    let is_inline = bdef.anchor == crate::codes::BoxAnchor::Character
-                        || bdef.kind == crate::codes::GraphicsBoxKind::InlineEquation;
-                    if !is_inline && !current.is_empty() && bdef.anchor == crate::codes::BoxAnchor::Paragraph {
-                        let fb = default_metrics_for(&state, metrics);
-                        finalize_line_core(
-                            &mut lines,
-                            &mut y_top_wpu,
-                            page_width_wpu,
-                            std::mem::take(&mut current),
-                            line_start_tok,
-                            idx,
-                            line_margin_left,
-                            line_margin_right,
-                            line_just,
-                            line_spacing_fp16,
-                            LineBreakKind::HardReturn,
-                            fb,
-                            if cursor_pos.is_none() { cursor_tok } else { None },
-                            &mut cursor_pos,
-                            Some((&mut hyperlinks, &hyperlink_defs)),
-                        );
-                        cur_sub_wpu = 0;
-                        last_char = None;
-                        last_break_after = None;
-                        line_start_tok = idx;
-                        line_start_state = state.clone();
-                        line_start_f1 = f1_skip_depth;
-                        line_margin_left = state.margin_left_wpu;
-                        line_margin_right = state.margin_right_wpu;
-                    }
-                    let (mut gbox, inline_lm) = build_graphics_box_layout(
-                        doc,
-                        idx,
-                        &bdef,
-                        cpid,
-                        cap_pid,
-                        y_top_wpu,
-                        chrome.body_top_wpu,
-                        chrome.body_bottom_wpu,
-                        page_width_wpu,
-                        page_height_wpu,
-                        state.margin_left_wpu,
-                        state.margin_right_wpu,
-                        &cur_style,
-                        &state,
-                        metrics,
-                        options,
-                    );
-                    if !is_inline
-                        && bdef.anchor == crate::codes::BoxAnchor::Paragraph
-                        && !matches!(
-                            bdef.wrap,
-                            crate::codes::BoxWrapType::NoWrapBehind
-                                | crate::codes::BoxWrapType::NoWrapInFront
-                        )
-                        && !active_exclusions.is_empty()
-                    {
-                        let g_x0 = gbox.x_wpu;
-                        let g_x1 = gbox.x_wpu + gbox.width_wpu;
-                        let g_y1 = gbox
-                            .caption_lines
-                            .iter()
-                            .map(|l| l.y_top_wpu + l.line_height_wpu)
-                            .fold(gbox.y_wpu + gbox.height_wpu, i32::max);
-                        let push_y = active_exclusions
-                            .iter()
-                            .filter(|ex| {
-                                ex.y1_wpu > y_top_wpu
-                                    && ex.y0_wpu < g_y1
-                                    && (bdef.wrap == crate::codes::BoxWrapType::NeitherSide
-                                        || (ex.x0_wpu < g_x1 && ex.x1_wpu > g_x0))
-                            })
-                            .map(|ex| ex.y1_wpu)
-                            .max();
-                        if let Some(ny) = push_y {
-                            if ny > y_top_wpu {
-                                y_top_wpu = ny;
-                                gbox = build_graphics_box_layout(
-                                    doc,
-                                    idx,
-                                    &bdef,
-                                    cpid,
-                                    cap_pid,
-                                    y_top_wpu,
-                                    chrome.body_top_wpu,
-                                    chrome.body_bottom_wpu,
-                                    page_width_wpu,
-                                    page_height_wpu,
-                                    state.margin_left_wpu,
-                                    state.margin_right_wpu,
-                                    &cur_style,
-                                    &state,
-                                    metrics,
-                                    options,
-                                )
-                                .0;
-                            }
-                        }
-                    }
-                    if is_inline {
-                        let lm = inline_lm.unwrap_or_else(|| default_metrics_for(&state, metrics));
-                        let adv = gbox.width_wpu.max(60);
-                        current.push(PendingItem {
-                            token_index: idx,
-                            kind: PendingKind::HardSpace,
-                            sub_wpu_width: adv as i64 * SUB_WPU_PER_WPU,
-                            advance_wpu: adv,
-                            y_shift_wpu: 0,
-                            line_metrics: lm,
-                            can_break_after: true,
-                            suppress_at_wrap: false,
-                            glyph: Some((' ', cur_style, Decorations::default())),
-                            tab_meta: None,
-                            hyperlink_slot: active_hyperlink_slot,
-                        });
-                        cur_sub_wpu += adv as i64 * SUB_WPU_PER_WPU;
-                        graphics_boxes.push(gbox);
+            if merge_text.as_ref().is_none_or(|m| m.0 != idx) {
+                match state.merge.show(tok) {
+                    MergeShown::NotMerge => {}
+                    MergeShown::Nothing => {
                         idx += 1;
                         continue;
                     }
-                    // Paragraph-anchored box overflow check.
-                    let full_bottom = gbox.caption_lines
-                        .iter()
-                        .map(|l| l.y_top_wpu + l.line_height_wpu)
-                        .fold(gbox.y_wpu + gbox.height_wpu, i32::max);
-                    if bdef.anchor == crate::codes::BoxAnchor::Paragraph
-                        && !lines.is_empty()
-                        && full_bottom > chrome.body_bottom_wpu
-                    {
-                        page_ended_by_overflow = true;
-                        next_page_start_tok = idx;
-                        next_page_state = state.clone();
-                        next_page_f1 = f1_skip_depth;
-                        break;
+                    MergeShown::Text(text) => {
+                        // A line can end before the name of a command.
+                        if text != ")" && !current.is_empty() {
+                            last_break_after = Some(current.len() - 1);
+                            last_break_state = state.clone();
+                            last_break_f1 = f1_skip_depth;
+                            last_break_footnotes_len = page_footnotes.len();
+                        }
+                        merge_text = Some((idx, text.chars().rev().collect()));
                     }
-                    if !matches!(
-                        bdef.wrap,
-                        crate::codes::BoxWrapType::NoWrapBehind
-                            | crate::codes::BoxWrapType::NoWrapInFront
-                    ) {
-                        let pad = bdef.outside_space_wpu.max(0);
-                        active_exclusions.push(BoxExclusion {
-                            x0_wpu: gbox.x_wpu - pad,
-                            y0_wpu: gbox.y_wpu - pad,
-                            x1_wpu: gbox.x_wpu + gbox.width_wpu + pad,
-                            y1_wpu: full_bottom + pad,
-                            wrap: bdef.wrap,
-                        });
+                }
+            }
+            if let Token::RawVariable(rv) = tok {
+                if let Some(g) = boxes::Graphics::read(rv, doc) {
+                    let line_top = match boxes_top {
+                        Some((n, y)) if n == lines.len() && current.is_empty() => y,
+                        _ => y_top_wpu,
+                    };
+                    boxes_top = Some((lines.len(), line_top));
+                    let at = boxes::Place {
+                        doc,
+                        state: &state,
+                        metrics,
+                        options,
+                        token: idx,
+                        paragraph_top: boxes::paragraph_top(&lines, line_top),
+                        page: (chrome.body_top_wpu, chrome.body_bottom_wpu),
+                        depth: 0,
+                        room: None,
+                    };
+                    let mut placed = g.place(&at);
+                    if let Some(item) = placed.inline_item(&state, active_hyperlink_slot) {
+                        if current.is_empty() && !active_exclusions.is_empty() {
+                            // A box that begins a line stands beside other boxes, as text does.
+                            (line_margin_left, line_margin_right) = constrain_margins_for_exclusions(
+                                &active_exclusions,
+                                &mut y_top_wpu,
+                                default_metrics_for(&state, metrics).line_height_wpu,
+                                page_width_wpu,
+                                state.line_margins().0,
+                                state.line_margins().1,
+                            );
+                        }
+                        cur_sub_wpu += item.sub_wpu_width;
+                        current.push(item);
+                        boxes::push_box(placed.layout, &mut graphics_boxes);
+                        idx += 1;
+                        continue;
                     }
-                    graphics_boxes.push(gbox);
-                    if !active_exclusions.is_empty() {
+                    let in_paragraph = placed.layout.anchor == crate::codes::BoxAnchor::Paragraph;
+                    let at_start = current.is_empty() && at.paragraph_top == line_top;
+                    let mut fits = in_paragraph;
+                    let known = page_boxes.contains_key(&idx);
+                    if in_paragraph {
+                        let mut before: Vec<BoxExclusion> = page_boxes.range(..idx).map(|(_, e)| *e).collect();
+                        before.extend(active_exclusions.iter().skip(page_boxes.len()));
+                        placed.avoid(&before, &g, &at);
+                        // A box that does not fit moves up, also above its paragraph; text that
+                        // stands before the code then runs beside it.
+                        let over = placed.foot() - chrome.body_bottom_wpu;
+                        let above = placed.exclusion.as_ref().map_or(placed.layout.y_wpu, |e| e.y0_wpu)
+                            - chrome.body_top_wpu;
+                        if over > 0 && above > 0 {
+                            if at_start && !lines.is_empty() && late_boxes.contains(&idx) {
+                                // That would push the code itself to the next page.
+                                page_ended_by_overflow = true;
+                                next_page_start_tok = idx;
+                                next_page_state = state.clone();
+                                next_page_f1 = f1_skip_depth;
+                                break;
+                            }
+                            placed.shift_y(-over.min(above));
+                        }
+                        fits = over <= 0;
+                    }
+                    let covers_text = placed.exclusion.as_ref().is_some_and(|e| e.y0_wpu < y_top_wpu);
+                    let text_before = !current.is_empty()
+                        || if in_paragraph {
+                            !at_start || covers_text && !lines.is_empty()
+                        } else {
+                            !lines.is_empty()
+                        };
+                    if let Some(area) = placed.exclusion.take().filter(|_| !known) {
+                        if text_before && !late_boxes.contains(&idx) && box_retries < MAX_BOX_RETRIES {
+                            // Text that stands beside the box was laid out before its code.
+                            page_boxes.insert(idx, area);
+                            max_inspected_tok = max_inspected_tok.max(idx + 1);
+                            box_retries += 1;
+                            trigger_hoist = true;
+                            break;
+                        }
+                        active_exclusions.push(area);
+                    }
+                    boxes::push_box(placed.layout, &mut graphics_boxes);
+                    if current.is_empty() && !active_exclusions.is_empty() && !empty_to_page_end {
                         let fb = default_metrics_for(&state, metrics);
-                        let (eml, emr) = constrain_margins_for_exclusions(
+                        let box_line_top = y_top_wpu;
+                        match line_start_beside_boxes(
                             &active_exclusions,
                             &mut y_top_wpu,
                             fb.line_height_wpu,
                             page_width_wpu,
-                            state.margin_left_wpu,
-                            state.margin_right_wpu,
-                        );
-                        line_margin_left = eml;
-                        line_margin_right = emr;
+                            state.line_margins().0,
+                            state.line_margins().1,
+                            chrome.body_bottom_wpu,
+                            (tokens, idx + 1),
+                        ) {
+                            Some(m) => (line_margin_left, line_margin_right) = m,
+                            None => empty_to_page_end = true,
+                        }
+                        // A box that fits stays here when the rest of its line finds no room below it.
+                        if fits
+                            && !empty_to_page_end
+                            && y_top_wpu > box_line_top
+                            && y_top_wpu + fb.line_height_wpu > chrome.body_bottom_wpu
+                        {
+                            page_ended_by_overflow = true;
+                            next_page_start_tok = idx + 1;
+                            next_page_state = state.clone();
+                            next_page_f1 = f1_skip_depth;
+                            break;
+                        }
                     }
                     idx += 1;
                     continue;
@@ -5690,22 +7902,47 @@ fn layout_single_page(
                     }
                     let default_cw =
                         (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu).max(120);
-                    let tbl = parse_table_at(tokens, idx, default_cw);
+                    let tbl = scratch.table(doc, tokens, idx, default_cw);
                     max_inspected_tok = max_inspected_tok.max(tbl.end_tok);
+                    let notes = BlockNotes::collect(
+                        doc,
+                        tokens,
+                        idx..tbl.end_tok,
+                        &state,
+                        initial_font_family,
+                        initial_size_50pt,
+                        estimated_total_pages,
+                        metrics,
+                        options,
+                        scratch,
+                    );
                     let out = layout_table_on_page(
                         doc,
                         tokens,
                         &tbl,
-                        0,
-                        &[],
+                        None,
                         y_top_wpu,
-                        Some(chrome.body_bottom_wpu),
-                        lines.is_empty(),
+                        Some(PageFit {
+                            max_y_wpu: chrome.body_bottom_wpu,
+                            page_is_empty: lines.is_empty() && page_footnotes.is_empty(),
+                            body_height_wpu,
+                            footnotes_h_wpu: footnote_block_height_wpu(
+                                &page_footnotes,
+                                note_gap(&state),
+                            ),
+                        }),
                         &state,
                         metrics,
                         options,
                         if cursor_pos.is_none() { cursor_tok } else { None },
                         0,
+                        &notes,
+                    );
+                    notes.add_to_page(
+                        &out.lines,
+                        &mut page_footnotes,
+                        &mut state.pending_endnotes,
+                        &mut page_uses_total_pages,
                     );
                     if out.deferred_to_next_page {
                         page_ended_by_overflow = true;
@@ -5713,6 +7950,12 @@ fn layout_single_page(
                         next_page_state = state.clone();
                         next_page_f1 = f1_skip_depth;
                         break;
+                    }
+                    // A block may end in a cell of a table that goes on over the page.
+                    let placed_to = out.lines.iter().map(|l| l.end_token).fold(idx, usize::max);
+                    if let Some(on) = last_block_protect(tokens, idx..placed_to) {
+                        state.in_block_protect = on;
+                        block_protect_start = None;
                     }
                     let base_li = lines.len();
                     for (k, mut l) in out.lines.into_iter().enumerate() {
@@ -5728,28 +7971,33 @@ fn layout_single_page(
                     table_fills.extend(out.fills);
                     table_rules.extend(out.rules);
                     y_top_wpu = out.end_y_wpu;
-                    if let Some(next_row) = out.next_row_idx {
+                    if let Some(next_resume) = out.resume {
                         page_ended_by_overflow = true;
                         next_page_start_tok = idx;
                         next_page_state = state.clone();
                         next_page_state.table_resume = Some(TableResume {
                             table_start_tok: idx,
-                            next_row_idx: next_row,
-                            col_span_open_cols: out.open_spans,
+                            ..next_resume
                         });
                         next_page_f1 = f1_skip_depth;
                         break;
                     }
+                    let table_tok = idx;
                     idx = tbl.end_tok.max(idx + 1);
+                    walk_note_refs(doc, tokens, table_tok..idx, &mut state, |_, _| {});
+                    state.apply_table_codes(doc, tokens, table_tok..idx);
+                    if let Some(on) = last_block_protect(tokens, table_tok..idx) {
+                        state.in_block_protect = on;
+                        block_protect_start = None;
+                    }
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
-                last_break_footnotes_len = page_footnotes.len();
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    last_break_footnotes_len = page_footnotes.len();
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
                     ended_after_block = true;
@@ -5797,18 +8045,52 @@ fn layout_single_page(
                     }
                     max_inspected_tok = tokens.len();
                     state.active_columns = Some(col_def.clone());
+                    let columns_tok = idx + 1;
+                    let notes = BlockNotes::collect(
+                        doc,
+                        tokens,
+                        columns_tok..columns_region_end(tokens, columns_tok),
+                        &state,
+                        initial_font_family,
+                        initial_size_50pt,
+                        estimated_total_pages,
+                        metrics,
+                        options,
+                        scratch,
+                    );
                     let out = layout_columns_on_page(
                         doc,
                         tokens,
-                        idx + 1,
+                        columns_tok,
                         &col_def,
                         y_top_wpu,
-                        chrome.body_bottom_wpu,
+                        PageFit {
+                            max_y_wpu: chrome.body_bottom_wpu,
+                            page_is_empty: lines.is_empty() && page_footnotes.is_empty(),
+                            body_height_wpu,
+                            footnotes_h_wpu: footnote_block_height_wpu(&page_footnotes, note_gap(&state)),
+                        },
                         &state,
                         metrics,
                         options,
                         if cursor_pos.is_none() { cursor_tok } else { None },
+                        &notes,
                     );
+                    let placed_to = out.lines.iter().map(|l| l.end_token).fold(out.next_tok, usize::max);
+                    if let Some(on) = last_block_protect(tokens, columns_tok..placed_to) {
+                        state.in_block_protect = on;
+                        block_protect_start = None;
+                    }
+                    let mut below_columns = Vec::new();
+                    let own_notes = !out.notes.is_empty();
+                    notes.add_to_page(
+                        &out.lines,
+                        if own_notes { &mut below_columns } else { &mut page_footnotes },
+                        &mut state.pending_endnotes,
+                        &mut page_uses_total_pages,
+                    );
+                    line_start_footnotes_len = page_footnotes.len();
+                    last_break_footnotes_len = page_footnotes.len();
                     let base_li = lines.len();
                     for (k, mut l) in out.lines.into_iter().enumerate() {
                         l.line_index = base_li + k;
@@ -5822,28 +8104,46 @@ fn layout_single_page(
                     }
                     table_fills.extend(out.fills);
                     table_rules.extend(out.rules);
+                    column_notes.lines.extend(out.notes.lines);
+                    column_notes.rules.extend(out.notes.rules);
+                    column_notes.rest.extend(out.notes.rest);
+                    if let Some(style) = column_border(doc, tokens, columns_tok..out.next_tok) {
+                        state.column_border = style;
+                    }
+                    if let Some(style) = &state.column_border {
+                        let columns = col_def.resolve_columns(
+                            state.margin_left_wpu,
+                            state.margin_right_wpu,
+                            state.page_width_wpu,
+                        );
+                        table_rules.extend(column_border_rules(style, &columns, y_top_wpu, out.end_y_wpu));
+                    }
                     y_top_wpu = out.end_y_wpu;
                     if out.overflowed {
                         page_ended_by_overflow = true;
                         next_page_start_tok = out.next_tok.max(idx + 1).min(tokens.len());
+                        state.pass_columns(doc, tokens, columns_tok..next_page_start_tok, Some(out.indents));
                         next_page_state = state.clone();
                         next_page_state.active_columns = Some(col_def);
+                        next_page_state.table_resume = out.table_resume;
+                        next_page_state.parallel_resume = out.parallel_resume;
                         next_page_f1 = f1_skip_depth;
                         break;
                     }
                     if out.turn_off_columns {
                         state.active_columns = None;
+                        state.column_border = None;
                     }
                     idx = out.next_tok;
+                    state.pass_columns(doc, tokens, columns_tok..idx, None);
                     line_start_tok = idx;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
-                last_break_footnotes_len = page_footnotes.len();
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    last_break_footnotes_len = page_footnotes.len();
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
                     ended_after_block = true;
@@ -5865,12 +8165,9 @@ fn layout_single_page(
                             &current,
                             line_spacing_fp16,
                             fb,
-                            (chrome.body_bottom_wpu
-                                - footnote_block_height_wpu(
-                                    &page_footnotes,
-                                    state.footnote_options.space_between_notes_wpu,
-                                ))
-                            .max(chrome.body_top_wpu),
+                            &page_footnotes,
+                            line_start_footnotes_len,
+                            &state,
                         ) {
                             page_ended_by_overflow = true;
                             next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -5915,28 +8212,30 @@ fn layout_single_page(
                 }
             }
 
+            if let Token::RawVariable(rv) = tok {
+                if let Some(on) = rv.block_protect() {
+                    if on {
+                        if block_protect_start.is_none() || block_protect_end.take().is_some() {
+                            block_protect_start = Some((line_start_tok, line_start_state.clone(), line_start_f1));
+                            above_block_protect =
+                                [lines.len(), table_rules.len(), table_fills.len(), line_start_footnotes_len];
+                        }
+                    } else {
+                        // The line this stands in belongs to the block, also an empty one.
+                        block_protect_end = Some(idx);
+                    }
+                }
+            }
+
             if state.apply_inline_formatting_token(tok, doc) {
                 if current.is_empty() {
+                    state.before_line();
                     line_just = state.justification;
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_spacing_fp16 = state.line_spacing_fp16;
                 }
                 idx += 1;
                 continue;
-            }
-
-            if let Token::RawVariable(rv) = tok {
-                if let Some(on) = rv.block_protect() {
-                    if on {
-                        if block_protect_start_tok.is_none() {
-                            block_protect_start_tok = Some(idx);
-                            block_protect_start_line_idx = lines.len();
-                        }
-                    } else {
-                        block_protect_start_tok = None;
-                    }
-                }
             }
 
             if matches!(tok, Token::RawSingleByte(0x8C | 0x88)) {
@@ -6055,65 +8354,46 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if rv.group == 0xE0 {
-                    match rv.tab_action() {
-                        Some(crate::codes::TabAction::LeftIndent) => {
-                            let (_, sp_st, _) = state.effective_style_and_offset(' ');
-                            let sp_em = metrics
-                                .char_width_em(&FontStyle { bold: false, ..sp_st }, ' ')
-                                as i64;
-                            let sp_wpu = div_round_i64(sp_em * sp_st.size_50pt as i64, SUB_WPU_PER_WPU);
-                            let cur_wpu = div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU);
-                            let (stop, _, _) =
-                                resolve_next_tab_stop(cur_wpu, sp_wpu, &state, options);
-                            state.temp_left_indent_wpu =
-                                stop.clamp(0, (page_width_wpu - state.margin_left_wpu) as i64 / 2)
-                                    as i32;
-                        }
-                        Some(crate::codes::TabAction::DoubleIndent) => {
-                            let (_, sp_st, _) = state.effective_style_and_offset(' ');
-                            let sp_em = metrics
-                                .char_width_em(&FontStyle { bold: false, ..sp_st }, ' ')
-                                as i64;
-                            let sp_wpu = div_round_i64(sp_em * sp_st.size_50pt as i64, SUB_WPU_PER_WPU);
-                            let cur_wpu = div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU);
-                            let (stop, _, _) =
-                                resolve_next_tab_stop(cur_wpu, sp_wpu, &state, options);
-                            let ind =
-                                stop.clamp(0, (page_width_wpu - state.margin_left_wpu) as i64 / 3)
-                                    as i32;
-                            state.temp_left_indent_wpu = ind;
-                            state.temp_right_indent_wpu = ind;
-                            line_margin_right =
-                                state.margin_right_wpu + state.temp_right_indent_wpu;
-                        }
-                        Some(crate::codes::TabAction::BackTab) => {
-                            let step = options.tab_interval_wpu.max(120);
-                            if current.last().is_some_and(|it| {
-                                it.kind == PendingKind::Tab && it.tab_meta.is_none()
-                            }) {
-                                if let Some(popped) = current.pop() {
-                                    cur_sub_wpu = (cur_sub_wpu - popped.sub_wpu_width).max(0);
-                                    last_break_after =
-                                        current.iter().rposition(|it| it.can_break_after);
-                                }
-                            } else {
-                                state.first_line_hang_wpu = (state.first_line_hang_wpu - step)
-                                    .max(-state.temp_left_indent_wpu.max(step));
-                                line_margin_left = (state.margin_left_wpu
-                                    + state.temp_left_indent_wpu
-                                    + state.first_line_hang_wpu)
-                                    .max(0);
-                            }
-                            idx += 1;
-                            continue;
-                        }
-                        _ => {}
-                    }
+                let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
+                if indent::is_ignored(tok, &current, &state)
+                    || indent::apply(rv, &mut current, margins, &mut state, metrics, options)
+                {
+                    cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
+                    last_break_after = current.iter().rposition(|it| it.can_break_after);
+                    idx += 1;
+                    continue;
                 }
+            }
+            if indent::is_ignored(tok, &current, &state) {
+                idx += 1;
+                continue;
             }
             ended_after_block = false;
 
+            // Every line starts beside the boxes, also an empty one.
+            let takes_room = match tok {
+                Token::RawVariable(rv) => rv.group == 0xE0 || rv.is_hard_eol() || rv.is_hard_eol_soft_page(),
+                _ => true,
+            };
+            if takes_room && current.is_empty() {
+                state.enter_frame(&mut y_top_wpu, &mut frames);
+            }
+            if takes_room && current.is_empty() && !active_exclusions.is_empty() && !empty_to_page_end {
+                let fb = default_metrics_for(&state, metrics);
+                match line_start_beside_boxes(
+                    &active_exclusions,
+                    &mut y_top_wpu,
+                    fb.line_height_wpu,
+                    page_width_wpu,
+                    state.line_margins().0,
+                    state.line_margins().1,
+                    chrome.body_bottom_wpu,
+                    (tokens, idx),
+                ) {
+                    Some(m) => (line_margin_left, line_margin_right) = m,
+                    None => empty_to_page_end = true,
+                }
+            }
             match tok {
                 Token::HardReturn => {
                     let fb = default_metrics_for(&state, metrics);
@@ -6123,12 +8403,9 @@ fn layout_single_page(
                         &current,
                         line_spacing_fp16,
                         fb,
-                        (chrome.body_bottom_wpu
-                            - footnote_block_height_wpu(
-                                &page_footnotes,
-                                state.footnote_options.space_between_notes_wpu,
-                            ))
-                        .max(chrome.body_top_wpu),
+                        &page_footnotes,
+                        line_start_footnotes_len,
+                        &state,
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -6161,19 +8438,17 @@ fn layout_single_page(
                     cur_sub_wpu = 0;
                     last_char = None;
                     last_break_after = None;
+                    y_top_wpu += state.space_below_paragraph(&lines);
                     cancel_next_hyphen = false;
-                    state.temp_left_indent_wpu = 0;
-                    state.temp_right_indent_wpu = 0;
-                    state.first_line_hang_wpu = 0;
+                    state.start_paragraph();
                     line_start_tok = idx + 1;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
-                last_break_footnotes_len = page_footnotes.len();
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    last_break_footnotes_len = page_footnotes.len();
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
                     idx += 1;
@@ -6187,12 +8462,9 @@ fn layout_single_page(
                         &current,
                         line_spacing_fp16,
                         fb,
-                        (chrome.body_bottom_wpu
-                            - footnote_block_height_wpu(
-                                &page_footnotes,
-                                state.footnote_options.space_between_notes_wpu,
-                            ))
-                        .max(chrome.body_top_wpu),
+                        &page_footnotes,
+                        line_start_footnotes_len,
+                        &state,
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -6225,19 +8497,17 @@ fn layout_single_page(
                     cur_sub_wpu = 0;
                     last_char = None;
                     last_break_after = None;
+                    y_top_wpu += state.space_below_paragraph(&lines);
                     cancel_next_hyphen = false;
-                    state.temp_left_indent_wpu = 0;
-                    state.temp_right_indent_wpu = 0;
-                    state.first_line_hang_wpu = 0;
+                    state.start_paragraph();
                     line_start_tok = idx + 1;
                     line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
-                last_break_footnotes_len = page_footnotes.len();
-                    line_margin_left = state.margin_left_wpu;
-                    line_margin_right = state.margin_right_wpu;
+                    last_break_footnotes_len = page_footnotes.len();
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
                     idx += 1;
@@ -6251,12 +8521,9 @@ fn layout_single_page(
                         &current,
                         line_spacing_fp16,
                         fb,
-                        (chrome.body_bottom_wpu
-                            - footnote_block_height_wpu(
-                                &page_footnotes,
-                                state.footnote_options.space_between_notes_wpu,
-                            ))
-                        .max(chrome.body_top_wpu),
+                        &page_footnotes,
+                        line_start_footnotes_len,
+                        &state,
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -6287,6 +8554,7 @@ fn layout_single_page(
                         Some((&mut hyperlinks, &hyperlink_defs)),
                     );
                     page_ended_by_hpg = true;
+                    state.start_paragraph();
                     next_page_start_tok = idx + 1;
                     next_page_state = state.clone();
                     next_page_f1 = f1_skip_depth;
@@ -6300,12 +8568,9 @@ fn layout_single_page(
                         &current,
                         line_spacing_fp16,
                         fb,
-                        (chrome.body_bottom_wpu
-                            - footnote_block_height_wpu(
-                                &page_footnotes,
-                                state.footnote_options.space_between_notes_wpu,
-                            ))
-                        .max(chrome.body_top_wpu),
+                        &page_footnotes,
+                        line_start_footnotes_len,
+                        &state,
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -6336,7 +8601,48 @@ fn layout_single_page(
                         Some((&mut hyperlinks, &hyperlink_defs)),
                     );
                     page_ended_by_hpg = true;
+                    state.start_paragraph();
                     next_page_start_tok = idx + 1;
+                    next_page_state = state.clone();
+                    next_page_f1 = f1_skip_depth;
+                    break;
+                }
+                Token::RawVariable(raw) if raw.force_page().is_some() => {
+                    let wanted = raw.force_page().unwrap_or(ForcedPage::New);
+                    let empty = current.is_empty()
+                        && lines.is_empty()
+                        && table_rules.is_empty()
+                        && graphics_boxes.is_empty();
+                    let first_line = empty || (lines.is_empty() && table_rules.is_empty());
+                    if !page_end::must_leave(wanted, displayed_page_number, first_line)
+                        || (empty && state.forced_page_at == Some(idx))
+                    {
+                        idx += 1;
+                        continue;
+                    }
+                    if !current.is_empty() {
+                        finalize_line_core(
+                            &mut lines,
+                            &mut y_top_wpu,
+                            page_width_wpu,
+                            std::mem::take(&mut current),
+                            line_start_tok,
+                            idx,
+                            line_margin_left,
+                            line_margin_right,
+                            line_just,
+                            line_spacing_fp16,
+                            LineBreakKind::HardPage,
+                            default_metrics_for(&state, metrics),
+                            if cursor_pos.is_none() { cursor_tok } else { None },
+                            &mut cursor_pos,
+                            Some((&mut hyperlinks, &hyperlink_defs)),
+                        );
+                        state.start_paragraph();
+                    }
+                    page_ended_by_hpg = true;
+                    state.forced_page_at = empty.then_some(idx);
+                    next_page_start_tok = idx;
                     next_page_state = state.clone();
                     next_page_f1 = f1_skip_depth;
                     break;
@@ -6348,32 +8654,31 @@ fn layout_single_page(
                 _ => {}
             }
 
-            if current.is_empty() && !active_exclusions.is_empty() {
-                let fb = default_metrics_for(&state, metrics);
-                let (eml, emr) = constrain_margins_for_exclusions(
-                    &active_exclusions,
-                    &mut y_top_wpu,
-                    fb.line_height_wpu,
-                    page_width_wpu,
-                    state.margin_left_wpu + state.temp_left_indent_wpu,
-                    state.margin_right_wpu + state.temp_right_indent_wpu,
-                );
-                line_margin_left = eml;
-                line_margin_right = emr;
-            }
-            let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(600) as i64
+            let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(MIN_LINE_WPU) as i64
                 * SUB_WPU_PER_WPU;
-            let eff_cur_sub = effective_line_end_sub(&current, None, max_sub);
-            let Some(mut item) = make_token_pending_item(
-                tok,
-                idx,
-                eff_cur_sub,
-                &state,
-                metrics,
-                options,
-                last_char.as_ref(),
-            ) else {
-                idx += 1;
+            let eff_cur_sub = current.end_sub(None, max_sub);
+            let merge_char = merge_text.as_mut().filter(|m| m.0 == idx).and_then(|m| m.1.pop());
+            let number = number_text.as_mut().filter(|n| n.0 == idx);
+            let is_number = number.is_some();
+            let item = match (merge_char, number) {
+                (Some(ch), _) => Some(make_merge_pending_item(idx, ch, &state, metrics, options)),
+                (None, Some(n)) => n
+                    .1
+                    .pop()
+                    .map(|ch| make_char_pending_item(idx, ch, &state, metrics, options, last_char.as_ref())),
+                (None, None) => make_token_pending_item(
+                    tok,
+                    idx,
+                    eff_cur_sub,
+                    line_margin_left,
+                    &state,
+                    metrics,
+                    options,
+                    last_char.as_ref(),
+                ),
+            };
+            let Some(mut item) = item else {
+                idx += usize::from(!is_number);
                 continue;
             };
             item.hyperlink_slot = active_hyperlink_slot;
@@ -6384,13 +8689,38 @@ fn layout_single_page(
                 last_char = Some((ch, st.clone()));
             }
 
-            let would_overflow = effective_line_end_sub(&current, Some(&item), max_sub) > max_sub;
+            let would_overflow = overflows(
+                current.end_sub(Some(&item), max_sub),
+                current.end_sub(None, max_sub),
+                max_sub,
+                line_just,
+                last_break_after,
+                &current,
+                state.hzone_right_256,
+            );
+            let tab_starts_line = tab_starts_line(&item, &mut current, max_sub);
+            if tab_starts_line {
+                last_break_after = Some(current.len() - 1);
+                last_break_state = state.clone();
+                last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
+            }
+            let would_overflow = would_overflow || tab_starts_line;
 
-            // Soft spaces at the right margin stay on the current line (suppressed at wrap).
-            if would_overflow && !item.suppress_at_wrap && !current.is_empty() {
+            // Spaces at the right margin stay on the current line, but only two that do not fit.
+            let ends_line = spaces_end_line(&item, &mut current, max_sub);
+            if ends_line {
+                last_break_after = Some(current.len());
+                last_break_state = state.clone();
+                last_break_f1 = f1_skip_depth;
+                last_break_footnotes_len = page_footnotes.len();
+                current.push(item.clone());
+            }
+            if would_overflow && (ends_line || !item.suppress_at_wrap) && !current.is_empty() {
+                state.indents.first_line = false;
                 let fb = default_metrics_for(&state, metrics);
                 // Auto H-Zone hyphenation when enabled and no explicit break sits inside the word.
-                if state.hyphenation_enabled && !cancel_next_hyphen {
+                if state.hyphenation_enabled && !state.foreign_language && !cancel_next_hyphen {
                     if let Some((cur_ch, _, _)) = item.glyph {
                         if cur_ch.is_ascii_alphabetic() {
                             let w_start = current
@@ -6479,12 +8809,9 @@ fn layout_single_page(
                         head_slice,
                         line_spacing_fp16,
                         fb,
-                        (chrome.body_bottom_wpu
-                            - footnote_block_height_wpu(
-                                &page_footnotes,
-                                state.footnote_options.space_between_notes_wpu,
-                            ))
-                        .max(chrome.body_top_wpu),
+                        &page_footnotes[..last_break_footnotes_len.max(line_start_footnotes_len)],
+                        line_start_footnotes_len,
+                        &state,
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -6502,7 +8829,7 @@ fn layout_single_page(
                         tokens.get(current[break_after].token_index),
                         Some(Token::RawSingleByte(crate::codes::HYPH_SOFT))
                     );
-                    let tail: Vec<PendingItem> = current.drain(break_after + 1..).collect();
+                    let tail = current.split_off(break_after + 1);
                     if broke_at_soft_hyph {
                         let h = make_char_pending_item(
                             current[break_after].token_index,
@@ -6532,15 +8859,22 @@ fn layout_single_page(
                         &mut cursor_pos,
                         Some((&mut hyperlinks, &hyperlink_defs)),
                     );
-                    line_start_tok = tail.first().map(|it| it.token_index).unwrap_or(idx);
-                    line_start_state = last_break_state.clone();
+                    let filled_from = line_start_tok;
+                    line_start_tok = tail.first().map_or(idx + usize::from(ends_line), |it| it.token_index);
+                    last_break_state.indents.first_line = false;
+                    let start_state = std::mem::replace(&mut line_start_state, last_break_state.clone());
+                    paragraph_lines.push(LineStart {
+                        token: filled_from,
+                        state: start_state,
+                        f1: line_start_f1,
+                        footnotes: line_start_footnotes_len,
+                    });
                     line_start_f1 = last_break_f1;
                     line_start_footnotes_len = last_break_footnotes_len;
                     if line_start_tok > resume_tok {
                         line_start_tok = resume_tok;
                     }
-                    line_margin_left = state.margin_left_wpu + state.temp_left_indent_wpu;
-                    line_margin_right = state.margin_right_wpu + state.temp_right_indent_wpu;
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     if !active_exclusions.is_empty() {
                         let (eml, emr) = constrain_margins_for_exclusions(
                             &active_exclusions,
@@ -6566,12 +8900,9 @@ fn layout_single_page(
                         &current,
                         line_spacing_fp16,
                         fb,
-                        (chrome.body_bottom_wpu
-                            - footnote_block_height_wpu(
-                                &page_footnotes,
-                                state.footnote_options.space_between_notes_wpu,
-                            ))
-                        .max(chrome.body_top_wpu),
+                        &page_footnotes,
+                        line_start_footnotes_len,
+                        &state,
                     ) {
                         page_ended_by_overflow = true;
                         next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -6604,15 +8935,19 @@ fn layout_single_page(
                     );
                     cur_sub_wpu = 0;
                     last_break_after = None;
+                    paragraph_lines.push(LineStart {
+                        token: line_start_tok,
+                        state: std::mem::replace(&mut line_start_state, state.clone()),
+                        f1: line_start_f1,
+                        footnotes: line_start_footnotes_len,
+                    });
                     line_start_tok = item.token_index;
-                    line_start_state = state.clone();
                     line_start_f1 = f1_skip_depth;
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_state = state.clone();
                     last_break_f1 = f1_skip_depth;
-                last_break_footnotes_len = page_footnotes.len();
-                    line_margin_left = state.margin_left_wpu + state.temp_left_indent_wpu;
-                    line_margin_right = state.margin_right_wpu + state.temp_right_indent_wpu;
+                    last_break_footnotes_len = page_footnotes.len();
+                    (line_margin_left, line_margin_right) = state.line_margins();
                     if !active_exclusions.is_empty() {
                         let (eml, emr) = constrain_margins_for_exclusions(
                             &active_exclusions,
@@ -6630,6 +8965,13 @@ fn layout_single_page(
                 }
             }
 
+            if ends_line {
+                idx += 1;
+                continue;
+            }
+            if would_overflow {
+                move_tab(&mut item, tok, &mut current, max_sub_of(page_width_wpu, line_margin_left, line_margin_right), line_margin_left, &state, metrics, options);
+            }
             if item.kind == PendingKind::Space || item.kind == PendingKind::Tab {
                 cancel_next_hyphen = false;
             }
@@ -6641,7 +8983,9 @@ fn layout_single_page(
                 last_break_footnotes_len = page_footnotes.len();
             }
             current.push(item);
-            idx += 1;
+            if !is_number && merge_text.as_ref().is_none_or(|m| m.0 != idx || m.1.is_empty()) {
+                idx += 1;
+            }
         }
 
         if trigger_hoist {
@@ -6652,7 +8996,9 @@ fn layout_single_page(
             max_inspected_tok = max_inspected_tok.max(tokens.len());
         }
 
-        if page_start_tok >= tokens.len() && !state.pending_endnotes.is_empty() {
+        if page_start_tok >= tokens.len()
+            && (!state.pending_endnotes.is_empty() || !page_footnotes.is_empty())
+        {
             ended_after_block = true;
         }
 
@@ -6673,12 +9019,9 @@ fn layout_single_page(
                     &current,
                     line_spacing_fp16,
                     fb,
-                    (chrome.body_bottom_wpu
-                        - footnote_block_height_wpu(
-                            &page_footnotes,
-                            state.footnote_options.space_between_notes_wpu,
-                        ))
-                    .max(chrome.body_top_wpu),
+                    &page_footnotes,
+                    line_start_footnotes_len,
+                    &state,
                 ) {
                     page_ended_by_overflow = true;
                     next_page_start_tok = if line_start_tok <= page_start_tok {
@@ -6733,6 +9076,16 @@ fn layout_single_page(
             continue;
         }
 
+        let moved: Vec<usize> = page_boxes.range(next_page_start_tok..).map(|(&t, _)| t).collect();
+        if !moved.is_empty() && box_retries < MAX_BOX_RETRIES {
+            for t in moved {
+                page_boxes.remove(&t);
+                late_boxes.insert(t);
+            }
+            box_retries += 1;
+            continue;
+        }
+
         // Apply deferred tokens that ended up inside this page so the next page sees them.
         let mut dummy_sup = 0u8;
         for d_idx in deferred_page_tokens {
@@ -6744,27 +9097,44 @@ fn layout_single_page(
         }
 
         // Block Protect rewind: keep protected spans intact on the next page when possible.
-        if page_ended_by_overflow && state.in_block_protect {
-            if let Some(bp_tok) = block_protect_start_tok {
-                if block_protect_start_line_idx > 0 && bp_tok > page_start_tok {
-                    lines.truncate(block_protect_start_line_idx);
+        if page_ended_by_overflow && block_protect_end.is_none_or(|end| end >= line_start_tok) {
+            if let Some((bp_tok, bp_state, bp_f1)) = block_protect_start {
+                let [above, rules, fills, footnotes] = above_block_protect;
+                if above > 0 && bp_tok > page_start_tok {
+                    lines.truncate(above);
+                    table_rules.truncate(rules);
+                    table_fills.truncate(fills);
+                    page_footnotes.truncate(footnotes);
                     next_page_start_tok = bp_tok;
-                    next_page_state.in_block_protect = true;
+                    // What was already placed of columns or a table is not on this page any more.
+                    next_page_state = bp_state;
+                    next_page_f1 = bp_f1;
                 }
             }
         }
 
         // Widow/Orphan protection across soft page breaks (prevent 1-line orphan or widow split).
-        if page_ended_by_overflow && state.widow_orphan && lines.len() >= 2 {
-            let last_idx = lines.len() - 1;
-            let last_is_soft = lines[last_idx].ended_by == LineBreakKind::SoftReturn;
-            let prev_is_soft = lines[last_idx - 1].ended_by == LineBreakKind::SoftReturn;
-            if last_is_soft && !prev_is_soft {
-                // Single orphan line at bottom of this page: push it to the next page.
-                let pushed = lines.pop().expect("len >= 2");
-                next_page_start_tok = pushed.start_token;
+        // The rest of a table or of parallel columns continues beside what is already placed, so
+        // no line of them can move alone.
+        let continues =
+            next_page_state.table_resume.is_some() || !next_page_state.parallel_resume.is_empty();
+        if page_ended_by_overflow && state.widow_orphan && lines.len() >= 2 && !continues {
+            let soft = lines.iter().rev().take_while(|l| l.ended_by == LineBreakKind::SoftReturn).count();
+            let ends_with_next = tokens.get(idx).is_none_or(page_end::ends_paragraph);
+            let moved = page_end::lines_to_move(soft, ends_with_next);
+            if moved > 0 && moved < lines.len() {
+                if let Some(start) = paragraph_lines.back(moved) {
+                    lines.truncate(lines.len() - moved);
+                    page_footnotes.truncate(start.footnotes);
+                    next_page_start_tok = start.token;
+                    next_page_state = start.state;
+                    next_page_f1 = start.f1;
+                    cursor_pos = cursor_pos.filter(|c| c.line_index < lines.len());
+                }
             }
         }
+
+        para_border::draw(frames, &lines, &mut table_fills, &mut table_rules);
 
         // Center Current Page / Center Pages: vertically center body content between margins.
         if (state.center_current_page || state.center_pages) && !lines.is_empty() {
@@ -6816,12 +9186,21 @@ fn layout_single_page(
             let eff_bot = (chrome.body_bottom_wpu
                 - footnote_block_height_wpu(
                     &page_footnotes,
-                    state.footnote_options.space_between_notes_wpu,
+                    NoteSpace::of(&state.footnote_options),
                 ))
             .max(chrome.body_top_wpu);
-            let allow_first_overflow = !lines.is_empty() || !page_footnotes.is_empty();
-            if allow_first_overflow {
-                y_top_wpu = y_top_wpu.saturating_add(200);
+            let page_is_empty = lines.is_empty() && page_footnotes.is_empty();
+            // The notes start on the empty line behind the last Hard Return, and below columns as
+            // other text does.
+            let empty_end = lines.last().filter(|l| {
+                l.glyphs.is_empty() && l.ended_by == LineBreakKind::EndOfDocument && l.start_token >= tokens.len()
+            });
+            if let Some(line) = empty_end {
+                y_top_wpu = line.y_top_wpu;
+            } else if let Some(def) = state.active_columns.as_ref().filter(|_| ended_after_block && !lines.is_empty()) {
+                let line = default_metrics_for(&state, metrics).line_height_wpu;
+                let gap = div_round_i64(i64::from(line) * i64::from(def.row_spacing_fp16), 65_536) as i32;
+                y_top_wpu = if column_notes.is_empty() { y_top_wpu + gap.max(0) } else { chrome.body_bottom_wpu };
             }
             let mut pending_tmp = std::mem::take(&mut next_page_state.pending_endnotes);
             let overflowed_en = layout_pending_endnotes_into(
@@ -6830,7 +9209,7 @@ fn layout_single_page(
                 &mut endnote_lines,
                 &mut y_top_wpu,
                 eff_bot,
-                allow_first_overflow,
+                page_is_empty,
                 &next_page_state,
                 initial_font_family,
                 initial_size_50pt,
@@ -6845,24 +9224,39 @@ fn layout_single_page(
             }
         }
 
-        // Position collected footnotes flush above chrome.body_bottom_wpu (clamped below body end on line-0 overflow).
-        let mut footnote_lines: Vec<LayoutLine> = Vec::new();
-        let mut footnote_rules: Vec<LayoutRule> = Vec::new();
+        // Position collected footnotes flush above chrome.body_bottom_wpu; what does not fit below
+        // the text continues on the next page.
+        let mut footnote_lines = column_notes.lines;
+        let mut footnote_rules = column_notes.rules;
+        if !column_notes.rest.is_empty() {
+            next_page_state.footnote_carry = column_notes.rest;
+            page_ended_by_overflow |= !page_ended_by_hpg;
+        }
         if !page_footnotes.is_empty() {
-            let gap = state.footnote_options.space_between_notes_wpu.max(0);
+            let gap = NoteSpace::of(&state.footnote_options);
+            let line_bottom = |l: &LayoutLine| l.y_top_wpu + l.line_height_wpu;
+            let content_end_y = lines
+                .iter()
+                .chain(&endnote_lines)
+                .map(line_bottom)
+                // The notes may begin in the space below the text of the last table row.
+                .chain(table_rules.iter().map(|r| r.y1_wpu - crate::native_table::DEFAULT_ROW_MARGIN_BOTTOM))
+                .fold(chrome.body_top_wpu, i32::max);
+            let (placed, rest) = fit_footnotes(
+                std::mem::take(&mut page_footnotes),
+                gap,
+                chrome.body_bottom_wpu - content_end_y,
+                only_footnotes,
+            );
+            page_footnotes = placed;
+            if !rest.is_empty() {
+                next_page_state.footnote_carry = rest;
+                page_ended_by_overflow |= !page_ended_by_hpg;
+            }
             let fn_block_h = footnote_block_height_wpu(&page_footnotes, gap);
-            let body_end_y = lines
-                .last()
-                .map(|l| l.y_top_wpu + l.line_height_wpu)
-                .unwrap_or(chrome.body_top_wpu);
-            let endnote_end_y = endnote_lines
-                .last()
-                .map(|l| l.y_top_wpu + l.line_height_wpu)
-                .unwrap_or(body_end_y);
-            let min_fn_block_top = body_end_y.max(endnote_end_y);
-            let fn_block_top = (chrome.body_bottom_wpu - fn_block_h).max(min_fn_block_top);
-            let sep_y = fn_block_top + 200;
-            if state.footnote_options.separator_width_wpu > 0 {
+            let fn_block_top = chrome.body_bottom_wpu - fn_block_h;
+            let sep_y = fn_block_top + state.footnote_options.space_above_separator_wpu;
+            if state.footnote_options.separator_width_wpu > 0 && !page_footnotes.is_empty() {
                 footnote_rules.push(LayoutRule {
                     x0_wpu: page_margin_left,
                     y0_wpu: sep_y,
@@ -6872,10 +9266,10 @@ fn layout_single_page(
                     rgb: [0, 0, 0],
                 });
             }
-            let mut fn_y = fn_block_top + FOOTNOTE_SEP_HEADER_WPU;
+            let mut fn_y = fn_block_top + gap.head;
             for (i, mut nlines) in page_footnotes.into_iter().enumerate() {
                 if i > 0 {
-                    fn_y = fn_y.saturating_add(gap);
+                    fn_y = fn_y.saturating_add(gap.between);
                 }
                 let nh = nlines
                     .last()
@@ -6893,7 +9287,22 @@ fn layout_single_page(
             bookmark_log.retain(|(ti, _, _)| *ti < next_page_start_tok);
             graphics_boxes.retain(|b| b.token_index < next_page_start_tok);
         }
-        sync_inline_boxes_to_lines(&lines, &mut graphics_boxes);
+        table_rules.append(&mut chrome.rules);
+        table_fills.append(&mut chrome.fills);
+        boxes::sync_inline_boxes(&lines, &mut graphics_boxes);
+        graphics_boxes.splice(0..0, std::mem::take(&mut chrome.watermark.boxes));
+        boxes::collect_boxes(&mut lines, &mut graphics_boxes);
+        let body_boxes = graphics_boxes.len();
+        for part in [
+            &mut chrome.header_lines,
+            &mut chrome.footer_lines,
+            &mut footnote_lines,
+            &mut endnote_lines,
+        ] {
+            boxes::collect_boxes(part, &mut graphics_boxes);
+        }
+        // Their tokens belong to other texts, not to that of the document.
+        graphics_boxes[body_boxes..].iter_mut().for_each(|b| b.token_index = 0);
         let mut bookmark_targets: BTreeMap<String, i32> = BTreeMap::new();
         for (_, name, by) in bookmark_log {
             bookmark_targets.entry(name).or_insert(by);
@@ -6901,14 +9310,21 @@ fn layout_single_page(
 
         // Center Current Page applies strictly to the single page where it was active.
         next_page_state.center_current_page = false;
+        if let (Some(slot), Some(grid)) = (sheet_slot, next_page_state.sheet) {
+            if next_page_state.sheet == state.sheet {
+                next_page_state.sheet_index = (slot.index + 1) % grid.pages().max(1);
+            }
+        }
 
         break SinglePageOutcome {
             page_layout: PageLayout {
+                outline_draft_bounds: None,
                 page_index,
                 displayed_page_number,
                 page_number_method,
                 page_width_wpu,
                 page_height_wpu,
+                sheet: sheet_slot,
                 margin_left_wpu: page_margin_left,
                 margin_right_wpu: page_margin_right,
                 margin_top_wpu: page_margin_top,
@@ -6923,7 +9339,7 @@ fn layout_single_page(
                 footer_lines: chrome.footer_lines,
                 page_number_line: chrome.page_number_line,
                 lines,
-                watermark_lines: chrome.watermark_lines,
+                watermark_lines: chrome.watermark.lines,
                 footnote_lines,
                 footnote_rules,
                 endnote_lines,
@@ -6947,187 +9363,198 @@ fn layout_single_page(
     }
 }
 
-fn apply_eof_cursor_fallback(pages: &mut [PageLayout], cursor_tok: usize) -> Option<DocumentCursor> {
-    let last_page = pages.iter_mut().rev().find(|p| !p.lines.is_empty())?;
-    let last_line = last_page.lines.last()?;
-    let c = LayoutCursor {
-        token_index: cursor_tok,
-        line_index: last_line.line_index,
-        x_wpu: last_line.x_start_wpu + last_line.width_wpu,
-        y_top_wpu: last_line.y_top_wpu,
-        baseline_y_wpu: last_line.baseline_y_wpu,
-        line_height_wpu: last_line.line_height_wpu,
+/// Take the caret from a page that placed it on text it does not show. A page can read past its
+/// own end (kept lines, columns, block protection), and the text there belongs to the next page.
+fn drop_foreign_cursor(out: &mut SinglePageOutcome, page_start: usize, doc_len: usize) {
+    let Some(tok) = out.page_layout.cursor.map(|c| c.token_index) else {
+        return;
     };
-    last_page.cursor = Some(c);
-    Some(DocumentCursor {
-        page_index: last_page.page_index,
-        displayed_page_number: last_page.displayed_page_number,
-        cursor: c,
-    })
+    let next = out.next_page_start_tok;
+    // A table or parallel columns that go on start on the next page at their first token again.
+    let continues = out.next_page_state.table_resume.is_some()
+        || !out.next_page_state.parallel_resume.is_empty();
+    let shown = || {
+        out.page_layout
+            .lines
+            .iter()
+            .any(|l| l.start_token <= tok && tok <= l.end_token)
+    };
+    let own = if tok < page_start {
+        shown()
+    } else if tok >= next {
+        next >= doc_len && !out.ended_by_hpg || continues && shown()
+    } else {
+        true
+    };
+    if !own {
+        out.page_layout.cursor = None;
+    }
 }
 
-fn shift_page_tokens(page: &mut PageLayout, delta: isize) {
-    let shift = |idx: usize| -> usize { idx.checked_add_signed(delta).unwrap_or(0) };
-    for line in &mut page.lines {
-        line.start_token = shift(line.start_token);
-        line.end_token = shift(line.end_token);
-        for g in &mut line.glyphs {
-            g.token_index = shift(g.token_index);
+/// Place the caret of a token that no page shows after the text before it, if `page` has lines.
+fn place_lost_cursor(page: &mut Arc<PageLayout>, tok: usize) -> Option<DocumentCursor> {
+    let line = page
+        .lines
+        .iter()
+        .rev()
+        .find(|l| l.start_token <= tok)
+        .or(page.lines.last())?;
+    let cursor = LayoutCursor {
+        token_index: tok,
+        line_index: line.line_index,
+        x_wpu: line.x_start_wpu + line.width_wpu,
+        y_top_wpu: line.y_top_wpu,
+        baseline_y_wpu: line.baseline_y_wpu,
+        line_height_wpu: line.line_height_wpu,
+    };
+    Arc::make_mut(page).cursor = Some(cursor);
+    Some(page.document_cursor(cursor))
+}
+
+/// The state in which the page after `out` starts. `None` if there is no such page, else whether
+/// it must exist even without text.
+fn next_page_entry(doc: &Document, out: &SinglePageOutcome) -> (LayoutState, Option<bool>) {
+    let mut state = out.next_page_state.clone();
+    state.displayed_page_number = out.page_layout.displayed_page_number.saturating_add(1);
+    state.part_numbers.add_pages(1);
+    apply_due_delayed_codes(doc, &mut state);
+    let at_end = out.next_page_start_tok >= doc.tokens().len();
+    let force = out.ended_by_hpg
+        || (at_end && (out.ended_by_overflow || !state.pending_endnotes.is_empty()));
+    (state, (force || !at_end).then_some(force))
+}
+
+/// Count delayed codes down by one page and apply those that are due.
+fn apply_due_delayed_codes(doc: &Document, next_state: &mut LayoutState) {
+    if !next_state.delayed_codes.is_empty() {
+        let mut due_pids = Vec::new();
+        let mut still_waiting = Vec::new();
+        // A packet due on one page is applied once, in place of its last request: a packet
+        // that delays itself several times would otherwise multiply on every page.
+        let mut seen = BTreeSet::new();
+        for (rem, pid) in next_state.delayed_codes.drain(..).rev() {
+            let next_rem = rem.saturating_sub(1);
+            if !seen.insert((next_rem, pid)) {
+                continue;
+            }
+            if next_rem == 0 {
+                due_pids.push(pid);
+            } else {
+                still_waiting.push((next_rem, pid));
+            }
+        }
+        due_pids.reverse();
+        still_waiting.reverse();
+        next_state.delayed_codes = still_waiting;
+        let mut dummy_sup = 0u8;
+        for pid in due_pids {
+            if let Some(sub_toks) = doc.subdocument_tokens(pid) {
+                for stok in &sub_toks {
+                    next_state.apply_page_token(stok, &mut dummy_sup, doc);
+                    next_state.apply_inline_formatting_token(stok, doc);
+                }
+            }
         }
     }
-    for cm in &mut page.comments {
-        cm.token_index = shift(cm.token_index);
-    }
 }
 
-fn shift_checkpoint_tokens(cp: &mut CachedPageCheckpoint, delta: isize) {
-    let shift = |idx: usize| -> usize { idx.checked_add_signed(delta).unwrap_or(0) };
-    cp.page_start_tok = shift(cp.page_start_tok);
-    cp.max_inspected_tok = shift(cp.max_inspected_tok);
-    if let Some(ref mut tr) = cp.entry_state.table_resume {
-        tr.table_start_tok = shift(tr.table_start_tok);
-    }
-}
+/// How often a document that prints its page count is laid out again because the count changed.
+const MAX_TOTAL_PAGE_PASSES: u8 = 3;
 
-fn layout_all_pages_pass_with_checkpoints(
+/// Lay out all pages; also returns whether one of them prints the page count.
+fn layout_all_pages_pass(
     doc: &Document,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
     estimated_total_pages: usize,
-) -> (DocumentLayout, Vec<CachedPageCheckpoint>, bool) {
+) -> (DocumentLayout, bool) {
     let tokens = doc.tokens();
     let cursor_tok = doc.cursor();
-    let initial_state = LayoutState::from_document(doc, options);
-    let initial_font_family = initial_state.base_family.clone();
-    let initial_size_50pt = initial_state.base_size_50pt;
-
-    let mut page_entry_state = initial_state;
-    let mut page_start_tok = 0usize;
-    let mut f1_skip_depth_at_page_start = 0usize;
-    let mut force_next_page = false;
+    let mut state = LayoutState::from_document(doc, options);
+    let initial_font_family = state.base_family;
+    let initial_size_50pt = state.base_size_50pt;
+    let scratch = LayoutScratch::default();
+    let mut start_tok = 0usize;
+    let mut f1_skip_depth = 0usize;
     let mut uses_total_pages = false;
-    let mut pages: Vec<PageLayout> = Vec::new();
-    let mut checkpoints: Vec<CachedPageCheckpoint> = Vec::new();
-    let mut doc_cursor: Option<DocumentCursor> = None;
+    let mut pages: Vec<Arc<PageLayout>> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut cursor: Option<DocumentCursor> = None;
 
-    while page_start_tok < tokens.len() || force_next_page || pages.is_empty() {
-        let entry_force = force_next_page;
-        force_next_page = false;
-        let page_index = pages.len();
-
-        let out = layout_single_page(
+    loop {
+        let mut out = layout_single_page(
             doc,
             tokens,
-            page_index,
-            page_start_tok,
-            &page_entry_state,
-            f1_skip_depth_at_page_start,
+            pages.len(),
+            start_tok,
+            &state,
+            f1_skip_depth,
             &initial_font_family,
             initial_size_50pt,
             estimated_total_pages,
             metrics,
             options,
-            if doc_cursor.is_none() {
+            if cursor.is_none() {
                 Some(cursor_tok)
             } else {
                 None
             },
+            &scratch,
         );
-
+        drop_foreign_cursor(&mut out, start_tok, tokens.len());
         uses_total_pages |= out.page_uses_total_pages;
-        checkpoints.push(CachedPageCheckpoint {
-            page_start_tok,
-            entry_state: page_entry_state,
-            entry_f1_skip_depth: f1_skip_depth_at_page_start,
-            entry_force_next_page: entry_force,
-            max_inspected_tok: out.max_inspected_tok,
-            page_uses_total_pages: out.page_uses_total_pages,
-        });
-
-        if let Some(c) = out.page_layout.cursor {
-            if doc_cursor.is_none() {
-                doc_cursor = Some(DocumentCursor {
-                    page_index: out.page_layout.page_index,
-                    displayed_page_number: out.page_layout.displayed_page_number,
-                    cursor: c,
-                });
-            }
-        }
-        let mut next_state = out.next_page_state;
-        next_state.displayed_page_number =
-            out.page_layout.displayed_page_number.saturating_add(1);
-        if !next_state.delayed_codes.is_empty() {
-            let mut due_pids = Vec::new();
-            let mut still_waiting = Vec::new();
-            for (rem, pid) in next_state.delayed_codes.drain(..) {
-                let next_rem = rem.saturating_sub(1);
-                if next_rem == 0 {
-                    due_pids.push(pid);
-                } else {
-                    still_waiting.push((next_rem, pid));
-                }
-            }
-            next_state.delayed_codes = still_waiting;
-            let mut dummy_sup = 0u8;
-            for pid in due_pids {
-                if let Some(sub_toks) = doc.subdocument_tokens(pid) {
-                    for stok in &sub_toks {
-                        next_state.apply_page_token(stok, &mut dummy_sup, doc);
-                        next_state.apply_inline_formatting_token(stok, doc);
-                    }
-                }
-            }
-        }
-        pages.push(out.page_layout);
-
-        if out.ended_by_hpg
-            || (out.ended_by_overflow && out.next_page_start_tok >= tokens.len())
-            || (!next_state.pending_endnotes.is_empty() && out.next_page_start_tok >= tokens.len())
-        {
-            force_next_page = true;
-        }
-        page_start_tok = out.next_page_start_tok;
-        page_entry_state = next_state;
-        f1_skip_depth_at_page_start = out.next_f1;
-
-        if !out.ended_by_hpg && !out.ended_by_overflow && !force_next_page && page_start_tok >= tokens.len() {
+        cursor = cursor.or(out
+            .page_layout
+            .cursor
+            .map(|c| out.page_layout.document_cursor(c)));
+        let (next_state, more) = next_page_entry(doc, &out);
+        starts.push(start_tok);
+        pages.push(Arc::new(out.page_layout));
+        if more.is_none() {
             break;
         }
+        start_tok = out.next_page_start_tok;
+        state = next_state;
+        f1_skip_depth = out.next_f1;
     }
 
-    if doc_cursor.is_none() {
-        doc_cursor = apply_eof_cursor_fallback(&mut pages, cursor_tok);
-    }
-
+    let holder = starts.partition_point(|&s| s <= cursor_tok);
+    let cursor = cursor.or_else(|| {
+        pages[..holder]
+            .iter_mut()
+            .rev()
+            .find_map(|p| place_lost_cursor(p, cursor_tok))
+    });
     let total_pages = pages.len();
     (
         DocumentLayout {
             pages,
-            cursor: doc_cursor,
+            cursor,
             total_pages,
         },
-        checkpoints,
         uses_total_pages,
     )
 }
 
 /// Lay out all pages of the document in WPU coordinates (1200 units/inch).
 ///
-/// Runs a bounded second pass automatically when headers, footers, or page number formats
-/// reference `[Total Pgs]` and the page count differs from 1.
+/// Lays the document out again when headers, footers, or page number formats reference
+/// `[Total Pgs]` and the page count was another one.
 pub fn layout_document_pages(
     doc: &Document,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> DocumentLayout {
-    let (layout, _, uses_total_pages) =
-        layout_all_pages_pass_with_checkpoints(doc, metrics, options, 1);
-    if uses_total_pages && layout.total_pages != 1 {
-        let est = layout.total_pages;
-        layout_all_pages_pass_with_checkpoints(doc, metrics, options, est).0
-    } else {
-        layout
+    let mut printed = 1;
+    let (mut layout, uses_total_pages) = layout_all_pages_pass(doc, metrics, options, printed);
+    for _ in 0..MAX_TOTAL_PAGE_PASSES {
+        if !uses_total_pages || shown_total_pages(&layout.pages) == printed {
+            break;
+        }
+        printed = shown_total_pages(&layout.pages);
+        layout = layout_all_pages_pass(doc, metrics, options, printed).0;
     }
+    layout
 }
 
 /// Collect TOC, Index, Table of Authorities, and Cross-Reference target metadata mapped onto
@@ -7137,6 +9564,7 @@ pub fn collect_layout_index(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> LayoutIndexData {
+    use crate::refs::RefCode;
     let layout = layout_document_pages(doc, metrics, options);
     let tokens = doc.tokens();
     let tok_len = tokens.len();
@@ -7170,40 +9598,34 @@ pub fn collect_layout_index(
         }
     }
 
-    // Pre-scan Full Form TOA marks so Short Form references map to the right section.
-    let mut toa_sections: BTreeMap<String, u8> = BTreeMap::new();
-    let mut gen_depth = 0usize;
-    for tok in tokens.iter() {
-        if let Token::RawVariable(rv) = tok {
-            if rv.is_gen_txt_begin() {
-                gen_depth = gen_depth.saturating_add(1);
-                continue;
-            }
-            if rv.is_gen_txt_end() {
-                gen_depth = gen_depth.saturating_sub(1);
-                continue;
-            }
-            if gen_depth == 0 {
-                if let Some((sec, short, _)) = rv.mark_toa_full() {
-                    if !short.trim().is_empty() {
-                        toa_sections.insert(short.trim().to_ascii_lowercase(), sec);
-                    }
-                }
-            }
-        }
-    }
-
     let mut data = LayoutIndexData::default();
     let mut footnote_seq = 0u32;
     let mut endnote_seq = 0u32;
-    let mut active_outline_preset = crate::outline::OutlinePreset::Outline;
-    let mut outline_counts = [0u32; 8];
+    let mut outline = crate::outline::OutlineState::default();
     let mut last_outline_marker = String::new();
     let mut counters = crate::outline::CounterState::new();
-    let mut active_toc: Option<(u8, String, (u32, PageNumberMethod))> = None;
-    gen_depth = 0;
+    let mut part_numbers = PartNumbers::default();
+    let mut page_starts = layout.pages.iter().skip(1).map(|p| p.lines.first().map_or(0, |l| l.start_token)).peekable();
+    let mut active_toc: Option<(u8, Vec<Token>, (u32, PageNumberMethod))> = None;
+    let mut active_list: Option<(String, Vec<Token>, (u32, PageNumberMethod))> = None;
+    let mut gen_depth = 0usize;
+    let mut deleted_depth = 0usize;
 
     for (idx, tok) in tokens.iter().enumerate() {
+        while page_starts.next_if(|&start| start <= idx).is_some() {
+            part_numbers.add_pages(1);
+        }
+        if let Token::RawFixed { code: 0xF1, payload } = tok {
+            match payload.first() {
+                Some(0) => deleted_depth += 1,
+                Some(1) => deleted_depth = deleted_depth.saturating_sub(1),
+                _ => {}
+            }
+            continue;
+        }
+        if deleted_depth > 0 {
+            continue;
+        }
         if let Token::RawVariable(rv) = tok {
             if rv.is_gen_txt_begin() {
                 gen_depth = gen_depth.saturating_add(1);
@@ -7226,596 +9648,114 @@ pub fn collect_layout_index(
                     crate::codes::NoteKind::Footnote => footnote_seq = footnote_seq.saturating_add(1),
                     crate::codes::NoteKind::Endnote => endnote_seq = endnote_seq.saturating_add(1),
                 }
-            } else if let Some((preset, pid_opt)) = rv.outline_define() {
-                active_outline_preset = pid_opt
-                    .and_then(|pid| doc.wpd_prefix().and_then(|p| p.outline_style_by_pid(pid)))
-                    .map(|s| s.preset)
-                    .unwrap_or(preset);
-                outline_counts = [0u32; 8];
-            } else if let Some((lvl, is_bullet)) = rv.outline_item_on() {
-                if is_bullet {
-                    last_outline_marker =
-                        crate::outline::OutlinePreset::bullet_for_level(lvl).to_string();
-                } else {
-                    crate::outline::advance_outline_counts(&mut outline_counts, lvl);
-                    last_outline_marker = crate::outline::format_outline_marker(
-                        active_outline_preset,
-                        lvl,
-                        &outline_counts,
-                    );
+            } else if is_number_code(rv) {
+                part_numbers.apply(rv);
+            } else if outline.apply(rv) {
+                if let Some(level) = rv.outline_item_on() {
+                    last_outline_marker = outline.reference_text(level);
                 }
-            } else if let Some((pid, _)) = rv.counter_define() {
+            } else if let Some((pid, op)) = rv.counter_op() {
                 if let Some(def) = doc.wpd_prefix().and_then(|p| p.counter_by_pid(pid)) {
-                    counters.define(&def.name, def.levels, def.methods, def.initial_values);
+                    counters.apply(&def, &op);
                 }
-            } else if let Some((name, lvl, action)) = rv.counter_action() {
-                match action {
-                    crate::outline::CounterAction::Set { value } => counters.set(&name, lvl, value),
-                    crate::outline::CounterAction::Increase
-                    | crate::outline::CounterAction::IncreaseAndDisplay => {
-                        counters.increment(&name, lvl)
+            }
+            match doc.ref_code(rv) {
+                Some(RefCode::TocMark(level)) => {
+                    active_toc = Some((level, Vec::new(), page_for_tok[idx]));
+                    continue;
+                }
+                Some(RefCode::ListMark(name)) => {
+                    active_list = Some((name, Vec::new(), page_for_tok[idx]));
+                    continue;
+                }
+                Some(RefCode::TocMarkEnd) => {
+                    if let Some((level, text, (page_number, page_method))) = active_toc.take() {
+                        data.toc_entries.push(TocIndexEntry { level, text, page_number, page_method });
                     }
-                    crate::outline::CounterAction::Decrease => counters.decrement(&name, lvl),
-                    crate::outline::CounterAction::Display => {}
+                    continue;
                 }
-            } else if let Some(lvl) = rv.mark_toc_begin() {
-                active_toc = Some((lvl, String::new(), page_for_tok[idx]));
-            } else if rv.is_mark_toc_end() {
-                if let Some((lvl, text, (pg, method))) = active_toc.take() {
-                    let trimmed = text.trim().to_string();
-                    if !trimmed.is_empty() {
-                        data.toc_entries.push(TocIndexEntry {
-                            level: lvl,
-                            text: trimmed,
-                            page_number: pg,
-                            page_method: method,
-                        });
+                Some(RefCode::ListMarkEnd) => {
+                    if let Some((list, text, (page_number, page_method))) = active_list.take() {
+                        data.list_entries.push(ListIndexEntry { list, text, page_number, page_method });
                     }
+                    continue;
                 }
-            } else if let Some((heading, subheading)) = rv.mark_index() {
-                data.index_entries.push(IndexMarkEntry {
-                    heading,
-                    subheading,
-                    page_number: page_for_tok[idx].0,
-                });
-            } else if let Some((sec, short, pid)) = rv.mark_toa_full() {
-                let full_text = doc
-                    .subdocument_tokens(pid)
-                    .map(|toks| toks.iter().filter_map(|t| t.to_plain_text()).collect())
-                    .unwrap_or_default();
-                data.toa_entries.push(ToaMarkEntry {
-                    section: sec,
-                    short_form: short,
-                    full_text,
-                    page_number: page_for_tok[idx].0,
-                });
-            } else if let Some(short) = rv.mark_toa_short() {
-                let sec = toa_sections
-                    .get(&short.trim().to_ascii_lowercase())
-                    .copied()
-                    .unwrap_or(1);
-                data.toa_entries.push(ToaMarkEntry {
-                    section: sec,
-                    short_form: short,
-                    full_text: String::new(),
-                    page_number: page_for_tok[idx].0,
-                });
-            } else if let Some(name) = rv.cross_ref_target() {
-                let (pg, method) = page_for_tok[idx];
-                let mut fn_num = footnote_seq;
-                let mut en_num = endnote_seq;
-                if let Some(Token::RawVariable(nxt)) = tokens.get(idx + 1) {
-                    if let Some((k, _)) = nxt.note_on() {
-                        if k == crate::codes::NoteKind::Footnote && fn_num == 0 {
-                            fn_num = 1;
-                        } else if k == crate::codes::NoteKind::Endnote && en_num == 0 {
-                            en_num = 1;
+                Some(RefCode::IndexMark { heading, subheading }) => {
+                    let (page_number, page_method) = page_for_tok[idx];
+                    data.index_entries.push(IndexMarkEntry {
+                        heading,
+                        subheading,
+                        page_number,
+                        page_method,
+                    });
+                    continue;
+                }
+                Some(RefCode::ToaFull { section, short_form, text_pid }) => {
+                    let (page_number, page_method) = page_for_tok[idx];
+                    data.toa_entries.push(ToaMarkEntry {
+                        section: Some(section),
+                        short_form,
+                        full_text: doc.subdocument_tokens(text_pid).unwrap_or_default(),
+                        page_number,
+                        page_method,
+                    });
+                    continue;
+                }
+                Some(RefCode::ToaShort(short_form)) => {
+                    let (page_number, page_method) = page_for_tok[idx];
+                    data.toa_entries.push(ToaMarkEntry {
+                        section: None,
+                        short_form,
+                        full_text: Vec::new(),
+                        page_number,
+                        page_method,
+                    });
+                    continue;
+                }
+                Some(RefCode::Target(name)) => {
+                    let (pg, method) = page_for_tok[idx];
+                    let mut fn_num = footnote_seq;
+                    let mut en_num = endnote_seq;
+                    if let Some(Token::RawVariable(nxt)) = tokens.get(idx + 1) {
+                        if let Some((k, _)) = nxt.note_on() {
+                            if k == crate::codes::NoteKind::Footnote && fn_num == 0 {
+                                fn_num = 1;
+                            } else if k == crate::codes::NoteKind::Endnote && en_num == 0 {
+                                en_num = 1;
+                            }
                         }
                     }
+                    let mut counter_values = BTreeMap::new();
+                    for (cname, cval) in &counters.entries {
+                        counter_values.insert(cname.clone(), cval.format_level(1));
+                    }
+                    data.targets.insert(
+                        name,
+                        CrossRefTargetValue {
+                            page: pg,
+                            page_method: method,
+                            part_numbers: PartNumber::ALL.map(|p| part_numbers.text(p)),
+                            footnote_number: fn_num,
+                            endnote_number: en_num,
+                            paragraph_number: last_outline_marker.clone(),
+                            counter_values,
+                        },
+                    );
+                    continue;
                 }
-                let mut counter_values = BTreeMap::new();
-                for (cname, cval) in &counters.entries {
-                    counter_values.insert(cname.clone(), cval.format_level(1));
-                }
-                data.targets.insert(
-                    name,
-                    CrossRefTargetValue {
-                        page: pg,
-                        page_method: method,
-                        footnote_number: fn_num,
-                        endnote_number: en_num,
-                        paragraph_number: last_outline_marker.clone(),
-                        counter_values,
-                    },
-                );
+                _ => {}
             }
-            continue;
+            // Attributes and other codes in the text go into the entry.
         }
         if gen_depth > 0 {
             continue;
         }
-        if let Some((_, ref mut buf, _)) = active_toc {
-            if let Some(ch) = tok.to_plain_text() {
-                buf.push(ch);
-            }
+        for text in [active_toc.as_mut().map(|a| &mut a.1), active_list.as_mut().map(|a| &mut a.1)] {
+            text.into_iter().for_each(|t| t.push(tok.clone()));
         }
     }
 
     data
-}
-
-/// Incremental multi-page layout cache reusing untouched prefix and converged suffix pages.
-///
-/// Guarantees output identical to `layout_document_pages(doc, metrics, options)` on every call.
-#[derive(Debug, Clone)]
-pub struct IncrementalLayoutCache {
-    layout: Option<DocumentLayout>,
-    checkpoints: Vec<CachedPageCheckpoint>,
-    options: Option<LayoutOptions>,
-    initial_font_family: String,
-    initial_size_50pt: u32,
-    doc_revision: u64,
-    cached_cursor: usize,
-    estimated_total_pages: usize,
-    uses_total_pages: bool,
-    last_rebuilt_pages: usize,
-}
-
-impl Default for IncrementalLayoutCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl IncrementalLayoutCache {
-    pub fn new() -> Self {
-        Self {
-            layout: None,
-            checkpoints: Vec::new(),
-            options: None,
-            initial_font_family: DEFAULT_FONT_FAMILY.to_string(),
-            initial_size_50pt: DEFAULT_FONT_SIZE_50PT,
-            doc_revision: 0,
-            cached_cursor: 0,
-            estimated_total_pages: 1,
-            uses_total_pages: false,
-            last_rebuilt_pages: 0,
-        }
-    }
-
-    /// Discard all cached pages and checkpoints.
-    pub fn invalidate(&mut self) {
-        self.layout = None;
-        self.checkpoints.clear();
-        self.options = None;
-        self.doc_revision = 0;
-        self.estimated_total_pages = 1;
-        self.uses_total_pages = false;
-        self.last_rebuilt_pages = 0;
-    }
-
-    /// Number of pages actually laid out during the most recent `update()` call.
-    pub fn last_rebuilt_pages(&self) -> usize {
-        self.last_rebuilt_pages
-    }
-
-    /// Borrow the currently cached `DocumentLayout`, if populated.
-    pub fn cached_layout(&self) -> Option<&DocumentLayout> {
-        self.layout.as_ref()
-    }
-
-    /// Incrementally update (or cold-build) the document layout and return a reference to it.
-    pub fn update(
-        &mut self,
-        doc: &Document,
-        metrics: &dyn FontMetricsProvider,
-        options: &LayoutOptions,
-    ) -> &DocumentLayout {
-        let rev = doc.revision();
-        let cursor_tok = doc.cursor();
-        let opts_match = self.options.as_ref() == Some(options);
-
-        // 1. Exact cache hit or cursor-only move on the same revision & options.
-        if opts_match && self.doc_revision == rev && !self.checkpoints.is_empty() {
-            if self.cached_cursor == cursor_tok && self.layout.is_some() {
-                self.last_rebuilt_pages = 0;
-                return self.layout.as_ref().expect("checked is_some");
-            }
-            if self.layout.is_some() {
-                if let Some(ref mut layout) = self.layout {
-                    if let Some(old_dc) = layout.cursor.take() {
-                        if let Some(pg) = layout.pages.get_mut(old_dc.page_index) {
-                            pg.cursor = None;
-                        }
-                    }
-                }
-                let mut rebuilt = 0usize;
-                let placed = self.place_cursor_on_best_page(
-                    doc,
-                    cursor_tok,
-                    metrics,
-                    options,
-                    &mut rebuilt,
-                );
-                if let Some(ref mut l) = self.layout {
-                    l.cursor = placed;
-                }
-                self.cached_cursor = cursor_tok;
-                self.last_rebuilt_pages = rebuilt;
-                return self.layout.as_ref().expect("populated");
-            }
-        }
-
-        // 2. Check whether we can incrementally reuse prefix/suffix pages.
-        let dirty_opt = if opts_match && !self.checkpoints.is_empty() && self.layout.is_some() {
-            doc.dirty_since(self.doc_revision)
-        } else {
-            None
-        };
-
-        let has_cross_page_notes = self.layout.as_ref().is_some_and(|l| {
-            l.pages
-                .iter()
-                .any(|p| !p.footnote_lines.is_empty() || !p.endnote_lines.is_empty())
-        }) || self
-            .checkpoints
-            .iter()
-            .any(|cp| !cp.entry_state.pending_endnotes.is_empty())
-            || doc.tokens().iter().any(|t| {
-                matches!(
-                    t,
-                    Token::RawVariable(rv)
-                        if rv.note_on().is_some()
-                            || rv.endnote_placement().is_some()
-                            || rv.note_set_number().is_some()
-                            || rv.footnote_options().is_some()
-                )
-            });
-
-        let can_incremental = !has_cross_page_notes
-            && dirty_opt.is_some_and(|d| d.min_dirty_tok > 0 || d.exact_span.is_some());
-        if !can_incremental {
-            self.cold_rebuild(doc, metrics, options);
-            return self.layout.as_ref().expect("populated");
-        }
-
-        let dirty = dirty_opt.unwrap();
-        let old_layout = self.layout.take().unwrap();
-        let mut old_pages = old_layout.pages;
-        let mut old_cps = std::mem::take(&mut self.checkpoints);
-
-        let mut keep_prefix = 0usize;
-        while keep_prefix < old_cps.len()
-            && old_cps[keep_prefix].max_inspected_tok < dirty.min_dirty_tok
-        {
-            keep_prefix += 1;
-        }
-        if keep_prefix >= old_cps.len() {
-            keep_prefix = old_cps.len().saturating_sub(1);
-        }
-
-        if keep_prefix == 0 && dirty.exact_span.is_none() {
-            self.cold_rebuild(doc, metrics, options);
-            return self.layout.as_ref().expect("populated");
-        }
-
-        let tokens = doc.tokens();
-        let mut new_pages: Vec<PageLayout> = Vec::with_capacity(old_pages.len());
-        let mut new_cps: Vec<CachedPageCheckpoint> = Vec::with_capacity(old_cps.len());
-        let mut doc_cursor: Option<DocumentCursor> = None;
-
-        // Keep untouched prefix pages (clearing stale cursor state if the cursor moved out).
-        for (p, mut pg) in old_pages.drain(..keep_prefix).enumerate() {
-            if let Some(c) = pg.cursor {
-                if cursor_tok == self.cached_cursor && doc_cursor.is_none() {
-                    doc_cursor = Some(DocumentCursor {
-                        page_index: p,
-                        displayed_page_number: pg.displayed_page_number,
-                        cursor: c,
-                    });
-                } else {
-                    pg.cursor = None;
-                }
-            }
-            new_pages.push(pg);
-        }
-        new_cps.extend(old_cps.drain(..keep_prefix));
-
-        let resume_cp = old_cps[0].clone();
-        let mut page_start_tok = resume_cp.page_start_tok;
-        let mut page_entry_state = resume_cp.entry_state;
-        let mut f1_skip_depth = resume_cp.entry_f1_skip_depth;
-        let mut force_next_page = resume_cp.entry_force_next_page;
-        let mut rebuilt = 0usize;
-        let mut converged = false;
-
-        let init_family = self.initial_font_family.clone();
-        let init_size = self.initial_size_50pt;
-        let est_total = self.estimated_total_pages;
-
-        while page_start_tok < tokens.len() || force_next_page || new_pages.is_empty() {
-            let entry_force = force_next_page;
-            force_next_page = false;
-            let page_index = new_pages.len();
-
-            let out = layout_single_page(
-                doc,
-                tokens,
-                page_index,
-                page_start_tok,
-                &page_entry_state,
-                f1_skip_depth,
-                &init_family,
-                init_size,
-                est_total,
-                metrics,
-                options,
-                if doc_cursor.is_none() {
-                    Some(cursor_tok)
-                } else {
-                    None
-                },
-            );
-            rebuilt += 1;
-
-            new_cps.push(CachedPageCheckpoint {
-                page_start_tok,
-                entry_state: page_entry_state,
-                entry_f1_skip_depth: f1_skip_depth,
-                entry_force_next_page: entry_force,
-                max_inspected_tok: out.max_inspected_tok,
-                page_uses_total_pages: out.page_uses_total_pages,
-            });
-            if let Some(c) = out.page_layout.cursor {
-                if doc_cursor.is_none() {
-                    doc_cursor = Some(DocumentCursor {
-                        page_index: out.page_layout.page_index,
-                        displayed_page_number: out.page_layout.displayed_page_number,
-                        cursor: c,
-                    });
-                }
-            }
-
-            let mut next_state = out.next_page_state;
-            next_state.displayed_page_number =
-                out.page_layout.displayed_page_number.saturating_add(1);
-            new_pages.push(out.page_layout);
-
-            if out.ended_by_hpg || (out.ended_by_overflow && out.next_page_start_tok >= tokens.len())
-            {
-                force_next_page = true;
-            }
-            page_start_tok = out.next_page_start_tok;
-            page_entry_state = next_state;
-            f1_skip_depth = out.next_f1;
-
-            if !out.ended_by_hpg && !out.ended_by_overflow && page_start_tok >= tokens.len() {
-                break;
-            }
-
-            // Attempt exact suffix convergence against remaining old checkpoints.
-            if let Some((max_dirty_old_end, net_delta)) = dirty.exact_span {
-                if let Some(match_rel) = old_cps.iter().position(|ocp| {
-                    ocp.page_start_tok > max_dirty_old_end
-                        && ocp.entry_state.table_resume.is_none()
-                        && ocp.entry_state.active_columns.is_none()
-                        && (ocp.page_start_tok as i128 + net_delta as i128)
-                            == page_start_tok as i128
-                        && ocp.entry_force_next_page == force_next_page
-                        && ocp.entry_f1_skip_depth == f1_skip_depth
-                        && ocp.entry_state == page_entry_state
-                }) {
-                    let base_pi = new_pages.len();
-                    for (off, mut pg) in old_pages.drain(match_rel..).enumerate() {
-                        pg.page_index = base_pi + off;
-                        shift_page_tokens(&mut pg, net_delta);
-                        pg.cursor = None;
-                        new_pages.push(pg);
-                    }
-                    for mut ocp in old_cps.drain(match_rel..) {
-                        shift_checkpoint_tokens(&mut ocp, net_delta);
-                        new_cps.push(ocp);
-                    }
-                    converged = true;
-                    break;
-                }
-            }
-        }
-        let _ = converged;
-
-        let new_uses_total = new_cps.iter().any(|c| c.page_uses_total_pages);
-        let new_total_pages = new_pages.len();
-
-        // If `[Total Pgs]` is referenced and page count changed from what chrome assumed,
-        // run a full pass with the exact new page count (matching `layout_document_pages`).
-        if new_uses_total && new_total_pages != self.estimated_total_pages {
-            let prev_rebuilt = rebuilt;
-            self.cold_rebuild_with_estimate(doc, metrics, options, new_total_pages);
-            self.last_rebuilt_pages = prev_rebuilt + self.last_rebuilt_pages;
-            return self.layout.as_ref().expect("populated");
-        }
-
-        // If the document previously ran with estimated_total_pages != 1 and no longer uses it,
-        // keep parity with `layout_document_pages` (which always starts at estimate = 1).
-        if !new_uses_total && self.estimated_total_pages != 1 {
-            self.estimated_total_pages = 1;
-        }
-
-        self.layout = Some(DocumentLayout {
-            pages: new_pages,
-            cursor: doc_cursor,
-            total_pages: new_total_pages,
-        });
-        self.checkpoints = new_cps;
-        self.uses_total_pages = new_uses_total;
-        self.doc_revision = rev;
-        self.options = Some(options.clone());
-
-        // If cursor sits in a kept prefix or shifted suffix page, update only the owning page.
-        if self.layout.as_ref().is_some_and(|l| l.cursor.is_none()) {
-            let placed = self.place_cursor_on_best_page(
-                doc,
-                cursor_tok,
-                metrics,
-                options,
-                &mut rebuilt,
-            );
-            if let Some(ref mut l) = self.layout {
-                l.cursor = placed;
-            }
-        }
-
-        self.cached_cursor = cursor_tok;
-        self.last_rebuilt_pages = rebuilt;
-        self.layout.as_ref().expect("populated")
-    }
-
-    fn place_cursor_on_best_page(
-        &mut self,
-        doc: &Document,
-        cursor_tok: usize,
-        metrics: &dyn FontMetricsProvider,
-        options: &LayoutOptions,
-        rebuilt: &mut usize,
-    ) -> Option<DocumentCursor> {
-        let hint_pi = self
-            .layout
-            .as_ref()?
-            .page_and_line_for_cursor(cursor_tok)
-            .0;
-        // Match full left-to-right first-page-wins semantics around page boundaries.
-        if hint_pi > 0
-            && self
-                .checkpoints
-                .get(hint_pi)
-                .is_some_and(|cp| cursor_tok <= cp.page_start_tok)
-        {
-            if let Some(dc) = self.rebuild_cursor_on_page(
-                doc,
-                hint_pi - 1,
-                cursor_tok,
-                metrics,
-                options,
-                rebuilt,
-            ) {
-                return Some(dc);
-            }
-        }
-        if let Some(dc) =
-            self.rebuild_cursor_on_page(doc, hint_pi, cursor_tok, metrics, options, rebuilt)
-        {
-            return Some(dc);
-        }
-        if hint_pi + 1 < self.checkpoints.len() {
-            if let Some(dc) = self.rebuild_cursor_on_page(
-                doc,
-                hint_pi + 1,
-                cursor_tok,
-                metrics,
-                options,
-                rebuilt,
-            ) {
-                return Some(dc);
-            }
-        }
-        if let Some(ref mut l) = self.layout {
-            apply_eof_cursor_fallback(&mut l.pages, cursor_tok)
-        } else {
-            None
-        }
-    }
-
-    fn rebuild_cursor_on_page(
-        &mut self,
-        doc: &Document,
-        target_pi: usize,
-        cursor_tok: usize,
-        metrics: &dyn FontMetricsProvider,
-        options: &LayoutOptions,
-        rebuilt: &mut usize,
-    ) -> Option<DocumentCursor> {
-        let cp = self.checkpoints.get(target_pi)?;
-        let out = layout_single_page(
-            doc,
-            doc.tokens(),
-            target_pi,
-            cp.page_start_tok,
-            &cp.entry_state,
-            cp.entry_f1_skip_depth,
-            &self.initial_font_family,
-            self.initial_size_50pt,
-            self.estimated_total_pages,
-            metrics,
-            options,
-            Some(cursor_tok),
-        );
-        *rebuilt += 1;
-        let dc = out.page_layout.cursor.map(|c| DocumentCursor {
-            page_index: target_pi,
-            displayed_page_number: out.page_layout.displayed_page_number,
-            cursor: c,
-        });
-        if let Some(ref mut l) = self.layout {
-            if let Some(slot) = l.pages.get_mut(target_pi) {
-                *slot = out.page_layout;
-            }
-        }
-        dc
-    }
-
-    fn cold_rebuild(
-        &mut self,
-        doc: &Document,
-        metrics: &dyn FontMetricsProvider,
-        options: &LayoutOptions,
-    ) {
-        let (layout1, cps1, uses_total) =
-            layout_all_pages_pass_with_checkpoints(doc, metrics, options, 1);
-        let mut rebuilt = layout1.pages.len();
-        let (final_layout, final_cps, est) = if uses_total && layout1.total_pages != 1 {
-            let est = layout1.total_pages;
-            let (layout2, cps2, _) =
-                layout_all_pages_pass_with_checkpoints(doc, metrics, options, est);
-            rebuilt += layout2.pages.len();
-            (layout2, cps2, est)
-        } else {
-            (layout1, cps1, 1)
-        };
-        let init_state = LayoutState::from_document(doc, options);
-        self.initial_font_family = init_state.base_family;
-        self.initial_size_50pt = init_state.base_size_50pt;
-        self.layout = Some(final_layout);
-        self.checkpoints = final_cps;
-        self.options = Some(options.clone());
-        self.doc_revision = doc.revision();
-        self.cached_cursor = doc.cursor();
-        self.estimated_total_pages = est;
-        self.uses_total_pages = uses_total;
-        self.last_rebuilt_pages = rebuilt;
-    }
-
-    fn cold_rebuild_with_estimate(
-        &mut self,
-        doc: &Document,
-        metrics: &dyn FontMetricsProvider,
-        options: &LayoutOptions,
-        est: usize,
-    ) {
-        let (layout, cps, uses_total) =
-            layout_all_pages_pass_with_checkpoints(doc, metrics, options, est);
-        let rebuilt = layout.pages.len();
-        let init_state = LayoutState::from_document(doc, options);
-        self.initial_font_family = init_state.base_family;
-        self.initial_size_50pt = init_state.base_size_50pt;
-        self.layout = Some(layout);
-        self.checkpoints = cps;
-        self.options = Some(options.clone());
-        self.doc_revision = doc.revision();
-        self.cached_cursor = doc.cursor();
-        self.estimated_total_pages = est;
-        self.uses_total_pages = uses_total;
-        self.last_rebuilt_pages = rebuilt;
-    }
 }
 
 /// Lay out the document's first page in WPU coordinates (1200 units/inch).
@@ -7828,6 +9768,7 @@ pub fn layout_document(
         .pages
         .into_iter()
         .next()
+        .map(Arc::unwrap_or_clone)
         .expect("document layout always has at least one page")
 }
 
@@ -7845,6 +9786,20 @@ struct BoxExclusion {
     wrap: crate::codes::BoxWrapType,
 }
 
+impl BoxExclusion {
+    /// Left and right end of what the box takes from a line between `sides`. A box with text on
+    /// one side only takes the other side too.
+    fn taken(&self, sides: (i32, i32)) -> (i32, i32) {
+        use crate::codes::BoxWrapType;
+        match self.wrap {
+            BoxWrapType::NeitherSide => sides,
+            BoxWrapType::SquareLeft => (self.x0_wpu, sides.1.max(self.x1_wpu)),
+            BoxWrapType::SquareRight => (sides.0.min(self.x0_wpu), self.x1_wpu),
+            _ => (self.x0_wpu, self.x1_wpu),
+        }
+    }
+}
+
 fn constrain_margins_for_exclusions(
     exclusions: &[BoxExclusion],
     y_top_wpu: &mut i32,
@@ -7858,50 +9813,46 @@ fn constrain_margins_for_exclusions(
         return (base_ml, base_mr);
     }
     let lh = line_h_wpu.max(120);
+    let (left, right) = (base_ml, page_w_wpu - base_mr);
     for _ in 0..8 {
         let y0 = *y_top_wpu;
         let y1 = y0 + lh;
-        let mut ml = base_ml;
-        let mut mr = base_mr;
         let mut jumped_to: Option<i32> = None;
+        // WP 8.1 goes down line by line until there is room.
+        let below = |foot: i32| y0 + (foot - y0 + lh - 1) / lh * lh;
 
+        let mut taken: Vec<(i32, i32)> = Vec::new();
         for ex in exclusions {
             if ex.y1_wpu <= y0 || ex.y0_wpu >= y1 {
                 continue;
             }
             match ex.wrap {
-                BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront => continue,
+                BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront => {}
                 BoxWrapType::NeitherSide => {
                     jumped_to = Some(jumped_to.unwrap_or(ex.y1_wpu).max(ex.y1_wpu));
                 }
-                BoxWrapType::SquareLeft => {
-                    // Wrap text on the left side of the box.
-                    mr = mr.max(page_w_wpu - ex.x0_wpu);
-                }
-                BoxWrapType::SquareRight => {
-                    // Wrap text on the right side of the box.
-                    ml = ml.max(ex.x1_wpu);
-                }
-                BoxWrapType::SquareBoth
-                | BoxWrapType::SquareLargest
-                | BoxWrapType::ContourBoth => {
-                    let left_space = (ex.x0_wpu - ml).max(0);
-                    let right_space = (page_w_wpu - mr - ex.x1_wpu).max(0);
-                    if left_space >= right_space {
-                        mr = mr.max(page_w_wpu - ex.x0_wpu);
-                    } else {
-                        ml = ml.max(ex.x1_wpu);
-                    }
-                }
+                _ => taken.push(ex.taken((left, right))),
             }
+        }
+        // The widest room between the boxes, the first of equal ones.
+        taken.sort_unstable();
+        let (mut ml, mut mr) = (base_ml, base_mr);
+        let mut widest = i32::MIN;
+        let mut start = left;
+        for (x0, x1) in taken.into_iter().chain([(right, right)]) {
+            if x0.min(right) - start > widest {
+                widest = x0.min(right) - start;
+                (ml, mr) = (start, page_w_wpu - x0.min(right));
+            }
+            start = start.max(x1);
         }
         if let Some(ny) = jumped_to {
             if ny > *y_top_wpu {
-                *y_top_wpu = ny;
+                *y_top_wpu = below(ny);
                 continue;
             }
         }
-        if page_w_wpu - ml - mr < 600 {
+        if page_w_wpu - ml - mr < MIN_LINE_WPU {
             let next_y = exclusions
                 .iter()
                 .filter(|ex| {
@@ -7916,7 +9867,7 @@ fn constrain_margins_for_exclusions(
                 .min();
             if let Some(ny) = next_y {
                 if ny > *y_top_wpu {
-                    *y_top_wpu = ny;
+                    *y_top_wpu = below(ny);
                     continue;
                 }
             }
@@ -7926,279 +9877,53 @@ fn constrain_margins_for_exclusions(
     (base_ml, base_mr)
 }
 
+/// `constrain_margins_for_exclusions` for a new line, or `None` if there is no room below the boxes
+/// and only empty lines follow on the page, from token `next.1` on. WP 8.1 leaves those lines where
+/// they are.
 #[allow(clippy::too_many_arguments)]
-fn build_graphics_box_layout(
-    doc: &Document,
-    token_index: usize,
-    def: &crate::codes::GraphicsBoxDef,
-    content_pid: u16,
-    caption_pid: u16,
-    anchor_y_wpu: i32,
-    body_top_wpu: i32,
-    body_bottom_wpu: i32,
-    page_width_wpu: i32,
-    page_height_wpu: i32,
-    margin_left_wpu: i32,
-    margin_right_wpu: i32,
-    cur_style: &FontStyle,
-    state: &LayoutState,
-    metrics: &dyn FontMetricsProvider,
-    options: &LayoutOptions,
-) -> (LayoutGraphicsBox, Option<FontLineMetrics>) {
-    use crate::codes::{BoxAnchor, BoxHorizAlign, BoxVertAlign, CaptionPosition, GraphicsBoxKind};
-    let inside_pad = def.inside_pad_wpu.max(0);
-    let mut box_w = def.width_wpu.max(120);
-    let mut box_h = def.height_wpu.max(120);
-    let mut inline_lm = None;
-
-    let content = match def.kind {
-        GraphicsBoxKind::Equation | GraphicsBoxKind::InlineEquation => {
-            let src = if !def.inline_source.is_empty() {
-                def.inline_source.clone()
-            } else if let Some(b) = doc
-                .wpd_prefix()
-                .and_then(|p| p.graphics_data_bytes(content_pid))
-            {
-                String::from_utf8_lossy(b).into_owned()
-            } else {
-                String::new()
-            };
-            let eq = crate::equation::layout_equation_wpu(&src, cur_style, metrics);
-            if def.kind == GraphicsBoxKind::InlineEquation
-                || def.anchor == BoxAnchor::Character
-                || def.width_wpu <= 0
-            {
-                box_w = eq.width_wpu + inside_pad * 2;
-            }
-            if def.kind == GraphicsBoxKind::InlineEquation
-                || def.anchor == BoxAnchor::Character
-                || def.height_wpu <= 0
-            {
-                box_h = eq.height_wpu + inside_pad * 2;
-            }
-            let asc = (eq.baseline_y_wpu + inside_pad).max(120);
-            let desc = (box_h - asc).max(20);
-            inline_lm = Some(FontLineMetrics {
-                line_height_wpu: box_h.max(120),
-                ascender_wpu: asc,
-                descender_wpu: desc,
-                underline_offset_wpu: 24,
-                underline_thickness_wpu: 12,
-                strikeout_offset_wpu: asc / 2,
-            });
-            LayoutBoxContent::Equation(eq)
-        }
-        GraphicsBoxKind::TextBox => {
-            let inner_toks = doc
-                .wpd_prefix()
-                .and_then(|p| p.packet_by_id(content_pid))
-                .and_then(|pk| pk.subdocument_stream_bytes())
-                .and_then(|bs| crate::wpd::decode_document_area(bs).ok())
-                .unwrap_or_default();
-            let gb = GapBuffer::from_vec(inner_toks);
-            let inner_w = (box_w - inside_pad * 2).max(120);
-            let out = layout_region_lines(
-                doc,
-                &gb,
-                0,
-                gb.len(),
-                0,
-                inner_w,
-                0,
-                None,
-                false,
-                state,
-                metrics,
-                options,
-                None,
-                2,
-            );
-            if def.height_wpu <= 0 {
-                box_h = (out.end_y_wpu + inside_pad * 2).max(240);
-            }
-            LayoutBoxContent::TextBox { lines: out.lines }
-        }
-        _ => match doc.decode_graphics_packet(content_pid) {
-            Some(crate::graphics::DecodedGraphic::Raster(r)) => LayoutBoxContent::Raster(r),
-            Some(crate::graphics::DecodedGraphic::Vector(v)) => LayoutBoxContent::Vector(v),
-            None => LayoutBoxContent::Vector(crate::graphics::VectorGraphic {
-                width_wpu: box_w,
-                height_wpu: box_h,
-                bg_rgb: Some([244, 244, 244]),
-                primitives: Vec::new(),
-                meta_json: None,
-            }),
-        },
-    };
-
-    if def.horiz_align == BoxHorizAlign::Full && def.anchor != BoxAnchor::Character {
-        box_w = (page_width_wpu - margin_left_wpu - margin_right_wpu).max(120);
+fn line_start_beside_boxes(
+    exclusions: &[BoxExclusion],
+    y_top_wpu: &mut i32,
+    line_h_wpu: i32,
+    page_w_wpu: i32,
+    base_ml: i32,
+    base_mr: i32,
+    bottom_wpu: i32,
+    next: (&GapBuffer<Token>, usize),
+) -> Option<(i32, i32)> {
+    let top = *y_top_wpu;
+    let margins =
+        constrain_margins_for_exclusions(exclusions, y_top_wpu, line_h_wpu, page_w_wpu, base_ml, base_mr);
+    if *y_top_wpu > top
+        && *y_top_wpu + line_h_wpu > bottom_wpu
+        && only_empty_lines_follow(next.0, next.1)
+    {
+        *y_top_wpu = top;
+        return None;
     }
+    Some(margins)
+}
 
-    // Build caption lines if configured.
-    let mut raw_caption_lines: Vec<LayoutLine> = Vec::new();
-    let mut caption_h = 0i32;
-    if def.caption_pos != CaptionPosition::None {
-        let cap_toks = if caption_pid != 0 {
-            doc.wpd_prefix()
-                .and_then(|p| p.packet_by_id(caption_pid))
-                .and_then(|pk| pk.subdocument_stream_bytes())
-                .and_then(|bs| crate::wpd::decode_document_area(bs).ok())
-                .unwrap_or_default()
-        } else if !def.caption_label.is_empty() {
-            def.caption_label.chars().map(Token::Char).collect()
-        } else {
-            Vec::new()
-        };
-        if !cap_toks.is_empty() {
-            let gb = GapBuffer::from_vec(cap_toks);
-            let mut cap_state = state.clone();
-            cap_state.base_size_50pt = (cur_style.size_50pt * 85 / 100).max(300);
-            cap_state.justification = Justification::Center;
-            let out = layout_region_lines(
-                doc,
-                &gb,
-                0,
-                gb.len(),
-                0,
-                box_w.max(120),
-                0,
-                None,
-                false,
-                &cap_state,
-                metrics,
-                options,
-                None,
-                2,
-            );
-            caption_h = out.end_y_wpu.max(0);
-            raw_caption_lines = out.lines;
+/// `true` if nothing is shown between token `from` and the next hard page or the end.
+fn only_empty_lines_follow(tokens: &GapBuffer<Token>, from: usize) -> bool {
+    let mut deleted = 0usize;
+    for t in tokens.iter_range(from..tokens.len()) {
+        match t {
+            Token::RawFixed { code: 0xF1, payload } => match payload.first() {
+                Some(0) => deleted += 1,
+                Some(1) => deleted = deleted.saturating_sub(1),
+                _ => {}
+            },
+            _ if deleted > 0 => {}
+            Token::HardPage => return true,
+            Token::RawVariable(rv) if rv.is_hard_page() => return true,
+            Token::RawVariable(rv) if rv.is_table_def_on() => return false,
+            t if t.is_line_break() => {}
+            t if t.is_tab() || t.to_plain_text().is_some() => return false,
+            _ => {}
         }
     }
-
-    let x_wpu = if def.anchor == BoxAnchor::Character {
-        0
-    } else {
-        let avail_w = (page_width_wpu - margin_left_wpu - margin_right_wpu).max(120);
-        match def.horiz_align {
-            BoxHorizAlign::Left | BoxHorizAlign::Full => margin_left_wpu + def.x_offset_wpu,
-            BoxHorizAlign::Center => margin_left_wpu + (avail_w - box_w) / 2 + def.x_offset_wpu,
-            BoxHorizAlign::Right => (page_width_wpu - margin_right_wpu - box_w) + def.x_offset_wpu,
-            BoxHorizAlign::OffsetFromLeft => def.x_offset_wpu,
-        }
-    };
-
-    let outer_top_cap = if def.caption_pos == CaptionPosition::TopOutside && caption_h > 0 {
-        caption_h + 48
-    } else {
-        0
-    };
-    let y_wpu = match def.anchor {
-        BoxAnchor::Character => 0,
-        BoxAnchor::Paragraph => anchor_y_wpu + def.y_offset_wpu + outer_top_cap,
-        BoxAnchor::Page => match def.vert_align {
-            BoxVertAlign::Top => body_top_wpu + def.y_offset_wpu + outer_top_cap,
-            BoxVertAlign::Center => {
-                (page_height_wpu - box_h) / 2 + def.y_offset_wpu
-            }
-            BoxVertAlign::Bottom => {
-                (body_bottom_wpu - box_h) + def.y_offset_wpu
-            }
-            BoxVertAlign::OffsetFromTop => def.y_offset_wpu + outer_top_cap,
-            BoxVertAlign::Baseline => anchor_y_wpu + def.y_offset_wpu,
-        },
-    };
-
-    let inner_cap_top = if def.caption_pos == CaptionPosition::TopInside && caption_h > 0 {
-        caption_h + 36
-    } else {
-        0
-    };
-    let inner_cap_bot = if def.caption_pos == CaptionPosition::BottomInside && caption_h > 0 {
-        caption_h + 36
-    } else {
-        0
-    };
-
-    let content_x_wpu = x_wpu + inside_pad;
-    let content_y_wpu = y_wpu + inside_pad + inner_cap_top;
-    let content_w_wpu = (box_w - inside_pad * 2).max(60);
-    let content_h_wpu = (box_h - inside_pad * 2 - inner_cap_top - inner_cap_bot).max(60);
-
-    let cap_y = match def.caption_pos {
-        CaptionPosition::TopOutside => y_wpu - caption_h - 36,
-        CaptionPosition::BottomOutside => y_wpu + box_h + 36,
-        CaptionPosition::TopInside => y_wpu + inside_pad,
-        CaptionPosition::BottomInside => y_wpu + box_h - inside_pad - caption_h,
-        CaptionPosition::None => y_wpu,
-    };
-    for (k, l) in raw_caption_lines.iter_mut().enumerate() {
-        shift_line_xy(l, x_wpu, cap_y, k);
-    }
-
-    let fill_rect = def.fill_rgb.map(|rgb| LayoutRect {
-        x_wpu,
-        y_wpu,
-        width_wpu: box_w,
-        height_wpu: box_h,
-        rgb: if def.fill_shading_pct > 0 {
-            blend_tint_rgb(rgb, def.fill_shading_pct)
-        } else {
-            rgb
-        },
-    });
-    let mut br_set = BTreeSet::new();
-    emit_styled_box_rules(
-        &mut br_set,
-        x_wpu,
-        y_wpu,
-        x_wpu + box_w,
-        y_wpu + box_h,
-        def.border,
-    );
-
-    if inline_lm.is_none() {
-        inline_lm = Some(FontLineMetrics {
-            line_height_wpu: box_h.max(120),
-            ascender_wpu: box_h.max(120),
-            descender_wpu: 0,
-            underline_offset_wpu: 24,
-            underline_thickness_wpu: 12,
-            strikeout_offset_wpu: box_h / 2,
-        });
-    }
-
-    let content_final = match content {
-        LayoutBoxContent::TextBox { mut lines } => {
-            for (k, l) in lines.iter_mut().enumerate() {
-                shift_line_xy(l, content_x_wpu, content_y_wpu, k);
-            }
-            LayoutBoxContent::TextBox { lines }
-        }
-        other => other,
-    };
-
-    (
-        LayoutGraphicsBox {
-            token_index,
-            kind: def.kind,
-            wrap: def.wrap,
-            anchor: def.anchor,
-            x_wpu,
-            y_wpu,
-            width_wpu: box_w,
-            height_wpu: box_h,
-            content_x_wpu,
-            content_y_wpu,
-            content_w_wpu,
-            content_h_wpu,
-            fill_rect,
-            border_rules: br_set.into_iter().collect(),
-            caption_lines: raw_caption_lines,
-            content: content_final,
-        },
-        inline_lm,
-    )
+    true
 }
 
 /// Shared pure-integer origin `(x_wpu, y_wpu)` for an equation inside its `LayoutGraphicsBox` content rect.
@@ -8210,52 +9935,6 @@ pub fn equation_origin_wpu(
         bx.content_x_wpu + (bx.content_w_wpu - eq.width_wpu).max(0) / 2,
         bx.content_y_wpu + (bx.content_h_wpu - eq.height_wpu).max(0) / 2,
     )
-}
-
-fn sync_inline_boxes_to_lines(lines: &[LayoutLine], boxes: &mut [LayoutGraphicsBox]) {
-    for bx in boxes.iter_mut() {
-        if bx.anchor != crate::codes::BoxAnchor::Character {
-            continue;
-        }
-        let mut matched = false;
-        for line in lines {
-            if let Some(g) = line.glyphs.iter().find(|g| g.token_index == bx.token_index) {
-                let eq_base = match &bx.content {
-                    LayoutBoxContent::Equation(eq) => {
-                        eq.baseline_y_wpu + (bx.content_y_wpu - bx.y_wpu)
-                    }
-                    _ => bx.height_wpu,
-                };
-                let dx = g.x_wpu - bx.x_wpu;
-                let dy = (g.baseline_y_wpu - eq_base) - bx.y_wpu;
-                bx.x_wpu += dx;
-                bx.y_wpu += dy;
-                bx.content_x_wpu += dx;
-                bx.content_y_wpu += dy;
-                if let Some(ref mut fr) = bx.fill_rect {
-                    fr.x_wpu += dx;
-                    fr.y_wpu += dy;
-                }
-                for r in &mut bx.border_rules {
-                    r.x0_wpu += dx;
-                    r.y0_wpu += dy;
-                    r.x1_wpu += dx;
-                    r.y1_wpu += dy;
-                }
-                for (k, cl) in bx.caption_lines.iter_mut().enumerate() {
-                    shift_line_xy(cl, dx, dy, k);
-                }
-                if let LayoutBoxContent::TextBox { lines: ref mut tlines } = bx.content {
-                    for (k, tl) in tlines.iter_mut().enumerate() {
-                        shift_line_xy(tl, dx, dy, k);
-                    }
-                }
-                matched = true;
-                break;
-            }
-        }
-        let _ = matched;
-    }
 }
 
 fn div_round_i64(num: i64, den: i64) -> i64 {

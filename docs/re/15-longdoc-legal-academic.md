@@ -13,11 +13,11 @@ Verified directly against native `xwp` probe captures (`p_wmk2.wpd`, `p_ftn2.wpd
 | **Inline Note Number** | `0xDA 0x0E`/`0x0F` (FN), `0x10`/`0x11` (EN) | `InlineNumberKind::{FootnoteNumber, EndnoteNumber}` | Displayed superscript/inline ref inside note wrapper |
 | **Endnote Placement** | `0xD3 0x14` / `0xD3 0x15` | `22 B` (restart flag `body[4]`) + `14 B` | Flushes pending endnotes at marker |
 | **Watermark A / B** | `0xD6 0x04` / `0xD6 0x05` | `21 B` framing → `0x08` subdoc (`0` = discontinue) | `HeaderFooterOccurrence` (`Every`/`Odd`/`Even`) |
-| **Text Shading** | `0xD4 0x19` | Shading percentage byte | `25%` default → RGB `[191, 191, 191]` |
+| **Text Shading** | `0xD4 0x19` | Shading percentage byte | `25%` → RGB `[191, 191, 191]`; black without the code, see [23](23-native-graphics.md) |
 | **Page Suppress Mask** | `0xD1 0x08` (`Suppress`) | `SUPPRESS_WATERMARK_A = 0x40` (64), `SUPPRESS_WATERMARK_B = 0x80` (128) | Empirically verified on Page 2 (`p_wmk2.wpd`) |
 | **Comment** | `0xD4 0x1D` | `27 B` → Packet `0x1B` (`flags=0x01`, `[01 00 <pid_le> 00]`) → `0x08` subdoc | Excluded from PDF body text / `pdftotext` |
 | **Bookmark / QuickMark** | `0xD4 0x25` | `13 B` → Packet `0x09` (`0x08` point, `0x48` QuickMark, `0x88`/`0xC8` paired start/end) | Selected bookmarks wrap range |
-| **Note Set Number / Method** | `0xD8 0x03`/`0x04`, `0xD9 0x03`/`0x04` | Same family as page/chapter numbering | Resets/formats footnote & endnote sequences |
+| **Note Set Number / Method** | `0xD8 0x07`/`0x08`, `0xD9 0x07`/`0x08` | `nd = 01 00 <number:u16>` resp. `00 <method>` | Footnote resp. endnote number and method. `0x03` and `0x04` of both groups are secondary page and chapter numbers. Method `05`: characters of the user's choice, a list of WP characters that ends with 0; after the last one they are used twice, then three times |
 
 ## 2. Opcode Collision Discovery & Clean-Room Subgroup Remap
 
@@ -28,11 +28,12 @@ A corpus scan across `wp60` + `wp61_81_bare` confirmed additional real-world WP 
 - `0xDC 0x02` (`Decrement Secondary Page`, 2 hits)
 - `0xE1 0x00`/`0x01` and `0xD4 0x54`
 
-All clean-room Phase 9 M2 extensions were remapped to collision-free subgroup ranges in [`crates/wp-core/src/codes.rs`](../../crates/wp-core/src/codes.rs) (keeping `0xD4 0x60` FootnoteOptions and `0xDB 0x40`/`0x41` Hyperlink unchanged):
+Superseded: links, marks, lists, references and subdocuments now use WP's own codes, see [26](26-native-refs.md). The codes below are only converted on loading.
+
+All clean-room Phase 9 M2 extensions were remapped to collision-free subgroup ranges in [`crates/wp-core/src/codes.rs`](../../crates/wp-core/src/codes.rs) (keeping `0xDB 0x40`/`0x41` Hyperlink unchanged):
 
 | Subgroup Range | Purpose |
 |---|---|
-| `0xD4 0x60` | Footnote/Endnote options (separator rule length, spacing, numbering restart) |
 | `0xDB 0x40` / `0xDB 0x41` | Hyperlink Begin (`HyperlinkDef`: external URI or `#bookmark`, `is_button`) / End |
 | `0xDB 0x50` / `0xDB 0x51` | Mark Table of Contents Begin (`level 1..=5`) / End |
 | `0xDB 0x52` | Mark Index (`heading`, `subheading`) |
@@ -42,22 +43,21 @@ All clean-room Phase 9 M2 extensions were remapped to collision-free subgroup ra
 | `0xDB 0x60` / `0xDB 0x61` / `0xDB 0x62` | Define TOC (`DefToc`), Define Index (`TocPageFormat`), Define TOA (`DefToa`) |
 | `0xDB 0x68` / `0xDB 0x69` | Generated Text Begin / End (`[Gen Txt]`) |
 | `0xDB 0x70` / `0xDB 0x71` / `0xDB 0x72` | Subdocument Link, Expanded Begin, Expanded End |
-| `0xDC 0x50` | Outline Define (`0x31` Outline Style packet PID + `OutlinePreset`) |
-| `0xDC 0x51` / `0xDC 0x52` | Outline / Bullet Item On (`level 1..=8`, `is_bullet`) / Off |
-| `0xDC 0x53` | Counter Define (`0x11` Counters Data packet PID + levels) |
-| `0xDC 0x54` / `0xDC 0x55` | Counter Action (`name`, `level`, `CounterAction`) / Counter Display End |
+
+Outlines, bullets, counters and footnote options use WP's native codes since
+[18](18-native-outline-encoding.md); the former private codes `0xDC 0x50..=0x55` and `0xD4 0x60`
+made WP 8.1 hang or drop text and are only read for conversion.
 
 ## 3. Live WP 8.1 Cross-Open Quirks
 
 Opening `tests/fixtures/phase9_m2_longdoc.wpd` in live `xwp` (`diff_phase9_m2.py --live-oracle`) confirmed:
-1. **Clean fallback on unknown clean-room subgroups:** `xwp` cleanly skips `0xDB 0x50..=0x72` and `0xDC 0x50..=0x55` with zero crashes, dialogs, or blank-canvas stalls (`p1_ink_px = 4500`).
-2. **Note reference double-digit rendering (`¹¹`):** Because `0xD7` wraps an inline `0xDA` number token alongside cached text `'1'`, live `xwp` displays `Footnote ref¹¹ and endnote ref¹¹`, confirming both the `0xD7` framing and `0xDA 0x0E/0x10` inline tokens are recognized natively.
-3. **Cached counter text (`1.Figure 0.0`):** For unknown `0xDC 0x54` counter actions, `xwp` preserves and renders the cached fallback string (`'0'`), matching our expected graceful degradation.
+1. **Clean fallback on unknown clean-room subgroups:** `xwp` cleanly skips `0xDB 0x50..=0x72` with zero crashes, dialogs, or blank-canvas stalls (`p1_ink_px = 4500`).
+2. **Note references:** show `1` once the number carries WP's system style (see [18](18-native-outline-encoding.md)); without it `xwp` displayed `11`.
 
 ## 4. Engine Architecture (`wp-core`, `wp-render`, `wp-gui`, `wp-cli`)
 
 ### 4.1 Core Modules (`crates/wp-core/src/`)
-- **[`outline.rs`](../../crates/wp-core/src/outline.rs):** 7 built-in `OutlinePreset` styles (`Paragraph`, `Outline`, `Legal`, `Legal2`, `Numbers`, `Bullets`, `Headings`), 8-level bullet glyphs (`•`, `◦`, `▪`, `–`), `format_outline_marker()`, `advance_outline_counts()`, `CounterValue` (incrementing a level resets deeper child levels to `0`), and `CounterAction`.
+- **[`outline.rs`](../../crates/wp-core/src/outline.rs):** 7 built-in `OutlinePreset` styles (`Paragraph`, `Outline`, `Legal`, `Legal2`, `Numbers`, `Bullets`, `Headings`), 8-level bullet glyphs (`•`, `◦`, `▪`, `–`), `format_outline_marker()`, `advance_outline_counts()`, `CounterValue` (incrementing a level resets deeper child levels to `1`), and `CounterAction`.
 - **[`generate.rs`](../../crates/wp-core/src/generate.rs):**
   - `collapse_page_ranges()` (e.g., `2,3,4` → `"2-4"`).
   - `generate_document()`: idempotent fixed-point generator producing TOC, Index (with range collapsing), Table of Authorities (supporting `use_passim` when a citation spans many pages), and Cross-References (`Page`, `Chapter`, `Volume`, `Footnote`, `Endnote`, `Paragraph`, `Counter`).

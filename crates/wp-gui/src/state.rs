@@ -2,23 +2,25 @@
 //!
 //! Uses a shared single `PageRenderer` + single `RenderedView` framebuffer across all
 //! open MDI `DocumentSession` buffers (inactive sessions own zero pixel buffers), compact
-//! delta undo (`UndoLog`), incremental layout caching (`IncrementalLayoutCache`), and
+//! delta undo (`UndoLog`), page-at-a-time layout (`PagedLayout`), and
 //! dirty-rect caret blinking.
 
+use crate::backup::{self, BackupSlot, BackupStore, LeftoverBackup};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use wp_core::dates::DateTime;
 use wp_core::{
-    compare_documents, condense_master_document, decode_wcm_source, encode_wcm_bytes,
+    compare_documents, condense_master_document_with, CondenseOptions, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, generate_document, remove_compare_markings, AdvanceKind,
     Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
-    CounterPacketDef, CrossRefKind, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
+    CopiedText, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
     FindOptions, FontEmbedMode, FootnoteOptions, GenerateReport, HeaderFooterKind,
-    HeaderFooterOccurrence, HyperlinkDef, IncrementalLayoutCache, InlineNumberKind, Justification,
+    HeaderFooterOccurrence, HyperlinkDef, PagedLayout, InlineNumberKind, Justification,
     LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport, NoteKind,
-    OutlinePreset, PageGeometry, PageNumberMethod, PageNumberPosition, Preferences,
+    OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences,
     RawVariableFunction, RecordedAction, RemoveMarkingsMode, StyleKind, TabAction, TabSetDef,
-    TocPageFormat, Token, UndoLog, WatermarkKind, Wpu, DEFAULT_MAX_MACRO_STEPS,
+    TocPageFormat, Token, UndoLog, WatermarkKind, WpdPrefix, Wpu, DEFAULT_MAX_MACRO_STEPS,
 };
 use wp_render::{
     CanvasHit, DirtyRect, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode,
@@ -29,6 +31,16 @@ use wp_render::{
 pub enum OpenDocError {
     NeedPassword(String),
     Message(String),
+}
+
+/// What a plain "Save" has to ask before it may write the active document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveNeed {
+    /// The document has no file yet.
+    FileName,
+    /// The file on disk is not a WordPerfect 6/7/8 file: ask which format to write.
+    Format(wp_core::DocumentFormat),
+    Nothing,
 }
 
 const BLINK_IDLE_GRACE: Duration = Duration::from_millis(400);
@@ -73,11 +85,21 @@ pub struct DocumentSession {
     pub untitled_num: usize,
     document: Document,
     file_path: Option<PathBuf>,
+    /// Format of the file at `file_path` (what "Save" would overwrite).
+    disk_format: wp_core::DocumentFormat,
+    /// SHA-256 of the file at `file_path` as this document last read or wrote it.
+    disk_digest: Option<String>,
+    /// Password of an encrypted file, so that saving it again keeps it encrypted.
+    password: Option<String>,
+    /// Name (and original location) of a document reopened from a Timed Backup.
+    recovered: Option<(String, Option<PathBuf>)>,
+    backup_slot: Option<BackupSlot>,
+    backed_up_rev: Option<(u64, u64)>,
     dirty: bool,
     selection_anchor: Option<usize>,
     preferred_x_wpu: Option<i32>,
     undo_log: UndoLog,
-    layout_cache: IncrementalLayoutCache,
+    layout_cache: PagedLayout,
     view_mode: ViewMode,
     zoom_percent: u16,
     show_reveal_codes: bool,
@@ -95,11 +117,17 @@ impl DocumentSession {
             untitled_num,
             document,
             file_path: None,
+            disk_format: wp_core::DocumentFormat::Wpd68,
+            disk_digest: None,
+            password: None,
+            recovered: None,
+            backup_slot: None,
+            backed_up_rev: None,
             dirty: false,
             selection_anchor: None,
             preferred_x_wpu: None,
             undo_log: UndoLog::default(),
-            layout_cache: IncrementalLayoutCache::new(),
+            layout_cache: PagedLayout::new(),
             view_mode: cfg.view_mode,
             zoom_percent: cfg.zoom_percent,
             show_reveal_codes: cfg.show_reveal_codes,
@@ -118,6 +146,11 @@ impl DocumentSession {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .map(|s| s.to_string())
+            .or_else(|| {
+                self.recovered
+                    .as_ref()
+                    .map(|(title, _)| format!("{title} (recovered)"))
+            })
             .unwrap_or_else(|| format!("Document{}", self.untitled_num))
     }
 
@@ -143,6 +176,52 @@ impl DocumentSession {
     }
 }
 
+/// Shown on the canvas and status bar when a document cannot be drawn.
+const RENDER_FAILURE_NOTICE: &str =
+    "This document could not be displayed. Its contents are still loaded and have not been changed.";
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_RENDER_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Render `session` into the view shared by all tabs.
+///
+/// FLTK swallows panics raised inside its callbacks, so without this a document that makes the
+/// renderer panic would leave the previously shown document's pixels under the new tab. The view is
+/// replaced by a notice page instead, and the failure text is returned for the status bar.
+fn render_or_notice(
+    renderer: &PageRenderer,
+    session: &mut DocumentSession,
+    config: &RenderConfig,
+    view: &mut Option<RenderedView>,
+) -> (DirtyRect, Option<&'static str>) {
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        assert!(!FORCE_RENDER_PANIC.get(), "forced render failure");
+        renderer.render_with_cache_into(&session.document, config, &mut session.layout_cache, view)
+    }));
+    if let Ok(dirty) = attempt {
+        return (dirty, None);
+    }
+    session.layout_cache.invalidate();
+    *view = None;
+    let mut notice = Document::new();
+    notice.insert_str(RENDER_FAILURE_NOTICE);
+    let notice_config = RenderConfig {
+        show_reveal_codes: false,
+        show_cursor: false,
+        selection: None,
+        scroll_x_px: 0,
+        scroll_y_px: 0,
+        page_index: None,
+        ..*config
+    };
+    let dirty =
+        renderer.render_with_cache_into(&notice, &notice_config, &mut PagedLayout::new(), view);
+    (dirty, Some(RENDER_FAILURE_NOTICE))
+}
+
 /// Owns open MDI document sessions, shared renderer + single RGBA view, and UI chrome state.
 pub struct AppState {
     sessions: Vec<DocumentSession>,
@@ -150,7 +229,8 @@ pub struct AppState {
     next_untitled_num: usize,
     mdi_mode: MdiMode,
     show_tabs_override: bool,
-    internal_clipboard: Option<(String, Vec<Token>)>,
+    /// Copied plain text and tokens, with the prefix of the document they came from.
+    internal_clipboard: Option<(String, CopiedText, Option<WpdPrefix>)>,
     config: RenderConfig,
     renderer: PageRenderer,
     rendered_opt: Option<RenderedView>,
@@ -161,6 +241,12 @@ pub struct AppState {
     last_activity: Instant,
     status_message: Option<String>,
     preferences: Preferences,
+    /// Color and shading in percent for Tools > Highlight.
+    pub highlight_color: ([u8; 3], u8),
+    /// File given with `--prefs`, used instead of the usual one.
+    pub prefs_path: Option<PathBuf>,
+    /// The graphics box with handles: document, its revision, and the token of the box.
+    pub(crate) selected_box: Option<(u64, u64, usize)>,
     macro_recorder: MacroRecorder,
     last_find: String,
     last_replace: String,
@@ -168,6 +254,13 @@ pub struct AppState {
     typeover_mode: bool,
     quick_correct: wp_core::QuickCorrectEngine,
     thesaurus: wp_core::Thesaurus,
+    /// `None` until the interactive shell enables Timed Backup.
+    backup: Option<BackupStore>,
+    last_timed_backup: Instant,
+    save_warning: Option<String>,
+    /// Typing only marks the view stale; the window draws it once per frame.
+    pub defer: bool,
+    pending: bool,
 }
 
 impl AppState {
@@ -188,12 +281,8 @@ impl AppState {
         Self::sync_quick_correct_from_prefs(&mut quick_correct, &preferences.proofing);
         let mut initial = DocumentSession::new(1, document, &config);
         let mut rendered_opt: Option<RenderedView> = None;
-        let initial_dirty = renderer.render_with_cache_into(
-            &initial.document,
-            &config,
-            &mut initial.layout_cache,
-            &mut rendered_opt,
-        );
+        let (initial_dirty, failure) =
+            render_or_notice(&renderer, &mut initial, &config, &mut rendered_opt);
         Self {
             sessions: vec![initial],
             active_session: 0,
@@ -209,8 +298,11 @@ impl AppState {
             cursor_blink_on: true,
             suppress_cursor,
             last_activity: Instant::now(),
-            status_message: None,
+            status_message: failure.map(str::to_string),
             preferences,
+            highlight_color: wp_core::DEFAULT_HIGHLIGHT,
+            prefs_path: None,
+            selected_box: None,
             macro_recorder: MacroRecorder::new(),
             last_find: String::new(),
             last_replace: String::new(),
@@ -218,6 +310,11 @@ impl AppState {
             typeover_mode: false,
             quick_correct,
             thesaurus: wp_core::Thesaurus::new(),
+            backup: None,
+            last_timed_backup: Instant::now(),
+            save_warning: None,
+            defer: false,
+            pending: false,
         }
     }
 
@@ -263,7 +360,7 @@ impl AppState {
         self.last_dirty_rect
     }
 
-    fn edit_with_undo<R>(
+    pub(crate) fn edit_with_undo<R>(
         &mut self,
         f: impl FnOnce(&mut Document, &mut Option<usize>) -> R,
     ) -> (R, bool) {
@@ -303,6 +400,15 @@ impl AppState {
             .get(index)
             .map(DocumentSession::display_name)
             .unwrap_or_else(|| "Document1".to_string())
+    }
+
+    /// Name for the "Save changes to ...?" prompt: the full path when there is one, as in WP.
+    pub fn document_prompt_name(&self, index: usize) -> String {
+        self.sessions
+            .get(index)
+            .and_then(|s| s.file_path.as_deref())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| self.document_display_name(index))
     }
 
     pub fn dirty_document_indices(&self) -> Vec<usize> {
@@ -372,8 +478,10 @@ impl AppState {
     /// Load a `.wpd` file into a brand-new MDI tab without touching existing open tabs on error.
     pub fn open_wpd_in_new_tab(&mut self, path: &Path) -> Result<usize, String> {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-        let doc = Document::from_wpd_bytes(&bytes)
+        let mut doc = Document::from_wpd_bytes(&bytes)
             .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+        doc.refresh_dates(&DateTime::now());
+        wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
         base_cfg.scroll_y_px = 0;
@@ -425,6 +533,7 @@ impl AppState {
         if index >= self.sessions.len() {
             return false;
         }
+        self.drop_backup(index);
         if self.sessions.len() == 1 {
             let mut base_cfg = self.config;
             base_cfg.scroll_x_px = 0;
@@ -477,8 +586,22 @@ impl AppState {
         self.active().file_path.as_deref()
     }
 
+    #[cfg(test)]
     pub fn set_file_path(&mut self, path: Option<PathBuf>) {
         self.active_mut().file_path = path;
+    }
+
+    /// Record which file (and format) the active document was loaded from.
+    pub fn set_opened_file(
+        &mut self,
+        path: PathBuf,
+        format: wp_core::DocumentFormat,
+        digest: String,
+    ) {
+        let s = self.active_mut();
+        s.file_path = Some(path);
+        s.disk_format = format;
+        s.disk_digest = Some(digest);
     }
 
     #[cfg(test)]
@@ -544,8 +667,23 @@ impl AppState {
         self.re_render();
     }
 
+    /// Formatting at the caret; costs the tokens of one page at most.
+    pub fn caret_format(&self) -> Option<wp_core::CaretFormat> {
+        let s = self.active();
+        s.layout_cache.format_at(s.document.cursor(), &s.document)
+    }
+
     /// Return `(family, size_50pt, justification, line_spacing)` active at the current cursor.
     pub fn font_and_layout_at_cursor(&self) -> (String, u32, Justification, f64) {
+        if let Some(f) = self.caret_format() {
+            let spacing = f64::from(f.line_spacing_fp16()) / 65_536.0;
+            return (
+                f.family().to_string(),
+                f.size_50pt(),
+                f.justification(),
+                spacing.clamp(0.5, 8.0),
+            );
+        }
         let mut family = self.rendered().layout.initial_font_family.clone();
         let mut size_50pt = self.rendered().layout.initial_size_50pt;
         let mut just = Justification::Left;
@@ -589,10 +727,15 @@ impl AppState {
     pub fn active_font_info(&self) -> (String, u32, Option<String>) {
         let (family, size_50pt, _, _) = self.font_and_layout_at_cursor();
         let doc = &self.active().document;
+        let fmt = self.caret_format();
+        let has = |a| {
+            fmt.as_ref()
+                .map_or_else(|| doc.is_attribute_active(a), |f| f.has(a))
+        };
         let style = wp_core::FontStyle {
-            family: family.clone(),
-            bold: doc.is_attribute_active(Attribute::Bold),
-            italic: doc.is_attribute_active(Attribute::Italic),
+            family: family.as_str().into(),
+            bold: has(Attribute::Bold),
+            italic: has(Attribute::Italic),
             size_50pt,
         };
         let resolved = self.renderer.catalog().resolved_font_name(&style);
@@ -641,6 +784,9 @@ impl AppState {
     /// Toggle cursor blink state using saved underlay pixels without repainting the document.
     /// Returns `true` if the framebuffer changed and needs a dirty-rect blit.
     pub fn tick_cursor_blink(&mut self) -> bool {
+        if self.pending {
+            return false;
+        }
         if self.suppress_cursor || !self.has_focus || self.selection_pair().is_some() {
             let changed = !self.cursor_blink_on && !self.suppress_cursor && self.has_focus;
             self.cursor_blink_on = true;
@@ -715,11 +861,11 @@ impl AppState {
             return;
         }
         let typeover = self.typeover_mode;
-        let qc_opt = (self.preferences.proofing.quick_correct_enabled
+        let qc_on = self.preferences.proofing.quick_correct_enabled
             && self.quick_correct.options.enabled
-            && normalized.chars().count() == 1)
-            .then(|| self.quick_correct.clone());
+            && normalized.chars().count() == 1;
         let trigger_ch = normalized.chars().next();
+        let qc = std::mem::take(&mut self.quick_correct);
         self.edit_with_undo(|doc, sel| {
             let had_selection = Self::delete_active_selection_in(doc, sel);
             if typeover && !had_selection && !normalized.contains('\n') {
@@ -732,10 +878,11 @@ impl AppState {
             } else {
                 doc.insert_str(&normalized);
             }
-            if let (Some(qc), Some(ch)) = (qc_opt, trigger_ch) {
+            if let (true, Some(ch)) = (qc_on, trigger_ch) {
                 let _ = qc.apply_on_boundary(doc, ch);
             }
         });
+        self.quick_correct = qc;
         for seg in normalized.split_inclusive('\n') {
             if let Some(body) = seg.strip_suffix('\n') {
                 if !body.is_empty() {
@@ -751,8 +898,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.render_after_edit();
     }
 
     pub fn insert_token(&mut self, token: Token) {
@@ -773,27 +919,32 @@ impl AppState {
                 self.macro_recorder.record(RecordedAction::HardPageBreak);
                 None
             }
+            // The same command inserts it inside columns.
+            Token::RawVariable(rv) if rv.is_hard_column() => {
+                self.macro_recorder.record(RecordedAction::HardPageBreak);
+                None
+            }
             Token::Char(c) => {
                 self.macro_recorder.record(RecordedAction::Type(c.to_string()));
                 Some(*c)
             }
             _ => None,
         };
-        let qc_opt = (self.preferences.proofing.quick_correct_enabled
-            && self.quick_correct.options.enabled)
-            .then(|| self.quick_correct.clone());
+        let qc_on =
+            self.preferences.proofing.quick_correct_enabled && self.quick_correct.options.enabled;
+        let qc = std::mem::take(&mut self.quick_correct);
         self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
             doc.insert_token(token);
-            if let (Some(qc), Some(ch)) = (qc_opt, boundary_ch) {
+            if let (true, Some(ch)) = (qc_on, boundary_ch) {
                 let _ = qc.apply_on_boundary(doc, ch);
             }
         });
+        self.quick_correct = qc;
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.render_after_edit();
     }
 
     pub fn delete_backward(&mut self) {
@@ -805,8 +956,7 @@ impl AppState {
             self.active_mut().dirty = true;
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             return;
         }
         if self.active().document.cursor() <= self.active().document.min_cursor() {
@@ -823,8 +973,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.render_after_edit();
     }
 
     pub fn delete_forward(&mut self) {
@@ -836,8 +985,7 @@ impl AppState {
             self.active_mut().dirty = true;
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             return;
         }
         if self.active().document.cursor() >= self.active().document.tokens().len() {
@@ -854,8 +1002,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.render_after_edit();
     }
 
     pub fn toggle_attribute(&mut self, attr: Attribute) {
@@ -873,8 +1020,36 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
+        self.re_render_at_caret();
+    }
+
+    /// Highlight the selected text. Returns `false` when nothing is selected.
+    pub fn highlight_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.normalized_selection() else { return false };
+        let color = self.highlight_color;
+        self.set_highlight(lo, hi, Some(color));
+        self.macro_recorder.record(RecordedAction::Highlight { rgb: color.0, shade: color.1 });
+        true
+    }
+
+    /// Take highlighting from the selected text, or from all of the highlighted text at the cursor.
+    pub fn remove_highlight(&mut self) {
+        let doc = &self.active().document;
+        let at_cursor = || doc.highlight_at(doc.cursor()).map(|r| (r.start, r.end));
+        let Some((lo, hi)) = self.normalized_selection().or_else(at_cursor) else { return };
+        self.set_highlight(lo, hi, None);
+        self.macro_recorder.record(RecordedAction::RemoveHighlight);
+    }
+
+    fn set_highlight(&mut self, lo: usize, hi: usize, color: Option<([u8; 3], u8)>) {
+        self.edit_with_undo(|doc, sel| {
+            doc.set_highlight(lo, hi, color);
+            *sel = None;
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
+        self.note_activity();
         self.re_render();
-        self.ensure_cursor_visible();
     }
 
     pub fn insert_margins(&mut self, left_in: f64, right_in: f64, top_in: f64, bottom_in: f64) {
@@ -886,27 +1061,17 @@ impl AppState {
         let old = *self.active().document.page();
         self.edit_with_undo(|doc, sel| {
             *sel = None;
-            if doc.cursor() == doc.min_cursor() {
-                doc.set_page_geometry(PageGeometry {
-                    width: old.width,
-                    height: old.height,
-                    margin_left: l,
-                    margin_right: r,
-                    margin_top: t,
-                    margin_bottom: b,
-                });
-            }
             if l != old.margin_left {
-                doc.insert_token(Token::MarginLeft(l));
+                doc.insert_margin(Token::MarginLeft(l));
             }
             if r != old.margin_right {
-                doc.insert_token(Token::MarginRight(r));
+                doc.insert_margin(Token::MarginRight(r));
             }
             if t != old.margin_top {
-                doc.insert_token(Token::MarginTop(t));
+                doc.insert_margin(Token::MarginTop(t));
             }
             if b != old.margin_bottom {
-                doc.insert_token(Token::MarginBottom(b));
+                doc.insert_margin(Token::MarginBottom(b));
             }
         });
         if l != old.margin_left {
@@ -936,8 +1101,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_header_footer(
@@ -946,7 +1110,7 @@ impl AppState {
         occ: HeaderFooterOccurrence,
         text: &str,
     ) {
-        let tokens = parse_hf_tokens(text);
+        let tokens = wp_core::text_with_numbers(text);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
             doc.insert_header_footer(kind, occ, &tokens);
@@ -954,8 +1118,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn discontinue_header_footer(&mut self, kind: HeaderFooterKind) {
@@ -966,8 +1129,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn set_page_numbering(
@@ -993,8 +1155,24 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
+    }
+
+    /// Insert codes that change the page, chapter or volume number or how it is written.
+    pub fn change_numbers(&mut self, codes: &[Token]) {
+        self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.insert_tokens(codes);
+        });
+        self.active_mut().dirty = true;
+        self.active_mut().preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render_at_caret();
+    }
+
+    /// Show a page, chapter or volume number at the cursor.
+    pub fn insert_number(&mut self, kind: InlineNumberKind) {
+        self.change_numbers(&kind.tokens());
     }
 
     pub fn suppress_current_page(&mut self, mask: u8) {
@@ -1005,24 +1183,28 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_table(&mut self, cols: usize, rows: usize) {
         let c = cols.clamp(1, 32);
         let r = rows.clamp(1, 100);
-        self.edit_with_undo(|doc, sel| {
+        let (inserted, changed) = self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
             let cells = vec![Vec::new(); c * r];
-            doc.insert_table(c, r, None, &cells, None);
+            doc.insert_table(c, r, None, &cells, None)
         });
+        if !inserted {
+            self.active_mut().dirty |= changed;
+            self.set_status_message("A table cannot be created inside a table");
+            self.re_render();
+            return;
+        }
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Inserted {c}x{r} table"));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_image_box(
@@ -1049,9 +1231,16 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Inserted image box");
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         Ok(())
+    }
+
+    pub fn insert_graphics_line(&mut self, vertical: bool) {
+        self.apply_m1_edit("Inserted graphics line", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            let line = wp_core::native_graphics::LineSpec::new(vertical, (None, None), None, None, [0; 3]);
+            doc.insert_graphics_line(&line);
+        });
     }
 
     pub fn insert_text_box(
@@ -1140,8 +1329,7 @@ impl AppState {
             }
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         }
     }
 
@@ -1150,8 +1338,7 @@ impl AppState {
             self.active_mut().selection_anchor = None;
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         }
     }
 
@@ -1214,8 +1401,7 @@ impl AppState {
         if ok {
             self.active_mut().dirty = true;
             self.set_status_message("Merged adjacent table cells");
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         } else {
             self.set_status_message("Cannot merge cell at end of row");
         }
@@ -1234,8 +1420,7 @@ impl AppState {
         if ok {
             self.active_mut().dirty = true;
             self.set_status_message("Split table cell");
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         } else {
             self.set_status_message("Cell cannot be split further");
         }
@@ -1260,6 +1445,40 @@ impl AppState {
         );
     }
 
+    /// Formats at the cursor for the Table Format dialog.
+    pub fn table_formats(&mut self) -> Option<crate::table_dialogs::TableFormats> {
+        let doc = self.document();
+        let formats = doc.table_cell_style(None, None).map(|cell| crate::table_dialogs::TableFormats {
+            cell,
+            column: doc.table_column_format(None).unwrap_or_default(),
+            row: doc.table_row_format(None).unwrap_or_default(),
+            table: wp_core::TableFormat::default(),
+        });
+        if formats.is_none() {
+            self.set_status_message("Cursor is not inside a table");
+        }
+        formats
+    }
+
+    pub fn table_set_formats(&mut self, new: &crate::table_dialogs::TableFormats) {
+        let Some(old) = self.table_formats() else { return };
+        self.apply_m1_edit("Changed table format", |doc, sel| {
+            *sel = None;
+            if new.table != old.table {
+                doc.set_table_format(&new.table);
+            }
+            if new.column != old.column {
+                doc.set_table_column_format(None, &new.column);
+            }
+            if new.row != old.row {
+                doc.set_table_row_format(None, &new.row);
+            }
+            if new.cell != old.cell {
+                doc.set_table_cell_style(None, None, new.cell.clone());
+            }
+        });
+    }
+
     pub fn table_set_borders_shading(
         &mut self,
         meta: wp_core::TableProMeta,
@@ -1272,8 +1491,10 @@ impl AppState {
         self.apply_m1_edit("Updated table borders & shading", |doc, sel| {
             *sel = None;
             doc.set_table_pro_meta(meta);
-            if let Some(cs) = cell_style {
-                doc.set_table_cell_style(None, None, cs);
+            if let (Some(new), Some(mut style)) = (cell_style, doc.table_cell_style(None, None)) {
+                (style.fill_rgb, style.shading_pct) = (new.fill_rgb, new.shading_pct);
+                style.vert_align = new.vert_align;
+                doc.set_table_cell_style(None, None, style);
             }
         });
     }
@@ -1314,8 +1535,7 @@ impl AppState {
             rep.floating_cells_evaluated,
             rep.errors.len()
         ));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn set_columns(&mut self, col_type: ColumnType, num_cols: u8, gutter_in: f64) {
@@ -1329,8 +1549,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Defined {n} columns"));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn discontinue_columns(&mut self) {
@@ -1342,22 +1561,20 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Columns discontinued");
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn active_tab_set_at_cursor(&self) -> TabSetDef {
         self.document().active_tab_set_at_cursor()
     }
 
-    fn apply_m1_edit(&mut self, msg: impl Into<String>, f: impl FnOnce(&mut Document, &mut Option<usize>)) {
+    pub(crate) fn apply_m1_edit(&mut self, msg: impl Into<String>, f: impl FnOnce(&mut Document, &mut Option<usize>)) {
         self.edit_with_undo(f);
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(msg.into());
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_wp_char(&mut self, set: u8, char_num: u8) {
@@ -1492,7 +1709,7 @@ impl AppState {
     }
 
     pub fn insert_footnote(&mut self, body_text: &str) {
-        let toks = parse_hf_tokens(body_text);
+        let toks = wp_core::text_with_numbers(body_text);
         self.apply_m1_edit("Inserted Footnote", move |doc, sel| {
             *sel = None;
             doc.insert_footnote(&toks);
@@ -1500,7 +1717,7 @@ impl AppState {
     }
 
     pub fn insert_endnote(&mut self, body_text: &str) {
-        let toks = parse_hf_tokens(body_text);
+        let toks = wp_core::text_with_numbers(body_text);
         self.apply_m1_edit("Inserted Endnote", move |doc, sel| {
             *sel = None;
             doc.insert_endnote(&toks);
@@ -1509,7 +1726,7 @@ impl AppState {
 
     #[allow(dead_code)]
     pub fn edit_note_subdoc(&mut self, pid: u16, body_text: &str) -> bool {
-        let toks = parse_hf_tokens(body_text);
+        let toks = wp_core::text_with_numbers(body_text);
         let (ok, _) = self.edit_with_undo(|doc, _| doc.edit_note_subdoc(pid, &toks));
         if ok {
             self.active_mut().dirty = true;
@@ -1532,7 +1749,7 @@ impl AppState {
         });
     }
 
-    pub fn set_note_method(&mut self, kind: NoteKind, method: PageNumberMethod) {
+    pub fn set_note_method(&mut self, kind: NoteKind, method: wp_core::NoteNumbering) {
         let lbl = match kind {
             NoteKind::Footnote => "Footnote",
             NoteKind::Endnote => "Endnote",
@@ -1568,7 +1785,7 @@ impl AppState {
             WatermarkKind::WatermarkA => "Watermark A",
             WatermarkKind::WatermarkB => "Watermark B",
         };
-        let toks = parse_hf_tokens(text);
+        let toks = wp_core::text_with_numbers(text);
         self.apply_m1_edit(format!("Inserted {lbl}"), move |doc, sel| {
             *sel = None;
             doc.insert_watermark(kind, occurrence, &toks, shading_pct);
@@ -1587,7 +1804,7 @@ impl AppState {
     }
 
     pub fn insert_comment(&mut self, text: &str) {
-        let toks = parse_hf_tokens(text);
+        let toks = wp_core::text_with_numbers(text);
         self.apply_m1_edit("Inserted Comment", move |doc, sel| {
             *sel = None;
             doc.insert_comment(&toks);
@@ -1595,7 +1812,7 @@ impl AppState {
     }
 
     pub fn edit_comment(&mut self, comment_pid: u16, text: &str) -> bool {
-        let toks = parse_hf_tokens(text);
+        let toks = wp_core::text_with_numbers(text);
         let (ok, _) = self.edit_with_undo(|doc, _| doc.edit_comment(comment_pid, &toks));
         if ok {
             self.active_mut().dirty = true;
@@ -1617,8 +1834,7 @@ impl AppState {
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message("Converted Comment to Text");
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         }
         ok
     }
@@ -1662,8 +1878,7 @@ impl AppState {
             s.preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message(format!("Bookmark: {name}"));
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             true
         } else {
             self.set_status_message(format!("Bookmark not found: {name}"));
@@ -1687,8 +1902,7 @@ impl AppState {
             s.preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message("Moved to QuickMark");
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             true
         } else {
             self.set_status_message("No QuickMark set");
@@ -1814,6 +2028,27 @@ impl AppState {
         true
     }
 
+    pub fn mark_list_selection(&mut self, name: &str) -> bool {
+        let Some((lo, hi)) = self.normalized_selection() else {
+            self.set_status_message("Select text before marking a List entry");
+            return false;
+        };
+        let name = name.to_string();
+        self.apply_m1_edit(format!("Marked for List: {name}"), move |doc, sel| {
+            doc.mark_list_range(&name, lo, hi);
+            *sel = None;
+        });
+        true
+    }
+
+    pub fn insert_def_list(&mut self, def: &DefList) {
+        let def = def.clone();
+        self.apply_m1_edit(format!("Inserted List Definition: {}", def.name), move |doc, sel| {
+            *sel = None;
+            doc.insert_def_list(&def);
+        });
+    }
+
     pub fn insert_index_mark(&mut self, heading: &str, subheading: &str) {
         let h = heading.to_string();
         let s = subheading.to_string();
@@ -1823,12 +2058,12 @@ impl AppState {
         });
     }
 
-    pub fn insert_toa_full(&mut self, section: u8, short_form: &str, full_text: &str) {
-        let sf = short_form.to_string();
-        let toks = parse_hf_tokens(full_text);
+    pub fn insert_toa_full(&mut self, section: &str, short_form: &str, full_text: &str) {
+        let (section, sf) = (section.to_string(), short_form.to_string());
+        let toks = wp_core::text_with_numbers(full_text);
         self.apply_m1_edit(format!("Marked TOA Full: {sf}"), move |doc, sel| {
             *sel = None;
-            doc.insert_toa_full(section, &sf, &toks);
+            doc.insert_toa_full(&section, &sf, &toks);
         });
     }
 
@@ -1874,7 +2109,7 @@ impl AppState {
 
     pub fn insert_def_toa(&mut self, def: &DefToa) {
         let def = def.clone();
-        self.apply_m1_edit(format!("Inserted TOA Def (Sec {})", def.section), move |doc, sel| {
+        self.apply_m1_edit(format!("Inserted TOA Definition: {}", def.section), move |doc, sel| {
             *sel = None;
             doc.insert_def_toa(&def);
         });
@@ -1905,16 +2140,16 @@ impl AppState {
         s.layout_cache.invalidate();
         self.note_activity();
         self.set_status_message(format!(
-            "Generated ({} pass): TOC={} Idx={} TOA={} XRef={}/{}",
+            "Generated ({} pass): TOC={} List={} Idx={} TOA={} XRef={}/{}",
             report.passes,
             report.toc_entries,
+            report.list_entries,
             report.index_entries,
             report.toa_entries,
             report.xrefs_resolved,
             report.xrefs_resolved + report.xrefs_unresolved
         ));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         report
     }
 
@@ -1948,15 +2183,18 @@ impl AppState {
                     rep.subdocs_processed,
                     rep.missing_paths.len()
                 ));
-                self.re_render();
-                self.ensure_cursor_visible();
+                self.re_render_at_caret();
                 Ok(rep)
             }
             Err(e) => Err(e.to_string()),
         }
     }
 
-    pub fn condense_master(&mut self, save_subdocs: bool) -> Result<MasterDocReport, String> {
+    /// Subdocuments that had to stay expanded are listed in the report.
+    pub fn condense_master(
+        &mut self,
+        options: CondenseOptions,
+    ) -> Result<MasterDocReport, String> {
         let base_dir = self
             .file_path()
             .and_then(|p| p.parent())
@@ -1964,7 +2202,7 @@ impl AppState {
             .unwrap_or_else(|| PathBuf::from("."));
         let (res, _) = self.edit_with_undo(|doc, sel| {
             *sel = None;
-            condense_master_document(doc, &base_dir, save_subdocs)
+            condense_master_document_with(doc, &base_dir, options)
         });
         match res {
             Ok(rep) => {
@@ -1978,8 +2216,7 @@ impl AppState {
                     rep.subdocs_processed,
                     rep.saved_paths.len()
                 ));
-                self.re_render();
-                self.ensure_cursor_visible();
+                self.re_render_at_caret();
                 Ok(rep)
             }
             Err(e) => Err(e.to_string()),
@@ -2015,8 +2252,7 @@ impl AppState {
             "Compare: +{} ins, -{} del, {} moved",
             summary.insertions, summary.deletions, summary.moved_blocks
         ));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         Ok(summary)
     }
 
@@ -2039,16 +2275,17 @@ impl AppState {
     pub fn apply_builtin_heading(&mut self, level: u8) {
         let (lo, hi) = self.style_target_range();
         self.edit_with_undo(|doc, sel| {
+            let shift = doc.ensure_initial_codes();
             let pid = doc.ensure_builtin_heading_style(level);
-            doc.apply_style_to_range(pid, lo, hi);
+            doc.apply_style_to_range(pid, lo + shift, hi + shift);
+            doc.enter_paragraph_style();
             *sel = None;
         });
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Applied Heading {}", level.clamp(1, 5)));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn apply_style(&mut self, pid: u16) -> bool {
@@ -2072,7 +2309,9 @@ impl AppState {
                 } else {
                     para_range
                 };
-                doc.apply_style_to_range(pid, lo, hi)
+                let applied = doc.apply_style_to_range(pid, lo, hi);
+                doc.enter_paragraph_style();
+                applied
             };
             if applied {
                 *sel = None;
@@ -2084,8 +2323,7 @@ impl AppState {
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message(format!("Applied style {}", def.name));
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         }
         ok
     }
@@ -2122,16 +2360,19 @@ impl AppState {
         let char_sel = self.normalized_selection();
         let para_range = self.style_target_range();
         let (pid, _) = self.edit_with_undo(|doc, sel| {
+            let shift = doc.ensure_initial_codes();
             let pid = doc.create_style(clean_name, kind, &on_tokens, &[]);
             if kind == StyleKind::Open {
                 doc.insert_open_style(pid);
             } else {
+                let moved = |(lo, hi)| (lo + shift, hi + shift);
                 let (lo, hi) = if kind == StyleKind::Character {
-                    char_sel.unwrap_or((doc.cursor(), doc.cursor()))
+                    char_sel.map_or((doc.cursor(), doc.cursor()), moved)
                 } else {
-                    para_range
+                    moved(para_range)
                 };
                 doc.apply_style_to_range(pid, lo, hi);
+                doc.enter_paragraph_style();
             }
             *sel = None;
             pid
@@ -2140,8 +2381,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Created style {clean_name}"));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         pid
     }
 
@@ -2149,19 +2389,18 @@ impl AppState {
         let (lo, hi) = self.normalized_selection()?;
         let doc = &self.active().document;
         let plain = doc.plain_text_range(lo, hi);
-        let tokens = doc.tokens_range(lo, hi);
-        self.internal_clipboard = Some((plain.clone(), tokens));
+        let tokens = doc.copied_range(lo, hi);
+        self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
         self.set_status_message("Copied selection");
         Some(plain)
     }
 
     pub fn cut(&mut self) -> Option<String> {
         let (lo, hi) = self.normalized_selection()?;
-        let (plain, tokens) = {
-            let doc = &self.active().document;
-            (doc.plain_text_range(lo, hi), doc.tokens_range(lo, hi))
-        };
-        self.internal_clipboard = Some((plain.clone(), tokens));
+        let doc = &self.active().document;
+        let plain = doc.plain_text_range(lo, hi);
+        let tokens = doc.copied_range(lo, hi);
+        self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
         self.edit_with_undo(|doc, sel| {
             doc.delete_range(lo, hi);
             *sel = None;
@@ -2170,8 +2409,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Cut selection");
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         Some(plain)
     }
 
@@ -2180,16 +2418,16 @@ impl AppState {
         let rich = self
             .internal_clipboard
             .as_ref()
-            .filter(|(plain, _)| plain == &normalized)
-            .map(|(_, toks)| toks.clone());
+            .filter(|(plain, ..)| plain == &normalized)
+            .map(|(_, toks, prefix)| (toks.tokens(), prefix.clone()));
 
         if rich.is_none() && normalized.is_empty() {
             return;
         }
         self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
-            if let Some(tokens) = rich {
-                doc.insert_tokens(&tokens);
+            if let Some((tokens, prefix)) = rich {
+                doc.insert_tokens_from(prefix.as_ref(), &tokens);
             } else {
                 doc.insert_str(&normalized);
             }
@@ -2197,8 +2435,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn undo(&mut self) -> bool {
@@ -2210,8 +2447,7 @@ impl AppState {
         s.preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Undo");
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         true
     }
 
@@ -2224,8 +2460,7 @@ impl AppState {
         s.preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message("Redo");
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
         true
     }
 
@@ -2249,8 +2484,10 @@ impl AppState {
             s.preferred_x_wpu = None;
         }
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.pending = true;
+        if !self.defer {
+            self.flush_render();
+        }
     }
 
     pub fn move_left(&mut self, extend: bool) {
@@ -2363,14 +2600,15 @@ impl AppState {
 
     fn move_vertical(&mut self, delta_lines: isize, extend: bool) {
         self.prepare_cursor_move(extend);
-        let moved = {
-            let s = self.active();
-            let min = s.document.min_cursor();
-            let cur = s.document.cursor();
-            self.rendered()
-                .document_layout
-                .move_cursor_vertical(cur, delta_lines, s.preferred_x_wpu, min)
-        };
+        let opts = PageRenderer::layout_options(&self.config);
+        let s = &mut self.sessions[self.active_session];
+        let moved = s.layout_cache.move_cursor_vertical(
+            &s.document,
+            self.renderer.catalog(),
+            &opts,
+            delta_lines,
+            s.preferred_x_wpu,
+        );
         let s = self.active_mut();
         if let Some((new_tok, target_x)) = moved {
             s.preferred_x_wpu = Some(target_x);
@@ -2553,31 +2791,6 @@ impl AppState {
         }
     }
 
-    pub fn ensure_cursor_visible(&mut self) {
-        if self.active().view_mode != ViewMode::PageDirect {
-            return;
-        }
-        let rv = self.rendered();
-        let Some((_cx, cy, _cw, ch)) = rv.cursor_screen_rect() else {
-            return;
-        };
-        let split_y = rv.split_y_px as i32;
-        if split_y <= 24 {
-            return;
-        }
-        let top_pad = 8;
-        let bot_pad = 8;
-        let mut dy = 0;
-        if cy < top_pad {
-            dy = cy - top_pad;
-        } else if cy + ch > split_y - bot_pad {
-            dy = (cy + ch) - (split_y - bot_pad);
-        }
-        if dy != 0 {
-            self.scroll_by(0, dy);
-        }
-    }
-
     pub fn toggle_reveal_codes(&mut self) {
         let next = !self.active().show_reveal_codes;
         self.active_mut().show_reveal_codes = next;
@@ -2585,8 +2798,7 @@ impl AppState {
             .record(RecordedAction::RevealCodes(next));
         self.note_activity();
         self.clamp_scroll();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode) {
@@ -2628,14 +2840,7 @@ impl AppState {
         let clamped = wpu.clamp(300, max_m);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
-            if doc.cursor() == doc.min_cursor() {
-                let old = *doc.page();
-                doc.set_page_geometry(PageGeometry {
-                    margin_left: Wpu(clamped),
-                    ..old
-                });
-            }
-            doc.insert_token(Token::MarginLeft(Wpu(clamped)));
+            doc.insert_margin(Token::MarginLeft(Wpu(clamped)));
         });
         self.macro_recorder.record(RecordedAction::Margin {
             side: 'l',
@@ -2645,8 +2850,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Left Margin: {:.2}\"", Wpu(clamped).to_inches()));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn set_right_margin_wpu(&mut self, wpu: i32) {
@@ -2655,14 +2859,7 @@ impl AppState {
         let clamped = wpu.clamp(300, max_m);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
-            if doc.cursor() == doc.min_cursor() {
-                let old = *doc.page();
-                doc.set_page_geometry(PageGeometry {
-                    margin_right: Wpu(clamped),
-                    ..old
-                });
-            }
-            doc.insert_token(Token::MarginRight(Wpu(clamped)));
+            doc.insert_margin(Token::MarginRight(Wpu(clamped)));
         });
         self.macro_recorder.record(RecordedAction::Margin {
             side: 'r',
@@ -2672,8 +2869,7 @@ impl AppState {
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
         self.set_status_message(format!("Right Margin: {:.2}\"", Wpu(clamped).to_inches()));
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn active_page_margins_wpu(&self) -> (i32, i32, i32) {
@@ -2691,7 +2887,7 @@ impl AppState {
         let end = doc.cursor().min(tokens.len());
         let lo = page_start.min(end);
         for tok in tokens.iter_range(lo..end) {
-            match tok {
+            match &*tok.typed() {
                 Token::MarginLeft(w) => ml = w.0,
                 Token::MarginRight(w) => mr = w.0,
                 _ => {}
@@ -2726,19 +2922,86 @@ impl AppState {
         self.re_render();
     }
 
+    fn render_after_edit(&mut self) {
+        self.pending = true;
+        if self.defer {
+            // Keep page positions in step with each edit; everything else waits for the frame.
+            let opts = PageRenderer::layout_options(&self.config);
+            let s = &mut self.sessions[self.active_session];
+            s.layout_cache.sync(&s.document, &opts);
+        } else {
+            self.flush_render();
+        }
+    }
+
+    /// Draw after a command that edits, with the caret in view.
+    fn re_render_at_caret(&mut self) {
+        self.pending = true;
+        self.flush_render();
+    }
+
+    /// Draw what typing and moves of the caret have changed since the last frame: once, with the caret in view.
+    pub fn flush_render(&mut self) -> bool {
+        if !std::mem::take(&mut self.pending) {
+            return false;
+        }
+        self.sync_config_from_active();
+        let mut moved = false;
+        if self.active().view_mode == ViewMode::PageDirect {
+            let s = &mut self.sessions[self.active_session];
+            let (_, caret) =
+                self.renderer.visible_layout(&s.document, &self.config, &mut s.layout_cache);
+            let split = self.rendered().split_y_px as i32;
+            if let (Some((top, bottom)), true) = (caret, split > 24) {
+                let dy = if top < 8 { top - 8 } else { (bottom - (split - 8)).max(0) };
+                let s = self.active_mut();
+                let y = (s.scroll_y_px + dy).max(0);
+                moved = y != s.scroll_y_px;
+                s.scroll_y_px = y;
+            }
+        }
+        self.re_render();
+        if moved && self.active().scroll_y_px > self.scroll_metrics().max_y {
+            self.clamp_scroll();
+            self.re_render();
+        }
+        true
+    }
+
+    /// Lay out a few more pages after the ones in the window. `true` while there is more.
+    pub fn layout_step(&mut self, pages: usize) -> bool {
+        let s = &mut self.sessions[self.active_session];
+        s.layout_cache
+            .advance(pages, &s.document, self.renderer.catalog())
+    }
+
+    /// Typed text or a move of the caret waits to be drawn.
+    pub fn frame_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// Time since the last key or command.
+    pub fn idle_for(&self) -> Duration {
+        self.last_activity.elapsed()
+    }
+
+    pub fn layout_complete(&self) -> bool {
+        self.active().layout_cache.is_complete()
+    }
+
     pub fn re_render(&mut self) {
+        self.pending = false;
         self.sync_config_from_active();
         let sel = self.selection_pair();
         self.config.selection = sel;
         self.config.show_cursor =
             !self.suppress_cursor && self.has_focus && self.cursor_blink_on && sel.is_none();
         let s = &mut self.sessions[self.active_session];
-        let dirty = self.renderer.render_with_cache_into(
-            &s.document,
-            &self.config,
-            &mut s.layout_cache,
-            &mut self.rendered_opt,
-        );
+        let (dirty, failure) =
+            render_or_notice(&self.renderer, s, &self.config, &mut self.rendered_opt);
+        if let Some(msg) = failure {
+            self.set_status_message(msg);
+        }
         self.record_dirty(dirty);
     }
 
@@ -2750,6 +3013,7 @@ impl AppState {
         let s = self.active_mut();
         s.document = doc;
         s.file_path = Some(path.to_path_buf());
+        s.disk_digest = Some(sha256_hex(&bytes));
         s.dirty = false;
         s.selection_anchor = None;
         s.preferred_x_wpu = None;
@@ -2775,10 +3039,11 @@ impl AppState {
                     .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
             }
         }
-        fs::write(path, &bytes)
+        wp_core::atomic_write(path, &bytes)
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         let s = self.active_mut();
         s.file_path = Some(path.to_path_buf());
+        s.disk_digest = Some(sha256_hex(&bytes));
         s.dirty = false;
         let name = path
             .file_name()
@@ -2811,7 +3076,7 @@ impl AppState {
                     .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
             }
         }
-        fs::write(path, &bytes)
+        wp_core::atomic_write(path, &bytes)
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         Ok(bytes.len())
     }
@@ -2839,7 +3104,7 @@ impl AppState {
                     .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
             }
         }
-        fs::write(path, &bytes)
+        wp_core::atomic_write(path, &bytes)
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         Ok(bytes.len())
     }
@@ -2888,7 +3153,7 @@ impl AppState {
     ) -> Result<usize, OpenDocError> {
         let bytes = fs::read(path)
             .map_err(|e| OpenDocError::Message(format!("Failed to read {}: {e}", path.display())))?;
-        let (doc, fmt) = wp_core::import_document(&bytes, None, Some(path), password).map_err(|e| {
+        let (mut doc, fmt) = wp_core::import_document(&bytes, None, Some(path), password).map_err(|e| {
             match e {
                 wp_core::ConvertError::PasswordRequired(_) => {
                     OpenDocError::NeedPassword("This document is password-protected.".to_string())
@@ -2899,6 +3164,11 @@ impl AppState {
                 other => OpenDocError::Message(format!("Failed to open {}: {other}", path.display())),
             }
         })?;
+        // As WP does. The file on disk keeps its old dates until the person saves.
+        doc.refresh_dates(&DateTime::now());
+        wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
+        // Only given after the import asked for one, so the file is protected.
+        let file_password = password.map(str::to_string);
         let target_idx = if in_new_tab {
             let mut base_cfg = self.config;
             base_cfg.scroll_x_px = 0;
@@ -2907,13 +3177,21 @@ impl AppState {
             let mut session = DocumentSession::new(self.next_untitled_num, doc, &base_cfg);
             self.next_untitled_num += 1;
             session.file_path = Some(path.to_path_buf());
+            session.disk_format = fmt;
+            session.disk_digest = Some(sha256_hex(&bytes));
+            session.password = file_password;
             self.sessions.push(session);
             self.active_session = self.sessions.len() - 1;
             self.active_session
         } else {
+            self.drop_backup(self.active_session);
             let s = self.active_mut();
             s.document = doc;
             s.file_path = Some(path.to_path_buf());
+            s.disk_format = fmt;
+            s.disk_digest = Some(sha256_hex(&bytes));
+            s.password = file_password;
+            s.recovered = None;
             s.dirty = false;
             s.selection_anchor = None;
             s.preferred_x_wpu = None;
@@ -2931,6 +3209,207 @@ impl AppState {
         self.note_activity();
         self.re_render();
         Ok(target_idx)
+    }
+
+    /// What has to be asked before "Save" may write the active document to its own file.
+    pub fn save_need(&self) -> SaveNeed {
+        use wp_core::DocumentFormat as F;
+        let s = self.active();
+        if s.file_path.is_none() {
+            return SaveNeed::FileName;
+        }
+        match s.disk_format {
+            F::Wpd68 => SaveNeed::Nothing,
+            F::WpdEncrypted if s.password.is_some() => SaveNeed::Nothing,
+            other => SaveNeed::Format(other),
+        }
+    }
+
+    /// Whether the active document's file no longer holds what this document last read or
+    /// wrote, so that "Save" would discard somebody else's changes. A file that is gone does
+    /// not count: saving creates it again and nothing is lost.
+    pub fn file_changed_on_disk(&self) -> bool {
+        let s = self.active();
+        match (&s.file_path, &s.disk_digest) {
+            (Some(p), Some(d)) => differs_on_disk(p, d),
+            _ => false,
+        }
+    }
+
+    /// "Save": write the active document back to its own file, in the format that file has
+    /// unless `format` names another one. A password-protected document stays protected.
+    pub fn save_in_place(
+        &mut self,
+        format: Option<wp_core::DocumentFormat>,
+    ) -> Result<usize, String> {
+        let s = self.active();
+        let Some(path) = s.file_path.clone() else {
+            return Err("The document has no file name".to_string());
+        };
+        let (format, password) = (format.unwrap_or(s.disk_format), s.password.clone());
+        self.save_document_file(&path, Some(format), password.as_deref())
+    }
+
+    /// Whether "Save" can write the format the active document's file has now.
+    pub fn can_keep_disk_format(&self) -> bool {
+        use wp_core::DocumentFormat as F;
+        let s = self.active();
+        match s.disk_format {
+            F::Wp51 | F::Wp50 | F::Wp42 => false,
+            F::WpdEncrypted => s.password.is_some(),
+            F::Wpd68 => true,
+            // These writers cannot encrypt.
+            F::WpdOle2 | F::Rtf | F::Html | F::PlainText => s.password.is_none(),
+        }
+    }
+
+    /// Password the active document's file is encrypted with.
+    pub fn file_password(&self) -> Option<String> {
+        self.active().password.clone()
+    }
+
+    /// Where Save As should start: the current file, or the original of a recovered document.
+    pub fn save_as_suggestion(&self) -> Option<PathBuf> {
+        let s = self.active();
+        s.file_path.clone().or_else(|| {
+            s.recovered
+                .as_ref()
+                .and_then(|(_, original)| original.clone())
+        })
+    }
+
+    /// Problem that did not stop the last save (the original could not be backed up).
+    pub fn take_save_warning(&mut self) -> Option<String> {
+        self.save_warning.take()
+    }
+
+    // ---- Timed Backup & recovery ----
+
+    /// Turn on Timed Backup for this process (interactive shell only).
+    pub fn enable_backups(&mut self, root: PathBuf) {
+        self.backup = Some(BackupStore::new(root));
+        self.last_timed_backup = Instant::now();
+    }
+
+    fn drop_backup(&mut self, index: usize) {
+        if let Some(s) = self.sessions.get_mut(index) {
+            s.backed_up_rev = None;
+            if let (Some(store), Some(slot)) = (self.backup.as_ref(), s.backup_slot.take()) {
+                store.remove(&slot);
+            }
+        }
+    }
+
+    /// Run the Timed Backup when its interval has passed. Returns true if it left a message.
+    pub fn tick_timed_backup(&mut self) -> bool {
+        self.timed_backup_after(self.last_timed_backup.elapsed())
+    }
+
+    fn timed_backup_after(&mut self, elapsed: Duration) -> bool {
+        let minutes = u64::from(self.preferences.files.timed_backup_minutes);
+        if self.backup.is_none()
+            || minutes == 0
+            || elapsed < Duration::from_secs(minutes * 60)
+        {
+            return false;
+        }
+        self.last_timed_backup = Instant::now();
+        match self.write_backups() {
+            Some(msg) => {
+                self.set_status_message(msg);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Write a recovery copy of every modified document that changed since its last copy.
+    pub fn write_backups(&mut self) -> Option<String> {
+        let store = self.backup.as_mut()?;
+        let dir = backup::preference_dir(&self.preferences.files.backup_dir);
+        let mut message = None;
+        for s in &mut self.sessions {
+            let rev = (s.document.doc_id(), s.document.revision());
+            if !s.dirty || s.backed_up_rev == Some(rev) {
+                continue;
+            }
+            // Never put the text of a password-protected document on disk in the clear.
+            let format = if s.password.is_some() {
+                wp_core::DocumentFormat::WpdEncrypted
+            } else {
+                wp_core::DocumentFormat::Wpd68
+            };
+            let title = match (&s.file_path, &s.recovered) {
+                (None, Some((title, _))) => title.clone(),
+                _ => s.display_name(),
+            };
+            let original = s
+                .file_path
+                .as_deref()
+                .or_else(|| s.recovered.as_ref().and_then(|(_, p)| p.as_deref()));
+            let written = wp_core::export_document(&s.document, format, s.password.as_deref())
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    store
+                        .write(s.backup_slot.as_ref(), dir.as_deref(), &title, original, &bytes)
+                        .map_err(|e| e.to_string())
+                });
+            match written {
+                Ok((slot, warning)) => {
+                    s.backup_slot = Some(slot);
+                    s.backed_up_rev = Some(rev);
+                    if let Some(w) = warning {
+                        message = Some(w);
+                    }
+                }
+                Err(e) => message = Some(format!("Timed backup of {title} failed: {e}")),
+            }
+        }
+        message
+    }
+
+    /// Documents left behind by instances that crashed.
+    pub fn find_leftover_backups(&self) -> Vec<LeftoverBackup> {
+        self.backup
+            .as_ref()
+            .map(BackupStore::find_leftovers)
+            .unwrap_or_default()
+    }
+
+    /// Reopen a recovery copy as a new, modified document that is not tied to the user's file.
+    /// The old recovery copy is removed only once this instance has written its own.
+    pub fn open_leftover_backup(
+        &mut self,
+        leftover: &LeftoverBackup,
+        password: Option<&str>,
+    ) -> Result<(), OpenDocError> {
+        let replace_empty = self.is_single_empty_untitled();
+        self.open_document_file(leftover.data_path(), !replace_empty, password)?;
+        let s = self.active_mut();
+        s.file_path = None;
+        s.disk_format = wp_core::DocumentFormat::Wpd68;
+        s.recovered = Some((leftover.title.clone(), leftover.original.clone()));
+        s.dirty = true;
+        let title = leftover.title.clone();
+        self.set_status_message(format!("Recovered {title}; use Save to keep it"));
+        Ok(())
+    }
+
+    /// True when the active document's current contents have a recovery copy of this instance.
+    pub fn active_is_backed_up(&self) -> bool {
+        let s = self.active();
+        s.backup_slot.is_some()
+            && s.backed_up_rev == Some((s.document.doc_id(), s.document.revision()))
+    }
+
+    /// Clean exit: nothing is left to recover.
+    pub fn close_backups(&mut self) {
+        for i in 0..self.sessions.len() {
+            self.drop_backup(i);
+        }
+        if let Some(store) = self.backup.as_mut() {
+            store.close();
+        }
     }
 
     /// Save the active document in `.wpd` (or OLE2/encrypted/RTF/HTML/plain text).
@@ -2952,26 +3431,54 @@ impl AppState {
         } else {
             inferred
         };
-        let bytes = wp_core::export_document(&self.active().document, fmt, encrypt_password)
+        let is_wpd = matches!(
+            fmt,
+            wp_core::DocumentFormat::Wpd68
+                | wp_core::DocumentFormat::WpdOle2
+                | wp_core::DocumentFormat::WpdEncrypted
+        );
+        let opts = PageRenderer::layout_options(&self.config);
+        let session = &mut self.sessions[self.active_session];
+        let layout = (is_wpd && session.document.save_needs_layout()).then(|| {
+            session
+                .layout_cache
+                .save_layout(&session.document, self.renderer.catalog(), &opts)
+        });
+        let bytes = wp_core::export_document_with_layout(
+            &self.active().document,
+            fmt,
+            encrypt_password,
+            layout.as_ref(),
+        )
             .map_err(|e| format!("Failed to encode {}: {e}", path.display()))?;
+        self.save_warning = None;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
             }
         }
-        fs::write(path, &bytes)
-            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-        let s = self.active_mut();
-        if matches!(
-            fmt,
-            wp_core::DocumentFormat::Wpd68
-                | wp_core::DocumentFormat::WpdOle2
-                | wp_core::DocumentFormat::WpdEncrypted
-        ) {
-            s.file_path = Some(path.to_path_buf());
-            s.dirty = false;
+        if self.preferences.files.original_doc_backup {
+            if let Err(e) = wp_core::backup_original(path) {
+                self.save_warning = Some(format!(
+                    "The document was saved, but no backup of the original could be made: {e}"
+                ));
+            }
         }
+        wp_core::atomic_write(path, &bytes)
+            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        self.drop_backup(self.active_session);
+        let s = self.active_mut();
+        s.file_path = Some(path.to_path_buf());
+        s.disk_format = fmt;
+        s.disk_digest = Some(sha256_hex(&bytes));
+        s.password = if fmt == wp_core::DocumentFormat::WpdEncrypted {
+            encrypt_password.map(str::to_string)
+        } else {
+            None
+        };
+        s.recovered = None;
+        s.dirty = false;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -2996,16 +3503,17 @@ impl AppState {
         self.re_render();
     }
 
+    /// All issues in the active document; only the first one carries suggestions.
     pub fn spell_issues(&self) -> Vec<wp_core::SpellIssue> {
         self.renderer
             .spell_dictionary()
-            .check_document(&self.active().document)
+            .check_document_stepwise(&self.active().document)
     }
 
     pub fn spell_issue_at_token(&self, tok_idx: usize) -> Option<wp_core::SpellIssue> {
-        self.spell_issues()
-            .into_iter()
-            .find(|iss| tok_idx >= iss.start_tok && tok_idx <= iss.end_tok)
+        self.renderer
+            .spell_dictionary()
+            .issue_at_token(&self.active().document, tok_idx)
     }
 
     pub fn spell_replace_span(&mut self, start: usize, end: usize, replacement: &str) {
@@ -3101,51 +3609,31 @@ impl AppState {
         self.spell_replace_span(start, end, replacement);
     }
 
-    pub fn insert_merge_field(&mut self, name: &str) {
-        self.macro_recorder
-            .record(RecordedAction::MergeField(name.to_string()));
+    pub fn insert_merge_command(&mut self, command: u8, params: &str) {
+        if command == wp_core::merge_codes::cmd::FIELD {
+            self.macro_recorder.record(RecordedAction::MergeField(params.to_string()));
+        }
         self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
-            doc.insert_merge_field(name);
+            doc.insert_merge_command(command, params);
         });
         self.active_mut().dirty = true;
         self.re_render();
     }
 
-    pub fn insert_merge_code(&mut self, rv: RawVariableFunction) {
-        self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_merge_code(rv);
-        });
+    /// Choose how merge codes show in this document.
+    pub fn set_merge_display(&mut self, display: wp_core::merge_codes::MergeDisplay) {
+        self.active_mut().document.set_merge_display(display);
         self.active_mut().dirty = true;
         self.re_render();
     }
 
-    pub fn execute_mail_merge_into_new_tab(
+    /// Show the result of a merge in a new tab.
+    pub fn open_merged_document(
         &mut self,
-        data_path: &Path,
-        opts: &wp_core::MergeOptions,
-    ) -> Result<usize, String> {
-        let bytes = fs::read(data_path)
-            .map_err(|e| format!("Failed to read {}: {e}", data_path.display()))?;
-        let ds = if let Ok((data_doc, _)) =
-            wp_core::import_document(&bytes, None, Some(data_path), None)
-        {
-            if data_doc.tokens().iter().any(|t| {
-                matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
-            }) || data_doc.first_table_grid_text().is_some()
-            {
-                wp_core::MergeDataSource::from_wpd_data_doc(&data_doc)
-            } else {
-                let text = String::from_utf8_lossy(&bytes);
-                wp_core::MergeDataSource::from_delimited_text(&text, &self.preferences.convert)
-            }
-        } else {
-            let text = String::from_utf8_lossy(&bytes);
-            wp_core::MergeDataSource::from_delimited_text(&text, &self.preferences.convert)
-        };
-        let (merged, report) = wp_core::execute_mail_merge(&self.active().document, &ds, opts)
-            .map_err(|e| format!("Mail merge failed: {e}"))?;
+        merged: Document,
+        report: &wp_core::MergeReport,
+    ) -> usize {
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
         base_cfg.scroll_y_px = 0;
@@ -3160,11 +3648,13 @@ impl AppState {
             rv.invalidate_pixel_cache();
         }
         self.set_status_message(format!(
-            "Mail Merge complete ({} record(s))",
-            report.records_merged
+            "Mail Merge complete ({} record(s)){}{}",
+            report.records_merged,
+            if report.warnings.is_empty() { "" } else { ": " },
+            report.warnings.join("; ")
         ));
         self.re_render();
-        Ok(self.active_session)
+        self.active_session
     }
 
     pub fn create_envelope(&mut self, spec: &wp_core::EnvelopeSpec, append_to_active: bool) {
@@ -3195,13 +3685,43 @@ impl AppState {
         self.re_render();
     }
 
+    /// Put labels on the pages from the current one, or end them.
+    pub fn insert_labels(&mut self, form: Option<&wp_core::sheet::LabelForm>) {
+        self.apply_m1_edit(form.map_or("Labels off", |_| "Labels"), |doc, sel| {
+            *sel = None;
+            doc.insert_labels(form);
+        });
+    }
+
+    pub fn subdivide_page(&mut self, cols: u8, rows: u8) {
+        self.apply_m1_edit(format!("Subdivided Page {cols} x {rows}"), |doc, sel| {
+            *sel = None;
+            doc.insert_subdivided_page(cols, rows);
+        });
+    }
+
+    /// Insert the present date, as text or as a code that stays up to date.
+    pub fn insert_date(&mut self, request: &crate::dialogs::DateDialogResult) {
+        let now = DateTime::now();
+        self.apply_m1_edit("Date", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            if request.format != doc.date_format_at_cursor() {
+                doc.insert_date_format(&request.format);
+            }
+            if request.automatic {
+                doc.insert_date_code(&now);
+            } else {
+                doc.insert_str(&now.format(&request.format));
+            }
+        });
+    }
+
     pub fn create_labels_into_new_tab(
         &mut self,
-        spec: &wp_core::LabelSpec,
+        form: &wp_core::sheet::LabelForm,
         entries: &[String],
-    ) -> Result<usize, String> {
-        let lbl_doc = wp_core::build_labels_document(spec, entries)
-            .map_err(|e| format!("Failed to build labels: {e}"))?;
+    ) -> usize {
+        let lbl_doc = wp_core::labels_document(form, entries);
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
         base_cfg.scroll_y_px = 0;
@@ -3217,7 +3737,7 @@ impl AppState {
         }
         self.set_status_message(format!("Created {} label(s)", entries.len()));
         self.re_render();
-        Ok(self.active_session)
+        self.active_session
     }
 
     pub fn sort_active_document(
@@ -3233,6 +3753,20 @@ impl AppState {
         self.set_status_message(format!("Sorted {count} record(s)"));
         self.re_render();
         Ok(count)
+    }
+
+    /// Warning to show after an export or print whose text runs off the paper.
+    pub fn off_page_warning(&self) -> Option<String> {
+        self.renderer
+            .layout_document_with_options(
+                &self.active().document,
+                &LayoutOptions {
+                    enable_kerning: self.config.enable_kerning,
+                    size_ratios: self.config.size_ratios,
+                    ..LayoutOptions::default()
+                },
+            )
+            .off_page_warning()
     }
 
     pub fn print_active_document(
@@ -3269,7 +3803,18 @@ impl AppState {
         Ok(())
     }
 
-    #[cfg(test)]
+    /// Load the preferences of the last session from their usual place, if there are any.
+    /// Returns a warning when they are there but cannot be used.
+    pub fn load_default_preferences(&mut self, path: &Path) -> Option<String> {
+        let status = self.status_message.take();
+        let problem = match fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => self.load_preferences_file(path).err(),
+        };
+        self.status_message = status;
+        problem.map(|e| format!("{e}\nThe default preferences are used (backups included)."))
+    }
+
     pub fn save_preferences_file(&mut self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -3278,7 +3823,7 @@ impl AppState {
             }
         }
         let ini = self.preferences.to_ini_string();
-        fs::write(path, ini.as_bytes())
+        wp_core::atomic_write(path, ini.as_bytes())
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         self.set_status_message(format!("Saved preferences to {}", path.display()));
         Ok(())
@@ -3322,27 +3867,30 @@ impl AppState {
         }
     }
 
-    pub fn stop_macro_recording(&mut self) -> Result<String, String> {
-        let src = self.macro_recorder.stop();
+    /// Stop recording and write the macro to the file chosen at the start. If that fails the
+    /// recorded source comes back with the reason, to be saved with [`Self::save_macro_source`].
+    pub fn stop_macro_recording(&mut self) -> Result<String, UnsavedMacro> {
+        let source = self.macro_recorder.stop();
         if let Some(path) = self.last_macro_path.clone() {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
-                }
+            if let Err(message) = self.save_macro_source(&path, &source) {
+                return Err(UnsavedMacro { source, message });
             }
-            let bytes = encode_wcm_bytes(&src);
-            fs::write(&path, &bytes)
-                .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("macro.wcm");
-            self.set_status_message(format!("Saved macro {name} ({} bytes)", bytes.len()));
         } else {
             self.set_status_message("Macro recording stopped");
         }
-        Ok(src)
+        Ok(source)
+    }
+
+    /// Write macro source to `path`, which becomes the current macro file.
+    pub fn save_macro_source(&mut self, path: &Path, source: &str) -> Result<(), String> {
+        let size = write_macro_file(path, source)?;
+        self.last_macro_path = Some(path.to_path_buf());
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("macro.wcm");
+        self.set_status_message(format!("Saved macro {name} ({size} bytes)"));
+        Ok(())
     }
 
     pub fn play_macro_source(&mut self, source: &str) -> Result<MacroRunResult, String> {
@@ -3354,7 +3902,7 @@ impl AppState {
         let mut clip_text = self
             .internal_clipboard
             .as_ref()
-            .map(|(t, _)| t.clone())
+            .map(|(t, ..)| t.clone())
             .unwrap_or_default();
         let mut messages = Vec::new();
         let doc_path_str = self
@@ -3362,6 +3910,12 @@ impl AppState {
             .file_path
             .as_deref()
             .map(|p| p.to_string_lossy().into_owned());
+        let password = self.active().password.clone();
+        let disk = {
+            let s = self.active();
+            s.disk_digest.clone().map(|d| (s.disk_format, d))
+        };
+        let mut save_warning = None;
         let mut reveal_flag = self.active().show_reveal_codes;
         let prefs = &self.preferences;
         let thesaurus = &self.thesaurus;
@@ -3370,8 +3924,9 @@ impl AppState {
         let mut spell_ayg = self.config.show_spell_as_you_go;
         let s = &mut self.sessions[self.active_session];
         let sel_before = s.selection_anchor;
+        let clean_rev = (!s.dirty).then(|| (s.document.doc_id(), s.document.revision()));
         s.document.begin_undo_capture();
-        let res = {
+        let (res, last, displaced) = {
             let mut host = GuiMacroHost {
                 doc: &mut s.document,
                 selection_anchor: &mut s.selection_anchor,
@@ -3381,39 +3936,111 @@ impl AppState {
                 quick_correct,
                 thesaurus,
                 prefs,
-                doc_path: doc_path_str.as_deref(),
+                file: MacroFileState {
+                    path: doc_path_str,
+                    password,
+                    disk,
+                    clean_rev,
+                    file_changed: false,
+                },
+                displaced: Vec::new(),
                 clipboard: &mut clip_text,
                 messages: &mut messages,
+                save_warning: &mut save_warning,
             };
-            execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS)
+            let res = execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS);
+            (res, host.file, host.displaced)
         };
         self.config.show_spell_as_you_go = spell_ayg;
-        let sel_after = s.selection_anchor;
-        if let Some(entry) = s.document.finish_undo_capture(sel_before, sel_after) {
-            s.undo_log.push(entry);
-        }
         s.show_reveal_codes = reveal_flag;
+        self.save_warning = save_warning;
+        self.adopt_macro_documents(sel_before, last, displaced);
         if was_recording && !was_paused {
             self.macro_recorder.resume();
         }
         match res {
             Ok(run) => {
                 if !clip_text.is_empty() {
-                    let toks: Vec<Token> = clip_text.chars().map(Token::Char).collect();
-                    self.internal_clipboard = Some((clip_text, toks));
+                    let toks: CopiedText = clip_text.chars().map(Token::Char).collect();
+                    self.internal_clipboard = Some((clip_text, toks, None));
                 }
-                self.active_mut().dirty = true;
                 self.active_mut().preferred_x_wpu = None;
                 self.note_activity();
                 self.set_status_message(format!(
                     "Macro ran ({} commands)",
                     run.commands_executed
                 ));
-                self.re_render();
-                self.ensure_cursor_visible();
+                self.re_render_at_caret();
                 Ok(run)
             }
-            Err(e) => Err(format!("Macro error: {e}")),
+            Err(e) => {
+                // The commands before the failing one did change the document.
+                self.active_mut().preferred_x_wpu = None;
+                self.note_activity();
+                self.re_render_at_caret();
+                Err(format!("Macro error: {e}"))
+            }
+        }
+    }
+
+    /// Bring the open documents in line with what a macro did to its document: `FileNew`,
+    /// `FileOpen` and the like open a document of their own (as in WP) instead of replacing
+    /// the text of the one that was active, and a document that the macro opened or saved and
+    /// did not touch afterwards is unmodified.
+    fn adopt_macro_documents(
+        &mut self,
+        sel_before: Option<usize>,
+        last: MacroFileState,
+        displaced: Vec<(Document, MacroFileState)>,
+    ) {
+        let idx = self.active_session;
+        let mut displaced = displaced.into_iter();
+        let Some((first_doc, first)) = displaced.next() else {
+            let s = &mut self.sessions[idx];
+            let sel_after = s.selection_anchor;
+            if let Some(entry) = s.document.finish_undo_capture(sel_before, sel_after) {
+                s.undo_log.push(entry);
+            }
+            last.apply_to(s);
+            if !s.dirty {
+                self.drop_backup(idx);
+            }
+            return;
+        };
+        let s = &mut self.sessions[idx];
+        let last_doc = std::mem::replace(&mut s.document, first_doc);
+        let last_sel = s.selection_anchor.take();
+        if let Some(entry) = s.document.finish_undo_capture(sel_before, None) {
+            s.undo_log.push(entry);
+        }
+        first.apply_to(s);
+        s.preferred_x_wpu = None;
+        s.layout_cache.invalidate();
+        let replace_first = !s.dirty && s.file_path.is_none();
+        if !s.dirty {
+            self.drop_backup(idx);
+        }
+
+        self.sync_config_from_active();
+        let mut base_cfg = self.config;
+        base_cfg.scroll_x_px = 0;
+        base_cfg.scroll_y_px = 0;
+        base_cfg.page_index = None;
+        let unsaved = displaced.filter(|(doc, file)| !file.is_clean(doc));
+        for (mut doc, file) in unsaved.chain(std::iter::once((last_doc, last))) {
+            doc.cancel_undo_capture();
+            let mut session = DocumentSession::new(self.next_untitled_num, doc, &base_cfg);
+            self.next_untitled_num += 1;
+            file.apply_to(&mut session);
+            self.sessions.push(session);
+        }
+        if replace_first {
+            self.sessions.remove(idx);
+        }
+        self.active_session = self.sessions.len() - 1;
+        self.active_mut().selection_anchor = last_sel;
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
         }
     }
 
@@ -3422,7 +4049,10 @@ impl AppState {
             .map_err(|e| format!("Failed to read macro {}: {e}", path.display()))?;
         let source = decode_wcm_source(&bytes)
             .map_err(|e| format!("Failed to decode macro {}: {e}", path.display()))?;
-        self.last_macro_path = Some(path.to_path_buf());
+        // While recording this names the file the recording goes to.
+        if !self.macro_recorder.is_recording() {
+            self.last_macro_path = Some(path.to_path_buf());
+        }
         self.play_macro_source(&source)
     }
 
@@ -3444,8 +4074,7 @@ impl AppState {
             s.document.set_cursor(hi);
             s.preferred_x_wpu = None;
             self.note_activity();
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             true
         } else {
             self.set_status_message(format!("Not found: \"{needle}\""));
@@ -3477,8 +4106,7 @@ impl AppState {
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message("Replaced occurrence");
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
             true
         } else {
             self.set_status_message(format!("Not found: \"{needle}\""));
@@ -3501,8 +4129,7 @@ impl AppState {
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
             self.set_status_message(format!("Replaced {count} occurrence(s)"));
-            self.re_render();
-            self.ensure_cursor_visible();
+            self.re_render_at_caret();
         } else {
             self.set_status_message(format!("Not found: \"{needle}\""));
         }
@@ -3527,19 +4154,22 @@ impl AppState {
     }
 
     fn go_to_page_index(&mut self, page_idx: usize) -> bool {
+        let s = &mut self.sessions[self.active_session];
+        let start = s
+            .layout_cache
+            .page_start(page_idx, &s.document, self.renderer.catalog());
+        self.sync_config_from_active();
+        let s = &mut self.sessions[self.active_session];
+        let layout =
+            self.renderer.visible_layout(&s.document, &self.config, &mut s.layout_cache).0;
         let (tok, disp_num, target_scroll_y, is_fit) = {
             let s = self.active();
-            let pages = &self.rendered().document_layout.pages;
+            let pages = &layout.pages;
             let Some(pg) = pages.get(page_idx) else {
                 return false;
             };
             let min = s.document.min_cursor();
-            let tok = pg
-                .lines
-                .first()
-                .map(|l| l.start_token)
-                .unwrap_or(min)
-                .max(min);
+            let tok = start.unwrap_or(min).max(min);
             let disp_num = pg.displayed_page_number;
             let is_fit = s.view_mode == ViewMode::FitPage;
             let target_y = if is_fit {
@@ -3580,7 +4210,19 @@ impl AppState {
         true
     }
 
+    /// Lay the document out to its end, so that page numbers and the page count are exact.
+    pub fn finish_layout(&mut self) {
+        self.flush_render();
+        if !self.layout_complete() {
+            let s = &mut self.sessions[self.active_session];
+            s.layout_cache
+                .ensure_page(usize::MAX, &s.document, self.renderer.catalog());
+            self.re_render();
+        }
+    }
+
     pub fn go_to_page(&mut self, page_num: usize) -> bool {
+        self.finish_layout();
         let target_idx = {
             let pages = &self.rendered().document_layout.pages;
             if pages.is_empty() {
@@ -3633,8 +4275,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn set_font_size_only(&mut self, size_pt: f64) {
@@ -3647,8 +4288,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_justification(&mut self, just: Justification) {
@@ -3661,8 +4301,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn insert_line_spacing(&mut self, spacing: f64) {
@@ -3675,8 +4314,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn apply_font_selection(
@@ -3729,8 +4367,7 @@ impl AppState {
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
-        self.re_render();
-        self.ensure_cursor_visible();
+        self.re_render_at_caret();
     }
 
     pub fn document_summary(&self) -> Option<DocumentSummary> {
@@ -3764,6 +4401,11 @@ impl AppState {
     pub fn status_font_text(&self) -> String {
         let (family, size_50pt, _) = self.active_font_info();
         let doc = &self.active().document;
+        let fmt = self.caret_format();
+        let has = |a| {
+            fmt.as_ref()
+                .map_or_else(|| doc.is_attribute_active(a), |f| f.has(a))
+        };
         let pt = size_50pt as f32 / 50.0;
         let pt_str = if (pt - pt.round()).abs() < 0.05 {
             format!("{:.0}pt", pt.round())
@@ -3771,16 +4413,16 @@ impl AppState {
             format!("{pt:.1}pt")
         };
         let mut flags = String::new();
-        if doc.is_attribute_active(Attribute::Bold) {
+        if has(Attribute::Bold) {
             flags.push('B');
         }
-        if doc.is_attribute_active(Attribute::Italic) {
+        if has(Attribute::Italic) {
             if !flags.is_empty() {
                 flags.push(' ');
             }
             flags.push('I');
         }
-        if doc.is_attribute_active(Attribute::Underline) {
+        if has(Attribute::Underline) {
             if !flags.is_empty() {
                 flags.push(' ');
             }
@@ -3860,12 +4502,14 @@ impl AppState {
 
     pub fn word_count_stats(&self) -> DocumentStats {
         let doc = &self.active().document;
-        let rv = self.rendered();
+        let layout = self
+            .renderer
+            .layout_document(doc, self.config.enable_kerning);
         let plain = doc.plain_text();
         let words = plain.split_whitespace().count();
         let characters = plain.chars().count();
-        let pages = rv.document_layout.page_count();
-        let lines = rv.document_layout.total_body_lines();
+        let pages = layout.page_count();
+        let lines = layout.total_body_lines();
         let tokens = doc.tokens().len();
         let formatting_codes = doc
             .tokens()
@@ -3905,42 +4549,65 @@ impl DefaultViewExt for wp_core::DefaultViewPref {
     }
 }
 
-/// Convert header/footer dialog text into a WP subdocument token stream, expanding
-/// `[Pg #]` and `[Total Pgs]` into `0xDA` inline display number pairs.
-pub(crate) fn parse_hf_tokens(text: &str) -> Vec<Token> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = Vec::new();
-    let mut rest = normalized.as_str();
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("[Pg #]") {
-            out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
-                InlineNumberKind::PageNumber,
-            )));
-            out.push(Token::Char('1'));
-            out.push(Token::RawVariable(
-                RawVariableFunction::inline_number_off_code(InlineNumberKind::PageNumber),
-            ));
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("[Total Pgs]") {
-            out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
-                InlineNumberKind::TotalPages,
-            )));
-            out.push(Token::Char('1'));
-            out.push(Token::RawVariable(
-                RawVariableFunction::inline_number_off_code(InlineNumberKind::TotalPages),
-            ));
-            rest = after;
-        } else {
-            let ch = rest.chars().next().unwrap();
-            match ch {
-                '\n' => out.push(Token::HardReturn),
-                '\t' => out.push(Token::Tab),
-                other => out.push(Token::Char(other)),
-            }
-            rest = &rest[ch.len_utf8()..];
+/// A recorded macro that could not be written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsavedMacro {
+    pub source: String,
+    pub message: String,
+}
+
+/// Write macro source as a `.wcm` file, creating its folder. Returns the size of the file.
+pub fn write_macro_file(path: &Path, source: &str) -> Result<usize, String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
         }
     }
-    out
+    let bytes = encode_wcm_bytes(source);
+    wp_core::atomic_write(path, &bytes)
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    Ok(bytes.len())
+}
+
+/// Whether the regular file at `path` has other contents than those with SHA-256 `digest`.
+/// One that cannot be read counts as different.
+fn differs_on_disk(path: &Path, digest: &str) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file())
+        && fs::read(path).map_or(true, |bytes| sha256_hex(&bytes) != digest)
+}
+
+/// File a macro's current document belongs to, and the revision that file holds.
+struct MacroFileState {
+    path: Option<String>,
+    password: Option<String>,
+    /// Format and SHA-256 of that file when the document was last read from it or written to it.
+    disk: Option<(wp_core::DocumentFormat, String)>,
+    clean_rev: Option<(u64, u64)>,
+    /// The macro opened, saved or created the document.
+    file_changed: bool,
+}
+
+impl MacroFileState {
+    fn is_clean(&self, doc: &Document) -> bool {
+        self.clean_rev == Some((doc.doc_id(), doc.revision()))
+    }
+
+    fn apply_to(self, s: &mut DocumentSession) {
+        s.dirty = !self.is_clean(&s.document);
+        if !self.file_changed {
+            return;
+        }
+        s.recovered = None;
+        s.password = self.password;
+        s.file_path = self.path.map(PathBuf::from);
+        let (format, digest) = match self.disk {
+            Some((f, d)) => (f, Some(d)),
+            None => (wp_core::DocumentFormat::Wpd68, None),
+        };
+        s.disk_format = format;
+        s.disk_digest = digest;
+    }
 }
 
 struct GuiMacroHost<'a> {
@@ -3952,9 +4619,12 @@ struct GuiMacroHost<'a> {
     quick_correct: &'a mut wp_core::QuickCorrectEngine,
     thesaurus: &'a wp_core::Thesaurus,
     prefs: &'a Preferences,
-    doc_path: Option<&'a str>,
+    file: MacroFileState,
+    /// Documents the macro left for another one (`FileNew`, `FileOpen`, ...).
+    displaced: Vec<(Document, MacroFileState)>,
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
+    save_warning: &'a mut Option<String>,
 }
 
 impl MacroHost for GuiMacroHost<'_> {
@@ -3980,7 +4650,46 @@ impl MacroHost for GuiMacroHost<'_> {
         self.prefs
     }
     fn doc_path(&self) -> Option<&str> {
-        self.doc_path
+        self.file.path.as_deref()
+    }
+    fn set_doc_path(&mut self, path: Option<String>) {
+        self.file.disk = path
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_file())
+            .and_then(|p| Some((p, fs::read(p).ok()?)))
+            .map(|(p, bytes)| (wp_core::detect_format(&bytes, Some(p)), sha256_hex(&bytes)));
+        self.file.path = path;
+        self.file.file_changed = true;
+        self.file.clean_rev = Some((self.doc.doc_id(), self.doc.revision()));
+    }
+    fn set_doc_password(&mut self, password: Option<String>) {
+        self.file.password = password;
+    }
+    fn doc_password(&self) -> Option<&str> {
+        self.file.password.as_deref()
+    }
+    fn doc_changed_on_disk(&self) -> bool {
+        match (&self.file.path, &self.file.disk) {
+            (Some(p), Some((_, digest))) => differs_on_disk(Path::new(p), digest),
+            _ => false,
+        }
+    }
+    fn on_save_warning(&mut self, msg: &str) {
+        *self.save_warning = Some(msg.to_string());
+    }
+    fn set_document(&mut self, doc: Document) {
+        let old = std::mem::replace(&mut *self.doc, doc);
+        let untitled = MacroFileState {
+            path: None,
+            password: None,
+            disk: None,
+            clean_rev: None,
+            file_changed: true,
+        };
+        let old_file = std::mem::replace(&mut self.file, untitled);
+        self.displaced.push((old, old_file));
+        *self.selection_anchor = None;
     }
     fn clipboard_get(&self) -> String {
         self.clipboard.clone()
@@ -4027,6 +4736,28 @@ mod tests {
             ..RenderConfig::default()
         };
         AppState::new(doc, cfg)
+    }
+
+    #[test]
+    fn moves_of_the_caret_wait_for_one_frame() {
+        let steps = |defer: bool| {
+            let mut state = test_state(&"A line of the ledger\n".repeat(120), true);
+            state.move_doc_start(false);
+            state.flush_render();
+            state.defer = defer;
+            for _ in 0..80 {
+                state.move_down(false);
+                state.move_right(false);
+            }
+            state.move_left(false);
+            let waits = state.frame_pending();
+            state.flush_render();
+            (waits, state.document().cursor(), state.scroll_metrics(), state.rendered().buffer.as_bytes().to_vec())
+        };
+        let (now, later) = (steps(false), steps(true));
+        assert!(!now.0 && later.0);
+        assert_eq!((now.1, now.2), (later.1, later.2));
+        assert!(now.3 == later.3, "another picture");
     }
 
     #[test]
@@ -4461,6 +5192,44 @@ mod tests {
     }
 
     #[test]
+    fn note_cut_into_another_document_keeps_its_text() {
+        let mut state = AppState::new(Document::new(), RenderConfig::default());
+        state.insert_text("first");
+        state.insert_footnote("own words");
+        state.new_document_tab();
+        state.insert_text("Clause");
+        state.insert_footnote("citation words");
+        state.select_all();
+        let text = state.cut().unwrap();
+        assert!(state.switch_document(0));
+        state.paste(&text);
+        let doc = state.document();
+        let notes: Vec<String> = doc
+            .tokens()
+            .iter()
+            .filter_map(|t| match t {
+                Token::RawVariable(v) if v.group == 0xD7 && v.subgroup == 0 => {
+                    let toks = doc.subdocument_tokens(v.prefix_ids()[0])?;
+                    Some(toks.iter().filter_map(Token::to_plain_text).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("own words") && notes[1].contains("citation words"));
+    }
+
+    #[test]
+    fn first_heading_of_a_new_document_covers_the_whole_line() {
+        let mut state = AppState::new(Document::new(), RenderConfig::default());
+        state.insert_text("Alpha\nclosing title");
+        state.apply_builtin_heading(1);
+        let codes = state.document().reveal_codes_string();
+        assert!(codes.contains("Alpha[HRt][Para Style]"), "{codes}");
+        assert!(codes.contains("closing title[Para Style]"), "{codes}");
+    }
+
+    #[test]
     fn phase7_mdi_sessions_delta_undo_and_doc_id_switch_work() {
         let mut state = test_state("First tab", false);
         assert_eq!(state.document_count(), 1);
@@ -4563,7 +5332,6 @@ mod tests {
             &HyperlinkDef {
                 target: "https://example.org".to_string(),
                 bookmark: String::new(),
-                is_button: true,
             },
             "Spec",
         );
@@ -4662,10 +5430,9 @@ mod tests {
         );
         assert_eq!(sdoc.document_count(), before_tabs + 1);
         sdoc.create_labels_into_new_tab(
-            &wp_core::LabelPreset::Avery5160.spec(),
+            &wp_core::LabelPreset::Avery5160.spec().form(),
             &["Alice".into(), "Bob".into()],
-        )
-        .expect("labels");
+        );
         assert_eq!(sdoc.document_count(), before_tabs + 2);
 
         // Multi-format RTF, HTML, and encrypted WPD open/save round-trip.
@@ -4694,5 +5461,363 @@ mod tests {
             .expect("open enc");
         assert!(st.document().plain_text().contains("wordexact"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typing_goes_on_in_a_heading_applied_at_the_end_of_a_line() {
+        let mut state = AppState::new(Document::new(), RenderConfig::default());
+        state.insert_text("ab");
+        state.apply_builtin_heading(1);
+        state.insert_text("cd");
+        state.insert_token(Token::HardReturn);
+        state.apply_builtin_heading(2);
+        state.insert_text("ef");
+        let layout = wp_core::layout_document_pages(state.document(), &wp_core::FallbackMetrics, &Default::default());
+        let lines: Vec<_> = layout.pages[0].lines.iter().map(|l| (l.text(), l.glyphs[0].style.bold)).collect();
+        assert_eq!(lines, [("abcd".to_string(), true), ("ef".to_string(), true)]);
+    }
+
+    #[test]
+    fn failed_render_never_leaves_another_documents_canvas_on_screen() {
+        let mut first = Document::new();
+        first.insert_str("Unsaved work in the first document");
+        let mut st = AppState::new(first, RenderConfig::default());
+        let first_px = st.framebuffer().as_bytes().to_vec();
+
+        FORCE_RENDER_PANIC.set(true);
+        st.new_document_tab();
+        let failed_px = st.framebuffer().as_bytes().to_vec();
+        assert_ne!(failed_px, first_px, "canvas still shows the first document");
+        assert_eq!(st.status_message.as_deref(), Some(RENDER_FAILURE_NOTICE));
+
+        // The other tab, and the failing one once it can be drawn, come back normally.
+        FORCE_RENDER_PANIC.set(false);
+        assert!(st.switch_document(0));
+        assert_eq!(st.framebuffer().as_bytes(), first_px);
+        assert!(st.switch_document(1));
+        assert_ne!(st.framebuffer().as_bytes(), failed_px);
+    }
+
+    #[test]
+    fn document_with_malformed_jpeg_opens_with_a_placeholder() {
+        let jpg = wp_core::encode_baseline_jpeg_rgb(16, 8, &[90; 16 * 8 * 3]).unwrap();
+        let mut doc = Document::new();
+        doc.insert_str("Text beside a damaged picture");
+        // The way older versions stored pictures. A new box has a converted copy, without this data.
+        let pid = doc.ensure_wpd_prefix_mut().append_packet(0, 0x6F, 1, jpg.clone());
+        let old = wp_core::codes::RawVariableFunction::graphics_box_code(&wp_core::GraphicsBoxDef::default(), pid, 0);
+        doc.insert_token(wp_core::Token::RawVariable(old));
+        let sos = jpg.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        let mut bytes = doc.to_wpd_bytes();
+        let at = bytes.windows(jpg.len()).position(|w| w == jpg).unwrap();
+        bytes[at + sos + 6] = 0x77;
+
+        let dir = std::env::temp_dir().join(format!("wordexact_badjpg_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("badjpg.wpd");
+        fs::write(&path, &bytes).unwrap();
+        let mut st = AppState::new(Document::new(), RenderConfig::default());
+        let opened = st.open_document_file(&path, true, None);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(opened.is_ok());
+        assert!(st.document().plain_text().contains("Text beside"));
+        assert_ne!(st.status_message.as_deref(), Some(RENDER_FAILURE_NOTICE));
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("wx_save_{}_{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            Self(d)
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+        fn count(&self) -> usize {
+            fs::read_dir(&self.0).unwrap().count()
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Smallest WP 5.1 file the importer accepts: a header and plain text.
+    fn wp51_bytes(text: &str) -> Vec<u8> {
+        let mut b = vec![0xFF, b'W', b'P', b'C', 16, 0, 0, 0, 1, 10, 0, 1, 0, 0, 0, 0];
+        b.extend_from_slice(text.as_bytes());
+        b
+    }
+
+    #[test]
+    fn saving_over_another_format_needs_an_answer() {
+        use wp_core::DocumentFormat as F;
+        let d = TestDir::new("formats");
+        let old = d.path("old.wp");
+        fs::write(&old, wp51_bytes("legacy text")).unwrap();
+        let mut state = test_state("", false);
+        assert_eq!(state.save_need(), SaveNeed::FileName);
+        state.open_document_file(&old, false, None).unwrap();
+        state.insert_text("x");
+        assert_eq!(state.save_need(), SaveNeed::Format(F::Wp51));
+        assert!(!state.can_keep_disk_format());
+        // The original format has no writer: the file must stay as it is and stay modified.
+        let before = fs::read(&old).unwrap();
+        assert!(state.save_in_place(None).is_err());
+        assert!(state.is_dirty());
+        assert_eq!(fs::read(&old).unwrap(), before);
+        // After an explicit answer the file is a WordPerfect 6/7/8 file and no longer asks.
+        state.save_in_place(Some(F::Wpd68)).unwrap();
+        assert!(!state.is_dirty());
+        assert_eq!(state.save_need(), SaveNeed::Nothing);
+        assert_eq!(wp_core::detect_format(&fs::read(&old).unwrap(), None), F::Wpd68);
+
+        // Other formats keep their format, ask every time (as WP does), and clear the flag.
+        let rtf = d.path("note.rtf");
+        state.save_document_file(&rtf, None, None).unwrap();
+        assert!(!state.is_dirty());
+        assert_eq!(state.file_path(), Some(rtf.as_path()));
+        assert_eq!(state.save_need(), SaveNeed::Format(F::Rtf));
+        state.insert_text("more");
+        assert!(state
+            .save_document_file(&d.path("no.rtf").join("x.rtf").join("y"), None, None)
+            .is_ok());
+        state.insert_text("more");
+        fs::create_dir_all(d.path("dir.rtf")).unwrap();
+        assert!(state.save_document_file(&d.path("dir.rtf"), None, None).is_err());
+        assert!(state.is_dirty(), "a failed save keeps the modified flag");
+    }
+
+    #[test]
+    fn a_file_changed_by_something_else_is_noticed() {
+        let d = TestDir::new("changed");
+        let (a, b) = (d.path("a.wpd"), d.path("b.wpd"));
+        let mut state = test_state("one", false);
+        assert!(!state.file_changed_on_disk(), "no file yet");
+        state.save_document_file(&a, None, None).unwrap();
+        let mut other = test_state("", false);
+        other.open_document_file(&a, false, None).unwrap();
+        state.insert_text(" mine");
+        assert!(!state.file_changed_on_disk());
+        state.save_in_place(None).unwrap();
+        assert!(!state.file_changed_on_disk(), "our own save is not somebody else's");
+        assert!(other.file_changed_on_disk());
+        // A macro has nobody to ask, so it must not save either.
+        let mine = fs::read(&a).unwrap();
+        let err = other.play_macro_source("Type (\"theirs\")\nFileSave ()\n").unwrap_err();
+        assert!(err.contains("changed"), "{err}");
+        assert_eq!(fs::read(&a).unwrap(), mine);
+        assert!(other.is_dirty());
+        other.save_in_place(None).unwrap();
+        assert!(!other.file_changed_on_disk());
+
+        // Another tab that is saved under this name.
+        state.save_in_place(None).unwrap();
+        state.new_document_tab();
+        state.insert_text("tab two");
+        state.save_document_file(&b, None, None).unwrap();
+        state.save_document_file(&a, None, None).unwrap();
+        assert!(!state.file_changed_on_disk());
+        state.switch_document(0);
+        assert!(state.file_changed_on_disk());
+        // A macro's own save counts as ours; a deleted file has nothing to lose.
+        state.save_in_place(None).unwrap();
+        state.play_macro_source("Type (\"x\")\nFileSave ()\nType (\"y\")\nFileSave ()\n").unwrap();
+        assert!(!state.file_changed_on_disk());
+        fs::remove_file(&a).unwrap();
+        assert!(!state.file_changed_on_disk());
+    }
+
+    #[test]
+    fn macro_file_save_keeps_backup_and_password() {
+        use wp_core::DocumentFormat as F;
+        let d = TestDir::new("macrosave");
+        let (p, copy) = (d.path("secret.wpd"), d.path("copy.wpd"));
+        let mut state = test_state("Secret words", false);
+        state.save_document_file(&p, Some(F::WpdEncrypted), Some("pw")).unwrap();
+        let v1 = fs::read(&p).unwrap();
+        state.preferences.files.original_doc_backup = true;
+        state.play_macro_source("Type (\"x\")\nFileSave ()\n").unwrap();
+        assert_eq!(fs::read(d.path("secret.wpdBK!")).unwrap(), v1);
+        assert_eq!(state.take_save_warning(), None);
+        let name = copy.display().to_string().replace('\\', "/");
+        state
+            .play_macro_source(&format!("FileSave (Filename: \"{name}\")\n"))
+            .unwrap();
+        assert_eq!(wp_core::detect_format(&fs::read(&copy).unwrap(), None), F::WpdEncrypted);
+        assert_eq!(state.file_password().as_deref(), Some("pw"));
+        assert_eq!(state.save_need(), SaveNeed::Nothing);
+    }
+
+    #[test]
+    fn a_recording_survives_a_failed_write() {
+        let d = TestDir::new("recording");
+        fs::write(d.path("file"), b"in the way").unwrap();
+        let mut state = test_state("", false);
+        state.start_macro_recording(Some(d.path("file").join("rec.wcm")));
+        state.insert_text("RECORDED");
+        let lost = state.stop_macro_recording().unwrap_err();
+        assert!(lost.source.contains("RECORDED"));
+        assert!(!lost.message.is_empty());
+        let good = d.path("rec.wcm");
+        state.save_macro_source(&good, &lost.source).unwrap();
+        assert_eq!(decode_wcm_source(&fs::read(&good).unwrap()).unwrap(), lost.source);
+
+        // Playing a macro while recording must not make it the target of the recording.
+        let played = fs::read(&good).unwrap();
+        let target = d.path("second.wcm");
+        state.start_macro_recording(Some(target.clone()));
+        state.play_macro_file(&good).unwrap();
+        state.insert_text("MORE");
+        state.stop_macro_recording().unwrap();
+        assert_eq!(fs::read(&good).unwrap(), played);
+        assert!(target.is_file());
+    }
+
+    #[test]
+    fn default_preferences_are_loaded_or_reported() {
+        let d = TestDir::new("prefs");
+        let ini = d.path("wordexact.ini");
+        let mut state = test_state("", false);
+        assert_eq!(state.load_default_preferences(&ini), None);
+        fs::write(&ini, "[files]\noriginal_doc_backup = true\n").unwrap();
+        assert_eq!(state.load_default_preferences(&ini), None);
+        assert!(state.preferences().files.original_doc_backup);
+        fs::write(&ini, "[files]\noriginal_doc_backup = perhaps\n").unwrap();
+        assert!(state.load_default_preferences(&ini).is_some());
+    }
+
+    #[test]
+    fn encrypted_document_stays_encrypted_on_save_and_backup() {
+        use wp_core::DocumentFormat as F;
+        let d = TestDir::new("enc");
+        let p = d.path("secret.wpd");
+        let mut state = test_state("Secret words", false);
+        state
+            .save_document_file(&p, Some(F::WpdEncrypted), Some("pw"))
+            .unwrap();
+        let mut state = test_state("", false);
+        state.open_document_file(&p, false, Some("pw")).unwrap();
+        state.insert_text("x");
+        state.enable_backups(d.path("bk"));
+        assert_eq!(state.write_backups(), None);
+        let left = {
+            let slot_dir = fs::read_dir(d.path("bk")).unwrap();
+            slot_dir
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|e| e == "wpd"))
+                .unwrap()
+        };
+        assert_eq!(wp_core::detect_format(&fs::read(left).unwrap(), None), F::WpdEncrypted);
+        assert_eq!(state.save_need(), SaveNeed::Nothing);
+        state.save_in_place(None).unwrap();
+        assert_eq!(wp_core::detect_format(&fs::read(&p).unwrap(), None), F::WpdEncrypted);
+    }
+
+    #[test]
+    fn timed_backup_is_recovered_after_a_crash_and_removed_after_a_clean_exit() {
+        let d = TestDir::new("timed");
+        let root = d.path("recovery");
+        let doc = d.path("letter.wpd");
+        let mut state = test_state("On disk.", false);
+        state.save_document_file(&doc, None, None).unwrap();
+        let on_disk = fs::read(&doc).unwrap();
+        state.enable_backups(root.clone());
+
+        // Nothing modified: nothing to back up, whatever the clock says.
+        state.timed_backup_after(Duration::from_secs(600));
+        assert!(state.sessions[0].backup_slot.is_none());
+
+        state.insert_text(" Unsaved.");
+        state.timed_backup_after(Duration::from_secs(599));
+        assert!(state.sessions[0].backup_slot.is_none(), "interval has not passed yet");
+        state.timed_backup_after(Duration::from_secs(600));
+        assert!(state.active_is_backed_up());
+        assert_eq!(fs::read(&doc).unwrap(), on_disk, "the user's file is never touched");
+        drop(state); // crash
+
+        let mut next = test_state("", false);
+        next.enable_backups(root.clone());
+        let left = next.find_leftover_backups().pop().expect("leftover");
+        assert_eq!(left.title, "letter.wpd");
+        next.open_leftover_backup(&left, None).unwrap();
+        assert!(next.document().plain_text().contains("Unsaved."));
+        assert!(next.is_dirty());
+        assert_eq!(next.save_need(), SaveNeed::FileName, "never bound to the user's file");
+        assert_eq!(next.save_as_suggestion().as_deref(), Some(doc.as_path()));
+        assert_eq!(next.write_backups(), None);
+        assert!(next.active_is_backed_up());
+        left.delete();
+        next.close_backups();
+        let mut third = test_state("", false);
+        third.enable_backups(root);
+        assert!(third.find_leftover_backups().is_empty());
+    }
+
+    #[test]
+    fn original_document_backup_preference_keeps_previous_version() {
+        let d = TestDir::new("orig");
+        let doc = d.path("a.wpd");
+        let mut state = test_state("one", false);
+        state.save_document_file(&doc, None, None).unwrap();
+        assert_eq!(d.count(), 1, "off by default");
+        let v1 = fs::read(&doc).unwrap();
+        state.preferences.files.original_doc_backup = true;
+        state.insert_text("two");
+        state.save_in_place(None).unwrap();
+        assert_eq!(fs::read(d.path("a.wpdBK!")).unwrap(), v1);
+        assert_ne!(fs::read(&doc).unwrap(), v1);
+        assert_eq!(state.take_save_warning(), None);
+    }
+
+    #[test]
+    fn macro_file_commands_do_not_mix_up_documents() {
+        let d = TestDir::new("macro");
+        let a = d.path("a.wpd");
+        let b = d.path("b.wpd");
+        let esc = |p: &Path| p.display().to_string().replace('\\', "/");
+        let mut st = test_state("Doc B", false);
+        st.save_document_file(&b, None, None).unwrap();
+        let mut state = test_state("Doc A", false);
+        state.save_document_file(&a, None, None).unwrap();
+        let a_bytes = fs::read(&a).unwrap();
+        state.insert_text(" edited");
+        state
+            .play_macro_source(&format!(
+                "FileOpen (Filename: \"{}\")\nType (\"!\")\n",
+                esc(&b)
+            ))
+            .unwrap();
+        // The edited document is still open under its own name; the macro got its own window.
+        assert_eq!(state.document_count(), 2);
+        assert_eq!(state.document_display_name(1), "b.wpd");
+        assert_eq!(state.active_document_index(), 1);
+        assert_eq!(state.dirty_document_indices(), vec![0, 1]);
+        state.save_in_place(None).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), a_bytes);
+        state.switch_document(0);
+        assert_eq!(state.document().plain_text(), "Doc A edited");
+        assert!(state.undo());
+
+        // A failing command is an error, and the edits made before it still count.
+        state.save_in_place(None).unwrap();
+        let err = state
+            .play_macro_source(&format!(
+                "Type (\"Z\")\nFileSave (Filename: \"{}/none/x.wpd\")\n",
+                esc(&d.0)
+            ))
+            .unwrap_err();
+        assert!(err.contains("FileSave"), "{err}");
+        assert!(state.is_dirty());
+        // FileSave to the document's own file leaves it unmodified.
+        state.play_macro_source("FileSave ()\n").unwrap();
+        assert!(!state.is_dirty());
+        assert_eq!(state.file_path(), Some(a.as_path()));
     }
 }

@@ -192,10 +192,11 @@ cargo build --release --workspace
 ./target/release/wp-cli bench --pages 20 --font-dir reference/sysroot/usr/X11R6/lib/X11/fonts/Type1
 python3 scripts/test_phase7_mdi_xvfb.py
 python3 scripts/test_phase7_mdi_xvfb.py --binary target/release/wp-gui
-python3 scripts/bench_phase7_vs_xwp.py --cpu-cap 0.10 --mem-cap-mb 24 --trials 3
+cargo build --release -p wp-gui --features no-pango --target-dir target-nopango
+python3 scripts/bench_vs_xwp.py --display 162 --trials 3 --gate
 ```
 
-Note: `bench_phase7_vs_xwp.py` stages `wp-gui`, optional `wp-cli`, host `ldd`-discovered shared libraries, and `ld-linux-x86-64.so.2` into a temporary bind mount (`/opt/we:ro`) inside `debian:bookworm-slim` (cleaned up on exit) and writes `results.json` and `summary.md` under gitignored `reference/phase7_bench/`. For `xwp`, the script filters for `WIDTH >= 600` on `"phase5_multipage"`/`"Document"` titles to skip the transient `"WordPerfect"` splash screen, and uses real pointer focus (`mousemove --window ... click 1`) rather than `XSendEvent --window` so Xt/Motif receives typing, scrolling, `Alt+F3`, and `Ctrl+S`. See `docs/re/12-performance-mdi-benchmark.md` for full numbers and analysis.
+Note: `bench_vs_xwp.py` mounts WP read-only, starts one Xvfb per trial on `--display` and writes documents and `results.json` under gitignored `reference/bench_vs_xwp/`. Method and results: `docs/re/28-performance.md`.
 
 ## 13. Phase 9 Milestone 1 Typography, Layout & Charset Verification Harness (Local Only)
 

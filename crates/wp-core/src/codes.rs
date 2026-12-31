@@ -107,21 +107,68 @@ impl Attribute {
 
 /// Unparsed variable-length multi-byte WP function (`0xD0..=0xEF`), preserved verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RawVariableFunction {
+pub struct RawVariableData {
     pub group: u8,
     pub subgroup: u8,
     /// Inner bytes between `[group, subgroup, size_u16]` and `[size_u16, group]`.
     pub body: Vec<u8>,
 }
 
+/// Page on which the text after a Force Page code goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForcedPage {
+    Even,
+    Odd,
+    /// The next page, unless this one is still empty.
+    New,
+}
+
+/// Boxed so that a [`Token`] takes 16 bytes; most tokens are characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RawVariableFunction(Box<RawVariableData>);
+
+impl std::ops::Deref for RawVariableFunction {
+    type Target = RawVariableData;
+    fn deref(&self) -> &RawVariableData {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for RawVariableFunction {
+    fn deref_mut(&mut self) -> &mut RawVariableData {
+        &mut self.0
+    }
+}
+
 impl RawVariableFunction {
+    pub fn new(group: u8, subgroup: u8, body: Vec<u8>) -> Self {
+        Self(Box::new(RawVariableData {
+            group,
+            subgroup,
+            body,
+        }))
+    }
+
     /// Function flags byte (`body[0]`), if present.
     pub fn flags(&self) -> Option<u8> {
         self.body.first().copied()
     }
 
+    /// Where a list mark (`0xD4 0x0C`/`0x0D`) names its definition: behind the list's name.
+    fn list_definition_offset(&self) -> Option<usize> {
+        if !matches!((self.group, self.subgroup, self.flags()), (0xD4, 0x0C | 0x0D, Some(0..0x80))) {
+            return None;
+        }
+        let name = u16::from_le_bytes([*self.body.get(1)?, *self.body.get(2)?]);
+        let at = 3 + usize::from(name);
+        (at + 2 <= self.body.len()).then_some(at)
+    }
+
     /// Prefix IDs referenced by this variable-length function (when `flags & 0x80 != 0`).
     pub fn prefix_ids(&self) -> Vec<u16> {
+        if let Some(at) = self.list_definition_offset() {
+            return vec![u16::from_le_bytes([self.body[at], self.body[at + 1]])];
+        }
         let Some(flags) = self.flags() else {
             return Vec::new();
         };
@@ -143,6 +190,13 @@ impl RawVariableFunction {
 
     /// Rewrite any non-zero prefix IDs referenced by this function using `map`.
     pub fn remap_prefix_ids(&mut self, map: &std::collections::BTreeMap<u16, u16>) {
+        if let Some(at) = self.list_definition_offset() {
+            let old = u16::from_le_bytes([self.body[at], self.body[at + 1]]);
+            if let Some(new) = map.get(&old) {
+                self.body[at..at + 2].copy_from_slice(&new.to_le_bytes());
+            }
+            return;
+        }
         let Some(flags) = self.flags() else {
             return;
         };
@@ -190,6 +244,36 @@ impl RawVariableFunction {
         Some((&self.body[non_del_start..non_del_end], &self.body[non_del_end..]))
     }
 
+    /// The typed token with the same meaning as this function, for functions WP writes with more
+    /// bytes than wordexact needs: left tabs (`0xE0 0x10/0x11`, which store their position) and
+    /// margins (`0xD1`/`0xD2 0x00/0x01`, which store the previous value). See [`Token::typed`].
+    pub fn typed_equivalent(&self) -> Option<Token> {
+        if self.is_hard_page() {
+            return Some(Token::HardPage);
+        }
+        // The low bits of a margin code's flags vary in WP's own files and change nothing.
+        let ignored_flags = match self.group {
+            0xD1 | 0xD2 => 0x3F,
+            0xE0 => 0,
+            _ => return None,
+        };
+        if self.flags()? & !ignored_flags != 0 {
+            return None;
+        }
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        if self.group == 0xE0 {
+            return (matches!(self.subgroup, 0x10 | 0x11) && non_del.is_empty()).then_some(Token::Tab);
+        }
+        let wpu = Wpu(i32::from(u16::from_le_bytes(non_del.try_into().ok()?)));
+        match (self.group, self.subgroup) {
+            (0xD2, 0x00) => Some(Token::MarginLeft(wpu)),
+            (0xD2, 0x01) => Some(Token::MarginRight(wpu)),
+            (0xD1, 0x00) => Some(Token::MarginTop(wpu)),
+            (0xD1, 0x01) => Some(Token::MarginBottom(wpu)),
+            _ => None,
+        }
+    }
+
     /// Returns `true` for a Global On (`0xDD 0x0A`) code.
     pub fn is_open_style_on(&self) -> bool {
         self.group == 0xDD && self.subgroup == 0x0A
@@ -218,6 +302,12 @@ impl RawVariableFunction {
     /// Returns `true` for a variable-length soft end-of-line (`0xD0`) code.
     pub fn is_soft_eol(&self) -> bool {
         self.group == 0xD0 && matches!(self.subgroup, 0x01..=0x03 | 0x14..=0x16)
+    }
+
+    /// Returns `true` for a soft end-of-line (`0xD0 0x14..=0x16`) that does not stand for a space:
+    /// WP 8.1 writes it where a line ends after a hyphen, a tab or the edge of a box.
+    pub fn is_soft_eol_without_space(&self) -> bool {
+        self.group == 0xD0 && matches!(self.subgroup, 0x14..=0x16)
     }
 
     /// Returns `true` for a variable-length soft end-of-line that also triggers a soft page break (`0xD0 0x03` / `0x16`).
@@ -262,11 +352,7 @@ impl RawVariableFunction {
         let mut body = Vec::with_capacity(14);
         body.extend_from_slice(&[0x80, 0x01, p0, p1, 0x01, 0x00, occ]);
         body.extend_from_slice(&tail);
-        Self {
-            group: 0xD6,
-            subgroup: kind.to_wpd_subgroup(),
-            body,
-        }
+        RawVariableFunction::new(0xD6, kind.to_wpd_subgroup(), body)
     }
 
     /// Decode Header Separation Distance (`0xD1 0x1A`) in WPU.
@@ -298,21 +384,13 @@ impl RawVariableFunction {
     /// Build a clean non-deletable Header Separation Distance (`0xD1 0x1A`) function.
     pub fn header_distance(wpu: Wpu) -> Self {
         let [lo, hi] = (wpu.0.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
-        Self {
-            group: 0xD1,
-            subgroup: 0x1A,
-            body: vec![0x00, 0x02, 0x00, lo, hi],
-        }
+        RawVariableFunction::new(0xD1, 0x1A, vec![0x00, 0x02, 0x00, lo, hi])
     }
 
     /// Build a clean non-deletable Footer Separation Distance (`0xD1 0x1B`) function.
     pub fn footer_distance(wpu: Wpu) -> Self {
         let [lo, hi] = (wpu.0.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
-        Self {
-            group: 0xD1,
-            subgroup: 0x1B,
-            body: vec![0x00, 0x02, 0x00, lo, hi],
-        }
+        RawVariableFunction::new(0xD1, 0x1B, vec![0x00, 0x02, 0x00, lo, hi])
     }
 
     /// Decode Suppress Page Characteristics bitmask (`0xD1 0x02`).
@@ -326,11 +404,7 @@ impl RawVariableFunction {
 
     /// Build a Suppress Page Characteristics (`0xD1 0x02`, 13 bytes matching WP 8.1) function.
     pub fn suppress(mask: u8) -> Self {
-        Self {
-            group: 0xD1,
-            subgroup: 0x02,
-            body: vec![0x00, 0x01, 0x00, mask, 0x00, 0x0A],
-        }
+        RawVariableFunction::new(0xD1, 0x02, vec![0x00, 0x01, 0x00, mask, 0x00, 0x0A])
     }
 
     /// Decode Page Number Position (`0xD1 0x03`): `(position, font_pid, size_50pt)`.
@@ -363,11 +437,7 @@ impl RawVariableFunction {
         del[18] = 0xC8;
         del[20] = 0x03;
         body.extend_from_slice(&del);
-        Self {
-            group: 0xD1,
-            subgroup: 0x03,
-            body,
-        }
+        RawVariableFunction::new(0xD1, 0x03, body)
     }
 
     /// Decode Page Number Format packet PID (`0xD1 0x18`, referencing packet type `0x62`).
@@ -381,11 +451,7 @@ impl RawVariableFunction {
     /// Build a Page Number Format (`0xD1 0x18`) function referencing a type-`0x62` packet PID.
     pub fn page_number_format(pid: u16) -> Self {
         let [p0, p1] = pid.to_le_bytes();
-        Self {
-            group: 0xD1,
-            subgroup: 0x18,
-            body: vec![0x80, 0x01, p0, p1, 0x00, 0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xD1, 0x18, vec![0x80, 0x01, p0, p1, 0x00, 0x00, 0x00, 0x00])
     }
 
     /// Decode Page Numbering Method (`0xD9 0x02`, level `0x00`).
@@ -403,11 +469,11 @@ impl RawVariableFunction {
 
     /// Build a clean non-deletable Page Numbering Method (`0xD9 0x02`) function.
     pub fn page_number_method_code(method: PageNumberMethod) -> Self {
-        Self {
-            group: 0xD9,
-            subgroup: 0x02,
-            body: vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()],
-        }
+        RawVariableFunction::new(
+            0xD9,
+            0x02,
+            vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()],
+        )
     }
 
     /// Decode Set New Page Number Value (`0xD8 0x02`, level `0x0001`).
@@ -427,11 +493,67 @@ impl RawVariableFunction {
     /// Build a clean non-deletable Set New Page Number Value (`0xD8 0x02`) function.
     pub fn new_page_number_code(val: u16) -> Self {
         let [lo, hi] = val.max(1).to_le_bytes();
-        Self {
-            group: 0xD8,
-            subgroup: 0x02,
-            body: vec![0x00, 0x04, 0x00, 0x01, 0x00, lo, hi],
+        RawVariableFunction::new(0xD8, 0x02, vec![0x00, 0x04, 0x00, 0x01, 0x00, lo, hi])
+    }
+
+    /// Decode a code that sets or changes the page, secondary page, chapter or volume number, or
+    /// sets how the last three are written. `None` as the part stands for the page number.
+    pub fn part_number_op(&self) -> Option<(Option<PartNumber>, PartNumberOp)> {
+        let part = match self.subgroup {
+            0x02 => None,
+            0x03 => Some(PartNumber::SecondaryPage),
+            0x04 => Some(PartNumber::Chapter),
+            0x05 => Some(PartNumber::Volume),
+            _ => return None,
+        };
+        if !matches!(self.group, 0xD8 | 0xD9 | 0xDB | 0xDC) {
+            return None;
         }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let op = match (self.group, nd) {
+            (0xD8, [0x01, 0x00, lo, hi, ..]) => match u16::from_le_bytes([*lo, *hi]) {
+                0 if part.is_none() => return None,
+                n => PartNumberOp::Set(n),
+            },
+            (0xD9, [0x00, method, ..]) if part.is_some() => {
+                PartNumberOp::Method(PageNumberMethod::from_wpd_code(*method)?)
+            }
+            (0xDB, [0x00, ..]) => PartNumberOp::Increase,
+            (0xDC, [0x00, ..]) => PartNumberOp::Decrease,
+            _ => return None,
+        };
+        Some((part, op))
+    }
+
+    /// How the number of pages is written (`0xD9 0x0A`).
+    pub fn total_pages_method(&self) -> Option<PageNumberMethod> {
+        if (self.group, self.subgroup) != (0xD9, 0x0A) {
+            return None;
+        }
+        match self.non_deletable_and_deletable()?.0 {
+            [0x00, method, ..] => PageNumberMethod::from_wpd_code(*method),
+            _ => None,
+        }
+    }
+
+    pub fn total_pages_method_code(method: PageNumberMethod) -> Self {
+        Self::new(0xD9, 0x0A, vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()])
+    }
+
+    /// Build the code for `op`; see [`Self::part_number_op`].
+    pub fn part_number_code(part: Option<PartNumber>, op: PartNumberOp) -> Self {
+        let (group, nd) = match op {
+            PartNumberOp::Set(n) => {
+                let [lo, hi] = n.to_le_bytes();
+                (0xD8, vec![0x01, 0x00, lo, hi])
+            }
+            PartNumberOp::Method(method) => (0xD9, vec![0x00, method.to_wpd_code()]),
+            PartNumberOp::Increase => (0xDB, vec![0x00]),
+            PartNumberOp::Decrease => (0xDC, vec![0x00]),
+        };
+        let mut body = vec![0x00, nd.len() as u8, 0x00];
+        body.extend(nd);
+        Self::new(group, part.map_or(0x02, PartNumber::level), body)
     }
 
     /// Decode Paper Size/Orientation (`0xD1 0x11`) returning `(width_wpu, height_wpu)`.
@@ -525,11 +647,7 @@ impl RawVariableFunction {
         body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
         body.extend_from_slice(&nd);
         body.extend_from_slice(&del);
-        Self {
-            group: 0xD1,
-            subgroup: 0x11,
-            body,
-        }
+        RawVariableFunction::new(0xD1, 0x11, body)
     }
 
     /// Decode an inline Display Number On token (`0xDA 0x04` Page Number, `0xDA 0x14` Total Pages).
@@ -539,6 +657,9 @@ impl RawVariableFunction {
         }
         match self.subgroup {
             0x04 => Some(InlineNumberKind::PageNumber),
+            0x06 => Some(InlineNumberKind::Part(PartNumber::SecondaryPage)),
+            0x08 => Some(InlineNumberKind::Part(PartNumber::Chapter)),
+            0x0A => Some(InlineNumberKind::Part(PartNumber::Volume)),
             0x0E => Some(InlineNumberKind::FootnoteNumber),
             0x10 => Some(InlineNumberKind::EndnoteNumber),
             0x14 => Some(InlineNumberKind::TotalPages),
@@ -553,6 +674,9 @@ impl RawVariableFunction {
         }
         match self.subgroup {
             0x05 => Some(InlineNumberKind::PageNumber),
+            0x07 => Some(InlineNumberKind::Part(PartNumber::SecondaryPage)),
+            0x09 => Some(InlineNumberKind::Part(PartNumber::Chapter)),
+            0x0B => Some(InlineNumberKind::Part(PartNumber::Volume)),
             0x0F => Some(InlineNumberKind::FootnoteNumber),
             0x11 => Some(InlineNumberKind::EndnoteNumber),
             0x15 => Some(InlineNumberKind::TotalPages),
@@ -562,29 +686,21 @@ impl RawVariableFunction {
 
     /// Build an inline Display Number On (`0xDA 0x04` / `0x14`, 13 bytes matching WP 8.1) function.
     pub fn inline_number_on_code(kind: InlineNumberKind) -> Self {
-        Self {
-            group: 0xDA,
-            subgroup: kind.on_subgroup(),
-            body: vec![0x03, 0x01, 0x00, 0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(
+            0xDA,
+            kind.on_subgroup(),
+            vec![0x03, 0x01, 0x00, 0x00, 0x00, 0x00],
+        )
     }
 
     /// Build an inline Display Number Off (`0xDA 0x05` / `0x15`, 10 bytes matching WP 8.1) function.
     pub fn inline_number_off_code(kind: InlineNumberKind) -> Self {
-        Self {
-            group: 0xDA,
-            subgroup: kind.off_subgroup(),
-            body: vec![0x03, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xDA, kind.off_subgroup(), vec![0x03, 0x00, 0x00])
     }
 
     /// Build a clean non-deletable Justification (`0xD3 0x05`) variable function (`0=Left..4=All`).
     pub fn justification(code: u8) -> Self {
-        Self {
-            group: 0xD3,
-            subgroup: 0x05,
-            body: vec![0x00, 0x01, 0x00, code],
-        }
+        RawVariableFunction::new(0xD3, 0x05, vec![0x00, 0x01, 0x00, code])
     }
 
     /// Returns `true` for a Hard Left Indent / QuickIndent (`0xE0 0x30`) code.
@@ -594,21 +710,13 @@ impl RawVariableFunction {
 
     /// Build a clean non-deletable Hard Left Indent / QuickIndent (`0xE0 0x30`) function.
     pub fn hard_left_indent() -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: 0x30,
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, 0x30, vec![0x00, 0x00, 0x00])
     }
 
     /// Build a clean non-deletable Line Spacing (`0xD3 0x01`) variable function (16.16 fixed-point).
     pub fn line_spacing(fp16: u32) -> Self {
         let [b0, b1, b2, b3] = fp16.to_le_bytes();
-        Self {
-            group: 0xD3,
-            subgroup: 0x01,
-            body: vec![0x00, 0x04, 0x00, b0, b1, b2, b3],
-        }
+        RawVariableFunction::new(0xD3, 0x01, vec![0x00, 0x04, 0x00, b0, b1, b2, b3])
     }
 
     /// Returns the system style number if this is a Global On (`0xDD 0x0A`) function.
@@ -652,31 +760,31 @@ impl RawVariableFunction {
     pub fn font_face(pid: u16, size_50pt: u32) -> Self {
         let [p0, p1] = pid.to_le_bytes();
         let [s0, s1] = (size_50pt.clamp(50, u16::MAX as u32) as u16).to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x1A,
-            body: vec![
+        RawVariableFunction::new(
+            0xD4,
+            0x1A,
+            vec![
                 0x80, 0x01, p0, p1, // flags=0x80, 1 child PID
                 0x08, 0x00, // non_del_len = 8
                 s0, s1, 0xB2, 0x3C, 0x02, 0x00, s0, s1, // non-deletable
                 0x00, 0x00, s0, s1, 0x02, 0x00, s0, s1, 0x00, 0x00, // deletable
             ],
-        }
+        )
     }
 
     /// Build a Font Size (`0xD4 0x1B`, 31 bytes matching live WP 8.1) variable function.
     pub fn font_size(size_50pt: u32) -> Self {
         let [s0, s1] = (size_50pt.clamp(50, u16::MAX as u32) as u16).to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x1B,
-            body: vec![
+        RawVariableFunction::new(
+            0xD4,
+            0x1B,
+            vec![
                 0x80, 0x01, 0x00, 0x00, // flags=0x80, 1 PID = 0 (preserve font family)
                 0x08, 0x00, // non_del_len = 8
                 s0, s1, 0xC6, 0x3D, 0x03, 0x00, s0, s1, // non-deletable
                 0x02, 0x00, 0x58, 0x02, 0x09, 0x00, 0x58, 0x02, 0x00, 0x00, // deletable
             ],
-        }
+        )
     }
 
     /// Decode Text Color (`0xD4 0x18`) returning `[R, G, B]`.
@@ -694,11 +802,11 @@ impl RawVariableFunction {
 
     /// Build a non-deletable Text Color (`0xD4 0x18`, 16 bytes matching live WP 8.1) function.
     pub fn text_color(r: u8, g: u8, b: u8) -> Self {
-        Self {
-            group: 0xD4,
-            subgroup: 0x18,
-            body: vec![0x00, 0x03, 0x00, r, g, b, 0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(
+            0xD4,
+            0x18,
+            vec![0x00, 0x03, 0x00, r, g, b, 0x00, 0x00, 0x00],
+        )
     }
 
     /// Returns the raw WP 6/7/8 justification code from `0xD3 0x05` (`0=Left, 1=Full, 2=Center, 3=Right, 4=All`).
@@ -793,63 +901,18 @@ impl RawVariableFunction {
         if self.is_table_off() {
             return Some("Tbl Off".to_string());
         }
-        if let Some(bx) = self.graphics_box_def() {
-            return Some(format!("Box:{}", bx.kind.reveal_name()));
+        // WP 8.1 names the kind of box only while the cursor is at the code.
+        if self.group == 0xDF && self.subgroup <= 3 {
+            return Some(if self.subgroup == 3 { "Graph Line" } else { "Box" }.to_string());
         }
-        if let Some(tp) = self.table_pro_meta() {
-            return Some(format!("Tbl Pro:{}", tp.name));
+        if self.graphics_box_def().is_some() {
+            return Some("Box".to_string());
         }
-        if let Some(rm) = self.table_row_meta() {
-            return Some(if rm.is_header {
-                "Header Row".to_string()
-            } else {
-                "Row Meta".to_string()
-            });
-        }
-        if self.table_cell_style().is_some() {
-            return Some("Cell Pro".to_string());
-        }
-        if let Some(fc) = self.floating_cell_begin() {
-            return Some(format!("Flt Cell:{}", fc.name));
-        }
-        if self.is_floating_cell_end() {
+        if self.group == 0xD4 && matches!(self.subgroup, 0x44 | 0x45) {
             return Some("Flt Cell".to_string());
         }
-        if let Some(name) = self.merge_field_name() {
-            return Some(format!("MRG:FIELD({name})"));
-        }
-        if self.is_merge_end_field() {
-            return Some("ENDFIELD".to_string());
-        }
-        if self.is_merge_end_record() {
-            return Some("ENDRECORD".to_string());
-        }
-        if self.is_merge_date() {
-            return Some("MRG:DATE".to_string());
-        }
-        if let Some(expr) = self.merge_if_expr() {
-            return Some(format!("MRG:IF({expr})"));
-        }
-        if self.is_merge_else() {
-            return Some("MRG:ELSE".to_string());
-        }
-        if self.is_merge_endif() {
-            return Some("MRG:ENDIF".to_string());
-        }
-        if let Some(fld) = self.merge_if_blank_field() {
-            return Some(format!("MRG:IFBLANK({fld})"));
-        }
-        if let Some(fld) = self.merge_if_not_blank_field() {
-            return Some(format!("MRG:IFNOTBLANK({fld})"));
-        }
-        if let Some(names) = self.merge_field_names() {
-            return Some(format!("MRG:FIELDNAMES({})", names.join("; ")));
-        }
-        if self.is_merge_next_record() {
-            return Some("MRG:NEXTRECORD".to_string());
-        }
-        if let Some(txt) = self.merge_comment_text() {
-            return Some(format!("MRG:COMMENT({txt})"));
+        if let Some(label) = self.merge_reveal_label() {
+            return Some(label);
         }
         if self.column_def_info().is_some() {
             return Some("Col Def".to_string());
@@ -968,87 +1031,87 @@ impl RawVariableFunction {
         if let Some((kind, val)) = self.note_set_number() {
             return Some(format!("{} Num Set:{val}", kind.short_name()));
         }
-        if let Some((kind, method)) = self.note_method() {
-            return Some(format!("{} Num Meth:{}", kind.short_name(), method.reveal_name()));
+        if let Some((kind, numbering)) = self.note_numbering() {
+            let method = match numbering {
+                NoteNumbering::Method(method) => method.reveal_name(),
+                NoteNumbering::Characters(_) => "Characters",
+            };
+            return Some(format!("{} Num Meth:{method}", kind.short_name()));
         }
-        if self.footnote_options().is_some() {
-            return Some("Ftn Opt".to_string());
+        if let Some(opt) = self.footnote_option() {
+            return Some(match opt {
+                FootnoteOption::Separator { .. } => "Footnote Sep Ln".to_string(),
+                FootnoteOption::SpaceBetween(_) => "Footnote Space".to_string(),
+                FootnoteOption::RestartEachPage(_) => "Footnote Num Each Pg".to_string(),
+            });
         }
         if self.bookmark_pid().is_some() {
             return Some("Bookmark".to_string());
         }
-        if let Some(hl) = self.hyperlink_begin() {
-            return Some(if !hl.target.is_empty() {
-                format!("Hyperlink:{}", hl.target)
-            } else if !hl.bookmark.is_empty() {
-                format!("Hyperlink:#{}", hl.bookmark)
-            } else {
-                "Hyperlink".to_string()
-            });
+        if self.outline_define().is_some() {
+            return Some("Outline".to_string());
         }
-        if self.is_hyperlink_end() {
-            return Some("Hyperlink End".to_string());
+        if self.para_number_set().is_some() {
+            return Some("Para Num Set".to_string());
         }
-        if let Some((preset, _pid)) = self.outline_define() {
-            return Some(format!("Outline:{}", preset.display_name()));
+        if let Some(lvl) = self.outline_item_on() {
+            return Some(format!("Para Num:Lvl {lvl}"));
         }
-        if let Some((lvl, is_bullet)) = self.outline_item_on() {
-            return Some(if is_bullet {
-                format!("Bullet:Lvl {lvl}")
-            } else {
-                format!("Para Num:Lvl {lvl}")
-            });
+        if self.para_number_display_on().is_some() {
+            return Some("Para Num Disp".to_string());
         }
-        if let Some((_pid, levels)) = self.counter_define() {
-            return Some(format!("Count Def:{levels} lvl"));
+        if let Some((_pid, op)) = self.counter_op() {
+            return Some(op.label());
         }
-        if let Some((name, lvl, action)) = self.counter_action() {
-            return Some(format!("Count {}:{} L{lvl}", action.label(), name));
+        if let Some((name, ..)) = self.ref_reveal_name() {
+            return Some(name.to_string());
         }
-        if let Some(lvl) = self.mark_toc_begin() {
-            return Some(format!("Mrk Txt ToC:{lvl}"));
-        }
-        if let Some((h, s)) = self.mark_index() {
-            return Some(if s.is_empty() {
-                format!("Index:{h}")
-            } else {
-                format!("Index:{h}; {s}")
-            });
-        }
-        if let Some((sec, short, _pid)) = self.mark_toa_full() {
-            return Some(format!("ToA Full S{sec}:{short}"));
-        }
-        if let Some(short) = self.mark_toa_short() {
-            return Some(format!("ToA Short:{short}"));
-        }
-        if let Some(name) = self.cross_ref_target() {
-            return Some(format!("Target:{name}"));
-        }
-        if let Some((kind, target)) = self.cross_ref_begin() {
-            return Some(format!("Ref {}:{target}", kind.short_label()));
-        }
-        if let Some(def) = self.def_toc() {
-            return Some(format!("Def Mark:ToC,{}", def.num_levels));
-        }
-        if self.def_index().is_some() {
-            return Some("Def Mark:Index".to_string());
-        }
-        if let Some(def) = self.def_toa() {
-            return Some(format!("Def Mark:ToA,{}", def.section));
-        }
-        if self.is_gen_txt_begin() || self.is_gen_txt_end() {
-            return Some("Gen Txt".to_string());
-        }
-        if let Some(path) = self.subdoc_link() {
-            return Some(format!("Subdoc:{path}"));
-        }
-        if let Some(path) = self.subdoc_expanded_begin() {
-            return Some(format!("Subdoc Begin:{path}"));
-        }
-        if let Some(path) = self.subdoc_expanded_end() {
-            return Some(format!("Subdoc End:{path}"));
-        }
-        None
+        self.wp_code_name().map(str::to_string)
+    }
+
+    /// Names WP 8.1's Reveal Codes gives to codes wordexact keeps but does not act on. Seen live,
+    /// see `docs/re/22-real-file-comparison.md`; codes WP itself does not show are listed there.
+    fn wp_code_name(&self) -> Option<&'static str> {
+        Some(match (self.group, self.subgroup) {
+            (0xD1, 0x10) => "Pg Border",
+            (0xD1, 0x18) => "Pg Num Fmt",
+            // These raise and lower the numbers that WP counts by itself.
+            (0xDB | 0xDC, sub @ 0x01..=0x09) => {
+                const NAMES: [[&str; 2]; 9] = [
+                    ["Box Num Inc", "Box Num Dec"],
+                    ["Pg Num Inc", "Pg Num Dec"],
+                    ["Sec Pg Num Inc", "Sec Pg Num Dec"],
+                    ["Chap Num Inc", "Chap Num Dec"],
+                    ["Vol Num Inc", "Vol Num Dec"],
+                    ["Para Num Inc", "Para Num Dec"],
+                    ["Footnote Num Inc", "Footnote Num Dec"],
+                    ["Endnote Num Inc", "Endnote Num Dec"],
+                    ["Ln Num Inc", "Ln Num Dec"],
+                ];
+                NAMES[usize::from(sub) - 1][usize::from(self.group == 0xDC)]
+            }
+            (0xD0, 0x1C) => "THPg",
+            (0xD1, 0x12) => "Labels Form",
+            (0xD1, 0x14) => "Subdivided Pg",
+            (0xD2, 0x03) => "Col Border",
+            (0xD3, 0x0A) => "Para Spacing",
+            (0xD3, 0x0B) => "First Ln Ind",
+            (0xD3, 0x0C) => "Lft Mar Adj",
+            (0xD3, 0x0D) => "Rgt Mar Adj",
+            (0xD3, 0x0E) => "Outline",
+            (0xD3, 0x0F) => "Para Border",
+            (0xD3, 0x13) => "Force",
+            (0xD4, 0x1C) => "Lang",
+            (0xD4, 0x20) => "Date",
+            (0xD4, 0x22) => "Date Fmt",
+            (0xD4, 0x23) => "Wrd/Ltr Spacing",
+            (0xD4, 0x2E) => "Filename",
+            (0xD9, 0x03) => "Sec Pg Num Meth",
+            (0xD9, 0x04) => "Chap Num Meth",
+            (0xD8, 0x03) => "Sec Pg Num Set",
+            (0xD8, 0x04) => "Chap Num Set",
+            _ => return None,
+        })
     }
 
     // ---- Tables (0xD4 0x2A/2C/2B, 0xD0 0x0A/0B..13/10..12) ----
@@ -1069,12 +1132,33 @@ impl RawVariableFunction {
         self.group == 0xD0 && self.subgroup == 0x0A
     }
 
+    /// Returns `true` for every Table Row code.
+    ///
+    /// WP rewrites the subgroup with the break that precedes the row: `0x0B` plain, `0x0C` at a
+    /// soft end of column, `0x0D` at a soft end of page, `0x0E`/`0x0F` at a hard end of column
+    /// (`0x0F` also at end of page) and `0x10` at a hard end of page (`docs/re/19-table-pagination.md`).
     pub fn is_table_row(&self) -> bool {
-        self.group == 0xD0 && matches!(self.subgroup, 0x0B | 0x0C | 0x0D | 0x0E | 0x13)
+        self.group == 0xD0 && matches!(self.subgroup, 0x0B..=0x10)
     }
 
+    /// Returns `true` for a Table Row that starts after a hard page break (`0xD0 0x10`).
+    pub fn is_table_row_hard_page(&self) -> bool {
+        self.group == 0xD0 && self.subgroup == 0x10
+    }
+
+    /// Returns `true` for a Table Row whose "divide row across pages" flag (`0x08` in the `0x80`
+    /// row-information block after the `0x20` marker) is set.
+    ///
+    /// Verified on live WP 8.1: WP only splits a row taller than a page when this flag is set.
+    pub fn table_row_divides_across_pages(&self) -> bool {
+        self.is_table_row()
+            && crate::native_table::row_format(self).divide_across_pages
+    }
+
+    /// Returns `true` for every Table Off code: `0x11` plain, `0x12` at a soft end of column and
+    /// `0x13` at a soft end of page.
     pub fn is_table_off(&self) -> bool {
-        self.group == 0xD0 && matches!(self.subgroup, 0x10 | 0x11 | 0x12)
+        self.group == 0xD0 && matches!(self.subgroup, 0x11..=0x13)
     }
 
     /// Parse column width and horizontal cell padding from a `0xD4 0x2C` token.
@@ -1121,71 +1205,21 @@ impl RawVariableFunction {
 
     /// Extract cell span metadata from the embedded subfunction tail after `0x20` inside `non_del`.
     pub fn table_cell_meta(&self) -> TableCellMeta {
-        let mut meta = TableCellMeta::default();
-        if !(self.is_table_cell() || self.is_table_row()) {
-            return meta;
-        }
-        let (nd, _) = match self.non_deletable_and_deletable() {
-            Some(pair) => pair,
-            None => return meta,
-        };
-        // `nd[0..2]` is the inner block length before the subfunction tail (ending with `0x20`).
-        // Prefer that exact offset; fallback to last `0x20` only when absent.
-        let inner_end = if nd.len() >= 2 {
-            let sub_len = u16::from_le_bytes([nd[0], nd[1]]) as usize;
-            let cand = 2usize.saturating_add(sub_len);
-            if cand <= nd.len() && nd.get(cand.saturating_sub(1)) == Some(&0x20) {
-                Some(cand)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let start = match inner_end.or_else(|| nd.iter().position(|&b| b == 0x20).map(|i| i + 1)) {
-            Some(i) if i < nd.len() => i,
-            _ => return meta,
-        };
-        // Inside the tail after `0x20`, paired gates `0x80..=0x8F` wrap subfunctions (skipping
-        // non-gate bytes like cached WPU heights).
-        let mut pos = start;
-        while pos < nd.len() {
-            let g = nd[pos];
-            if (0x80..=0x8F).contains(&g) {
-                if let Some(rel_end) = nd[pos + 1..].iter().position(|&b| b == g) {
-                    let payload = &nd[pos + 1..pos + 1 + rel_end];
-                    if g == 0x85 && payload.len() >= 2 {
-                        let col_byte = payload[0];
-                        let row_byte = payload[1];
-                        meta.span = TableCellSpan {
-                            covered_from_above: (col_byte & 0x80) != 0,
-                            col_span: (col_byte & 0x7F).max(1),
-                            row_span: row_byte.max(1),
-                        };
-                    }
-                    pos += rel_end + 2;
-                    continue;
-                }
-                break;
-            }
-            pos += 1;
-        }
-        meta
+        TableCellMeta { span: crate::native_table::cell_span(self), ..TableCellMeta::default() }
     }
 
     /// Build a WP 8.1-compatible Table Definition (`0xD4 0x2A`, 119 B framing) function.
-    pub fn table_def_on(num_cols: u8, border_pid: u16) -> Self {
+    pub fn table_def_on(num_cols: u8, pids: [u16; 4]) -> Self {
         let mut body = vec![0u8; 112];
         // Match verified live WP 8.1 `t1_basic_table.wpd` structure (flags=0x83, 4 PID slots).
         body[0] = 0x83;
         body[1] = 0x04;
-        // PID slot 2 holds the border style packet (`0x42`).
-        let bp = border_pid.to_le_bytes();
-        body[6] = bp[0];
-        body[7] = bp[1];
+        // Table number, border, default line and name packets.
+        for (at, pid) in body[2..10].as_chunks_mut::<2>().0.iter_mut().zip(pids) {
+            *at = pid.to_le_bytes();
+        }
         // non_del / table flags
         body[10] = 0x12;
-        body[13] = num_cols.max(1);
         body[19] = 0x64;
         body[20] = 0x02;
         body[30] = num_cols.max(1);
@@ -1200,10 +1234,19 @@ impl RawVariableFunction {
         // Default margins (1200, 9000) in WP 8.1 table def trailer.
         body[104..108].copy_from_slice(&[0xB0, 0x04, 0x28, 0x23]);
         body[108..112].copy_from_slice(&[0xB0, 0x04, 0x28, 0x23]);
-        Self {
-            group: 0xD4,
-            subgroup: 0x2A,
-            body,
+        RawVariableFunction::new(0xD4, 0x2A, body)
+    }
+
+    /// Column count of a Table Define; WP keeps it at the start of the deletable data.
+    pub fn table_column_count(&self) -> Option<u8> {
+        self.non_deletable_and_deletable().filter(|_| self.is_table_def_on())?.1.first().copied()
+    }
+
+    pub(crate) fn set_table_column_count(&mut self, columns: u8) {
+        let Some((_, deletable)) = self.non_deletable_and_deletable() else { return };
+        let at = self.body.len() - deletable.len();
+        if let Some(b) = self.body.get_mut(at) {
+            *b = columns;
         }
     }
 
@@ -1221,20 +1264,12 @@ impl RawVariableFunction {
         body[6..8].copy_from_slice(&l);
         body[8..10].copy_from_slice(&r);
         body[14] = 0x20;
-        Self {
-            group: 0xD4,
-            subgroup: 0x2C,
-            body,
-        }
+        RawVariableFunction::new(0xD4, 0x2C, body)
     }
 
     /// Build a Table Definition End (`0xD4 0x2B`, 10 B framing) function.
     pub fn table_def_off() -> Self {
-        Self {
-            group: 0xD4,
-            subgroup: 0x2B,
-            body: vec![0x03, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xD4, 0x2B, vec![0x03, 0x00, 0x00])
     }
 
     fn build_table_boundary(subgroup: u8, span: Option<TableCellSpan>) -> Self {
@@ -1253,11 +1288,41 @@ impl RawVariableFunction {
         body.push(0x00);
         body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
         body.extend_from_slice(&nd);
-        Self {
-            group: 0xD0,
-            subgroup,
-            body,
+        RawVariableFunction::new(0xD0, subgroup, body)
+    }
+
+    /// This Table Row/Cell code as a row or cell start with `span`, keeping all other attributes.
+    pub fn table_boundary_with(&self, starts_row: bool, span: Option<TableCellSpan>) -> Self {
+        let was_row = self.is_table_row();
+        let mut out = self.clone();
+        if was_row != starts_row {
+            out.subgroup = if starts_row { 0x0B } else { 0x0A };
         }
+        let wanted = span.unwrap_or_default();
+        if self.table_cell_meta().span == wanted && (was_row == starts_row || !was_row) {
+            return out;
+        }
+        match crate::native_table::CellCode::parse(self) {
+            Some(mut cell) => {
+                cell.set_span(wanted);
+                if was_row && !starts_row {
+                    cell.drop_row_info();
+                }
+                cell.to_code(&out)
+            }
+            None => Self::build_table_boundary(out.subgroup, span),
+        }
+    }
+
+    /// Overwrite non-deletable bytes in place; ignored if they do not exist.
+    pub(crate) fn patch_non_deletable(&mut self, at: usize, bytes: &[u8]) {
+        let start = match self.non_deletable_and_deletable() {
+            Some((nd, del)) if at + bytes.len() <= nd.len() => {
+                self.body.len() - del.len() - nd.len() + at
+            }
+            _ => return,
+        };
+        self.body[start..start + bytes.len()].copy_from_slice(bytes);
     }
 
     pub fn table_row(span: Option<TableCellSpan>) -> Self {
@@ -1269,14 +1334,14 @@ impl RawVariableFunction {
     }
 
     pub fn table_off() -> Self {
-        Self {
-            group: 0xD0,
-            subgroup: 0x11,
-            body: vec![
+        RawVariableFunction::new(
+            0xD0,
+            0x11,
+            vec![
                 0x00, 0x0F, 0x00, 0x0D, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0D,
                 0x02, 0x00, 0x0D, 0x20,
             ],
-        }
+        )
     }
 
     // ---- Columns (0xD2 0x02, 0xD0 0x02/03/07/08/1A) ----
@@ -1329,6 +1394,12 @@ impl RawVariableFunction {
         self.group == 0xD0 && matches!(self.subgroup, 0x07 | 0x08 | 0x1A)
     }
 
+    /// Returns `true` for the hard column code that WP writes for each column it leaves at the end
+    /// of columns.
+    pub fn is_terminating_hard_column(&self) -> bool {
+        self.group == 0xD0 && self.subgroup == 0x1A
+    }
+
     pub fn is_soft_column(&self) -> bool {
         self.group == 0xD0 && matches!(self.subgroup, 0x02 | 0x03)
     }
@@ -1355,40 +1426,36 @@ impl RawVariableFunction {
         body.push(0x00);
         body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
         body.extend_from_slice(&nd);
-        Self {
-            group: 0xD2,
-            subgroup: 0x02,
-            body,
-        }
+        RawVariableFunction::new(0xD2, 0x02, body)
     }
 
     /// Build a WP 8.1 Columns Off (`0xD2 0x02`, `num_cols = 1`) function.
     pub fn column_off() -> Self {
-        Self {
-            group: 0xD2,
-            subgroup: 0x02,
-            body: vec![0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
-        }
+        RawVariableFunction::new(
+            0xD2,
+            0x02,
+            vec![0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+        )
     }
 
     pub fn hard_column() -> Self {
-        Self {
-            group: 0xD0,
-            subgroup: 0x07,
-            body: vec![
+        RawVariableFunction::new(
+            0xD0,
+            0x07,
+            vec![
                 0x00, 0x0B, 0x00, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20,
             ],
-        }
+        )
     }
 
     pub fn terminating_hard_column() -> Self {
-        Self {
-            group: 0xD0,
-            subgroup: 0x1A,
-            body: vec![
+        RawVariableFunction::new(
+            0xD0,
+            0x1A,
+            vec![
                 0x00, 0x0B, 0x00, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20,
             ],
-        }
+        )
     }
 
     // ---- Styles (0xDD 0x00..=0x0B) & Line Alignment (0xE0 0x40 / 0x50) ----
@@ -1402,6 +1469,22 @@ impl RawVariableFunction {
         Some((kind, pid))
     }
 
+    /// `(group, on subgroup, is_on)` of a code that is one half of an On/Off pair which WP 8.1
+    /// needs complete: display numbers, paragraph numbers, notes, cross-references, both ends of
+    /// a hypertext link and style expansions.
+    pub fn expansion_pair(&self) -> Option<(u8, u8, bool)> {
+        match (self.group, self.subgroup) {
+            (0xDA, 0x00..=0x15)
+            | (0xD7, 0x00..=0x03)
+            | (0xDD, 0x00..=0x0B)
+            | (0xD4, 0x32..=0x37)
+            | (0xD5, 0x00..=0x11) => {
+                Some((self.group, self.subgroup & !1, self.subgroup & 1 == 0))
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_center_on_margins(&self) -> bool {
         self.group == 0xE0 && matches!(self.subgroup, 0x40 | 0x42)
     }
@@ -1411,35 +1494,19 @@ impl RawVariableFunction {
     }
 
     pub fn center_on_margins() -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: 0x40,
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, 0x40, vec![0x00, 0x00, 0x00])
     }
 
     pub fn center_on_margins_dot() -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: 0x42,
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, 0x42, vec![0x00, 0x00, 0x00])
     }
 
     pub fn flush_right() -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: 0x80,
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, 0x80, vec![0x00, 0x00, 0x00])
     }
 
     pub fn flush_right_dot() -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: 0x82,
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, 0x82, vec![0x00, 0x00, 0x00])
     }
 
     // ---- Phase 9 M1: Tabs (0xD3 0x04 / 0xE0), Hyphenation, Keep Together, Center Page, Advance, Delay ----
@@ -1447,7 +1514,7 @@ impl RawVariableFunction {
     /// Build a live-verified Tab Set (`0xD3 0x04`) variable function.
     ///
     /// Wire format verified against WP 8.1 (`p_tabtypes.wpd`):
-    /// `flags=0x00`, `nd = [rel: u8, origin_wpu: u16 LE, count: u16 LE, pos_0: u16 LE, (type: u8, pos: u16 LE) * (count - 1)]`,
+    /// `flags=0x00`, `nd = [rel: u8, origin_wpu: u16 LE, count: u8, (type: u8, pos: u16 LE) * count]`,
     /// followed by WP 8.1's standard 10-byte deletable trailer.
     pub fn tab_set(def: &TabSetDef) -> Self {
         let mut sorted = def.stops.clone();
@@ -1457,10 +1524,10 @@ impl RawVariableFunction {
         let mut nd = Vec::with_capacity(7 + sorted.len() * 3);
         nd.push(if def.relative { 1 } else { 0 });
         nd.extend_from_slice(&def.origin_wpu.to_le_bytes());
-        // WP 8.1 writes an implicit pos_0 = 0 slot followed by explicit `(type, pos)` triples.
-        let count = (sorted.len() + 1).min(u16::MAX as usize) as u16;
-        nd.extend_from_slice(&count.to_le_bytes());
-        nd.extend_from_slice(&0u16.to_le_bytes());
+        // WP 8.1 starts the list with a stop at position 0.
+        sorted.truncate(254);
+        nd.push(sorted.len() as u8 + 1);
+        nd.extend_from_slice(&[0, 0, 0]);
         for stop in &sorted {
             nd.push(stop.to_wpd_type_byte());
             nd.extend_from_slice(&stop.pos_wpu.to_le_bytes());
@@ -1472,11 +1539,7 @@ impl RawVariableFunction {
         body.extend_from_slice(&nd);
         // Verified 10-byte WP 8.1 deletable trailer.
         body.extend_from_slice(&[0x01, 0xB0, 0x04, 0x02, 0x00, 0x00, 0x00, 0x9C, 0x58, 0x02]);
-        Self {
-            group: 0xD3,
-            subgroup: 0x04,
-            body,
-        }
+        RawVariableFunction::new(0xD3, 0x04, body)
     }
 
     /// Decode a Tab Set (`0xD3 0x04`) variable function (including RLE `0x80 | N` repeats).
@@ -1485,21 +1548,16 @@ impl RawVariableFunction {
             return None;
         }
         let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 7 {
+        // Flag, origin (u16), number of entries (u8), then type (u8) and position (u16) of each.
+        if nd.len() < 4 {
             return None;
         }
         let relative = nd[0] != 0;
         let origin_wpu = u16::from_le_bytes([nd[1], nd[2]]);
-        let count = u16::from_le_bytes([nd[3], nd[4]]) as usize;
-        let first_pos = u16::from_le_bytes([nd[5], nd[6]]);
         let mut stops = Vec::new();
-        let mut cur_pos = first_pos;
+        let mut cur_pos = 0u16;
         let mut last_type = 0x00u8;
-        let mut off = 7usize;
-        // Skip implicit zero-origin stop if non-empty stops follow; otherwise record it if > 0.
-        if first_pos > 0 && count == 1 {
-            stops.push(TabStop::from_wpd(first_pos, 0x00));
-        }
+        let mut off = 4usize;
         while off + 3 <= nd.len() {
             let ty = nd[off];
             let val = u16::from_le_bytes([nd[off + 1], nd[off + 2]]);
@@ -1554,11 +1612,7 @@ impl RawVariableFunction {
 
     /// Build a `0xE0` Tab / Indent / Alignment action code.
     pub fn tab_action_code(action: TabAction) -> Self {
-        Self {
-            group: 0xE0,
-            subgroup: action.to_subgroup(),
-            body: vec![0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xE0, action.to_subgroup(), vec![0x00, 0x00, 0x00])
     }
 
     /// Decode a `0xE0` Tab / Indent / Alignment action code (live-verified subgroups).
@@ -1573,11 +1627,7 @@ impl RawVariableFunction {
     pub fn decimal_align_char_code(ch: char) -> Self {
         let code = (ch as u32).min(u16::MAX as u32) as u16;
         let [c0, c1] = code.to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x00,
-            body: vec![0x00, 0x02, 0x00, c0, c1, b'.', 0x00],
-        }
+        RawVariableFunction::new(0xD4, 0x00, vec![0x00, 0x02, 0x00, c0, c1, b'.', 0x00])
     }
 
     /// Decode Decimal/Align Character (`0xD4 0x00`).
@@ -1598,11 +1648,11 @@ impl RawVariableFunction {
     pub fn dot_leader_code(ch: char, spaces: u8) -> Self {
         let code = (ch as u32).min(u16::MAX as u32) as u16;
         let [c0, c1] = code.to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x1E,
-            body: vec![0x00, 0x03, 0x00, c0, c1, spaces, b'.', 0x00, 0x01],
-        }
+        RawVariableFunction::new(
+            0xD4,
+            0x1E,
+            vec![0x00, 0x03, 0x00, c0, c1, spaces, b'.', 0x00, 0x01],
+        )
     }
 
     /// Decode Dot Leader specification (`0xD4 0x1E`) returning `(char, spaces)`.
@@ -1623,11 +1673,7 @@ impl RawVariableFunction {
     pub fn hyphenation_code(enabled: bool) -> Self {
         let on = u8::from(enabled);
         let prev = u8::from(!enabled);
-        Self {
-            group: 0xD3,
-            subgroup: 0x06,
-            body: vec![0x00, 0x01, 0x00, on, prev],
-        }
+        RawVariableFunction::new(0xD3, 0x06, vec![0x00, 0x01, 0x00, on, prev])
     }
 
     /// Decode Hyphenation On/Off (`0xD3 0x06`).
@@ -1642,11 +1688,7 @@ impl RawVariableFunction {
     /// Build Left H-Zone (`0xD3 0x02`) stored in 1/256ths of page width (verified `12% -> 0x1F`).
     pub fn hzone_left_code(pct: u8) -> Self {
         let val = (((pct.min(100) as u32) * 256 + 50) / 100).min(255) as u8;
-        Self {
-            group: 0xD3,
-            subgroup: 0x02,
-            body: vec![0x00, 0x01, 0x00, val, 0x19],
-        }
+        RawVariableFunction::new(0xD3, 0x02, vec![0x00, 0x01, 0x00, val, 0x19])
     }
 
     /// Decode Left H-Zone (`0xD3 0x02`) as an integer percentage (`0..=100`).
@@ -1662,10 +1704,70 @@ impl RawVariableFunction {
     /// Build Right H-Zone (`0xD3 0x03`) stored in 1/256ths of page width (verified `5% -> 0x0D`).
     pub fn hzone_right_code(pct: u8) -> Self {
         let val = (((pct.min(100) as u32) * 256 + 50) / 100).min(255) as u8;
-        Self {
-            group: 0xD3,
-            subgroup: 0x03,
-            body: vec![0x00, 0x01, 0x00, val, 0x0A],
+        RawVariableFunction::new(0xD3, 0x03, vec![0x00, 0x01, 0x00, val, 0x0A])
+    }
+
+    /// Right H-Zone (`0xD3 0x03`) as stored, in 1/256 of the line width.
+    pub fn hzone_right_256(&self) -> Option<u8> {
+        if (self.group, self.subgroup) != (0xD3, 0x03) {
+            return None;
+        }
+        self.non_deletable_and_deletable()?.0.first().copied()
+    }
+
+    /// Two-letter code of the language from here on (`0xD4 0x1C`).
+    pub fn language(&self) -> Option<[u8; 2]> {
+        if (self.group, self.subgroup) != (0xD4, 0x1C) {
+            return None;
+        }
+        match *self.non_deletable_and_deletable()?.0 {
+            [a, b, ..] => Some([a, b]),
+            _ => None,
+        }
+    }
+
+    /// Decode Letter and Word Spacing (`0xD4 0x23`): widths in percent of the normal ones.
+    pub fn letter_word_spacing(&self) -> Option<(u16, u16)> {
+        if (self.group, self.subgroup) != (0xD4, 0x23) {
+            return None;
+        }
+        match *self.non_deletable_and_deletable()?.0 {
+            [a, b, c, d, ..] => Some((u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]))),
+            _ => None,
+        }
+    }
+
+    /// Decode Force Page (`0xD3 0x13`).
+    pub fn force_page(&self) -> Option<ForcedPage> {
+        if (self.group, self.subgroup) != (0xD3, 0x13) {
+            return None;
+        }
+        Some(match self.non_deletable_and_deletable()?.0.first()? {
+            0 => ForcedPage::Even,
+            1 => ForcedPage::Odd,
+            _ => ForcedPage::New,
+        })
+    }
+
+    /// Decode Line Height (`0xD3 0x00`) in WPU; 0 = automatic.
+    pub fn fixed_line_height(&self) -> Option<i32> {
+        if (self.group, self.subgroup) != (0xD3, 0x00) {
+            return None;
+        }
+        match *self.non_deletable_and_deletable()?.0 {
+            [a, b, ..] => Some(i32::from(u16::from_le_bytes([a, b]))),
+            _ => None,
+        }
+    }
+
+    /// Decode a Binding Offset (`0xD1 0x0F`): the edge (0 left, 1 right, 2 top, 3 bottom) and its width.
+    pub fn binding_offset(&self) -> Option<(u8, i32)> {
+        if (self.group, self.subgroup) != (0xD1, 0x0F) {
+            return None;
+        }
+        match *self.non_deletable_and_deletable()?.0 {
+            [edge, lo, hi, ..] => Some((edge, i32::from(u16::from_le_bytes([lo, hi])))),
+            _ => None,
         }
     }
 
@@ -1683,11 +1785,7 @@ impl RawVariableFunction {
     pub fn widow_orphan_code(enabled: bool) -> Self {
         let on = u8::from(enabled);
         let prev = u8::from(!enabled);
-        Self {
-            group: 0xD1,
-            subgroup: 0x06,
-            body: vec![0x00, 0x01, 0x00, on, prev],
-        }
+        RawVariableFunction::new(0xD1, 0x06, vec![0x00, 0x01, 0x00, on, prev])
     }
 
     /// Decode Widow/Orphan On/Off (`0xD1 0x06`).
@@ -1708,11 +1806,7 @@ impl RawVariableFunction {
             CenterPageMode::PagesOff => (0x05, 0u8),
         };
         let prev = u8::from(on == 0);
-        Self {
-            group: 0xD1,
-            subgroup: sg,
-            body: vec![0x00, 0x01, 0x00, on, prev],
-        }
+        RawVariableFunction::new(0xD1, sg, vec![0x00, 0x01, 0x00, on, prev])
     }
 
     /// Decode Center Current Page (`0xD1 0x04`) / Center Pages (`0xD1 0x05`).
@@ -1733,11 +1827,7 @@ impl RawVariableFunction {
 
     /// Build Conditional End of Page (`0xD4 0x1F`, verified live in `p_hyph3.wpd`).
     pub fn cond_eop_code(lines: u8) -> Self {
-        Self {
-            group: 0xD4,
-            subgroup: 0x1F,
-            body: vec![0x00, 0x01, 0x00, lines.max(1)],
-        }
+        RawVariableFunction::new(0xD4, 0x1F, vec![0x00, 0x01, 0x00, lines.max(1)])
     }
 
     /// Decode Conditional End of Page (`0xD4 0x1F`).
@@ -1752,19 +1842,15 @@ impl RawVariableFunction {
     /// Build Block Protect On (`0xD4 0x26`) or Off (`0xD4 0x27`) (verified live in `p_tags3.wpd`).
     pub fn block_protect_code(on: bool) -> Self {
         if on {
-            Self {
-                group: 0xD4,
-                subgroup: 0x26,
-                body: vec![0x01, 0x02, 0x00, 0xE0, 0x00],
-            }
+            RawVariableFunction::new(0xD4, 0x26, vec![0x01, 0x02, 0x00, 0xE0, 0x00])
         } else {
-            Self {
-                group: 0xD4,
-                subgroup: 0x27,
-                body: vec![
+            RawVariableFunction::new(
+                0xD4,
+                0x27,
+                vec![
                     0x01, 0x02, 0x00, 0xE0, 0x00, 0x03, 0x90, 0x05, 0xE8, 0x00, 0x00, 0x00,
                 ],
-            }
+            )
         }
     }
 
@@ -1795,14 +1881,14 @@ impl RawVariableFunction {
             }
         };
         let [a0, a1] = raw_amt.to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: sg,
-            body: vec![
+        RawVariableFunction::new(
+            0xD4,
+            sg,
+            vec![
                 0x00, 0x03, 0x00, mode, a0, a1, // non-deletable
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // deletable placeholder
             ],
-        }
+        )
     }
 
     /// Decode Horizontal (`0xD4 0x04`) / Vertical (`0xD4 0x05`) Advance returning `(kind, magnitude_wpu)`.
@@ -1851,11 +1937,11 @@ impl RawVariableFunction {
         let tag = pid.wrapping_mul(0x9E37) ^ pages_to_delay;
         let [t0, t1] = tag.to_le_bytes();
         let [d0, d1] = pages_to_delay.max(1).to_le_bytes();
-        Self {
-            group: 0xD1,
-            subgroup: 0x15,
-            body: vec![0x80, 0x01, p0, p1, 0x04, 0x00, t0, t1, d0, d1],
-        }
+        RawVariableFunction::new(
+            0xD1,
+            0x15,
+            vec![0x80, 0x01, p0, p1, 0x04, 0x00, t0, t1, d0, d1],
+        )
     }
 
     /// Decode a Delay Codes (`0xD1 0x15`) variable function.
@@ -1888,19 +1974,11 @@ impl RawVariableFunction {
         body.extend_from_slice(&inner_len.to_le_bytes());
         body.extend_from_slice(&h);
         body.extend_from_slice(tail);
-        Self {
-            group: 0xDD,
-            subgroup,
-            body,
-        }
+        RawVariableFunction::new(0xDD, subgroup, body)
     }
 
     fn style_off_marker(subgroup: u8) -> Self {
-        Self {
-            group: 0xDD,
-            subgroup,
-            body: vec![0x03, 0x00, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xDD, subgroup, vec![0x03, 0x00, 0x00, 0x00])
     }
 
     pub fn style_char_begin_on(pid: u16, hash: u16) -> Self {
@@ -1927,32 +2005,30 @@ impl RawVariableFunction {
     pub fn style_para_end_on(pid: u16, hash: u16) -> Self {
         let p = pid.to_le_bytes();
         let h = hash.to_le_bytes();
-        Self {
-            group: 0xDD,
-            subgroup: 0x08,
-            body: vec![
+        RawVariableFunction::new(
+            0xDD,
+            0x08,
+            vec![
                 0x83, 0x01, p[0], p[1], 0x02, 0x00, h[0], h[1], 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                 0x00, 0x00,
             ],
-        }
+        )
     }
     pub fn style_para_end_off() -> Self {
         Self::style_off_marker(0x09)
     }
-    pub fn style_open_on(pid: u16, sys_num: u8) -> Self {
-        let p = pid.to_le_bytes();
-        Self {
-            group: 0xDD,
-            subgroup: 0x0A,
-            body: vec![0x83, 0x01, p[0], p[1], 0x03, 0x00, 0x02, 0x00, sys_num],
-        }
+    /// Build Global On (`0xDD 0x0A`). `hash` is the one in the style packet: WP 8.1 finds the
+    /// style by it and takes a wrong one for some other style. `sys_num` is `0xFF` for a style
+    /// that the user made.
+    pub fn style_open_on(pid: u16, hash: u16, sys_num: u8) -> Self {
+        Self::style_on_marker(0x0A, 0x83, pid, hash, &[sys_num])
     }
     pub fn style_open_off() -> Self {
-        Self {
-            group: 0xDD,
-            subgroup: 0x0B,
-            body: vec![0x03, 0x00, 0x00, 0x04],
-        }
+        Self::new(
+            0xDD,
+            0x0B, // WP 8.1 ends only its InitialStyle with 0x04.
+            vec![0x03, 0x00, 0x00, 0x00],
+        )
     }
 
     // ---- Phase 9 M2: Watermarks, Text Shading, Comments, Notes, Bookmarks, Hyperlinks, Outlines, Counters, Lists, Subdocs ----
@@ -1990,11 +2066,7 @@ impl RawVariableFunction {
         let mut body = Vec::with_capacity(14);
         body.extend_from_slice(&[0x80, 0x01, p0, p1, 0x01, 0x00, occ]);
         body.extend_from_slice(&tail);
-        Self {
-            group: 0xD6,
-            subgroup: kind.to_wpd_subgroup(),
-            body,
-        }
+        RawVariableFunction::new(0xD6, kind.to_wpd_subgroup(), body)
     }
 
     /// Decode Text Shading percent (`0xD4 0x19`, live-verified `p_wmk2.wpd`: `0x19` = 25%).
@@ -2008,11 +2080,7 @@ impl RawVariableFunction {
 
     /// Build Text Shading percent (`0xD4 0x19`, 12 B matching live WP 8.1).
     pub fn text_shading(pct: u8) -> Self {
-        Self {
-            group: 0xD4,
-            subgroup: 0x19,
-            body: vec![0x00, 0x01, 0x00, pct.min(100), 0x64],
-        }
+        RawVariableFunction::new(0xD4, 0x19, vec![0x00, 0x01, 0x00, pct.min(100), 0x64])
     }
 
     /// Decode Comment reference PID (`0xD4 0x1D`, live-verified `p_wmk2.wpd` referencing `0x1B` -> `0x08`).
@@ -2026,14 +2094,14 @@ impl RawVariableFunction {
     /// Build Comment marker (`0xD4 0x1D`, 27 B matching live WP 8.1 `p_wmk2.wpd`).
     pub fn comment_ref(pid: u16) -> Self {
         let [p0, p1] = pid.to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x1D,
-            body: vec![
+        RawVariableFunction::new(
+            0xD4,
+            0x1D,
+            vec![
                 0x80, 0x01, p0, p1, 0x04, 0x00, 0x80, 0x00, 0x00, 0x00, 0x02, 0x00, 0xE0, 0x00,
                 0xB0, 0x04, 0x78, 0x1E, 0xC0, 0x01,
             ],
-        }
+        )
     }
 
     /// Decode Footnote On (`0xD7 0x00`) or Endnote On (`0xD7 0x02`) returning `(kind, subdoc_pid)`.
@@ -2066,29 +2134,56 @@ impl RawVariableFunction {
     pub fn note_on_code(kind: NoteKind, subdoc_pid: u16) -> Self {
         let [p0, p1] = subdoc_pid.to_le_bytes();
         match kind {
-            NoteKind::Footnote => Self {
-                group: 0xD7,
-                subgroup: 0x00,
-                body: vec![0x83, 0x01, p0, p1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-            },
-            NoteKind::Endnote => Self {
-                group: 0xD7,
-                subgroup: 0x02,
-                body: vec![0x83, 0x01, p0, p1, 0x00, 0x00],
-            },
+            NoteKind::Footnote => RawVariableFunction::new(
+                0xD7,
+                0x00,
+                vec![0x83, 0x01, p0, p1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ),
+            NoteKind::Endnote => {
+                RawVariableFunction::new(0xD7, 0x02, vec![0x83, 0x01, p0, p1, 0x00, 0x00])
+            }
         }
     }
 
     /// Build Footnote Off (`0xD7 0x01`) or Endnote Off (`0xD7 0x03`) matching live `p_ftn2.wpd`.
     pub fn note_off_code(kind: NoteKind) -> Self {
-        Self {
-            group: 0xD7,
-            subgroup: match kind {
+        RawVariableFunction::new(
+            0xD7,
+            match kind {
                 NoteKind::Footnote => 0x01,
                 NoteKind::Endnote => 0x03,
             },
-            body: vec![0x03, 0x00, 0x00],
-        }
+            vec![0x03, 0x00, 0x00],
+        )
+    }
+
+    /// Build the Open Style On that WP 8.1 places inside a note reference
+    /// (`0xDD 0x0A`, system style `0x10` Footnote / `0x11` Endnote Number in Document).
+    ///
+    /// Without it WP 8.1 inserts its own styled number next to ours and the reference reads "11".
+    pub fn note_ref_style_on(kind: NoteKind, style_pid: u16) -> Self {
+        let [p0, p1] = style_pid.to_le_bytes();
+        let [h0, h1] = kind.ref_style_hash().to_le_bytes();
+        RawVariableFunction::new(
+            0xDD,
+            0x0A,
+            vec![
+                0x83,
+                0x01,
+                p0,
+                p1,
+                0x03,
+                0x00,
+                h0,
+                h1,
+                kind.ref_style_number(),
+            ],
+        )
+    }
+
+    /// Build the Open Style Off closing [`Self::note_ref_style_on`].
+    pub fn note_ref_style_off() -> Self {
+        Self::style_off_marker(0x0B)
     }
 
     /// Decode Endnote Placement On (`0xD3 0x14`, live-verified `p_ftn2.wpd`), returning `restart_numbering`.
@@ -2109,33 +2204,30 @@ impl RawVariableFunction {
     /// Build Endnote Placement On (`0xD3 0x14`, 22 B matching live `p_ftn2.wpd`).
     pub fn endnote_placement_on(restart_numbering: bool) -> Self {
         let r = u8::from(restart_numbering);
-        Self {
-            group: 0xD3,
-            subgroup: 0x14,
-            body: vec![
+        RawVariableFunction::new(
+            0xD3,
+            0x14,
+            vec![
                 0x03, 0x00, 0x00, 0x01, r, 0x00, 0x00, 0xE0, 0x00, 0x00, 0x00, 0xC0, 0x01, 0xE0,
                 0x00,
             ],
-        }
+        )
     }
 
     /// Build Endnote Placement Off (`0xD3 0x15`, 14 B matching live `p_ftn2.wpd`).
     pub fn endnote_placement_off() -> Self {
-        Self {
-            group: 0xD3,
-            subgroup: 0x15,
-            body: vec![0x03, 0x00, 0x00, 0x20, 0x06, 0x00, 0x07],
-        }
+        RawVariableFunction::new(0xD3, 0x15, vec![0x03, 0x00, 0x00, 0x20, 0x06, 0x00, 0x07])
     }
 
-    /// Decode Footnote (`0xD8 0x03`) or Endnote (`0xD8 0x04`) Set Number (corpus-verified `fa6029404819`).
+    /// Decode Footnote (`0xD8 0x07`) or Endnote (`0xD8 0x08`) Set Number. `0xD8 0x03` and `0x04`
+    /// set secondary page and chapter numbers.
     pub fn note_set_number(&self) -> Option<(NoteKind, u32)> {
         if self.group != 0xD8 {
             return None;
         }
         let kind = match self.subgroup {
-            0x03 => NoteKind::Footnote,
-            0x04 => NoteKind::Endnote,
+            0x07 => NoteKind::Footnote,
+            0x08 => NoteKind::Endnote,
             _ => return None,
         };
         let (nd, _) = self.non_deletable_and_deletable()?;
@@ -2147,27 +2239,27 @@ impl RawVariableFunction {
         }
     }
 
-    /// Build Footnote (`0xD8 0x03`) or Endnote (`0xD8 0x04`) Set Number.
+    /// Build Footnote (`0xD8 0x07`) or Endnote (`0xD8 0x08`) Set Number.
     pub fn note_set_number_code(kind: NoteKind, val: u16) -> Self {
         let [lo, hi] = val.max(1).to_le_bytes();
-        Self {
-            group: 0xD8,
-            subgroup: match kind {
-                NoteKind::Footnote => 0x03,
-                NoteKind::Endnote => 0x04,
+        Self::new(
+            0xD8,
+            match kind {
+                NoteKind::Footnote => 0x07,
+                NoteKind::Endnote => 0x08,
             },
-            body: vec![0x00, 0x04, 0x00, 0x01, 0x00, lo, hi],
-        }
+            vec![0x00, 0x04, 0x00, 0x01, 0x00, lo, hi],
+        )
     }
 
-    /// Decode Footnote (`0xD9 0x03`) or Endnote (`0xD9 0x04`) Numbering Method (corpus-verified `fa6029404819`).
+    /// Decode Footnote (`0xD9 0x07`) or Endnote (`0xD9 0x08`) Numbering Method.
     pub fn note_method(&self) -> Option<(NoteKind, PageNumberMethod)> {
         if self.group != 0xD9 {
             return None;
         }
         let kind = match self.subgroup {
-            0x03 => NoteKind::Footnote,
-            0x04 => NoteKind::Endnote,
+            0x07 => NoteKind::Footnote,
+            0x08 => NoteKind::Endnote,
             _ => return None,
         };
         let (nd, _) = self.non_deletable_and_deletable()?;
@@ -2178,44 +2270,99 @@ impl RawVariableFunction {
         }
     }
 
-    /// Build Footnote (`0xD9 0x03`) or Endnote (`0xD9 0x04`) Numbering Method.
-    pub fn note_method_code(kind: NoteKind, method: PageNumberMethod) -> Self {
-        Self {
-            group: 0xD9,
-            subgroup: match kind {
-                NoteKind::Footnote => 0x03,
-                NoteKind::Endnote => 0x04,
-            },
-            body: vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()],
+    /// Like `note_method`, also with the method `0x05`: characters of the user's choice, stored as
+    /// a list of WP characters that ends with 0.
+    pub fn note_numbering(&self) -> Option<(NoteKind, NoteNumbering)> {
+        if let Some((kind, method)) = self.note_method() {
+            return Some((kind, method.into()));
         }
+        let kind = match (self.group, self.subgroup) {
+            (0xD9, 0x07) => NoteKind::Footnote,
+            (0xD9, 0x08) => NoteKind::Endnote,
+            _ => return None,
+        };
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let [0x00, 0x05, list @ ..] = nd else { return None };
+        let chars = list
+            .chunks_exact(2)
+            .take_while(|c| c != &[0, 0])
+            .filter_map(|c| match c {
+                [ascii, 0] => Some(char::from(*ascii)),
+                [number, set] => crate::wp_charsets::wp_extended_char_to_unicode(*set, *number),
+                _ => None,
+            });
+        NoteNumbering::characters(chars).map(|n| (kind, n))
     }
 
-    /// Decode Footnote Options (`0xD4 0x60`).
-    pub fn footnote_options(&self) -> Option<FootnoteOptions> {
-        if self.group != 0xD4 || self.subgroup != 0x60 {
+    /// Build a Footnote or Endnote Numbering Method for [`NoteNumbering`].
+    pub fn note_numbering_code(kind: NoteKind, numbering: NoteNumbering) -> Self {
+        let mut code = match numbering {
+            NoteNumbering::Method(method) => return Self::note_method_code(kind, method),
+            NoteNumbering::Characters(_) => Self::note_method_code(kind, PageNumberMethod::Arabic),
+        };
+        let mut list = vec![0x00, 0x05];
+        for c in numbering.chars() {
+            list.extend(match c {
+                ' '..='~' => [c as u8, 0],
+                _ => match crate::wp_charsets::unicode_to_wp_extended_char(c) {
+                    Some((set, number)) => [number, set],
+                    None => continue,
+                },
+            });
+        }
+        list.extend([0, 0]);
+        code.body = vec![0x00];
+        code.body.extend((list.len() as u16).to_le_bytes());
+        code.body.extend(list);
+        code
+    }
+
+    /// Build Footnote (`0xD9 0x07`) or Endnote (`0xD9 0x08`) Numbering Method.
+    pub fn note_method_code(kind: NoteKind, method: PageNumberMethod) -> Self {
+        Self::new(
+            0xD9,
+            match kind {
+                NoteKind::Footnote => 0x07,
+                NoteKind::Endnote => 0x08,
+            },
+            vec![0x00, 0x02, 0x00, 0x00, method.to_wpd_code()],
+        )
+    }
+
+    /// Decode the native footnote formatting codes: Separator Line (`0xD1 0x0E`), Space Between
+    /// Notes (`0xD1 0x07`) and Restart Numbering on Each Page (`0xD1 0x0B`).
+    pub fn footnote_option(&self) -> Option<FootnoteOption> {
+        if self.group != 0xD1 || !matches!(self.subgroup, 0x07 | 0x0B | 0x0E) {
             return None;
         }
         let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 5 {
-            return None;
-        }
-        Some(FootnoteOptions {
-            restart_each_page: nd[0] != 0,
-            separator_width_wpu: u16::from_le_bytes([nd[1], nd[2]]) as i32,
-            space_between_notes_wpu: u16::from_le_bytes([nd[3], nd[4]]) as i32,
+        let word = |i: usize| Some(i32::from(u16::from_le_bytes([*nd.get(i)?, *nd.get(i + 1)?])));
+        Some(match self.subgroup {
+            0x07 => FootnoteOption::SpaceBetween(word(0)?),
+            0x0B => FootnoteOption::RestartEachPage(*nd.first()? != 0),
+            _ => FootnoteOption::Separator { width: word(5)?, above: word(0)?, below: word(2)? },
         })
     }
 
-    /// Build Footnote Options (`0xD4 0x60`).
-    pub fn footnote_options_code(opts: FootnoteOptions) -> Self {
-        let [sw0, sw1] = (opts.separator_width_wpu.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
-        let [sb0, sb1] =
-            (opts.space_between_notes_wpu.clamp(0, u16::MAX as i32) as u16).to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x60,
-            body: vec![0x00, 0x05, 0x00, u8::from(opts.restart_each_page), sw0, sw1, sb0, sb1],
-        }
+    /// Build the native codes for `opts`; `line_pid` is the separator's `0x42` line style packet.
+    pub fn footnote_options_codes(opts: FootnoteOptions, line_pid: u16) -> [Self; 3] {
+        let word = |v: i32| (v.clamp(0, i32::from(u16::MAX)) as u16).to_le_bytes();
+        let [w0, w1] = word(opts.separator_width_wpu);
+        let [p0, p1] = line_pid.to_le_bytes();
+        let [a0, a1] = word(opts.space_above_separator_wpu);
+        let [b0, b1] = word(opts.space_below_separator_wpu);
+        [
+            RawVariableFunction::new(
+                0xD1,
+                0x0E,
+                // Space above and below, line at the left margin.
+                vec![
+                    0x80, 0x01, p0, p1, 0x09, 0x00, a0, a1, b0, b1, 0x00, w0, w1, 0x00, 0x00,
+                ],
+            ),
+            Self::from_nd(0xD1, 0x07, &word(opts.space_between_notes_wpu)),
+            Self::from_nd(0xD1, 0x0B, &[u8::from(opts.restart_each_page)]),
+        ]
     }
 
     /// Decode Bookmark / QuickMark packet PID (`0xD4 0x25`, live-verified `p_bmk.wpd`).
@@ -2229,413 +2376,202 @@ impl RawVariableFunction {
     /// Build Bookmark / QuickMark marker (`0xD4 0x25`, 13 B matching live `p_bmk.wpd`).
     pub fn bookmark_ref(pid: u16) -> Self {
         let [p0, p1] = pid.to_le_bytes();
-        Self {
-            group: 0xD4,
-            subgroup: 0x25,
-            body: vec![0x80, 0x01, p0, p1, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xD4, 0x25, vec![0x80, 0x01, p0, p1, 0x00, 0x00])
     }
 
-    /// Build Hyperlink Begin (`0xDB 0x40`).
-    pub fn hyperlink_begin_code(def: &HyperlinkDef) -> Self {
-        let mut nd = Vec::with_capacity(5 + def.target.len() + def.bookmark.len());
-        nd.push(u8::from(def.is_button));
-        push_len_utf8(&mut nd, &def.target);
-        push_len_utf8(&mut nd, &def.bookmark);
-        Self::from_nd(0xDB, 0x40, &nd)
+    /// Build Outline Define (`0xD3 0x0E`), referencing a `0x31` Outline Style packet.
+    ///
+    /// The trailing flag byte is WP 8.1's own "Paragraph Numbers" value: items stay plain
+    /// `[Para Num]` codes instead of being rewrapped in per-level paragraph styles.
+    pub fn outline_define_code(pid: u16, hash: u16, methods: &[u8; 8]) -> Self {
+        let mut body = vec![0x80, 0x09];
+        body.extend_from_slice(&pid.to_le_bytes());
+        body.extend_from_slice(&[0; 16]); // no per-level paragraph styles
+        body.extend_from_slice(&[0x0B, 0x00]);
+        body.extend_from_slice(&hash.to_le_bytes());
+        body.extend_from_slice(methods);
+        body.push(OUTLINE_FLAGS_PLAIN_NUMBERS);
+        RawVariableFunction::new(0xD3, 0x0E, body)
     }
 
-    /// Decode Hyperlink Begin (`0xDB 0x40`).
-    pub fn hyperlink_begin(&self) -> Option<HyperlinkDef> {
-        if self.group != 0xDB || self.subgroup != 0x40 {
+    /// Decode Outline Define (`0xD3 0x0E`) as `(packet PID, per-level numbering-method bytes)`.
+    pub fn outline_define(&self) -> Option<(Option<u16>, [u8; 8])> {
+        if self.group != 0xD3 || self.subgroup != 0x0E {
             return None;
         }
         let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.is_empty() {
+        let methods = nd.get(2..10)?.try_into().ok()?;
+        Some((self.prefix_ids().first().copied().filter(|&p| p != 0), methods))
+    }
+
+    /// Codes that start a new outline: its definition, then a reset of the running numbers
+    /// (WP 8.1 keeps counting across definitions unless told otherwise).
+    pub fn outline_start_codes(pid: u16, style: &crate::outline::OutlineStylePacket) -> [Self; 2] {
+        [
+            Self::outline_define_code(pid, style.hash, &style.methods),
+            Self::para_number_set_code(&[0; 8]),
+        ]
+    }
+
+    /// The codes that start a paragraph in `style`: `DD 04`, first part, `DD 05`, `DD 06`, second
+    /// part, `DD 07`. Both pairs are written even when a part is empty, as WP 8.1 does: without
+    /// `DD 06`/`DD 07` it hangs when a table with a single-line row that cuts text off follows.
+    pub fn para_style_on_tokens(style: &crate::wpd::StyleDefinition) -> Vec<Token> {
+        let mut out = vec![Token::RawVariable(Self::style_para_begin_on1(style.pid, style.hash))];
+        out.extend_from_slice(&style.on_part1);
+        out.push(Token::RawVariable(Self::style_para_begin_off1()));
+        out.extend(Self::para_style_second_codes(style.pid, style.hash, &style.on_part2));
+        out
+    }
+
+    /// The second pair of the start codes of a paragraph style (`0xDD 0x06`, `0x07`) around `codes`.
+    pub(crate) fn para_style_second_codes(pid: u16, hash: u16, codes: &[Token]) -> Vec<Token> {
+        let mut out = vec![Token::RawVariable(Self::style_on_marker(0x06, 0x82, pid, hash, &[]))];
+        out.extend_from_slice(codes);
+        out.push(Token::RawVariable(Self::style_off_marker(0x07)));
+        out
+    }
+
+    /// Style packet and hash in a start code of a style.
+    pub(crate) fn style_pid_and_hash(&self) -> Option<(u16, u16)> {
+        let pid = *self.prefix_ids().first()?;
+        let (non_del, _) = self.non_deletable_and_deletable()?;
+        Some((pid, u16::from_le_bytes(non_del.get(..2)?.try_into().ok()?)))
+    }
+
+    /// Build Counter Display (`0xDA 0x00` .. cached number .. `0xDA 0x01`).
+    pub fn counter_display_tokens(pid: u16, level: u8, cached: &str) -> Vec<Token> {
+        let mut out = vec![Token::RawVariable(Self::counter_code(
+            pid,
+            &CounterCode::Display(level),
+        ))];
+        out.extend(cached.chars().map(Token::Char));
+        out.push(Token::RawVariable(Self::counter_display_off_code()));
+        out
+    }
+
+    /// Build Paragraph Number Set (`0xD8 0x06`) with the last number already used at each level.
+    pub fn para_number_set_code(values: &[u16; 8]) -> Self {
+        let mut nd = vec![8, 0];
+        nd.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        Self::from_nd(0xD8, 0x06, &nd)
+    }
+
+    /// Decode Paragraph Number Set (`0xD8 0x06`) as `(0-based first level, values)`.
+    pub fn para_number_set(&self) -> Option<(usize, Vec<u16>)> {
+        if self.group != 0xD8 || self.subgroup != 0x06 {
             return None;
         }
-        let is_button = nd[0] != 0;
-        let mut off = 1usize;
-        let target = read_len_utf8(nd, &mut off)?;
-        let bookmark = read_len_utf8(nd, &mut off)?;
-        Some(HyperlinkDef {
-            target,
-            bookmark,
-            is_button,
-        })
+        self.level_values()
     }
 
-    /// Build Hyperlink End (`0xDB 0x41`).
-    pub fn hyperlink_end_code() -> Self {
-        Self::from_nd(0xDB, 0x41, &[])
+    /// `[count: u8, first level: u8, value: u16 * count]` payload of multi-level Set codes.
+    fn level_values(&self) -> Option<(usize, Vec<u16>)> {
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let count = usize::from(*nd.first()?);
+        let vals = nd.get(2..2 + count * 2)?;
+        let vals = vals.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c));
+        Some((usize::from(nd[1]), vals.collect()))
     }
 
-    /// Returns `true` for Hyperlink End (`0xDB 0x41`).
-    pub fn is_hyperlink_end(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x41
+    /// Build Paragraph Number On (`0xD4 0x32`) for 1-based `level` of the outline `hash`.
+    pub fn outline_item_on_code(level: u8, hash: u16) -> Self {
+        let [h0, h1] = hash.to_le_bytes();
+        RawVariableFunction::new(
+            0xD4,
+            0x32,
+            vec![0x03, 0x04, 0x00, h0, h1, level.clamp(1, 8) - 1, 0x01],
+        )
     }
 
-    /// Build Outline Define (`0xDC 0x50`, referencing a `0x31` Outline Style packet PID).
-    pub fn outline_define_code(pid: u16, preset: crate::outline::OutlinePreset) -> Self {
-        let [p0, p1] = pid.to_le_bytes();
-        Self {
-            group: 0xDC,
-            subgroup: 0x50,
-            body: vec![0x80, 0x01, p0, p1, 0x01, 0x00, preset.to_u8()],
-        }
-    }
-
-    /// Decode Outline Define (`0xDC 0x50`).
-    pub fn outline_define(&self) -> Option<(crate::outline::OutlinePreset, Option<u16>)> {
-        if self.group != 0xDC || self.subgroup != 0x50 {
+    /// Decode Paragraph Number On (`0xD4 0x32`), returning its 1-based level.
+    pub fn outline_item_on(&self) -> Option<u8> {
+        if self.group != 0xD4 || self.subgroup != 0x32 {
             return None;
         }
         let (nd, _) = self.non_deletable_and_deletable()?;
-        let preset = crate::outline::OutlinePreset::from_u8(*nd.first()?)?;
-        let pid = self.prefix_ids().first().copied().filter(|&p| p != 0);
-        Some((preset, pid))
+        Some(nd.get(2)?.min(&7) + 1)
     }
 
-    /// Build Outline / Bullet Item On (`0xDC 0x51`).
-    pub fn outline_item_on_code(level: u8, is_bullet: bool) -> Self {
-        Self::from_nd(0xDC, 0x51, &[level.clamp(1, 8), u8::from(is_bullet)])
-    }
-
-    /// Decode Outline / Bullet Item On (`0xDC 0x51`), returning `(level_1_to_8, is_bullet)`.
-    pub fn outline_item_on(&self) -> Option<(u8, bool)> {
-        if self.group != 0xDC || self.subgroup != 0x51 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 2 {
-            return None;
-        }
-        Some((nd[0].clamp(1, 8), nd[1] != 0))
-    }
-
-    /// Build Outline / Bullet Item Off (`0xDC 0x52`).
+    /// Build Paragraph Number Off (`0xD4 0x33`).
     pub fn outline_item_off_code() -> Self {
-        Self {
-            group: 0xDC,
-            subgroup: 0x52,
-            body: vec![0x03, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xD4, 0x33, vec![0x03, 0x00, 0x00])
     }
 
     pub fn is_outline_item_off(&self) -> bool {
-        self.group == 0xDC && self.subgroup == 0x52
+        self.group == 0xD4 && self.subgroup == 0x33
     }
 
-    /// Build Counter Define (`0xDC 0x53`, referencing a `0x11` Counters Data packet).
-    pub fn counter_define_code(pid: u16, levels: u8) -> Self {
-        let [p0, p1] = pid.to_le_bytes();
-        Self {
-            group: 0xDC,
-            subgroup: 0x53,
-            body: vec![0x80, 0x01, p0, p1, 0x01, 0x00, levels.clamp(1, 5)],
+    /// Build Paragraph Number Display On (`0xDA 0x0C`) for 1-based `level`.
+    pub fn para_number_display_on_code(level: u8) -> Self {
+        RawVariableFunction::new(0xDA, 0x0C, vec![0x03, 0x01, 0x00, level.clamp(1, 8) - 1])
+    }
+
+    /// Decode Paragraph Number Display On (`0xDA 0x0C`), returning its 1-based level.
+    pub fn para_number_display_on(&self) -> Option<u8> {
+        if self.group != 0xDA || self.subgroup != 0x0C {
+            return None;
         }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        Some(nd.first()?.min(&7) + 1)
     }
 
-    /// Decode Counter Define (`0xDC 0x53`) returning `(pid, levels)`.
-    pub fn counter_define(&self) -> Option<(u16, u8)> {
-        if self.group != 0xDC || self.subgroup != 0x53 {
+    /// Build Paragraph Number Display Off (`0xDA 0x0D`).
+    pub fn para_number_display_off_code() -> Self {
+        RawVariableFunction::new(0xDA, 0x0D, vec![0x03, 0x00, 0x00])
+    }
+
+    pub fn is_para_number_display_off(&self) -> bool {
+        self.group == 0xDA && self.subgroup == 0x0D
+    }
+
+    /// Build a Counter code (`0xD8`/`0xDB`/`0xDC`/`0xDA` subgroup `0x00`) for the counter
+    /// defined by the `0x11` packet `pid`.
+    pub fn counter_code(pid: u16, op: &CounterCode) -> Self {
+        let level_nd = |level: u8| vec![level.clamp(1, 5) - 1];
+        let (group, flags, nd) = match op {
+            CounterCode::Set(first, values) => {
+                let mut nd = vec![values.len().min(5) as u8, *first as u8];
+                nd.extend(values.iter().take(5).flat_map(|v| v.to_le_bytes()));
+                (0xD8, 0x80, nd)
+            }
+            CounterCode::Increase(level) => (0xDB, 0x80, level_nd(*level)),
+            CounterCode::Decrease(level) => (0xDC, 0x80, level_nd(*level)),
+            CounterCode::Display(level) => (0xDA, 0x83, level_nd(*level)),
+        };
+        let [p0, p1] = pid.to_le_bytes();
+        let mut body = vec![flags, 0x01, p0, p1, nd.len() as u8, 0x00];
+        body.extend_from_slice(&nd);
+        RawVariableFunction::new(group, 0x00, body)
+    }
+
+    /// Decode a Counter code, returning the `0x11` packet PID and the operation.
+    pub fn counter_op(&self) -> Option<(u16, CounterCode)> {
+        if self.subgroup != 0x00 || !matches!(self.group, 0xD8 | 0xDA | 0xDB | 0xDC) {
             return None;
         }
         let pid = self.prefix_ids().first().copied().filter(|&p| p != 0)?;
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let levels = nd.first().copied().unwrap_or(1).clamp(1, 5);
-        Some((pid, levels))
+        let op = if self.group == 0xD8 {
+            let (first, values) = self.level_values()?;
+            CounterCode::Set(first, values)
+        } else {
+            let level = self.non_deletable_and_deletable()?.0.first()?.min(&4) + 1;
+            match self.group {
+                0xDA => CounterCode::Display(level),
+                0xDB => CounterCode::Increase(level),
+                _ => CounterCode::Decrease(level),
+            }
+        };
+        Some((pid, op))
     }
 
-    /// Build Counter Action (`0xDC 0x54`, collision-free vs WP 6–8 `0xDC 0x11` Decrement Counter).
-    pub fn counter_action_code(
-        name: &str,
-        level: u8,
-        action: crate::outline::CounterAction,
-    ) -> Self {
-        let (code, val) = action.to_code_and_value();
-        let mut nd = Vec::with_capacity(8 + name.len());
-        nd.push(code);
-        nd.push(level.clamp(1, 5));
-        nd.extend_from_slice(&val.to_le_bytes());
-        push_len_utf8(&mut nd, name);
-        Self::from_nd(0xDC, 0x54, &nd)
-    }
-
-    /// Decode Counter Action (`0xDC 0x54`) returning `(name, level, action)`.
-    pub fn counter_action(&self) -> Option<(String, u8, crate::outline::CounterAction)> {
-        if self.group != 0xDC || self.subgroup != 0x54 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 8 {
-            return None;
-        }
-        let code = nd[0];
-        let level = nd[1].clamp(1, 5);
-        let val = u32::from_le_bytes([nd[2], nd[3], nd[4], nd[5]]);
-        let action = crate::outline::CounterAction::from_code_and_value(code, val)?;
-        let mut off = 6usize;
-        let name = read_len_utf8(nd, &mut off)?;
-        Some((name, level, action))
-    }
-
-    /// Build Counter Display End (`0xDC 0x55`).
+    /// Build Counter Display End (`0xDA 0x01`).
     pub fn counter_display_off_code() -> Self {
-        Self {
-            group: 0xDC,
-            subgroup: 0x55,
-            body: vec![0x03, 0x00, 0x00],
-        }
+        RawVariableFunction::new(0xDA, 0x01, vec![0x03, 0x00, 0x00])
     }
 
     pub fn is_counter_display_off(&self) -> bool {
-        self.group == 0xDC && self.subgroup == 0x55
-    }
-
-    // ---- Generated Lists, Cross-References & Master/Subdocuments (0xDB 0x50..=0x72) ----
-
-    pub fn mark_toc_begin_code(level: u8) -> Self {
-        Self::from_nd(0xDB, 0x50, &[level.clamp(1, 5)])
-    }
-    pub fn mark_toc_begin(&self) -> Option<u8> {
-        if self.group != 0xDB || self.subgroup != 0x50 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        Some(nd.first().copied()?.clamp(1, 5))
-    }
-    pub fn mark_toc_end_code() -> Self {
-        Self::from_nd(0xDB, 0x51, &[])
-    }
-    pub fn is_mark_toc_end(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x51
-    }
-
-    pub fn mark_index_code(heading: &str, subheading: &str) -> Self {
-        let mut nd = Vec::with_capacity(4 + heading.len() + subheading.len());
-        push_len_utf8(&mut nd, heading);
-        push_len_utf8(&mut nd, subheading);
-        Self::from_nd(0xDB, 0x52, &nd)
-    }
-    pub fn mark_index(&self) -> Option<(String, String)> {
-        if self.group != 0xDB || self.subgroup != 0x52 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        let h = read_len_utf8(nd, &mut off)?;
-        let s = read_len_utf8(nd, &mut off)?;
-        Some((h, s))
-    }
-
-    pub fn mark_toa_full_code(section: u8, short_form: &str, subdoc_pid: u16) -> Self {
-        let [p0, p1] = subdoc_pid.to_le_bytes();
-        let mut nd = Vec::with_capacity(3 + short_form.len());
-        nd.push(section.clamp(1, 16));
-        push_len_utf8(&mut nd, short_form);
-        let [nl0, nl1] = (nd.len() as u16).to_le_bytes();
-        let mut body = Vec::with_capacity(6 + nd.len());
-        body.extend_from_slice(&[0x80, 0x01, p0, p1, nl0, nl1]);
-        body.extend_from_slice(&nd);
-        Self {
-            group: 0xDB,
-            subgroup: 0x53,
-            body,
-        }
-    }
-    pub fn mark_toa_full(&self) -> Option<(u8, String, u16)> {
-        if self.group != 0xDB || self.subgroup != 0x53 {
-            return None;
-        }
-        let pid = self.prefix_ids().first().copied().filter(|&p| p != 0)?;
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let sec = nd.first().copied()?.clamp(1, 16);
-        let mut off = 1usize;
-        let short = read_len_utf8(nd, &mut off)?;
-        Some((sec, short, pid))
-    }
-
-    pub fn mark_toa_short_code(short_form: &str) -> Self {
-        let mut nd = Vec::with_capacity(2 + short_form.len());
-        push_len_utf8(&mut nd, short_form);
-        Self::from_nd(0xDB, 0x54, &nd)
-    }
-    pub fn mark_toa_short(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x54 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        read_len_utf8(nd, &mut off)
-    }
-
-    pub fn cross_ref_target_code(name: &str) -> Self {
-        let mut nd = Vec::with_capacity(2 + name.len());
-        push_len_utf8(&mut nd, name);
-        Self::from_nd(0xDB, 0x58, &nd)
-    }
-    pub fn cross_ref_target(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x58 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        read_len_utf8(nd, &mut off)
-    }
-
-    pub fn cross_ref_begin_code(kind: &CrossRefKind, target: &str) -> Self {
-        let (kcode, cname) = kind.encode();
-        let mut nd = Vec::with_capacity(5 + target.len() + cname.len());
-        nd.push(kcode);
-        push_len_utf8(&mut nd, target);
-        push_len_utf8(&mut nd, cname);
-        Self::from_nd(0xDB, 0x59, &nd)
-    }
-    pub fn cross_ref_begin(&self) -> Option<(CrossRefKind, String)> {
-        if self.group != 0xDB || self.subgroup != 0x59 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.is_empty() {
-            return None;
-        }
-        let kcode = nd[0];
-        let mut off = 1usize;
-        let target = read_len_utf8(nd, &mut off)?;
-        let cname = read_len_utf8(nd, &mut off)?;
-        let kind = CrossRefKind::decode(kcode, cname)?;
-        Some((kind, target))
-    }
-    pub fn cross_ref_end_code() -> Self {
-        Self::from_nd(0xDB, 0x5A, &[])
-    }
-    pub fn is_cross_ref_end(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x5A
-    }
-
-    pub fn def_toc_code(def: &DefToc) -> Self {
-        let mut nd = Vec::with_capacity(7);
-        nd.push(def.num_levels.clamp(1, 5));
-        for f in &def.formats {
-            nd.push(f.to_u8());
-        }
-        nd.push(u8::from(def.wrap_last_level));
-        Self::from_nd(0xDB, 0x60, &nd)
-    }
-    pub fn def_toc(&self) -> Option<DefToc> {
-        if self.group != 0xDB || self.subgroup != 0x60 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 7 {
-            return None;
-        }
-        let mut formats = [TocPageFormat::FlushRightDotLeader; 5];
-        for i in 0..5 {
-            formats[i] = TocPageFormat::from_u8(nd[1 + i]).unwrap_or_default();
-        }
-        Some(DefToc {
-            num_levels: nd[0].clamp(1, 5),
-            formats,
-            wrap_last_level: nd[6] != 0,
-        })
-    }
-
-    pub fn def_index_code(format: TocPageFormat) -> Self {
-        Self::from_nd(0xDB, 0x61, &[format.to_u8()])
-    }
-    pub fn def_index(&self) -> Option<TocPageFormat> {
-        if self.group != 0xDB || self.subgroup != 0x61 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        TocPageFormat::from_u8(*nd.first()?)
-    }
-
-    pub fn def_toa_code(def: &DefToa) -> Self {
-        Self::from_nd(
-            0xDB,
-            0x62,
-            &[
-                def.section.clamp(1, 16),
-                def.format.to_u8(),
-                u8::from(def.use_passim),
-                u8::from(def.underlining_allowed),
-                u8::from(def.blank_line_between),
-            ],
-        )
-    }
-    pub fn def_toa(&self) -> Option<DefToa> {
-        if self.group != 0xDB || self.subgroup != 0x62 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        if nd.len() < 5 {
-            return None;
-        }
-        Some(DefToa {
-            section: nd[0].clamp(1, 16),
-            format: TocPageFormat::from_u8(nd[1]).unwrap_or_default(),
-            use_passim: nd[2] != 0,
-            underlining_allowed: nd[3] != 0,
-            blank_line_between: nd[4] != 0,
-        })
-    }
-
-    pub fn gen_txt_begin_code() -> Self {
-        Self::from_nd(0xDB, 0x68, &[])
-    }
-    pub fn is_gen_txt_begin(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x68
-    }
-    pub fn gen_txt_end_code() -> Self {
-        Self::from_nd(0xDB, 0x69, &[])
-    }
-    pub fn is_gen_txt_end(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x69
-    }
-
-    pub fn subdoc_link_code(path: &str) -> Self {
-        let mut nd = Vec::with_capacity(2 + path.len());
-        push_len_utf8(&mut nd, path);
-        Self::from_nd(0xDB, 0x70, &nd)
-    }
-    pub fn subdoc_link(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x70 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        read_len_utf8(nd, &mut off)
-    }
-
-    pub fn subdoc_expanded_begin_code(path: &str) -> Self {
-        let mut nd = Vec::with_capacity(2 + path.len());
-        push_len_utf8(&mut nd, path);
-        Self::from_nd(0xDB, 0x71, &nd)
-    }
-    pub fn subdoc_expanded_begin(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x71 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        read_len_utf8(nd, &mut off)
-    }
-
-    pub fn subdoc_expanded_end_code(path: &str) -> Self {
-        let mut nd = Vec::with_capacity(2 + path.len());
-        push_len_utf8(&mut nd, path);
-        Self::from_nd(0xDB, 0x72, &nd)
-    }
-    pub fn subdoc_expanded_end(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x72 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let mut off = 0usize;
-        read_len_utf8(nd, &mut off)
+        self.group == 0xDA && self.subgroup == 0x01
     }
 
     // ---- Graphics Boxes, Table Pro & Floating Cells (Phase 9 M3, collision-free 0xDB 0x80..=0x86) ----
@@ -2650,11 +2586,7 @@ impl RawVariableFunction {
         let mut body = Vec::with_capacity(8 + len);
         body.extend_from_slice(&[0x80, 0x02, p0, p1, c0, c1, nl0, nl1]);
         body.extend_from_slice(&json[..len]);
-        Self {
-            group: 0xDB,
-            subgroup: 0x80,
-            body,
-        }
+        RawVariableFunction::new(0xDB, 0x80, body)
     }
 
     /// Decode a Graphics Box (`0xDB 0x80`) returning `(def, content_pid, caption_pid)`.
@@ -2667,7 +2599,7 @@ impl RawVariableFunction {
         let caption_pid = pids.get(1).copied().unwrap_or(0);
         let (nd, _) = self.non_deletable_and_deletable()?;
         let def: GraphicsBoxDef = serde_json::from_slice(nd).ok()?;
-        Some((def, content_pid, caption_pid))
+        Some((def.clamp_geometry(), content_pid, caption_pid))
     }
 
     pub fn graphics_box_def(&self) -> Option<GraphicsBoxDef> {
@@ -2739,159 +2671,6 @@ impl RawVariableFunction {
         self.group == 0xDB && self.subgroup == 0x86
     }
 
-    // ---- Mail Merge Codes (Phase 9 M4, collision-free 0xDB 0x90..=0x9B) ----
-
-    /// Build Merge `FIELD(name)` (`0xDB 0x90`).
-    pub fn merge_field(name: &str) -> Self {
-        Self::from_nd(0xDB, 0x90, name.as_bytes())
-    }
-
-    /// Decode Merge `FIELD(name)` (`0xDB 0x90` or native WP 6–8 `0xDB 0x00`).
-    pub fn merge_field_name(&self) -> Option<String> {
-        if self.group != 0xDB {
-            return None;
-        }
-        if self.subgroup == 0x90 {
-            let (nd, _) = self.non_deletable_and_deletable()?;
-            return String::from_utf8(nd.to_vec()).ok();
-        }
-        if self.subgroup == 0x00 {
-            let (nd, _) = self.non_deletable_and_deletable()?;
-            let s = String::from_utf8_lossy(nd).trim_matches('\0').trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
-            }
-        }
-        None
-    }
-
-    /// Build Merge `ENDFIELD` (`0xDB 0x91`).
-    pub fn merge_end_field() -> Self {
-        Self::from_nd(0xDB, 0x91, &[])
-    }
-
-    /// Returns `true` for Merge `ENDFIELD` (`0xDB 0x91` or native WP 6–8 `0xDB 0x01`).
-    pub fn is_merge_end_field(&self) -> bool {
-        self.group == 0xDB && (self.subgroup == 0x91 || self.subgroup == 0x01)
-    }
-
-    /// Build Merge `ENDRECORD` (`0xDB 0x92`).
-    pub fn merge_end_record() -> Self {
-        Self::from_nd(0xDB, 0x92, &[])
-    }
-
-    /// Returns `true` for Merge `ENDRECORD` (`0xDB 0x92` or native WP 6–8 `0xDB 0x02`).
-    pub fn is_merge_end_record(&self) -> bool {
-        self.group == 0xDB && (self.subgroup == 0x92 || self.subgroup == 0x02)
-    }
-
-    /// Build Merge `DATE` (`0xDB 0x93`).
-    pub fn merge_date() -> Self {
-        Self::from_nd(0xDB, 0x93, &[])
-    }
-
-    pub fn is_merge_date(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x93
-    }
-
-    /// Build Merge `IF(expr)` (`0xDB 0x94`).
-    pub fn merge_if(expr: &str) -> Self {
-        Self::from_nd(0xDB, 0x94, expr.as_bytes())
-    }
-
-    pub fn merge_if_expr(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x94 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        String::from_utf8(nd.to_vec()).ok()
-    }
-
-    /// Build Merge `ELSE` (`0xDB 0x95`).
-    pub fn merge_else() -> Self {
-        Self::from_nd(0xDB, 0x95, &[])
-    }
-
-    pub fn is_merge_else(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x95
-    }
-
-    /// Build Merge `ENDIF` (`0xDB 0x96`).
-    pub fn merge_endif() -> Self {
-        Self::from_nd(0xDB, 0x96, &[])
-    }
-
-    pub fn is_merge_endif(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x96
-    }
-
-    /// Build Merge `IFBLANK(field)` (`0xDB 0x97`).
-    pub fn merge_if_blank(field: &str) -> Self {
-        Self::from_nd(0xDB, 0x97, field.as_bytes())
-    }
-
-    pub fn merge_if_blank_field(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x97 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        String::from_utf8(nd.to_vec()).ok()
-    }
-
-    /// Build Merge `IFNOTBLANK(field)` (`0xDB 0x98`).
-    pub fn merge_if_not_blank(field: &str) -> Self {
-        Self::from_nd(0xDB, 0x98, field.as_bytes())
-    }
-
-    pub fn merge_if_not_blank_field(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x98 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        String::from_utf8(nd.to_vec()).ok()
-    }
-
-    /// Build Merge `FIELDNAMES(a; b; ...)` (`0xDB 0x99`).
-    pub fn merge_field_names_code(names: &[String]) -> Self {
-        let json = serde_json::to_vec(names).unwrap_or_default();
-        Self::from_nd(0xDB, 0x99, &json)
-    }
-
-    pub fn merge_field_names(&self) -> Option<Vec<String>> {
-        if self.group != 0xDB || self.subgroup != 0x99 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        serde_json::from_slice(nd).ok()
-    }
-
-    /// Build Merge `NEXTRECORD` (`0xDB 0x9A`).
-    pub fn merge_next_record() -> Self {
-        Self::from_nd(0xDB, 0x9A, &[])
-    }
-
-    pub fn is_merge_next_record(&self) -> bool {
-        self.group == 0xDB && self.subgroup == 0x9A
-    }
-
-    /// Build Merge `COMMENT(text)` (`0xDB 0x9B`).
-    pub fn merge_comment(text: &str) -> Self {
-        Self::from_nd(0xDB, 0x9B, text.as_bytes())
-    }
-
-    pub fn merge_comment_text(&self) -> Option<String> {
-        if self.group != 0xDB || self.subgroup != 0x9B {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        String::from_utf8(nd.to_vec()).ok()
-    }
-
-    /// Returns `true` for any M4 merge code (`0xDB 0x90..=0x9B`).
-    pub fn is_merge_code(&self) -> bool {
-        self.group == 0xDB && (0x90..=0x9B).contains(&self.subgroup)
-    }
-
     fn from_nd(group: u8, subgroup: u8, nd: &[u8]) -> Self {
         let len = (nd.len().min(u16::MAX as usize)) as u16;
         let [l0, l1] = len.to_le_bytes();
@@ -2900,34 +2679,8 @@ impl RawVariableFunction {
         body.push(l0);
         body.push(l1);
         body.extend_from_slice(&nd[..len as usize]);
-        Self {
-            group,
-            subgroup,
-            body,
-        }
+        RawVariableFunction::new(group, subgroup, body)
     }
-}
-
-fn push_len_utf8(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    let len = bytes.len().min(u16::MAX as usize) as u16;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&bytes[..len as usize]);
-}
-
-fn read_len_utf8(src: &[u8], off: &mut usize) -> Option<String> {
-    if off.checked_add(2)? > src.len() {
-        return None;
-    }
-    let len = u16::from_le_bytes([src[*off], src[*off + 1]]) as usize;
-    *off += 2;
-    let end = off.checked_add(len)?;
-    if end > src.len() {
-        return None;
-    }
-    let s = std::str::from_utf8(&src[*off..end]).ok()?.to_string();
-    *off = end;
-    Some(s)
 }
 
 /// WordPerfect Watermark slot (`0xD6 0x04` A / `0xD6 0x05` B, live-verified `p_wmk2.wpd`).
@@ -2991,14 +2744,91 @@ impl NoteKind {
             Self::Endnote => "End",
         }
     }
+
+    /// WP 8.1 system style number of the reference number in the text.
+    pub fn ref_style_number(self) -> u8 {
+        match self {
+            Self::Footnote => 0x10,
+            Self::Endnote => 0x11,
+        }
+    }
+
+    /// WP 8.1 hash of that system style.
+    pub fn ref_style_hash(self) -> u16 {
+        match self {
+            Self::Footnote => 0xC325,
+            Self::Endnote => 0xD326,
+        }
+    }
+
+    pub fn inline_number(self) -> InlineNumberKind {
+        match self {
+            Self::Footnote => InlineNumberKind::FootnoteNumber,
+            Self::Endnote => InlineNumberKind::EndnoteNumber,
+        }
+    }
 }
 
-/// Footnote formatting & numbering options (`0xD4 0x60`).
+/// `0xD3 0x0E` / `0x31` flag byte of an outline whose items are plain paragraph numbers.
+pub const OUTLINE_FLAGS_PLAIN_NUMBERS: u8 = 0x27;
+
+/// Operation carried by a native Counter code. Levels are 1-based.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CounterCode {
+    /// 0-based first level and new values for it and the following levels.
+    Set(usize, Vec<u16>),
+    Increase(u8),
+    Decrease(u8),
+    Display(u8),
+}
+
+impl CounterCode {
+    /// Set the first `levels` levels, clamped to WP's 16-bit counter range.
+    pub fn set(levels: u8, values: &[u32; 5]) -> Self {
+        let n = usize::from(levels.clamp(1, 5));
+        Self::Set(0, values[..n].iter().map(|&v| v.min(u32::from(u16::MAX)) as u16).collect())
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Set(..) => "Count Set".to_string(),
+            Self::Increase(l) => format!("Count Inc:L{l}"),
+            Self::Decrease(l) => format!("Count Dec:L{l}"),
+            Self::Display(l) => format!("Count Disp:L{l}"),
+        }
+    }
+}
+
+/// One native footnote formatting code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FootnoteOption {
+    Separator { width: i32, above: i32, below: i32 },
+    SpaceBetween(i32),
+    RestartEachPage(bool),
+}
+
+impl FootnoteOptions {
+    pub fn apply(&mut self, option: FootnoteOption) {
+        match option {
+            FootnoteOption::Separator { width, above, below } => {
+                self.separator_width_wpu = width;
+                self.space_above_separator_wpu = above;
+                self.space_below_separator_wpu = below;
+            }
+            FootnoteOption::SpaceBetween(w) => self.space_between_notes_wpu = w,
+            FootnoteOption::RestartEachPage(r) => self.restart_each_page = r,
+        }
+    }
+}
+
+/// Footnote formatting & numbering options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FootnoteOptions {
     pub restart_each_page: bool,
     pub separator_width_wpu: i32,
     pub space_between_notes_wpu: i32,
+    pub space_above_separator_wpu: i32,
+    pub space_below_separator_wpu: i32,
 }
 
 impl Default for FootnoteOptions {
@@ -3006,17 +2836,19 @@ impl Default for FootnoteOptions {
         Self {
             restart_each_page: false,
             separator_width_wpu: 2400, // 2.0" WP 8.1 default footnote separator line
-            space_between_notes_wpu: 100,
+            space_between_notes_wpu: 200,
+            space_above_separator_wpu: 192,
+            space_below_separator_wpu: 192,
         }
     }
 }
 
-/// Hyperlink target metadata stored in `0xDB 0x40`.
+/// Target of a hypertext link (`0xD4 0x34`): a document or URL, a bookmark in it or in this
+/// document, or both.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HyperlinkDef {
     pub target: String,
     pub bookmark: String,
-    pub is_button: bool,
 }
 
 /// Page-number placement format for generated TOC, Index, and TOA entries.
@@ -3065,7 +2897,7 @@ impl TocPageFormat {
     }
 }
 
-/// Cross-reference target value kind (`0xDB 0x59`).
+/// What a cross-reference (`0xD5`) shows of its target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CrossRefKind {
@@ -3077,49 +2909,11 @@ pub enum CrossRefKind {
     FootnoteNumber,
     EndnoteNumber,
     Counter(String),
+    /// Number of a graphics box, from the counter of this name.
+    Box(String),
 }
 
 impl CrossRefKind {
-    fn encode(&self) -> (u8, &str) {
-        match self {
-            Self::Page => (0, ""),
-            Self::SecondaryPage => (1, ""),
-            Self::Chapter => (2, ""),
-            Self::Volume => (3, ""),
-            Self::ParagraphNumber => (4, ""),
-            Self::FootnoteNumber => (5, ""),
-            Self::EndnoteNumber => (6, ""),
-            Self::Counter(name) => (7, name.as_str()),
-        }
-    }
-
-    fn decode(code: u8, counter_name: String) -> Option<Self> {
-        match code {
-            0 => Some(Self::Page),
-            1 => Some(Self::SecondaryPage),
-            2 => Some(Self::Chapter),
-            3 => Some(Self::Volume),
-            4 => Some(Self::ParagraphNumber),
-            5 => Some(Self::FootnoteNumber),
-            6 => Some(Self::EndnoteNumber),
-            7 => Some(Self::Counter(counter_name)),
-            _ => None,
-        }
-    }
-
-    pub fn short_label(&self) -> &'static str {
-        match self {
-            Self::Page => "Pg",
-            Self::SecondaryPage => "SecPg",
-            Self::Chapter => "Ch",
-            Self::Volume => "Vol",
-            Self::ParagraphNumber => "Para",
-            Self::FootnoteNumber => "Ftn",
-            Self::EndnoteNumber => "End",
-            Self::Counter(_) => "Cnt",
-        }
-    }
-
     pub fn from_name(name: &str, counter_name: Option<String>) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "page" | "pg" => Some(Self::Page),
@@ -3130,12 +2924,13 @@ impl CrossRefKind {
             "footnote" | "footnote_number" | "ftn" => Some(Self::FootnoteNumber),
             "endnote" | "endnote_number" | "end" => Some(Self::EndnoteNumber),
             "counter" | "cnt" => Some(Self::Counter(counter_name.unwrap_or_default())),
+            "box" => Some(Self::Box(counter_name.unwrap_or_default())),
             _ => None,
         }
     }
 }
 
-/// Table of Contents definition (`0xDB 0x60`).
+/// Table of Contents definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefToc {
     pub num_levels: u8,
@@ -3153,24 +2948,37 @@ impl Default for DefToc {
     }
 }
 
-/// Table of Authorities section definition (`0xDB 0x62`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DefToa {
-    pub section: u8,
+/// Definition of a named list.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DefList {
+    pub name: String,
     pub format: TocPageFormat,
-    pub use_passim: bool,
+}
+
+/// Definition of one section of a Table of Authorities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefToa {
+    pub section: String,
+    pub format: TocPageFormat,
     pub underlining_allowed: bool,
-    pub blank_line_between: bool,
+    /// Write three or more pages in a row as a range.
+    pub combine: bool,
+}
+
+impl DefToa {
+    /// Name for the sections that callers and old files only number.
+    pub fn section_name(number: u8) -> String {
+        format!("Section {}", number.clamp(1, 16))
+    }
 }
 
 impl Default for DefToa {
     fn default() -> Self {
         Self {
-            section: 1,
+            section: Self::section_name(1),
             format: TocPageFormat::FlushRightDotLeader,
-            use_passim: true,
             underlining_allowed: true,
-            blank_line_between: true,
+            combine: true,
         }
     }
 }
@@ -3381,6 +3189,25 @@ pub struct GraphicsBoxDef {
     pub inline_source: String,
 }
 
+impl GraphicsBoxDef {
+    /// Bound file-supplied sizes and offsets (about three maximum-size pages) so layout arithmetic
+    /// on them cannot overflow `i32`.
+    fn clamp_geometry(mut self) -> Self {
+        const LIMIT: i32 = 200_000;
+        for v in [
+            &mut self.x_offset_wpu,
+            &mut self.y_offset_wpu,
+            &mut self.width_wpu,
+            &mut self.height_wpu,
+            &mut self.outside_space_wpu,
+            &mut self.inside_pad_wpu,
+        ] {
+            *v = (*v).clamp(-LIMIT, LIMIT);
+        }
+        self
+    }
+}
+
 fn default_box_pad() -> i32 {
     120
 }
@@ -3409,7 +3236,7 @@ impl Default for GraphicsBoxDef {
     }
 }
 
-/// Table-level Table Pro metadata (`0xDB 0x82`), attached to the following `0xD4 0x2A`.
+/// Table-wide borders and shading of an editing dialog. Old wordexact files hold it as `0xDB 0x82`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableProMeta {
     #[serde(default)]
@@ -3442,7 +3269,7 @@ impl Default for TableProMeta {
     }
 }
 
-/// Row-level Table Pro metadata (`0xDB 0x83`).
+/// Row attributes in old wordexact files (`0xDB 0x83`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TableRowMeta {
     #[serde(default)]
@@ -3451,7 +3278,7 @@ pub struct TableRowMeta {
     pub min_height_wpu: i32,
 }
 
-/// Cell-level Table Pro styling, alignment, formula, and number format (`0xDB 0x84`).
+/// Cell lines, fill, alignment, formula and number type. Old wordexact files hold it as `0xDB 0x84`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TableCellStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3474,9 +3301,18 @@ pub struct TableCellStyle {
     pub num_format: crate::table_formula::CellNumberFormat,
     #[serde(default)]
     pub locked: bool,
+    /// Formulas do not see the value of this cell.
+    #[serde(default)]
+    pub ignore_calc: bool,
+    /// `None` = the alignment of the column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justify: Option<crate::native_table::CellJustify>,
+    /// Text attributes of the whole cell; empty = those of the column.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<Attribute>,
 }
 
-/// Inline Floating Cell (`0xDB 0x85` ... cached formatted text ... `0xDB 0x86`).
+/// Floating Cell in body text.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FloatingCellDef {
     pub name: String,
@@ -3544,7 +3380,8 @@ impl ColumnDef {
         let n = (self.num_cols as usize).max(1);
         let content_w = (page_width_wpu - margin_left_wpu - margin_right_wpu).max(n as i32 * 120);
         let mut fixed_sum = 0i32;
-        let mut prop_count = 0i32;
+        // Weights of the columns that share what the fixed widths leave.
+        let mut weights = Vec::new();
         let mut resolved_specs = Vec::with_capacity(n * 2 - 1);
 
         for i in 0..(n * 2 - 1) {
@@ -3556,25 +3393,28 @@ impl ColumnDef {
             resolved_specs.push(spec);
             match spec {
                 ColumnWidthSpec::FixedWpu(w) => fixed_sum += w,
-                ColumnWidthSpec::Proportional(_) => prop_count += 1,
+                ColumnWidthSpec::Proportional(part) => weights.push(i64::from(part)),
             }
         }
 
         let remaining = (content_w - fixed_sum).max(0);
+        if weights.iter().all(|&part| part == 0) {
+            weights.fill(1);
+        }
+        let total: i64 = weights.iter().sum();
         let mut prop_used = 0i32;
-        let mut prop_idx = 0i32;
+        let mut prop_idx = 0usize;
         let mut widths = Vec::with_capacity(n * 2 - 1);
         for spec in resolved_specs {
             let w = match spec {
                 ColumnWidthSpec::FixedWpu(w) => w.max(0),
                 ColumnWidthSpec::Proportional(_) => {
                     prop_idx += 1;
-                    if prop_count <= 0 {
-                        0
-                    } else if prop_idx == prop_count {
+                    if prop_idx == weights.len() {
                         (remaining - prop_used).max(120)
                     } else {
-                        let share = (remaining / prop_count).max(120);
+                        let share = i64::from(remaining) * weights[prop_idx - 1] / total;
+                        let share = i32::try_from(share).unwrap_or(remaining).max(120);
                         prop_used += share;
                         share
                     }
@@ -3606,7 +3446,8 @@ impl ColumnDef {
         let n = num_cols.max(2);
         let mut specs = Vec::with_capacity(n as usize * 2 - 1);
         for i in 0..n {
-            specs.push(ColumnWidthSpec::Proportional(0x8000));
+            // The part of the whole width in 1/65536, `0x5555` for each of three columns.
+            specs.push(ColumnWidthSpec::Proportional((0x1_0000 / u32::from(n)) as u16));
             if i + 1 < n {
                 specs.push(ColumnWidthSpec::FixedWpu(gutter_wpu.max(0)));
             }
@@ -3887,6 +3728,61 @@ impl PageNumberMethod {
     }
 }
 
+/// How footnotes or endnotes are numbered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteNumbering {
+    Method(PageNumberMethod),
+    /// These characters (up to the first `'\0'`) in turn, then each twice, and so on.
+    Characters([char; NOTE_CHARACTERS]),
+}
+
+const NOTE_CHARACTERS: usize = 10;
+
+impl Default for NoteNumbering {
+    fn default() -> Self {
+        Self::Method(PageNumberMethod::Arabic)
+    }
+}
+
+impl From<PageNumberMethod> for NoteNumbering {
+    fn from(method: PageNumberMethod) -> Self {
+        Self::Method(method)
+    }
+}
+
+impl NoteNumbering {
+    /// `None` when there is no character.
+    pub fn characters(chars: impl IntoIterator<Item = char>) -> Option<Self> {
+        let mut list = ['\0'; NOTE_CHARACTERS];
+        for (slot, c) in list.iter_mut().zip(chars.into_iter().filter(|c| *c != '\0')) {
+            *slot = c;
+        }
+        (list[0] != '\0').then_some(Self::Characters(list))
+    }
+
+    fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        let list: &[char] = match self {
+            Self::Characters(list) => list,
+            Self::Method(_) => &[],
+        };
+        list.iter().copied().take_while(|c| *c != '\0')
+    }
+
+    /// Label of the `n`th note, counted from 1.
+    pub fn format_number(&self, n: u32) -> String {
+        match self {
+            Self::Method(method) => method.format_number(n),
+            Self::Characters(_) => {
+                let index = n.saturating_sub(1) as usize;
+                let count = self.chars().count().max(1);
+                let label = self.chars().nth(index % count).unwrap_or('*');
+                // A file can ask for a very high number.
+                std::iter::repeat_n(label, (index / count + 1).min(100)).collect()
+            }
+        }
+    }
+}
+
 fn format_alpha(n: u32, upper: bool) -> String {
     if n == 0 {
         return "0".to_string();
@@ -3937,6 +3833,115 @@ fn format_roman(n: u32, upper: bool) -> String {
     out
 }
 
+/// The codes for `text`, with [`NUMBER_NAMES`] turned into the numbers they name.
+pub fn text_with_numbers(text: &str) -> Vec<Token> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::new();
+    let mut rest = normalized.as_str();
+    'text: while let Some(ch) = rest.chars().next() {
+        for (name, kind) in NUMBER_NAMES {
+            if let Some(after) = rest.strip_prefix(name) {
+                out.extend(kind.tokens());
+                rest = after;
+                continue 'text;
+            }
+        }
+        out.push(match ch {
+            '\n' => Token::HardReturn,
+            '\t' => Token::Tab,
+            other => Token::Char(other),
+        });
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+/// Names that stand for numbers in dialogs and commands. All but `[Total Pgs]` are WP 8.1's own.
+pub const NUMBER_NAMES: [(&str, InlineNumberKind); 6] = [
+    ("[Pg #]", InlineNumberKind::PageNumber),
+    ("[SPg #]", InlineNumberKind::Part(PartNumber::SecondaryPage)),
+    ("[Chp #]", InlineNumberKind::Part(PartNumber::Chapter)),
+    ("[Vol #]", InlineNumberKind::Part(PartNumber::Volume)),
+    ("[Tot Pages #]", InlineNumberKind::TotalPages),
+    ("[Total Pgs]", InlineNumberKind::TotalPages),
+];
+
+/// A number besides the page number that WP 8.1 keeps for the parts of a long document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartNumber {
+    /// Starts at 1 and grows with every page, like the page number.
+    SecondaryPage,
+    Chapter,
+    Volume,
+}
+
+impl PartNumber {
+    pub const ALL: [Self; 3] = [Self::SecondaryPage, Self::Chapter, Self::Volume];
+
+    /// Subgroup of the codes that set the number and its method.
+    fn level(self) -> u8 {
+        3 + self as u8
+    }
+}
+
+/// What a code does to a page, secondary page, chapter or volume number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartNumberOp {
+    Set(u16),
+    Increase,
+    Decrease,
+    Method(PageNumberMethod),
+}
+
+/// The secondary page, chapter and volume number at some place, and how they are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartNumbers {
+    values: [u32; 3],
+    methods: [PageNumberMethod; 3],
+    total_pages_method: PageNumberMethod,
+}
+
+impl Default for PartNumbers {
+    fn default() -> Self {
+        Self { values: [1; 3], methods: [PageNumberMethod::Arabic; 3], total_pages_method: PageNumberMethod::Arabic }
+    }
+}
+
+impl PartNumbers {
+    /// Apply a code that changes one of the three numbers.
+    pub fn apply(&mut self, code: &RawVariableFunction) -> bool {
+        if let Some(method) = code.total_pages_method() {
+            self.total_pages_method = method;
+            return true;
+        }
+        let Some((Some(part), op)) = code.part_number_op() else { return false };
+        let value = &mut self.values[part as usize];
+        match op {
+            PartNumberOp::Set(n) => *value = u32::from(n),
+            PartNumberOp::Increase => *value = value.saturating_add(1),
+            PartNumberOp::Decrease => *value = value.saturating_sub(1),
+            PartNumberOp::Method(method) => self.methods[part as usize] = method,
+        }
+        true
+    }
+
+    /// Go on to the next pages.
+    pub fn add_pages(&mut self, pages: u32) {
+        let page = &mut self.values[PartNumber::SecondaryPage as usize];
+        *page = page.saturating_add(pages);
+    }
+
+    /// The number of pages, as it is written.
+    pub fn total_pages_text(&self, pages: usize) -> String {
+        self.total_pages_method.format_number(pages as u32)
+    }
+
+    pub fn text(&self, part: PartNumber) -> String {
+        self.methods[part as usize].format_number(self.values[part as usize])
+    }
+}
+
 /// Inline display number reference pair (`0xDA 0x04/0x05` Page Number, `0xDA 0x0E/0x0F` Footnote,
 /// `0xDA 0x10/0x11` Endnote, `0xDA 0x14/0x15` Total Pages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -3945,15 +3950,27 @@ pub enum InlineNumberKind {
     FootnoteNumber,
     EndnoteNumber,
     TotalPages,
+    /// `0xDA 0x06`..`0x0B`
+    Part(PartNumber),
 }
 
 impl InlineNumberKind {
+    /// The codes that show this number.
+    pub fn tokens(self) -> [Token; 3] {
+        [
+            Token::RawVariable(RawVariableFunction::inline_number_on_code(self)),
+            Token::Char('1'),
+            Token::RawVariable(RawVariableFunction::inline_number_off_code(self)),
+        ]
+    }
+
     pub fn on_subgroup(self) -> u8 {
         match self {
             Self::PageNumber => 0x04,
             Self::FootnoteNumber => 0x0E,
             Self::EndnoteNumber => 0x10,
             Self::TotalPages => 0x14,
+            Self::Part(part) => 2 * part.level(),
         }
     }
 
@@ -3963,6 +3980,7 @@ impl InlineNumberKind {
             Self::FootnoteNumber => 0x0F,
             Self::EndnoteNumber => 0x11,
             Self::TotalPages => 0x15,
+            Self::Part(part) => 2 * part.level() + 1,
         }
     }
 
@@ -3972,6 +3990,9 @@ impl InlineNumberKind {
             Self::FootnoteNumber => "Ftn Num",
             Self::EndnoteNumber => "End Num",
             Self::TotalPages => "Total Pgs",
+            Self::Part(PartNumber::SecondaryPage) => "Sec Pg Num",
+            Self::Part(PartNumber::Chapter) => "Chap Num",
+            Self::Part(PartNumber::Volume) => "Vol Num",
         }
     }
 }
@@ -4257,11 +4278,34 @@ pub enum Token {
     MarginBottom(Wpu),
     ExtendedChar { set: u8, char_num: u8 },
     RawSingleByte(u8),
-    RawFixed { code: u8, payload: Vec<u8> },
+    RawFixed { code: u8, payload: Box<Vec<u8>> },
     RawVariable(RawVariableFunction),
 }
 
+impl Default for Token {
+    fn default() -> Self {
+        Token::Char('\0')
+    }
+}
+
 impl Token {
+    /// This token for reading its meaning. Files from WP keep tabs and margins as
+    /// [`Token::RawVariable`] so that no byte is lost; here they appear as [`Token::Tab`],
+    /// [`Token::MarginLeft`] and so on. Match on this wherever those variants matter, and never
+    /// store the result back into a document.
+    pub fn typed(&self) -> std::borrow::Cow<'_, Token> {
+        use std::borrow::Cow;
+        match self {
+            Token::RawVariable(v) => v.typed_equivalent().map_or(Cow::Borrowed(self), Cow::Owned),
+            _ => Cow::Borrowed(self),
+        }
+    }
+
+    /// Returns `true` for a left tab, with or without a stored position.
+    pub fn is_tab(&self) -> bool {
+        matches!(*self.typed(), Token::Tab)
+    }
+
     /// Returns `true` if this token terminates a line (`[HRt]`, `[SRt]`, `[HPg]`, or `0xD0` EOL/page).
     pub fn is_line_break(&self) -> bool {
         match self {
@@ -4271,17 +4315,32 @@ impl Token {
         }
     }
 
+    /// Returns `true` if a paragraph (or the text of a table cell) ends here. Unlike
+    /// `is_line_break`, soft returns do not count.
+    pub fn is_paragraph_end(&self) -> bool {
+        match self {
+            Token::HardReturn | Token::HardPage => true,
+            // Single-byte table row/cell ends, hard column and hard end-of-line codes.
+            Token::RawSingleByte(b) => matches!(b, 0xBD..=0xCC),
+            Token::RawVariable(v) => v.group == 0xD0 && !v.is_soft_eol(),
+            _ => false,
+        }
+    }
+
     /// Extract the plain-text character represented by this token, if any.
     pub fn to_plain_text(&self) -> Option<char> {
-        match self {
+        match &*self.typed() {
             Token::Char(ch) => Some(*ch),
             Token::HardReturn | Token::HardPage => Some('\n'),
             Token::SoftReturn | Token::HardSpace => Some(' '),
             Token::Tab => Some('\t'),
-            Token::ExtendedChar { set, char_num } => wp_extended_char_to_unicode(*set, *char_num),
+            // A WP character without a known Unicode value shows as a box instead of vanishing.
+            Token::ExtendedChar { set, char_num } => {
+                Some(wp_extended_char_to_unicode(*set, *char_num).unwrap_or('□'))
+            }
             Token::RawSingleByte(0x84) => Some('-'),
             Token::RawVariable(v) if v.is_hard_eol() || v.is_hard_page() => Some('\n'),
-            Token::RawVariable(v) if v.is_soft_eol() => Some(' '),
+            Token::RawVariable(v) if v.is_soft_eol() && !v.is_soft_eol_without_space() => Some(' '),
             Token::AttrOn(_)
             | Token::AttrOff(_)
             | Token::MarginLeft(_)
@@ -4297,7 +4356,7 @@ impl Token {
 
 impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        match &*self.typed() {
             Token::Char(ch) => write!(f, "{ch}"),
             Token::HardReturn => write!(f, "[HRt]"),
             Token::SoftReturn => write!(f, "[SRt]"),
@@ -4322,6 +4381,8 @@ impl fmt::Display for Token {
             Token::RawSingleByte(HYPH_SOFT_RETURN) => write!(f, "[Hyph SRt]"),
             Token::RawSingleByte(HYPH_CANCEL) => write!(f, "[Cancel Hyph]"),
             Token::RawSingleByte(b) => write!(f, "[0x{b:02X}]"),
+            Token::RawFixed { code: 0xFB, .. } => write!(f, "[Highlight On]"),
+            Token::RawFixed { code: 0xFC, .. } => write!(f, "[Highlight Off]"),
             Token::RawFixed { code, .. } => write!(f, "[Fixed:0x{code:02X}]"),
             Token::RawVariable(v) => {
                 if v.is_open_style_on() {
@@ -4336,10 +4397,12 @@ impl fmt::Display for Token {
                     || v.is_endnote_placement_off()
                     || v.is_outline_item_off()
                     || v.is_counter_display_off()
-                    || v.is_mark_toc_end()
-                    || v.is_cross_ref_end()
+                    || v.is_para_number_display_off()
                     || v.is_table_col_def()
                     || v.is_table_def_off()
+                    // Ends of a date, a file name, the ends of a link and a cross-reference.
+                    || matches!((v.group, v.subgroup), (0xD4, 0x21 | 0x2F | 0x35 | 0x37))
+                    || v.group == 0xD5 && v.subgroup & 1 == 1
                     || matches!(
                         v.style_marker(),
                         Some((

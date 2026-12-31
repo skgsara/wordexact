@@ -9,15 +9,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use wp_core::layout::FontStyle;
 use wp_core::{
     decode_wcm_source, encode_wcm_bytes, execute_macro, export_pdf_with_options,
     export_postscript_with_options, parse_header, parse_macro, sha256_hex, Attribute, Document,
-    ExportMetadata, ExportOptions, FontEmbedMode, HeadlessMacroHost, IncrementalLayoutCache,
-    LayoutOptions, PageSubset, Token, UndoLog, WpdHeader, Wpu, DEFAULT_MAX_MACRO_STEPS,
-    WPU_PER_INCH,
+    ExportMetadata, ExportOptions, FontEmbedMode, HeadlessMacroHost, LayoutOptions, PageSubset,
+    PagedLayout, Token, UndoLog, WpdHeader, Wpu, DEFAULT_MAX_MACRO_STEPS, WPU_PER_INCH,
 };
 use wp_render::{FontCatalog, PageRenderer, RasterMode, RenderConfig, RenderedView, ViewMode};
 
@@ -72,7 +71,11 @@ enum Subcommands {
         font_dirs: Vec<PathBuf>,
         #[arg(long, default_value_t = 100)]
         dpi: u32,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
     },
     /// Render a document to an RGBA PNG via wp-render.
@@ -112,7 +115,11 @@ enum Subcommands {
         /// Optional 1-based page number to align at top (PageDirect) or display (FitPage).
         #[arg(long)]
         page: Option<usize>,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
         #[arg(long)]
         spell_as_you_go: bool,
@@ -125,7 +132,11 @@ enum Subcommands {
         out: PathBuf,
         #[arg(long = "font-dir")]
         font_dirs: Vec<PathBuf>,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
         #[arg(long)]
         embed_fonts: bool,
@@ -146,7 +157,11 @@ enum Subcommands {
         out: PathBuf,
         #[arg(long = "font-dir")]
         font_dirs: Vec<PathBuf>,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
         #[arg(long)]
         embed_fonts: bool,
@@ -213,7 +228,11 @@ enum Subcommands {
         page_origin_y: Option<i32>,
         #[arg(long)]
         show_cursor: bool,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
         #[arg(long)]
         continue_on_error: bool,
@@ -233,7 +252,11 @@ enum Subcommands {
         out: PathBuf,
         #[arg(long = "font-dir")]
         font_dirs: Vec<PathBuf>,
+        /// Move letter pairs closer together. WordPerfect does not do this by itself.
         #[arg(long)]
+        kerning: bool,
+        /// Kerning is off anyway; accepted for older scripts.
+        #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
     },
     /// Compare original and revised .wpd files and write a marked-up ([Redln]/[Stkout]) .wpd output.
@@ -256,7 +279,7 @@ enum Subcommands {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Detect and decode any supported WPG 1.0/2.0, BMP, PNG, JPEG, TIFF, or EPS graphic file.
+    /// Detect and decode any supported WPG 1.0/2.0, BMP, PNG, JPEG, TIFF, EPS or WMF graphic file.
     InspectGraphic {
         #[arg(long)]
         file: PathBuf,
@@ -271,6 +294,7 @@ enum Subcommands {
         aff: Option<PathBuf>,
         #[arg(long)]
         wordlist: Option<PathBuf>,
+        /// Apply only unambiguous corrections; everything else is just reported.
         #[arg(long)]
         auto_fix: bool,
         #[arg(long)]
@@ -429,6 +453,13 @@ fn preview_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Report text that would be lost off the paper instead of exporting it silently.
+fn warn_off_page(layout: &wp_core::DocumentLayout) {
+    if let Some(w) = layout.off_page_warning() {
+        eprintln!("warning: {w}");
+    }
+}
+
 fn build_renderer(font_dirs: &[PathBuf]) -> PageRenderer {
     if font_dirs.is_empty() {
         PageRenderer::new()
@@ -443,7 +474,7 @@ fn write_file_with_parent(path: &PathBuf, bytes: &[u8]) -> Result<(), Box<dyn st
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(path, bytes)?;
+    wp_core::atomic_write(path, bytes)?;
     Ok(())
 }
 
@@ -489,6 +520,7 @@ fn run_json_stream<R: BufRead>(
 }
 
 fn main() {
+    wp_render::local_time::use_local_time();
     let handle = std::thread::Builder::new()
         .name("wp-cli-main".to_string())
         .stack_size(8 * 1024 * 1024)
@@ -557,6 +589,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 "output_bytes": out_bytes.len(),
                 "packet_count": packet_count,
                 "token_count": doc.tokens().len(),
+                "bytes_identical": out_bytes == in_bytes,
                 "reparsed_tokens_match": reparsed.tokens() == doc.tokens(),
                 "reparsed_text_match": reparsed.plain_text() == doc.plain_text(),
             });
@@ -581,15 +614,16 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             wpd,
             font_dirs,
             dpi,
-            no_kerning,
+            kerning,
+            no_kerning: _,
         } => {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document(&doc, !no_kerning);
+            let doc_layout = renderer.layout_document(&doc, kerning);
             let page = doc_layout.first_page();
             let init_style = FontStyle {
-                family: page.initial_font_family.clone(),
+                family: page.initial_font_family.as_str().into(),
                 bold: false,
                 italic: false,
                 size_50pt: page.initial_size_50pt,
@@ -637,11 +671,28 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     if !pg.graphics_boxes.is_empty() {
                         obj["graphics_box_count"] = serde_json::json!(pg.graphics_boxes.len());
+                        obj["graphics_boxes"] = pg
+                            .graphics_boxes
+                            .iter()
+                            .map(|b| {
+                                serde_json::json!({
+                                    "token": b.token_index,
+                                    "x": b.x_wpu,
+                                    "y": b.y_wpu,
+                                    "width": b.width_wpu,
+                                    "height": b.height_wpu,
+                                })
+                            })
+                            .collect();
                     }
                     obj
                 })
                 .collect();
+            let placed: std::collections::BTreeSet<usize> =
+                doc_layout.pages.iter().flat_map(|p| &p.graphics_boxes).map(|b| b.token_index).collect();
+            let graphics = wp_core::native_graphics::graphics_codes(doc.tokens().iter());
             let out = serde_json::json!({
+                "graphics_codes_not_shown": graphics.iter().filter(|i| !placed.contains(i)).count(),
                 "wpd": wpd,
                 "dpi": dpi,
                 "loaded_faces": renderer.catalog().face_count(),
@@ -679,7 +730,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             page_origin_x,
             page_origin_y,
             page,
-            no_kerning,
+            kerning,
+            no_kerning: _,
             spell_as_you_go,
         } => {
             let mut doc = match wpd {
@@ -711,7 +763,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 page_origin_x_px: page_origin_x,
                 page_origin_y_px: page_origin_y,
                 page_index: page.map(|p| p.saturating_sub(1)),
-                enable_kerning: !no_kerning,
+                enable_kerning: kerning,
                 selection: None,
                 show_spell_as_you_go: spell_as_you_go,
                 ..RenderConfig::default()
@@ -737,7 +789,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             wpd,
             out,
             font_dirs,
-            no_kerning,
+            kerning,
+            no_kerning: _,
             embed_fonts,
             pages,
             reverse,
@@ -747,7 +800,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document(&doc, !no_kerning);
+            let doc_layout = renderer.layout_document(&doc, kerning);
             let page_subset = match pages.as_deref() {
                 Some(spec) => PageSubset::parse(spec)?,
                 None => PageSubset::All,
@@ -784,14 +837,18 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 "pages": doc_layout.page_count(),
                 "exported_pages": exported_pages,
                 "embed_fonts": embed_fonts,
+                "off_page_glyphs": doc_layout.off_page_glyphs().0,
+                "warnings": doc_layout.off_page_warning().into_iter().collect::<Vec<_>>(),
             });
+            warn_off_page(&doc_layout);
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Subcommands::ExportPdf {
             wpd,
             out,
             font_dirs,
-            no_kerning,
+            kerning,
+            no_kerning: _,
             embed_fonts,
             pages,
             reverse,
@@ -801,7 +858,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document(&doc, !no_kerning);
+            let doc_layout = renderer.layout_document(&doc, kerning);
             let page_subset = match pages.as_deref() {
                 Some(spec) => PageSubset::parse(spec)?,
                 None => PageSubset::All,
@@ -838,7 +895,10 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 "pages": doc_layout.page_count(),
                 "exported_pages": exported_pages,
                 "embed_fonts": embed_fonts,
+                "off_page_glyphs": doc_layout.off_page_glyphs().0,
+                "warnings": doc_layout.off_page_warning().into_iter().collect::<Vec<_>>(),
             });
+            warn_off_page(&doc_layout);
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Subcommands::DiffWpd { a, b, fail_on_diff } => {
@@ -856,7 +916,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             dump_codes,
             fixed_date,
         } => {
-            let _ = build_renderer(&font_dirs);
+            let renderer = build_renderer(&font_dirs);
             let macro_bytes = fs::read(&macro_path)?;
             let source = decode_wcm_source(&macro_bytes)?;
             let mut doc = match input {
@@ -869,7 +929,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             host.fixed_date = fixed_date;
             let run = execute_macro(&source, &mut host, DEFAULT_MAX_MACRO_STEPS)?;
-            let out_bytes = doc.to_wpd_bytes();
+            let out_bytes = doc.to_wpd_bytes_with_layout(&renderer.layout_document(&doc, true));
             write_file_with_parent(&out, &out_bytes)?;
             let mut summary = serde_json::json!({
                 "ok": true,
@@ -946,7 +1006,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             page_origin_x,
             page_origin_y,
             show_cursor,
-            no_kerning,
+            kerning,
+            no_kerning: _,
             continue_on_error,
         } => {
             let config = RenderConfig {
@@ -956,7 +1017,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 page_origin_x_px: page_origin_x,
                 page_origin_y_px: page_origin_y,
                 show_cursor,
-                enable_kerning: !no_kerning,
+                enable_kerning: kerning,
                 ..RenderConfig::default()
             };
             let renderer = build_renderer(&font_dirs);
@@ -980,7 +1041,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             input,
             out,
             font_dirs,
-            no_kerning,
+            kerning,
+            no_kerning: _,
         } => {
             let bytes = fs::read(&input)?;
             let mut doc = Document::from_wpd_bytes(&bytes)?;
@@ -990,17 +1052,21 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 FontCatalog::from_dirs(&font_dirs)
             };
             let opts = LayoutOptions {
-                enable_kerning: !no_kerning,
+                enable_kerning: kerning,
                 ..LayoutOptions::default()
             };
             let report = wp_core::generate_document(&mut doc, &catalog, &opts);
-            let out_bytes = doc.to_wpd_bytes();
+            let out_bytes = if doc.save_needs_layout() {
+                doc.to_wpd_bytes_with_layout(&wp_core::layout_document_pages(&doc, &catalog, &opts))
+            } else {
+                doc.to_wpd_bytes()
+            };
             if let Some(parent) = out.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
                 }
             }
-            fs::write(&out, &out_bytes)?;
+            wp_core::atomic_write(&out, &out_bytes)?;
             println!(
                 "{}",
                 serde_json::to_string(&serde_json::json!({
@@ -1039,7 +1105,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     fs::create_dir_all(parent)?;
                 }
             }
-            fs::write(&out, &out_bytes)?;
+            wp_core::atomic_write(&out, &out_bytes)?;
             println!(
                 "{}",
                 serde_json::to_string(&serde_json::json!({
@@ -1061,7 +1127,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     fs::create_dir_all(parent)?;
                 }
             }
-            fs::write(&out, &out_bytes)?;
+            wp_core::atomic_write(&out, &out_bytes)?;
             println!(
                 "{}",
                 serde_json::to_string(&serde_json::json!({
@@ -1125,16 +1191,18 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let (mut doc, _) = wp_core::import_document(&bytes, None, Some(&wpd), None)?;
             let issues = sp.check_document(&doc);
-            let mut fixed = 0usize;
+            let mut fixed: Vec<serde_json::Value> = Vec::new();
             if auto_fix {
-                let mut rev_issues = issues.clone();
-                rev_issues.sort_by(|a, b| b.start_tok.cmp(&a.start_tok));
-                for iss in rev_issues {
-                    if let Some(first) = iss.suggestions.first() {
-                        doc.replace_range_with_text(iss.start_tok, iss.end_tok, first);
-                        fixed += 1;
-                    }
+                // Back to front, so earlier token positions stay valid.
+                for (iss, text) in sp.auto_corrections(&doc).into_iter().rev() {
+                    doc.replace_range_with_text(iss.start_tok, iss.end_tok, &text);
+                    fixed.push(serde_json::json!({
+                        "start": iss.start_tok,
+                        "word": iss.word,
+                        "replacement": text,
+                    }));
                 }
+                fixed.reverse();
                 if let Some(op) = out {
                     write_file_with_parent(&op, &doc.to_wpd_bytes())?;
                 }
@@ -1157,7 +1225,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     "ok": true,
                     "loaded_extra": loaded_extra,
                     "issue_count": items.len(),
-                    "fixed": fixed,
+                    "fixed": fixed.len(),
+                    "corrections": fixed,
                     "issues": items,
                 }))?
             );
@@ -1204,29 +1273,18 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(d) = delimiter {
                 conv_prefs.field_delimiter = d;
             }
-            let ds = if let Ok((data_doc, _)) =
-                wp_core::import_document(&data_bytes, None, Some(&data), None)
-            {
-                if data_doc.tokens().iter().any(|t| {
-                    matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
-                }) || data_doc.first_table_grid_text().is_some()
-                {
-                    wp_core::MergeDataSource::from_wpd_data_doc(&data_doc)
-                } else {
-                    let text = String::from_utf8_lossy(&data_bytes);
-                    wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
-                }
-            } else {
-                let text = String::from_utf8_lossy(&data_bytes);
-                wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
-            };
+            let ds = wp_core::MergeDataSource::from_file_bytes(&data_bytes, Some(&data), &conv_prefs);
             let opts = wp_core::MergeOptions {
                 remove_blank_lines_from_empty_fields: !keep_blank_lines,
                 fixed_date,
                 ..wp_core::MergeOptions::default()
             };
-            let (merged, report) = wp_core::execute_mail_merge(&form_doc, &ds, &opts)?;
-            let out_bytes = merged.to_wpd_bytes();
+            // A form may name other files; they are looked for beside the form.
+            let folder = form.parent().map(Path::to_path_buf).unwrap_or_default();
+            let mut host = wp_core::merge_engine::FolderMergeHost(folder);
+            let (merged, report) =
+                wp_core::execute_mail_merge_with_host(&form_doc, &ds, &opts, &mut host)?;
+            let out_bytes = merged.to_wpd_bytes_laid_out();
             write_file_with_parent(&out, &out_bytes)?;
             println!(
                 "{}",
@@ -1414,6 +1472,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     serde_json::to_string_pretty(&serde_json::json!({
                         "ok": true,
                         "report": report,
+                        "warnings": layout.off_page_warning().into_iter().collect::<Vec<_>>(),
                     }))?
                 );
             }
@@ -1518,20 +1577,24 @@ fn run_bench(font_dirs: &[PathBuf], pages: usize) -> Result<serde_json::Value, B
 
     // 4. Incremental layout cache vs cold full-document pagination.
     let layout_opts = LayoutOptions::default();
-    let mut cache = IncrementalLayoutCache::new();
+    let mut cache = PagedLayout::new();
     let t_cold = Instant::now();
-    let page_count = cache.update(&base_doc, renderer.catalog(), &layout_opts).pages.len();
+    cache.sync(&base_doc, &layout_opts);
+    while cache.advance(64, &base_doc, renderer.catalog()) {}
+    let page_count = cache.exact_pages();
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-    let cold_rebuilt_pages = cache.last_rebuilt_pages();
+    let cold_rebuilt_pages = cache.laid_out();
 
     // Choose a mid-document character position (near page `pages / 2`).
     let edit_pos = (base_doc.tokens().len() / 2).max(base_doc.min_cursor());
     base_doc.set_cursor(edit_pos);
     base_doc.insert_char('X');
     let t_inc = Instant::now();
-    let page_count_after = cache.update(&base_doc, renderer.catalog(), &layout_opts).pages.len();
+    let page_count_after = cache
+        .view(&base_doc, renderer.catalog(), &layout_opts, 0..0)
+        .total_pages;
     let incremental_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
-    let edit_rebuilt_pages = cache.last_rebuilt_pages();
+    let edit_rebuilt_pages = cache.laid_out() - cold_rebuilt_pages;
     let speedup = if incremental_ms > 0.0 {
         cold_ms / incremental_ms
     } else {
@@ -1547,7 +1610,7 @@ fn run_bench(font_dirs: &[PathBuf], pages: usize) -> Result<serde_json::Value, B
         show_cursor: true,
         ..RenderConfig::default()
     };
-    let mut render_cache = IncrementalLayoutCache::new();
+    let mut render_cache = PagedLayout::new();
     let mut rv_opt: Option<RenderedView> = None;
     let loaded_afm_pre_render = renderer.catalog().loaded_afm_count();
     let t_first_render = Instant::now();
@@ -1710,7 +1773,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(resp["ok"], true);
-        assert_eq!(resp["packet_count"], 4);
+        // The four packets of a new prefix and the five that close it.
+        assert_eq!(resp["packet_count"], 9);
         assert_eq!(fresh.doc.plain_text(), "Hi");
         let _ = fs::remove_file(&tmp_path);
     }
@@ -1916,31 +1980,31 @@ mod tests {
 
         // Verify diff.rs strips deletable trailing bytes on D1:02, D1:1A, D1:1B, D8:02, D9:02.
         let with_del = vec![
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD1,
-                subgroup: 0x02,
-                body: vec![0x00, 0x01, 0x00, 0x05, 0x00, 0x0a],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD1,
-                subgroup: 0x1A,
-                body: vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD1,
-                subgroup: 0x1B,
-                body: vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD8,
-                subgroup: 0x02,
-                body: vec![0x00, 0x04, 0x00, 0x01, 0x00, 0x05, 0x00, 0xaa],
-            }),
-            Token::RawVariable(RawVariableFunction {
-                group: 0xD9,
-                subgroup: 0x02,
-                body: vec![0x00, 0x02, 0x00, 0x00, 0x03, 0xbb],
-            }),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD1,
+                0x02,
+                vec![0x00, 0x01, 0x00, 0x05, 0x00, 0x0a],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD1,
+                0x1A,
+                vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD1,
+                0x1B,
+                vec![0x00, 0x02, 0x00, 0x2c, 0x01, 0xc8, 0x00],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD8,
+                0x02,
+                vec![0x00, 0x04, 0x00, 0x01, 0x00, 0x05, 0x00, 0xaa],
+            )),
+            Token::RawVariable(RawVariableFunction::new(
+                0xD9,
+                0x02,
+                vec![0x00, 0x02, 0x00, 0x00, 0x03, 0xbb],
+            )),
         ];
         let (canon, counts) = diff::canonicalize_tokens(&with_del);
         assert_eq!(counts.d1_02_deletable_stripped, 1);
@@ -1964,24 +2028,24 @@ mod tests {
         let (prefix, open_style) = WpdPrefix::minimal_wp81();
         let mut tokens_a = open_style.clone();
         // Simulated live WP 8.1 stream with spellcheck, F1 insert/delete spans, D0 04/09, SRt, deletable D3 05, ISRt.
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD4,
-            subgroup: 0x5F,
-            body: vec![0, 6, 0, 3, 0, 0, 0, 0, 3],
-        }));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD4,
+            0x5F,
+            vec![0, 6, 0, 3, 0, 0, 0, 0, 3],
+        )));
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x02, 0x01, 0x00],
+            payload: Box::new(vec![0x02, 0x01, 0x00]),
         });
         tokens_a.push(Token::Char('A'));
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x00, 0x02, 0x00],
+            payload: Box::new(vec![0x00, 0x02, 0x00]),
         });
         tokens_a.push(Token::Char('Z')); // deleted!
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x01, 0x02, 0x00],
+            payload: Box::new(vec![0x01, 0x02, 0x00]),
         });
         tokens_a.push(Token::SoftReturn);
         tokens_a.push(Token::Char('B'));
@@ -1989,24 +2053,24 @@ mod tests {
         tokens_a.push(Token::Char('D'));
         tokens_a.push(Token::RawFixed {
             code: 0xF1,
-            payload: vec![0x03, 0x01, 0x00],
+            payload: Box::new(vec![0x03, 0x01, 0x00]),
         });
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x04,
-            body: vec![0, 0, 0],
-        }));
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD3,
-            subgroup: 0x05,
-            body: vec![0x00, 0x01, 0x00, 0x02, 0x00], // deletable prev=0
-        }));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD0,
+            0x04,
+            vec![0, 0, 0],
+        )));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD3,
+            0x05,
+            vec![0x00, 0x01, 0x00, 0x02, 0x00],
+        )));
         tokens_a.push(Token::Char('C'));
-        tokens_a.push(Token::RawVariable(RawVariableFunction {
-            group: 0xD0,
-            subgroup: 0x09,
-            body: vec![0, 0, 0],
-        }));
+        tokens_a.push(Token::RawVariable(RawVariableFunction::new(
+            0xD0,
+            0x09,
+            vec![0, 0, 0],
+        )));
 
         let mut tokens_b = open_style;
         tokens_b.extend([
@@ -2492,7 +2556,20 @@ mod tests {
         assert!(sess.doc.plain_text().contains("$15.00"));
         let toks = sess.doc.tokens().to_vec();
         let (_, counts) = diff::canonicalize_tokens(&toks);
-        assert!(counts.db_80_86_canonicalized >= 5);
+        // Boxes, tables, formulas and floating cells are all written as WP 8.1 does.
+        assert_eq!(counts.db_80_86_canonicalized, 0);
+
+        let old = [
+            wp_core::RawVariableFunction::graphics_box_code(&Default::default(), 1, 0),
+            wp_core::RawVariableFunction::table_pro_meta_code(&Default::default()),
+            wp_core::RawVariableFunction::table_row_meta_code(&Default::default()),
+            wp_core::RawVariableFunction::table_cell_style_code(&Default::default()),
+            wp_core::RawVariableFunction::floating_cell_end_code(),
+        ]
+        .map(Token::RawVariable);
+        let (canon, counts) = diff::canonicalize_tokens(&old);
+        assert_eq!(counts.db_80_86_canonicalized, 5);
+        assert_eq!(canon, old);
     }
 
     #[test]
@@ -2527,7 +2604,8 @@ mod tests {
         assert!(sess.doc.plain_text().contains("wordexact"));
         let toks = sess.doc.tokens().to_vec();
         let (_, counts) = diff::canonicalize_tokens(&toks);
-        assert_eq!(counts.db_90_9b_canonicalized, 5);
+        // The off codes of FIELD, IF and the FIELD in its condition hold a position.
+        assert_eq!(counts.merge_codes_canonicalized, 3);
         assert!(sess.renderer.spell_dictionary().check_word("recieve"));
 
         // Envelope & Labels & Sort smoke checks.

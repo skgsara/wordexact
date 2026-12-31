@@ -116,7 +116,7 @@ def get_window_title(wid: str, env: dict[str, str]) -> str:
 
 
 def dismiss_unsaved_dialog(env: dict[str, str], main_wid: str, pid: int, timeout: float = 2.5) -> bool:
-    """Click Discard (middle button of choice2_default) on the unsaved-changes modal."""
+    """Click No (middle button of Yes / No / Cancel) on the unsaved-changes modal."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         res = subprocess.run(
@@ -146,9 +146,8 @@ def dismiss_unsaved_dialog(env: dict[str, str], main_wid: str, pid: int, timeout
                     w = int(line.split("=", 1)[1])
                 elif line.startswith("HEIGHT="):
                     h = int(line.split("=", 1)[1])
-            # FLTK choice2_default("...", "Cancel", "Discard", "Save") lays out buttons bottom-right
-            # (Save, Discard, Cancel); try second-from-right, then horizontal center if still open.
-            click_at(dwid, w - 135, h - 22, 1, env)
+            # Yes / No / Cancel are spaced evenly, so No is at the horizontal center.
+            click_at(dwid, w // 2, h - 26, 1, env)
             time.sleep(0.25)
             res2 = subprocess.run(
                 ["xdotool", "search", "--onlyvisible", "--pid", str(pid)],
@@ -172,6 +171,7 @@ def main() -> int:
         default=REPO_ROOT / "target" / "debug" / "wp-gui",
         help="Path to wp-gui binary",
     )
+    parser.add_argument("--display", type=int, default=91, help="X display number to use")
     args = parser.parse_args()
     wp_gui = args.binary.resolve()
     if not wp_gui.is_file():
@@ -182,7 +182,7 @@ def main() -> int:
         shutil.rmtree(OUT_DIR)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    display_num = 91
+    display_num = args.display
     xvfb_log = open(OUT_DIR / "xvfb.log", "w")
     xvfb = subprocess.Popen(
         ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac"],
@@ -284,7 +284,7 @@ def main() -> int:
             title_after_close1 = get_window_title(wid, env)
             assert "[1/2]" in title_after_close1, f"Expected [1/2] after closing clean Tab 1, got {title_after_close1!r}"
 
-            # Quit cleanly (Tab 3 is dirty -> confirm Discard if modal appears).
+            # Quit cleanly (Tab 3 is dirty -> answer No if modal appears).
             subprocess.run(["xdotool", "key", "--window", wid, "ctrl+q"], env=env, check=True)
             dismiss_unsaved_dialog(env, wid, proc.pid, timeout=2.5)
             rc = proc.wait(timeout=5.0)

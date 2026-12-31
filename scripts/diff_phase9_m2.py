@@ -114,22 +114,17 @@ def build_fixtures(wp_cli: Path, longdoc_wpd: Path, subdoc_wpd: Path, font_dirs:
         s.send({"cmd": "insert_text", "text": "Table of Contents"})
         s.send({"cmd": "press_key", "key": "enter"})
         s.send({"cmd": "insert_def_toc", "num_levels": 2, "format": "follows_entry"})
-        s.send({"cmd": "press_key", "key": "enter"})
         s.send({"cmd": "insert_text", "text": "Index"})
         s.send({"cmd": "press_key", "key": "enter"})
         s.send({"cmd": "insert_def_index", "format": "follows_entry"})
-        s.send({"cmd": "press_key", "key": "enter"})
         s.send({"cmd": "insert_text", "text": "Table of Authorities"})
         s.send({"cmd": "press_key", "key": "enter"})
         s.send({
             "cmd": "insert_def_toa",
-            "section": 1,
+            "section": "Cases",
             "format": "follows_entry",
-            "use_passim": True,
             "underlining_allowed": True,
-            "blank_line_between": False,
         })
-        s.send({"cmd": "press_key", "key": "enter"})
         s.send({"cmd": "insert_text", "text": "See findings on page "})
         s.send({"cmd": "insert_cross_ref", "kind": "page", "target": "sec_findings"})
         s.send({"cmd": "insert_text", "text": " | "})
@@ -137,7 +132,6 @@ def build_fixtures(wp_cli: Path, longdoc_wpd: Path, subdoc_wpd: Path, font_dirs:
             "cmd": "insert_hyperlink",
             "target": "https://example.org/spec",
             "bookmark": "",
-            "is_button": True,
             "label": "External Spec",
         })
         s.send({"cmd": "insert_text", "text": " | "})
@@ -145,7 +139,6 @@ def build_fixtures(wp_cli: Path, longdoc_wpd: Path, subdoc_wpd: Path, font_dirs:
             "cmd": "insert_hyperlink",
             "target": "",
             "bookmark": "sec_findings",
-            "is_button": False,
             "label": "Jump to Findings",
         })
         s.send({"cmd": "press_key", "key": "enter"})
@@ -187,7 +180,7 @@ def build_fixtures(wp_cli: Path, longdoc_wpd: Path, subdoc_wpd: Path, font_dirs:
         s.send({"cmd": "insert_index_mark", "heading": "Pagination", "subheading": ""})
         s.send({
             "cmd": "insert_toa_full",
-            "section": 1,
+            "section": "Cases",
             "short_form": "Smith",
             "full_text": "Smith v. Doe, 123 U.S. 456",
         })
@@ -198,7 +191,7 @@ def build_fixtures(wp_cli: Path, longdoc_wpd: Path, subdoc_wpd: Path, font_dirs:
         # Relative subdoc link in the same fixtures directory.
         s.send({"cmd": "insert_subdoc_link", "path": subdoc_wpd.name})
 
-        # Pages 3-7: build Index range 2-4 and TOA passim (6 distinct pages: 2..=7).
+        # Pages 3-7: build Index range 2-4 and TOA range 2-7.
         for p in range(3, 8):
             s.send({"cmd": "press_key", "key": "ctrl+enter"})
             if p <= 4:
@@ -304,7 +297,7 @@ def verify_offline(
     p2 = pages[1] if len(pages) > 1 else {}
     p1_comments = [c["preview"] for c in p1.get("comments", [])]
     p1_hyperlinks = p1.get("hyperlinks", [])
-    has_ext_hl = any(h.get("target") == "https://example.org/spec" and h.get("is_button") for h in p1_hyperlinks)
+    has_ext_hl = any(h.get("target") == "https://example.org/spec" for h in p1_hyperlinks)
     has_int_hl = any(h.get("bookmark") == "sec_findings" and not h.get("target") for h in p1_hyperlinks)
     p1_has_watermark = p1.get("watermark_line_count", 0) >= 1
     p2_watermark_suppressed = p2.get("watermark_line_count", 0) == 0
@@ -422,7 +415,7 @@ def verify_offline(
         pdftotext_ok = (
             "Section Findings" in extracted
             and "2-4" in extracted
-            and "passim" in extracted
+            and "Smith v. Doe, 123 U.S. 456 2-7" in extracted
             and "First footnote with separator rule." in extracted
             and "Opening endnote collected at placement." in extracted
             and "REVIEWER_NOTE_HIDDEN" not in extracted

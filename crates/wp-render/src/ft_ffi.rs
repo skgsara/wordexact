@@ -105,6 +105,24 @@ impl FtLibrary {
             _lib: Rc::clone(&self.inner),
         })
     }
+
+    /// Open a face from font data compiled into the binary.
+    pub(crate) fn new_static_face(&self, data: &'static [u8]) -> Result<FtFace, RenderError> {
+        let len = ft::FT_Long::try_from(data.len()).map_err(|_| FtError(-1))?;
+        let mut face: ft::FT_Face = ptr::null_mut();
+        // Safety: `self.inner.raw` is live, and FreeType's borrow of `data` cannot outlive it
+        // because `data` is `'static`.
+        let err = unsafe {
+            ft::FT_New_Memory_Face(self.inner.raw, data.as_ptr(), len, 0, &mut face)
+        };
+        if err != 0 || face.is_null() {
+            return Err(FtError(err).into());
+        }
+        Ok(FtFace {
+            raw: face,
+            _lib: Rc::clone(&self.inner),
+        })
+    }
 }
 
 /// Safe RAII handle to an open `FT_Face`.
@@ -194,6 +212,18 @@ impl FtFace {
             Err(FtError(err))
         } else {
             Ok(())
+        }
+    }
+
+    /// Slant the loaded glyph around its baseline by 15 to 64, as measured in WP 8.1.
+    pub(crate) fn slant_glyph(&self) {
+        let slant = ft::FT_Matrix { xx: 0x1_0000, xy: 0x3C00, yx: 0, yy: 0x1_0000 };
+        // Safety: `self.raw` is live; a glyph slot with an outline owns its points.
+        unsafe {
+            let slot = (*self.raw).glyph;
+            if !slot.is_null() && (*slot).format == ft::FT_GLYPH_FORMAT_OUTLINE {
+                ft::FT_Outline_Transform(&(*slot).outline, &slant);
+            }
         }
     }
 

@@ -5,8 +5,10 @@
 //! zero timestamps, and zero random IDs so output bytes are bit-for-bit
 //! identical across Linux, macOS, and Windows.
 
+use crate::sheet::compose_sheets;
 use crate::afm::AfmMetrics;
 use crate::codes::PageNumberMethod;
+use crate::graphics::{DecodedGraphic, DecodedRaster, SharedGraphic};
 use crate::layout::{DocumentLayout, FontStyle, PageLayout, PositionedGlyph};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -29,6 +31,8 @@ pub struct EmbeddedType1Font {
     pub font_name: String,
     pub afm: AfmMetrics,
     pub pfb_bytes: Vec<u8>,
+    /// The style is italic but the font is not: its letters have to be slanted.
+    pub slanted: bool,
 }
 
 /// Parsed Adobe PFB segments normalized for PostScript PFA and PDF `/FontFile` embedding.
@@ -255,8 +259,10 @@ fn fmt_angle_centideg(italic_angle: f32) -> String {
 /// Map a WordPerfect `FontStyle` to a deterministic PDF/PostScript Base-14 font name.
 pub fn base14_font_name(style: &FontStyle) -> &'static str {
     let fam = style.family.to_ascii_lowercase();
-    if fam.contains("courier") || fam.contains("mono") {
-        match (style.bold, style.italic) {
+    let bold = style.bold || fam.contains("bold");
+    let italic = style.italic || fam.contains("italic") || fam.contains("oblique");
+    if fam.contains("courier") || fam.contains("mono") || fam == "line printer" {
+        match (bold, italic) {
             (false, false) => "Courier",
             (true, false) => "Courier-Bold",
             (false, true) => "Courier-Oblique",
@@ -267,15 +273,18 @@ pub fn base14_font_name(style: &FontStyle) -> &'static str {
         || fam.contains("swiss")
         || fam.contains("univers")
         || fam.contains("sans")
+        || fam.contains("zurich")
+        || fam.contains("humanist")
+        || fam.contains("gothic")
     {
-        match (style.bold, style.italic) {
+        match (bold, italic) {
             (false, false) => "Helvetica",
             (true, false) => "Helvetica-Bold",
             (false, true) => "Helvetica-Oblique",
             (true, true) => "Helvetica-BoldOblique",
         }
     } else {
-        match (style.bold, style.italic) {
+        match (bold, italic) {
             (false, false) => "Times-Roman",
             (true, false) => "Times-Bold",
             (false, true) => "Times-Italic",
@@ -931,6 +940,22 @@ fn reverse_box_centipt(page_height_wpu: i32, g: &PositionedGlyph) -> (i64, i64, 
     (x_c, base_y_c - desc_c, w_c, h_c)
 }
 
+/// Highlight behind a glyph; it is as high as the line, as on the screen.
+fn highlight_box_centipt(
+    page_height_wpu: i32,
+    line: &crate::layout::LayoutLine,
+    g: &PositionedGlyph,
+    rgb: (u8, u8, u8),
+) -> (i64, i64, i64, i64, (u8, u8, u8)) {
+    (
+        wpu_to_centipt(g.x_wpu),
+        page_y_centipt(page_height_wpu, line.y_top_wpu + line.line_height_wpu),
+        wpu_to_centipt(g.advance_wpu).max(0),
+        wpu_to_centipt(line.line_height_wpu),
+        rgb,
+    )
+}
+
 /// Decoration rule segment `(x_c, y_c, w_c, thickness_c)` in bottom-up centipt coordinates.
 fn decoration_rules_centipt(
     page_height_wpu: i32,
@@ -983,7 +1008,7 @@ fn merge_horizontal_rects(
 }
 
 fn rule_rect_centipt(page_height_wpu: i32, r: &crate::layout::LayoutRule) -> (i64, i64, i64, i64) {
-    let t = r.thickness_wpu.max(12);
+    let t = r.thickness_wpu.max(4);
     if r.y0_wpu == r.y1_wpu {
         let x0 = r.x0_wpu.min(r.x1_wpu);
         let x1 = r.x0_wpu.max(r.x1_wpu);
@@ -1017,8 +1042,29 @@ enum ResolvedFont {
     },
 }
 
+/// WinAnsi codes of superscript digits that an embedded font (such as TeX Gyre) names
+/// `two.superior` instead of the standard `twosuperior`; empty for conventionally named fonts.
+fn superior_digit_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
+    [
+        (178, "twosuperior", "two.superior"),
+        (179, "threesuperior", "three.superior"),
+        (185, "onesuperior", "one.superior"),
+    ]
+    .into_iter()
+    .filter(|(_, standard, own)| {
+        !afm.widths_by_name.contains_key(*standard) && afm.widths_by_name.contains_key(*own)
+    })
+    .map(|(code, _, own)| (code, own))
+    .collect()
+}
+
+/// Text matrix that slants letters as WP 8.1 does for a font without italics: 15 to 64.
+const SLANTED_TEXT: &str = "1 0 0.234375 1";
+
 struct FontRegistry {
-    by_style: BTreeMap<(String, bool, bool), String>,
+    by_style: BTreeMap<(crate::layout::FontName, bool, bool), String>,
+    /// Italic styles whose font has no italic version.
+    slanted: BTreeSet<(crate::layout::FontName, bool, bool)>,
     fonts: BTreeMap<String, ResolvedFont>,
 }
 
@@ -1028,8 +1074,9 @@ impl FontRegistry {
         options: &ExportOptions,
         provider: Option<&dyn FontEmbedProvider>,
     ) -> Self {
-        let mut by_style: BTreeMap<(String, bool, bool), String> = BTreeMap::new();
+        let mut by_style: BTreeMap<(crate::layout::FontName, bool, bool), String> = BTreeMap::new();
         let mut fonts: BTreeMap<String, ResolvedFont> = BTreeMap::new();
+        let mut slanted = BTreeSet::new();
         let mut register_style = |ch: char, style: &FontStyle| {
             if is_box_drawing_char(ch) {
                 return;
@@ -1040,7 +1087,7 @@ impl FontRegistry {
                     .or_insert(ResolvedFont::Base14Symbol);
                 return;
             }
-            let key = (style.family.clone(), style.bold, style.italic);
+            let key = (style.family, style.bold, style.italic);
             if by_style.contains_key(&key) {
                 return;
             }
@@ -1051,12 +1098,15 @@ impl FontRegistry {
                         let segments = parse_pfb_segments(&emb.pfb_bytes).ok()?;
                         let ps_name = extract_pfb_font_name(&segments.ascii_header)
                             .unwrap_or_else(|| sanitize_ps_name(&emb.font_name));
-                        Some((ps_name, emb.afm, segments))
+                        Some((ps_name, emb.afm, segments, emb.slanted))
                     })
             } else {
                 None
             };
-            if let Some((ps_name, afm, segments)) = resolved {
+            if let Some((ps_name, afm, segments, is_slanted)) = resolved {
+                if is_slanted {
+                    slanted.insert(key);
+                }
                 fonts
                     .entry(ps_name.clone())
                     .or_insert_with(|| ResolvedFont::Embedded {
@@ -1074,10 +1124,14 @@ impl FontRegistry {
                 by_style.insert(key, name);
             }
         };
+        // Pages share the lines of a watermark they all show.
+        let mut watermarks_seen = BTreeSet::new();
         for page in pages {
+            let new_watermark = watermarks_seen.insert(std::sync::Arc::as_ptr(&page.watermark_lines));
             for line in page
                 .watermark_lines
                 .iter()
+                .filter(|_| new_watermark)
                 .chain(page.all_drawable_lines().into_iter())
             {
                 for g in &line.glyphs {
@@ -1090,20 +1144,21 @@ impl FontRegistry {
                         register_style(g.ch, &g.style);
                     }
                 }
-                match &gbox.content {
-                    crate::layout::LayoutBoxContent::TextBox { lines } => {
+                let graphic = gbox.content.graphic();
+                match (&gbox.content, graphic.as_deref()) {
+                    (crate::layout::LayoutBoxContent::TextBox { lines }, _) => {
                         for tl in lines {
                             for g in &tl.glyphs {
                                 register_style(g.ch, &g.style);
                             }
                         }
                     }
-                    crate::layout::LayoutBoxContent::Equation(eq) => {
+                    (crate::layout::LayoutBoxContent::Equation(eq), _) => {
                         for g in &eq.glyphs {
                             register_style(g.ch, &g.style);
                         }
                     }
-                    crate::layout::LayoutBoxContent::Vector(vg) => {
+                    (_, Some(DecodedGraphic::Vector(vg))) => {
                         for prim in &vg.primitives {
                             if let crate::graphics::VectorPrimitive::Text {
                                 text,
@@ -1113,7 +1168,7 @@ impl FontRegistry {
                             } = prim
                             {
                                 let st = FontStyle {
-                                    family: crate::layout::DEFAULT_FONT_FAMILY.to_string(),
+                                    family: crate::layout::DEFAULT_FONT_FAMILY.into(),
                                     size_50pt: *size_50pt,
                                     bold: *bold,
                                     italic: false,
@@ -1125,16 +1180,29 @@ impl FontRegistry {
                             }
                         }
                     }
-                    crate::layout::LayoutBoxContent::Raster(_) => {}
+                    (crate::layout::LayoutBoxContent::Graphic(_), _) => {}
                 }
             }
         }
-        Self { by_style, fonts }
+        Self { by_style, slanted, fonts }
+    }
+
+    fn is_slanted(&self, style: &FontStyle) -> bool {
+        self.slanted.contains(&(style.family, style.bold, style.italic))
+    }
+
+    /// The matrix of a PDF text line, without its position.
+    fn pdf_text_matrix(&self, style: &FontStyle, ch: char) -> &'static str {
+        if self.is_slanted(style) && should_route_to_symbol(ch).is_none() {
+            SLANTED_TEXT
+        } else {
+            "1 0 0 1"
+        }
     }
 
     fn font_name_for(&self, style: &FontStyle) -> &str {
         self.by_style
-            .get(&(style.family.clone(), style.bold, style.italic))
+            .get(&(style.family, style.bold, style.italic))
             .map(String::as_str)
             .unwrap_or_else(|| base14_font_name(style))
     }
@@ -1155,7 +1223,9 @@ pub fn export_postscript(layout: &PageLayout) -> Vec<u8> {
 
 /// Export all pages of a `DocumentLayout` as deterministic PostScript (DSC 3.0) bytes (Base-14).
 pub fn export_postscript_document(layout: &DocumentLayout) -> Vec<u8> {
-    let refs: Vec<&PageLayout> = layout.pages.iter().collect();
+    let refs: Vec<&PageLayout> = layout.pages.iter().map(|p| &**p).collect();
+    let sheets = compose_sheets(&refs);
+    let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     export_postscript_pages(&refs, &ExportOptions::default(), None)
 }
 
@@ -1168,7 +1238,9 @@ pub fn export_postscript_with_options(
     let indices = options
         .page_subset
         .select_indices(layout.pages.len(), options.reverse_order)?;
-    let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &layout.pages[i]).collect();
+    let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &*layout.pages[i]).collect();
+    let sheets = compose_sheets(&refs);
+    let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     Ok(export_postscript_pages(&refs, options, fonts))
 }
 
@@ -1206,7 +1278,12 @@ fn export_postscript_pages(
         }
     }
 
+    let mut images = ExportImages::collect(pages, MAX_EXPORT_PIXELS);
     let mut ps = String::new();
+    if !images.images.is_empty() {
+        // Growing by doubling could need twice the memory. The rest is a guess at the text.
+        ps.reserve_exact(images.output_len() + (pages.len() << 18).min(1 << 26) + (1 << 20));
+    }
     ps.push_str("%!PS-Adobe-3.0\n");
     ps.push_str("%%Creator: wordexact\n");
     if let Some(title) = options.metadata.title.as_deref().filter(|s| !s.is_empty()) {
@@ -1304,7 +1381,45 @@ fn export_postscript_pages(
         if !matches!(rf, ResolvedFont::Base14Symbol) {
             let _ = writeln!(ps, "/{name} /WE_{name} WE_MakeWinAnsi");
         }
+        if let ResolvedFont::Embedded { afm, .. } = rf {
+            let overrides = superior_digit_overrides(afm);
+            if !overrides.is_empty() {
+                let _ = writeln!(ps, "/WE_{name} findfont dup length dict begin");
+                ps.push_str("  { 1 index /FID ne { def } { pop pop } ifelse } forall\n");
+                ps.push_str("  Encoding 256 array copy\n");
+                for (code, glyph) in overrides {
+                    let _ = writeln!(ps, "  dup {code} /{glyph} put");
+                }
+                ps.push_str("  /Encoding exch def currentdict end\n");
+                let _ = writeln!(ps, "/WE_{name} exch definefont pop");
+            }
+        }
     }
+    let slanted: BTreeSet<&str> =
+        registry.slanted.iter().filter_map(|key| registry.by_style.get(key)).map(String::as_str).collect();
+    for name in slanted {
+        let _ = writeln!(ps, "/WE_{name}_Slanted /WE_{name} findfont [{SLANTED_TEXT} 0 0] makefont definefont pop");
+    }
+    // Pictures shown more than once are sent once.
+    for (index, image) in images.images.iter().enumerate() {
+        if image.uses > 1 {
+            let name = ps_image_name(index);
+            let (_, _, rgb) = images.pixels(image.raster(&image.graphic.decoded()));
+            let _ = writeln!(
+                ps,
+                "/{name} currentfile /ASCIIHexDecode filter << >> /ReusableStreamDecode filter"
+            );
+            push_ascii_hex_rgb888(&mut ps, &rgb);
+            ps.push_str("\ndef\n");
+        }
+    }
+    let watermarks = SharedWatermarks::collect(pages);
+    let watermark_calls: Vec<String> = watermarks
+        .first_pages
+        .iter()
+        .enumerate()
+        .map(|(index, page)| define_ps_watermark(&mut ps, index, page, &registry))
+        .collect();
     ps.push_str("end\n");
     ps.push_str("%%EndSetup\n");
 
@@ -1334,7 +1449,8 @@ fn export_postscript_pages(
         }
         ps.push_str("gsave\n");
         ps.push_str("WE_Dict begin\n");
-        render_ps_page_body(&mut ps, layout, &registry);
+        let watermark = watermarks.of_page[i].map(|w| watermark_calls[w].as_str());
+        render_ps_page_body(&mut ps, layout, &registry, &mut images, watermark);
         ps.push_str("end\n");
         ps.push_str("grestore\n");
         ps.push_str("showpage\n");
@@ -1367,9 +1483,14 @@ fn scale_round_i64(v: i64, num: i64, den: i64) -> i64 {
     }
 }
 
-fn encode_ascii_hex_rgb888(rgb: &[u8]) -> String {
+/// Length of `push_ascii_hex_rgb888`'s output for `rgb_len` bytes.
+fn ascii_hex_len(rgb_len: usize) -> usize {
+    rgb_len * 2 + rgb_len / 36 + 1
+}
+
+fn push_ascii_hex_rgb888(out: &mut String, rgb: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(rgb.len() * 2 + rgb.len() / 36 + 4);
+    out.reserve(ascii_hex_len(rgb.len()));
     let mut col = 0usize;
     for &b in rgb {
         out.push(HEX[(b >> 4) as usize] as char);
@@ -1381,7 +1502,222 @@ fn encode_ascii_hex_rgb888(rgb: &[u8]) -> String {
         }
     }
     out.push('>');
-    out
+}
+
+/// Pixels written by one export. Images are reduced when all together have more, so that a small
+/// file with many large pictures cannot ask for any amount of memory. A pixel takes six bytes.
+const MAX_EXPORT_PIXELS: u64 = 128 * 1024 * 1024;
+
+struct ExportImage {
+    graphic: SharedGraphic,
+    /// Position in `DecodedGraphic::rasters`.
+    raster_index: usize,
+    pixels: (u32, u32),
+    uses: usize,
+}
+
+impl ExportImage {
+    fn raster<'a>(&self, decoded: &'a DecodedGraphic) -> &'a DecodedRaster {
+        decoded.rasters().nth(self.raster_index).expect("raster counted when collected")
+    }
+}
+
+/// The distinct bitmaps of an export and the order in which the pages draw them.
+struct ExportImages {
+    images: Vec<ExportImage>,
+    /// Index into `images` for every drawn bitmap, page by page in z-order.
+    drawn: Vec<usize>,
+    /// First entry of `drawn` for each page.
+    page_start: Vec<usize>,
+    next: usize,
+    /// Images are written with `1 / shrink` of their width and height.
+    shrink: u32,
+}
+
+impl ExportImages {
+    fn collect(pages: &[&PageLayout], max_pixels: u64) -> Self {
+        let mut out = Self {
+            images: Vec::new(),
+            drawn: Vec::new(),
+            page_start: Vec::new(),
+            next: 0,
+            shrink: 1,
+        };
+        for page in pages {
+            out.page_start.push(out.drawn.len());
+            for_each_box_in_zorder(page, |gbox| {
+                if let Some(fill) = gbox.fill_graphic() {
+                    out.add_graphic(&fill);
+                }
+                if let crate::layout::LayoutBoxContent::Graphic(graphic) = &gbox.content {
+                    out.add_graphic(graphic);
+                }
+            });
+        }
+        while out.total_pixels() > max_pixels && out.shrink < crate::graphics::MAX_GRAPHIC_DIM {
+            out.shrink += 1;
+        }
+        out
+    }
+
+    fn add_graphic(&mut self, graphic: &SharedGraphic) {
+        // All bitmaps of a picture are added together, in order.
+        let known = self.images.iter().position(|i| i.graphic.same_source(graphic));
+        let first = known.unwrap_or(self.images.len());
+        if known.is_none() {
+            for (raster_index, r) in graphic.decoded().rasters().enumerate() {
+                self.images.push(ExportImage {
+                    graphic: graphic.clone(),
+                    raster_index,
+                    pixels: (r.width, r.height),
+                    uses: 0,
+                });
+            }
+        }
+        for index in first..self.images.len() {
+            if !self.images[index].graphic.same_source(graphic) {
+                break;
+            }
+            self.images[index].uses += 1;
+            self.drawn.push(index);
+        }
+    }
+
+    fn scaled(&self, (w, h): (u32, u32)) -> (u32, u32) {
+        (w.div_ceil(self.shrink), h.div_ceil(self.shrink))
+    }
+
+    fn scaled_size(&self, r: &DecodedRaster) -> (u32, u32) {
+        self.scaled((r.width, r.height))
+    }
+
+    fn total_pixels(&self) -> u64 {
+        let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+        self.images.iter().map(|i| area(self.scaled(i.pixels))).sum()
+    }
+
+    /// Bytes that the image data adds to the output.
+    fn output_len(&self) -> usize {
+        ascii_hex_len(usize::try_from(self.total_pixels() * 3).unwrap_or(0))
+    }
+
+    /// Index of the next bitmap to draw, and whether it is drawn more than once.
+    fn next_image(&mut self) -> Option<(usize, bool)> {
+        let index = *self.drawn.get(self.next)?;
+        self.next += 1;
+        Some((index, self.images[index].uses > 1))
+    }
+
+    /// `(width, height, RGB888)` over white; reduced images average the pixels they merge.
+    fn pixels(&self, r: &DecodedRaster) -> (u32, u32, Vec<u8>) {
+        let rgb = r.composite_over_white_rgb888();
+        if self.shrink == 1 {
+            return (r.width, r.height, rgb);
+        }
+        let (w, h) = self.scaled_size(r);
+        let (step, src_w, src_h) = (self.shrink as usize, r.width as usize, r.height as usize);
+        let mut out = Vec::with_capacity(w as usize * h as usize * 3);
+        for y0 in (0..src_h).step_by(step) {
+            for x0 in (0..src_w).step_by(step) {
+                let mut sum = [0u32; 3];
+                let mut n = 0u32;
+                for y in y0..(y0 + step).min(src_h) {
+                    for x in x0..(x0 + step).min(src_w) {
+                        let at = (y * src_w + x) * 3;
+                        for (s, v) in sum.iter_mut().zip(&rgb[at..at + 3]) {
+                            *s += u32::from(*v);
+                        }
+                        n += 1;
+                    }
+                }
+                out.extend(sum.map(|s| ((s + n / 2) / n) as u8));
+            }
+        }
+        (w, h, out)
+    }
+}
+
+/// Watermarks shown on more than one page. Like pictures, each is written to the file once.
+struct SharedWatermarks<'a> {
+    /// The first page each one is shown on.
+    first_pages: Vec<&'a PageLayout>,
+    /// Index into `first_pages` for every page that shows one of them.
+    of_page: Vec<Option<usize>>,
+}
+
+impl<'a> SharedWatermarks<'a> {
+    fn collect(pages: &[&'a PageLayout]) -> Self {
+        let mut found: Vec<(&PageLayout, usize)> = Vec::new();
+        let mut of_page = Vec::with_capacity(pages.len());
+        for &page in pages {
+            if page.watermark_lines.is_empty() {
+                of_page.push(None);
+                continue;
+            }
+            // A watermark with the page number in it differs on every page: compare a few only.
+            let index = (found.len().saturating_sub(8)..found.len()).rev().find(|&i| {
+                let first = found[i].0;
+                first.page_height_wpu == page.page_height_wpu
+                    && first.watermark_lines == page.watermark_lines
+            });
+            let index = index.unwrap_or_else(|| {
+                found.push((page, 0));
+                found.len() - 1
+            });
+            found[index].1 += 1;
+            of_page.push(Some(index));
+        }
+        let mut first_pages = Vec::new();
+        let shared: Vec<Option<usize>> = found
+            .into_iter()
+            .map(|(page, uses)| {
+                (uses > 1).then(|| {
+                    first_pages.push(page);
+                    first_pages.len() - 1
+                })
+            })
+            .collect();
+        for index in &mut of_page {
+            *index = index.and_then(|i| shared[i]);
+        }
+        Self { first_pages, of_page }
+    }
+}
+
+/// Define procedures that draw the watermark of `page`, and return the code that runs them.
+fn define_ps_watermark(
+    ps: &mut String,
+    index: usize,
+    page: &PageLayout,
+    registry: &FontRegistry,
+) -> String {
+    let mut body = String::from("0 0 0 setrgbcolor\n");
+    render_ps_lines(
+        &mut body,
+        page.watermark_lines.iter(),
+        page.page_height_wpu,
+        registry,
+        &mut None,
+        &mut (0, 0, 0),
+    );
+    let mut calls = String::from("gsave\n");
+    // A procedure is an array, which older interpreters limit to 65535 elements.
+    let lines: Vec<&str> = body.lines().collect();
+    for (part, chunk) in lines.chunks(4096).enumerate() {
+        let _ = writeln!(ps, "/WE_Wm{index}_{part} {{");
+        for line in chunk {
+            ps.push_str(line);
+            ps.push('\n');
+        }
+        ps.push_str("} bind def\n");
+        let _ = writeln!(calls, "WE_Wm{index}_{part}");
+    }
+    calls.push_str("grestore\n");
+    calls
+}
+
+fn ps_image_name(index: usize) -> String {
+    format!("WE_Im{}", index + 1)
 }
 
 fn rect_wpu_to_centipt(
@@ -1433,6 +1769,8 @@ fn equation_as_layout_line(
         g.baseline_y_wpu += oy;
     }
     crate::layout::LayoutLine {
+        tab_ends: Vec::new(),
+        boxes: Vec::new(),
         line_index: 0,
         start_token: 0,
         end_token: 0,
@@ -1476,7 +1814,7 @@ fn vector_text_runs(
     .clamp(200, 12_000) as u32;
     let size_c = size_50pt_to_centipt(scaled_50pt);
     let style = FontStyle {
-        family: crate::layout::DEFAULT_FONT_FAMILY.to_string(),
+        family: crate::layout::DEFAULT_FONT_FAMILY.into(),
         size_50pt: scaled_50pt,
         bold,
         italic: false,
@@ -1578,23 +1916,43 @@ fn emit_ps_raster(
     y_bot_c: i64,
     w_c: i64,
     h_c: i64,
-    raster: &crate::graphics::DecodedRaster,
+    raster: &DecodedRaster,
+    images: &mut ExportImages,
 ) {
-    if w_c <= 0 || h_c <= 0 || raster.width == 0 || raster.height == 0 {
+    let Some((index, repeated)) = images.next_image() else {
+        return;
+    };
+    if w_c <= 0 || h_c <= 0 {
         return;
     }
-    let rgb = raster.composite_over_white_rgb888();
-    let hex = encode_ascii_hex_rgb888(&rgb);
     let _ = writeln!(ps, "gsave");
     let _ = writeln!(ps, "{} {} translate", fmt_centipt(x_c), fmt_centipt(y_bot_c));
     let _ = writeln!(ps, "{} {} scale", fmt_centipt(w_c), fmt_centipt(h_c));
-    let _ = writeln!(
-        ps,
-        "{} {} 8 [{} 0 0 -{} 0 {}] currentfile /ASCIIHexDecode filter false 3 colorimage",
-        raster.width, raster.height, raster.width, raster.height, raster.height
-    );
-    ps.push_str(&hex);
-    ps.push_str("\ngrestore\n");
+    if repeated {
+        let (w, h) = images.scaled_size(raster);
+        let name = ps_image_name(index);
+        let _ = writeln!(ps, "{name} 0 setfileposition");
+        let _ = writeln!(ps, "{w} {h} 8 [{w} 0 0 -{h} 0 {h}] {name} false 3 colorimage");
+        ps.push_str("grestore\n");
+    } else {
+        let (w, h, rgb) = images.pixels(raster);
+        let _ = writeln!(
+            ps,
+            "{w} {h} 8 [{w} 0 0 -{h} 0 {h}] currentfile /ASCIIHexDecode filter false 3 colorimage"
+        );
+        push_ascii_hex_rgb888(ps, &rgb);
+        ps.push_str("\ngrestore\n");
+    }
+}
+
+/// Matrix that turns text around its content rectangle by quarter turns, counterclockwise.
+fn turn_matrix(turns: u8, x: i64, y: i64, w: i64, h: i64) -> String {
+    let (m, e, f) = match turns & 3 {
+        1 => ("0 1 -1 0", x + y + h, y - x),
+        2 => ("-1 0 0 -1", 2 * x + w, 2 * y + h),
+        _ => ("0 -1 1 0", x + w - y - h, x + y + h),
+    };
+    format!("{m} {} {}", fmt_centipt(e), fmt_centipt(f))
 }
 
 fn render_ps_graphics_box(
@@ -1604,12 +1962,19 @@ fn render_ps_graphics_box(
     registry: &FontRegistry,
     cur_font: &mut Option<(String, i64)>,
     cur_rgb: &mut (u8, u8, u8),
+    images: &mut ExportImages,
 ) {
     use crate::graphics::VectorPrimitive;
     use crate::layout::LayoutBoxContent;
 
     // 1. Background fill.
-    if let Some(fill) = &gbox.fill_rect {
+    if let (Some(fill), Some(graphic)) = (&gbox.fill_rect, gbox.fill_graphic()) {
+        let (x, y, w, h) =
+            rect_wpu_to_centipt(page_height_wpu, fill.x_wpu, fill.y_wpu, fill.width_wpu, fill.height_wpu);
+        if let DecodedGraphic::Raster(r) = &*graphic.decoded() {
+            emit_ps_raster(ps, x, y, w, h, r, images);
+        }
+    } else if let Some(fill) = &gbox.fill_rect {
         emit_ps_rgb(ps, cur_rgb, (fill.rgb[0], fill.rgb[1], fill.rgb[2]));
         let (x_c, y_c, w_c, h_c) =
             rect_wpu_to_centipt(page_height_wpu, fill.x_wpu, fill.y_wpu, fill.width_wpu, fill.height_wpu);
@@ -1631,11 +1996,13 @@ fn render_ps_graphics_box(
         gbox.content_w_wpu,
         gbox.content_h_wpu,
     );
-    match &gbox.content {
-        LayoutBoxContent::Raster(r) => {
-            emit_ps_raster(ps, ccx, ccy, ccw, cch, r);
+    let graphic = gbox.content.graphic();
+    match (&gbox.content, graphic.as_deref()) {
+        (LayoutBoxContent::Graphic(_), None) => {}
+        (_, Some(DecodedGraphic::Raster(r))) => {
+            emit_ps_raster(ps, ccx, ccy, ccw, cch, r, images);
         }
-        LayoutBoxContent::Vector(vg) => {
+        (_, Some(DecodedGraphic::Vector(vg))) => {
             let saved_rgb = *cur_rgb;
             let saved_font = cur_font.clone();
             ps.push_str("gsave\n");
@@ -1924,6 +2291,7 @@ fn render_ps_graphics_box(
                             (p_br.0 - p_tl.0).abs().max(0),
                             (p_tl.1 - p_br.1).abs().max(0),
                             raster,
+                            images,
                         );
                     }
                 }
@@ -1932,10 +2300,18 @@ fn render_ps_graphics_box(
             *cur_rgb = saved_rgb;
             *cur_font = saved_font;
         }
-        LayoutBoxContent::TextBox { lines } => {
-            render_ps_lines(ps, lines.iter(), page_height_wpu, registry, cur_font, cur_rgb);
+        (LayoutBoxContent::TextBox { lines }, None) => {
+            if gbox.text_turns & 3 != 0 {
+                let saved = (*cur_rgb, cur_font.clone());
+                let _ = writeln!(ps, "gsave [{}] concat", turn_matrix(gbox.text_turns, ccx, ccy, ccw, cch));
+                render_ps_lines(ps, lines.iter(), page_height_wpu, registry, cur_font, cur_rgb);
+                ps.push_str("grestore\n");
+                (*cur_rgb, *cur_font) = saved;
+            } else {
+                render_ps_lines(ps, lines.iter(), page_height_wpu, registry, cur_font, cur_rgb);
+            }
         }
-        LayoutBoxContent::Equation(eq) => {
+        (LayoutBoxContent::Equation(eq), None) => {
             let (ox, oy) = crate::layout::equation_origin_wpu(gbox, eq);
             for rule in &eq.rules {
                 let shifted = crate::layout::LayoutRule {
@@ -2013,13 +2389,21 @@ fn render_ps_graphics_box(
     }
 }
 
-fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegistry) {
+fn render_ps_page_body(
+    ps: &mut String,
+    layout: &PageLayout,
+    registry: &FontRegistry,
+    images: &mut ExportImages,
+    shared_watermark: Option<&str>,
+) {
     let mut cur_font: Option<(String, i64)> = None;
     let mut cur_rgb: (u8, u8, u8) = (0, 0, 0);
     ps.push_str("0 0 0 setrgbcolor\n");
 
     // 0. Centered watermark underlay strictly beneath table fills, rules, and foreground text.
-    if !layout.watermark_lines.is_empty() {
+    if let Some(calls) = shared_watermark {
+        ps.push_str(calls);
+    } else if !layout.watermark_lines.is_empty() {
         render_ps_lines(
             ps,
             layout.watermark_lines.iter(),
@@ -2032,7 +2416,7 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
 
     for gbox in &layout.graphics_boxes {
         if gbox.wrap == crate::codes::BoxWrapType::NoWrapBehind {
-            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb);
+            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb, images);
         }
     }
 
@@ -2070,7 +2454,7 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
         if gbox.wrap != crate::codes::BoxWrapType::NoWrapBehind
             && gbox.wrap != crate::codes::BoxWrapType::NoWrapInFront
         {
-            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb);
+            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb, images);
         }
     }
 
@@ -2085,7 +2469,7 @@ fn render_ps_page_body(ps: &mut String, layout: &PageLayout, registry: &FontRegi
 
     for gbox in &layout.graphics_boxes {
         if gbox.wrap == crate::codes::BoxWrapType::NoWrapInFront {
-            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb);
+            render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb, images);
         }
     }
 }
@@ -2099,12 +2483,14 @@ fn render_ps_lines<'a>(
     cur_rgb: &mut (u8, u8, u8),
 ) {
     for line in lines {
-        // 1. Merged reverse-video background boxes.
+        // 1. Merged highlight and reverse-video background boxes.
         let mut rev_boxes = Vec::new();
         for g in &line.glyphs {
             if g.reverse_video {
                 let (bx, by, bw, bh) = reverse_box_centipt(page_height_wpu, g);
                 rev_boxes.push((bx, by, bw, bh, (0, 0, 0)));
+            } else if let Some([r, g_, b]) = g.highlight_rgb {
+                rev_boxes.push(highlight_box_centipt(page_height_wpu, line, g, (r, g_, b)));
             }
         }
         for (bx, by, bw, bh, rgb) in merge_horizontal_rects(rev_boxes) {
@@ -2146,7 +2532,8 @@ fn render_ps_lines<'a>(
                 ("/Symbol".to_string(), format_byte_literal(sym_byte))
             } else {
                 let font_name = registry.font_name_for(&g.style);
-                (format!("/WE_{font_name}"), format_glyph_string(g.ch))
+                let slanted = if registry.is_slanted(&g.style) { "_Slanted" } else { "" };
+                (format!("/WE_{font_name}{slanted}"), format_glyph_string(g.ch))
             };
 
             if cur_font
@@ -2202,7 +2589,9 @@ pub fn export_pdf(layout: &PageLayout) -> Vec<u8> {
 
 /// Export all pages of a `DocumentLayout` as deterministic PDF 1.4 bytes (Base-14).
 pub fn export_pdf_document(layout: &DocumentLayout) -> Vec<u8> {
-    let refs: Vec<&PageLayout> = layout.pages.iter().collect();
+    let refs: Vec<&PageLayout> = layout.pages.iter().map(|p| &**p).collect();
+    let sheets = compose_sheets(&refs);
+    let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     export_pdf_pages(&refs, &ExportOptions::default(), None)
 }
 
@@ -2215,7 +2604,9 @@ pub fn export_pdf_with_options(
     let indices = options
         .page_subset
         .select_indices(layout.pages.len(), options.reverse_order)?;
-    let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &layout.pages[i]).collect();
+    let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &*layout.pages[i]).collect();
+    let sheets = compose_sheets(&refs);
+    let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     Ok(export_pdf_pages(&refs, options, fonts))
 }
 
@@ -2279,18 +2670,19 @@ fn emit_pdf_raster(
     y_bot_c: i64,
     w_c: i64,
     h_c: i64,
-    img_name: &str,
+    img_index: usize,
 ) {
     if w_c <= 0 || h_c <= 0 {
         return;
     }
     let _ = writeln!(
         content,
-        "q\n{} 0 0 {} {} {} cm\n/{img_name} Do\nQ",
+        "q\n{} 0 0 {} {} {} cm\n/Im{} Do\nQ",
         fmt_centipt(w_c),
         fmt_centipt(h_c),
         fmt_centipt(x_c),
-        fmt_centipt(y_bot_c)
+        fmt_centipt(y_bot_c),
+        img_index + 1
     );
 }
 
@@ -2301,7 +2693,7 @@ fn render_pdf_graphics_box(
     page_height_wpu: i32,
     registry: &FontRegistry,
     res_map: &BTreeMap<String, String>,
-    page_img_names: &[String],
+    page_images: &[usize],
     img_cursor: &mut usize,
     in_text: &mut bool,
     cur_font: &mut Option<(String, i64)>,
@@ -2319,7 +2711,15 @@ fn render_pdf_graphics_box(
     };
 
     // 1. Background fill.
-    if let Some(fill) = &gbox.fill_rect {
+    if let (Some(fill), true) = (&gbox.fill_rect, gbox.fill_pattern.is_some()) {
+        close_text(content, in_text);
+        let (x, y, w, h) =
+            rect_wpu_to_centipt(page_height_wpu, fill.x_wpu, fill.y_wpu, fill.width_wpu, fill.height_wpu);
+        if let Some(index) = page_images.get(*img_cursor) {
+            emit_pdf_raster(content, x, y, w, h, *index);
+        }
+        *img_cursor += 1;
+    } else if let Some(fill) = &gbox.fill_rect {
         close_text(content, in_text);
         emit_pdf_rgb(content, cur_rgb, (fill.rgb[0], fill.rgb[1], fill.rgb[2]));
         let (x_c, y_c, w_c, h_c) =
@@ -2342,17 +2742,17 @@ fn render_pdf_graphics_box(
         gbox.content_w_wpu,
         gbox.content_h_wpu,
     );
-    match &gbox.content {
-        LayoutBoxContent::Raster(r) => {
+    let graphic = gbox.content.graphic();
+    match (&gbox.content, graphic.as_deref()) {
+        (LayoutBoxContent::Graphic(_), None) => {}
+        (_, Some(DecodedGraphic::Raster(_))) => {
             close_text(content, in_text);
-            if r.width > 0 && r.height > 0 {
-                if let Some(name) = page_img_names.get(*img_cursor) {
-                    emit_pdf_raster(content, ccx, ccy, ccw, cch, name);
-                }
-                *img_cursor += 1;
+            if let Some(index) = page_images.get(*img_cursor) {
+                emit_pdf_raster(content, ccx, ccy, ccw, cch, *index);
             }
+            *img_cursor += 1;
         }
-        LayoutBoxContent::Vector(vg) => {
+        (_, Some(DecodedGraphic::Vector(vg))) => {
             close_text(content, in_text);
             let saved_rgb = *cur_rgb;
             let saved_font = cur_font.clone();
@@ -2642,31 +3042,29 @@ fn render_pdf_graphics_box(
                         y,
                         w,
                         h,
-                        raster,
+                        raster: _,
                     } => {
                         close_text(content, in_text);
-                        if raster.width > 0 && raster.height > 0 {
-                            let p_tl = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x, *y);
-                            let p_br = vec_pt_centipt(
-                                gbox,
-                                vw,
-                                vh,
-                                page_height_wpu,
-                                x.saturating_add(*w),
-                                y.saturating_add(*h),
+                        let p_tl = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x, *y);
+                        let p_br = vec_pt_centipt(
+                            gbox,
+                            vw,
+                            vh,
+                            page_height_wpu,
+                            x.saturating_add(*w),
+                            y.saturating_add(*h),
+                        );
+                        if let Some(index) = page_images.get(*img_cursor) {
+                            emit_pdf_raster(
+                                content,
+                                p_tl.0.min(p_br.0),
+                                p_tl.1.min(p_br.1),
+                                (p_br.0 - p_tl.0).abs().max(0),
+                                (p_tl.1 - p_br.1).abs().max(0),
+                                *index,
                             );
-                            if let Some(name) = page_img_names.get(*img_cursor) {
-                                emit_pdf_raster(
-                                    content,
-                                    p_tl.0.min(p_br.0),
-                                    p_tl.1.min(p_br.1),
-                                    (p_br.0 - p_tl.0).abs().max(0),
-                                    (p_tl.1 - p_br.1).abs().max(0),
-                                    name,
-                                );
-                            }
-                            *img_cursor += 1;
                         }
+                        *img_cursor += 1;
                     }
                 }
             }
@@ -2676,7 +3074,13 @@ fn render_pdf_graphics_box(
             *cur_font = saved_font;
             *cur_tr = saved_tr;
         }
-        LayoutBoxContent::TextBox { lines } => {
+        (LayoutBoxContent::TextBox { lines }, None) => {
+            let saved = (*cur_rgb, cur_font.clone(), *cur_tr);
+            let turned = gbox.text_turns & 3 != 0;
+            if turned {
+                close_text(content, in_text);
+                let _ = writeln!(content, "q {} cm", turn_matrix(gbox.text_turns, ccx, ccy, ccw, cch));
+            }
             render_pdf_lines(
                 content,
                 lines.iter(),
@@ -2688,8 +3092,13 @@ fn render_pdf_graphics_box(
                 cur_rgb,
                 cur_tr,
             );
+            if turned {
+                close_text(content, in_text);
+                content.push_str("Q\n");
+                (*cur_rgb, *cur_font, *cur_tr) = saved;
+            }
         }
-        LayoutBoxContent::Equation(eq) => {
+        (LayoutBoxContent::Equation(eq), None) => {
             let (ox, oy) = crate::layout::equation_origin_wpu(gbox, eq);
             if !eq.rules.is_empty() || !eq.segments.is_empty() {
                 close_text(content, in_text);
@@ -2802,11 +3211,38 @@ fn for_each_box_in_zorder<'a>(
     }
 }
 
+/// Content stream with only the watermark of `layout`, which leaves the graphics state as it was.
+fn render_pdf_watermark_stream(
+    layout: &PageLayout,
+    registry: &FontRegistry,
+    res_map: &BTreeMap<String, String>,
+) -> String {
+    let mut content = String::from("q\n0 0 0 rg 0 0 0 RG\n");
+    let mut in_text = false;
+    render_pdf_lines(
+        &mut content,
+        layout.watermark_lines.iter(),
+        layout.page_height_wpu,
+        registry,
+        res_map,
+        &mut in_text,
+        &mut None,
+        &mut (0, 0, 0),
+        &mut 0,
+    );
+    if in_text {
+        content.push_str("ET\n");
+    }
+    content.push_str("Q\n");
+    content
+}
+
 fn render_pdf_page_stream(
     layout: &PageLayout,
     registry: &FontRegistry,
     res_map: &BTreeMap<String, String>,
-    page_img_names: &[String],
+    page_images: &[usize],
+    watermark_is_shared: bool,
 ) -> String {
     let mut content = String::new();
     let mut in_text = false;
@@ -2816,7 +3252,7 @@ fn render_pdf_page_stream(
     let mut img_cursor = 0usize;
 
     content.push_str("0 0 0 rg 0 0 0 RG\n");
-    if !layout.watermark_lines.is_empty() {
+    if !watermark_is_shared && !layout.watermark_lines.is_empty() {
         render_pdf_lines(
             &mut content,
             layout.watermark_lines.iter(),
@@ -2841,7 +3277,7 @@ fn render_pdf_page_stream(
                 layout.page_height_wpu,
                 registry,
                 res_map,
-                page_img_names,
+                page_images,
                 &mut img_cursor,
                 &mut in_text,
                 &mut cur_font,
@@ -2894,7 +3330,7 @@ fn render_pdf_page_stream(
                 layout.page_height_wpu,
                 registry,
                 res_map,
-                page_img_names,
+                page_images,
                 &mut img_cursor,
                 &mut in_text,
                 &mut cur_font,
@@ -2924,7 +3360,7 @@ fn render_pdf_page_stream(
                 layout.page_height_wpu,
                 registry,
                 res_map,
-                page_img_names,
+                page_images,
                 &mut img_cursor,
                 &mut in_text,
                 &mut cur_font,
@@ -2952,12 +3388,14 @@ fn render_pdf_lines<'a>(
     cur_tr: &mut u8,
 ) {
     for line in lines {
-        // 1. Merged reverse-video background boxes.
+        // 1. Merged highlight and reverse-video background boxes.
         let mut rev_boxes = Vec::new();
         for g in &line.glyphs {
             if g.reverse_video {
                 let (bx, by, bw, bh) = reverse_box_centipt(page_height_wpu, g);
                 rev_boxes.push((bx, by, bw, bh, (0, 0, 0)));
+            } else if let Some([r, g_, b]) = g.highlight_rgb {
+                rev_boxes.push(highlight_box_centipt(page_height_wpu, line, g, (r, g_, b)));
             }
         }
         let rev_merged = merge_horizontal_rects(rev_boxes);
@@ -3015,6 +3453,7 @@ fn render_pdf_lines<'a>(
             } else {
                 (registry.font_name_for(&g.style), format_glyph_string(g.ch))
             };
+            let matrix = registry.pdf_text_matrix(&g.style, g.ch);
 
             if cur_font
                 .as_ref()
@@ -3032,7 +3471,7 @@ fn render_pdf_lines<'a>(
                 emit_pdf_rgb(content, cur_rgb, (128, 128, 128));
                 let _ = writeln!(
                     content,
-                    "1 0 0 1 {} {} Tm {lit} Tj",
+                    "{matrix} {} {} Tm {lit} Tj",
                     fmt_centipt(x_c + 60),
                     fmt_centipt(y_c - 60)
                 );
@@ -3048,7 +3487,7 @@ fn render_pdf_lines<'a>(
             emit_pdf_rgb(content, cur_rgb, fg_rgb);
             let _ = writeln!(
                 content,
-                "1 0 0 1 {} {} Tm {lit} Tj",
+                "{matrix} {} {} Tm {lit} Tj",
                 fmt_centipt(x_c),
                 fmt_centipt(y_c)
             );
@@ -3254,48 +3693,15 @@ fn export_pdf_pages(
     }
 
     // Pre-allocate PDF Image XObjects strictly AFTER info_id and annot_objects.
-    let mut page_img_names: Vec<Vec<String>> = vec![Vec::new(); n];
-    let mut page_img_objs: Vec<Vec<(String, usize)>> = vec![Vec::new(); n];
-    let mut image_objects: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut next_img_id = info_id + 1 + annot_objects.len();
-    let mut global_img_idx = 0usize;
-    let mut push_raster = |page_i: usize, r: &crate::graphics::DecodedRaster| {
-        if r.width == 0 || r.height == 0 {
-            return;
-        }
-        global_img_idx += 1;
-        let oid = next_img_id;
-        next_img_id += 1;
-        let name = format!("Im{global_img_idx}");
-        let rgb = r.composite_over_white_rgb888();
-        let hex = encode_ascii_hex_rgb888(&rgb);
-        let hex_bytes = hex.as_bytes();
-        let mut body = format!(
-            "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n",
-            r.width,
-            r.height,
-            hex_bytes.len()
-        )
-        .into_bytes();
-        body.extend_from_slice(hex_bytes);
-        body.extend_from_slice(b"\nendstream");
-        page_img_names[page_i].push(name.clone());
-        page_img_objs[page_i].push((name, oid));
-        image_objects.push((oid, body));
+    // A picture shown more than once is one object.
+    let images = ExportImages::collect(pages, MAX_EXPORT_PIXELS);
+    let first_img_id = info_id + 1 + annot_objects.len();
+    let watermarks = SharedWatermarks::collect(pages);
+    let first_watermark_id = first_img_id + images.images.len();
+    let page_images = |i: usize| -> &[usize] {
+        let end = images.page_start.get(i + 1).copied().unwrap_or(images.drawn.len());
+        &images.drawn[images.page_start[i]..end]
     };
-    for (i, layout) in pages.iter().enumerate() {
-        for_each_box_in_zorder(layout, |gbox| match &gbox.content {
-            crate::layout::LayoutBoxContent::Raster(r) => push_raster(i, r),
-            crate::layout::LayoutBoxContent::Vector(vg) => {
-                for prim in &vg.primitives {
-                    if let crate::graphics::VectorPrimitive::Raster { raster, .. } = prim {
-                        push_raster(i, raster);
-                    }
-                }
-            }
-            _ => {}
-        });
-    }
 
     // Assemble PDF 1.4 binary with exact byte-offset xref table.
     let mut pdf = Vec::<u8>::new();
@@ -3350,24 +3756,34 @@ fn export_pdf_pages(
                 .collect();
             format!(" /Annots [{}]", refs.join(" "))
         };
-        let xobj_part = if page_img_objs[i].is_empty() {
+        let xobj_part = if page_images(i).is_empty() {
             String::new()
         } else {
             let mut s = String::from(" /XObject <<");
-            for (nm, oid) in &page_img_objs[i] {
-                let _ = write!(s, " /{nm} {oid} 0 R");
+            for k in page_images(i).iter().collect::<BTreeSet<_>>() {
+                let _ = write!(s, " /Im{} {} 0 R", k + 1, first_img_id + k);
             }
             s.push_str(" >>");
             s
         };
+        let contents = match watermarks.of_page[i] {
+            Some(w) => format!("[{} 0 R {content_obj_id} 0 R]", first_watermark_id + w),
+            None => format!("{content_obj_id} 0 R"),
+        };
         let page_dict = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font <<{font_res} >>{xobj_part} >> /Contents {content_obj_id} 0 R{annots_part} >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font <<{font_res} >>{xobj_part} >> /Contents {contents}{annots_part} >>",
             fmt_centipt(pw_c),
             fmt_centipt(ph_c)
         );
         push_obj(&mut pdf, &mut offsets, page_obj_id, page_dict.as_bytes());
 
-        let content = render_pdf_page_stream(layout, &registry, &res_map, &page_img_names[i]);
+        let content = render_pdf_page_stream(
+            layout,
+            &registry,
+            &res_map,
+            page_images(i),
+            watermarks.of_page[i].is_some(),
+        );
         let content_bytes = content.as_bytes();
         let mut stream_obj =
             format!("<< /Length {} >>\nstream\n", content_bytes.len()).into_bytes();
@@ -3415,8 +3831,21 @@ fn export_pdf_pages(
                         w.to_string()
                     })
                     .collect();
+                let overrides = superior_digit_overrides(afm);
+                let encoding = if overrides.is_empty() {
+                    "/WinAnsiEncoding".to_string()
+                } else {
+                    let diffs: Vec<String> = overrides
+                        .iter()
+                        .map(|(code, glyph)| format!("{code} /{glyph}"))
+                        .collect();
+                    format!(
+                        "<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [{}] >>",
+                        diffs.join(" ")
+                    )
+                };
                 let font_dict = format!(
-                    "<< /Type /Font /Subtype /Type1 /BaseFont /{ps_name} /FirstChar 32 /LastChar 255 /Widths [{}] /Encoding /WinAnsiEncoding /FontDescriptor {desc_id} 0 R /ToUnicode {tounicode_id} 0 R >>",
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /{ps_name} /FirstChar 32 /LastChar 255 /Widths [{}] /Encoding {encoding} /FontDescriptor {desc_id} 0 R /ToUnicode {tounicode_id} 0 R >>",
                     widths.join(" ")
                 );
                 push_obj(&mut pdf, &mut offsets, obj_id, font_dict.as_bytes());
@@ -3484,8 +3913,29 @@ fn export_pdf_pages(
     for (aid, body) in annot_objects {
         push_obj(&mut pdf, &mut offsets, aid, body.as_bytes());
     }
-    for (oid, body) in image_objects {
-        push_obj(&mut pdf, &mut offsets, oid, &body);
+    // Exact, because growing by doubling could need twice the memory; the rest is the xref table.
+    pdf.reserve_exact(images.output_len() + 512 * images.images.len() + 20 * offsets.len() + 1024);
+    for (index, image) in images.images.iter().enumerate() {
+        let (w, h, rgb) = images.pixels(image.raster(&image.graphic.decoded()));
+        let mut hex = String::new();
+        push_ascii_hex_rgb888(&mut hex, &rgb);
+        drop(rgb);
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            format!(
+                "{} 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n",
+                first_img_id + index,
+                hex.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(hex.as_bytes());
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    for (index, page) in watermarks.first_pages.iter().enumerate() {
+        let content = render_pdf_watermark_stream(page, &registry, &res_map);
+        let body = format!("<< /Length {} >>\nstream\n{content}endstream", content.len());
+        push_obj(&mut pdf, &mut offsets, first_watermark_id + index, body.as_bytes());
     }
 
     let xref_offset = pdf.len();
@@ -3880,7 +4330,6 @@ mod tests {
             &crate::codes::HyperlinkDef {
                 target: "https://example.org/spec".to_string(),
                 bookmark: String::new(),
-                is_button: false,
             },
             "SpecLink",
         );
@@ -3889,7 +4338,6 @@ mod tests {
             &crate::codes::HyperlinkDef {
                 target: String::new(),
                 bookmark: "TargetBm".to_string(),
-                is_button: true,
             },
             "Jump",
         );
@@ -3921,6 +4369,81 @@ mod tests {
         assert!(pdf.contains("/Subtype /Link"));
         assert!(pdf.contains("/URI (https://example.org/spec)"));
         assert!(pdf.contains("/Dest [5 0 R /XYZ null "));
+    }
+
+    #[test]
+    fn a_watermark_on_many_pages_is_written_once() {
+        let mut doc = Document::new();
+        let text: Vec<Token> = "Draft (only)".chars().map(Token::Char).collect();
+        doc.insert_watermark(
+            crate::codes::WatermarkKind::WatermarkA,
+            crate::codes::HeaderFooterOccurrence::Every,
+            &text,
+            None,
+        );
+        for _ in 0..19 {
+            doc.insert_str("Body");
+            doc.insert_token(Token::HardPage);
+        }
+        let layout = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+        assert_eq!(layout.pages.len(), 20);
+        let pdf = export_pdf_document(&layout);
+        assert_valid_pdf_xref(&pdf);
+        let pdf = String::from_utf8_lossy(&pdf);
+        assert_eq!(pdf.matches("(D) Tj").count(), 1);
+        let shared = pdf.split("/Contents [").nth(1).unwrap().split(' ').next().unwrap();
+        assert_eq!(pdf.matches(&format!("/Contents [{shared} 0 R ")).count(), 20);
+        assert!(pdf.contains(&format!("\n{shared} 0 obj\n<< /Length ")));
+        let ps = String::from_utf8(export_postscript_document(&layout)).unwrap();
+        assert_eq!(ps.matches("(D) ").count(), 1);
+        assert_eq!(ps.matches("gsave\nWE_Wm0_0\ngrestore\n").count(), 20);
+
+        // On one page only it stays part of that page.
+        let one = export_pdf_with_options(
+            &layout,
+            &ExportOptions { page_subset: PageSubset::parse("3").unwrap(), ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let one = String::from_utf8_lossy(&one);
+        assert!(!one.contains("/Contents [") && one.contains("(D) Tj"));
+    }
+
+    #[test]
+    fn exported_images_are_reduced_to_the_pixel_limit() {
+        let raster = DecodedRaster {
+            width: 5,
+            height: 3,
+            rgba: (0..15u8).flat_map(|i| [i * 10, 0, 255, 255]).collect(),
+        };
+        let mut page = layout_document(&Document::new(), &FallbackMetrics, &LayoutOptions::default());
+        let mut doc = Document::new();
+        doc.insert_vector_box(
+            &crate::chart::VectorScene {
+                width_wpu: 100,
+                height_wpu: 100,
+                bg_rgb: None,
+                shapes: Vec::new(),
+            },
+            crate::codes::GraphicsBoxDef::default(),
+            None,
+        );
+        let mut gbox = layout_document(&doc, &FallbackMetrics, &LayoutOptions::default())
+            .graphics_boxes
+            .remove(0);
+        gbox.content = crate::layout::LayoutBoxContent::Graphic(
+            DecodedGraphic::Raster(raster.clone()).into(),
+        );
+        page.graphics_boxes = vec![gbox];
+
+        let full = ExportImages::collect(&[&page], 15);
+        assert_eq!((full.shrink, full.total_pixels()), (1, 15));
+        let half = ExportImages::collect(&[&page], 14);
+        let (w, h, rgb) = half.pixels(&raster);
+        assert_eq!((half.shrink, half.total_pixels(), w, h), (2, 6, 3, 2));
+        // 0, 10, 50, 60 -> 30; the last column and row merge fewer pixels.
+        assert_eq!(rgb[..9], [30, 0, 255, 50, 0, 255, 65, 0, 255]);
+        assert_eq!(rgb[9..], [105, 0, 255, 125, 0, 255, 140, 0, 255]);
     }
 
     #[test]

@@ -667,7 +667,7 @@ def run_wp_cli_only(wp_cli: Path, out_dir: Path, font_dirs: list[Path]) -> tuple
         and "fn=1 bm=1 gb=1 t=1 c=B2" in mac_text
         and "wordexact" in mac_text
         and "sp=True" in mac_text
-        and "[MRG:FIELD(Name)]" in mac_codes
+        and "[MRG: FIELD]Name[MRG: FIELD]" in mac_codes
     )
     macro_sha = sha256_file(macro_out)
 

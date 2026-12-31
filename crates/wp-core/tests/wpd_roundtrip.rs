@@ -97,7 +97,7 @@ fn scratch_document_round_trips_through_wpd_bytes() {
     assert_eq!(loaded.plain_text(), "Clean room\ttest\n");
     assert_eq!(loaded.page().margin_left, Wpu(1800));
     assert_eq!(loaded.open_style_prefix_len(), 2);
-    assert_eq!(loaded.wpd_prefix().unwrap().packets.len(), 4);
+    assert_eq!(loaded.wpd_prefix().unwrap().packets.len(), 9);
 
     // Second save must be byte-for-byte identical.
     assert_eq!(loaded.to_wpd_bytes(), bytes);

@@ -4,12 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use wp_core::layout::FontStyle;
+use wp_core::merge_codes;
 use wp_core::{
-    compare_documents, condense_master_document, decode_wcm_source, encode_wcm_bytes,
+    compare_documents, condense_master_document_with, CondenseOptions, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, export_pdf_with_options,
     export_postscript_with_options, generate_document, remove_compare_markings, sha256_hex,
     AdvanceKind, Attribute, CaseMode, CenterPageMode, ColumnType, CompareGranularity,
-    CompareOptions, CounterAction, CounterPacketDef, CrossRefKind, DefToa, DefToc, Document,
+    CompareOptions, CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document,
     DocumentSummary, ExportMetadata, ExportOptions, FindOptions, FontEmbedMode, FootnoteOptions,
     HeaderFooterKind, HeaderFooterOccurrence, HyperlinkDef, InlineNumberKind, Justification,
     LayoutOptions, MacroHost, MacroRecorder, NoteKind, OutlinePreset, PageNumberMethod,
@@ -124,6 +125,21 @@ pub enum Command {
     InsertPageNumberFormat {
         format: String,
     },
+    /// Set (`value`) or step (`change`: 1 or -1) the `page`, `secondary_page`, `chapter` or `volume`
+    /// number, or set how one of the last three or `total_pages` is written (`method`).
+    SetPartNumber {
+        part: String,
+        #[serde(default)]
+        value: Option<u16>,
+        #[serde(default)]
+        change: Option<i32>,
+        #[serde(default)]
+        method: Option<String>,
+    },
+    /// Show one of these numbers in the text.
+    InsertNumber {
+        part: String,
+    },
     InsertSuppress {
         mask: u8,
     },
@@ -136,6 +152,24 @@ pub enum Command {
         width_wpu: Option<i32>,
         #[serde(default)]
         height_wpu: Option<i32>,
+    },
+    /// Highlight `[start, end)`, or the selection.
+    Highlight {
+        #[serde(default)]
+        start: Option<usize>,
+        #[serde(default)]
+        end: Option<usize>,
+        #[serde(default)]
+        rgb: Option<[u8; 3]>,
+        #[serde(default)]
+        shade: Option<u8>,
+    },
+    /// Take highlighting from `[start, end)`, the selection, or the highlighted text at the cursor.
+    RemoveHighlight {
+        #[serde(default)]
+        start: Option<usize>,
+        #[serde(default)]
+        end: Option<usize>,
     },
     InsertTextColor {
         r: u8,
@@ -453,6 +487,28 @@ pub enum Command {
         pid: u16,
         text: String,
     },
+    /// Text of the header, footer, watermark, note, comment or box whose code is at `token_index`.
+    GetPartText {
+        token_index: usize,
+    },
+    SetPartText {
+        token_index: usize,
+        text: String,
+    },
+    /// Move and resize the graphics box at `token_index`; offsets are from where it is aligned.
+    ChangeBox {
+        token_index: usize,
+        #[serde(default)]
+        x_offset_wpu: Option<i16>,
+        #[serde(default)]
+        y_offset_wpu: Option<i16>,
+        #[serde(default)]
+        width_wpu: Option<u16>,
+        #[serde(default)]
+        height_wpu: Option<u16>,
+        #[serde(default)]
+        caption: Option<String>,
+    },
     InsertEndnotePlacement {
         #[serde(default)]
         restart_numbering: bool,
@@ -463,7 +519,10 @@ pub enum Command {
     },
     SetNoteMethod {
         kind: String,
+        /// `characters` takes the characters in `characters` in turn.
         method: String,
+        #[serde(default)]
+        characters: String,
     },
     SetFootnoteOptions {
         #[serde(default)]
@@ -515,8 +574,6 @@ pub enum Command {
         #[serde(default)]
         bookmark: String,
         #[serde(default)]
-        is_button: bool,
-        #[serde(default)]
         label: String,
         #[serde(default)]
         start: Option<usize>,
@@ -564,13 +621,23 @@ pub enum Command {
         start: usize,
         end: usize,
     },
+    MarkList {
+        name: String,
+        start: usize,
+        end: usize,
+    },
+    InsertDefList {
+        name: String,
+        #[serde(default)]
+        format: Option<String>,
+    },
     InsertIndexMark {
         heading: String,
         #[serde(default)]
         subheading: String,
     },
     InsertToaFull {
-        section: u8,
+        section: ToaSection,
         short_form: String,
         full_text: String,
     },
@@ -599,15 +666,13 @@ pub enum Command {
         format: Option<String>,
     },
     InsertDefToa {
-        section: u8,
+        section: ToaSection,
         #[serde(default)]
         format: Option<String>,
         #[serde(default = "default_true")]
-        use_passim: bool,
-        #[serde(default = "default_true")]
         underlining_allowed: bool,
-        #[serde(default)]
-        blank_line_between: bool,
+        #[serde(default = "default_true")]
+        combine: bool,
     },
     Generate,
     InsertSubdocLink {
@@ -622,6 +687,12 @@ pub enum Command {
         base_dir: Option<PathBuf>,
         #[serde(default)]
         save_subdocs: bool,
+        /// Also replace files that were changed by something else since they were expanded.
+        #[serde(default)]
+        overwrite_changed: bool,
+        /// Without `save_subdocs`: give up text that is not in the files.
+        #[serde(default)]
+        discard_unsaved: bool,
     },
     CompareWith {
         original: PathBuf,
@@ -677,6 +748,22 @@ pub enum Command {
         #[serde(default)]
         caption: Option<String>,
     },
+    /// A horizontal or vertical graphics line. Without a position it goes from margin to margin,
+    /// horizontal lines on the baseline of the text line and vertical lines at the left margin.
+    InsertGraphicsLine {
+        #[serde(default)]
+        vertical: bool,
+        #[serde(default)]
+        x_wpu: Option<i16>,
+        #[serde(default)]
+        y_wpu: Option<i16>,
+        #[serde(default)]
+        length_wpu: Option<u16>,
+        #[serde(default)]
+        thickness_wpu: Option<u16>,
+        #[serde(default)]
+        rgb: [u8; 3],
+    },
     TableMoveCell {
         dir: String,
         #[serde(default)]
@@ -710,6 +797,24 @@ pub enum Command {
     TableSetRowHeader {
         is_header: bool,
     },
+    /// Name, position, default line, border and fill of the cursor's table.
+    TableSetFormat {
+        format: wp_core::TableFormat,
+    },
+    /// Height, margins, header and page break attributes of a row.
+    TableSetRowFormat {
+        #[serde(default)]
+        row: Option<usize>,
+        format: wp_core::RowFormat,
+    },
+    /// Width, margins, alignment, attributes and number type of a column.
+    TableSetColumnFormat {
+        #[serde(default)]
+        col: Option<usize>,
+        format: wp_core::ColumnFormat,
+    },
+    /// Formats of the cursor's row, column and cell.
+    TableGetFormat,
     TableSetCellStyle {
         #[serde(default)]
         row: Option<usize>,
@@ -765,6 +870,12 @@ pub enum Command {
     InsertMergeField {
         name: String,
     },
+    /// `kind`: `form`, `data` (text), `table_data` or `none`; `data_file`: the file merged with a form.
+    SetMergeFile {
+        kind: String,
+        #[serde(default)]
+        data_file: Option<String>,
+    },
     InsertMergeEndField,
     InsertMergeEndRecord,
     InsertMergeFieldNames {
@@ -797,6 +908,31 @@ pub enum Command {
         include_postnet: bool,
         #[serde(default)]
         append: bool,
+    },
+    /// Insert an automatic date (WP's Date Code).
+    InsertDateCode,
+    /// Set the date format from the cursor on, such as `[Month] [Day], [Year(4)]`.
+    InsertDateFormat {
+        format: String,
+    },
+    /// Bring automatic dates up to date, as WP does when it opens a document.
+    RefreshDates,
+    /// Put labels on the pages from the current one; no preset ends them. With `file`, `preset` is
+    /// the name of a label in that label file (`.lab`) of WP 8.1.
+    InsertLabels {
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        file: Option<PathBuf>,
+    },
+    /// Names of the labels in a label file of WP 8.1.
+    ListLabelFile {
+        path: PathBuf,
+    },
+    /// Divide the pages from the current one; 1 by 1 ends it.
+    SubdividePage {
+        columns: u8,
+        rows: u8,
     },
     CreateLabels {
         #[serde(default)]
@@ -885,7 +1021,8 @@ struct SessionMacroHost<'a> {
     thesaurus: &'a wp_core::Thesaurus,
     fixed_date: Option<&'a str>,
     prefs: &'a Preferences,
-    doc_path: Option<&'a str>,
+    doc_path: &'a mut Option<String>,
+    doc_password: &'a mut Option<String>,
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
 }
@@ -913,7 +1050,16 @@ impl MacroHost for SessionMacroHost<'_> {
         self.prefs
     }
     fn doc_path(&self) -> Option<&str> {
-        self.doc_path
+        self.doc_path.as_deref()
+    }
+    fn set_doc_path(&mut self, path: Option<String>) {
+        *self.doc_path = path;
+    }
+    fn set_doc_password(&mut self, password: Option<String>) {
+        *self.doc_password = password;
+    }
+    fn doc_password(&self) -> Option<&str> {
+        self.doc_password.as_deref()
     }
     fn clipboard_get(&self) -> String {
         self.clipboard.clone()
@@ -956,6 +1102,8 @@ pub struct JsonSession {
     pub clipboard: String,
     pub macro_messages: Vec<String>,
     pub doc_path: Option<String>,
+    /// Password of the file at `doc_path`, so that a macro's `FileSave` keeps it.
+    pub doc_password: Option<String>,
     pub quick_correct: wp_core::QuickCorrectEngine,
     pub thesaurus: wp_core::Thesaurus,
     pub fixed_date: Option<String>,
@@ -977,6 +1125,7 @@ impl JsonSession {
             clipboard: String::new(),
             macro_messages: Vec::new(),
             doc_path: None,
+            doc_password: None,
             quick_correct,
             thesaurus: wp_core::Thesaurus::new(),
             fixed_date: None,
@@ -991,6 +1140,10 @@ impl JsonSession {
         } else {
             Some((anchor.min(cursor), anchor.max(cursor)))
         }
+    }
+
+    fn range_or_selection(&self, start: Option<usize>, end: Option<usize>) -> Option<(usize, usize)> {
+        start.zip(end).or_else(|| self.normalized_selection())
     }
 
     fn delete_active_selection(&mut self) -> Option<usize> {
@@ -1069,42 +1222,6 @@ impl JsonSession {
             "upper_roman" | "roman_upper" => Ok(PageNumberMethod::UpperRoman),
             other => Err(format!("unknown page number method '{other}'").into()),
         }
-    }
-
-    fn parse_hf_tokens(text: &str) -> Vec<Token> {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut out = Vec::new();
-        let mut rest = normalized.as_str();
-        while !rest.is_empty() {
-            if let Some(after) = rest.strip_prefix("[Pg #]") {
-                out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
-                    InlineNumberKind::PageNumber,
-                )));
-                out.push(Token::Char('1'));
-                out.push(Token::RawVariable(
-                    RawVariableFunction::inline_number_off_code(InlineNumberKind::PageNumber),
-                ));
-                rest = after;
-            } else if let Some(after) = rest.strip_prefix("[Total Pgs]") {
-                out.push(Token::RawVariable(RawVariableFunction::inline_number_on_code(
-                    InlineNumberKind::TotalPages,
-                )));
-                out.push(Token::Char('1'));
-                out.push(Token::RawVariable(
-                    RawVariableFunction::inline_number_off_code(InlineNumberKind::TotalPages),
-                ));
-                rest = after;
-            } else {
-                let ch = rest.chars().next().unwrap();
-                match ch {
-                    '\n' => out.push(Token::HardReturn),
-                    '\t' => out.push(Token::Tab),
-                    other => out.push(Token::Char(other)),
-                }
-                rest = &rest[ch.len_utf8()..];
-            }
-        }
-        out
     }
 
     fn insert_typed_text(&mut self, text: &str) {
@@ -1241,7 +1358,7 @@ impl JsonSession {
                     if tok.is_line_break() {
                         break;
                     }
-                    if matches!(tok, Token::Tab)
+                    if tok.is_tab()
                         || matches!(tok, Token::RawVariable(v) if v.is_hard_left_indent())
                     {
                         continue;
@@ -1365,18 +1482,29 @@ impl JsonSession {
         self.execute(cmd)
     }
 
-    pub fn layout_json(&self) -> serde_json::Value {
-        let doc_layout = self.renderer.layout_document_with_options(
+    /// Layout used to store positions in a saved document.
+    /// The fixed date of the session, or the present time.
+    fn now(&self) -> wp_core::dates::DateTime {
+        use wp_core::dates::DateTime;
+        self.fixed_date.as_deref().and_then(DateTime::parse).unwrap_or_else(DateTime::now)
+    }
+
+    fn save_layout(&self) -> wp_core::DocumentLayout {
+        self.renderer.layout_document_with_options(
             &self.doc,
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
                 ..LayoutOptions::default()
             },
-        );
+        )
+    }
+
+    pub fn layout_json(&self) -> serde_json::Value {
+        let doc_layout = self.save_layout();
         let page = doc_layout.first_page();
         let init_style = FontStyle {
-            family: page.initial_font_family.clone(),
+            family: page.initial_font_family.as_str().into(),
             bold: false,
             italic: false,
             size_50pt: page.initial_size_50pt,
@@ -1599,6 +1727,8 @@ impl JsonSession {
         match cmd {
             Command::NewDoc => {
                 self.doc = Document::new();
+                self.doc_path = None;
+                self.doc_password = None;
                 self.selection_anchor = None;
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -1607,7 +1737,9 @@ impl JsonSession {
             Command::OpenWpd { path } => {
                 let bytes = fs::read(&path)?;
                 self.doc = Document::from_wpd_bytes(&bytes)?;
+                wp_core::note_subdocument_files(&mut self.doc, path.parent().unwrap_or(Path::new("")));
                 self.doc_path = Some(path.to_string_lossy().into_owned());
+                self.doc_password = None;
                 self.selection_anchor = None;
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -1621,10 +1753,15 @@ impl JsonSession {
                 }))
             }
             Command::SaveWpd { path } => {
-                let bytes = self.doc.to_wpd_bytes();
+                let bytes = if self.doc.save_needs_layout() {
+                    self.doc.to_wpd_bytes_with_layout(&self.save_layout())
+                } else {
+                    self.doc.to_wpd_bytes()
+                };
                 Self::ensure_parent_dir(&path)?;
-                fs::write(&path, &bytes)?;
+                wp_core::atomic_write(&path, &bytes)?;
                 self.doc_path = Some(path.to_string_lossy().into_owned());
+                self.doc_password = None;
                 let packet_count = self.doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
                 Ok(serde_json::json!({
                     "ok": true,
@@ -1760,7 +1897,7 @@ impl JsonSession {
                     "bottom" => (Token::MarginBottom(wpu), 'b'),
                     other => return Err(format!("unknown margin side '{other}'").into()),
                 };
-                self.doc.insert_token(token);
+                self.doc.insert_margin(token);
                 self.macro_recorder
                     .record(RecordedAction::Margin { side: sc, inches });
                 self.preferred_x_wpu = None;
@@ -1829,7 +1966,7 @@ impl JsonSession {
                         "token_count": self.doc.tokens().len(),
                     }));
                 }
-                let tokens = Self::parse_hf_tokens(&text);
+                let tokens = wp_core::text_with_numbers(&text);
                 let pid = self.doc.insert_header_footer(hf_kind, hf_occ, &tokens);
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -1919,6 +2056,49 @@ impl JsonSession {
                     "token_count": self.doc.tokens().len(),
                 }))
             }
+            Command::SetPartNumber { part, value, change, method } => {
+                use wp_core::PartNumberOp as Op;
+                let method = method.as_deref().map(Self::parse_pn_method).transpose()?;
+                let kind = parse_number_kind(&part)?;
+                let part = match kind {
+                    InlineNumberKind::Part(part) => Some(part),
+                    _ => None,
+                };
+                let mut codes = Vec::new();
+                if let Some(method) = method {
+                    codes.push(match kind {
+                        InlineNumberKind::TotalPages => RawVariableFunction::total_pages_method_code(method),
+                        InlineNumberKind::Part(_) => RawVariableFunction::part_number_code(part, Op::Method(method)),
+                        _ => RawVariableFunction::page_number_method_code(method),
+                    });
+                }
+                if kind == InlineNumberKind::TotalPages && (value.is_some() || change.is_some()) {
+                    return Err("the number of pages cannot be set".into());
+                }
+                if value == Some(0) && part.is_none() {
+                    return Err("page numbers start at 1".into());
+                }
+                codes.extend(value.map(|n| RawVariableFunction::part_number_code(part, Op::Set(n))));
+                let change = change.unwrap_or(0);
+                if change.unsigned_abs() > 1000 {
+                    return Err("a number can be changed by at most 1000".into());
+                }
+                let step = if change > 0 { Op::Increase } else { Op::Decrease };
+                codes.extend((0..change.unsigned_abs()).map(|_| RawVariableFunction::part_number_code(part, step)));
+                self.delete_active_selection();
+                self.doc.insert_tokens(&codes.into_iter().map(Token::RawVariable).collect::<Vec<_>>());
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({"ok": true, "cursor": self.doc.cursor(), "token_count": self.doc.tokens().len()}))
+            }
+            Command::InsertNumber { part } => {
+                let kind = parse_number_kind(&part)?;
+                self.delete_active_selection();
+                self.doc.insert_inline_number(kind);
+                self.preferred_x_wpu = None;
+                self.sync_render_selection();
+                Ok(serde_json::json!({"ok": true, "cursor": self.doc.cursor(), "token_count": self.doc.tokens().len()}))
+            }
             Command::InsertPageNumberFormat { format } => {
                 self.delete_active_selection();
                 let pid = self.doc.insert_page_number_format(&format);
@@ -1971,6 +2151,28 @@ impl JsonSession {
                     "cursor": self.doc.cursor(),
                     "token_count": self.doc.tokens().len(),
                 }))
+            }
+            Command::Highlight { start, end, rgb, shade } => {
+                let (lo, hi) = self.range_or_selection(start, end).ok_or("nothing is selected")?;
+                let rgb = rgb.unwrap_or(wp_core::DEFAULT_HIGHLIGHT.0);
+                let shade = shade.unwrap_or(wp_core::DEFAULT_HIGHLIGHT.1).min(100);
+                self.doc.set_highlight(lo, hi, Some((rgb, shade)));
+                self.selection_anchor = None;
+                self.sync_render_selection();
+                self.macro_recorder.record(RecordedAction::Highlight { rgb, shade });
+                Ok(serde_json::json!({"ok": true, "cursor": self.doc.cursor(), "token_count": self.doc.tokens().len()}))
+            }
+            Command::RemoveHighlight { start, end } => {
+                let at_cursor = || self.doc.highlight_at(self.doc.cursor()).map(|r| (r.start, r.end));
+                let (lo, hi) = self
+                    .range_or_selection(start, end)
+                    .or_else(at_cursor)
+                    .ok_or("the cursor is not in highlighted text")?;
+                self.doc.set_highlight(lo, hi, None);
+                self.selection_anchor = None;
+                self.sync_render_selection();
+                self.macro_recorder.record(RecordedAction::RemoveHighlight);
+                Ok(serde_json::json!({"ok": true, "cursor": self.doc.cursor(), "token_count": self.doc.tokens().len()}))
             }
             Command::InsertTextColor { r, g, b } => {
                 self.delete_active_selection();
@@ -2054,7 +2256,7 @@ impl JsonSession {
                         })
                         .collect()
                 });
-                self.doc.insert_table(
+                let ok = self.doc.insert_table(
                     cols,
                     rows,
                     col_widths_wpu.as_deref(),
@@ -2064,7 +2266,7 @@ impl JsonSession {
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
-                    "ok": true,
+                    "ok": ok,
                     "cols": cols,
                     "rows": rows,
                     "cursor": self.doc.cursor(),
@@ -2148,9 +2350,11 @@ impl JsonSession {
                 start,
                 end,
             } => {
+                let mut shift = 0;
                 let target_pid = if let Some(p) = pid {
                     p
                 } else if let Some(lvl) = heading_level {
+                    shift = self.doc.ensure_initial_codes();
                     self.doc.ensure_builtin_heading_style(lvl)
                 } else if let Some(ref nm) = name {
                     self.doc
@@ -2163,10 +2367,11 @@ impl JsonSession {
                     return Err("apply_style requires pid, name, or heading_level".into());
                 };
                 let (lo, hi) = match (start, end) {
-                    (Some(s), Some(e)) => (s, e),
-                    _ => self
-                        .normalized_selection()
-                        .unwrap_or((self.doc.cursor(), self.doc.cursor())),
+                    (Some(s), Some(e)) => (s.saturating_add(shift), e.saturating_add(shift)),
+                    _ => match self.selection_anchor {
+                        Some(anchor) => (anchor + shift, self.doc.cursor()),
+                        None => (self.doc.cursor(), self.doc.cursor()),
+                    },
                 };
                 let applied = self.doc.apply_style_to_range(target_pid, lo, hi);
                 if !applied {
@@ -2447,7 +2652,7 @@ impl JsonSession {
                 Self::ensure_parent_dir(&out)?;
                 view.buffer.save_png(&out)?;
                 let init_style = FontStyle {
-                    family: view.layout.initial_font_family.clone(),
+                    family: view.layout.initial_font_family.as_str().into(),
                     bold: false,
                     italic: false,
                     size_50pt: view.layout.initial_size_50pt,
@@ -2513,7 +2718,7 @@ impl JsonSession {
                 };
                 let bytes = export_postscript_with_options(&doc_layout, &opts, provider)?;
                 Self::ensure_parent_dir(&out)?;
-                fs::write(&out, &bytes)?;
+                wp_core::atomic_write(&out, &bytes)?;
                 Ok(serde_json::json!({
                     "ok": true,
                     "out": out,
@@ -2522,6 +2727,8 @@ impl JsonSession {
                     "pages": doc_layout.page_count(),
                     "exported_pages": exported_pages,
                     "embed_fonts": embed_fonts,
+                    "off_page_glyphs": doc_layout.off_page_glyphs().0,
+                    "warnings": doc_layout.off_page_warning().into_iter().collect::<Vec<_>>(),
                 }))
             }
             Command::ExportPdf {
@@ -2570,7 +2777,7 @@ impl JsonSession {
                 };
                 let bytes = export_pdf_with_options(&doc_layout, &opts, provider)?;
                 Self::ensure_parent_dir(&out)?;
-                fs::write(&out, &bytes)?;
+                wp_core::atomic_write(&out, &bytes)?;
                 Ok(serde_json::json!({
                     "ok": true,
                     "out": out,
@@ -2579,6 +2786,8 @@ impl JsonSession {
                     "pages": doc_layout.page_count(),
                     "exported_pages": exported_pages,
                     "embed_fonts": embed_fonts,
+                    "off_page_glyphs": doc_layout.off_page_glyphs().0,
+                    "warnings": doc_layout.off_page_warning().into_iter().collect::<Vec<_>>(),
                 }))
             }
             Command::RecordMacroStart => {
@@ -2603,7 +2812,7 @@ impl JsonSession {
                 let sha = sha256_hex(&bytes);
                 if let Some(ref path) = out_wcm {
                     Self::ensure_parent_dir(path)?;
-                    fs::write(path, &bytes)?;
+                    wp_core::atomic_write(path, &bytes)?;
                 }
                 Ok(serde_json::json!({
                     "ok": true,
@@ -2636,7 +2845,8 @@ impl JsonSession {
                     thesaurus: &self.thesaurus,
                     fixed_date: self.fixed_date.as_deref(),
                     prefs: &self.preferences,
-                    doc_path: self.doc_path.as_deref(),
+                    doc_path: &mut self.doc_path,
+                    doc_password: &mut self.doc_password,
                     clipboard: &mut self.clipboard,
                     messages: &mut self.macro_messages,
                 };
@@ -2815,7 +3025,7 @@ impl JsonSession {
             Command::SavePreferences { path } => {
                 let ini = self.preferences.to_ini_string();
                 Self::ensure_parent_dir(&path)?;
-                fs::write(&path, ini.as_bytes())?;
+                wp_core::atomic_write(&path, ini.as_bytes())?;
                 Ok(serde_json::json!({
                     "ok": true,
                     "path": path,
@@ -3052,19 +3262,40 @@ impl JsonSession {
                 }))
             }
             Command::InsertFootnote { text } => {
-                let toks = Self::parse_hf_tokens(&text);
+                let toks = wp_core::text_with_numbers(&text);
                 let pid = self.doc.insert_footnote(&toks);
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
             Command::InsertEndnote { text } => {
-                let toks = Self::parse_hf_tokens(&text);
+                let toks = wp_core::text_with_numbers(&text);
                 let pid = self.doc.insert_endnote(&toks);
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
             Command::EditNoteSubdoc { pid, text } => {
-                let toks = Self::parse_hf_tokens(&text);
+                let toks = wp_core::text_with_numbers(&text);
                 let ok = self.doc.edit_note_subdoc(pid, &toks);
                 Ok(serde_json::json!({ "ok": ok, "pid": pid }))
+            }
+            Command::GetPartText { token_index } => {
+                let (kind, text) = self.doc.part_text(token_index).ok_or("no editable part at that token")?;
+                let caption = self.doc.caption_text(token_index);
+                Ok(serde_json::json!({ "ok": true, "kind": format!("{kind:?}"), "text": text, "caption": caption }))
+            }
+            Command::SetPartText { token_index, text } => {
+                let ok = self.doc.set_part_text(token_index, &text);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::ChangeBox { token_index, x_offset_wpu, y_offset_wpu, width_wpu, height_wpu, caption } => {
+                let mut ok = self.doc.change_box(token_index, |b| {
+                    b.h_offset = x_offset_wpu.unwrap_or(b.h_offset);
+                    b.v_offset = y_offset_wpu.unwrap_or(b.v_offset);
+                    b.width = width_wpu.map_or(b.width, |w| (0, w));
+                    b.height = height_wpu.map_or(b.height, |h| (0, h));
+                });
+                if let Some(caption) = caption {
+                    ok = ok && self.doc.set_box_caption(token_index, &caption);
+                }
+                Ok(serde_json::json!({ "ok": ok }))
             }
             Command::InsertEndnotePlacement { restart_numbering } => {
                 self.doc.insert_endnote_placement(restart_numbering);
@@ -3075,9 +3306,13 @@ impl JsonSession {
                 self.doc.set_note_number(k, value);
                 Ok(serde_json::json!({ "ok": true, "value": value }))
             }
-            Command::SetNoteMethod { kind, method } => {
+            Command::SetNoteMethod { kind, method, characters } => {
                 let k = parse_note_kind(&kind)?;
-                let m = parse_page_method(&method)?;
+                let m = match method.as_str() {
+                    "characters" => wp_core::NoteNumbering::characters(characters.chars())
+                        .ok_or("no characters are given")?,
+                    _ => parse_page_method(&method)?.into(),
+                };
                 self.doc.set_note_method(k, m);
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -3090,6 +3325,7 @@ impl JsonSession {
                     restart_each_page,
                     separator_width_wpu,
                     space_between_notes_wpu,
+                    ..FootnoteOptions::default()
                 });
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -3101,8 +3337,8 @@ impl JsonSession {
             } => {
                 let k = parse_wmk_kind(&kind)?;
                 let occ = parse_occ(&occurrence)?;
-                let toks = Self::parse_hf_tokens(&text);
-                let pid = self.doc.insert_watermark(k, occ, &toks, shading_pct);
+                let toks = wp_core::text_with_numbers(&text);
+                let pid = self.doc.insert_watermark(k, occ, &toks, shading_pct.or(Some(25)));
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
             Command::DiscontinueWatermark { kind } => {
@@ -3111,12 +3347,12 @@ impl JsonSession {
                 Ok(serde_json::json!({ "ok": true }))
             }
             Command::InsertComment { text } => {
-                let toks = Self::parse_hf_tokens(&text);
+                let toks = wp_core::text_with_numbers(&text);
                 let pid = self.doc.insert_comment(&toks);
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
             Command::EditComment { pid, text } => {
-                let toks = Self::parse_hf_tokens(&text);
+                let toks = wp_core::text_with_numbers(&text);
                 let ok = self.doc.edit_comment(pid, &toks);
                 Ok(serde_json::json!({ "ok": ok, "pid": pid }))
             }
@@ -3164,7 +3400,6 @@ impl JsonSession {
             Command::InsertHyperlink {
                 target,
                 bookmark,
-                is_button,
                 label,
                 start,
                 end,
@@ -3172,8 +3407,7 @@ impl JsonSession {
                 let def = HyperlinkDef {
                     target,
                     bookmark,
-                    is_button,
-                };
+                    };
                 if let (Some(s), Some(e)) = (start, end) {
                     self.doc.apply_hyperlink_to_range(&def, s, e);
                 } else {
@@ -3279,6 +3513,15 @@ impl JsonSession {
                 self.doc.mark_toc_range(level.clamp(1, 5), start, end);
                 Ok(serde_json::json!({ "ok": true }))
             }
+            Command::MarkList { name, start, end } => {
+                self.doc.mark_list_range(&name, start, end);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertDefList { name, format } => {
+                let format = parse_toc_fmt(format.as_deref())?;
+                self.doc.insert_def_list(&DefList { name, format });
+                Ok(serde_json::json!({ "ok": true }))
+            }
             Command::InsertIndexMark {
                 heading,
                 subheading,
@@ -3291,8 +3534,8 @@ impl JsonSession {
                 short_form,
                 full_text,
             } => {
-                let toks = Self::parse_hf_tokens(&full_text);
-                let pid = self.doc.insert_toa_full(section, &short_form, &toks);
+                let toks = wp_core::text_with_numbers(&full_text);
+                let pid = self.doc.insert_toa_full(&section.name(), &short_form, &toks);
                 Ok(serde_json::json!({ "ok": true, "pid": pid }))
             }
             Command::InsertToaShort { short_form } => {
@@ -3317,6 +3560,7 @@ impl JsonSession {
                     "footnote" | "footnote_number" => CrossRefKind::FootnoteNumber,
                     "endnote" | "endnote_number" => CrossRefKind::EndnoteNumber,
                     "counter" => CrossRefKind::Counter(counter_name.unwrap_or_default()),
+                    "box" => CrossRefKind::Box(counter_name.unwrap_or_default()),
                     other => return Err(format!("unknown cross-ref kind '{other}'").into()),
                 };
                 self.doc.insert_cross_ref(&ck, &target);
@@ -3343,17 +3587,15 @@ impl JsonSession {
             Command::InsertDefToa {
                 section,
                 format,
-                use_passim,
                 underlining_allowed,
-                blank_line_between,
+                combine,
             } => {
                 let fmt = parse_toc_fmt(format.as_deref())?;
                 self.doc.insert_def_toa(&DefToa {
-                    section,
+                    section: section.name(),
                     format: fmt,
-                    use_passim,
                     underlining_allowed,
-                    blank_line_between,
+                    combine,
                 });
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -3384,6 +3626,8 @@ impl JsonSession {
             Command::CondenseMaster {
                 base_dir,
                 save_subdocs,
+                overwrite_changed,
+                discard_unsaved,
             } => {
                 let dir = base_dir
                     .or_else(|| {
@@ -3392,7 +3636,11 @@ impl JsonSession {
                             .and_then(|s| Path::new(s).parent().map(Path::to_path_buf))
                     })
                     .unwrap_or_else(|| PathBuf::from("."));
-                let rep = condense_master_document(&mut self.doc, &dir, save_subdocs)?;
+                let rep = condense_master_document_with(
+                    &mut self.doc,
+                    &dir,
+                    CondenseOptions { save_subdocs, overwrite_changed, discard_unsaved },
+                )?;
                 Ok(serde_json::json!({ "ok": true, "report": rep }))
             }
             Command::CompareWith {
@@ -3501,6 +3749,18 @@ impl JsonSession {
                     .insert_equation_box(&source, def, inline, cap_toks.as_deref());
                 Ok(serde_json::json!({ "ok": true, "content_pid": pid }))
             }
+            Command::InsertGraphicsLine {
+                vertical,
+                x_wpu,
+                y_wpu,
+                length_wpu,
+                thickness_wpu,
+                rgb,
+            } => {
+                let line = wp_core::native_graphics::LineSpec::new(vertical, (x_wpu, y_wpu), length_wpu, thickness_wpu, rgb);
+                self.doc.insert_graphics_line(&line);
+                Ok(serde_json::json!({ "ok": true }))
+            }
             Command::TableMoveCell {
                 dir,
                 auto_append_row,
@@ -3546,6 +3806,24 @@ impl JsonSession {
                 let ok = self.doc.set_table_row_header(is_header);
                 Ok(serde_json::json!({ "ok": ok }))
             }
+            Command::TableSetFormat { format } => {
+                let ok = self.doc.set_table_format(&format);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableSetRowFormat { row, format } => {
+                let ok = self.doc.set_table_row_format(row, &format);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableSetColumnFormat { col, format } => {
+                let ok = self.doc.set_table_column_format(col, &format);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::TableGetFormat => Ok(serde_json::json!({
+                "ok": self.doc.is_in_table(),
+                "row": self.doc.table_row_format(None),
+                "column": self.doc.table_column_format(None),
+                "cell": self.doc.table_cell_style(None, None),
+            })),
             Command::TableSetCellStyle { row, col, style } => {
                 let ok = self.doc.set_table_cell_style(row, col, style);
                 Ok(serde_json::json!({ "ok": ok }))
@@ -3660,6 +3938,18 @@ impl JsonSession {
                 self.doc.insert_merge_field(&name);
                 Ok(serde_json::json!({ "ok": true }))
             }
+            Command::SetMergeFile { kind, data_file } => {
+                use merge_codes::MergeFileKind as Kind;
+                let kind = match kind.as_str() {
+                    "form" => Some(Kind::Form),
+                    "data" => Some(Kind::TextData),
+                    "table_data" => Some(Kind::TableData),
+                    "none" => None,
+                    other => return Err(format!("unknown kind of merge file '{other}'").into()),
+                };
+                self.doc.set_merge_file(kind, data_file.as_deref());
+                Ok(serde_json::json!({ "ok": true }))
+            }
             Command::InsertMergeEndField => {
                 self.doc.insert_merge_end_field();
                 Ok(serde_json::json!({ "ok": true }))
@@ -3674,21 +3964,9 @@ impl JsonSession {
                 Ok(serde_json::json!({ "ok": true }))
             }
             Command::InsertMergeCode { kind, arg } => {
-                let rv = match kind.trim().to_ascii_lowercase().as_str() {
-                    "date" => RawVariableFunction::merge_date(),
-                    "if" => RawVariableFunction::merge_if(&arg),
-                    "else" => RawVariableFunction::merge_else(),
-                    "endif" => RawVariableFunction::merge_endif(),
-                    "ifblank" | "if_blank" => RawVariableFunction::merge_if_blank(&arg),
-                    "ifnotblank" | "if_not_blank" => RawVariableFunction::merge_if_not_blank(&arg),
-                    "nextrecord" | "next_record" => RawVariableFunction::merge_next_record(),
-                    "comment" => RawVariableFunction::merge_comment(&arg),
-                    "field" => RawVariableFunction::merge_field(&arg),
-                    "endfield" | "end_field" => RawVariableFunction::merge_end_field(),
-                    "endrecord" | "end_record" => RawVariableFunction::merge_end_record(),
-                    other => return Err(format!("unknown merge code kind '{other}'").into()),
-                };
-                self.doc.insert_merge_code(rv);
+                let command = merge_codes::merge_command_by_name(&kind.replace('_', ""))
+                    .ok_or_else(|| format!("unknown merge code kind '{kind}'"))?;
+                self.doc.insert_merge_command(command, &arg);
                 Ok(serde_json::json!({ "ok": true }))
             }
             Command::ExecuteMailMerge {
@@ -3703,33 +3981,18 @@ impl JsonSession {
                 if let Some(d) = delimiter {
                     conv_prefs.field_delimiter = d;
                 }
-                let ds = if let Ok((data_doc, _)) =
-                    wp_core::import_document(&bytes, None, Some(&data_path), None)
-                {
-                    if data_doc.tokens().iter().any(|t| {
-                        matches!(t, Token::RawVariable(rv) if rv.is_merge_end_field() || rv.is_merge_end_record())
-                    }) || data_doc.first_table_grid_text().is_some()
-                    {
-                        wp_core::MergeDataSource::from_wpd_data_doc(&data_doc)
-                    } else {
-                        let text = String::from_utf8_lossy(&bytes);
-                        wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
-                    }
-                } else {
-                    let text = String::from_utf8_lossy(&bytes);
-                    wp_core::MergeDataSource::from_delimited_text(&text, &conv_prefs)
-                };
+                let ds = wp_core::MergeDataSource::from_file_bytes(&bytes, Some(&data_path), &conv_prefs);
                 let opts = wp_core::MergeOptions {
                     remove_blank_lines_from_empty_fields: !keep_blank_lines,
                     fixed_date: fixed_date.or_else(|| self.fixed_date.clone()),
                     ..wp_core::MergeOptions::default()
                 };
                 let (merged, report) = wp_core::execute_mail_merge(&self.doc, &ds, &opts)?;
-                let wpd_bytes = merged.to_wpd_bytes();
+                let wpd_bytes = merged.to_wpd_bytes_laid_out();
                 let sha = sha256_hex(&wpd_bytes);
                 if let Some(op) = out_path {
                     Self::ensure_parent_dir(&op)?;
-                    fs::write(&op, &wpd_bytes)?;
+                    wp_core::atomic_write(&op, &wpd_bytes)?;
                 } else {
                     self.doc = merged;
                     self.selection_anchor = None;
@@ -3761,6 +4024,43 @@ impl JsonSession {
                     self.doc = wp_core::build_envelope_document(&spec);
                     self.selection_anchor = None;
                 }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertDateCode => {
+                self.doc.insert_date_code(&self.now());
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::InsertDateFormat { format } => {
+                let items = wp_core::dates::date_format_from_text(&format);
+                if items.is_empty() {
+                    return Err("empty date format".into());
+                }
+                self.doc.insert_date_format(&items);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::RefreshDates => {
+                let changed = self.doc.refresh_dates(&self.now());
+                Ok(serde_json::json!({ "ok": true, "changed": changed }))
+            }
+            Command::ListLabelFile { path } => {
+                let forms = read_label_file(&path)?;
+                let names: Vec<_> = forms.iter().map(|f| &f.name).collect();
+                Ok(serde_json::json!({ "ok": true, "labels": names }))
+            }
+            Command::InsertLabels { preset, file } => {
+                let form = match (preset, file) {
+                    (Some(name), Some(file)) => {
+                        let forms = read_label_file(&file)?;
+                        let found = forms.into_iter().find(|f| f.name.eq_ignore_ascii_case(&name));
+                        Some(found.ok_or_else(|| format!("no label '{name}' in the file"))?)
+                    }
+                    (name, _) => name.map(|n| wp_core::LabelPreset::from_name(&n).spec().form()),
+                };
+                self.doc.insert_labels(form.as_ref());
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::SubdividePage { columns, rows } => {
+                self.doc.insert_subdivided_page(columns, rows);
                 Ok(serde_json::json!({ "ok": true }))
             }
             Command::CreateLabels { preset, entries } => {
@@ -3831,8 +4131,11 @@ impl JsonSession {
                 let (doc, detected) =
                     wp_core::import_document(&bytes, fmt, Some(&path), password.as_deref())?;
                 self.doc = doc;
+                wp_core::note_subdocument_files(&mut self.doc, path.parent().unwrap_or(Path::new("")));
                 self.selection_anchor = None;
                 self.doc_path = Some(path.to_string_lossy().into_owned());
+                self.doc_password =
+                    password.filter(|_| detected == wp_core::DocumentFormat::WpdEncrypted);
                 Ok(serde_json::json!({
                     "ok": true,
                     "format": format!("{detected:?}").to_lowercase(),
@@ -3856,7 +4159,7 @@ impl JsonSession {
                     .unwrap_or(wp_core::DocumentFormat::Wpd68);
                 let bytes = wp_core::export_document(&self.doc, fmt, password.as_deref())?;
                 Self::ensure_parent_dir(&path)?;
-                fs::write(&path, &bytes)?;
+                wp_core::atomic_write(&path, &bytes)?;
                 Ok(serde_json::json!({
                     "ok": true,
                     "format": format!("{fmt:?}").to_lowercase(),
@@ -3890,7 +4193,11 @@ impl JsonSession {
                         ..wp_core::PrintJobOptions::default()
                     },
                 )?;
-                Ok(serde_json::json!({ "ok": true, "report": report }))
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "report": report,
+                    "warnings": dl.off_page_warning().into_iter().collect::<Vec<_>>(),
+                }))
             }
             Command::ListPrinters => {
                 let printers = wp_core::list_printers();
@@ -3912,6 +4219,23 @@ impl JsonSession {
             Command::GetState => Ok(self.state_json()),
         }
     }
+}
+
+fn read_label_file(path: &Path) -> Result<Vec<wp_core::sheet::LabelForm>, Box<dyn std::error::Error>> {
+    wp_core::sheet::read_label_file(&std::fs::read(path)?)
+        .ok_or_else(|| format!("{} is not a label file", path.display()).into())
+}
+
+fn parse_number_kind(part: &str) -> Result<InlineNumberKind, Box<dyn std::error::Error>> {
+    use wp_core::PartNumber;
+    Ok(match part {
+        "page" => InlineNumberKind::PageNumber,
+        "secondary_page" => InlineNumberKind::Part(PartNumber::SecondaryPage),
+        "chapter" => InlineNumberKind::Part(PartNumber::Chapter),
+        "volume" => InlineNumberKind::Part(PartNumber::Volume),
+        "total_pages" => InlineNumberKind::TotalPages,
+        other => return Err(format!("unknown number '{other}'").into()),
+    })
 }
 
 fn parse_note_kind(s: &str) -> Result<NoteKind, Box<dyn std::error::Error>> {
@@ -3948,6 +4272,23 @@ fn parse_page_method(s: &str) -> Result<PageNumberMethod, Box<dyn std::error::Er
         "lower_roman" | "i" => Ok(PageNumberMethod::LowerRoman),
         "upper_roman" | "I" => Ok(PageNumberMethod::UpperRoman),
         other => Err(format!("unknown numbering method '{other}'").into()),
+    }
+}
+
+/// Section of a table of authorities: its name, or a number as older scripts have it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToaSection {
+    Number(u8),
+    Name(String),
+}
+
+impl ToaSection {
+    fn name(self) -> String {
+        match self {
+            Self::Number(n) => DefToa::section_name(n),
+            Self::Name(name) => name,
+        }
     }
 }
 

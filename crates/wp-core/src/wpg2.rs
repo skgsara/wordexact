@@ -1,0 +1,1051 @@
+//! WPG 2.0 as WordPerfect 6-8 writes it: the picture format inside `0x6F` prefix packets.
+//!
+//! The older `graphics::decode_wpg2` code path reads the private record numbers of early
+//! wordexact versions. See `docs/re/23-native-graphics.md` for the record layouts.
+
+use crate::codes::Token;
+use crate::graphics::{
+    arc_polygon_points, integer_sin_cos_1024, DecodedRaster, VectorGraphic, VectorPrimitive,
+    MAX_GRAPHIC_DIM, MAX_RASTER_BYTES, WPG_META_MAGIC,
+};
+
+const ONE: i64 = 1 << 16;
+/// Most drawing primitives kept from one picture.
+const MAX_PRIMITIVES: usize = 200_000;
+const MAX_NESTING: usize = 4;
+
+struct Reader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn u8(&mut self) -> Option<u8> {
+        let v = *self.b.get(self.at)?;
+        self.at += 1;
+        Some(v)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes([self.u8()?, self.u8()?]))
+    }
+    fn i16(&mut self) -> Option<i64> {
+        self.u16().map(|v| i64::from(v as i16))
+    }
+    fn i32(&mut self) -> Option<i64> {
+        let lo = u32::from(self.u16()?);
+        let hi = u32::from(self.u16()?);
+        Some(i64::from((hi << 16 | lo) as i32))
+    }
+    /// A length: one byte, or `FF` and one or two words.
+    fn var(&mut self) -> Option<usize> {
+        let v = self.u8()?;
+        if v != 0xFF {
+            return Some(usize::from(v));
+        }
+        let w = u32::from(self.u16()?);
+        let v = if w & 0x8000 != 0 { (w & 0x7FFF) << 16 | u32::from(self.u16()?) } else { w };
+        usize::try_from(v).ok()
+    }
+}
+
+/// Row-vector transform in 16.16: `x' = x*a + y*c + tx`, `y' = x*b + y*d + ty`.
+#[derive(Clone, Copy)]
+struct Matrix {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    tx: i64,
+    ty: i64,
+}
+
+const IDENTITY: Matrix = Matrix { a: ONE, b: 0, c: 0, d: ONE, tx: 0, ty: 0 };
+
+fn mul(a: i64, b: i64) -> i64 {
+    // Factors are at most 48 bits after clamping, so use the wide product.
+    let v = (i128::from(a) * i128::from(b)) >> 16;
+    v.clamp(-(1 << 46), 1 << 46) as i64
+}
+
+impl Matrix {
+    fn apply(&self, x: i64, y: i64) -> (i64, i64) {
+        (
+            mul(x, self.a) + mul(y, self.c) + self.tx,
+            mul(x, self.b) + mul(y, self.d) + self.ty,
+        )
+    }
+
+    /// The transform that applies `self` first and `next` after it.
+    fn then(&self, next: &Matrix) -> Matrix {
+        let (a, b) = (mul(self.a, next.a) + mul(self.b, next.c), mul(self.a, next.b) + mul(self.b, next.d));
+        let (c, d) = (mul(self.c, next.a) + mul(self.d, next.c), mul(self.c, next.b) + mul(self.d, next.d));
+        let (tx, ty) = next.apply(self.tx, self.ty);
+        Matrix { a, b, c, d, tx, ty }
+    }
+}
+
+struct Object {
+    m: Matrix,
+    filled: bool,
+    closed: bool,
+    framed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Pen {
+    rgb: [u8; 3],
+    width: i64,
+    dashed: bool,
+}
+
+struct Decoder {
+    double: bool,
+    upi: i64,
+    /// Left edge and top edge (largest y) of the picture, 16.16.
+    left: i64,
+    top: i64,
+    pen: Pen,
+    brush: [u8; 3],
+    palette: Vec<[u8; 4]>,
+    bitmap: Option<([i64; 4], Matrix)>,
+    text_at: Option<(i64, i64, Matrix)>,
+    /// Area of the last capsule in WPU, and its metafile until a WPG 2.0 version of it turns up.
+    capsule: Option<[i32; 4]>,
+    metafile: Option<(Vec<u8>, [i32; 4])>,
+    /// Open groups: records left and transform.
+    groups: Vec<(usize, Matrix)>,
+    /// Open compound polygon: records left, object, collected subpaths.
+    compound: Option<(usize, Object, Vec<Vec<[i32; 2]>>)>,
+    raster_bytes: usize,
+    out: VectorGraphic,
+}
+
+/// Repair a drawing of an early wordexact version. Its start record claimed every object of the
+/// drawing, and WP 8.1 does not draw the objects it takes for a part of the start record.
+pub(crate) fn repair_start_record(wpg: &mut [u8]) {
+    const HEADER_LEN: usize = 26;
+    const PIXEL_RECORD: [u8; 9] = [3, 0x39, 0, 5, 6, 3, 0, 0, 1];
+    let Some([4, 0x01, parts, 23, rest @ ..]) = wpg.get_mut(HEADER_LEN..) else { return };
+    let next = rest.get(23..).and_then(|r| r.strip_prefix(&PIXEL_RECORD)).and_then(<[u8]>::first);
+    if next.is_some_and(|&class| class != 3) {
+        *parts = 1;
+    }
+}
+
+/// Decode a WPG 2.0 file whose records follow at `start`.
+pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
+    let mut d = Decoder {
+        double: false,
+        upi: 1200,
+        left: 0,
+        top: 0,
+        pen: Pen { rgb: [0; 3], width: 0, dashed: false },
+        brush: [255; 3],
+        palette: Vec::new(),
+        bitmap: None,
+        text_at: None,
+        capsule: None,
+        metafile: None,
+        groups: Vec::new(),
+        compound: None,
+        raster_bytes: 0,
+        out: VectorGraphic {
+            width_wpu: 1200,
+            height_wpu: 1200,
+            bg_rgb: None,
+            primitives: Vec::new(),
+            meta_json: None,
+        },
+    };
+    d.records(bytes.get(start..).unwrap_or_default(), 0);
+    // A plain rectangle behind everything is the paper.
+    let whole = (d.out.width_wpu, d.out.height_wpu);
+    if let Some(VectorPrimitive::Rect { x: 0, y: 0, w, h, radius_wpu: 0, fill_rgb: Some(c), stroke_rgb: None, .. }) =
+        d.out.primitives.first()
+    {
+        if (*w, *h) == whole {
+            d.out.bg_rgb = Some(*c);
+            d.out.primitives.remove(0);
+        }
+    }
+    d.out
+}
+
+impl Decoder {
+    fn records(&mut self, b: &[u8], depth: usize) {
+        let mut r = Reader { b, at: 0 };
+        while let Some((class, kind)) = r.u8().zip(r.u8()) {
+            let Some((parts, len)) = r.var().zip(r.var()) else { return };
+            let Some(rec) = r.at.checked_add(len).and_then(|end| b.get(r.at..end)) else { return };
+            r.at += len;
+            if kind != 0x12 {
+                self.play_metafile();
+            }
+            if kind == 0x02 || self.out.primitives.len() >= MAX_PRIMITIVES {
+                break;
+            }
+            // Class 3 states the defaults of a drawing program; WP does not fill with that brush.
+            if class != 3 || !matches!(kind, 0x31 | 0x33 | 0x35) {
+                self.record(kind, parts, rec, depth);
+            }
+        }
+        self.play_metafile();
+        self.finish_compound();
+    }
+
+    /// Draw the metafile of a capsule that has no WPG 2.0 version of the same picture.
+    fn play_metafile(&mut self) {
+        if let Some((bytes, area)) = self.metafile.take() {
+            self.out.primitives.extend(crate::wmf::play(&bytes, area));
+        }
+    }
+
+    fn record(&mut self, kind: u8, parts: usize, rec: &[u8], depth: usize) {
+        let mut r = Reader { b: rec, at: 0 };
+        let is_object = matches!(kind, 0x15..=0x21);
+        let in_compound = self.compound.is_some();
+        let open = self.groups.len();
+        match kind {
+            0x01 => {
+                self.start(&mut r);
+            }
+            0x0A if rec.starts_with(WPG_META_MAGIC) => {
+                self.out.meta_json = std::str::from_utf8(&rec[4..]).ok().map(str::to_owned);
+            }
+            // Color palette: first index, count, then R G B and transparency of each color.
+            0x0C => {
+                let (Some(first), Some(_)) = (r.u16(), r.u16()) else { return };
+                let first = usize::from(first).min(256);
+                for (i, c) in rec[4..].as_chunks::<4>().0.iter().enumerate().take(256 - first) {
+                    if self.palette.len() <= first + i {
+                        self.palette.resize(first + i + 1, [0; 4]);
+                    }
+                    self.palette[first + i] = *c;
+                }
+            }
+            0x0E => {
+                if let Some((corners, m)) = self.bitmap.take() {
+                    self.bitmap_data(rec, corners, m);
+                }
+            }
+            0x0F => {
+                if let Some((x, y, m)) = self.text_at.take() {
+                    self.text(rec, x, y, &m);
+                }
+            }
+            // Object image inside a capsule: a WMF, or WPG 2.0 records after a zero word.
+            0x12 if depth < MAX_NESTING && rec.get(2) == Some(&4) && rec.get(3) != Some(&0) => {
+                self.metafile = None;
+                self.records(&rec[2..], depth + 1);
+            }
+            0x12 => {
+                let data = rec.get(2..).filter(|d| crate::wmf::is_wmf(d));
+                self.metafile = data.map(<[u8]>::to_vec).zip(self.capsule);
+            }
+            0x25 => {
+                if let Some(c) = rec.first_chunk::<3>() {
+                    self.pen.rgb = *c;
+                }
+            }
+            0x29 => self.pen.dashed = r.u16().is_some_and(|v| v != 0),
+            0x2B => self.pen.width = r.i16().unwrap_or(0) * ONE,
+            0x2C => self.pen.width = r.i32().unwrap_or(0),
+            // Brush color; gradients are shown in their first color.
+            0x31 => {
+                if let Some(c) = rec.get(1..4) {
+                    self.brush = [c[0], c[1], c[2]];
+                }
+            }
+            0x15..=0x21 => {
+                // A damaged record is skipped.
+                let _ = self.object(kind, parts, &mut r);
+            }
+            _ => {}
+        }
+        if is_object {
+            self.count_down(in_compound, self.groups.len() > open);
+        }
+    }
+
+    fn count_down(&mut self, in_compound: bool, opened: bool) {
+        if in_compound {
+            if let Some((left, ..)) = &mut self.compound {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    self.finish_compound();
+                }
+            }
+        }
+        // A new group counts as one part of the group around it.
+        let at = self.groups.len().checked_sub(1 + usize::from(opened));
+        if let Some((left, _)) = at.and_then(|i| self.groups.get_mut(i)) {
+            *left = left.saturating_sub(1);
+        }
+        while self.groups.last().is_some_and(|(left, _)| *left == 0) {
+            self.groups.pop();
+        }
+    }
+
+    fn start(&mut self, r: &mut Reader) -> Option<()> {
+        let upi = i64::from(r.u16()?);
+        r.u16()?;
+        self.upi = if upi == 0 { 1200 } else { upi };
+        self.double = r.u8()? != 0;
+        let [x0, y0, x1, y1] = [self.coord(r)?, self.coord(r)?, self.coord(r)?, self.coord(r)?];
+        (self.left, self.top) = (x0.min(x1), y0.max(y1));
+        let size = |d: i64| (d.abs() * 1200 / (self.upi * ONE)).clamp(1, 24_000) as i32;
+        self.out.width_wpu = size(x1 - x0);
+        self.out.height_wpu = size(y1 - y0);
+        Some(())
+    }
+
+    /// One coordinate as 16.16.
+    fn coord(&self, r: &mut Reader) -> Option<i64> {
+        if self.double { r.i32() } else { Some(r.i16()? * ONE) }
+    }
+
+    fn point(&self, r: &mut Reader) -> Option<(i64, i64)> {
+        Some((self.coord(r)?, self.coord(r)?))
+    }
+
+    /// Page position in WPU from the top left corner.
+    fn place(&self, m: &Matrix, (x, y): (i64, i64)) -> [i32; 2] {
+        let (x, y) = m.apply(x, y);
+        let wpu = |v: i64| {
+            let den = i128::from(self.upi * ONE);
+            let num = i128::from(v) * 1200;
+            ((num + den / 2).div_euclid(den)).clamp(-1_000_000, 1_000_000) as i32
+        };
+        [wpu(x - self.left), wpu(self.top - y)]
+    }
+
+    fn scaled(&self, m: &Matrix, v: i64) -> i32 {
+        let len = mul(v, m.a.abs().max(m.b.abs()));
+        (len.abs().saturating_mul(1200) / (self.upi * ONE)).clamp(0, 1_000_000) as i32
+    }
+
+    /// Flags and transform at the start of every object.
+    fn characterization(&self, r: &mut Reader) -> Option<Object> {
+        let flags = r.u16()?;
+        let has = |bit: u16| flags & bit != 0;
+        if has(0x80) {
+            r.i32()?;
+        }
+        if has(0x20) && r.u16()? & 0x8000 != 0 {
+            r.u16()?;
+        }
+        let mut m = IDENTITY;
+        if has(0x10) {
+            r.i32()?;
+        }
+        if has(0x18) {
+            (m.a, m.d) = (r.i32()?, r.i32()?);
+        }
+        if has(0x14) {
+            (m.c, m.b) = (r.i32()?, r.i32()?);
+        }
+        if has(0x02) {
+            let mut fixed = || {
+                let fraction = i64::from(r.u16()?);
+                Some(r.i32()? * ONE + fraction)
+            };
+            (m.tx, m.ty) = (fixed()?, fixed()?);
+        }
+        if has(0x01) {
+            r.i32()?;
+            r.i32()?;
+        }
+        if let Some((_, outer)) = self.groups.last() {
+            m = m.then(outer);
+        }
+        Some(Object { m, filled: has(1 << 13), closed: has(1 << 14), framed: has(1 << 15) })
+    }
+
+    fn object(&mut self, kind: u8, parts: usize, r: &mut Reader) -> Option<()> {
+        let o = self.characterization(r)?;
+        let stroke = o.framed.then_some(self.pen.rgb);
+        let fill = o.filled.then_some(self.brush);
+        let stroke_wpu = self.scaled(&IDENTITY, self.pen.width).max(1);
+        match kind {
+            // Polyline, polyspline.
+            0x15 | 0x16 => {
+                let n = usize::from(r.u16()?);
+                let mut points = Vec::with_capacity(n.min(r.b.len() / 4));
+                for _ in 0..n {
+                    let Some(p) = self.point(r) else { break };
+                    points.push(self.place(&o.m, p));
+                }
+                self.path(points, o.closed || o.filled, fill, stroke, stroke_wpu);
+            }
+            // Polycurve: control point before, point, control point after.
+            0x17 => {
+                let n = usize::from(r.u16()?);
+                let mut knots = Vec::with_capacity(n.min(r.b.len() / 12));
+                for _ in 0..n {
+                    let (Some(a), Some(b), Some(c)) = (self.point(r), self.point(r), self.point(r)) else {
+                        break;
+                    };
+                    knots.push([a, b, c].map(|p| self.place(&o.m, p)));
+                }
+                let start = knots.first()?[1];
+                let segments: Vec<[i32; 6]> = knots
+                    .windows(2)
+                    .map(|w| [w[0][2][0], w[0][2][1], w[1][0][0], w[1][0][1], w[1][1][0], w[1][1][1]])
+                    .collect();
+                let closed = o.closed || o.filled;
+                if let Some((.., paths)) = &mut self.compound {
+                    let mut points = vec![start];
+                    let mut from = start;
+                    for s in &segments {
+                        points.extend(crate::graphics::subdivide_cubic_bezier(
+                            from, [s[0], s[1]], [s[2], s[3]], [s[4], s[5]], 8,
+                        ));
+                        from = [s[4], s[5]];
+                    }
+                    paths.push(points);
+                } else {
+                    self.out.primitives.push(VectorPrimitive::PolyCurve {
+                        start, segments, closed, fill_rgb: fill, stroke_rgb: stroke, stroke_wpu,
+                    });
+                }
+            }
+            0x18 => {
+                let (a, b) = (self.point(r)?, self.point(r)?);
+                let radius = self.coord(r).unwrap_or(0);
+                if o.m.b == 0 && o.m.c == 0 && self.compound.is_none() {
+                    let (p, q) = (self.place(&o.m, a), self.place(&o.m, b));
+                    self.out.primitives.push(VectorPrimitive::Rect {
+                        x: p[0].min(q[0]),
+                        y: p[1].min(q[1]),
+                        w: (p[0] - q[0]).abs(),
+                        h: (p[1] - q[1]).abs(),
+                        radius_wpu: self.scaled(&o.m, radius),
+                        fill_rgb: fill,
+                        stroke_rgb: stroke,
+                        stroke_wpu,
+                    });
+                } else {
+                    let corners = [a, (b.0, a.1), b, (a.0, b.1)].map(|p| self.place(&o.m, p));
+                    self.path(corners.to_vec(), true, fill, stroke, stroke_wpu);
+                }
+            }
+            0x19 => {
+                let (c, radii) = (self.point(r)?, self.point(r)?);
+                let (from, to) = (self.point(r)?, self.point(r)?);
+                let kind = r.u16().unwrap_or(0);
+                self.arc(&o, c, radii, from, to, kind, fill, stroke, stroke_wpu);
+            }
+            0x1A => {
+                self.compound = Some((parts, o, Vec::new()));
+                if parts == 0 {
+                    self.finish_compound();
+                }
+            }
+            0x1B => {
+                let (a, b) = (self.point(r)?, self.point(r)?);
+                self.bitmap = Some(([a.0, a.1, b.0, b.1], o.m));
+            }
+            // Text line: flags, position of the baseline, alignment, angle.
+            0x1C => {
+                r.u16()?;
+                let (x, y) = self.point(r)?;
+                self.text_at = Some((x, y, o.m));
+            }
+            0x1D => {
+                let (a, b) = (self.point(r)?, self.point(r)?);
+                // A block starts at its top edge; the first baseline is about one line lower.
+                self.text_at = Some((a.0.min(b.0), a.1.max(b.1) - 160 * ONE, o.m));
+            }
+            0x21 => {
+                let (a, b) = (self.point(r)?, self.point(r)?);
+                let (a, b) = (self.place(&o.m, a), self.place(&o.m, b));
+                let size = |i: usize| (a[i] - b[i]).abs();
+                self.capsule = Some([a[0].min(b[0]), a[1].min(b[1]), size(0), size(1)]);
+            }
+            0x20 if parts > 0 && self.groups.len() < 64 => self.groups.push((parts, o.m)),
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn path(
+        &mut self,
+        points: Vec<[i32; 2]>,
+        closed: bool,
+        fill_rgb: Option<[u8; 3]>,
+        stroke_rgb: Option<[u8; 3]>,
+        stroke_wpu: i32,
+    ) {
+        if let Some((.., paths)) = &mut self.compound {
+            paths.push(points);
+        } else if let ([a, b], false, Some(rgb)) = (&points[..], closed, stroke_rgb) {
+            self.out.primitives.push(VectorPrimitive::Line {
+                x0: a[0], y0: a[1], x1: b[0], y1: b[1], stroke_rgb: rgb, stroke_wpu, dashed: self.pen.dashed,
+            });
+        } else if points.len() > 1 {
+            self.out.primitives.push(VectorPrimitive::Polygon { points, closed, fill_rgb, stroke_rgb, stroke_wpu });
+        }
+    }
+
+    /// Show the parts of a compound polygon as one outline: each part is joined to the first
+    /// point by a line that is passed twice, so holes stay holes.
+    fn finish_compound(&mut self) {
+        let Some((_, o, paths)) = self.compound.take() else { return };
+        let stroke_wpu = self.scaled(&IDENTITY, self.pen.width).max(1);
+        if o.filled {
+            let mut points: Vec<[i32; 2]> = Vec::new();
+            for path in paths.iter().filter(|p| p.len() > 1) {
+                points.extend(path);
+                points.push(path[0]);
+                if let Some(home) = points.first().copied() {
+                    points.push(home);
+                }
+            }
+            if !points.is_empty() {
+                self.out.primitives.push(VectorPrimitive::Polygon {
+                    points, closed: true, fill_rgb: Some(self.brush), stroke_rgb: None, stroke_wpu: 1,
+                });
+            }
+        }
+        if o.framed {
+            for points in paths {
+                self.path(points, o.closed, None, Some(self.pen.rgb), stroke_wpu);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arc(
+        &mut self,
+        o: &Object,
+        c: (i64, i64),
+        radii: (i64, i64),
+        from: (i64, i64),
+        to: (i64, i64),
+        kind: u16,
+        fill: Option<[u8; 3]>,
+        stroke: Option<[u8; 3]>,
+        stroke_wpu: i32,
+    ) {
+        let whole = from == to;
+        let (start, end) = if whole { (0, 3600) } else { (angle(from, radii), angle(to, radii)) };
+        // The low bit closes the arc with a chord (WP 8.1 prints), else lines go to the center.
+        let pie = !whole && o.closed && kind & 1 == 0;
+        let chord = !whole && o.closed && !pie;
+        // From the start counterclockwise to the end.
+        let end = if end <= start { end + 3600 } else { end };
+        if !chord && o.m.b == 0 && o.m.c == 0 && o.m.a > 0 && o.m.d > 0 && self.compound.is_none() {
+            let center = self.place(&o.m, c);
+            let edge = self.place(&o.m, (c.0 + radii.0, c.1 + radii.1));
+            let (rx, ry) = ((edge[0] - center[0]).abs(), (edge[1] - center[1]).abs());
+            self.out.primitives.push(if whole {
+                VectorPrimitive::Ellipse {
+                    cx: center[0], cy: center[1], rx, ry, fill_rgb: fill, stroke_rgb: stroke, stroke_wpu,
+                }
+            } else {
+                VectorPrimitive::Arc {
+                    cx: center[0], cy: center[1], rx, ry, start_deg10: start, end_deg10: end, pie,
+                    fill_rgb: fill, stroke_rgb: stroke, stroke_wpu,
+                }
+            });
+            return;
+        }
+        // Turned or mirrored: use an outline. Its y axis points up like the file's.
+        let unit = |v: i64| (v / ONE).clamp(-1_000_000, 1_000_000) as i32;
+        let points = arc_polygon_points(0, 0, unit(radii.0), unit(radii.1), start, end, pie)
+            .into_iter()
+            .map(|[x, y]| self.place(&o.m, (c.0 + i64::from(x) * ONE, c.1 - i64::from(y) * ONE)))
+            .collect();
+        self.path(points, whole || o.closed, fill, stroke, stroke_wpu);
+    }
+
+    fn bitmap_data(&mut self, rec: &[u8], [x0, y0, x1, y1]: [i64; 4], m: Matrix) {
+        let Some(raster) = bitmap(rec, &self.palette, MAX_RASTER_BYTES - self.raster_bytes) else {
+            return;
+        };
+        self.raster_bytes += raster.rgba.len();
+        let (a, b) = (self.place(&m, (x0, y0)), self.place(&m, (x1, y1)));
+        self.out.primitives.push(VectorPrimitive::Raster {
+            x: a[0].min(b[0]),
+            y: a[1].min(b[1]),
+            w: (a[0] - b[0]).abs().max(1),
+            h: (a[1] - b[1]).abs().max(1),
+            raster,
+        });
+    }
+
+    /// Text is a WP document stream with its own font and size codes.
+    fn text(&mut self, rec: &[u8], x: i64, y: i64, m: &Matrix) {
+        let Ok(tokens) = crate::wpd::decode_document_area(rec) else { return };
+        let mut size_50pt = 600u32;
+        let (mut bold, mut rgb, mut text) = (false, [0u8; 3], String::new());
+        let mut lines = Vec::new();
+        for t in &tokens {
+            match &*t.typed() {
+                Token::AttrOn(crate::codes::Attribute::Bold) => bold = true,
+                // The name of the font, in UTF-16.
+                Token::RawVariable(rv) if rv.group == 0xD4 && rv.subgroup == 0x1A => {
+                    let name: Vec<u8> = rv.body.iter().copied().filter(|b| b.is_ascii_alphabetic()).collect();
+                    let has = |s: &[u8]| name.windows(s.len()).any(|w| w.eq_ignore_ascii_case(s));
+                    bold = has(b"bold") || has(b"black") || has(b"heavy");
+                }
+                Token::RawVariable(rv) if rv.group == 0xD4 && rv.subgroup == 0x1B => {
+                    if let Some(s) = rv.font_size_50pt() {
+                        size_50pt = u32::from(s).clamp(50, 36_000);
+                    }
+                }
+                Token::RawVariable(rv) if rv.group == 0xE1 && rv.subgroup == 0x0C => {
+                    if let Some(c) = rv.body.get(3..6) {
+                        rgb = [c[0], c[1], c[2]];
+                    }
+                }
+                t if t.is_line_break() => lines.push(std::mem::take(&mut text)),
+                t => text.extend(t.to_plain_text()),
+            }
+        }
+        lines.push(text);
+        let [px, mut py] = self.place(m, (x, y));
+        for text in lines {
+            if !text.is_empty() {
+                self.out.primitives.push(VectorPrimitive::Text { x: px, y: py, text, size_50pt, rgb, bold });
+            }
+            py = py.saturating_add((size_50pt * 28 / 60) as i32);
+        }
+    }
+}
+
+/// Angle of a point on an ellipse, in tenths of a degree counterclockwise from the right.
+fn angle((x, y): (i64, i64), (rx, ry): (i64, i64)) -> i32 {
+    let (x, y) = (i128::from(x) * i128::from(ry.abs().max(1)), i128::from(y) * i128::from(rx.abs().max(1)));
+    (0..3600)
+        .max_by_key(|&a| {
+            let (s, c) = integer_sin_cos_1024(a);
+            x * i128::from(c) + y * i128::from(s)
+        })
+        .unwrap_or(0)
+}
+
+/// Decode a bitmap data record: width, height, color format, compression, data.
+fn bitmap(rec: &[u8], palette: &[[u8; 4]], budget: usize) -> Option<DecodedRaster> {
+    let mut r = Reader { b: rec, at: 0 };
+    let (w, h) = (usize::from(r.u16()?), usize::from(r.u16()?));
+    let (format, compression) = (r.u8()?, r.u8()?);
+    if w == 0 || h == 0 || w > MAX_GRAPHIC_DIM as usize || h > MAX_GRAPHIC_DIM as usize || w * h * 4 > budget {
+        return None;
+    }
+    let bits = match format {
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        8 => 24,
+        _ => return None,
+    };
+    let row = (w * bits).div_ceil(8);
+    let mut data = match compression {
+        0 => rec[r.at..].iter().copied().take(row * h).collect(),
+        1 => unpack_rle(&rec[r.at..], row, h),
+        _ => return None,
+    };
+    data.resize(row * h, 0xFF);
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for line in data.chunks_exact(row) {
+        if bits == 24 {
+            for c in line.as_chunks::<3>().0 {
+                rgba.extend([c[0], c[1], c[2], 255]);
+            }
+            continue;
+        }
+        for x in 0..w {
+            let v = line[x * bits / 8] >> (8 - bits - x * bits % 8) & (0xFFu16 >> (8 - bits)) as u8;
+            // Without a palette the values are shades of gray.
+            let gray = (u16::from(v) * 255 / ((1u16 << bits) - 1)) as u8;
+            let c = palette.get(usize::from(v)).copied().unwrap_or([gray, gray, gray, 0]);
+            rgba.extend([c[0], c[1], c[2], 255 - c[3]]);
+        }
+    }
+    DecodedRaster::try_new(w as u32, h as u32, rgba).ok()
+}
+
+/// Unpack WPG 2.0 run length encoding.
+fn unpack_rle(src: &[u8], row: usize, rows: usize) -> Vec<u8> {
+    let total = row * rows;
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    let mut size = 1usize;
+    let mut xor_rows = Vec::new();
+    let mut it = src.iter().copied();
+    while out.len() < total {
+        let Some(op) = it.next() else { break };
+        // Commands with a count byte repeat one more time than it says.
+        let mut count = || it.next().map(|n| usize::from(n) + 1);
+        match op {
+            0x7D => size = count().map_or(1, |n| (n - 1).clamp(1, 8)),
+            // The next row holds the differences from the row above.
+            0x7E => xor_rows.push(out.len() / row),
+            0x7F | 0xFF => {
+                let Some(n) = count() else { break };
+                out.resize((out.len() + n * size).min(total), if op == 0x7F { 0 } else { 0xFF });
+            }
+            0xFD => {
+                let Some(n) = count() else { break };
+                let Some(from) = out.len().checked_sub(size) else { break };
+                for i in 0..n * size {
+                    out.push(out[from + i]);
+                }
+            }
+            0xFE => {
+                let Some(n) = count() else { break };
+                apply_xor(&mut out, row, &mut xor_rows);
+                let Some(from) = out.len().checked_sub(row) else { break };
+                for i in 0..(n * row).min(total - out.len()) {
+                    out.push(out[from + i]);
+                }
+            }
+            0x80..=0xFC => {
+                let element: Vec<u8> = it.by_ref().take(size).collect();
+                for _ in 0..=op - 0x80 {
+                    out.extend(&element);
+                }
+            }
+            0..=0x7C => out.extend(it.by_ref().take((usize::from(op) + 1) * size)),
+        }
+        if xor_rows.first().is_some_and(|r| (r + 1) * row <= out.len()) {
+            apply_xor(&mut out, row, &mut xor_rows);
+        }
+    }
+    out.truncate(total);
+    out
+}
+
+fn apply_xor(out: &mut [u8], row: usize, rows: &mut Vec<usize>) {
+    rows.retain(|&r| {
+        if (r + 1) * row > out.len() {
+            return true;
+        }
+        for i in r * row..(r + 1) * row {
+            if i >= row {
+                out[i] ^= out[i - row];
+            }
+        }
+        false
+    });
+}
+
+fn pack_rle(data: &[u8], row: usize, element: usize) -> Vec<u8> {
+    let mut out = vec![0x7D, element as u8];
+    let mut previous: Option<&[u8]> = None;
+    let mut repeats = 0usize;
+    let flush = |out: &mut Vec<u8>, repeats: &mut usize| {
+        while *repeats > 0 {
+            let n = (*repeats).min(256);
+            out.extend([0xFE, (n - 1) as u8]);
+            *repeats -= n;
+        }
+    };
+    for line in data.chunks_exact(row) {
+        if previous == Some(line) {
+            repeats += 1;
+            continue;
+        }
+        flush(&mut out, &mut repeats);
+        previous = Some(line);
+        let cells: Vec<&[u8]> = line.chunks_exact(element).collect();
+        let mut i = 0;
+        while i < cells.len() {
+            let run = cells[i..].iter().take(125).take_while(|c| **c == cells[i]).count();
+            if run > 1 {
+                out.push(0x7F + run as u8);
+                out.extend(cells[i]);
+                i += run;
+                continue;
+            }
+            let len = (1..=(cells.len() - i).min(125))
+                .find(|&n| cells.get(i + n).is_some_and(|c| *c == cells[i + n - 1]))
+                .map_or((cells.len() - i).min(125), |n| (n - 1).max(1));
+            out.push(len as u8 - 1);
+            cells[i..i + len].iter().for_each(|c| out.extend(*c));
+            i += len;
+        }
+    }
+    flush(&mut out, &mut repeats);
+    out
+}
+
+struct Writer {
+    out: Vec<u8>,
+    height: i32,
+}
+
+fn push_words(out: &mut Vec<u8>, values: &[i32]) {
+    for &v in values {
+        out.extend_from_slice(&(v.clamp(-32_768, 32_767) as i16).to_le_bytes());
+    }
+}
+
+impl Writer {
+    fn record(&mut self, class: u8, kind: u8, parts: u8, data: &[u8]) {
+        self.out.extend([class, kind, parts]);
+        match u32::try_from(data.len()).unwrap_or(0) {
+            n @ 0..=0xFE => self.out.push(n as u8),
+            n @ 0xFF..=0x7FFF => {
+                self.out.push(0xFF);
+                self.out.extend_from_slice(&(n as u16).to_le_bytes());
+            }
+            n => {
+                self.out.push(0xFF);
+                self.out.extend_from_slice(&((n >> 16) as u16 | 0x8000).to_le_bytes());
+                self.out.extend_from_slice(&(n as u16).to_le_bytes());
+            }
+        }
+        self.out.extend_from_slice(data);
+    }
+
+    /// Pen and brush records, and the object flags that go with them.
+    fn style(&mut self, fill: Option<[u8; 3]>, stroke: Option<[u8; 3]>, width: i32, dashed: bool, closed: bool) -> Vec<u8> {
+        if let Some([r, g, b]) = fill {
+            self.record(4, 0x35, 0, &[0, 0]);
+            self.record(4, 0x31, 0, &[0, r, g, b, 0]);
+        }
+        if let Some([r, g, b]) = stroke {
+            self.record(4, 0x25, 0, &[r, g, b, 0]);
+            self.record(4, 0x29, 0, &[if dashed { 3 } else { 0 }, 0]);
+            let mut size = Vec::new();
+            push_words(&mut size, &[width.max(1); 2]);
+            self.record(4, 0x2B, 0, &size);
+        }
+        let flags = u16::from(fill.is_some()) << 13 | u16::from(closed) << 14 | u16::from(stroke.is_some()) << 15;
+        flags.to_le_bytes().to_vec()
+    }
+
+    fn points(&self, data: &mut Vec<u8>, points: impl IntoIterator<Item = [i32; 2]>) {
+        for [x, y] in points {
+            push_words(data, &[x, self.height.saturating_sub(y)]);
+        }
+    }
+
+    fn arc(&self, data: &mut Vec<u8>, c: [i32; 2], rx: i32, ry: i32, angles: Option<(i32, i32)>, chord: bool) {
+        self.points(data, [c]);
+        push_words(data, &[rx, ry]);
+        let at = |a: i32| {
+            let (s, c) = integer_sin_cos_1024(a);
+            let part = |r: i32, f: i32| (i64::from(r) * i64::from(f) / 1024) as i32;
+            [part(rx, c), part(ry, s)]
+        };
+        let (from, to) = angles.unwrap_or((0, 0));
+        push_words(data, &at(from));
+        push_words(data, &at(to));
+        data.extend([u8::from(chord), 0]);
+    }
+
+    fn primitive(&mut self, p: &VectorPrimitive) {
+        match p {
+            VectorPrimitive::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, dashed } => {
+                let mut d = self.style(None, Some(*stroke_rgb), *stroke_wpu, *dashed, false);
+                push_words(&mut d, &[2]);
+                self.points(&mut d, [[*x0, *y0], [*x1, *y1]]);
+                self.record(4, 0x15, 0, &d);
+            }
+            VectorPrimitive::Rect { x, y, w, h, radius_wpu, fill_rgb, stroke_rgb, stroke_wpu } => {
+                let mut d = self.style(*fill_rgb, *stroke_rgb, *stroke_wpu, false, true);
+                self.points(&mut d, [[*x, y.saturating_add(*h)], [x.saturating_add(*w), *y]]);
+                push_words(&mut d, &[*radius_wpu; 2]);
+                self.record(4, 0x18, 0, &d);
+            }
+            VectorPrimitive::Ellipse { cx, cy, rx, ry, fill_rgb, stroke_rgb, stroke_wpu } => {
+                let mut d = self.style(*fill_rgb, *stroke_rgb, *stroke_wpu, false, true);
+                self.arc(&mut d, [*cx, *cy], *rx, *ry, None, true);
+                self.record(4, 0x19, 0, &d);
+            }
+            VectorPrimitive::Arc { cx, cy, rx, ry, start_deg10, end_deg10, pie, fill_rgb, stroke_rgb, stroke_wpu } => {
+                let mut d = self.style(*fill_rgb, *stroke_rgb, *stroke_wpu, false, *pie);
+                self.arc(&mut d, [*cx, *cy], *rx, *ry, Some((*start_deg10, *end_deg10)), !*pie);
+                self.record(4, 0x19, 0, &d);
+            }
+            VectorPrimitive::Polygon { points, closed, fill_rgb, stroke_rgb, stroke_wpu } => {
+                let mut d = self.style(*fill_rgb, *stroke_rgb, *stroke_wpu, false, *closed);
+                let points = &points[..points.len().min(0xFFFF)];
+                d.extend_from_slice(&(points.len() as u16).to_le_bytes());
+                self.points(&mut d, points.iter().copied());
+                self.record(4, 0x15, 0, &d);
+            }
+            VectorPrimitive::PolyCurve { start, segments, closed, fill_rgb, stroke_rgb, stroke_wpu } => {
+                let mut d = self.style(*fill_rgb, *stroke_rgb, *stroke_wpu, false, *closed);
+                let segments = &segments[..segments.len().min(0xFFFE)];
+                d.extend_from_slice(&(segments.len() as u16 + 1).to_le_bytes());
+                let mut before = *start;
+                let mut at = *start;
+                for s in segments {
+                    self.points(&mut d, [before, at, [s[0], s[1]]]);
+                    (before, at) = ([s[2], s[3]], [s[4], s[5]]);
+                }
+                self.points(&mut d, [before, at, at]);
+                self.record(4, 0x17, 0, &d);
+            }
+            VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => {
+                let mut d = vec![0, 0, 0, 0];
+                self.points(&mut d, [[*x, *y]]);
+                d.extend([0, 3, 0, 0, 0, 0]);
+                self.record(4, 0x1C, 1, &d);
+                self.record(4, 0x0F, 0, &text_stream(text, *size_50pt, *rgb, *bold));
+            }
+            VectorPrimitive::Raster { x, y, w, h, raster } => {
+                let mut d = vec![0, 0];
+                self.points(&mut d, [[*x, y.saturating_add(*h)], [x.saturating_add(*w), *y]]);
+                let dpi = |px: u32, wpu: i32| (u64::from(px) * 1200 / wpu.max(1) as u64).clamp(1, 1200) as i32;
+                push_words(&mut d, &[dpi(raster.width, *w), dpi(raster.height, *h)]);
+                self.record(4, 0x1B, 1, &d);
+                // WP has no partly transparent pixels in 24-bit pictures: use white paper.
+                let rgb = raster.composite_over_white_rgb888();
+                let mut d = Vec::new();
+                d.extend_from_slice(&(raster.width as u16).to_le_bytes());
+                d.extend_from_slice(&(raster.height as u16).to_le_bytes());
+                d.extend([8, 1]);
+                d.extend(pack_rle(&rgb, raster.width as usize * 3, 3));
+                self.record(4, 0x0E, 0, &d);
+            }
+        }
+    }
+}
+
+/// A WP text stream with the font, size and color codes that WPG text records carry.
+fn text_stream(text: &str, size_50pt: u32, [r, g, b]: [u8; 3], bold: bool) -> Vec<u8> {
+    let size = (size_50pt.min(0xFFFF) as u16).to_le_bytes();
+    let name = if bold { "Helve-WP Bold" } else { "Helve-WP" };
+    let mut names: Vec<u8> = name.encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes).collect();
+    names.extend("Type 1".encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes));
+    let descriptor = [
+        0x30, 0x00, 0xE4, 0x1B, 0x32, 0x14, 0xBC, 0x07, 0x00, 0x00, 0x16, 0x41, 0x00, 0x00, 0x00, 0x60,
+        0x00, 0x14, 0x10, 0x00, 0x00, 0x10,
+    ];
+    let mut font = vec![0x80, 0x01, 0, 0, 8, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0];
+    font.extend(descriptor);
+    font.extend_from_slice(&(names.len() as u16).to_le_bytes());
+    font.extend(names);
+    let mut out = Vec::new();
+    let mut code = |group: u8, sub: u8, body: &[u8]| {
+        let len = ((body.len() + 7) as u16).to_le_bytes();
+        out.extend([group, sub, len[0], len[1]]);
+        out.extend_from_slice(body);
+        out.extend([len[0], len[1], group]);
+    };
+    code(0xD4, 0x1A, &font);
+    code(0xD4, 0x1B, &[
+        0x80, 1, 0, 0, 8, 0, size[0], size[1], 0xFF, 0xFF, 0, 0, 0, 0, size[0], size[1], size[0], size[1],
+    ]);
+    code(0xE1, 0x0C, &[0, 4, 0, r, g, b, 0]);
+    let tokens: Vec<Token> = text.chars().map(Token::Char).collect();
+    out.extend(crate::wpd::encode_document_area(&tokens));
+    out
+}
+
+/// Encode a picture as WPG 2.0 with single-precision coordinates, 1200 units per inch.
+pub(crate) fn encode(vg: &VectorGraphic) -> Vec<u8> {
+    let (w, h) = (vg.width_wpu.clamp(1, 32_000), vg.height_wpu.clamp(1, 32_000));
+    let mut out = b"\xFFWPC".to_vec();
+    out.extend([0x1A, 0, 0, 0, 1, 0x16, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let mut writer = Writer { out, height: h };
+    let mut start = vec![0xB0, 0x04, 0xB0, 0x04, 0];
+    push_words(&mut start, &[0, 0, w, h, 0, 0, w, h]);
+    start.extend([0, 0]);
+    // One record of class 3 belongs to the start record.
+    writer.record(4, 0x01, 1, &start);
+    // Without this record WP draws no bitmaps, and fills in black.
+    writer.record(3, 0x39, 0, &[6, 3, 0, 0, 1]);
+    if let Some(meta) = &vg.meta_json {
+        writer.record(0, 0x0A, 0, &[WPG_META_MAGIC, meta.as_bytes()].concat());
+    }
+    if let Some(bg) = vg.bg_rgb {
+        writer.primitive(&VectorPrimitive::Rect {
+            x: 0, y: 0, w, h, radius_wpu: 0, fill_rgb: Some(bg), stroke_rgb: None, stroke_wpu: 1,
+        });
+    }
+    for p in &vg.primitives {
+        writer.primitive(p);
+    }
+    writer.record(4, 0x02, 0, &[]);
+    writer.out
+}
+
+/// The picture as WP 8.1 stores it: WPG 2.0. Formats that WP can only read in its import
+/// filter are converted; a WPG 2.0 file is kept as it is.
+pub(crate) fn to_native(bytes: &[u8]) -> Option<Vec<u8>> {
+    if is_native(bytes) {
+        return Some(bytes.to_vec());
+    }
+    Some(match crate::graphics::decode_graphic(bytes).ok()? {
+        crate::graphics::DecodedGraphic::Vector(v) => encode(&v),
+        crate::graphics::DecodedGraphic::Raster(raster) => {
+            let g = crate::graphics::DecodedGraphic::Raster(raster);
+            let (width_wpu, height_wpu) = g.natural_size_wpu();
+            let crate::graphics::DecodedGraphic::Raster(raster) = g else { return None };
+            encode(&VectorGraphic {
+                width_wpu,
+                height_wpu,
+                bg_rgb: None,
+                primitives: vec![VectorPrimitive::Raster { x: 0, y: 0, w: width_wpu, h: height_wpu, raster }],
+                meta_json: None,
+            })
+        }
+    })
+}
+
+/// `true` for WPG 2.0 with genuine record classes (early wordexact versions wrote class 0).
+pub(crate) fn is_native(bytes: &[u8]) -> bool {
+    bytes.len() > 28
+        && bytes.starts_with(b"\xFFWPC")
+        && bytes[9..11] == [0x16, 2]
+        && u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+            .try_into()
+            .ok()
+            .and_then(|at: usize| bytes.get(at..at.checked_add(2)?))
+            == Some(&[4, 1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_length_codes() {
+        // Three byte elements: a run of 2, then the row twice more, then a row as its difference.
+        let red_blue = [0x7D, 3, 0x81, 200, 0, 0, 0xFE, 1, 0x7E, 0x81, 1, 2, 3];
+        let rows = unpack_rle(&red_blue, 6, 4);
+        assert_eq!(rows[..18], [200, 0, 0].repeat(6));
+        assert_eq!(rows[18..], [201, 2, 3].repeat(2));
+        // Black, white and a repeated element.
+        assert_eq!(unpack_rle(&[0x7F, 1, 0xFF, 0, 0x00, 7, 0xFD, 1], 6, 1), [0, 0, 255, 7, 7, 7]);
+        // Data that ends early.
+        assert!(unpack_rle(&[0x05, 1], 6, 4).len() <= 24);
+    }
+
+    #[test]
+    fn packed_pictures_unpack_to_the_same_bytes() {
+        let row: Vec<u8> = (0u8..90).map(|i| if i % 30 < 12 { 9 } else { i }).collect();
+        let data = [row.repeat(300), vec![1; 90]].concat();
+        assert_eq!(unpack_rle(&pack_rle(&data, 90, 3), 90, 301), data);
+    }
+
+    /// WP fills with the brush of class 4 records; the class 3 ones are defaults of the program
+    /// that made the picture.
+    #[test]
+    fn default_brush_is_not_used() {
+        let rect = VectorPrimitive::Rect {
+            x: 0, y: 0, w: 900, h: 600, radius_wpu: 0, fill_rgb: Some([1, 2, 3]), stroke_rgb: None, stroke_wpu: 1,
+        };
+        let mut picture = encode(&VectorGraphic {
+            width_wpu: 1000,
+            height_wpu: 800,
+            bg_rgb: None,
+            primitives: vec![rect],
+            meta_json: None,
+        });
+        let fill = |b: &[u8]| match &crate::graphics::decode_wpg2(b).unwrap().primitives[0] {
+            VectorPrimitive::Rect { fill_rgb, .. } | VectorPrimitive::Polygon { fill_rgb, .. } => *fill_rgb,
+            p => panic!("{p:?}"),
+        };
+        assert_eq!(fill(&picture), Some([1, 2, 3]));
+        let at = picture.windows(4).position(|w| w == [4, 0x31, 0, 5]).unwrap();
+        picture[at] = 3;
+        assert_ne!(fill(&picture), Some([1, 2, 3]));
+    }
+}

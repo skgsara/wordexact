@@ -10,12 +10,17 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use thiserror::Error;
 
 /// Maximum allowed raster dimension in pixels (guards against hostile/corrupt headers).
 pub const MAX_GRAPHIC_DIM: u32 = 4096;
 /// Maximum allowed decoded RGBA byte buffer size (`4096 * 4096 * 4` = 64 MiB).
 pub const MAX_RASTER_BYTES: usize = 64 * 1024 * 1024;
+/// Largest absolute vector coordinate or extent kept from a file (833 inches at 1200 WPU/inch).
+///
+/// Decoders clamp to this so later `x + w` style arithmetic cannot overflow `i32`.
+pub const MAX_VECTOR_COORD_WPU: i32 = 1_000_000;
 /// Custom WPG 2.0 comment magic storing lossless `VectorScene` / `ChartSpec` JSON.
 pub const WPG_META_MAGIC: &[u8; 4] = b"WEV1";
 
@@ -30,6 +35,7 @@ pub enum ImageFormat {
     Jpeg,
     Tiff,
     Eps,
+    Wmf,
     Unknown,
 }
 
@@ -43,6 +49,7 @@ impl ImageFormat {
             Self::Jpeg => "JPEG",
             Self::Tiff => "TIFF",
             Self::Eps => "EPS",
+            Self::Wmf => "WMF",
             Self::Unknown => "Unknown",
         }
     }
@@ -210,6 +217,48 @@ pub struct VectorGraphic {
     pub meta_json: Option<String>,
 }
 
+impl VectorGraphic {
+    /// Clamp file-supplied geometry to `MAX_VECTOR_COORD_WPU`.
+    fn clamp_geometry(mut self) -> Self {
+        let pos = |v: &mut i32| *v = (*v).clamp(-MAX_VECTOR_COORD_WPU, MAX_VECTOR_COORD_WPU);
+        let ext = |v: &mut i32| *v = (*v).clamp(0, MAX_VECTOR_COORD_WPU);
+        for prim in &mut self.primitives {
+            match prim {
+                VectorPrimitive::Line { x0, y0, x1, y1, stroke_wpu, .. } => {
+                    [x0, y0, x1, y1].into_iter().for_each(pos);
+                    ext(stroke_wpu);
+                }
+                VectorPrimitive::Rect { x, y, w, h, radius_wpu, stroke_wpu, .. } => {
+                    [x, y].into_iter().for_each(pos);
+                    [w, h, radius_wpu, stroke_wpu].into_iter().for_each(ext);
+                }
+                VectorPrimitive::Ellipse { cx, cy, rx, ry, stroke_wpu, .. }
+                | VectorPrimitive::Arc { cx, cy, rx, ry, stroke_wpu, .. } => {
+                    [cx, cy].into_iter().for_each(pos);
+                    [rx, ry, stroke_wpu].into_iter().for_each(ext);
+                }
+                VectorPrimitive::Polygon { points, stroke_wpu, .. } => {
+                    points.iter_mut().flatten().for_each(pos);
+                    ext(stroke_wpu);
+                }
+                VectorPrimitive::PolyCurve { start, segments, stroke_wpu, .. } => {
+                    start.iter_mut().for_each(pos);
+                    segments.iter_mut().flatten().for_each(pos);
+                    ext(stroke_wpu);
+                }
+                VectorPrimitive::Text { x, y, .. } => {
+                    [x, y].into_iter().for_each(pos);
+                }
+                VectorPrimitive::Raster { x, y, w, h, .. } => {
+                    [x, y].into_iter().for_each(pos);
+                    [w, h].into_iter().for_each(ext);
+                }
+            }
+        }
+        self
+    }
+}
+
 /// Unified decoded graphic payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecodedGraphic {
@@ -230,6 +279,183 @@ impl DecodedGraphic {
             Self::Vector(v) => (v.width_wpu.max(120), v.height_wpu.max(120)),
         }
     }
+
+    /// The bitmaps of the picture, in drawing order.
+    pub fn rasters(&self) -> impl Iterator<Item = &DecodedRaster> {
+        let (whole, primitives) = match self {
+            Self::Raster(r) => (Some(r), &[][..]),
+            Self::Vector(v) => (None, &v.primitives[..]),
+        };
+        whole.into_iter().chain(primitives.iter().filter_map(|p| match p {
+            VectorPrimitive::Raster { raster, .. } => Some(raster),
+            _ => None,
+        }))
+    }
+
+    /// Approximate memory held by the decoded data.
+    fn heap_bytes(&self) -> usize {
+        let vector = match self {
+            Self::Raster(_) => 0,
+            Self::Vector(v) => v
+                .primitives
+                .iter()
+                .map(|p| match p {
+                    VectorPrimitive::Polygon { points, .. } => std::mem::size_of_val(&points[..]),
+                    VectorPrimitive::PolyCurve { segments, .. } => {
+                        std::mem::size_of_val(&segments[..])
+                    }
+                    VectorPrimitive::Text { text, .. } => text.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+                + std::mem::size_of_val(&v.primitives[..])
+                + v.meta_json.as_ref().map_or(0, String::len),
+        };
+        vector + self.rasters().map(|r| r.rgba.len()).sum::<usize>()
+    }
+}
+
+/// Memory that decoded pictures may keep between uses, for the whole process.
+const DECODED_CACHE_BYTES: usize = 2 * MAX_RASTER_BYTES;
+
+/// Recently decoded pictures, newest last.
+static DECODED_CACHE: Mutex<Vec<CachedGraphic>> = Mutex::new(Vec::new());
+
+struct CachedGraphic {
+    encoded: Arc<[u8]>,
+    decoded: Arc<DecodedGraphic>,
+    bytes: usize,
+}
+
+/// A picture that is decoded when it is needed.
+///
+/// A layout holds one per graphics box. Keeping pixels there would let a small file that shows
+/// one picture many times, or many pictures, use any amount of memory.
+#[derive(Debug, Clone)]
+pub struct SharedGraphic(GraphicSource);
+
+#[derive(Debug, Clone)]
+enum GraphicSource {
+    /// Bytes that are known to decode.
+    Encoded(Arc<[u8]>),
+    Decoded(Arc<DecodedGraphic>),
+    /// A gradient or pattern for an area of this size in WPU, painted when needed.
+    Fill(crate::fill::FillPattern, (i32, i32)),
+}
+
+impl SharedGraphic {
+    /// `None` if `bytes` cannot be decoded.
+    pub fn from_encoded(bytes: &[u8]) -> Option<Self> {
+        let encoded = match cached_graphic(bytes) {
+            Some((encoded, _)) => encoded,
+            None => {
+                let decoded = decode_graphic(bytes).ok()?;
+                let encoded: Arc<[u8]> = bytes.into();
+                cache_graphic(encoded.clone(), decoded);
+                encoded
+            }
+        };
+        Some(Self(GraphicSource::Encoded(encoded)))
+    }
+
+    pub(crate) fn from_fill(fill: crate::fill::FillPattern, size_wpu: (i32, i32)) -> Self {
+        Self(GraphicSource::Fill(fill, size_wpu))
+    }
+
+    /// The decoded picture. Drop it after use so that its memory can be reclaimed.
+    pub fn decoded(&self) -> Arc<DecodedGraphic> {
+        match &self.0 {
+            GraphicSource::Decoded(d) => d.clone(),
+            GraphicSource::Fill(fill, size) => Arc::new(DecodedGraphic::Raster(fill.raster(*size))),
+            GraphicSource::Encoded(bytes) => match cached_graphic(bytes) {
+                Some((_, decoded)) => decoded,
+                None => {
+                    // `from_encoded` decoded the same bytes, and decoding is deterministic.
+                    let decoded = decode_graphic(bytes).expect("bytes decoded before");
+                    cache_graphic(bytes.clone(), decoded)
+                }
+            },
+        }
+    }
+
+    /// `true` if both are certainly the same picture, without decoding it.
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (GraphicSource::Encoded(a), GraphicSource::Encoded(b)) => Arc::ptr_eq(a, b) || a == b,
+            (GraphicSource::Decoded(a), GraphicSource::Decoded(b)) => Arc::ptr_eq(a, b),
+            (GraphicSource::Fill(a, size), GraphicSource::Fill(b, other)) => a == b && size == other,
+            _ => false,
+        }
+    }
+}
+
+impl From<DecodedGraphic> for SharedGraphic {
+    fn from(graphic: DecodedGraphic) -> Self {
+        Self(GraphicSource::Decoded(Arc::new(graphic)))
+    }
+}
+
+impl From<VectorGraphic> for SharedGraphic {
+    fn from(graphic: VectorGraphic) -> Self {
+        DecodedGraphic::Vector(graphic).into()
+    }
+}
+
+impl PartialEq for SharedGraphic {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_source(other) || self.decoded() == other.decoded()
+    }
+}
+
+impl Eq for SharedGraphic {}
+
+impl Serialize for SharedGraphic {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.decoded().as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedGraphic {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        DecodedGraphic::deserialize(deserializer).map(Self::from)
+    }
+}
+
+fn lock_decoded_cache() -> MutexGuard<'static, Vec<CachedGraphic>> {
+    DECODED_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn cached_graphic(encoded: &[u8]) -> Option<(Arc<[u8]>, Arc<DecodedGraphic>)> {
+    let mut cache = lock_decoded_cache();
+    let i = cache.iter().rposition(|c| *c.encoded == *encoded)?;
+    let hit = cache.remove(i);
+    let found = (hit.encoded.clone(), hit.decoded.clone());
+    cache.push(hit);
+    Some(found)
+}
+
+/// Remember a decoded picture and forget the least recently used ones that no longer fit.
+fn cache_graphic(encoded: Arc<[u8]>, decoded: DecodedGraphic) -> Arc<DecodedGraphic> {
+    let decoded = Arc::new(decoded);
+    let bytes = encoded.len() + decoded.heap_bytes();
+    let mut cache = lock_decoded_cache();
+    // Another thread may have decoded the same picture.
+    cache.retain(|c| *c.encoded != *encoded);
+    cache.push(CachedGraphic {
+        encoded,
+        decoded: decoded.clone(),
+        bytes,
+    });
+    let mut kept = 0usize;
+    let first = cache
+        .iter()
+        .rposition(|c| {
+            kept = kept.saturating_add(c.bytes);
+            kept > DECODED_CACHE_BYTES
+        })
+        .map_or(0, |i| i + 1);
+    cache.drain(..first);
+    decoded
 }
 
 /// Detect the graphics format strictly from magic bytes / header signatures.
@@ -266,6 +492,9 @@ pub fn detect_image_format(bytes: &[u8]) -> ImageFormat {
     if trimmed.starts_with(b"%!PS") {
         return ImageFormat::Eps;
     }
+    if crate::wmf::is_wmf(bytes) {
+        return ImageFormat::Wmf;
+    }
     ImageFormat::Unknown
 }
 
@@ -279,6 +508,9 @@ pub fn decode_graphic(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
         ImageFormat::Jpeg => decode_jpeg(bytes).map(DecodedGraphic::Raster),
         ImageFormat::Tiff => decode_tiff(bytes).map(DecodedGraphic::Raster),
         ImageFormat::Eps => decode_eps(bytes),
+        ImageFormat::Wmf => {
+            crate::wmf::decode(bytes).map(DecodedGraphic::Vector).ok_or(GraphicsError::Malformed("WMF"))
+        }
         ImageFormat::Unknown => Err(GraphicsError::UnsupportedFormat),
     }
 }
@@ -396,7 +628,7 @@ pub fn arc_polygon_points(
     end_deg10: i32,
     pie: bool,
 ) -> Vec<[i32; 2]> {
-    let mut sweep = end_deg10 - start_deg10;
+    let mut sweep = i64::from(end_deg10) - i64::from(start_deg10);
     if sweep == 0 {
         sweep = 3600;
     } else if sweep < -3600 || sweep > 3600 {
@@ -405,6 +637,8 @@ pub fn arc_polygon_points(
             sweep = 3600;
         }
     }
+    let sweep = sweep as i32;
+    let start_deg10 = start_deg10.rem_euclid(3600);
     let steps = (sweep.abs() / 100).clamp(4, 48);
     let mut pts = Vec::with_capacity(steps as usize + 2);
     if pie {
@@ -423,14 +657,17 @@ pub fn arc_polygon_points(
 /// Deterministic polygon approximation of a rounded rectangle.
 pub fn rounded_rect_polygon_points(x: i32, y: i32, w: i32, h: i32, radius: i32) -> Vec<[i32; 2]> {
     let r = radius.clamp(0, (w.min(h) / 2).max(0));
+    let (x1, y1) = (x.saturating_add(w), y.saturating_add(h));
     if r == 0 {
-        return vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        return vec![[x, y], [x1, y], [x1, y1], [x, y1]];
     }
+    let (xl, xr) = (x.saturating_add(r), x1.saturating_sub(r));
+    let (yt, yb) = (y.saturating_add(r), y1.saturating_sub(r));
     let corners = [
-        (x + w - r, y + r, 0, 900),       // top-right
-        (x + r, y + r, 900, 1800),        // top-left
-        (x + r, y + h - r, 1800, 2700),   // bottom-left
-        (x + w - r, y + h - r, 2700, 3600), // bottom-right
+        (xr, yt, 0, 900),     // top-right
+        (xl, yt, 900, 1800),  // top-left
+        (xl, yb, 1800, 2700), // bottom-left
+        (xr, yb, 2700, 3600), // bottom-right
     ];
     let mut pts = Vec::with_capacity(20);
     for (cx, cy, a0, a1) in corners {
@@ -438,8 +675,8 @@ pub fn rounded_rect_polygon_points(x: i32, y: i32, w: i32, h: i32, radius: i32) 
             let a = a0 + ((a1 - a0) * k) / 4;
             let (s, c) = integer_sin_cos_1024(a);
             pts.push([
-                cx + round_div_i64(r as i64 * c as i64, 1024) as i32,
-                cy - round_div_i64(r as i64 * s as i64, 1024) as i32,
+                cx.saturating_add(round_div_i64(r as i64 * c as i64, 1024) as i32),
+                cy.saturating_sub(round_div_i64(r as i64 * s as i64, 1024) as i32),
             ]);
         }
     }
@@ -452,9 +689,9 @@ fn round_div_i64(num: i64, den: i64) -> i64 {
     }
     let h = den / 2;
     if num >= 0 {
-        (num + h) / den
+        num.saturating_add(h) / den
     } else {
-        (num - h) / den
+        num.saturating_sub(h) / den
     }
 }
 
@@ -551,22 +788,6 @@ fn push_wpg_var_u32(out: &mut Vec<u8>, v: u32) {
     }
 }
 
-fn push_wpg2_var_u32(out: &mut Vec<u8>, v: u32) {
-    if v < 0xFF {
-        out.push(v as u8);
-    } else if v <= 0x7FFF {
-        out.push(0xFF);
-        out.extend_from_slice(&(v as u16).to_le_bytes());
-    } else {
-        // WPG 2.0 large record length: 0xFF, (hi | 0x8000) LE? Keep consistent with decoder below.
-        let low = (v & 0xFFFF) as u16;
-        let high = ((v >> 16) & 0x7FFF) as u16;
-        out.push(0xFF);
-        out.extend_from_slice(&(high | 0x8000).to_le_bytes());
-        out.extend_from_slice(&low.to_le_bytes());
-    }
-}
-
 fn read_wpg2_var_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
     let b0 = *bytes.get(*pos)?;
     *pos += 1;
@@ -584,43 +805,33 @@ fn read_wpg2_var_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
     }
 }
 
+/// Read `N` bytes at `off`; `None` when any byte is outside `b` or `off + N` overflows.
+fn read_bytes<const N: usize>(b: &[u8], off: usize) -> Option<[u8; N]> {
+    b.get(off..off.checked_add(N)?)?.try_into().ok()
+}
+
 fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
+    read_bytes(b, off).map(u16::from_le_bytes)
 }
 
 fn read_i16_le(b: &[u8], off: usize) -> Option<i16> {
-    Some(i16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
+    read_bytes(b, off).map(i16::from_le_bytes)
 }
 
 fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes([
-        *b.get(off)?,
-        *b.get(off + 1)?,
-        *b.get(off + 2)?,
-        *b.get(off + 3)?,
-    ]))
+    read_bytes(b, off).map(u32::from_le_bytes)
 }
 
 fn read_i32_le(b: &[u8], off: usize) -> Option<i32> {
-    Some(i32::from_le_bytes([
-        *b.get(off)?,
-        *b.get(off + 1)?,
-        *b.get(off + 2)?,
-        *b.get(off + 3)?,
-    ]))
+    read_bytes(b, off).map(i32::from_le_bytes)
 }
 
 fn read_u16_be(b: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([*b.get(off)?, *b.get(off + 1)?]))
+    read_bytes(b, off).map(u16::from_be_bytes)
 }
 
 fn read_u32_be(b: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_be_bytes([
-        *b.get(off)?,
-        *b.get(off + 1)?,
-        *b.get(off + 2)?,
-        *b.get(off + 3)?,
-    ]))
+    read_bytes(b, off).map(u32::from_be_bytes)
 }
 
 // ============================================================================
@@ -646,6 +857,8 @@ pub fn decode_wpg1(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
     let mut line_style = 1u8;
     let mut line_color = 0u8;
     let mut line_width = 12i32;
+    // A few RLE bytes can claim a 4096x4096 bitmap, so all bitmaps of one file share one budget.
+    let mut raster_budget = MAX_RASTER_BYTES;
     let mut primitives = Vec::new();
     let mut meta_json = None;
 
@@ -818,7 +1031,9 @@ pub fn decode_wpg1(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
             }
             0x0B | 0x14 => {
                 // WPG 1.0 Bitmap Type 1 (0x0B) / Type 2 (0x14).
-                if let Some(prim) = decode_wpg1_bitmap(rt, rec, &pal, height_wpu) {
+                if let Some(prim) =
+                    decode_wpg1_bitmap(rt, rec, &pal, height_wpu, &mut raster_budget)
+                {
                     primitives.push(prim);
                 }
             }
@@ -847,7 +1062,7 @@ pub fn decode_wpg1(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
                 // Polycurve: equiv_count(u32), num_pts(u16), pairs of (i16,i16).
                 if rec.len() >= 14 {
                     let n = read_u16_le(rec, 4).unwrap_or(0) as usize;
-                    let mut pts = Vec::with_capacity(n);
+                    let mut pts = Vec::with_capacity(n.min(rec.len() / 4));
                     for i in 0..n {
                         let o = 6 + i * 4;
                         if o + 4 > rec.len() {
@@ -928,7 +1143,8 @@ pub fn decode_wpg1(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
         bg_rgb: None,
         primitives,
         meta_json,
-    })
+    }
+    .clamp_geometry())
 }
 
 fn decode_wpg1_bitmap(
@@ -936,6 +1152,7 @@ fn decode_wpg1_bitmap(
     rec: &[u8],
     pal: &[[u8; 3]; 256],
     canvas_h: i32,
+    raster_budget: &mut usize,
 ) -> Option<VectorPrimitive> {
     let hdr_off = if rt == 0x14 {
         if rec.len() < 20 {
@@ -954,6 +1171,8 @@ fn decode_wpg1_bitmap(
     if w == 0 || h == 0 || w > MAX_GRAPHIC_DIM || h > MAX_GRAPHIC_DIM || bpp == 0 || bpp > 8 {
         return None;
     }
+    let rgba_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    *raster_budget = raster_budget.checked_sub(rgba_len)?;
     let (bx, by, bw, bh) = if rt == 0x14 {
         let llx = read_i16_le(rec, 2).unwrap_or(0) as i32;
         let lly = read_i16_le(rec, 4).unwrap_or(0) as i32;
@@ -967,7 +1186,7 @@ fn decode_wpg1_bitmap(
     let total_raw = row_bytes.checked_mul(h as usize)?;
     let rle = &rec[hdr_off + 10..];
     let raw = decode_wpg_rle(rle, total_raw, row_bytes);
-    let mut rgba = vec![255u8; (w as usize).checked_mul(h as usize)?.checked_mul(4)?];
+    let mut rgba = vec![255u8; rgba_len];
     for y in 0..h as usize {
         for x in 0..w as usize {
             let idx = match bpp {
@@ -1309,6 +1528,10 @@ pub fn decode_wpg2(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
     if doc_ptr >= bytes.len() {
         return Err(GraphicsError::Malformed("WPG 2.0 doc_ptr bounds"));
     }
+    if bytes[doc_ptr] != 0 {
+        return Ok(crate::wpg2::decode(bytes, doc_ptr).clamp_geometry());
+    }
+    // Everything below reads the private record numbers of early wordexact versions.
 
     let mut pos = doc_ptr;
     let mut pal = default_wpg_palette();
@@ -1556,8 +1779,8 @@ pub fn decode_wpg2(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
                 if rec.len() >= 26 && rec[0] == 0x57 {
                     let cx = read_i32_le(rec, 1).unwrap_or(0);
                     let cy = read_i32_le(rec, 5).unwrap_or(0);
-                    let rx = read_i32_le(rec, 9).unwrap_or(0).abs();
-                    let ry = read_i32_le(rec, 13).unwrap_or(0).abs();
+                    let rx = read_i32_le(rec, 9).unwrap_or(0).saturating_abs();
+                    let ry = read_i32_le(rec, 13).unwrap_or(0).saturating_abs();
                     let start = read_i32_le(rec, 17).unwrap_or(0);
                     let end = read_i32_le(rec, 21).unwrap_or(3600);
                     let pie = rec[25] != 0;
@@ -1594,7 +1817,7 @@ pub fn decode_wpg2(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
                     let sx = read_i32_le(rec, 2).unwrap_or(0);
                     let sy = read_i32_le(rec, 6).unwrap_or(0);
                     let cnt = read_u16_le(rec, 10).unwrap_or(0) as usize;
-                    let mut segs = Vec::with_capacity(cnt);
+                    let mut segs = Vec::with_capacity(cnt.min(rec.len() / 24));
                     for i in 0..cnt {
                         let o = 12 + i * 24;
                         if o + 24 > rec.len() {
@@ -1690,7 +1913,8 @@ pub fn decode_wpg2(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
         bg_rgb,
         primitives,
         meta_json,
-    })
+    }
+    .clamp_geometry())
 }
 
 fn read_wpg2_points(rec: &[u8], double_prec: bool) -> Option<(u8, Vec<[i32; 2]>)> {
@@ -1700,7 +1924,7 @@ fn read_wpg2_points(rec: &[u8], double_prec: bool) -> Option<(u8, Vec<[i32; 2]>)
     let flags = rec[0];
     let count = read_u16_le(rec, 1)? as usize;
     let mut off = 3usize;
-    let mut pts = Vec::with_capacity(count.min(4096));
+    let mut pts = Vec::with_capacity(count.min(rec.len() / 4));
     if double_prec {
         for _ in 0..count {
             if off + 8 > rec.len() {
@@ -1726,257 +1950,7 @@ fn read_wpg2_points(rec: &[u8], double_prec: bool) -> Option<(u8, Vec<[i32; 2]>)
 
 /// Encode a `VectorGraphic` as a WPG 2.0 byte stream (`\xFFWPC`, `file_type=22`, `major=2`).
 pub fn encode_wpg2(vg: &VectorGraphic) -> Vec<u8> {
-    let w = vg.width_wpu.max(120);
-    let h = vg.height_wpu.max(120);
-    let mut body = Vec::new();
-    let push_rec = |buf: &mut Vec<u8>, rt: u8, payload: &[u8]| {
-        buf.push(0x00); // extension flag
-        buf.push(rt);
-        push_wpg2_var_u32(buf, payload.len() as u32);
-        buf.extend_from_slice(payload);
-    };
-
-    // StartWPG 2.0 (double precision i32 coords, 1200 units/inch).
-    let mut start = vec![0x04u8, 0x00u8];
-    start.extend_from_slice(&1200u16.to_le_bytes());
-    start.extend_from_slice(&1200u16.to_le_bytes());
-    start.push(1u8); // precision = i32
-    start.extend_from_slice(&0i32.to_le_bytes());
-    start.extend_from_slice(&0i32.to_le_bytes());
-    start.extend_from_slice(&w.to_le_bytes());
-    start.extend_from_slice(&h.to_le_bytes());
-    push_rec(&mut body, 0x01, &start);
-
-    if let Some(bg) = vg.bg_rgb {
-        push_rec(&mut body, 0x13, &[0xFF, bg[0], bg[1], bg[2]]);
-    }
-
-    if let Some(meta) = &vg.meta_json {
-        let mut c = Vec::with_capacity(4 + meta.len());
-        c.extend_from_slice(WPG_META_MAGIC);
-        c.extend_from_slice(meta.as_bytes());
-        push_rec(&mut body, 0x20, &c);
-    }
-
-    let set_pen = |buf: &mut Vec<u8>, stroke: Option<[u8; 3]>, sw: i32, dashed: bool| {
-        match stroke {
-            Some(rgb) => {
-                push_rec(buf, 0x0C, &[if dashed { 2 } else { 1 }]);
-                push_rec(buf, 0x0E, &[0xFF, rgb[0], rgb[1], rgb[2]]);
-                push_rec(buf, 0x0F, &(sw.max(1) as u32).to_le_bytes());
-            }
-            None => {
-                push_rec(buf, 0x0C, &[0]);
-                push_rec(buf, 0x0F, &0u32.to_le_bytes());
-            }
-        }
-    };
-    let set_brush = |buf: &mut Vec<u8>, fill: Option<[u8; 3]>| {
-        match fill {
-            Some(rgb) => {
-                push_rec(buf, 0x10, &[1]);
-                push_rec(buf, 0x12, &[0xFF, rgb[0], rgb[1], rgb[2]]);
-            }
-            None => {
-                push_rec(buf, 0x10, &[0]);
-            }
-        }
-    };
-
-    for prim in &vg.primitives {
-        match prim {
-            VectorPrimitive::Line {
-                x0,
-                y0,
-                x1,
-                y1,
-                stroke_rgb,
-                stroke_wpu,
-                dashed,
-            } => {
-                set_brush(&mut body, None);
-                set_pen(&mut body, Some(*stroke_rgb), *stroke_wpu, *dashed);
-                let mut p = Vec::with_capacity(19);
-                p.push(0);
-                p.extend_from_slice(&2u16.to_le_bytes());
-                p.extend_from_slice(&x0.to_le_bytes());
-                p.extend_from_slice(&(h - y0).to_le_bytes());
-                p.extend_from_slice(&x1.to_le_bytes());
-                p.extend_from_slice(&(h - y1).to_le_bytes());
-                push_rec(&mut body, 0x15, &p);
-            }
-            VectorPrimitive::Rect {
-                x,
-                y,
-                w: rw,
-                h: rh,
-                radius_wpu,
-                fill_rgb,
-                stroke_rgb,
-                stroke_wpu,
-            } => {
-                set_brush(&mut body, *fill_rgb);
-                set_pen(&mut body, *stroke_rgb, *stroke_wpu, false);
-                let mut p = Vec::with_capacity(21);
-                p.push(0x57);
-                p.extend_from_slice(&x.to_le_bytes());
-                p.extend_from_slice(&y.to_le_bytes());
-                p.extend_from_slice(&rw.to_le_bytes());
-                p.extend_from_slice(&rh.to_le_bytes());
-                p.extend_from_slice(&radius_wpu.to_le_bytes());
-                push_rec(&mut body, 0x17, &p);
-            }
-            VectorPrimitive::Ellipse {
-                cx,
-                cy,
-                rx,
-                ry,
-                fill_rgb,
-                stroke_rgb,
-                stroke_wpu,
-            } => {
-                set_brush(&mut body, *fill_rgb);
-                set_pen(&mut body, *stroke_rgb, *stroke_wpu, false);
-                let mut p = Vec::with_capacity(26);
-                p.push(0x57);
-                p.extend_from_slice(&cx.to_le_bytes());
-                p.extend_from_slice(&cy.to_le_bytes());
-                p.extend_from_slice(&rx.to_le_bytes());
-                p.extend_from_slice(&ry.to_le_bytes());
-                p.extend_from_slice(&0i32.to_le_bytes());
-                p.extend_from_slice(&3600i32.to_le_bytes());
-                p.push(0);
-                push_rec(&mut body, 0x18, &p);
-            }
-            VectorPrimitive::Polygon {
-                points,
-                closed,
-                fill_rgb,
-                stroke_rgb,
-                stroke_wpu,
-            } => {
-                set_brush(&mut body, *fill_rgb);
-                set_pen(&mut body, *stroke_rgb, *stroke_wpu, false);
-                let n = points.len().min(u16::MAX as usize);
-                let mut p = Vec::with_capacity(3 + n * 8);
-                p.push(u8::from(*closed));
-                p.extend_from_slice(&(n as u16).to_le_bytes());
-                for [px, py] in &points[..n] {
-                    p.extend_from_slice(&px.to_le_bytes());
-                    p.extend_from_slice(&(h - py).to_le_bytes());
-                }
-                push_rec(&mut body, if *closed { 0x16 } else { 0x15 }, &p);
-            }
-            VectorPrimitive::PolyCurve {
-                start,
-                segments,
-                closed,
-                fill_rgb,
-                stroke_rgb,
-                stroke_wpu,
-            } => {
-                set_brush(&mut body, *fill_rgb);
-                set_pen(&mut body, *stroke_rgb, *stroke_wpu, false);
-                let n = segments.len().min(u16::MAX as usize);
-                let mut p = Vec::with_capacity(12 + n * 24);
-                p.push(0x57);
-                p.push(u8::from(*closed));
-                p.extend_from_slice(&start[0].to_le_bytes());
-                p.extend_from_slice(&start[1].to_le_bytes());
-                p.extend_from_slice(&(n as u16).to_le_bytes());
-                for s in &segments[..n] {
-                    for v in s {
-                        p.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                push_rec(&mut body, 0x19, &p);
-            }
-            VectorPrimitive::Arc {
-                cx,
-                cy,
-                rx,
-                ry,
-                start_deg10,
-                end_deg10,
-                pie,
-                fill_rgb,
-                stroke_rgb,
-                stroke_wpu,
-            } => {
-                set_brush(&mut body, *fill_rgb);
-                set_pen(&mut body, *stroke_rgb, *stroke_wpu, false);
-                let mut p = Vec::with_capacity(26);
-                p.push(0x57);
-                p.extend_from_slice(&cx.to_le_bytes());
-                p.extend_from_slice(&cy.to_le_bytes());
-                p.extend_from_slice(&rx.to_le_bytes());
-                p.extend_from_slice(&ry.to_le_bytes());
-                p.extend_from_slice(&start_deg10.to_le_bytes());
-                p.extend_from_slice(&end_deg10.to_le_bytes());
-                p.push(u8::from(*pie));
-                push_rec(&mut body, 0x18, &p);
-            }
-            VectorPrimitive::Text {
-                x,
-                y,
-                text,
-                size_50pt,
-                rgb,
-                bold,
-            } => {
-                let mut st = Vec::with_capacity(9);
-                st.push(0x57);
-                st.extend_from_slice(&size_50pt.to_le_bytes());
-                st.push(u8::from(*bold));
-                st.extend_from_slice(rgb);
-                push_rec(&mut body, 0x1C, &st);
-                let tb = text.as_bytes();
-                let slen = tb.len().min(u16::MAX as usize);
-                let mut p = Vec::with_capacity(11 + slen);
-                p.push(0x57);
-                p.extend_from_slice(&x.to_le_bytes());
-                p.extend_from_slice(&y.to_le_bytes());
-                p.extend_from_slice(&(slen as u16).to_le_bytes());
-                p.extend_from_slice(&tb[..slen]);
-                push_rec(&mut body, 0x1D, &p);
-            }
-            VectorPrimitive::Raster {
-                x,
-                y,
-                w: rw,
-                h: rh,
-                raster,
-            } => {
-                let mut p = Vec::with_capacity(25 + raster.rgba.len());
-                p.push(0x57);
-                p.extend_from_slice(&x.to_le_bytes());
-                p.extend_from_slice(&y.to_le_bytes());
-                p.extend_from_slice(&rw.to_le_bytes());
-                p.extend_from_slice(&rh.to_le_bytes());
-                p.extend_from_slice(&raster.width.to_le_bytes());
-                p.extend_from_slice(&raster.height.to_le_bytes());
-                p.extend_from_slice(&raster.rgba);
-                push_rec(&mut body, 0x1A, &p);
-            }
-        }
-    }
-
-    push_rec(&mut body, 0x02, &[]); // EndWPG
-
-    let mut out = Vec::with_capacity(26 + body.len());
-    out.extend_from_slice(b"\xFFWPC");
-    out.extend_from_slice(&26u32.to_le_bytes());
-    out.push(1);
-    out.push(22); // WPG
-    out.push(2); // major 2
-    out.push(0); // minor 0
-    out.extend_from_slice(&[0u8; 2]); // encryption
-    out.extend_from_slice(&0u16.to_le_bytes()); // index_area_ptr
-    out.extend_from_slice(&3u32.to_le_bytes()); // ext hdr tag
-    out.extend_from_slice(&((26 + body.len()) as u32).to_le_bytes());
-    out.extend_from_slice(&[0u8; 2]);
-    out.extend_from_slice(&body);
-    out
+    crate::wpg2::encode(vg)
 }
 
 // ============================================================================
@@ -2006,12 +1980,13 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedRaster, GraphicsError> {
     let frame = reader
         .next_frame(&mut raw)
         .map_err(|e| GraphicsError::Png(e.to_string()))?;
-    let data = &raw[..frame.buffer_size()];
+    raw.truncate(frame.buffer_size());
+    let data = raw.as_slice();
     let px_count = (w as usize)
         .checked_mul(h as usize)
         .ok_or(GraphicsError::DimensionsTooLarge(w, h))?;
     let rgba = match frame.color_type {
-        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgba => raw,
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(px_count * 4);
             for c in data.chunks_exact(3) {
@@ -2054,7 +2029,7 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<DecodedRaster, GraphicsError> {
     }
     let pixel_offset = read_u32_le(bytes, 10).ok_or(GraphicsError::Malformed("BMP offset"))? as usize;
     let dib_size = read_u32_le(bytes, 14).ok_or(GraphicsError::Malformed("BMP DIB size"))?;
-    if dib_size < 40 || 14 + dib_size as usize > bytes.len() {
+    if dib_size < 40 || dib_size as usize > bytes.len() - 14 {
         return Err(GraphicsError::Malformed("BMP DIB header"));
     }
     let w_raw = read_i32_le(bytes, 18).ok_or(GraphicsError::Malformed("BMP width"))?;
@@ -2665,6 +2640,9 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<DecodedRaster, GraphicsError> {
                 for i in 0..ns {
                     let cs = seg[1 + i * 2];
                     let td_ta = seg[2 + i * 2];
+                    if td_ta >> 4 > 3 || td_ta & 0x0F > 3 {
+                        return Err(GraphicsError::Malformed("JPEG Huffman table selector"));
+                    }
                     if let Some(c) = comps.iter_mut().find(|c| c.id == cs) {
                         c.dc_t = (td_ta >> 4) as usize;
                         c.ac_t = (td_ta & 0x0F) as usize;
@@ -2946,7 +2924,8 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<DecodedRaster, GraphicsError> {
     let ifd_off = ru32(4).ok_or(GraphicsError::Malformed("TIFF IFD offset"))? as usize;
     let num_entries = ru16(ifd_off).ok_or(GraphicsError::Malformed("TIFF IFD count"))? as usize;
 
-    let read_vals = |typ: u16, count: usize, val_off: usize| -> Vec<u32> {
+    // Reads at most `max` values and never past the end of the file, whatever `count` claims.
+    let read_vals = |typ: u16, count: usize, val_off: usize, max: usize| -> Vec<u32> {
         let unit = match typ {
             1 | 2 => 1usize,
             3 => 2,
@@ -2959,7 +2938,9 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<DecodedRaster, GraphicsError> {
         } else {
             ru32(val_off).unwrap_or(0) as usize
         };
-        let mut out = Vec::with_capacity(count.min(4096));
+        let present = bytes.len().saturating_sub(data_off).div_ceil(unit);
+        let count = count.min(present).min(max);
+        let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let o = data_off + i * unit;
             let v = match typ {
@@ -2986,11 +2967,19 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<DecodedRaster, GraphicsError> {
     let mut predictor = 1u32;
 
     for i in 0..num_entries {
-        let e = ifd_off + 2 + i * 12;
+        let Some(e) = ifd_off.checked_add(2 + i * 12) else {
+            break;
+        };
         let (Some(tag), Some(typ), Some(cnt)) = (ru16(e), ru16(e + 2), ru32(e + 4)) else {
             break;
         };
-        let vals = read_vals(typ, cnt as usize, e + 8);
+        let max_vals = match tag {
+            // Only the first `height` (<= MAX_GRAPHIC_DIM) strips can hold rows.
+            273 | 279 => MAX_GRAPHIC_DIM as usize,
+            320 => 3 << 16,
+            _ => 1,
+        };
+        let vals = read_vals(typ, cnt as usize, e + 8, max_vals);
         match tag {
             256 => width = vals.first().copied().unwrap_or(0),
             257 => height = vals.first().copied().unwrap_or(0),
@@ -3018,8 +3007,15 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<DecodedRaster, GraphicsError> {
         ));
     }
     let spp = samples_per_pixel.max(1) as usize;
-    let row_bytes = ((width as usize * spp * bps as usize) + 7) / 8;
-    let mut raw = Vec::with_capacity(row_bytes * height as usize);
+    let raw_len = (width as usize)
+        .checked_mul(spp)
+        .and_then(|n| n.checked_mul(bps as usize))
+        .map(|bits| bits.div_ceil(8))
+        .and_then(|row| row.checked_mul(height as usize))
+        .filter(|&n| n <= MAX_RASTER_BYTES)
+        .ok_or(GraphicsError::DimensionsTooLarge(width, height))?;
+    let row_bytes = raw_len / height as usize;
+    let mut raw = Vec::with_capacity(raw_len);
 
     for (si, &off_u32) in strip_offsets.iter().enumerate() {
         let off = off_u32 as usize;
@@ -3027,14 +3023,16 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<DecodedRaster, GraphicsError> {
             .get(si)
             .copied()
             .unwrap_or((bytes.len().saturating_sub(off)) as u32) as usize;
-        if off >= bytes.len() || off + len > bytes.len() {
+        if off >= bytes.len() || len > bytes.len() - off {
             return Err(GraphicsError::Malformed("TIFF strip bounds"));
         }
         let strip = &bytes[off..off + len];
-        let rows_in_strip = rows_per_strip.min(height.saturating_sub(si as u32 * rows_per_strip)) as usize;
+        let rows_in_strip = rows_per_strip
+            .min(height.saturating_sub((si as u32).saturating_mul(rows_per_strip)))
+            as usize;
         let expect = rows_in_strip.saturating_mul(row_bytes);
         let mut decoded = match compression {
-            1 => strip.to_vec(),
+            1 => strip[..len.min(expect)].to_vec(),
             5 => decode_tiff_lzw(strip, expect),
             32773 => decode_packbits(strip, expect),
             other => {
@@ -3057,7 +3055,7 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<DecodedRaster, GraphicsError> {
         decoded.truncate(expect);
         raw.extend_from_slice(&decoded);
     }
-    raw.resize(row_bytes * height as usize, 0);
+    raw.resize(raw_len, 0);
 
     let mut pal = Vec::new();
     if photometric == 3 && !colormap.is_empty() {
@@ -3155,7 +3153,7 @@ fn decode_packbits(src: &[u8], expect: usize) -> Vec<u8> {
 fn decode_tiff_lzw(src: &[u8], expect: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(expect.min(MAX_RASTER_BYTES));
     let mut bit_pos = 0usize;
-    let total_bits = src.len() * 8;
+    let total_bits = src.len().saturating_mul(8);
     let read_code = |bp: &mut usize, width: usize| -> Option<usize> {
         if *bp + width > total_bits {
             return None;
@@ -3230,6 +3228,9 @@ fn decode_tiff_lzw(src: &[u8], expect: usize) -> Vec<u8> {
 // EPS Decoder (DOS-EPS header, %%BoundingBox, vector subset, preview fallback)
 // ============================================================================
 
+/// Largest absolute milli-point magnitude kept while interpreting EPS operands (1e12 pt).
+const EPS_MILLI_LIMIT: i64 = 1_000_000_000_000_000;
+
 /// Decode an Encapsulated PostScript (`.eps`) file into vector primitives (or preview raster).
 pub fn decode_eps(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
     let (ps_slice, tiff_preview) = if bytes.len() >= 30 && &bytes[0..4] == b"\xC5\xD0\xD3\xC6" {
@@ -3237,17 +3238,10 @@ pub fn decode_eps(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
         let ps_len = read_u32_le(bytes, 8).unwrap_or(0) as usize;
         let tf_off = read_u32_le(bytes, 20).unwrap_or(0) as usize;
         let tf_len = read_u32_le(bytes, 24).unwrap_or(0) as usize;
-        let ps = if ps_off + ps_len <= bytes.len() && ps_len > 0 {
-            &bytes[ps_off..ps_off + ps_len]
-        } else {
-            &[]
+        let section = |off: usize, len: usize| {
+            bytes.get(off..off.checked_add(len)?).filter(|s| !s.is_empty())
         };
-        let tf = if tf_off + tf_len <= bytes.len() && tf_len > 0 {
-            Some(&bytes[tf_off..tf_off + tf_len])
-        } else {
-            None
-        };
-        (ps, tf)
+        (section(ps_off, ps_len).unwrap_or(&[]), section(tf_off, tf_len))
     } else {
         (bytes, None)
     };
@@ -3263,7 +3257,11 @@ pub fn decode_eps(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
         {
             let nums: Vec<i32> = rest
                 .split_whitespace()
-                .filter_map(|s| parse_eps_num_pt(s).map(|m| round_div_i64(m, 1000) as i32))
+                .filter_map(|s| parse_eps_num_pt(s))
+                .map(|m| {
+                    let lim = i64::from(MAX_VECTOR_COORD_WPU);
+                    round_div_i64(m, 1000).clamp(-lim, lim) as i32
+                })
                 .collect();
             if nums.len() >= 4 && nums[2] > nums[0] && nums[3] > nums[1] {
                 bbox = [nums[0], nums[1], nums[2], nums[3]];
@@ -3272,7 +3270,20 @@ pub fn decode_eps(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
             }
         }
     }
+    // Operands and the transform are attacker-controlled: multiply in i128 and clamp far beyond any
+    // real page (1e12 pt) so repeated `translate`/`scale`/`rlineto` cannot overflow.
+    let lim = |v: i64| v.clamp(-EPS_MILLI_LIMIT, EPS_MILLI_LIMIT);
+    let mul_milli = |a: i64, b: i64| -> i64 {
+        let prod = i128::from(a) * i128::from(b);
+        let half = if prod >= 0 { 500 } else { -500 };
+        ((prod + half) / 1000)
+            .clamp(-i128::from(EPS_MILLI_LIMIT), i128::from(EPS_MILLI_LIMIT)) as i64
+    };
     let pt_to_wpu = |milli_pt: i64| -> i64 { round_div_i64(milli_pt * 1200, 72_000) };
+    let to_coord = |milli_pt: i64| -> i32 {
+        let max = i64::from(MAX_VECTOR_COORD_WPU);
+        pt_to_wpu(milli_pt).clamp(-max, max) as i32
+    };
     let bw_wpu = ((bbox[2] - bbox[0]) as i64 * 1200 / 72).clamp(120, 24000) as i32;
     let bh_wpu = ((bbox[3] - bbox[1]) as i64 * 1200 / 72).clamp(120, 24000) as i32;
     let ox_mpt = bbox[0] as i64 * 1000;
@@ -3295,12 +3306,9 @@ pub fn decode_eps(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
     let mut in_preview = false;
 
     let to_local = |px_mpt: i64, py_mpt: i64, tx: i64, ty: i64, sx: i64, sy: i64| -> [i32; 2] {
-        let wx = round_div_i64(px_mpt * sx, 1000) + tx;
-        let wy = round_div_i64(py_mpt * sy, 1000) + ty;
-        [
-            pt_to_wpu(wx - ox_mpt) as i32,
-            pt_to_wpu(oy_top_mpt - wy) as i32,
-        ]
+        let wx = mul_milli(px_mpt, sx) + tx;
+        let wy = mul_milli(py_mpt, sy) + ty;
+        [to_coord(wx - ox_mpt), to_coord(oy_top_mpt - wy)]
     };
 
     for line in text.lines() {
@@ -3322,7 +3330,7 @@ pub fn decode_eps(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
                 continue;
             }
             if let Some(m) = parse_eps_num_pt(&tok) {
-                stack.push(m);
+                stack.push(lim(m));
                 continue;
             }
             match tok.as_str() {
@@ -3340,14 +3348,14 @@ pub fn decode_eps(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
                 "translate" if stack.len() >= 2 => {
                     let dy = stack.pop().unwrap_or(0);
                     let dx = stack.pop().unwrap_or(0);
-                    tx_mpt += round_div_i64(dx * sx_milli, 1000);
-                    ty_mpt += round_div_i64(dy * sy_milli, 1000);
+                    tx_mpt = lim(tx_mpt + mul_milli(dx, sx_milli));
+                    ty_mpt = lim(ty_mpt + mul_milli(dy, sy_milli));
                 }
                 "scale" if stack.len() >= 2 => {
                     let sy = stack.pop().unwrap_or(1000);
                     let sx = stack.pop().unwrap_or(1000);
-                    sx_milli = round_div_i64(sx_milli * sx, 1000);
-                    sy_milli = round_div_i64(sy_milli * sy, 1000);
+                    sx_milli = mul_milli(sx_milli, sx);
+                    sy_milli = mul_milli(sy_milli, sy);
                 }
                 "setgray" if !stack.is_empty() => {
                     let g = (round_div_i64(stack.pop().unwrap_or(0) * 255, 1000)).clamp(0, 255) as u8;
@@ -3376,7 +3384,7 @@ pub fn decode_eps(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
                 "rmoveto" if stack.len() >= 2 => {
                     let dy = stack.pop().unwrap_or(0);
                     let dx = stack.pop().unwrap_or(0);
-                    cur_pt = [cur_pt[0] + dx, cur_pt[1] + dy];
+                    cur_pt = [lim(cur_pt[0] + dx), lim(cur_pt[1] + dy)];
                     cur_path.push(to_local(cur_pt[0], cur_pt[1], tx_mpt, ty_mpt, sx_milli, sy_milli));
                 }
                 "lineto" if stack.len() >= 2 => {
@@ -3388,7 +3396,7 @@ pub fn decode_eps(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
                 "rlineto" if stack.len() >= 2 => {
                     let dy = stack.pop().unwrap_or(0);
                     let dx = stack.pop().unwrap_or(0);
-                    cur_pt = [cur_pt[0] + dx, cur_pt[1] + dy];
+                    cur_pt = [lim(cur_pt[0] + dx), lim(cur_pt[1] + dy)];
                     cur_path.push(to_local(cur_pt[0], cur_pt[1], tx_mpt, ty_mpt, sx_milli, sy_milli));
                 }
                 "curveto" if stack.len() >= 6 => {
@@ -3406,14 +3414,15 @@ pub fn decode_eps(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
                     cur_pt = [x3, y3];
                 }
                 "arc" if stack.len() >= 5 => {
-                    let a2 = (stack.pop().unwrap_or(0) / 100) as i32;
-                    let a1 = (stack.pop().unwrap_or(0) / 100) as i32;
+                    let deg10 = |milli: i64| (milli / 100).clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+                    let a2 = deg10(stack.pop().unwrap_or(0));
+                    let a1 = deg10(stack.pop().unwrap_or(0));
                     let r = stack.pop().unwrap_or(0);
                     let cy = stack.pop().unwrap_or(0);
                     let cx = stack.pop().unwrap_or(0);
                     let c = to_local(cx, cy, tx_mpt, ty_mpt, sx_milli, sy_milli);
-                    let rx = pt_to_wpu(round_div_i64(r * sx_milli, 1000)).abs() as i32;
-                    let ry = pt_to_wpu(round_div_i64(r * sy_milli, 1000)).abs() as i32;
+                    let rx = to_coord(mul_milli(r, sx_milli)).abs();
+                    let ry = to_coord(mul_milli(r, sy_milli)).abs();
                     cur_path.extend(arc_polygon_points(c[0], c[1], rx, ry, a1, a2, false));
                 }
                 "closepath" => path_closed = true,
@@ -3673,6 +3682,34 @@ fn decode_eps_begin_preview(text: &str) -> Option<DecodedRaster> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_picture_cache_is_bounded() {
+        let source = |n: u8| -> Arc<[u8]> { vec![n; 9].into() };
+        for n in 0..6 {
+            let raster = DecodedRaster::try_new(4000, 3000, vec![0; 48_000_000]).unwrap();
+            cache_graphic(source(n), DecodedGraphic::Raster(raster));
+            let held: usize = lock_decoded_cache().iter().map(|c| c.bytes).sum();
+            assert!(held <= DECODED_CACHE_BYTES, "{held} bytes after {n}");
+        }
+        assert!(cached_graphic(&source(0)).is_none());
+    }
+
+    #[test]
+    fn shared_graphic_decodes_again_after_it_left_the_cache() {
+        let bmp = {
+            let mut b = b"BM".to_vec();
+            b.extend([58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+            b.extend([1, 0, 24, 0]);
+            b.extend([0; 24]);
+            b.extend([1, 2, 3, 0]);
+            b
+        };
+        let shared = SharedGraphic::from_encoded(&bmp).expect("valid BMP");
+        lock_decoded_cache().retain(|c| *c.encoded != bmp[..]);
+        assert_eq!(*shared.decoded(), decode_graphic(&bmp).unwrap());
+        assert!(SharedGraphic::from_encoded(b"no picture").is_none());
+    }
 
     #[test]
     fn wpg1_and_wpg2_encode_decode_roundtrip() {
