@@ -250,3 +250,44 @@ fn backspace_behind_a_styled_line_that_ends_in_undo_text() {
     doc.delete_backward();
     assert_eq!(doc.plain_text().trim_end(), "NameXY");
 }
+
+/// WP 8.1 hangs on a paragraph style that reaches over the definition of a list when the document
+/// has a note. It ends the style before the definition, which begins a line of its own.
+#[test]
+fn a_style_ends_before_the_definition_of_a_list() {
+    let lists: [fn(&mut Document); 2] = [
+        |d| d.insert_def_toc(&wp_core::codes::DefToc::default()),
+        |d| d.insert_def_list(&wp_core::codes::DefList { name: "Mine".into(), format: Default::default() }),
+    ];
+    // Text before and behind the definition, and which paragraph gets the style.
+    for (insert, behind) in lists.iter().flat_map(|l| [(l, ""), (l, "more")]) {
+        let mut doc = Document::new();
+        doc.insert_str("Contents");
+        insert(&mut doc);
+        if !behind.is_empty() {
+            assert_eq!(doc.delete_backward(), Some(Token::HardReturn));
+        }
+        doc.insert_str(behind);
+        doc.insert_str("\nbody");
+        let shift = doc.ensure_initial_codes();
+        let pid = doc.ensure_builtin_heading_style(1);
+        let start = doc.min_cursor() + shift;
+        let text = doc.plain_text();
+        assert!(doc.apply_style_to_range(pid, start, start + 8));
+        assert_eq!(doc.plain_text(), text);
+        let place = |f: &dyn Fn(&wp_core::RawVariableFunction) -> bool| {
+            doc.tokens().iter().position(|t| matches!(t, Token::RawVariable(v) if f(v))).unwrap()
+        };
+        let end = place(&|v| v.style_marker().is_some_and(|m| m.0 == StyleMarkerKind::ParaEndOff));
+        assert!(end < place(&|v| (v.group, v.subgroup) == (0xD3, 0x16)));
+        assert_eq!(styles(&doc, StyleMarkerKind::ParaBeginOn1), 1);
+        // The text behind it is a paragraph without the style, and can get its own.
+        if !behind.is_empty() {
+            let at = doc.tokens().len() - "more\nbody".len();
+            assert!(doc.apply_style_to_range(pid, at, at + 1));
+            let last = doc.tokens().iter().rposition(|t| matches!(t, Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == StyleMarkerKind::ParaBeginOn1))).unwrap();
+            let list_end = doc.tokens().iter().position(|t| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xD3, 0x09))).unwrap();
+            assert_eq!(last, list_end + 1);
+        }
+    }
+}

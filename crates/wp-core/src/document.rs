@@ -2674,7 +2674,29 @@ impl Document {
             let ends = |i: usize| self.tokens.get(i).is_none_or(Token::is_paragraph_end);
             let is_end = matches!(self.tokens.get(i), Some(Token::RawVariable(v))
                 if v.subgroup == 0x08);
+            // Text before and behind a generated list, or before the definition of one, is on
+            // lines of its own. WP 8.1 hangs on a style that reaches over such a definition.
+            let list_edge = match self.tokens.get(i) {
+                Some(Token::RawVariable(v)) if v.group == 0xD3 && v.subgroup == 0x16 => Some(i),
+                Some(Token::RawVariable(v)) if v.group == 0xD3 && v.subgroup == 0x09 => Some(i + 1),
+                _ => None,
+            };
+            let list_edge = list_edge.filter(|&at| {
+                let text = |t: &Token| t.to_plain_text().is_some_and(|c| c != '\n');
+                let end = (at..len).find(|&k| self.tokens[k].is_paragraph_end()).unwrap_or(len);
+                let style_kind = |t: &Token| match t {
+                    Token::RawVariable(v) => v.style_marker().map(|m| m.0),
+                    _ => None,
+                };
+                let open = self.tokens.iter_range(start..at).filter_map(style_kind).fold(false, |open, kind| match kind {
+                    StyleMarkerKind::ParaBeginOn1 => true,
+                    StyleMarkerKind::ParaEndOff => false,
+                    _ => open,
+                });
+                !open && self.tokens.iter_range(start..at).any(text) && (at == i || self.tokens.iter_range(at..end).any(text))
+            });
             let (end, next) = match codes {
+                _ if list_edge.is_some() => (list_edge.unwrap_or(i), list_edge.unwrap_or(i)),
                 Some(after) if is_end && (i..after).any(ends) => (after, after),
                 Some(after) => {
                     i = after;
