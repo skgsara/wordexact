@@ -56,7 +56,9 @@ RSS above the 24 MiB limit is possible for the same reason.
   page is laid out again for it.
 
 `layout_single_page` must stay a function of its arguments. A new field in `LayoutState` that holds
-a token number must be moved in `PagedLayout::sync`, as `table_resume.table_start_tok` is.
+a token number must be moved in `LayoutState::shift_tokens`, as `table_resume.table_start_tok` and
+`forced_page_at` are. Besides the tokens of its own text a page depends on the token before it, which
+decides whether an empty line at its top is hidden (`page_end::token_before`).
 
 ## Checks
 

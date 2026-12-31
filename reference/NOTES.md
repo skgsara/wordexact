@@ -196,7 +196,7 @@ cargo build --release -p wp-gui --features no-pango --target-dir target-nopango
 python3 scripts/bench_vs_xwp.py --display 162 --trials 3 --gate
 ```
 
-Note: `bench_vs_xwp.py` mounts WP read-only, starts one Xvfb per trial on `--display` and writes documents and `results.json` under gitignored `reference/bench_vs_xwp/`. Method and results: `docs/re/27-performance.md`.
+Note: `bench_vs_xwp.py` mounts WP read-only, starts one Xvfb per trial on `--display` and writes documents and `results.json` under gitignored `reference/bench_vs_xwp/`. Method and results: `docs/re/28-performance.md`.
 
 ## 13. Phase 9 Milestone 1 Typography, Layout & Charset Verification Harness (Local Only)
 

@@ -52,7 +52,7 @@ Added `[features] default = []; no-pango = ["fltk/no-pango"]` in `crates/wp-gui/
   2. **FLTK Xlib `static` conversion buffer (`1,888 KiB`):** With fontconfig properly mounted, `strace -e trace=mmap -k` revealed FLTK's `Fl_Xlib_Graphics_Driver_image.cxx` (`innards`) allocates a permanent `static STORETYPE *buffer` sized to the single-call height (`850 × 568 × 4 = 1,931,200 B`), pushing `VmHWM` to `16,688–16,728 kB` (`16.30–16.34 MiB`). Adding **`BLIT_STRIP_ROWS = 32`** horizontal strip-blitting to both the partial dirty-rect and full-frame paths in `crates/wp-gui/src/canvas.rs` caps both FLTK's static buffer and the local `scratch` buffer at `<= 108,800 B` (`~106 KiB`), dropping `VmHWM` by **`~1.7 MiB`** with zero pixel changes.
 
 The memory and speed table that stood here is withdrawn: its times were mostly `sleep` calls and its
-document had 3 pages. Current numbers are in [note 27](27-performance.md).
+document had 3 pages. Current numbers are in [note 28](28-performance.md).
 
 All Phase 3 (4/4, `diff_pixels=0`), Phase 6 (5/5, `diff_px=0`), and Phase 7 MDI (5/5 debug & release) `Xvfb` tests pass cleanly on both default Pango and `no-pango` builds.
 

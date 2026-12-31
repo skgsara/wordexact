@@ -2,7 +2,7 @@
 
 > **Outdated in part:** `IncrementalLayoutCache` is replaced by `PagedLayout`, the gap buffer is now one
 > allocation, and the head-to-head benchmark was withdrawn: it timed its own `sleep` calls on a 3-page
-> file. Sizes and timings below are those of Phase 7. See [note 27](27-performance.md).
+> file. Sizes and timings below are those of Phase 7. See [note 28](28-performance.md).
 
 This note documents the Phase 7 low-memory architecture across `wp-core`, `wp-render`, `wp-gui`, and `wp-cli`, the stripped LTO release footprint and Motif MDI multi-document verification.
 
