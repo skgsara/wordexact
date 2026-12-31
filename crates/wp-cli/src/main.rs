@@ -932,7 +932,9 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let out_bytes = doc.to_wpd_bytes_with_layout(&renderer.layout_document(&doc, true));
             write_file_with_parent(&out, &out_bytes)?;
             let mut summary = serde_json::json!({
-                "ok": true,
+                // Not ok when commands were skipped: the document is then not what WP would make.
+                "ok": run.unknown_commands.is_empty(),
+                "unknown_commands": run.unknown_commands,
                 "macro": macro_path,
                 "out": out,
                 "bytes": out_bytes.len(),

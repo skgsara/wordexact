@@ -3966,10 +3966,14 @@ impl AppState {
                 }
                 self.active_mut().preferred_x_wpu = None;
                 self.note_activity();
-                self.set_status_message(format!(
-                    "Macro ran ({} commands)",
-                    run.commands_executed
-                ));
+                self.set_status_message(match run.unknown_commands.len() {
+                    0 => format!("Macro ran ({} commands)", run.commands_executed),
+                    n => format!(
+                        "Macro ran ({} commands); {n} unknown skipped: {}",
+                        run.commands_executed,
+                        run.unknown_commands.join(", ")
+                    ),
+                });
                 self.re_render_at_caret();
                 Ok(run)
             }

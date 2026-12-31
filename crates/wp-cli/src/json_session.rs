@@ -2857,6 +2857,7 @@ impl JsonSession {
                     "ok": true,
                     "steps_executed": run.steps_executed,
                     "commands_executed": run.commands_executed,
+                    "unknown_commands": run.unknown_commands,
                     "messages": run.messages,
                     "search_matches": run.search_matches,
                     "replacements": run.replacements,
