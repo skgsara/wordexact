@@ -1180,6 +1180,23 @@ fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool 
     finish_save(state, res)
 }
 
+/// Save every changed document, asking for a name where one is missing. Stops at the first
+/// document whose save is cancelled or fails.
+fn save_all(state: &Rc<RefCell<AppState>>) -> bool {
+    let back = state.borrow().active_document_index();
+    let dirty = state.borrow().dirty_document_indices();
+    let mut all = true;
+    for index in dirty {
+        state.borrow_mut().switch_document(index);
+        if !try_save_current(state, false) {
+            all = false;
+            break;
+        }
+    }
+    state.borrow_mut().switch_document(back);
+    all
+}
+
 /// Report the outcome of a save. Only a successful one may let a document close.
 fn finish_save(state: &Rc<RefCell<AppState>>, res: Result<usize, String>) -> bool {
     match res {
@@ -1532,6 +1549,9 @@ fn main() {
                 // A click on a button, list or check mark changes it, whatever the command does.
                 CHROME_SIG.set(String::new());
             }
+            if !moving && !matches!(action, UiAction::ToggleSelectMode) {
+                st_rc.borrow_mut().end_select_mode();
+            }
             let mut need_redraw = false;
             let mut need_full_redraw = false;
             match action {
@@ -1624,6 +1644,23 @@ fn main() {
                     let _ = try_save_current(&st_rc, true);
                     need_redraw = true;
                 }
+                UiAction::SaveAll => {
+                    save_all(&st_rc);
+                    need_full_redraw = true;
+                }
+                UiAction::ToggleSelectMode => {
+                    st_rc.borrow_mut().toggle_select_mode();
+                    need_redraw = true;
+                }
+                UiAction::ToggleFullPageZoom => {
+                    st_rc.borrow_mut().toggle_full_page_zoom();
+                    need_full_redraw = true;
+                }
+                UiAction::InsertDateText => {
+                    st_rc.borrow_mut().insert_date_text();
+                    need_redraw = true;
+                }
+                UiAction::ShowHelpContents => dialogs::show_shortcuts_dialog(),
                 UiAction::ShowPrintExportDialog => {
                     st_rc.borrow_mut().finish_layout();
                     let (cur_pg, total_pg, base_name) = {
@@ -3160,11 +3197,11 @@ fn main() {
     let mut tx = 4;
     let mut btn_new = make_icon_btn(tx, ty, 24, th, IconId::New, "New Document (Ctrl+N)");
     tx += 26;
-    let mut btn_open = make_icon_btn(tx, ty, 24, th, IconId::Open, "Open Document (Ctrl+O)");
+    let mut btn_open = make_icon_btn(tx, ty, 24, th, IconId::Open, "Open Document (F4)");
     tx += 26;
     let mut btn_save = make_icon_btn(tx, ty, 24, th, IconId::Save, "Save Document (Ctrl+S)");
     tx += 26;
-    let mut btn_print = make_icon_btn(tx, ty, 24, th, IconId::Print, "Print / Export (Ctrl+P)");
+    let mut btn_print = make_icon_btn(tx, ty, 24, th, IconId::Print, "Print / Export (F5)");
     tx += 28;
     let _div1 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
@@ -3178,7 +3215,7 @@ fn main() {
     tx += 6;
     let mut btn_undo = make_icon_btn(tx, ty, 24, th, IconId::Undo, "Undo (Ctrl+Z)");
     tx += 26;
-    let mut btn_redo = make_icon_btn(tx, ty, 24, th, IconId::Redo, "Redo (Ctrl+Y)");
+    let mut btn_redo = make_icon_btn(tx, ty, 24, th, IconId::Redo, "Redo (Shift+Ctrl+R)");
     tx += 28;
     let _div3 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
@@ -3209,7 +3246,7 @@ fn main() {
         make_icon_toggle(tx, ty, 24, th, IconId::Ruler, "Ruler Bar (Alt+Shift+F3)");
     tx += 26;
     let mut btn_reveal =
-        make_icon_toggle(tx, ty, 24, th, IconId::RevealCodes, "Reveal Codes (Alt+F3)");
+        make_icon_toggle(tx, ty, 24, th, IconId::RevealCodes, "Reveal Codes (Shift+Ctrl+F3)");
     tx += 28;
     let _div6 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
@@ -3258,10 +3295,10 @@ fn main() {
 
     let mut btn_bold = make_icon_toggle(px, py, 24, ph, IconId::Bold, "Bold (F6)");
     px += 26;
-    let mut btn_italic = make_icon_toggle(px, py, 24, ph, IconId::Italic, "Italic (F7)");
+    let mut btn_italic = make_icon_toggle(px, py, 24, ph, IconId::Italic, "Italic (Ctrl+I)");
     px += 26;
     let mut btn_underline =
-        make_icon_toggle(px, py, 24, ph, IconId::Underline, "Underline (F8)");
+        make_icon_toggle(px, py, 24, ph, IconId::Underline, "Underline (Ctrl+U)");
     px += 28;
     let _pdiv1 = make_vdiv(px, py + 1, ph - 2);
     px += 6;
@@ -3426,7 +3463,7 @@ fn main() {
         make_app_well("Click or press Insert to toggle Insert/Typeover mode");
     status_row.fixed(&status_insert, 74);
 
-    let mut status_mode = make_app_well("Click to toggle Reveal Codes (Alt+F3)");
+    let mut status_mode = make_app_well("Click to toggle Reveal Codes (Shift+Ctrl+F3)");
 
     let mut status_pos = make_app_well("Click to open Go To dialog (Ctrl+G)");
     status_row.fixed(&status_pos, 195);
@@ -3451,7 +3488,7 @@ fn main() {
     };
 
     add_item(&mut menu, "&File/&New", accel | 'n', MenuFlag::Normal, UiAction::NewDoc);
-    add_item(&mut menu, "&File/&Open...", accel | 'o', MenuFlag::Normal, UiAction::OpenDoc);
+    add_item(&mut menu, "&File/&Open...", Shortcut::from_key(Key::F4), MenuFlag::Normal, UiAction::OpenDoc);
     add_item(
         &mut menu,
         "&File/&Close",
@@ -3463,7 +3500,7 @@ fn main() {
     add_item(
         &mut menu,
         "&File/Save &As...",
-        accel | Shortcut::Shift | 's',
+        Shortcut::from_key(Key::F3),
         MenuFlag::Normal,
         UiAction::SaveDocAs,
     );
@@ -3477,7 +3514,7 @@ fn main() {
     add_item(
         &mut menu,
         "&File/&Print \\/ Export...",
-        accel | 'p',
+        Shortcut::from_key(Key::F5),
         MenuFlag::Normal,
         UiAction::ShowPrintExportDialog,
     );
@@ -3544,10 +3581,10 @@ fn main() {
         MenuFlag::MenuDivider,
         UiAction::ShowPreferencesDialog,
     );
-    add_item(&mut menu, "&File/&Exit", accel | 'q', MenuFlag::Normal, UiAction::ExitApp);
+    add_item(&mut menu, "&File/&Exit", Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F4), MenuFlag::Normal, UiAction::ExitApp);
 
     add_item(&mut menu, "&Edit/&Undo", accel | 'z', MenuFlag::Normal, UiAction::Undo);
-    add_item(&mut menu, "&Edit/&Redo", accel | 'y', MenuFlag::MenuDivider, UiAction::Redo);
+    add_item(&mut menu, "&Edit/&Redo", Shortcut::Ctrl | Shortcut::Shift | 'r', MenuFlag::MenuDivider, UiAction::Redo);
     add_item(&mut menu, "&Edit/Cu&t", accel | 'x', MenuFlag::Normal, UiAction::Cut);
     add_item(&mut menu, "&Edit/&Copy", accel | 'c', MenuFlag::Normal, UiAction::Copy);
     add_item(
@@ -3638,7 +3675,7 @@ fn main() {
     add_item(
         &mut menu,
         "&View/&Reveal Codes",
-        Shortcut::Alt | Shortcut::from_key(Key::F3),
+        Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F3),
         MenuFlag::Toggle,
         UiAction::ToggleRevealCodes,
     );
@@ -3659,14 +3696,14 @@ fn main() {
     add_item(
         &mut menu,
         "&View/&Draft",
-        Shortcut::None,
+        Shortcut::Ctrl | Shortcut::from_key(Key::F5),
         MenuFlag::Radio,
         UiAction::SetDraftView,
     );
     add_item(
         &mut menu,
         "&View/&Page View",
-        Shortcut::None,
+        Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F5),
         MenuFlag::Radio,
         UiAction::SetPageDirectView,
     );
@@ -3815,7 +3852,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Insert/&Graphics/&Image from File...",
-        Shortcut::None,
+        Shortcut::from_key(Key::F11),
         MenuFlag::Normal,
         UiAction::ShowInsertImageBoxDialog,
     );
@@ -3829,7 +3866,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Insert/&Graphics/&Edit Box...",
-        Shortcut::None,
+        Shortcut::Shift | Shortcut::from_key(Key::F11),
         MenuFlag::Normal,
         UiAction::EditBox(None),
     );
@@ -3843,7 +3880,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Insert/&Graphics/&Vertical Line",
-        Shortcut::Ctrl | Shortcut::Shift | Key::F11,
+        Shortcut::None,
         MenuFlag::MenuDivider,
         UiAction::InsertGraphicsLine(true),
     );
@@ -3886,7 +3923,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Format/&Margins...",
-        Shortcut::None,
+        Shortcut::Ctrl | Shortcut::from_key(Key::F8),
         MenuFlag::Normal,
         UiAction::ShowMarginsDialog,
     );
@@ -3921,7 +3958,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Insert/Date &Time...",
-        Shortcut::Ctrl | 'd',
+        Shortcut::None,
         MenuFlag::Normal,
         UiAction::ShowDateDialog,
     );
@@ -3951,7 +3988,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Format/&Line/&Flush Right",
-        Shortcut::Alt | Shortcut::from_key(Key::F7),
+        Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F7),
         MenuFlag::MenuDivider,
         UiAction::InsertTabAction(wp_core::TabAction::FlushRight {
             dot_leader: false,
@@ -3995,7 +4032,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Format/&Paragraph/&Indent",
-        Shortcut::from_key(Key::F4),
+        Shortcut::from_key(Key::F7),
         MenuFlag::Normal,
         UiAction::InsertTabAction(wp_core::TabAction::LeftIndent),
     );
@@ -4009,7 +4046,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Format/&Paragraph/&Double Indent",
-        accel | Shortcut::Shift | Shortcut::from_key(Key::F7),
+        Shortcut::None,
         MenuFlag::Normal,
         UiAction::InsertTabAction(wp_core::TabAction::DoubleIndent),
     );
@@ -4023,7 +4060,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Format/Pa&ge/&Center...",
-        Shortcut::Alt | Shortcut::from_key(Key::F5),
+        Shortcut::None,
         MenuFlag::Normal,
         UiAction::ShowCenterPageDialog,
     );
@@ -4037,7 +4074,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Format/&Keep Text Together...",
-        accel | Shortcut::from_key(Key::F5),
+        Shortcut::None,
         MenuFlag::Normal,
         UiAction::ShowKeepTogetherDialog,
     );
@@ -4051,28 +4088,28 @@ fn main() {
     add_item(
         &mut menu,
         "&Format/&Justification/&Left",
-        Shortcut::None,
+        Shortcut::Ctrl | 'l',
         MenuFlag::Normal,
         UiAction::InsertJustification(wp_core::Justification::Left),
     );
     add_item(
         &mut menu,
         "&Format/&Justification/&Full",
-        Shortcut::None,
+        Shortcut::Ctrl | 'j',
         MenuFlag::Normal,
         UiAction::InsertJustification(wp_core::Justification::Full),
     );
     add_item(
         &mut menu,
         "&Format/&Justification/&Center",
-        Shortcut::None,
+        Shortcut::Ctrl | 'e',
         MenuFlag::Normal,
         UiAction::InsertJustification(wp_core::Justification::Center),
     );
     add_item(
         &mut menu,
         "&Format/&Justification/&Right",
-        Shortcut::None,
+        Shortcut::Ctrl | 'r',
         MenuFlag::Normal,
         UiAction::InsertJustification(wp_core::Justification::Right),
     );
@@ -4220,14 +4257,14 @@ fn main() {
     add_item(
         &mut menu,
         "&Format/&Italic",
-        Shortcut::from_key(Key::F7),
+        accel | 'i',
         MenuFlag::Toggle,
         UiAction::ToggleAttr(Attribute::Italic),
     );
     add_item(
         &mut menu,
         "&Format/&Underline",
-        Shortcut::from_key(Key::F8),
+        accel | 'u',
         MenuFlag::Toggle,
         UiAction::ToggleAttr(Attribute::Underline),
     );
@@ -4291,14 +4328,14 @@ fn main() {
     add_item(
         &mut menu,
         "&Tools/&Thesaurus...",
-        Shortcut::Alt | Shortcut::from_key(Key::F1),
+        Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F1),
         MenuFlag::Normal,
         UiAction::ShowThesaurusDialog,
     );
     add_item(
         &mut menu,
         "&Tools/&QuickCorrect...",
-        accel | Shortcut::Shift | Shortcut::from_key(Key::F1),
+        Shortcut::None,
         MenuFlag::MenuDivider,
         UiAction::ShowQuickCorrectDialog,
     );
@@ -4312,7 +4349,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Tools/So&rt...",
-        Shortcut::Alt | Shortcut::from_key(Key::F9),
+        Shortcut::Ctrl | Shortcut::Shift | Shortcut::from_key(Key::F9),
         MenuFlag::MenuDivider,
         UiAction::ShowSortDialog,
     );
@@ -4375,7 +4412,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Tools/&Generate",
-        Shortcut::None,
+        Shortcut::Ctrl | Shortcut::from_key(Key::F9),
         MenuFlag::Normal,
         UiAction::RunGenerate,
     );
@@ -4447,7 +4484,7 @@ fn main() {
     add_item(
         &mut menu,
         "&Help/&Keyboard Shortcuts...",
-        Shortcut::None,
+        Shortcut::from_key(Key::F1),
         MenuFlag::Normal,
         UiAction::ShowShortcutsDialog,
     );

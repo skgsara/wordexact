@@ -48,6 +48,14 @@ pub enum UiAction {
     PasteText(String),
     SelectAll,
     ClearSelection,
+    /// F8 in WP: the cursor keys extend the selection until it is pressed again.
+    ToggleSelectMode,
+    SaveAll,
+    /// Shift+F5 in WP: the whole page, and back.
+    ToggleFullPageZoom,
+    /// Ctrl+D in WP: today's date as text.
+    InsertDateText,
+    ShowHelpContents,
     ShowFindReplaceDialog,
     ShowGoToDialog,
     ConvertCase(CaseMode),
@@ -836,7 +844,218 @@ impl DocumentCanvas {
     }
 }
 
+/// The command of a key press. The default keyboard is WP 8.1 for Linux's own, as pressed in the
+/// live program (docs/re/30-menu-inventory.md); the other profiles keep the keys of earlier
+/// wordexact builds.
 fn translate_keydown(
+    key: Key,
+    mods: Shortcut,
+    text: &str,
+    profile: KeyboardProfile,
+    in_table: bool,
+) -> Option<UiAction> {
+    match profile {
+        KeyboardProfile::Xwp8 => xwp8_keydown(key, mods, text, in_table),
+        _ => legacy_keydown(key, mods, text, profile, in_table),
+    }
+}
+
+/// WP 8.1 for Linux's keyboard. Alt+Fn and Shift+Ctrl+Fn are the same command there.
+fn xwp8_keydown(key: Key, mods: Shortcut, text: &str, in_table: bool) -> Option<UiAction> {
+    let shift = mods.contains(Shortcut::Shift);
+    let alt = mods.contains(Shortcut::Alt);
+    let meta = mods.contains(Shortcut::Meta);
+    let ctrl = if cfg!(target_os = "macos") {
+        meta || mods.contains(Shortcut::Ctrl)
+    } else {
+        mods.contains(Shortcut::Ctrl)
+    };
+
+    // Inside a table, Ctrl+Tab inserts a literal tab inside the cell rather than switching MDI docs.
+    if in_table && ctrl && !alt && !shift && key == Key::Tab {
+        return Some(UiAction::InsertTab);
+    }
+
+    let fkey = [
+        Key::F1,
+        Key::F2,
+        Key::F3,
+        Key::F4,
+        Key::F5,
+        Key::F6,
+        Key::F7,
+        Key::F8,
+        Key::F9,
+        Key::F10,
+        Key::F11,
+        Key::F12,
+    ]
+    .iter()
+    .position(|&k| k == key)
+    .map(|i| i + 1);
+    if let Some(n) = fkey {
+        // 0 plain, 1 Shift, 2 Ctrl, 3 Alt or Shift+Ctrl, 4 Alt+Shift.
+        let level = match (shift, ctrl, alt) {
+            (false, false, false) => 0,
+            (true, false, false) => 1,
+            (false, true, false) => 2,
+            (false, false, true) | (true, true, false) => 3,
+            (true, false, true) => 4,
+            _ => return None,
+        };
+        let flush_right = UiAction::InsertTabAction(TabAction::FlushRight { dot_leader: false });
+        let center = UiAction::InsertTabAction(TabAction::CenterOnMargins { dot_leader: false });
+        return match (n, level) {
+            (1, 0) => Some(UiAction::ShowHelpContents),
+            (1, 2) => Some(UiAction::ShowSpellCheckerDialog),
+            (1, 3) => Some(UiAction::ShowThesaurusDialog),
+            (2, 0) | (2, 2) => Some(UiAction::ShowFindReplaceDialog),
+            (3, 0) => Some(UiAction::SaveDocAs),
+            (3, 1) => Some(UiAction::SaveDoc),
+            (3, 3) => Some(UiAction::ToggleRevealCodes),
+            (3, 4) => Some(UiAction::ToggleRulerBar),
+            (4, 0) => Some(UiAction::OpenDoc),
+            (4, 1) => Some(UiAction::NewDoc),
+            (4, 2) => Some(UiAction::CloseDoc),
+            (4, 3) if !alt => Some(UiAction::ExitApp),
+            (5, 0) => Some(UiAction::ShowPrintExportDialog),
+            (5, 1) => Some(UiAction::ToggleFullPageZoom),
+            (5, 2) => Some(UiAction::SetDraftView),
+            (5, 3) => Some(UiAction::SetPageDirectView),
+            (6, 0) => Some(UiAction::ToggleAttr(Attribute::Bold)),
+            (6, 1) => Some(center),
+            // WP opens Other Codes here; until that dialog exists the key keeps its old use.
+            (6, 2) => Some(UiAction::NextDocument),
+            (6, 3) => Some(flush_right),
+            (7, 0) => Some(UiAction::InsertTabAction(TabAction::LeftIndent)),
+            (7, 1) => Some(center),
+            (7, 2) => Some(UiAction::InsertHangingIndent),
+            (7, 3) => Some(flush_right),
+            (7, 4) => Some(UiAction::InsertTabAction(TabAction::DecimalTab {
+                dot_leader: false,
+            })),
+            (8, 0) => Some(UiAction::ToggleSelectMode),
+            (8, 2) => Some(UiAction::ShowMarginsDialog),
+            (8, 3) => Some(UiAction::ShowStylesDialog),
+            (9, 0) => Some(UiAction::ShowFontDialog),
+            (9, 1) => Some(UiAction::ShowMailMergeDialog),
+            (9, 2) => Some(UiAction::RunGenerate),
+            (9, 3) => Some(UiAction::ShowSortDialog),
+            (10, 0) => Some(UiAction::SaveDoc),
+            (10, 1) | (10, 3) => Some(UiAction::ShowMacroPlayDialog),
+            (10, 2) => Some(UiAction::ShowMacroRecordDialog),
+            (11, 0) => Some(UiAction::ShowInsertImageBoxDialog),
+            (11, 1) => Some(UiAction::EditBox(None)),
+            (11, 2) => Some(UiAction::InsertGraphicsLine(false)),
+            (11, 3) => Some(UiAction::ShowTextBoxDialog),
+            (12, 0) => Some(UiAction::ShowCreateTableDialog),
+            _ => None,
+        };
+    }
+
+    if ctrl && !alt {
+        if key == Key::Tab {
+            return Some(if shift {
+                UiAction::PrevDocument
+            } else {
+                UiAction::NextDocument
+            });
+        }
+        if key == Key::from_char(' ') {
+            return Some(UiAction::InsertHardSpace);
+        }
+        if shift && matches!(key_ascii_lower(key), Some('-' | '_')) {
+            return Some(UiAction::InsertSoftHyphen);
+        }
+        if matches!(key, Key::Enter | Key::KPEnter) {
+            return Some(UiAction::InsertHardPage);
+        }
+        if key == Key::Home {
+            return Some(UiAction::MoveDocStart(shift));
+        }
+        if key == Key::End {
+            return Some(UiAction::MoveDocEnd(shift));
+        }
+        if key == Key::Left {
+            return Some(UiAction::MoveWordLeft(shift));
+        }
+        if key == Key::Right {
+            return Some(UiAction::MoveWordRight(shift));
+        }
+        let ch = key_ascii_lower(key)?;
+        if shift {
+            return match ch {
+                'q' => Some(UiAction::SetQuickMark),
+                'r' => Some(UiAction::Redo),
+                's' => Some(UiAction::SaveAll),
+                _ => None,
+            };
+        }
+        return match ch {
+            'a' => Some(UiAction::SelectAll),
+            'b' => Some(UiAction::ToggleAttr(Attribute::Bold)),
+            'c' => Some(UiAction::Copy),
+            'd' => Some(UiAction::InsertDateText),
+            'e' => Some(UiAction::InsertJustification(Justification::Center)),
+            'f' => Some(UiAction::ShowFindReplaceDialog),
+            'g' => Some(UiAction::ShowGoToDialog),
+            'i' => Some(UiAction::ToggleAttr(Attribute::Italic)),
+            'j' => Some(UiAction::InsertJustification(Justification::Full)),
+            'l' => Some(UiAction::InsertJustification(Justification::Left)),
+            'n' | 't' => Some(UiAction::NewDoc),
+            'p' => Some(UiAction::InsertNumber(wp_core::InlineNumberKind::PageNumber)),
+            'q' => Some(UiAction::FindQuickMark),
+            'r' => Some(UiAction::InsertJustification(Justification::Right)),
+            's' => Some(UiAction::SaveDoc),
+            'u' => Some(UiAction::ToggleAttr(Attribute::Underline)),
+            'v' => Some(UiAction::RequestPaste),
+            'w' => Some(UiAction::ShowWpCharsDialog),
+            'x' => Some(UiAction::Cut),
+            'z' => Some(UiAction::Undo),
+            _ => None,
+        };
+    }
+
+    if !alt && !meta {
+        return editing_key(key, shift, text, in_table);
+    }
+    None
+}
+
+/// Cursor keys, deleting and typed text: the same on every keyboard.
+fn editing_key(key: Key, shift: bool, text: &str, in_table: bool) -> Option<UiAction> {
+    match key {
+        Key::Left => return Some(UiAction::MoveLeft(shift)),
+        Key::Right => return Some(UiAction::MoveRight(shift)),
+        Key::Up => return Some(UiAction::MoveUp(shift)),
+        Key::Down => return Some(UiAction::MoveDown(shift)),
+        Key::Home => return Some(UiAction::MoveLineStart(shift)),
+        Key::End => return Some(UiAction::MoveLineEnd(shift)),
+        Key::PageUp => return Some(UiAction::MovePageUp(shift)),
+        Key::PageDown => return Some(UiAction::MovePageDown(shift)),
+        Key::BackSpace => return Some(UiAction::DeleteBackward),
+        Key::Delete => return Some(UiAction::DeleteForward),
+        Key::Enter | Key::KPEnter => return Some(UiAction::InsertHardReturn),
+        Key::Tab if in_table && shift => return Some(UiAction::TablePrevCell),
+        Key::Tab if in_table => return Some(UiAction::TableNextCell),
+        Key::Tab if shift => return Some(UiAction::InsertTabAction(TabAction::BackTab)),
+        Key::Tab => return Some(UiAction::InsertTab),
+        Key::Insert if !shift => return Some(UiAction::ToggleTypeover),
+        Key::Escape => return Some(UiAction::ClearSelection),
+        _ => {}
+    }
+    let printable: String = text
+        .chars()
+        .filter(|&c| !c.is_control() && c != '\x7f')
+        .collect();
+    if !printable.is_empty() {
+        return Some(UiAction::InsertText(printable));
+    }
+    None
+}
+
+/// The keys of wordexact builds before the default keyboard became WP 8.1 for Linux's.
+fn legacy_keydown(
     key: Key,
     mods: Shortcut,
     text: &str,
@@ -992,34 +1211,7 @@ fn translate_keydown(
 
     // Navigation & editing keys (no Ctrl/Alt/Meta).
     if !alt && !meta {
-        match key {
-            Key::Left => return Some(UiAction::MoveLeft(shift)),
-            Key::Right => return Some(UiAction::MoveRight(shift)),
-            Key::Up => return Some(UiAction::MoveUp(shift)),
-            Key::Down => return Some(UiAction::MoveDown(shift)),
-            Key::Home => return Some(UiAction::MoveLineStart(shift)),
-            Key::End => return Some(UiAction::MoveLineEnd(shift)),
-            Key::PageUp => return Some(UiAction::MovePageUp(shift)),
-            Key::PageDown => return Some(UiAction::MovePageDown(shift)),
-            Key::BackSpace => return Some(UiAction::DeleteBackward),
-            Key::Delete => return Some(UiAction::DeleteForward),
-            Key::Enter | Key::KPEnter => return Some(UiAction::InsertHardReturn),
-            Key::Tab if in_table && shift => return Some(UiAction::TablePrevCell),
-            Key::Tab if in_table => return Some(UiAction::TableNextCell),
-            Key::Tab if shift => return Some(UiAction::InsertTabAction(TabAction::BackTab)),
-            Key::Tab => return Some(UiAction::InsertTab),
-            Key::Insert if !shift => return Some(UiAction::ToggleTypeover),
-            Key::Escape => return Some(UiAction::ClearSelection),
-            _ => {}
-        }
-
-        let printable: String = text
-            .chars()
-            .filter(|&c| !c.is_control() && c != '\x7f')
-            .collect();
-        if !printable.is_empty() {
-            return Some(UiAction::InsertText(printable));
-        }
+        return editing_key(key, shift, text, in_table);
     }
 
     None
@@ -1031,5 +1223,104 @@ fn key_ascii_lower(key: Key) -> Option<char> {
         Some((bits as u8 as char).to_ascii_lowercase())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xwp8(key: Key, mods: Shortcut) -> String {
+        translate_keydown(key, mods, "", KeyboardProfile::Xwp8, false)
+            .map(|a| format!("{a:?}"))
+            .unwrap_or_else(|| "-".into())
+    }
+
+    /// Each row is a key as pressed in live WP 8.1 for Linux and what happened there
+    /// (docs/re/30-menu-inventory.md).
+    #[test]
+    fn the_default_keyboard_is_wp_81_for_linux() {
+        let none = Shortcut::None;
+        let shift = Shortcut::Shift;
+        let ctrl = Shortcut::Ctrl;
+        let alt = Shortcut::Alt;
+        let sc = Shortcut::Shift | Shortcut::Ctrl;
+        let ch = Key::from_char;
+        let rows: &[(Key, Shortcut, &str)] = &[
+            (Key::F1, none, "ShowHelpContents"),
+            (Key::F2, none, "ShowFindReplaceDialog"),
+            (Key::F3, none, "SaveDocAs"),
+            (Key::F4, none, "OpenDoc"),
+            (Key::F5, none, "ShowPrintExportDialog"),
+            (Key::F6, none, "ToggleAttr(Bold)"),
+            (Key::F7, none, "InsertTabAction(LeftIndent)"),
+            (Key::F8, none, "ToggleSelectMode"),
+            (Key::F9, none, "ShowFontDialog"),
+            (Key::F10, none, "SaveDoc"),
+            (Key::F11, none, "ShowInsertImageBoxDialog"),
+            (Key::F12, none, "ShowCreateTableDialog"),
+            (Key::F4, shift, "NewDoc"),
+            (Key::F5, shift, "ToggleFullPageZoom"),
+            (Key::F7, shift, "InsertTabAction(CenterOnMargins { dot_leader: false })"),
+            (Key::F9, shift, "ShowMailMergeDialog"),
+            (Key::F11, shift, "EditBox(None)"),
+            (Key::F1, ctrl, "ShowSpellCheckerDialog"),
+            (Key::F2, ctrl, "ShowFindReplaceDialog"),
+            (Key::F4, ctrl, "CloseDoc"),
+            (Key::F5, ctrl, "SetDraftView"),
+            (Key::F7, ctrl, "InsertHangingIndent"),
+            (Key::F8, ctrl, "ShowMarginsDialog"),
+            (Key::F9, ctrl, "RunGenerate"),
+            (Key::F10, ctrl, "ShowMacroRecordDialog"),
+            (Key::F11, ctrl, "InsertGraphicsLine(false)"),
+            (Key::F1, sc, "ShowThesaurusDialog"),
+            (Key::F3, sc, "ToggleRevealCodes"),
+            (Key::F4, sc, "ExitApp"),
+            (Key::F5, sc, "SetPageDirectView"),
+            (Key::F7, sc, "InsertTabAction(FlushRight { dot_leader: false })"),
+            (Key::F8, sc, "ShowStylesDialog"),
+            (Key::F9, sc, "ShowSortDialog"),
+            (Key::F10, sc, "ShowMacroPlayDialog"),
+            (Key::F11, sc, "ShowTextBoxDialog"),
+            (Key::F1, alt, "ShowThesaurusDialog"),
+            (Key::F3, alt, "ToggleRevealCodes"),
+            (Key::F5, alt, "SetPageDirectView"),
+            (Key::F7, alt, "InsertTabAction(FlushRight { dot_leader: false })"),
+            (Key::F9, alt, "ShowSortDialog"),
+            (Key::F3, alt | shift, "ToggleRulerBar"),
+            (Key::F7, alt | shift, "InsertTabAction(DecimalTab { dot_leader: false })"),
+            (ch('l'), ctrl, "InsertJustification(Left)"),
+            (ch('r'), ctrl, "InsertJustification(Right)"),
+            (ch('e'), ctrl, "InsertJustification(Center)"),
+            (ch('j'), ctrl, "InsertJustification(Full)"),
+            (ch('d'), ctrl, "InsertDateText"),
+            (ch('p'), ctrl, "InsertNumber(PageNumber)"),
+            (ch('q'), ctrl, "FindQuickMark"),
+            (ch('q'), sc, "SetQuickMark"),
+            (ch('s'), ctrl, "SaveDoc"),
+            (ch('s'), sc, "SaveAll"),
+            (ch('r'), sc, "Redo"),
+            (ch('z'), ctrl, "Undo"),
+            (ch('w'), ctrl, "ShowWpCharsDialog"),
+            (ch('n'), ctrl, "NewDoc"),
+            // Not bound in WP: it looks for a macro named after the key.
+            (ch('o'), ctrl, "-"),
+            (ch('y'), ctrl, "-"),
+            (ch('p'), sc, "-"),
+        ];
+        for &(key, mods, want) in rows {
+            assert_eq!(xwp8(key, mods), want, "{key:?} with {mods:?}");
+        }
+    }
+
+    #[test]
+    fn the_other_keyboards_keep_their_keys() {
+        let old = |key, mods| {
+            translate_keydown(key, mods, "", KeyboardProfile::WpWin8, false)
+                .map(|a| format!("{a:?}"))
+        };
+        assert_eq!(old(Key::from_char('o'), Shortcut::Ctrl).as_deref(), Some("OpenDoc"));
+        assert_eq!(old(Key::from_char('q'), Shortcut::Ctrl).as_deref(), Some("ExitApp"));
+        assert_eq!(old(Key::F8, Shortcut::None).as_deref(), Some("ToggleAttr(Underline)"));
     }
 }

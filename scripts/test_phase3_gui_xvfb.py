@@ -181,9 +181,9 @@ def main() -> int:
                     f"Expected 0 differing pixels from fl_draw_image() blit, got {diff_px} (see {diff_png})"
                 )
 
-            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+q"], env=env, check=False, stderr=subprocess.DEVNULL)
+            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+shift+F4"], env=env, check=False, stderr=subprocess.DEVNULL)
             rc1 = proc.wait(timeout=5)
-            assert rc1 == 0, f"Expected clean exit 0 after Ctrl+Q, got {rc1}"
+            assert rc1 == 0, f"Expected clean exit 0 after Shift+Ctrl+F4, got {rc1}"
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -307,12 +307,12 @@ def main() -> int:
             crimson_px = count_color_pixels(rev_rgb, (176, 0, 0))
             assert crimson_px > 30, f"Expected crimson [Select] marker in Reveal Codes, got {crimson_px}"
 
-            # Save via Ctrl+S and quit cleanly via Ctrl+Q.
+            # Save via Ctrl+S and quit cleanly via Shift+Ctrl+F4.
             subprocess.run(["xdotool", "key", "--window", wid, "ctrl+s"], env=env, check=True)
             time.sleep(0.4)
-            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+q"], env=env, check=False, stderr=subprocess.DEVNULL)
+            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+shift+F4"], env=env, check=False, stderr=subprocess.DEVNULL)
             rc = proc2.wait(timeout=5)
-            assert rc == 0, f"Expected clean exit 0 after Ctrl+Q, got {rc}"
+            assert rc == 0, f"Expected clean exit 0 after Shift+Ctrl+F4, got {rc}"
         finally:
             if proc2.poll() is None:
                 proc2.kill()

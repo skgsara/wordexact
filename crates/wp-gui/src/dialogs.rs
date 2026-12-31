@@ -1262,23 +1262,35 @@ pub fn show_document_info_dialog(path: Option<&str>, stats: DocumentStats, wpu_i
 }
 
 pub fn show_shortcuts_dialog() {
+    // The keys of WP 8.1 for Linux, as pressed in the live program (docs/re/30-menu-inventory.md).
     let msg = "\
-Alt+F3        Toggle Reveal Codes
-Ctrl+N/O/S    New / Open / Save (.wpd)
-Ctrl+Z / Y    Undo / Redo
-Ctrl+X/C/V    Cut / Copy / Paste
-Ctrl+A        Select All
-F6 / Ctrl+B   Bold
-F7 / Ctrl+I   Italic
-F8 / Ctrl+U   Underline
-F9            Font Information
-Ctrl+Space    Hard Space [HSpc]
-Ctrl+Enter    Hard Page [HPg]
-Shift+Arrows  Extend Selection
-Double-click  Select Word
-Triple-click  Select Line/Paragraph
-Drag Divider  Resize Reveal Codes Pane";
-    show_info_window("Keyboard Shortcuts", msg, 360, 315);
+F1  Help            F2  Find and Replace
+F3  Save As         F4  Open
+F5  Print           F6  Bold
+F7  Indent          F8  Select
+F9  Font            F10 Save
+F11 Image           F12 Table
+Shift+F4  New       Shift+F5  Full Page
+Shift+F7  Center    Shift+F9  Merge
+Shift+F11 Edit Box
+Ctrl+F1 Spell Check   Ctrl+F4 Close
+Ctrl+F5 Draft         Ctrl+F7 Hanging Indent
+Ctrl+F8 Margins       Ctrl+F9 Generate
+Ctrl+F10 Record Macro Ctrl+F11 Horizontal Line
+Shift+Ctrl (or Alt) with:
+ F1 Thesaurus   F3 Reveal Codes   F5 Page
+ F7 Flush Right F8 Styles         F9 Sort
+ F10 Play Macro F11 Text Box
+Shift+Ctrl+F4 Exit    Alt+Shift+F3 Ruler
+Ctrl+L/R/E/J  Justify Left/Right/Center/Full
+Ctrl+B/I/U    Bold/Italic/Underline
+Ctrl+Z  Undo          Shift+Ctrl+R  Redo
+Ctrl+S  Save          Shift+Ctrl+S  Save All
+Ctrl+D  Date text     Ctrl+P  Page number
+Ctrl+Q  Find QuickMark (Shift: set it)
+Ctrl+G  Go To         Ctrl+W  Symbols
+Ctrl+Enter Hard Page  Ctrl+Space Hard Space";
+    show_info_window("Keyboard Shortcuts", msg, 430, 540);
 }
 
 pub fn show_about_dialog() {
@@ -1299,6 +1311,11 @@ fn show_info_window(title: &str, body: &str, w: i32, h: i32) {
     let mut frame = Frame::new(14, 12, w - 28, h - 58, "");
     frame.set_frame(FrameType::ThinDownBox);
     frame.set_align(Align::Left | Align::Top | Align::Inside | Align::Wrap);
+    if title == "Keyboard Shortcuts" {
+        // Columns of keys line up only in a fixed-pitch font.
+        frame.set_label_font(fltk::enums::Font::Courier);
+        frame.set_label_size(12);
+    }
     frame.set_label(body);
     let mut ok = ReturnButton::new(w - 92, h - 38, 78, 26, "OK");
     {

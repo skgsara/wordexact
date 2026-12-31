@@ -252,6 +252,10 @@ pub struct AppState {
     last_replace: String,
     last_macro_path: Option<PathBuf>,
     typeover_mode: bool,
+    /// F8 in WP: cursor keys extend the selection until it is switched off.
+    select_mode: bool,
+    /// The view Shift+F5 returns to from the full page.
+    view_before_full_page: Option<ViewMode>,
     quick_correct: wp_core::QuickCorrectEngine,
     thesaurus: wp_core::Thesaurus,
     /// `None` until the interactive shell enables Timed Backup.
@@ -308,6 +312,8 @@ impl AppState {
             last_replace: String::new(),
             last_macro_path: None,
             typeover_mode: false,
+            select_mode: false,
+            view_before_full_page: None,
             quick_correct,
             thesaurus: wp_core::Thesaurus::new(),
             backup: None,
@@ -745,6 +751,51 @@ impl AppState {
     #[cfg(test)]
     pub fn is_typeover(&self) -> bool {
         self.typeover_mode
+    }
+
+    /// F8: start selecting at the cursor, or stop and drop the selection.
+    pub fn toggle_select_mode(&mut self) {
+        self.select_mode = !self.select_mode;
+        let on = self.select_mode;
+        let s = self.active_mut();
+        s.selection_anchor = if on {
+            Some(s.document.cursor())
+        } else {
+            None
+        };
+        self.note_activity();
+        self.set_status_message(if self.select_mode {
+            "Select mode"
+        } else {
+            "Select mode off"
+        });
+        self.re_render();
+    }
+
+    /// Leave select mode and keep what is selected; every command but a cursor move does this.
+    pub fn end_select_mode(&mut self) {
+        self.select_mode = false;
+    }
+
+    /// Shift+F5: show the whole page, or go back to the view before.
+    pub fn toggle_full_page_zoom(&mut self) {
+        let now = self.active().view_mode;
+        if now == ViewMode::FitPage {
+            let back = self.view_before_full_page.take().unwrap_or(ViewMode::PageDirect);
+            self.set_view_mode(back);
+        } else {
+            self.view_before_full_page = Some(now);
+            self.set_view_mode(ViewMode::FitPage);
+        }
+    }
+
+    /// Ctrl+D: today's date as text, in the date format at the cursor.
+    pub fn insert_date_text(&mut self) {
+        let format = self.active().document.date_format_at_cursor();
+        self.insert_date(&crate::dialogs::DateDialogResult {
+            format,
+            automatic: false,
+        });
     }
 
     pub fn toggle_typeover(&mut self) {
@@ -2465,6 +2516,7 @@ impl AppState {
     }
 
     fn prepare_cursor_move(&mut self, extend: bool) {
+        let extend = extend || self.select_mode;
         let s = self.active_mut();
         if extend {
             if s.selection_anchor.is_none() {
@@ -2491,7 +2543,7 @@ impl AppState {
     }
 
     pub fn move_left(&mut self, extend: bool) {
-        if !extend {
+        if !extend && !self.select_mode {
             if let Some((lo, _)) = self.normalized_selection() {
                 let s = self.active_mut();
                 s.selection_anchor = None;
@@ -2506,7 +2558,7 @@ impl AppState {
     }
 
     pub fn move_right(&mut self, extend: bool) {
-        if !extend {
+        if !extend && !self.select_mode {
             if let Some((_, hi)) = self.normalized_selection() {
                 let s = self.active_mut();
                 s.selection_anchor = None;
@@ -2630,6 +2682,7 @@ impl AppState {
 
     pub fn click_at(&mut self, px_x: i32, px_y: i32, clicks: i32, shift: bool) -> CanvasHit {
         let hit = self.hit_test(px_x, px_y);
+        let shift = shift || (self.select_mode && clicks == 0);
         let token_index = match hit {
             CanvasHit::SplitDivider => return hit,
             CanvasHit::Document { token_index } | CanvasHit::RevealCodes { token_index } => {
@@ -4437,7 +4490,9 @@ impl AppState {
 
     /// Dedicated Insert/Typeover well label for the interactive Application Bar.
     pub fn status_insert_mode_text(&self) -> &'static str {
-        if self.typeover_mode {
+        if self.select_mode {
+            " Select"
+        } else if self.typeover_mode {
             " Typeover"
         } else {
             " Insert"
@@ -4736,6 +4791,53 @@ mod tests {
             ..RenderConfig::default()
         };
         AppState::new(doc, cfg)
+    }
+
+    #[test]
+    fn select_mode_extends_the_selection_with_plain_cursor_keys() {
+        let mut state = test_state("one two three", false);
+        state.move_doc_start(false);
+        let start = state.document().cursor();
+        state.move_right(false);
+        assert_eq!(state.selection_pair(), None);
+        state.move_doc_start(false);
+        state.toggle_select_mode();
+        assert_eq!(state.status_insert_mode_text(), " Select");
+        state.move_right(false);
+        state.move_right(false);
+        state.move_right(false);
+        assert_eq!(state.selection_pair(), Some((start, start + 3)));
+        // Back over the start and out again: the anchor stays where F8 was pressed.
+        for _ in 0..3 {
+            state.move_left(false);
+        }
+        state.move_right(false);
+        assert_eq!(state.selection_pair(), Some((start, start + 1)));
+        state.toggle_select_mode();
+        assert_eq!(state.selection_pair(), None);
+        assert_eq!(state.status_insert_mode_text(), " Insert");
+        state.move_right(false);
+        assert_eq!(state.selection_pair(), None);
+    }
+
+    #[test]
+    fn shift_f5_shows_the_whole_page_and_goes_back() {
+        let mut state = test_state("text", false);
+        state.set_view_mode(ViewMode::Draft);
+        state.toggle_full_page_zoom();
+        assert_eq!(state.active().view_mode, ViewMode::FitPage);
+        state.toggle_full_page_zoom();
+        assert_eq!(state.active().view_mode, ViewMode::Draft);
+    }
+
+    #[test]
+    fn ctrl_d_inserts_the_date_as_text() {
+        let mut state = test_state("", false);
+        let before = state.document().tokens().len();
+        state.insert_date_text();
+        let text = state.document().plain_text();
+        assert!(state.document().tokens().len() > before);
+        assert!(text.chars().any(|c| c.is_ascii_digit()), "{text:?}");
     }
 
     #[test]
