@@ -107,3 +107,54 @@ impl LayoutState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::OFF_CODES_AS_WRITTEN;
+    use crate::codes::{Attribute, RawVariableFunction, Token};
+    use crate::document::Document;
+    use crate::wpd::prefix::StyleKind;
+    use crate::layout::{layout_document_pages, FallbackMetrics, LayoutOptions};
+
+    fn marker(subgroup: u8, pid: u16) -> Token {
+        let [lo, hi] = pid.to_le_bytes();
+        Token::RawVariable(RawVariableFunction { group: 0xDD, subgroup, body: vec![0x80, 1, lo, hi, 0, 0] })
+    }
+
+    /// Size and weight of `a`, before a style, `b` in it and `c` after it.
+    fn letters(flag: bool, on: &[Token], off: &[Token]) -> Vec<(u32, bool)> {
+        let mut doc = Document::new();
+        let pid = doc.create_style("Probe", StyleKind::Character, on, off);
+        let packet = doc.ensure_wpd_prefix_mut().packets.iter_mut().find(|p| p.id == pid).expect("style");
+        packet.data[27] = if flag { OFF_CODES_AS_WRITTEN } else { 0 };
+        doc.insert_tokens(&[Token::Char('a'), marker(0x00, pid)]);
+        doc.insert_tokens(on);
+        doc.insert_tokens(&[marker(0x01, pid), Token::Char('b'), marker(0x02, pid), marker(0x03, pid), Token::Char('c')]);
+        let layout = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+        let items = &layout.pages[0].lines[0].glyphs;
+        items.iter().map(|g| (g.style.size_50pt, g.style.bold)).collect()
+    }
+
+    fn size(size: u32) -> Token {
+        Token::RawVariable(RawVariableFunction::font_size(size))
+    }
+
+    #[test]
+    fn off_codes_run_as_the_flag_of_the_style_says() {
+        let on = [size(900)];
+        assert_eq!(letters(true, &on, &[size(300)]).last(), Some(&(300, false)));
+        assert_eq!(letters(false, &on, &[size(300)]).last(), Some(&(600, false)));
+        // What the end of the style does not name stays in force.
+        let spacing = Token::RawVariable(RawVariableFunction::line_spacing(2 << 16));
+        assert_eq!(letters(false, &on, &[spacing]).last(), Some(&(900, false)));
+    }
+
+    #[test]
+    fn an_attribute_ends_with_the_style_if_it_says_so() {
+        let bold = [Token::AttrOn(Attribute::Bold)];
+        let expect = [(600, false), (600, true), (600, false)];
+        assert_eq!(letters(false, &bold, &[Token::AttrOff(Attribute::Bold)]), expect);
+        let still = letters(false, &bold, &[size(600)]);
+        assert_eq!(still.last(), Some(&(600, true)));
+    }
+}

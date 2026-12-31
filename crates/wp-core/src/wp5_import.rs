@@ -1531,6 +1531,7 @@ fn first_code(mut s: &[u8]) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codes::Token;
     use crate::convert::{detect_format, import_wp42, import_wp5, DocumentFormat};
     use crate::document::Document;
     use std::path::Path;
@@ -1600,6 +1601,91 @@ mod tests {
             "{}",
             doc.reveal_codes_string()
         );
+    }
+
+    /// WP 5.1 file whose prefix holds `packets` (type, data).
+    fn wp51_with(packets: &[(u16, Vec<u8>)], area: &[u8]) -> Vec<u8> {
+        let index = 10 * (packets.len() + 1);
+        let area_at = 16 + index + packets.iter().map(|p| p.1.len()).sum::<usize>();
+        let mut f = vec![0xFF, b'W', b'P', b'C'];
+        f.extend_from_slice(&(area_at as u32).to_le_bytes());
+        f.extend_from_slice(&[1, 10, 0, 1, 0, 0, 0, 0, 0xFB, 0xFF]);
+        f.extend_from_slice(&(packets.len() as u16 + 1).to_le_bytes());
+        f.extend_from_slice(&(index as u16).to_le_bytes());
+        f.extend_from_slice(&[0; 4]);
+        let mut at = 16 + index;
+        for (kind, data) in packets {
+            f.extend_from_slice(&kind.to_le_bytes());
+            f.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            f.extend_from_slice(&(at as u32).to_le_bytes());
+            at += data.len();
+        }
+        packets.iter().for_each(|p| f.extend_from_slice(&p.1));
+        f.extend_from_slice(area);
+        f
+    }
+
+    #[test]
+    fn a_text_without_font_codes_has_the_first_font_of_the_list() {
+        let mut dos = vec![0u8; 86];
+        dos[27 + 9] = 0x04;
+        dos[47..49].copy_from_slice(&500u16.to_le_bytes());
+        let file = wp51_with(&[(0x07, b"Courier 10cpi\0".to_vec()), (0x0F, dos)], b"text");
+        let doc = import_wp5(&file, None).expect("import");
+        let prefix = doc.wpd_prefix().expect("prefix");
+        assert_eq!(prefix.initial_font(), Some(("Courier 10cpi".to_owned(), 500)));
+        assert_eq!(prefix.initial_layout_face(), Some(("Printer Courier".to_owned(), 500)));
+
+        let mut windows = vec![0u8; 171];
+        windows[26..28].copy_from_slice(&550u16.to_le_bytes());
+        windows[53..53 + 9].copy_from_slice(b"CG Times\0");
+        let doc = import_wp5(&wp51_with(&[(0x30, windows)], b"text"), None).expect("import");
+        let font = doc.wpd_prefix().and_then(WpdPrefix::initial_font);
+        assert_eq!(font, Some(("CG Times".to_owned(), 550)));
+    }
+
+    #[test]
+    fn one_off_code_ends_an_attribute_that_is_on_twice() {
+        // WP 6-8 counts, WP 5.x does not, so WP writes an Off for every On.
+        let doc = import(b"\xC3\x0C\xC3\xC3\x0C\xC3aa\xC4\x0C\xC4bb");
+        let codes = doc.reveal_codes_string();
+        let (on, off) = codes.split_once("aa").expect("text");
+        assert_eq!((on.matches("[Bold").count(), off.matches("[Bold Off]").count()), (2, 2), "{codes}");
+        assert!(off.ends_with("bb"), "{codes}");
+    }
+
+    #[test]
+    fn note_options_set_the_space_between_notes() {
+        let options = |space: u16| {
+            let new = [words(&[256, space, 600]), vec![0; 72]].concat();
+            var(0xD2, 0x03, &[vec![0; 78], new].concat())
+        };
+        let note = || var(0xD6, 0x00, &[&[0; 3][..], b"note"].concat());
+        let spaces = |space: u16| {
+            let doc = import(&[options(space), b"x".to_vec(), note()].concat());
+            let codes: Vec<_> = doc.tokens().iter().cloned().collect();
+            codes
+                .iter()
+                .filter_map(|t| match t {
+                    Token::RawVariable(v) if (v.group, v.subgroup) == (0xD1, 0x07) => Some(v.body[3..5].to_vec()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spaces(100), [100u16.to_le_bytes().to_vec()]);
+        assert!(spaces(200).is_empty(), "200 is what WP 8.1 has anyway");
+    }
+
+    #[test]
+    fn page_numbers_have_the_font_of_the_place_of_their_code() {
+        let mut font = vec![0u8; 31];
+        font[28..30].copy_from_slice(&450u16.to_le_bytes());
+        let doc = import(&[var(0xD1, 0x01, &font), var(0xD0, 0x08, &[0, 0, 0, 6]), b"x".to_vec()].concat());
+        let size = doc.tokens().iter().find_map(|t| match t {
+            Token::RawVariable(v) => v.page_number_position().and_then(|p| p.2),
+            _ => None,
+        });
+        assert_eq!(size, Some(450));
     }
 
     #[test]

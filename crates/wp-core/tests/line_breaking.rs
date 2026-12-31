@@ -1,0 +1,195 @@
+//! Rules for lines and pages read from live WP 8.1. See `docs/re/27-line-breaking.md`.
+
+use wp_core::*;
+
+fn code(group: u8, subgroup: u8, nd: &[u8]) -> Token {
+    let mut body = vec![0u8];
+    body.extend_from_slice(&(nd.len() as u16).to_le_bytes());
+    body.extend_from_slice(nd);
+    Token::RawVariable(RawVariableFunction { group, subgroup, body })
+}
+
+fn chars(s: &str) -> Vec<Token> {
+    s.chars().map(|c| if c == '\n' { Token::HardReturn } else { Token::Char(c) }).collect()
+}
+
+fn doc(parts: &[Vec<Token>]) -> Document {
+    let mut d = Document::new();
+    for part in parts {
+        d.insert_tokens(part);
+    }
+    d
+}
+
+fn layout(d: &Document) -> DocumentLayout {
+    layout_document_pages(d, &FallbackMetrics, &LayoutOptions::default())
+}
+
+fn pages(d: &Document) -> Vec<Vec<String>> {
+    let texts = |p: &PageLayout| p.lines.iter().map(LayoutLine::text).filter(|t| !t.is_empty()).collect();
+    layout(d).pages.iter().map(texts).collect()
+}
+
+fn tops_and_heights(d: &Document) -> Vec<(i32, i32, i32)> {
+    let dl = layout(d);
+    dl.pages[0].lines.iter().map(|l| (l.y_top_wpu, l.line_height_wpu, l.baseline_y_wpu - l.y_top_wpu)).collect()
+}
+
+#[test]
+fn force_page_leaves_pages_of_the_wrong_number() {
+    const HPG: Token = Token::HardPage;
+    let force = |v: u8| vec![code(0xD3, 0x13, &[v])];
+    // Same documents as the WP 8.1 prints: 0 = even page, 1 = odd page, 2 = new page.
+    let late = |v| {
+        doc(&[chars("one\n"), force(v), chars("two\nx"), vec![HPG], chars("three\n"), force(v), chars("four\n")])
+    };
+    let expect: [(u8, &[&[&str]]); 3] = [
+        (0, &[&["one"], &["two", "x"], &["three"], &["four"]]),
+        (1, &[&["one", "two", "x"], &["three"], &["four"]]),
+        (2, &[&["one"], &["two", "x"], &["three"], &["four"]]),
+    ];
+    for (v, wp) in expect {
+        assert_eq!(pages(&late(v)), wp, "value {v}");
+    }
+    let at_top = |v| {
+        doc(&[chars("one\n"), vec![HPG], force(v), chars("two\n"), vec![HPG], force(v), chars("three\n")])
+    };
+    let expect: [(u8, &[&[&str]]); 3] = [
+        (0, &[&["one"], &["two"], &[], &["three"]]),
+        (1, &[&["one"], &[], &["two"], &[], &["three"]]),
+        (2, &[&["one"], &["two"], &["three"]]),
+    ];
+    for (v, wp) in expect {
+        assert_eq!(pages(&at_top(v)), wp, "value {v}");
+    }
+}
+
+#[test]
+fn a_fixed_line_height_does_not_depend_on_the_font() {
+    for (height, baseline) in [(300u16, 225), (200, 150), (150, 112)] {
+        let d = doc(&[vec![code(0xD3, 0x00, &height.to_le_bytes())], chars("one\ntwo\nthree")]);
+        let lines = tops_and_heights(&d);
+        let h = i32::from(height);
+        assert_eq!(lines[1].0 - lines[0].0, h);
+        assert!(lines.iter().all(|l| (l.1, l.2) == (h, baseline)), "{lines:?}");
+    }
+    let spacing = code(0xD3, 0x01, &[0, 0, 2, 0]);
+    let d = doc(&[vec![code(0xD3, 0x00, &200u16.to_le_bytes()), spacing], chars("one\ntwo")]);
+    let lines = tops_and_heights(&d);
+    assert_eq!((lines[1].0 - lines[0].0, lines[0].2), (400, 150), "the space goes below the line");
+}
+
+#[test]
+fn a_justified_line_can_be_a_little_too_long() {
+    let limits = |just: Option<Justification>, zone: Option<u8>| {
+        // Digits are 100 WPU wide, spaces 67.
+        (1..=45).rev().find(|&n| {
+            let mut d = Document::new();
+            if let Some(j) = just {
+                d.insert_justification(j);
+            }
+            if let Some(z) = zone {
+                d.insert_tokens(&[code(0xD3, 0x03, &[z])]);
+            }
+            d.insert_tokens(&chars(&format!("{} {}", "0".repeat(39), "0".repeat(n))));
+            layout(&d).pages[0].lines.len() == 1
+        })
+    };
+    // 7800 WPU of text area; 3900 + 67 + n * 100.
+    assert_eq!(limits(Some(Justification::Left), None), Some(38));
+    assert_eq!(limits(Some(Justification::Full), Some(0)), Some(38));
+    assert_eq!(limits(Some(Justification::Full), Some(10)), Some(41));
+    assert_eq!(limits(Some(Justification::Full), Some(6)), Some(40));
+    assert_eq!(limits(Some(Justification::Full), Some(5)), Some(39));
+}
+
+#[test]
+fn an_indent_without_room_starts_over_at_the_margin() {
+    let indent = || Token::RawVariable(RawVariableFunction { group: 0xE0, subgroup: 0x30, body: vec![0; 3] });
+    let words = "aaaa ".repeat(40);
+    let d = doc(&[chars(&"0".repeat(76)), vec![indent(), indent()], chars(&words)]);
+    let dl = layout(&d);
+    let second = &dl.pages[0].lines[1];
+    assert!(second.x_start_wpu < 3000, "{}", second.x_start_wpu);
+    assert!(dl.pages[0].lines.len() < 6, "{}", dl.pages[0].lines.len());
+}
+
+#[test]
+fn dormant_and_temporary_returns_are_returns() {
+    for byte in [0x87, 0xB9] {
+        let d = doc(&[chars("one"), vec![Token::RawSingleByte(byte)], chars("two")]);
+        assert_eq!(pages(&d), [["one", "two"]], "{byte:#X}");
+    }
+}
+
+#[test]
+fn hidden_text_is_not_laid_out() {
+    let hidden = [vec![Token::RawSingleByte(0x8D)], chars("hidden\ntext"), vec![Token::RawSingleByte(0x8E)]];
+    let d = doc(&[chars("one"), hidden.concat(), chars("two\nthree")]);
+    assert_eq!(pages(&d), [["onetwo", "three"]]);
+}
+
+#[test]
+fn tabs_do_not_raise_a_line() {
+    let d = doc(&[chars("one\n"), vec![Token::Tab], chars("two\n"), vec![Token::Tab], chars("\nend")]);
+    let heights: Vec<i32> = tops_and_heights(&d).iter().map(|l| l.1).collect();
+    assert!(heights.iter().all(|&h| h == heights[0]), "{heights:?}");
+}
+
+#[test]
+fn footnotes_stand_200_wpu_apart_and_400_below_the_text() {
+    let mut d = doc(&[chars("x\n")]);
+    for note in ["first", "second"] {
+        d.insert_footnote(&chars(note));
+        d.insert_str("y\n");
+    }
+    let dl = layout(&d);
+    let notes = &dl.pages[0].footnote_lines;
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[1].y_top_wpu - notes[0].y_top_wpu, notes[0].line_height_wpu + 200);
+    assert_eq!(notes[1].y_top_wpu + notes[1].line_height_wpu, dl.pages[0].body_bottom_wpu);
+}
+
+#[test]
+fn footnotes_of_newspaper_columns_stand_below_their_column() {
+    let mut d = Document::new();
+    d.insert_columns_define(ColumnType::Newspaper, 2, 600, None, 65_536);
+    d.insert_str("left");
+    d.insert_footnote(&chars("under left"));
+    d.insert_str("\nend");
+    d.insert_column_break();
+    d.insert_str("right");
+    d.insert_footnote(&chars("under right"));
+    let dl = layout(&d);
+    let page = &dl.pages[0];
+    let find = |lines: &[LayoutLine], text: &str| {
+        let l = lines.iter().find(|l| l.text().contains(text)).unwrap_or_else(|| panic!("no {text}"));
+        (l.x_start_wpu, l.y_top_wpu, l.line_height_wpu)
+    };
+    let (x, y, h) = find(&page.lines, "end");
+    assert_eq!(find(&page.footnote_lines, "under left"), (x, y + h + 400, h));
+    let (x, y, h) = find(&page.lines, "right");
+    assert_eq!(find(&page.footnote_lines, "under right"), (x, y + h + 400, h));
+}
+
+#[test]
+fn attributes_are_counted() {
+    let on = || vec![Token::AttrOn(Attribute::Bold)];
+    let off = || vec![Token::AttrOff(Attribute::Bold)];
+    let d = doc(&[chars("a"), on(), chars("b"), on(), chars("c"), off(), chars("d"), off(), chars("e")]);
+    let dl = layout(&d);
+    let bold: Vec<bool> = dl.pages[0].lines[0].glyphs.iter().map(|g| g.style.bold).collect();
+    assert_eq!(bold, [false, true, true, true, false]);
+}
+
+#[test]
+fn the_line_with_the_end_of_a_block_belongs_to_the_block() {
+    // 48 lines of 224 WPU fill a page.
+    let mut d = doc(&[chars(&"x\n".repeat(46))]);
+    d.insert_block_protect(true);
+    d.insert_str("first\nsecond\nthird");
+    d.insert_block_protect(false);
+    d.insert_str("\nafter");
+    let pages = pages(&d);
+    assert_eq!((pages[0].len(), &pages[1][..]), (46, &["first", "second", "third", "after"].map(String::from)[..]));
+}
