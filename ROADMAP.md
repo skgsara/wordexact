@@ -85,7 +85,7 @@ State of 2027-01-01: the repairs of 2026-12-31 were rechecked against live WP 8.
 - [x] `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md`.
 - [ ] Owner decision: review `corpus-v1`. At least 3 files are International Maritime Organization circulars, not US-government works as labelled. *Postponed by the owner on 2026-12-31; needed before a release.*
 - [~] Attribute pairs stay paired under any edit. *0 failures in 20,000 random sessions without paste; 1 to 2 in 4,000 to 8,000 with paste, after two styled paragraphs were joined.*
-- [ ] **Gate:** live WP 8.1 opens, edits and saves every fixture without a hang or lost text; full CI green. *The live part passes (`scripts/gate_phase10_live.py`, 33/33); CI has not run on this state.*
+- [x] **Gate:** live WP 8.1 opens, edits and saves every fixture without a hang or lost text; full CI green. *`scripts/gate_phase10_live.py`: 33 of 33 on 2027-01-01; CI run [53071691347](https://github.com/skgsara/wordexact/actions/runs/53071691347) green on all 7 targets. The owner's corpus review above stays open for a release.*
 
 ## Phase 11: Native File Compatibility
 Each item means reading **and** writing WP's own encoding, and converting files that contain the old invented codes. Test inputs, always opened in live WP 8.1 for comparison:

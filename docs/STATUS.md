@@ -28,10 +28,11 @@ either the count of WP's window or that of WP's print (they differ in a few file
 
 ## Last CI run
 
-The last run on `main` before this work is
-[53031037826](https://github.com/skgsara/wordexact/actions/runs/53031037826) (`62f093d`): 9 jobs green,
-82/82 digests equal. The work described here changes the canvas digests on purpose (letters are now
-placed by WP's rule for a run of text). CI builds debug only and runs no test that drives the window.
+[Run 53071691347](https://github.com/skgsara/wordexact/actions/runs/53071691347) (`fcd51d2`, the merged
+state described here): all 9 jobs green on the 7 targets, and the digests of their output are equal.
+The canvas digests differ from earlier runs on purpose (letters are now placed by WP's rule for a run
+of text). The run before it failed on the three 32-bit targets in one memory test whose limit assumed
+64-bit tokens; that is repaired. CI builds debug only and runs no test that drives the window.
 
 ## What changed on 2027-01-01
 
@@ -112,7 +113,7 @@ Window:
 3. Phase 11: the raw codes seen most often; write `0x88`; WP's automatic style update.
 4. Phase 14: the commands prepared by [note 32](re/32-format-menu-codes.md) (line numbering, overstrike,
    paragraph border), Show ¶, an Other Codes dialog, then dialogs.
-5. Phase 10 and 11 gates: both scripts pass on this machine; tick the gates after a green CI run.
+5. Phase 10 and 11 gates: both scripts pass on this machine and CI is green. Open before ticking Phase 11: the script looks at the main text only, not inside notes, headers and boxes.
 6. Phase 15.
 
 ## Decisions
