@@ -5993,7 +5993,7 @@ fn layout_region_lines(
 
         if !boxes.is_empty() && (margins_line != lines.len() || current.is_empty()) {
             margins_line = lines.len();
-            let h = default_metrics_for(&state, metrics).line_height_wpu;
+            let h = spaced(default_metrics_for(&state, metrics).line_height_wpu, state.line_spacing_fp16);
             (line_margin_left, line_margin_right) =
                 boxes.margins(
                     &mut y_top_wpu,
@@ -6171,7 +6171,7 @@ fn layout_region_lines(
             }
             if !boxes.is_empty() && margins_line != lines.len() {
                 margins_line = lines.len();
-                let h = default_metrics_for(&state, metrics).line_height_wpu;
+                let h = spaced(default_metrics_for(&state, metrics).line_height_wpu, state.line_spacing_fp16);
                 (line_margin_left, line_margin_right) =
                     boxes.margins(
                     &mut y_top_wpu,
@@ -6220,7 +6220,7 @@ fn layout_region_lines(
                 margins_line = lines.len();
                 (line_margin_left, line_margin_right) = boxes.margins(
                     &mut y_top_wpu,
-                    fb.line_height_wpu,
+                    spaced(fb.line_height_wpu, state.line_spacing_fp16),
                     state.page_width_wpu,
                     state.line_margins().0,
                     state.line_margins().1,
@@ -9001,7 +9001,7 @@ fn layout_single_page(
                             (line_margin_left, line_margin_right) = constrain_margins_for_exclusions(
                                 &active_exclusions,
                                 &mut y_top_wpu,
-                                default_metrics_for(&state, metrics).line_height_wpu,
+                                spaced(default_metrics_for(&state, metrics).line_height_wpu, state.line_spacing_fp16),
                                 page_width_wpu,
                                 state.line_margins().0,
                                 state.line_margins().1,
@@ -9067,7 +9067,7 @@ fn layout_single_page(
                         match line_start_beside_boxes(
                             &active_exclusions,
                             &mut y_top_wpu,
-                            fb.line_height_wpu,
+                            (fb.line_height_wpu, state.line_spacing_fp16),
                             page_width_wpu,
                             state.line_margins().0,
                             state.line_margins().1,
@@ -9671,7 +9671,7 @@ fn layout_single_page(
                 match line_start_beside_boxes(
                     &active_exclusions,
                     &mut y_top_wpu,
-                    fb.line_height_wpu,
+                    (fb.line_height_wpu, state.line_spacing_fp16),
                     page_width_wpu,
                     base.0,
                     base.1,
@@ -10365,7 +10365,7 @@ fn layout_single_page(
                         let (eml, emr) = constrain_margins_for_exclusions(
                             &active_exclusions,
                             &mut y_top_wpu,
-                            fb.line_height_wpu,
+                            spaced(fb.line_height_wpu, state.line_spacing_fp16),
                             page_width_wpu,
                             line_margin_left,
                             line_margin_right,
@@ -10430,7 +10430,7 @@ fn layout_single_page(
                         (line_margin_left, line_margin_right) = constrain_margins_for_exclusions(
                             &active_exclusions,
                             &mut y_top_wpu,
-                            fb.line_height_wpu,
+                            spaced(fb.line_height_wpu, state.line_spacing_fp16),
                             page_width_wpu,
                             state.line_margins().0,
                             state.line_margins().1,
@@ -10533,7 +10533,7 @@ fn layout_single_page(
                         let (eml, emr) = constrain_margins_for_exclusions(
                             &active_exclusions,
                             &mut y_top_wpu,
-                            fb.line_height_wpu,
+                            spaced(fb.line_height_wpu, state.line_spacing_fp16),
                             page_width_wpu,
                             line_margin_left,
                             line_margin_right,
@@ -11644,6 +11644,8 @@ fn rooms_beside_boxes(exclusions: &[BoxExclusion], y0: i32, y1: i32, left: i32, 
 /// Margins of the line that begins at `y_top_wpu` beside the boxes of `exclusions`. `lines` are
 /// the lines finished so far and `row` the state kept from one call to the next: a line that
 /// follows a soft line end goes into the next room of the same row, if there is one.
+/// `line_h_wpu` is the height with the line spacing: WP 8.1 steps down by it and keeps all of it clear
+/// of the boxes, although the letters need only the plain height.
 #[allow(clippy::too_many_arguments)]
 fn constrain_margins_for_exclusions(
     exclusions: &[BoxExclusion],
@@ -11729,7 +11731,7 @@ fn constrain_margins_for_exclusions(
 fn line_start_beside_boxes(
     exclusions: &[BoxExclusion],
     y_top_wpu: &mut i32,
-    line_h_wpu: i32,
+    (line_h_wpu, spacing_fp16): (i32, u32),
     page_w_wpu: i32,
     base_ml: i32,
     base_mr: i32,
@@ -11742,7 +11744,15 @@ fn line_start_beside_boxes(
     let top = *y_top_wpu;
     let before = *row;
     let margins = constrain_margins_for_exclusions(
-        exclusions, y_top_wpu, line_h_wpu, page_w_wpu, base_ml, base_mr, lines, row, min_room_wpu,
+        exclusions,
+        y_top_wpu,
+        spaced(line_h_wpu, spacing_fp16),
+        page_w_wpu,
+        base_ml,
+        base_mr,
+        lines,
+        row,
+        min_room_wpu,
     );
     if *y_top_wpu > top && *y_top_wpu + line_h_wpu > bottom_wpu {
         let (empty, read) = only_empty_lines_follow(next.0, next.1);

@@ -450,6 +450,7 @@ impl Document {
         let mut file = parse_wpd(bytes)?;
         let private_tables = crate::wpd::has_legacy_tables(&file.tokens);
         file.tokens = crate::wpd::upgrade_legacy_codes(&mut file.prefix, file.tokens);
+        file.tokens = crate::wpd::complete_system_styles(&mut file.prefix, file.tokens);
         let (page, page_codes_len) = page_settings(PageGeometry::default(), file.tokens.iter());
         let keep_short_codes = file.tokens.iter().any(crate::wpd::complete::is_short_code);
         let mut doc = Self {

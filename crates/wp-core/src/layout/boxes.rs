@@ -347,7 +347,7 @@ impl RegionBoxes {
         if self.is_empty() {
             return (left, right);
         }
-        let height = default_metrics_for(state, metrics).line_height_wpu;
+        let height = spaced(default_metrics_for(state, metrics).line_height_wpu, state.line_spacing_fp16);
         self.margins(y_top, height, state.page_width_wpu, left, right, lines, min_room_wpu(state, metrics))
     }
 
