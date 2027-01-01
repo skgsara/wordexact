@@ -29,7 +29,11 @@ Section bit `0020` of the code describes the shape, so WP can edit it:
 
 An arrow points to where the mouse was pressed. Its picture always points left; image flag `80`
 mirrors it. The head is 108 + 2.25 w long, its notch at 84 + 1.75 w, half as wide as 36 + 0.75 w
-(w: line width).
+(w: line width). A polyline or polygon made here has at most 4000 corners, because sizes in the code have 16 bits.
+
+Linear gradients come out the other way round in WP's PostScript (the first color at the edge, not at the
+center), for every angle; its window and the other gradients agree with the description. We print what
+the window shows.
 
 ## 2. Lines: dashes and styles of several lines
 
@@ -75,6 +79,12 @@ The box keeps the size stored in it, also with an equation, which is centered in
 baseline counts as depth of the line, together with the descenders of the letters. Live: 16 boxes of
 two heights and 3 lines; all baselines agree within 2, but for one text box smaller than the room
 around its text.
+
+**Text in a box with a set height**: a line that ends below the room inside is not shown and does not count,
+but the first line always is. The position of the content (left, right, center; top, bottom, center) is meant
+as the box stands on the page: for text turned by 90 or 270 degrees the horizontal position moves the
+lines, and for text turned by 180 "top" is still the top of the box. Live: 40 heights and 36 positions, all
+equal. Not followed: a box smaller than the room around its text.
 
 **Center page** (`D1 04`, `D1 05`). What is centered reaches from the top margin to the lower end of the
 text or of the lowest box that text stands beside or below, with the 200 around it. These boxes move down
@@ -134,11 +144,16 @@ up u16, `00`, flags (01 italic, 10 bold), depth, `00`, `02` (`04`: an accent ove
 (baseline above the bottom), length u8, and the text (ASCII, or pairs of character set and number). Empty:
 `01 00 0A 00 00 00 00 00 00 00`; WP fills it in when it opens the file.
 
+More words than the palettes put in are known: ALEPH, BACKSLASH, BECOMES, EQUIV, ERROR, GE, GETS, GG, INFINITY,
+INTER, LBRACK, LE, LITER, LL, LPAREN, MASSERT, MINUSPLUS, NE, PLUSMINUS, RBRACK, ROOT (as SQRT), RPAREN, SLASH,
+UNION, VEE, WEDGE. Found by setting 262 words in live WP.
+
 The grammar and the distances are in `crates/wp-core/src/equation/`, measured on 1041 formulas WP set
 (`tests/data/equations.txt`; at 12 pt the pieces agree within 3 across and 2 up). A formula with a mistake is
 not shown, as in WP. Known differences are listed in `tests/equations.rs`: `HORZ` and `VERT` with large
 numbers, signs of `SCALESYM`, a power on a `STACK`, `LINESPACE` at the top level, `BAR` over several
-letters, an empty `^{~}`, a root two powers up. The distances are those of the Times-like faces; with others
+letters, an empty `^{~}`, a root two powers up. Of 149 more formulas, set afterwards as a test, 135 agree; the others
+have scripts of scripts under large signs (`tests/data/equations_more.txt`). The distances are those of the Times-like faces; with others
 (Galliard, Fenice) WP moves the fraction bar.
 
 ## 9. Charts and drawings
@@ -170,6 +185,9 @@ UTF-16. Then cells: type 5 text, 3 u16, 2 f32, 1 f64, with bit `20` for the next
 format of the cell before. Type 3 has no sign, so negative numbers are written as f64. The end is
 `00 00 FF FF FF FF`.
 
+The first baseline of a block of text (`1D`) is 0.754 of the size + 58 below the top of the block, whatever its
+height (12 sizes in WP's print, all within 2).
+
 WP Draw shows a text only from a `1D` record with flags `8002` and a pen and brush set before it.
 
 Live, 2027-01-01: bar, stacked, line and pie charts made here open in WP's chart editor with their names,
@@ -177,8 +195,11 @@ values (also -5 and 40.5), titles and colors. A drawing made here (rectangle, el
 text) was opened in WP Draw, a shape moved and another drawn, and saved from WP; read back here it has the
 five old shapes with their numbers and the new one.
 
+Values below zero go down from a zero line between the marks; WP prints this picture as it is shown here. Values
+are kept in thousandths. A sheet can have 999 rows and columns; the editor shows 60 and keeps the rest.
+
 What wordexact keeps: settings it has no name for stay as they are. What it does not: its own picture of a
-chart is flat and has no negative bars, so a chart of WP that is three-dimensional, horizontal or percent
+chart is flat, so a chart of WP that is three-dimensional, horizontal or percent
 becomes flat in the picture once it is changed here. In WP's editor it is as before.
 
 Files of older versions of wordexact, with a description of their own in the picture, are still read.
@@ -192,11 +213,13 @@ sheet. Any other size ends them; the margins of the label stay. (`buscard1.wpt` 
 
 `BoxContentType (Image!)` must come before `BoxImageRetrieve`. Lengths need units. The size of an equation is
 `BoxEquationFontSize`. `GraphicsLineCreate` has no parameter in WP; `GraphicsLineType (Vertical!)` follows it, and
-a color counts only after `GraphicsLineUseColor (No!)`. `crates/wp-core/src/macro_graphics.rs` has the commands.
+a color counts only after `GraphicsLineUseColor (No!)`: lines of `GraphicsLineCreate`, `HLineCreate` and
+`VLineCreate` have the color of their style. Patterns are `FillSetWPG2 (set; number)` and dashes
+`LineSegmentSetWPG2 (set; number)`, with the set 0. `BoxBorder` leaves the fill alone and `BoxFill` the border. `crates/wp-core/src/macro_graphics.rs` has the commands.
 
 ## 12. How to check
 
-    python3 scripts/gate_phase11_unknown.py --only 'shapes|styled_boxes|graphics_styles|equation|chart'
+    python3 scripts/gate_phase11_unknown.py --only 'shapes|styled_boxes|graphics_styles|equation|chart|drawing'
     python3 scripts/test_graphics_gui_xvfb.py
-    cargo test -p wp-core --test draw_objects --test equations --test native_graphics
+    cargo test -p wp-core --test draw_objects --test equations --test native_graphics --test graphics_review
     python3 scripts/gate_phase13_canvas.py --only phase9_m3

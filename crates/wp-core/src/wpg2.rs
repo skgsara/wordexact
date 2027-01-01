@@ -795,10 +795,8 @@ impl Decoder {
             }
         }
         lines.push(text);
-        // The first baseline of a block is lower by most of the letters' height: measured in WP's print of a
-        // chart.
         let top = std::mem::take(&mut self.from_top);
-        let y = if top { y - i64::from(size_50pt / 3) * 87 / 100 * ONE } else { y };
+        let y = if top { y - i64::from(below_top(size_50pt)) * ONE } else { y };
         let [px, mut py] = self.place(m, (x, y));
         for text in lines {
             if !text.is_empty() {
@@ -807,6 +805,12 @@ impl Decoder {
             py = py.saturating_add((size_50pt * 28 / 60) as i32);
         }
     }
+}
+
+/// From the top of a block of text to its first baseline, in WPU. Measured in WP's print of a drawing with
+/// letters of 12 sizes from 4 to 60 points, all within 2; the height of the block does not matter.
+fn below_top(size_50pt: u32) -> i32 {
+    (size_50pt.min(100_000) / 3) as i32 * 754 / 1000 + 58
 }
 
 /// Cut dashed lines that came whole from older formats into WP's dashes.
@@ -1138,7 +1142,8 @@ impl Writer {
             VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => {
                 // A block as WP Draw writes it, which it can edit: moved to its lower left corner, and its size.
                 let em = (size_50pt / 3) as i32;
-                let bottom = self.height.saturating_sub(*y).saturating_sub(em * 18 / 100);
+                let high = em * 105 / 100;
+                let bottom = self.height.saturating_sub(*y).saturating_add(below_top(*size_50pt) - high);
                 // WP Draw takes the color of the letters from the pen and brush.
                 self.style(Some(*rgb), Some(*rgb), 1, false, true);
                 let mut d = vec![2, 0x80];
@@ -1147,7 +1152,7 @@ impl Writer {
                     d.extend(v.to_le_bytes());
                 }
                 let width = text.chars().count().min(1000) as i32 * em * 6 / 10;
-                push_words(&mut d, &[0, 0, width, em * 105 / 100]);
+                push_words(&mut d, &[0, 0, width, high]);
                 self.record(4, 0x1D, 1, &d);
                 self.record(4, 0x0F, 0, &text_stream(text, *size_50pt, *rgb, *bold));
             }
@@ -1379,5 +1384,21 @@ mod tests {
         let at = picture.windows(4).position(|w| w == [4, 0x31, 0, 5]).unwrap();
         picture[at] = 3;
         assert_ne!(fill(&picture), Some([1, 2, 3]));
+    }
+}
+
+#[cfg(test)]
+mod review {
+    use super::*;
+
+    /// Live WP 8.1 printed letters of these sizes with their baseline this far below the top of their block.
+    #[test]
+    fn text_stands_where_wp_prints_it() {
+        for (size_50pt, want) in [(200, 108), (600, 209), (1000, 309), (1500, 435), (3000, 812)] {
+            assert!((below_top(size_50pt) - want).abs() <= 2, "{size_50pt}");
+            let text = VectorPrimitive::Text { x: 100, y: 1500, text: "H".into(), size_50pt, rgb: [0; 3], bold: false };
+            let vg = VectorGraphic { width_wpu: 3000, height_wpu: 2000, bg_rgb: None, primitives: vec![text.clone()], meta_json: None };
+            assert_eq!(crate::graphics::decode_wpg2(&encode(&vg)).unwrap().primitives, [text], "{size_50pt}");
+        }
     }
 }

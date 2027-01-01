@@ -302,12 +302,18 @@ pub fn box_content(b: &BoxSpec) -> Option<ContentChoice> {
 fn style_choice(form: &Form, at: (i32, i32, i32), label: &str, names: &[String], now: Option<&str>) -> fltk::menu::Choice {
     let mut all = vec!["<None>"];
     all.extend(names.iter().map(String::as_str));
-    let chosen = now.and_then(|n| all.iter().position(|a| *a == n)).unwrap_or(0);
+    let listed = now.map(|n| all.iter().position(|a| *a == n));
+    // A look that was made for this box alone comes last.
+    if listed == Some(None) {
+        all.push("<Own Style>");
+    }
+    let chosen = listed.map_or(0, |at| at.unwrap_or(all.len() - 1));
     form.choice(at.0, at.1, at.2, label, &all, chosen)
 }
 
-fn chosen_style(list: &fltk::menu::Choice, names: &[String]) -> Option<String> {
-    usize::try_from(list.value() - 1).ok().and_then(|i| names.get(i)).cloned()
+fn chosen_style(list: &fltk::menu::Choice, names: &[String], now: Option<&str>) -> Option<String> {
+    let at = usize::try_from(list.value() - 1).ok()?;
+    names.get(at).cloned().or_else(|| now.map(str::to_string))
 }
 
 /// What the dialogs need to know of the styles of the document.
@@ -337,13 +343,13 @@ pub fn box_border(now: &BoxLooks, names: &StyleNames) -> Option<BoxLooks> {
     if !form.run(190) {
         return off.get().then(BoxLooks::default);
     }
-    let fill = chosen_style(&fill, &names.fills);
+    let fill = chosen_style(&fill, &names.fills, now.fill.as_deref());
     let shade = |mut c: [u8; 4], n: usize| {
         c[3] = if fill == now.fill { c[3] } else { listed(fill.as_deref()).map_or(100, |f| f[n][3]) };
         c
     };
     let fill_colors = (changed.get() && fill.is_some()).then(|| [shade(front.get(), 0), shade(back.get(), 1)]);
-    Some(BoxLooks { border: chosen_style(&border, &names.borders), fill, fill_colors })
+    Some(BoxLooks { border: chosen_style(&border, &names.borders, now.border.as_deref()), fill, fill_colors })
 }
 
 /// WP's Wrap Text dialog.
@@ -563,7 +569,10 @@ pub fn edit_border_style(
     let form = Form::new("Edit Border Style", 430, 370);
     form.note(8, 6, 300, 18, &format!("Style Name: {name}"));
     let looks: Vec<(Option<LineStyle>, &String)> = lines.iter().map(|n| (look(n), n)).collect();
-    let named = |edge: &Option<LineStyle>| looks.iter().find(|l| edge.is_some() && l.0 == *edge).map(|l| l.1.as_str());
+    // A line that is not in the list has a name that no style has.
+    let named = |edge: &Option<LineStyle>| {
+        edge.as_ref().map(|_| looks.iter().find(|l| l.0 == *edge).map_or("\n", |l| l.1.as_str()))
+    };
     form.frame(6, 42, 200, 128, "Lines");
     let sides = ["Left:", "Right:", "Top:", "Bottom:"];
     let edges: Vec<_> = (0..4usize)
@@ -593,7 +602,7 @@ pub fn edit_border_style(
     }
     let mut out = b.clone();
     for (i, list) in edges.iter().enumerate() {
-        let name = chosen_style(list, lines);
+        let name = chosen_style(list, lines, named(&b.edges[i]));
         // Lines that are not in the list stay while nothing else is chosen.
         if name.as_deref() != named(&b.edges[i]) {
             out.edges[i] = name.and_then(|n| look(&n));
@@ -866,10 +875,11 @@ pub fn graphics_line(title: &str, l: &LineSpec, own: &[(String, LineStyle)]) -> 
     let above = form.length(90, 300, 50, "Above Line:", l.space[0].into());
     let below = form.length(212, 300, 50, "Below Line:", l.space[1].into());
     form.frame(284, 112, 268, 74, "Change Color");
+    let chosen_color = Rc::new(Cell::new(false));
     let color = swatch(
         form.color_button(370, 120, "Line Color:"),
         [l.rgb[0], l.rgb[1], l.rgb[2], 100],
-        Rc::new(Cell::new(false)),
+        chosen_color.clone(),
     );
     let own_color = form.check(292, 146, "Use Line Style Color", l.style_color);
     form.frame(284, 206, 268, 74, "Change Thickness");
@@ -920,7 +930,8 @@ pub fn graphics_line(title: &str, l: &LineSpec, own: &[(String, LineStyle)]) -> 
     } else {
         out.thickness = out.style.thickness().clamp(0, 0xFFFF) as u16;
     }
-    out.style_color = own_color.value();
+    // Choosing a color puts that of the style out of use.
+    out.style_color = own_color.value() && !chosen_color.get();
     if !out.style_color {
         let c = color.get();
         out.rgb = [c[0], c[1], c[2]];

@@ -12,6 +12,11 @@ pub struct PixelBuffer {
     data: Vec<u8>,
 }
 
+/// Corners of the polygon that stands for an ellipse on the screen, no more than a quarter of a pixel off.
+fn ellipse_corners(rx: i32, ry: i32) -> usize {
+    if rx.max(ry) < 64 { 36 } else { 72 }
+}
+
 impl PixelBuffer {
     /// Fallibly allocate a new RGBA8 pixel buffer initialized to opaque white.
     ///
@@ -746,7 +751,7 @@ impl PixelBuffer {
         if rx <= 0 || ry <= 0 {
             return;
         }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 72);
+        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, ellipse_corners(rx, ry));
         self.fill_polygon_clipped(&pts, rgba, clip);
     }
 
@@ -764,7 +769,7 @@ impl PixelBuffer {
         if rx <= 0 || ry <= 0 {
             return;
         }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 72);
+        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, ellipse_corners(rx, ry));
         self.stroke_polyline_clipped(&pts, true, thickness, rgba, false, clip);
     }
 }

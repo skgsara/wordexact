@@ -117,7 +117,7 @@ impl Translator<'_> {
             l.v_flags = if v == 0 { 2 } else { 0 };
         }
         (l.h_offset, l.v_offset) = (field(8) as i16, field(10) as i16);
-        l.rgb = tint([0; 3], b.get(32).map_or(100, |&s| s.min(100)));
+        (l.rgb, l.style_color) = (tint([0; 3], b.get(32).map_or(100, |&s| s.min(100))), false);
         if self.prefix.packets.len() < super::MAX_PACKETS {
             put_token(out, l.write(&mut self.prefix));
         }

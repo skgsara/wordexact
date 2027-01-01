@@ -6,7 +6,7 @@
 use crate::codes::Token;
 use crate::document::Document;
 use crate::fill::{FillKind, GradientShape};
-use crate::graphics_styles::{BoxLooks, FillLook, StyleSort};
+use crate::graphics_styles::{FillLook, StyleSort};
 use crate::macro_engine::MacroValue;
 use crate::native_graphics::*;
 
@@ -32,8 +32,8 @@ pub(crate) struct BoxDraft {
     at: Option<usize>,
     /// Names of the style, border and fill that were asked for. An empty name is none.
     style: Option<String>,
-    looks: BoxLooks,
-    new_looks: bool,
+    border: Option<Option<String>>,
+    fill: Option<Option<String>>,
     /// Width and height were both set.
     sized: (bool, bool),
     /// Face, size and color of an equation, if the macro set one of them.
@@ -147,7 +147,7 @@ pub(crate) fn run(draft: &mut Option<Draft>, name: &str, args: &Args, doc: &mut 
             let line = if vertical { LineSpec::vertical() } else { LineSpec::horizontal() };
             *draft = Some(Draft::Line(Box::new(line), None));
         }
-        "graphicslineedit" | "graphicslineeditnext" | "graphicslineeditprevious" => {
+        "graphicslineedit" | "graphicslineeditnext" => {
             let found = find_code(doc, name, args, |doc, i| doc.graphics_line_at(i).is_some());
             let line = found.and_then(|at| doc.graphics_line_at(at));
             *draft = line.map(|line| Draft::Line(Box::new(line), found));
@@ -178,9 +178,8 @@ pub(crate) fn run(draft: &mut Option<Draft>, name: &str, args: &Args, doc: &mut 
         "boxedit" | "boxeditnext" | "boxeditprevious" => {
             let found = find_code(doc, name, args, |doc, i| doc.box_at(i).is_some());
             *draft = found.and_then(|at| Some((at, doc.box_at(at)?))).map(|(at, spec)| {
-                let looks = doc.looks_of(&spec);
                 let sized = (spec.width.0 == 0, spec.height.0 == 0);
-                Draft::Box(Box::new(BoxDraft { spec, sized, looks, at: Some(at), ..BoxDraft::default() }))
+                Draft::Box(Box::new(BoxDraft { spec, sized, at: Some(at), ..BoxDraft::default() }))
             });
         }
         "boxdelete" => {
@@ -229,7 +228,7 @@ pub(crate) fn run(draft: &mut Option<Draft>, name: &str, args: &Args, doc: &mut 
         // Parts of a style outside of one do nothing, as in WP.
         "borderleftline" | "borderrightline" | "bordertopline" | "borderbottomline" | "bordercornerradius"
         | "borderdropshadow" | "borderinsidespacing" | "borderoutsidespacing" | "bordersetspacing" | "fillcolors"
-        | "fillpattern" | "fillsetgradient" => {}
+        | "fillsetwpg2" | "fillsetgradient" => {}
         _ => return false,
     }
     true
@@ -303,10 +302,7 @@ fn style_command(draft: &mut Option<Draft>, name: &str, args: &Args, doc: &mut D
             match draft.take() {
                 _ if !keep => {}
                 Some(Draft::BoxStyle(name, mut b)) => {
-                    if b.new_looks {
-                        let looks = b.looks.clone();
-                        doc.looks_into(&mut b.spec, &looks);
-                    }
+                    BoxDraft::named_looks(&b.border, &b.fill, &mut b.spec, doc);
                     doc.save_box_style(&name, &b.spec);
                 }
                 Some(Draft::LineStyle(name, style, _)) => {
@@ -351,6 +347,8 @@ fn segment_command(style: &mut LineStyle, at: &mut usize, name: &str, args: &Arg
             match name {
                 "width" => line.width = thin(args, 0).unwrap_or(line.width),
                 "spacing" => line.gap = thin(args, 0).unwrap_or(line.gap),
+                // The set of dashes, and the number in it.
+                "setwpg2" => line.dash = number(args, 1, 14),
                 "color" => {
                     let [r, g, b, shade] = color(args, 0);
                     line.rgb = tint([r, g, b], shade);
@@ -407,7 +405,8 @@ fn border_command(b: &mut Border, name: &str, args: &Args, doc: &Document) {
 fn fill_command(f: &mut FillLook, name: &str, args: &Args) {
     match name {
         "colors" => f.colors = [color(args, 0), color(args, 5)],
-        "pattern" => f.kind = Some(FillKind::Pattern(number(args, 0, 31))).filter(|k| *k != FillKind::Pattern(0)),
+        // The set of patterns, and the number in it.
+        "setwpg2" => f.kind = Some(FillKind::Pattern(number(args, 1, 31))).filter(|k| *k != FillKind::Pattern(0)),
         // Shape; angle; place of the center in percent; how the steps are counted.
         "setgradient" => {
             let shape = match &*word(args, 0) {
@@ -504,13 +503,21 @@ impl BoxDraft {
         } else if self.sized == (false, true) {
             spec.width.0 = 1;
         }
-        if self.new_looks {
-            doc.looks_into(&mut spec, &self.looks);
-        }
+        Self::named_looks(&self.border, &self.fill, &mut spec, doc);
         doc.insert_box_spec(spec, content, &self.caption);
         if let Some((face, size, color)) = self.equation {
             let at = (0..doc.cursor()).rev().find(|&i| doc.box_at(i).is_some());
             at.map(|at| doc.set_equation_font(at, face.as_deref(), size, color));
+        }
+    }
+
+    /// Carry out the commands for the border and the fill. What was not named stays that of the style.
+    fn named_looks(border: &Option<Option<String>>, fill: &Option<Option<String>>, spec: &mut BoxSpec, doc: &mut Document) {
+        if let Some(name) = border {
+            doc.border_into(spec, name.as_deref());
+        }
+        if let Some(name) = fill {
+            doc.fill_into(spec, name.as_deref());
         }
     }
 
@@ -519,8 +526,9 @@ impl BoxDraft {
         if let Some(name) = &self.style {
             doc.set_box_style_named(at, name);
         }
-        if self.new_looks {
-            doc.set_box_looks(at, &self.looks);
+        if let Some(mut spec) = doc.box_at(at) {
+            Self::named_looks(&self.border, &self.fill, &mut spec, doc);
+            doc.change_box(at, |b| *b = spec);
         }
         if !self.image.is_empty() {
             doc.set_box_picture(at, Some(&self.image));
@@ -643,6 +651,7 @@ impl BoxDraft {
                 s.wrap = s.wrap & 0x10 | to;
             }
             "boxtextflowcontour" => set_bits(&mut s.wrap, 0x10, yes(args, 0)),
+            "boxtextflowsquare" => set_bits(&mut s.wrap, 0x10, false),
             "boxpageoffset" => set_bits(&mut s.general, 8, yes(args, 0)),
             "boxoverlap" => set_bits(&mut s.general, 0x10, yes(args, 0)),
             "boxchangelineheight" => set_bits(&mut s.v_flags, 0x20, !yes(args, 0)),
@@ -697,11 +706,7 @@ impl BoxDraft {
                     plain == bare || format!("{plain}border") == bare || format!("{plain}fill") == bare
                 };
                 let found = by_number.map(str::to_string).or_else(|| names.iter().find(same).cloned());
-                if !self.new_looks {
-                    self.looks = doc.looks_of(&self.spec);
-                    self.new_looks = true;
-                }
-                *(if border { &mut self.looks.border } else { &mut self.looks.fill }) = found;
+                *(if border { &mut self.border } else { &mut self.fill }) = Some(found);
             }
             "boxchangestyle" => {
                 let text = args.first().map(|a| a.1.as_string()).unwrap_or_default();

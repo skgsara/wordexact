@@ -347,8 +347,9 @@ pub(crate) fn read_border(prefix: &WpdPrefix, pid: u16) -> Option<Border> {
     });
     let space = |at: usize| std::array::from_fn(|i| u16_at(b, at + i * 2).unwrap_or(0));
     let shadow = match b.get(24..31) {
-        Some(s) => (s[0], u16::from_le_bytes([s[1], s[2]]), tint([s[3], s[4], s[5]], s[6])),
-        None => (0, 0, [0; 3]),
+        Some(s) if s[0] != 0 => (s[0], u16::from_le_bytes([s[1], s[2]]), tint([s[3], s[4], s[5]], s[6])),
+        // WP stores a width and a color without a shadow as well.
+        _ => (0, 0, [0; 3]),
     };
     let radius = u16_at(b, 2)?;
     Some(Border { edges, inside: space(4), outside: space(12), exact_spacing: flags & 2 != 0, shadow, radius })
@@ -907,7 +908,7 @@ impl LineSpec {
             length: 7800,
             space: [0; 2],
             rgb: [0; 3],
-            style_color: false,
+            style_color: true,
             style: LineStyle::system(0),
             style_name: Some("Single"),
         }
@@ -937,7 +938,7 @@ impl LineSpec {
             l.v_flags = 1;
         }
         (l.length, l.thickness) = (length.unwrap_or(l.length), thickness.unwrap_or(l.thickness));
-        l.rgb = rgb;
+        (l.rgb, l.style_color) = (rgb, rgb == [0; 3]);
         l
     }
 
@@ -2146,5 +2147,23 @@ impl crate::document::Document {
         };
         let all = graphics_codes(self.tokens().iter()).into_iter().filter(wanted);
         all.min_by_key(|i| i.abs_diff(self.cursor()))
+    }
+}
+#[cfg(test)]
+mod review {
+    use super::*;
+    /// A box of one of WP's styles says nothing that the style says already.
+    #[test]
+    fn written_styles_read_back_as_they_are() {
+        for (style, name) in BOX_STYLES {
+            let mut prefix = WpdPrefix::minimal_wp81().0;
+            let pid = ensure_box_style(&mut prefix, style);
+            let own = BoxSpec::system(style);
+            let read = BoxSpec::from_style(&prefix, pid).unwrap();
+            let same = BoxSpec {
+                style_pid: own.style_pid, border_pid: own.border_pid, fill_pid: own.fill_pid, counter_pid: own.counter_pid, ..read.clone()
+            };
+            assert_eq!(same, own, "{name}");
+        }
     }
 }

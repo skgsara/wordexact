@@ -173,6 +173,8 @@ pub struct BoxLook {
     /// `square`, `contour`, `neither`, `behind` or `front`, and the side text runs on.
     wrap: Option<String>,
     wrap_side: Option<String>,
+    /// Where the content stands in the box: `left`, `right`, `center` and `top`, `bottom`, `center`.
+    content_position: Option<[String; 2]>,
     /// Quarter turns of text counterclockwise, or degrees of a picture.
     text_turns: Option<u8>,
     image_degrees: Option<i16>,
@@ -251,6 +253,13 @@ impl BoxLook {
                 "front" => b.set_before_text(true),
                 other => return Err(format!("no wrapping {other}")),
             }
+        }
+        if let Some([across, down]) = &self.content_position {
+            let at = |names: [&str; 3], name: &String| {
+                names.iter().position(|n| n == name).map(|i| i as u8).ok_or(format!("no position {name}"))
+            };
+            let place = at(["left", "right", "center"], across)? | at(["top", "bottom", "center"], down)? << 2;
+            b.content_align = b.content_align & !0x0F | place;
         }
         b.text_turns = self.text_turns.map_or(b.text_turns, |t| t & 3);
         b.turn = self.image_degrees.map_or(b.turn, |d| i32::from(d.rem_euclid(360)) << 16);

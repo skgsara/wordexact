@@ -666,10 +666,19 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             out = box_text(at, subdocument(at.doc, s.text_pid), along);
         }
         let deep = if sideways { w - pad_w } else { h - pad_h };
-        let free = (deep - out.end_y_wpu).max(0);
-        let dy = match s.content_align >> 2 & 3 {
-            1 => free,
-            2 => free / 2,
+        if !(if sideways { auto_w } else { auto_h }) {
+            // Lines for which there is no room are not shown, and do not count, but for the first
+            // (live WP 8.1).
+            let first = out.lines.first().map_or(0, |l| l.y_top_wpu);
+            out.lines.retain(|l| l.y_top_wpu == first || l.y_top_wpu + l.line_height_wpu <= deep);
+            out.end_y_wpu = out.lines.iter().map(|l| l.y_top_wpu + l.line_height_wpu).max().unwrap_or(0);
+        }
+        let free = deep - out.end_y_wpu;
+        // The place is that in the box as it stands on the page, however the text is turned.
+        let place = if sideways { s.content_align & 3 } else { s.content_align >> 2 & 3 };
+        let dy = match (place, turns) {
+            (2, _) => free / 2,
+            (1, 0 | 1) | (0 | 3, 2 | 3) => free,
             _ => 0,
         };
         shift_lines_y(&mut out.lines, dy);

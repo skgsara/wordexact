@@ -62,6 +62,8 @@ class Graphics(P.Phase14):
         time.sleep(0.4)
 
     def shape(self, g: P.Gui, name: str) -> None:
+        # A menu that opens under the mouse chooses what is there.
+        g.run("mousemove", 1000, 740)
         self.submenu(g, "i", "p", at=[SHAPES[name]])
         time.sleep(0.3)
 

@@ -374,19 +374,32 @@ impl Document {
 
     /// Use a border and fill, by the names of their styles, in a description of a box.
     pub fn looks_into(&mut self, spec: &mut BoxSpec, looks: &BoxLooks) -> bool {
-        let border = looks.border.as_ref().map(|n| self.packet_for_edit(StyleSort::Border, n).unwrap_or(0)).unwrap_or(0);
-        let fill = looks.fill.as_ref().map(|n| self.packet_for_edit(StyleSort::Fill, n).unwrap_or(0)).unwrap_or(0);
-        let Some(prefix) = self.wpd_prefix() else { return false };
-        (spec.border_pid, spec.border) = (border, read_border(prefix, border));
-        let shown = read_fill(prefix, fill);
-        (spec.fill_pid, spec.fill_colors) = (fill, None);
-        (spec.fill, spec.fill_pattern) = (shown.map(|f| f.0), shown.and_then(|f| f.1));
-        (border != 0 || looks.border.is_none()) && (fill != 0 || looks.fill.is_none())
+        let border = self.border_into(spec, looks.border.as_deref());
+        self.fill_into(spec, looks.fill.as_deref()) && border
     }
 
-    /// The border and fill that a description of a box names.
+    /// The border alone; no name is no border. `false` if there is no style of this name.
+    pub fn border_into(&mut self, spec: &mut BoxSpec, name: Option<&str>) -> bool {
+        let pid = name.and_then(|n| self.packet_for_edit(StyleSort::Border, n)).unwrap_or(0);
+        let Some(prefix) = self.wpd_prefix() else { return false };
+        (spec.border_pid, spec.border) = (pid, read_border(prefix, pid));
+        pid != 0 || name.is_none()
+    }
+
+    /// The same for the fill.
+    pub fn fill_into(&mut self, spec: &mut BoxSpec, name: Option<&str>) -> bool {
+        let pid = name.and_then(|n| self.packet_for_edit(StyleSort::Fill, n)).unwrap_or(0);
+        let Some(prefix) = self.wpd_prefix() else { return false };
+        let shown = read_fill(prefix, pid);
+        (spec.fill_pid, spec.fill_colors) = (pid, None);
+        (spec.fill, spec.fill_pattern) = (shown.map(|f| f.0), shown.and_then(|f| f.1));
+        pid != 0 || name.is_none()
+    }
+
+    /// The border and fill that a description of a box names. Those made for a single box have names that
+    /// [`graphics_style_names`](Self::graphics_style_names) does not list.
     pub fn looks_of(&self, spec: &BoxSpec) -> BoxLooks {
-        let name = |sort, pid| name_of(self.wpd_prefix()?, sort, pid).filter(|n| !is_unnamed(n));
+        let name = |sort, pid| name_of(self.wpd_prefix()?, sort, pid);
         BoxLooks {
             border: name(StyleSort::Border, spec.border_pid),
             fill: name(StyleSort::Fill, spec.fill_pid),
@@ -394,7 +407,7 @@ impl Document {
         }
     }
 
-    /// The border and fill of the box at `at`, as far as their styles have a name.
+    /// The border and fill of the box at `at`.
     pub fn box_looks(&self, at: usize) -> Option<BoxLooks> {
         Some(self.looks_of(&self.box_at(at)?))
     }
