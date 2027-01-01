@@ -104,7 +104,7 @@ the subject of the other notes.
 | Graphics |  | missing |  |
 | Table Gridlines |  | shallow | only in Preferences |
 | Hidden Text |  | missing | wp-core has no hidden attribute yet |
-| Show ¶ |  | missing | needs drawing in wp-render; WP's symbols are described below |
+| Show ¶ |  | working | WP's marks, drawn by wp-render; see "Show ¶" below |
 | Reveal Codes | Shift+Ctrl+F3 | working | Alt+F3 too |
 | Zoom... |  | working |  |
 
@@ -292,14 +292,14 @@ the subject of the other notes.
 |---|---:|---:|---:|---:|
 | File | 32 | 13 | 6 | 13 |
 | Edit | 23 | 17 | 2 | 4 |
-| View | 13 | 5 | 3 | 5 |
+| View | 13 | 6 | 3 | 4 |
 | Insert | 46 | 18 | 7 | 21 |
 | Format | 51 | 37 | 4 | 10 |
 | Tools | 32 | 15 | 9 | 8 |
 | Window | 5 | 3 | 2 | 0 |
 | Help | 6 | 1 | 1 | 4 |
 | Program (control window) | 8 | 3 | 2 | 3 |
-| **All** | 216 | 112 | 36 | 68 |
+| **All** | 216 | 113 | 36 | 67 |
 
 Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
 places, because both are in WP's menus.
@@ -348,9 +348,41 @@ listed a document twice after its name changed, for the same reason.
 - **Toolbars** lists Property Bar, Application Bar, WordPerfect 8, WordPerfect 7, WordPerfect 6,
   Font, Format, Graphics, Hyperlink Tools, Legal and more, each with a check box.
 - **Guidelines** has check boxes Table, Margins, Columns, Headers/Footers and Use as Default.
-- **Show ¶** draws a small square dot for a space and for a hard space, a small pilcrow at a hard
-  return, a double arrow at a tab, and a diamond at an indent; nothing was seen at a centre code.
+- **Show ¶**: see the section below.
 - The Format menu's letter is r (Fo_r_mat).
+
+## Show ¶
+
+Captured in live WP at 50, 75, 100, 150 and 200 percent zoom (2027-01-01). The marks are fixed
+bitmaps: they have the same size at every zoom, and stand at the place of their code.
+
+| Code | Mark | Size (w x h) | Where |
+|---|---|---|---|
+| space, hard space | a filled square | 3 x 3 | in the middle of the space's width; rows 4 to 2 above the lowest row of the letters |
+| hard return | a pilcrow with two stems | 6 x 8 | 2 columns behind the end of the line's text; its stems stand on the lowest row of the letters |
+| tab (left, centre, right, decimal, each with and without dot leaders) | an arrow to the right | 9 x 7 | from the column where the tab starts; rows 8 to 2 above the lowest row of the letters |
+| indent (`[Hd Left Ind]`) | two angles pointing at each other with a line through them | 9 x 7 | as a tab |
+| centre on margins | a diamond of two nested outlines | 10 x 7 | as a tab; the code stands at the left margin, not at the centred text |
+| flush right | an arrow to a bar | 9 x 7 | as a tab, where the code stands |
+
+Nothing is drawn for a hard page, a soft return or a back tab. The left margin guideline is drawn
+over a mark that starts at the margin (its left column is hidden there). With dot leaders, WP also
+puts a square into each gap between the dots. A soft hyphen shows as a filled square over the
+place where it stands.
+
+wordexact: `crates/wp-render/src/show_symbols.rs` holds the bitmaps and the placing;
+`RenderConfig::show_symbols` switches them on (View > Show ¶, `wp-cli render --show-symbols`).
+Compared with captures of WP on the same two documents, rendered with the same font at 100%: on
+the lines whose text wordexact draws in the same pixel rows as WP, the marks for a space, a hard
+space, a tab, an indent and a hard return are in the same pixels. On the lines where wordexact's
+text is one row lower than WP's (a known fault of the canvas, not of the marks) the marks are one
+row lower with the text. Where wordexact's letters are a column off, a mark behind them is too.
+
+Not done: the squares between leader dots and at a soft hyphen; marks in headers, footers, notes
+and table cells (only body lines are marked); whether WP marks a double indent like an indent was
+not looked at (wordexact does). Where two indents follow each other without text between them and
+the tab stops are not the default ones, the second mark can stand at the wrong stop (the layout
+tells where a left tab ends, not where an indent ends).
 
 ## Keys pressed in live WP
 

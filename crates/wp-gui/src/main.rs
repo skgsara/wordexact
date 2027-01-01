@@ -731,8 +731,8 @@ impl ChromeHandles {
         }
         set_active(&mut self.btn_prev_page, cur_page > 0);
         set_active(&mut self.btn_next_page, cur_page + 1 < total_pages);
-        let (spell_ayg, show_comments) = shared_state.try_borrow().map_or((false, true), |s| {
-            (s.show_spell_as_you_go(), s.config().show_comments)
+        let (spell_ayg, show_comments, show_symbols) = shared_state.try_borrow().map_or((false, true, false), |s| {
+            (s.show_spell_as_you_go(), s.config().show_comments, s.config().show_symbols)
         });
 
         // Everything else on the bars and menus. Nothing below runs unless one of these changed.
@@ -746,7 +746,8 @@ impl ChromeHandles {
                     view_mode,
                     zoom_pct,
                     spell_ayg,
-                    show_comments
+                    show_comments,
+                    show_symbols
                 ),
                 (&cur_fam, cur_sz, cur_just, cur_spacing, &custom_styles),
                 (bold, italic, underline, dbl_und, strike, redline, sm_caps, sup, sub),
@@ -945,6 +946,7 @@ impl ChromeHandles {
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
         set_menu_checked(&mut self.menu, "View/Guidelines", show_guides);
         set_menu_checked(&mut self.menu, "View/Show Comments", show_comments);
+        set_menu_checked(&mut self.menu, "View/Show \u{b6}", show_symbols);
         set_menu_checked(
             &mut self.menu,
             "View/Page",
@@ -2346,6 +2348,10 @@ fn main() {
                 }
                 UiAction::ToggleShowComments => {
                     st_rc.borrow_mut().toggle_show_comments();
+                    need_redraw = true;
+                }
+                UiAction::ToggleShowSymbols => {
+                    st_rc.borrow_mut().toggle_show_symbols();
                     need_redraw = true;
                 }
                 UiAction::ShowInsertImageBoxDialog => {

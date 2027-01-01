@@ -132,6 +132,7 @@ pub struct DocumentSession {
     reveal_codes_ratio_bps: u16,
     show_margin_guides: bool,
     show_comments: bool,
+    show_symbols: bool,
     scroll_x_px: i32,
     scroll_y_px: i32,
     page_index: Option<usize>,
@@ -161,6 +162,7 @@ impl DocumentSession {
             reveal_codes_ratio_bps: cfg.reveal_codes_ratio_bps,
             show_margin_guides: cfg.show_margin_guides,
             show_comments: cfg.show_comments,
+            show_symbols: cfg.show_symbols,
             scroll_x_px: cfg.scroll_x_px,
             scroll_y_px: cfg.scroll_y_px,
             page_index: cfg.page_index,
@@ -197,6 +199,7 @@ impl DocumentSession {
         cfg.reveal_codes_ratio_bps = self.reveal_codes_ratio_bps;
         cfg.show_margin_guides = self.show_margin_guides;
         cfg.show_comments = self.show_comments;
+        cfg.show_symbols = self.show_symbols;
         cfg.scroll_x_px = self.scroll_x_px;
         cfg.scroll_y_px = self.scroll_y_px;
         cfg.page_index = self.page_index;
@@ -3181,6 +3184,13 @@ impl AppState {
         self.re_render();
     }
 
+    /// View > Show ¶: WP's marks for spaces, hard returns, tabs and indents.
+    pub fn toggle_show_symbols(&mut self) {
+        let next = !self.active().show_symbols;
+        self.active_mut().show_symbols = next;
+        self.re_render();
+    }
+
     pub fn set_zoom_percent(&mut self, pct: u16) {
         let s = self.active_mut();
         s.view_mode = ViewMode::PageDirect;
@@ -6095,6 +6105,21 @@ mod tests {
         assert_eq!(state.window_title(), "wordexact — Document1");
         assert!(state.is_single_empty_untitled());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn show_symbols_is_a_setting_of_the_view_that_reaches_the_renderer() {
+        let mut state = test_state("a b", false);
+        assert!(!state.config().show_symbols);
+        let plain = state.framebuffer().as_bytes().to_vec();
+        state.toggle_show_symbols();
+        assert!(state.config().show_symbols);
+        let marked = state.framebuffer().as_bytes().to_vec();
+        // The square in the space: nine pixels that were paper are ink now.
+        let changed = plain.chunks_exact(4).zip(marked.chunks_exact(4)).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 9);
+        state.toggle_show_symbols();
+        assert_eq!(state.framebuffer().as_bytes(), &plain[..]);
     }
 
     #[test]

@@ -274,6 +274,8 @@ pub struct RenderConfig {
     pub show_comments: bool,
     /// Draw wavy red Spell-As-You-Go underlines under flagged words (defaults `false` to preserve pre-M4 pixel parity).
     pub show_spell_as_you_go: bool,
+    /// View > Show ¶: draw WP's marks for spaces, hard returns, tabs and indents.
+    pub show_symbols: bool,
 }
 
 impl Default for RenderConfig {
@@ -307,6 +309,7 @@ impl Default for RenderConfig {
             zoom_percent: 100,
             show_comments: true,
             show_spell_as_you_go: false,
+            show_symbols: false,
         }
     }
 }
@@ -656,6 +659,8 @@ pub struct PageRenderer {
     spell_cache: std::cell::RefCell<SpellCache>,
     /// Frames drawn by moving rows of the picture before, for a scroll.
     frames_moved: std::cell::Cell<usize>,
+    /// The codes View > Show ¶ marks on the pages of the frame being drawn.
+    symbol_marks: std::cell::RefCell<Vec<(usize, crate::show_symbols::Symbol)>>,
 }
 
 /// The misspelled text of the pages drawn last, so that a frame without an edit checks nothing.
@@ -687,6 +692,7 @@ impl PageRenderer {
             spell_dict_rev: 0,
             spell_cache: Default::default(),
             frames_moved: Default::default(),
+            symbol_marks: Default::default(),
         }
     }
 
@@ -698,6 +704,7 @@ impl PageRenderer {
             spell_dict_rev: 0,
             spell_cache: Default::default(),
             frames_moved: Default::default(),
+            symbol_marks: Default::default(),
         }
     }
 
@@ -960,6 +967,23 @@ impl PageRenderer {
             }
             spell_spans.sort_unstable();
             spell_spans.dedup();
+        }
+        {
+            // The codes View > Show ¶ marks, on the pages in the window.
+            let mut marks = self.symbol_marks.borrow_mut();
+            marks.clear();
+            if config.show_symbols {
+                for r in page_rects.iter().filter(|r| r.y + r.h > -2 && r.y < split_y as i32 + 2) {
+                    let lines = &doc_layout.pages[r.page_index].lines;
+                    if let (Some(a), Some(b)) =
+                        (lines.iter().map(|l| l.start_token).min(), lines.iter().map(|l| l.end_token).max())
+                    {
+                        marks.extend(crate::show_symbols::marks_in(doc, a, b));
+                    }
+                }
+                marks.sort_unstable_by_key(|m| m.0);
+                marks.dedup_by_key(|m| m.0);
+            }
         }
         let spell_opt: Option<&[(usize, usize)]> = if config.show_spell_as_you_go {
             Some(&spell_spans)
@@ -1398,6 +1422,7 @@ impl PageRenderer {
             };
 
             // Subtle #CCCCCC margin guidelines (left/right only in Draft View).
+            let mut guide_cols = [i32::MIN; 2];
             let is_label = shares_sheet && page.sheet.is_some_and(|s| s.labels);
             if is_label {
                 // Labels that touch are told apart by a line.
@@ -1406,6 +1431,7 @@ impl PageRenderer {
             } else if config.show_margin_guides {
                 let ml_x = wpu_to_screen_x(page.margin_left_wpu);
                 let mr_x = wpu_to_screen_x(page.page_width_wpu - page.margin_right_wpu);
+                guide_cols = [ml_x, mr_x];
                 buf.fill_rect_clipped(ml_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
                 buf.fill_rect_clipped(mr_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
                 if !is_draft {
@@ -1581,6 +1607,21 @@ impl PageRenderer {
                 paper,
                 redline_ink,
             );
+            if config.show_symbols {
+                draw_show_symbols(
+                    buf,
+                    &page.lines,
+                    &self.symbol_marks.borrow(),
+                    sheet_x,
+                    sheet_y,
+                    y_off_wpu,
+                    scale,
+                    config.dpi,
+                    ink,
+                    doc_clip,
+                    &guide_cols,
+                );
+            }
             if let Some(spans) = spell_spans {
                 if !spans.is_empty() {
                     draw_spell_squiggles(
@@ -3125,6 +3166,55 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
         && a.zoom_percent == b.zoom_percent
         && a.show_comments == b.show_comments
         && a.show_spell_as_you_go == b.show_spell_as_you_go
+        && a.show_symbols == b.show_symbols
+}
+
+/// The marks of View > Show ¶ for the body lines of one page (`crate::show_symbols`).
+#[allow(clippy::too_many_arguments)]
+fn draw_show_symbols(
+    buf: &mut PixelBuffer,
+    lines: &[LayoutLine],
+    marks: &[(usize, crate::show_symbols::Symbol)],
+    sheet_x: i32,
+    sheet_y: i32,
+    content_y_offset_wpu: i32,
+    scale: ScaleRatio,
+    dpi: u32,
+    ink: [u8; 4],
+    doc_clip: [i32; 4],
+    guide_cols: &[i32],
+) {
+    use crate::show_symbols::{draw_symbol, place_marks, Symbol};
+    let ppi_num = i128::from(dpi) * i128::from(scale.num);
+    let ppi_den = 1200 * i128::from(scale.den.max(1));
+    let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, ppi_num, ppi_den) };
+    let mut columns: Vec<i32> = Vec::new();
+    let mut columns_of = usize::MAX;
+    for m in place_marks(lines, marks) {
+        // The lowest row of letters on the baseline is the one above the baseline row.
+        let base_row = sheet_y + scale.scale_i32(Wpu(m.baseline_wpu - content_y_offset_wpu).to_pixels(dpi)) - 1;
+        if base_row + 2 < doc_clip[1] || base_row - 10 > doc_clip[3] {
+            continue;
+        }
+        let x = match m.glyph {
+            Some(gi) => {
+                if columns_of != m.line {
+                    run_columns(&lines[m.line].glyphs, &px, &mut columns);
+                    columns_of = m.line;
+                }
+                // A space: the square stands in the middle of the space's width.
+                let g = &lines[m.line].glyphs[gi];
+                let next = match lines[m.line].glyphs.get(gi + 1) {
+                    Some(n) if n.x_wpu == g.x_wpu.saturating_add(g.advance_wpu) => columns[gi + 1],
+                    _ => columns[gi].saturating_add(px(i64::from(g.advance_wpu))),
+                };
+                columns[gi] + (next - columns[gi] - 3).div_euclid(2)
+            }
+            None => px(i64::from(m.x_wpu)),
+        };
+        debug_assert!(m.glyph.is_some() == (m.symbol == Symbol::Space));
+        draw_symbol(buf, m.symbol, sheet_x.saturating_add(x).saturating_add(m.symbol.dx()), base_row, ink, doc_clip, guide_cols);
+    }
 }
 
 /// Pure-integer 2-px amplitude wavy red underline (`#DC1414`) for Spell-As-You-Go flagged spans.

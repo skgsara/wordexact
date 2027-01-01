@@ -156,6 +156,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&View/&Guidelines", none, toggle | div, A::ToggleMarginGuides);
     // ours: WP shows comments always.
     add("&View/Show Comments", none, toggle, A::ToggleShowComments);
+    add("&View/&Show \u{b6}", none, toggle, A::ToggleShowSymbols);
     add("&View/Reveal &Codes", sc | f(3), toggle | div, A::ToggleRevealCodes);
     add("&View/&Zoom...", none, normal, A::ShowZoomDialog);
 

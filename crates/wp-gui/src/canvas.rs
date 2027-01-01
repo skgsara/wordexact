@@ -179,6 +179,7 @@ pub enum UiAction {
     ShowCompareDialog,
     RemoveCompareMarkings(wp_core::RemoveMarkingsMode),
     ToggleShowComments,
+    ToggleShowSymbols,
     ShowInsertImageBoxDialog,
     ShowTextBoxDialog,
     /// Horizontal, or vertical if `true`.

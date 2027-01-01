@@ -437,7 +437,34 @@ class Phase14(Suite):
         return f"OK ({len(rows)} toolbar and 2 property bar buttons in WP's places)"
 
 
-CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars")
+    def make(self, name: str, *cmds: dict) -> Path:
+        """A document made by wp-cli from JSON commands."""
+        doc = self.tmp / name
+        script = self.tmp / (name + ".jsonl")
+        script.write_text("".join(json.dumps(c) + "\n" for c in [*cmds, {"cmd": "save_wpd", "path": str(doc)}]))
+        subprocess.check_output([str(self.cli), "json", "--script", str(script)], env=self.env)
+        return doc
+
+    def symbols(self) -> str:
+        """View > Show ¶ draws WP's marks and takes them away again."""
+        doc = self.make("symbols.wpd", {"cmd": "insert_text", "text": "a b c\nd e\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        x, y, w, h = self.geometry(g)
+        page = f"{w - 100}x{h - 220}+{x + 60}+{y + 150}"
+        before = self.pixels(g, page, "black")
+        self.menu(g, "v", "s")
+        time.sleep(0.5)
+        g.shot("show_symbols")
+        on = self.pixels(g, page, "black")
+        self.menu(g, "v", "s")
+        time.sleep(0.5)
+        off = self.pixels(g, page, "black")
+        # Three spaces of 9 pixels and two pilcrows of 24.
+        assert on - before == 3 * 9 + 2 * 24 and off == before, (before, on, off)
+        return f"OK ({before}->{on}->{off} black pixels: 3 squares and 2 pilcrows)"
+
+
+CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars", "symbols")
 
 
 def main() -> int:

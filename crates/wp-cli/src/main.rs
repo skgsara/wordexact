@@ -123,6 +123,9 @@ enum Subcommands {
         no_kerning: bool,
         #[arg(long)]
         spell_as_you_go: bool,
+        /// Draw the marks of View > Show ¶ (spaces, hard returns, tabs, indents).
+        #[arg(long)]
+        show_symbols: bool,
     },
     /// Export a .wpd document to deterministic PostScript (DSC 3.0).
     ExportPs {
@@ -780,6 +783,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             kerning,
             no_kerning: _,
             spell_as_you_go,
+            show_symbols,
         } => {
             let mut doc = match wpd {
                 Some(path) => {
@@ -813,6 +817,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 enable_kerning: kerning,
                 selection: None,
                 show_spell_as_you_go: spell_as_you_go,
+                show_symbols,
                 ..RenderConfig::default()
             };
             let renderer = build_renderer(&font_dirs);
