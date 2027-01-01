@@ -806,7 +806,9 @@ mod tests {
         assert_eq!((l.files.clone(), l.dirs.clone(), l.bytes), (vec!["A.txt".to_string(), "b.wpd".to_string()], vec!["Sub".to_string()], 6));
         assert_eq!(list_dir(&dir, true).files.len(), 3);
         assert_eq!(typed_path(&dir, " b.wpd "), dir.join("b.wpd"));
-        assert_eq!(typed_path(&dir, "/etc/x"), PathBuf::from("/etc/x"));
+        // A full path stands for itself ("/etc/x" is not one on Windows, where it lacks a drive).
+        let full = dir.join("Sub").join("x");
+        assert_eq!(typed_path(&dir, full.to_str().unwrap()), full);
         assert_eq!(list_dir(&dir.join("missing"), false), Listing::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
