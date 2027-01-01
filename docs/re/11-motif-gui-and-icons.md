@@ -160,7 +160,7 @@ Changed on 2027-01-01, each after the key was pressed in live WP:
 | Key | Command | Before |
 |---|---|---|
 | Ctrl+F6 | Other Codes (WP's dialog) | next document |
-| Ctrl+Tab | an indent code (`[Hd Left Ind]`); inside a table a tab, as before | next document |
+| Ctrl+Tab | what Tab writes in WP: a tab (`E0 11`) in a line that has no text yet, an indent code (`E0 30`, `[Hd Left Ind]`) behind text; inside a table a tab, as before | next document |
 | Shift+Ctrl+Z | Undelete: WP's bar with Restore, Next, Previous, Cancel; the deleted text stands selected at the cursor while it is open | nothing |
 | Shift+Ctrl+B | a bullet paragraph | nothing |
 | Ctrl+H | an outline item | nothing |

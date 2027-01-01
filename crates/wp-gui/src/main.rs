@@ -1557,6 +1557,10 @@ fn main() {
                     | UiAction::SaveDocEncrypted
                     | UiAction::ExitApp
                     | UiAction::CloseAll
+                    | UiAction::CloseDoc
+                    | UiAction::CloseDocumentAt(_)
+                    | UiAction::ExportPdf
+                    | UiAction::ExportPostScript
                     | UiAction::SwitchDocument(_)
                     | UiAction::NextDocument
                     | UiAction::PrevDocument
@@ -1934,6 +1938,10 @@ fn main() {
                 }
                 UiAction::InsertTabAction(act) => {
                     st_rc.borrow_mut().insert_tab_action(act);
+                    need_redraw = true;
+                }
+                UiAction::InsertTabOrIndent => {
+                    st_rc.borrow_mut().insert_tab_or_indent();
                     need_redraw = true;
                 }
                 UiAction::InsertHangingIndent => {

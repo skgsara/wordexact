@@ -2180,6 +2180,22 @@ impl AppState {
         });
     }
 
+    /// Ctrl+Tab as in WP 8.1: `[Left Tab]` where the line has no text in front of the cursor
+    /// (tabs do not count), `[Hd Left Ind]` behind text.
+    pub fn insert_tab_or_indent(&mut self) {
+        let doc = self.document();
+        let behind_text = (0..doc.cursor().min(doc.tokens().len()))
+            .rev()
+            .map(|i| doc.tokens()[i].clone())
+            .take_while(|t| !t.is_paragraph_end() && *t != Token::HardPage)
+            .any(|t| matches!(&*t.typed(), Token::Char(_) | Token::HardSpace));
+        if behind_text {
+            self.insert_tab_action(TabAction::LeftIndent);
+        } else {
+            self.insert_token(Token::Tab);
+        }
+    }
+
     pub fn insert_hanging_indent(&mut self) {
         self.apply_m1_edit("Inserted Hanging Indent", |doc, sel| {
             Self::delete_active_selection_in(doc, sel);
@@ -6515,6 +6531,47 @@ mod tests {
         assert!(state.close_document_at(0));
         assert_eq!(state.document_count(), 1);
         assert!(!state.in_part_view());
+    }
+
+    /// A document that was not changed itself becomes a changed one when the text of one of
+    /// its editing windows is stored in it. The window's text is stored before a document is
+    /// closed, so that closing asks whether to save it.
+    #[test]
+    fn storing_a_part_makes_an_unchanged_document_a_changed_one() {
+        let mut doc = Document::new();
+        let head: Vec<Token> = "Head".chars().map(Token::Char).collect();
+        doc.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, &head);
+        doc.insert_str("Body");
+        let cfg = RenderConfig { width_px: 850, height_px: 568, ..RenderConfig::default() };
+        let mut state = AppState::new(doc, cfg);
+        assert!(state.dirty_document_indices().is_empty());
+        let at = state.document().header_code_near(0, 0).unwrap();
+        assert!(state.open_part_view(at, false));
+        state.insert_text("er");
+        assert!(state.dirty_document_indices().is_empty(), "the window itself never asks to be saved");
+        assert_eq!(state.store_part_views(), None);
+        assert_eq!(state.dirty_document_indices(), vec![0]);
+        assert_eq!(state.active_document_index(), 1);
+        state.switch_document(0);
+        assert_eq!(state.document().part_text(at).unwrap().1, "Header");
+    }
+
+    /// Seen in live WP 8.1: Ctrl+Tab writes what Tab writes there, `E0 11` in a line that has
+    /// no text yet and `E0 30` behind text.
+    #[test]
+    fn ctrl_tab_is_a_tab_in_an_empty_line_and_an_indent_behind_text() {
+        let mut state = test_state("", false);
+        state.insert_tab_or_indent();
+        state.insert_tab_or_indent();
+        state.insert_text("kk");
+        state.insert_tab_or_indent();
+        state.insert_text("ll\n");
+        state.insert_tab_or_indent();
+        assert!(
+            state.document().reveal_codes_string().ends_with("[Tab][Tab]kk[Hd Left Ind]ll[HRt][Tab]"),
+            "{}",
+            state.document().reveal_codes_string()
+        );
     }
 
     #[test]

@@ -103,6 +103,8 @@ pub enum UiAction {
     InsertText(String),
     InsertHardReturn,
     InsertTab,
+    /// Ctrl+Tab: a tab where the line has no text yet, an indent code behind text, as in WP.
+    InsertTabOrIndent,
     InsertTabAction(TabAction),
     InsertHangingIndent,
     InsertSoftHyphen,
@@ -1043,8 +1045,9 @@ fn xwp8_keydown(key: Key, mods: Shortcut, text: &str, in_table: bool) -> Option<
 
     if ctrl && !alt {
         if key == Key::Tab {
-            // WP writes an indent code; documents are changed from the Window menu.
-            return (!shift).then_some(UiAction::InsertTabAction(TabAction::LeftIndent));
+            // As in WP, where the key does what Tab does there: a tab in a line without text,
+            // an indent code behind text. Documents are changed from the Window menu.
+            return (!shift).then_some(UiAction::InsertTabOrIndent);
         }
         if key == Key::from_char(' ') {
             return Some(UiAction::InsertHardSpace);
@@ -1336,7 +1339,7 @@ mod tests {
         let ch = Key::from_char;
         let rows: &[(Key, Shortcut, &str)] = &[
             (Key::F6, ctrl, "ShowOtherCodesDialog"),
-            (Key::Tab, ctrl, "InsertTabAction(LeftIndent)"),
+            (Key::Tab, ctrl, "InsertTabOrIndent"),
             (ch('z'), sc, "Undelete"),
             (ch('b'), sc, "InsertOutlineItem { bullet: true }"),
             (ch('h'), ctrl, "InsertOutlineItem { bullet: false }"),

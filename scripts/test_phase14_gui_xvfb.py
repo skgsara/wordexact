@@ -627,16 +627,18 @@ class Phase14(Suite):
         wid = g.dialog("Undelete", 5.0)
         self.click_in(g, wid, 38, 26)  # Restore
         g.no_dialog()
-        # Ctrl+Tab writes an indent, Shift+Ctrl+B a bullet paragraph.
+        # Ctrl+Tab writes a tab in a line without text and an indent behind text, as in WP.
         g.key("Return", "ctrl+Tab")
+        g.type("t")
+        g.key("ctrl+Tab")
         g.type("in")
         g.key("ctrl+s")
         time.sleep(0.5)
         out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(doc)], env=self.env)
         info = json.loads(out)
         assert info["plain_text"].startswith("one two Xthree"), info["plain_text"]
-        assert "[Hd Left Ind]in" in info["reveal_codes"], info["reveal_codes"]
-        return "OK (Cancel leaves the text out, Restore puts 'three' back; Ctrl+Tab is an indent)"
+        assert "[Tab]t[Hd Left Ind]in" in info["reveal_codes"], info["reveal_codes"]
+        return "OK (Cancel leaves the text out, Restore puts 'three' back; Ctrl+Tab is a tab, then an indent)"
 
 
     def wpdialogs(self) -> str:
