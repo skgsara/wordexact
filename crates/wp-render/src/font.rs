@@ -19,7 +19,7 @@ use wp_core::afm::{unicode_to_adobe_glyph_name, AfmHeader, AfmMetrics};
 use wp_core::export::{EmbeddedType1Font, FontEmbedProvider};
 use wp_core::font_choice::{LINE_PRINTER, PRINTER_COURIER, PRINTER_TIMES, PRINTER_UNIVERS};
 use wp_core::layout::{
-    line_metrics_from_afm, line_metrics_from_em, FallbackMetrics, FontLineMetrics,
+    line_metrics_from_afm, line_metrics_from_em, FaceMarks, FallbackMetrics, FontLineMetrics,
     FontMetricsProvider, FontName, FontStyle, OutputDevice,
 };
 
@@ -1363,6 +1363,25 @@ impl FontMetricsProvider for FontCatalog {
         }
         self.last_line.set(Some((*style, device, lm)));
         lm
+    }
+
+    fn face_marks(&self, style: &FontStyle) -> FaceMarks {
+        let face = self.table_face(style);
+        // The printer's own fonts at 12 point in WP's print; the others by kind.
+        let raise = || match wp_core::base14_font_name(style) {
+            name if is_postscript_font(style) => match name.as_bytes()[0] {
+                b'H' => 450,
+                b'C' => 365,
+                _ => 410,
+            },
+            name if name.starts_with("Helvetica") => 458,
+            name if name.starts_with("Courier") => 380,
+            _ => FaceMarks::default().raise_em,
+        };
+        FaceMarks {
+            raise_em: face.as_ref().and_then(|f| f.raise).unwrap_or_else(raise),
+            dash_em: face.and_then(|f| f.dash).unwrap_or(FaceMarks::default().dash_em),
+        }
     }
 
     fn is_fixed_pitch(&self, style: &FontStyle) -> bool {

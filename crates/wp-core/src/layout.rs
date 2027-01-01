@@ -230,8 +230,30 @@ pub struct FontLineMetrics {
     pub strikeout_offset_wpu: i32,
 }
 
+/// What WP does with a face besides its widths and its baseline, in 1/1000 em. Measured in WP's print
+/// (`scripts/measure_print_faces.py --only marks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaceMarks {
+    /// How far superscript is raised.
+    pub raise_em: i32,
+    /// Left and right edge of the em dash as it is printed.
+    pub dash_em: (i32, i32),
+}
+
+impl Default for FaceMarks {
+    /// Roman-WP, and the dash of WP's symbol font, which most faces have.
+    fn default() -> Self {
+        Self { raise_em: 389, dash_em: (-2, 990) }
+    }
+}
+
 /// Font metric source decoupled from FreeType/OS libraries.
 pub trait FontMetricsProvider {
+    fn face_marks(&self, style: &FontStyle) -> FaceMarks {
+        let _ = style;
+        FaceMarks::default()
+    }
+
     /// Character advance width in 1000-units-per-em (used for exact `sub_wpu` accumulation).
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
         let _ = (style, ch);
@@ -1657,6 +1679,7 @@ impl LayoutState {
         self.attr_counts[attr.to_wpd_code() as usize] > 0
     }
 
+    /// The third value is -1 for superscript, 1 for subscript and 0 for other text.
     fn effective_style_and_offset(&self, ch: char) -> (char, FontStyle, i32) {
         if self.attr_counts == [0; 18] {
             let size_50pt = crate::font_choice::printer_size(&self.base_family, self.base_size_50pt.max(50));
@@ -1673,7 +1696,7 @@ impl LayoutState {
         }
         let mut draw_ch = ch;
         let mut pct = 100u32;
-        let mut y_shift_wpu = 0i32;
+        let mut moved = 0i32;
 
         // WP 8.1 empirical size ratios (defaults: ExtraLarge=200%, VeryLarge=150%,
         // Large=120%, Small=80%, Fine=60%, Super/Sub=60%), configurable via Preferences -> Font.
@@ -1689,21 +1712,20 @@ impl LayoutState {
             pct = self.size_ratios.fine_pct.clamp(25, 400) as u32;
         }
 
-        if self.has(Attribute::SmallCaps) && ch.is_lowercase() {
+        // A space is narrower too: 160 in place of 200 WPU at 36 point.
+        if self.has(Attribute::SmallCaps) && (ch.is_lowercase() || ch == ' ') {
             let upper = ch.to_uppercase().next().unwrap_or(ch);
             draw_ch = upper;
             pct = (pct * 80) / 100;
         }
 
-        // WP 8.1 raises by 39 and lowers by 21 percent of the font size (Roman-WP, 10 to 48 pt).
-        let base_wpu = div_round_i64(self.base_size_50pt as i64, 3) as i32;
         let super_sub = self.size_ratios.super_sub_pct.clamp(25, 400) as u32;
         if self.has(Attribute::Superscript) {
             pct = (pct * super_sub) / 100;
-            y_shift_wpu = -div_round_i64(base_wpu as i64 * 39, 100) as i32;
+            moved = -1;
         } else if self.has(Attribute::Subscript) {
             pct = (pct * super_sub) / 100;
-            y_shift_wpu = div_round_i64(base_wpu as i64 * 21, 100) as i32;
+            moved = 1;
         }
 
         let size_50pt = ((self.base_size_50pt as u64 * pct as u64 + 50) / 100).max(50) as u32;
@@ -1714,7 +1736,21 @@ impl LayoutState {
             italic: self.has(Attribute::Italic),
             size_50pt,
         };
-        (draw_ch, style, y_shift_wpu)
+        (draw_ch, style, moved)
+    }
+
+    /// How far raised (`moved` = -1) or lowered (1) text stands below the baseline of its line. WP 8.1 raises
+    /// it by a share of the font size that depends on the face, and lowers it by 0.543 of that.
+    fn shift_wpu(&self, metrics: &dyn FontMetricsProvider, style: &FontStyle, moved: i32) -> i32 {
+        if moved == 0 {
+            return 0;
+        }
+        let raise = i64::from(metrics.face_marks(style).raise_em) * i64::from(self.base_size_50pt);
+        if moved < 0 {
+            -div_round_i64(raise, SUB_WPU_PER_WPU) as i32
+        } else {
+            div_round_i64(raise * 543, SUB_WPU_PER_WPU * 1000) as i32
+        }
     }
 
     /// Add the binding offset to the margin of its edge, on even pages of the opposite one.
@@ -2413,7 +2449,10 @@ fn compute_tab_widths_override(
                 }
                 crate::codes::TabAlign::Left => 0,
             };
-            let w = tm.target.aligned_start_sub(target_sub - seg_w_sub, prefix_sub, tm.floor_sub()) - prefix_sub;
+            // WP's window moves text that would begin left of the paper to the printer's edge. Its print
+            // does not, and the text runs off the paper.
+            let floor = if printed::active() { i64::MIN } else { tm.floor_sub() };
+            let w = tm.target.aligned_start_sub(target_sub - seg_w_sub, prefix_sub, floor) - prefix_sub;
             overrides[i] = Some(w);
             had_override = true;
             prefix_sub += w;
@@ -2918,7 +2957,8 @@ fn make_char_pending_item(
     options: &LayoutOptions,
     last_char: Option<&(char, FontStyle)>,
 ) -> PendingItem {
-    let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(ch);
+    let (draw_ch, style, moved) = state.effective_style_and_offset(ch);
+    let y_shift_wpu = state.shift_wpu(metrics, &style, moved);
     // Live WP 8.1 measures bold spaces using the regular face width.
     let is_space = draw_ch == ' ';
     let metric_style = if is_space && style.bold {
@@ -2942,8 +2982,11 @@ fn make_char_pending_item(
     } else {
         advance_sub(em, style.size_50pt)
     };
-    printed::note_width(&style, draw_ch, em);
-    let lm = state.line_metrics(metrics, &style);
+    printed::note_width(metrics, &style, draw_ch, em);
+    // Small capitals do not make a line lower: it is as high as one with full letters.
+    let small_caps = state.has(Attribute::SmallCaps);
+    let line_style = if small_caps { state.effective_style_and_offset('M').1 } else { style };
+    let lm = state.line_metrics(metrics, &line_style);
     let dec = Decorations::from_state(state);
     PendingItem {
         token_index,
@@ -3285,7 +3328,8 @@ fn unspaced_token_item(
             _ => None,
         },
         Token::HardSpace => {
-            let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(' ');
+            let (draw_ch, style, moved) = state.effective_style_and_offset(' ');
+            let y_shift_wpu = state.shift_wpu(metrics, &style, moved);
             let metric_style = FontStyle {
                 bold: false,
                 ..style.clone()
@@ -3308,7 +3352,8 @@ fn unspaced_token_item(
             })
         }
         Token::SoftReturn => {
-            let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(' ');
+            let (draw_ch, style, moved) = state.effective_style_and_offset(' ');
+            let y_shift_wpu = state.shift_wpu(metrics, &style, moved);
             let metric_style = FontStyle {
                 bold: false,
                 ..style.clone()
@@ -3332,7 +3377,8 @@ fn unspaced_token_item(
         }
         Token::RawVariable(raw) if raw.is_soft_eol_without_space() => None,
         Token::RawVariable(raw) if raw.is_soft_eol() || raw.is_soft_eol_soft_page() => {
-            let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(' ');
+            let (draw_ch, style, moved) = state.effective_style_and_offset(' ');
+            let y_shift_wpu = state.shift_wpu(metrics, &style, moved);
             let metric_style = FontStyle {
                 bold: false,
                 ..style.clone()
@@ -3356,7 +3402,8 @@ fn unspaced_token_item(
         }
         Token::RawSingleByte(crate::codes::HYPH_HARD) => {
             // WP 6/7/8 breakable hyphen (`- Hyphen`); ASCII 0x2D is non-breaking (`[-]`).
-            let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset('-');
+            let (draw_ch, style, moved) = state.effective_style_and_offset('-');
+            let y_shift_wpu = state.shift_wpu(metrics, &style, moved);
             let mut em = metrics.char_width_em(&style, draw_ch);
             if options.enable_kerning {
                 if let Some((prev_ch, prev_style)) = last_char {

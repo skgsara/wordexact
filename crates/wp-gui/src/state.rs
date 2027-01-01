@@ -4611,6 +4611,7 @@ impl AppState {
                 &LayoutOptions {
                     enable_kerning: self.config.enable_kerning,
                     size_ratios: self.config.size_ratios,
+                    device: wp_core::OutputDevice::Printer,
                     ..LayoutOptions::default()
                 },
             )

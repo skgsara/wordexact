@@ -17,6 +17,7 @@ fonts) are left out.
   python3 scripts/measure_print_faces.py --only symbols --faces Roman-WP Helve-WP Courier-WP --json symbols.json
   python3 scripts/measure_print_faces.py --json faces.json --symbols symbols.json \\
       --table crates/wp-render/assets/metrics/print-faces.txt
+  python3 scripts/measure_print_faces.py --only marks     # print-marks.txt: superscript and em dash
 
 About 40 seconds a face. Needs Docker and the set-up of wp_print_reference.py.
 """
@@ -46,7 +47,7 @@ FACES = [
     "Courier-WP", "Courier-WP Bold", "Courier-WP Italic", "Courier-WP BoldItalic",
     "Bitstream Arrus", "Bitstream Arrus Bold", "Bitstream Arrus Italic", "Bitstream Arrus Bold Italic",
     "Humanist 521 Condensed", "Humanist 521 Bold Condensed", "Humanist 521 Light",
-    "Zurich", "Zurich Bold", "Zurich Italic", "Zurich Bold Italic",
+    "Zurich", "Zurich Bold", "Zurich Bold Italic",  # WP has no Zurich Italic and prints Bank Gothic for it
     "University Roman", "Bitstream Oz Handicraft", "Elegant Garamond", "Classical Garamond Bold Italic",
     "American Garamond Bold", "Baker Signet", "Bernhard Modern", "Bernhard Modern Bold", "Caslon Openface",
     "Brush 738", "Onyx", "Ribbon 131 Bold", "Engravers' Gothic", "Park Avenue", "Bank Gothic Medium",
@@ -163,6 +164,60 @@ def print_symbols(face: str, container: str) -> dict:
     return {"widths": widths, "fonts": fonts}
 
 
+MARK_SIZES = (8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 48)
+MARKS_HEAD = """# How far WordPerfect 8.1 raises superscript, and the edges of its printed em dash, in 1/1000 em.
+#
+# Measured by the project from WP 8.1's own PostScript at 19 sizes from 8 to 48 point:
+# scripts/measure_print_faces.py --only marks. See docs/re/09-postscript-pdf-export.md, section 1.6.
+"""
+
+
+def dash_dots(size: int, left: int, right: int) -> int:
+    """Advance of the em dash in dots, as `printed::dash_advance` computes it."""
+    dots = size * 50 // 12
+    a, b = ((2 * em * dots + 1000) // 2000 for em in (left, right))
+    return a + (b - a + 7) // 8 * 8
+
+
+def marks(faces: list[str], container: str) -> str:
+    """The text of `print-marks.txt`."""
+    import compare_print as PAGES
+
+    out = [MARKS_HEAD]
+    with tempfile.TemporaryDirectory() as tmp:
+        docs = {}
+        for i, face in enumerate(faces):
+            cmds = []
+            for size in MARK_SIZES:
+                cmds += [{"cmd": "insert_font_face", "family": FOR_WP.get(face, face), "size_pt": size},
+                         {"cmd": "type_text", "text": "n\u2014no"}]
+                for attr in ("Superscript", "Subscript"):
+                    toggle = {"cmd": "toggle_attr", "attr": attr}
+                    cmds += [toggle, {"cmd": "type_text", "text": "n"}, toggle]
+                cmds.append({"cmd": "press_key", "key": "Return"})
+            docs[face] = Path(tmp) / f"{i}.wpd"
+            run_cli(cmds + [{"cmd": "save_wpd", "path": str(docs[face])}])
+        got = P.print_files(list(docs.values()), Path(tmp) / "ps", timeout=12, name=container)
+        for face, doc in docs.items():
+            letters = [g for page in PAGES.read_wp(got[doc]) for g in page["glyphs"]] if got[doc] else []
+            rows = [letters[k:k + 6] for k in range(0, len(letters), 6)]
+            if len(rows) != len(MARK_SIZES):
+                print(f"{face}: not printed", flush=True)
+                continue
+            up = [(s, r[0][1] - r[4][1]) for s, r in zip(MARK_SIZES, rows)]
+            raise_em = min(range(50, 700), key=lambda em: sum(abs(em * s / 60 - y) for s, y in up))
+            out += [f"face {face}", f"raise {raise_em}"]
+            dash = [(s, round(r[2][0] - r[1][0]) // 4) for s, r in zip(MARK_SIZES, rows)]
+            if dash[-1][1] > 48 * 50 / 12 * 0.7:  # not in a fixed-pitch face
+                fits = {(a, b): sum(dash_dots(s, a, b) == d for s, d in dash)
+                        for a in range(-60, 61, 2) for b in range(690, 1101, 3)}
+                best = max(fits, key=fits.get)
+                out.append(f"dash {best[0]} {best[1]}")
+                print(f"{face}: raise {raise_em}, dash {best}, {fits[best]} of {len(dash)} sizes", flush=True)
+            out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
 HEAD = """# Character widths of faces that come with WordPerfect 8.1, in 1/1000 em, and their baselines.
 #
 # Measured by the project from WP 8.1's own PostScript (scripts/measure_print_faces.py): the advance
@@ -264,10 +319,13 @@ def main() -> int:
     ap.add_argument("--faces", nargs="+", default=FACES)
     ap.add_argument("--json", type=Path, help="keep everything that was read, by face")
     ap.add_argument("--container", default=f"wx3_canvas_faces_{os.getpid()}")
-    ap.add_argument("--only", choices=("faces", "symbols"), default="faces", help="what to measure")
+    ap.add_argument("--only", choices=("faces", "symbols", "marks"), default="faces", help="what to measure")
     ap.add_argument("--table", type=Path, help="write the table from the JSON files of --json and --symbols")
     ap.add_argument("--symbols", type=Path)
     args = ap.parse_args()
+    if args.only == "marks":
+        (args.table or TABLES / "print-marks.txt").write_text(marks(args.faces, args.container))
+        return 0
     if args.table:
         read_json = lambda p: json.loads(p.read_text()) if p and p.is_file() else {}
         args.table.write_text(table(read_json(args.json), read_json(args.symbols), known_widths()))

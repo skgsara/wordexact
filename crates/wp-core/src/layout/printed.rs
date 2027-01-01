@@ -5,7 +5,7 @@
 //! printed line stand elsewhere than those of the same line in the window. The rules were read
 //! from WP's own PostScript; see `docs/re/09-postscript-pdf-export.md`, section 1.6.
 
-use super::{div_round_i64, FontStyle, Justification, PendingItem, PendingKind, TabTarget, SUB_WPU_PER_WPU};
+use super::{div_round_i64, FontMetricsProvider, FontStyle, Justification, PendingItem, PendingKind, TabTarget, SUB_WPU_PER_WPU};
 use crate::codes::TabAlign;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -56,13 +56,28 @@ fn own_spaces(style: &FontStyle) -> bool {
 thread_local! {
     /// Widths in 1/1000 em of letters in fonts of the PostScript printer, whose places are not rounded.
     static EXACT: RefCell<HashMap<(FontStyle, char), i32>> = RefCell::new(HashMap::new());
+    /// Edges of the em dash in the styles that have one.
+    static DASHES: RefCell<HashMap<FontStyle, (i32, i32)>> = RefCell::new(HashMap::new());
 }
 
 /// Remembers the width of a letter that is being set.
-pub(super) fn note_width(style: &FontStyle, ch: char, em: i32) {
+pub(super) fn note_width(metrics: &dyn FontMetricsProvider, style: &FontStyle, ch: char, em: i32) {
     if OutputDevice::postscript_fonts() && is_printer_face(&style.family) {
         EXACT.with_borrow_mut(|m| m.insert((*style, ch), em));
+    } else if ch == '—' && active() {
+        let edges = metrics.face_marks(style).dash_em;
+        DASHES.with_borrow_mut(|m| m.insert(*style, edges));
     }
+}
+
+/// Advance of the em dash in print. WP takes the width of its bitmap, which has whole bytes, and
+/// what it stands to the right of the pen: 691 of 741 advances in 39 faces from 8 to 48 point, nearly all
+/// others are one dot off.
+fn dash_advance(size_50pt: u32, (left, right): (i32, i32)) -> i64 {
+    let dots = i64::from(size_50pt / 12);
+    let at = |em: i32| (2 * i64::from(em) * dots + 1000).div_euclid(2000);
+    let wide = at(right) - at(left);
+    (at(left) + (wide + 7).div_euclid(8) * 8) * DOT
 }
 
 /// What rounding to whole WPU took from the width of a letter.
@@ -111,6 +126,7 @@ fn see_symbols(items: &[PendingItem]) {
 pub(super) fn start_document() {
     OWN_SPACES.set(false);
     EXACT.with_borrow_mut(HashMap::clear);
+    DASHES.with_borrow_mut(HashMap::clear);
 }
 
 /// Lays out for `device` until dropped.
@@ -149,11 +165,11 @@ pub(super) fn advance(item: &PendingItem) -> i64 {
     }
     let wpu = div_round_i64(item.sub_wpu_width, SUB_WPU_PER_WPU);
     if let Some(('—', style, _)) = &item.glyph {
-        // Not the width it has in the layout: 0.96 of the size in steps of 8 dots, as measured at 12 sizes
-        // from 9 to 24 point.
+        // Not the width it has in the layout, but for fixed-pitch faces.
         let em = i64::from(style.size_50pt) / 3;
         if unit(item) == DOT && wpu * 100 > em * 70 {
-            return (em * 96 + 1600).div_euclid(3200) * 32;
+            let edges = DASHES.with_borrow(|m| m.get(style).copied());
+            return dash_advance(style.size_50pt, edges.unwrap_or(super::FaceMarks::default().dash_em));
         }
     }
     if item.glyph.is_some() && unit(item) == DOT { dots(wpu) } else { wpu }
@@ -234,8 +250,9 @@ pub(super) fn place(
     }
     let spare = room - printed;
     let mut offset = 0;
-    if spare < 0 && !margin_align {
-        // Text that came out wider than the line is pushed together from its start.
+    if spare < 0 && !margin_align && just != Justification::Left {
+        // Text that came out wider than the line is pushed together from its start. With left
+        // justification it runs over the margin.
         take_away(items, &mut steps, last, -spare);
     } else if !margin_align {
         match just {
@@ -324,5 +341,19 @@ fn widen(items: &[PendingItem], steps: &mut [i64], from: usize, mut spare: i64) 
             steps[i] += unit;
         }
         steps[space] += rest % unit;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dash_advance;
+
+    /// Advances in WP's print at 8, 12, 16, 24 and 48 point.
+    #[test]
+    fn em_dashes_are_as_wide_as_their_bitmaps() {
+        let dots = |edges| [400, 600, 800, 1200, 2400].map(|size| dash_advance(size, edges) / 4);
+        assert_eq!(dots((-6, 900)), [32, 48, 64, 95, 183], "Roman-WP");
+        assert_eq!(dots((-2, 756)), [32, 40, 56, 80, 152], "Helve-WP");
+        assert_eq!(dots((-2, 990)), [40, 56, 72, 104, 200], "most other faces");
     }
 }

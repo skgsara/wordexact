@@ -86,7 +86,8 @@ its own faces as bitmaps at 300 dpi ("soft fonts") and uses the fonts of the pri
 - **Letters of soft fonts** advance by whole dots: `4 * round(round(width * size / 3000) / 4)`, halves up (9,803
   of 9,803 widths). Lines are still broken with the widths in WPU. A tab puts the pen back on its exact
   place; centered, right and decimal text is placed by its width on paper.
-- **Too wide for the line** (any justification): the first letters give one unit each (soft fonts 4 WPU, printer
+- **Too wide for the line**: with left justification the text runs over the margin (up to 120 WPU seen). With full
+  (also in the last line of a paragraph), centered and right justification the first letters give one unit each (soft fonts 4 WPU, printer
   fonts 1), all letters the same number if one each is not enough, and the spaces take the rest.
 - **Justified lines** with room `E` and `n` spaces after the last tab: less than one unit a space: the first
   `E / unit` spaces get one unit, the first also the remainder. Else every space gets `E / n` in whole
@@ -107,8 +108,18 @@ its own faces as bitmaps at 300 dpi ("soft fonts") and uses the fonts of the pri
   690/228, Helvetica 714/198, its bold 718/186, Courier 633/258 without the 24): all 216 measured ones. Soft
   fonts follow the same form with the pairs in `crates/wp-render/assets/metrics/print-faces.txt`; only the
   difference of the two numbers counts.
-- **Em dash**: in the layout 754 thousandths of the size in every proportional face (window, 37 faces), on paper
-  0.96 of it in steps of 8 dots (12 sizes of Roman-WP from 9 to 24 point; the other faces were not measured).
+- **Em dash**: in the layout 754 thousandths of the size in every proportional face (window, 37 faces). On paper it is
+  as wide as its bitmap, which has whole bytes: `l + 8 * ceil((r - l) / 8)` dots, `l` and `r` the edges of the dash
+  at `floor(300 * size / 72)` dots per em. The edges differ by face (`print-marks.txt`): 691 of 741 advances in 39
+  faces from 8 to 48 point come out exactly, the others nearly all one dot off (Ribbon 131: 14 of 19 off).
+- **Raised and lowered text** stands a share of the size above its line that depends on the face: 390 thousandths in
+  Roman-WP, 458 in Helve-WP, 380 in Courier-WP, 193 to 496 in the others (`print-marks.txt`), and 410, 450 and 365 in
+  Times, Helvetica and Courier of the printer. Lowered text stands 0.543 of that below. Within 2 WPU at 19 sizes
+  in 41 faces; before, 390 and 210 were used for all.
+- **Text at an aligned tab** that would begin left of the paper: the window moves it to 348, the print does not, and it
+  runs off the paper (48 of 48 lines with center, right and decimal tabs). wordexact does the same and warns.
+- **Small capitals**: a space among them has 80% of the width, as the letters have, in the layout too. A line of
+  nothing but small capitals is as high as any other (live, 36 point).
 - A **last page with nothing on it** is not printed. One with only a header or a footer is.
 - Exports and printing of wordexact use the rules for soft fonts. `wp-cli export-ps --postscript-printer` also uses the
   fonts and widths of a PostScript printer, as WP does here; the comparison is made that way.

@@ -132,12 +132,14 @@ const PRINTER_TIMES_DEPTH: [(u32, [i32; 3]); 18] = [
 /// fonts of a PostScript printer have measures of their own for each style.
 fn style_depth(style: &FontStyle) -> i32 {
     // Asked for every character, and nearly always for the style of the one before.
-    thread_local!(static LAST: Cell<Option<(FontStyle, i32)>> = const { Cell::new(None) });
-    if let Some((_, depth)) = LAST.get().filter(|(s, _)| s == style) {
+    // The answer depends on the device too: a print follows a layout for the window on the same thread.
+    thread_local!(static LAST: Cell<Option<(FontStyle, bool, i32)>> = const { Cell::new(None) });
+    let printer = OutputDevice::postscript_fonts();
+    if let Some((.., depth)) = LAST.get().filter(|(s, p, _)| s == style && *p == printer) {
         return depth;
     }
     let depth = style_depth_of(style);
-    LAST.set(Some((*style, depth)));
+    LAST.set(Some((*style, printer, depth)));
     depth
 }
 
@@ -205,6 +207,10 @@ fn two_styles<T: Copy>(
 }
 
 impl FontMetricsProvider for CachedMetrics<'_> {
+    fn face_marks(&self, style: &FontStyle) -> super::FaceMarks {
+        self.inner.face_marks(style)
+    }
+
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
         let at = ch as usize;
         if at >= 128 {
