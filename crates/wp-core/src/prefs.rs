@@ -360,6 +360,11 @@ impl ColorScheme {
 pub struct DisplayPrefs {
     pub show_margin_guides: bool,
     pub show_table_gridlines: bool,
+    pub table_guides: bool,
+    pub column_guides: bool,
+    pub header_footer_guides: bool,
+    /// The place where a click in empty space would put the cursor is shown.
+    pub shadow_cursor: bool,
     pub blinking_cursor: bool,
     pub show_reveal_codes_on_new: bool,
     pub reveal_codes_ratio_pct: u8,
@@ -376,6 +381,10 @@ impl Default for DisplayPrefs {
         Self {
             show_margin_guides: true,
             show_table_gridlines: true,
+            table_guides: true,
+            column_guides: true,
+            header_footer_guides: true,
+            shadow_cursor: true,
             blinking_cursor: true,
             show_reveal_codes_on_new: true,
             reveal_codes_ratio_pct: 28,
@@ -682,6 +691,10 @@ impl Preferences {
         out.push_str("[display]\n");
         out.push_str(&format!("show_margin_guides = {}\n", self.display.show_margin_guides));
         out.push_str(&format!("show_table_gridlines = {}\n", self.display.show_table_gridlines));
+        out.push_str(&format!("table_guides = {}\n", self.display.table_guides));
+        out.push_str(&format!("column_guides = {}\n", self.display.column_guides));
+        out.push_str(&format!("header_footer_guides = {}\n", self.display.header_footer_guides));
+        out.push_str(&format!("shadow_cursor = {}\n", self.display.shadow_cursor));
         out.push_str(&format!("blinking_cursor = {}\n", self.display.blinking_cursor));
         out.push_str(&format!(
             "show_reveal_codes_on_new = {}\n",
@@ -963,6 +976,18 @@ impl Preferences {
                 }
                 ("display", "show_table_gridlines") => {
                     prefs.display.show_table_gridlines = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "table_guides") => {
+                    prefs.display.table_guides = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "column_guides") => {
+                    prefs.display.column_guides = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "header_footer_guides") => {
+                    prefs.display.header_footer_guides = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "shadow_cursor") => {
+                    prefs.display.shadow_cursor = parse_bool_val(val).ok_or_else(invalid)?;
                 }
                 ("display", "blinking_cursor") => {
                     prefs.display.blinking_cursor = parse_bool_val(val).ok_or_else(invalid)?;

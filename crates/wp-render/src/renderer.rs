@@ -313,6 +313,8 @@ pub struct RenderConfig {
     /// Whole cells, a rectangle or tabular columns instead of a run of text.
     pub selection_shape: wp_core::SelectShape,
     pub show_table_gridlines: bool,
+    /// Gray lines for tables and columns, and below headers and above footers.
+    pub guides: crate::Guides,
     pub reveal_wrap_lines: bool,
     pub reveal_show_spaces_as_diamonds: bool,
     pub doc_bg_rgb: [u8; 3],
@@ -356,6 +358,7 @@ impl Default for RenderConfig {
             selection: None,
             selection_shape: wp_core::SelectShape::Text,
             show_table_gridlines: true,
+            guides: crate::Guides::default(),
             reveal_wrap_lines: false,
             reveal_show_spaces_as_diamonds: true,
             doc_bg_rgb: [255, 255, 255],
@@ -380,6 +383,11 @@ impl RenderConfig {
     pub fn apply_preferences(&mut self, prefs: &wp_core::Preferences) {
         self.show_margin_guides = prefs.display.show_margin_guides;
         self.show_table_gridlines = prefs.display.show_table_gridlines;
+        self.guides = crate::Guides {
+            table: prefs.display.table_guides,
+            columns: prefs.display.column_guides,
+            header_footer: prefs.display.header_footer_guides,
+        };
         self.reveal_codes_ratio_bps = u16::from(prefs.display.reveal_codes_ratio_pct.clamp(12, 70)) * 100;
         self.reveal_wrap_lines = prefs.display.reveal_wrap_lines;
         self.reveal_show_spaces_as_diamonds = prefs.display.reveal_show_spaces_as_diamonds;
@@ -1552,14 +1560,16 @@ impl PageRenderer {
                     buf.fill_rect_clipped(sheet_x, mt_y, sheet_w, 1, margin_guide, doc_clip);
                     buf.fill_rect_clipped(sheet_x, mb_y, sheet_w, 1, margin_guide, doc_clip);
 
-                    if let Some(sep_y_wpu) = page.header_separator_y_wpu {
-                        let sy = wpu_to_screen_y(sep_y_wpu);
-                        buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
-                    }
-                    if let Some(sep_y_wpu) = page.footer_separator_y_wpu {
-                        let sy = wpu_to_screen_y(sep_y_wpu);
-                        buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
-                    }
+                }
+            }
+            if !is_label && !is_draft && config.guides.header_footer {
+                if let Some(sep_y_wpu) = page.header_separator_y_wpu {
+                    let sy = wpu_to_screen_y(sep_y_wpu);
+                    buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
+                }
+                if let Some(sep_y_wpu) = page.footer_separator_y_wpu {
+                    let sy = wpu_to_screen_y(sep_y_wpu);
+                    buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
                 }
             }
 
@@ -1630,10 +1640,15 @@ impl PageRenderer {
                     doc_clip,
                 );
             }
+            for (a, b) in crate::guides::lines(page, config.guides, config.table_gridlines) {
+                let (x0, y0) = (wpu_to_screen_x(a[0]), wpu_to_screen_y(a[1]));
+                let (x1, y1) = (wpu_to_screen_x(b[0]), wpu_to_screen_y(b[1]));
+                buf.fill_rect_clipped(x0, y0, x1 - x0 + 1, y1 - y0 + 1, margin_guide, doc_clip);
+            }
             if config.show_table_gridlines {
                 for rule in &page.table_rules {
                     let (thick, rgba) = if config.table_gridlines {
-                        (1, margin_guide)
+                        continue;
                     } else {
                         let [r, g, b] = rule.rgb;
                         (table_rule_px(rule.thickness_wpu, scale, config.dpi), [r, g, b, 255])
@@ -3608,6 +3623,7 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
         && a.page_index == b.page_index
         && a.enable_kerning == b.enable_kerning
         && a.show_table_gridlines == b.show_table_gridlines
+        && a.guides == b.guides
         && a.reveal_wrap_lines == b.reveal_wrap_lines
         && a.reveal_show_spaces_as_diamonds == b.reveal_show_spaces_as_diamonds
         && a.doc_bg_rgb == b.doc_bg_rgb

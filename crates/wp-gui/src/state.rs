@@ -3626,6 +3626,22 @@ impl AppState {
         self.re_render();
     }
 
+    /// The answer of the Guidelines dialog: Table, Margins, Columns and Headers/Footers.
+    pub fn set_guidelines(&mut self, [table, margins, columns, header_footer]: [bool; 4], default: bool) {
+        self.active_mut().show_margin_guides = margins;
+        self.config.guides = wp_render::Guides { table, columns, header_footer };
+        if default {
+            let d = &mut self.preferences.display;
+            (d.table_guides, d.show_margin_guides) = (table, margins);
+            (d.column_guides, d.header_footer_guides) = (columns, header_footer);
+            let path = self.prefs_path.clone().unwrap_or_else(Self::default_prefs_path);
+            if let Err(problem) = self.save_preferences_file(&path) {
+                self.set_status_message(problem);
+            }
+        }
+        self.re_render();
+    }
+
     pub fn toggle_show_comments(&mut self) {
         let next = !self.active().show_comments;
         self.active_mut().show_comments = next;

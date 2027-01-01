@@ -498,12 +498,15 @@ fn sample_levels(preset: OutlinePreset) -> String {
     (1..=5u8).map(|level| wp_core::outline::format_outline_marker(preset, level, &[1; 8]) + "  ").collect()
 }
 
-/// WP's Guidelines dialog, with the guidelines wordexact draws: margins with headers and footers.
-pub fn guidelines(margins: bool) -> Option<bool> {
-    let form = Form::new("Guidelines", 220, 100);
-    form.frame(8, 18, 204, 32, "Turn Guidelines On");
-    let on = form.check(14, 23, "Margins, Headers/Footers", margins);
-    form.run(60).then(|| on.value())
+/// WP's Guidelines dialog: Table, Margins, Columns, Headers/Footers, and whether to use them as the
+/// default.
+pub fn guidelines(now: [bool; 4]) -> Option<([bool; 4], bool)> {
+    let form = Form::new("Guidelines", 196, 224);
+    form.frame(6, 18, 184, 122, "Turn Guidelines On");
+    let names = ["Table", "Margins", "Columns", "Headers/Footers"];
+    let boxes: Vec<_> = (0..4).map(|i| form.check(14, 24 + 28 * i as i32, names[i], now[i])).collect();
+    let default = form.check(8, 148, "Use as Default", false);
+    form.run(178).then(|| (std::array::from_fn(|i| boxes[i].value()), default.value()))
 }
 
 /// What WP's Count Pages says.

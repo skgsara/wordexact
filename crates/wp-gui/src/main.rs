@@ -360,6 +360,11 @@ fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
             ViewMode::PageDirect
         },
         show_margin_guides: opts.show_margin_guides,
+        guides: wp_render::Guides {
+            table: opts.show_margin_guides,
+            columns: opts.show_margin_guides,
+            header_footer: opts.show_margin_guides,
+        },
         show_spell_as_you_go: opts.show_spell_as_you_go,
         show_cursor: !opts.hide_cursor,
         ..RenderConfig::default()

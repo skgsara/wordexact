@@ -2580,6 +2580,8 @@ impl JsonSession {
                 }
                 if let Some(guides) = show_margin_guides {
                     self.config.show_margin_guides = guides;
+                    let on = guides;
+                    self.config.guides = wp_render::Guides { table: on, columns: on, header_footer: on };
                 }
                 if let Some(sc) = show_comments {
                     self.config.show_comments = sc;

@@ -685,11 +685,13 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
             });
         }
         FormatAction::Guidelines => {
-            let now = state.borrow().config().show_margin_guides;
-            if forms::guidelines(now).is_none_or(|new| new == now) {
-                return false;
-            }
-            state.borrow_mut().toggle_margin_guides();
+            let now = {
+                let st = state.borrow();
+                let g = st.config().guides;
+                [g.table, st.config().show_margin_guides, g.columns, g.header_footer]
+            };
+            let Some((new, default)) = forms::guidelines(now) else { return false };
+            state.borrow_mut().set_guidelines(new, default);
         }
         FormatAction::ToggleHiddenText => {
             let show = !state.borrow().document().shows_hidden_text();

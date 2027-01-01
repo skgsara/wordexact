@@ -297,6 +297,7 @@ fn empty_sheet(page: &PageLayout, slot: &SheetSlot) -> PageLayout {
         header_separator_y_wpu: None,
         footer_separator_y_wpu: None,
         other_lines: Vec::new(),
+        column_frames: Vec::new(),
         header_lines: Vec::new(),
         footer_lines: Vec::new(),
         page_number_line: None,

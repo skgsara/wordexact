@@ -805,6 +805,9 @@ pub struct PageLayout {
     /// The text of the page while a header, a note or a box on it is edited; `lines` holds that then.
     #[serde(skip)]
     pub other_lines: Vec<LayoutLine>,
+    /// Left, top, right and bottom of each column of text, for the guidelines of the window.
+    #[serde(skip)]
+    pub column_frames: Vec<[i32; 4]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watermark_lines: Arc<Vec<LayoutLine>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7947,6 +7950,7 @@ fn layout_single_page(
         // Margins of the line before the indent code at this token changed them.
         let mut indent_base: Option<(usize, (i32, i32))> = None;
         let mut endnote_lines: Vec<LayoutLine> = Vec::new();
+        let mut column_frames: Vec<[i32; 4]> = Vec::new();
         let mut comments: Vec<LayoutComment> = Vec::new();
         let mut hyperlinks: Vec<LayoutHyperlink> = Vec::new();
         let mut hyperlink_defs: Vec<crate::codes::HyperlinkDef> = Vec::new();
@@ -8182,6 +8186,12 @@ fn layout_single_page(
                 column_notes.lines.extend(out.notes.lines);
                 column_notes.rules.extend(out.notes.rules);
                 column_notes.rest.extend(out.notes.rest);
+                let frame = |(x, w): (i32, i32)| [x, y_top_wpu, x + w, out.end_y_wpu];
+                column_frames.extend(active_col.resolve_columns(
+                    state.margin_left_wpu,
+                    state.margin_right_wpu,
+                    state.page_width_wpu,
+                ).into_iter().map(frame));
                 if let Some(style) = column_border(doc, tokens, columns_tok..out.next_tok) {
                     state.column_border = style;
                 }
@@ -8981,6 +8991,12 @@ fn layout_single_page(
                     column_notes.lines.extend(out.notes.lines);
                     column_notes.rules.extend(out.notes.rules);
                     column_notes.rest.extend(out.notes.rest);
+                    let frame = |(x, w): (i32, i32)| [x, y_top_wpu, x + w, out.end_y_wpu];
+                    column_frames.extend(col_def.resolve_columns(
+                        state.margin_left_wpu,
+                        state.margin_right_wpu,
+                        state.page_width_wpu,
+                    ).into_iter().map(frame));
                     if let Some(style) = column_border(doc, tokens, columns_tok..out.next_tok) {
                         state.column_border = style;
                     }
@@ -10619,6 +10635,7 @@ fn layout_single_page(
                 header_separator_y_wpu: chrome.header_separator_y_wpu,
                 footer_separator_y_wpu: chrome.footer_separator_y_wpu,
                 other_lines: Vec::new(),
+                column_frames,
                 initial_font_family: initial_font_family.to_string(),
                 initial_size_50pt,
                 header_lines: chrome.header_lines,
