@@ -214,3 +214,28 @@ same heights in 28.
 - Text that goes up out of its cell: WP takes the height of the row from where that text ends, which can be less than
   nothing, and puts the rows below over it. wordexact puts the text there but keeps the height of the row (2 files).
 - A note of which the advance does not fit on a page goes to the next one as a whole in WP. wordexact splits it.
+
+## 13. Heights corrected from WP's print
+
+Small files were written by wordexact, printed by WP and compared row by row. All rows stand at the same heights
+now, except where it is said.
+
+- **Edge of the paper.** WP does not put text nearer to the edges than its printer can print: 348, 300, 300 and
+  264 WPU (left, right, top, bottom) in the window without a printer, and 360 on all sides with a PostScript printer.
+  A smaller margin in the file counts as this much.
+- **Line spacing.** A code in the middle of a line, or in front of the Hard Return, holds for the whole line it
+  stands in: the next line stands as far below as the new spacing says. A code in a line that wraps holds for
+  the row that shows it.
+- **Columns.** The space between two rows of columns is one line of the font times *Line Spacing Between Rows* times
+  the line spacing in force. This is what was 112 WPU with a border and a spacing of 1.5; the border has no part in
+  it. Not done: a line spacing at the start of the second column also changes the last line of the first.
+- **Endnote Placement.** The text behind it goes on right below the last note; the space between notes is only
+  between them. Footnotes that stand right below the text have a free line above them only when endnotes are the
+  last thing above them.
+- **Text in a box of a set height** that is centred up and down is centred also when it is higher than its room or
+  than the box. That was the header of `d8226e38bd20`. What is left there, 40 WPU, comes from the line height of CG
+  Omega, which wordexact does not have.
+- **Box fixed to the page in a footer.** A place counted from the margin counts in the footer, which is laid out as
+  if it began at the top margin, and the footer grows to hold it. That was the line missing on page 81 of the same
+  file, and on all its odd pages. A page number in a box or a cell is that of its page, not the one cached in
+  the file.

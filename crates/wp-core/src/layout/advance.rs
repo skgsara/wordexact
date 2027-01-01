@@ -5,8 +5,11 @@ use super::*;
 use crate::codes::AdvanceKind;
 use std::ops::Range;
 
-/// WP puts nothing nearer to the upper and lower edges of the paper.
-pub(super) const EDGE_WPU: i32 = 360;
+/// How near to the left, right, upper and lower edge of the paper WP puts text: with a PostScript printer
+/// chosen and without one. Measured in its print and its window.
+pub(super) fn edges_wpu() -> [i32; 4] {
+    if printed::OutputDevice::postscript_fonts() { [360; 4] } else { [348, 300, 300, 264] }
+}
 
 /// The top of a line that stands at `y` after an Advance up or down. `area` is where lines can stand,
 /// `foot` the bottom margin, where an Advance down ends, and `origin` the height on the page from which the

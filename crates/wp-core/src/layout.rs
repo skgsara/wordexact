@@ -1605,6 +1605,8 @@ struct LayoutState {
     /// What to take from a height on the page to have one in the text of a cell, which is laid out
     /// from the top of its row. Set only where the cell has such a height.
     region_top_wpu: i32,
+    /// In a footer: what takes a height from the top margin of the page to one in the footer.
+    footer_origin_wpu: Option<i32>,
     /// Boxes of the page that the text of a table cell runs beside, with their heights counted
     /// from the top of its row. Set only for the layout of that cell.
     beside_boxes: Rc<[BoxExclusion]>,
@@ -1789,6 +1791,7 @@ impl LayoutState {
             box_frame: None,
             beside_boxes: Rc::default(),
         region_top_wpu: 0,
+        footer_origin_wpu: None,
             size_before_pair: None,
         }
     }
@@ -1942,14 +1945,29 @@ impl LayoutState {
         (self.page_width_wpu, self.page_height_wpu) = size;
     }
 
+    /// Space between two rows of columns: the Line Spacing Between Rows of the definition, in lines of
+    /// the font and the line spacing in force.
+    fn space_between_column_rows(&self, def: &crate::codes::ColumnDef, metrics: &dyn FontMetricsProvider) -> i32 {
+        let line = i64::from(default_metrics_for(self, metrics).line_height_wpu);
+        let gap = div_round_i64(line * i64::from(def.row_spacing_fp16), 65_536).max(0);
+        div_round_i64(gap * i64::from(self.line_spacing_fp16), 65_536) as i32
+    }
+
+    /// WP 8.1 keeps text this far from the edges of the paper, whatever the margin codes of the file say,
+    /// and breaks pages by it. Labels and other small papers have no such edge.
+    fn least_margin_wpu(&self, side: usize) -> i32 {
+        let has_edge = self.page_width_wpu.min(self.page_height_wpu) > 2400 && self.sheet.is_none();
+        if has_edge { advance::edges_wpu()[side] } else { 0 }
+    }
+
     fn apply_page_token(&mut self, token: &Token, suppress_mask: &mut u8, doc: &Document) -> bool {
         match &*token.typed() {
             Token::MarginTop(w) => {
-                self.margin_top_wpu = w.0 + self.bound[2];
+                self.margin_top_wpu = (w.0 + self.bound[2]).max(self.least_margin_wpu(2));
                 true
             }
             Token::MarginBottom(w) => {
-                self.margin_bottom_wpu = w.0 + self.bound[3];
+                self.margin_bottom_wpu = (w.0 + self.bound[3]).max(self.least_margin_wpu(3));
                 true
             }
             Token::RawVariable(raw) => {
@@ -2173,11 +2191,11 @@ impl LayoutState {
             Token::RawVariable(rv) if self.para_format.read(rv) => true,
             Token::MarginLeft(_) | Token::MarginRight(_) if self.note_column.is_some() => true,
             Token::MarginLeft(w) => {
-                self.margin_left_wpu = w.0 + self.bound[0];
+                self.margin_left_wpu = (w.0 + self.bound[0]).max(self.least_margin_wpu(0));
                 true
             }
             Token::MarginRight(w) => {
-                self.margin_right_wpu = w.0 + self.bound[1];
+                self.margin_right_wpu = (w.0 + self.bound[1]).max(self.least_margin_wpu(1));
                 true
             }
             Token::AttrOn(attr) => {
@@ -3934,9 +3952,11 @@ fn layout_subdocument(
         box_frame: None,
         beside_boxes: Rc::default(),
         region_top_wpu: 0,
+        footer_origin_wpu: None,
         size_before_pair: None,
     };
 
+    state.footer_origin_wpu = page_state.footer_origin_wpu.map(|_| start_y_wpu - state.margin_top_wpu);
     if let Some((x, width)) = state.note_column {
         state.margin_left_wpu = x;
         state.margin_right_wpu = state.page_width_wpu - x - width;
@@ -4381,7 +4401,12 @@ fn layout_subdocument(
             y_top_wpu = advance::vertical(kind, amount, y_top_wpu, area, foot, origin - start_y_wpu);
             continue;
         }
+        let spacing_before = state.line_spacing_fp16;
         if state.apply_inline_formatting_token(tok, doc) {
+            if state.line_spacing_fp16 != spacing_before {
+                // A new line spacing holds for the whole line that the code stands in.
+                line_spacing_fp16 = state.line_spacing_fp16;
+            }
             if current.is_empty() {
                 state.before_line();
                 line_just = state.justification;
@@ -4666,6 +4691,7 @@ fn build_page_number_line(
         box_frame: None,
         beside_boxes: Rc::default(),
         region_top_wpu: 0,
+        footer_origin_wpu: None,
         size_before_pair: None,
     };
 
@@ -4783,6 +4809,7 @@ fn compute_page_chrome(
     let mut footer_lines = Vec::new();
     let (mut footer_rules, mut footer_fills) = (Vec::new(), Vec::new());
     let mut ftr_h = 0i32;
+    let in_footer = LayoutState { footer_origin_wpu: Some(0), ..state.clone() };
     for kind in [HeaderFooterKind::FooterA, HeaderFooterKind::FooterB] {
         if (suppress_mask & kind.suppress_bit()) != 0 {
             continue;
@@ -4793,7 +4820,7 @@ fn compute_page_chrome(
                     let mut footer = layout_subdocument(
                         doc,
                         &sub_toks,
-                        state,
+                        &in_footer,
                         initial_font_family,
                         initial_size_50pt,
                         disp_num,
@@ -5427,8 +5454,7 @@ fn layout_region_lines(
         if skip_note_number {
             let ends = tok.is_line_break()
                 || matches!(tok, Token::RawVariable(rv)
-                    if rv.note_off().is_some() || matches!(rv.inline_number_off(),
-                        Some(InlineNumberKind::FootnoteNumber | InlineNumberKind::EndnoteNumber)));
+                    if rv.note_off().is_some() || rv.inline_number_off().is_some());
             if !ends {
                 idx += 1;
                 continue;
@@ -5454,6 +5480,12 @@ fn layout_region_lines(
             {
                 note_label.take()
             }
+            // The number of the page or a part of it: the text cached in the file is old.
+            Token::RawVariable(rv) => match rv.inline_number_on() {
+                Some(InlineNumberKind::PageNumber) => Some(state.page_number_method.format_number(state.text_numbers.0)),
+                Some(InlineNumberKind::Part(part)) => Some(state.text_numbers.1.text(part)),
+                _ => None,
+            },
             _ => None,
         };
         skip_note_number = note_text.is_some();
@@ -5705,7 +5737,7 @@ fn layout_region_lines(
                 current.push(advance::gap(idx, end_sub, fb));
             }
             let (top, foot) = match stop_at_y {
-                Some(bottom) => (advance::EDGE_WPU, bottom),
+                Some(bottom) => (advance::edges_wpu()[2], bottom),
                 // A cell: its text can also go up out of it.
                 None => (i32::MIN / 2, i32::MAX / 2),
             };
@@ -5713,7 +5745,12 @@ fn layout_region_lines(
             idx += 1;
             continue;
         }
+        let spacing_before = state.line_spacing_fp16;
         if state.apply_inline_formatting_token(tok, doc) {
+            if state.line_spacing_fp16 != spacing_before {
+                // A new line spacing holds for the whole line that the code stands in.
+                line_spacing_fp16 = state.line_spacing_fp16;
+            }
             if current.is_empty() {
                 line_just = state.justification;
                 line_spacing_fp16 = state.line_spacing_fp16;
@@ -6949,8 +6986,7 @@ fn layout_columns_on_page(
     // Space below each row of columns, also below the last one when other text follows: lines in the
     // font at the end of the row.
     let row_gap_wpu = |at_end: &LayoutState| {
-        let line = default_metrics_for(at_end, metrics).line_height_wpu;
-        div_round_i64(line as i64 * def.row_spacing_fp16 as i64, 65_536).max(0) as i32
+        at_end.space_between_column_rows(def, metrics)
     };
     let ends_with_code = tokens.get(region_end).is_some_and(
         |t| matches!(t, Token::RawVariable(rv) if !rv.is_hard_page()),
@@ -8599,6 +8635,7 @@ fn layout_single_page(
                         ))
                     .max(chrome.body_top_wpu);
                     let mut pending_tmp = std::mem::take(&mut state.pending_endnotes);
+                    let notes_before = endnote_lines.len();
                     let overflowed_en = layout_pending_endnotes_into(
                         doc,
                         &mut pending_tmp,
@@ -8615,6 +8652,10 @@ fn layout_single_page(
                         &mut page_uses_total_pages,
                     );
                     state.pending_endnotes = pending_tmp;
+                    if endnote_lines.len() > notes_before && !overflowed_en {
+                        // The text goes on right below the last note.
+                        y_top_wpu -= state.footnote_options.endnote_space_wpu.max(0);
+                    }
                     if restart {
                         state.endnote_seq = 1;
                     }
@@ -9218,7 +9259,12 @@ fn layout_single_page(
                 }
             }
 
+            let spacing_before = state.line_spacing_fp16;
             if state.apply_inline_formatting_token(tok, doc) {
+                if state.line_spacing_fp16 != spacing_before {
+                    // A new line spacing holds for the whole line that the code stands in.
+                    line_spacing_fp16 = state.line_spacing_fp16;
+                }
                 if current.is_empty() {
                     state.before_line();
                     line_just = state.justification;
@@ -9364,7 +9410,7 @@ fn layout_single_page(
                 last_break_footnotes_len = page_footnotes.len();
                                 y_top_wpu = lines.last().map_or(y_top_wpu, |l| l.y_top_wpu);
                             }
-                            let paper = (advance::EDGE_WPU, page_height_wpu - advance::EDGE_WPU);
+                            let paper = (advance::edges_wpu()[2], page_height_wpu - advance::edges_wpu()[3]);
                             y_top_wpu = advance::vertical(adv_kind, amt_wpu, y_top_wpu, paper, chrome.body_bottom_wpu, 0);
                             if text_end_sub != 0 {
                                 row_goes_on_at.set(Some(y_top_wpu));
@@ -10561,9 +10607,8 @@ fn layout_single_page(
             if let Some(line) = empty_end {
                 y_top_wpu = line.y_top_wpu;
             } else if let Some(def) = state.active_columns.as_ref().filter(|_| ended_after_block && !lines.is_empty()) {
-                let line = default_metrics_for(&state, metrics).line_height_wpu;
-                let gap = div_round_i64(i64::from(line) * i64::from(def.row_spacing_fp16), 65_536) as i32;
-                y_top_wpu = if column_notes.is_empty() { y_top_wpu + gap.max(0) } else { chrome.body_bottom_wpu };
+                let gap = state.space_between_column_rows(def, metrics);
+                y_top_wpu = if column_notes.is_empty() { y_top_wpu + gap } else { chrome.body_bottom_wpu };
             }
             let mut pending_tmp = std::mem::take(&mut next_page_state.pending_endnotes);
             let overflowed_en = layout_pending_endnotes_into(
@@ -10625,9 +10670,10 @@ fn layout_single_page(
                 page_ended_by_overflow |= !page_ended_by_hpg;
             }
             let at_foot = chrome.body_bottom_wpu - footnote_block_height_wpu(&page_footnotes, gap);
-            // WP leaves a line of the text free between endnotes and footnotes below them.
+            // WP leaves a line of the text free between endnotes and footnotes right below them.
+            let ends_with_endnote = endnote_lines.iter().map(line_bottom).max() == Some(content_end_y);
             let after_endnotes =
-                if endnote_lines.is_empty() { 0 } else { default_metrics_for(&state, metrics).line_height_wpu };
+                if ends_with_endnote { default_metrics_for(&state, metrics).line_height_wpu } else { 0 };
             let fn_block_top = match state.footnote_options.below_text {
                 true => (content_end_y + after_endnotes).min(at_foot),
                 false => at_foot,

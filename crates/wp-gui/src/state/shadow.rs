@@ -174,7 +174,7 @@ mod tests {
     fn click(text: &str, x_in: f64, line: i32) -> String {
         let mut doc = Document::new();
         doc.insert_str(text);
-        let cfg = RenderConfig { width_px: 900, height_px: 900, ..RenderConfig::default() };
+        let cfg = RenderConfig { width_px: 900, height_px: 900, show_cursor: true, ..RenderConfig::default() };
         let mut s = AppState::new(doc, cfg);
         let rect = s.rendered().page_rects[0];
         let (x, y) = (rect.x + (x_in * 100.0) as i32, rect.y + 100 + line * 19 + 9);

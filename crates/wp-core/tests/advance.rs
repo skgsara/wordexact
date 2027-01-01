@@ -49,10 +49,10 @@ fn an_advance_down_ends_at_the_foot_of_the_page() {
         named(&[("three", 1200)])
     ]);
     assert_eq!(body(&["one", "two\nthree"], &[up_down(FromTopEdge, 14_400)]), [
-        named(&[("one", 1200), ("two", 12_840)]),
+        named(&[("one", 1200), ("two", 12_936)]),
         named(&[("three", 1200)])
     ]);
-    assert_eq!(body(&["one\n", "two"], &[up_down(Up, 3600)])[0][1], ("two".to_string(), 360));
+    assert_eq!(body(&["one\n", "two"], &[up_down(Up, 3600)])[0][1], ("two".to_string(), 300));
 }
 
 #[test]
@@ -89,4 +89,20 @@ fn a_header_grows_by_its_advance_and_a_footer_upwards() {
     let rows = tops(&page.footer_lines);
     assert_eq!(rows[1].1 + page.footer_lines[1].line_height_wpu, 12_000);
     assert_eq!(rows[1].1 - rows[0].1, 4800, "a footer counts from the top margin");
+}
+
+#[test]
+fn text_keeps_away_from_the_edge_of_the_paper() {
+    use wp_core::{OutputDevice, Wpu};
+    let top = |device| {
+        let mut doc = Document::new();
+        for tok in [Token::MarginTop(Wpu(120)), Token::MarginLeft(Wpu(120)), Token::Char('a')] {
+            doc.insert_token(tok);
+        }
+        let options = LayoutOptions { device, ..LayoutOptions::default() };
+        let line = layout_document_pages(&doc, &FallbackMetrics, &options).pages[0].lines[0].clone();
+        (line.x_start_wpu, line.y_top_wpu)
+    };
+    assert_eq!(top(OutputDevice::Screen), (348, 300));
+    assert_eq!(top(OutputDevice::PostScriptPrinter), (360, 360));
 }

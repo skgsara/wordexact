@@ -276,6 +276,17 @@ impl RegionBoxes {
         self.top = Some((lines.len(), line_top));
         let at = &Place { paragraph_top: paragraph_top(lines, line_top), ..*at };
         let mut placed = g.place(at);
+        // A footer is laid out as if it began at the top margin and then put at the foot. So a box that
+        // counts from the margin of the page belongs to the footer.
+        let from_margin = matches!(g, Graphics::Box(s) if s.v_flags & 0x0F == 1);
+        if let Some(origin) = at.state.footer_origin_wpu.filter(|_| placed.layout.anchor == BoxAnchor::Page && from_margin) {
+            placed.layout.shift(0, origin);
+            if let Some(e) = &mut placed.exclusion {
+                e.y0_wpu += origin;
+                e.y1_wpu += origin;
+            }
+            placed.layout.anchor = BoxAnchor::Paragraph;
+        }
         let item = placed.inline_item(at.state, None);
         if item.is_none() {
             placed.avoid(&self.exclusions, g, at);
@@ -372,6 +383,10 @@ fn box_text(at: &Place, tokens: Vec<Token>, width: i32) -> RegionLayoutOutput {
     let mut state = LayoutState::from_document(at.doc, at.options);
     state.page_width_wpu = at.state.page_width_wpu;
     state.page_height_wpu = at.state.page_height_wpu;
+    // A page number in a box is that of its page.
+    state.displayed_page_number = at.state.displayed_page_number;
+    state.page_number_method = at.state.page_number_method;
+    (state.part_numbers, state.text_numbers) = (at.state.part_numbers, at.state.text_numbers);
     let tokens = TokenBuffer::from_vec(tokens);
     layout_region_lines(
         at.doc,
@@ -626,9 +641,10 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             out = box_text(at, subdocument(at.doc, s.text_pid), along);
         }
         let deep = if sideways { w - pad_w } else { h - pad_h };
-        let free = (deep - out.end_y_wpu).max(0);
+        let free = deep - out.end_y_wpu;
         let dy = match s.content_align >> 2 & 3 {
-            1 => free,
+            1 => free.max(0),
+            // Text that is higher than its room is in the middle of the box too.
             2 => free / 2,
             _ => 0,
         };

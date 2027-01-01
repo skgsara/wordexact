@@ -915,6 +915,10 @@ pub(crate) fn caret_from_lines(
     if before.iter().any(|l| l.end_token > cur) || after.iter().any(|l| l.start_token <= cur) {
         return None;
     }
+    // A cell of a damaged table can end at the token too, although its text runs on behind the table.
+    if before.iter().rev().skip(1).any(|l| l.end_token == cur) {
+        return None;
+    }
     if line.line_index != index {
         return None;
     }
