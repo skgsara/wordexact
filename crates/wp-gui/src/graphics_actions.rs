@@ -457,6 +457,9 @@ fn box_command(command: BoxCommand, st: &Rc<RefCell<AppState>>) -> bool {
             if spec.shape.is_some() {
                 return box_command(B::Shape, st);
             }
+            if let Some(changed) = crate::chart_editor::change(st, at) {
+                return changed;
+            }
             match spec.content {
                 CONTENT_TEXT => return st.borrow_mut().open_part_view(at, false),
                 CONTENT_IMAGE => return box_command(B::Image, st),

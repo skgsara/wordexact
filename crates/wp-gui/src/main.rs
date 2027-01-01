@@ -13,6 +13,7 @@ mod block_format;
 mod border_forms;
 mod box_edit;
 mod canvas;
+mod chart_editor;
 mod console;
 mod dialogs;
 mod equation_editor;
@@ -2616,22 +2617,7 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
-                UiAction::ShowChartDialog => {
-                    let table_grid = st_rc.borrow().document().current_table_grid_text();
-                    let st_p = st_rc.clone();
-                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
-                        let st = st_p.borrow();
-                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
-                    });
-                    if let Some(res) = dialogs::show_chart_dialog(render_cb, table_grid) {
-                        st_rc.borrow_mut().insert_chart_box(
-                            &res.chart,
-                            res.def,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
-                }
+                UiAction::ShowChartDialog => need_full_redraw |= chart_editor::insert(&st_rc),
                 UiAction::ShowEquationDialog => need_full_redraw |= equation_editor::insert(&st_rc),
                 UiAction::TableNextCell => {
                     st_rc.borrow_mut().table_next_cell();

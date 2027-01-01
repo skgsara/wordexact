@@ -1897,21 +1897,6 @@ impl AppState {
         });
     }
 
-    pub fn insert_chart_box(
-        &mut self,
-        chart: &wp_core::ChartSpec,
-        def: wp_core::GraphicsBoxDef,
-        caption: Option<&str>,
-    ) {
-        let cap_toks: Option<Vec<Token>> = caption
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().map(Token::Char).collect());
-        self.apply_m1_edit("Inserted chart", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_chart_box(chart, def, cap_toks.as_deref());
-        });
-    }
-
     pub fn table_next_cell(&mut self) {
         let before_len = self.document().tokens().len();
         let moved = self.active_mut().document.table_move_next_cell(true);
@@ -6836,24 +6821,11 @@ mod tests {
         state.apply_m1_edit("Equation", |doc, _| {
             doc.insert_equation_box("e^{i pi} + 1 = 0", wp_core::GraphicsBoxDef::default(), true, None);
         });
-        state.insert_chart_box(
-            &wp_core::ChartSpec {
-                chart_type: wp_core::ChartType::Bar,
-                title: "Sales".into(),
-                x_label: String::new(),
-                y_label: String::new(),
-                categories: vec!["Q1".into(), "Q2".into()],
-                series: vec![wp_core::ChartSeries {
-                    name: "Rev".into(),
-                    values_milli: vec![10_000, 20_000],
-                    rgb: wp_core::DEFAULT_CHART_PALETTE[0],
-                }],
-                width_wpu: 3600,
-                height_wpu: 2000,
-            },
-            wp_core::GraphicsBoxDef::default(),
-            None,
-        );
+        let grid = [["", "Rev"], ["Q1", "10"], ["Q2", "20"]].map(|r| r.map(String::from).to_vec());
+        let chart = wp_core::ChartSpec::from_table_grid(wp_core::ChartType::Bar, "Sales", &grid);
+        state.apply_m1_edit("Chart", |doc, _| {
+            doc.insert_chart_box(&chart, wp_core::GraphicsBoxDef::default(), None);
+        });
         state.insert_table(2, 2);
         state.table_prev_cell();
         state.table_set_formula("=12*5", wp_core::CellNumberFormat::Currency(2));

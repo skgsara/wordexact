@@ -22,6 +22,9 @@ pub const MAX_RASTER_BYTES: usize = 64 * 1024 * 1024;
 ///
 /// Decoders clamp to this so later `x + w` style arithmetic cannot overflow `i32`.
 pub const MAX_VECTOR_COORD_WPU: i32 = 1_000_000;
+/// The font of text in pictures: the one WP Draw starts with and its charts use.
+pub const TEXT_FAMILY: &str = "Helve-WP";
+
 /// Custom WPG 2.0 comment magic storing lossless `VectorScene` / `ChartSpec` JSON.
 pub const WPG_META_MAGIC: &[u8; 4] = b"WEV1";
 

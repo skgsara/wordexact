@@ -83,7 +83,7 @@ impl Default for VectorScene {
 }
 
 impl VectorScene {
-    /// Convert editable shapes to a `VectorGraphic` (with lossless `WEV1` metadata).
+    /// The shapes as a picture.
     pub fn to_vector_graphic(&self) -> VectorGraphic {
         let mut primitives = Vec::new();
         for shape in &self.shapes {
@@ -205,13 +205,12 @@ impl VectorScene {
                 }
             }
         }
-        let meta = serde_json::json!({ "kind": "vector_scene", "data": self }).to_string();
         VectorGraphic {
             width_wpu: self.width_wpu.max(120),
             height_wpu: self.height_wpu.max(120),
             bg_rgb: self.bg_rgb,
             primitives,
-            meta_json: Some(meta),
+            meta_json: None,
         }
     }
 
@@ -221,12 +220,55 @@ impl VectorScene {
 
     pub fn from_wpg2_bytes(bytes: &[u8]) -> Option<Self> {
         let vg = decode_wpg2(bytes).ok()?;
-        let val: serde_json::Value = serde_json::from_str(vg.meta_json.as_deref()?).ok()?;
-        if val.get("kind")?.as_str()? == "vector_scene" {
-            serde_json::from_value(val.get("data")?.clone()).ok()
-        } else {
-            None
+        // Earlier versions of wordexact kept the shapes in a record of their own.
+        if let Some(val) = vg.meta_json.as_deref().and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok()) {
+            if val.get("kind")?.as_str()? != "vector_scene" {
+                return None;
+            }
+            return serde_json::from_value(val.get("data")?.clone()).ok();
         }
+        Self::of_picture(&vg)
+    }
+
+    /// The shapes of any drawing, WP's included. `None`: it has parts that are no shapes, such as bitmaps.
+    pub fn of_picture(vg: &VectorGraphic) -> Option<Self> {
+        let mut shapes = Vec::new();
+        for p in &vg.primitives {
+            match p.clone() {
+                VectorPrimitive::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, dashed } => {
+                    shapes.push(VectorShape::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, arrow_end: false, dashed });
+                }
+                VectorPrimitive::Rect { x, y, w, h, radius_wpu, fill_rgb, stroke_rgb, stroke_wpu } => {
+                    shapes.push(VectorShape::Rect { x, y, w, h, radius_wpu, fill_rgb, stroke_rgb, stroke_wpu });
+                }
+                VectorPrimitive::Ellipse { cx, cy, rx, ry, fill_rgb, stroke_rgb, stroke_wpu } => {
+                    shapes.push(VectorShape::Ellipse { cx, cy, rx, ry, fill_rgb, stroke_rgb, stroke_wpu });
+                }
+                VectorPrimitive::Polygon { points, closed: true, fill_rgb, stroke_rgb, stroke_wpu } => {
+                    shapes.push(VectorShape::Polygon { points, fill_rgb, stroke_rgb, stroke_wpu });
+                }
+                VectorPrimitive::Polygon { points, stroke_rgb: Some(stroke_rgb), stroke_wpu, .. } => {
+                    for l in points.windows(2) {
+                        let ([x0, y0], [x1, y1]) = (l[0], l[1]);
+                        let (arrow_end, dashed) = (false, false);
+                        shapes.push(VectorShape::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, arrow_end, dashed });
+                    }
+                }
+                VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => {
+                    shapes.push(VectorShape::Text { x, y, text, size_50pt, rgb, bold });
+                }
+                _ => return None,
+            }
+        }
+        // A rectangle over the whole picture is its background.
+        let mut bg_rgb = vg.bg_rgb;
+        if let Some(VectorShape::Rect { x: 0, y: 0, w, h, radius_wpu: 0, fill_rgb: Some(rgb), stroke_rgb: None, .. }) = shapes.first() {
+            if (*w, *h) == (vg.width_wpu, vg.height_wpu) {
+                bg_rgb = Some(*rgb);
+                shapes.remove(0);
+            }
+        }
+        Some(Self { width_wpu: vg.width_wpu, height_wpu: vg.height_wpu, bg_rgb, shapes })
     }
 }
 
@@ -304,6 +346,9 @@ pub struct ChartSpec {
     pub width_wpu: i32,
     #[serde(default = "default_chart_h")]
     pub height_wpu: i32,
+    /// The settings record of a chart that WP made. What wordexact has no name for stays as it is.
+    #[serde(skip)]
+    pub wp_settings: Vec<u8>,
 }
 
 fn default_chart_w() -> i32 {
@@ -344,6 +389,7 @@ impl ChartSpec {
             series,
             width_wpu: default_chart_w(),
             height_wpu: default_chart_h(),
+            wp_settings: Vec::new(),
         }
     }
 
@@ -472,26 +518,7 @@ impl ChartSpec {
                 .len()
                 .max(self.series.iter().map(|s| s.values_milli.len()).max().unwrap_or(0))
                 .max(1);
-            let max_val = match self.chart_type {
-                ChartType::StackedBar => {
-                    let mut m = 1000i64;
-                    for ci in 0..num_cats {
-                        let sum: i64 = self
-                            .series
-                            .iter()
-                            .map(|s| s.values_milli.get(ci).copied().unwrap_or(0).max(0))
-                            .sum();
-                        m = m.max(sum);
-                    }
-                    m
-                }
-                _ => self
-                    .series
-                    .iter()
-                    .flat_map(|s| s.values_milli.iter().copied())
-                    .fold(1000i64, |acc, v| acc.max(v)),
-            };
-            let nice_max = nice_ceil_milli(max_val);
+            let nice_max = self.highest_milli();
 
             // Gridlines & Y-axis tick labels (4 intervals).
             for t in 0..=4i32 {
@@ -702,21 +729,41 @@ impl ChartSpec {
             }
         }
 
-        let meta = serde_json::json!({ "kind": "chart_spec", "data": self }).to_string();
         VectorGraphic {
             width_wpu: w,
             height_wpu: h,
             bg_rgb: Some([255, 255, 255]),
             primitives: prims,
-            meta_json: Some(meta),
+            meta_json: None,
         }
     }
 
-    pub fn to_wpg2_bytes(&self) -> Vec<u8> {
-        encode_wpg2(&self.to_vector_graphic())
+    /// Top of the value axis.
+    fn highest_milli(&self) -> i64 {
+        let values = |c: usize| self.series.iter().map(move |s| s.values_milli.get(c).copied().unwrap_or(0).max(0));
+        let columns = 0..self.series.iter().map(|s| s.values_milli.len()).max().unwrap_or(0);
+        let top = match self.chart_type {
+            ChartType::StackedBar => columns.map(|c| values(c).fold(0, i64::saturating_add)).max(),
+            _ => columns.flat_map(values).max(),
+        };
+        nice_ceil_milli(top.unwrap_or(0).max(1000))
     }
 
+    /// The picture of the chart with the records by which WP's chart editor knows it again.
+    pub fn to_wpg2_bytes(&self) -> Vec<u8> {
+        let picture = self.to_vector_graphic();
+        let sized = Self { width_wpu: picture.width_wpu, height_wpu: picture.height_wpu, ..self.clone() };
+        let top = self.highest_milli();
+        crate::wpg2::encode_chart(&picture, &crate::wp_chart::records(&sized, top, top / 4))
+    }
+
+    /// The chart in a picture: one that WP made, or wordexact.
     pub fn from_wpg2_bytes(bytes: &[u8]) -> Option<Self> {
+        if let Some([settings, sheet]) = crate::wpg2::chart_records(bytes) {
+            let (w, h) = crate::graphics::decode_graphic(bytes).ok()?.natural_size_wpu();
+            return crate::wp_chart::read(settings, sheet).map(|c| Self { width_wpu: w, height_wpu: h, ..c });
+        }
+        // Earlier versions of wordexact had a record of their own.
         let vg = decode_wpg2(bytes).ok()?;
         let val: serde_json::Value = serde_json::from_str(vg.meta_json.as_deref()?).ok()?;
         if val.get("kind")?.as_str()? == "chart_spec" {
@@ -756,6 +803,13 @@ fn fmt_milli_short(milli: i64) -> String {
             format!("{w}.{f}")
         }
     }
+}
+
+/// A value in full.
+pub fn milli_text(milli: i64) -> String {
+    let sign = if milli < 0 { "-" } else { "" };
+    let text = format!("{sign}{}.{:03}", milli.unsigned_abs() / 1000, milli.unsigned_abs() % 1000);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// Parse a numeric string like `"$1,234.50"` into integer thousandths (`1234500`).

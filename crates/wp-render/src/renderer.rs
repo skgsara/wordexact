@@ -14,7 +14,7 @@ use wp_core::layout::{
 };
 use wp_core::{
     arc_polygon_points, rounded_rect_polygon_points, subdivide_cubic_bezier, Attribute,
-    BoxWrapType, DecodedGraphic, Document, StyleMarkerKind, Token, VectorPrimitive, Wpu, DEFAULT_FONT_FAMILY,
+    BoxWrapType, DecodedGraphic, Document, StyleMarkerKind, Token, VectorPrimitive, Wpu,
 };
 
 /// Exact WP 8.1 Page View vertical gap between stacked pages at 100 DPI:
@@ -2261,9 +2261,9 @@ impl PageRenderer {
                             let scaled_50pt = ((i64::from(*size_50pt)
                                 .saturating_mul(i64::from(gbox.content_h_wpu.max(1))))
                                 / vh)
-                                .clamp(200, 12_000) as u32;
+                                .clamp(20, 12_000) as u32;
                             let style = FontStyle {
-                                family: DEFAULT_FONT_FAMILY.into(),
+                                family: wp_core::graphics::TEXT_FAMILY.into(),
                                 size_50pt: scaled_50pt,
                                 bold: *bold,
                                 italic: false,

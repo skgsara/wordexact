@@ -1844,10 +1844,10 @@ fn vector_text_runs(
         i64::from(gbox.content_h_wpu.max(1)),
         vh,
     ))
-    .clamp(200, 12_000) as u32;
+    .clamp(20, 12_000) as u32;
     let size_c = size_50pt_to_centipt(scaled_50pt);
     let style = FontStyle {
-        family: crate::layout::DEFAULT_FONT_FAMILY.into(),
+        family: crate::graphics::TEXT_FAMILY.into(),
         size_50pt: scaled_50pt,
         bold,
         italic: false,

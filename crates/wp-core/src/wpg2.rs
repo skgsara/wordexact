@@ -128,6 +128,8 @@ struct Decoder {
     palette: Vec<[u8; 4]>,
     bitmap: Option<([i64; 4], Matrix)>,
     text_at: Option<(i64, i64, Matrix)>,
+    /// That place is the top edge of a block, not a baseline.
+    from_top: bool,
     /// Area of the last capsule in WPU, and its metafile until a WPG 2.0 version of it turns up.
     capsule: Option<[i32; 4]>,
     metafile: Option<(Vec<u8>, [i32; 4])>,
@@ -164,6 +166,7 @@ pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
         palette: Vec::new(),
         bitmap: None,
         text_at: None,
+        from_top: false,
         capsule: None,
         metafile: None,
         groups: Vec::new(),
@@ -508,8 +511,9 @@ impl Decoder {
             }
             0x1D => {
                 let (a, b) = (self.point(r)?, self.point(r)?);
-                // A block starts at its top edge; the first baseline is about one line lower.
-                self.text_at = Some((a.0.min(b.0), a.1.max(b.1) - 160 * ONE, o.m));
+                // A block starts at its top edge.
+                self.text_at = Some((a.0.min(b.0), a.1.max(b.1), o.m));
+                self.from_top = true;
             }
             0x21 => {
                 let (a, b) = (self.point(r)?, self.point(r)?);
@@ -787,6 +791,10 @@ impl Decoder {
             }
         }
         lines.push(text);
+        // The first baseline of a block is lower by most of the letters' height: measured in WP's print of a
+        // chart.
+        let top = std::mem::take(&mut self.from_top);
+        let y = if top { y - i64::from(size_50pt / 3) * 87 / 100 * ONE } else { y };
         let [px, mut py] = self.place(m, (x, y));
         for text in lines {
             if !text.is_empty() {
@@ -1008,6 +1016,9 @@ fn pack_rle(data: &[u8], row: usize, element: usize) -> Vec<u8> {
 struct Writer {
     out: Vec<u8>,
     height: i32,
+    /// Records written that are not part of another one, and how many parts are still to come.
+    count: usize,
+    due: u8,
 }
 
 fn push_words(out: &mut Vec<u8>, values: &[i32]) {
@@ -1018,6 +1029,11 @@ fn push_words(out: &mut Vec<u8>, values: &[i32]) {
 
 impl Writer {
     fn record(&mut self, class: u8, kind: u8, parts: u8, data: &[u8]) {
+        match self.due {
+            0 => self.count += 1,
+            n => self.due = n - 1,
+        }
+        self.due += parts;
         self.out.extend([class, kind, parts]);
         match u32::try_from(data.len()).unwrap_or(0) {
             n @ 0..=0xFE => self.out.push(n as u8),
@@ -1116,10 +1132,19 @@ impl Writer {
                 self.record(4, 0x17, 0, &d);
             }
             VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => {
-                let mut d = vec![0, 0, 0, 0];
-                self.points(&mut d, [[*x, *y]]);
-                d.extend([0, 3, 0, 0, 0, 0]);
-                self.record(4, 0x1C, 1, &d);
+                // A block as WP Draw writes it, which it can edit: moved to its lower left corner, and its size.
+                let em = (size_50pt / 3) as i32;
+                let bottom = self.height.saturating_sub(*y).saturating_sub(em * 18 / 100);
+                // WP Draw takes the color of the letters from the pen and brush.
+                self.style(Some(*rgb), Some(*rgb), 1, false, true);
+                let mut d = vec![2, 0x80];
+                for v in [*x, bottom] {
+                    d.extend([0, 0]);
+                    d.extend(v.to_le_bytes());
+                }
+                let width = text.chars().count().min(1000) as i32 * em * 6 / 10;
+                push_words(&mut d, &[0, 0, width, em * 105 / 100]);
+                self.record(4, 0x1D, 1, &d);
                 self.record(4, 0x0F, 0, &text_stream(text, *size_50pt, *rgb, *bold));
             }
             VectorPrimitive::Shaded { points, pattern, .. } => {
@@ -1167,11 +1192,18 @@ fn text_stream(text: &str, size_50pt: u32, [r, g, b]: [u8; 3], bold: bool) -> Ve
         out.extend_from_slice(body);
         out.extend([len[0], len[1], group]);
     };
+    // The pen and brush of the letters, as WP Draw has them for plain text; without them it shows outlines.
+    code(0xE1, 0x12, &[0, 4, 0, 1, 0, 1, 0]);
+    code(0xE1, 0x0C, &[0, 4, 0, r, g, b, 0]);
+    code(0xE1, 0x0E, &[0, 4, 0, 0, 0, 0, 0]);
+    code(0xE1, 0x1A, &[0, 2, 0, 0, 0]);
+    code(0xE1, 0x16, &[0, 7, 0, 0, 0, 0, 0, 0]);
+    code(0xE1, 0x18, &[0, 4, 0, 255, 255, 255, 0]);
+    code(0xE1, 0x1B, &[0, 1, 0, 0]);
     code(0xD4, 0x1A, &font);
     code(0xD4, 0x1B, &[
         0x80, 1, 0, 0, 8, 0, size[0], size[1], 0xFF, 0xFF, 0, 0, 0, 0, size[0], size[1], size[0], size[1],
     ]);
-    code(0xE1, 0x0C, &[0, 4, 0, r, g, b, 0]);
     let tokens: Vec<Token> = text.chars().map(Token::Char).collect();
     out.extend(crate::wpd::encode_document_area(&tokens));
     out
@@ -1179,10 +1211,41 @@ fn text_stream(text: &str, size_50pt: u32, [r, g, b]: [u8; 3], bold: bool) -> Ve
 
 /// Encode a picture as WPG 2.0 with single-precision coordinates, 1200 units per inch.
 pub(crate) fn encode(vg: &VectorGraphic) -> Vec<u8> {
+    encode_with(vg, None)
+}
+
+/// A picture of a chart, with the settings and the sheet for WP's chart editor before it.
+pub(crate) fn encode_chart(vg: &VectorGraphic, records: &[Vec<u8>; 2]) -> Vec<u8> {
+    encode_with(vg, Some(records))
+}
+
+/// Settings and sheet of the first chart in a WPG 2.0 picture.
+pub(crate) fn chart_records(bytes: &[u8]) -> Option<[&[u8]; 2]> {
+    if !is_native(bytes) {
+        return None;
+    }
+    let start = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let mut r = Reader { b: bytes, at: usize::try_from(start).ok()? };
+    let mut settings = None;
+    while let Some((_, kind)) = r.u8().zip(r.u8()) {
+        let (_, len) = r.var().zip(r.var())?;
+        let data = bytes.get(r.at..r.at.checked_add(len)?)?;
+        r.at += len;
+        match (kind, settings) {
+            (0x10, _) => settings = Some(data),
+            (0x11, Some(settings)) => return Some([settings, data]),
+            (0x02, _) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn encode_with(vg: &VectorGraphic, chart: Option<&[Vec<u8>; 2]>) -> Vec<u8> {
     let (w, h) = (vg.width_wpu.clamp(1, 32_000), vg.height_wpu.clamp(1, 32_000));
     let mut out = b"\xFFWPC".to_vec();
     out.extend([0x1A, 0, 0, 0, 1, 0x16, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let mut writer = Writer { out, height: h };
+    let mut writer = Writer { out, height: h, count: 0, due: 0 };
     let mut start = vec![0xB0, 0x04, 0xB0, 0x04, 0];
     push_words(&mut start, &[0, 0, w, h, 0, 0, w, h]);
     start.extend([0, 0]);
@@ -1193,6 +1256,8 @@ pub(crate) fn encode(vg: &VectorGraphic) -> Vec<u8> {
     if let Some(meta) = &vg.meta_json {
         writer.record(0, 0x0A, 0, &[WPG_META_MAGIC, meta.as_bytes()].concat());
     }
+    let before = writer.out.len();
+    writer.count = 0;
     if let Some(bg) = vg.bg_rgb {
         writer.primitive(&VectorPrimitive::Rect {
             x: 0, y: 0, w, h, radius_wpu: 0, fill_rgb: Some(bg), stroke_rgb: None, stroke_wpu: 1,
@@ -1200,6 +1265,30 @@ pub(crate) fn encode(vg: &VectorGraphic) -> Vec<u8> {
     }
     for p in &vg.primitives {
         writer.primitive(p);
+    }
+    if let Some([settings, sheet]) = chart {
+        // The chart has three parts: its settings, its sheet, and the group of what is drawn.
+        let drawn = writer.out.split_off(before);
+        let count = writer.count;
+        let mut area = vec![0, 0];
+        push_words(&mut area, &[0, 0, w, h]);
+        writer.record(4, 0x1F, 3, &[&area[..], &[0, 0, 0]].concat());
+        writer.record(4, 0x10, 0, settings);
+        writer.record(4, 0x11, 0, sheet);
+        writer.out.extend([4, 0x20]);
+        match u16::try_from(count.min(0x7FFF)).unwrap_or(0) {
+            n @ 0..=0xFE => writer.out.push(n as u8),
+            n => {
+                writer.out.push(0xFF);
+                writer.out.extend(n.to_le_bytes());
+            }
+        }
+        let mut group = vec![2, 0x80];
+        group.resize(14, 0);
+        push_words(&mut group, &[0, 0, w, h]);
+        writer.out.push(group.len() as u8);
+        writer.out.extend(group);
+        writer.out.extend(drawn);
     }
     writer.record(4, 0x02, 0, &[]);
     writer.out
