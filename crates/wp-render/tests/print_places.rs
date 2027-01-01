@@ -145,3 +145,32 @@ fn the_window_draws_printer_fonts_with_letters_of_its_own() {
     let print = lay(OutputDevice::Printer);
     assert!(print.pages[0].lines.iter().all(|l| l.position_wpu(0).is_none()));
 }
+
+/// In a PostScript printer's fonts each style has a baseline of its own, so that a line which mixes them is
+/// higher. Distances of the baselines in WP's print at 12 point: Times, its italic, both mixed, again;
+/// bold italic; Helvetica and its bold.
+#[test]
+fn lines_that_mix_styles_of_a_postscript_printer_are_higher() {
+    let rows = |family: &str, rows: &[&[Option<Attribute>]]| {
+        let mut doc = Document::new();
+        doc.insert_font_face(family, Some(600));
+        for row in rows {
+            for attr in *row {
+                let _ = attr.map(|a| doc.toggle_attribute(a));
+                doc.insert_str("xx");
+                let _ = attr.map(|a| doc.toggle_attribute(a));
+            }
+            doc.insert_str("\n");
+        }
+        let renderer = PageRenderer::new();
+        let options = LayoutOptions { device: OutputDevice::PostScriptPrinter, ..LayoutOptions::default() };
+        let layout = layout_document_pages(&doc, renderer.catalog(), &options);
+        let y: Vec<i32> = layout.pages[0].lines.iter().take(rows.len()).map(|l| l.baseline_y_wpu).collect();
+        y.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()
+    };
+    let (plain, italic, bold): (&[_], &[_], &[_]) = (&[None], &[Some(Attribute::Italic)], &[Some(Attribute::Bold)]);
+    let (with_italic, with_bold): (&[_], &[_]) = (&[Some(Attribute::Italic), None], &[Some(Attribute::Bold), None]);
+    assert_eq!(rows("Printer Times", &[plain, italic, italic, with_italic, with_italic, plain]), [226, 224, 224, 226, 224]);
+    assert_eq!(rows("Printer Times", &[plain, bold, with_bold, with_bold, plain]), [224; 4]);
+    assert_eq!(rows("Printer Univers", &[plain, bold, bold, with_bold, with_bold, plain]), [226, 224, 224, 226, 224]);
+}

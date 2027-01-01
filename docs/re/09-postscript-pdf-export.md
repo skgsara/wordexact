@@ -120,13 +120,23 @@ its own faces as bitmaps at 300 dpi ("soft fonts") and uses the fonts of the pri
   runs off the paper (48 of 48 lines with center, right and decimal tabs). wordexact does the same and warns.
 - **Small capitals**: a space among them has 80% of the width, as the letters have, in the layout too. A line of
   nothing but small capitals is as high as any other (live, 36 point).
+- **Styles of the printer's fonts** have their own baseline, also by attribute, and a line that mixes them is as high as
+  their largest height and depth together: 226 instead of 224 for Times with its italic or Helvetica with its bold at 12
+  point (three documents, every line of the first page). A descriptor that says bold (weight 0x90 or 0xA0) prints in the regular face;
+  one that says italic prints italic (five descriptors).
+- **Characters the printer's font lacks** (Cyrillic) have the widths of WP's symbol fonts, as in the other faces.
+- **A row with only a graphics line** is one unit lower than the line is thick (thickness 1, 2, 3, 5, 12, 24, 60: 0, 1, 2, 4,
+  11, 23, 59), plus the space set above and below.
+- **Advance up or down at the end of a row**: what is left of the row has no height; the next row begins that much lower
+  (`resume1`, `resume3`). Behind a place from the top edge (`brochur1`, `brochur2`) a row of full height follows.
 - A **last page with nothing on it** is not printed. One with only a header or a footer is.
 - Exports and printing of wordexact use the rules for soft fonts. `wp-cli export-ps --postscript-printer` also uses the
   fonts and widths of a PostScript printer, as WP does here; the comparison is made that way.
 
-Open: 34% of the baselines in the 48 WP 6-8 files still differ. The most frequent causes are in the table that
-`compare_print.py` writes: page ends that fall one line apart, other heights of lines and rows, rules, and text in
-Cyrillic (our PostScript and PDF print `?` for it).
+Open (reviewer, 2027-01-01): 25% of WP's lines in the 48 WP 6-8 files and 21% in the shipped ones still have another baseline
+here or other text. Nearly half of the lines without a partner are in the Russian file `2495467f5690`: its text is now nearly as long as
+WP's (71 of 74 pages, 49 before), but our PostScript and PDF print `?` for its letters. The next causes are a header of `d8226e38bd20` that
+stands 132 too low on 77 pages, and page ends that fall one or two lines apart.
 
 ## 2. Verified Binary Schemas & WP 8.1 Quirks
 

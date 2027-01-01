@@ -7643,8 +7643,8 @@ fn layout_single_page(
         let mut next_page_f1 = f1_skip_depth;
         let mut deferred_page_tokens: Vec<usize> = Vec::new();
         // Start of the line where Block Protect was turned on: token, state and skip depth.
-        // Number of lines up to a graphics line behind which an advance code stands.
-    let mut rest_of_rule_row: Option<usize> = None;
+        // Number of lines up to a row in which an advance up or down stands.
+    let mut rest_of_row: Option<usize> = None;
     let mut block_protect_start: Option<(usize, LayoutState, usize)> = None;
         let mut block_protect_end: Option<usize> = None;
         // Paragraph borders on this page.
@@ -8826,10 +8826,11 @@ fn layout_single_page(
                         | crate::codes::AdvanceKind::Down
                         | crate::codes::AdvanceKind::FromTopEdge => {
                             if !current.is_empty() {
-                                // Behind a graphics line alone the row goes on: what is left of it has no height.
-                                let rule = |t: Option<&Token>| matches!(t, Some(Token::RawVariable(v)) if v.group == 0xDF);
-                                if current.iter().all(|it| rule(tokens.get(it.token_index))) {
-                                    rest_of_rule_row = Some(lines.len() + 1);
+                                // The row goes on behind the code: if nothing follows, the rest of it has no
+                                // height. A row sent to a place on the page is as high as any other (shipped
+                                // templates, print).
+                                if adv_kind != crate::codes::AdvanceKind::FromTopEdge {
+                                    rest_of_row = Some(lines.len() + 1);
                                 }
                                 let fb = default_metrics_for(&state, metrics);
                                 finalize_line_core(
@@ -8923,7 +8924,7 @@ fn layout_single_page(
             }
             match tok {
                 Token::HardReturn => {
-                    let fb = match rest_of_rule_row.take() {
+                    let fb = match rest_of_row.take() {
                         Some(row) if row == lines.len() && current.is_empty() => FontLineMetrics {
                             line_height_wpu: 0,
                             ascender_wpu: 0,
@@ -9000,7 +9001,7 @@ fn layout_single_page(
                     continue;
                 }
                 Token::RawVariable(raw) if raw.is_hard_eol() || raw.is_hard_eol_soft_page() => {
-                    let fb = match rest_of_rule_row.take() {
+                    let fb = match rest_of_row.take() {
                         Some(row) if row == lines.len() && current.is_empty() => FontLineMetrics {
                             line_height_wpu: 0,
                             ascender_wpu: 0,

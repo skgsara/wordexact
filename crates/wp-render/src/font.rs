@@ -1333,6 +1333,18 @@ impl FontMetricsProvider for FontCatalog {
         if let Some(width) = self.table_face(style).and_then(|face| face.width(ch)) {
             return width;
         }
+        if is_postscript_font(style) && !ch.is_ascii() && wp_core::export::unicode_to_winansi_opt(ch).is_none() {
+            // Not in the printer's font: WP prints such a character from its symbol fonts.
+            let family = match wp_core::base14_font_name(style).as_bytes()[0] {
+                b'H' => "Helve-WP",
+                b'C' => "Courier-WP",
+                _ => "Roman-WP",
+            };
+            let face = self.metrics_table.face(&FontStyle { family: family.into(), ..*style });
+            if let Some(width) = face.and_then(|face| face.width(ch)) {
+                return width;
+            }
+        }
         if is_line_printer(style) {
             return LINE_PRINTER_WIDTH_EM;
         }
