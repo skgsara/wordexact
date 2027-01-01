@@ -1532,7 +1532,7 @@ impl PageRenderer {
 
             // Graphics boxes behind text/tables (NoWrapBehind).
             for gbox in &page.graphics_boxes {
-                if gbox.wrap == BoxWrapType::NoWrapBehind {
+                if gbox.wrap == BoxWrapType::NoWrapBehind && !(is_draft && gbox.is_page_frame()) {
                     self.draw_graphics_box(
                         buf,
                         gbox,

@@ -812,7 +812,7 @@ impl Document {
         }
     }
 
-    fn note_prefix_mutated(&mut self) {
+    pub(crate) fn note_prefix_mutated(&mut self) {
         self.record_full_doc_dirty();
     }
 

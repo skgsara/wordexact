@@ -247,6 +247,7 @@ pub(super) struct RegionBoxes {
     top: Option<(usize, i32)>,
     /// The row of rooms beside the boxes that the text is in.
     row: BoxRow,
+    caps: Vec<super::drop_cap::PlacedCap>,
 }
 
 impl RegionBoxes {
@@ -306,6 +307,16 @@ impl RegionBoxes {
 
     pub(super) fn is_empty(&self) -> bool {
         self.exclusions.is_empty()
+    }
+
+    /// Large first letters and the room they take.
+    pub(super) fn add_cap(&mut self, cap: super::drop_cap::PlacedCap, area: BoxExclusion) {
+        self.caps.push(cap);
+        self.exclusions.push(area);
+    }
+
+    pub(super) fn take_caps(&mut self) -> Vec<super::drop_cap::PlacedCap> {
+        std::mem::take(&mut self.caps)
     }
 
     /// Attach the boxes to the lines they stand at, so that they move and split with them.
@@ -745,25 +756,8 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
         rules.push(rule(x + d, y + h, x + w, y + h));
         rules.push(rule(x + w, y + d, x + w, y + h));
     }
-    let [el, er, et, eb] = &border.edges;
-    let mut edge = |e: &Option<LineStyle>, vertical: bool, far: bool| {
-        let Some(style) = e else { return };
-        let mut style = style.clone();
-        let at = if far {
-            style.lines.reverse();
-            let gaps: Vec<u16> = style.lines.iter().map(|l| l.gap).skip(1).chain([0]).collect();
-            style.lines.iter_mut().zip(gaps).for_each(|(l, g)| l.gap = g);
-            (if vertical { w } else { h }) - style.thickness()
-        } else {
-            0
-        };
-        let (ex, ey, len) = if vertical { (x + at, y, h) } else { (x, y + at, w) };
-        style_rules(&mut rules, &style, vertical, ex, ey, len);
-    };
-    edge(et, false, false);
-    edge(eb, false, true);
-    edge(el, true, false);
-    edge(er, true, true);
+    let frame = LayoutRect { x_wpu: x, y_wpu: y, width_wpu: w, height_wpu: h, rgb: [0; 3] };
+    super::para_border::border_rules(&mut rules, &border, &frame);
 
     let wrap = s.wrap_type();
     let through = matches!(wrap, BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront);

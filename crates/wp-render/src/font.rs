@@ -1254,6 +1254,12 @@ fn printer_vertical(style: &FontStyle) -> Option<(i32, i32)> {
 }
 
 impl FontMetricsProvider for FontCatalog {
+    fn cap_height_em(&self, style: &FontStyle) -> i32 {
+        let Some(afm) = self.metrics_for(style) else { return 662 };
+        let table = self.table_face(style).and_then(|face| face.vertical);
+        printer_vertical(style).or(table).map_or(afm.cap_height, |v| v.0)
+    }
+
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
         if let Some(width) = self.table_face(style).and_then(|face| face.width(ch)) {
             return width;

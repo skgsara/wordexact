@@ -1106,6 +1106,9 @@ impl RawVariableFunction {
         if let Some((name, ..)) = self.ref_reveal_name() {
             return Some(name.to_string());
         }
+        if let Some(on) = self.hidden_text() {
+            return Some(if on { "Hidden On" } else { "Hidden Off" }.to_string());
+        }
         if let Some(numbering) = self.line_numbering() {
             return Some(if numbering.on { "Ln Num: On" } else { "Ln Num: Off" }.to_string());
         }
@@ -1142,7 +1145,10 @@ impl RawVariableFunction {
             (0xD4, 0x01) => "Thousands Sep",
             (0xD4, 0x02) => "Undrln Space",
             (0xD4, 0x03) => "Undrln Tab",
+            (0xD4, 0x15) => "Ptr Cmnd",
             (0xD4, 0x16) => "Kern",
+            (0xD4, 0x24) => "Just Lim",
+            (0xD4, 0x29) => "Ovrstk",
             (0xE0, 0x18) => "Hd Tbl Tab",
             (0xE0, 0x48) => "Hd Center on Pos",
             (0xE0, 0xC0) => "Hd Tab",
@@ -1157,6 +1163,7 @@ impl RawVariableFunction {
             (0xD3, 0x0E) => "Outline",
             (0xD3, 0x0F) => "Para Border",
             (0xD3, 0x13) => "Force",
+            (0xD3, 0x17) => "Dropcap Definition",
             (0xD4, 0x1C) => "Lang",
             (0xD4, 0x20) => "Date",
             (0xD4, 0x22) => "Date Fmt",

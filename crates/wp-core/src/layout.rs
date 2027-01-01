@@ -31,10 +31,12 @@ use reuse::{LayoutScratch, LineTops, PendingLine, WatermarkText};
 
 mod boxes;
 mod column_notes;
+mod drop_cap;
 mod indent;
 mod kept_lines;
 mod line_numbers;
 mod measure;
+mod page_border;
 mod page_end;
 mod paged;
 mod para_border;
@@ -248,6 +250,12 @@ pub trait FontMetricsProvider {
     /// Kerning adjustment between adjacent glyphs in rounded integer WPU.
     fn kern_wpu(&self, style: &FontStyle, left: char, right: char) -> i32;
 
+    /// Height of the capital letters in 1000-units-per-em.
+    fn cap_height_em(&self, style: &FontStyle) -> i32 {
+        let _ = style;
+        662
+    }
+
     /// Vertical line metrics in WPU.
     fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics;
 
@@ -377,6 +385,10 @@ impl FontMetricsProvider for AfmMetricsProvider {
             Some(afm) => line_metrics_from_afm(afm, style.size_50pt),
             None => FallbackMetrics.line_metrics_wpu(style),
         }
+    }
+
+    fn cap_height_em(&self, style: &FontStyle) -> i32 {
+        self.resolve(style).map_or(662, |afm| afm.cap_height)
     }
 
     fn is_fixed_pitch(&self, style: &FontStyle) -> bool {
@@ -785,6 +797,15 @@ fn is_zero_u8(v: &u8) -> bool {
 }
 
 impl LayoutGraphicsBox {
+    /// Whether this is no box of the document but a border or fill behind a page or paragraph.
+    /// Draft view does not show the one of a page.
+    pub fn is_page_frame(&self) -> bool {
+        self.token_index == 0
+            && self.anchor == crate::codes::BoxAnchor::Page
+            && self.wrap == crate::codes::BoxWrapType::NoWrapBehind
+            && matches!(&self.content, LayoutBoxContent::TextBox { lines } if lines.is_empty())
+    }
+
     /// The gradient or pattern behind the box as a picture.
     pub(crate) fn fill_graphic(&self) -> Option<crate::graphics::SharedGraphic> {
         let area = self.fill_rect.as_ref()?;
@@ -1045,7 +1066,7 @@ impl PageLayout {
             y_end = y_end.max(ry1);
         }
         // Boxes can reach below the last line, or stand above the first.
-        for b in &p.graphics_boxes {
+        for b in p.graphics_boxes.iter().filter(|b| !b.is_page_frame()) {
             let lines = b.caption_lines.iter().map(|l| (l.y_top_wpu, l.line_height_wpu));
             for (y, height) in std::iter::once((b.y_wpu, b.height_wpu)).chain(lines) {
                 y_start = y_start.min(y.max(0));
@@ -1456,6 +1477,11 @@ struct LayoutState {
     /// A Col Border code draws lines between the columns.
     column_border: Option<LineStyle>,
     line_numbers: line_numbers::LineNumbers,
+    /// A drop cap whose letters have not come yet.
+    drop_cap: Option<Arc<crate::drop_cap::DropCap>>,
+    /// What the large letters take from the lines of a header, footer or note.
+    cap_area: Option<BoxExclusion>,
+    page_border: Option<Arc<page_border::PageBorder>>,
     /// Page margins (left and right edge) while the margins above are those of a column or cell.
     box_frame: Option<(i32, i32)>,
     /// Font size in force before the first of the paired size codes (flag `0x87`) that are open.
@@ -1544,6 +1570,7 @@ fn is_page_level_token(token: &Token) -> bool {
                 || raw.center_page_mode().is_some()
                 || raw.delay_codes_spec().is_some()
                 || raw.sheet_code().is_some()
+                || page_border::is_code(raw)
         }
         _ => false,
     }
@@ -1634,6 +1661,9 @@ impl LayoutState {
             sheet_index: 0,
             column_border: None,
             line_numbers: Default::default(),
+            drop_cap: None,
+            page_border: None,
+            cap_area: None,
             box_frame: None,
             beside_boxes: Rc::default(),
             size_before_pair: None,
@@ -1807,6 +1837,10 @@ impl LayoutState {
                     }
                     handled = true;
                 }
+                if let Some(border) = page_border::PageBorder::read(raw, doc) {
+                    self.page_border = border;
+                    handled = true;
+                }
                 if let Some(d) = raw.header_distance_wpu() {
                     self.header_distance_wpu = d.max(0);
                     handled = true;
@@ -1947,6 +1981,7 @@ impl LayoutState {
             && self.parallel_resume.is_empty()
             && self.merge.is_plain()
             && !self.line_numbers.is_on()
+            && self.drop_cap.is_none()
     }
 
     /// Indents last to the end of their paragraph, where new paragraph format codes take over.
@@ -2059,6 +2094,10 @@ impl LayoutState {
                         }
                         _ => self.base_size_50pt = sz.max(50),
                     }
+                    handled = true;
+                }
+                if let Some(cap) = raw.drop_cap() {
+                    self.drop_cap = Some(Arc::new(cap));
                     handled = true;
                 }
                 if let Some(jcode) = raw.justification_code() {
@@ -3516,6 +3555,9 @@ fn layout_subdocument(
         sheet_index: 0,
         column_border: None,
         line_numbers: Default::default(),
+        drop_cap: None,
+        page_border: None,
+        cap_area: None,
         box_frame: None,
         beside_boxes: Rc::default(),
         size_before_pair: None,
@@ -3541,7 +3583,7 @@ fn layout_subdocument(
     let mut boxes = boxes::RegionBoxes::default();
     let mut art = SubdocumentText::default();
     let mut table_tokens: Option<TokenBuffer> = None;
-    let mut table_end = 0;
+    let (mut table_end, mut cap_end) = (0, 0);
 
     let push_pending = |mut item: PendingItem,
                         tok: &Token,
@@ -3604,7 +3646,7 @@ fn layout_subdocument(
                     None,
                     dummy_cursor,
                 );
-                (*line_margin_left, *line_margin_right) = state.line_margins();
+                (*line_margin_left, *line_margin_right) = drop_cap::margins(state, *y_top_wpu);
                 *line_just = state.justification;
                 *line_spacing_fp16 = state.line_spacing_fp16;
                 *current = tail;
@@ -3629,7 +3671,7 @@ fn layout_subdocument(
                 );
                 *cur_sub_wpu = 0;
                 *last_break_after = None;
-                (*line_margin_left, *line_margin_right) = state.line_margins();
+                (*line_margin_left, *line_margin_right) = drop_cap::margins(state, *y_top_wpu);
                 *line_just = state.justification;
                 *line_spacing_fp16 = state.line_spacing_fp16;
             }
@@ -3649,7 +3691,7 @@ fn layout_subdocument(
     };
 
     for (tok_index, tok) in sub_tokens.iter().map(page_end::wake).enumerate() {
-        if tok_index < table_end {
+        if tok_index < table_end.max(cap_end) {
             continue;
         }
         if let Token::RawFixed { code: 0xF1, payload } = tok {
@@ -3844,7 +3886,7 @@ fn layout_subdocument(
             last_char = None;
             last_break_after = None;
             state.start_paragraph();
-            (line_margin_left, line_margin_right) = state.line_margins();
+            (line_margin_left, line_margin_right) = drop_cap::margins(&state, y_top_wpu);
             line_just = state.justification;
             line_spacing_fp16 = state.line_spacing_fp16;
             continue;
@@ -3877,7 +3919,7 @@ fn layout_subdocument(
                     cur_sub_wpu = 0;
                     last_char = None;
                     last_break_after = None;
-                    (line_margin_left, line_margin_right) = state.line_margins();
+                    (line_margin_left, line_margin_right) = drop_cap::margins(&state, y_top_wpu);
                     line_spacing_fp16 = state.line_spacing_fp16;
                 }
             }
@@ -3887,7 +3929,7 @@ fn layout_subdocument(
             if current.is_empty() {
                 state.before_line();
                 line_just = state.justification;
-                (line_margin_left, line_margin_right) = state.line_margins();
+                (line_margin_left, line_margin_right) = drop_cap::margins(&state, y_top_wpu);
                 line_spacing_fp16 = state.line_spacing_fp16;
             }
             continue;
@@ -3909,6 +3951,22 @@ fn layout_subdocument(
             }
         }
 
+        if let Some(cap) = drop_cap::due(&mut state, &current, tok) {
+            let tokens = &*table_tokens.get_or_insert_with(|| TokenBuffer::from_vec(sub_tokens.to_vec()));
+            let place = (line_margin_left + div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU) as i32, y_top_wpu);
+            let room = drop_cap::place(&cap, doc, tokens, tok_index, place, lines.len(), &state, metrics, options);
+            if let Some(room) = room {
+                y_top_wpu += room.text_down_wpu;
+                state.cap_area = Some(room.area);
+                boxes.add_cap(room.cap, room.area);
+                for gap in room.gaps {
+                    cur_sub_wpu += gap.sub_wpu_width;
+                    current.push(gap);
+                }
+                cap_end = room.next;
+                continue;
+            }
+        }
         let eff_max_sub = (state.page_width_wpu - line_margin_left - line_margin_right).max(MIN_LINE_WPU)
             as i64
             * SUB_WPU_PER_WPU;
@@ -3970,6 +4028,7 @@ fn layout_subdocument(
         );
     }
 
+    drop_cap::finish(boxes.take_caps(), &mut lines, &mut art.fills, &mut art.rules);
     boxes.finish(&mut lines);
     for g in lines.iter_mut().flat_map(|l| &mut l.glyphs) {
         g.token_index = 0;
@@ -4108,6 +4167,9 @@ fn build_page_number_line(
         sheet_index: 0,
         column_border: None,
         line_numbers: Default::default(),
+        drop_cap: None,
+        page_border: None,
+        cap_area: None,
         box_frame: None,
         beside_boxes: Rc::default(),
         size_before_pair: None,
@@ -5161,6 +5223,19 @@ fn layout_region_lines(
                     min_room_wpu(&state, metrics),
                 );
         }
+        if let Some(cap) = drop_cap::due(&mut state, &current, tok) {
+            let before: i64 = current.iter().map(|it| it.sub_wpu_width).sum();
+            let x = line_margin_left + div_round_i64(before, SUB_WPU_PER_WPU) as i32;
+            let place = (x, y_top_wpu);
+            if let Some(room) = drop_cap::place(&cap, doc, tokens, idx, place, lines.len(), &state, metrics, options) {
+                y_top_wpu += room.text_down_wpu;
+                boxes.add_cap(room.cap, room.area);
+                room.gaps.into_iter().for_each(|gap| current.push(gap));
+                margins_line = lines.len();
+                idx = room.next;
+                continue;
+            }
+        }
         let mut max_sub = (state.page_width_wpu - line_margin_right - line_margin_left).max(120)
             as i64
             * SUB_WPU_PER_WPU;
@@ -5350,7 +5425,8 @@ fn layout_region_lines(
             if !lines.is_empty() && y_top_wpu + lh > max_y {
                 stopped_reason = RegionStopReason::OverflowY;
                 stopped_at_tok = line_start_tok;
-                y_top_wpu += boxes.finish(&mut lines);
+                drop_cap::finish(boxes.take_caps(), &mut lines, &mut fills, &mut rules);
+    y_top_wpu += boxes.finish(&mut lines);
                 return RegionLayoutOutput {
                     lines,
                     fills,
@@ -5383,6 +5459,7 @@ fn layout_region_lines(
         );
     }
 
+    drop_cap::finish(boxes.take_caps(), &mut lines, &mut fills, &mut rules);
     y_top_wpu += boxes.finish(&mut lines);
     RegionLayoutOutput {
         lines,
@@ -7331,6 +7408,7 @@ fn layout_single_page(
         );
         page_uses_total_pages |= chrome_uses_total;
 
+        let page_border = page_border::draw(&state);
         let page_margin_left = state.margin_left_wpu;
         let page_margin_right = state.margin_right_wpu;
         let page_margin_top = state.margin_top_wpu;
@@ -7403,6 +7481,7 @@ fn layout_single_page(
         let mut block_protect_end: Option<usize> = None;
         // Paragraph borders on this page.
         let mut frames: Vec<para_border::Frame> = Vec::new();
+        let mut caps: Vec<drop_cap::PlacedCap> = Vec::new();
         // Lines, rules, fills and footnotes on the page above that line.
         let mut above_block_protect = [0usize; 4];
         let mut cancel_next_hyphen = false;
@@ -8663,6 +8742,30 @@ fn layout_single_page(
                     None => empty_to_page_end = true,
                 }
             }
+            if let Some(cap) = drop_cap::due(&mut state, &current, tok) {
+                let x = line_margin_left + div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU) as i32;
+                let place = (x, y_top_wpu);
+                let room = drop_cap::place(&cap, doc, tokens, idx, place, lines.len(), &state, metrics, options);
+                if let Some(room) = room {
+                    max_inspected_tok = max_inspected_tok.max(room.next);
+                    if !lines.is_empty() && y_top_wpu + room.height_wpu > chrome.body_bottom_wpu {
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = line_start_tok;
+                        next_page_state = line_start_state.clone();
+                        next_page_f1 = line_start_f1;
+                        break;
+                    }
+                    y_top_wpu += room.text_down_wpu;
+                    active_exclusions.push(room.area);
+                    for gap in room.gaps {
+                        cur_sub_wpu += gap.sub_wpu_width;
+                        current.push(gap);
+                    }
+                    caps.push(room.cap);
+                    idx = room.next;
+                    continue;
+                }
+            }
             match tok {
                 Token::HardReturn => {
                     let fb = default_metrics_for(&state, metrics);
@@ -9680,7 +9783,8 @@ fn layout_single_page(
             }
         }
 
-        para_border::draw(frames, &lines, &mut table_fills, &mut table_rules);
+        let patterns = para_border::draw(frames, &lines, &mut table_fills, &mut table_rules);
+        drop_cap::finish(caps, &mut lines, &mut table_fills, &mut table_rules);
 
         // Center Current Page / Center Pages: vertically center body content between margins.
         if (state.center_current_page || state.center_pages) && !lines.is_empty() {
@@ -9851,6 +9955,8 @@ fn layout_single_page(
         }
         // Their tokens belong to other texts, not to that of the document.
         graphics_boxes[body_boxes..].iter_mut().for_each(|b| b.token_index = 0);
+        graphics_boxes.extend(patterns);
+        graphics_boxes.splice(0..0, page_border);
         let mut bookmark_targets: BTreeMap<String, i32> = BTreeMap::new();
         for (_, name, by) in bookmark_log {
             bookmark_targets.entry(name).or_insert(by);

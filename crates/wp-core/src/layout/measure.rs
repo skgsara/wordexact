@@ -154,6 +154,10 @@ fn two_styles<T: Copy>(
 }
 
 impl FontMetricsProvider for CachedMetrics<'_> {
+    fn cap_height_em(&self, style: &FontStyle) -> i32 {
+        self.inner.cap_height_em(style)
+    }
+
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
         let at = ch as usize;
         if at >= 128 {

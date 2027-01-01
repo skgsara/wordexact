@@ -16,8 +16,8 @@ use crate::wpd::prefix::{
 
 const PACKET_BOX_STYLE: u8 = 0x41;
 const PACKET_LINE_STYLE: u8 = 0x42;
-const PACKET_FILL: u8 = 0x43;
-const PACKET_BORDER: u8 = 0x44;
+pub(crate) const PACKET_FILL: u8 = 0x43;
+pub(crate) const PACKET_BORDER: u8 = 0x44;
 const PACKET_LINE_COMPANION: u8 = 0x45;
 const PACKET_EQUATION_CACHE: u8 = 0x64;
 
@@ -234,6 +234,11 @@ fn style_sections(pkt: &PrefixPacket) -> Option<(Vec<u16>, Sections<'_>)> {
     let kids = pkt.child_ids()?;
     let at = 2 + kids.len() * 2;
     Some((kids, Sections(pkt.data.get(at + 2..)?)))
+}
+
+/// The name field of a line, fill or border style: see [`name_field`].
+pub(crate) fn style_name(prefix: &WpdPrefix, pid: u16) -> Option<&[u8]> {
+    style_sections(prefix.packet_by_id(pid)?)?.1.next().filter(|name| name.len() >= 4)
 }
 
 fn read_line_style(prefix: &WpdPrefix, pid: u16) -> Option<LineStyle> {
@@ -794,7 +799,7 @@ fn sized(out: &mut Vec<u8>, field: &[u8]) {
 
 /// Name field of a style packet: WP's own number, or the length of a name and the name. WP takes
 /// styles with the same name field for one style.
-fn name_field(id: Option<i16>, name: &str) -> Vec<u8> {
+pub(crate) fn name_field(id: Option<i16>, name: &str) -> Vec<u8> {
     match id {
         Some(id) => [vec![0, 0], id.to_le_bytes().to_vec()].concat(),
         None => {
@@ -804,7 +809,7 @@ fn name_field(id: Option<i16>, name: &str) -> Vec<u8> {
     }
 }
 
-fn style_packet(kids: &[u16], fields: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn style_packet(kids: &[u16], fields: &[Vec<u8>]) -> Vec<u8> {
     let mut body = Vec::new();
     fields.iter().for_each(|f| sized(&mut body, f));
     let mut out = (kids.len() as u16).to_le_bytes().to_vec();
@@ -814,7 +819,7 @@ fn style_packet(kids: &[u16], fields: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Find a packet with the same data, or add it.
-fn ensure_packet(prefix: &mut WpdPrefix, ty: u8, flags: u8, data: Vec<u8>) -> u16 {
+pub(crate) fn ensure_packet(prefix: &mut WpdPrefix, ty: u8, flags: u8, data: Vec<u8>) -> u16 {
     match prefix.packets.iter().find(|p| p.packet_type == ty && p.data == data) {
         Some(p) => p.id,
         None => prefix.append_packet(flags, ty, 1, data),
@@ -822,6 +827,16 @@ fn ensure_packet(prefix: &mut WpdPrefix, ty: u8, flags: u8, data: Vec<u8>) -> u1
 }
 
 fn ensure_line_style(prefix: &mut WpdPrefix, style: &LineStyle) -> u16 {
+    let name = match style.lines.first() {
+        Some(l) => format!("Line {}-{:02X}{:02X}{:02X}", style.thickness(), l.rgb[0], l.rgb[1], l.rgb[2]),
+        None => "Line".into(),
+    };
+    line_style_packet(prefix, style, &name)
+}
+
+/// The packet of a line style, added if it is not there. WP's own styles are stored by their
+/// number and not by `name`.
+pub(crate) fn line_style_packet(prefix: &mut WpdPrefix, style: &LineStyle, name: &str) -> u16 {
     let id = style.system_id();
     let mut body = vec![0];
     body.extend((style.thickness().clamp(0, 0xFFFF) as u16).to_le_bytes());
@@ -834,11 +849,7 @@ fn ensure_line_style(prefix: &mut WpdPrefix, style: &LineStyle) -> u16 {
         r.extend([100, 0, l.dash]);
         sized(&mut body, &r);
     }
-    let name = match style.lines.first() {
-        Some(l) => format!("Line {}-{:02X}{:02X}{:02X}", style.thickness(), l.rgb[0], l.rgb[1], l.rgb[2]),
-        None => "Line".into(),
-    };
-    let data = style_packet(&[], &[name_field(id, &name), body]);
+    let data = style_packet(&[], &[name_field(id, name), body]);
     ensure_packet(prefix, PACKET_LINE_STYLE, 0x09, data)
 }
 

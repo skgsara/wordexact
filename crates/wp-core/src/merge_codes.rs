@@ -161,20 +161,41 @@ pub(crate) struct MergeView {
     display: MergeDisplay,
     hidden: u16,
     opening: bool,
+    /// Text with the attribute Hidden is shown (View > Hidden Text).
+    shows_hidden_text: bool,
+    /// Inside text with that attribute.
+    in_hidden_text: bool,
 }
 
 impl MergeView {
     pub(crate) fn new(prefix: Option<&WpdPrefix>) -> Self {
-        Self { display: merge_display(prefix), ..Self::default() }
+        Self {
+            display: merge_display(prefix),
+            shows_hidden_text: prefix.is_some_and(crate::document_settings::shows_hidden_text),
+            ..Self::default()
+        }
     }
 
     /// Nothing is hidden and no command is open, so plain characters are shown as they are.
     pub(crate) fn is_plain(&self) -> bool {
-        self.hidden == 0 && !self.opening
+        self.hidden == 0 && !self.opening && (self.shows_hidden_text || !self.in_hidden_text)
     }
 
     pub(crate) fn show(&mut self, tok: &Token) -> MergeShown {
         let opening = std::mem::replace(&mut self.opening, false);
+        if let Token::RawVariable(rv) = tok {
+            if let Some(on) = rv.hidden_text() {
+                self.in_hidden_text = on;
+                return MergeShown::Nothing;
+            }
+        }
+        if self.in_hidden_text {
+            // WP's formatter encloses such text in its own marks for text that is not shown.
+            let mark = matches!(tok, Token::RawSingleByte(HIDDEN_TEXT_ON | HIDDEN_TEXT_OFF));
+            if mark || !self.shows_hidden_text && is_shown(tok) {
+                return MergeShown::Nothing;
+            }
+        }
         match tok {
             // Outside merge codes this is text below the end of a row of fixed height.
             Token::RawSingleByte(HIDDEN_TEXT_ON) if opening || self.hidden == 0 => {
@@ -211,17 +232,18 @@ impl MergeView {
                     (_, MergeCode::Off(_)) => MergeShown::Text(")".into()),
                 }
             }
-            _ if self.hidden > 0
-                && (tok.to_plain_text().is_some()
-                    || tok.is_line_break()
-                    || tok.is_tab()
-                    || matches!(tok, Token::RawVariable(rv) if rv.note_on().is_some())) =>
-            {
-                MergeShown::Nothing
-            }
+            _ if self.hidden > 0 && is_shown(tok) => MergeShown::Nothing,
             _ => MergeShown::NotMerge,
         }
     }
+}
+
+/// Text, line ends, tabs and notes: what hidden text takes from the page.
+fn is_shown(tok: &Token) -> bool {
+    tok.to_plain_text().is_some()
+        || tok.is_line_break()
+        || tok.is_tab()
+        || matches!(tok, Token::RawVariable(rv) if rv.note_on().is_some())
 }
 
 impl RawVariableFunction {

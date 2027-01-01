@@ -6,12 +6,15 @@
 
 pub mod afm;
 pub mod atomic_file;
+pub mod border_styles;
 pub mod chart;
 pub mod codes;
 pub mod compare;
 pub mod convert;
 pub mod dates;
 pub mod document;
+pub mod document_settings;
+pub mod drop_cap;
 pub mod equation;
 pub mod export;
 pub mod filename;
