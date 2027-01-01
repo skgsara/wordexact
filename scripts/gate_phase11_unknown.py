@@ -192,7 +192,7 @@ def equation(s):
            **{"def": {"kind": "equation", "anchor": "paragraph", "horiz_align": "center", "width_wpu": 4000, "height_wpu": 800}})
     s.enter()
     s.enter()
-    for source in ("left ( stack {alpha # beta} right ) ^2", "longdiv 5 25", "M bar + matrix {a & b # c & d}"):
+    for source in ("2 left ( stack {alpha # beta} right )", "longdiv 5 25", "M bar + matrix {a & b # c & d}"):
         s.send(cmd="insert_styled_box", style="Inline Equation", text=source, equation_size_50pt=900,
                equation_rgb=[255, 0, 0, 100], equation_face="Times New Roman")
         s.enter()

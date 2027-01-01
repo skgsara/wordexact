@@ -737,6 +737,8 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
         let base = if beside { room } else { w };
         cap_w = match s.caption_width.0 & 3 {
             0 => i32::from(s.caption_width.1),
+            // Above or below the box an automatic width is that of the box: the share is for the sides.
+            2 if !beside => w,
             _ => (i64::from(base) * share / 0xFFFF) as i32,
         }
         .clamp(300, room.max(300));
