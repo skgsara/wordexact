@@ -41,7 +41,18 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   paragraph end.
   An indent that finds no stop there either starts over at the margin of the paragraph.
 - An indent holds to the end of the paragraph, also across soft page and column ends. A hard page or a
-  hard return ends it. A double indent moves the right margin in by the same distance.
+  hard return ends it.
+- The stop before a position is the nearest tab stop to its left. The place a tab set is measured from
+  counts as a stop (WP 8.1 writes it as a first entry at 0): the left edge of the paper, or for stops
+  that go with the margin the place `margin - origin`, which is the margin itself if the set was stored
+  with origin 0. Nothing lies left of the place 348 from the left edge of the paper, the leftmost one
+  WP's printer reaches; a stop further left, or no stop at all, means that place.
+- A double indent (`E0 38`) moves the right margin in by the distance from the stop before its own stop
+  to its own stop. A double indent that would leave no room between the two indents is passed over
+  (20 WPU of room are enough, 0 is not).
+- Back Tab (`E0 00`) moves the pen to the stop before it, also after text; what follows is printed over
+  the text, and the line is measured from the pen. Several in a row go back stop by stop. With nothing
+  but tabs before it on the line, the line starts at that stop.
 - `E0 10` and `E0 12` are hard left tabs and stay left tabs at any stop; `E0 11` and `E0 13` take the
   kind of the stop.
 - Right, center and decimal text that is too wide for its place goes back over the text before it. Text
@@ -49,8 +60,9 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 - `D3 0A` to `0D` (paragraph spacing, first line, left and right adjustment) take effect in the next paragraph.
 - Binding offset `D1 0F` (edge u8: 0 left, 1 right, 2 top, 3 bottom; width u16) adds to the margin of its
   edge on pages with an odd number, and to that of the opposite edge on even ones. Tab stops, tables, columns,
-  headers, footers, notes and page numbers move along. A code in the middle of a page holds for the whole
-  page in WP; here for the text that follows it.
+  headers, footers, notes and page numbers move along. A code in the middle of a page holds for the text
+  that follows it, in WP's window as here (measured 2026-12-31: a line, the code for 600 at the left
+  edge, two more lines; the first line starts at 1200 and the others at 1800). WP's print was not checked.
 
 ### Codes WP puts in itself
 
@@ -139,6 +151,28 @@ descriptors in the test files and a guess by kind for others.
 - A descriptor with bytes 20 and 21 = `00 10` is a printer font. WP has only four kinds of these: Times,
   Univers, Courier and a narrow fixed-pitch one (average width below `3C`).
 - WP writes the metrics of the chosen face and prints with it, so the choice decides the line breaks.
+- The two fixed-pitch printer faces cannot be scaled; WP's window lays them out in the sizes they have
+  (`font_choice::printer_size`):
+
+  | Face | Size asked for (1/50 pt) | Letter | Line |
+  |---|---|---|---|
+  | Courier | 199 to 236 and 296 to 527 | 100 (12 to the inch) | 166 |
+  | Courier | any other; measured 10 to 198, 237 to 295 and 528 to 3000 | 120 (10 to the inch) | 200 |
+  | Line printer | any; measured 100 to 1600 | 72 (16.67 to the inch) | 149 |
+
+  These edges are those of one font descriptor (`Prestige Elite 16.67cpi` of `eeb3`). WP chooses by
+  descriptor: `Courier 12cpi` of `2ad3` gets the 10 point face from 205 to 241 and from 250 to 550, and
+  the 12 point one up to 203, at 245 and from 555 on. Both agree on 205 to 236, 296 to 527, up to 198
+  and from 555 on; wordexact uses the first descriptor's edges for every such font.
+  A size attribute on these faces is not a scaled size in WP either, and is not implemented: Large on
+  12 point Courier gives a proportional face (21 letters 3987 wide, line 264), Large on 7 point Courier
+  the 12 point one, Fine on 12 point Courier the line printer face, Fine on 7 and 10 point a face about
+  79 wide with lines of 124. wordexact takes the Courier size nearest the scaled size by the table above.
+  Where the 8 WPU lie by which the line printer's line is higher than a third of
+  8.5 point is not measured either; wordexact puts them above the letters.
+  WP's PostScript print scales these faces instead, so such a file can have other page ends in print:
+  `eeb3` has 11 pages in the window and 7 in print, `dfca` 17 and 14, `2ad3` 31 and 30. wordexact
+  follows the window here.
 
 The faces themselves are Corel's and cannot be shipped. So wordexact keeps the widths apart from the
 letters (`crates/wp-render/src/metrics_table.rs`), and any font can draw.
@@ -147,6 +181,16 @@ letters (`crates/wp-render/src/metrics_table.rs`), and any font can draw.
   `crates/wp-render/assets/metrics/printer-faces.txt`. They were measured: test documents with every character
   at a size of 3000 units were laid out by WP 8.1, and the distance from one character to the next in its
   output is the width. The project owner approved shipping numbers measured in this way (2026-12-31).
+- The ASCII widths (33 to 126) of 14 of WP's own faces come with the project too:
+  `crates/wp-render/assets/metrics/wp-faces.txt`, made by `python3 scripts/measure_wp_widths.py`. It sets
+  every character at 60 point, where WP's advance in WPU is the width in 1/1000 em, four to a line, and a
+  macro reads `?Position` after each character. Faces: Roman-WP, Bitstream Arrus and Helve-WP in four
+  styles each, Humanist 521 Condensed and Bold Condensed. A second run gave the same numbers. Bold text
+  in Helve-WP has the widths WP gives it (`A` 711, `M` 821), which are not those of Helvetica Bold.
+  WP's `|` is wider than the face's own (515 in Roman-WP).
+  The characters of sets 1 and 4 were measured in Roman-WP as well but are left out: with them fewer
+  line ends of the test files equal WP's (20,040 against 20,060 with Corel's faces visible), so in running
+  text WP takes some of them from elsewhere.
 - Not measured: WP character sets 5, 6, 8 and 10 and one character of set 4 in Times Bold Italic and Univers Italic. Times Bold and Univers
   upright stand in for them, marked by `like` in the file.
 - Widths copied from Corel's font metrics files are not measurements and must not be added. For other faces
@@ -189,16 +233,24 @@ Run without Corel's fonts, that is from a folder without `reference/`:
 | Before this work (native and shipped counted from 19,186 line ends) | 164, not counted | 33, 7,535 | 90, not counted |
 | Bundled fonts only | 258, 103,613 (77.7 %) | 46, 13,787 (67.9 %) | 90, 264 |
 | and groff's HP metrics (GPL, test only) | 253, 119,644 (89.7 %) | 45, 16,164 (79.6 %) | 90, 266 |
-| and measured widths of the 6 printer faces (**what a build has today**) | 258, 121,327 (91.0 %) | 46, 19,583 (96.4 %) | 90, 266 |
+| and measured widths of the 6 printer faces (`what a build has today`, before 2026-12-31) | 258, 121,327 (91.0 %) | 46, 19,583 (96.4 %) | 90, 266 |
 | and widths of 33 Corel and Bitstream faces from their metrics files (local only) | 258, 121,442 (91.0 %) | 46, 19,883 (97.9 %) | 96, 296 |
+| 2026-12-31: tab stops, sizes of the fixed-pitch printer faces, merge commands | 239, 127,596 (95.7 %) | 46, 19,760 (97.3 %) | 93, 266 |
+| and measured widths of 14 of WP's own faces (**what a build has now**) | 239, 127,632 (95.7 %) | 46, 19,802 (97.5 %) | 97, 294 |
+| the same with Corel's faces visible | 239, 127,713 (95.7 %) | 46, 20,060 (98.8 %) | 99, 296 |
 
-The last two lines were counted after the repairs of 2026-12-31, the last one with the installed Corel
-faces visible (95 shipped files without them); the lines above were counted before.
+The line `what a build has today` and the one below it were counted after the repairs of 2026-12-31,
+the second with the installed Corel faces visible (95 shipped files without them); the lines above
+them were counted before.
+
+The last three lines count a native or shipped file as equal in pages if its count equals that of WP's
+window or that of WP's print (`printed_pages` in the cache; for the legacy files only the window count
+is there). Counted the same way, the state before these three lines was 238, 121,328 legacy; 46, 19,583
+native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 296.
 
 ### Known differences
 
-- `planweek` prints 2 pages in WP and 1 here. `packing`, `qcashflw` and `sign4`: WP's print has 1 page as here; only
-  the page count in WP's window is 2.
+- `packing`, `qcashflw` and `sign4`: WP's print has 1 page as here; only the page count in WP's window is 2.
 - Four long WP 5.x files (`a155`, `8a07`, `698f`, `1fb0`) make up most of the unequal line ends. For the
   two that were printed, WP's print agrees with wordexact and not with the view WP saved.
 - Imported equations are 5 to 15% too high.
@@ -207,3 +259,103 @@ faces visible (95 shipped files without them); the lines above were counted befo
   to the next tab, centered, would begin, so more words can stay on the line, beyond the margin.
 - Dot leaders: WP puts the dots on a grid of the page (every 7.2 pt at 12 points), wordexact begins it at the text.
 - Bullets and symbols of sets 4, 5 and 6 come from fonts of other widths.
+- `planweek`: 2 pages here without Corel's faces, 1 with them; WP's window has 1 and its print 2.
+- Lines below 2.6 point are too high here (63 against 57 at 2 point, 64 against 62 at 2.28 point); from
+  2.6 point on the heights are equal.
+
+### Pages that differ from WP's window, measured with the cursor walk (2026-12-31)
+
+- `c4ad` page 20: the text is in Roman-WP. With the free face that draws it here one line is 1 WPU short
+  of the margin and stays whole; WP's line is a few WPU longer and wraps, and a protected block then
+  moves to the next page. With Corel's Roman-WP visible every line end of the page equals WP's. The
+  cause was the width table of this face; with the measured widths of section 6, 444 of the
+  file's 445 line ends and its page count equal WP's.
+- `44de` page 7 (9 pages here, 10 in WP): WP's text area ends at 12802, here at 12827; the footnote
+  block is 615 high in both. The footer is `[Font Size 9.96pt]`, a file name code (`D4 2E` .. `D4 2F`),
+  `[Font Size 11.46pt]`, Flush Right, hard return. Here it is 190 + 215 high, in WP 25 more. The two
+  size codes carry flags `87` and `86` (a pair WP wrote itself). With the first flag changed to `80`
+  WP's text area also ends at 12827; with other sizes written into either code WP's does not move. A
+  footer `[Font Size 9.96pt]small[Font Size 11.46pt]` and a hard return, without the pair flags and the
+  file name, takes 190 + 215 in WP as here. What the pair flags change is not known.
+- `d822`, pages with Header A (18, 20, 22, ...): WP's text starts at 1945, here at 1420. The header
+  holds a vertical graphics line (`DF 02`), five line ends `B0` whose stored bounds (`E2 00`) leave
+  1 WPU of room, a hard return and an indent. WP gives it 7 lines of 224; here it is as high as the
+  graphics line (1043). Header B, with a horizontal line (`DF 01`), is 7 lines high in both.
+- A font size code at the end of a line, before or after Flush Right, Center, a tab or an indent,
+  does not raise the line in WP (10 point text, 24 point code: the line stays 190); a space after the
+  code does. wordexact agrees in all 16 cases tried.
+
+## 9. Measuring with the cursor walk
+
+`python3 scripts/wp_line_probe.py --display N file.wpd ...` opens each file in live WP 8.1 and lets a
+PerfectScript macro walk down line by line. For each line it records `?Page`, `?Line` (top of the
+line) and `?Position` at the end and at the start of the line, converts inches to WPU, and prints them
+beside the lines of `wp-cli layout`; unequal rows are marked. It also keeps WP's reflowed copy
+(`--save-docs`), whose soft line ends are counted as in the comparison. About 20 seconds a document.
+
+Reading the result:
+
+- At the start of a line the cursor stands in front of indent and tab codes, so the first line of an
+  indented paragraph reads as starting at the margin.
+- `?Line` does not include a top or bottom binding offset.
+- Inside balanced columns `?Line` can be stale; use the codes of the reflowed copy there.
+- At a page end the walk can skip a line or two (seen once after many narrow lines); the stored soft
+  line ends are not affected.
+- WP lays a file out only as far as the cursor has been. A copy saved after a short walk has no line
+  and page ends beyond that place.
+- In a table cell the walk does not advance (`?Line` stays at the first line of the cell). Start below
+  the table, or walk upwards from the next page.
+- Stored soft line and page ends are removed before WP opens a file, as in the comparison, because WP
+  keeps them where it sees no reason to lay out again. `--keep-soft-ends` leaves the file as it is.
+
+Measured with it on 2026-12-31 (12 point Times, margins 1200, right margin at 9000):
+
+| Document | WP |
+|---|---|
+| `[Tab][Tab]in two[Back Tab]back` | ends at 2778: `back` starts at 2400 |
+| `pi rho sigma tau` + 1, 2, 3 Back Tabs + `x` | `x` ends at 2500, 1900, 1300 |
+| `ab cd` + 2 and 4 Back Tabs + `x` | 700 and 448 |
+| `exact[Tab][Back Tab]x`; `[Tab]pi rho[Tab][Back Tab]x` | 1300; 1900 |
+| stops 2000, 3300, 5000 from the paper edge; text to beyond 3300 + 2 and 3 Back Tabs + `x` | 2100 and 448 |
+| Back Tab at the line start with stops from the paper edge at 2000..; 300..; 700..; twice with 700.. | `x` at 348; 348; 700; 348 |
+| Back Tab at the line start with stops 0, 2000, 3300, 5000 from the margin (origin 0) | 348 |
+| 1 double indent, default stops | lines from 1800 to at most 8400 |
+| 5, 6, 7, 8 double indents, default stops | from 4200 to 6000; 4800 to 5400; as 6; as 6 |
+| 1 double indent, stops 2400, 4800 from the paper edge | from 2400, last letter at 6884 (limit 6948) |
+| the same, 2 double indents | as 1 (the second leaves no room) |
+| stops 1800, 2400 from the paper edge, 1 and 2 | from 1800, at 7514 (7548); from 2400, at 6884 (6948) |
+| stops 0, 1200, 2400 from the margin (origin 0), 1 | from 2400, at 7745 (7800) |
+| stops 0, 600, 1200, 2400, 4800 from the margin (origin 0), 1 | from 1800, at 8375 (8400) |
+| stops at 0 and at 3890, 3900 or 3950 from the margin (origin 0), 1 | from 5090 to 5110; passed over; passed over |
+| stops stored as 1200, 1800, 2400 with origin 1200 (so one is at the margin): 1 double indent; indent and Back Tab; indent, `y`, 2 Back Tabs | lines from 1800 to at most 8400; `x` at 1200; `x` at 1200 |
+
+The tab sets of these documents were written by wordexact, which like WP 8.1 begins every set with an
+entry at 0. A converted WP 5.1 file (`2830` of the corpus: margin 1500, stops stored from 2100 on with
+origin 1500, no entry at the margin) has its double-indented lines broken by WP as if the right margin
+moved in by 2100 - 348.
+
+Fixed-pitch printer faces (the font codes of `eeb3` and `2ad3` with other sizes written into them, 20 `M`
+and a line with `x` at each size):
+
+| Face and sizes (1/50 pt) | Letter, line |
+|---|---|
+| Courier 300, 350, 400, 425, 450, 500, 510, 520, 521 to 527, 297, 299 | 100, 166 |
+| Courier 250, 260, 280, 290, 291, 293, 295, 528, 529, 530, 540, 549, 550, 600, 650 to 1200 | 120, 200 |
+| Line printer 250, 300, 350, 400, 425, 426, 450, 500, 600, 800 | 72, 149 |
+
+Measured again in review, each size in a document of its own and all in one (no difference), with a size
+code and a face code both carrying the size:
+
+| Face and sizes (1/50 pt) | Letter, line |
+|---|---|
+| Courier (`Prestige Elite 16.67cpi` of `eeb3`) 199, 200, 225 to 236, 296, 297, 410, 527 | 100, 166 |
+| the same, 10 to 198, 237 to 295, 528, 1300, 2400, 3000 | 120, 200 |
+| Courier (`Courier 12cpi` of `2ad3`) 205 to 223, 225, 235, 240, 241, 250 to 295, 296, 350, 500, 527 to 550 | 100, 166 |
+| the same, 150, 190, 200, 201, 203, 245, 555 to 601, 700, 1000 | 120, 200 |
+| Line printer (`LinePrinter Regular` of `2ad3`) 100, 200, 1000, 1600; 350 and 600 in bold | 72, 149 |
+
+A face code alone (`D4 1A`) with another size in it does not change the size in WP.
+
+Real files after this rule (soft line ends equal to WP's): `eeb3` 123 of 123 (before 38), `dfca` 211 of 211
+(before 127), `2ad3` 365 of 381 (before 364); their page counts are now those of WP's window.
+

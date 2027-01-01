@@ -1608,7 +1608,7 @@ impl LayoutState {
 
     fn effective_style_and_offset(&self, ch: char) -> (char, FontStyle, i32) {
         if self.attr_counts == [0; 18] {
-            let size_50pt = self.base_size_50pt.max(50);
+            let size_50pt = crate::font_choice::printer_size(&self.base_family, self.base_size_50pt.max(50));
             return (
                 ch,
                 FontStyle {
@@ -1656,6 +1656,7 @@ impl LayoutState {
         }
 
         let size_50pt = ((self.base_size_50pt as u64 * pct as u64 + 50) / 100).max(50) as u32;
+        let size_50pt = crate::font_choice::printer_size(&self.base_family, size_50pt);
         let style = FontStyle {
             family: self.base_family.clone(),
             bold: self.has(Attribute::Bold),
@@ -2680,8 +2681,8 @@ fn make_merge_pending_item(
     if let Some((_, _, dec)) = &mut item.glyph {
         dec.color_rgb = MERGE_CODE_RGB;
     }
-    // A line can also end before the parameters.
-    item.can_break_after |= ch == '(';
+    // A line can also end before the parameters and after the closing bracket.
+    item.can_break_after |= ch == '(' || ch == ')';
     item
 }
 
@@ -3714,7 +3715,7 @@ fn layout_subdocument(
         }
         if let Token::RawVariable(rv) = tok {
             let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
-            if indent::apply(rv, &mut current, margins, &mut state, metrics, options) {
+            if indent::apply(rv, 0, &mut current, margins, &mut state, metrics, options) {
                 cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
                 last_break_after = current.iter().rposition(|it| it.can_break_after);
                 continue;
@@ -4644,7 +4645,7 @@ fn layout_region_lines(
                 continue;
             }
             MergeShown::Text(text) => {
-                if text != ")" && !current.is_empty() {
+                if !current.is_empty() {
                     last_break_after = Some(current.len() - 1);
                 }
                 Some(text)
@@ -4900,7 +4901,7 @@ fn layout_region_lines(
         }
         if let Token::RawVariable(rv) = tok {
             let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
-            if indent::apply(rv, &mut current, margins, &mut state, metrics, options) {
+            if indent::apply(rv, idx, &mut current, margins, &mut state, metrics, options) {
                 last_break_after = current.iter().rposition(|it| it.can_break_after);
                 idx += 1;
                 continue;
@@ -7751,8 +7752,8 @@ fn layout_single_page(
                         continue;
                     }
                     MergeShown::Text(text) => {
-                        // A line can end before the name of a command.
-                        if text != ")" && !current.is_empty() {
+                        // A line can end before the name of a command and before its closing bracket.
+                        if !current.is_empty() {
                             last_break_after = Some(current.len() - 1);
                             last_break_state = state.clone();
                             last_break_f1 = f1_skip_depth;
@@ -8356,7 +8357,7 @@ fn layout_single_page(
                 }
                 let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
                 if indent::is_ignored(tok, &current, &state)
-                    || indent::apply(rv, &mut current, margins, &mut state, metrics, options)
+                    || indent::apply(rv, idx, &mut current, margins, &mut state, metrics, options)
                 {
                     cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
                     last_break_after = current.iter().rposition(|it| it.can_break_after);

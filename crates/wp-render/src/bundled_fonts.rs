@@ -167,6 +167,22 @@ mod tests {
         }
     }
 
+    /// Live WP 8.1 lays its line printer face out 72 WPU a letter and 149 WPU a line, whatever
+    /// size is asked for (`docs/re/27-line-breaking.md`).
+    #[test]
+    fn the_line_printer_face_has_one_size() {
+        use wp_core::font_choice::{printer_size, LINE_PRINTER};
+        use wp_core::FontMetricsProvider;
+        let catalog = bundled();
+        for asked in [250, 350, 425, 600, 800] {
+            let style = FontStyle { size_50pt: printer_size(LINE_PRINTER, asked), ..style(LINE_PRINTER, false, false) };
+            assert_eq!(catalog.char_advance_wpu(&style, 'M'), 72, "{asked}");
+            assert_eq!(catalog.char_advance_wpu(&style, ' '), 72, "{asked}");
+            let lm = catalog.line_metrics_wpu(&style);
+            assert_eq!((lm.line_height_wpu, lm.ascender_wpu - lm.descender_wpu), (149, 149), "{asked}");
+        }
+    }
+
     #[test]
     fn every_style_resolves_to_a_distinct_bundled_face() {
         let catalog = bundled();

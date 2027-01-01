@@ -363,3 +363,157 @@ fn the_binding_offset_changes_sides() {
         assert_eq!(margins(&make(edge, Some(2))), [opposite, this, opposite], "edge {edge}");
     }
 }
+
+fn tab_set(relative: bool, stops: &[u16]) -> Token {
+    tab_set_from(relative, 0, stops)
+}
+
+/// Stops that go with the margin are stored as places on the paper for a margin at `origin_wpu`.
+fn tab_set_from(relative: bool, origin_wpu: u16, stops: &[u16]) -> Token {
+    use wp_core::codes::{TabAlign, TabSetDef, TabStop};
+    let stops = stops.iter().map(|&pos_wpu| TabStop { pos_wpu, align: TabAlign::Left, dot_leader: false }).collect();
+    Token::RawVariable(RawVariableFunction::tab_set(&TabSetDef { relative, origin_wpu, stops }))
+}
+
+fn tab_action(action: wp_core::codes::TabAction) -> Token {
+    Token::RawVariable(RawVariableFunction::tab_action_code(action))
+}
+
+/// As live WP 8.1 places the cursor: a Back Tab after text goes to the tab stop before the pen, and
+/// what follows is printed over the text. The place a tab set is measured from is a stop too.
+/// Nothing goes further left than 348, the edge of what WP's printer reaches.
+#[test]
+fn a_back_tab_after_text_goes_to_the_stop_before() {
+    const TAB: Token = Token::Tab;
+    let back = || tab_action(wp_core::codes::TabAction::BackTab);
+    let x_of_x = |before: &[Token], text: &str, tabs_after: usize, backs: usize| {
+        let mut d = Document::new();
+        d.insert_tokens(&[before.to_vec(), chars(text), vec![TAB; tabs_after], vec![back(); backs], chars("x")].concat());
+        let l = &layout(&d).pages[0].lines[0];
+        l.glyphs.iter().find(|g| g.ch == 'x').unwrap().x_wpu
+    };
+    // WP's default stops: every 600 from the margin at 1200.
+    assert_eq!(x_of_x(&[TAB, TAB], "ab", 0, 1), 2400);
+    assert_eq!(x_of_x(&[TAB, TAB], "ab", 0, 2), 1800);
+    assert_eq!(x_of_x(&[], "ab", 0, 1), 1200);
+    assert_eq!(x_of_x(&[], "ab", 1, 1), 1200, "from a stop to the one before");
+    assert_eq!(x_of_x(&[TAB], "ab", 1, 1), 1800);
+    assert_eq!(x_of_x(&[], "ab", 0, 2), 600);
+    assert_eq!(x_of_x(&[], "ab", 0, 4), 348);
+    assert_eq!(x_of_x(&[], "", 0, 1), 600);
+    assert_eq!(x_of_x(&[], "", 0, 3), 348);
+    // Stops measured from the edge of the paper: the margin at 1200 is not one of them.
+    let paper = tab_set(false, &[2000, 3300, 5000]);
+    assert_eq!(x_of_x(&[paper.clone(), TAB, TAB], "ab", 0, 1), 3300);
+    assert_eq!(x_of_x(&[paper.clone(), TAB, TAB], "ab", 0, 2), 2000);
+    assert_eq!(x_of_x(&[paper.clone(), TAB, TAB], "ab", 0, 3), 348);
+    assert_eq!(x_of_x(&[paper], "", 0, 1), 348);
+    assert_eq!(x_of_x(&[tab_set(false, &[300, 2000])], "", 0, 1), 348);
+    assert_eq!(x_of_x(&[tab_set(false, &[700, 2000])], "", 0, 1), 700);
+    assert_eq!(x_of_x(&[tab_set(false, &[700, 2000])], "", 0, 2), 348);
+    // Stops measured from the margin.
+    let margin = tab_set(true, &[800, 2100]);
+    assert_eq!(x_of_x(&[margin.clone(), TAB], "ab", 0, 1), 2000);
+    assert_eq!(x_of_x(&[margin.clone(), TAB], "ab", 0, 2), 1200);
+    assert_eq!(x_of_x(&[margin.clone(), TAB], "ab", 0, 3), 348);
+    assert_eq!(x_of_x(&[margin], "", 0, 1), 348);
+    let stored = tab_set_from(true, 1200, &[2000, 3300]);
+    assert_eq!(x_of_x(&[stored.clone(), TAB], "ab", 0, 1), 2000);
+    assert_eq!(x_of_x(&[stored, TAB], "ab", 0, 2), 348);
+}
+
+/// The text after a Back Tab is measured from where the pen then is (live WP 8.1: the line
+/// `pi rho sigma tau[Hd Back Tab]x` ends 100 WPU after the stop at 2400).
+#[test]
+fn the_line_ends_where_the_pen_is_after_a_back_tab() {
+    let mut d = Document::new();
+    d.insert_tokens(&[vec![Token::Tab; 2], chars("ab"), vec![tab_action(wp_core::codes::TabAction::BackTab)], chars("x")].concat());
+    let l = &layout(&d).pages[0].lines[0];
+    let x = l.glyphs.iter().find(|g| g.ch == 'x').unwrap();
+    assert_eq!(x.x_wpu, 2400);
+    let lone = {
+        let mut d = Document::new();
+        d.insert_tokens(&chars("x"));
+        layout(&d).pages[0].lines[0].width_wpu
+    };
+    assert_eq!(l.x_start_wpu + l.width_wpu, 2400 + lone);
+}
+
+/// Right ends of double-indented lines as live WP 8.1 breaks them: the right margin moves in by the
+/// distance from the stop before the indent to its own stop: the place the stops are measured
+/// from if there is no other, and never left of the place 348 from the edge of the paper.
+#[test]
+fn a_double_indent_moves_the_right_margin_by_one_stop() {
+    let double = || tab_action(wp_core::codes::TabAction::DoubleIndent);
+    let bounds = |set: Option<Token>, indents: usize| {
+        let mut d = Document::new();
+        d.insert_tokens(&[set.into_iter().collect(), vec![double(); indents], chars(&"i ".repeat(400))].concat());
+        let p = &layout(&d).pages[0];
+        let l = &p.lines[1];
+        // The last letter of a full line ends within one letter and one space of the right margin.
+        let step = p.lines[1].glyphs[2].x_wpu - p.lines[1].glyphs[0].x_wpu;
+        let end = l.x_start_wpu + l.width_wpu;
+        (l.x_start_wpu, end, step)
+    };
+    let check = |set: Option<Token>, indents, left: i32, right: i32| {
+        let (x, end, step) = bounds(set.clone(), indents);
+        assert_eq!(x, left, "{set:?} {indents}");
+        assert!(end <= right && end > right - step, "{set:?} {indents}: ends at {end}, margin {right}");
+    };
+    check(None, 1, 1800, 8400);
+    check(None, 6, 4800, 5400);
+    check(Some(tab_set(false, &[2400, 4800])), 1, 2400, 9000 - (2400 - 348));
+    check(Some(tab_set(false, &[1800, 2400])), 1, 1800, 9000 - (1800 - 348));
+    check(Some(tab_set(false, &[1800, 2400])), 2, 2400, 9000 - (2400 - 348));
+    check(Some(tab_set(true, &[1200, 2400])), 1, 2400, 7800);
+    check(Some(tab_set(true, &[600, 1200, 2400, 4800])), 1, 1800, 8400);
+    // As WP stores them: the margin was at 1200 when the stops were set, so they begin at the
+    // edge of the paper (file `2830` of the test corpus, with a margin of 1500).
+    check(Some(tab_set_from(true, 1200, &[1800, 2400])), 1, 1800, 9000 - (1800 - 348));
+    check(Some(tab_set_from(true, 1200, &[1200, 1800, 2400])), 1, 1800, 8400);
+}
+
+/// Live WP 8.1 passes over a double indent that would leave no room between the indents.
+#[test]
+fn a_double_indent_without_room_is_passed_over() {
+    let double = || tab_action(wp_core::codes::TabAction::DoubleIndent);
+    let lines = |set: Option<Token>, indents: usize| {
+        let mut d = Document::new();
+        d.insert_tokens(&[set.into_iter().collect(), vec![double(); indents], chars(&"i ".repeat(60))].concat());
+        let p = &layout(&d).pages[0];
+        p.lines.iter().map(|l| (l.x_start_wpu, l.width_wpu)).collect::<Vec<_>>()
+    };
+    assert_eq!(lines(None, 7)[1..], lines(None, 6)[1..]);
+    assert_eq!(lines(None, 8)[1..], lines(None, 6)[1..]);
+    let paper = || Some(tab_set(false, &[2400, 3000, 3600, 4200, 4800, 5400]));
+    assert_eq!(lines(paper(), 5)[1..], lines(paper(), 4)[1..]);
+    assert_ne!(lines(paper(), 4)[1..], lines(paper(), 3)[1..]);
+    let none = lines(Some(tab_set(true, &[3900, 7000])), 0);
+    assert_eq!(lines(Some(tab_set(true, &[3900, 7000])), 1), none);
+    assert_eq!(lines(Some(tab_set(true, &[3950, 7000])), 1), none);
+    // 20 WPU of room are enough.
+    assert!(lines(Some(tab_set(true, &[3890, 7000])), 1)[1..].iter().all(|l| l.0 == 5090));
+}
+
+/// The fixed-pitch face of WP's printer has two sizes. Live WP 8.1 lays 5.92 to 10.54 point and
+/// 3.98 to 4.72 point out with the 10 point one (lines 166 high, letters 100 wide) and other sizes
+/// with the 12 point one (200 and 120).
+#[test]
+fn the_courier_of_the_printer_has_two_sizes() {
+    let pitch = |size_50pt: u32| {
+        let mut d = Document::new();
+        d.insert_font_face(font_choice::PRINTER_COURIER, Some(size_50pt));
+        d.insert_tokens(&chars("MM\nx\n"));
+        let p = &layout(&d).pages[0];
+        let g = &p.lines[0].glyphs;
+        (p.lines[1].y_top_wpu - p.lines[0].y_top_wpu, g[1].x_wpu - g[0].x_wpu)
+    };
+    for size in [199, 205, 225, 236, 296, 297, 299, 300, 350, 425, 500, 510, 527] {
+        assert_eq!(pitch(size), (166, 100), "{size}");
+    }
+    for size in [50, 100, 175, 198, 237, 250, 290, 295, 528, 530, 600, 700, 1200, 3000] {
+        assert_eq!(pitch(size), (200, 120), "{size}");
+    }
+    assert_eq!(font_choice::printer_size(font_choice::LINE_PRINTER, 350), 425);
+    assert_eq!(font_choice::printer_size("Courier-WP", 350), 350);
+}

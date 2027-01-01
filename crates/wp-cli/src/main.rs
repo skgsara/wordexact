@@ -682,6 +682,10 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                         "line_count": pg.lines.len(),
                         "lines": pg.lines.iter().map(serialize_line).collect::<Vec<_>>(),
                     });
+                    if !pg.footnote_lines.is_empty() {
+                        obj["footnote_lines"] =
+                            serde_json::json!(pg.footnote_lines.iter().map(serialize_line).collect::<Vec<_>>());
+                    }
                     if !pg.graphics_boxes.is_empty() {
                         obj["graphics_box_count"] = serde_json::json!(pg.graphics_boxes.len());
                         obj["graphics_boxes"] = pg

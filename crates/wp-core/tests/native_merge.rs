@@ -139,6 +139,33 @@ fn merge_codes_show_as_in_wp() {
     assert_eq!(lines(&reload(&form)), ["Dear \u{2726}\u{2726}"]);
 }
 
+/// Live WP 8.1 ends a line before the closing bracket of a merge command that does not fit: with
+/// `FIELD(` and 16 letters that reach the margin, the next line holds the bracket alone.
+#[test]
+fn a_line_can_end_before_the_closing_bracket_of_a_command() {
+    // Find how many letters fill the line up to less than the width of a bracket.
+    let line = |letters: usize, after: &str| {
+        let mut doc = Document::new();
+        doc.insert_str(&"i ".repeat(20));
+        doc.insert_merge_field(&"i".repeat(letters));
+        doc.insert_str(after);
+        lines(&reload(&doc))
+    };
+    let fits = (1..400).take_while(|&n| line(n, "").len() == 1).last().unwrap();
+    for after in ["", "x"] {
+        let wrapped = line(fits + 1, after);
+        assert_eq!(wrapped.len(), 2, "{wrapped:?}");
+        assert!(wrapped[0].ends_with(&"i".repeat(fits + 1)), "{wrapped:?}");
+        assert_eq!(wrapped[1], format!("){after}"));
+    }
+    // And after it (live WP 8.1: `FIELD(abcdefgh)` that ends 41 WPU before the margin, then `, tail`:
+    // the next line starts with the comma).
+    let wrapped = line(fits, "WWWW");
+    assert_eq!(wrapped.len(), 2, "{wrapped:?}");
+    assert!(wrapped[0].ends_with(&format!("{})", "i".repeat(fits))), "{wrapped:?}");
+    assert_eq!(wrapped[1], "WWWW");
+}
+
 #[test]
 fn a_form_and_a_data_file_are_merged() {
     let mut form = Document::new();

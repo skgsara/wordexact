@@ -103,7 +103,8 @@ pub(super) fn is_ignored(token: &Token, line: &[PendingItem], state: &LayoutStat
         || (matches!(code.and_then(RawVariableFunction::tab_action), Some(TabAction::CenterOnMargins { .. })) && has(TabTarget::MarginCenter))
 }
 
-/// Tab stops from the left margin, which is stop 0.
+/// Tab stops from the left margin. The place the stops are measured from counts as one: the edge
+/// of the paper, or for stops that go with the margin the place the margin had when they were set.
 fn stops(state: &LayoutState, options: &LayoutOptions) -> Vec<i64> {
     let Some(set) = &state.tab_set else {
         let step = i64::from(options.tab_interval_wpu.max(120));
@@ -112,13 +113,22 @@ fn stops(state: &LayoutState, options: &LayoutOptions) -> Vec<i64> {
             .collect();
     };
     let origin = i64::from(if set.relative { i32::from(set.origin_wpu) } else { state.tab_zero_wpu() });
-    set.stops.iter().map(|stop| i64::from(stop.pos_wpu) - origin).collect()
+    set.stops.iter().map(|stop| i64::from(stop.pos_wpu)).chain([0]).map(|pos| pos - origin).collect()
+}
+
+/// The stop before position `at`, both from the left margin. Without one it is the leftmost
+/// place the printer reaches, and no stop lies further left than that.
+fn stop_before(at: i64, state: &LayoutState, options: &LayoutOptions) -> i64 {
+    let printer_edge = PRINTER_LEFT_EDGE_WPU - i64::from(state.tab_zero_wpu());
+    let before = stops(state, options).into_iter().filter(|&stop| stop < at).max();
+    before.unwrap_or(printer_edge).max(printer_edge.min(at))
 }
 
 /// Apply an indent or back tab to the lines of its paragraph. Returns `true` if nothing is left to
 /// place on the line itself.
 pub(super) fn apply(
     rv: &RawVariableFunction,
+    token_index: usize,
     line: &mut PendingLine,
     margins: LineMargins<'_>,
     state: &mut LayoutState,
@@ -132,7 +142,7 @@ pub(super) fn apply(
     let avail_sub = max_sub_of(state.page_width_wpu, *margins.left, *margins.right);
     let at = line.end_sub(None, avail_sub) / SUB_WPU_PER_WPU;
     if action == Some(TabAction::BackTab) {
-        back_tab(at, line, margins.left, state, options);
+        back_tab(at, token_index, line, margins.left, state, metrics, options);
         return true;
     }
     let (_, style, _) = state.effective_style_and_offset(' ');
@@ -145,34 +155,56 @@ pub(super) fn apply(
     };
     let stop = indent_stop(at, space, left, state, options);
     let widest = i64::from((state.page_width_wpu - state.tab_zero_wpu() - state.margin_right_wpu).max(0));
-    state.indents.left = stop.clamp(0, widest) as i32;
+    let left_indent = stop.clamp(0, widest) as i32;
     if action == Some(TabAction::DoubleIndent) {
-        let printer_edge = PRINTER_LEFT_EDGE_WPU - i64::from(state.tab_zero_wpu());
-        let before = stops(state, options).into_iter().filter(|&at| at < stop).max();
-        let by = (stop - before.unwrap_or(printer_edge)).max(0) as i32;
+        let by = (stop - stop_before(stop, state, options)).max(0) as i32;
+        let (_, right) = state.line_margins();
+        let room = state.page_width_wpu - state.tab_zero_wpu() - left_indent - right - by;
+        if room <= 0 {
+            // No room between the two indents: WP passes over the code.
+            return true;
+        }
         state.indents.right += by;
         if !on_next_line {
             *margins.right += by;
         }
     }
+    state.indents.left = left_indent;
     false
 }
 
-/// Move the start of the text on `line` back to the tab stop before position `at`.
-fn back_tab(at: i64, line: &mut PendingLine, left: &mut i32, state: &LayoutState, options: &LayoutOptions) {
+/// Go back to the tab stop before position `at`. With nothing but tabs on `line` the line starts
+/// there; after text the pen goes back and what follows is printed over it.
+fn back_tab(
+    at: i64,
+    token_index: usize,
+    line: &mut PendingLine,
+    left: &mut i32,
+    state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+) {
     let only_tabs = line.iter().all(|it| it.kind == PendingKind::Tab && it.tab_meta.is_none());
-    if !only_tabs {
+    let from_tab_zero = i64::from(*left - state.tab_zero_wpu());
+    let pen = at + from_tab_zero;
+    let target = stop_before(pen, state, options);
+    if only_tabs {
+        line.clear();
+        *left = state.tab_zero_wpu() + target as i32;
         return;
     }
-    let at = at + i64::from(*left - state.tab_zero_wpu());
-    let page_edge = -i64::from(state.tab_zero_wpu());
-    let target = stops(state, options)
-        .into_iter()
-        .chain([0])
-        .filter(|&stop| stop < at)
-        .max()
-        .unwrap_or(at - i64::from(options.tab_interval_wpu))
-        .max(page_edge);
-    line.clear();
-    *left = state.tab_zero_wpu() + target as i32;
+    let back_sub = (target - pen) * SUB_WPU_PER_WPU;
+    line.push(PendingItem {
+        token_index,
+        kind: PendingKind::Tab,
+        sub_wpu_width: back_sub,
+        advance_wpu: (target - pen) as i32,
+        y_shift_wpu: 0,
+        line_metrics: super::default_metrics_for(state, metrics),
+        can_break_after: false,
+        suppress_at_wrap: false,
+        glyph: None,
+        tab_meta: None,
+        hyperlink_slot: None,
+    });
 }
