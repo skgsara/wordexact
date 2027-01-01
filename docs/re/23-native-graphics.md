@@ -76,8 +76,8 @@ line style (`42`). Set only in the mask: no line at this edge.
 
 **Equation packet `64`.** WP keeps the laid out formula here. If boxes have none, WP shows the last
 formula of the document in all of them. `cvt` writes one packet for each equation with only
-`01 00 0A 00 00 00 00 00 00 00`, and WP fills it; wordexact does the same. The content of a filled
-packet is only partly understood and is not used.
+`01 00 0A 00 00 00 00 00 00 00`, and WP fills it; wordexact does the same. What a filled packet holds,
+and how wordexact uses it: [note 38](38-graphics.md), section 8.
 
 ### Style packets
 
@@ -312,12 +312,12 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 - Fill patterns 19 to 24, 26, 30 and 31 (tiles, shingles, waves and other pictures) are drawn as
   a tint of the same darkness. Gradients and patterns in tables and paragraph borders are not read.
 - A box as high as the page with text in the same paragraph: wordexact puts the text below the margin.
-- Graphics were compared with WP on screen only. Our PS and PDF agree with each other but were not compared with
-  WP's own PostScript output.
+- The print of boxes, captions, dashes, shapes and equations was compared with WP's PostScript
+  ([note 38](38-graphics.md)); pictures were compared on the screen only.
 - WP shows a text box with a fixed height of 700 WPU with its second row cut off; wordexact shows
   both rows.
 - Boxes with linked content (type 2) and hypertext on boxes are kept but have no function.
-- Text in pictures is drawn in the default font; only its size, color and boldness are followed.
+- Text in pictures is drawn in Helve-WP; only its size, color and boldness are followed.
 - WP crowds the letters of small text in a picture that is dark gray instead of black; charts
   therefore write all their text in black.
 
@@ -355,6 +355,9 @@ operations and turned text are not followed. Metafiles can also be inserted from
 
 ## Sizes in equations
 
+First measurements; the complete rules, from 1041 formulas, are in `crates/wp-core/src/equation/` and
+[note 38](38-graphics.md), which wins where the two differ.
+
 Measured in WP's PostScript, in WPU for 12-point type (an em of 200). An equation has the initial
 font of the document (12 points), not the font where it stands. Scripts have 2/3 of the size, scripts
 of scripts 1/2.
@@ -376,9 +379,6 @@ of scripts 1/2.
 - `BAR`, `HAT`, `VEC`, `DOT` are written after their letter and do not change its height; `OVERLINE`
   and `UNDERLINE` are written before and add 33.
 - Function names in capitals (`LIM`) are variables.
-
-Open: sizes other than 12 points are scaled, not measured. A fraction without braces around it stands
-8 further right in WP.
 
 ## Moving and resizing with the mouse
 
