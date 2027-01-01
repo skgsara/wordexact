@@ -116,7 +116,8 @@ fn rasterize_strokes(sign: &StrokeSign, em_px: u32, room: Option<i32>) -> Proced
             _ => x,
         }
     };
-    let strokes: Vec<(Vec<(i64, i64)>, i64)> = sign
+    type Painted = (Vec<(i64, i64)>, i64, bool, bool);
+    let strokes: Vec<Painted> = sign
         .strokes
         .iter()
         .map(|stroke| {
@@ -124,10 +125,11 @@ fn rasterize_strokes(sign: &StrokeSign, em_px: u32, room: Option<i32>) -> Proced
             // A line on the border of two pixels goes to the upper or right one.
             let side = SUB * 1000 / 8;
             let scaled = stroke.points.iter().map(|&(x, y)| (i64::from(narrow(x)) * unit + side, i64::from(y) * unit + side)).collect();
-            (scaled, if dot { (pen * 3 / 2).max(SUB * 900) } else { pen })
+            let r = if dot { (pen * 3 / 2).max(SUB * 900) } else if stroke.filled { SUB * 50 } else { pen };
+            (scaled, r, stroke.filled, stroke.paper)
         })
         .collect();
-    let all = || strokes.iter().flat_map(|(points, r)| points.iter().map(move |&(x, y)| (x, y, *r)));
+    let all = || strokes.iter().flat_map(|(points, r, ..)| points.iter().map(move |&(x, y)| (x, y, *r)));
     let pixel = SUB * 1000;
     let left = all().map(|(x, _, r)| x - r).min().unwrap_or(0).div_euclid(pixel);
     let right = all().map(|(x, _, r)| x + r).max().unwrap_or(0).div_euclid(pixel) + 1;
@@ -135,9 +137,17 @@ fn rasterize_strokes(sign: &StrokeSign, em_px: u32, room: Option<i32>) -> Proced
     let top = all().map(|(_, y, r)| y + r).max().unwrap_or(0).div_euclid(pixel) + 1;
     let (width, height) = ((right - left) as u32, (top - bottom) as u32);
     let inside = |x: i64, y: i64| {
-        strokes.iter().any(|(points, r)| {
+        // The last stroke that covers a place says what it is.
+        let covers = |(points, r, filled, _): &Painted| {
             let near = |x: i64, y: i64| x * x + y * y <= r * r;
-            points.iter().any(|&(px, py)| near(x - px, y - py))
+            let crossed = points.iter().zip(points.iter().cycle().skip(1)).filter(|(a, b)| {
+                (a.1 > y) != (b.1 > y) && {
+                    let side = i128::from(x - a.0) * i128::from(b.1 - a.1) - i128::from(b.0 - a.0) * i128::from(y - a.1);
+                    (side < 0) == (b.1 > a.1)
+                }
+            });
+            *filled && crossed.count() % 2 == 1
+                || points.iter().any(|&(px, py)| near(x - px, y - py))
                 || points.windows(2).any(|w| {
                     let ((x0, y0), (x1, y1)) = (w[0], w[1]);
                     let (dx, dy, px, py) = (x1 - x0, y1 - y0, x - x0, y - y0);
@@ -146,7 +156,8 @@ fn rasterize_strokes(sign: &StrokeSign, em_px: u32, room: Option<i32>) -> Proced
                     let off = i128::from(px * dy - py * dx);
                     along >= 0 && along <= len2 && off * off <= i128::from(r * r) * i128::from(len2)
                 })
-        })
+        };
+        strokes.iter().rev().find(|s| covers(s)).is_some_and(|s| !s.3)
     };
     let mut coverage = Vec::with_capacity((width * height) as usize);
     for row in 0..i64::from(height) {
@@ -332,21 +343,12 @@ pub fn rasterize_fallback_glyph(ch: char, size_50pt: u32, dpi: u32) -> Option<Pr
     let cx = bw / 2;
     let cy = bh / 2;
     match ch {
-        '•' | '●' | '∙' => fill(&mut cov, cx.saturating_sub(1), cy.saturating_sub(1), cx + 2, cy + 2),
-        '◦' | '○' => {
+        '•' | '∙' => fill(&mut cov, cx.saturating_sub(1), cy.saturating_sub(1), cx + 2, cy + 2),
+        '◦' => {
             fill(&mut cov, 1, 1, bw - 1, 2);
             fill(&mut cov, 1, bh - 2, bw - 1, bh - 1);
             fill(&mut cov, 1, 1, 2, bh - 1);
             fill(&mut cov, bw - 2, 1, bw - 1, bh - 1);
-        }
-        '✓' | '✔' => {
-            for i in 0..=(bw / 3) {
-                fill(&mut cov, i, cy + i, i + 1, cy + i + 1);
-            }
-            for i in 0..bw {
-                let y = bh.saturating_sub(1 + (i * bh) / bw.max(1));
-                fill(&mut cov, (bw / 3 + i).min(bw - 1), y, (bw / 3 + i + 1).min(bw), y + 1);
-            }
         }
         // Star with four points: WP's marker for a merge code.
         '\u{2726}' => {

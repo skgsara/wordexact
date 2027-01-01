@@ -349,6 +349,12 @@ enum Subcommands {
         /// Also give the hinted outlines as polygons, in 1/65536 pixel.
         #[arg(long)]
         outlines: bool,
+        /// The line of the Outline attribute instead of the filled glyph.
+        #[arg(long)]
+        contour: bool,
+        /// Flatness of curves in 1/65536 pixel, for study.
+        #[arg(long)]
+        flatness: Option<i32>,
         /// Leave out the clean-up of small sizes (note 29, section 4.4), to see what it does.
         #[arg(long)]
         no_cleanup: bool,
@@ -1279,7 +1285,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 }))?
             );
         }
-        Subcommands::GlyphDump { pfb, ppem, em_1000, across_1000, size_50pt, dpi, codes, glyphs, slanted, outlines, no_cleanup } => {
+        Subcommands::GlyphDump { pfb, ppem, em_1000, across_1000, size_50pt, dpi, codes, glyphs, slanted, outlines, contour, flatness, no_cleanup } => {
             use wp_render::t1;
             let bytes = fs::read(&pfb)?;
             let font = t1::Font::parse(&bytes).ok_or("not a readable Type 1 font")?;
@@ -1298,6 +1304,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut sized = sized.ok_or("pixels per em out of range (1..=400)")?;
             sized.clean = !no_cleanup;
+            sized.hints.tolerance = flatness.unwrap_or(sized.hints.tolerance);
             let mut wanted: Vec<(String, String)> = Vec::new();
             if let Some(names) = glyphs {
                 wanted.extend(names.split(',').filter(|n| !n.is_empty()).map(|n| (n.to_string(), n.to_string())));
@@ -1316,7 +1323,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut out = serde_json::Map::new();
             for (key, name) in wanted {
-                let Some(bm) = sized.rasterize(&name) else { continue };
+                let Some(bm) = (if contour { sized.contour(&name) } else { sized.rasterize(&name) }) else { continue };
                 let mut entry = serde_json::json!({
                     "name": name, "w": bm.width, "h": bm.height, "left": bm.left, "top": bm.top,
                     "rows": bm.hex_rows(),

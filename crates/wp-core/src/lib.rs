@@ -73,6 +73,7 @@ pub mod selection;
 mod web_page;
 mod table_edit;
 pub mod greek_marks;
+mod icon_signs;
 pub mod stroke_signs;
 pub mod style_contents;
 pub mod table_formula;

@@ -12,13 +12,6 @@ pub struct PixelBuffer {
     data: Vec<u8>,
 }
 
-/// Corners of the polygon that stands for an ellipse on the screen. Either number is no more than a quarter of a
-/// pixel off at these sizes. Which one has more pixels in common with WP's window was seen for circles and
-/// ellipses of 11, 27, 42 and 50 to 100 pixels; the differences are a dozen pixels.
-fn ellipse_corners(rx: i32, ry: i32) -> usize {
-    if matches!(rx.max(ry), 20..32 | 50..) { 72 } else { 36 }
-}
-
 impl PixelBuffer {
     /// Fallibly allocate a new RGBA8 pixel buffer initialized to opaque white.
     ///
@@ -587,38 +580,21 @@ impl PixelBuffer {
     ) {
         let th = thickness.max(1);
         let half_lo = (th - 1) / 2;
-        let mut cx = x0;
-        let mut cy = y0;
-        let dx = (x1 - x0).abs();
-        let dy = -(y1 - y0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        let mut guard = (dx.saturating_add(dy.abs()).saturating_add(4)).min(65_536);
-
-        loop {
-            let at_end = cx == x1 && cy == y1;
-            if !open_end || !at_end || (x0, y0) == (x1, y1) {
-                if th == 1 {
-                    if cx >= clip[0] && cx < clip[2] && cy >= clip[1] && cy < clip[3] {
-                        self.blend_pixel(cx, cy, rgba, rgba[3]);
-                    }
-                } else {
-                    self.fill_rect_clipped(cx - half_lo, cy - half_lo, th, th, rgba, clip);
+        // As WP's window does it: one pixel for each step of the longer way, halves go away from the start.
+        let (dx, dy) = (i64::from(x1) - i64::from(x0), i64::from(y1) - i64::from(y0));
+        let steps = dx.abs().max(dy.abs()).min(65_536);
+        let at = |from: i32, d: i64, i: i64| {
+            from.saturating_add(((2 * d.abs() * i + steps) / (2 * steps.max(1)) * d.signum()) as i32)
+        };
+        let last = if open_end && steps > 0 { steps - 1 } else { steps };
+        for i in 0..=last {
+            let (cx, cy) = (at(x0, dx, i), at(y0, dy, i));
+            if th == 1 {
+                if cx >= clip[0] && cx < clip[2] && cy >= clip[1] && cy < clip[3] {
+                    self.blend_pixel(cx, cy, rgba, rgba[3]);
                 }
-            }
-            if at_end || guard <= 0 {
-                break;
-            }
-            guard -= 1;
-            let e2 = err.saturating_mul(2);
-            if e2 >= dy {
-                err += dy;
-                cx += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                cy += sy;
+            } else {
+                self.fill_rect_clipped(cx - half_lo, cy - half_lo, th, th, rgba, clip);
             }
         }
     }
@@ -739,41 +715,6 @@ impl PixelBuffer {
                 }
             }
         }
-    }
-
-    /// Pure-integer filled ellipse clipped to `clip`.
-    pub fn fill_ellipse_clipped(
-        &mut self,
-        cx: i32,
-        cy: i32,
-        rx: i32,
-        ry: i32,
-        rgba: [u8; 4],
-        clip: [i32; 4],
-    ) {
-        if rx <= 0 || ry <= 0 {
-            return;
-        }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, ellipse_corners(rx, ry));
-        self.fill_polygon_clipped(&pts, rgba, clip);
-    }
-
-    /// Pure-integer stroked ellipse clipped to `clip`.
-    pub fn stroke_ellipse_clipped(
-        &mut self,
-        cx: i32,
-        cy: i32,
-        rx: i32,
-        ry: i32,
-        thickness: i32,
-        rgba: [u8; 4],
-        clip: [i32; 4],
-    ) {
-        if rx <= 0 || ry <= 0 {
-            return;
-        }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, ellipse_corners(rx, ry));
-        self.stroke_polyline_clipped(&pts, true, thickness, rgba, false, clip);
     }
 }
 

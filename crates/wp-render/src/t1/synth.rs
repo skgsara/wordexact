@@ -32,6 +32,23 @@ pub fn smear_bold(src: &Bitmap) -> Bitmap {
     out
 }
 
+/// A drawn sign for italic text: each row moved by its height above the baseline, as the scale does for outlines.
+pub fn slant(src: &Bitmap) -> Bitmap {
+    // The middle of row `row` is (top - row - 1/2) above the baseline; C of section 5.1 is 15.2961/65.536 of an em.
+    let shift = |row: u32| ((2 * (i64::from(src.top) - i64::from(row)) - 1) * 152_961 + 655_360).div_euclid(1_310_720) as i32;
+    if src.width == 0 || src.height == 0 {
+        return src.clone();
+    }
+    let (first, last) = (shift(0), shift(src.height - 1));
+    let mut out = Bitmap::blank(src.left + last, src.top, src.width + (first - last) as u32, src.height);
+    for row in 0..src.height {
+        for col in (0..src.width).filter(|&col| src.get(col, row)) {
+            out.set(col + (shift(row) - last) as u32, row);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

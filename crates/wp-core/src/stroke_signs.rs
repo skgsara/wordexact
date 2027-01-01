@@ -102,10 +102,6 @@ pub const STROKED_SIGNS: &[(char, &str)] = &[
     ('⟨', "260,720 90,290 260,-140"),
     ('⟩', "70,720 240,290 70,-140"),
     ('↕', "300,-60 300,620;190,500 300,620 410,500;190,60 300,-60 410,60"),
-    ('►', "90,430 500,250 90,70 90,430;90,340 380,250 90,160;100,250 350,250"),
-    ('◄', "510,430 100,250 510,70 510,430;510,340 220,250 510,160;500,250 250,250"),
-    ('▲', "90,80 300,450 510,80 90,80;170,120 300,350 430,120;230,150 300,250 370,150"),
-    ('▼', "90,420 300,50 510,420 90,420;170,380 300,150 430,380;230,350 300,250 370,350"),
     ('‾', "40,640 560,640"),
     ('ℯ', "100,200 360,300 340,420 230,450 110,330 90,140 170,20 300,10 420,110"),
     ('ℓ', "60,120 240,300 380,520 360,660 280,660 190,480 160,180 220,20 320,40 400,140"),
@@ -124,8 +120,6 @@ pub const STROKED_SIGNS: &[(char, &str)] = &[
     ('⊢', "80,20 80,500;80,260 500,260"),
     ('⊣', "520,20 520,500;520,260 100,260"),
     ('□', "90,0 90,520 610,520 610,0 90,0"),
-    ('◇', "350,620 100,270 350,-80 600,270 350,620"),
-    ('◆', "350,620 100,270 350,-80 600,270 350,620;350,500 190,270 350,40 510,270 350,500;350,380 270,270 350,160 430,270 350,380"),
     ('≢', "50,430 550,430;50,260 550,260;50,90 550,90;420,560 180,-40"),
     ('∷', ".150,440;.400,440;.150,80;.400,80"),
     ('⋆', "300,470 250,310 90,310 220,210 170,60 300,150 430,60 380,210 510,310 350,310 300,470"),
@@ -207,11 +201,11 @@ pub const STROKED_SIGNS: &[(char, &str)] = &[
     ('≅', "50,440 130,520 230,510 330,440 430,430 500,510;50,290 500,290;50,130 500,130"),
     ('∝', "650,420 540,420 420,330 290,160 180,120 80,170 60,270 110,370 220,400 330,340 440,180 550,110 650,110"),
     ('∼', "50,210 130,290 230,280 330,210 430,200 500,280"),
-    ('→', "40,250 940,250;760,410 940,250 760,90"),
-    ('←', "40,250 940,250;220,410 40,250 220,90"),
+    ('→', "40,250 560,250;430,350 560,250 430,150"),
+    ('←', "40,250 560,250;170,350 40,250 170,150"),
     ('↔', "40,250 1000,250;220,410 40,250 220,90;820,410 1000,250 820,90"),
-    ('↑', "300,-10 300,890;140,710 300,890 460,710"),
-    ('↓', "300,-10 300,890;140,170 300,-10 460,170"),
+    ('↑', "266,-10 266,620;140,470 266,620 392,470"),
+    ('↓', "266,-10 266,620;140,140 266,-10 392,140"),
     ('⇒', "40,350 830,350;40,150 830,150;700,500 940,250 700,0"),
     ('⇐', "150,350 940,350;150,150 940,150;280,500 40,250 280,0"),
     ('⇔', "150,350 890,350;150,150 890,150;280,500 40,250 280,0;760,500 1000,250 760,0"),
@@ -289,6 +283,10 @@ pub struct Stroke {
     pub points: Vec<(i32, i32)>,
     /// A single dot, half as thick again as the pen.
     pub dot: bool,
+    /// A closed shape that is filled (`f` or `w` before its points) and not a line.
+    pub filled: bool,
+    /// Paper instead of ink, on what was drawn before (`w` a shape, `W` a line).
+    pub paper: bool,
 }
 
 /// A character as strokes of a pen 60 thousandths of an em wide.
@@ -303,7 +301,12 @@ pub struct StrokeSign {
 pub fn stroke_sign(ch: char) -> Option<StrokeSign> {
     let find = |table: &[(char, &'static str)], ch: char| table.iter().find(|(c, _)| *c == ch).map(|&(_, text)| text);
     let strokes = |text: &str| -> Vec<Stroke> {
-        text.split(';').map(stroke_points).map(|(points, dot)| Stroke { points, dot }).collect()
+        let stroke = |text: &str| {
+            let (filled, paper) = (text.starts_with(['f', 'w']), text.starts_with(['w', 'W']));
+            let (points, dot) = stroke_points(text.trim_start_matches(['f', 'w', 'W', ' ']));
+            Stroke { points, dot, filled, paper }
+        };
+        text.split(';').map(stroke).collect()
     };
     if let Some(text) = find(STROKED_SIGNS, ch) {
         return Some(StrokeSign { strokes: strokes(text), full_width: matches!(ch, '∑' | '∏' | '√') });
@@ -312,6 +315,9 @@ pub fn stroke_sign(ch: char) -> Option<StrokeSign> {
         return Some(StrokeSign { strokes: strokes(text), full_width: true });
     }
     if let Some(text) = crate::greek_marks::alone(ch) {
+        return Some(StrokeSign { strokes: strokes(&text), full_width: true });
+    }
+    if let Some(text) = crate::icon_signs::strokes(ch) {
         return Some(StrokeSign { strokes: strokes(&text), full_width: true });
     }
     if let Some((base, marks)) = crate::greek_marks::decompose(ch) {

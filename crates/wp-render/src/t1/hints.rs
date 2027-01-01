@@ -243,6 +243,8 @@ pub struct FontHints {
     /// Standard device width S of note 29, section 2.5.
     pub std_width: Fx,
     pub thin: bool,
+    /// How far a line may lie from the curve it stands for.
+    pub tolerance: Fx,
 }
 
 impl FontHints {
@@ -334,6 +336,7 @@ impl FontHints {
             (false, false) => (0, 0),
         };
         FontHints {
+            tolerance: super::flatten::tolerance(scale.em),
             scale,
             across,
             zones,

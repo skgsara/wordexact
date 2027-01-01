@@ -5297,7 +5297,8 @@ fn table_column_edges(tbl: &ParsedTable, state: &LayoutState) -> Vec<i32> {
     let start = match tbl.look.position {
         TablePosition::Left | TablePosition::Full => left,
         TablePosition::Right => (left + room - total).max(0),
-        TablePosition::Center => (left + (room - total) / 2).max(0),
+        // A table that is wider than the room begins at the left margin.
+        TablePosition::Center => left + ((room - total) / 2).max(0),
         TablePosition::Absolute(at) => i64::from(at),
     };
     // Far beyond any page; keeps the sums of damaged files in range.

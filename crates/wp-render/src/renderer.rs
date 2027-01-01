@@ -14,7 +14,7 @@ use wp_core::layout::{
     PagedLayout,
 };
 use wp_core::{
-    arc_polygon_points, rounded_rect_polygon_points, subdivide_cubic_bezier, Attribute,
+    arc_polygon_points, rounded_rect_polygon_points, Attribute,
     BoxWrapType, DecodedGraphic, Document, StyleMarkerKind, Token, VectorPrimitive, Wpu,
 };
 
@@ -783,6 +783,12 @@ fn comment_bubble_rect(
     let line = page.lines.iter().find(|l| l.y_top_wpu == cm.y_top_wpu);
     let height = line.map_or(0, |l| l.line_height_wpu);
     (rect.x + 2, crate::link_icons::row(rect, (cm.y_top_wpu, height), 12, scale, dpi), 21, 12)
+}
+
+/// Where the points of the four curves of an ellipse lie along one axis; WP's handles are 0.55 of the radius.
+fn ellipse_stops(center: i32, radius: i32) -> [i32; 5] {
+    let handle = ((i64::from(radius) * 55 + 50) / 100) as i32;
+    [-radius, -handle, 0, handle, radius].map(|d| center.saturating_add(d))
 }
 
 /// Renders a `Document` into an RGBA8 `PixelBuffer` without OS GUI dependencies.
@@ -2219,7 +2225,6 @@ impl PageRenderer {
                 let mx = |lx: i32| cx.saturating_add(place(lx, gbox.content_w_wpu.max(1), vw));
                 let my = |ly: i32| cy.saturating_add(place(ly, gbox.content_h_wpu.max(1), vh));
                 let mw = |lw: i32| place(lw, gbox.content_w_wpu.max(1), vw);
-                let mh = |lh: i32| place(lh, gbox.content_h_wpu.max(1), vh);
                 let ms = |sw: i32| mw(sw.max(12)).max(1);
                 let stroke_rect = |buf: &mut PixelBuffer,
                                    rx: i32,
@@ -2335,30 +2340,23 @@ impl PageRenderer {
                             stroke_rgb,
                             stroke_wpu,
                         } => {
-                            let sx = mx(*ex);
-                            let sy = my(*ey);
-                            let srx = mw(*rx).abs().max(1);
-                            let sry = mh(*ry).abs().max(1);
+                            let [x0, xk, xm, xl, x1] = ellipse_stops(*ex, *rx).map(mx);
+                            let [y0, yk, ym, yl, y1] = ellipse_stops(*ey, *ry).map(my);
+                            let mut pts = vec![[xm, y1]];
+                            for arc in [
+                                [[xm, y1], [xl, y1], [x1, yl], [x1, ym]],
+                                [[x1, ym], [x1, yk], [xl, y0], [xm, y0]],
+                                [[xm, y0], [xk, y0], [x0, yk], [x0, ym]],
+                                [[x0, ym], [x0, yl], [xk, y1], [xm, y1]],
+                            ] {
+                                crate::t1::contour::pieces(arc, |p| pts.push(p));
+                            }
                             if let Some(rgb) = fill_rgb {
-                                buf.fill_ellipse_clipped(
-                                    sx,
-                                    sy,
-                                    srx,
-                                    sry,
-                                    [rgb[0], rgb[1], rgb[2], 255],
-                                    content_clip,
-                                );
+                                buf.fill_polygon_clipped(&pts, [rgb[0], rgb[1], rgb[2], 255], content_clip);
                             }
                             if let Some(rgb) = stroke_rgb {
-                                buf.stroke_ellipse_clipped(
-                                    sx,
-                                    sy,
-                                    srx,
-                                    sry,
-                                    ms(*stroke_wpu),
-                                    [rgb[0], rgb[1], rgb[2], 255],
-                                    content_clip,
-                                );
+                                let rgba = [rgb[0], rgb[1], rgb[2], 255];
+                                buf.stroke_polyline_clipped(&pts, true, ms(*stroke_wpu), rgba, false, content_clip);
                             }
                         }
                         VectorPrimitive::Polygon {
@@ -2399,15 +2397,10 @@ impl PageRenderer {
                             stroke_wpu,
                         } => {
                             let mut pts: Vec<[i32; 2]> = vec![[mx(start[0]), my(start[1])]];
-                            let mut cur = *start;
                             for seg in segments {
-                                let p1 = [seg[0], seg[1]];
-                                let p2 = [seg[2], seg[3]];
-                                let p3 = [seg[4], seg[5]];
-                                for p in subdivide_cubic_bezier(cur, p1, p2, p3, 8) {
-                                    pts.push([mx(p[0]), my(p[1])]);
-                                }
-                                cur = p3;
+                                let from = pts[pts.len() - 1];
+                                let to = [0, 2, 4].map(|i| [mx(seg[i]), my(seg[i + 1])]);
+                                crate::t1::contour::pieces([from, to[0], to[1], to[2]], |p| pts.push(p));
                             }
                             if *closed {
                                 if let Some(rgb) = fill_rgb {

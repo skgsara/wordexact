@@ -138,6 +138,8 @@ struct Outline<'a> {
     /// Last point in hinted font units and unhinted font units.
     last: Pt,
     last_raw: Pt,
+    /// For the Outline attribute: points are whole pixels and curves go the way of `contour`.
+    is_line: bool,
 }
 
 impl Outline<'_> {
@@ -169,7 +171,11 @@ impl Outline<'_> {
     fn curve_to(&mut self, a: Pt, b: Pt, c: Pt) {
         let p0 = self.device(self.last);
         let pts = [p0, self.device(a), self.device(b), self.device(c)];
-        flatten::flatten(pts, self.tol, &mut self.open);
+        if self.is_line {
+            contour::curve(pts, &mut self.open);
+        } else {
+            flatten::flatten(pts, self.tol, &mut self.open);
+        }
         self.last = c;
     }
 
@@ -227,14 +233,15 @@ impl Outline<'_> {
 
 /// Run the events of a glyph through the hints. `None` asks for a second try without step 1
 /// of section 3.6 (a hint replacement came after that step had moved a stem).
-fn outline(prog: &Program, fh: &FontHints, spread: bool) -> Option<Vec<Vec<DPt>>> {
+fn outline(prog: &Program, fh: &FontHints, spread: bool, is_line: bool) -> Option<Vec<Vec<DPt>>> {
     let mut o = Outline {
         hinter: Hinter::new(fh, spread),
-        tol: flatten::tolerance(fh.scale.em),
+        tol: fh.tolerance,
         contours: Vec::new(),
         open: Vec::new(),
         last: Pt::default(),
         last_raw: Pt::default(),
+        is_line,
     };
     for ev in &prog.events {
         match *ev {
@@ -307,9 +314,7 @@ impl<'a> SizedFont<'a> {
     }
 
     fn simple(&self, prog: &Program) -> Bitmap {
-        let contours = outline(prog, &self.hints, true)
-            .or_else(|| outline(prog, &self.hints, false))
-            .unwrap_or_default();
+        let contours = self.polygons_of(prog, false).unwrap_or_default();
         let mode = fill::Mode {
             all_vertices: self.hints.scale.dense,
             thin: self.hints.thin.then_some(self.hints.std_width),
@@ -320,20 +325,34 @@ impl<'a> SizedFont<'a> {
 
     /// The hinted outline of a simple glyph as closed polygons in pixels (for study and tests).
     pub fn polygons(&self, glyph: &str) -> Option<Vec<Vec<DPt>>> {
+        self.polygons_of(&charstring::interpret(self.font, glyph)?, false)
+    }
+
+    fn polygons_of(&self, prog: &Program, is_line: bool) -> Option<Vec<Vec<DPt>>> {
+        outline(prog, &self.hints, true, is_line).or_else(|| outline(prog, &self.hints, false, is_line))
+    }
+
+    /// The glyph as a line along its contours (the Outline attribute).
+    pub fn contour(&self, glyph: &str) -> Option<Bitmap> {
         let prog = charstring::interpret(self.font, glyph)?;
-        outline(&prog, &self.hints, true).or_else(|| outline(&prog, &self.hints, false))
+        self.composed(&prog, |p| self.polygons_of(p, true).and_then(|c| contour::draw(&c)).unwrap_or_default())
     }
 
     /// The bitmap of the glyph called `glyph`; `None` when the font has no such glyph.
     pub fn rasterize(&self, glyph: &str) -> Option<Bitmap> {
         let prog = charstring::interpret(self.font, glyph)?;
-        let Some(seac) = prog.seac else { return Some(self.simple(&prog)) };
+        self.composed(&prog, |p| self.simple(p))
+    }
+
+    /// An accented letter is two glyphs; `draw` draws one.
+    fn composed(&self, prog: &Program, draw: impl Fn(&Program) -> Bitmap) -> Option<Bitmap> {
+        let Some(seac) = prog.seac else { return Some(draw(prog)) };
         // Section 3.8: base and accent on their own, the accent moved by whole pixels.
         let base = Font::standard_name(seac.base).and_then(|n| charstring::interpret(self.font, n));
         let accent = Font::standard_name(seac.accent).and_then(|n| charstring::interpret(self.font, n));
         let (mx, m) = (self.hints.across.m, self.hints.scale.m);
-        let base_bm = base.filter(|p| p.seac.is_none()).map(|p| self.simple(&p)).unwrap_or_default();
-        let accent_bm = accent.filter(|p| p.seac.is_none()).map(|p| self.simple(&p)).unwrap_or_default();
+        let base_bm = base.filter(|p| p.seac.is_none()).map(|p| draw(&p)).unwrap_or_default();
+        let accent_bm = accent.filter(|p| p.seac.is_none()).map(|p| draw(&p)).unwrap_or_default();
         let dx = round_int(mul(seac.adx.saturating_sub(seac.asb).saturating_add(prog.sbx), mx));
         let dy = round_int(mul(seac.ady, m));
         Some(base_bm.union(&accent_bm, dx, dy))
