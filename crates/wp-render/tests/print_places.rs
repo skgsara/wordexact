@@ -46,3 +46,40 @@ fn a_print_after_the_window_is_like_a_print_alone() {
     assert_eq!(baselines(&[Screen, PostScriptPrinter]), alone);
     assert_eq!(baselines(&[PostScriptPrinter, Screen]), baselines(&[Screen]));
 }
+
+/// WP ends lines by the widths of the printer's font. Its window draws the letters of another one, each as wide
+/// as that one has it, and the position in the application bar is that of the layout. Live, 12 point: 20
+/// `T` are 2520 WPU by the cursor and 2440 on the screen; flush right they end at the margin.
+#[test]
+fn the_window_draws_printer_fonts_with_letters_of_its_own() {
+    let mut doc = Document::new();
+    doc.insert_font_face("Times New", Some(600));
+    doc.insert_str(&"T".repeat(20));
+    doc.insert_str("\n");
+    doc.insert_justification(wp_core::Justification::Right);
+    doc.insert_str(&"T".repeat(20));
+    // The descriptor as a printer driver wrote it: 24 bytes before the length and the name.
+    let mut bytes = doc.to_wpd_bytes();
+    let name: Vec<u8> = "Times New".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let hex = "1b00f41a5c121a0900001109000000600018110000102400";
+    let places: Vec<usize> = (24..bytes.len() - name.len()).filter(|&i| bytes[i..].starts_with(&name)).collect();
+    for at in places {
+        for i in 0..22 {
+            bytes[at - 24 + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        }
+    }
+    let doc = Document::from_wpd_bytes(&bytes).unwrap();
+    let renderer = PageRenderer::new();
+    let lay = |device| layout_document_pages(&doc, renderer.catalog(), &LayoutOptions { device, ..LayoutOptions::default() });
+    let window = lay(OutputDevice::Screen);
+    let lines: Vec<_> = window.pages[0].lines.iter().filter(|l| l.glyphs.len() == 20).collect();
+    let (left, right) = (lines[0], lines[1]);
+    assert_eq!((left.glyphs[0].style.family.as_str(), left.glyphs[0].style.family.screen()), ("Printer Times", Some("Roman-WP")));
+    assert_eq!(left.glyphs[19].x_wpu, 1200 + 19 * 122);
+    assert_eq!(left.position_wpu(left.glyphs[19].token_index), Some(1200 + 19 * 126));
+    assert_eq!(left.position_wpu(usize::MAX), Some(1200 + 20 * 126));
+    assert_eq!((right.glyphs[0].x_wpu, right.glyphs[19].x_wpu + 122), (9000 - 20 * 122, 9000));
+    // Print has nothing of it.
+    let print = lay(OutputDevice::Printer);
+    assert!(print.pages[0].lines.iter().all(|l| l.position_wpu(0).is_none()));
+}

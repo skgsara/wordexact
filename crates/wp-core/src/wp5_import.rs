@@ -1671,7 +1671,7 @@ mod tests {
         let doc = import_wp5(&file, None).expect("import");
         let prefix = doc.wpd_prefix().expect("prefix");
         assert_eq!(prefix.initial_font(), Some(("Courier 10cpi".to_owned(), 500)));
-        assert_eq!(prefix.initial_layout_face(), Some(("Printer Courier".to_owned(), 500)));
+        assert_eq!(prefix.initial_layout_face(), Some(("Printer Courier".into(), 500)));
 
         let mut windows = vec![0u8; 171];
         windows[26..28].copy_from_slice(&550u16.to_le_bytes());

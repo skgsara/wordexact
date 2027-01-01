@@ -106,6 +106,7 @@ impl Placed {
             token_index: self.layout.token_index,
             kind: PendingKind::HardSpace,
             sub_wpu_width: i64::from(advance) * SUB_WPU_PER_WPU,
+            drawn_less_sub: 0,
             advance_wpu: advance,
             y_shift_wpu: 0,
             line_metrics,
@@ -880,9 +881,9 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
 /// Equations have the document's initial font, whatever font is in use where they stand.
 fn equation_style(at: &Place) -> FontStyle {
     let (family, size) = at.doc.wpd_prefix().and_then(|p| p.initial_layout_face()).unwrap_or_else(|| {
-        (at.options.default_font_family.clone(), at.options.default_size_50pt)
+        (at.options.default_font_family.as_str().into(), at.options.default_size_50pt)
     });
-    FontStyle { family: family.into(), size_50pt: size.max(50), bold: false, italic: false }
+    FontStyle { family, size_50pt: size.max(50), bold: false, italic: false }
 }
 
 /// Source text of an equation box.

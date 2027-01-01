@@ -211,6 +211,10 @@ impl FontMetricsProvider for CachedMetrics<'_> {
         self.inner.face_marks(style)
     }
 
+    fn drawn_width_em(&self, style: &FontStyle, ch: char) -> Option<i32> {
+        self.inner.drawn_width_em(style, ch)
+    }
+
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
         let at = ch as usize;
         if at >= 128 {

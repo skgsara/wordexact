@@ -17,6 +17,7 @@ gate means "no worse than recorded", not "the same as WP".
 
   python3 scripts/gate_phase13_canvas.py            # build as users get it
   python3 scripts/gate_phase13_canvas.py --raise
+  python3 scripts/gate_phase13_canvas.py --real     # 16 real files of reference/ in place of the fixtures
   python3 scripts/gate_phase13_canvas.py --zoom 75 150 --only phase2 --diff /tmp/d
 
 WP's pictures are taken once (wp_window.py, about 2 s a page) and kept in the gitignored
@@ -41,6 +42,9 @@ import wp_window as W  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 FLOORS = ROOT / "tests" / "data" / "canvas_floors.json"
 MAX_PAGES = 3
+# Real files with fonts of printers, which the fixtures do not have: 10 of WP 6-8 and 6 shipped ones.
+REAL = ("336216fd04e5", "43d5eb629559", "0efea9fd4d5f", "7076783455b3", "8d6cbe252cc4", "1a03c8ba7ca2", "97a76ace5645",
+        "8ee3dd3b2b29", "f3e76282921f", "448901", "resume.wpt", "lawfax.wpt", "report", "report1.wpt", "report3.wpt", "memo1.wpt")
 LINES_FROM = ("pages", "lines", "rows", "ink")
 
 
@@ -165,13 +169,14 @@ def main() -> int:
     ap.add_argument("--diff", type=Path, help="directory for pictures of the differences")
     ap.add_argument("--display", type=int, default=110)
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--real", action="store_true", help="the real files listed in REAL")
     ap.add_argument("--files", nargs="+", type=Path, help="these documents in place of the fixtures; floors by file name")
     return gate(ap.parse_args())
 
 
 def check_files(files: list[Path], cli: Path, display: int = 110) -> bool:
     """For the phase scripts: no figure of `files` is below its floor."""
-    a = argparse.Namespace(wp_cli=cli, zoom=[100], only=None, corel_fonts=False, lift=False, diff=None,
+    a = argparse.Namespace(wp_cli=cli, zoom=[100], only=None, corel_fonts=False, lift=False, diff=None, real=False,
                            display=display, verbose=False, files=files)
     return gate(a) == 0
 
@@ -182,6 +187,9 @@ def gate(a: argparse.Namespace) -> int:
     if a.files:
         docs = [{"set": "files", "name": p.name, "path": p.resolve(), "sha": hashlib.sha256(p.read_bytes()).hexdigest()}
                 for p in a.files]
+    elif a.real:
+        docs = [f for f in CP.collect(["native", "shipped"])
+                if f["name"] in REAL or f["name"].split("_")[0] in REAL or f["name"].split("_")[-1].split(".")[0] in REAL]
     else:
         docs = [f for f in CP.collect(["fixtures"]) if not a.only or a.only in f["name"]]
     CP.print_missing(docs, f"{os.environ.get('WORDEXACT_CONTAINER', 'wordexact')}_gate_{os.getpid()}", (0, 1))
@@ -193,7 +201,7 @@ def gate(a: argparse.Namespace) -> int:
     if a.diff:
         a.diff.mkdir(parents=True, exist_ok=True)
         a.diff = a.diff.resolve()
-    failed, exact = [], 0
+    failed, exact, without = [], 0, 0
     print(f"{'':36}{'pages':>9}{'lines':>10}{'rows':>10}{'ink of WP':>16}{'':>8}{'only here':>11}")
     total = {"ink": 0, "wp_ink": 0, "rows": 0, "row_lines": 0, "extra": 0}
     with tempfile.TemporaryDirectory() as t:
@@ -225,6 +233,7 @@ def gate(a: argparse.Namespace) -> int:
                         and g["ink"] == g["wp_ink"] and not extra)
                 exact += full
                 floor = floors.get(name, {})
+                without += name not in floors
                 low = [k for k in LINES_FROM if now[k] < floor.get(k, 0)]
                 if extra > floor.get("extra", 1 << 40):
                     low.append("extra")
@@ -250,6 +259,8 @@ def gate(a: argparse.Namespace) -> int:
         print(f"floors written to {FLOORS}")
     for f in failed:
         print("FAIL", f)
+    if without and not a.lift:
+        print(f"{without} of {len(files) * len(a.zoom)} have no recorded floor: their figures are shown, not judged")
     print("gate: " + ("FAILED" if failed else "no figure below its floor"))
     return 1 if failed else 0
 

@@ -5339,6 +5339,16 @@ impl AppState {
         }
     }
 
+    /// The position of the caret by the widths of the layout, as WP shows it: text in a font of the printer
+    /// is drawn with others.
+    fn caret_position_wpu(&self, caret: &wp_core::DocumentCursor) -> i32 {
+        let pages = &self.rendered().document_layout.pages;
+        let line = pages.get(caret.page_index).and_then(|p| p.lines.get(caret.cursor.line_index));
+        line.filter(|l| l.y_top_wpu == caret.cursor.y_top_wpu)
+            .and_then(|l| l.position_wpu(caret.cursor.token_index))
+            .unwrap_or(caret.cursor.x_wpu)
+    }
+
     /// Right status bar well: position readout in the configured status bar unit.
     pub fn status_position_text(&self) -> String {
         let unit = self.preferences.display.status_bar_units;
@@ -5347,7 +5357,7 @@ impl AppState {
             Some(dc) => (
                 dc.displayed_page_number,
                 Wpu(dc.cursor.y_top_wpu),
-                Wpu(dc.cursor.x_wpu),
+                Wpu(self.caret_position_wpu(&dc)),
             ),
             None => (
                 1,

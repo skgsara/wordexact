@@ -477,6 +477,50 @@ places, so that it is in neither) and made with `WORDEXACT_METRICS=/nonexistent`
   no tolerance, against floors in `tests/data/canvas_floors.json` that only rise. It replaces the `f1_1px >= 0.70` of
   the phase scripts.
 
+### 9.13 Fonts of the printer and their letters on the screen (reviewer, 2027-01-01)
+Most real files name a font of the printer they were written for. WP lays such text out with widths of its own
+(`Printer Times`, `Printer Univers`, [note 27](27-line-breaking.md) section 6), and `?Position` counts these. Its
+window draws the letters of an *installed* face, and each letter takes the width of that face. So a line ends
+elsewhere on the screen than the cursor position says: in `1a03c8ba7ca2` a line of 49 capitals is 16 pixels longer.
+
+- **Which face** was read from the letters in the window (ten letters, 20 of each in a row, for 90 descriptors of the test
+  files; the sums of the widths agree within 10 WPU with one face, the next best is 50 or more off):
+
+| layout face | descriptor | regular | bold | italic | bold italic |
+|---|---|---|---|---|---|
+| Printer Times | `Times New Roman`; average width below 0x27; byte 12 = 1 | Roman-WP | Roman-WP Bold | Roman-WP Italic | Dutch 801 Semi-Bold Italic |
+| Printer Times | others (`CG Times`, `Dutch Roman`, `TmsRmn`) | Dutch 766 | as above | as above | as above |
+| Roman-WP for `CG Times Regular` | height of x (bytes 4, 5) 0x1000 or more; 0x0F00 or more; less | Dutch 766; Dutch 823; Roman-WP | not read | not read | not read |
+| Printer Univers | all | Humanist 521 | Humanist 521 Bold | Helve-WP Italic | Humanist 521 Bold Italic |
+| Helve-WP for `Arial Regular` | depth (bytes 6, 7) below 0x07B0 | Zurich | not read | not read | not read |
+| Printer Courier | all | Courier-WP | | | |
+
+  The limits between the faces are fitted to the descriptors seen; WP most likely takes the nearest face by its numbers. One
+  `CG Times Regular` came out in Goudy Catalogue and two `Univers Bold` in Murray Hill Bold; these are not imitated.
+- **Places**: within a line the letters follow each other by the widths of the screen face, each rounded to WPU, also over an
+  attribute change. A space keeps the width of the layout. Centered, flush right and justified lines are placed by
+  the width on the screen (flush right lines of both end at the margin). A tab goes to its place in the layout.
+- wordexact does this in `layout/drawn.rs` and keeps the places of the layout for the position in the
+  application bar. Files save the tab positions of the layout. The widths of the five screen faces were measured in WP's
+  print. Bold italic Times is drawn with the widths of Roman-WP BoldItalic: WP did not print Dutch 801 Semi-Bold
+  Italic under that name.
+
+Ink of WP that coincides, first three pages, with Corel's fonts: `1a03c8ba7ca2` 33% before, 98.7% now; `336216fd04e5` 39% and
+92.9%; `97a76ace5645` 40% and 86%; `0efea9fd4d5f` 48% and 69%. As users get it, with other letters at the same places: 37% and 69%,
+40% and 65%, 40% and 62%, 47% and 58%. The 14 fixtures use no such font and had not shown it.
+
+### 9.14 Baseline row by size (reviewer, 2027-01-01)
+The rows from the top of a line to its baseline were read for 42 to 47 sizes from 6 to 36 point of Roman-WP, Helve-WP and
+Courier-WP at 100 and 150%. With the top of the line rounded to pixels they depend on nothing but the size (they never go down
+as the size grows, but for one size of Courier-WP). The formula of 9.10 gives 31, 33 and 22 of 47 right at 100% and 18, 22 and 6
+of 43 at 150%: it had only been tried at the sizes of the fixtures. Sums of two rounded terms give at most 45, 39 and 42 of 46.
+Until the rule is found the rows are a table (`wp-render/src/baseline.rs`), used in single spacing. A page of justified text in
+four sizes, not used for the table, went from 26 to 35 of 35 lines in WP's row and from 89% to 99.6% of its ink (Corel's fonts).
+At 75% the rows are not in order by size even with the best rounding of the top, so something else enters there; not solved.
+
+Raised and lowered text in the window does *not* go by the face as it does in print (note 9): 0.30 of the size above the
+line in Roman-WP, Helve-WP and Courier-WP alike.
+
 ## 10. The fill stage as the program does it
 
 Found by reading the reference binary after the bitmap study had left 20 glyphs open; checked by the tables of section 0.1. Rules and numbers only. It replaces 4.2 (in part), 4.3, 4.4, 9.4 to 9.7.

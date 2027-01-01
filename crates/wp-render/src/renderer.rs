@@ -1697,6 +1697,7 @@ impl PageRenderer {
                 if !spans.is_empty() {
                     draw_spell_squiggles(
                         buf,
+                        &self.catalog,
                         &page.lines,
                         &page.table_rules,
                         spans,
@@ -2483,7 +2484,7 @@ impl PageRenderer {
         let mut columns: Vec<i32> = Vec::new();
         let len_px = |wpu: i32| -> i32 { scale.wpu_to_px(wpu, dpi) };
         for line in lines {
-            let rows = line_rows(line, table_rules, &wpu_to_screen_y, &len_px);
+            let rows = line_rows(&self.catalog, line, table_rules, &wpu_to_screen_y, &len_px);
             let line_top_px = rows.top;
             let line_h_px = len_px(line.line_height_wpu);
             let line_bot_px = line_top_px + line_h_px;
@@ -3257,12 +3258,23 @@ struct LineRows {
 /// cut. The first line of a table cell does not start at round(Y) but below the rule over the
 /// cell: the rule's row, its thickness in pixels, then the rounded distance (section 6.5).
 fn line_rows(
+    catalog: &FontCatalog,
     line: &LayoutLine,
     table_rules: &[LayoutRule],
     y_px: &impl Fn(i32) -> i32,
     len_px: &impl Fn(i32) -> i32,
 ) -> LineRows {
-    rows_of(&LineBox::of(line), table_rules, y_px, len_px)
+    rows_of(&LineBox { rows: measured_rows(catalog, line, len_px), ..LineBox::of(line) }, table_rules, y_px, len_px)
+}
+
+/// Rows from the top of `line` to its baseline where they were measured: the largest text of the line
+/// decides, in single spacing.
+fn measured_rows(catalog: &FontCatalog, line: &LayoutLine, len_px: &impl Fn(i32) -> i32) -> Option<i32> {
+    let style = &line.glyphs.iter().max_by_key(|g| g.style.size_50pt)?.style;
+    let rows = crate::baseline::rows_to_baseline(style, len_px(1200))?;
+    let upright = FontStyle { bold: false, italic: false, ..*style };
+    let ascent = catalog.line_metrics_wpu(&upright).ascender_wpu;
+    (line.baseline_y_wpu - line.y_top_wpu == ascent).then_some(rows)
 }
 
 /// What `rows_of` needs of a line, in WPU.
@@ -3272,6 +3284,8 @@ struct LineBox {
     line_height_wpu: i32,
     baseline_y_wpu: i32,
     x_start_wpu: i32,
+    /// Rows from the top to the baseline, if they are known.
+    rows: Option<i32>,
 }
 
 impl LineBox {
@@ -3281,6 +3295,7 @@ impl LineBox {
             line_height_wpu: line.line_height_wpu,
             baseline_y_wpu: line.baseline_y_wpu,
             x_start_wpu: line.x_start_wpu,
+            rows: None,
         }
     }
 }
@@ -3304,7 +3319,9 @@ fn rows_of(
         None => plain_top,
     };
     let descent = line.y_top_wpu.saturating_add(line.line_height_wpu).saturating_sub(line.baseline_y_wpu);
-    let row = if matches!(len_px(3600), 300 | 400 | 600) {
+    let row = if let Some(rows) = line.rows {
+        top + rows
+    } else if matches!(len_px(3600), 300 | 400 | 600) {
         // 100, 130 and 200 %.
         top + len_px(line.line_height_wpu) - len_px(descent)
     } else {
@@ -3370,10 +3387,12 @@ fn column_at(glyphs: &[wp_core::layout::PositionedGlyph], columns: &[i32], px: &
 /// The size at which WP 8.1's window draws a character that is not in its character set 0: 85 % of that of the
 /// text, for the bitmap only, not for the space it takes (note 29, section 9.12).
 fn drawn_style(style: &FontStyle, ch: char) -> std::borrow::Cow<'_, FontStyle> {
+    use std::borrow::Cow;
+    let style = crate::font::screen_style(style).map_or(Cow::Borrowed(style), Cow::Owned);
     if ch.is_ascii() {
-        return std::borrow::Cow::Borrowed(style);
+        return style;
     }
-    std::borrow::Cow::Owned(FontStyle { size_50pt: style.size_50pt * 85 / 100, ..style.clone() })
+    Cow::Owned(FontStyle { size_50pt: style.size_50pt * 85 / 100, ..*style })
 }
 
 /// Whether two neighbouring glyphs are drawn in one run: same font and same attributes, and neither a
@@ -3518,6 +3537,7 @@ fn draw_show_symbols(
 #[allow(clippy::too_many_arguments)]
 fn draw_spell_squiggles(
     buf: &mut PixelBuffer,
+    catalog: &FontCatalog,
     lines: &[LayoutLine],
     table_rules: &[LayoutRule],
     spans: &[(usize, usize)],
@@ -3538,7 +3558,7 @@ fn draw_spell_squiggles(
     let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, text_dpi, 1200) };
     let mut columns: Vec<i32> = Vec::new();
     for line in lines {
-        let rows = line_rows(line, table_rules, &wpu_to_screen_y, &len_px);
+        let rows = line_rows(catalog, line, table_rules, &wpu_to_screen_y, &len_px);
         let line_h_px = len_px(line.line_height_wpu);
         let pad = 24.max(line_h_px);
         if rows.top + line_h_px + pad < doc_clip[1] || rows.top - pad > doc_clip[3] {
@@ -4424,7 +4444,7 @@ mod tests {
     fn rows(y_top: i32, height: i32, ascent: i32, rules: &[LayoutRule]) -> LineRows {
         // 100 % at 100 pixels per inch: 12 WPU per pixel.
         let px = |v: i32| Wpu(v).to_pixels(100);
-        let line = LineBox { y_top_wpu: y_top, line_height_wpu: height, baseline_y_wpu: y_top + ascent, x_start_wpu: 1300 };
+        let line = LineBox { y_top_wpu: y_top, line_height_wpu: height, baseline_y_wpu: y_top + ascent, x_start_wpu: 1300, rows: None };
         rows_of(&line, rules, &px, &px)
     }
 

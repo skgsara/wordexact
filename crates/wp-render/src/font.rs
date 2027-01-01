@@ -1278,6 +1278,21 @@ fn is_line_printer(style: &FontStyle) -> bool {
     &*style.family == LINE_PRINTER
 }
 
+/// The style in which WP's window draws text whose letters are not those of the face it is laid out with.
+pub(crate) fn screen_style(style: &FontStyle) -> Option<FontStyle> {
+    thread_local!(static LAST: std::cell::Cell<Option<(FontStyle, Option<FontStyle>)>> = const { std::cell::Cell::new(None) });
+    let face = style.family.screen()?;
+    if let Some((_, drawn)) = LAST.get().filter(|(s, _)| s == style) {
+        return drawn;
+    }
+    let bold = style.bold || style.family.contains("Bold");
+    let italic = style.italic || style.family.contains("Italic");
+    let face = wp_core::font_choice::screen_variant(face, bold, italic);
+    let drawn = face.map(|face| FontStyle { family: face.into(), bold: false, italic: false, ..*style });
+    LAST.set(Some((*style, drawn)));
+    drawn
+}
+
 /// Whether the style is a font of the PostScript printer that the present layout is for. Times,
 /// Helvetica and Courier have the widths of the bundled fonts.
 fn is_postscript_font(style: &FontStyle) -> bool {
@@ -1363,6 +1378,10 @@ impl FontMetricsProvider for FontCatalog {
         }
         self.last_line.set(Some((*style, device, lm)));
         lm
+    }
+
+    fn drawn_width_em(&self, style: &FontStyle, ch: char) -> Option<i32> {
+        self.table_face(&screen_style(style)?)?.width(ch)
     }
 
     fn face_marks(&self, style: &FontStyle) -> FaceMarks {

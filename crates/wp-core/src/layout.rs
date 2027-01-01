@@ -32,6 +32,7 @@ use reuse::{LayoutScratch, LineTops, PendingLine, WatermarkText};
 
 mod boxes;
 mod column_notes;
+mod drawn;
 mod indent;
 mod kept_lines;
 mod measure;
@@ -107,37 +108,54 @@ impl Justification {
 
 /// A font family name. Interned, so a glyph or a layout state copies a pointer, not the text.
 #[derive(Clone, Copy)]
-pub struct FontName(&'static str);
+pub struct FontName(&'static FontEntry);
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct FontEntry {
+    name: &'static str,
+    /// Face in which WP's window draws it, if that is another one (`font_choice::screen_face`).
+    screen: Option<&'static str>,
+}
 
 impl FontName {
     pub fn new(name: &str) -> Self {
-        use std::cell::RefCell;
-        use std::collections::BTreeSet;
-        use std::sync::Mutex;
-        static ALL: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
-        thread_local!(static LAST: RefCell<&'static str> = const { RefCell::new("") });
-        LAST.with(|last| {
-            if *last.borrow() == name {
-                return Self(*last.borrow());
-            }
-            let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
-            let found = all.get(name).copied().unwrap_or_else(|| {
-                let s: &'static str = Box::leak(name.into());
-                all.insert(s);
-                s
-            });
-            *last.borrow_mut() = found;
-            Self(found)
-        })
+        Self::drawn_in(name, None)
     }
+
+    /// The face `name` for the layout, drawn in the window with the letters of `screen`.
+    pub fn drawn_in(name: &str, screen: Option<&'static str>) -> Self {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+        static ALL: Mutex<BTreeMap<&'static str, Vec<&'static FontEntry>>> = Mutex::new(BTreeMap::new());
+        thread_local!(static LAST: Cell<Option<FontName>> = const { Cell::new(None) });
+        let screen = screen.filter(|s| *s != name);
+        if let Some(last) = LAST.get().filter(|l| l.0.name == name && l.0.screen == screen) {
+            return last;
+        }
+        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        let known = all.get(name).and_then(|entries| entries.iter().find(|e| e.screen == screen).copied());
+        let found = Self(known.unwrap_or_else(|| {
+            let entry: &'static FontEntry = Box::leak(Box::new(FontEntry { name: Box::leak(name.into()), screen }));
+            all.entry(entry.name).or_default().push(entry);
+            entry
+        }));
+        LAST.set(Some(found));
+        found
+    }
+
     pub fn as_str(&self) -> &'static str {
-        self.0
+        self.0.name
+    }
+
+    /// Face in which WP's window draws the letters, if that is not this one.
+    pub fn screen(&self) -> Option<&'static str> {
+        self.0.screen
     }
 }
 impl std::ops::Deref for FontName {
     type Target = str;
     fn deref(&self) -> &str {
-        self.0
+        self.0.name
     }
 }
 impl PartialEq for FontName {
@@ -164,12 +182,12 @@ impl std::hash::Hash for FontName {
 }
 impl std::fmt::Debug for FontName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.0.name.fmt(f)
     }
 }
 impl std::fmt::Display for FontName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.0.name)
     }
 }
 impl From<&str> for FontName {
@@ -184,12 +202,12 @@ impl From<String> for FontName {
 }
 impl From<FontName> for String {
     fn from(n: FontName) -> Self {
-        n.0.to_string()
+        n.0.name.to_string()
     }
 }
 impl Serialize for FontName {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.0)
+        s.serialize_str(self.0.name)
     }
 }
 impl<'de> Deserialize<'de> for FontName {
@@ -252,6 +270,13 @@ pub trait FontMetricsProvider {
     fn face_marks(&self, style: &FontStyle) -> FaceMarks {
         let _ = style;
         FaceMarks::default()
+    }
+
+    /// Width of a character in the face in which WP's window draws it, in 1/1000 em, if that is not the
+    /// face whose widths the layout uses. So it is with the fonts of a printer.
+    fn drawn_width_em(&self, style: &FontStyle, ch: char) -> Option<i32> {
+        let _ = (style, ch);
+        None
     }
 
     /// Character advance width in 1000-units-per-em (used for exact `sub_wpu` accumulation).
@@ -560,6 +585,9 @@ pub struct LayoutLine {
     /// (`boxes::Boxes::finish`). A caret on the line keeps the height without it.
     #[serde(skip)]
     pub(crate) grown_wpu: i32,
+    /// Places by the widths of the layout where the window draws with others (`drawn.rs`).
+    #[serde(skip)]
+    pub(crate) measured: Option<std::sync::Arc<drawn::Measured>>,
 }
 
 impl LayoutLine {
@@ -1406,7 +1434,7 @@ struct LayoutState {
     headers_footers: [Option<(HeaderFooterOccurrence, u16)>; 4],
     page_number_pos: PageNumberPosition,
     page_number_size_50pt: u32,
-    page_number_font_family: Option<String>,
+    page_number_font_family: Option<FontName>,
     page_number_method: PageNumberMethod,
     page_number_format: Option<String>,
     displayed_page_number: u32,
@@ -1579,7 +1607,7 @@ impl LayoutState {
             .and_then(|p| p.initial_layout_face())
             .unwrap_or_else(|| {
                 (
-                    options.default_font_family.clone(),
+                    options.default_font_family.as_str().into(),
                     options.default_size_50pt,
                 )
             });
@@ -1745,7 +1773,9 @@ impl LayoutState {
         if moved == 0 {
             return 0;
         }
-        let raise = i64::from(metrics.face_marks(style).raise_em) * i64::from(self.base_size_50pt);
+        // The window does not go by the face (18 sizes of three faces); see `raised`.
+        let marks = if printed::active() { metrics.face_marks(style) } else { FaceMarks::default() };
+        let raise = i64::from(marks.raise_em) * i64::from(self.base_size_50pt);
         if moved < 0 {
             -div_round_i64(raise, SUB_WPU_PER_WPU) as i32
         } else {
@@ -2069,7 +2099,7 @@ impl LayoutState {
                         .and_then(|p| p.packet_by_id(pid))
                         .and_then(|pkt| pkt.layout_face())
                     {
-                        self.base_family = name.into();
+                        self.base_family = name;
                         handled = true;
                     }
                 }
@@ -2260,6 +2290,8 @@ struct PendingItem {
     token_index: usize,
     kind: PendingKind,
     sub_wpu_width: i64,
+    /// How much narrower WP's window draws it (`drawn.rs`).
+    drawn_less_sub: i32,
     advance_wpu: i32,
     y_shift_wpu: i32,
     line_metrics: FontLineMetrics,
@@ -2520,7 +2552,7 @@ fn finalize_line_core(
     lines: &mut Vec<LayoutLine>,
     y_top_wpu: &mut i32,
     page_width_wpu: i32,
-    items: PendingLine,
+    mut items: PendingLine,
     start_tok: usize,
     end_tok: usize,
     ml: i32,
@@ -2533,6 +2565,17 @@ fn finalize_line_core(
     cursor_pos: &mut Option<LayoutCursor>,
     mut hyperlinks_out: Option<(&mut Vec<LayoutHyperlink>, &[crate::codes::HyperlinkDef])>,
 ) {
+    let mut measured = None;
+    if !printed::active() && drawn::differs(&items) {
+        let mut plain = Vec::new();
+        let (widths, drawn) = drawn::split(&items);
+        finalize_line_core(
+            &mut plain, &mut y_top_wpu.clone(), page_width_wpu, widths, start_tok, end_tok, ml, mr, just, spacing_fp16,
+            ended_by, fallback_metrics, None, &mut None, None,
+        );
+        measured = plain.pop();
+        items = drawn;
+    }
     let hard_end = matches!(ended_by, LineBreakKind::HardReturn);
     let (line_height_wpu, baseline_rel_wpu, plain_height_wpu) =
         line_height_and_baseline(&items, spacing_fp16, fallback_metrics, hard_end);
@@ -2882,8 +2925,13 @@ fn finalize_line_core(
         boxes: Vec::new(),
         end_x_wpu: ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32,
         grown_wpu: 0,
+        measured: None,
     });
 
+    if let (Some(plain), Some(line)) = (measured, lines.last_mut()) {
+        line.tab_ends = plain.tab_ends.clone();
+        line.measured = drawn::Measured::of(&plain, line);
+    }
     *y_top_wpu += line_height_wpu;
 }
 
@@ -2921,6 +2969,7 @@ fn overstrike_items(
         token_index,
         kind: PendingKind::Tab,
         sub_wpu_width: sub,
+        drawn_less_sub: 0,
         advance_wpu: div_round_i64(sub, SUB_WPU_PER_WPU) as i32,
         y_shift_wpu: 0,
         line_metrics: lm,
@@ -2996,6 +3045,7 @@ fn make_char_pending_item(
             PendingKind::Glyph
         },
         sub_wpu_width: sub_w,
+        drawn_less_sub: if is_space { 0 } else { drawn::narrower_by(metrics, &style, draw_ch, sub_w) },
         advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
         y_shift_wpu,
         line_metrics: lm,
@@ -3112,6 +3162,7 @@ fn make_margin_align_pending_item(
         token_index,
         kind: PendingKind::Tab,
         sub_wpu_width: 0,
+        drawn_less_sub: 0,
         advance_wpu: 0,
         y_shift_wpu: 0,
         line_metrics: lm,
@@ -3170,6 +3221,7 @@ fn make_tab_pending_item_with_action(
         token_index,
         kind: PendingKind::Tab,
         sub_wpu_width: tab_sub,
+        drawn_less_sub: 0,
         advance_wpu: div_round_i64(tab_sub, SUB_WPU_PER_WPU) as i32,
         y_shift_wpu: 0,
         line_metrics: lm,
@@ -3341,6 +3393,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::HardSpace,
                 sub_wpu_width: sub_w,
+                drawn_less_sub: 0,
                 advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
                 y_shift_wpu,
                 line_metrics: lm,
@@ -3365,6 +3418,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::Space,
                 sub_wpu_width: sub_w,
+                drawn_less_sub: 0,
                 advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
                 y_shift_wpu,
                 line_metrics: lm,
@@ -3390,6 +3444,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::Space,
                 sub_wpu_width: sub_w,
+                drawn_less_sub: 0,
                 advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
                 y_shift_wpu,
                 line_metrics: lm,
@@ -3419,6 +3474,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::Glyph,
                 sub_wpu_width: sub_w,
+                drawn_less_sub: 0,
                 advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
                 y_shift_wpu,
                 line_metrics: lm,
@@ -3435,6 +3491,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::Tab,
                 sub_wpu_width: 0,
+                drawn_less_sub: 0,
                 advance_wpu: 0,
                 y_shift_wpu: 0,
                 line_metrics: lm,
@@ -8733,6 +8790,7 @@ fn layout_single_page(
                                 token_index: idx,
                                 kind: PendingKind::Tab,
                                 sub_wpu_width: delta_sub,
+                                drawn_less_sub: 0,
                                 advance_wpu: div_round_i64(delta_sub, SUB_WPU_PER_WPU) as i32,
                                 y_shift_wpu: 0,
                                 line_metrics: lm,
@@ -9190,6 +9248,7 @@ fn layout_single_page(
                             boxes: Vec::new(),
                             end_x_wpu: line_margin_left,
                             grown_wpu: 0,
+            measured: None,
                         });
                         y_top_wpu += l.height_wpu;
                         sparse = true;

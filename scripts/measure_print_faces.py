@@ -52,6 +52,8 @@ FACES = [
     "American Garamond Bold", "Baker Signet", "Bernhard Modern", "Bernhard Modern Bold", "Caslon Openface",
     "Brush 738", "Onyx", "Ribbon 131 Bold", "Engravers' Gothic", "Park Avenue", "Bank Gothic Medium",
     "Aachen", "Letter Gothic 12 Pitch", "Century-WP", "Bodoni-WP Bold",
+    # Faces in which the window draws the fonts of a printer (docs/re/29, section 9.13).
+    "Dutch 766", "Dutch 823", "Humanist 521", "Humanist 521 Bold", "Humanist 521 Italic", "Humanist 521 Bold Italic",
 ]
 FOR_WP = {"Humanist 521 Bold Condensed": "Humanist 521 Condensed Bold"}
 SIZES = (3090, 3083, 3076, 3097, 3069, 3041, 3006)
