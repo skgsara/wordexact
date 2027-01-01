@@ -85,6 +85,7 @@ def count_exact_rgb(rgb: bytes, target: tuple[int, int, int]) -> int:
 
 def wait_for_window(env: dict[str, str], pattern: str, timeout: float = 10.0) -> str:
     deadline = time.monotonic() + timeout
+    seen = ""  # found twice: the window of a program that has just ended may still be listed
     while time.monotonic() < deadline:
         res = subprocess.run(
             ["xdotool", "search", "--name", pattern],
@@ -93,8 +94,9 @@ def wait_for_window(env: dict[str, str], pattern: str, timeout: float = 10.0) ->
             text=True,
         )
         ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-        if ids:
-            return ids[-1]
+        if ids and ids[-1] == seen:
+            return seen
+        seen = ids[-1] if ids else ""
         time.sleep(0.15)
     raise RuntimeError(f"Timed out waiting for window matching {pattern!r} in Xvfb")
 
@@ -288,7 +290,9 @@ def main() -> int:
             assert "[1/2]" in title_after_close1, f"Expected [1/2] after closing clean Tab 1, got {title_after_close1!r}"
 
             # Quit cleanly (Tab 3 is dirty -> answer No if modal appears).
-            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+shift+F4"], env=env, check=True)
+            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+shift+F4"], env=env, check=False, stderr=subprocess.DEVNULL)
+            # The program may be gone before xdotool has let go of the keys.
+            subprocess.run(["xdotool", "keyup", "F4", "shift", "ctrl"], env=env, check=True)
             dismiss_unsaved_dialog(env, wid, proc.pid, timeout=2.5)
             rc = proc.wait(timeout=5.0)
             assert rc == 0, f"Expected clean Shift+Ctrl+F4 exit 0, got {rc}"

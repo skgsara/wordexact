@@ -65,6 +65,7 @@ def count_diff_pixels(a: bytes, b: bytes) -> int:
 
 def wait_for_window(env: dict[str, str], timeout: float = 10.0) -> str:
     deadline = time.monotonic() + timeout
+    seen = ""  # found twice: the window of a program that has just ended may still be listed
     while time.monotonic() < deadline:
         res = subprocess.run(
             ["xdotool", "search", "--name", "wordexact"],
@@ -73,10 +74,18 @@ def wait_for_window(env: dict[str, str], timeout: float = 10.0) -> str:
             text=True,
         )
         ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-        if ids:
-            return ids[-1]
+        if ids and ids[-1] == seen:
+            return seen
+        seen = ids[-1] if ids else ""
         time.sleep(0.15)
     raise RuntimeError("Timed out waiting for wordexact FLTK window in Xvfb")
+
+
+def press_exit(wid: str, env: dict[str, str]) -> None:
+    """Shift+Ctrl+F4. The program may be gone before xdotool has let go of the keys, and the X
+    server would go on repeating them to the next program."""
+    for what in (("key", "--window", wid, "ctrl+shift+F4"), ("keyup", "F4", "shift", "ctrl")):
+        subprocess.run(["xdotool", *what], env=env, check=False, stderr=subprocess.DEVNULL)
 
 
 def window_geom(wid: str, env: dict[str, str]) -> dict[str, int]:
@@ -257,7 +266,7 @@ def main() -> int:
                     f"Expected 0 differing pixels from fl_draw_image() blit, got {diff_px} (see {diff_png})"
                 )
 
-            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+shift+F4"], env=env, check=False, stderr=subprocess.DEVNULL)
+            press_exit(wid, env)
             rc1 = proc.wait(timeout=5)
             assert rc1 == 0, f"Expected clean exit 0 after Shift+Ctrl+F4, got {rc1}"
         finally:
@@ -386,7 +395,7 @@ def main() -> int:
             # Save via Ctrl+S and quit cleanly via Shift+Ctrl+F4.
             subprocess.run(["xdotool", "key", "--window", wid, "ctrl+s"], env=env, check=True)
             time.sleep(0.4)
-            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+shift+F4"], env=env, check=False, stderr=subprocess.DEVNULL)
+            press_exit(wid, env)
             rc = proc2.wait(timeout=5)
             assert rc == 0, f"Expected clean exit 0 after Shift+Ctrl+F4, got {rc}"
         finally:
