@@ -2525,7 +2525,7 @@ impl PageRenderer {
                     let off = if pixels_per_em < 18 { share } else { 2 * share };
                     let gx = sheet_x.saturating_add(columns[gi]) - off;
                     let gy = row_of(g.baseline_y_wpu) - off;
-                    self.catalog.with_cached_glyph(&g.style, render_dpi, raster_mode, g.ch, |bmp| {
+                    self.catalog.with_cached_glyph(&drawn_style(&g.style, g.ch), render_dpi, raster_mode, g.ch, |bmp| {
                         let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
                         buf.blit_cached_glyph(x, y, bmp, [grey, grey, grey, 255], Some(text_clip));
                     });
@@ -2544,7 +2544,7 @@ impl PageRenderer {
                 // WP 8.1 shows reverse video text, which its menus do not offer, like other text.
                 let fg = ink_of(g);
                 let contour = (g.outline && !g.is_space && raster_mode == RasterMode::Monochrome)
-                    .then(|| self.catalog.contour_glyph(&g.style, render_dpi, g.ch))
+                    .then(|| self.catalog.contour_glyph(&drawn_style(&g.style, g.ch), render_dpi, g.ch))
                     .flatten();
                 if let Some(bmp) = contour {
                     let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
@@ -2552,7 +2552,7 @@ impl PageRenderer {
                 } else if !g.is_space {
                     let drawn = self
                         .catalog
-                        .with_cached_glyph(&g.style, render_dpi, raster_mode, g.ch, |bmp| {
+                        .with_cached_glyph(&drawn_style(&g.style, g.ch), render_dpi, raster_mode, g.ch, |bmp| {
                             buf.blit_glyph_over_neighbor(
                                 gx + bmp.bitmap_left as i32,
                                 gy - bmp.bitmap_top as i32,
@@ -3069,7 +3069,7 @@ impl PageRenderer {
                     RevealItem::Char(ch) => {
                         let drawn = self
                             .catalog
-                            .with_cached_glyph(&text_style, dpi, RasterMode::Monochrome, *ch, |bmp| {
+                            .with_cached_glyph(&drawn_style(&text_style, *ch), dpi, RasterMode::Monochrome, *ch, |bmp| {
                                 buf.blit_cached_glyph(
                                     placed.x + bmp.bitmap_left as i32,
                                     text_baseline - bmp.bitmap_top as i32,
@@ -3367,9 +3367,20 @@ fn column_at(glyphs: &[wp_core::layout::PositionedGlyph], columns: &[i32], px: &
     Some(columns.get(first)?.saturating_add(px(i64::from(x_wpu) - i64::from(glyphs[first].x_wpu))))
 }
 
-/// Whether two neighbouring glyphs are drawn in one run: same font and same attributes.
+/// The size at which WP 8.1's window draws a character that is not in its character set 0: 85 % of that of the
+/// text, for the bitmap only, not for the space it takes (note 29, section 9.12).
+fn drawn_style(style: &FontStyle, ch: char) -> std::borrow::Cow<'_, FontStyle> {
+    if ch.is_ascii() {
+        return std::borrow::Cow::Borrowed(style);
+    }
+    std::borrow::Cow::Owned(FontStyle { size_50pt: style.size_50pt * 85 / 100, ..style.clone() })
+}
+
+/// Whether two neighbouring glyphs are drawn in one run: same font and same attributes, and neither a
+/// character of WP's sets 1 to 14 (`é`, the em dash), which stands in a run of its own.
 fn same_run(a: &wp_core::layout::PositionedGlyph, b: &wp_core::layout::PositionedGlyph) -> bool {
-    a.style == b.style
+    a.ch.is_ascii() && b.ch.is_ascii()
+        && a.style == b.style
         && a.underline == b.underline
         && a.double_underline == b.double_underline
         && a.strikeout == b.strikeout
@@ -4122,6 +4133,22 @@ fn unpaired_reveal_label(doc: &Document, tok: &Token) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live WP 8.1: bitmaps of `é` and the em dash at 8 to 48 point are those of 85 % of the size, and the
+    /// letters behind them stand where the run after them begins.
+    #[test]
+    fn characters_outside_ascii_are_drawn_smaller_and_in_runs_of_their_own() {
+        let style = FontStyle { family: "Roman-WP".into(), bold: false, italic: false, size_50pt: 600 };
+        assert_eq!(drawn_style(&style, 'e').size_50pt, 600);
+        assert_eq!(drawn_style(&style, 'é').size_50pt, 510);
+        assert_eq!(drawn_style(&style, '—').size_50pt, 510);
+        let mut doc = Document::new();
+        doc.insert_str("ab é—cd");
+        let layout = wp_core::layout_document(&doc, &wp_core::FallbackMetrics, &wp_core::LayoutOptions::default());
+        let g = &layout.lines[0].glyphs;
+        let runs: Vec<bool> = g.windows(2).map(|p| same_run(&p[0], &p[1])).collect();
+        assert_eq!(runs, [true, true, false, false, false, true]);
+    }
 
     /// Looking for the pages in the window began with a layout of the first page.
     #[test]

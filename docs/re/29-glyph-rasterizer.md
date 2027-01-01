@@ -448,6 +448,12 @@ places, so that it is in neither) and made with `WORDEXACT_METRICS=/nonexistent`
 - **Superscript and subscript** stand 39 and 21% of the size from the baseline, less the difference of the depths of the
   line and of the small letter: 5 and 2 pixels at 12 point. WP draws an underline of such text on the row of
   the line's baseline; wordexact draws it under the small letters. Open.
+- **Characters that are not in WP's set 0** (accented letters, curly quotes, dashes, signs; everything outside ASCII) are
+  drawn smaller than the text: with 85% of its size, on the same baseline, but they take the room of their full
+  width. Each stands in a run of its own (6.3). The bitmaps of `é`, the em dash, `©`, `ß` and `ñ` at 14 sizes from 8 to 48
+  point allow factors from 0.8475 to 0.85 only, and 70 of 70 bitmaps of 14 other characters in Roman-WP, its bold,
+  Helve-WP, Courier-WP and Bitstream Arrus at 24 point are those of 28 pixels per em, where the text has 33.
+  Characters from WP's symbol fonts were not looked at; they are drawn in the same way.
 - **Reverse video** is shown as plain text and does not break a run.
 - **Cursor**: as high as the line in pixels plus one row (14 lines of 8 to 36 point, 100 and 150%).
 - **Baseline at other zooms.** WP's row is `round(Y / q) + a`, and `a` depends only on the font size and `q` (155 pairs, no
@@ -459,9 +465,14 @@ places, so that it is in neither) and made with `WORDEXACT_METRICS=/nonexistent`
   `SRt` in place of its last space; rows are not wrapped at the window. Letters and code names have 16 pixels an
   em, with whole pixels for each letter; a space is 13 wide. A code is 18 high, with one free column on both
   sides; its name begins 2 behind the border (5 at a pointed side); a pointed side is 6 wide at 45 degrees. On the
-  picture measured (12 rows of `phase2_gate`, without the two rows of the cursor) 13,499 of WP's 15,002 dark
-  pixels coincide; most of the rest is one row with accented letters, which WP takes from a narrower font. How far WP
+  picture measured (12 rows of `phase2_gate`, without the two rows of the cursor) 13,492 of WP's 15,002 dark
+  pixels coincide; most of the rest is one row with accented letters, which take less room in WP. How far WP
   scrolls the pane to the side for a cursor beyond the window was not measured: wordexact puts it in the middle.
+- **Result** on the first three pages of the 14 fixtures with Corel's fonts: 77.6% of WP's dark pixels. Text is nearly
+  exact: `minimal_hello` has all 632 and nothing else, `margins_and_attrs` all 1,658 and one pixel more, `phase2_gate` 9,589
+  of 9,594, `phase5_m2` 17,855 of 17,898, `phase5_multipage` 8,865 of 8,883. What is left is nearly all in the two fixtures
+  with boxes, pictures, fills and tables, and page 3 of `phase5_m3`, where WP's window was scrolled to the side.
+  Without Corel's fonts the letters have other shapes, so no fixture can be exact.
 - **Gate**: `scripts/gate_phase13_canvas.py` compares pages, line ends, pixel rows and dark pixels of every fixture, with
   no tolerance, against floors in `tests/data/canvas_floors.json` that only rise. It replaces the `f1_1px >= 0.70` of
   the phase scripts.
