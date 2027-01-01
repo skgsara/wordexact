@@ -115,6 +115,7 @@ class Xwp:
     def __init__(self, display: int, batch: Path):
         self.display, self.batch = display, batch
         self.name = f"wordexact_real_{os.getpid()}"
+        self.mounts: list[str] = []  # further arguments for `docker run`
         self.xvfb: subprocess.Popen | None = None
 
     def __enter__(self) -> "Xwp":
@@ -142,7 +143,7 @@ class Xwp:
                "--security-opt", "seccomp=unconfined",  # setarch -R: libc5 needs no ASLR
                "--user", f"{os.getuid()}:{os.getgid()}", "-w", "/work",
                "--tmpfs", "/work:rw,mode=1777", "--tmpfs", "/home/wp:rw,mode=1777",
-               "-v", "/tmp/.X11-unix:/tmp/.X11-unix", "-v", f"{self.batch}:/batch",
+               *self.mounts, "-v", "/tmp/.X11-unix:/tmp/.X11-unix", "-v", f"{self.batch}:/batch",
                "-v", f"{s}/lib/ld-linux.so.1.9.11:/lib/ld-linux.so.1:ro",
                "-v", f"{s}/usr/lib/wp8:/usr/lib/wp8:ro",
                "-v", f"{s}/usr/lib/libc5-compat:/usr/lib/libc5-compat:ro",
