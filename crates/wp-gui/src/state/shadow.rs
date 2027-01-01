@@ -47,7 +47,7 @@ impl AppState {
     /// outside of the text area.
     pub fn shadow_at_px(&self, px_x: i32, px_y: i32) -> Option<ShadowPlace> {
         let s = self.active();
-        if !self.shadow_cursor() || self.pending || s.part.is_some() || s.view_mode != ViewMode::PageDirect {
+        if !self.shadow_cursor() || self.suppress_cursor || self.pending || s.part.is_some() || s.view_mode != ViewMode::PageDirect {
             return None;
         }
         let rv = self.rendered();

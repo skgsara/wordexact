@@ -241,7 +241,7 @@ class Editing(P.Phase14):
         """The shadow cursor shows where a click in empty space will put the cursor, and the click writes
         what takes it there; View > Shadow Cursor switches it off."""
         doc = self.make("shadow.wpd", {"cmd": "insert_text", "text": "First line"})
-        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g = self.start("--no-reveal-codes", doc)
         x0, y0 = self.find_text(g)  # 20 pixels behind the left side of the window
         blue = lambda: self.pixels(g, "800x480+0+150", "#0000FF")
         g.run("mousemove", 1000, 700)

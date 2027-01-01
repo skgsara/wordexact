@@ -196,3 +196,21 @@ behind a full stop or a bracket. A mark such as a comma gets a space only behind
 
 In Select mode a typed letter extends the selection to the next such letter and takes it in, Return to the next
 Hard Return. Nothing happens if there is none.
+
+## 12. Advance outside plain text, and past the foot of the page
+
+30 small files were made with macros of the live program and printed by it. wordexact printed the same rows at the
+same heights in 28.
+
+- **In a header, footer or note** it does the same as on the page, and the header or note grows by it. *From Top*
+  counts from the top of the page in a header. A footer and a note are laid out as if they began at the top margin
+  and then put at the foot, so their last line stands where it always does and the lines before it higher up.
+  *Up* ends at the top of the header.
+- **In a cell** *From Top* and *From Left* count from the edges of the page. The row is as high as the last line
+  needs.
+- **Down** ends at the bottom margin, however far it should go. A line that begins with it and does not fit goes to
+  the next page and counts from there; what follows an Advance in the middle of a line stays on the page.
+- *From Top* and *Up* end 360 WPU from the edges of the paper.
+- Text that goes up out of its cell: WP takes the height of the row from where that text ends, which can be less than
+  nothing, and puts the rows below over it. wordexact puts the text there but keeps the height of the row (2 files).
+- A note of which the advance does not fit on a page goes to the next one as a whole in WP. wordexact splits it.

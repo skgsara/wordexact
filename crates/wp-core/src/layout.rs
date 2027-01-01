@@ -30,6 +30,7 @@ mod center_tab;
 mod reuse;
 use reuse::{LayoutScratch, LineTops, PendingLine, WatermarkText};
 
+mod advance;
 mod boxes;
 mod column_notes;
 mod drawn;
@@ -1601,6 +1602,9 @@ struct LayoutState {
     box_frame: Option<(i32, i32)>,
     /// Font size in force before the first of the paired size codes (flag `0x87`) that are open.
     size_before_pair: Option<u32>,
+    /// What to take from a height on the page to have one in the text of a cell, which is laid out
+    /// from the top of its row. Set only where the cell has such a height.
+    region_top_wpu: i32,
     /// Boxes of the page that the text of a table cell runs beside, with their heights counted
     /// from the top of its row. Set only for the layout of that cell.
     beside_boxes: Rc<[BoxExclusion]>,
@@ -1784,6 +1788,7 @@ impl LayoutState {
             cap_area: None,
             box_frame: None,
             beside_boxes: Rc::default(),
+        region_top_wpu: 0,
             size_before_pair: None,
         }
     }
@@ -3928,6 +3933,7 @@ fn layout_subdocument(
         cap_area: None,
         box_frame: None,
         beside_boxes: Rc::default(),
+        region_top_wpu: 0,
         size_before_pair: None,
     };
 
@@ -4332,6 +4338,49 @@ fn layout_subdocument(
             }
         }
 
+        let advance = match tok {
+            Token::RawVariable(rv) => rv.advance_spec(),
+            _ => None,
+        };
+        if let Some((kind, amount)) = advance {
+            let fb = default_metrics_for(&state, metrics);
+            let max_sub = max_sub_of(state.page_width_wpu, line_margin_left, line_margin_right);
+            if let Some(gap) = advance::gap_to_side(kind, amount, tok_index, &mut current, max_sub, line_margin_left, state.page_width_wpu, fb) {
+                cur_sub_wpu += gap.sub_wpu_width;
+                current.push(gap);
+                continue;
+            }
+            let end_sub = current.end_sub(None, max_sub);
+            if !current.is_empty() {
+                let row = std::mem::take(&mut current);
+                finalize_line_into(
+                    &mut lines,
+                    &mut y_top_wpu,
+                    state.page_width_wpu,
+                    row,
+                    0,
+                    0,
+                    line_margin_left,
+                    line_margin_right,
+                    line_just,
+                    line_spacing_fp16,
+                    LineBreakKind::SoftReturn,
+                    fb,
+                    None,
+                    &mut dummy_cursor,
+                );
+                y_top_wpu = lines.last().map_or(y_top_wpu, |l| l.y_top_wpu);
+                (last_char, last_break_after) = (None, None);
+                current.push(advance::gap(tok_index, end_sub, fb));
+            }
+            cur_sub_wpu = end_sub;
+            // The text stands as if it began at the top margin, also in a footer or a note.
+            let origin = state.margin_top_wpu;
+            let area = (start_y_wpu, start_y_wpu + state.page_height_wpu);
+            let foot = start_y_wpu + state.page_height_wpu - state.margin_bottom_wpu - origin;
+            y_top_wpu = advance::vertical(kind, amount, y_top_wpu, area, foot, origin - start_y_wpu);
+            continue;
+        }
         if state.apply_inline_formatting_token(tok, doc) {
             if current.is_empty() {
                 state.before_line();
@@ -4616,6 +4665,7 @@ fn build_page_number_line(
         cap_area: None,
         box_frame: None,
         beside_boxes: Rc::default(),
+        region_top_wpu: 0,
         size_before_pair: None,
     };
 
@@ -5151,7 +5201,8 @@ fn slice_region(out: &RegionLayoutOutput, from: i32, avail: i32, force: bool) ->
     let bottom = |l: &LayoutLine| l.y_top_wpu + l.line_height_wpu;
     let whole = out.end_y_wpu.saturating_sub(from) <= avail;
     // Look only at the lines around this segment: the region can run over thousands of pages.
-    let first = out.line_tops.first_from(&out.lines, from);
+    // An Advance can have taken text up out of its cell: it goes with the first segment.
+    let first = if from <= 0 { 0 } else { out.line_tops.first_from(&out.lines, from) };
     let end = |cut: i32| out.line_tops.end_before(&out.lines, cut).max(first);
     let mut cut = i32::MAX;
     if !whole {
@@ -5186,7 +5237,7 @@ fn slice_region(out: &RegionLayoutOutput, from: i32, avail: i32, force: bool) ->
         // Only trailing rules or fills are left over: clamp them to this segment.
         cut = out.end_y_wpu.min(from.saturating_add(avail)).max(from);
     }
-    let keep = |y: i32| y >= from && (last || y < cut);
+    let keep = |y: i32| (y >= from || from <= 0) && (last || y < cut);
 
     let mut lines = Vec::new();
     let mut cursor = None;
@@ -5617,6 +5668,51 @@ fn layout_region_lines(
             }
         }
 
+        let advance = match tok {
+            Token::RawVariable(rv) => rv.advance_spec(),
+            _ => None,
+        };
+        if let Some((kind, amount)) = advance {
+            let fb = default_metrics_for(&state, metrics);
+            let max_sub = max_sub_of(state.page_width_wpu, line_margin_left, line_margin_right);
+            if let Some(gap) = advance::gap_to_side(kind, amount, idx, &mut current, max_sub, line_margin_left, state.page_width_wpu, fb) {
+                current.push(gap);
+                idx += 1;
+                continue;
+            }
+            let end_sub = current.end_sub(None, max_sub);
+            if !current.is_empty() {
+                let row = std::mem::take(&mut current);
+                finalize_line_into(
+                    &mut lines,
+                    &mut y_top_wpu,
+                    state.page_width_wpu,
+                    row,
+                    line_start_tok,
+                    idx,
+                    line_margin_left,
+                    line_margin_right,
+                    line_just,
+                    line_spacing_fp16,
+                    LineBreakKind::SoftReturn,
+                    fb,
+                    cursor_tok,
+                    &mut cursor_pos,
+                );
+                y_top_wpu = lines.last().map_or(y_top_wpu, |l| l.y_top_wpu);
+                (last_char, last_break_after) = (None, None);
+                line_start_tok = idx + 1;
+                current.push(advance::gap(idx, end_sub, fb));
+            }
+            let (top, foot) = match stop_at_y {
+                Some(bottom) => (advance::EDGE_WPU, bottom),
+                // A cell: its text can also go up out of it.
+                None => (i32::MIN / 2, i32::MAX / 2),
+            };
+            y_top_wpu = advance::vertical(kind, amount, y_top_wpu, (top, i32::MAX / 2), foot, state.region_top_wpu);
+            idx += 1;
+            continue;
+        }
         if state.apply_inline_formatting_token(tok, doc) {
             if current.is_empty() {
                 line_just = state.justification;
@@ -6430,6 +6526,9 @@ fn layout_table_on_page(
                 let in_cell = beside.iter().filter(|e| e.x1_wpu > x0 && e.x0_wpu < x1 && e.y1_wpu > row_top);
                 state.beside_boxes =
                     in_cell.map(|e| BoxExclusion { y0_wpu: e.y0_wpu - row_top, y1_wpu: e.y1_wpu - row_top, ..*e }).collect();
+            }
+            if advance::to_height_on_page(tokens, cell.start_tok..cell.end_tok) {
+                state.region_top_wpu += start_y_wpu + header_h + if is_repeated_hdr { 0 } else { body_h };
             }
             let cursor = if is_repeated_hdr || cursor_claimed { None } else { cursor_tok };
             let lay = || {
@@ -7997,6 +8096,8 @@ fn layout_single_page(
         // Start of the line where Block Protect was turned on: token, state and skip depth.
         // Number of lines up to a row in which an advance up or down stands.
     let mut rest_of_row: Option<usize> = None;
+    // Top of the rest of a row behind an Advance: it stays on the page of the row.
+    let row_goes_on_at: std::cell::Cell<Option<i32>> = std::cell::Cell::new(None);
     let mut block_protect_start: Option<(usize, LayoutState, usize)> = None;
         let mut block_protect_end: Option<usize> = None;
         // Paragraph borders on this page.
@@ -8240,7 +8341,7 @@ fn layout_single_page(
                               earlier_footnotes: usize,
                               state: &LayoutState|
          -> bool {
-            if lines_empty {
+            if lines_empty || row_goes_on_at.get() == Some(y_top) {
                 return false;
             }
             // The leading adjustment of the last line may reach into the margin.
@@ -9216,6 +9317,24 @@ fn layout_single_page(
                                     rest_of_row = Some(lines.len() + 1);
                                 }
                                 let fb = default_metrics_for(&state, metrics);
+                                if check_overflow(
+                                    lines.is_empty(),
+                                    y_top_wpu,
+                                    &current,
+                                    line_spacing_fp16,
+                                    fb,
+                                    &page_footnotes,
+                                    line_start_footnotes_len,
+                                    &state,
+                                ) {
+                                    page_ended_by_overflow = true;
+                                    next_page_start_tok =
+                                        if line_start_tok <= page_start_tok { idx + 1 } else { line_start_tok };
+                                    page_footnotes.truncate(line_start_footnotes_len);
+                                    next_page_state = line_start_state.clone();
+                                    next_page_f1 = line_start_f1;
+                                    break;
+                                }
                                 finalize_line_core(
                                     &mut lines,
                                     &mut y_top_wpu,
@@ -9245,16 +9364,10 @@ fn layout_single_page(
                 last_break_footnotes_len = page_footnotes.len();
                                 y_top_wpu = lines.last().map_or(y_top_wpu, |l| l.y_top_wpu);
                             }
-                            y_top_wpu = match adv_kind {
-                                crate::codes::AdvanceKind::Up => {
-                                    (y_top_wpu - amt_wpu).clamp(0, page_height_wpu)
-                                }
-                                crate::codes::AdvanceKind::Down => {
-                                    (y_top_wpu + amt_wpu).clamp(0, page_height_wpu)
-                                }
-                                _ => amt_wpu.clamp(0, (page_height_wpu - 120).max(0)),
-                            };
+                            let paper = (advance::EDGE_WPU, page_height_wpu - advance::EDGE_WPU);
+                            y_top_wpu = advance::vertical(adv_kind, amt_wpu, y_top_wpu, paper, chrome.body_bottom_wpu, 0);
                             if text_end_sub != 0 {
+                                row_goes_on_at.set(Some(y_top_wpu));
                                 current.push(PendingItem {
                                     token_index: idx,
                                     kind: PendingKind::Gap,

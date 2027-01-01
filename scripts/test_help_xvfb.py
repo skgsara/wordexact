@@ -135,7 +135,7 @@ class Help(Phase14):
         g.key("ctrl+s")
         time.sleep(0.5)
         codes = self.codes(doc)
-        assert "[Just:Center]" in codes and "more" in codes, codes
+        assert "[Just:Center]" in codes and "More" in codes, codes  # a new sentence
         # Home, then Finish > Save as New File: the dialog opens from the panel.
         self.click_in(g, panel, 110, 16)
         time.sleep(0.4)

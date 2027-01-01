@@ -457,11 +457,11 @@ impl DocumentCanvas {
                     let dirty_opt = st.take_last_dirty_rect();
                     let selected = st.selected_box();
                     let old_box = shown_box.replace(selected);
-                    if dmg == Damage::User1 {
-                        // The text has changed or moved; the mouse will find the place again.
+                    if moved.is_some() {
+                        // The mouse will find the place again.
                         shadow.set(None);
                     }
-                    let clean = shown_shadow.replace(shadow.get()).is_none();
+                    let clean = shown_shadow.replace(shadow.get()) == shadow.get();
                     if !resized && dmg == Damage::User1 && old_box == selected && selected.is_none() && clean {
                         if let Some(m) = moved.filter(|m| m.rows as i32 <= inner_h) {
                             // A scroll: the window moves the rows it shows (`fl_scroll` copies
@@ -547,6 +547,9 @@ impl DocumentCanvas {
                                     sy += sh;
                                 }
                                 draw::pop_clip();
+                                if let Some(place) = shadow.get() {
+                                    draw_shadow(place, wx + CANVAS_BEZEL_PX, wy + CANVAS_BEZEL_PX);
+                                }
                                 counter.set(counter.get().saturating_add(1));
                                 return;
                             }
@@ -1068,6 +1071,9 @@ impl DocumentCanvas {
                         true
                     }
                     Event::KeyDown => {
+                        if shadow.take().is_some() {
+                            wid.redraw();
+                        }
                         // Window > Minimize All: no document is on the screen to type into.
                         let minimized = ev_state
                             .try_borrow()

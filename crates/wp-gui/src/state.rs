@@ -5953,7 +5953,7 @@ mod tests {
         assert!(state.document().reveal_codes_string().ends_with("[Bold Off] bold"));
         state.paste(&text);
         let codes = state.document().reveal_codes_string();
-        assert!(codes.ends_with("[Bold Off]bold[Bold On]bold[Bold Off]"), "{codes}");
+        assert!(codes.ends_with("[Bold Off] bold [Bold On]bold[Bold Off]"), "{codes}");
     }
 
     #[test]

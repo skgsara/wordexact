@@ -101,7 +101,7 @@ class Phase14(Suite):
         time.sleep(0.5)
         codes = self.codes(doc)
         want = [
-            "[Hd Left Ind]indent",
+            "[Hd Left Ind]Indent",
             "[Hd Left Ind][Hd Back Tab]hanging",
             "[Hd Center on Marg]center",
             "[Hd Flush Right]right",
@@ -199,7 +199,8 @@ class Phase14(Suite):
         g.key("t")
         dlg = g.dialog("Toolbars", 5.0)
         g.shot("toolbars")
-        g.key("Tab", "Tab", "space", "Return")
+        self.click_in(g, dlg, 15, 70)  # WordPerfect 8
+        g.key("Return")
         g.no_dialog()
         after = self.pixels(g, top, "white")
         assert after != before, f"the bars did not change ({before} white px)"
@@ -644,8 +645,8 @@ class Phase14(Suite):
         out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(doc)], env=self.env)
         info = json.loads(out)
         assert info["plain_text"].startswith("one two Xthree"), info["plain_text"]
-        # QuickCorrect makes the word in front of the tab begin with a capital, as in WP.
-        assert "[Tab]T[Hd Left Ind]in" in info["reveal_codes"], info["reveal_codes"]
+        # No capital: the paragraph before it did not end a sentence, as in live WP 8.1.
+        assert "[Tab]t[Hd Left Ind]in" in info["reveal_codes"], info["reveal_codes"]
         return "OK (Cancel leaves the text out, Restore puts 'three' back; Ctrl+Tab is a tab, then an indent)"
 
 
