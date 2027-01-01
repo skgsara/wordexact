@@ -59,7 +59,7 @@ import wp_print_reference as wpr  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE = REPO_ROOT / "reference" / "canvas_work" / "print"
 SETS = ("fixtures", "native", "shipped")
-PARSER_VERSION = 7
+PARSER_VERSION = 10
 
 # ------------------------------------------------------------ reading PostScript
 
@@ -193,6 +193,7 @@ class WpPage:
         self.core = False
         self.u = self.du = self.st = None
         self.drawn: list[tuple] = []
+        self.level = 0
         self.word = True  # the next letter begins a word
 
     def at(self, x: float, y: float) -> tuple[float, float]:
@@ -205,7 +206,9 @@ class WpPage:
         return [v if isinstance(v, float) else 0.0 for v in got] if len(got) == n else [0.0] * n
 
     def rect(self, x0, y0, x1, y1) -> None:
-        self.drawn.append((x0, y0, x1, y1))
+        # A picture is drawn inside another coordinate system; its bars are part of it, no rules of the page.
+        if self.level < 3:
+            self.drawn.append((x0, y0, x1, y1))
 
     def show(self, raw: bytes, per: float = 0.0, wide: float = 0.0, code: int = -1) -> None:
         if self.core:
@@ -221,9 +224,11 @@ class WpPage:
             else:
                 px, py = self.at(x, y)
                 ch = bytes([c]).decode("cp1252", "replace")
+                unknown = symbol
                 if self.core:
                     ch = character(self.encoding.get(c, "")) or "?"
-                self.page.glyphs.append((px, py, ch, self.size, bold, italic, symbol,
+                    unknown = symbol or ch == "?" and c != 63
+                self.page.glyphs.append((px, py, ch, self.size, bold, italic, unknown,
                                          self.word))
                 self.word = False
             x += adv.get(c, 0) + per + (wide if c == code else 0)
@@ -352,11 +357,13 @@ class WpPage:
                 pass
             elif op == "mcm":
                 st.append(self.ctm)
+                self.level += 1
             elif op == "sm":
                 while st and not isinstance(st[-1], tuple):
                     st.pop()
                 if st:
                     self.ctm = st.pop()
+                    self.level = max(0, self.level - 1)
             elif op == "tr":
                 x, y = self.pop(2)
                 self.ctm = mul((1, 0, 0, 1, x, y), self.ctm)
@@ -457,7 +464,7 @@ def read_ours(path: Path) -> list[dict]:
         h, face, pt = p.height, (False, False, False), 0.0
         prev: list[bytes] = []
         seg: list[tuple] = []
-        width = 0.0
+        width, depth = 0.0, 0
         for ln in chunk.split(b"\n"):
             t = OUR_TEXT.match(ln)
             if t:
@@ -470,9 +477,11 @@ def read_ours(path: Path) -> list[dict]:
             op = f[-1]
             if op == b"SF":
                 pt, face = float(f[0]), face_of(f[1].decode("latin-1"))
+            elif op in (b"gsave", b"grestore"):
+                depth = max(0, depth + (1 if op == b"gsave" else -1))
             elif op == b"TF":
                 x, y, w, e = (float(v) * k for v in f[:4])
-                p.rects.append((x, h - y - e, x + w, h - y))
+                (p.rects if depth < 2 else p.shapes).append((x, h - y - e, x + w, h - y))
             elif op == b"moveto" and f[0] == b"newpath":
                 seg = [(float(f[1]) * k, h - float(f[2]) * k)]
             elif op == b"lineto":
@@ -483,7 +492,8 @@ def read_ours(path: Path) -> list[dict]:
                 x0, y0, x1, y1 = bbox(seg)
                 if op == b"stroke" and (x0 == x1 or y0 == y1):
                     e = width / 2
-                    p.rects.append((x0, y0 - e, x1, y1 + e) if y0 == y1 else (x0 - e, y0, x1 + e, y1))
+                    (p.rects if depth < 2 else p.shapes).append(
+                        (x0, y0 - e, x1, y1 + e) if y0 == y1 else (x0 - e, y0, x1 + e, y1))
                 else:
                     p.shapes.append((x0, y0, x1, y1))
                 seg = []

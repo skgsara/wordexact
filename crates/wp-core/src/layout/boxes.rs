@@ -395,6 +395,42 @@ pub(super) fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical
     }
 }
 
+/// The four sides of a frame (left, right, top, bottom), all inside `x`, `y`, `width`, `height`. With
+/// several parallel lines each ends at the line of the same number of the side it meets, counted from
+/// outside, as in WP's print.
+pub(super) fn frame_rules(
+    out: &mut Vec<LayoutRule>,
+    edges: &[Option<LineStyle>; 4],
+    (x, y): (i32, i32),
+    (width, height): (i32, i32),
+) {
+    // Distance of line `i` of a side from the outer edge. Lines are stored from the outside in.
+    let inset = |side: usize, i: usize| {
+        edges[side].as_ref().map_or(0, |s| {
+            let i = i.min(s.lines.len().saturating_sub(1));
+            s.lines[..i].iter().map(|l| i32::from(l.width).max(1) + i32::from(l.gap)).sum::<i32>()
+        })
+    };
+    for side in [2usize, 3, 0, 1] {
+        let Some(style) = &edges[side] else { continue };
+        let vertical = side < 2;
+        let crossing = if vertical { [2, 3] } else { [0, 1] };
+        for (i, line) in style.lines.iter().enumerate() {
+            let (from, to) = (inset(crossing[0], i), inset(crossing[1], i));
+            let depth = inset(side, i);
+            let (long, wide) = if vertical { (height, width) } else { (width, height) };
+            let along = long - from - to;
+            let across = match side {
+                0 | 2 => depth,
+                _ => wide - depth - i32::from(line.width).max(1),
+            };
+            let one = LineStyle { lines: vec![line.clone()] };
+            let (lx, ly) = if vertical { (x + across, y + from) } else { (x + from, y + across) };
+            style_rules(out, &one, vertical, lx, ly, along.max(1));
+        }
+    }
+}
+
 fn place_line(s: &LineSpec, at: &Place) -> Placed {
     let state = at.state;
     let (left, right) = page_sides(at, s.h_flags, [s.column, s.column.saturating_add(1)]);
@@ -745,25 +781,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
         rules.push(rule(x + d, y + h, x + w, y + h));
         rules.push(rule(x + w, y + d, x + w, y + h));
     }
-    let [el, er, et, eb] = &border.edges;
-    let mut edge = |e: &Option<LineStyle>, vertical: bool, far: bool| {
-        let Some(style) = e else { return };
-        let mut style = style.clone();
-        let at = if far {
-            style.lines.reverse();
-            let gaps: Vec<u16> = style.lines.iter().map(|l| l.gap).skip(1).chain([0]).collect();
-            style.lines.iter_mut().zip(gaps).for_each(|(l, g)| l.gap = g);
-            (if vertical { w } else { h }) - style.thickness()
-        } else {
-            0
-        };
-        let (ex, ey, len) = if vertical { (x + at, y, h) } else { (x, y + at, w) };
-        style_rules(&mut rules, &style, vertical, ex, ey, len);
-    };
-    edge(et, false, false);
-    edge(eb, false, true);
-    edge(el, true, false);
-    edge(er, true, true);
+    frame_rules(&mut rules, &border.edges, (x, y), (w, h));
 
     let wrap = s.wrap_type();
     let through = matches!(wrap, BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront);
