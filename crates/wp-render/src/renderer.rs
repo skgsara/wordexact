@@ -1691,6 +1691,25 @@ impl PageRenderer {
                     );
                 }
             }
+            if !page.line_numbers.is_empty() {
+                self.draw_layout_lines(
+                    buf,
+                    &page.line_numbers,
+                    &[],
+                    None,
+                    sheet_x,
+                    sheet_y,
+                    y_off_wpu,
+                    scale,
+                    config.dpi,
+                    render_dpi,
+                    config.raster_mode,
+                    doc_clip,
+                    ink,
+                    paper,
+                    redline_ink,
+                );
+            }
             if !page.footnote_lines.is_empty() {
                 self.draw_layout_lines(
                     buf,
@@ -3756,6 +3775,7 @@ fn page_diff_vertical_band(
         || old_p.table_rules != new_p.table_rules
         || old_p.watermark_lines != new_p.watermark_lines
         || old_p.footnote_lines != new_p.footnote_lines
+        || old_p.line_numbers != new_p.line_numbers
         || old_p.footnote_rules != new_p.footnote_rules
         || old_p.endnote_lines != new_p.endnote_lines
         || !same_but_for_token(&old_p.comments, &new_p.comments, |c| &mut c.token_index)

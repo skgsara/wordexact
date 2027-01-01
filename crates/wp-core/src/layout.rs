@@ -33,6 +33,7 @@ mod boxes;
 mod column_notes;
 mod indent;
 mod kept_lines;
+mod line_numbers;
 mod measure;
 mod page_end;
 mod paged;
@@ -695,6 +696,9 @@ pub struct PageLayout {
     pub footer_lines: Vec<LayoutLine>,
     #[serde(default)]
     pub page_number_line: Option<LayoutLine>,
+    /// Numbers of Line Numbering, each at the height of its line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_numbers: Vec<LayoutLine>,
     pub lines: Vec<LayoutLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watermark_lines: Arc<Vec<LayoutLine>>,
@@ -1081,6 +1085,7 @@ impl PageLayout {
         out.extend(self.lines.iter());
         out.extend(self.footnote_lines.iter());
         out.extend(self.endnote_lines.iter());
+        out.extend(self.line_numbers.iter());
         out.extend(self.footer_lines.iter());
         if let Some(ref pn) = self.page_number_line {
             out.push(pn);
@@ -1450,6 +1455,7 @@ struct LayoutState {
     sheet_index: u16,
     /// A Col Border code draws lines between the columns.
     column_border: Option<LineStyle>,
+    line_numbers: line_numbers::LineNumbers,
     /// Page margins (left and right edge) while the margins above are those of a column or cell.
     box_frame: Option<(i32, i32)>,
     /// Font size in force before the first of the paired size codes (flag `0x87`) that are open.
@@ -1627,6 +1633,7 @@ impl LayoutState {
             sheet: None,
             sheet_index: 0,
             column_border: None,
+            line_numbers: Default::default(),
             box_frame: None,
             beside_boxes: Rc::default(),
             size_before_pair: None,
@@ -1898,7 +1905,8 @@ impl LayoutState {
                             || rv.font_size_50pt().is_some()
                             || rv.line_spacing_fp16().is_some()
                             || rv.text_color_rgb().is_some()
-                            || rv.tab_set_def().is_some()) =>
+                            || rv.tab_set_def().is_some()
+                            || line_numbers::is_code(rv)) =>
                 {
                     self.apply_inline_formatting_token(tok, doc);
                 }
@@ -1938,6 +1946,7 @@ impl LayoutState {
             && self.table_resume.is_none()
             && self.parallel_resume.is_empty()
             && self.merge.is_plain()
+            && !self.line_numbers.is_on()
     }
 
     /// Indents last to the end of their paragraph, where new paragraph format codes take over.
@@ -1984,6 +1993,7 @@ impl LayoutState {
             }
         }
         match &*token.typed() {
+            Token::RawVariable(rv) if self.line_numbers.read(rv) => true,
             Token::RawVariable(rv) if self.para_format.read(rv) => true,
             Token::MarginLeft(_) | Token::MarginRight(_) if self.note_column.is_some() => true,
             Token::MarginLeft(w) => {
@@ -3505,6 +3515,7 @@ fn layout_subdocument(
         sheet: None,
         sheet_index: 0,
         column_border: None,
+        line_numbers: Default::default(),
         box_frame: None,
         beside_boxes: Rc::default(),
         size_before_pair: None,
@@ -4096,6 +4107,7 @@ fn build_page_number_line(
         sheet: None,
         sheet_index: 0,
         column_border: None,
+        line_numbers: Default::default(),
         box_frame: None,
         beside_boxes: Rc::default(),
         size_before_pair: None,
@@ -9727,7 +9739,9 @@ fn layout_single_page(
             // The notes start on the empty line behind the last Hard Return, and below columns as
             // other text does.
             let empty_end = lines.last().filter(|l| {
-                l.glyphs.is_empty() && l.ended_by == LineBreakKind::EndOfDocument && l.start_token >= tokens.len()
+                l.glyphs.is_empty()
+                    && l.ended_by == LineBreakKind::EndOfDocument
+                    && (l.start_token >= tokens.len() || line_numbers::is_blank(l, tokens))
             });
             if let Some(line) = empty_end {
                 y_top_wpu = line.y_top_wpu;
@@ -9842,6 +9856,22 @@ fn layout_single_page(
             bookmark_targets.entry(name).or_insert(by);
         }
 
+        let line_numbers = line_numbers::number_lines(
+            doc,
+            line_numbers::NumberedPage {
+                entry: page_entry_state,
+                end: &state.line_numbers,
+                undone: f1_skip_depth_at_page_start,
+                tokens: page_start_tok..next_page_start_tok,
+                lines: &lines,
+                endnote_lines: &endnote_lines,
+            },
+            &mut next_page_state.line_numbers,
+            (initial_font_family, initial_size_50pt),
+            metrics,
+            options,
+        );
+
         // Center Current Page applies strictly to the single page where it was active.
         next_page_state.center_current_page = false;
         if let (Some(slot), Some(grid)) = (sheet_slot, next_page_state.sheet) {
@@ -9872,6 +9902,7 @@ fn layout_single_page(
                 header_lines: chrome.header_lines,
                 footer_lines: chrome.footer_lines,
                 page_number_line: chrome.page_number_line,
+                line_numbers,
                 lines,
                 watermark_lines: chrome.watermark.lines,
                 footnote_lines,

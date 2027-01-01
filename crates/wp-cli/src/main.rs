@@ -1,6 +1,7 @@
 //! Headless CLI and JSON line-protocol runner for automated differential testing.
 
 mod diff;
+mod format_commands;
 mod json_session;
 
 pub use json_session::{Command, JsonSession};
@@ -731,6 +732,10 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                         "line_count": pg.lines.len(),
                         "lines": pg.lines.iter().map(serialize_line).collect::<Vec<_>>(),
                     });
+                    if !pg.line_numbers.is_empty() {
+                        obj["line_numbers"] =
+                            serde_json::json!(pg.line_numbers.iter().map(serialize_line).collect::<Vec<_>>());
+                    }
                     if !pg.footnote_lines.is_empty() {
                         obj["footnote_lines"] =
                             serde_json::json!(pg.footnote_lines.iter().map(serialize_line).collect::<Vec<_>>());

@@ -25,8 +25,10 @@ pub mod graphics;
 pub mod hash;
 pub mod hyphen;
 pub mod layout;
+pub mod line_number;
 mod lexicon;
 pub mod macro_engine;
+mod macro_format;
 mod macro_graphics;
 mod macro_tables;
 pub mod merge;
@@ -1028,7 +1030,9 @@ EndFontMetrics
         assert_eq!(PageNumberMethod::Arabic.format_number(12), "12");
         assert_eq!(PageNumberMethod::LowerAlpha.format_number(1), "a");
         assert_eq!(PageNumberMethod::LowerAlpha.format_number(27), "aa");
-        assert_eq!(PageNumberMethod::UpperAlpha.format_number(28), "ab".to_uppercase());
+        assert_eq!(PageNumberMethod::UpperAlpha.format_number(28), "BB");
+        // WP 8.1 writes page 80 as four letters.
+        assert_eq!(PageNumberMethod::UpperAlpha.format_number(80), "BBBB");
         assert_eq!(PageNumberMethod::LowerRoman.format_number(5), "v");
         assert_eq!(PageNumberMethod::LowerRoman.format_number(14), "xiv");
         assert_eq!(PageNumberMethod::UpperRoman.format_number(1999), "MCMXCIX");

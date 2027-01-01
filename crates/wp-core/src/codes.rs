@@ -1106,6 +1106,9 @@ impl RawVariableFunction {
         if let Some((name, ..)) = self.ref_reveal_name() {
             return Some(name.to_string());
         }
+        if let Some(numbering) = self.line_numbering() {
+            return Some(if numbering.on { "Ln Num: On" } else { "Ln Num: Off" }.to_string());
+        }
         self.wp_code_name().map(str::to_string)
     }
 
@@ -1163,6 +1166,8 @@ impl RawVariableFunction {
             (0xD9, 0x04) => "Chap Num Meth",
             (0xD8, 0x03) => "Sec Pg Num Set",
             (0xD8, 0x04) => "Chap Num Set",
+            (0xD8, 0x09) => "Ln Num Set",
+            (0xD9, 0x09) => "Ln Num Meth",
             _ => return None,
         })
     }
@@ -3836,20 +3841,13 @@ impl NoteNumbering {
     }
 }
 
+/// A to Z, then AA, BB to ZZ, AAA and so on, as WP 8.1 writes page and line numbers.
 fn format_alpha(n: u32, upper: bool) -> String {
-    if n == 0 {
-        return "0".to_string();
-    }
-    let mut rem = n;
-    let mut bytes = Vec::new();
-    while rem > 0 {
-        rem -= 1;
-        let ch = ((rem % 26) as u8) + if upper { b'A' } else { b'a' };
-        bytes.push(ch);
-        rem /= 26;
-    }
-    bytes.reverse();
-    String::from_utf8(bytes).unwrap_or_else(|_| n.to_string())
+    let Some(n) = n.checked_sub(1).filter(|n| *n < 26 * 64) else {
+        return n.to_string();
+    };
+    let letter = char::from(if upper { b'A' } else { b'a' } + (n % 26) as u8);
+    letter.to_string().repeat((n / 26 + 1) as usize)
 }
 
 fn format_roman(n: u32, upper: bool) -> String {

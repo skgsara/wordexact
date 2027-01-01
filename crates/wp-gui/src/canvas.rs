@@ -71,6 +71,8 @@ pub enum UiAction {
     ShowUndoHistoryDialog,
     ShowRepeatDialog,
     ShowZoomDialog,
+    /// Commands of `format_actions`.
+    Format(crate::format_actions::FormatAction),
     ShowLineHeightDialog,
     ShowForcePageDialog,
     ShowWordLetterSpacingDialog,

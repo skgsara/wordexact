@@ -721,10 +721,33 @@ class Phase14(Suite):
         assert text == "ee four", text
         return f"OK (tiled frames: {upper} and {lower} black pixels; F8 t r Delete leaves 'ee four')"
 
+    def linenumbers(self) -> str:
+        """Format > Line > Numbering writes WP's codes and draws the numbers."""
+        doc = self.make("linenum.wpd", {"cmd": "insert_text", "text": "First.\nSecond.\nThird.\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+Home", "Down")
+        self.menu(g, "r", "l", sub=3)
+        wid = g.dialog("Line Numbering", 5.0)
+        self.click_in(g, wid, 18, 17)
+        self.fill(g, wid, 220, 85, "5")
+        self.fill(g, wid, 220, 131, "2")
+        g.shot("line_numbering")
+        g.key("Return")
+        g.no_dialog()
+        g.key("ctrl+s")
+        time.sleep(0.5)
+        g.shot("line_numbers")
+        on = bytes.fromhex("d3123d0080010000190000000000005802" "07d002" "0100" "020000" "5802")
+        codes = self.codes(doc)
+        assert "First.[HRt][Ln Num: On][Ln Num Set]Second." in codes, codes
+        assert on in doc.read_bytes(), "not the bytes WP writes"
+        shutil.copy(doc, self.shots / "linenum.wpd")
+        return "OK (D3 12 and D8 09 as WP writes them)"
+
 
 CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars", "symbols",
           "parts", "borders", "fit", "othercodes", "undelete",
-          "wpdialogs", "faults")
+          "wpdialogs", "faults", "linenumbers")
 
 
 def main() -> int:

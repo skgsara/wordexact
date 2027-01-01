@@ -179,7 +179,7 @@ impl Document {
 
     /// Insert `codes` at the start of the paragraph of the cursor, where WP puts paragraph and
     /// line codes whatever the cursor's place in the paragraph. The cursor stays on its text.
-    fn insert_at_paragraph_start(&mut self, codes: Vec<RawVariableFunction>) {
+    pub(crate) fn insert_at_paragraph_start(&mut self, codes: Vec<RawVariableFunction>) {
         if codes.is_empty() {
             return;
         }
@@ -190,7 +190,10 @@ impl Document {
         }
         // After the paragraph codes that are there already, so that the codes stay in the
         // order they were given.
-        let is_paragraph_code = |t: &Token| matches!(t, Token::RawVariable(rv) if rv.group == 0xD3);
+        let is_paragraph_code = |t: &Token| {
+            matches!(t, Token::RawVariable(rv) if rv.group == 0xD3
+                || (rv.subgroup == 0x09 && matches!(rv.group, 0xD8 | 0xD9)))
+        };
         while start < cursor && is_paragraph_code(&self.tokens()[start]) {
             start += 1;
         }

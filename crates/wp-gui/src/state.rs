@@ -2170,6 +2170,17 @@ impl AppState {
         self.document().active_tab_set_at_cursor()
     }
 
+    /// Font and size of the document where no code says otherwise.
+    pub(crate) fn initial_font(&self) -> (String, u32) {
+        let layout = &self.rendered().layout;
+        (layout.initial_font_family.clone(), layout.initial_size_50pt)
+    }
+
+    /// Add a whole macro command to the macro being recorded.
+    pub(crate) fn record_command(&mut self, command: String) {
+        self.macro_recorder.record(RecordedAction::Command(command));
+    }
+
     pub(crate) fn apply_m1_edit(&mut self, msg: impl Into<String>, f: impl FnOnce(&mut Document, &mut Option<usize>)) {
         self.edit_with_undo(f);
         self.active_mut().dirty = true;

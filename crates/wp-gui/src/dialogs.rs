@@ -1145,12 +1145,12 @@ pub fn show_zoom_dialog(current: crate::state::ZoomChoice) -> Option<crate::stat
 }
 
 /// Inches typed into a field (with or without the `"`) as WPU, 1200 to the inch.
-fn inches_to_wpu(text: &str) -> Option<i32> {
+pub(crate) fn inches_to_wpu(text: &str) -> Option<i32> {
     let v: f64 = text.trim().trim_end_matches('"').trim().parse().ok()?;
     v.is_finite().then(|| (v * 1200.0).round() as i32)
 }
 
-fn wpu_to_inches(wpu: i32) -> String {
+pub(crate) fn wpu_to_inches(wpu: i32) -> String {
     let text = format!("{:.3}", f64::from(wpu) / 1200.0);
     format!("{}\"", text.trim_end_matches('0').trim_end_matches('.'))
 }

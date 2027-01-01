@@ -2569,6 +2569,9 @@ impl Interpreter {
         if crate::macro_tables::run(&lower, &args, host.document_mut(), Self::parse_attr_enum) {
             return Ok(());
         }
+        if crate::macro_format::run(&lower, &args, host, Self::parse_attr_enum) {
+            return Ok(());
+        }
         if crate::macro_tables::run_grid(&lower, &args, host) {
             return Ok(());
         }
@@ -4752,6 +4755,8 @@ pub enum RecordedAction {
     QuickCorrectAdd { from: String, to: String },
     SpellAddWord(String),
     Sort { record_type: String, order: String },
+    /// A whole command as it stands in the macro.
+    Command(String),
 }
 
 /// Records editing actions into live-WP-8.1-compatible PerfectScript source / `.wcm` bytes.
@@ -4833,6 +4838,10 @@ impl MacroRecorder {
                     out.push_str(&format!("Type ({{Text: \"{esc}\"}})\n"));
                 }
                 RecordedAction::HardReturn => out.push_str("HardReturn ()\n"),
+                RecordedAction::Command(line) => {
+                    out.push_str(line);
+                    out.push('\n');
+                }
                 RecordedAction::Tab => out.push_str("Tab ()\n"),
                 RecordedAction::HardSpace => out.push_str("HardSpace ()\n"),
                 RecordedAction::HardPageBreak => out.push_str("HardPageBreak ()\n"),

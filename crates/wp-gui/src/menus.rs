@@ -3,6 +3,7 @@
 //! wordexact has and WP's menus do not are marked `ours` below and listed in that note.
 
 use crate::canvas::UiAction;
+use crate::format_actions::FormatAction as F;
 use fltk::enums::{Key, Shortcut};
 use fltk::menu::MenuFlag;
 use wp_core::{
@@ -198,7 +199,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("Fo&rmat/&Font...", f(9), normal, A::ShowFontDialog);
     add("Fo&rmat/&Line/&Tab Set...", none, normal, A::ShowTabSetDialog);
     add("Fo&rmat/&Line/&Height...", none, normal, A::ShowLineHeightDialog);
-    add("Fo&rmat/&Line/&Spacing...", none, div, A::ShowLineSpacingDialog);
+    add("Fo&rmat/&Line/&Spacing...", none, normal, A::ShowLineSpacingDialog);
+    add("Fo&rmat/&Line/&Numbering...", none, div, A::Format(F::LineNumbering));
     add(
         "Fo&rmat/&Line/&Center",
         shift | f(7),

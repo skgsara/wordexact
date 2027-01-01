@@ -9,7 +9,9 @@ mod backup;
 mod box_edit;
 mod canvas;
 mod dialogs;
+mod format_actions;
 mod format_dialogs;
+mod format_forms;
 mod icons;
 mod mdi;
 mod menus;
@@ -2710,6 +2712,7 @@ fn main() {
                     }
                     need_redraw = true;
                 }
+                UiAction::Format(action) => need_full_redraw |= format_actions::run(action, &st_rc),
                 UiAction::ShowParagraphFormatDialog => {
                     let now = st_rc.borrow().document().paragraph_format_at_cursor();
                     if let Some(spec) = dialogs::show_paragraph_format_dialog(&now) {

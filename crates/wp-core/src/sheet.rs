@@ -291,6 +291,7 @@ fn empty_sheet(page: &PageLayout, slot: &SheetSlot) -> PageLayout {
         header_lines: Vec::new(),
         footer_lines: Vec::new(),
         page_number_line: None,
+        line_numbers: Vec::new(),
         lines: Vec::new(),
         watermark_lines: Default::default(),
         footnote_lines: Vec::new(),
@@ -330,6 +331,7 @@ fn add_page(sheet: &mut PageLayout, page: &PageLayout, slot: &SheetSlot) {
         link
     }));
     sheet.lines.extend(lines(&page.lines));
+    sheet.line_numbers.extend(lines(&page.line_numbers));
     sheet.header_lines.extend(lines(&page.header_lines));
     sheet.footer_lines.extend(lines(&page.footer_lines));
     sheet.footer_lines.extend(lines(page.page_number_line.as_slice()));
