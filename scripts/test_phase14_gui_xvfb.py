@@ -356,7 +356,7 @@ class Phase14(Suite):
         self.click_in(g, wid, 45, 71)
         g.no_dialog()
         # Format > Paragraph > Format: first line 0.5", left margin adjustment 0.75".
-        self.menu(g, "r", "p", sub=0)
+        self.menu(g, "r", "a", sub=0)
         wid = g.dialog("Paragraph Format", 5.0)
         self.fill(g, wid, 240, 24, "0.5")
         self.fill(g, wid, 240, 110, "0.75")
@@ -371,7 +371,7 @@ class Phase14(Suite):
         g.no_dialog()
         # Format > Page > Force Page: Current Page Odd, on the third paragraph.
         g.key("Down")
-        self.menu(g, "r", "g", sub=4)
+        self.menu(g, "r", "p", sub=4)
         wid = g.dialog("Force Page", 5.0)
         self.click_in(g, wid, 30, 63)
         self.click_in(g, wid, 43, 165)
@@ -525,7 +525,7 @@ class Phase14(Suite):
         doc = self.make("borders.wpd", {"cmd": "insert_text", "text": "First.\nSecond paragraph.\nThird.\n"})
         g = self.start("--no-reveal-codes", doc)
         g.key("ctrl+Home", "Down")
-        self.menu(g, "r", "p", sub=2)
+        self.menu(g, "r", "a", sub=2)
         wid = g.dialog("Paragraph Border", 5.0)
         # Border Style: the entry after <None> (Single); Fill Style: the second (10% Fill).
         self.click_in(g, wid, 170, 39)
@@ -786,14 +786,14 @@ class Phase14(Suite):
         doc = self.make("dropcap.wpd", {"cmd": "insert_text", "text": "Once upon a time.\nEnd.\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+Home")
-        self.menu(g, "r", "p", sub=1)
+        self.menu(g, "r", "a", sub=1)
         time.sleep(0.5)
         g.no_dialog()
         codes, data = self.saved(g, doc)
         assert codes.count("[Dropcap Definition]") == 1, codes
         first = data.index(bytes.fromhex("d317"))
         assert data[first + 14] == 1 and data[first + 29] == 3, data[first:first + 50].hex(" ")
-        self.menu(g, "r", "p", sub=1)
+        self.menu(g, "r", "a", sub=1)
         self.answer(g, "Drop Cap", (90, 61, "4"), (320, 140, "50"), clicks=((24, 341 - 24),))
         codes, data = self.saved(g, doc)
         assert codes.count("[Dropcap Definition]") == 1, codes
@@ -806,7 +806,7 @@ class Phase14(Suite):
         doc = self.make("pageborder.wpd", {"cmd": "insert_text", "text": "Page one.\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         before = self.pixels(g, "700x500+100+150", "black")
-        self.submenu(g, "r", "g", at=[6])
+        self.submenu(g, "r", "p", at=[6])
         wid = g.dialog("Page Border", 5.0)
         self.click_in(g, wid, 170, 39)
         g.key("Down", "Down", "Down", "Down", "Return")  # Thick
@@ -883,9 +883,9 @@ class Phase14(Suite):
         self.answer(g, "Current Document Style", (90, 35, "2"))
         self.menu(g, "f", "d", sub=9)
         self.answer(g, "Redline Method", clicks=((24, 57),))  # Mark Left Margin
-        self.submenu(g, "r", "g", at=[0, 3])
+        self.submenu(g, "r", "p", at=[0, 3])
         self.answer(g, "Two-Sided Printing", (96, 101, "0.5"))
-        self.submenu(g, "r", "g", at=[5, 3])
+        self.submenu(g, "r", "p", at=[5, 3])
         self.answer(g, "Count Pages")
         codes, data = self.saved(g, doc)
         assert "[Binding Width]" in codes, codes

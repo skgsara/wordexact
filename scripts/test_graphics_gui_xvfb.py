@@ -271,7 +271,7 @@ class Graphics(P.Phase14):
         doc = self.make("styles.wpd", {"cmd": "insert_text", "text": "Styles\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.menu(g, "r", "i")
+        self.menu(g, "r", "g")
         wid = g.dialog("Graphics Styles")
         g.shot("graphics_styles")
         self.click_in(g, wid, 16, 59)  # Border

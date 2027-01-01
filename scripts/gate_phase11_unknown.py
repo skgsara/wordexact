@@ -474,6 +474,25 @@ def styled_boxes(s):
     s.text(" end")
 
 
+def drawing(s):
+    """A drawing as Draw Picture makes it, a box in a line of text and turned captions."""
+    s.text("Drawing")
+    s.enter()
+    look = {"fill_rgb": [255, 220, 120], "stroke_rgb": [0, 0, 0], "stroke_wpu": 34}
+    at = s.send(cmd="insert_styled_box", style="Image")["token_index"]
+    s.send(cmd="set_drawing", token_index=at, drawing={"width_wpu": 13200, "height_wpu": 10200, "bg_rgb": None, "shapes": [
+        {"type": "rect", "x": 1500, "y": 1500, "w": 3000, "h": 2000, "radius_wpu": 0, **look},
+        {"type": "ellipse", "cx": 7500, "cy": 2500, "rx": 1500, "ry": 1000, **look},
+        {"type": "line", "x0": 4500, "y0": 2500, "x1": 6000, "y1": 2500, "stroke_rgb": [200, 0, 0], "stroke_wpu": 34,
+         "arrow_end": True, "dashed": False},
+        {"type": "text", "x": 6500, "y": 6000, "text": "Text", "size_50pt": 2400, "rgb": [0, 0, 0], "bold": False}]})
+    for turns, width, offset in ((1, [2, 65535], 0), (2, [1, 32768], 50), (3, [0, 800], 25)):
+        at = s.send(cmd="insert_styled_box", style="Figure", anchor="character", vertical="bottom", width_wpu=1200,
+                    height_wpu=900, caption_turns=turns, caption_width=width, caption_offset_percent=offset)["token_index"]
+        s.send(cmd="edit_box", token_index=at, caption="Turned")
+    s.enter()
+
+
 def graphics_styles(s):
     """Styles of boxes, lines, borders and fills: new ones and changed ones, all in use."""
     s.text("Styles")
@@ -497,7 +516,8 @@ FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, shapes, styled_boxes, graphics_styles)}
+    format_menu, note_options, shapes, styled_boxes, graphics_styles,
+    drawing)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:

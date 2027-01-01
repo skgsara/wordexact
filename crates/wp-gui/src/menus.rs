@@ -241,72 +241,72 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         A::InsertTabAction(TabAction::FlushRight { dot_leader: true }),
     );
     add("Fo&rmat/&Line/&Other Codes...", ctrl | f(6), normal, A::ShowOtherCodesDialog);
-    add("Fo&rmat/&Paragraph/&Format...", none, normal, A::ShowParagraphFormatDialog);
-    add("Fo&rmat/&Paragraph/Dro&p Cap", none, normal, A::Format(F::DropCap));
-    add("Fo&rmat/&Paragraph/&Border\\/Fill...", none, div, A::Format(F::Border { page: false }));
+    add("Fo&rmat/P&aragraph/&Format...", none, normal, A::ShowParagraphFormatDialog);
+    add("Fo&rmat/P&aragraph/Dro&p Cap", none, normal, A::Format(F::DropCap));
+    add("Fo&rmat/P&aragraph/&Border\\/Fill...", none, div, A::Format(F::Border { page: false }));
     add(
-        "Fo&rmat/&Paragraph/&Indent",
+        "Fo&rmat/P&aragraph/&Indent",
         f(7),
         normal,
         A::InsertTabAction(TabAction::LeftIndent),
     );
-    add("Fo&rmat/&Paragraph/&Hanging Indent", ctrl | f(7), normal, A::InsertHangingIndent);
+    add("Fo&rmat/P&aragraph/&Hanging Indent", ctrl | f(7), normal, A::InsertHangingIndent);
     add(
-        "Fo&rmat/&Paragraph/&Double Indent",
+        "Fo&rmat/P&aragraph/&Double Indent",
         none,
         normal,
         A::InsertTabAction(TabAction::DoubleIndent),
     );
     add(
-        "Fo&rmat/&Paragraph/&Back Tab",
+        "Fo&rmat/P&aragraph/&Back Tab",
         none,
         normal,
         A::InsertTabAction(TabAction::BackTab),
     );
     add("Fo&rmat/&Columns...", none, normal, A::ShowColumnsDialog);
-    add("Fo&rmat/Pa&ge/Page Set&up/Page &Size...", none, normal, A::ShowPageSizeDialog);
-    add("Fo&rmat/Pa&ge/Page Set&up/Sub&divide Page...", none, normal, A::ShowSubdivideDialog);
-    add("Fo&rmat/Pa&ge/Page Set&up/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
-    add("Fo&rmat/Pa&ge/Page Set&up/&Two-Sided Printing...", none, normal, A::Format(F::TwoSided));
-    add("Fo&rmat/Pa&ge/&Center...", none, normal, A::ShowCenterPageDialog);
-    add("Fo&rmat/Pa&ge/S&uppress...", none, normal, A::ShowSuppressDialog);
-    add("Fo&rmat/Pa&ge/&Delay Codes...", none, normal, A::ShowDelayCodesDialog);
-    add("Fo&rmat/Pa&ge/&Force Page...", none, normal, A::ShowForcePageDialog);
-    add("Fo&rmat/Pa&ge/Page &Numbering/&Numbering...", none, normal, A::ShowPageNumberingDialog);
+    add("Fo&rmat/&Page/Page Set&up/Page &Size...", none, normal, A::ShowPageSizeDialog);
+    add("Fo&rmat/&Page/Page Set&up/Sub&divide Page...", none, normal, A::ShowSubdivideDialog);
+    add("Fo&rmat/&Page/Page Set&up/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
+    add("Fo&rmat/&Page/Page Set&up/&Two-Sided Printing...", none, normal, A::Format(F::TwoSided));
+    add("Fo&rmat/&Page/&Center...", none, normal, A::ShowCenterPageDialog);
+    add("Fo&rmat/&Page/S&uppress...", none, normal, A::ShowSuppressDialog);
+    add("Fo&rmat/&Page/&Delay Codes...", none, normal, A::ShowDelayCodesDialog);
+    add("Fo&rmat/&Page/&Force Page...", none, normal, A::ShowForcePageDialog);
+    add("Fo&rmat/&Page/Page &Numbering/&Numbering...", none, normal, A::ShowPageNumberingDialog);
     // ours: WP sets the values inside its Numbering dialog.
-    add("Fo&rmat/Pa&ge/Page &Numbering/Number Values...", none, normal, A::ShowNumberValuesDialog);
+    add("Fo&rmat/&Page/Page &Numbering/Number Values...", none, normal, A::ShowNumberValuesDialog);
     add(
-        "Fo&rmat/Pa&ge/Page &Numbering/&Insert Page Number/&Page Number",
+        "Fo&rmat/&Page/Page &Numbering/&Insert Page Number/&Page Number",
         ctrl | 'p',
         normal,
         A::InsertNumber(InlineNumberKind::PageNumber),
     );
     add(
-        "Fo&rmat/Pa&ge/Page &Numbering/&Insert Page Number/&Secondary Number",
+        "Fo&rmat/&Page/Page &Numbering/&Insert Page Number/&Secondary Number",
         none,
         normal,
         A::InsertNumber(InlineNumberKind::Part(PartNumber::SecondaryPage)),
     );
     add(
-        "Fo&rmat/Pa&ge/Page &Numbering/&Insert Page Number/&Chapter Number",
+        "Fo&rmat/&Page/Page &Numbering/&Insert Page Number/&Chapter Number",
         none,
         normal,
         A::InsertNumber(InlineNumberKind::Part(PartNumber::Chapter)),
     );
     add(
-        "Fo&rmat/Pa&ge/Page &Numbering/&Insert Page Number/&Volume Number",
+        "Fo&rmat/&Page/Page &Numbering/&Insert Page Number/&Volume Number",
         none,
         normal,
         A::InsertNumber(InlineNumberKind::Part(PartNumber::Volume)),
     );
     add(
-        "Fo&rmat/Pa&ge/Page &Numbering/&Insert Page Number/&Total Pages",
+        "Fo&rmat/&Page/Page &Numbering/&Insert Page Number/&Total Pages",
         none,
         normal,
         A::InsertNumber(InlineNumberKind::TotalPages),
     );
-    add("Fo&rmat/Pa&ge/Page &Numbering/&Count Pages...", none, normal, A::Format(F::CountPages));
-    add("Fo&rmat/Pa&ge/&Border\\/Fill...", none, normal, A::Format(F::Border { page: true }));
+    add("Fo&rmat/&Page/Page &Numbering/&Count Pages...", none, normal, A::Format(F::CountPages));
+    add("Fo&rmat/&Page/&Border\\/Fill...", none, normal, A::Format(F::Border { page: true }));
     add(
         "Fo&rmat/&Justification/&Left",
         ctrl | 'l',
@@ -348,7 +348,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("Fo&rmat/En&velope...", none, normal, A::ShowEnvelopeDialog);
     add("Fo&rmat/La&bels...", none, div, A::ShowLabelsDialog);
     add("Fo&rmat/&QuickFormat...", none, normal, A::Format(F::QuickFormat));
-    add("Fo&rmat/Graph&ics Styles...", none, normal, A::Graphics(G::Styles));
+    add("Fo&rmat/&Graphics Styles...", none, normal, A::Graphics(G::Styles));
     add("Fo&rmat/&Styles...", sc | f(8), div, A::ShowStylesDialog);
     // ours: in WP the table commands are on the table's QuickMenu and property bar.
     add("Fo&rmat/Table/Insert Row", none, normal, A::TableInsertRow);
