@@ -321,6 +321,45 @@ native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 29
   does not raise the line in WP (10 point text, 24 point code: the line stays 190); a space after the
   code does. wordexact agrees in all 16 cases tried.
 
+### Page counts of the old files (2027-01-01)
+
+44 of the 283 old files have another page count here than in the cache of the comparison. They were
+looked at again in live WP 8.1 in two ways: the line walk (a new page begins where `?Line` falls), and
+a copy saved after `PosDocBottom`, in which the page ends of the text are counted as codes (`D0 03`,
+`06`, `08`, `09`, `16`, `19`, `1B`, `1C` and their single bytes). The second way misses pages that no
+code ends: those of a table that goes on, and pages that hold only endnotes.
+
+- **The cached count is too low where page numbers restart.** The macro of the comparison takes a
+  page for new when `?Page` changes or `?Line` falls; a page with the number and first line of the
+  page before it is not counted, and the count stops there. By the line walk `84be` has 3 pages
+  (numbers 0, 1, 2; cached 2) and `d3cc` 7 (numbers 1, 1, 2 .. 6; cached 6), as here. By the codes
+  eleven more files have the count they have here and one page less in the cache: `4d9d` 22, `1ff0` 58,
+  `2bb5` 20, `3aea` 17, `409d` 29, `67e3` 123, `7275` 18, `ae5e` 13, `b3ca` 17, `ddf1` 6, and `da95` 7
+  (cached 8). `ccb1` has 10 by the codes, 1 in the cache and 11 here. The cache was left as it is; the
+  figures of the comparison still count these files as unequal.
+- **Endnote pages are not counted by WP's cursor**, which cannot go behind the last text (`03db`: 43
+  endnotes, 4 pages of text in WP as here, 6 pages here with the notes).
+- `82d6` (54 pages in WP, 11 here): WP's own converter turns the automatic paragraph numbers of
+  WP 5.1 (`D8 01`) into `D3 0E`, `D8 06` and a number between `D4 32` and `D4 33`, and WP then ends a
+  page in front of each such paragraph and twice more inside the number (`D0 06`, `D0 16`, `D0 16` in
+  the copy it saves). Not imitated.
+- Still different by the codes (WP, here): `1fb0` 194, 216; `bf00` 121, 114; `9c13` 53, 48; `698f`
+  286, 281; `4823` 62, 66; `76ed` 36, 40; `02da` 279, 282; `0389` 88, 90; `10f3` 29, 31; `d595` 25,
+  27; `bc02` 4, 6; `7f1a` 3, 1; and one page in `621c`, `2be9`, `4c2d`, `6470`, `d521`, `2168`,
+  `2424`, `3219`, `627f`, `9317`, `95bc`, `a49f`, `b14e`, `c9c4`, `dcf8`, `efde`.
+- `7f1a`: a picture as high as the page, anchored to the page, stands behind the last text. WP ends
+  the page in front of its code and sets the picture on page 2 and the last empty line on page 3.
+  Measured apart with ten lines and then a page box at the top of the page: a box 1000 high stays,
+  and the lines before its code go below it (or beside it); a box 9000 high, which leaves no room for
+  those lines, goes to the next page with everything after its code, and the ten lines stay where
+  they were. wordexact keeps such a box on the page of its code, over the text. The rule was tried
+  and taken out again: in `24be` (boxes at the foot of a page of columns) it made a page too many,
+  because the columns do not yet give way to page boxes as WP's do.
+- Leading after a hard return (`D9 05` of WP 5.1): WP's converter writes the paragraph spacing
+  `1 + extra / line` as wordexact does; in 3 of 180 codes looked at the line height it divides by
+  differs by 2 to 4 % (initial fonts whose size is not the one WP finds).
+- `409d`: the left margin is equal now; its unequal line ends come from the widths of its font.
+
 ## 9. Measuring with the cursor walk
 
 `python3 scripts/wp_line_probe.py --display N file.wpd ...` opens each file in live WP 8.1 and lets a

@@ -232,6 +232,16 @@ Measured in live WP 8.1 with boxes 3600 high after 35, 41 and 45 lines of text:
   stays and the text or return after it starts the next page (21 documents with two boxes, the second
   4500 to 5300 high after one of 5000). If the box does not fit either, both go to the next page.
 
+## Page boxes and the text before their code
+
+Measured on 2027-01-01 with ten lines of text, a page box at the left and a paragraph after it (copy
+saved by WP): the box stands on the page of its code, and the lines before the code give way like
+those after it (box at the top: the first lines run beside it; box of full width or with text on
+neither side: all ten lines go below it; box 1500 below the top margin: the lines from the one that
+reaches it on run beside it). A box 9000 high, which leaves no room for the ten lines, goes to the
+next page with everything after its code. wordexact agrees except in the last case, where it keeps
+the box on the first page over the text ([note 27](27-line-breaking.md), page counts of the old files).
+
 ## Captions
 
 Above or below its box, on the outside, a caption stands 22 WPU away from it, and the box takes that room
