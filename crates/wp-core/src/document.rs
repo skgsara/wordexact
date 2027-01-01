@@ -5397,6 +5397,15 @@ impl Document {
         crate::graphics::SharedGraphic::from_encoded(bytes)
     }
 
+    /// The formula WP has set for an equation box, if the document has it.
+    pub fn formula(&self, b: &crate::native_graphics::BoxSpec) -> Option<Vec<crate::equation::EqItem>> {
+        let packet = self.wpd_prefix.as_ref()?.packet_by_id(b.equation_pid)?;
+        if packet.packet_type != 0x64 {
+            return None;
+        }
+        crate::equation::read_formula(&packet.data)
+    }
+
     /// Insert a graphics box as WP 8.1 stores it, and number the captions again.
     fn insert_box(
         &mut self,

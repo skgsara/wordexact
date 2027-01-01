@@ -2374,10 +2374,10 @@ fn render_ps_graphics_box(
             }
             if !eq.segments.is_empty() {
                 let saved_rgb = *cur_rgb;
-                ps.push_str("gsave\n0 setlinecap 0 setlinejoin\n");
+                ps.push_str("gsave\n1 setlinecap 1 setlinejoin\n");
                 for seg in &eq.segments {
                     emit_ps_rgb(ps, cur_rgb, (seg.rgb[0], seg.rgb[1], seg.rgb[2]));
-                    let lw = wpu_to_centipt(seg.thickness_wpu.max(12));
+                    let lw = wpu_to_centipt(seg.thickness_wpu.max(4));
                     let x0 = wpu_to_centipt(ox + seg.x0_wpu);
                     let y0 = page_y_centipt(page_height_wpu, oy + seg.y0_wpu);
                     let x1 = wpu_to_centipt(ox + seg.x1_wpu);
@@ -3227,10 +3227,10 @@ fn render_pdf_graphics_box(
             }
             if !eq.segments.is_empty() {
                 let saved_rgb = *cur_rgb;
-                content.push_str("q\n0 J 0 j\n");
+                content.push_str("q\n1 J 1 j\n");
                 for seg in &eq.segments {
                     emit_pdf_rgb(content, cur_rgb, (seg.rgb[0], seg.rgb[1], seg.rgb[2]));
-                    let lw = wpu_to_centipt(seg.thickness_wpu.max(12));
+                    let lw = wpu_to_centipt(seg.thickness_wpu.max(4));
                     let x0 = wpu_to_centipt(ox + seg.x0_wpu);
                     let y0 = page_y_centipt(page_height_wpu, oy + seg.y0_wpu);
                     let x1 = wpu_to_centipt(ox + seg.x1_wpu);

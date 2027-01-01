@@ -652,11 +652,13 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     let mut ascent = None;
     let turns = if text { s.text_turns & 3 } else { 0 };
     let mut content = if s.content == CONTENT_EQUATION {
-        let eq = crate::equation::layout_equation_wpu(
-            &equation_source(at.doc, s),
-            &equation_style(at),
-            at.metrics,
-        );
+        let (source, style) = (equation_source(at.doc, s), equation_style(at));
+        // WP keeps the formula it has set, and so its places are used where there is one.
+        let kept = at.doc.formula(s);
+        let eq = match kept {
+            Some(items) => crate::equation::layout_formula_wpu(&source, &items, &style, at.metrics),
+            None => crate::equation::layout_equation_wpu(&source, &style, at.metrics),
+        };
         w = if auto_w || inline { eq.width_wpu + pad_w } else { w };
         h = if auto_h || inline { eq.height_wpu + pad_h } else { h };
         ascent = Some(eq.baseline_y_wpu + pad[2]);

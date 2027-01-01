@@ -2404,7 +2404,7 @@ impl PageRenderer {
                 let (ox, oy) = equation_origin_wpu(gbox, eq);
                 for rule in &eq.rules {
                     let thick = scale
-                        .wpu_to_px(rule.thickness_wpu.max(12), dpi)
+                        .wpu_to_px(rule.thickness_wpu.max(4), dpi)
                         .max(1);
                     let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
                     if rule.y0_wpu == rule.y1_wpu {
@@ -2421,7 +2421,7 @@ impl PageRenderer {
                 }
                 for seg in &eq.segments {
                     let thick = scale
-                        .wpu_to_px(seg.thickness_wpu.max(12), dpi)
+                        .wpu_to_px(seg.thickness_wpu.max(4), dpi)
                         .max(1);
                     buf.draw_line_thick_clipped(
                         wpu_to_screen_x(ox + seg.x0_wpu),

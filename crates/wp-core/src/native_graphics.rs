@@ -1711,6 +1711,9 @@ fn store_picture(prefix: &mut WpdPrefix, s: &mut BoxSpec, bytes: &[u8], reuse: u
 }
 
 /// Make an equation the content of the box, in place of packet `reuse`.
+/// Packet `64` of an equation that WP has not set yet.
+const NO_FORMULA: [u8; 10] = [1, 0, 10, 0, 0, 0, 0, 0, 0, 0];
+
 fn store_equation(prefix: &mut WpdPrefix, s: &mut BoxSpec, source: &str, reuse: u16) -> u16 {
     s.content = CONTENT_EQUATION;
     let tokens: Vec<Token> =
@@ -1718,7 +1721,7 @@ fn store_equation(prefix: &mut WpdPrefix, s: &mut BoxSpec, source: &str, reuse: 
     s.text_pid = store_text(prefix, &tokens, reuse);
     // WP lays the equation out in here. Equations without a packet of their own would all show
     // the last one.
-    s.equation_pid = prefix.append_packet(0x04, PACKET_EQUATION_CACHE, 1, vec![1, 0, 10, 0, 0, 0, 0, 0, 0, 0]);
+    s.equation_pid = prefix.append_packet(0x04, PACKET_EQUATION_CACHE, 1, NO_FORMULA.to_vec());
     s.text_pid
 }
 
@@ -2038,6 +2041,15 @@ impl crate::document::Document {
             new.text_pid = add_text(prefix, text, None, false, 0);
         }
         self.change_box(at, |b| *b = new)
+    }
+
+    /// Give the equation box at `at` a packet `64` without a formula.
+    pub(crate) fn forget_formula(&mut self, at: usize) {
+        let Some(old) = self.box_at(at).filter(|b| self.formula(b).is_some()).map(|b| b.equation_pid) else { return };
+        let new = self.wpd_prefix_for_edit().append_packet(0x04, PACKET_EQUATION_CACHE, 1, NO_FORMULA.to_vec());
+        let Some(Token::RawVariable(mut rv)) = self.tokens().get(at).map(|t| t.clone()) else { return };
+        rv.remap_prefix_ids(&[(old, new)].into());
+        self.replace_code(at, Token::RawVariable(rv));
     }
 
     /// Give the box at `at` another of WP's box styles. What the box changes of its style stays.
