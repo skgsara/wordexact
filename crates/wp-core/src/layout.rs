@@ -1451,6 +1451,9 @@ struct LayoutState {
     column_border: Option<LineStyle>,
     /// Page margins (left and right edge) while the margins above are those of a column or cell.
     box_frame: Option<(i32, i32)>,
+    /// Boxes of the page that the text of a table cell runs beside, with their heights counted
+    /// from the top of its row. Set only for the layout of that cell.
+    beside_boxes: Rc<[BoxExclusion]>,
 }
 
 /// Rules for text in a table cell.
@@ -1622,6 +1625,7 @@ impl LayoutState {
             sheet_index: 0,
             column_border: None,
             box_frame: None,
+            beside_boxes: Rc::default(),
         }
     }
 
@@ -1932,6 +1936,14 @@ impl LayoutState {
         if self.indents.first_line {
             self.start_paragraph();
         }
+    }
+
+    /// This state for a table that stands beside `boxes` of the page.
+    fn beside(&self, boxes: &[BoxExclusion]) -> std::borrow::Cow<'_, Self> {
+        if boxes.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        std::borrow::Cow::Owned(Self { beside_boxes: boxes.into(), ..self.clone() })
     }
 
     /// Where the tab stops are counted from.
@@ -3372,6 +3384,7 @@ fn layout_subdocument(
         sheet_index: 0,
         column_border: None,
         box_frame: None,
+        beside_boxes: Rc::default(),
     };
 
     if let Some((x, width)) = state.note_column {
@@ -3956,6 +3969,7 @@ fn build_page_number_line(
         sheet_index: 0,
         column_border: None,
         box_frame: None,
+        beside_boxes: Rc::default(),
     };
 
     let mut items = Vec::with_capacity(expanded.len());
@@ -4621,7 +4635,7 @@ fn layout_region_lines(
     state
         .box_frame
         .get_or_insert((state.margin_left_wpu, state.page_width_wpu - state.margin_right_wpu));
-    let mut boxes = boxes::RegionBoxes::default();
+    let mut boxes = boxes::RegionBoxes::beside(&std::mem::take(&mut state.beside_boxes));
     let mut margins_line = 0;
     if !break_on_hcol {
         state.start_paragraph();
@@ -5480,6 +5494,16 @@ fn layout_table_on_page(
     nest_depth: usize,
     notes: &BlockNotes,
 ) -> TablePageOutput {
+    // Boxes of the page beside the table: WP 8.1 sets the text of each cell in the room they
+    // leave in it, and below them if there is none.
+    let beside = base_state.beside_boxes.clone();
+    let without_boxes;
+    let base_state = if beside.is_empty() {
+        base_state
+    } else {
+        without_boxes = LayoutState { beside_boxes: Rc::default(), ..base_state.clone() };
+        &without_boxes
+    };
     let start_row = resume.map_or(0, |tr| tr.next_row_idx);
     let row_continued = resume.is_some_and(|tr| tr.row_continued);
     let carry_in: &[(usize, usize, i32)] = resume.map_or(&[], |tr| &tr.carry);
@@ -5576,7 +5600,13 @@ fn layout_table_on_page(
                 Token::RawVariable(rv) => crate::native_table::text_format(rv),
                 _ => CellText::default(),
             };
-            let state = table_cell_state(&flow, &tbl.columns[c0], &text, x1 - x0, metrics);
+            let mut state = table_cell_state(&flow, &tbl.columns[c0], &text, x1 - x0, metrics);
+            if !beside.is_empty() && from.is_none() {
+                let row_top = start_y_wpu + header_h + if is_repeated_hdr { 0 } else { body_h };
+                let in_cell = beside.iter().filter(|e| e.x1_wpu > x0 && e.x0_wpu < x1 && e.y1_wpu > row_top);
+                state.beside_boxes =
+                    in_cell.map(|e| BoxExclusion { y0_wpu: e.y0_wpu - row_top, y1_wpu: e.y1_wpu - row_top, ..*e }).collect();
+            }
             let cursor = if is_repeated_hdr || cursor_claimed { None } else { cursor_tok };
             let lay = || {
                 layout_region_lines(
@@ -7281,7 +7311,7 @@ fn layout_single_page(
                     body_height_wpu,
                     footnotes_h_wpu: footnote_block_height_wpu(&page_footnotes, note_gap(&state)),
                 }),
-                &state,
+                &state.beside(&active_exclusions),
                 metrics,
                 options,
                 cursor_tok,
@@ -7987,7 +8017,7 @@ fn layout_single_page(
                                 note_gap(&state),
                             ),
                         }),
-                        &state,
+                        &state.beside(&active_exclusions),
                         metrics,
                         options,
                         if cursor_pos.is_none() { cursor_tok } else { None },
@@ -9915,7 +9945,7 @@ pub fn wpu_to_px(wpu: i32, dpi: u32) -> i32 {
     Wpu(wpu).to_pixels(dpi)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoxExclusion {
     x0_wpu: i32,
     y0_wpu: i32,

@@ -1084,3 +1084,36 @@ fn the_caret_moves_by_rows_beside_a_box() {
     assert_eq!(rects[0].y_top_wpu, rects[1].y_top_wpu);
     assert!(rects[0].x_end_wpu <= 3980 && rects[1].x_start_wpu >= 6220, "{rects:?}");
 }
+
+/// The text of a table cell stands in the room a box of the page leaves in the cell, and below the
+/// box if there is none (`t1`, `t3`, `t8`: a paragraph box and a table of three columns in WP 8.1).
+#[test]
+fn cell_text_stays_clear_of_a_box_beside_the_table() {
+    let table = |align: BoxHorizAlign, first: &str| {
+        let mut doc = Document::new();
+        doc.insert_text_box(&chars("b"), side_box(align, 2000, 0), None);
+        let cells: Vec<_> = [first, "b", "c", "d", "e", "f"].iter().map(|s| chars(s)).collect();
+        assert!(doc.insert_table(3, 2, None, &cells, None));
+        let out = layout(&doc);
+        let lines: Vec<_> = out.pages[0].lines.iter().map(|l| (l.text(), l.x_start_wpu, l.y_top_wpu)).collect();
+        lines
+    };
+    let find = |lines: &[(String, i32, i32)], text: &str| {
+        lines.iter().find(|l| l.0.trim() == text).map(|l| (l.1, l.2)).expect("cell text")
+    };
+    // A box at the left, 1200 to 3200 with 120 around it: the first column has room from 3320 on.
+    let lines = table(BoxHorizAlign::Left, "a");
+    assert_eq!(find(&lines, "a"), (3320, 1300));
+    assert_eq!(find(&lines, "b"), (3900, 1300));
+    assert_eq!(find(&lines, "d"), (3320, 1672), "the row is as high as without the box");
+    // A box in the middle leaves 80 on either side of the second column: its text goes below.
+    let lines = table(BoxHorizAlign::Center, "a");
+    assert_eq!(find(&lines, "a"), (1300, 1300));
+    assert_eq!(find(&lines, "b"), (3900, 1300 + 5 * 224));
+    assert_eq!(find(&lines, "d"), (1300, 2792));
+    // Long text in the first cell runs beside the box and then below it in the whole cell.
+    let lines = table(BoxHorizAlign::Left, &"a ".repeat(60));
+    let starts: Vec<_> = lines.iter().filter(|l| l.0.starts_with('a')).map(|l| l.1).collect();
+    assert_eq!(starts[..6], [3320, 3320, 3320, 3320, 3320, 1300]);
+    assert_eq!(find(&lines, "d").1, 3464);
+}

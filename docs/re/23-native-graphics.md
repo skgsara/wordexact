@@ -158,7 +158,7 @@ Measured in 88 documents with two or three paragraph boxes, all placed alike by 
 
 ## Text beside boxes
 
-Measured on 2027-01-01 with 69 documents of wordexact (one or two text boxes 1000 or 1500 high at the
+Measured on 2027-01-01 with 70 documents of wordexact (one or two text boxes 1000 or 1500 high at the
 left, in the middle or at the right, paragraph and page anchored, a long paragraph beside them), read
 back from the copy WP 8.1 saves after laying them out; `crates/wp-core/tests/native_graphics.rs`.
 
@@ -194,6 +194,23 @@ right edge; the second pair has the indent in it):
 
 `BC` stands where a word was cut at the end of a room. wordexact does not write these codes; WP adds
 them when it lays the file out.
+
+### Tables beside a box
+
+Measured with 10 documents (a paragraph box 2000 wide at the left, in the middle or at the right and a
+table of three columns after it in the same or the next paragraph; WP's line walk and its saved copy):
+
+- The table and its rows start where they would without the box; the box does not move the table.
+- Each line of a cell stands in the room the box leaves inside the text area of the cell, by the rules
+  above (a box from 1200 to 3200 and a first column from 1300 to 3700: the text starts at 3320; long
+  text has five lines of `a a` there and then the full width of the cell).
+- If the box leaves no room in a cell (80 WPU on either side of it), the text of the cell begins on the
+  first line below the box, and the row grows by those lines (five lines of 224: the second row starts at
+  2692 instead of 1572).
+- With text allowed on neither side the table starts below the box.
+
+wordexact does this for tables in the text of the page. Cells carried over from the page before, and
+tables in columns, headers and other boxes, are laid out without regard to the boxes of the page.
 
 Not measured: which baseline the lines of a row with different fonts share (wordexact gives each
 line its own), and rows inside table cells, headers and notes, where wordexact uses the same rule
@@ -268,8 +285,6 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 
 - Fill patterns 19 to 24, 26, 30 and 31 (tiles, shingles, waves and other pictures) are drawn as
   a tint of the same darkness. Gradients and patterns in tables and paragraph borders are not read.
-- WP makes the first row of a table higher when its cell stands behind a paragraph box, so that the text
-  of the cell begins below the box. wordexact draws box and table over each other.
 - A box as high as the page with text in the same paragraph: wordexact puts the text below the margin.
 - Graphics were compared with WP on screen only. Our PS and PDF agree with each other but were not compared with
   WP's own PostScript output.

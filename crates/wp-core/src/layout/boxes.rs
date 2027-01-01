@@ -250,6 +250,11 @@ pub(super) struct RegionBoxes {
 }
 
 impl RegionBoxes {
+    /// Text that runs beside the boxes `outer` of its page.
+    pub(super) fn beside(outer: &[BoxExclusion]) -> Self {
+        Self { exclusions: outer.to_vec(), ..Self::default() }
+    }
+
     /// Add a graphics code. Returns the item to put in the text line, if it stands in one.
     pub(super) fn add(&mut self, g: &Graphics, at: &Place, lines: &[LayoutLine], line_is_empty: bool, y_top: i32) -> Option<PendingItem> {
         if at.depth >= 8 || at.depth > 2 && self.boxes.len() >= MAX_NESTED_BOXES {
