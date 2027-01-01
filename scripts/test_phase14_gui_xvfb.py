@@ -520,12 +520,6 @@ class Phase14(Suite):
         return f"OK ({len(seen)} editing windows; the file holds {', '.join(sorted(got))})"
 
 
-    def click_in(self, g: Gui, wid: str, x: int, y: int) -> None:
-        v = dict(line.split("=") for line in g.run("getwindowgeometry", "--shell", wid).split())
-        g.run("mousemove", int(v["X"]) + x, int(v["Y"]) + y)
-        g.run("click", 1)
-        time.sleep(0.4)
-
     def borders(self) -> str:
         """Format > Paragraph > Border/Fill writes WP's Paragraph Border codes."""
         doc = self.make("borders.wpd", {"cmd": "insert_text", "text": "First.\nSecond paragraph.\nThird.\n"})
