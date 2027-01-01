@@ -1,6 +1,6 @@
 //! View > Web Page: the document as a page of the Web, as wide as the window and without page ends.
 //!
-//! WP 8.1 keeps this in the file: byte 7 of the packet `6D` is 1, and the style the document begins with holds top
+//! WP 8.1 keeps this in the file: byte 6 (from 0) of the packet `6D` is 1, and the style the document begins with holds top
 //! and bottom margins of 300 WPU, a paragraph border without lines that keeps the paragraphs 200 WPU apart,
 //! and Times New Roman 12 pt (docs/re/39-editing-selections.md, section 15).
 
@@ -11,7 +11,7 @@ use crate::wpd::WpdPrefix;
 
 const PACKET_WEB: u8 = 0x6D;
 const PACKET_BORDER: u8 = 0x44;
-const IS_WEB_PAGE: usize = 7;
+const IS_WEB_PAGE: usize = 6;
 /// Left and right margin in the window.
 pub(crate) const SIDE_MARGIN_WPU: i32 = 120;
 /// Space above every paragraph.
@@ -120,6 +120,10 @@ mod tests {
         doc.set_web_page(true);
         let again = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
         assert!(doc.is_web_page() && again.is_web_page());
+        // The packet of a file that WP saved.
+        let packet = again.wpd_prefix().unwrap().packets.iter().find(|p| p.packet_type == PACKET_WEB).unwrap();
+        let wp = [2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xFF, 0x55, 0x1A, 0x8B, 0xFF, 0, 0, 0xC0, 0xC0, 0xC0];
+        assert_eq!(packet.data, wp);
         let codes: Vec<_> = again.initial_codes().iter().filter_map(code_of).collect();
         assert_eq!(codes, WEB_CODES);
 

@@ -282,7 +282,7 @@ about 200 WPU above every paragraph. Another view brings the document back.
 
 The saved file of a Web page differs from the one before in three places:
 
-- byte 7 of the packet `6D` is 1;
+- byte 6 (from 0) of the packet `6D` is 1, and WP shows its warning when it opens such a file;
 - the style the document begins with has `D1 00` and `D1 01` (top and bottom margin 300), `D3 0F` (paragraph border,
   [note 32](32-format-menu-codes.md)) with a border packet without lines and a space of `C8` = 200 on every side, and
   `D4 1A` and `D4 1B` for Times New Roman 12 pt;
