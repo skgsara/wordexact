@@ -923,7 +923,8 @@ fn glyph_fg_rgb(g: &PositionedGlyph) -> (u8, u8, u8) {
     if g.reverse_video {
         (255, 255, 255)
     } else if g.redline {
-        (191, 0, 0)
+        // As WP prints it.
+        (255, 64, 64)
     } else {
         (g.color_rgb[0], g.color_rgb[1], g.color_rgb[2])
     }

@@ -241,7 +241,7 @@ pub(crate) fn style_name(prefix: &WpdPrefix, pid: u16) -> Option<&[u8]> {
     style_sections(prefix.packet_by_id(pid)?)?.1.next().filter(|name| name.len() >= 4)
 }
 
-fn read_line_style(prefix: &WpdPrefix, pid: u16) -> Option<LineStyle> {
+pub(crate) fn read_line_style(prefix: &WpdPrefix, pid: u16) -> Option<LineStyle> {
     let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_LINE_STYLE)?;
     let body = style_sections(pkt)?.1.nth(1)?;
     let mut records = Sections(body.get(4..)?);

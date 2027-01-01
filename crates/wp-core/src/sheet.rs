@@ -267,6 +267,14 @@ pub fn compose_sheets<'a>(pages: &[&'a PageLayout]) -> Vec<Cow<'a, PageLayout>> 
             add_page(sheet.to_mut(), page, &slot);
         }
     }
+    // Marks in the margin stand for the color of redlined text.
+    for page in out.iter_mut().filter(|p| p.redline_in_margin) {
+        let page = page.to_mut();
+        let own = [&mut page.header_lines, &mut page.lines, &mut page.footnote_lines, &mut page.endnote_lines];
+        for line in own.into_iter().chain([&mut page.footer_lines]).flatten() {
+            line.glyphs.iter_mut().for_each(|g| g.redline = false);
+        }
+    }
     out
 }
 
@@ -293,6 +301,7 @@ fn empty_sheet(page: &PageLayout, slot: &SheetSlot) -> PageLayout {
         page_number_line: None,
         line_numbers: Vec::new(),
         printer_commands: Vec::new(),
+        redline_in_margin: page.redline_in_margin,
         lines: Vec::new(),
         watermark_lines: Default::default(),
         footnote_lines: Vec::new(),

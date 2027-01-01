@@ -81,8 +81,8 @@ enum Change {
     Place(Place),
     /// A line numbering code.
     Code(RawVariableFunction),
-    /// Left margin with the adjustment of Paragraph Format.
-    Margin(i32),
+    /// Margins with the adjustment of Paragraph Format.
+    Margin(i32, i32),
 }
 
 fn changes(doc: &Document, page: &NumberedPage) -> Vec<(usize, Change)> {
@@ -93,8 +93,8 @@ fn changes(doc: &Document, page: &NumberedPage) -> Vec<(usize, Change)> {
         Rc::new((def.col_type, columns))
     };
     let mut place = Place { row: None, columns: entry.active_columns.as_ref().map(|d| resolve(d, entry.margin_left_wpu)) };
-    let (mut left, mut format) = (entry.margin_left_wpu, entry.para_format);
-    let mut out = vec![(0, Change::Place(place.clone())), (0, Change::Margin(left + format.left))];
+    let (mut left, mut right, mut format) = (entry.margin_left_wpu, entry.margin_right_wpu, entry.para_format);
+    let mut out = vec![(0, Change::Place(place.clone())), (0, Change::Margin(left + format.left, right + format.right))];
     // A table that goes on from the page before is laid out from its first code on.
     let table = entry.table_resume.as_ref().map(|t| t.table_start_tok);
     let from = table.unwrap_or(page.tokens.start).min(page.tokens.start);
@@ -109,7 +109,11 @@ fn changes(doc: &Document, page: &NumberedPage) -> Vec<(usize, Change)> {
             _ if undone > 0 => {}
             Token::MarginLeft(w) if at >= page.tokens.start => {
                 left = w.0 + entry.bound[0];
-                out.push((at, Change::Margin(left + format.left)));
+                out.push((at, Change::Margin(left + format.left, right + format.right)));
+            }
+            Token::MarginRight(w) if at >= page.tokens.start => {
+                right = w.0 + entry.bound[1];
+                out.push((at, Change::Margin(left + format.left, right + format.right)));
             }
             Token::RawVariable(rv) => {
                 if rv.is_table_row() {
@@ -125,7 +129,7 @@ fn changes(doc: &Document, page: &NumberedPage) -> Vec<(usize, Change)> {
                     if is_code(rv) {
                         out.push((at, Change::Code(rv.clone())));
                     } else if format.read(rv) {
-                        out.push((at, Change::Margin(left + format.left)));
+                        out.push((at, Change::Margin(left + format.left, right + format.right)));
                     }
                 }
             }
@@ -133,6 +137,16 @@ fn changes(doc: &Document, page: &NumberedPage) -> Vec<(usize, Change)> {
         }
     }
     out
+}
+
+/// Margins of the page from tokens on, as distances from the edges of the paper, for marks beside
+/// the lines. In table cells and columns these are not the margins of the line.
+pub(super) fn margins(doc: &Document, page: &NumberedPage) -> Vec<(usize, (i32, i32))> {
+    let margin = |(at, change)| match change {
+        Change::Margin(left, right) => Some((at, (left, right))),
+        _ => None,
+    };
+    changes(doc, page).into_iter().filter_map(margin).collect()
 }
 
 /// A line that has nothing but codes in it.
@@ -148,7 +162,7 @@ pub(super) fn is_blank(line: &LayoutLine, tokens: &TokenBuffer) -> bool {
 /// The numbers beside the lines of a page. `next` gets the numbering the next page starts with.
 pub(super) fn number_lines(
     doc: &Document,
-    page: NumberedPage,
+    page: &NumberedPage,
     next: &mut LineNumbers,
     (family, size_50pt): (&str, u32),
     metrics: &dyn FontMetricsProvider,
@@ -163,7 +177,7 @@ pub(super) fn number_lines(
         now.next = now.start;
     }
     let tokens = doc.tokens();
-    let changes = changes(doc, &page);
+    let changes = changes(doc, page);
     let mut done = 0;
     let (mut place, mut margin) = (Place::default(), page.entry.margin_left_wpu);
     let mut last_row = None;
@@ -177,7 +191,7 @@ pub(super) fn number_lines(
         while done < changes.len() && (changes[done].0 < at || done < 2) {
             match &changes[done].1 {
                 Change::Place(p) => place = p.clone(),
-                Change::Margin(m) => margin = *m,
+                Change::Margin(m, _) => margin = *m,
                 Change::Code(rv) => {
                     now.read(rv);
                 }

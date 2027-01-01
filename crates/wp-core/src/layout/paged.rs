@@ -156,6 +156,7 @@ fn outline_of(p: &PageLayout) -> PageLayout {
         page_number_line: None,
         line_numbers: Vec::new(),
         printer_commands: Vec::new(),
+        redline_in_margin: false,
         lines: Vec::new(),
         watermark_lines: Arc::default(),
         footnote_lines: Vec::new(),

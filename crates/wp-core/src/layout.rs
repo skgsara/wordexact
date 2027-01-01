@@ -36,13 +36,19 @@ mod indent;
 mod kept_lines;
 mod line_numbers;
 mod measure;
+mod note_area;
 mod page_border;
 mod page_end;
 mod paged;
 mod para_border;
+mod redline;
 mod style_end;
 use column_notes::ColumnNotes;
 use indent::{Indents, ParagraphFormat};
+use note_area::{
+    fit_footnotes, footnote_block_add, footnote_block_height_wpu, footnotes_allow_line, least_lines, note_height_wpu,
+    separator_rules, split_note, Messages, NoteSpace,
+};
 use page_end::LineStart;
 pub use paged::{CaretFormat, PagedLayout};
 use style_end::OpenStyle;
@@ -711,7 +717,10 @@ pub struct PageLayout {
     /// Text for a PostScript printer, each to be sent before the letter of a token.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub printer_commands: Vec<(usize, Vec<u8>)>,
-    /// Numbers of Line Numbering, each at the height of its line.
+    /// Redlined text is marked in the margin; on paper it has no color then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redline_in_margin: bool,
+    /// Numbers of Line Numbering, each at the height of its line, and marks beside redlined text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub line_numbers: Vec<LayoutLine>,
     pub lines: Vec<LayoutLine>,
@@ -2180,6 +2189,14 @@ impl LayoutState {
                         crate::codes::NoteKind::Footnote => self.footnote_seq = val.max(1),
                         crate::codes::NoteKind::Endnote => self.endnote_seq = val.max(1),
                     }
+                    handled = true;
+                }
+                if let Some((kind, step)) = raw.note_number_step() {
+                    let seq = match kind {
+                        crate::codes::NoteKind::Footnote => &mut self.footnote_seq,
+                        crate::codes::NoteKind::Endnote => &mut self.endnote_seq,
+                    };
+                    *seq = crate::note_options::stepped(*seq, step, 1);
                     handled = true;
                 }
                 if let Some((kind, method)) = raw.note_numbering() {
@@ -5996,7 +6013,7 @@ fn layout_table_on_page(
     let mut cur_group_end = start_row;
     let mut force_slice = false;
     // Footnotes referred to in the rows placed so far take their room from the rows below.
-    let note_gap = NoteSpace::of(&base_state.footnote_options);
+    let note_gap = NoteSpace::of(&base_state.footnote_options, doc);
     let mut footnotes_h = fit.map_or(0, |f| f.footnotes_h_wpu);
     let row_footnotes = |rows: std::ops::Range<usize>| -> Vec<Vec<LayoutLine>> {
         let cells = || tbl.rows[rows.clone()].iter().flat_map(|r| r.cells.iter());
@@ -6688,7 +6705,7 @@ fn balanced_row(
         Some(next) => next.y_top_wpu - flow.lines[i].y_top_wpu,
         None => flow.lines[i].line_height_wpu,
     };
-    let space = NoteSpace::of(&notes.page_state.footnote_options);
+    let space = NoteSpace::of(&notes.page_state.footnote_options, doc);
     let notes_at = |i: usize, column: (i32, i32)| notes.in_column(std::slice::from_ref(&flow.lines[i]), column);
     let mut left = (0..total).fold(0i32, |sum, i| sum.saturating_add(height(i)));
     left = left.saturating_add((0..total).fold(0, |block, i| footnote_block_add(block, &notes_at(i, cols[0]), space)));
@@ -6851,124 +6868,6 @@ struct SinglePageOutcome {
     sparse: bool,
 }
 
-/// How thick the line above the footnotes is drawn.
-const NOTE_LINE_THICKNESS_WPU: i32 = 12;
-
-/// Room for the line above the footnotes.
-const NOTE_SEPARATOR_WPU: i32 = 16;
-
-/// Space around footnotes.
-#[derive(Clone, Copy)]
-struct NoteSpace {
-    /// Between two notes.
-    between: i32,
-    /// Above the first note, with the separator line.
-    head: i32,
-}
-
-impl NoteSpace {
-    fn of(options: &crate::codes::FootnoteOptions) -> Self {
-        let head = options
-            .space_above_separator_wpu
-            .saturating_add(options.space_below_separator_wpu)
-            .saturating_add(NOTE_SEPARATOR_WPU);
-        Self { between: options.space_between_notes_wpu.max(0), head }
-    }
-}
-
-/// Height of the footnote area once `notes` are added to one that is `block_h_wpu` tall.
-fn footnote_block_add(block_h_wpu: i32, notes: &[Vec<LayoutLine>], space: NoteSpace) -> i32 {
-    notes.iter().fold(block_h_wpu, |h, note| {
-        let top = if h == 0 { space.head } else { h.saturating_add(space.between) };
-        top.saturating_add(note_height_wpu(note))
-    })
-}
-
-fn footnote_block_height_wpu(notes: &[Vec<LayoutLine>], space: NoteSpace) -> i32 {
-    footnote_block_add(0, notes, space)
-}
-
-fn note_height_wpu(lines: &[LayoutLine]) -> i32 {
-    lines
-        .last()
-        .map(|l| (l.y_top_wpu + l.line_height_wpu).max(0))
-        .unwrap_or(0)
-}
-
-/// Fewest lines of a note WP 8.1 starts at the foot of a page before continuing it on the next.
-const MIN_NOTE_LINES: usize = 2;
-
-/// Cut a note (laid out from y = 0) after the last line that fits in `avail_wpu`. With `force`
-/// at least one line is placed. The second part is shifted to start at y = 0 again.
-fn split_note(
-    mut lines: Vec<LayoutLine>,
-    avail_wpu: i32,
-    min_lines: usize,
-    force: bool,
-) -> (Vec<LayoutLine>, Vec<LayoutLine>) {
-    let mut fitting = lines
-        .iter()
-        .take_while(|l| l.y_top_wpu + l.line_height_wpu <= avail_wpu)
-        .count();
-    if force {
-        fitting = fitting.max(1);
-    } else if fitting < min_lines.min(lines.len()) {
-        fitting = 0;
-    }
-    let mut rest = lines.split_off(fitting.min(lines.len()));
-    if let Some(top) = rest.first().map(|l| l.y_top_wpu) {
-        shift_lines_y(&mut rest, -top);
-    }
-    (lines, rest)
-}
-
-/// Whether a line referring to the footnotes `new` may stand on a page that already needs
-/// `block_h_wpu` for footnotes and has `avail_wpu` left below that line. As in WP 8.1 the first
-/// note that does not fit must still get `MIN_NOTE_LINES`; later ones may all move on.
-fn footnotes_allow_line(block_h_wpu: i32, new: &[Vec<LayoutLine>], space: NoteSpace, avail_wpu: i32) -> bool {
-    let mut used = block_h_wpu;
-    if used > avail_wpu {
-        return false;
-    }
-    for note in new {
-        let top = if used == 0 { space.head } else { used + space.between };
-        let end = top.saturating_add(note_height_wpu(note));
-        if end > avail_wpu {
-            let least = &note[..MIN_NOTE_LINES.min(note.len())];
-            return top + note_height_wpu(least) <= avail_wpu;
-        }
-        used = end;
-    }
-    true
-}
-
-/// Divide footnotes into the part that fits in `avail_wpu` and the part for the next page.
-fn fit_footnotes(
-    notes: Vec<Vec<LayoutLine>>,
-    space: NoteSpace,
-    avail_wpu: i32,
-    force: bool,
-) -> (Vec<Vec<LayoutLine>>, Vec<Vec<LayoutLine>>) {
-    let mut placed: Vec<Vec<LayoutLine>> = Vec::new();
-    let mut rest: Vec<Vec<LayoutLine>> = Vec::new();
-    let mut top = space.head;
-    for note in notes {
-        if !rest.is_empty() {
-            rest.push(note);
-            continue;
-        }
-        let (head, tail) = split_note(note, avail_wpu - top, 1, force && placed.is_empty());
-        if !head.is_empty() {
-            top = top.saturating_add(note_height_wpu(&head)).saturating_add(space.between);
-            placed.push(head);
-        }
-        if !tail.is_empty() {
-            rest.push(tail);
-        }
-    }
-    (placed, rest)
-}
-
 /// Place pending endnotes from `y_top_wpu` down. Returns `true` when some must continue on the
 /// next page. An empty page always takes at least one line, so repeated calls make progress.
 #[allow(clippy::too_many_arguments)]
@@ -6987,7 +6886,7 @@ fn layout_pending_endnotes_into(
     options: &LayoutOptions,
     uses_total_pages: &mut bool,
 ) -> bool {
-    let gap = state.footnote_options.space_between_notes_wpu.max(60);
+    let gap = state.footnote_options.endnote_space_wpu.max(0);
     while !pending.is_empty() {
         let mut note = pending.remove(0);
         let elines = if !note.rest.is_empty() {
@@ -7015,7 +6914,8 @@ fn layout_pending_endnotes_into(
             continue;
         };
         let avail = eff_body_bottom_wpu - *y_top_wpu;
-        let (mut head, rest) = split_note(elines, avail, MIN_NOTE_LINES, page_is_empty);
+        let least = least_lines(&elines, state.footnote_options.endnote_keep_wpu);
+        let (mut head, rest) = split_note(elines, avail, least, page_is_empty);
         let eh = note_height_wpu(&head);
         shift_lines_y(&mut head, *y_top_wpu);
         out_lines.append(&mut head);
@@ -7105,7 +7005,10 @@ fn walk_codes(
                     } else if !state.outline.apply(rv) {
                         state.apply_inline_formatting_token(tok, doc);
                     }
-                } else if rv.note_set_number().is_some() || rv.note_numbering().is_some() {
+                } else if rv.note_set_number().is_some()
+                    || rv.note_number_step().is_some()
+                    || rv.note_numbering().is_some()
+                {
                     state.apply_inline_formatting_token(tok, doc);
                 }
             }
@@ -7346,7 +7249,7 @@ fn layout_single_page(
             };
             let notes_h = footnote_block_height_wpu(
                 &page_footnotes,
-                NoteSpace::of(&state.footnote_options),
+                NoteSpace::of(&state.footnote_options, doc),
             );
             only_footnotes =
                 notes_h.saturating_add(text_h) > chrome.body_bottom_wpu - chrome.body_top_wpu;
@@ -7556,7 +7459,7 @@ fn layout_single_page(
 
         // Resume a multi-page split table before normal token dispatch.
         let body_height_wpu = chrome.body_bottom_wpu - chrome.body_top_wpu;
-        let note_gap = |state: &LayoutState| NoteSpace::of(&state.footnote_options);
+        let note_gap = |state: &LayoutState| NoteSpace::of(&state.footnote_options, doc);
         // A split table inside columns is resumed by the column layout below.
         let page_table_resume = if state.active_columns.is_none() && !only_footnotes {
             state.table_resume.take()
@@ -7773,7 +7676,7 @@ fn layout_single_page(
                 return false;
             }
             let (earlier, new) = footnotes.split_at(earlier_footnotes.min(footnotes.len()));
-            let gap = NoteSpace::of(&state.footnote_options);
+            let gap = NoteSpace::of(&state.footnote_options, doc);
             !footnotes_allow_line(
                 footnote_block_height_wpu(earlier, gap),
                 new,
@@ -8017,7 +7920,7 @@ fn layout_single_page(
                     let eff_bot = (chrome.body_bottom_wpu
                         - footnote_block_height_wpu(
                             &page_footnotes,
-                            NoteSpace::of(&state.footnote_options),
+                            NoteSpace::of(&state.footnote_options, doc),
                         ))
                     .max(chrome.body_top_wpu);
                     let mut pending_tmp = std::mem::take(&mut state.pending_endnotes);
@@ -9891,7 +9794,7 @@ fn layout_single_page(
             let eff_bot = (chrome.body_bottom_wpu
                 - footnote_block_height_wpu(
                     &page_footnotes,
-                    NoteSpace::of(&state.footnote_options),
+                    NoteSpace::of(&state.footnote_options, doc),
                 ))
             .max(chrome.body_top_wpu);
             let page_is_empty = lines.is_empty() && page_footnotes.is_empty();
@@ -9940,7 +9843,7 @@ fn layout_single_page(
             page_ended_by_overflow |= !page_ended_by_hpg;
         }
         if !page_footnotes.is_empty() {
-            let gap = NoteSpace::of(&state.footnote_options);
+            let gap = NoteSpace::of(&state.footnote_options, doc);
             let line_bottom = |l: &LayoutLine| l.y_top_wpu + l.line_height_wpu;
             let content_end_y = lines
                 .iter()
@@ -9949,29 +9852,30 @@ fn layout_single_page(
                 // The notes may begin in the space below the text of the last table row.
                 .chain(table_rules.iter().map(|r| r.y1_wpu - crate::native_table::DEFAULT_ROW_MARGIN_BOTTOM))
                 .fold(chrome.body_top_wpu, i32::max);
+            let messages = Messages {
+                doc,
+                state: &state,
+                font: (initial_font_family, initial_size_50pt),
+                metrics,
+                options,
+            };
             let (placed, rest) = fit_footnotes(
                 std::mem::take(&mut page_footnotes),
                 gap,
                 chrome.body_bottom_wpu - content_end_y,
                 only_footnotes,
+                Some(&messages).filter(|_| state.footnote_options.continued_message),
             );
             page_footnotes = placed;
             if !rest.is_empty() {
                 next_page_state.footnote_carry = rest;
                 page_ended_by_overflow |= !page_ended_by_hpg;
             }
-            let fn_block_h = footnote_block_height_wpu(&page_footnotes, gap);
-            let fn_block_top = chrome.body_bottom_wpu - fn_block_h;
-            let sep_y = fn_block_top + state.footnote_options.space_above_separator_wpu;
-            if state.footnote_options.separator_width_wpu > 0 && !page_footnotes.is_empty() {
-                footnote_rules.push(LayoutRule {
-                    x0_wpu: page_margin_left,
-                    y0_wpu: sep_y,
-                    x1_wpu: page_margin_left + state.footnote_options.separator_width_wpu,
-                    y1_wpu: sep_y,
-                    thickness_wpu: 12,
-                    rgb: [0, 0, 0],
-                });
+            let at_foot = chrome.body_bottom_wpu - footnote_block_height_wpu(&page_footnotes, gap);
+            let fn_block_top = if state.footnote_options.below_text { content_end_y.min(at_foot) } else { at_foot };
+            if !page_footnotes.is_empty() {
+                let margins = (page_margin_left, page_width_wpu - page_margin_right);
+                footnote_rules.extend(separator_rules(doc, &state.footnote_options, margins, fn_block_top));
             }
             let mut fn_y = fn_block_top + gap.head;
             for (i, mut nlines) in page_footnotes.into_iter().enumerate() {
@@ -10017,21 +9921,41 @@ fn layout_single_page(
             bookmark_targets.entry(name).or_insert(by);
         }
 
-        let line_numbers = line_numbers::number_lines(
+        let numbered = line_numbers::NumberedPage {
+            entry: page_entry_state,
+            end: &state.line_numbers,
+            undone: f1_skip_depth_at_page_start,
+            tokens: page_start_tok..next_page_start_tok,
+            lines: &lines,
+            endnote_lines: &endnote_lines,
+        };
+        let mut line_numbers = line_numbers::number_lines(
             doc,
-            line_numbers::NumberedPage {
-                entry: page_entry_state,
-                end: &state.line_numbers,
-                undone: f1_skip_depth_at_page_start,
-                tokens: page_start_tok..next_page_start_tok,
-                lines: &lines,
-                endnote_lines: &endnote_lines,
-            },
+            &numbered,
             &mut next_page_state.line_numbers,
             (initial_font_family, initial_size_50pt),
             metrics,
             options,
         );
+
+        let redline_in_margin = doc.redline_method().0 != crate::prefs::RedlineMethod::PrinterDependent;
+        if redline_in_margin {
+            let marker = redline::Marker {
+                doc,
+                page_number: displayed_page_number,
+                entry: page_entry_state,
+                font: (initial_font_family, initial_size_50pt),
+                metrics,
+                options,
+            };
+            let margins = line_numbers::margins(doc, &numbered);
+            line_numbers.extend(marker.marks(lines.iter(), |line| {
+                margins.iter().rfind(|m| m.0 <= line.end_token).or(margins.first()).map_or((0, 0), |m| m.1)
+            }));
+            let others = [&chrome.header_lines, &chrome.footer_lines, &footnote_lines, &endnote_lines];
+            let own = |line: &LayoutLine| (line.margin_left_wpu, line.margin_right_wpu);
+            line_numbers.extend(marker.marks(others.into_iter().flatten(), own));
+        }
 
         // Center Current Page applies strictly to the single page where it was active.
         next_page_state.center_current_page = false;
@@ -10064,6 +9988,7 @@ fn layout_single_page(
                 footer_lines: chrome.footer_lines,
                 page_number_line: chrome.page_number_line,
                 line_numbers,
+                redline_in_margin,
                 printer_commands: crate::typesetting::commands_in(
                     doc,
                     page_start_tok..next_page_start_tok,
@@ -10375,6 +10300,12 @@ pub fn collect_layout_index(
                     crate::codes::NoteKind::Footnote => footnote_seq = val.saturating_sub(1),
                     crate::codes::NoteKind::Endnote => endnote_seq = val.saturating_sub(1),
                 }
+            } else if let Some((kind, step)) = rv.note_number_step() {
+                let seq = match kind {
+                    crate::codes::NoteKind::Footnote => &mut footnote_seq,
+                    crate::codes::NoteKind::Endnote => &mut endnote_seq,
+                };
+                *seq = crate::note_options::stepped(*seq, step, 0);
             } else if let Some((kind, _)) = rv.note_on() {
                 match kind {
                     crate::codes::NoteKind::Footnote => footnote_seq = footnote_seq.saturating_add(1),

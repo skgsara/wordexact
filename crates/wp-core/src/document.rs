@@ -2619,6 +2619,7 @@ impl Document {
         matches!(token, Token::RawVariable(rv)
             if rv.note_on().is_some()
                 || rv.note_set_number().is_some()
+                || rv.note_number_step().is_some()
                 || rv.note_numbering().is_some()
                 || rv.endnote_placement().is_some())
     }
@@ -2668,11 +2669,13 @@ impl Document {
                 continue;
             }
             if let Some(opts) = rv.footnote_option() {
-                if let crate::codes::FootnoteOption::RestartEachPage(r) = opts {
+                if let crate::note_options::FootnoteOption::RestartEachPage(r) = opts {
                     by_page = r;
                 }
             } else if let Some((kind, value)) = rv.note_set_number() {
                 seq[slot(kind)] = value.saturating_sub(1);
+            } else if let Some((kind, step)) = rv.note_number_step() {
+                seq[slot(kind)] = crate::note_options::stepped(seq[slot(kind)], step, 0);
             } else if let Some((kind, method)) = rv.note_numbering() {
                 methods[slot(kind)] = method;
             } else if rv.endnote_placement() == Some(true) {
