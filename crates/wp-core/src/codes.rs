@@ -1100,6 +1100,10 @@ impl RawVariableFunction {
         if self.bookmark_pid().is_some() {
             return Some("Bookmark".to_string());
         }
+        // WP shows both ends of a spreadsheet link as `Link`, as a pair.
+        if self.sheet_link_begin().is_some() || self.is_sheet_link_end() {
+            return Some("Link".to_string());
+        }
         if self.outline_define().is_some() {
             return Some("Outline".to_string());
         }

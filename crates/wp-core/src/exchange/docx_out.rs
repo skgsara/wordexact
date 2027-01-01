@@ -46,6 +46,8 @@ struct Shared {
     bookmark_count: usize,
     /// Of the text on the page.
     width: i32,
+    /// Left pages have headers or footers of their own somewhere.
+    both: bool,
 }
 
 /// Relations of one part.
@@ -84,7 +86,9 @@ pub fn write_flow(flow: &Flow) -> Vec<u8> {
     let mut part = Part::default();
     part.relation("styles", "styles.xml", false);
     part.relation("settings", "settings.xml", false);
+    part.relation("fontTable", "fontTable.xml", false);
     let mut body = String::new();
+    shared.both = flow.blocks.iter().any(|b| matches!(b, Block::Section(s) if s.headers.even.is_some() || s.footers.even.is_some()));
     // The properties of a section stand in its last paragraph, those of the last one at the end.
     let mut section: Option<&Section> = None;
     let mut inherited = Section::default();
@@ -144,6 +148,7 @@ fn package(flow: &Flow, shared: Shared, part: Part, body: String) -> Vec<u8> {
     add_type("word/document.xml", &format!("{word}.document.main+xml"));
     add_type("word/styles.xml", &format!("{word}.styles+xml"));
     add_type("word/settings.xml", &format!("{word}.settings+xml"));
+    add_type("word/fontTable.xml", &format!("{word}.fontTable+xml"));
     add_type("docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml");
     for (i, name) in ["footnotes", "endnotes"].iter().enumerate() {
         if shared.note_count[i] > 0 {
@@ -188,6 +193,8 @@ fn package(flow: &Flow, shared: Shared, part: Part, body: String) -> Vec<u8> {
     zip.add("word/_rels/document.xml.rels", part.xml().as_bytes());
     zip.add("word/styles.xml", styles(flow).as_bytes());
     zip.add("word/settings.xml", settings(flow).as_bytes());
+    let texts = shared.headers.iter().map(|h| h.1.as_str()).chain([body.as_str(), &shared.notes[0], &shared.notes[1]]);
+    zip.add("word/fontTable.xml", font_table(flow, texts).as_bytes());
     for (i, name) in ["footnotes", "endnotes"].iter().enumerate() {
         if shared.note_count[i] > 0 {
             let one = &name[..name.len() - 1];
@@ -212,6 +219,26 @@ fn package(flow: &Flow, shared: Shared, part: Part, body: String) -> Vec<u8> {
         zip.add(&format!("word/{name}"), bytes);
     }
     zip.finish()
+}
+
+/// Serif, sans serif or fixed: what a program needs to know of a font it does not have.
+fn font_table<'a>(flow: &Flow, texts: impl Iterator<Item = &'a str>) -> String {
+    let mut fonts = std::collections::BTreeSet::new();
+    fonts.insert(escape(flow.font.as_ref().map_or("Times New Roman", |f| &f.0)).to_string());
+    for t in texts {
+        fonts.extend(t.split("w:ascii=\"").skip(1).filter_map(|p| p.split('"').next()).map(str::to_string));
+    }
+    let mut out = format!("{HEAD}<w:fonts xmlns:w=\"{MAIN}\">");
+    for f in fonts {
+        let (family, pitch, like) = match super::font_kind(&f) {
+            super::FontKind::Fixed => ("modern", "fixed", "Courier New"),
+            super::FontKind::Sans => ("swiss", "variable", "Arial"),
+            super::FontKind::Serif => ("roman", "variable", "Times New Roman"),
+        };
+        let like = if f == like { String::new() } else { format!("<w:altName w:val=\"{like}\"/>") };
+        let _ = write!(out, "<w:font w:name=\"{f}\">{like}<w:family w:val=\"{family}\"/><w:pitch w:val=\"{pitch}\"/></w:font>");
+    }
+    out + "</w:fonts>"
 }
 
 fn styles(flow: &Flow) -> String {
@@ -302,7 +329,7 @@ fn section_xml(s: &Section, inherited: &mut Section, kind: &str, part: &mut Part
         } else if !set.is_empty() {
             *old = set.clone();
         }
-        if set.odd.is_some() && set.even.is_none() && old.even.is_some() {
+        if set.odd.is_some() && set.even.is_none() && (shared.both || old.even.is_some()) {
             set.even = set.odd.clone();
         }
         title |= set.first.is_some();

@@ -489,7 +489,7 @@ impl Chars {
 }
 
 fn half_points(n: u32) -> Option<u32> {
-    (2..=3276).contains(&n).then_some(n * 25)
+    (2..=3276).contains(&n).then(|| n * 25)
 }
 
 impl Para {
@@ -1171,7 +1171,7 @@ impl Word {
         let mark = self.characters(&style, to.min(self.text.len().saturating_sub(1))).format;
         let marker = self.marker(para, &mark);
         let name = self.styles.get(usize::from(para.style)).map(|s| s.name.as_str()).unwrap_or("");
-        let heading = heading_level(name).or((para.outline < 9).then_some(para.outline + 1)).filter(|_| para.style != 0);
+        let heading = heading_level(name).or((para.outline < 9).then(|| para.outline + 1)).filter(|_| para.style != 0);
         let mut line = Line { out: Vec::new(), fields };
         let mut i = from;
         let mut run_end = from;

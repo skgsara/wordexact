@@ -709,7 +709,7 @@ impl Reader<'_> {
                 f.set(attr::SUPERSCRIPT, false);
                 f.set(attr::SUBSCRIPT, false);
             }
-            "fs" => f.size = (2..=3276).contains(&v).then_some(v as u32 * 25),
+            "fs" => f.size = (2..=3276).contains(&v).then(|| v as u32 * 25),
             "f" => {
                 let font = self.fonts.get(&v).cloned();
                 f.font = font.as_ref().filter(|_| v != self.default_font).map(|f| f.0.clone());

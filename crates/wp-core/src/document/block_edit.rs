@@ -187,7 +187,7 @@ fn is_typed_text(token: &Token) -> bool {
 
 impl Document {
     /// Whether `pos` lies in a table that has an end.
-    pub(super) fn is_inside_table(&self, pos: usize) -> bool {
+    pub(crate) fn is_inside_table(&self, pos: usize) -> bool {
         let mut undo = UndoText::default();
         let mut depth = 0usize;
         for (i, tok) in self.tokens.iter_range(0..self.tokens.len()).enumerate() {

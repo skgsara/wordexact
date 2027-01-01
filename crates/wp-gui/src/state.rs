@@ -4104,9 +4104,8 @@ impl AppState {
         match s.disk_format {
             F::WpdEncrypted => s.password.is_some(),
             F::Wpd68 => true,
-            // The other writers cannot encrypt, and what an old WordPerfect format cannot hold is
-            // lost only when the user asks for that format.
-            F::Wp51 | F::Wp50 | F::Wp42 => false,
+            // The other writers cannot encrypt. What a format cannot hold is lost only after the
+            // question that every Save in another format asks.
             other => other.is_written() && s.password.is_none(),
         }
     }
@@ -7058,13 +7057,13 @@ mod tests {
     fn saving_over_another_format_needs_an_answer() {
         use wp_core::DocumentFormat as F;
         let d = TestDir::new("formats");
-        let old = d.path("old.wp");
-        fs::write(&old, wp51_bytes("legacy text")).unwrap();
+        let old = d.path("old.ws");
+        fs::write(&old, b"legacy text\r\n\x1A").unwrap();
         let mut state = test_state("", false);
         assert_eq!(state.save_need(), SaveNeed::FileName);
         state.open_document_file(&old, false, None).unwrap();
         state.insert_text("x");
-        assert_eq!(state.save_need(), SaveNeed::Format(F::Wp51));
+        assert_eq!(state.save_need(), SaveNeed::Format(F::WordStar));
         assert!(!state.can_keep_disk_format());
         // The original format has no writer: the file must stay as it is and stay modified.
         let before = fs::read(&old).unwrap();
@@ -7076,6 +7075,16 @@ mod tests {
         assert!(!state.is_dirty());
         assert_eq!(state.save_need(), SaveNeed::Nothing);
         assert_eq!(wp_core::detect_format(&fs::read(&old).unwrap(), None), F::Wpd68);
+
+        // A WP 5.1 file can stay one, if the user says so.
+        let older = d.path("older.wp");
+        fs::write(&older, wp51_bytes("legacy text")).unwrap();
+        state.open_document_file(&older, false, None).unwrap();
+        state.insert_text("x");
+        assert_eq!(state.save_need(), SaveNeed::Format(F::Wp51));
+        assert!(state.can_keep_disk_format());
+        state.save_in_place(None).unwrap();
+        assert_eq!(wp_core::detect_format(&fs::read(&older).unwrap(), None), F::Wp51);
 
         // Other formats keep their format, ask every time (as WP does), and clear the flag.
         let rtf = d.path("note.rtf");

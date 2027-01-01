@@ -3215,7 +3215,7 @@ impl Document {
     }
 
     /// Width between the margins of the page, or of the label or part of a page at the cursor.
-    fn text_width_on_sheet(&self) -> i32 {
+    pub(crate) fn text_width_on_sheet(&self) -> i32 {
         let page = &self.page;
         match self.sheet_at_cursor() {
             (Some(form), _) => {

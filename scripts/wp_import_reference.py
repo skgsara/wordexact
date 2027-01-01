@@ -17,6 +17,7 @@ scripts out of the styles. Files that do not come from LibreOffice are passed on
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
 import re
@@ -34,8 +35,6 @@ import compare_real_files as C  # noqa: E402
 WORK = C.REPO_ROOT / "reference" / "files_work"
 FILTERS = ("cv_mscom inww8 inww6 inww iniw infr infr5 inax4 inil4 inil5 inwp5 inwp6 "
            "outwp5 outwp6 outww outww6 outax4 outfr outfr5 outil outil5").split()
-# How many places below WP's own guess the format stands in the list of its Convert File dialog.
-BELOW_GUESS = {".doc": 1}
 
 
 # ------------------------------------------------------------ Word files of LibreOffice
@@ -218,8 +217,8 @@ class Converting(C.Xwp):
         for lib in ("libc.so.5", "libm.so.5"):
             self.mounts += ["-v", f"{s}/usr/lib/wp8/wpbin/{lib}:/lib/{lib}:ro"]
 
-    def choose_format(self, below: int) -> bool:
-        """Answer the Convert File dialog: WP's guess, or the entry so many places below it."""
+    def choose_format(self) -> bool:
+        """Answer the Convert File dialog with the format WP proposes."""
         env = dict(os.environ, DISPLAY=f":{self.display}")
 
         def xdo(*args: str) -> str:
@@ -230,9 +229,6 @@ class Converting(C.Xwp):
             return False
         xdo("mousemove", "--window", win[0], "60", "115", "click", "1")
         time.sleep(0.3)
-        for _ in range(below):
-            xdo("key", "Down")
-            time.sleep(0.1)
         xdo("key", "Return")
         return True
 
@@ -250,6 +246,14 @@ def convert(files: list[tuple[str, bytes]], display: int, name: str, cli: Path, 
             (batch / "in" / f"{i}.wp").write_bytes(data)
         with Converting(display, batch) as wp:
             wp.name = name
+            # Inside xwp the filter for Word 97 asks for a password that depends on the date and
+            # refuses. Run by itself it works, but changes some letters ("demo"): the codes, the
+            # notes and the length of the text are WP's, single letters are not.
+            word = [i for i, (_, data) in enumerate(files, 1) if data[:4] == b"\xd0\xcf\x11\xe0"]
+            if word:
+                wp.docker("for f in " + " ".join(f"{i}.wp" for i in word) + "; do cp /batch/in/$f a.x; rm -f o; "
+                          "timeout 60 setarch x86_64 -R /usr/lib/wp8/shbin10/fxwpf -ix0 -ox0 -iminww8 -omoutwp6 "
+                          "-o o -t YFIQMUMLG a.x; [ -s o ] && cp o /batch/in/$f; done", detach=False)
             first = 1
             while first <= len(files):
                 (batch / "m.src").write_text(C.MACRO % (first, len(files)))
@@ -272,8 +276,7 @@ def convert(files: list[tuple[str, bytes]], display: int, name: str, cli: Path, 
                         print(f"{label}: WP stopped, see {WORK / 'stall.png'}", file=sys.stderr)
                         first += 1
                         break
-                    if asked < 3 and time.monotonic() - last > 1.5 and wp.choose_format(
-                            BELOW_GUESS.get(Path(label).suffix.lower(), 0)):
+                    if asked < 3 and time.monotonic() - last > 1.5 and wp.choose_format():
                         asked += 1
                         time.sleep(1)
                     time.sleep(0.15)
@@ -283,6 +286,32 @@ def convert(files: list[tuple[str, bytes]], display: int, name: str, cli: Path, 
     return found
 
 
+def figures(cli: Path, wpd: Path) -> dict:
+    """Words, and how often each of the codes that matter stands in a WP file."""
+    info = json.loads(subprocess.run([str(cli), "inspect", "--wpd", str(wpd)], check=True, capture_output=True, text=True).stdout)
+    codes = info["reveal_codes"]
+    names = {"bold": "[Bold On]", "italic": "[Italic On]", "underline": "[Und On]", "notes": "note]", "tables": "[Tbl Def",
+             "centred": "Center", "headers": "[Header", "footers": "[Footer", "columns": "[Col Def]"}
+    return {"words": info["plain_text"].split(), **{k: codes.count(v) for k, v in names.items()}}
+
+
+def pages_of(cli: Path, wpd: Path) -> int:
+    with tempfile.TemporaryDirectory() as d:
+        subprocess.run([str(cli), "export-pdf", "--wpd", str(wpd), "--out", f"{d}/o.pdf"], check=True, capture_output=True)
+        out = subprocess.run(["pdfinfo", f"{d}/o.pdf"], check=True, capture_output=True, text=True).stdout
+    return int(re.search(r"Pages:\s+(\d+)", out)[1])
+
+
+def compare(cli: Path, source: Path, theirs: Path, pages: int) -> None:
+    """Print what the import of wordexact and that of WP have of each."""
+    ours = theirs.with_suffix(".ours.wpd")
+    subprocess.run([str(cli), "convert", "--in", str(source), "--out", str(ours)], check=True, capture_output=True)
+    a, b = figures(cli, ours), figures(cli, theirs)
+    same = difflib.SequenceMatcher(None, [len(w) for w in a["words"]], [len(w) for w in b["words"]], autojunk=False).ratio()
+    print(f"  words {len(a['words'])} (WP {len(b['words'])}, lengths alike {same:.3f}); pages {pages_of(cli, ours)} (WP {pages})")
+    print("  " + "; ".join(f"{k} {a[k]} (WP {b[k]})" for k in a if k != "words"))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="+", type=Path)
@@ -290,16 +319,19 @@ def main() -> int:
     ap.add_argument("--display", type=int, default=130)
     ap.add_argument("--name", default=f"wordexact_import_{os.getpid()}")
     ap.add_argument("--wp-cli", type=Path)
+    ap.add_argument("--compare", action="store_true", help="import each file with wp-cli too and count both")
     a = ap.parse_args()
     import gate_phase10_live as G
     a.out.mkdir(parents=True, exist_ok=True)
-    got = convert([(f.name, word97(f.read_bytes())) for f in a.files], a.display, a.name,
-                  (a.wp_cli or G.default_cli()).resolve())
+    cli = (a.wp_cli or G.default_cli()).resolve()
+    got = convert([(f.name, word97(f.read_bytes())) for f in a.files], a.display, a.name, cli)
     for f in a.files:
         r = got.get(f.name)
         if r:
             (a.out / f"{f.name}.wpd").write_bytes(r["wpd"])
         print(f"{f.name}: " + (f"{r['pages']} pages, {a.out / (f.name + '.wpd')}" if r else "WP did not open it"))
+        if r and a.compare:
+            compare(cli, f, a.out / f"{f.name}.wpd", r["pages"])
     return 0 if len(got) == len(a.files) else 1
 
 

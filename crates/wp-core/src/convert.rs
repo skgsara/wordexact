@@ -48,6 +48,8 @@ pub enum DocumentFormat {
     /// Text of ISO 8859-1, every line with its end.
     LatinText,
     LatinGeneric,
+    /// Text whose line ends are not ends of paragraphs: "Line Feed -> SRt". Read only.
+    JoinedText,
 }
 
 impl DocumentFormat {
@@ -70,13 +72,34 @@ impl DocumentFormat {
             "csv" | "delimited" | "ascii_delimited" => Some(Self::AsciiDelimited),
             "latin1" | "latin_text" => Some(Self::LatinText),
             "latin_generic" => Some(Self::LatinGeneric),
+            "ascii_srt" | "joined_text" => Some(Self::JoinedText),
             _ => None,
         }
     }
 
+    /// The format behind a name of WP's macro language (`WordPerfect_51!`), if we have it.
+    pub fn from_macro_name(s: &str) -> Option<Self> {
+        let name = s.trim_end_matches('!').to_ascii_lowercase();
+        Some(match name.as_str() {
+            "wordperfect_60" => Self::Wpd68,
+            "wordperfect_51" => Self::Wp51,
+            "wordperfect_50" => Self::Wp50,
+            "wordperfect_42" => Self::Wp42,
+            "rtf" => Self::Rtf,
+            "asciistandard" => Self::AsciiText,
+            "asciigeneratedwordprocessor" => Self::AsciiGeneric,
+            "ansitext_windows" => Self::LatinText,
+            "ansigeneratedwordprocessor" => Self::LatinGeneric,
+            "asciistripped" => Self::JoinedText,
+            "delimitedtext" | "ansidelimitedtextwindows" => Self::AsciiDelimited,
+            n if n.starts_with("wordstar_") => Self::WordStar,
+            _ => return None,
+        })
+    }
+
     /// Whether [`export_document`] makes files of this format.
     pub fn is_written(self) -> bool {
-        !matches!(self, Self::Doc | Self::WordStar)
+        !matches!(self, Self::Doc | Self::WordStar | Self::JoinedText)
     }
 
     pub fn extension(self) -> &'static str {
@@ -85,7 +108,7 @@ impl DocumentFormat {
             Self::Wp51 | Self::Wp50 | Self::Wp42 => "wp",
             Self::Rtf => "rtf",
             Self::Html => "html",
-            Self::PlainText | Self::AsciiText | Self::AsciiGeneric | Self::LatinText | Self::LatinGeneric => "txt",
+            Self::PlainText | Self::AsciiText | Self::AsciiGeneric | Self::LatinText | Self::LatinGeneric | Self::JoinedText => "txt",
             Self::AsciiDelimited => "csv",
             Self::Doc => "doc",
             Self::Docx => "docx",
@@ -112,6 +135,7 @@ impl DocumentFormat {
             Self::AsciiDelimited => "ASCII Delimited Text",
             Self::LatinText => "ISO Latin Text",
             Self::LatinGeneric => "ISO Latin Generic Word Processor",
+            Self::JoinedText => "ASCII Text (Line Feed -> SRt)",
         }
     }
 }
@@ -202,6 +226,9 @@ pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> DocumentFormat {
             "ws" | "wsd" | "ws3" | "ws4" | "ws5" | "ws6" | "ws7" => return DocumentFormat::WordStar,
             _ => {}
         }
+    }
+    if exchange::wordstar::is_wordstar(bytes) {
+        return DocumentFormat::WordStar;
     }
     // Check for WP 4.2 control markers (e.g. 0xCB/0xC0/0xCE/0xD0/0x9D/0x9C) in non-UTF-8 binary blobs.
     if looks_like_wp42(bytes) {
@@ -1018,6 +1045,9 @@ pub fn import_document(
             import_plain_text(bytes)
         }
         DocumentFormat::AsciiDelimited => exchange::text::import_delimited(bytes),
+        DocumentFormat::JoinedText => {
+            import_plain_text(exchange::text::joined_lines(&decode_text_bytes(bytes)).as_bytes())
+        }
     };
     Ok((doc, fmt))
 }

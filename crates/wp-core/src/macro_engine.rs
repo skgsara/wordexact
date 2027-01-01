@@ -4640,10 +4640,18 @@ impl Interpreter {
                     .ok_or_else(|| {
                         MacroError::RuntimeError("FileOpen: no file name given".to_string())
                     })?;
-                let pw = Self::arg(&args, &["password"], 1).map(MacroValue::as_string);
+                // As in FileSave the second parameter of WP is the format.
+                let pw = Self::arg(&args, &["password"], 1)
+                    .filter(|v| !matches!(v, MacroValue::Enum(_) | MacroValue::Empty))
+                    .map(MacroValue::as_string);
+                let named = match Self::arg(&args, &["importtype", "format"], 1) {
+                    Some(MacroValue::Enum(e)) => DocumentFormat::from_macro_name(e)
+                        .filter(|f| !matches!(f, DocumentFormat::Wpd68)),
+                    _ => None,
+                };
                 let bytes = read_macro_file("FileOpen", &p)?;
                 let (opened, fmt) =
-                    import_document(&bytes, None, Some(Path::new(&p)), pw.as_deref())
+                    import_document(&bytes, named, Some(Path::new(&p)), pw.as_deref())
                         .map_err(|e| file_error("FileOpen", &p, e))?;
                 // WP opens a file in a window of its own, unless the current one is unused.
                 let unused = host.doc_path().is_none() && host.document().plain_text().is_empty();
@@ -4671,7 +4679,20 @@ impl Interpreter {
                 let p = target.ok_or_else(|| {
                     MacroError::RuntimeError("FileSave: the document has no file name".to_string())
                 })?;
-                let fmt = macro_save_format(&p, host.doc_path(), pw.is_some())?;
+                let fmt = match Self::arg(&args, &["exporttype", "format"], 1) {
+                    // WP's format names end in "!". `WordPerfect_60!` may have a password.
+                    Some(MacroValue::Enum(e)) if !e.eq_ignore_ascii_case("WordPerfect_60!") => {
+                        let named = DocumentFormat::from_macro_name(e).filter(|f| f.is_written());
+                        let fmt = named.ok_or_else(|| {
+                            file_error("FileSave", &p, format!("the format {e} cannot be written"))
+                        })?;
+                        if pw.is_some() {
+                            return Err(file_error("FileSave", &p, "only WordPerfect 6/7/8 files can have a password"));
+                        }
+                        fmt
+                    }
+                    _ => macro_save_format(&p, host.doc_path(), pw.is_some())?,
+                };
                 let bytes = export_document(host.document(), fmt, pw.as_deref())
                     .map_err(|e| file_error("FileSave", &p, e))?;
                 if host.doc_path() == Some(p.as_str()) && host.doc_changed_on_disk() {

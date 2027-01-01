@@ -660,7 +660,8 @@ impl Builder {
                 }
                 let empty = || covered[c..].iter().take_while(|&&n| n == 0).count();
                 let cell = given.next();
-                let width = cell.map_or(1, |x| usize::from(x.columns)).clamp(1, empty().max(1));
+                // A row that is too short ends with one empty cell.
+                let width = cell.map_or(columns, |x| usize::from(x.columns)).clamp(1, empty().max(1));
                 let height = cell.map_or(1, |x| usize::from(x.rows)).clamp(1, rows - r);
                 for n in covered.iter_mut().skip(c).take(width) {
                     *n = height - 1;

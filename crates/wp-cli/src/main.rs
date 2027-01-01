@@ -580,10 +580,14 @@ fn run_json_stream<R: BufRead>(
 /// The format named by `--from` or `--to`. A name this tool does not know is an error: the
 /// document must not come out as WordPerfect under another name.
 fn named_format(option: &str, name: Option<&str>) -> Result<Option<wp_core::DocumentFormat>, String> {
-    const KNOWN: &str = "wpd, ole2, encrypted, wp51, wp50, wp42, rtf, html, txt";
+    const KNOWN: &str = "wpd, ole2, encrypted, wp51, wp50, wp42, docx, rtf, html, txt, ascii, ascii_generic, \
+        latin1, latin_generic, csv; only to read: doc, ws, ascii_srt";
     match name {
         None => Ok(None),
         Some(name) => match wp_core::DocumentFormat::from_name(name) {
+            Some(format) if option == "--to" && !format.is_written() => {
+                Err(format!("convert: {} files can only be read, not written", format.display_name()))
+            }
             Some(format) => Ok(Some(format)),
             None => Err(format!("convert: unknown {option} format '{name}'; known formats: {KNOWN}")),
         },
@@ -1859,9 +1863,12 @@ mod tests {
         assert_eq!(named_format("--to", None), Ok(None));
         assert_eq!(named_format("--to", Some("rtf")), Ok(Some(wp_core::DocumentFormat::Rtf)));
         assert_eq!(named_format("--from", Some("WP51")), Ok(Some(wp_core::DocumentFormat::Wp51)));
+        let error = named_format("--to", Some("odt")).unwrap_err();
+        assert!(error.contains("unknown --to format 'odt'") && error.contains("rtf"), "{error}");
+        assert!(named_format("--from", Some("pages")).is_err());
         let error = named_format("--to", Some("doc")).unwrap_err();
-        assert!(error.contains("unknown --to format 'doc'") && error.contains("rtf"), "{error}");
-        assert!(named_format("--from", Some("docx")).is_err());
+        assert!(error.contains("can only be read"), "{error}");
+        assert_eq!(named_format("--from", Some("doc")), Ok(Some(wp_core::DocumentFormat::Doc)));
     }
 
     #[test]

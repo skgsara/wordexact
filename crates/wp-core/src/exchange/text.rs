@@ -357,7 +357,6 @@ pub fn import_delimited(bytes: &[u8]) -> Document {
         for f in &r.fields {
             doc.insert_tokens(f);
             doc.insert_merge_end_field();
-            doc.insert_token(crate::codes::Token::HardReturn);
         }
         doc.insert_merge_end_record();
     }

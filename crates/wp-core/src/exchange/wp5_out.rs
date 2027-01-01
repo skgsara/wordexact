@@ -106,15 +106,15 @@ fn words(w: &[i32]) -> Vec<u8> {
 type Look = (u32, [u8; 12], [u8; 22]);
 
 fn look(font: &str) -> Look {
-    let low = font.to_ascii_lowercase();
-    if low.contains("courier") || low.contains("mono") {
+    let kind = super::font_kind(font);
+    if kind == super::FontKind::Fixed {
         return (
             60,
             [0xFE, 0x15, 0x36, 0x10, 0x58, 0x07, 0, 0, 0, 0x04, 0x11, 0x40],
             [0x3C, 0, 0xA6, 0x18, 0xF4, 0x10, 4, 6, 0, 0, 1, 0x39, 0x10, 0, 0x70, 0x60, 0, 0x2B, 5, 0, 0, 0x14],
         );
     }
-    if ["arial", "helvet", "sans", "univers", "swiss", "verdana"].iter().any(|n| low.contains(n)) {
+    if kind == super::FontKind::Sans {
         return (
             45,
             [0xE4, 0x1B, 0x32, 0x14, 0xBC, 0x07, 0, 0, 0, 0, 0x10, 0x50],

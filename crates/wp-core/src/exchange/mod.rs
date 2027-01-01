@@ -48,6 +48,26 @@ pub fn to_twips(wpu: i32) -> i32 {
     (wpu.clamp(-200_000, 200_000) * 6 + 2).div_euclid(5)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FontKind {
+    Serif,
+    Sans,
+    Fixed,
+}
+
+/// The kind of a font, by its name.
+pub fn font_kind(name: &str) -> FontKind {
+    let low = name.to_ascii_lowercase();
+    let has = |names: &[&str]| names.iter().any(|n| low.contains(n));
+    if has(&["courier", "mono", "typewriter", "consolas", "line printer"]) {
+        FontKind::Fixed
+    } else if has(&["arial", "helvet", "sans", "univers", "swiss", "verdana", "calibri", "tahoma", "futura", "frutiger", "gothic", "humanst"]) {
+        FontKind::Sans
+    } else {
+        FontKind::Serif
+    }
+}
+
 /// A whole document.
 #[derive(Debug, Clone, Default)]
 pub struct Flow {

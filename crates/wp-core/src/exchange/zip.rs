@@ -97,16 +97,22 @@ pub struct Writer {
     out: Vec<u8>,
     directory: Vec<u8>,
     count: u16,
+    plain: bool,
 }
 
 impl Writer {
+    /// A writer that packs nothing.
+    pub fn stored() -> Self {
+        Self { plain: true, ..Self::default() }
+    }
+
     pub fn add(&mut self, name: &str, content: &[u8]) {
         let mut crc = Crc::new();
         crc.update(content);
         let mut packer = DeflateEncoder::new(Vec::new(), Compression::default());
         let packed = packer.write_all(content).and_then(|()| packer.finish()).unwrap_or_default();
         let (method, body): (u16, &[u8]) =
-            if !packed.is_empty() && packed.len() < content.len() { (8, &packed) } else { (0, content) };
+            if !self.plain && !packed.is_empty() && packed.len() < content.len() { (8, &packed) } else { (0, content) };
         let mut common = Vec::new();
         common.extend(20u16.to_le_bytes());
         common.extend(0x0800u16.to_le_bytes()); // names are UTF-8

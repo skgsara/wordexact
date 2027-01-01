@@ -19,11 +19,28 @@ use crate::refs::RefCode;
 
 const ONE_LINE: u32 = 0x1_0000;
 
+/// A font name without the words for its face, and their attributes.
+fn family_of(name: &str) -> (&str, u16) {
+    let (mut family, mut face) = (name.trim_end(), 0);
+    while let Some((head, last)) = family.rsplit_once(' ') {
+        face |= match last.to_ascii_lowercase().as_str() {
+            "regular" | "normal" => 0,
+            "bold" => attr::BOLD,
+            "italic" | "oblique" => attr::ITALIC,
+            _ => break,
+        };
+        family = head.trim_end();
+    }
+    (family, face)
+}
+
 #[derive(Clone)]
 struct State {
     /// How often each attribute is on, by its number.
     attributes: [u8; 32],
     font: Option<Rc<str>>,
+    /// Bold and italic that belong to the font itself.
+    face: u16,
     size: Option<u32>,
     color: Option<[u8; 3]>,
     highlight: Option<[u8; 3]>,
@@ -197,6 +214,7 @@ impl Default for State {
         Self {
             attributes: [0; 32],
             font: None,
+            face: 0,
             size: None,
             color: None,
             highlight: None,
@@ -218,7 +236,7 @@ impl<'a> Walk<'a> {
         let font = doc.wpd_prefix().and_then(|p| p.initial_font()).unwrap_or_else(|| ("Times New Roman".into(), 600));
         Self {
             doc,
-            font: (font.0.as_str().into(), font.1),
+            font: (family_of(&font.0).0.into(), font.1),
             bookmarks: Vec::new(),
             state: State::default(),
             page: PageState::default(),
@@ -270,7 +288,7 @@ impl<'a> Walk<'a> {
         let mut f = CharFormat {
             font: s.font.clone().filter(|f| *f != self.font.0),
             size: s.size.filter(|n| *n != self.font.1),
-            attributes: if s.hidden { attr::HIDDEN } else { 0 },
+            attributes: s.face | if s.hidden { attr::HIDDEN } else { 0 },
             color: s.color,
             highlight: s.highlight,
         };
@@ -303,9 +321,13 @@ impl<'a> Walk<'a> {
     /// Where the next tab stop behind `at` is, both from the left edge of the paragraph.
     fn next_stop(&self, at: i32) -> i32 {
         let own = self.state.tabs.as_ref().and_then(|t| {
-            self.stops(t).into_iter().map(|t| t.at - i32::from(self.state.format.left_adjust_wpu)).find(|&x| x > at + 20)
+            self.stops(t).into_iter().map(|t| t.at - i32::from(self.state.format.left_adjust_wpu)).find(|&x| x > at + 40)
         });
-        own.unwrap_or((at.div_euclid(600) + 1) * 600)
+        // An indent without room starts over at the margin of the paragraph.
+        own.filter(|&x| x < self.width() || at == 0).unwrap_or_else(|| match self.state.tabs {
+            Some(_) if at > 0 => self.next_stop(0),
+            _ => (at.div_euclid(600) + 1) * 600,
+        })
     }
 
     /// Tab stops from the left margin of the section.
@@ -355,7 +377,10 @@ impl<'a> Walk<'a> {
         while stops.last().is_some_and(|s| s.at % 600 == 0 && s.align == TabAlign::Left && !s.leader) {
             stops.pop();
         }
-        stops.retain(|s| s.at != 0);
+        // A tab goes at least a space to the right.
+        let s = &self.state;
+        let start = s.left - self.margins.0 + i32::from(s.format.left_adjust_wpu + s.format.first_line_wpu) + self.indent[0] + self.indent[2];
+        stops.retain(|s| s.at != 0 && s.at >= start + 40);
         stops
     }
 
@@ -599,14 +624,23 @@ impl<'a> Walk<'a> {
         }
         let s = &mut self.state;
         if let Some(j) = f.justification_code().and_then(Justification::from_wpd_code) {
-            s.justify = j;
+            // In the middle of a line it ends the line.
+            if s.justify != j && self.begun && self.table.is_none() && !self.paragraph.content.is_empty() {
+                self.end_paragraph();
+            }
+            self.state.justify = j;
         } else if let Some(n) = f.line_spacing_fp16() {
             s.line = n.max(0x4000);
         } else if let Some(h) = f.fixed_line_height() {
             s.height = h;
         } else if let Some(pid) = f.font_face_pid() {
-            let name = self.doc.wpd_prefix().and_then(|p| p.packet_by_id(pid)).and_then(|p| p.desired_font_name());
-            self.state.font = name.map(|n| n.as_str().into());
+            let packet = self.doc.wpd_prefix().and_then(|p| p.packet_by_id(pid));
+            self.state.face = if packet.is_some_and(|p| p.data.get(16).is_some_and(|b| b & 1 != 0)) { attr::ITALIC } else { 0 };
+            self.state.font = packet.and_then(|p| p.desired_font_name()).map(|n| {
+                let (family, face) = family_of(&n);
+                self.state.face |= face;
+                family.into()
+            });
         } else if let Some(size) = f.font_size_50pt() {
             s.size = Some(size);
         } else if let Some(rgb) = f.text_color_rgb() {

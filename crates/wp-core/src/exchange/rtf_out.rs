@@ -61,11 +61,10 @@ pub fn write_flow(flow: &Flow) -> Vec<u8> {
 
     let mut out = format!("{{\\rtf1\\ansi\\ansicpg1252\\uc1\\deff0{{\\fonttbl");
     for (i, f) in o.fonts.iter().enumerate() {
-        let low = f.to_ascii_lowercase();
-        let family = match () {
-            _ if low.contains("courier") || low.contains("mono") => "fmodern",
-            _ if ["arial", "helvet", "sans", "univers", "swiss", "verdana"].iter().any(|n| low.contains(n)) => "fswiss",
-            _ => "froman",
+        let family = match super::font_kind(f) {
+            super::FontKind::Fixed => "fmodern",
+            super::FontKind::Sans => "fswiss",
+            super::FontKind::Serif => "froman",
         };
         let _ = write!(out, "{{\\f{i}\\{family} {};}}", escape(f));
     }

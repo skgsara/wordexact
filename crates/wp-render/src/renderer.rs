@@ -2902,6 +2902,8 @@ impl PageRenderer {
                         v.ref_reveal_name()
                     {
                         Some((name.to_string(), !starts, starts))
+                    } else if v.sheet_link_begin().is_some() || v.is_sheet_link_end() {
+                        Some(("Link".to_string(), v.is_sheet_link_end(), !v.is_sheet_link_end()))
                     } else if v.group == 0xD4 && matches!(v.subgroup, 0x44 | 0x45) {
                         Some(("Flt Cell".to_string(), v.subgroup == 0x45, v.subgroup == 0x44))
                     } else if let Some(MergeCode::On(_) | MergeCode::Off(_)) = v.merge_code() {
