@@ -60,7 +60,7 @@ fn prefs(state: &State) -> FileMenuPrefs {
 }
 
 /// Change what the dialogs remember, and keep it for the next time the program runs.
-fn set_prefs(state: &State, change: impl FnOnce(&mut FileMenuPrefs)) {
+pub(crate) fn set_prefs(state: &State, change: impl FnOnce(&mut FileMenuPrefs)) {
     let mut st = state.borrow_mut();
     let mut all = st.preferences().clone();
     change(&mut all.file_menu);

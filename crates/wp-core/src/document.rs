@@ -35,6 +35,7 @@ mod aligned_text;
 mod automatic_style;
 use automatic_style::STYLE_HISTORY;
 pub use aligned_text::TabKeyPlace;
+mod settings_at;
 mod copied_text;
 pub use copied_text::CopiedText;
 

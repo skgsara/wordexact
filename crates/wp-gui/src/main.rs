@@ -39,6 +39,10 @@ mod note_forms;
 mod ruler;
 #[cfg(test)]
 mod paint_fuzz;
+mod number_forms;
+mod page_actions;
+mod page_forms;
+mod paper_forms;
 mod part_dialogs;
 mod macro_forms;
 mod merge_actions;
@@ -2280,67 +2284,12 @@ fn main() {
                     }));
                     need_redraw = true;
                 }
-                UiAction::ShowTabSetDialog => {
-                    let current = st_rc.borrow().active_tab_set_at_cursor();
-                    if let Some(res) = dialogs::show_tab_set_dialog(&current) {
-                        let mut st = st_rc.borrow_mut();
-                        st.insert_tab_set(&res.tab_set);
-                        if let Some(dc) = res.decimal_char {
-                            if dc != '.' {
-                                st.insert_decimal_align_char(dc);
-                            }
-                        }
-                        if let Some((lc, sp)) = res.dot_leader {
-                            if lc != '.' || sp != 0 {
-                                st.insert_dot_leader(lc, sp);
-                            }
-                        }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowHyphenationDialog => {
-                    if let Some(res) = dialogs::show_hyphenation_dialog() {
-                        let mut st = st_rc.borrow_mut();
-                        st.insert_hyphenation(res.enabled);
-                        st.insert_hzone(res.left_pct, res.right_pct);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowKeepTogetherDialog => {
-                    if let Some(res) = dialogs::show_keep_together_dialog() {
-                        let mut st = st_rc.borrow_mut();
-                        if let Some(wo) = res.widow_orphan {
-                            st.insert_widow_orphan(wo);
-                        }
-                        if let Some(lines) = res.cond_eop_lines {
-                            st.insert_cond_eop(lines);
-                        }
-                        if let Some(bp) = res.block_protect {
-                            st.insert_block_protect(bp);
-                        }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowCenterPageDialog => {
-                    if let Some(mode) = dialogs::show_center_page_dialog() {
-                        st_rc.borrow_mut().insert_center_page(mode);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowAdvanceDialog => {
-                    if let Some(res) = dialogs::show_advance_dialog() {
-                        st_rc.borrow_mut().insert_advance(res.kind, res.amount_wpu);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowDelayCodesDialog => {
-                    if let Some(res) = dialogs::show_delay_codes_dialog() {
-                        st_rc
-                            .borrow_mut()
-                            .insert_delay_codes(res.pages, &res.deferred_tokens);
-                        need_redraw = true;
-                    }
-                }
+                UiAction::ShowTabSetDialog => need_full_redraw |= page_actions::tab_set(&st_rc),
+                UiAction::ShowHyphenationDialog => need_full_redraw |= page_actions::hyphenation(&st_rc),
+                UiAction::ShowKeepTogetherDialog => need_full_redraw |= page_actions::keep_together(&st_rc),
+                UiAction::ShowCenterPageDialog => need_full_redraw |= page_actions::center_page(&st_rc),
+                UiAction::ShowAdvanceDialog => need_full_redraw |= page_actions::advance(&st_rc),
+                UiAction::ShowDelayCodesDialog => need_full_redraw |= page_actions::delay_codes(&st_rc),
                 UiAction::ShowFootnoteDialog | UiAction::ShowEndnoteDialog => {
                     // As in WP: the note is made empty and its text typed in the editing window.
                     let mut st = st_rc.borrow_mut();
@@ -2740,13 +2689,13 @@ fn main() {
                 }
                 UiAction::ShowLineHeightDialog => {
                     let now = st_rc.borrow().document().line_height_at_cursor();
-                    if let Some(height) = dialogs::show_line_height_dialog(now) {
+                    if let Some(height) = page_forms::line_height(now) {
                         st_rc.borrow_mut().set_line_height(height);
                         need_full_redraw = true;
                     }
                 }
                 UiAction::ShowForcePageDialog => {
-                    if let Some(Some(force)) = dialogs::show_force_page_dialog() {
+                    if let Some(Some(force)) = page_forms::force_page() {
                         st_rc.borrow_mut().insert_force_page(force);
                         need_full_redraw = true;
                     }
@@ -2767,7 +2716,7 @@ fn main() {
                 UiAction::File(action) => need_full_redraw |= file_actions::run(action, &st_rc),
                 UiAction::ShowParagraphFormatDialog => {
                     let now = st_rc.borrow().document().paragraph_format_at_cursor();
-                    if let Some(spec) = dialogs::show_paragraph_format_dialog(&now) {
+                    if let Some(spec) = page_forms::paragraph_format(&now) {
                         st_rc.borrow_mut().set_paragraph_format(&spec);
                         need_full_redraw = true;
                     }
@@ -3059,12 +3008,7 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowLineSpacingDialog => {
-                    if let Some(sp) = dialogs::show_line_spacing_dialog(1.0) {
-                        st_rc.borrow_mut().insert_line_spacing(sp);
-                        need_redraw = true;
-                    }
-                }
+                UiAction::ShowLineSpacingDialog => need_full_redraw |= page_actions::line_spacing(&st_rc),
                 UiAction::SetLineSpacing(sp) => {
                     st_rc.borrow_mut().insert_line_spacing(sp);
                     need_redraw = true;
@@ -3107,30 +3051,8 @@ fn main() {
                     st_rc.borrow_mut().toggle_macro_pause();
                     need_redraw = true;
                 }
-                UiAction::ShowMarginsDialog => {
-                    let page = *st_rc.borrow().document().page();
-                    if let Some((l, r, t, b)) = dialogs::show_margins_dialog(
-                        page.margin_left.to_inches(),
-                        page.margin_right.to_inches(),
-                        page.margin_top.to_inches(),
-                        page.margin_bottom.to_inches(),
-                    ) {
-                        st_rc.borrow_mut().insert_margins(l, r, t, b);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowPageSizeDialog => {
-                    let page = *st_rc.borrow().document().page();
-                    if let Some((w_wpu, h_wpu)) = dialogs::show_page_size_dialog(
-                        page.width.to_inches(),
-                        page.height.to_inches(),
-                    ) {
-                        st_rc
-                            .borrow_mut()
-                            .insert_paper_size(wp_core::Wpu(w_wpu), wp_core::Wpu(h_wpu));
-                        need_redraw = true;
-                    }
-                }
+                UiAction::ShowMarginsDialog => need_full_redraw |= page_actions::margins(&st_rc),
+                UiAction::ShowPageSizeDialog => need_full_redraw |= page_actions::page_size(&st_rc),
                 UiAction::ShowHeaderFooterDialog => {
                     let names = ["Header A", "Header B", "Footer A", "Footer B"];
                     if let Some(ans) = part_dialogs::show_select_part_dialog("Headers/Footers", &names, false) {
@@ -3156,17 +3078,7 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
-                UiAction::ShowPageNumberingDialog => {
-                    if let Some(res) = dialogs::show_page_numbering_dialog() {
-                        st_rc.borrow_mut().set_page_numbering(
-                            res.position,
-                            res.method,
-                            res.new_page_number,
-                            res.format.as_deref(),
-                        );
-                        need_redraw = true;
-                    }
-                }
+                UiAction::ShowPageNumberingDialog => need_full_redraw |= page_actions::page_numbering(&st_rc),
                 UiAction::ShowNumberValuesDialog => {
                     if let Some(codes) = dialogs::show_number_values_dialog() {
                         st_rc.borrow_mut().change_numbers(&codes);
@@ -3177,33 +3089,14 @@ fn main() {
                     st_rc.borrow_mut().insert_number(kind);
                     need_redraw = true;
                 }
-                UiAction::ShowSuppressDialog => {
-                    if let Some(mask) = dialogs::show_suppress_dialog() {
-                        st_rc.borrow_mut().suppress_current_page(mask);
-                        need_redraw = true;
-                    }
-                }
+                UiAction::ShowSuppressDialog => need_full_redraw |= page_actions::suppress(&st_rc),
                 UiAction::ShowCreateTableDialog => {
                     if let Some((cols, rows)) = dialogs::show_create_table_dialog() {
                         st_rc.borrow_mut().insert_table(cols, rows);
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowColumnsDialog => {
-                    if let Some(res) = dialogs::show_columns_dialog() {
-                        match res {
-                            dialogs::ColumnsDialogResult::Define {
-                                col_type,
-                                num_cols,
-                                gutter_in,
-                            } => st_rc.borrow_mut().set_columns(col_type, num_cols, gutter_in),
-                            dialogs::ColumnsDialogResult::Discontinue => {
-                                st_rc.borrow_mut().discontinue_columns()
-                            }
-                        }
-                        need_redraw = true;
-                    }
-                }
+                UiAction::ShowColumnsDialog => need_full_redraw |= page_actions::columns(&st_rc),
                 UiAction::ShowStylesDialog => {
                     let existing = st_rc.borrow().document().styles();
                     if let Some(res) = dialogs::show_styles_dialog(&existing) {
@@ -3393,13 +3286,7 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
-                UiAction::ShowSubdivideDialog => {
-                    let (_, old) = st_rc.borrow().document().sheet_at_cursor();
-                    if let Some((cols, rows)) = dialogs::show_subdivide_dialog(old) {
-                        st_rc.borrow_mut().subdivide_page(cols, rows);
-                        need_full_redraw = true;
-                    }
-                }
+                UiAction::ShowSubdivideDialog => need_full_redraw |= page_actions::subdivide(&st_rc),
                 UiAction::ShowDateDialog => {
                     let format = st_rc.borrow().document().date_format_at_cursor();
                     if let Some(req) = dialogs::show_date_dialog(&format) {

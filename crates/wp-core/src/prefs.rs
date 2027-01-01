@@ -449,6 +449,14 @@ pub struct FileMenuPrefs {
     pub link_icons: bool,
     /// QuickList of the file dialogs: `path` or `path|description`, one in a line.
     pub quicklist: String,
+    /// Paper sizes the user made, one in a line: see [`crate::paper::Paper::to_line`].
+    pub paper_sizes: String,
+    /// Directories with the user's own Type 1 fonts, one in a line.
+    pub font_dirs: String,
+    /// Font Map: `face=face used in print`, one in a line.
+    pub font_map: String,
+    /// Fields of the Document Summary dialog in their order, one in a line; empty for WP's ten.
+    pub summary_fields: String,
     /// Personal Info of ExpressDocs: name, title, company, address, city, phone, fax.
     pub personal: [String; 7],
 }
@@ -463,6 +471,10 @@ impl Default for FileMenuPrefs {
             links_on_open: false,
             link_icons: true,
             quicklist: String::new(),
+            paper_sizes: String::new(),
+            font_dirs: String::new(),
+            font_map: String::new(),
+            summary_fields: String::new(),
             personal: Default::default(),
         }
     }
@@ -480,6 +492,10 @@ impl FileMenuPrefs {
             ("links_on_open".into(), self.links_on_open.to_string()),
             ("link_icons".into(), self.link_icons.to_string()),
             ("quicklist".into(), self.quicklist.clone()),
+            ("paper_sizes".into(), self.paper_sizes.clone()),
+            ("font_dirs".into(), self.font_dirs.clone()),
+            ("font_map".into(), self.font_map.clone()),
+            ("summary_fields".into(), self.summary_fields.clone()),
         ];
         out.extend(Self::PERSONAL.iter().zip(&self.personal).map(|(k, v)| (format!("personal_{k}"), v.clone())));
         out
@@ -494,6 +510,10 @@ impl FileMenuPrefs {
             "templates_dir" => self.templates_dir = val.into(),
             "links_on_open" => self.links_on_open = parse_bool_val(val)?,
             "quicklist" => self.quicklist = val.into(),
+            "paper_sizes" => self.paper_sizes = val.into(),
+            "font_dirs" => self.font_dirs = val.into(),
+            "font_map" => self.font_map = val.into(),
+            "summary_fields" => self.summary_fields = val.into(),
             "link_icons" => self.link_icons = parse_bool_val(val)?,
             _ => {
                 let at = key.strip_prefix("personal_").and_then(|k| Self::PERSONAL.iter().position(|p| *p == k));

@@ -50,6 +50,7 @@ pub enum SaveNeed {
 
 /// A file's path in full, as a file name code shows it.
 mod on_page;
+mod page;
 mod select;
 mod shadow;
 pub use shadow::{ShadowAlign, ShadowPlace};
@@ -739,6 +740,7 @@ impl AppState {
             K::BoxText => "Text Box Editor".to_string(),
             K::Caption => "Caption".to_string(),
             K::FullForm => "Table of Authorities".to_string(),
+            K::DelayCodes => "Delay Codes".to_string(),
         };
         let title = format!("{} - {what}", self.sessions[parent_index].display_name());
         doc.refresh_dates(&DateTime::now());

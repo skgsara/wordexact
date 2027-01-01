@@ -29,6 +29,8 @@ const PX: i32 = 12;
 pub(crate) struct Form {
     win: Window,
     width: i32,
+    /// Where Cancel stands, if not in the middle.
+    cancel_x: Option<i32>,
     /// The OK button once it is there, for the Return key.
     ok: Rc<RefCell<Option<ReturnButton>>>,
 }
@@ -43,7 +45,7 @@ impl Form {
     pub(crate) fn new(title: &str, width: i32, height: i32) -> Self {
         let mut win = Window::default().with_size(width, height).with_label(title);
         win.make_modal(true);
-        Self { win, width, ok: Rc::default() }
+        Self { win, width, cancel_x: None, ok: Rc::default() }
     }
 
     /// An engraved frame with its title on the top line.
@@ -137,6 +139,72 @@ impl Form {
         f
     }
 
+    /// Two small arrows behind a field, which change it and run its callback.
+    fn arrows<F: InputExt + Clone + 'static>(&self, field: &F, step: impl Fn(&str, i32) -> Option<String> + Clone + 'static) {
+        let (x, y, h) = (field.x() + field.w(), field.y(), field.h());
+        for (up, at) in [(1, y), (-1, y + h / 2)] {
+            let mut b = Button::new(x, at, 13, h / 2, if up > 0 { "@-58>" } else { "@-52>" });
+            b.set_label_size(8);
+            b.clear_visible_focus();
+            let (mut field, step) = (field.clone(), step.clone());
+            b.set_callback(move |_| {
+                if let Some(new) = step(&field.value(), up).filter(|_| field.active_r()) {
+                    field.set_value(&new);
+                    field.do_callback();
+                }
+            });
+        }
+    }
+
+    /// [`Self::number`] with WP's arrows behind it.
+    pub(crate) fn spin(&self, x: i32, y: i32, w: i32, label: &str, value: i64, range: (i64, i64)) -> IntInput {
+        let f = self.number(x, y, w - 13, label, value);
+        self.arrows(&f, move |now, up| {
+            let n: i64 = now.trim().parse().unwrap_or(range.0);
+            Some((n + i64::from(up)).clamp(range.0, range.1).to_string())
+        });
+        f
+    }
+
+    /// [`Self::length`] with WP's arrows behind it: a tenth of an inch each time.
+    pub(crate) fn spin_length(&self, x: i32, y: i32, w: i32, label: &str, wpu: i32, range: (i32, i32)) -> Input {
+        let f = self.length(x, y, w - 13, label, wpu);
+        self.arrows(&f, move |now, up| inches_to_wpu(now).map(|n| wpu_to_inches((n + 120 * up).clamp(range.0, range.1))));
+        f
+    }
+
+    /// WP's arrows behind a field with a decimal number.
+    pub(crate) fn step(&self, field: &Input, by: f64, range: (f64, f64)) {
+        self.arrows(field, move |now, up| {
+            let n: f64 = now.trim().trim_end_matches('%').parse().ok()?;
+            let text = format!("{:.2}", (n + by * f64::from(up)).clamp(range.0, range.1));
+            Some(text.trim_end_matches('0').trim_end_matches('.').to_string())
+        });
+    }
+
+    /// A plain button; its callback is set by the caller.
+    pub(crate) fn button(&self, x: i32, y: i32, w: i32, label: &str) -> Button {
+        let mut b = Button::new(x, y, w, 22, None).with_label(label);
+        b.set_label_size(PX);
+        b
+    }
+
+    /// The button with a folder that WP has behind a field for a file name.
+    pub(crate) fn file_button(&self, x: i32, y: i32) -> Button {
+        let mut b = Button::new(x, y, 26, 22, None);
+        crate::icons::apply_icon(&mut b, crate::icons::IconId::Open);
+        b.set_tooltip("Browse");
+        b
+    }
+
+    /// A small picture drawn by `draw`, which gets the place and size of it.
+    pub(crate) fn preview(&self, x: i32, y: i32, w: i32, h: i32, mut draw: impl FnMut(i32, i32, i32, i32) + 'static) -> Frame {
+        let mut f = Frame::new(x, y, w, h, None);
+        f.set_tooltip("Preview");
+        f.draw(move |f| draw(f.x(), f.y(), f.w(), f.h()));
+        f
+    }
+
     pub(crate) fn text(&self, x: i32, y: i32, w: i32, label: &str, value: &str) -> Input {
         let mut f = Input::new(x, y, w, 22, None).with_label(label);
         f.set_label_size(PX);
@@ -159,6 +227,13 @@ impl Form {
     pub(crate) fn note(&self, x: i32, y: i32, w: i32, h: i32, text: &str) {
         let mut f = Frame::new(x, y, w, h, None).with_label(text);
         f.set_align(Align::Left | Align::Inside | Align::Wrap);
+        f.set_label_size(PX);
+    }
+
+    /// A centred line of text.
+    pub(crate) fn caption(&self, x: i32, y: i32, w: i32, text: &str) {
+        let mut f = Frame::new(x, y, w, 18, None).with_label(text);
+        f.set_align(Align::Center | Align::Inside);
         f.set_label_size(PX);
     }
 
@@ -226,6 +301,12 @@ impl Form {
         self.run_as(y, Some("OK"), "Cancel")
     }
 
+    /// [`Self::run`] with Cancel further to the right, for a row of four buttons.
+    pub(crate) fn run_at(mut self, y: i32, cancel_x: i32) -> bool {
+        self.cancel_x = Some(cancel_x);
+        self.run(y)
+    }
+
     /// [`Self::run`] with other names on the two buttons; without a first name that one is grey.
     pub(crate) fn run_as(mut self, y: i32, first: Option<&str>, second: &str) -> bool {
         let w = self.width;
@@ -237,7 +318,7 @@ impl Form {
             ok.deactivate();
         }
         *self.ok.borrow_mut() = Some(ok.clone());
-        let cancel = Button::new((w - 54) / 2, y + 9, 54, 26, None).with_label(second);
+        let cancel = Button::new(self.cancel_x.unwrap_or((w - 54) / 2), y + 9, 54, 26, None).with_label(second);
         let _help = help_button(w - 58, y + 9, 50, 26);
         run_modal(self.win, ok, cancel)
     }

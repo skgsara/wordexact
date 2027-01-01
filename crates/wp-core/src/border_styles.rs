@@ -459,7 +459,7 @@ impl BorderFill {
     }
 }
 
-/// A Paragraph Border (`group` `0xD3`) or Page Border (`0xD1`) code. `changes` are the size and
+/// A Paragraph Border (`group` `0xD3`), Column Border (`0xD2`) or Page Border (`0xD1`) code. `changes` are the size and
 /// bytes of the changes to the styles.
 ///
 /// In front of `changes` WP keeps 14 zero bytes, and behind them what its formatter notes for
@@ -485,7 +485,12 @@ pub(crate) fn border_code(
     body.extend([0; BEFORE_CHANGES]);
     body.extend(changes);
     body.extend(std::iter::repeat_n(0, usize::from(own) + noted));
-    RawVariableFunction::new(group, if group == 0xD3 { 0x0F } else { 0x10 }, body)
+    let subgroup = match group {
+        0xD3 => 0x0F,
+        0xD2 => 0x03,
+        _ => 0x10,
+    };
+    RawVariableFunction::new(group, subgroup, body)
 }
 
 impl Document {
@@ -507,6 +512,37 @@ impl Document {
 
     pub fn page_border_at_cursor(&self) -> BorderFill {
         self.border_at_cursor(0xD1)
+    }
+
+    pub fn column_border_at_cursor(&self) -> BorderFill {
+        self.border_at_cursor(0xD2)
+    }
+
+    /// Border/Fill of the Define Columns dialog: in front of the code of the columns that the cursor is
+    /// in, where WP puts it. `this_group_only` ends it where these columns end.
+    pub fn set_column_border(&mut self, choice: &BorderFill, this_group_only: bool) {
+        use ParagraphBorderCode::{Off, On};
+        let code = choice.code(self, 0xD2, if choice.is_none() { Off } else { On });
+        let defines = |t: &Token| matches!(t, Token::RawVariable(rv) if rv.column_def_info().is_some());
+        let border = |t: &Token| matches!(t, Token::RawVariable(rv) if (rv.group, rv.subgroup) == (0xD2, 0x03));
+        let Some(mut at) = (0..self.cursor()).rev().find(|&i| defines(&self.tokens()[i])) else { return };
+        let mut cursor = self.cursor();
+        if this_group_only && !choice.is_none() {
+            let next = (at + 1..self.tokens().len()).find(|&i| defines(&self.tokens()[i]));
+            if let Some(end) = next.filter(|&i| !border(&self.tokens()[i - 1])) {
+                self.set_cursor(end);
+                self.insert_token(Token::RawVariable(border_code(0xD2, [0, 0], &[], Off)));
+                cursor += usize::from(cursor >= end);
+            }
+        }
+        if at > 0 && border(&self.tokens()[at - 1]) {
+            self.delete_range_quietly(at - 1, at);
+            at -= 1;
+            cursor -= 1;
+        }
+        self.set_cursor(at);
+        self.insert_token(Token::RawVariable(code));
+        self.set_cursor(cursor + 1);
     }
 
     /// Format > Page > Border/Fill, for the page that starts at token `page_start` alone or from

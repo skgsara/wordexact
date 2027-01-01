@@ -447,6 +447,17 @@ impl RawVariableFunction {
     }
 
     /// Decode Page Number Format packet PID (`0xD1 0x18`, referencing packet type `0x62`).
+    /// [`Self::page_number_pos`] in the font of a Desired Font packet, as WP writes it.
+    pub fn page_number_pos_in(pos: PageNumberPosition, font_pid: u16, size_50pt: u32) -> Self {
+        let mut code = Self::page_number_pos(pos, size_50pt);
+        let [lo, hi] = font_pid.to_le_bytes();
+        // Prefix number, then in the data: number again at 3, and 1 behind the position.
+        code.body[2..4].copy_from_slice(&[lo, hi]);
+        code.body[6 + 3..6 + 5].copy_from_slice(&[lo, hi]);
+        code.body[6 + 8] = 1;
+        code
+    }
+
     pub fn page_number_format_pid(&self) -> Option<u16> {
         if self.group != 0xD1 || self.subgroup != 0x18 {
             return None;

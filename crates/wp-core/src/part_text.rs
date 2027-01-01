@@ -24,6 +24,8 @@ pub enum PartKind {
     Caption,
     /// The full form of a table of authorities.
     FullForm,
+    /// The codes that a Delay code brings into force some pages later.
+    DelayCodes,
 }
 
 /// Something shown in the text, and the tokens it comes from.
@@ -132,6 +134,7 @@ impl Document {
             (0xD6, 0..=1) => (PartKind::Header, *rv.prefix_ids().first()?),
             (0xD6, 2..=3) => (PartKind::Footer, *rv.prefix_ids().first()?),
             (0xD6, 4..=5) => (PartKind::Watermark, *rv.prefix_ids().first()?),
+            (0xD1, 0x15) => (PartKind::DelayCodes, rv.delay_codes_spec()?.subdoc_pid),
             (0xD4, 0x07) => match self.ref_code(rv)? {
                 crate::refs::RefCode::ToaFull { text_pid, .. } => (PartKind::FullForm, text_pid),
                 _ => return None,
