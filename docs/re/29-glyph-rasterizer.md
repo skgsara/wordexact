@@ -357,7 +357,16 @@ Coinciding ink pixels with WP's window, of 95,994 (Corel fonts):
 | run rule of 6.3 | 62,294 | 69,407 |
 | run rule and underline rows of 6.4 | 63,346 (66.0 %) | 70,458 (73.4 %) |
 
-The `t1` column was measured before the clean-up of 9.7 existed; with it the last figure is 70,449. With the bundled free fonts and without Corel's files (what users get) the last row reads 61,184 (63.7 %) and 64,394 (67.1 %). WP's text cursor (20 pixels) is part of every capture and can never coincide.
+The `t1` column was measured before the clean-up of 9.7 existed; with it the last figure is 70,449. With the bundled free fonts and without Corel's files (what users get) the last row read 61,184 (63.7 %) and 64,394 (67.1 %). WP's text cursor (20 pixels) is part of every capture and can never coincide.
+
+**Since 2027-01-01 `t1` is the default** for monochrome glyphs of Type 1 fonts (`WORDEXACT_RASTERIZER=freetype` gives FreeType; FreeType still draws other font formats, glyphs a font lacks, grey glyphs and sizes above 400 pixels per em). Measured on the same captures with the layout of that day, FreeType against the default:
+
+| fonts | FreeType | `t1` (default) | ink drawn by wordexact, FreeType / `t1` |
+|---|---|---|---|
+| Corel's installed | 64,855 (67.6 %) | 72,109 (75.1 %) | 123,473 / 100,663 |
+| bundled only | 64,165 (66.8 %) | 67,562 (70.4 %) | |
+
+WP's captures hold 95,994 ink pixels; with `t1` wordexact draws 100,663 where FreeType's heavier glyphs gave 123,473. What still differs is mostly where the letters stand (advance widths, line tops, the baseline row) and what is drawn besides text, not the shape of the letters.
 
 - The run rule and the underline rows are in use for all text. A jump in a line (tab, indent) starts a run rounded from the page edge; that case is not in 6.3 and was not measured separately.
 - With both and `t1`, the first line of `minimal_hello` (bold, regular and italic Roman-WP, 12 pt) is equal to WP's window pixel for pixel: 428 of 428. In the second line 182 of 204 coincide: two letters stand one pixel further left than in WP, which comes from the advance widths of the layout, not from the rule.
