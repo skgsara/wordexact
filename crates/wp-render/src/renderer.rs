@@ -2352,12 +2352,14 @@ impl PageRenderer {
         paper: [u8; 4],
         redline_ink: [u8; 4],
     ) {
-        let wpu_to_screen_x = |wpu: i32| -> i32 {
-            sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(dpi))
-        };
         let wpu_to_screen_y = |wpu: i32| -> i32 {
             sheet_y + scale.scale_i32(Wpu(wpu - content_y_offset_wpu).to_pixels(dpi))
         };
+        // Screen placement as WP 8.1 does it (note 29, section 6.3): whole pixels by run.
+        let ppi_num = i128::from(dpi) * i128::from(scale.num);
+        let ppi_den = 1200 * i128::from(scale.den.max(1));
+        let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, ppi_num, ppi_den) };
+        let mut columns: Vec<i32> = Vec::new();
         for line in lines {
             let line_top_px = wpu_to_screen_y(line.y_top_wpu);
             let line_h_px = scale.scale_i32(Wpu(line.line_height_wpu).to_pixels(dpi));
@@ -2366,8 +2368,14 @@ impl PageRenderer {
             if line_bot_px + pad < doc_clip[1] || line_top_px - pad > doc_clip[3] {
                 continue;
             }
-            for g in &line.glyphs {
-                let gx = wpu_to_screen_x(g.x_wpu);
+            run_columns(&line.glyphs, &px, &mut columns);
+            for (gi, g) in line.glyphs.iter().enumerate() {
+                let gx = sheet_x.saturating_add(columns[gi]);
+                // The start of the next glyph, for lines under the text.
+                let next_gx = match line.glyphs.get(gi + 1) {
+                    Some(n) if n.x_wpu == g.x_wpu.saturating_add(g.advance_wpu) => sheet_x.saturating_add(columns[gi + 1]),
+                    _ => gx.saturating_add(px(i64::from(g.advance_wpu))),
+                };
                 let gy = wpu_to_screen_y(g.baseline_y_wpu);
                 let adv_px = scale.scale_i32(Wpu(g.advance_wpu).to_pixels(dpi)).max(1);
 
@@ -2428,16 +2436,13 @@ impl PageRenderer {
 
                 // Underline, Double Underline, and Strikeout decorations.
                 if g.underline || g.double_underline {
-                    let ul_y = gy
-                        + scale
-                            .scale_i32(Wpu(g.underline_offset_wpu).to_pixels(dpi))
-                            .max(1);
-                    let thick = scale
-                        .scale_i32(Wpu(g.underline_thickness_wpu).to_pixels(dpi))
-                        .max(1);
-                    buf.fill_rect_clipped(gx, ul_y, adv_px, thick, fg, doc_clip);
+                    // One pixel thick in the second row below the baseline, from the start of
+                    // the glyph to the start of the next one inclusive; double: also the fourth
+                    // (note 29, section 6.4).
+                    let width = (next_gx - gx + 1).max(1);
+                    buf.fill_rect_clipped(gx, gy + 1, width, 1, fg, doc_clip);
                     if g.double_underline {
-                        buf.fill_rect_clipped(gx, ul_y + thick + 1, adv_px, thick, fg, doc_clip);
+                        buf.fill_rect_clipped(gx, gy + 3, width, 1, fg, doc_clip);
                     }
                 }
                 if g.strikeout {
@@ -3025,6 +3030,53 @@ impl PageRenderer {
         }
         (divider_h, hit_boxes)
     }
+}
+
+/// `floor(wpu * num / den + 1/2)`: WPU to whole pixels, exact halves upwards.
+fn wpu_to_px_half_up(wpu: i64, num: i128, den: i128) -> i32 {
+    let den = den.max(1);
+    let v = (2 * i128::from(wpu) * num + den).div_euclid(2 * den);
+    v.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+}
+
+/// Pixel column of every glyph of a line, relative to the left edge of the page (note 29,
+/// section 6.3). In a run that starts at p0, a glyph at p stands at start + round(p - p0). A run
+/// ends where the style changes; the next one starts at start + round(length of the run). After
+/// a jump (a tab, an indent) the position is rounded from the page edge again.
+fn run_columns(glyphs: &[wp_core::layout::PositionedGlyph], px: &impl Fn(i64) -> i32, out: &mut Vec<i32>) {
+    out.clear();
+    let mut start_px = 0i32;
+    let mut start_wpu = 0i64;
+    for (i, g) in glyphs.iter().enumerate() {
+        let x = i64::from(g.x_wpu);
+        match i.checked_sub(1).map(|j| &glyphs[j]) {
+            Some(prev) if i64::from(prev.x_wpu) + i64::from(prev.advance_wpu) == x => {
+                if !same_run(prev, g) {
+                    start_px = start_px.saturating_add(px(x - start_wpu));
+                    start_wpu = x;
+                }
+            }
+            _ => {
+                start_px = px(x);
+                start_wpu = x;
+            }
+        }
+        out.push(start_px.saturating_add(px(x - start_wpu)));
+    }
+}
+
+/// Whether two neighbouring glyphs are drawn in one run: same font and same attributes.
+fn same_run(a: &wp_core::layout::PositionedGlyph, b: &wp_core::layout::PositionedGlyph) -> bool {
+    a.style == b.style
+        && a.underline == b.underline
+        && a.double_underline == b.double_underline
+        && a.strikeout == b.strikeout
+        && a.redline == b.redline
+        && a.reverse_video == b.reverse_video
+        && a.outline == b.outline
+        && a.shadow == b.shadow
+        && a.color_rgb == b.color_rgb
+        && a.highlight_rgb == b.highlight_rgb
 }
 
 /// Outline a hollow box standing on `baseline` for a character no available font can draw.
@@ -3781,6 +3833,99 @@ mod tests {
         let work = paged.laid_out() - before;
         assert!(shown.len() < 12, "{shown:?}");
         assert!(work <= shown.len() + 2, "{work} pages laid out for {shown:?}");
+    }
+
+    fn glyph_at(x: i32, advance: i32, bold: bool) -> wp_core::layout::PositionedGlyph {
+        let style = FontStyle { family: "roman-wp".into(), bold, italic: false, size_50pt: 600 };
+        wp_core::layout::PositionedGlyph {
+            token_index: 0,
+            ch: 'n',
+            style,
+            x_wpu: x,
+            baseline_y_wpu: 1400,
+            advance_wpu: advance,
+            is_space: false,
+            underline: false,
+            double_underline: false,
+            strikeout: false,
+            redline: false,
+            reverse_video: false,
+            outline: false,
+            shadow: false,
+            underline_offset_wpu: 0,
+            underline_thickness_wpu: 0,
+            strikeout_offset_wpu: 0,
+            color_rgb: [0, 0, 0],
+            highlight_rgb: None,
+        }
+    }
+
+    #[test]
+    fn glyph_columns_are_rounded_within_runs_and_run_lengths_add_up() {
+        // 100 pixels per inch: 12 WPU per pixel, exact halves upwards.
+        let px = |wpu: i64| wpu_to_px_half_up(wpu, 100, 1200);
+        assert_eq!((px(5), px(6), px(-6), px(-7), px(18)), (0, 1, 0, -1, 2));
+        let mut cols = Vec::new();
+        // One run starting at 1207 WPU (100.58 px -> 101): offsets 0, 55, 110, 165 WPU.
+        let run: Vec<_> = (0..4).map(|i| glyph_at(1207 + 55 * i, 55, false)).collect();
+        run_columns(&run, &px, &mut cols);
+        // From the page edge each would be 101, 105, 110, 114; within the run 101 + round(d / 12).
+        assert_eq!(cols, vec![101, 106, 110, 115]);
+        // A style change ends the run: the next starts at start + round(length), not at round(x).
+        let mut mixed = run.clone();
+        mixed.push(glyph_at(1207 + 220, 55, true));
+        mixed.push(glyph_at(1207 + 275, 55, true));
+        run_columns(&mixed, &px, &mut cols);
+        assert_eq!(&cols[4..], &[101 + 18, 101 + 18 + 5]);
+        // Two runs of 1.5 pixels each: the rounded lengths add up to 4, not 3.
+        let halves = vec![glyph_at(0, 18, false), glyph_at(18, 18, true), glyph_at(36, 18, false)];
+        run_columns(&halves, &px, &mut cols);
+        assert_eq!(cols, vec![0, 2, 4]);
+        // After a jump (a tab) the column comes from the page edge again.
+        let jump = vec![glyph_at(1207, 55, false), glyph_at(2400, 55, false)];
+        run_columns(&jump, &px, &mut cols);
+        assert_eq!(cols, vec![101, 200]);
+    }
+
+    #[test]
+    fn underlines_are_one_pixel_rows_below_the_baseline() {
+        let renderer = PageRenderer::with_font_dirs(&[]);
+        let rows_of = |attr: Option<Attribute>| -> Vec<(usize, usize, usize)> {
+            let mut doc = Document::new();
+            doc.insert_font_size(1800);
+            if let Some(a) = attr {
+                doc.insert_token(Token::AttrOn(a));
+            }
+            doc.insert_str("HHH");
+            let config = RenderConfig { width_px: 600, height_px: 300, ..RenderConfig::default() };
+            let buffer = renderer.render(&doc, &config);
+            let w = buffer.width() as usize;
+            let px = buffer.as_bytes();
+            // Rows with black ink: (row, first column, last column).
+            (0..buffer.height() as usize)
+                .filter_map(|y| {
+                    let xs: Vec<usize> = (0..w).filter(|&x| px[(y * w + x) * 4..][..4] == [0, 0, 0, 255]).collect();
+                    Some((y, *xs.first()?, *xs.last()?))
+                })
+                .collect()
+        };
+        let plain = rows_of(None);
+        let single = rows_of(Some(Attribute::Underline));
+        let double = rows_of(Some(Attribute::DoubleUnderline));
+        // The capitals stand on the baseline: their last row is the row above it.
+        let last_text_row = plain.last().unwrap().0;
+        let extra = |rows: &[(usize, usize, usize)]| -> Vec<usize> {
+            rows.iter().map(|r| r.0).filter(|y| *y > last_text_row).collect()
+        };
+        // Row 0 is the first below the baseline: underline in row 1, double in rows 1 and 3,
+        // one pixel thick even at 36 pt.
+        assert_eq!(extra(&single), vec![last_text_row + 2]);
+        assert_eq!(extra(&double), vec![last_text_row + 2, last_text_row + 4]);
+        // It runs from the start of the first letter to the end of the last advance.
+        let line = single.last().unwrap();
+        let text = plain.last().unwrap();
+        assert!(line.1 <= text.1 && line.2 >= text.2, "{line:?} against {text:?}");
+        assert!(line.2 - text.2 < 12, "{line:?} against {text:?}");
     }
 
     #[test]

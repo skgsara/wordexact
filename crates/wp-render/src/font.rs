@@ -442,7 +442,18 @@ pub struct FontCatalog {
     resolve_cache: RefCell<HashMap<(FontName, bool, bool), Option<usize>>>,
     /// Bounded `O(1)` packed glyph bitmap LRU cache.
     glyph_cache: RefCell<BoundedGlyphLru>,
+    /// Draw monochrome glyphs of Type 1 fonts with `crate::t1` (WP 8.1's rasterizer after
+    /// note 29) in place of FreeType. Off unless `WORDEXACT_RASTERIZER=wp` is set, because the
+    /// small sizes do not match WP exactly yet.
+    wp_rasterizer: std::cell::Cell<bool>,
+    /// Fonts parsed for `crate::t1`, by slot (`None` = not a readable Type 1 font).
+    t1_fonts: RefCell<HashMap<usize, Option<Rc<crate::t1::Font>>>>,
 }
+
+/// Value of the environment variable `WORDEXACT_RASTERIZER` that selects `crate::t1`.
+pub const WP_RASTERIZER_ENV: &str = "WORDEXACT_RASTERIZER";
+/// Parsed fonts kept for `crate::t1`.
+const MAX_T1_FONTS: usize = 16;
 
 impl Default for FontCatalog {
     fn default() -> Self {
@@ -472,7 +483,67 @@ impl FontCatalog {
                 DEFAULT_GLYPH_CACHE_MAX_ENTRIES,
                 DEFAULT_GLYPH_CACHE_MAX_BYTES,
             )),
+            wp_rasterizer: std::cell::Cell::new(
+                std::env::var(WP_RASTERIZER_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("wp")),
+            ),
+            t1_fonts: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// Whether monochrome glyphs of Type 1 fonts are drawn with `crate::t1`.
+    pub fn uses_wp_rasterizer(&self) -> bool {
+        self.wp_rasterizer.get()
+    }
+
+    /// Choose between `crate::t1` and FreeType for monochrome glyphs; cached glyphs are dropped.
+    pub fn set_wp_rasterizer(&self, on: bool) {
+        if self.wp_rasterizer.replace(on) != on {
+            let (entries, bytes) = {
+                let cache = self.glyph_cache.borrow();
+                (cache.max_entries, cache.max_bytes)
+            };
+            *self.glyph_cache.borrow_mut() = BoundedGlyphLru::new(entries, bytes);
+        }
+    }
+
+    /// The glyph from `crate::t1`, or `None` where that rasterizer does not apply: the font is
+    /// not Type 1, has no such glyph, or the size is above 400 pixels per em.
+    fn rasterize_t1(&self, slot_id: usize, size_50pt: u32, dpi: u32, slanted: bool, ch: char) -> Option<CachedGlyph> {
+        use crate::t1;
+        let ppem = t1::hints::Scale::ppem_for(size_50pt, dpi);
+        if ppem == 0 || ppem > t1::MAX_PPEM {
+            return None;
+        }
+        let font = {
+            let mut fonts = self.t1_fonts.borrow_mut();
+            if !fonts.contains_key(&slot_id) {
+                if fonts.len() >= MAX_T1_FONTS {
+                    fonts.clear();
+                }
+                let parsed = self.slots[slot_id].source.pfb_bytes().and_then(|b| t1::Font::parse(&b)).map(Rc::new);
+                fonts.insert(slot_id, parsed);
+            }
+            fonts.get(&slot_id).cloned().flatten()?
+        };
+        // WP's names for the two ASCII quotes are those of Adobe's StandardEncoding.
+        let wp_name = match ch {
+            '\'' => Some("quoteright"),
+            '`' => Some("quoteleft"),
+            _ => None,
+        };
+        let name = wp_name
+            .filter(|n| font.charstrings.contains_key(*n))
+            .or_else(|| unicode_to_adobe_glyph_name(ch).filter(|n| font.charstrings.contains_key(*n)))
+            .or_else(|| bundled_fonts::extra_glyph_name(ch).filter(|n| font.charstrings.contains_key(*n)))?;
+        let bm = t1::SizedFont::new(&font, ppem, slanted)?.rasterize(name)?;
+        let row_stride = u16::try_from(bm.stride()).ok()?;
+        Some(CachedGlyph {
+            width: u16::try_from(bm.width).ok()?,
+            height: u16::try_from(bm.height).ok()?,
+            bitmap_left: i16::try_from(bm.left).ok()?,
+            bitmap_top: i16::try_from(bm.top).ok()?,
+            pixels: GlyphPixels::Mono1Bit { row_stride, bits: bm.bits.into_boxed_slice() },
+        })
     }
 
     /// Return the linked FreeType `(major, minor, patch)` version, if initialized.
@@ -1066,6 +1137,12 @@ impl FontCatalog {
         mode: RasterMode,
         ch: char,
     ) -> Option<CachedGlyph> {
+        if mode == RasterMode::Monochrome && self.wp_rasterizer.get() {
+            let slanted = self.is_slanted(slot_id, style);
+            if let Some(bmp) = self.rasterize_t1(slot_id, style.size_50pt, dpi, slanted, ch) {
+                return Some(bmp);
+            }
+        }
         if let Some(engine) = self.engine.as_ref() {
             let mut faces = self.face_cache.borrow_mut();
             if let Some(bmp) = Self::rasterize_from_slot_compact(
@@ -1277,4 +1354,43 @@ fn family_candidates(raw_lower: &str) -> Vec<&str> {
         out.extend(["century-wp", "century 725", "roman-wp"]);
     }
     out
+}
+
+#[cfg(test)]
+mod wp_rasterizer_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_selects_the_note_29_rasterizer_for_monochrome_type_1_glyphs() {
+        let catalog = FontCatalog::from_dirs(&[]);
+        let style = FontStyle { family: "roman-wp".into(), bold: false, italic: false, size_50pt: 600 };
+        let font = crate::t1::Font::parse(bundled_fonts::FACES[0].pfb).unwrap();
+        // 12 pt at 100 dpi is 16 pixels per em.
+        let sized = crate::t1::SizedFont::new(&font, 16, false).unwrap();
+        let mut differ = 0;
+        for (ch, name) in [('H', "H"), ('o', "o"), ('g', "g"), ('S', "S"), ('@', "at"), ('\'', "quoteright")] {
+            catalog.set_wp_rasterizer(false);
+            let ft = catalog.rasterize_glyph(&style, 100, RasterMode::Monochrome, ch).unwrap();
+            catalog.set_wp_rasterizer(true);
+            assert!(catalog.uses_wp_rasterizer());
+            let wp = catalog.rasterize_glyph(&style, 100, RasterMode::Monochrome, ch).unwrap();
+            let want = sized.rasterize(name).unwrap();
+            assert_eq!((wp.width, wp.height, wp.bitmap_left, wp.bitmap_top), (want.width, want.height, want.left, want.top), "{ch}");
+            for r in 0..want.height {
+                for c in 0..want.width {
+                    assert_eq!(wp.coverage[(r * want.width + c) as usize] == 255, want.get(c, r), "{ch} at ({c}, {r})");
+                }
+            }
+            differ += usize::from(wp != ft);
+            // The cache keeps the two apart: asking again gives the same bitmap.
+            assert_eq!(catalog.rasterize_glyph(&style, 100, RasterMode::Monochrome, ch).unwrap(), wp);
+            // Grey glyphs still come from FreeType.
+            let grey = catalog.rasterize_glyph(&style, 100, RasterMode::Grayscale, ch).unwrap();
+            assert!(grey.coverage.iter().any(|&v| v != 0 && v != 255), "{ch}");
+        }
+        assert!(differ > 0, "the two rasterizers gave the same bitmaps throughout");
+        // Above 400 pixels per em the other path stays in use.
+        let huge = FontStyle { size_50pt: 50 * 150, ..style };
+        assert!(catalog.rasterize_glyph(&huge, 300, RasterMode::Monochrome, 'H').is_some());
+    }
 }

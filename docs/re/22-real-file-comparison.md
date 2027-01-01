@@ -25,9 +25,10 @@ opens a file (`D4 20`, `D4 2E`) are compared as `<date>` and `<file>`. Text kept
 (`F1 00` .. `F1 01`) is ignored.
 
 **Page counts.** The macro pages through the document; its count was wrong for some files (short
-labels, very long files), so `printed_pages` was collected once by hand with `wprint -w -P "Passthru
-PostScript"` and a private copy of `xwppmgr` (see the audit notes on native printing). A page count
-is accepted if it equals either number. The two WP numbers differ for 40 of 431 files.
+labels, very long files), so `printed_pages` is taken from WP's own PostScript: the step `printed` of the script (also the
+end of `oracle`) prints every file that has no value yet with `scripts/wp_print_reference.py`
+(recipe in [note 9](09-postscript-pdf-export.md), section 1) and stores the `%%Pages` count; 0
+means WP printed nothing. A page count is accepted if it equals either number. The two WP numbers differ for 40 of 431 files.
 
 **Limits.** 3 of the 434 files gave no `xwp.wpd` (two Macintosh files, and `c717ec51645d_449821.wp`, whose
 stall was not investigated); its `cvt.wpd` exists and is used.
