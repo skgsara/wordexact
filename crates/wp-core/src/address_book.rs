@@ -9,6 +9,7 @@ use crate::atomic_file::atomic_write_private;
 use crate::merge::{MergeDataSource, MergeRecord};
 use crate::prefs::ConvertPrefs;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const FORMAT: &str = "wordexact address book";
@@ -91,17 +92,16 @@ impl Entry {
         let last = if self.last_name.trim().is_empty() { self.name() } else { self.last_name.clone() };
         (last.to_lowercase(), self.first_name.to_lowercase())
     }
-
-    /// The same person with the same addresses, whatever its number and groups.
-    fn same_as(&self, other: &Self) -> bool {
-        self.fields() == other.fields()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddressBook {
     format: String,
     version: u32,
+    /// The highest number an entry ever had. None is given twice: another window may still edit an
+    /// entry that was deleted here.
+    #[serde(default)]
+    highest: u64,
     /// Groups, also those without anybody in them.
     #[serde(default)]
     pub groups: Vec<String>,
@@ -111,7 +111,7 @@ pub struct AddressBook {
 
 impl Default for AddressBook {
     fn default() -> Self {
-        Self { format: FORMAT.into(), version: VERSION, groups: Vec::new(), entries: Vec::new() }
+        Self { format: FORMAT.into(), version: VERSION, highest: 0, groups: Vec::new(), entries: Vec::new() }
     }
 }
 
@@ -126,13 +126,25 @@ impl AddressBook {
             Ok(_) => {}
         }
         let text = std::fs::read_to_string(path).map_err(|e| said(&e))?;
-        let book: Self = serde_json::from_str(&text).map_err(|e| said(&e))?;
+        let mut book: Self = serde_json::from_str(&text).map_err(|e| said(&e))?;
         if book.format != FORMAT {
             return Err(said(&"this is no address book of wordexact"));
         }
         if book.version > VERSION {
             return Err(said(&"this address book was written by a later version of wordexact"));
         }
+        // A file changed by hand can have entries without a number, or two with the same.
+        let mut seen = HashSet::from([0]);
+        const MOST: u64 = 1 << 60;
+        let mut next = book.entries.iter().map(|e| e.id).filter(|id| *id < MOST).max().unwrap_or(0).max(book.highest.min(MOST));
+        for entry in &mut book.entries {
+            if entry.id >= MOST || !seen.insert(entry.id) {
+                next += 1;
+                entry.id = next;
+                seen.insert(next);
+            }
+        }
+        book.highest = next;
         Ok(book)
     }
 
@@ -170,10 +182,9 @@ impl AddressBook {
             *old = entry;
             return old.id;
         }
-        let highest = self.entries.iter().map(|e| e.id).max().unwrap_or(0);
-        if entry.id == 0 || entry.id <= highest {
-            entry.id = highest.saturating_add(1);
-        }
+        // An entry that somebody else has deleted meanwhile comes back under a new number.
+        self.highest += 1;
+        entry.id = self.highest;
         let id = entry.id;
         self.entries.push(entry);
         id
@@ -181,9 +192,11 @@ impl AddressBook {
 
     /// Add entries of another file. Those that are in the book already are left out.
     pub fn add_all(&mut self, entries: Vec<Entry>) -> usize {
+        let fields = |e: &Entry| e.fields().map(|f| f.clone());
+        let mut known: HashSet<[String; 14]> = self.entries.iter().map(fields).collect();
         let mut added = 0;
         for entry in entries {
-            if !entry.is_empty() && !self.entries.iter().any(|e| e.same_as(&entry)) {
+            if !entry.is_empty() && known.insert(fields(&entry)) {
                 self.put(Entry { id: 0, ..entry });
                 added += 1;
             }
@@ -331,7 +344,10 @@ pub fn from_csv(text: &str) -> Result<Vec<Entry>, String> {
             (entry.first_name, entry.last_name) = split_name(&name);
         }
         if let Some(i) = groups {
-            entry.groups = record.field_text(i).split([';', ',']).map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect();
+            let text = record.field_text(i);
+            // Our own files and those of most programs have a semicolon, and a comma belongs to a name.
+            let sign = if text.contains(';') || columns[i] == "groups" { ';' } else { ',' };
+            entry.groups = text.split(sign).map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect();
         }
         if !entry.is_empty() {
             out.push(entry);
@@ -440,7 +456,7 @@ fn unquote(text: &str) -> Vec<u8> {
 pub fn from_vcard(text: &str) -> Result<Vec<Entry>, String> {
     let mut lines: Vec<String> = Vec::new();
     for raw in text.trim_start_matches('\u{FEFF}').replace("\r\n", "\n").split('\n') {
-        let soft = lines.last().is_some_and(|l| l.ends_with('=') && l.to_ascii_uppercase().contains("QUOTED-PRINTABLE"));
+        let soft = lines.last().is_some_and(|l| l.ends_with('=') && l.split(':').next().unwrap_or_default().to_ascii_uppercase().contains("QUOTED-PRINTABLE"));
         match (lines.last_mut(), raw.strip_prefix([' ', '\t'])) {
             (Some(last), _) if soft => {
                 last.pop();
@@ -592,6 +608,16 @@ mod tests {
             AddressBook::update(&path, |b| b.remove(&[2])).unwrap();
             assert_eq!(mode(&path), 0o600);
         }
+        // A number is not given twice: a window that still edits a deleted entry must not write over
+        // another one. A file changed by hand may have no numbers, or some twice.
+        let (_, id) = AddressBook::update(&path, |b| b.put(Entry { last_name: "New".into(), ..Entry::default() })).unwrap();
+        assert_eq!(id, 3);
+        let text = r#"{"format":"wordexact address book","version":1,"entries":[{"last_name":"A"},{"last_name":"B"},{"id":5,"last_name":"C"},{"id":5},{"id":18446744073709551615}],"highest":18446744073709551615}"#;
+        std::fs::write(&path, text).unwrap();
+        let book = AddressBook::load(&path).unwrap();
+        let ids: HashSet<u64> = book.entries.iter().map(|e| e.id).collect();
+        assert!(ids.len() == 5 && !ids.contains(&0) && ids.contains(&5), "{ids:?}");
+        AddressBook::update(&path, |b| b.put(Entry { last_name: "D".into(), ..Entry::default() })).unwrap();
         // A damaged or foreign file is never written over.
         std::fs::write(&path, "{\"format\":\"other\",\"version\":1}").unwrap();
         assert!(AddressBook::update(&path, |b| b.put(ann())).is_err());
@@ -612,7 +638,7 @@ mod tests {
         assert_eq!(from_vcard(&card).unwrap(), all);
         let back: Vec<Entry> = from_csv(&to_csv(&refs)).unwrap().into_iter().map(bare).collect();
         assert_eq!(back[1], all[1]);
-        assert_eq!((&back[0].street, &back[0].notes, &back[0].last_name), (&all[0].street, &all[0].notes, &all[0].last_name));
+        assert_eq!(back[0], all[0]);
 
         let other = "Name;E-mail Address;Home City\r\n\"Lee, Bob\";bob@example.org;Oslo\r\n;;\r\n";
         let got = from_csv(other).unwrap();

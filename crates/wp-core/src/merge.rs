@@ -336,7 +336,7 @@ pub fn selected_records(data: &MergeDataSource, opts: &MergeOptions) -> Result<V
 
     if let Some(selection) = &opts.selection {
         let chosen = selection.select(data);
-        selected.retain(|i| chosen.contains(i));
+        selected.retain(|i| chosen.binary_search(i).is_ok());
     }
 
     if let Some((start, end)) = opts.record_range {

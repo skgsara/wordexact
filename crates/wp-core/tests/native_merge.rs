@@ -703,3 +703,23 @@ fn a_host_plays_the_macros_of_a_form_and_prints() {
     let (kept, _, warnings) = run("PRINT", "", false);
     assert!(kept.contains("Ann") && warnings == 1, "{kept}");
 }
+
+/// A macro that merges the form which plays it ends instead of filling the stack.
+#[test]
+fn a_form_and_its_macro_cannot_start_each_other_for_ever() {
+    use wp_core::merge_engine::{play_merge_macro, MergeMacro};
+    let dir = std::env::temp_dir().join(format!("wx_nest_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut form = Document::new();
+    form.insert_str("A");
+    form.insert_merge_command(wp_core::merge_codes::merge_command_by_name("NESTMACRO").unwrap(), "again");
+    std::fs::write(dir.join("form.wpd"), form.to_wpd_bytes()).unwrap();
+    std::fs::write(dir.join("data.wpd"), people(&[["Ann", "Rome"]]).to_wpd_bytes()).unwrap();
+    let source = format!("MergeRun (FormFile!; \"{0}/form.wpd\"; DataFile!; \"{0}/data.wpd\"; ToNewDoc!)", dir.display());
+    std::fs::write(dir.join("again.wcm"), wp_core::encode_wcm_bytes(&source)).unwrap();
+    let mut doc = Document::new();
+    play_merge_macro(&dir, &MergeMacro::File("again".into()), &mut doc).unwrap();
+    assert!(play_merge_macro(std::path::Path::new(""), &MergeMacro::File("again".into()), &mut doc).is_err());
+    assert!(play_merge_macro(&dir, &MergeMacro::File("..".into()), &mut doc).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

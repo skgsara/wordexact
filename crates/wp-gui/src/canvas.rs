@@ -731,10 +731,12 @@ impl DocumentCanvas {
                             let popup_x = app::event_x();
                             let popup_y = app::event_y();
                             let grammar = match &spell_issue {
-                                None if !in_reveal => ev_state.try_borrow().ok().and_then(|st| st.marked_grammar_at_caret()),
+                                None if !in_reveal => ev_state.try_borrow().ok().and_then(|st| {
+                                    Some((st.marked_grammar_at_caret()?, (st.document().doc_id(), st.document().revision())))
+                                }),
                                 _ => None,
                             };
-                            if let Some(issue) = grammar {
+                            if let Some((issue, of)) = grammar {
                                 let picked = {
                                     let mut menu = dyn_spell_menu.borrow_mut();
                                     menu.clear();
@@ -751,6 +753,7 @@ impl DocumentCanvas {
                                 let tools = |action| dispatch(UiAction::Tools(action));
                                 match usize::try_from(picked).ok().map(|i| (i, issue.suggestions.get(i))) {
                                     Some((_, Some(text))) => tools(crate::tools_actions::ToolsAction::TakePrompt {
+                                        of,
                                         start: issue.start_tok,
                                         end: issue.end_tok,
                                         text: text.clone(),

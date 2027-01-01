@@ -208,10 +208,12 @@ impl Document {
             out
         };
         if to > from {
-            // Codes inside would end the new settings early.
+            // Codes inside would end the new settings early. Where the writing tools stay as they
+            // are, it is the language that was chosen, also if the block begins in it.
+            let (tools, language) = (new.tools_off != before.tools_off, new.language != before.language);
             for at in (from..to).rev() {
-                let inside = matches!(self.tokens().get(at), Some(Token::RawVariable(rv)) if (new.language != before.language && rv.language().is_some())
-                    || (new.tools_off != before.tools_off && rv.writing_tools_off().is_some()));
+                let inside = matches!(self.tokens().get(at), Some(Token::RawVariable(rv)) if ((language || !tools) && rv.language().is_some())
+                    || (tools && rv.writing_tools_off().is_some()));
                 if inside {
                     self.delete_range(at, at + 1);
                     to -= 1;

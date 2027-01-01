@@ -6,8 +6,10 @@ use crate::codes::{RawVariableFunction, StyleMarkerKind, Token};
 use crate::outline::{OutlineState, OutlineStylePacket};
 use crate::wpd::{StyleKind, PACKET_OUTLINE_STYLE};
 
-/// System number of WP's paragraph style `Level 1`; the other seven follow.
+/// System numbers of WP's paragraph styles `Level 1`, `Legal 1` and `Heading 1`; the other seven follow.
 const LEVEL_1: u32 = 0xB4;
+const LEGAL_1: u32 = 0xBC;
+const HEADING_1: u32 = 0xC4;
 
 impl Document {
     /// The outline definitions this document holds, each name once.
@@ -110,9 +112,20 @@ impl Document {
         if let Some(style) = self.wpd_prefix()?.packet_by_id(own).and_then(|p| p.parse_style_data()) {
             return Some([RawVariableFunction::para_style_on_tokens(&style), RawVariableFunction::para_style_off_tokens(&style)]);
         }
+        // The first five levels of Headings are the headings, without a number.
+        if def.is_headings() && level <= 5 {
+            let pid = self.ensure_builtin_heading_style(level);
+            let style = self.wpd_prefix()?.packet_by_id(pid)?.parse_style_data()?;
+            return Some([RawVariableFunction::para_style_on_tokens(&style), RawVariableFunction::para_style_off_tokens(&style)]);
+        }
+        let (name, first, indents) = match () {
+            _ if def.is_legal() => ("Legal", LEGAL_1, 0),
+            _ if def.is_headings() => ("Heading", HEADING_1, level - 5),
+            _ => ("Level", LEVEL_1, level - 1),
+        };
         let indent = || Token::RawVariable(RawVariableFunction::hard_left_indent());
         let codes = |number: Vec<Token>| {
-            let mut out: Vec<Token> = (1..level).map(|_| indent()).collect();
+            let mut out: Vec<Token> = (0..indents).map(|_| indent()).collect();
             out.extend(number);
             out.push(indent());
             out
@@ -121,7 +134,7 @@ impl Document {
         // The style itself shows the number 0.
         let none = OutlineState { counts: [0; 8], ..state.clone() };
         let in_style = codes(crate::outline::outline_item_tokens(&none, &def, level));
-        let id = LEVEL_1 + u32::from(level) - 1;
+        let id = first + u32::from(level) - 1;
         let prefix = self.ensure_wpd_prefix_mut();
         let known = prefix.packets.iter().filter_map(|p| p.parse_style_data()).find(|d| d.system_id == Some(id));
         let pid = match known {
@@ -130,12 +143,20 @@ impl Document {
                 d.pid
             }
             None => {
-                prefix.add_style_data_packet(&format!("Level {level}"), StyleKind::Paragraph, &[], &in_style, &[], &[]).0
+                prefix.add_style_data_packet(&format!("{name} {level}"), StyleKind::Paragraph, &[], &in_style, &[], &[]).0
             }
         };
         let mut style = prefix.packet_by_id(pid)?.parse_style_data()?;
         style.on_part2 = shown;
         Some([RawVariableFunction::para_style_on_tokens(&style), RawVariableFunction::para_style_off_tokens(&style)])
+    }
+
+    /// The level a plain paragraph gets that is moved down (`delta` 1) or up, where items are
+    /// numbers only: live WP 8.1 goes on from the last item.
+    pub(super) fn next_plain_level(&self, delta: i8) -> Option<u8> {
+        let (state, def) = self.outline_in_force(self.cursor)?;
+        let last = state.counts.iter().rposition(|n| *n > 0)? as u8 + 1;
+        def.is_numbers_only().then(|| if delta > 0 { (last + 1).min(8) } else { last })
     }
 
     /// Make the paragraph at the cursor an item in the style of its level. `false` where items are
@@ -155,7 +176,11 @@ impl Document {
         let start = self.open_paragraph_style(self.cursor)?;
         let Token::RawVariable(v) = &self.tokens[start] else { return None };
         let id = self.wpd_prefix()?.packet_by_id(v.style_marker()?.1?)?.parse_style_data()?.system_id?;
-        let level = id.checked_sub(LEVEL_1).filter(|n| *n < 8)? as u8 + 1;
+        let level = [LEVEL_1, LEGAL_1, HEADING_1].into_iter().find_map(|first| id.checked_sub(first).filter(|n| *n < 8))? as u8 + 1;
+        // A heading is an item only in the outline Headings.
+        if id >= HEADING_1 && !self.outline_in_force(self.cursor).is_some_and(|(_, d)| d.is_headings()) {
+            return None;
+        }
         Some((start..self.para_style_codes_end(start)?, level))
     }
 

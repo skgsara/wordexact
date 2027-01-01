@@ -57,7 +57,8 @@ pub enum ToolsAction {
     Proofread(u8),
     TogglePrompt,
     /// Put an offer of Prompt-As-You-Go in the place of the word.
-    TakePrompt { start: usize, end: usize, text: String },
+    /// `of`: the document and its revision when the offer was made.
+    TakePrompt { of: (u64, u64), start: usize, end: usize, text: String },
     Language,
     CharacterMap,
 }
@@ -338,7 +339,7 @@ fn define_outline(state: &Rc<RefCell<AppState>>) -> bool {
         let mut all: Vec<(Option<u16>, OutlineStylePacket)> = stored.into_iter().map(|(pid, d)| (Some(pid), d)).collect();
         for preset in PRESETS {
             if !all.iter().any(|(_, d)| d.name.eq_ignore_ascii_case(preset.display_name())) {
-                all.push((None, OutlineStylePacket::from_preset(preset, preset.display_name())));
+                all.push((None, OutlineStylePacket::of_wp(preset)));
             }
         }
         all.sort_by_key(|(_, d)| d.name.to_lowercase());
@@ -384,7 +385,8 @@ fn define_outline(state: &Rc<RefCell<AppState>>) -> bool {
                 }
                 if now.is_system() {
                     // A changed definition of WP's own keeps its kind.
-                    (def.name, def.flags) = (now.name.clone(), if def.uses_level_styles() { 0x23 } else { 0x27 });
+                    let styled = if now.uses_level_styles() { now.flags } else { 0x23 };
+                    (def.name, def.flags) = (now.name.clone(), if def.uses_level_styles() { styled } else { 0x27 });
                 }
                 store(&def, *pid);
                 chosen_name = def.name;
@@ -657,20 +659,21 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
         T::TogglePrompt => {
             state.borrow_mut().change_proofing(|p| p.prompt_as_you_go = !p.prompt_as_you_go);
         }
-        T::TakePrompt { start, end, text } => {
+        T::TakePrompt { of, start, end, text } => {
             let mut st = state.borrow_mut();
-            // Typing may have gone on since the offer was made.
-            if end <= st.document().tokens().len() {
+            // Typing may have gone on since the offer was made, or another document is in front.
+            if of == (st.document().doc_id(), st.document().revision()) {
                 st.replace_found(start, end, &text);
             }
         }
         T::Language => {
-            let now = {
+            let (now, mixed) = {
                 let st = state.borrow();
-                let at = st.selection_pair().map_or(st.document().cursor(), |(a, b)| a.min(b));
-                st.document().writing_at(at)
+                let (from, to) = st.selection_pair().map_or((st.document().cursor(), 0), |(a, b)| (a.min(b), a.max(b)));
+                let mixed = (from..to).any(|i| matches!(st.document().tokens().get(i), Some(wp_core::Token::RawVariable(rv)) if rv.language().is_some()));
+                (st.document().writing_at(from), mixed)
             };
-            let Some(new) = crate::proof_forms::language(now).filter(|n| *n != now) else { return false };
+            let Some(new) = crate::proof_forms::language(now).filter(|n| mixed || *n != now) else { return false };
             state.borrow_mut().set_language(new);
         }
         T::CharacterMap => {

@@ -167,7 +167,12 @@ watermarks stand at the start of the paragraph.
 
 **Undo.** WP takes back a change together with the text typed after a code. Text that was typed after a move or
 at the start needs `Undo` twice; the first one does nothing. wordexact does the same in the seven macros tried. One
-difference: WP also removes an empty pair of attribute codes.
+difference: WP also removes an empty pair of attribute codes. Each document has its own steps: `Undo` behind a
+note or a header that the macro has just left takes the whole note back.
+
+**Deleting a block.** When a block of whole words is deleted or cut, WP takes the space in front along, or where
+there is none, at the start of a line, the one behind. Text typed over a block does not do that. Played in macros
+only; the Delete key of the window was not compared.
 
 **Border spacing** in a border code: `4000` a byte pair for Automatic Spacing (`02 02` on, `02 00` off), `1000` four
 values inside, `0800` four values outside, left, right, top and bottom. `BorderInsideSpacing` calls its

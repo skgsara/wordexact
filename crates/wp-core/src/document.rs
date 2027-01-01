@@ -5161,7 +5161,7 @@ impl Document {
             }
         };
         // In WP's own definition "numbers only" nothing stands between the number and the text.
-        let plain = self.outline_in_force(self.cursor).is_some_and(|(_, d)| d.flags == crate::outline::USER_NUMBERS_ONLY);
+        let plain = self.outline_in_force(self.cursor).is_some_and(|(_, d)| d.is_numbers_only());
         if !plain {
             seq.push(Token::Tab);
         }
@@ -5209,7 +5209,9 @@ impl Document {
             }
         }
         let Some((start, level, bullet_pid)) = found else {
-            return false;
+            let Some(level) = self.next_plain_level(delta) else { return false };
+            self.insert_outline_item(level, false, "");
+            return true;
         };
         let next = shifted(level);
         if next == level {

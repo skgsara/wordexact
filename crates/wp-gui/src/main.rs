@@ -734,19 +734,21 @@ impl ChromeHandles {
                 app::repeat_timeout3(0.3, timer);
                 return;
             };
-            if st.idle_for().as_millis() < 250 {
+            // An open menu, perhaps that of the field itself, must not change.
+            if st.idle_for().as_millis() < 250 || app::grab().is_some() {
                 app::repeat_timeout3(0.3, timer);
                 return;
             }
             WAITING.set(false);
             PLACE.set(place(&st));
             let prompt = st.prompt_as_you_go();
+            let of = (st.document().doc_id(), st.document().revision());
             proof_forms::show_prompt(&mut field, prompt.as_ref());
             let dispatch = Rc::clone(&dispatch);
             field.set_callback(move |m| {
                 let Some(p) = &prompt else { return };
                 if let Some(text) = usize::try_from(m.value()).ok().and_then(|i| p.offers.get(i)) {
-                    dispatch(UiAction::Tools(tools_actions::ToolsAction::TakePrompt { start: p.span.0, end: p.span.1, text: text.clone() }));
+                    dispatch(UiAction::Tools(tools_actions::ToolsAction::TakePrompt { of, start: p.span.0, end: p.span.1, text: text.clone() }));
                 }
             });
         });

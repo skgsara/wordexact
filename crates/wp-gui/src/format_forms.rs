@@ -32,6 +32,12 @@ pub(crate) struct Form {
     ok: Rc<RefCell<Option<ReturnButton>>>,
 }
 
+/// A name as one line of a menu: FLTK makes a submenu of `/`, an underline of `&`, and two lines
+/// of a text with `|`, after which the lines would no longer be those of the list.
+pub(crate) fn menu_text(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('/', "\\/").replace('&', "&&").replace('|', "\u{A6}")
+}
+
 impl Form {
     pub(crate) fn new(title: &str, width: i32, height: i32) -> Self {
         let mut win = Window::default().with_size(width, height).with_label(title);
@@ -129,7 +135,7 @@ impl Form {
     pub(crate) fn choice<S: AsRef<str>>(&self, x: i32, y: i32, w: i32, label: &str, items: &[S], chosen: usize) -> Choice {
         let mut c = Choice::new(x, y, w, 22, None).with_label(label);
         for item in items {
-            c.add_choice(&item.as_ref().replace('/', "\\/"));
+            c.add_choice(&menu_text(item.as_ref()));
         }
         c.set_value(chosen as i32);
         c.set_label_size(PX);

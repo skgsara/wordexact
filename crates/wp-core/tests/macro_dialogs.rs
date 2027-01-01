@@ -160,3 +160,62 @@ fn the_spacing_of_a_border_has_wps_bytes() {
     assert_eq!(changes(outside), [0x0E, 0, 0, 0x80, 0x0A, 0, 0, 8, 0x58, 2, 0xD0, 2, 0x48, 3, 0xC0, 3]);
     assert_eq!(changes("BorderSetSpacing (No!)"), [8, 0, 0, 0x80, 4, 0, 0, 0x40, 2, 0]);
 }
+
+/// Undo belongs to the document the macro is in: a note that was left is taken back as a whole,
+/// and never takes the place of the text. Both played in live WP 8.1.
+#[test]
+fn undo_behind_a_note_keeps_the_text() {
+    let note = "Type (\"one\")\nFootnoteCreate ()\nType (\"note\")\nSubstructureExit ()\n";
+    assert_eq!(play(&format!("{note}Undo ()\nType (\"X\")")), "oneX");
+    assert_eq!(play(&format!("{note}Type (\"two\")\nUndo ()\nUndo ()\nType (\"X\")")), "oneX");
+    let head = "Type (\"one\")\nHeaderA (Create!)\nType (\"head\")\nSubstructureExit ()\nType (\"two\")\nUndo ()";
+    assert_eq!(play(head), "one");
+    // Another document: nothing of the first one may come into it.
+    assert_eq!(play("Type (\"first\")\nFileNew ()\nUndo ()\nUndo ()\nType (\"second\")"), "second");
+}
+
+/// As live WP 8.1 did it.
+#[test]
+fn a_block_grows_with_the_search_and_takes_a_space_along() {
+    let twice = "Type (\"one two three two end\")\nPosDocTop ()\nSearchString (\"two\")\nMatchExtendSelection ()\nSearchNext ()\nSearchNext ()\nSelectDelete ()\nType (\"A\")";
+    assert_eq!(play(twice), "Aend");
+    let chars = |at: &str, n: usize| play(&format!("Type (\"one two three\")\nPosDocTop ()\n{at}\n{}SelectDelete ()\nType (\"A\")", "SelectCharNext ()\n".repeat(n)));
+    assert_eq!(chars("PosWordNext ()", 3), "oneA three");
+    assert_eq!(chars("PosWordNext ()", 4), "one Athree");
+    assert_eq!(chars("", 3), "Atwo three");
+    assert_eq!(chars("", 2), "Ae two three");
+    let second = "PosLineBeg ()\nSelectCharNext ()\nSelectCharNext ()\nSelectCharNext ()\nSelectDelete ()\nType (\"Z\")";
+    assert_eq!(play(&format!("Type (\"aaa\")\nHardReturn ()\nType (\"bbb ccc\")\n{second}")), "aaa\nZccc");
+    assert_eq!(play(&format!("Type (\"aaa bbb, ccc\")\nPosDocTop ()\nPosWordNext ()\n{}", &second[14..])), "aaaZ, ccc");
+}
+
+/// A block in several languages gets the chosen one, also when it begins in it.
+#[test]
+fn a_language_holds_for_the_whole_block() {
+    let source = "Type (\"one \")\nLanguage (\"DE\")\nType (\"two \")\nLanguage (\"FR\")\nType (\"three four\")\nPosDocTop ()\nSelectWordNext ()\nSelectWordNext ()\nSelectWordNext ()\nLanguage (\"US\")";
+    let (doc, run) = play_with(source, "[]");
+    run.unwrap();
+    let end = doc.tokens().len();
+    let codes = doc.tokens().iter().filter(|t| matches!(t, wp_core::Token::RawVariable(v) if v.language().is_some())).count();
+    assert_eq!((codes, doc.writing_at(end).language, doc.writing_at(end - 5).language), (1, *b"FR", *b"US"));
+}
+
+/// The seven outlines of WP with the texts live WP 8.1 wrote for these commands.
+#[test]
+fn the_outlines_of_wp_go_through_their_levels() {
+    let text = |style: &str| {
+        let down: String = (2..=8).map(|l| format!("HardReturn ()\nOutlineParagraphDemote ()\nType (\"{l}\")\n")).collect();
+        let up = "OutlineParagraphPromote ()\n".repeat(5);
+        let (doc, run) = play_with(&format!("OutlineBeginNew ({style}!)\nType (\"1\")\n{down}HardReturn ()\n{up}Type (\"z\")"), "[]");
+        assert!(run.unwrap().unknown_commands.is_empty());
+        let doc = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+        doc.plain_text().replace('\n', "|")
+    };
+    assert_eq!(text("ParagraphOutlnStyle"), "1.1|a.2|i.3|(1)4|(a)5|(i)6|1)7|a)8|ii.z");
+    assert_eq!(text("OutlineStyle"), "I.1|A.2|1.3|a.4|(1)5|(a)6|i)7|a)8|2.z");
+    assert!(text("LegalOutlnStyle").starts_with("11|1.12|1.1.13|1.1.1.14|"));
+    assert!(text("Legal_2OutlnStyle").ends_with("1.01.01.01.01.01.01.018|1.01.02z"));
+    assert_eq!(text("BulletsOutlnStyle"), "•1|◦2|-3|▪4|*5|+6|•7|x8|-z");
+    assert_eq!(text("HeadingsOutlnStyle"), "1|2|3|4|5|1.6|a.7|1)8|z");
+    assert_eq!(text("NumbersOutlnStyle"), "1.1|a.2|i.3|(1)4|(a)5|(i)6|1)7|a)8|(2)z");
+}

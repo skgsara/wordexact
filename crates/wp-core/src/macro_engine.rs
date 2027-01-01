@@ -1779,10 +1779,22 @@ enum MatchPlace {
     After,
 }
 
+/// A document before a change.
+struct Before {
+    /// The document it belongs to: each open document, and each note or header while the macro is
+    /// inside of it, is undone by itself.
+    of: u64,
+    doc: Document,
+    /// One `Undo` more is needed for it.
+    more: bool,
+}
+
+/// The states that `Undo` keeps together have no more codes than this, but for the last one.
+const UNDO_TOKENS: usize = 8_000_000;
+
 #[derive(Default)]
 struct MacroUndo {
-    /// The document before a change. `true`: one `Undo` more is needed for it.
-    states: Vec<(Document, bool)>,
+    states: Vec<Before>,
     last: LastChange,
 }
 
@@ -2108,11 +2120,11 @@ impl Interpreter {
             }
             Stmt::Command { name, args } => {
                 self.commands_executed += 1;
-                let kept = self.undo.as_ref().map(|u| (u.states.len(), u.last, host.document().revision()));
+                let kept = self.undo.as_ref().map(|u| (u.states.len(), u.last, (host.document().doc_id(), host.document().revision())));
                 self.keep_for_undo(name, host);
                 self.exec_command(name, args, host)?;
                 if let (Some((states, last, revision)), Some(undo)) = (kept, &mut self.undo) {
-                    if undo.states.len() > states && host.document().revision() == revision {
+                    if undo.states.len() > states && (host.document().doc_id(), host.document().revision()) == revision {
                         // Nothing was changed: there is nothing to take back.
                         undo.states.truncate(states);
                         undo.last = last;
@@ -2131,36 +2143,40 @@ impl Interpreter {
     fn keep_for_undo(&mut self, name: &str, host: &dyn MacroHost) {
         let Some(undo) = &mut self.undo else { return };
         let name = name.to_ascii_lowercase();
+        let now = |more: bool| Before { of: host.document().doc_id(), doc: host.document().clone(), more };
         if name == "undo" || name.starts_with("pos") || name.starts_with("select") {
             undo.last = LastChange::Other;
         } else if matches!(&name[..], "type" | "typechar" | "hardreturn" | "tab" | "hardspace") {
             if undo.last != LastChange::Typing {
                 // Live WP 8.1 takes typed text back at once only behind a code that was put in just
                 // before; otherwise its first `Undo` does nothing.
-                undo.states.push((host.document().clone(), undo.last == LastChange::Other));
+                undo.states.push(now(undo.last == LastChange::Other));
             }
             undo.last = LastChange::Typing;
         } else {
-            undo.states.push((host.document().clone(), false));
+            undo.states.push(now(false));
             undo.last = if name.starts_with("delete") { LastChange::Other } else { LastChange::Code };
         }
-        if undo.states.len() > 100 {
-            undo.states.remove(0);
-        }
+        let mut left = UNDO_TOKENS;
+        let kept = undo.states.iter().rev().take(100).take_while(|s| {
+            let fits = left > 0;
+            left = left.saturating_sub(s.doc.tokens().len());
+            fits
+        });
+        let over = undo.states.len() - kept.count();
+        undo.states.drain(..over);
     }
 
     fn undo_change(&mut self, host: &mut dyn MacroHost) {
         let Some(undo) = &mut self.undo else { return };
-        match undo.states.last_mut() {
-            Some((_, more @ true)) => *more = false,
-            Some(_) => {
-                if let Some((before, _)) = undo.states.pop() {
-                    host.set_selection_anchor(None);
-                    host.document_mut().go_back_to(&before);
-                }
-            }
-            None => {}
+        let id = host.document().doc_id();
+        let Some(at) = undo.states.iter().rposition(|s| s.of == id) else { return };
+        if std::mem::take(&mut undo.states[at].more) {
+            return;
         }
+        let before = undo.states.remove(at);
+        host.set_selection_anchor(None);
+        host.document_mut().go_back_to(&before.doc);
     }
 
     /// A search or a command found nothing.
@@ -2331,8 +2347,8 @@ impl Interpreter {
         self.search_matches += 1;
         let (anchor, at) = match self.search.place {
             MatchPlace::Select => (Some(lo), hi),
-            MatchPlace::Extend if backward => (Some(cursor), lo),
-            MatchPlace::Extend => (Some(cursor), hi),
+            // A block that is there grows.
+            MatchPlace::Extend => (Some(host.selection_anchor().unwrap_or(cursor)), if backward { lo } else { hi }),
             MatchPlace::Before => (None, lo),
             MatchPlace::After => (None, hi),
         };
@@ -2880,6 +2896,30 @@ impl Interpreter {
         self.select_mode = false;
     }
 
+    /// Delete the block. With whole words live WP 8.1 takes the space in front along, or where there
+    /// is none, as at the start of a line, the one behind.
+    fn delete_block(&mut self, host: &mut dyn MacroHost) {
+        let doc = host.document();
+        let (cursor, min) = (doc.cursor(), doc.min_cursor());
+        let Some((lo, hi)) = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor))).filter(|b| b.0 < b.1) else {
+            return self.delete_active_selection(host);
+        };
+        let shown = |i: usize| doc.tokens().get(i).and_then(|t| t.to_plain_text());
+        let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let (front, behind) = (lo.checked_sub(1).filter(|i| *i >= min).and_then(shown), shown(hi));
+        let whole = word(shown(lo)) && word(shown(hi - 1)) && !word(front) && !word(behind);
+        let space = match (front, behind) {
+            _ if !whole => None,
+            (Some(' '), _) => Some(lo - 1),
+            (_, Some(' ')) => Some(lo), // where it stands then
+            _ => None,
+        };
+        self.delete_active_selection(host);
+        if let Some(at) = space {
+            host.document_mut().delete_range(at, at + 1);
+        }
+    }
+
     /// A cursor command ends a block unless `SelectMode (On!)` holds it: then the block grows
     /// or shrinks with the cursor, as in WP 8.1.
     fn before_cursor_command(&mut self, host: &mut dyn MacroHost) {
@@ -3119,7 +3159,7 @@ impl Interpreter {
             "typeover" => {
                 self.typeover = Self::arg(&args, &["state"], 0).map(MacroValue::as_bool).unwrap_or(!self.typeover);
             }
-            "selectdelete" => self.delete_active_selection(host),
+            "selectdelete" => self.delete_block(host),
             "linecenterend" | "endcenteroralignment" => {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::RawSingleByte(crate::codes::END_CENTER_ALIGN));
@@ -3216,14 +3256,14 @@ impl Interpreter {
             }
             "deletecharprevious" | "backspace" => {
                 if host.selection_anchor().is_some_and(|a| a != host.document().cursor()) {
-                    self.delete_active_selection(host);
+                    self.delete_block(host);
                 } else if host.show_reveal_codes() || crate::macro_layout::step_to_letter(host.document_mut(), false) {
                     host.document_mut().delete_backward();
                 }
             }
             "deletecharnext" | "delete" => {
                 if host.selection_anchor().is_some_and(|a| a != host.document().cursor()) {
-                    self.delete_active_selection(host);
+                    self.delete_block(host);
                 } else if host.show_reveal_codes() || crate::macro_layout::step_to_letter(host.document_mut(), true) {
                     host.document_mut().delete_forward();
                 }
@@ -3897,12 +3937,9 @@ impl Interpreter {
             }
             "editcut" => {
                 if let Some(a) = host.selection_anchor() {
-                    host.set_selection_anchor(None);
                     let c = host.document().cursor();
-                    let lo = a.min(c);
-                    let hi = a.max(c);
-                    self.copy(host, lo, hi);
-                    host.document_mut().delete_range(lo, hi);
+                    self.copy(host, a.min(c), a.max(c));
+                    self.delete_block(host);
                 }
             }
             "editcopy" => {

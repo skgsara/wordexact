@@ -126,20 +126,23 @@ pub fn bullet_style_name(level: u8) -> String {
     format!("Bullet {}", level.clamp(1, 8))
 }
 
+/// WP's own outline definitions, system IDs `0xAD` to `0xB3`.
+const WP_OUTLINES: [&str; 7] = ["Paragraph", "Outline", "Legal", "Bullets", "Headings", "Legal 2", "Numbers"];
+
 /// WP's own paragraph styles of the items of an outline, system IDs `0xB4` to `0xBB`.
-const LEVEL_STYLES: [&str; 8] =
-    ["Level 1", "Level 2", "Level 3", "Level 4", "Level 5", "Level 6", "Level 7", "Level 8"];
+/// Those of the definitions Legal and Legal 2 are `0xBC` to `0xC3`, and the last three levels of
+/// Headings `0xC9` to `0xCB`.
+const LEVEL_STYLES: [(u32, [&str; 8]); 3] = [
+    (0xB4, ["Level 1", "Level 2", "Level 3", "Level 4", "Level 5", "Level 6", "Level 7", "Level 8"]),
+    (0xBC, ["Legal 1", "Legal 2", "Legal 3", "Legal 4", "Legal 5", "Legal 6", "Legal 7", "Legal 8"]),
+    (0xC4, ["Heading 1", "Heading 2", "Heading 3", "Heading 4", "Heading 5", "Heading 6", "Heading 7", "Heading 8"]),
+];
 
 /// Map WP 6/7/8 built-in style system IDs (`0x30` bytes 32..36 when `name_end_off == 0x24`).
 pub fn system_style_name(sys_id: u32) -> Option<&'static str> {
     match sys_id {
         0x00A1 => Some("InitialStyle"),
-        0x00C4 => Some("Heading 1"),
-        0x00C5 => Some("Heading 2"),
-        0x00C6 => Some("Heading 3"),
-        0x00C7 => Some("Heading 4"),
-        0x00C8 => Some("Heading 5"),
-        0x00B4..=0x00BB => Some(LEVEL_STYLES[sys_id as usize - 0xB4]),
+        0x00B4..=0x00CB => LEVEL_STYLES.iter().find_map(|(id, names)| names.get(sys_id.checked_sub(*id)? as usize)).copied(),
         _ => crate::refs::system_style_name(sys_id),
     }
 }
@@ -153,7 +156,7 @@ pub fn system_style_id_for_name(name: &str) -> Option<u32> {
         "Heading 3" => Some(0x00C6),
         "Heading 4" => Some(0x00C7),
         "Heading 5" => Some(0x00C8),
-        _ => LEVEL_STYLES.iter().position(|n| *n == name).map(|n| 0xB4 + n as u32),
+        _ => LEVEL_STYLES.iter().find_map(|(id, names)| Some(id + names.iter().position(|n| *n == name)? as u32)),
     }
 }
 
@@ -1894,16 +1897,7 @@ impl PrefixPacket {
         }
         let name_end = usize::from(word(29)?);
         let name = match d.get(47..name_end)? {
-            [id @ 0xAD..=0xB3, 0, 0, 0] => [
-                "Paragraph",
-                "Outline",
-                "Legal",
-                "Bullets",
-                "Headings",
-                "Legal 2",
-                "Numbers",
-            ][usize::from(id - 0xAD)]
-            .to_string(),
+            [id @ 0xAD..=0xB3, 0, 0, 0] => WP_OUTLINES[usize::from(id - 0xAD)].to_string(),
             raw => decode_utf16le_nul_terminated(raw),
         };
         let mut templates: [String; 8] = Default::default();
@@ -1913,6 +1907,8 @@ impl PrefixPacket {
                 let [lo, set] = u.to_le_bytes();
                 t.push(if set == 0 {
                     char::from(lo)
+                } else if u == 0x0403 {
+                    crate::outline::SMALL_BULLET
                 } else {
                     crate::wp_charsets::wp_extended_char_to_unicode(set, lo).unwrap_or('?')
                 });
@@ -1925,7 +1921,11 @@ impl PrefixPacket {
             hash: word(19)?,
             methods: d.get(21..29)?.try_into().ok()?,
             templates,
-            description: d.get(name_end..text_end).map(decode_utf16le_nul_terminated).unwrap_or_default(),
+            // WP's own have their number here once more.
+            description: match d.get(name_end..text_end) {
+                None | Some([0xAD..=0xB3, 0, 0, 0]) => String::new(),
+                Some(raw) => decode_utf16le_nul_terminated(raw),
+            },
             flags: *d.get(18)?,
             styles: std::array::from_fn(|i| word(2 + 2 * i).unwrap_or(0)),
         })
@@ -1941,22 +1941,25 @@ impl PrefixPacket {
         out.extend_from_slice(&def.hash.to_le_bytes());
         out.extend_from_slice(&def.methods);
         out.resize(47, 0);
-        for u in def.name.encode_utf16().take(63) {
-            out.extend_from_slice(&u.to_le_bytes());
-        }
-        out.extend_from_slice(&[0, 0]);
-        let name_end = (out.len() as u16).to_le_bytes();
-        out[29..31].copy_from_slice(&name_end);
-        for u in def.description.encode_utf16().take(127) {
-            out.extend_from_slice(&u.to_le_bytes());
-        }
-        out.extend_from_slice(&[0, 0]);
+        // WP writes the number of one of its own in the place of the name and of the description.
+        let own = WP_OUTLINES.iter().position(|n| *n == def.name).filter(|_| def.is_wps_own());
+        let number = own.map(|n| [0xAD + n as u8, 0, 0, 0]);
+        let mut text = |t: &str, most: usize| match number {
+            Some(number) => out.extend_from_slice(&number),
+            None => out.extend(t.encode_utf16().take(most).chain([0]).flat_map(u16::to_le_bytes)),
+        };
+        text(&def.name, 63);
+        text(&def.description, 127);
+        let name_end: u16 = if own.is_some() { 51 } else { 49 + 2 * def.name.encode_utf16().take(63).count() as u16 };
+        out[29..31].copy_from_slice(&name_end.to_le_bytes());
         for (i, t) in def.templates.iter().enumerate() {
             let off = (out.len() as u16).to_le_bytes();
             out[31 + i * 2..33 + i * 2].copy_from_slice(&off);
             for c in t.chars() {
                 let unit = if c.is_ascii() {
                     [c as u8, 0]
+                } else if c == crate::outline::SMALL_BULLET {
+                    [3, 4]
                 } else {
                     let (set, n) =
                         crate::wp_charsets::unicode_to_wp_extended_char(c).unwrap_or((0, b'?'));

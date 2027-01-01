@@ -630,7 +630,7 @@ pub fn envelope(now: Option<&EnvelopeSpec>, names: &[String]) -> Option<Envelope
     field.set_label_size(PX);
     field.set_text_size(PX);
     for name in names {
-        field.add_choice(&name.replace('/', "\\/"));
+        field.add_choice(&crate::format_forms::menu_text(name));
     }
     field.set_callback({
         let (mut to, names) = (to.clone(), names.to_vec());

@@ -6,6 +6,7 @@
 use crate::codes::Token;
 use crate::document::Document;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering::{Equal, Greater, Less};
 use std::ops::Range;
 
 /// A kind of problem, which can be switched off.
@@ -692,7 +693,7 @@ impl Finder<'_> {
     fn marks(&mut self, p: &Paragraph) {
         let none = Sentence { w: &[], end: String::new() };
         let c = |i: usize| p.chars.get(i).map_or(' ', |c| c.1);
-        let word_at = |i: usize| p.words.iter().position(|w| w.at.contains(&i));
+        let word_at = |i: usize| p.words.binary_search_by(|w| if w.at.end <= i { Less } else if w.at.start > i { Greater } else { Equal }).ok();
         for i in 1..p.chars.len() {
             match c(i) {
                 ',' | ';' if c(i - 1) == ' ' && i > 1 && c(i - 2).is_alphabetic() && c(i + 1) == ' ' => {

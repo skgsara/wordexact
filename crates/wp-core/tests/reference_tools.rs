@@ -247,3 +247,33 @@ fn the_number_style_of_notes_changes_old_and_new_notes() {
     let notes: Vec<String> = doc.list_notes(None).into_iter().map(|n| n.3).collect();
     assert_eq!(notes, ["1 ]Note", "2 ]Note"]);
 }
+
+/// The last level of contents that wraps: a hanging line, and the number behind the text in every
+/// format, as live WP 8.1 writes it. Without numbers the two codes around them stay.
+#[test]
+fn the_last_level_of_contents_can_wrap() {
+    use wp_core::codes::DefToc;
+    let made = |format: TocPageFormat, wrap_last_level: bool| {
+        let mut doc = Document::new();
+        doc.insert_str("Head");
+        let at = doc.min_cursor();
+        doc.mark_toc_range(1, at, doc.tokens().len());
+        doc.move_cursor_doc_end();
+        doc.insert_token(Token::HardPage);
+        doc.insert_definition_with(&RefDefinition::Toc(DefToc { num_levels: 1, formats: [format; 5], wrap_last_level }), &DefinitionOptions::default());
+        generate(&mut doc);
+        let codes: Vec<u8> = doc.tokens().iter().filter_map(|t| match t {
+            Token::RawVariable(v) if v.group == 0xE0 => Some(v.subgroup),
+            Token::RawSingleByte(b) => Some(*b),
+            _ => None,
+        }).collect();
+        (doc.plain_text().lines().last().unwrap().to_string(), codes)
+    };
+    use TocPageFormat as F;
+    for format in [F::FlushRight, F::FlushRightDotLeader, F::FollowsEntryParens] {
+        assert_eq!(made(format, true), ("Head (1)".into(), vec![0x30, 0, 0, 0x30, 0x8A, 0x8B]), "{format:?}");
+    }
+    assert_eq!(made(F::FollowsEntry, true).0, "Head 1");
+    assert_eq!(made(F::None, true), ("Head".into(), vec![0x30, 0, 0, 0x30, 0x8A, 0x8B]));
+    assert_eq!(made(F::None, false), ("Head".into(), vec![0x30, 0, 0x8A, 0x8B]));
+}

@@ -2,7 +2,7 @@
 //! merge. WP 8.1 for Linux has no book of its own (docs/re/40-tools-menu.md); this one is ours.
 
 use crate::dialogs;
-use crate::format_forms::Form;
+use crate::format_forms::{menu_text, Form};
 use crate::reference_forms::{ask_name, push};
 use crate::state::AppState;
 use crate::wp_dialogs;
@@ -63,7 +63,7 @@ fn edit_entry(now: &Entry, groups: &[String]) -> Option<Entry> {
     shown.set_label_size(PX);
     shown.set_align(fltk::enums::Align::Left | fltk::enums::Align::Inside | fltk::enums::Align::Clip);
     for g in groups {
-        member.add_choice(&g.replace('/', "\\/"));
+        member.add_choice(&menu_text(g));
     }
     if groups.is_empty() {
         member.deactivate();
@@ -116,7 +116,7 @@ impl View {
         self.group.clear();
         self.group.add_choice(ALL);
         for g in &self.book.groups {
-            self.group.add_choice(&g.replace('\\', "\\\\").replace('/', "\\/").replace('&', "&&"));
+            self.group.add_choice(&menu_text(g));
         }
         let at = self.book.groups.iter().position(|g| g == chosen).map_or(0, |i| i + 1);
         self.group.set_value(at as i32);

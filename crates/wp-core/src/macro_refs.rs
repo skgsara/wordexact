@@ -311,7 +311,7 @@ fn outline(draft: &mut Option<OutlineDraft>, name: &str, args: &Args, host: &mut
             let preset = crate::outline::OutlinePreset::from_name(&wanted()).unwrap_or_default();
             let (pid, def) = match old {
                 Some((pid, def)) => (Some(pid), def),
-                None => (None, OutlineStylePacket::from_preset(preset, &wanted())),
+                None => (None, OutlineStylePacket { name: wanted(), ..OutlineStylePacket::of_wp(preset) }),
             };
             *draft = Some(OutlineDraft {
                 pid,
@@ -349,12 +349,7 @@ fn outline(draft: &mut Option<OutlineDraft>, name: &str, args: &Args, host: &mut
                 Some((pid, _)) => pid,
                 None => {
                     let preset = crate::outline::OutlinePreset::from_name(&style).unwrap_or_default();
-                    let name = preset.display_name();
-                    let mut def = OutlineStylePacket::from_preset(preset, name);
-                    if matches!(name, "Paragraph" | "Outline") {
-                        def = OutlineStylePacket { flags: 0x23, ..def };
-                    }
-                    doc.store_outline_definition(&def, None)
+                    doc.store_outline_definition(&OutlineStylePacket::of_wp(preset), None)
                 }
             };
             // An item that is there stays; the new outline starts behind it.

@@ -811,14 +811,24 @@ pub(crate) fn subdoc_text(pid: u16) -> [Token; 2] {
 /// Stands for a hyphen of a page number format in the text of page numbers.
 pub(crate) const FORMAT_HYPHEN: char = '\u{2010}';
 
-/// One paragraph of generated text in `style`: `text`, then the page numbers.
+/// One paragraph of generated text in `style`: `text`, then the page numbers. `contents`: it
+/// stands in a table of contents. `wrapped`: the last
+/// level of contents that wraps. Its lines hang, and the number stands behind the text, in brackets
+/// where it would stand at the margin.
 pub(crate) fn generated_entry(
     style: Option<&StyleDefinition>,
-    text: Vec<Token>,
-    format: TocPageFormat,
+    mut text: Vec<Token>,
+    mut format: TocPageFormat,
     pages: &str,
+    [contents, wrapped]: [bool; 2],
 ) -> Vec<Token> {
     let code = Token::RawVariable;
+    if wrapped {
+        text.splice(..0, [code(RawVariableFunction::new(0xE0, 0x00, vec![0, 0, 0])), code(RawVariableFunction::hard_left_indent())]);
+        if matches!(format, TocPageFormat::FlushRight | TocPageFormat::FlushRightDotLeader) {
+            format = TocPageFormat::FollowsEntryParens;
+        }
+    }
     let mut out = Vec::new();
     if let Some(s) = style {
         out.extend(RawVariableFunction::para_style_on_tokens(s));
@@ -826,7 +836,8 @@ pub(crate) fn generated_entry(
     out.extend(text);
     if !pages.is_empty() {
         let (before, after) = match format {
-            TocPageFormat::None => (None, None),
+            // Contents keep the two codes around the number.
+            TocPageFormat::None => (contents.then(Vec::new), None),
             TocPageFormat::FollowsEntry => (Some(vec![Token::Char(' ')]), None),
             TocPageFormat::FollowsEntryParens => {
                 (Some(vec![Token::Char(' '), Token::Char('(')]), Some(Token::Char(')')))
@@ -841,6 +852,7 @@ pub(crate) fn generated_entry(
             // WP marks the page numbers with these two codes.
             out.push(Token::RawSingleByte(0x8A));
             // A hyphen of the page number format is WP's hyphen code, that of a range is a character.
+            let pages = if format == TocPageFormat::None { "" } else { pages };
             out.extend(pages.chars().map(|c| if c == FORMAT_HYPHEN { Token::RawSingleByte(0x84) } else { Token::Char(c) }));
             out.push(Token::RawSingleByte(0x8B));
         }

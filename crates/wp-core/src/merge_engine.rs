@@ -63,10 +63,29 @@ pub enum MergeMacro {
 
 /// Play `what` in `doc`. A file is looked for in `folder` only, like all files a form names.
 pub fn play_merge_macro(folder: &std::path::Path, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
+    thread_local! {
+        /// How many macros of forms are being played inside one another.
+        static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    struct Inside;
+    impl Drop for Inside {
+        fn drop(&mut self) {
+            DEPTH.set(DEPTH.get() - 1);
+        }
+    }
+    // A macro can merge the form that plays it.
+    if DEPTH.get() >= 4 {
+        return Err("is not run: the macro and the form start each other again and again".into());
+    }
+    DEPTH.set(DEPTH.get() + 1);
+    let _inside = Inside;
     let source = match what {
         MergeMacro::Source(text) => text.clone(),
         MergeMacro::File(name) => {
             let file = name.trim().rsplit(['/', '\\', ':']).next().unwrap_or_default();
+            if matches!(file, "" | "." | "..") || folder.as_os_str().is_empty() {
+                return Err(format!("macro {name} was not found beside the form"));
+            }
             let mut path = folder.join(file);
             if path.extension().is_none() {
                 path.set_extension("wcm");

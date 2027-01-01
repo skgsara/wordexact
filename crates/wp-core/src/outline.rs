@@ -189,9 +189,17 @@ fn plain_numbers() -> u8 {
     crate::codes::OUTLINE_FLAGS_PLAIN_NUMBERS
 }
 
+/// WP's small round bullet, character 3 of its set 4, in a template. The plain bullet is another
+/// character of WP with the same shape in Unicode.
+pub(crate) const SMALL_BULLET: char = '\u{2219}';
+
 /// Flag bytes of definitions of the user, as WP writes them.
 const USER_STYLES: u8 = 0x20;
-pub(crate) const USER_NUMBERS_ONLY: u8 = 0x24;
+const USER_NUMBERS_ONLY: u8 = 0x24;
+/// Those of WP's own: `Numbers`, `Headings`, and a bit that `Legal` and `Legal 2` have.
+const WP_NUMBERS_ONLY: u8 = crate::codes::OUTLINE_FLAGS_PLAIN_NUMBERS;
+const HEADINGS: u8 = 0x03;
+const LEGAL: u8 = 0x40;
 
 impl OutlineStylePacket {
     /// Definition whose levels print exactly what [`format_outline_marker`] prints for `preset`.
@@ -216,6 +224,38 @@ impl OutlineStylePacket {
             flags: plain_numbers(),
             styles: [0; 8],
         }
+    }
+
+    /// One of WP's own definitions as live WP 8.1 writes it (docs/re/40-tools-menu.md).
+    pub fn of_wp(preset: OutlinePreset) -> Self {
+        use OutlinePreset as P;
+        let paragraph = ["1.", "a.", "i.", "(1)", "(a)", "(i)", "1)", "a)"].map(String::from);
+        let legal = |next: &str| std::array::from_fn(|i| format!("1{}", next.repeat(i)));
+        let (hash, flags, methods, templates) = match preset {
+            P::Paragraph => (0x6520, 0x23, [0, 1, 3, 0, 1, 3, 0, 1], paragraph),
+            P::Numbers => (0x6520, WP_NUMBERS_ONLY, [0, 1, 3, 0, 1, 3, 0, 1], paragraph),
+            P::Outline => (0x2395, 0x23, [4, 2, 0, 1, 0, 1, 3, 1], ["I.", "A.", "1.", "a.", "(1)", "(a)", "i)", "a)"].map(String::from)),
+            P::Legal => (0x4444, 0x03 | LEGAL, [0; 8], legal(".1")),
+            P::Legal2 => (0xCCCC, 0x03 | LEGAL, [0, 6, 6, 6, 6, 6, 6, 6], legal(".0")),
+            P::Bullets => (0x19EF, 0x23, [0; 8], ["\u{2022}", "\u{25E6}", "-", "\u{25AA}", "*", "+", "\u{2219}", "x"].map(String::from)),
+            P::Headings => (0xD7C8, HEADINGS, [0, 0, 0, 0, 0, 0, 1, 0], ["", "", "", "", "", "1.", "a.", "1)"].map(String::from)),
+        };
+        Self { name: preset.display_name().into(), hash, methods, templates, description: String::new(), flags, styles: [0; 8] }
+    }
+
+    /// Whether the items begin with their number at the margin, as those of Legal and Legal 2 do.
+    pub(crate) fn is_legal(&self) -> bool {
+        self.flags & LEGAL != 0
+    }
+
+    /// WP's definition Headings, whose first five levels are its heading styles.
+    pub(crate) fn is_headings(&self) -> bool {
+        self.flags == HEADINGS
+    }
+
+    /// Whether items are numbers in plain paragraphs, with nothing between number and text.
+    pub(crate) fn is_numbers_only(&self) -> bool {
+        self.flags == USER_NUMBERS_ONLY || (self.flags == WP_NUMBERS_ONLY && self.name == "Numbers")
     }
 
     /// A definition of the user: a template for each level, in which `1`, `a`, `A`, `i`, `I` and
@@ -254,10 +294,14 @@ impl OutlineStylePacket {
         self.flags & 0x03 != 0
     }
 
-    /// Whether items stand in paragraph styles. Of WP's own definitions only Paragraph and Outline
-    /// use the `Level n` styles that wordexact writes.
+    /// Whether this is one of WP's own, unchanged.
+    pub(crate) fn is_wps_own(&self) -> bool {
+        OutlinePreset::from_name(&self.name).is_some_and(|p| *self == Self::of_wp(p))
+    }
+
+    /// Whether items stand in paragraph styles.
     pub fn uses_level_styles(&self) -> bool {
-        self.flags & 0x04 == 0 && (!self.is_system() || matches!(&self.name[..], "Paragraph" | "Outline"))
+        self.flags & 0x04 == 0
     }
 
     /// Split the template of 1-based `level` into literal text and level numbers. Numbers are
@@ -365,6 +409,7 @@ pub fn outline_item_tokens(state: &OutlineState, style: &OutlineStylePacket, lev
     ))];
     for part in style.marker_parts(level) {
         match part {
+            MarkerPart::Literal(SMALL_BULLET) => out.push(Token::ExtendedChar { set: 4, char_num: 3 }),
             MarkerPart::Literal(c) => out.push(Token::Char(c)),
             MarkerPart::Number(l) => {
                 out.push(Token::RawVariable(RawVariableFunction::para_number_display_on_code(l)));

@@ -31,8 +31,9 @@ impl RecordSelection {
                     row.iter().zip(&self.fields).all(|(c, field)| c.trim().is_empty() || meets(c, &value(data, record, field)))
                 })
         };
+        let marked: Option<std::collections::BTreeSet<usize>> = self.marked.as_ref().map(|m| m.iter().copied().collect());
         let numbered = |n: usize| {
-            self.range.is_none_or(|(lo, hi)| (lo..=hi.max(lo)).contains(&n)) && self.marked.as_ref().is_none_or(|m| m.contains(&n))
+            self.range.is_none_or(|(lo, hi)| (lo..=hi.max(lo)).contains(&n)) && marked.as_ref().is_none_or(|m| m.contains(&n))
         };
         data.records.iter().enumerate().filter(|(i, r)| numbered(i + 1) && met(r)).map(|(i, _)| i).collect()
     }

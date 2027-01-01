@@ -304,7 +304,9 @@ fn build_definition(
     let mut out = Vec::new();
     let mut count = 0usize;
     let mut push = |level: usize, text: Vec<Token>, format: TocPageFormat, pages: &str| {
-        out.extend(generated_entry(style(level), text, format, pages));
+        let contents = matches!(def, RefDefinition::Toc(_));
+        let wrapped = matches!(def, RefDefinition::Toc(d) if d.wrap_last_level && level + 1 == usize::from(d.num_levels));
+        out.extend(generated_entry(style(level), text, format, pages, [contents, wrapped]));
         count += 1;
     };
     match def {
@@ -331,10 +333,11 @@ fn build_definition(
             type Entry = (String, Pages);
             type Heading = (String, Pages, BTreeMap<Vec<SortWeight>, Entry>);
             let mut headings: BTreeMap<Vec<SortWeight>, Heading> = BTreeMap::new();
-            let form_of = |text: &str| {
-                let key = index_key(text);
-                concordance.iter().find(|c| index_key(&c.text) == key).map_or(text.to_string(), |c| c.text.clone())
-            };
+            let mut forms: BTreeMap<Vec<SortWeight>, &str> = BTreeMap::new();
+            for c in concordance {
+                forms.entry(index_key(&c.text)).or_insert(&c.text);
+            }
+            let form_of = |text: &str| forms.get(&index_key(text)).copied().unwrap_or(text).to_string();
             for e in index.index_entries.iter().filter(|e| !e.heading.trim().is_empty()) {
                 // A word found by the concordance is listed as the concordance writes it.
                 let heading = if e.automatic { form_of(e.heading.trim()) } else { e.heading.trim().to_string() };

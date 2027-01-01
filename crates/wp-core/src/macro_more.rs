@@ -49,7 +49,8 @@ pub(crate) fn define_columns(args: &[(Option<String>, MacroValue)], list: &[Macr
             })
         })
         .collect();
-    if specs.len() < 3 || specs.len().is_multiple_of(2) {
+    // WP has room for 24 columns.
+    if specs.len() < 3 || specs.len() > 47 || specs.len().is_multiple_of(2) {
         return;
     }
     let def = ColumnDef { col_type, row_spacing_fp16: (spacing * 65536.0) as u32, num_cols: specs.len().div_ceil(2) as u8, specs };
