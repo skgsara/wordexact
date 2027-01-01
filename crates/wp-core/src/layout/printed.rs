@@ -148,6 +148,14 @@ pub(super) fn advance(item: &PendingItem) -> i64 {
         }
     }
     let wpu = div_round_i64(item.sub_wpu_width, SUB_WPU_PER_WPU);
+    if let Some(('—', style, _)) = &item.glyph {
+        // Not the width it has in the layout: 0.96 of the size in steps of 8 dots, as measured at 12 sizes
+        // from 9 to 24 point.
+        let em = i64::from(style.size_50pt) / 3;
+        if unit(item) == DOT && wpu * 100 > em * 70 {
+            return (em * 96 + 1600).div_euclid(3200) * 32;
+        }
+    }
     if item.glyph.is_some() && unit(item) == DOT { dots(wpu) } else { wpu }
 }
 

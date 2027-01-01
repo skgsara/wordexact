@@ -1268,6 +1268,14 @@ fn mono_glyph(bm: &crate::t1::Bitmap) -> Option<CachedGlyph> {
     })
 }
 
+/// Width of the em dash in every proportional face of WP 8.1, whatever the font says: measured in its
+/// window in 37 faces.
+const WP_EM_DASH_EM: i32 = 754;
+
+fn is_printer_family(style: &FontStyle) -> bool {
+    style.family.starts_with("Printer ") || is_line_printer(style)
+}
+
 /// Width of all characters of a line printer: 16.67 to the inch (72 WPU) at its size of 8.5 pt.
 const LINE_PRINTER_WIDTH_EM: i32 = 508;
 
@@ -1317,6 +1325,9 @@ impl FontMetricsProvider for FontCatalog {
         }
         if is_line_printer(style) {
             return LINE_PRINTER_WIDTH_EM;
+        }
+        if ch == '—' && !is_printer_family(style) && !self.is_fixed_pitch(style) {
+            return WP_EM_DASH_EM;
         }
         match self.metrics_for(style) {
             Some(afm) => afm.char_width_em(ch),

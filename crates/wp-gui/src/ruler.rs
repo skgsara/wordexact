@@ -12,7 +12,7 @@ use fltk::prelude::*;
 use fltk::widget::Widget;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use wp_core::{MeasureUnit, TabAlign, TabSetDef, TabStop, Wpu};
+use wp_core::{MeasureUnit, TabAlign, TabSetDef, TabStop};
 use wp_render::ScaleRatio;
 
 /// Height of the horizontal Motif Ruler Bar in pixels.

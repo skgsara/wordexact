@@ -14,9 +14,8 @@ form of `metrics_table.rs`. Characters that WP takes from another font (its symb
 fonts) are left out.
 
   python3 scripts/measure_print_faces.py --json faces.json
-  python3 scripts/measure_print_faces.py --only dash --json dash.json
   python3 scripts/measure_print_faces.py --only symbols --faces Roman-WP Helve-WP Courier-WP --json symbols.json
-  python3 scripts/measure_print_faces.py --json faces.json --dashes dash.json --symbols symbols.json \\
+  python3 scripts/measure_print_faces.py --json faces.json --symbols symbols.json \\
       --table crates/wp-render/assets/metrics/print-faces.txt
 
 About 40 seconds a face. Needs Docker and the set-up of wp_print_reference.py.
@@ -135,26 +134,8 @@ def first_lines(ps: Path) -> dict[int, tuple[int, int]]:
     return {s: (ys[0] - 1200, ys[1] - ys[0]) for s, ys in zip(LINE_SIZES, pages)}
 
 
-DASH_SIZES = (450, 500, 550, 600, 650, 700, 720, 800, 900, 1000, 1100, 1200)
 SYMBOL_SETS = {1: range(0, 242), 4: range(0, 103), 5: range(0, 255), 6: range(0, 239), 7: range(0, 230),
                8: range(0, 219), 10: range(0, 250)}
-
-
-def print_dashes(faces: list[str], container: str) -> dict:
-    """Width of the em dash, which WP gives another share of the size above 24 point than below:
-    from sizes up to 24 point only."""
-    out = {}
-    with tempfile.TemporaryDirectory() as tmp:
-        docs = {(f, s): Path(tmp) / f"{i}_{s}.wpd" for i, f in enumerate(faces) for s in DASH_SIZES}
-        for (f, s), d in docs.items():
-            document(f, (s,), [(4, 34)], d, plain=True)
-        got = P.print_files(list(docs.values()), Path(tmp) / "ps", timeout=12, name=container)
-        for f in faces:
-            found = {s: letters(got[docs[f, s]], 1) for s in DASH_SIZES}
-            first = next((v[0][0] for v in found.values() if v), "")
-            out[f] = solve(re.sub(r"\d{4,}$", "", first), DASH_SIZES, found, [(4, 34)]).get((4, 34), [])
-            print(f"{f}: em dash {out[f]}", flush=True)
-    return out
 
 
 def print_symbols(face: str, container: str) -> dict:
@@ -210,7 +191,12 @@ def vertical(lines: dict, fixed: bool) -> tuple[int, int] | None:
     return fits[len(fits) // 2] if fits else None
 
 
-def table(faces: dict, dashes: dict, symbols: dict, known: dict[str, set[str]]) -> str:
+# WP lays the em dash out 754 wide in all its proportional faces: `?Position` in the window behind five
+# of them at 48 point, 37 faces. Its print gives other advances, in steps of 8 dots.
+EM_DASH = 754
+
+
+def table(faces: dict, symbols: dict, known: dict[str, set[str]]) -> str:
     """The text of `print-faces.txt`. `known` are characters measured already, by face."""
     low, up = accented(range(0xE0, 0x100)), accented(range(0xC0, 0xE0))
     base = {}
@@ -237,8 +223,8 @@ def table(faces: dict, dashes: dict, symbols: dict, known: dict[str, set[str]]) 
     for name, v in faces.items():
         widths = {k: next((w for w in ws if w % 2 == 0), ws[0]) for k, ws in v["widths"].items()
                   if ws[0] >= 30}  # less is no letter, but a place WP leaves empty
-        if dashes.get(name):
-            widths["4,34"] = dashes[name][len(dashes[name]) // 2]
+        if widths.get("0,105") != widths.get("0,109"):
+            widths["4,34"] = EM_DASH
         for k, letter in base.items():
             plain = widths.get(f"0,{ord(letter)}") if ord(letter) < 127 else None
             if k not in widths and plain:
@@ -278,17 +264,13 @@ def main() -> int:
     ap.add_argument("--faces", nargs="+", default=FACES)
     ap.add_argument("--json", type=Path, help="keep everything that was read, by face")
     ap.add_argument("--container", default=f"wx3_canvas_faces_{os.getpid()}")
-    ap.add_argument("--only", choices=("faces", "dash", "symbols"), default="faces", help="what to measure")
-    ap.add_argument("--table", type=Path, help="write the table from the JSON files of --json, --dashes, --symbols")
-    ap.add_argument("--dashes", type=Path)
+    ap.add_argument("--only", choices=("faces", "symbols"), default="faces", help="what to measure")
+    ap.add_argument("--table", type=Path, help="write the table from the JSON files of --json and --symbols")
     ap.add_argument("--symbols", type=Path)
     args = ap.parse_args()
     if args.table:
         read_json = lambda p: json.loads(p.read_text()) if p and p.is_file() else {}
-        args.table.write_text(table(read_json(args.json), read_json(args.dashes), read_json(args.symbols), known_widths()))
-        return 0
-    if args.only == "dash":
-        args.json.write_text(json.dumps(print_dashes(args.faces, args.container)))
+        args.table.write_text(table(read_json(args.json), read_json(args.symbols), known_widths()))
         return 0
     if args.only == "symbols":
         args.json.write_text(json.dumps({f: print_symbols(f, args.container) for f in args.faces}))
