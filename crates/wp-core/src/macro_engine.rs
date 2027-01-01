@@ -1705,6 +1705,7 @@ struct Interpreter {
     /// For `PosLineUp` and `PosLineDown`, see `macro_layout::move_by_line`.
     line_goal: Option<(usize, i32)>,
     graphics: Option<crate::macro_graphics::Draft>,
+    import: crate::macro_files::Import,
     format: Option<crate::macro_format::Draft>,
     messages: Vec<String>,
     unknown_commands: Vec<String>,
@@ -1735,6 +1736,7 @@ impl Interpreter {
             copied: None,
             line_goal: None,
             graphics: None,
+            import: Default::default(),
             format: None,
             messages: Vec::new(),
             unknown_commands: Vec::new(),
@@ -2691,6 +2693,9 @@ impl Interpreter {
             return Ok(());
         }
         if crate::macro_tables::run_grid(&lower, &args, host) {
+            return Ok(());
+        }
+        if crate::macro_files::run(&mut self.import, &lower, &args, host)? {
             return Ok(());
         }
 

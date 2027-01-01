@@ -33,6 +33,7 @@ pub mod line_number;
 pub mod line_styles;
 mod lexicon;
 pub mod macro_engine;
+pub mod macro_files;
 mod macro_format;
 mod macro_graphics;
 mod macro_layout;

@@ -1,6 +1,7 @@
 //! Headless CLI and JSON line-protocol runner for automated differential testing.
 
 mod diff;
+mod file_commands;
 mod format_commands;
 mod json_session;
 
