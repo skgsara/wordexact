@@ -13,10 +13,13 @@ metrics file. The result is `crates/wp-render/assets/metrics/print-faces.txt`, i
 form of `metrics_table.rs`. Characters that WP takes from another font (its symbol
 fonts) are left out.
 
-  python3 scripts/measure_print_faces.py --out crates/wp-render/assets/metrics/print-faces.txt
-  python3 scripts/measure_print_faces.py --faces "Roman-WP" --check
+  python3 scripts/measure_print_faces.py --json faces.json
+  python3 scripts/measure_print_faces.py --only dash --json dash.json
+  python3 scripts/measure_print_faces.py --only symbols --faces Roman-WP Helve-WP Courier-WP --json symbols.json
+  python3 scripts/measure_print_faces.py --json faces.json --dashes dash.json --symbols symbols.json \\
+      --table crates/wp-render/assets/metrics/print-faces.txt
 
-About 15 seconds a face. Needs Docker and the set-up of wp_print_reference.py.
+About 40 seconds a face. Needs Docker and the set-up of wp_print_reference.py.
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -178,13 +182,111 @@ def print_symbols(face: str, container: str) -> dict:
     return {"widths": widths, "fonts": fonts}
 
 
+HEAD = """# Character widths of faces that come with WordPerfect 8.1, in 1/1000 em, and their baselines.
+#
+# Measured by the project from WP 8.1's own PostScript (scripts/measure_print_faces.py): the advance
+# of every character at seven sizes near 61 point, and the first baseline of a page at 14 sizes. Only
+# numbers: nothing here was taken from a font file or a font metrics file, and such widths must not
+# be added. See docs/re/27-line-breaking.md, section 6.
+#
+# "vertical 722 270" gives a cap height and a depth that lead to WP's baseline at every size; only their
+# difference counts. "0,33 333 408" gives the widths of WP character set 0, numbers 33, 34 and so on.
+# "like" names the face that has the characters which WP takes from its symbol fonts.
+"""
+
+
+def split_line(s: int, cap: int, depth: int, leading: int) -> int:
+    """Room above the baseline, as `measure::line_split` computes it."""
+    wpu = lambda v: (2 * v * s + 3000) // 6000
+    em, c, d = s // 3, wpu(cap), wpu(depth)
+    rest = em - c - d
+    return em + leading - (d + rest // 2 + rest % 2 - leading // 2)
+
+
+def vertical(lines: dict, fixed: bool) -> tuple[int, int] | None:
+    seen = [(int(s), v[0]) for s, v in lines.items()]
+    fits = [(c, d) for c in range(500, 900) for d in range(100, 400)
+            if all(split_line(s, c, d, 0 if fixed else 24) == a for s, a in seen)]
+    return fits[len(fits) // 2] if fits else None
+
+
+def table(faces: dict, dashes: dict, symbols: dict, known: dict[str, set[str]]) -> str:
+    """The text of `print-faces.txt`. `known` are characters measured already, by face."""
+    low, up = accented(range(0xE0, 0x100)), accented(range(0xC0, 0xE0))
+    base = {}
+    for codes, chars in ((range(0xE0, 0x100), low), (range(0xC0, 0xE0), up)):
+        text = [c for c in bytes(codes).decode("cp1252") if c not in "\xd7\xf7"]
+        if len(text) == len(chars):
+            base |= {f"{s},{n}": unicodedata.normalize("NFD", c)[0] for (s, n), c in zip(chars, text)}
+    out = [HEAD]
+
+    def rows(widths: dict[str, int]) -> None:
+        runs: list[tuple[int, int, list[int]]] = []
+        for st, n in sorted(tuple(int(x) for x in k.split(",")) for k in widths):
+            w = widths[f"{st},{n}"]
+            if runs and runs[-1][0] == st and runs[-1][1] + len(runs[-1][2]) == n and len(runs[-1][2]) < 20:
+                runs[-1][2].append(w)
+            else:
+                runs.append((st, n, [w]))
+        out.extend(f"{st},{n} " + " ".join(map(str, ws)) for st, n, ws in runs)
+
+    for name, v in symbols.items():
+        out.append(f"face WP Symbols {name}")
+        rows({k: w[len(w) // 2] for k, w in v["widths"].items()})
+        out.append("")
+    for name, v in faces.items():
+        widths = {k: next((w for w in ws if w % 2 == 0), ws[0]) for k, ws in v["widths"].items()
+                  if ws[0] >= 30}  # less is no letter, but a place WP leaves empty
+        if dashes.get(name):
+            widths["4,34"] = dashes[name][len(dashes[name]) // 2]
+        for k, letter in base.items():
+            plain = widths.get(f"0,{ord(letter)}") if ord(letter) < 127 else None
+            if k not in widths and plain:
+                widths[k] = plain
+        fixed = len({widths.get(f"0,{n}") for n in range(40, 120)}) == 1
+        out.append(f"face {name}")
+        if fixed:
+            out.append("fixed")
+        fit = vertical(v["lines"], fixed)
+        if fit:
+            out.append(f"vertical {fit[0]} {fit[1]}")
+        sans = re.search("helve|zurich|humanist|gothic|aachen", name.lower())
+        kind = "Courier-WP" if fixed else "Helve-WP" if sans else "Roman-WP"
+        if kind in symbols:
+            out.append(f"like WP Symbols {kind}")
+        rows({k: w for k, w in widths.items() if k not in known.get(name, ())})
+        out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+def known_widths() -> dict[str, set[str]]:
+    """Characters of each face in `wp-faces.txt`."""
+    out: dict[str, set[str]] = {}
+    name = ""
+    for line in (TABLES / "wp-faces.txt").read_text().splitlines():
+        if line.startswith("face "):
+            name = line[5:].strip()
+        elif re.match(r"\d+,\d+ ", line):
+            key, *ws = line.split()
+            st, n = key.split(",")
+            out.setdefault(name, set()).update(f"{st},{int(n) + i}" for i in range(len(ws)))
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--faces", nargs="+", default=FACES)
     ap.add_argument("--json", type=Path, help="keep everything that was read, by face")
     ap.add_argument("--container", default=f"wx3_canvas_faces_{os.getpid()}")
     ap.add_argument("--only", choices=("faces", "dash", "symbols"), default="faces", help="what to measure")
+    ap.add_argument("--table", type=Path, help="write the table from the JSON files of --json, --dashes, --symbols")
+    ap.add_argument("--dashes", type=Path)
+    ap.add_argument("--symbols", type=Path)
     args = ap.parse_args()
+    if args.table:
+        read_json = lambda p: json.loads(p.read_text()) if p and p.is_file() else {}
+        args.table.write_text(table(read_json(args.json), read_json(args.dashes), read_json(args.symbols), known_widths()))
+        return 0
     if args.only == "dash":
         args.json.write_text(json.dumps(print_dashes(args.faces, args.container)))
         return 0

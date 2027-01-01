@@ -27,8 +27,10 @@ use wp_core::wp_charsets::wp_extended_char_to_unicode;
 type Faces = HashMap<String, Rc<FaceWidths>>;
 
 const PRINTER_FACES: &str = include_str!("../assets/metrics/printer-faces.txt");
-/// Faces that come with WP 8.1, measured in the same way.
-const WP_FACES: &str = include_str!("../assets/metrics/wp-faces.txt");
+/// Faces that come with WP 8.1, measured in the same way: first from its window, then, for more
+/// characters and faces and for the baselines, from its print.
+const WP_FACES: &str =
+    concat!(include_str!("../assets/metrics/wp-faces.txt"), "\n", include_str!("../assets/metrics/print-faces.txt"));
 
 /// Widths of one face.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
