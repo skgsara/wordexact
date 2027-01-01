@@ -100,6 +100,11 @@ fn style(kind: &Kind) -> LineStyle {
     }
 }
 
+/// The lines of a style of the list.
+pub(crate) fn look(name: &str) -> Option<LineStyle> {
+    STYLES.iter().find(|s| s.0 == name).map(|s| style(&s.1))
+}
+
 /// The packet of a style of the list, added if the document does not have it.
 pub(crate) fn packet(prefix: &mut WpdPrefix, name: &str) -> Option<u16> {
     let (name, kind) = STYLES.iter().find(|s| s.0.eq_ignore_ascii_case(name.trim()))?;

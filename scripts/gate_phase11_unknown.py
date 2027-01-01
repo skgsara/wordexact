@@ -428,11 +428,52 @@ HardReturn ()
 ''')
 
 
+def shapes(s):
+    """Every shape of Insert > Shape, with each kind of line, fill, end and shadow (docs/re/38)."""
+    s.text("Shapes")
+    s.enter()
+    for command in (
+          {"shape": "line", "points": [[1500, 2000], [3500, 2400]], "ends": ["arrow", "round"], "line_width_wpu": 48},
+          {"shape": "polyline", "points": [[4000, 2000], [5000, 2800], [6000, 2100]], "dash": 8},
+          {"shape": "polygon", "points": [[6500, 2000], [8500, 2200], [7000, 3200]], "pattern": 7},
+          {"shape": "rectangle", "points": [[1500, 4000], [3500, 5000]], "shadow": "bottom_right"},
+          {"shape": "rounded_rectangle", "points": [[4000, 4000], [6000, 5000]], "gradient": ["linear", 45, 50, 50]},
+          {"shape": "circle", "points": [[6500, 4000], [7700, 4900]], "fill": False},
+          {"shape": "ellipse", "points": [[1500, 6000], [3500, 7000]], "gradient": ["radial", 0, 25, 25]},
+          {"shape": "arrow", "points": [[4000, 6000], [6000, 7000]], "line_rgb": [255, 0, 0]},
+          {"shape": "arrow", "points": [[8500, 6000], [6500, 7000]], "line_width_wpu": 0}):
+        s.send(cmd="insert_shape", **command)
+
+
+def styled_boxes(s):
+    """Boxes of WP's styles with their commands; lines of its list; a bar code."""
+    s.text("Boxes")
+    s.enter()
+    for command in (
+          {"style": "Text Box", "text": "turned", "text_turns": 1, "height_wpu": 900},
+          {"style": "Sticky Note Text", "text": "a note", "x_wpu": 2000, "y_wpu": 4000},
+          {"style": "Inline Text", "text": "in the line"}, {"style": "Draw Object Text", "text": "over it"},
+          {"style": "User", "text": "user", "horizontal": "left", "wrap": "contour", "wrap_side": "both"},
+          {"style": "Table", "text": "table", "anchor": "page", "horizontal": "center", "vertical": "center"},
+          {"style": "Button", "text": "OK"}):
+        s.send(cmd="insert_styled_box", **command)
+    at = s.send(cmd="insert_image_box", synthetic="png_gradient", **{"def": IMAGE_BOX}, caption="Turned")
+    at = cursor(s) - 1
+    s.send(cmd="edit_box", token_index=at, image_degrees=30, mirror=[True, False], contrast_percent=40,
+           image_shift_percent=[10, -10], caption_turns=1, caption_side="right",
+           looks={"border": "Shadow", "fill": "10% Fill", "fill_colors": [[255, 0, 0, 30], [255, 255, 255, 100]]})
+    s.send(cmd="insert_custom_line", style="Triple 1", space_wpu=[100, 200])
+    s.send(cmd="insert_custom_line", style="Dashed", vertical=True, x_wpu=900, y_wpu=3000, length_wpu=4000, rgb=[0, 0, 255])
+    s.text("ZIP ")
+    s.send(cmd="insert_bar_code", digits="84057-1234")
+    s.text(" end")
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options)}
+    format_menu, note_options, shapes, styled_boxes)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:

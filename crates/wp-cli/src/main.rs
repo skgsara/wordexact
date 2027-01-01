@@ -2,6 +2,7 @@
 
 mod diff;
 mod format_commands;
+mod graphics_commands;
 mod json_session;
 
 pub use json_session::{Command, JsonSession};

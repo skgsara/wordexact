@@ -6036,7 +6036,7 @@ fn takes_room(tok: &Token) -> bool {
                 || rv.is_hard_eol_soft_page()
                 || rv.inline_number_on().is_some()
                 || rv.overstrike_chars().is_some()
-                || crate::native_graphics::is_graphics_code(rv)
+                || boxes::is_drawn(rv)
         }
         _ => true,
     }
@@ -7821,7 +7821,7 @@ fn layout_single_page(
                         || rv.counter_op().is_some_and(|(_, op)| !matches!(op, crate::codes::CounterCode::Set(..)))
                         || rv.inline_number_on().is_some()
                         || rv.graphics_box_full().is_some()
-                        || crate::native_graphics::is_graphics_code(rv)
+                        || boxes::is_drawn(rv)
                         || rv.merge_code().is_some()
                         || rv.hidden_text().is_some()
                         || rv.overstrike_chars().is_some()

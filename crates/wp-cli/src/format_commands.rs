@@ -27,7 +27,7 @@ pub struct Looks {
 }
 
 impl Looks {
-    fn choice(&self) -> Result<BorderFill, String> {
+    pub fn choice(&self) -> Result<BorderFill, String> {
         let border = self.border.as_ref().map(|n| BorderStyle::by_name(n).ok_or(format!("no border style {n}")));
         let fill = self.fill.as_ref().map(|n| FillStyle::by_name(n).ok_or(format!("no fill style {n}")));
         Ok(BorderFill {

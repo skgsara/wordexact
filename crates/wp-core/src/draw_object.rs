@@ -138,9 +138,9 @@ pub struct ShapeFill {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowSide {
     TopLeft = 1,
-    BottomRight = 2,
-    TopRight = 3,
-    BottomLeft = 4,
+    BottomLeft = 2,
+    BottomRight = 3,
+    TopRight = 4,
 }
 
 impl ShadowSide {
@@ -324,7 +324,7 @@ impl DrawObject {
 
     fn frame(&self) -> Frame {
         let (w, h) = (i32::from(self.size.0), i32::from(self.size.1));
-        let width = self.line.map_or(0, |l| i32::from(l.width));
+        let width = i32::from(self.line.map_or(THIN_LINE, |l| l.width));
         // How far the shape reaches out of its area: left, bottom, right, top.
         let mut out = [0i32; 4];
         if self.is_area() {

@@ -1,0 +1,413 @@
+//! Commands for graphics in `wp-cli json`: shapes, lines, boxes of WP's styles, bar codes
+//! (docs/re/38-graphics.md).
+
+use crate::format_commands::Looks;
+use serde::{Deserialize, Serialize};
+use wp_core::draw_object::{LineEnd, ShadowSide, ShapeFill, ShapeKind, ShapeLine, ShapeShadow, SHADOW_RGB, SHADOW_WPU, THIN_LINE};
+use wp_core::fill::{FillKind, GradientShape};
+use wp_core::native_graphics::{BoxSpec, LineSpec, BOX_STYLES};
+use wp_core::Document;
+
+/// A change of the look of a shape. What is left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ShapeLook {
+    /// 0 for no line.
+    line_width_wpu: Option<u16>,
+    /// 0 to 14, in the order of WP's list.
+    dash: Option<u8>,
+    line_rgb: Option<[u8; 3]>,
+    /// `false` for no fill.
+    fill: Option<bool>,
+    fill_rgb: Option<[u8; 3]>,
+    back_rgb: Option<[u8; 3]>,
+    /// WP's pattern number, 0 for one color.
+    pattern: Option<u8>,
+    /// Shape (`linear`, `radial`, `rectangular`), angle, and center in percent from the left and top.
+    gradient: Option<(String, i16, u16, u16)>,
+    /// `flat`, `round`, `square` or `arrow` for the start and the end.
+    ends: Option<[String; 2]>,
+    /// `none`, `top_left`, `bottom_left`, `bottom_right` or `top_right`.
+    shadow: Option<String>,
+    shadow_rgb: Option<[u8; 3]>,
+}
+
+impl ShapeLook {
+    fn apply(&self, b: &mut BoxSpec) -> Result<(), String> {
+        let end = |name: &String| {
+            Ok(match name.as_str() {
+                "flat" => LineEnd::Flat,
+                "round" => LineEnd::Round,
+                "square" => LineEnd::Square,
+                "arrow" => LineEnd::Arrow,
+                _ => return Err(format!("no line end {name}")),
+            })
+        };
+        let ends = match &self.ends {
+            Some([a, b]) => Some([end(a)?, end(b)?]),
+            None => None,
+        };
+        let shadow = match self.shadow.as_deref() {
+            None => None,
+            Some("none") => Some(None),
+            Some("top_left") => Some(Some(ShadowSide::TopLeft)),
+            Some("bottom_left") => Some(Some(ShadowSide::BottomLeft)),
+            Some("bottom_right") => Some(Some(ShadowSide::BottomRight)),
+            Some("top_right") => Some(Some(ShadowSide::TopRight)),
+            Some(other) => return Err(format!("no shadow {other}")),
+        };
+        let gradient = match &self.gradient {
+            None => None,
+            Some((shape, degrees, x, y)) => {
+                let shape = match shape.as_str() {
+                    "linear" => GradientShape::Linear,
+                    "radial" => GradientShape::Radial,
+                    "rectangular" => GradientShape::Rectangular,
+                    _ => return Err(format!("no gradient {shape}")),
+                };
+                let part = |p: u16| (u32::from(p.min(100)) * 65_535 / 100) as u16;
+                Some(FillKind::Gradient { shape, steps: 0, degrees: *degrees, center: (part(*x), part(*y)) })
+            }
+        };
+        b.change_shape(|s| {
+            let mut line = s.line.unwrap_or(ShapeLine { width: THIN_LINE, dash: 0, rgb: [0; 3] });
+            line.width = self.line_width_wpu.unwrap_or(line.width);
+            line.dash = self.dash.unwrap_or(line.dash).min(wp_core::draw_object::DASH_STYLES - 1);
+            line.rgb = self.line_rgb.unwrap_or(line.rgb);
+            if s.line.is_some() || self.line_width_wpu.is_some() {
+                s.line = (line.width > 0).then_some(line);
+            }
+            if !s.kind.is_open() {
+                let old = s.fill;
+                let mut fill = old.unwrap_or(ShapeFill { fg: wp_core::draw_object::NEW_FILL, bg: [255; 3], kind: None });
+                fill.fg = self.fill_rgb.unwrap_or(fill.fg);
+                fill.bg = self.back_rgb.unwrap_or(fill.bg);
+                if let Some(n) = self.pattern {
+                    fill.kind = (1..=31).contains(&n).then_some(FillKind::Pattern(n));
+                }
+                fill.kind = gradient.or(fill.kind);
+                s.fill = self.fill.unwrap_or(old.is_some()).then_some(fill);
+            }
+            s.ends = ends.unwrap_or(s.ends);
+            if let Some(side) = shadow {
+                let old = s.shadow;
+                s.shadow = side.map(|side| ShapeShadow {
+                    side,
+                    dx: old.map_or(SHADOW_WPU, |o| o.dx),
+                    dy: old.map_or(SHADOW_WPU, |o| o.dy),
+                    rgb: old.map_or(SHADOW_RGB, |o| o.rgb),
+                });
+            }
+            if let (Some(shadow), Some(rgb)) = (&mut s.shadow, self.shadow_rgb) {
+                shadow.rgb = rgb;
+            }
+        });
+        Ok(())
+    }
+}
+
+/// A change of a graphics line.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LineLook {
+    vertical: Option<bool>,
+    /// A name of WP's Line Style list.
+    style: Option<String>,
+    thickness_wpu: Option<u16>,
+    rgb: Option<[u8; 3]>,
+    length_wpu: Option<u16>,
+    /// `left`, `right`, `center`, `full` or `set`; for vertical lines `top`, `bottom` and so on.
+    horizontal: Option<String>,
+    vertical_position: Option<String>,
+    x_wpu: Option<i16>,
+    y_wpu: Option<i16>,
+    space_wpu: Option<[u16; 2]>,
+}
+
+fn side(name: &str) -> Result<u8, String> {
+    Ok(match name {
+        "set" => 0,
+        "left" | "top" => 1,
+        "right" | "bottom" => 1 | 1 << 2,
+        "center" => 1 | 2 << 2,
+        "full" => 1 | 3 << 2,
+        "baseline" => 2,
+        _ => return Err(format!("no position {name}")),
+    })
+}
+
+impl LineLook {
+    fn apply(&self, l: &mut LineSpec) -> Result<(), String> {
+        if self.vertical.is_some_and(|v| v != l.vertical) {
+            *l = if l.vertical { LineSpec::horizontal() } else { LineSpec::vertical() };
+        }
+        if let Some(name) = &self.style {
+            if !l.set_style(name) {
+                return Err(format!("no line style {name}"));
+            }
+        }
+        l.thickness = self.thickness_wpu.unwrap_or(l.thickness);
+        if let Some(rgb) = self.rgb {
+            (l.rgb, l.style_color) = (rgb, false);
+        }
+        l.length = self.length_wpu.unwrap_or(l.length);
+        if let Some(name) = &self.horizontal {
+            l.h_flags = side(name)?;
+        }
+        if let Some(name) = &self.vertical_position {
+            l.v_flags = side(name)?;
+        }
+        if let Some(x) = self.x_wpu {
+            (l.h_flags, l.h_offset) = (0, x);
+        }
+        if let Some(y) = self.y_wpu {
+            (l.v_flags, l.v_offset) = (0, y);
+        }
+        l.space = self.space_wpu.unwrap_or(l.space);
+        Ok(())
+    }
+}
+
+/// A change of a box, in WP's own terms. What is left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoxLook {
+    /// `page`, `paragraph` or `character`.
+    anchor: Option<String>,
+    horizontal: Option<String>,
+    vertical: Option<String>,
+    x_wpu: Option<i16>,
+    y_wpu: Option<i16>,
+    /// 0 for the size of the content.
+    width_wpu: Option<u16>,
+    height_wpu: Option<u16>,
+    /// `square`, `contour`, `neither`, `behind` or `front`, and the side text runs on.
+    wrap: Option<String>,
+    wrap_side: Option<String>,
+    /// Quarter turns of text counterclockwise, or degrees of a picture.
+    text_turns: Option<u8>,
+    image_degrees: Option<i16>,
+    mirror: Option<[bool; 2]>,
+    image_scale_percent: Option<[u16; 2]>,
+    image_shift_percent: Option<[i16; 2]>,
+    brightness_percent: Option<i16>,
+    contrast_percent: Option<i16>,
+    black_and_white: Option<bool>,
+    invert: Option<bool>,
+    caption_side: Option<String>,
+    caption_turns: Option<u8>,
+}
+
+impl BoxLook {
+    fn apply(&self, b: &mut BoxSpec) -> Result<(), String> {
+        if let Some(anchor) = &self.anchor {
+            let kind = match anchor.as_str() {
+                "page" => 0,
+                "paragraph" => 1,
+                "character" => 2,
+                _ => return Err(format!("no anchor {anchor}")),
+            };
+            b.set_anchor(kind);
+        }
+        if let Some(name) = &self.horizontal {
+            (b.h_flags, b.h_offset) = (side(name)?, 0);
+        }
+        if let Some(name) = &self.vertical {
+            (b.v_flags, b.v_offset) = (b.v_flags & 0x20 | side(name)?, 0);
+        }
+        b.h_offset = self.x_wpu.unwrap_or(b.h_offset);
+        b.v_offset = self.y_wpu.unwrap_or(b.v_offset);
+        for (size, new) in [(&mut b.width, self.width_wpu), (&mut b.height, self.height_wpu)] {
+            match new {
+                Some(0) => size.0 = 1,
+                Some(v) => *size = (0, v),
+                None => {}
+            }
+        }
+        if self.wrap.is_some() || self.wrap_side.is_some() {
+            let side = match self.wrap_side.as_deref() {
+                None | Some("largest") => 0,
+                Some("left") => 1,
+                Some("right") => 2,
+                Some("both") => 5,
+                Some(other) => return Err(format!("no side {other}")),
+            };
+            match self.wrap.as_deref().unwrap_or("square") {
+                "square" => b.wrap = side,
+                "contour" => b.wrap = 0x10 | side,
+                "neither" => b.wrap = 3,
+                "behind" => b.set_before_text(false),
+                "front" => b.set_before_text(true),
+                other => return Err(format!("no wrapping {other}")),
+            }
+        }
+        b.text_turns = self.text_turns.map_or(b.text_turns, |t| t & 3);
+        b.turn = self.image_degrees.map_or(b.turn, |d| i32::from(d.rem_euclid(360)) << 16);
+        if let Some([x, y]) = self.mirror {
+            b.image_flags = b.image_flags & 0x3F | u8::from(x) << 7 | u8::from(y) << 6;
+        }
+        let part = |v: i32| v * 65_536 / 100;
+        if let Some([x, y]) = self.image_scale_percent {
+            b.scale = (part(x.min(999).into()), part(y.min(999).into()));
+        }
+        if let Some([x, y]) = self.image_shift_percent {
+            b.shift = (part(x.into()), part(y.into()));
+        }
+        b.brightness = self.brightness_percent.map_or(b.brightness, |v| part(v.clamp(-100, 100).into()));
+        b.contrast = self.contrast_percent.map_or(b.contrast, |v| part(v.clamp(-100, 100).into()));
+        for (bit, on) in [(8, self.black_and_white), (4, self.invert)] {
+            if let Some(on) = on {
+                b.image_flags = b.image_flags & !bit | if on { bit } else { 0 };
+            }
+        }
+        if let Some(name) = &self.caption_side {
+            let side = ["left", "right", "top", "bottom"].iter().position(|n| n == name).ok_or("no such caption side")?;
+            b.caption_flags = b.caption_flags & !3 | side as u8;
+        }
+        b.caption_turns = self.caption_turns.map_or(b.caption_turns, |t| t & 3);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum GraphicsCommand {
+    /// Insert > Shape: two places of the mouse in WPU on the page, or the corners of a polyline or polygon.
+    InsertShape {
+        /// `line`, `polyline`, `polygon`, `rectangle`, `rounded_rectangle`, `circle`, `ellipse`, `arrow`.
+        shape: String,
+        points: Vec<[i32; 2]>,
+        #[serde(flatten)]
+        look: ShapeLook,
+    },
+    ChangeShape {
+        token_index: usize,
+        #[serde(flatten)]
+        look: ShapeLook,
+    },
+    /// Insert > Shape > Custom Line.
+    InsertCustomLine {
+        #[serde(flatten)]
+        look: LineLook,
+    },
+    ChangeGraphicsLine {
+        token_index: usize,
+        #[serde(flatten)]
+        look: LineLook,
+    },
+    /// Insert > Graphics > Custom Box: an empty box of one of WP's styles, with text or a picture.
+    InsertStyledBox {
+        style: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        image: Option<std::path::PathBuf>,
+        #[serde(flatten)]
+        look: BoxLook,
+    },
+    /// The box commands of WP's Graphics menu on the property bar.
+    EditBox {
+        token_index: usize,
+        #[serde(default)]
+        style: Option<String>,
+        #[serde(default)]
+        looks: Option<Looks>,
+        #[serde(default)]
+        caption: Option<String>,
+        #[serde(flatten)]
+        look: BoxLook,
+    },
+    /// Insert > Other > Bar Code.
+    InsertBarCode { digits: String },
+}
+
+fn style_number(name: &str) -> Result<i16, String> {
+    let found = BOX_STYLES.iter().find(|s| s.1.eq_ignore_ascii_case(name));
+    found.map(|s| s.0).ok_or(format!("no box style {name}"))
+}
+
+impl GraphicsCommand {
+    pub fn run(self, doc: &mut Document) -> Result<serde_json::Value, String> {
+        let place = |at: usize| Ok(serde_json::json!({ "ok": true, "token_index": at }));
+        /// Apply a change that may be refused.
+        fn change<T: Default>(ok: bool, result: Result<T, String>) -> Result<serde_json::Value, String> {
+            result.map(|_| serde_json::json!({ "ok": ok }))
+        }
+        match self {
+            Self::InsertShape { shape, points, look } => {
+                let kind = match shape.as_str() {
+                    "line" => ShapeKind::Line,
+                    "polyline" => ShapeKind::Polyline,
+                    "polygon" => ShapeKind::Polygon,
+                    "rectangle" => ShapeKind::Rectangle,
+                    "rounded_rectangle" => ShapeKind::RoundedRectangle,
+                    "circle" => ShapeKind::Circle,
+                    "ellipse" => ShapeKind::Ellipse,
+                    "arrow" => ShapeKind::Arrow,
+                    _ => return Err(format!("no shape {shape}")),
+                };
+                let at = doc.insert_shape(kind, &points).ok_or("a shape needs two different places")?;
+                let mut result = Ok(());
+                doc.change_box(at, |b| result = look.apply(b));
+                result?;
+                place(at)
+            }
+            Self::ChangeShape { token_index, look } => {
+                if doc.box_at(token_index).is_none_or(|b| b.shape.is_none()) {
+                    return Err("there is no shape at token_index".into());
+                }
+                let mut result = Ok(());
+                let ok = doc.change_box(token_index, |b| result = look.apply(b));
+                change(ok, result)
+            }
+            Self::InsertCustomLine { look } => {
+                let mut line = LineSpec::horizontal();
+                look.apply(&mut line)?;
+                doc.insert_graphics_line(&line);
+                place(doc.cursor().saturating_sub(1))
+            }
+            Self::ChangeGraphicsLine { token_index, look } => {
+                let mut line = doc.graphics_line_at(token_index).ok_or("there is no line at token_index")?;
+                look.apply(&mut line)?;
+                change(doc.set_graphics_line(token_index, &line), Ok(()))
+            }
+            Self::InsertStyledBox { style, text, image, look } => {
+                let at = doc.insert_styled_box(style_number(&style)?);
+                if let Some(text) = text {
+                    let equation = doc.box_at(at).is_some_and(|b| b.content == wp_core::native_graphics::CONTENT_EQUATION);
+                    doc.set_box_source(at, &wp_core::text_with_numbers(&text), equation);
+                }
+                if let Some(path) = image {
+                    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    if !doc.set_box_picture(at, Some(&bytes)) {
+                        return Err(format!("{} is no picture wordexact can read", path.display()));
+                    }
+                }
+                let mut result = Ok(());
+                doc.change_box(at, |b| result = look.apply(b));
+                result?;
+                place(at)
+            }
+            Self::EditBox { token_index, style, looks, caption, look } => {
+                if doc.box_at(token_index).is_none() {
+                    return Err("there is no box at token_index".into());
+                }
+                if let Some(style) = style {
+                    doc.set_box_style(token_index, style_number(&style)?);
+                }
+                if let Some(looks) = looks {
+                    doc.set_box_looks(token_index, &looks.choice()?);
+                }
+                if let Some(caption) = caption {
+                    doc.set_box_caption(token_index, &caption);
+                }
+                let mut result = Ok(());
+                let ok = doc.change_box(token_index, |b| result = look.apply(b));
+                change(ok, result)
+            }
+            Self::InsertBarCode { digits } => {
+                if !doc.insert_bar_code(&digits) {
+                    return Err("a ZIP code has 5, 9 or 11 digits".into());
+                }
+                place(doc.cursor().saturating_sub(1))
+            }
+        }
+    }
+}

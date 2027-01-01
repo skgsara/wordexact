@@ -993,6 +993,9 @@ pub enum Command {
     /// Commands of the Format menu, read by [`Command::parse`].
     #[serde(skip)]
     Format(crate::format_commands::FormatCommand),
+    /// Commands for graphics, read by [`Command::parse`].
+    #[serde(skip)]
+    Graphics(crate::graphics_commands::GraphicsCommand),
 }
 
 impl Command {
@@ -1000,7 +1003,11 @@ impl Command {
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json).or_else(|err| match serde_json::from_str(json) {
             Ok(command) => Ok(Self::Format(command)),
-            Err(other) if other.to_string().starts_with("unknown variant") => Err(err),
+            Err(other) if other.to_string().starts_with("unknown variant") => match serde_json::from_str(json) {
+                Ok(command) => Ok(Self::Graphics(command)),
+                Err(other) if other.to_string().starts_with("unknown variant") => Err(err),
+                Err(other) => Err(other),
+            },
             Err(other) => Err(other),
         })
     }
@@ -3227,6 +3234,11 @@ impl JsonSession {
                 Ok(serde_json::json!({ "ok": true, "mode": mode }))
             }
             Command::Format(command) => {
+                let done = command.run(&mut self.doc)?;
+                self.sync_render_selection();
+                Ok(done)
+            }
+            Command::Graphics(command) => {
                 let done = command.run(&mut self.doc)?;
                 self.sync_render_selection();
                 Ok(done)

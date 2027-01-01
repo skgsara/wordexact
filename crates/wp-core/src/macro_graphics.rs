@@ -90,6 +90,11 @@ fn box_style(name: &str) -> i16 {
 /// Run a graphics command. `false`: not a command of this module.
 pub(crate) fn run(draft: &mut Option<Draft>, name: &str, args: &Args, doc: &mut Document) -> bool {
     match name {
+        // A ZIP code; the second argument allows a merge field, which is not supported.
+        "barcodepostnet" => {
+            let zip = args.first().map(|a| a.1.as_string()).unwrap_or_default();
+            doc.insert_bar_code(&zip);
+        }
         "hlinecreate" => doc.insert_graphics_line(&LineSpec::horizontal()),
         "vlinecreate" => doc.insert_graphics_line(&LineSpec::vertical()),
         "graphicslinecreate" => {

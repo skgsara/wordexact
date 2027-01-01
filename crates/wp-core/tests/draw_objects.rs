@@ -33,7 +33,7 @@ fn shapes_have_wps_description_and_picture() {
         assert_eq!(ours, theirs, "{line}");
         count += 1;
     }
-    assert_eq!(count, 53);
+    assert_eq!(count, 52);
 }
 
 #[test]

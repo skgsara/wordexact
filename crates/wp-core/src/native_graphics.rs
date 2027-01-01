@@ -4,7 +4,7 @@
 //! The byte layouts are described in `docs/re/23-native-graphics.md`. All of them were read from
 //! files that WP 8.1 wrote.
 
-use crate::draw_object::{DrawObject, LAYER_IN_FRONT};
+use crate::draw_object::{DrawObject, LAYER_BEHIND, LAYER_IN_FRONT};
 use crate::picture_change::{PictureChange, DEFAULT_THRESHOLD};
 use crate::fill::{FillKind, FillPattern, GradientShape};
 use crate::codes::{
@@ -198,6 +198,12 @@ pub struct BoxSpec {
     pub caption_offset: i16,
     pub caption_width: (u8, u16),
     pub border: Option<Border>,
+    /// Packets of the border and fill styles in force, or to be used; 0 for none. A change of `border`
+    /// or `fill` alone makes a new style.
+    pub border_pid: u16,
+    pub fill_pid: u16,
+    /// Colors in place of those of the fill style: foreground and background, with shade in percent.
+    pub fill_colors: Option<[[u8; 4]; 2]>,
     pub fill: Option<[u8; 3]>,
     /// How `fill` is painted if it is not one color; `fill` is then the average.
     pub fill_pattern: Option<FillPattern>,
@@ -243,7 +249,11 @@ pub struct LineSpec {
     /// Space above and below, or left and right of a vertical line.
     pub space: [u16; 2],
     pub rgb: [u8; 3],
+    /// The line has the color of its style, and not `rgb`.
+    pub style_color: bool,
     pub style: LineStyle,
+    /// The name of the style in WP's list, if it is one of them.
+    pub style_name: Option<&'static str>,
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -418,6 +428,9 @@ impl BoxSpec {
             caption_offset: 0,
             caption_width: (2, 0xFFFF),
             border: None,
+            border_pid: 0,
+            fill_pid: 0,
+            fill_colors: None,
             fill: None,
             fill_pattern: None,
             wrap: 0,
@@ -509,7 +522,8 @@ impl BoxSpec {
         let c = f.next().filter(|c| c.len() >= 7)?;
         (s.caption_flags, s.caption_width, s.caption_offset) = (c[1], (c[2] & 3, u16_at(c, 3)?), i16_at(c, 5)?);
         s.caption_turns = c[2] >> 2 & 3;
-        s.border = kid(PACKET_BORDER).and_then(|k| read_border(prefix, k));
+        s.border_pid = kid(PACKET_BORDER).unwrap_or(0);
+        s.border = read_border(prefix, s.border_pid);
         s.set_fill_style(prefix, kid(PACKET_FILL).unwrap_or(0));
         if let Some(own) = f.next().filter(|b| b.len() > 5) {
             // The spacing of the style replaces that of its border.
@@ -565,7 +579,7 @@ impl BoxSpec {
         }
         if let Some(b) = section(0x0800) {
             if let Some(pid) = changed_packet(b, pids) {
-                self.border = read_border(prefix, pid);
+                (self.border_pid, self.border) = (pid, read_border(prefix, pid));
             }
             self.apply_border(b, pids, prefix);
         }
@@ -681,6 +695,7 @@ impl BoxSpec {
 
     fn set_fill_style(&mut self, prefix: &WpdPrefix, pid: u16) {
         let fill = read_fill(prefix, pid);
+        (self.fill_pid, self.fill_colors) = (pid, None);
         self.fill = fill.map(|f| f.0);
         self.fill_pattern = fill.and_then(|f| f.1);
     }
@@ -691,6 +706,7 @@ impl BoxSpec {
         f.take(0x8000, 2);
         if f.flags & 0x4000 != 0 {
             let c = Changes::new(f.data.get(2..)?)?.take(0x8000, 8)?;
+            self.fill_colors = Some([*c.first_chunk()?, *c[4..].first_chunk()?]);
             let bg = tint([c[4], c[5], c[6]], c[7]);
             let share = u32::from(c[3].min(100));
             let fg = std::array::from_fn(|i| {
@@ -851,6 +867,8 @@ impl LineSpec {
                 Some(c) if use_color => tint([c[0], c[1], c[2]], c[3]),
                 _ => style.color(),
             },
+            style_color: !use_color,
+            style_name: rv.prefix_ids().first().and_then(|&p| crate::line_styles::name_of(prefix, p)),
             style,
         })
     }
@@ -867,7 +885,9 @@ impl LineSpec {
             length: 7800,
             space: [0; 2],
             rgb: [0; 3],
+            style_color: false,
             style: LineStyle::system(0),
+            style_name: Some("Single"),
         }
     }
 
@@ -899,9 +919,22 @@ impl LineSpec {
         l
     }
 
+    /// Use a style of WP's list, with its thickness and color.
+    pub fn set_style(&mut self, name: &str) -> bool {
+        let Some((name, style)) = crate::line_styles::by_name(name).and_then(|n| Some((n, crate::line_styles::look(n)?))) else {
+            return false;
+        };
+        self.thickness = style.thickness().clamp(0, 0xFFFF) as u16;
+        self.rgb = style.color();
+        (self.style, self.style_name, self.style_color) = (style, Some(name), true);
+        true
+    }
+
     /// Build the code and add the packets it needs.
     pub fn write(&self, prefix: &mut WpdPrefix) -> RawVariableFunction {
-        let style = ensure_line_style(prefix, &self.style);
+        let is_named = |name: &&str| crate::line_styles::look(name).is_some_and(|s| s == self.style);
+        let named = self.style_name.filter(is_named).and_then(|name| crate::line_styles::packet(prefix, name));
+        let style = named.unwrap_or_else(|| ensure_line_style(prefix, &self.style));
         let companion = ensure_packet(prefix, PACKET_LINE_COMPANION, 0, vec![0, 0]);
         let changed = i32::from(self.thickness) != self.style.thickness();
         let mut nd = vec![0; 14];
@@ -912,7 +945,7 @@ impl LineSpec {
         for v in [self.thickness, self.length, self.space[0], self.space[1]] {
             nd.extend(v.to_le_bytes());
         }
-        nd.extend([5, 0, 1]);
+        nd.extend([5, 0, u8::from(!self.style_color)]);
         nd.extend(self.rgb);
         nd.extend([100, 0, 0]);
         code(3, &[style, companion], &nd)
@@ -1356,6 +1389,16 @@ impl BoxSpec {
         }
     }
 
+    /// The section of the fill: whether there is a style, and the colors in place of its own.
+    fn fill_section(&self, one: u8) -> Vec<u8> {
+        let mut d = vec![0, if self.fill_colors.is_some() { 0xC0 } else { 0x80 }, 1, one];
+        if let Some(colors) = self.fill_colors {
+            d.extend([0x0A, 0, 0, 0x80]);
+            d.extend(colors.into_iter().flatten());
+        }
+        d
+    }
+
     /// Build the code, writing what differs from the box style, and add the packets it needs.
     pub fn write(&self, prefix: &mut WpdPrefix) -> RawVariableFunction {
         if self.shape.is_some() && self.image_pid == 0 {
@@ -1419,11 +1462,17 @@ impl BoxSpec {
             }
             add(0x1000, with(f, d));
         }
-        if self.border != base.border {
+        if self.border_pid != 0 {
+            pids.push(self.border_pid);
+            add(0x0800, with(0x8000, vec![1, 1]));
+        } else if self.border != base.border {
             let one = self.border.as_ref().map(|b| pids.push(ensure_border(prefix, b))).is_some();
             add(0x0800, with(0x8000, vec![1, u8::from(one)]));
         }
-        if self.fill != base.fill {
+        if self.fill_pid != 0 {
+            pids.push(self.fill_pid);
+            add(0x0400, self.fill_section(1));
+        } else if self.fill != base.fill {
             let one = self.fill.map(|f| pids.push(ensure_fill(prefix, f))).is_some();
             add(0x0400, with(0x8000, vec![1, u8::from(one)]));
         }
@@ -1443,9 +1492,31 @@ impl BoxSpec {
         code([2, 1, 0][usize::from((self.general & 7).min(2))], &pids, &nd)
     }
 
+    /// Anchor the box to the page (0), its paragraph (1) or the text line (2), at a place that this
+    /// anchor has: WP's dialogs do the same when the anchor is changed.
+    pub fn set_anchor(&mut self, kind: u8) {
+        if self.general & 7 == kind {
+            return;
+        }
+        self.general = self.general & !7 | kind;
+        (self.h_offset, self.v_offset) = (0, 0);
+        match kind {
+            0 => (self.h_flags, self.v_flags) = (1, 1),
+            1 => (self.h_flags, self.v_flags) = (1, 1),
+            _ => (self.h_flags, self.v_flags) = (1, 0x0D),
+        }
+    }
+
+    /// Let text run through the box, which lies before the text or behind it.
+    pub fn set_before_text(&mut self, before: bool) {
+        self.wrap = self.wrap & 0x10 | 6;
+        self.layer.0 = if before { LAYER_IN_FRONT } else { LAYER_BEHIND };
+    }
+
     /// Give all sides of the box the line `edge`, keeping its spacing.
     pub fn set_border(&mut self, edge: BorderEdgeStyle) {
         let line = line_style_of(edge);
+        self.border_pid = 0;
         let border = self.border.get_or_insert_with(Border::default);
         border.edges = std::array::from_fn(|_| line.clone());
     }
@@ -1576,20 +1647,7 @@ pub(crate) fn write_box(
     let content_pid = match content {
         None => 0,
         Some(NewContent::Image(bytes)) => {
-            let wpg = crate::wpg2::to_native(bytes)?;
-            let size = crate::graphics::decode_wpg2(&wpg).ok()?;
-            let word = |v: i32| v.clamp(1, 0xFFFF) as u16;
-            s.content = CONTENT_IMAGE;
-            s.native_size = (word(size.width_wpu), word(size.height_wpu));
-            let data = match prefix.packets.iter_mut().find(|p| p.id == reuse.0 && p.packet_type == PACKET_GRAPHICS_DATA) {
-                Some(p) => {
-                    p.data = wpg;
-                    p.id
-                }
-                None => ensure_packet(prefix, PACKET_GRAPHICS_DATA, 0, wpg),
-            };
-            s.image_pid = picture_packet(prefix, data, "image.wpg");
-            s.image_pid
+            store_picture(prefix, &mut s, bytes, reuse.0)?
         }
         Some(NewContent::Text(tokens)) => {
             s.content = CONTENT_TEXT;
@@ -1597,20 +1655,43 @@ pub(crate) fn write_box(
             s.text_pid
         }
         Some(NewContent::Equation(source)) => {
-            s.content = CONTENT_EQUATION;
-            let tokens: Vec<Token> =
-                source.chars().map(|c| if c == '\n' { Token::HardReturn } else { Token::Char(c) }).collect();
-            s.text_pid = store_text(prefix, &tokens, reuse.0);
-            // WP lays the equation out in here. Equations without a packet of their own would all
-            // show the last one.
-            s.equation_pid = prefix.append_packet(0x04, PACKET_EQUATION_CACHE, 1, vec![1, 0, 10, 0, 0, 0, 0, 0, 0, 0]);
-            s.text_pid
+            store_equation(prefix, &mut s, source, reuse.0)
         }
     };
     if !caption.is_empty() {
         s.caption_pid = caption_packet(prefix, s.counter, caption, reuse.1);
     }
     Some((s.write(prefix), content_pid))
+}
+
+/// Convert a picture to WPG 2 and make it the content of the box, in place of packet `reuse`.
+fn store_picture(prefix: &mut WpdPrefix, s: &mut BoxSpec, bytes: &[u8], reuse: u16) -> Option<u16> {
+    let wpg = crate::wpg2::to_native(bytes)?;
+    let size = crate::graphics::decode_wpg2(&wpg).ok()?;
+    let word = |v: i32| v.clamp(1, 0xFFFF) as u16;
+    s.content = CONTENT_IMAGE;
+    s.native_size = (word(size.width_wpu), word(size.height_wpu));
+    let data = match prefix.packets.iter_mut().find(|p| p.id == reuse && p.packet_type == PACKET_GRAPHICS_DATA) {
+        Some(p) => {
+            p.data = wpg;
+            p.id
+        }
+        None => ensure_packet(prefix, PACKET_GRAPHICS_DATA, 0, wpg),
+    };
+    s.image_pid = picture_packet(prefix, data, "image.wpg");
+    Some(s.image_pid)
+}
+
+/// Make an equation the content of the box, in place of packet `reuse`.
+fn store_equation(prefix: &mut WpdPrefix, s: &mut BoxSpec, source: &str, reuse: u16) -> u16 {
+    s.content = CONTENT_EQUATION;
+    let tokens: Vec<Token> =
+        source.chars().map(|c| if c == '\n' { Token::HardReturn } else { Token::Char(c) }).collect();
+    s.text_pid = store_text(prefix, &tokens, reuse);
+    // WP lays the equation out in here. Equations without a packet of their own would all show
+    // the last one.
+    s.equation_pid = prefix.append_packet(0x04, PACKET_EQUATION_CACHE, 1, vec![1, 0, 10, 0, 0, 0, 0, 0, 0, 0]);
+    s.text_pid
 }
 
 /// The packet that names the picture `data`.
@@ -1719,11 +1800,14 @@ pub(crate) fn change_box(
         // A box that is given other content has no shape any more.
         put(0x0020, new.shape.as_ref().map_or_else(Vec::new, |s| s.description()), Vec::new());
     }
-    if new.border != old.border {
-        let pid = new.border.as_ref().map(|b| ensure_border(prefix, b));
+    if new.border != old.border || new.border_pid != old.border_pid {
+        let chosen = (new.border_pid != old.border_pid).then_some(new.border_pid).filter(|&p| p != 0);
+        let pid = chosen.or_else(|| new.border.as_ref().map(|b| ensure_border(prefix, b)));
         put(0x0800, with(0x8000, vec![1, u8::from(pid.is_some())]), pid.into_iter().collect());
     }
-    if new.fill != old.fill {
+    if (new.fill_pid, new.fill_colors) != (old.fill_pid, old.fill_colors) && new.fill_pid != 0 {
+        put(0x0400, new.fill_section(1), vec![new.fill_pid]);
+    } else if new.fill != old.fill {
         let pid = new.fill.map(|f| ensure_fill(prefix, f));
         put(0x0400, with(0x8000, vec![1, u8::from(pid.is_some())]), pid.into_iter().collect());
     }
@@ -1855,4 +1939,119 @@ pub fn graphics_codes(tokens: impl IntoIterator<Item = impl std::ops::Deref<Targ
         }
     }
     out
+}
+
+impl crate::document::Document {
+    /// Give the box at `at` a border and fill of WP's lists.
+    pub fn set_box_looks(&mut self, at: usize, looks: &crate::border_styles::BorderFill) -> bool {
+        let (border, fill) = looks.packets(self);
+        let colors = looks.fill_colors.filter(|_| fill != 0);
+        let shown = self.wpd_prefix().map(|p| (read_border(p, border), read_fill_in(p, fill, colors)));
+        let Some((new_border, new_fill)) = shown else { return false };
+        self.change_box(at, |b| {
+            if b.border_pid != border {
+                (b.border_pid, b.border) = (border, new_border);
+            }
+            if (b.fill_pid, b.fill_colors) != (fill, colors) {
+                (b.fill_pid, b.fill_colors) = (fill, colors);
+                (b.fill, b.fill_pattern) = (new_fill.map(|f| f.0), new_fill.and_then(|f| f.1));
+            }
+        })
+    }
+
+    /// The border and fill of the box at `at`, as far as they are from WP's lists.
+    pub fn box_looks(&self, at: usize) -> Option<crate::border_styles::BorderFill> {
+        let b = self.box_at(at)?;
+        let mut looks = crate::border_styles::BorderFill::of_pids(self, [b.border_pid, b.fill_pid], None);
+        looks.fill_colors = b.fill_colors;
+        Some(looks)
+    }
+
+    /// Insert an empty box of one of WP's styles. Returns the place of its code.
+    pub fn insert_styled_box(&mut self, style: i16) -> usize {
+        let spec = BoxSpec::system(style);
+        let text = [Token::HardReturn];
+        let content = match spec.content {
+            CONTENT_TEXT => Some(NewContent::Text(&text[..0])),
+            CONTENT_EQUATION => Some(NewContent::Equation("")),
+            _ => None,
+        };
+        self.insert_box_spec(spec, content, &[]);
+        self.cursor().saturating_sub(1)
+    }
+
+    /// Put other content into the box at `at`: a picture, or nothing. `false` if it cannot be read.
+    pub fn set_box_picture(&mut self, at: usize, picture: Option<&[u8]>) -> bool {
+        let Some(old) = self.box_at(at) else { return false };
+        let mut new = BoxSpec { shape: None, text_pid: 0, equation_pid: 0, image_pid: 0, ..old };
+        new.native_size = (0, 0);
+        match picture {
+            Some(bytes) => {
+                let prefix = self.wpd_prefix_for_edit();
+                if store_picture(prefix, &mut new, bytes, 0).is_none() {
+                    return false;
+                }
+            }
+            None => new.content = 0,
+        }
+        self.change_box(at, |b| *b = new)
+    }
+
+    /// Turn the content of the box at `at` into text or an equation.
+    pub fn set_box_source(&mut self, at: usize, text: &[Token], equation: bool) -> bool {
+        let Some(old) = self.box_at(at) else { return false };
+        let mut new = BoxSpec { shape: None, image_pid: 0, native_size: (0, 0), ..old };
+        let prefix = self.wpd_prefix_for_edit();
+        if equation {
+            let source: String =
+                text.iter().filter_map(|t| if t.is_line_break() { Some('\n') } else { t.to_plain_text() }).collect();
+            store_equation(prefix, &mut new, &source, 0);
+        } else {
+            new.content = CONTENT_TEXT;
+            new.equation_pid = 0;
+            new.text_pid = add_text(prefix, text, None, false, 0);
+        }
+        self.change_box(at, |b| *b = new)
+    }
+
+    /// Give the box at `at` another of WP's box styles. What the box changes of its style stays.
+    pub fn set_box_style(&mut self, at: usize, style: i16) -> bool {
+        let Some(Token::RawVariable(rv)) = self.tokens().get(at).map(|t| t.clone()) else { return false };
+        if rv.group != 0xDF || rv.subgroup > 2 {
+            return false;
+        }
+        let pid = ensure_box_style(self.wpd_prefix_for_edit(), style);
+        let mut rv = rv;
+        // The first packet of the code is the style.
+        let Some(first) = rv.body.get_mut(2..4) else { return false };
+        first.copy_from_slice(&pid.to_le_bytes());
+        self.replace_code(at, Token::RawVariable(rv));
+        true
+    }
+
+    /// The graphics line at `at`.
+    pub fn graphics_line_at(&self, at: usize) -> Option<LineSpec> {
+        match &*self.tokens().get(at)? {
+            Token::RawVariable(rv) => LineSpec::read(rv, self.wpd_prefix()?),
+            _ => None,
+        }
+    }
+
+    pub fn set_graphics_line(&mut self, at: usize, line: &LineSpec) -> bool {
+        if self.graphics_line_at(at).is_none() {
+            return false;
+        }
+        let code = line.write(self.wpd_prefix_for_edit());
+        self.replace_code(at, Token::RawVariable(code));
+        true
+    }
+
+    /// The box or line whose code is nearest to the cursor.
+    pub fn nearest_graphics_code(&self, line: bool) -> Option<usize> {
+        let wanted = |i: &usize| {
+            matches!(&*self.tokens().get(*i).unwrap(), Token::RawVariable(rv) if (rv.subgroup == 3) == line)
+        };
+        let all = graphics_codes(self.tokens().iter()).into_iter().filter(wanted);
+        all.min_by_key(|i| i.abs_diff(self.cursor()))
+    }
 }

@@ -1184,6 +1184,7 @@ impl RawVariableFunction {
             (0xD4, 0x22) => "Date Fmt",
             (0xD4, 0x23) => "Wrd/Ltr Spacing",
             (0xD4, 0x2E) => "Filename",
+            (0xD4, 0x30) => "Bar Code",
             (0xD9, 0x03) => "Sec Pg Num Meth",
             (0xD9, 0x04) => "Chap Num Meth",
             (0xD8, 0x03) => "Sec Pg Num Set",

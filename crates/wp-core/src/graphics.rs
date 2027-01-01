@@ -3810,7 +3810,12 @@ mod tests {
         assert_eq!(detect_image_format(&b1), ImageFormat::Wpg1);
         let d1 = decode_wpg1(&b1).unwrap();
         assert_eq!(d1.width_wpu, 2400);
-        assert_eq!(d1.primitives.len(), 4);
+        // Dashed lines come back in their pieces.
+        let whole = |v: &VectorGraphic| {
+            let piece = |p: &&VectorPrimitive| matches!(p, VectorPrimitive::Line { dashed: true, .. });
+            (v.primitives.iter().filter(|p| !piece(p)).count(), v.primitives.iter().any(|p| piece(&p)))
+        };
+        assert_eq!(whole(&d1), (3, true));
         assert_eq!(d1.meta_json.as_deref(), Some("{\"kind\":\"test\"}"));
 
         let b2 = encode_wpg2(&vg);
@@ -3818,7 +3823,7 @@ mod tests {
         let d2 = decode_wpg2(&b2).unwrap();
         assert_eq!(d2.width_wpu, 2400);
         assert_eq!(d2.bg_rgb, Some([250, 250, 255]));
-        assert_eq!(d2.primitives.len(), 4);
+        assert_eq!(whole(&d2), (3, true));
         assert_eq!(d2.meta_json.as_deref(), Some("{\"kind\":\"test\"}"));
     }
 

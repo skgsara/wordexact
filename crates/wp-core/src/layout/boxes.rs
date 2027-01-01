@@ -27,6 +27,12 @@ const MAX_DASHES: i32 = 400;
 pub(super) enum Graphics {
     Box(Box<BoxSpec>),
     Line(LineSpec),
+    BarCode(String),
+}
+
+/// Codes that [`Graphics::read`] reads.
+pub(super) fn is_drawn(rv: &RawVariableFunction) -> bool {
+    crate::native_graphics::is_graphics_code(rv) || (rv.group, rv.subgroup) == (0xD4, 0x30)
 }
 
 /// Where a graphics code stands.
@@ -81,8 +87,11 @@ impl Graphics {
             spec.caption_pid = caption;
             return Some(Self::Box(Box::new(spec)));
         }
-        if !crate::native_graphics::is_graphics_code(rv) {
+        if !is_drawn(rv) {
             return None;
+        }
+        if let Some(digits) = crate::bar_code::digits(rv) {
+            return Some(Self::BarCode(digits));
         }
         let prefix = doc.wpd_prefix()?;
         LineSpec::read(rv, prefix)
@@ -94,6 +103,7 @@ impl Graphics {
         match self {
             Self::Box(spec) => place_box(spec, at),
             Self::Line(spec) => place_line(spec, at),
+            Self::BarCode(digits) => place_bar_code(digits, at),
         }
     }
 }
@@ -522,6 +532,41 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
             inline_origin: (FIXED_X, 0),
         },
         inline: in_text.then_some((lm, 0)),
+    }
+}
+
+/// A bar code stands on the baseline like a letter.
+fn place_bar_code(digits: &str, at: &Place) -> Placed {
+    let (w, h) = (crate::bar_code::width_wpu(digits), crate::bar_code::HEIGHT_WPU);
+    let mut lm = default_metrics_for(at.state, at.metrics);
+    let more = (h - lm.ascender_wpu).max(0);
+    (lm.ascender_wpu, lm.line_height_wpu) = (lm.ascender_wpu + more, lm.line_height_wpu + more);
+    Placed {
+        flow: None,
+        exclusion: None,
+        layout: LayoutGraphicsBox {
+            token_index: at.token,
+            kind: GraphicsBoxKind::Image,
+            wrap: BoxWrapType::NoWrapInFront,
+            anchor: BoxAnchor::Character,
+            x_wpu: 0,
+            y_wpu: -h,
+            width_wpu: w,
+            height_wpu: h,
+            content_x_wpu: 0,
+            content_y_wpu: -h,
+            content_w_wpu: w,
+            content_h_wpu: h,
+            fill_rect: None,
+            fill_pattern: None,
+            border_rules: Vec::new(),
+            caption_lines: Vec::new(),
+            content: LayoutBoxContent::Graphic(crate::bar_code::picture(digits)),
+            text_turns: 0,
+            layer: 0,
+            inline_origin: (0, 0),
+        },
+        inline: Some((lm, w)),
     }
 }
 
