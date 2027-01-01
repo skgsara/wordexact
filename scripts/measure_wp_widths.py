@@ -20,6 +20,7 @@ minute a face.
 from __future__ import annotations
 
 import argparse
+import os
 import struct
 import sys
 import tempfile
@@ -106,6 +107,11 @@ def with_size(code: bytes, size: int) -> bytes:
     return bytes(c)
 
 
+def code_of(char: int | tuple[int, int]) -> bytes:
+    """A character of set 0, or one given as (set, number)."""
+    return bytes([char]) if isinstance(char, int) else bytes([0xF0, char[1], char[0], 0xF0])
+
+
 def document(source: Path, descriptor: str | None, attributes) -> bytes:
     data = source.read_bytes()
     start = C.u32(data, 4)
@@ -127,7 +133,7 @@ def document(source: Path, descriptor: str | None, attributes) -> bytes:
     body = [with_size(size, SIZE_50PT)] + ([with_size(face, SIZE_50PT)] if face else [])
     body += [bytes([0xF2, a, 0xF2]) for a in attributes]
     for k in range(0, len(CHARS), PER_LINE):
-        body += [bytes([n]) for n in CHARS[k:k + PER_LINE]] + [b"\xCC"]
+        body += [code_of(n) for n in CHARS[k:k + PER_LINE]] + [b"\xCC"]
     out = bytearray(data[:start] + b"".join(body))
     if C.u32(out, 20):
         out[20:24] = len(out).to_bytes(4, "little")
@@ -142,7 +148,7 @@ def measure(docs: list[bytes], display: int) -> list[dict[int, int]]:
         files[-1].write_bytes(doc)
     steps = len(CHARS) + (len(CHARS) + PER_LINE - 1) // PER_LINE
     P.run(files, display=display, max_lines=steps, stall=240, strip=False, batch=batch, macro=MACRO,
-          name=f"measure_wp_widths_{display}")
+          name=f"{os.environ.get('WORDEXACT_CONTAINER', 'wordexact')}_measure_wp_widths_{display}")
     result = []
     for i in range(1, len(docs) + 1):
         pos = batch / "out" / f"{i}_pos.wpd"
