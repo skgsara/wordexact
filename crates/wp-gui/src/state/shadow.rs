@@ -19,6 +19,8 @@ pub struct ShadowPlace {
     at: usize,
     behind_text: bool,
     tabs: usize,
+    /// Justification at the end of the document.
+    justification: Justification,
 }
 
 /// Which way text typed there goes.
@@ -133,6 +135,7 @@ impl AppState {
             at: line.end_token,
             behind_text,
             tabs,
+            justification: line.justification,
         })
     }
 
@@ -155,8 +158,21 @@ impl AppState {
         self.apply_m1_edit("", |doc, sel| {
             *sel = None;
             doc.set_cursor(place.at);
-            (0..place.returns).for_each(|_| doc.insert_token(Token::HardReturn));
+            // Below centred or right-aligned text that alignment is taken back behind the first return, unless
+            // the click is where it puts the cursor anyway.
+            let same = match place.justification {
+                Justification::Center => Some(place.align == ShadowAlign::Both),
+                Justification::Right => Some(place.align == ShadowAlign::Left),
+                _ => None,
+            };
+            for i in 0..place.returns {
+                doc.insert_token(Token::HardReturn);
+                if i == 0 && same == Some(false) {
+                    doc.insert_justification(Justification::Left);
+                }
+            }
             match place.align {
+                _ if same == Some(true) => {}
                 ShadowAlign::Right => {
                     for _ in 0..place.tabs {
                         if place.behind_text {
@@ -189,6 +205,29 @@ mod tests {
         }
         s.insert_text("Q");
         s.document().reveal_codes_string()
+    }
+
+    /// Live WP 8.1 wrote these below centred and right-aligned text.
+    #[test]
+    fn below_centred_text_the_alignment_is_taken_back() {
+        let below = |just: Justification, x_in: f64| {
+            let mut doc = Document::new();
+            doc.insert_justification(just);
+            doc.insert_str("two");
+            let cfg = RenderConfig { width_px: 900, height_px: 900, show_cursor: true, ..RenderConfig::default() };
+            let mut s = AppState::new(doc, cfg);
+            let rect = s.rendered().page_rects[0];
+            let place = s.shadow_at_px(rect.x + (x_in * 100.0) as i32, rect.y + 100 + 2 * 19 + 9).unwrap();
+            s.go_to_shadow(place);
+            s.insert_text("Q");
+            s.document().reveal_codes_string().split_once("two").unwrap().1.to_string()
+        };
+        use Justification::{Center, Right};
+        assert_eq!(below(Center, 4.25), "[HRt][HRt]Q");
+        assert_eq!(below(Center, 1.64), "[HRt][Just:Left][HRt][Tab]Q");
+        assert_eq!(below(Center, 7.47), "[HRt][Just:Left][HRt][Hd Flush Right]Q");
+        assert_eq!(below(Right, 7.47), "[HRt][HRt]Q");
+        assert_eq!(below(Right, 4.25), "[HRt][Just:Left][HRt][Hd Center on Marg]Q");
     }
 
     /// Seen in live WP 8.1 with margins of an inch, on a line behind text and below the text.

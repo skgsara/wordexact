@@ -140,6 +140,7 @@ the margins and the right margin.
 | in the middle | `E0 40` |
 | at the right margin | `E0 80` |
 | behind the text of a line | the same, with indents (`E0 30`) instead of tabs, as its Tab key does there |
+| below centred or right-aligned text | `D3 05` (Left) behind the first hard return, then as above; only the returns where the click is at the middle of centred text or the right margin of right-aligned text |
 | less than about an inch behind the text | nothing; the cursor goes to the end of the text |
 
 The distance in the last row was not measured closely (80 pixels: nothing, 110: three indents). wordexact
