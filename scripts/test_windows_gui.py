@@ -30,6 +30,7 @@ EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 user32.GetForegroundWindow.restype = wintypes.HWND
 
 KEYUP, UNICODE = 2, 4
+MOUSE_DOWN, MOUSE_UP = 2, 4
 VK = {"shift": 0x10, "ctrl": 0x11, "alt": 0x12, "Return": 0x0D, "Escape": 0x1B, "End": 0x23, "Home": 0x24,
       **{f"F{n}": 0x6F + n for n in range(1, 13)}}
 
@@ -39,7 +40,7 @@ class KeyInput(ctypes.Structure):
                 ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
 
 
-class MouseInput(ctypes.Structure):  # only for the size of the union
+class MouseInput(ctypes.Structure):
     _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("data", wintypes.DWORD),
                 ("flags", wintypes.DWORD), ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
 
@@ -119,16 +120,46 @@ class Gui:
         raise AssertionError(f"no window named {title!r} among {list(self.windows().values())}")
 
     def front(self, hwnd: int) -> None:
-        """Bring a window to the front; a press of Alt lets a background process do that."""
-        for _ in range(20):
+        """Bring a window to the front. A press of Alt lets a background process do that; if another
+        program holds on to the front, click on the title bar as a person would."""
+        for n in range(30):
             if user32.GetForegroundWindow() == hwnd:
                 return
             user32.SetForegroundWindow(wintypes.HWND(hwnd))
             time.sleep(0.2)
-            if user32.GetForegroundWindow() != hwnd:
+            if user32.GetForegroundWindow() == hwnd:
+                return
+            if n % 2 == 0:
                 send(VK["alt"], 0)
                 send(VK["alt"], KEYUP)
-        raise AssertionError("the window does not come to the front: is there a desktop?")
+            else:
+                click_title(hwnd)
+        raise AssertionError(f"the window does not come to the front; in front is {describe_front()}")
+
+
+def click_title(hwnd: int) -> None:
+    # Above all others first, so that the click reaches it; then an ordinary window again.
+    topmost, ordinary, no_move_or_size = -1, -2, 3
+    for place in (topmost, ordinary):
+        user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(place), 0, 0, 0, 0, no_move_or_size)
+        if place == topmost:
+            r = wintypes.RECT()
+            user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r))
+            user32.SetCursorPos((r.left + r.right) // 2, r.top + 12)
+            for flag in (MOUSE_DOWN, MOUSE_UP):
+                item = Input(0, InputUnion(mi=MouseInput(0, 0, 0, flag, 0, 0)))
+                user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(Input))
+            time.sleep(0.3)
+
+
+def describe_front() -> str:
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return "no window"
+    text, name = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(wintypes.HWND(hwnd), text, 256)
+    user32.GetClassNameW(wintypes.HWND(hwnd), name, 256)
+    return f"{text.value!r} of class {name.value!r}"
 
 
 def codes(cli: Path, doc: Path) -> str:
