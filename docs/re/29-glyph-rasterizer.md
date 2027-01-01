@@ -1,6 +1,6 @@
 # WordPerfect 8.1 glyph rasterizer and screen text placement
 
-**Implemented in `crates/wp-render/src/t1/`** (integers only), not yet exact at the small sizes; the figures are in section 0.1 and the rules found while writing it in section 9. `FontCatalog` uses it only when `WORDEXACT_RASTERIZER=wp` is set; FreeType remains the default until the small sizes match.
+**Implemented in `crates/wp-render/src/t1/`** (integers only). Every glyph that could be compared is equal to WP's: the figures are in section 0.1. Sections 4.2 to 4.4 and 9.3 to 9.7 were written from bitmaps and are kept as the record of that study; **section 10 restates the whole fill stage (crossings, thin mode, closing gaps, extrema, clean-up) as the program does it and is what the code follows.** Section 11 says how WP was made to print the free fonts of this repository, whose bitmaps are committed as test data.
 
 Status words: **verified** = the test implementation or a measurement agrees with the running WP 8.1 for all cases listed; **read** = taken from reading the program, exercised by the glyph tests but not isolated in an experiment of its own; **open** = not solved.
 
@@ -33,36 +33,39 @@ Screen: 188 of 188 fully visible text lines are pixel-identical at 60, 70, 75, 1
 
 The table above is from the scratch program of the first study. That program was not kept, so these figures cannot be run again; what can be run is section 0.1.
 
-### 0.1 The implementation in `crates/wp-render/src/t1/` (measured 2026-12-31)
+### 0.1 The implementation in `crates/wp-render/src/t1/` (measured 2027-01-01)
 
 Reference: chart documents printed by live WP 8.1 (`scripts/glyph_reference.py collect`, recipe in [note 9](09-postscript-pdf-export.md), section 1); comparison: `scripts/glyph_reference.py compare` against `wp-cli glyph-dump`. Equal means the same pixels relative to the origin.
 
-Base set, 94 ASCII glyphs, by face and pixels per em:
+Base set, 94 ASCII glyphs, by face and pixels per em (in brackets the figures of 2026-12-31, before section 10):
 
 | face | 12 | 14 | 16 | 25 | 33 | 50 | all |
 |---|---|---|---|---|---|---|---|
-| Roman-WP | 93 | 91 | 91 | 94 | 94 | 94 | 557/564 |
+| Roman-WP | 94 (93) | 94 (91) | 94 (91) | 94 | 94 | 94 | **564/564** (557) |
 | Helve-WP | 94 | 94 | 94 | 94 | 94 | 94 | **564/564** |
-| Courier-WP | 90 | 91 | 93 | 94 | 94 | 94 | 556/564 |
-| Humanist 521 Condensed | 92 | 93 | 94 | 94 | 94 | 94 | 561/564 |
-| Bitstream Arrus | 92 | 94 | 94 | 94 | 94 | 94 | 562/564 |
-| all | 461/470 | 463/470 | 466/470 | **470/470** | **470/470** | **470/470** | 2800/2820 (99.29 %) |
+| Courier-WP | 94 (90) | 94 (91) | 94 (93) | 94 | 94 | 94 | **564/564** (556) |
+| Humanist 521 Condensed | 94 (92) | 94 (93) | 94 | 94 | 94 | 94 | **564/564** (561) |
+| Bitstream Arrus | 94 (92) | 94 | 94 | 94 | 94 | 94 | **564/564** (562) |
+| all | 470/470 (461) | 470/470 (463) | 470/470 (466) | 470/470 | 470/470 | 470/470 | **2820/2820** (2800) |
 
-- From 25 pixels per em on every glyph of the base set is equal. The 20 differences are all in small mode (12 to 16 pixels per em) and come from the clean-up (4.4, 9.8); each is one or two pixels.
-- The differing glyphs: Roman-WP `%` `6` `9` (16), `6` `@` `` ` `` (14), `@` (12); Courier-WP `a` (16), `@` `a` `s` (14), `W` `a` `e` `s` (12); Humanist `*` (14), `V` `v` (12); Arrus `%` `s` (12).
+The same five faces at 35 pixels per em: 470/470.
 
-Installed faces at 3.5, 6 and 8.4 pt (14, 25 and 35 pixels per em): WP printed 279 of the 306 faces under the name the chart asked for (the full name of the metrics file), 261 of them at all three sizes; where WP substituted another face nothing was compared. 10 of the 279 are WP's own character-set faces (phonetic, multinational, Arabic, box drawing, Japanese); their ASCII codes are not the standard Latin glyphs and they were left out. For the other 269:
+Installed faces at 3.5, 6 and 8.4 pt (14, 25 and 35 pixels per em): WP printed 279 of the 306 faces under the name the chart asked for (the full name of the metrics file; why the other 27 were not found is in section 11.3), 261 of them at all three sizes. 10 of the 279 are WP's own character-set faces (phonetic, multinational, Arabic, box drawing, Japanese); their ASCII codes are not the standard Latin glyphs and they were left out. For the other 269:
 
-| pixels per em | equal |
-|---|---|
-| 14 | 22,175 / 23,654 (93.75 %) |
-| 25 | 25,022 / 25,158 (99.46 %) |
-| 35 | 25,077 / 25,158 (99.68 %) |
-| all | 72,274 / 73,970 (97.71 %), 51 faces complete |
+| pixels per em | equal | 2026-12-31 |
+|---|---|---|
+| 14 | 23,643 / 23,654 | 22,175 |
+| 25 | 25,137 / 25,158 | 25,022 |
+| 35 | 25,137 / 25,158 | 25,077 |
+| all | 73,917 / 73,970, 262 faces complete | 72,274, 51 faces |
 
-The clean-up of small sizes (4.4, 9.7) is what carries the 14-pixel row: with it left out (`glyph_reference.py compare --no-cleanup`) 20,022 of all 24,111 glyphs printed at that size are equal (83.0 %), with it 22,183 (92.0 %; both figures include the character-set faces).
+None of the 53 that are left is a difference of the rasterizer:
+- 41 are characters the face does not have, for which WP prints a glyph of another face and wordexact's dump prints nothing: Bell Centennial Address `%` `[` `\` `]`, Charlesworth Bold `"` `#` `<` `=` `>` `@` `\` `^` `|` `~`, OCR-A `_` `` ` `` `~` (each at every size printed).
+- 12 are code 39 in four of WP's symbol faces (Greek Century, Greek Courier, Hebrew David, Math Extended), where the code does not mean `quoteright`.
 
-At 25 and 35 pixels per em the 217 differences lie in 55 faces, mostly scripts and display faces (Charlesworth Bold 20, Flemish Script 17, Lucian 14, Embassy 10); they were not analysed.
+So every glyph that a face has and that WP printed from it is equal: 73,917 here and 3,290 in the base set.
+
+The free fonts bundled in this repository, printed by WP (section 11): **7,896 of 7,896** (12 faces, 94 glyphs, 12, 14, 16, 25, 33, 35 and 50 pixels per em). These faces were never looked at while the rules were found. Before section 10 the figure was 7,769 (all 127 differences at 12 to 16 pixels per em). The bitmaps are committed and `cargo test` compares them (`crates/wp-render/tests/wp_glyphs.rs`).
 
 First unexplained difference: glyphs above 400 pixels per em (100 pt at 300 dpi) come out about one pixel larger. WP does not use this rasterizer there (section 7).
 
@@ -174,6 +177,8 @@ The base and the accent are rasterized separately, each with its own hints and s
 - Span: columns round(left) up to but not including round(right). If empty, the one column floor((left + right)/2).
 
 ### 4.3 Closing gaps
+*Superseded by section 10.3 and 10.4; kept as the record of the first study.*
+
 Needed because spans of neighbouring rows, or thin nearly horizontal parts, may not touch. Work on the closed list of crossings and vertices of each contour. In sizes with em ≥ 34 px a vertex is kept only where the x or y direction changes, and that affects this step, so both forms are needed.
 
 For every crossing note from its neighbours on the contour (skipping vertices): the neighbour that lies in the row below, whether a neighbour lies above, and, for two neighbours in the same row, at the left one the direction to the right one.
@@ -194,6 +199,8 @@ Filling a column c between a first and a last column, moving from the first to t
 Extrema: for each local minimum in x (a value exactly on a pixel centre counts as just right of it) take the further left of the two spans next to it on the contour, and add the columns from there out to round(x min), nearest first, in the row floor of the mean of the two heights where the contour crosses the column centre. Local maxima are the mirror image, out to but not including round(x max). These always insert.
 
 ### 4.4 Clean-up in small mode
+*The table, the normal form, the priorities and the conditions are right; the pairs and the "same stroke" rule are stated exactly in section 10.5 to 10.7.*
+
 Removes corner pixels that make strokes look heavy where two spans touch. It looks at pairs of touching pixels (P in one span, Q in the other, neighbours in the same or the next row).
 
 **Pairs, top row first, spans left to right:** first all spans of a row that touch or overlap their right neighbour and are not joined to it by the contour; then row by row: spans joined along the row against the spans of the adjoining row, and white gaps that close from one row to the next, where the two ends facing the gap are compared. The pair is the last pixel of the left span and the first of the right span; for spans in different rows that overlap, the shared column, but only if it is the end of one of them.
@@ -330,13 +337,8 @@ Each rule was found by comparing with WP's bitmaps (section 0.1); "holds for" na
 - The two heights are the first passages of the column centre going back and going forward along the list from the vertex.
 - The spans are taken as the gap pass and earlier extrema left them (9.5), and the vertices of a contour are taken against the direction of the contour. With the other direction Courier-WP `2` at 33 pixels per em gets a pixel too many.
 
-### 9.7 Clean-up as implemented (to 4.4)
-The table, the normal form, the priorities and the conditions for removing and moving are those of 4.4. What 4.4 leaves open was filled in as follows; this part is **not exact** (section 0.1).
-- Pairs: first, row by row from the top, neighbouring spans of a row that touch or overlap and are not joined by the outline. Then, row by row from the top, every span against every span of the row below that it touches: at a corner the two corner pixels; with shared columns the first shared column and, if different, the last.
-- Stroke of a span: the spans joined to it along its row (repeatedly), and the spans of the rows above and below joined to any of these.
-- Two touching spans of neighbouring rows also count as joined when the point where they meet (the shared corner, or the middle of the shared edge) lies inside the outline. Without this the top of a stem under a bar, or an arch running into a stem, is taken for a stroke end and loses a pixel (`T`, `m`, `a`, `d`, `K`).
-- The rule of 4.4 that nothing is done when a stroke cannot be followed is not implemented.
-- Known open case: Roman-WP `6` at 16 pixels per em. WP moves the pixel right of the bowl's top down by one; this needs the stroke of that pixel not to contain the span above the bowl, although the rule above puts it there. Limiting the stroke to the spans joined to the span itself repairs this glyph and others of Roman-WP but breaks more elsewhere: 1,386 instead of 1,390 of the 1,410 small glyphs of the base set.
+### 9.7 Clean-up (to 4.4)
+The first implementation guessed the pairs and the stroke of a span and was not exact (20 of 1,410 small glyphs of the base set differed). Both are now stated in section 10.5 to 10.7 and the implementation follows them; the guesses (a stroke as "spans joined by the outline", joining by a point-in-outline test) are gone.
 
 ### 9.8 Screen placement (to section 6), checked on the window captures of the 14 fixtures at 100 %
 Coinciding ink pixels with WP's window, of 95,994 (Corel fonts):
@@ -355,6 +357,102 @@ The `t1` column was measured before the clean-up of 9.7 existed; with it the las
 - Cutting rows at the bottom of the line (6.2) changed -28 pixels and the opaque copy (6.3) -5; neither is in use, and neither could be confirmed or refuted on these captures.
 - Review check with a document of its own (Roman-WP at 36, 12 and 20 pt, 100 %, live window): underline rows and their first and last columns equal WP's at all three sizes, and the 12 pt line with bold, italic and underlined runs coincides in 1,374 of WP's 1,393 ink pixels. The cut of 6.2 is real there: in a 12 pt line WP leaves the row of the second line of a double underline (row 3) empty and ends the descenders of `g`, `j`, `q`, `y` one row earlier, while wordexact draws both. At 36 and 20 pt wordexact's baseline is one row off WP's (above at 36 pt, below at 20 pt), the underline with it. Glyphs at sizes not used while writing (21, 29, 37, 41, 58, 100, 200, 375 pixels per em; eight faces): 5,827 of 5,828 equal; at 10 pixels per em 719 of 752.
 - Not done: zoom steps (6.1), strikeout (6.4), bold smear (5.2; `t1::synth::smear_bold` exists, no face of the fixtures needs it), table rules (6.5).
+
+### 9.9 A stem without width (to 3.1, 3.3)
+A vertical stem whose two edges are the same value keeps the width 0: its place is found by 3.1 as for a one-pixel stem (floor + 1/2), but 3.3 is not applied, so nothing is drawn 7/8 px wide there. Holds for the one glyph that has such a stem among the installed faces (Amelia `$`, 14, 25 and 35 pixels per em); with 3.3 applied its right side is a pixel too wide in four rows. Horizontal stems without width: no face has one, not known.
+
+## 10. The fill stage as the program does it
+
+Found by reading the reference binary after the bitmap study had left 20 glyphs open; checked by the tables of section 0.1. Rules and numbers only. It replaces 4.2 (in part), 4.3, 4.4, 9.4 to 9.7.
+
+### 10.1 The list of points
+- Each contour is one closed list of **points** in the order of the outline: **crossings** (where a line passes the centre of a pixel row) and **vertices** (corners of the outline). Below 34 pixels per em every start point of a line is a vertex; from 34 on a vertex is kept only where the direction in x (left, right, neither) or in y (up, down, level) differs from that of the line before; the start point of a contour is always a vertex.
+- A contour given by fewer than 3 points is dropped. If its last point is not its first, the first is added at the end.
+- A point whose y is exactly a row centre is raised by 1/65536 before anything else.
+- Crossings of a line: k = div(dx, dy). The first row centre on the way is the nearest one at or beyond the start in the direction of the line; x there is x0 + mul(k, centre - y0); each further row adds or subtracts k.
+- Each crossing carries its **joins**, taken from the crossing before and the crossing after it on the contour (vertices skipped): *down* (that neighbour is in the row below; remembered with the direction, forwards or backwards), *up* (a neighbour is in the row above), *along the row* (the neighbour is in the same row; remembered only at the left one of the two, with the direction; on equal x the one made first counts as left).
+- While the list is built, a crossing whose two neighbours are both below remembers only the later one; when joins are worked out again (first and last crossing of a contour, and around put-in points, 10.3) both are remembered.
+- **Turns in x.** A vertex is noted as a *minimum* when the outline changes there from going left to going right or straight up/down, or from straight to right; as a *maximum* when it changes from right to left or straight, or from straight to left. (Straight after left gives a minimum; straight after right a maximum; left after anything a maximum; right after anything a minimum.) The first vertex of a contour is judged at the end, from the last direction and the x of the point after it. Turns are taken latest first, contours latest first. Contours without any crossing give none.
+
+### 10.2 Rows and spans, thin mode
+- The crossings of a row are sorted by x; equal ones stay in the order they were made. They are paired from the left: a *left end* and a *right end*.
+- Thin mode (2.5) moves the left end right and the right end left by the amount of its slope class: |k| < 8629: 4096; < 85408: 19195; < 158218: 23988; < 497795: 28454; else 32768 (1/65536 px). If S > 1 px each amount is multiplied by 2·S - 1 and limited to 1 px. If the ends meet or cross, the left goes to floor of the mean of the two unmoved positions and the right 1/65536 further. **The crossing itself is moved**; all later steps see the moved x.
+- Columns: a = floor(left + 1/2), b = floor(right + 1/2); if equal, the one column floor((left + right)/2). The span is a..b-1.
+
+### 10.3 Putting in a pixel
+Used by 10.4. Given a column c and two *passages* (places where an outline piece passes the column centre x = c + 1/2: a height, the point before it, and the direction of walking):
+- Row r = floor((y_a + y_b) / 2).
+- **Attach:** if the crossing at the end of passage a's piece lies in row r and its span starts at c + 1 or ends at c - 1, the span takes the column. Otherwise the same is tried with the crossing at the start of the piece. If attaching is not allowed to fail (see 10.4) the same is tried for passage b.
+- **Otherwise a pixel of its own is put in.** Passage a is used if its height is nearer to the centre of row r from the side it lies on (if y_a is below the centre: the higher of the two passages; else the lower), else b. Nothing is put in when the line of that passage is vertical, or when the span of the crossing before or after the line already covers (c, r).
+- The pixel is a small closed detour in the contour, between the two points of the line: a vertex, a crossing, a vertex, a crossing, a vertex (the outer vertices only beside a crossing). The two crossings stand at x ∓ 1/65536 in row r (the one further from the line's first point second), the middle vertex 1/65536 above or below the row centre (towards the side of the line's points). If the place is taken in the row's list (a crossing within 1/65536 of x), x moves to 2/65536 behind the first crossing from there on that has more than 4/65536 free behind it.
+- The new pair becomes a span of column c; if the place lies inside an existing span it becomes an empty span (it only carries the joins). The joins of the crossings from the one before the detour to the one after it are worked out again.
+- Put-in points are marked: walking along "the outline" in 10.4 skips them.
+
+### 10.4 Closing gaps
+Rows from the top, spans from the left; L and R the ends of a span, L', R' the crossings they are joined to in the row below (if any).
+1. L has no join down: if R has, test R with R'.
+2. Else, if L' is not a left end or R' is not the right end of L': test L with L'; then, if R (still) has a join down, test R with R'. Else (the span simply goes on below): if the two spans neither overlap nor touch at a corner (R'.col < L.col or R.col < L'.col), fill between them along the piece from L.
+3. Then, for L and then R: if it has a join along the row (10.1), handle it (below).
+
+**Test of two joined crossings:** if the columns of their two spans do not overlap and do not follow each other directly, the columns between are filled along the piece that joins them.
+
+**Filling columns c0..c1 along a piece, with a side.** The side says where the ink of the piece lies: *above* it or *below* it. For a test it is above when the crossing the walk starts at is the left end of its span and that span is the left one of the two, or when neither holds; below in the two mixed cases. For a join along the row it is above when the joining outline runs above the row centre.
+- Columns are taken from c0 upwards as long as each pixel can be **attached**; at the first that cannot, the remaining columns are taken from c1 downwards, and those may be put in (10.3).
+- Passage a of a column: walk from the crossing along the piece to the next crossing; of all passages of the column centre take the highest (ink above) or the lowest (ink below); remember the second as a reserve.
+- Passage b: look at the other pieces between the same two rows: every crossing of the upper row that has a join down (walk down), or a join along the row that does not run above the row; every crossing of the lower row with a join along the row that does not run below it. (A crossing put in by 10.3 is replaced by its neighbour outside the detour, walking the other way; if that is put in too, it is left out.) Ink above: the lowest of all their passages; ink below: the highest. If there is none, the reserve. If there is neither, nothing is done for the column.
+
+**A join along the row** from crossing N to the crossing O further right, unless N is a left end and O a right end (one span): if the span of N ends before the span of O starts, the columns between are filled along the joining piece, except those already covered in the row beside the outline (above when the piece runs above): the spans reached by the join up/down of the left end of N's span and of the right end of O's span, each if it has ink, left one first; the columns before, between and after them are filled as separate ranges.
+
+**Extrema**, after all rows, minima first then maxima (order of 10.1): a vertex with x exactly on a column centre counts 1/65536 right (minimum) or left (maximum). Take the spans of the crossing before and after the vertex. Minimum: from one column left of the further left start down to round(x). Maximum: from the further right end up to round(x) - 1. For each column the first two passages met walking forwards from the crossing before the vertex give the pixel (10.3, may be put in).
+
+### 10.5 Clean-up: when, and which pixels are compared
+Only when hints are in use and 6.5 < em < 17.5 px. Spans are named by their left end; *touch* includes touching at a corner.
+1. Rows from the top: every span and its right neighbour, if the neighbour starts at or before the first one's end and the first one's right end has no join along the row.
+2. Rows from the top, spans from the left; for the span S, its right end R, the next span's left end L2:
+   - if the left end of S has a join along the row to a **right** end: S against every span of the row on the side where the joining outline runs (above or below) that touches S, from the left;
+   - the white gap between R and L2 against what is below it: with Q the crossing R is joined to below and Q2 the one L2 is joined to below:
+     - Q is a left end and Q2 its right end: compared (as a gap, below) if that span and the gap neither overlap nor touch; nothing else is looked at for this gap;
+     - Q is a right end and the white after it touches or overlaps the gap: compared with Q;
+     - Q2 is a left end and not the first of its row, and the white before it touches or overlaps the gap: compared with the right end before Q2.
+   - **Comparing a gap** (white R..L2 and white or span P..next below): only if both are not empty and one starts exactly where the other ends; then the span that holds the later one's start is compared with the span after the earlier one.
+
+**Two spans A, B** (A the one that starts further left; both not empty):
+- B starts where A ends (same row or the next): last pixel of A, first pixel of B.
+- Else, only in different rows: if B starts in A's last column, that column in both; else if A is one pixel, its column in both; else if B is one pixel, its column in both. Other overlaps are not looked at.
+
+### 10.6 Clean-up: the neighbours of a pixel that belong to its stroke
+For the pixel P in column c of span S (left end N, right end X); nothing is done with P if N and X have the same x.
+- **Arcs over the span.** For every crossing M of the row up to N that has a join along the row to a crossing T right of N's x: if M and T are both left ends or both right ends, nothing is done. Otherwise the arc closes the side it runs on (above or below): no neighbours are looked for there.
+- **Below (if not closed):** among the crossings of the row up to N with a join down, take the one whose partner below lies furthest right (first on ties): A. Among the crossings after A with a join down, the one whose partner below lies furthest left: B. Their partners must be a left end and a right end, in this order in x; else nothing is done. The neighbours below are looked for in the spans from A's partner to B's partner. If the side is closed, N and X must have no join down, else nothing is done.
+- **Above:** the same with joins up. If closed, N and X must have no join up.
+- **Own row:** the spans from the leftmost of the two A's to the rightmost of the two B's (one side closed: those of the other; both closed: the whole row). The first must be a left end and the last a right end.
+- **In a range of spans**, for each span from the left: its columns relative to c, limited to -1..1, give the neighbour positions of that row. A span end cut by the clean-up counts as not cut when "removed pixels count". If the span's right end has **no join along the row**: a span ending exactly at c - 1 is remembered and, in P's own row, not counted; a span ending exactly at c stops the search after it, in P's own row always and in the other rows if a span ending at c - 1 was seen.
+- The result is the 8-bit pattern of 4.4. If it normalises to 1 or 2 and the same search without removed pixels gives no neighbour at all, there are no actions; if that second search cannot be made, the actions of the pattern stay.
+- **Normal form:** of the three further quarter turns take the smallest value among those whose turn carried a set bit round the end; the direction to the other pixel turns with it.
+
+### 10.7 Clean-up: choosing and doing
+- Both pixels get their action list (4.4 table). Repeat: if the two first priorities are equal and not 0, add 1 to **all remaining** priorities of the favoured pixel (the lower one, in one row the right one), each time this happens; then try the first action of the list with the higher first priority; if it cannot be done drop it. Stop at the first success or when both lists are empty.
+- Remove: P is the first pixel of its span and that end was not cut before, or the last and that end was not cut. (For a one-pixel span only the left end is asked.)
+- Move left/right: P is the whole span, not in the outermost column of the glyph on that side; the target and the three pixels beyond it (rows r-1, r, r+1) are white. Both ends move; nothing counts as cut.
+- Move up/down: not in the outermost row; the three pixels two rows away (columns c-1, c, c+1) and the target are white; P is removable; and the pattern has a neighbour diagonally on that side whose span can take column c: the left one (a span ending at c-1, or an empty span whose cut right end stands there, which is reopened), else the right one (a span starting at c+1, or an empty span with a cut left end at c+2). Then P is removed.
+- A move in a diagonal direction (not in the table) would count as done without doing anything.
+
+### 10.8 The result
+The ink of a row is the union of its spans that are not empty.
+
+## 11. WP with the free fonts, and the committed test data
+
+### 11.1 How WP learns a Type 1 face
+- WP 8.1 for Linux reads `.pfb` with `.afm` from one directory, `/usr/X11R6/lib/X11/fonts/Type1`, and knows only the faces listed in `shlib10/wp.drs`. That file is written by `shbin10/wpfi`, run without arguments: it lists every pair it finds in the directory (the Font Installer `xwpfi` is the window for the same job; it was not needed).
+- `wpfi` names a face by its family with the weight words after it. For the bundled TeX Gyre faces it wrote `TeXGyreTermes-` (regular), `TeXGyreTermes- Bold`, `TeXGyreTermes- Italic`, `TeXGyreTermes- Bold Italic`, and the same for `TeXGyreHeros-` and `TeXGyreCursor-`. A font code in a document must carry this name; with the `FullName` of the metrics file (`TeXGyreTermes-Regular`) WP falls back to Roman-WP.
+- In the PostScript the face is called by its own font name (`TeXGyreTermes-Regular6002`), which is how the script checks that WP really used it.
+- The fonts' encoding is `FontSpecific`; the characters 33 to 126 still print as the glyphs of 9.1.
+
+### 11.2 The lab and the data
+- `scripts/glyph_reference.py free-setup` copies WP's font directory and `shlib10` to the gitignored `reference/free_fonts/`, adds the 12 bundled faces and has `wpfi` write `wp.drs` there (12 of 12 listed). `collect --free` prints the charts with these two directories mounted in place of the originals (`wp_print_reference.print_files(type1_dir=, shlib_dir=)`), `compare --free` compares, `export` writes `crates/wp-render/tests/data/wp_glyphs_texgyre.txt`.
+- The file holds 7,896 bitmaps: 12 faces x 94 characters x the sizes 3, 3.5, 4, 6, 8, 8.4 and 12 pt at 300 dpi (12, 14, 16, 25, 33, 35, 50 pixels per em). Format: `face <file> <font name>`, `size <1/50 pt> <pixels per em>`, then per glyph `code left top width height rows` with hexadecimal rows, top first.
+- `crates/wp-render/tests/wp_glyphs.rs` rasterizes every one and compares the pixels. Known differences would be listed there by (face, size, code); the list is empty and the test fails if a listed glyph becomes equal, so it can only shrink.
+- Nothing of Corel or Bitstream is in the file: outlines TeX Gyre (GUST Font License), bitmaps made by WP from them (approved by the owner on 2027-01-01).
 
 ## Appendix: line height and baseline
 

@@ -416,7 +416,12 @@ impl<'a> Hinter<'a> {
         if !self.enabled() {
             return;
         }
-        let stem = self.free_stem(lo, hi, &self.fh.table_v);
+        let mut stem = self.free_stem(lo, hi, &self.fh.table_v);
+        if lo == hi {
+            // A stem without width stays without width: only its place is fitted (note 29,
+            // section 9.9; seen on one glyph of one face at three sizes).
+            stem.nhalf = 0;
+        }
         insert(&mut self.v, stem);
     }
 
