@@ -16,6 +16,7 @@ pub mod document;
 pub mod document_settings;
 pub mod drop_cap;
 pub mod equation;
+pub mod exchange;
 pub mod export;
 pub mod filename;
 pub mod fit;

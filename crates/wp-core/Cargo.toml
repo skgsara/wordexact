@@ -7,6 +7,7 @@ description = "Headless document model, Reveal Codes stream, .wpd parser/seriali
 
 # HARD RULE: Zero GUI, FreeType, X11, or OS-specific rendering dependencies allowed here.
 [dependencies]
+flate2.workspace = true
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true

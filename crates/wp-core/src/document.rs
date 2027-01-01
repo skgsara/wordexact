@@ -3376,7 +3376,21 @@ impl Document {
             equal_widths(content_w, cols)
         };
 
-        let prefix = self.ensure_wpd_prefix_mut();
+        let stream = Self::table_tokens(self.ensure_wpd_prefix_mut(), &widths, rows, cells, spans);
+        self.end_paragraph_style_here();
+        self.insert_tokens(&stream);
+        true
+    }
+
+    /// The codes of a table as [`Self::insert_table`] inserts it, its text among them.
+    pub(crate) fn table_tokens(
+        prefix: &mut WpdPrefix,
+        widths: &[i32],
+        rows: usize,
+        cells: &[Vec<Token>],
+        spans: Option<&[TableCellSpan]>,
+    ) -> Vec<Token> {
+        let cols = widths.len();
         let line_pid = prefix.add_line_style_packet(crate::codes::BorderEdgeStyle::default());
         let (number_pid, name_pid) = prefix.add_table_identity_packets();
 
@@ -3386,7 +3400,7 @@ impl Document {
             [number_pid, 0, line_pid, name_pid],
         )));
         let first_row = 2 + widths.len();
-        for &w in &widths {
+        for &w in widths {
             stream.push(Token::RawVariable(RawVariableFunction::table_col_def_fn(
                 w, 100, 100,
             )));
@@ -3459,9 +3473,7 @@ impl Document {
         if let Some(Token::RawVariable(code)) = stream.get_mut(first_row) {
             crate::native_table::place_first_row(code);
         }
-        self.end_paragraph_style_here();
-        self.insert_tokens(&stream);
-        true
+        stream
     }
 
     // ---- Columns (Phase 5 M2) ----
@@ -4625,6 +4637,17 @@ impl Document {
     }
 
     fn insert_note_internal(&mut self, kind: crate::codes::NoteKind, body_tokens: &[Token]) -> u16 {
+        let (pid, seq) = Self::note_tokens(self.ensure_wpd_prefix_mut(), kind, body_tokens);
+        self.insert_tokens(&seq);
+        pid
+    }
+
+    /// The codes of a note with this text, and the number of the packet that holds it.
+    pub(crate) fn note_tokens(
+        prefix: &mut WpdPrefix,
+        kind: crate::codes::NoteKind,
+        body_tokens: &[Token],
+    ) -> (u16, Vec<Token>) {
         let num_kind = kind.inline_number();
         let has_inline_num = body_tokens.iter().any(|t| {
             matches!(t, Token::RawVariable(rv) if rv.inline_number_on() == Some(num_kind))
@@ -4638,11 +4661,9 @@ impl Document {
             sub_toks.push(Token::Char(' '));
         }
         sub_toks.extend(body_tokens.iter().cloned());
-        let pid = self
-            .ensure_wpd_prefix_mut()
-            .add_subdocument_packet(&sub_toks);
-        let style = self.ensure_wpd_prefix_mut().ensure_note_ref_style(kind);
-        let seq = [
+        let pid = prefix.add_subdocument_packet(&sub_toks);
+        let style = prefix.ensure_note_ref_style(kind);
+        let seq = vec![
             Token::RawVariable(RawVariableFunction::note_on_code(kind, pid)),
             Token::RawVariable(RawVariableFunction::note_ref_style_on(kind, style)),
             Token::AttrOn(Attribute::Superscript),
@@ -4652,8 +4673,7 @@ impl Document {
             Token::RawVariable(RawVariableFunction::note_ref_style_off()),
             Token::RawVariable(RawVariableFunction::note_off_code(kind)),
         ];
-        self.insert_tokens(&seq);
-        pid
+        (pid, seq)
     }
 
     /// Insert a Footnote (`0xD7 0x00/0x01`) with a `0x08` subdocument packet and inline number.

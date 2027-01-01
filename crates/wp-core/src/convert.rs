@@ -24,6 +24,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use thiserror::Error;
 
+use crate::exchange::{self, ole::Ole};
+
 /// Supported document interchange and WordPerfect legacy formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,7 +38,23 @@ pub enum DocumentFormat {
     Wp42,
     Rtf,
     Html,
+    /// Unicode text: UTF-8 when written.
     PlainText,
+    /// Microsoft Word 97-2003 and Word 6/95. Read only.
+    Doc,
+    /// Microsoft Word 2007 and later.
+    Docx,
+    /// WordStar 3 to 7. Read only.
+    WordStar,
+    /// Text of 7 bits, every line with its end.
+    AsciiText,
+    /// As `AsciiText`, a line for every paragraph.
+    AsciiGeneric,
+    /// Fields and records between delimiters.
+    AsciiDelimited,
+    /// Text of ISO 8859-1, every line with its end.
+    LatinText,
+    LatinGeneric,
 }
 
 impl DocumentFormat {
@@ -50,7 +68,15 @@ impl DocumentFormat {
             "wp42" | "wp4.2" | "wp4" => Some(Self::Wp42),
             "rtf" => Some(Self::Rtf),
             "html" | "htm" => Some(Self::Html),
-            "txt" | "text" | "plain" | "plaintext" => Some(Self::PlainText),
+            "txt" | "text" | "plain" | "plaintext" | "plain_text" => Some(Self::PlainText),
+            "doc" | "word97" => Some(Self::Doc),
+            "docx" | "word" => Some(Self::Docx),
+            "ws" | "wordstar" => Some(Self::WordStar),
+            "asc" | "ascii" | "ascii_text" => Some(Self::AsciiText),
+            "ascii_generic" => Some(Self::AsciiGeneric),
+            "csv" | "delimited" | "ascii_delimited" => Some(Self::AsciiDelimited),
+            "latin1" | "latin_text" => Some(Self::LatinText),
+            "latin_generic" => Some(Self::LatinGeneric),
             _ => None,
         }
     }
@@ -61,7 +87,11 @@ impl DocumentFormat {
             Self::Wp51 | Self::Wp50 | Self::Wp42 => "wp",
             Self::Rtf => "rtf",
             Self::Html => "html",
-            Self::PlainText => "txt",
+            Self::PlainText | Self::AsciiText | Self::AsciiGeneric | Self::LatinText | Self::LatinGeneric => "txt",
+            Self::AsciiDelimited => "csv",
+            Self::Doc => "doc",
+            Self::Docx => "docx",
+            Self::WordStar => "ws",
         }
     }
 
@@ -76,6 +106,14 @@ impl DocumentFormat {
             Self::Rtf => "Rich Text Format (.rtf)",
             Self::Html => "HTML5 (.html)",
             Self::PlainText => "Plain Text (.txt)",
+            Self::Doc => "Microsoft Word 97-2003 (.doc)",
+            Self::Docx => "Microsoft Word (.docx)",
+            Self::WordStar => "WordStar",
+            Self::AsciiText => "ASCII Text",
+            Self::AsciiGeneric => "ASCII Generic Word Processor",
+            Self::AsciiDelimited => "ASCII Delimited Text",
+            Self::LatinText => "ISO Latin Text",
+            Self::LatinGeneric => "ISO Latin Generic Word Processor",
         }
     }
 }
@@ -101,6 +139,10 @@ pub enum ConvertError {
     InvalidRtf(String),
     #[error("export format {0:?} is read-only (import only)")]
     ExportUnsupported(DocumentFormat),
+    #[error("the Word file is protected with a password; wordexact cannot open such files")]
+    WordEncrypted,
+    #[error("not a file of {0}, or too damaged to read")]
+    Damaged(&'static str),
     #[error("not a document: the file is {0}")]
     NotADocument(&'static str),
 }
@@ -111,7 +153,15 @@ pub const WP42_ENCRYPTED_MAGIC: [u8; 4] = [0xFE, 0xFF, 0x61, 0x61];
 /// Sniff file format from leading bytes, falling back to optional filename extension.
 pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> DocumentFormat {
     if bytes.len() >= 8 && bytes[0..4] == OLE_COMPOUND_MAGIC {
-        return DocumentFormat::WpdOle2;
+        let is_word = Ole::open(bytes).is_some_and(|o| o.has("WordDocument") && !o.has("PerfectOffice_MAIN"));
+        return if is_word { DocumentFormat::Doc } else { DocumentFormat::WpdOle2 };
+    }
+    // Word 6 writes some files without the compound file around them.
+    if matches!(bytes, [0xDC, 0xA5, ..]) && bytes.len() > 768 {
+        return DocumentFormat::Doc;
+    }
+    if exchange::docx_in::is_docx(bytes) {
+        return DocumentFormat::Docx;
     }
     if bytes.len() >= 6 && bytes[0..4] == WP42_ENCRYPTED_MAGIC {
         return DocumentFormat::Wp42;
@@ -151,6 +201,7 @@ pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> DocumentFormat {
             "html" | "htm" | "xhtml" => return DocumentFormat::Html,
             "txt" | "md" | "csv" | "tsv" | "log" => return DocumentFormat::PlainText,
             "wp4" | "wp42" => return DocumentFormat::Wp42,
+            "ws" | "wsd" | "ws3" | "ws4" | "ws5" | "ws6" | "ws7" => return DocumentFormat::WordStar,
             _ => {}
         }
     }
@@ -248,6 +299,9 @@ pub fn binary_file_kind(bytes: &[u8]) -> Option<&'static str> {
         (b"\xCE\xFA\xED\xFE", "a program (Mach-O)"),
         (b"\xCF\xFA\xED\xFE", "a program (Mach-O)"),
     ];
+    if exchange::docx_in::is_docx(bytes) || matches!(bytes, [0xDC, 0xA5, ..]) {
+        return None; // a Word document
+    }
     if let Some((_, kind)) = SIGNATURES.iter().find(|(magic, _)| bytes.starts_with(magic)) {
         return Some(kind);
     }
@@ -2459,6 +2513,24 @@ pub fn import_document(
         DocumentFormat::Rtf => import_rtf(bytes)?,
         DocumentFormat::Html => import_html(bytes),
         DocumentFormat::PlainText => import_plain_text(bytes),
+        DocumentFormat::Doc => {
+            use exchange::doc97::DocError;
+            let flow = exchange::doc97::read(bytes).map_err(|e| match e {
+                DocError::Encrypted => ConvertError::WordEncrypted,
+                DocError::TooOld => ConvertError::UnsupportedLegacyFormat("Word 2 or older".into()),
+                DocError::NotWord | DocError::Damaged => ConvertError::Damaged("Microsoft Word"),
+            })?;
+            exchange::build::document(&flow)
+        }
+        DocumentFormat::Docx => {
+            let flow = exchange::docx_in::read(bytes).ok_or(ConvertError::Damaged("Microsoft Word"))?;
+            exchange::build::document(&flow)
+        }
+        DocumentFormat::WordStar => exchange::build::document(&exchange::wordstar::read(bytes)),
+        DocumentFormat::AsciiText | DocumentFormat::AsciiGeneric | DocumentFormat::LatinText | DocumentFormat::LatinGeneric => {
+            import_plain_text(bytes)
+        }
+        DocumentFormat::AsciiDelimited => exchange::text::import_delimited(bytes),
     };
     Ok((doc, fmt))
 }
