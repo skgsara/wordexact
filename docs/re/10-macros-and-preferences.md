@@ -157,3 +157,53 @@ was not played in WP.
 
 `FileSave (name; WordPerfect_60!; Yes!)`, the form WP's own macros use, wrote an encrypted file:
 the format was taken for a password. Only a string in that place is a password now.
+
+## Blocks and the cursor (live WP 8.1, 2027-01-01)
+
+Each line is a macro played in WP 8.1 and in `wp-cli play-macro`; the codes and the text of the
+two saved files were compared as above. Start text `aaa bbb ccc ddd` unless another is given.
+
+| Macro | WP 8.1 | wordexact |
+|---|---|---|
+| `PosLineBegin`, `SelectMode (On!)`, `PosWordNext`, Bold, `PosWordNext`, Italics, `SelectMode (Off!)` | `[Italc On][Bold On]aaa [Bold Off]bbb [Italc Off]ccc ddd`: the block stays after a toggle and grows with the next cursor command | equal |
+| `PosWordNext`, `SelectMode (On!)`, three `PosCharNext`, `SelectDelete`, `Type ("Z")` | `aaaZ ccc ddd`: `bbb` is gone, and one of the two spaces | `aaa Z ccc ddd` |
+| `SelectMode (On!)` at the line start, `PosLineEnd`, `PosWordPrevious`, Underline, `Type ("Q")` | `Qddd`: text typed while a block is on takes its place | equal |
+| block over a line end, `EditCopy`, `SelectMode (Off!)`, `PosDocBottom`, `EditPaste` | pasted with a space in front of it | pasted without |
+| Bold, `alpha beta`, Bold, Enter, `LineCenter`, `gamma`; then `PosDocTop` `1`, `PosLineDown` `PosLineBegin` `2`, `PosDocVeryTop` `3`, `PosLineDown` `PosLineVeryBegin` `4` | `3[Bold On]1alpha beta[Bold Off][HRt]42[Hd Center on Marg]gamma`: Top and Begin stand behind the codes and in front of an alignment code, the Very forms in front of everything | equal |
+| `PosDocTop`, two `PosCharNext`, Bold, `X` in a heading `Title words` | `[Bold Off]TiXtle[Bold On] words`: the cursor was behind all codes of the style | equal |
+| `JustifyRight`, `one`, `LineFlushRight`, `two` | `[Just]onetwo`: no code | equal |
+| `JustifyCenter`, `five`, `LineCenter`, `six`, `LineFlushRight`, `seven`, Enter | `[Just]fivesix[Hd Flush Right]seven[HRt]`: no code for Center, and no `0x88` at the end | equal |
+| `PosWordNext` on line 2, `SelectLineBegin`, `SelectDelete`, `Z` | `Zeee fff` | equal |
+| `PosDocBottom`, `PosWordPrevious`, `SelectParagraphPrevious` twice, `SelectDelete`, `Z` | two paragraph starts back: `aaa bbb ccc[HRt]Zhhh` | equal |
+| `SelectMode (On!)`, two `PosWordNext`, `PosSelectTop`, `PosSelectBottom`, `SelectMode (Off!)`, `Z` | `aaa bbb Zccc`: the cursor goes to an end of the block, the block stays | equal |
+| `SelectWordNext` twice, `SelectDelete` | `ccc` | equal |
+| `PosWordNext`, `SelectLineEnd` or `SelectDocBottom`, `SelectDelete` | the rest of the line or document and the space in front of it | the space stays |
+| `Typeover (On!)`, `XY`, `Typeover (Off!)`, `Q`; at the last letter of the line `Typeover (On!)`, `123` | `aaa XYQb cc123`: letters are typed over, the line end is not | equal |
+| `LineCenter`, `mid`, `LineCenterEnd`, `after`, Enter | `E0 40` `mid` `89` `after` `[HRt]`; Reveal Codes shows `[End Cntr/Align]` for the byte `89`, and the line gets no `0x88` | equal |
+| `Title`, `StyleSystemOn (Heading1Style!)` | WP's Heading 1 around the line | a Heading 1, with wordexact's style packet |
+| `InsertFilename`, `InsertFilenameWithPath` | `D4 2E` .. `D4 2F` each | equal codes; WP also took the space typed in front of each |
+| `LineHeight (Fixed!; 0.5")` | the macro stopped in WP (wrong parameters) | not built |
+
+WP's "one space too many" rule (rows 2, 4, 13 and the file names) was seen four times and is not
+understood well enough to copy: after `SelectDelete`, `EditPaste` and the insertion of a file
+name WP removed or added one space beside the place.
+
+New in the engine for this: `SelectMode` is a state that cursor commands respect; `SelectDelete`;
+`Select` + any cursor command name (`SelectDocBottom`, `SelectLineBegin`, `SelectLineEnd`,
+`SelectWordNext`, `SelectParagraphPrevious` and so on); `PosSelectBottom`; `Typeover`;
+`LineCenterEnd`; `StyleSystemOn` for the headings; `InsertFilename`, `InsertFilenameWithPath`.
+
+Commands that the 28 shipped macros use and wordexact still does not know, found by playing
+each name alone (functions and operators left out):
+
+- dialogs and the program: `XDialog...` (19 names), `FontDlg`, `FormatMarginsDlg`, `LineSpacingDlg`,
+  `PageNumberingDlg`, `PrintDlg`, `GetString`, `AppExecute`, `ButtonBarSelect`,
+  `CloseGraphicsControlBar`, `FileExists`;
+- searching: `SearchCaseSensitive`, `SearchFindWholeWordsOnly`, `SearchInSelection`, `SearchWrap`,
+  `MatchPositionAfter`, `MatchSelection`, `MatchWithAttributes`, `MatchWithFont`,
+  `MatchWithFontSize`, `OnNotFound`, `NotFound`;
+- document operations not built: `BorderInsideSpacing`, `BorderOutsideSpacing`, `BorderSetSpacing`,
+  `TextBorderCreate`, `TextBorderEnd`, `FillColors`, `TextShade`, `ColumnsDefinition`,
+  `DefaultUnits`, `LineHeight`, `Hypertext`, `HypertextCreate`, `StyleCodes`, `StyleEditBegin`,
+  `StyleEditEnd`, `FootnoteEdit`, `EndnoteEdit`, `PosCellNext`, `PosTableCell`, `SelectCell`,
+  `TableDisableCellLocks`, `Discard`.

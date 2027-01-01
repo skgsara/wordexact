@@ -4056,6 +4056,9 @@ pub const HYPH_SOFT: u8 = 0x82;
 pub const HYPH_HARD: u8 = 0x84;
 pub const HYPH_SOFT_RETURN: u8 = 0x86;
 pub const HYPH_CANCEL: u8 = 0x90;
+/// What `LineCenterEnd ()` writes in WP 8.1: the text behind it is no longer centred or flush
+/// right. Reveal Codes shows `[End Cntr/Align]`.
+pub const END_CENTER_ALIGN: u8 = 0x89;
 /// A Hard Return that fell to the top of a page; WP shows `[Dorm HRt]` and gives it no line.
 pub const DORMANT_HARD_RETURN: u8 = 0x87;
 
@@ -4436,6 +4439,7 @@ impl fmt::Display for Token {
             Token::RawSingleByte(HYPH_SOFT_RETURN) => write!(f, "[Hyph SRt]"),
             Token::RawSingleByte(HYPH_CANCEL) => write!(f, "[Cancel Hyph]"),
             Token::RawSingleByte(DORMANT_HARD_RETURN) => write!(f, "[Dorm HRt]"),
+            Token::RawSingleByte(END_CENTER_ALIGN) => write!(f, "[End Cntr/Align]"),
             Token::RawSingleByte(b) => write!(f, "[0x{b:02X}]"),
             Token::RawFixed { code: 0xFB, .. } => write!(f, "[Highlight On]"),
             Token::RawFixed { code: 0xFC, .. } => write!(f, "[Highlight Off]"),

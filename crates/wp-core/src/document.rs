@@ -1055,9 +1055,10 @@ impl Document {
     /// Where that code stands.
     fn alignment_code_before(&self, pos: usize) -> Option<usize> {
         let min = self.min_cursor();
+        let ended = |t: &Token| *t == Token::RawSingleByte(crate::codes::END_CENTER_ALIGN);
         let at = (min..pos.min(self.tokens.len()))
             .rev()
-            .find(|&i| self.tokens[i].is_line_break() || Self::ends_aligned_text(&self.tokens[i]))
+            .find(|&i| self.tokens[i].is_line_break() || Self::ends_aligned_text(&self.tokens[i]) || ended(&self.tokens[i]))
             .filter(|&i| Self::aligns_text(&self.tokens[i]))?;
         // Behind flush-right text a centre code changes nothing: the text stays flush right.
         let sub = |i: usize| match &self.tokens[i] {
@@ -1102,6 +1103,16 @@ impl Document {
         self.alignment_at(pos).is_some()
     }
 
+    /// The justification in force at `pos`, as the value of the last `[Just]` code in front of
+    /// it: 0 left, 1 full, 2 centre, 3 right, 4 all. `None` without such a code.
+    pub fn justification_code_at(&self, pos: usize) -> Option<u8> {
+        let min = self.min_cursor();
+        (min..pos.min(self.tokens.len())).rev().find_map(|i| match &self.tokens[i] {
+            Token::RawVariable(v) => v.justification_code(),
+            _ => None,
+        })
+    }
+
     /// WP writes `0x88` behind aligned text when the line ends or the next alignment code
     /// comes, and takes it away when text is typed behind it. Does that for `token`, about to
     /// be inserted at `pos`, and returns where to insert it.
@@ -1111,8 +1122,9 @@ impl Document {
         if Self::ends_aligned_text(token) {
             // In front of a tab or alignment code WP writes it behind centred text and behind
             // the text of a right tab, not behind flush-right text.
+            // Under centre justification flush-right text got none at the line end either.
             let wanted = match self.alignment_at(pos) {
-                Some(0x80 | 0x82) => token.is_paragraph_end(),
+                Some(0x80 | 0x82) => token.is_paragraph_end() && self.justification_code_at(pos) != Some(2),
                 Some(_) => true,
                 None => false,
             };

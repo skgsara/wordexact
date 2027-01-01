@@ -1677,6 +1677,10 @@ struct Interpreter {
     call_depth: usize,
     on_error: Option<String>,
     last_selection: Option<(usize, usize)>,
+    /// `SelectMode (On!)`: cursor commands extend the block until it is switched off.
+    select_mode: bool,
+    /// `Typeover (On!)`: typed letters take the place of those behind the cursor.
+    typeover: bool,
     /// Color and shading of `HighlightToggle`.
     highlight: ([u8; 3], u8),
     search_string: String,
@@ -1703,6 +1707,8 @@ impl Interpreter {
             call_depth: 0,
             on_error: None,
             last_selection: None,
+            select_mode: false,
+            typeover: false,
             highlight: crate::DEFAULT_HIGHLIGHT,
             search_string: String::new(),
             replace_string: String::new(),
@@ -2449,6 +2455,46 @@ impl Interpreter {
             }
         }
         host.set_selection_anchor(None);
+        self.select_mode = false;
+    }
+
+    /// A cursor command ends a block unless `SelectMode (On!)` holds it: then the block grows
+    /// or shrinks with the cursor, as in WP 8.1.
+    fn before_cursor_command(&mut self, host: &mut dyn MacroHost) {
+        if !self.select_mode {
+            host.set_selection_anchor(None);
+        }
+    }
+
+    /// `PosDocTop ()` and `PosLineBegin ()` stand behind the codes that begin the document or
+    /// the line and in front of its first letter, tab or alignment code; `PosDocVeryTop ()` and
+    /// `PosLineVeryBegin ()` stand in front of the codes (seen in live WP 8.1: `[Bold On]` and
+    /// the begin codes of a heading are passed, `[Hd Center on Marg]` is not).
+    fn step_over_leading_codes(host: &mut dyn MacroHost) {
+        let doc = host.document();
+        let tokens = doc.tokens();
+        let mut pos = doc.cursor();
+        // Between the On and Off codes of a style everything belongs to the style.
+        let mut in_style = false;
+        while let Some(tok) = tokens.get(pos) {
+            let code = match tok {
+                Token::RawVariable(v) if v.group == 0xDD => {
+                    in_style = v.subgroup & 1 == 0;
+                    true
+                }
+                _ if in_style => !tok.is_line_break(),
+                Token::AttrOn(_) | Token::AttrOff(_) => true,
+                Token::RawVariable(v) => {
+                    matches!(v.group, 0xD1..=0xD5 | 0xD8 | 0xD9) && !tok.is_line_break() && v.note_on().is_none()
+                }
+                tok => tok.is_unseen_mark(),
+            };
+            if !code {
+                break;
+            }
+            pos += 1;
+        }
+        host.document_mut().set_cursor(pos);
     }
 
     fn parse_attr_enum(val: &MacroValue) -> Option<Attribute> {
@@ -2488,11 +2534,19 @@ impl Interpreter {
             .filter(|(lo, hi)| lo != hi);
         if let Some((lo, hi)) = sel {
             self.last_selection = Some((lo, hi));
+            let anchor_first = host.selection_anchor() == Some(lo);
+            let before = host.document().tokens().len();
             match mode {
                 None => host.document_mut().toggle_attribute_over(attr, lo, hi),
                 Some(_) => host.document_mut().apply_attribute_to_range(attr, lo, hi),
             }
-            host.set_selection_anchor(None);
+            // The block stays, with the new codes inside it: WP's next toggle or cursor
+            // command goes on with the same block.
+            let after = host.document().tokens().len();
+            let hi = (hi + after).saturating_sub(before).max(lo);
+            let (anchor, cursor) = if anchor_first { (lo, hi) } else { (hi, lo) };
+            host.document_mut().set_cursor(cursor);
+            host.set_selection_anchor(Some(anchor));
             return;
         }
         let active = host.document().is_attribute_active(attr);
@@ -2529,7 +2583,74 @@ impl Interpreter {
             "type" => {
                 if let Some(v) = Self::arg(&args, &["text"], 0) {
                     self.delete_active_selection(host);
-                    host.document_mut().insert_str(&v.as_string());
+                    let text = v.as_string();
+                    if self.typeover {
+                        // A letter takes the place of the next one; a line end is never typed over.
+                        for _ in text.chars() {
+                            let doc = host.document_mut();
+                            let next = doc.tokens().get(doc.cursor()).cloned();
+                            if next.is_some_and(|t| matches!(t, Token::Char(_) | Token::ExtendedChar { .. })) {
+                                doc.delete_forward();
+                            }
+                        }
+                    }
+                    host.document_mut().insert_str(&text);
+                }
+            }
+            "typeover" => {
+                self.typeover = Self::arg(&args, &["state"], 0).map(MacroValue::as_bool).unwrap_or(!self.typeover);
+            }
+            "selectdelete" => self.delete_active_selection(host),
+            "linecenterend" => {
+                self.delete_active_selection(host);
+                host.document_mut().insert_token(Token::RawSingleByte(crate::codes::END_CENTER_ALIGN));
+            }
+            "stylesystemon" => {
+                // The headings; WP's other system styles are not built.
+                let name = Self::arg(&args, &["style"], 0).map(|v| v.as_string().to_ascii_lowercase()).unwrap_or_default();
+                let level = name.strip_prefix("heading").and_then(|rest| rest.trim_end_matches("style").parse::<u8>().ok());
+                match level.filter(|l| (1..=5).contains(l)) {
+                    Some(level) => {
+                        let pid = host.document_mut().ensure_builtin_heading_style(level);
+                        let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
+                        host.document_mut().apply_style_to_range(pid, lo, hi);
+                    }
+                    None => {
+                        let what = format!("StyleSystemOn ({name})");
+                        if !self.unknown_commands.contains(&what) {
+                            self.messages.push(format!("unknown command {what}: skipped"));
+                            self.unknown_commands.push(what);
+                        }
+                    }
+                }
+            }
+            "insertfilename" | "insertfilenamewithpath" => {
+                self.delete_active_selection(host);
+                host.document_mut().insert_filename(lower.ends_with("withpath"), None);
+            }
+            // `SelectDocBottom ()`, `SelectLineBegin ()` and the like: the cursor command of
+            // the same name with the block on.
+            _ if lower.starts_with("select")
+                && matches!(
+                    &lower[6..],
+                    "doctop" | "docverytop" | "docbottom" | "linebegin" | "lineverybegin" | "lineend" | "lineveryend"
+                        | "wordnext" | "wordprevious" | "lineup" | "linedown" | "paragraphnext" | "paragraphprevious"
+                ) =>
+            {
+                if host.selection_anchor().is_none() {
+                    let c = host.document().cursor();
+                    host.set_selection_anchor(Some(c));
+                }
+                let held = std::mem::replace(&mut self.select_mode, true);
+                let moved = self.exec_command(&format!("Pos{}", &lower[6..]), &[], host);
+                self.select_mode = held;
+                moved?;
+            }
+            "posselectbottom" | "posblockbottom" => {
+                if let Some(a) = host.selection_anchor() {
+                    let c = host.document().cursor();
+                    host.set_selection_anchor(Some(a.min(c)));
+                    host.document_mut().set_cursor(a.max(c));
                 }
             }
             "hardreturn" | "hrt" => {
@@ -2753,6 +2874,11 @@ impl Interpreter {
                 host.document_mut()
                     .insert_tab_action(crate::codes::TabAction::BackTab);
             }
+            // Under centre justification WP writes no code for Center, and under right
+            // justification none for Flush Right (live: `JustifyRight ()`, `one`,
+            // `LineFlushRight ()`, `two` gave `[Just]onetwo`).
+            "center" | "linecenter" if host.document().justification_code_at(host.document().cursor()) == Some(2) => {}
+            "flushright" | "lineflushright" if host.document().justification_code_at(host.document().cursor()) == Some(3) => {}
             "center" | "linecenter" => {
                 host.document_mut()
                     .insert_tab_action(crate::codes::TabAction::CenterOnMargins {
@@ -3104,43 +3230,49 @@ impl Interpreter {
             // What WP shows on the screen while a macro plays does not change the document.
             "display" | "macrostatusprompt" => {}
             "posdoctop" | "posdocverytop" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 host.document_mut().move_cursor_doc_start();
+                if lower == "posdoctop" {
+                    Self::step_over_leading_codes(host);
+                }
             }
             "posdocbottom" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 host.document_mut().move_cursor_doc_end();
             }
             "poslinebeg" | "poslinebegin" | "poslineverybegin" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 host.document_mut().move_cursor_line_start();
+                if lower != "poslineverybegin" {
+                    Self::step_over_leading_codes(host);
+                }
             }
             "poslineend" | "poslineveryend" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 host.document_mut().move_cursor_line_end();
             }
             "poscharprevious" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 host.document_mut().move_cursor_left();
             }
             "poscharnext" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 host.document_mut().move_cursor_right();
             }
             "poswordprevious" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 host.document_mut().move_cursor_word_left();
             }
             "poswordnext" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 host.document_mut().move_cursor_word_right();
             }
             "poslineup" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 host.document_mut().move_cursor_up();
             }
             "poslinedown" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 host.document_mut().move_cursor_down();
             }
             "selecton" => {
@@ -3160,6 +3292,7 @@ impl Interpreter {
             }
             "selectmode" => {
                 let on = Self::arg(&args, &["state"], 0).map(MacroValue::as_bool).unwrap_or(false);
+                self.select_mode = on;
                 if on {
                     let c = host.document().cursor();
                     host.set_selection_anchor(Some(c));
@@ -3202,10 +3335,12 @@ impl Interpreter {
                 }
                 host.document_mut().move_cursor_right();
             }
+            // The cursor goes to that end of the block; the block stays as it is.
             "posselecttop" | "posblocktop" => {
                 if let Some(a) = host.selection_anchor() {
-                    let lo = a.min(host.document().cursor());
-                    host.document_mut().set_cursor(lo);
+                    let c = host.document().cursor();
+                    host.set_selection_anchor(Some(a.max(c)));
+                    host.document_mut().set_cursor(a.min(c));
                 }
             }
             "reselectlastselection" => {
@@ -3378,7 +3513,7 @@ impl Interpreter {
                 }
             }
             "posparagraphprevious" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 let doc = host.document_mut();
                 let min = doc.min_cursor();
                 let mut i = doc.cursor();
@@ -3391,7 +3526,7 @@ impl Interpreter {
                 doc.set_cursor(i);
             }
             "posparagraphnext" => {
-                host.set_selection_anchor(None);
+                self.before_cursor_command(host);
                 let doc = host.document_mut();
                 let len = doc.tokens().len();
                 let mut i = doc.cursor();
