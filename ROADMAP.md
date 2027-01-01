@@ -132,8 +132,8 @@ Fetch the corpus with `python3 scripts/fetch_wpd_corpus.py --from-release`. No c
 - [ ] **Gate:** every native menu command is mapped to a working equivalent, with a live comparison capture.
 
 ## Phase 15: Packaging and Release
-- [~] Release workflow building optimized binaries for the 7 Linux/Windows targets on a baseline old enough for current stable distributions (`.github/workflows/release.yml`; the Linux programs need glibc 2.30).
+- [x] Release workflow building optimized binaries for the 7 Linux/Windows targets on a baseline old enough for current stable distributions (`.github/workflows/release.yml`; the Linux programs need glibc 2.30).
 - [x] Installers/packages, icon, desktop entry, file association, no console window on Windows, bundled crate licence texts, user documentation ([docs/re/36](docs/re/36-packaging.md), [docs/user](docs/user)).
-- [~] Interactive GUI tests on Windows and Linux in CI.
+- [x] Interactive GUI tests on Windows and Linux in CI.
 - [ ] macOS (`x86_64`, `arm64`) once hosted runners return.
-- [ ] **Gate:** clean-machine install test on each target. An **alpha** may be published after Phase 10 plus this packaging work if its notes list the open phases.
+- [~] **Gate:** clean-machine install test on each target. *Passed on the 7 Linux and Windows targets (release run [53147270000](https://github.com/skgsara/wordexact/actions/runs/53147270000), 2027-01-01). Open: macOS.* An **alpha** may be published after Phase 10 plus this packaging work if its notes list the open phases.

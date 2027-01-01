@@ -37,7 +37,18 @@ A reviewer printed 13,536 more at sizes not in the file; all equal.
 
 ## Last CI run
 
-The first runs of the merged third round are in progress.
+Both runs are of `06fc988`, the merged third round, on 2027-01-01.
+
+- [CI run 53147274290](https://github.com/skgsara/wordexact/actions/runs/53147274290): all 11 jobs green. The 82 digests are equal on the 7 targets (this compares
+  wordexact with itself, not with WP). New in it: 41 window checks on Linux, a package installed and used
+  on four Linux systems, and a document typed and saved with real key events on the three Windows targets.
+- [Release run 53147270000](https://github.com/skgsara/wordexact/actions/runs/53147270000): optimized packages for the 7 targets, each installed on clean systems, used and
+  removed again. No draft was made: that needs a version tag or `create_draft`.
+
+GitHub's Windows ARM machines show Windows' own page for a Microsoft account over the screen; the window
+test ends it there. `.gitattributes` keeps Git for Windows from changing line ends: help pages and tables
+are built into the programs. CI runs for pull requests, pushes to `main` and by hand; the release
+workflow also when a push changes the packaging.
 
 ## What changed in the third round (2027-01-01)
 
@@ -138,7 +149,7 @@ Window:
    converters including MS Word; macro commands.
 2. Phase 12: run the speed gate several times on a quiet machine; memory.
 3. Phase 13: boxes and tables on the canvas, rules and baselines in print, rows at other zooms.
-4. Phase 15: the release workflow green on GitHub, then the owner's decisions below.
+4. Phase 15: the owner's decisions below; macOS.
 
 ## Decisions
 
