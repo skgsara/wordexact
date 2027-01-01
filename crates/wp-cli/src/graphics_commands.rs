@@ -574,10 +574,16 @@ impl GraphicsCommand {
                     return Err("there is no box at token_index".into());
                 }
                 look.apply(&mut BoxSpec::default())?;
-                let unknown = |sort, name: &Option<String>| {
-                    name.as_ref().is_some_and(|n| !doc.graphics_style_names(sort).iter().any(|s| s.eq_ignore_ascii_case(n.trim())))
+                // Names of the lists, or those the box has now.
+                let now = doc.box_looks(token_index).unwrap_or_default();
+                let unknown = |sort, name: &Option<String>, now: &Option<String>| {
+                    let listed = |n: &String| doc.graphics_style_names(sort).iter().any(|s| s.eq_ignore_ascii_case(n.trim()));
+                    name != now && !name.as_ref().is_none_or(listed)
                 };
-                if looks.as_ref().is_some_and(|l| unknown(StyleSort::Border, &l.border) || unknown(StyleSort::Fill, &l.fill)) {
+                let wrong = |l: &Looks| {
+                    unknown(StyleSort::Border, &l.border, &now.border) || unknown(StyleSort::Fill, &l.fill, &now.fill)
+                };
+                if looks.as_ref().is_some_and(wrong) {
                     return Err("there is no such border or fill style".into());
                 }
                 if let Some(style) = style {

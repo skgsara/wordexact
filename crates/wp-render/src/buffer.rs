@@ -12,9 +12,11 @@ pub struct PixelBuffer {
     data: Vec<u8>,
 }
 
-/// Corners of the polygon that stands for an ellipse on the screen, no more than a quarter of a pixel off.
+/// Corners of the polygon that stands for an ellipse on the screen. Either number is no more than a quarter of a
+/// pixel off at these sizes. Which one has more pixels in common with WP's window was seen for circles and
+/// ellipses of 11, 27, 42 and 50 to 100 pixels; the differences are a dozen pixels.
 fn ellipse_corners(rx: i32, ry: i32) -> usize {
-    if rx.max(ry) < 64 { 36 } else { 72 }
+    if matches!(rx.max(ry), 20..32 | 50..) { 72 } else { 36 }
 }
 
 impl PixelBuffer {
