@@ -350,6 +350,9 @@ pub enum Command {
         path: Option<PathBuf>,
         #[serde(default)]
         source: Option<String>,
+        /// Answers for the dialogs the macro shows, in their order.
+        #[serde(default)]
+        answers: Vec<wp_core::macro_dialogs::DialogAnswer>,
     },
     FindReplace {
         find: String,
@@ -1066,9 +1069,16 @@ struct SessionMacroHost<'a> {
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
     layout: wp_core::MacroLayout<'a>,
+    answers: std::collections::VecDeque<wp_core::macro_dialogs::DialogAnswer>,
 }
 
 impl MacroHost for SessionMacroHost<'_> {
+    fn show_dialog(&mut self, dialog: &mut wp_core::macro_dialogs::MacroDialog) -> Option<String> {
+        self.answers.pop_front().map(|answer| dialog.apply(&answer))
+    }
+    fn get_string(&mut self, _prompt: &str, _title: &str) -> Option<String> {
+        self.answers.pop_front().map(|answer| answer.button)
+    }
     fn laid_out(&self) -> Option<std::sync::Arc<wp_core::DocumentLayout>> {
         Some(self.layout.of(self.doc))
     }
@@ -2870,7 +2880,7 @@ impl JsonSession {
                     "sha256": sha,
                 }))
             }
-            Command::PlayMacro { path, source } => {
+            Command::PlayMacro { path, source, answers } => {
                 let src = match (path, source) {
                     (Some(p), _) => {
                         let bytes = fs::read(&p)?;
@@ -2900,6 +2910,7 @@ impl JsonSession {
                     doc_password: &mut self.doc_password,
                     clipboard: &mut self.clipboard,
                     messages: &mut self.macro_messages,
+                    answers: answers.into(),
                     layout: wp_core::MacroLayout::new(&lay_out),
                 };
                 let run = execute_macro(&src, &mut host, DEFAULT_MAX_MACRO_STEPS);

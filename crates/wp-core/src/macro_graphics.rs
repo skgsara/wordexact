@@ -121,7 +121,10 @@ pub(crate) fn run(draft: &mut Option<Draft>, name: &str, args: &Args, doc: &mut 
                 line_command(line, name, args);
             }
         }
-        _ if name.starts_with("box") || name == "substructureexit" => {
+        _ if name.starts_with("box")
+            || name == "substructureexit"
+            || (matches!(name, "bordersetspacing" | "borderinsidespacing" | "borderoutsidespacing") && matches!(draft, Some(Draft::Box(_)))) =>
+        {
             if let Some(Draft::Box(b)) = draft {
                 b.command(name, args, doc);
             }
@@ -317,6 +320,17 @@ impl BoxDraft {
                 s.caption_width = match size(args, 0) {
                     Some(v) => (0, v),
                     None => (2, 0xFFFF),
+                }
+            }
+            "bordersetspacing" => {
+                if let Some(b) = &mut s.border {
+                    b.exact_spacing = !yes(args, 0);
+                }
+            }
+            "borderinsidespacing" | "borderoutsidespacing" => {
+                if let Some(b) = s.border.as_mut().filter(|b| b.exact_spacing) {
+                    let values = [0, 1, 2, 3].map(|i| size(args, i).unwrap_or(0));
+                    *(if name == "borderinsidespacing" { &mut b.inside } else { &mut b.outside }) = values;
                 }
             }
             "boxborder" if first == "none" => s.border = None,

@@ -1424,6 +1424,28 @@ impl WpdPrefix {
         packet_name(self.typed_data(*table_define.prefix_ids().get(3)?, PACKET_TABLE_NAME)?)
     }
 
+    /// Names of cells in the packet with the name of the table, each with its row and column.
+    pub(crate) fn table_cell_names(&self, table_define: &RawVariableFunction) -> Vec<(String, usize, usize)> {
+        let pid = table_define.prefix_ids().get(3).copied();
+        let Some(data) = pid.and_then(|pid| self.typed_data(pid, PACKET_TABLE_NAME)) else { return Vec::new() };
+        let word = |at: usize| data.get(at..at + 2).map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+        // `03 01`, the number of names, the name of the table; then for each name its size, the
+        // name, one byte, row and column.
+        let (Some(0x0103), Some(count)) = (word(0), word(2)) else { return Vec::new() };
+        let Some(own) = packet_name(data) else { return Vec::new() };
+        let mut at = 4 + 2 * (own.encode_utf16().count() + 1);
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let Some(size) = word(at).filter(|s| (7..1024).contains(s)) else { break };
+            let units = data.get(at + 2..at + size - 5).unwrap_or_default().as_chunks::<2>().0.iter();
+            let units: Vec<u16> = units.map(|c| u16::from_le_bytes(*c)).take_while(|u| *u != 0).collect();
+            let (Some(row), Some(column)) = (word(at + size - 4), word(at + size - 2)) else { break };
+            out.push((String::from_utf16_lossy(&units), row, column));
+            at += size;
+        }
+        out
+    }
+
     /// Add the packets for a new table: its number and its name (`TABLE A`, `TABLE B`, ...).
     pub(crate) fn add_table_identity_packets(&mut self) -> (u16, u16) {
         let taken: BTreeSet<String> = self

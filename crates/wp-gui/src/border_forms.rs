@@ -108,7 +108,7 @@ pub fn border_fill(what: &str, now: &BorderFill) -> Option<BorderChoice> {
     let fill_colors = (fill_changed.get() && fill.is_some()).then(|| [shade(front.get(), 0), shade(back.get(), 1)]);
     let border = picked(&border, &BORDER_STYLES);
     let border_color = (border_changed.get() && border.is_some()).then(|| line.get());
-    Some(BorderChoice { looks: BorderFill { border, border_color, fill, fill_colors }, only_this: only.value() })
+    Some(BorderChoice { looks: BorderFill { border, border_color, fill, fill_colors, spacing: now.spacing }, only_this: only.value() })
 }
 
 /// What the Drop Cap dialog answers.

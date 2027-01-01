@@ -265,6 +265,8 @@ pub enum Stmt {
     Quit,
     OnError(Option<String>),
     OnCancel(Option<String>),
+    /// Where to go when a search finds nothing. `true`: call the label and come back.
+    OnNotFound(Option<String>, bool),
     If {
         branches: Vec<(Expr, Vec<Stmt>)>,
         else_body: Vec<Stmt>,
@@ -788,8 +790,13 @@ impl Parser {
                 }
                 return Ok(Stmt::Quit);
             }
-            "onerror" | "oncancel" => {
+            "onerror" | "oncancel" | "onnotfound" => {
                 self.bump();
+                // `OnNotFound Call (Label@)`.
+                let calls = matches!(&self.peek().kind, TokKind::Ident(w) if w.eq_ignore_ascii_case("call"));
+                if calls {
+                    self.bump();
+                }
                 let target = if matches!(self.peek().kind, TokKind::LParen) {
                     self.bump();
                     let t = match self.peek().kind.clone() {
@@ -814,7 +821,9 @@ impl Parser {
                 } else {
                     None
                 };
-                return if lower == "onerror" {
+                return if lower == "onnotfound" {
+                    Ok(Stmt::OnNotFound(target, calls))
+                } else if lower == "onerror" {
                     Ok(Stmt::OnError(target))
                 } else {
                     Ok(Stmt::OnCancel(target))
@@ -1483,6 +1492,20 @@ pub trait MacroHost {
     fn close_document(&mut self) -> Option<bool> {
         None
     }
+    /// `XDialogDisplay`: show a dialog the macro has made and fill in what the person chose. Returns
+    /// the name of the button. `None` if nobody can answer; it then counts as cancelled.
+    fn show_dialog(&mut self, _dialog: &mut crate::macro_dialogs::MacroDialog) -> Option<String> {
+        None
+    }
+    /// `GetString`: text from the person.
+    fn get_string(&mut self, _prompt: &str, _title: &str) -> Option<String> {
+        None
+    }
+    /// One of the commands that open a dialog of the program, such as `fontdlg`. `false` if it
+    /// cannot be opened.
+    fn open_dialog(&mut self, _name: &str) -> bool {
+        false
+    }
     /// `SwitchDoc`: make the document with this number the current one, as WP counts its
     /// windows. `Some(false)` if there is none, `None` if this host cannot switch.
     fn switch_document(&mut self, _number: i64) -> Option<bool> {
@@ -1515,6 +1538,8 @@ pub struct HeadlessMacroHost<'a> {
     pub spell_as_you_go: bool,
     pub fixed_date: Option<String>,
     pub layout: Option<MacroLayout<'a>>,
+    /// Answers for the dialogs of the macro, in their order.
+    pub answers: std::collections::VecDeque<crate::macro_dialogs::DialogAnswer>,
     /// Documents that are open behind the current one, the last one used at the end.
     other_documents: Vec<OtherDocument>,
     /// Number of the current document's window, as `SwitchDoc` counts.
@@ -1539,6 +1564,7 @@ impl<'a> HeadlessMacroHost<'a> {
             spell_as_you_go: false,
             fixed_date: None,
             layout: None,
+            answers: Default::default(),
             other_documents: Vec::new(),
             document_number: 1,
         }
@@ -1592,6 +1618,12 @@ impl MacroHost for HeadlessMacroHost<'_> {
     }
     fn on_beep(&mut self) {
         self.beeps += 1;
+    }
+    fn show_dialog(&mut self, dialog: &mut crate::macro_dialogs::MacroDialog) -> Option<String> {
+        self.answers.pop_front().map(|answer| dialog.apply(&answer))
+    }
+    fn get_string(&mut self, _prompt: &str, _title: &str) -> Option<String> {
+        self.answers.pop_front().map(|answer| answer.button)
     }
     fn spell_dictionary_mut(&mut self) -> Option<&mut SpellDictionary> {
         Some(&mut self.spell_dict)
@@ -1713,6 +1745,66 @@ struct Interpreter {
     merge_selection: crate::merge_select::RecordSelection,
     merge_copies: usize,
     merge_joined: bool,
+    dialogs: Vec<crate::macro_dialogs::Draft>,
+    /// Notes, headers and styles the macro is inside of.
+    parts: Vec<crate::macro_parts::Part>,
+    search: SearchSettings,
+    /// The label for a search that finds nothing, and whether it is called.
+    on_not_found: Option<(String, bool)>,
+    /// `NotFound (Off!)`: such a search does not end the macro.
+    not_found_off: bool,
+    /// Where a command sends the macro.
+    jump: Option<(String, bool)>,
+    /// States before changes, kept only for a macro that has an `Undo` command.
+    undo: Option<MacroUndo>,
+}
+
+/// What `SearchCaseSensitive`, `MatchPositionAfter` and the like have set.
+#[derive(Default)]
+struct SearchSettings {
+    case_sensitive: bool,
+    whole_word: bool,
+    in_selection: bool,
+    wrap: bool,
+    place: MatchPlace,
+}
+
+/// What a search leaves behind.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum MatchPlace {
+    #[default]
+    Select,
+    Extend,
+    Before,
+    After,
+}
+
+#[derive(Default)]
+struct MacroUndo {
+    /// The document before a change. `true`: one `Undo` more is needed for it.
+    states: Vec<(Document, bool)>,
+    last: LastChange,
+}
+
+/// What the command before did.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum LastChange {
+    /// A move, a deletion, or nothing yet.
+    #[default]
+    Other,
+    Code,
+    Typing,
+}
+
+/// Whether the macro has a command of this name anywhere.
+fn uses_command(stmts: &[Stmt], wanted: &str) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Command { name, .. } => name.eq_ignore_ascii_case(wanted),
+        Stmt::If { branches, else_body } => branches.iter().any(|b| uses_command(&b.1, wanted)) || uses_command(else_body, wanted),
+        Stmt::While { body, .. } | Stmt::Repeat { body, .. } | Stmt::ForNext { body, .. } | Stmt::ForEach { body, .. } => uses_command(body, wanted),
+        Stmt::Switch { cases, default_body, .. } => cases.iter().any(|c| uses_command(&c.1, wanted)) || uses_command(default_body, wanted),
+        _ => false,
+    })
 }
 
 impl Interpreter {
@@ -1747,6 +1839,13 @@ impl Interpreter {
             merge_selection: Default::default(),
             merge_copies: 1,
             merge_joined: false,
+            dialogs: Vec::new(),
+            parts: Vec::new(),
+            search: SearchSettings::default(),
+            on_not_found: None,
+            not_found_off: false,
+            jump: None,
+            undo: uses_command(&program.statements, "Undo").then(MacroUndo::default),
         }
     }
 
@@ -1759,6 +1858,13 @@ impl Interpreter {
     }
 
     fn run_root(&mut self, stmts: &[Stmt], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
+        let done = self.run_statements(stmts, host);
+        // A macro that ends inside a note leaves it, with what it has written there.
+        while crate::macro_parts::leave(&mut self.parts, host, true) {}
+        done
+    }
+
+    fn run_statements(&mut self, stmts: &[Stmt], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
         let mut slice: Vec<Stmt> = stmts.to_vec();
         let mut quit_early = false;
         loop {
@@ -1854,6 +1960,10 @@ impl Interpreter {
                 Ok(Flow::None)
             }
             Stmt::OnCancel(_) => Ok(Flow::None),
+            Stmt::OnNotFound(target, calls) => {
+                self.on_not_found = target.clone().map(|t| (t, *calls));
+                Ok(Flow::None)
+            }
             Stmt::If {
                 branches,
                 else_body,
@@ -1998,10 +2108,200 @@ impl Interpreter {
             }
             Stmt::Command { name, args } => {
                 self.commands_executed += 1;
+                let kept = self.undo.as_ref().map(|u| (u.states.len(), u.last, host.document().revision()));
+                self.keep_for_undo(name, host);
                 self.exec_command(name, args, host)?;
-                Ok(Flow::None)
+                if let (Some((states, last, revision)), Some(undo)) = (kept, &mut self.undo) {
+                    if undo.states.len() > states && host.document().revision() == revision {
+                        // Nothing was changed: there is nothing to take back.
+                        undo.states.truncate(states);
+                        undo.last = last;
+                    }
+                }
+                match self.jump.take() {
+                    Some((label, true)) => self.exec_stmt(&Stmt::Call(label), host),
+                    Some((label, false)) => Ok(Flow::Jump(label)),
+                    None => Ok(Flow::None),
+                }
             }
         }
+    }
+
+    /// Keep the document as it is before the command `name` changes it, if the macro has `Undo`.
+    fn keep_for_undo(&mut self, name: &str, host: &dyn MacroHost) {
+        let Some(undo) = &mut self.undo else { return };
+        let name = name.to_ascii_lowercase();
+        if name == "undo" || name.starts_with("pos") || name.starts_with("select") {
+            undo.last = LastChange::Other;
+        } else if matches!(&name[..], "type" | "typechar" | "hardreturn" | "tab" | "hardspace") {
+            if undo.last != LastChange::Typing {
+                // Live WP 8.1 takes typed text back at once only behind a code that was put in just
+                // before; otherwise its first `Undo` does nothing.
+                undo.states.push((host.document().clone(), undo.last == LastChange::Other));
+            }
+            undo.last = LastChange::Typing;
+        } else {
+            undo.states.push((host.document().clone(), false));
+            undo.last = if name.starts_with("delete") { LastChange::Other } else { LastChange::Code };
+        }
+        if undo.states.len() > 100 {
+            undo.states.remove(0);
+        }
+    }
+
+    fn undo_change(&mut self, host: &mut dyn MacroHost) {
+        let Some(undo) = &mut self.undo else { return };
+        match undo.states.last_mut() {
+            Some((_, more @ true)) => *more = false,
+            Some(_) => {
+                if let Some((before, _)) = undo.states.pop() {
+                    host.set_selection_anchor(None);
+                    host.document_mut().go_back_to(&before);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// A search or a command found nothing.
+    fn not_found(&mut self, what: &str) -> Result<(), MacroError> {
+        match &self.on_not_found {
+            Some(target) => self.jump = Some(target.clone()),
+            None if self.not_found_off => {}
+            None => return Err(MacroError::RuntimeError(format!("{what} found nothing, and the macro has no OnNotFound"))),
+        }
+        Ok(())
+    }
+
+    /// The variables among the arguments, with the indices of arrays worked out.
+    fn targets(&mut self, args: &[CallArg], host: &mut dyn MacroHost) -> Result<Vec<Option<crate::macro_dialogs::Target>>, MacroError> {
+        let mut out = Vec::with_capacity(args.len());
+        for arg in args {
+            out.push(match &arg.expr {
+                Expr::Var(name) => Some(crate::macro_dialogs::Target { name: name.to_ascii_lowercase(), key: None }),
+                Expr::Index { name, indices } => {
+                    let mut key = Vec::with_capacity(indices.len());
+                    for i in indices {
+                        key.push(self.eval_expr(i, host)?.as_string());
+                    }
+                    Some(crate::macro_dialogs::Target { name: name.to_ascii_lowercase(), key: Some(key.join(";")) })
+                }
+                _ => None,
+            });
+        }
+        Ok(out)
+    }
+
+    fn assign(&mut self, target: crate::macro_dialogs::Target, value: MacroValue) {
+        match target.key {
+            Some(key) => drop(self.arrays.entry(target.name).or_default().insert(key, value)),
+            None => drop(self.vars.insert(target.name, value)),
+        }
+    }
+
+    /// Commands that need the variables among their arguments. `false` if `name` is none of them.
+    fn run_with_variables(&mut self, name: &str, raw: &[CallArg], args: &[(Option<String>, MacroValue)], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
+        use crate::macro_dialogs as d;
+        if !(name.starts_with("xdialog") || matches!(name, "getstring" | "fileexists" | "discard")) {
+            return Ok(false);
+        }
+        let given = d::Given { variables: self.targets(raw, host)?, values: args };
+        match name {
+            "getstring" => {
+                let prompt = given.text(&["prompt"], 1).replace('\u{F90A}', "\n");
+                let typed = host.get_string(&prompt, &given.text(&["title"], 2));
+                if typed.is_none() {
+                    self.messages.push(format!("GetString: nobody answered \"{prompt}\""));
+                }
+                if let (Some(target), Some(typed)) = (given.target(&["macrovar"], 0), typed) {
+                    self.assign(target, MacroValue::Str(typed));
+                }
+            }
+            "fileexists" => {
+                let there = Path::new(&given.text(&["filename"], 1)).exists();
+                if let Some(target) = given.target(&["variable"], 0) {
+                    self.assign(target, MacroValue::Bool(there));
+                }
+            }
+            "discard" => {
+                for target in given.variables.into_iter().flatten() {
+                    match target.key {
+                        Some(key) => drop(self.arrays.get_mut(&target.name).and_then(|a| a.remove(&key))),
+                        None => {
+                            self.vars.remove(&target.name);
+                            self.arrays.remove(&target.name);
+                        }
+                    }
+                }
+            }
+            "xdialogdefine" => {
+                let draft = d::Draft::define(&given);
+                self.dialogs.retain(|x| !x.dialog.name.eq_ignore_ascii_case(&draft.dialog.name));
+                self.dialogs.push(draft);
+            }
+            "xdialogdestroy" => {
+                let wanted = given.text(&["dialog"], 0);
+                self.dialogs.retain(|x| !x.dialog.name.eq_ignore_ascii_case(&wanted));
+            }
+            "xdialogdisplay" => {
+                let wanted = given.text(&["dialog"], 0);
+                let Some(at) = self.dialogs.iter().position(|x| x.dialog.name.eq_ignore_ascii_case(&wanted)) else {
+                    return Err(MacroError::RuntimeError(format!("XDialogDisplay: no dialog {wanted}")));
+                };
+                let draft = &mut self.dialogs[at];
+                draft.dialog.first = given.text(&["control"], 1);
+                let answer = host.show_dialog(&mut draft.dialog);
+                let results = draft.results();
+                if answer.is_none() {
+                    self.messages.push(format!("the dialog \"{}\" was not answered; it counts as cancelled", draft.dialog.title));
+                }
+                let button = answer.unwrap_or_else(|| d::CANCEL.into());
+                if button != d::CANCEL {
+                    for (target, value) in results {
+                        self.assign(target, value);
+                    }
+                }
+                let value = button.parse().map_or_else(|_| MacroValue::Str(button.clone()), MacroValue::Int);
+                self.vars.insert("macrodialogresult".into(), value);
+            }
+            _ => {
+                let Some(what) = name.strip_prefix("xdialogadd") else { return Ok(false) };
+                let wanted = given.text(&["dialog"], 0);
+                let Some(draft) = self.dialogs.iter_mut().rev().find(|x| x.is(&wanted)) else {
+                    return Err(MacroError::RuntimeError(format!("{name}: no dialog {wanted}")));
+                };
+                return Ok(draft.add(what, &given));
+            }
+        }
+        Ok(true)
+    }
+
+    /// `SearchNext` and `SearchPrevious` with what the Search and Match commands have set.
+    fn search(&mut self, backward: bool, host: &mut dyn MacroHost) -> Result<(), MacroError> {
+        let doc = host.document();
+        let cursor = doc.cursor();
+        let options = FindOptions { backward, wrap: self.search.wrap, case_sensitive: self.search.case_sensitive, whole_word: self.search.whole_word };
+        let block = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor))).filter(|_| self.search.in_selection);
+        let from = match block {
+            Some((lo, hi)) => if backward { hi } else { lo },
+            None => cursor,
+        };
+        let found = doc.find_text(&self.search_string, from, options);
+        let Some((lo, hi)) = found.filter(|f| block.is_none_or(|b| f.0 >= b.0 && f.1 <= b.1)) else {
+            host.set_selection_anchor(None);
+            return self.not_found("the search");
+        };
+        self.search_matches += 1;
+        let (anchor, at) = match self.search.place {
+            MatchPlace::Select => (Some(lo), hi),
+            MatchPlace::Extend if backward => (Some(cursor), lo),
+            MatchPlace::Extend => (Some(cursor), hi),
+            MatchPlace::Before => (None, lo),
+            MatchPlace::After => (None, hi),
+        };
+        host.set_selection_anchor(anchor);
+        host.document_mut().set_cursor(at);
+        Ok(())
     }
 
     fn eval_args(
@@ -2145,6 +2445,15 @@ impl Interpreter {
                 Some(first) => self.eval_expr(first, host),
                 None => Ok(MacroValue::Empty),
             },
+            Expr::Call { name, args } if name.eq_ignore_ascii_case("exists") => {
+                // Whether a variable has been given a value.
+                let target = self.targets(args, host)?.into_iter().next().flatten();
+                let there = target.is_some_and(|t| match t.key {
+                    Some(key) => self.arrays.get(&t.name).is_some_and(|a| a.contains_key(&key)),
+                    None => self.vars.contains_key(&t.name),
+                });
+                Ok(MacroValue::Int(i64::from(there)))
+            }
             Expr::Call { name, args } => {
                 let evaled = self.eval_args(args, host)?;
                 self.eval_builtin_fn(name, &evaled, host)
@@ -2482,6 +2791,7 @@ impl Interpreter {
                 MacroValue::Int(n as i64)
             }
             "docblank" => MacroValue::Int(i64::from(doc.plain_text().is_empty())),
+            "substructure" if !self.parts.is_empty() => MacroValue::Int(1),
             "substructure" | "tableintable" => MacroValue::Int(i64::from(doc.table_context_at_cursor().is_some())),
             "justification" => {
                 let j = tokens
@@ -2692,6 +3002,26 @@ impl Interpreter {
     ) -> Result<(), MacroError> {
         let lower = name.to_ascii_lowercase();
         let args = self.eval_args(raw_args, host)?;
+        if self.run_with_variables(&lower, raw_args, &args, host)? {
+            return Ok(());
+        }
+        // `FootnoteCreate ()` and the like, unless a box or a border is being made.
+        if self.graphics.is_none() || lower != "substructureexit" {
+            match crate::macro_parts::run(&mut self.parts, &lower, &args, host) {
+                Some(true) => return Ok(()),
+                Some(false) => return self.not_found(name),
+                None => {}
+            }
+        }
+        if lower == "columnsdefinition" {
+            let list = raw_args.iter().find_map(|a| match &a.expr {
+                Expr::List(items) => Some(items),
+                _ => None,
+            });
+            let values = list.into_iter().flatten().map(|e| self.eval_expr(e, host)).collect::<Result<Vec<_>, _>>()?;
+            crate::macro_more::define_columns(&args, &values, host);
+            return Ok(());
+        }
         if crate::macro_tables::run(&lower, &args, host.document_mut(), Self::parse_attr_enum) {
             return Ok(());
         }
@@ -2711,6 +3041,10 @@ impl Interpreter {
             return Ok(());
         }
         if crate::macro_refs::run(&mut self.outline, &lower, &args, host) {
+            // What is typed next changes the full form, until `SubstructureExit`.
+            if lower == "toamark" {
+                crate::macro_parts::enter_full_form(&mut self.parts, host);
+            }
             return Ok(());
         }
 
@@ -2759,7 +3093,7 @@ impl Interpreter {
                 // The headings; WP's other system styles are not built.
                 let name = sname.to_ascii_lowercase();
                 let level = name.strip_prefix("heading").and_then(|rest| rest.trim_end_matches("style").parse::<u8>().ok());
-                let pid = match (named.filter(|_| lower == "styleon"), level.filter(|l| (1..=5).contains(l))) {
+                let pid = match (named.filter(|_| lower == "styleon" || level.is_none()), level.filter(|l| (1..=5).contains(l))) {
                     (Some(def), _) => Some(def.pid),
                     (None, Some(level)) => Some(host.document_mut().ensure_builtin_heading_style(level)),
                     (None, None) => None,
@@ -3024,7 +3358,9 @@ impl Interpreter {
             }
             "linespacing" => {
                 if let Some(v) = Self::arg(&args, &["spacing"], 0) {
-                    host.document_mut().insert_line_spacing(v.as_f64());
+                    // WP puts the code at the start of the paragraph.
+                    let spacing = (v.as_f64().clamp(0.5, 8.0) * 65_536.0).round() as u32;
+                    host.document_mut().insert_paragraph_code(crate::codes::RawVariableFunction::line_spacing(spacing));
                 }
             }
             "hangingindent" | "paragraphhangingindent" => {
@@ -3561,22 +3897,30 @@ impl Interpreter {
                     self.replace_string = v.as_string();
                 }
             }
-            "searchnext" | "searchprevious" => {
-                let backward = lower == "searchprevious";
-                let cur = host.document().cursor();
-                let opts = FindOptions {
-                    backward,
-                    wrap: false,
-                    ..FindOptions::default()
-                };
-                if let Some((lo, hi)) = host.document().find_text(&self.search_string, cur, opts) {
-                    host.set_selection_anchor(Some(lo));
-                    host.document_mut().set_cursor(hi);
-                    self.search_matches += 1;
-                } else {
-                    host.set_selection_anchor(None);
-                }
+            "searchnext" | "searchprevious" => self.search(lower == "searchprevious", host)?,
+            "searchcasesensitive" | "searchfindwholewordsonly" | "searchinselection" | "searchwrap" => {
+                let on = Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool);
+                let set = &mut self.search;
+                *match lower.as_str() {
+                    "searchcasesensitive" => &mut set.case_sensitive,
+                    "searchfindwholewordsonly" => &mut set.whole_word,
+                    "searchinselection" => &mut set.in_selection,
+                    _ => &mut set.wrap,
+                } = on;
             }
+            "matchselection" => self.search.place = MatchPlace::Select,
+            "matchextendselection" => self.search.place = MatchPlace::Extend,
+            "matchpositionbefore" => self.search.place = MatchPlace::Before,
+            "matchpositionafter" => self.search.place = MatchPlace::After,
+            // Off is how every search here works; a search for a font is not built.
+            "matchwithattributes" | "matchwithfont" | "matchwithfontsize" if !Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool) => {}
+            "notfound" => {
+                self.not_found_off = Self::arg(&args, &["state"], 0).is_some_and(|v| v.as_string().to_ascii_lowercase().starts_with("off"));
+            }
+            "undo" => self.undo_change(host),
+            "blockoff" => host.set_selection_anchor(None),
+            // Only the person starts programs.
+            "appexecute" => self.messages.push(format!("AppExecute: {} was not started", Self::arg(&args, &["commandline"], 0).map(MacroValue::as_string).unwrap_or_default())),
             "replacecurrent" => {
                 if let Some(a) = host.selection_anchor() {
                     host.set_selection_anchor(None);
@@ -4822,7 +5166,13 @@ impl Interpreter {
                 )
                 .map_err(|e| MacroError::RuntimeError(format!("Print: {e}")))?;
             }
+            _ if lower.ends_with("dlg") && host.open_dialog(&lower) => {}
             _ => {
+                match crate::macro_more::run(&lower, &args, host) {
+                    crate::macro_more::Done::Yes => return Ok(()),
+                    crate::macro_more::Done::NotFound => return self.not_found(name),
+                    crate::macro_more::Done::No => {}
+                }
                 // A command this engine does not have is skipped, and the run says so: the
                 // document may now differ from what WP 8.1 would have made of the macro.
                 if !self.unknown_commands.iter().any(|known| known.eq_ignore_ascii_case(name)) {

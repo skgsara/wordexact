@@ -4653,6 +4653,25 @@ impl Document {
         pid
     }
 
+    /// Take the text and the packets of `before`, an earlier state of this document. The cursor goes
+    /// where the two differ, behind what has come back.
+    pub(crate) fn go_back_to(&mut self, before: &Document) {
+        self.snapshot_prefix_replace_if_capturing();
+        self.wpd_prefix = before.wpd_prefix.clone();
+        self.mark_prefix_dirty();
+        let (now, then) = (self.tokens.len(), before.tokens.len());
+        let front = (0..now.min(then)).take_while(|&i| self.tokens.get(i) == before.tokens.get(i)).count();
+        let back = (1..=now.min(then) - front).take_while(|&i| self.tokens.get(now - i) == before.tokens.get(then - i)).count();
+        let returned: Vec<Token> = before.tokens.iter_range(front..then - back).cloned().collect();
+        let mut end = front + returned.len();
+        self.splice_tokens_raw(front, now - back, returned);
+        // Live WP 8.1 puts the cursor in front of the space behind a deleted word.
+        if end > front && matches!(self.tokens.get(end - 1), Some(Token::Char(' '))) {
+            end -= 1;
+        }
+        self.cursor = end.clamp(self.min_cursor(), self.tokens.len());
+    }
+
     /// Put `new` in the place of `[start, end)`; the cursor stays at its text.
     pub(crate) fn replace_tokens(&mut self, start: usize, end: usize, new: Vec<Token>) {
         let new_end = start + new.len();
@@ -5640,6 +5659,40 @@ impl Document {
                 Some((ti, r, cell.col_idx))
             })
         })
+    }
+
+    /// Where the text of a cell begins: `B2` in the table of the cursor (or the first one), or with
+    /// the name of a table, `Calendar.B2`, or of a cell, `Calendar.Month`.
+    pub(crate) fn find_table_cell(&self, name: &str) -> Option<usize> {
+        let tables = scan_doc_tables(&self.tokens);
+        let (table, cell) = match name.trim().rsplit_once('.') {
+            Some((table, cell)) => (Some(table.trim()), cell.trim()),
+            None => (None, name.trim()),
+        };
+        let here = self.table_cell_at(self.cursor).map_or(0, |c| c.0);
+        let named = |i: usize, t: &ScannedTable| match table {
+            Some(table) => self.table_name_at(t.table_start, i).eq_ignore_ascii_case(table),
+            None => i == here,
+        };
+        let (_, t) = tables.iter().enumerate().find(|(i, t)| named(*i, t))?;
+        let names = match (self.tokens.get(t.table_start), self.wpd_prefix()) {
+            (Some(Token::RawVariable(v)), Some(prefix)) => prefix.table_cell_names(v),
+            _ => Vec::new(),
+        };
+        let (row, column) = match names.iter().find(|n| n.0.eq_ignore_ascii_case(cell)) {
+            Some(n) => (n.1, n.2),
+            None => crate::table_formula::CalcTable::parse_cell_ref(cell)?,
+        };
+        let found = t.rows.get(row)?.cells.iter().find(|c| (c.col_idx..c.col_idx + usize::from(c.col_span.max(1))).contains(&column))?;
+        Some(found.body_start)
+    }
+
+    /// The text of the cell of the cursor.
+    pub(crate) fn cell_body_at_cursor(&self) -> Option<std::ops::Range<usize>> {
+        let (table, row, column) = self.table_cell_at(self.cursor)?;
+        let tables = scan_doc_tables(&self.tokens);
+        let cell = tables.get(table)?.rows.get(row)?.cells.iter().find(|c| c.col_idx == column)?;
+        Some(cell.body_start..cell.end_tok)
     }
 
     /// Start of every cell in the row (or column) of the cursor.

@@ -486,7 +486,55 @@ class Tools(P.Phase14):
         assert sorted(names) == ["Berg", "Dahl", "Lee"], names
         return f"OK ({names}, inserted, private)"
 
-CHECKS = ("addresses", "writing", "merge", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
+    def macrodialog(self) -> str:
+        """A macro shows a dialog of its own and asks for text."""
+        doc = self.make("asked.wpd", {"cmd": "insert_text", "text": ""})
+        source = self.tmp / "ask.wcm"
+        source.write_text("""Application (A1; "WordPerfect"; Default; "US")
+Who := "Ann"
+Big := 0
+Left := 1
+Right := 0
+Kind := "Two"
+XDialogDefine ("D"; 50; 50; 240; 150; 1+2+16; "Ask me")
+XDialogAddText ("D"; "T"; 10; 10; 60; 12; 1; "Name:")
+XDialogAddEditBox ("D"; "E"; 70; 8; 20; 1; 0; Who; 40)
+XDialogAddCheckBox ("D"; "C"; 10; 30; 80; 12; "Big letters"; Big)
+XDialogAddGroupBox ("D"; "G"; 10; 56; 90; 50; "Side")
+XDialogAddRadioButton ("G"; "L"; 8; 8; 60; 12; "Left"; Left)
+XDialogAddRadioButton ("G"; "R"; 8; 28; 60; 12; "Right"; Right)
+XDialogAddListBox ("D"; "B"; 120; 50; 90; 4; 1; Kind)
+XDialogAddListItem ("D"; "B"; "One")
+XDialogAddListItem ("D"; "B"; "Two")
+XDialogDisplay ("D"; "E")
+If (MacroDialogResult = 1)
+Type (Who + Big + Left + Right + Kind)
+EndIf
+GetString (More; "And more:"; "Macro asks")
+Type (More)
+""")
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+shift+F10")
+        wid = g.dialog("Play Macro")
+        self.fill(g, wid, 100, 39, str(source))
+        g.key("Return")
+        wid = g.dialog("Ask me")
+        self.fill(g, wid, 150, 21, "Bob")
+        self.click_in(g, wid, 24, 46)  # Big letters
+        self.click_in(g, wid, 32, 122)  # Right
+        self.click_in(g, wid, 170, 72)  # One
+        g.shot("macro_dialog")
+        self.click_in(g, wid, 40, 210)  # OK
+        wid = g.dialog("Macro asks")
+        g.run("type", "end")
+        g.shot("get_string")
+        g.key("Return")
+        g.no_dialog()
+        codes, _ = self.saved(g, doc)
+        assert codes.endswith("Bob101Oneend"), codes
+        return "OK (typed, checked, chosen, asked for text)"
+
+CHECKS = ("macrodialog", "addresses", "writing", "merge", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
 
 if __name__ == "__main__":
     sys.exit(P.main(Tools, CHECKS, __doc__, "tools_gui"))

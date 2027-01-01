@@ -886,6 +886,11 @@ impl ChromeHandles {
         };
 
         self.follow_prompt(shared_state);
+        let wanted = shared_state.try_borrow_mut().map(|mut st| std::mem::take(&mut st.after_macro)).unwrap_or_default();
+        if !wanted.is_empty() {
+            let dispatch = Rc::clone(&self.dispatch);
+            app::add_timeout3(0.0, move |_| wanted.iter().for_each(|a| dispatch(a.clone())));
+        }
         let (_, _, vis_rl, _) = self.bar_vis.get();
         let bar = shared_state.try_borrow_mut().ok().map(|mut st| st.tool_bar());
         if let Some(bar) = bar {
@@ -4029,6 +4034,7 @@ fn main() {
     // Timed Backup: a cheap check every few seconds against the interval in the preferences.
     let interactive = opts.smoke_exit_ms.is_none();
     if interactive {
+        shared_state.borrow_mut().interactive = true;
         shared_state
             .borrow_mut()
             .enable_backups(backup::default_recovery_dir());

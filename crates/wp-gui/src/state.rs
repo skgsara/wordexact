@@ -326,6 +326,10 @@ pub struct AppState {
     pub highlight_color: ([u8; 3], u8),
     /// File given with `--prefs`, used instead of the usual one.
     pub prefs_path: Option<PathBuf>,
+    /// A person sits at the window: macros can show their dialogs.
+    pub interactive: bool,
+    /// Dialogs of the program that the last macro asked for; they open when it has ended.
+    pub after_macro: Vec<crate::canvas::UiAction>,
     /// The graphics box with handles: document, its revision, and the token of the box.
     pub(crate) selected_box: Option<(u64, u64, usize)>,
     macro_recorder: MacroRecorder,
@@ -397,6 +401,8 @@ impl AppState {
             preferences,
             highlight_color: wp_core::DEFAULT_HIGHLIGHT,
             prefs_path: None,
+            interactive: false,
+            after_macro: Vec::new(),
             selected_box: None,
             macro_recorder: MacroRecorder::new(),
             quick_format: None,
@@ -4670,6 +4676,7 @@ impl AppState {
             s.disk_digest.map(|d| (s.disk_format, d))
         };
         let mut save_warning = None;
+        let after_macro;
         let mut reveal_flag = self.active().show_reveal_codes;
         let prefs = &self.preferences;
         let thesaurus = &self.thesaurus;
@@ -4705,10 +4712,14 @@ impl AppState {
                 messages: &mut messages,
                 save_warning: &mut save_warning,
                 layout: wp_core::MacroLayout::new(&lay_out),
+                interactive: self.interactive,
+                wanted: Vec::new(),
             };
             let res = execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS);
+            after_macro = host.wanted;
             (res, host.file, host.displaced)
         };
+        self.after_macro = after_macro;
         *self.renderer.spell_dictionary_mut() = spell_dict;
         self.config.show_spell_as_you_go = spell_ayg;
         s.show_reveal_codes = reveal_flag;
@@ -5470,9 +5481,30 @@ struct GuiMacroHost<'a> {
     messages: &'a mut Vec<String>,
     save_warning: &'a mut Option<String>,
     layout: wp_core::MacroLayout<'a>,
+    interactive: bool,
+    wanted: Vec<crate::canvas::UiAction>,
 }
 
 impl MacroHost for GuiMacroHost<'_> {
+    fn show_dialog(&mut self, dialog: &mut wp_core::macro_dialogs::MacroDialog) -> Option<String> {
+        // Tests and captures have no window to show it in.
+        if !self.interactive {
+            return None;
+        }
+        crate::macro_forms::show_dialog(dialog)
+    }
+    fn get_string(&mut self, prompt: &str, title: &str) -> Option<String> {
+        if !self.interactive {
+            return None;
+        }
+        crate::reference_forms::ask_name(if title.is_empty() { "Macro" } else { title }, prompt, "")
+    }
+    fn open_dialog(&mut self, name: &str) -> bool {
+        let action = crate::tools_actions::dialog_for_command(name);
+        let known = action.is_some();
+        self.wanted.extend(action);
+        known
+    }
     fn laid_out(&self) -> Option<std::sync::Arc<wp_core::DocumentLayout>> {
         Some(self.layout.of(self.doc))
     }

@@ -1,0 +1,162 @@
+//! Macro commands of WP 8.1 that ask the person, search, and work inside notes and styles. What is
+//! expected here was read from files live WP 8.1 saved after the same macros (docs/re/40).
+
+use wp_core::macro_dialogs::DialogAnswer;
+use wp_core::macro_engine::{execute_macro, HeadlessMacroHost, MacroRunResult};
+use wp_core::Document;
+
+fn play_with(source: &str, answers: &str) -> (Document, Result<MacroRunResult, String>) {
+    let mut doc = Document::new();
+    let answers: Vec<DialogAnswer> = serde_json::from_str(answers).unwrap();
+    let mut host = HeadlessMacroHost::new(&mut doc);
+    host.answers = answers.into();
+    let run = execute_macro(source, &mut host, 100_000).map_err(|e| e.to_string());
+    (doc, run)
+}
+
+fn play(source: &str) -> String {
+    let (doc, run) = play_with(source, "[]");
+    let run = run.unwrap();
+    assert_eq!(run.unknown_commands, Vec::<String>::new(), "{source}");
+    doc.plain_text()
+}
+
+const DIALOG: &str = r#"
+Chk := 1
+Txt := "abc"
+Rad1 := 0
+Rad2 := 1
+Lst := "Two"
+Cnt := 5
+Declare Pop[2]
+i := 2
+Pop[i] := "B"
+XDialogDefine ("D"; 50; 50; 300; 200; 1+2+16; "Title")
+XDialogAddEditBox ("D"; "E1"; 120; 8; 20; 1; 32; Txt; 80)
+XDialogAddCheckBox ("D"; "C1"; 10; 30; 80; 12; "Check it"; Chk)
+XDialogAddGroupBox ("D"; "G1"; 10; 50; 120; 50; "Group")
+XDialogAddRadioButton ("G1"; "R1"; 8; 8; 50; 12; "First"; Rad1)
+XDialogAddRadioButton ("G1"; "R2"; 8; 28; 50; 12; "Second"; Rad2)
+XDialogAddListBox ("D"; "L1"; 150; 30; 80; 4; 1; Lst)
+XDialogAddListItem ("D"; "L1"; "One")
+XDialogAddListItem ("D"; "L1"; "Two")
+XDialogAddListItem ("D"; "L1"; "Three")
+XDialogAddCounter ("D"; "N1"; 10; 110; 40; 14; 0; Cnt; 0; 10; 1)
+XDialogAddPopUpButton ("D"; "P1"; 10; 130; 60; 14; Pop[i])
+i := 1
+XDialogAddPushButton ("D"; "PB"; 220; 130; 60; 20; 0; "Push")
+XDialogDisplay ("D"; "E1")
+R := MacroDialogResult
+XDialogDestroy ("D")
+Type ("[" + R + "][" + Txt + "][" + Chk + "][" + Rad1 + Rad2 + "][" + Lst + "][" + Cnt + "][" + Pop[2] + "]")
+"#;
+
+#[test]
+fn a_dialog_gives_its_values_back() {
+    let text = |answers: &str| play_with(DIALOG, answers).0.plain_text();
+    // As in the live program: the box cleared, First and Three chosen, the counter one up.
+    let answer = r#"[{"button": "OK", "values": {"C1": "0", "R1": "1", "L1": "Three", "N1": "6"}}]"#;
+    assert_eq!(text(answer), "[1][abc][0][10][Three][6][B]");
+    assert_eq!(text(r#"[{"button": "PB"}]"#), "[PB][abc][1][01][Two][5][B]");
+    assert_eq!(text(r#"[{"button": "Cancel", "values": {"E1": "lost"}}]"#), "[2][abc][1][01][Two][5][B]");
+    // Nobody answers: cancelled, and the run says so.
+    let (doc, run) = play_with(DIALOG, "[]");
+    assert!(doc.plain_text().starts_with("[2]"));
+    assert!(run.unwrap().messages[0].contains("was not answered"));
+}
+
+#[test]
+fn get_string_and_other_commands_with_variables() {
+    let source = "GetString (a; \"Enter:\"; \"T\")\nType (a)\nFileExists (b; \"/no/such/file\")\nIf (b = False) Type (\"-\") EndIf\n\
+                  If (Exists (a) > 0) Type (\"1\") EndIf\nDiscard (a)\nIf (Exists (a) = 0) Type (\"0\") EndIf";
+    assert_eq!(play_with(source, r#"[{"button": "xyz"}]"#).0.plain_text(), "xyz-10");
+}
+
+#[test]
+fn searches_stop_call_and_place_the_cursor_as_in_wp() {
+    let start = "Type (\"one two three two\")\nPosDocTop ()\n";
+    let find = |rest: &str| play(&format!("{start}SearchString (\"two\")\n{rest}\nSearchNext ()\nType (\"A\")"));
+    assert_eq!(find("MatchPositionAfter ()"), "one twoA three two");
+    assert_eq!(find("MatchPositionBefore ()"), "one Atwo three two");
+    assert_eq!(find("MatchSelection ()"), "one A three two");
+    assert_eq!(find("MatchExtendSelection ()"), "A three two");
+    let miss = |rest: &str| play(&format!("{start}SearchString (\"zz\")\n{rest}"));
+    assert_eq!(miss("OnNotFound (Gone@)\nSearchNext ()\nType (\"A\")\nLabel (Gone@)\nType (\"B\")"), "Bone two three two");
+    assert_eq!(miss("OnNotFound Call (Gone@)\nSearchNext ()\nType (\"A\")\nQuit\nLabel (Gone@)\nType (\"B\")\nReturn"), "BAone two three two");
+    assert_eq!(miss("NotFound (Off!)\nSearchNext ()\nType (\"A\")"), "Aone two three two");
+    // Without either the macro ends there.
+    let (doc, run) = play_with(&format!("{start}SearchString (\"zz\")\nSearchNext ()\nType (\"A\")"), "[]");
+    assert!(run.is_err() && doc.plain_text() == "one two three two");
+    assert_eq!(play("Type (\"twofold two\")\nPosDocTop ()\nSearchString (\"two\")\nMatchPositionAfter ()\nSearchFindWholeWordsOnly (Yes!)\nSearchNext ()\nType (\"A\")"), "twofold twoA");
+}
+
+#[test]
+fn undo_takes_back_what_wp_takes_back() {
+    for (source, want) in [
+        ("Type (\"a\")\nHardReturn ()\nType (\"b\")\nUndo ()", "a\nb"),
+        ("Type (\"a\")\nPosLineBeg ()\nType (\"b\")\nUndo ()\nType (\"x\")", "bxa"),
+        ("Type (\"a\")\nPosLineBeg ()\nType (\"b\")\nUndo ()\nUndo ()\nType (\"x\")", "xa"),
+        ("Type (\"a\")\nLineSpacing (2.0)\nType (\"b\")\nUndo ()", "a"),
+        ("Type (\"one two\")\nPosLineBeg ()\nDeleteWord ()\nUndo ()\nType (\"X\")", "oneX two"),
+    ] {
+        assert_eq!(play(source), want, "{source}");
+    }
+}
+
+#[test]
+fn text_goes_into_notes_headers_and_styles_until_they_are_left() {
+    let note = "Type (\"one\")\nFootnoteCreate ()\nType (\"note\")\nSubstructureExit ()\nType (\"two\")\nFootnoteEdit (1)\nType (\"X\")\nSubstructureExit ()\nType (\"three\")";
+    let (doc, run) = play_with(note, "[]");
+    run.unwrap();
+    assert_eq!(doc.plain_text().replace('1', ""), "onetwothree");
+    let notes: Vec<String> = (0..doc.tokens().len()).filter_map(|i| Some(doc.part_text(i)?.1)).collect();
+    assert_eq!(notes, ["noteX"]);
+
+    let head = "Type (\"one\")\nHeaderA (Create!)\nType (\"head\")\nSubstructureExit ()\nType (\"two\")\nHeaderA (Edit!)\nType (\"Y\")";
+    let (doc, run) = play_with(head, "[]");
+    run.unwrap();
+    assert_eq!(doc.plain_text(), "onetwo");
+    let parts: Vec<String> = (0..doc.tokens().len()).filter_map(|i| Some(doc.part_text(i)?.1)).collect();
+    assert_eq!(parts, ["headY"], "a macro that ends inside keeps what it wrote");
+
+    let style = "StyleCreate (\"Mine\"; ParagraphStyle!)\nStyleEditBegin (\"Mine\"; CurrentDoc!)\nAttributeAppearanceOn (Bold!)\nStyleEditEnd (Save!)\nType (\"x\")";
+    let (doc, run) = play_with(style, "[]");
+    run.unwrap();
+    assert_eq!(doc.plain_text(), "x");
+    let mine = doc.styles().into_iter().find(|s| s.name == "Mine").unwrap();
+    assert!(mine.on_part1.iter().chain(&mine.on_part2).any(|t| format!("{t}").contains("Bold On")), "{mine:?}");
+}
+
+#[test]
+fn cells_are_found_by_place() {
+    let source = "TableCreate (3; 2)\nPosTableCell (\"B2\")\nType (\"x\")\nPosCellNext ()\nType (\"y\")\nPosTableCellPrevious ()\nSelectCell ()\nSelectDelete ()\nType (\"z\")";
+    let (doc, run) = play_with(source, "[]");
+    run.unwrap();
+    assert_eq!(doc.first_table_grid_text().unwrap()[1], ["", "z", "y"]);
+    assert!(play_with("PosTableCell (\"B2\")", "[]").1.is_err());
+}
+
+/// What live WP 8.1 wrote behind the 14 zero bytes of a Paragraph Border code.
+#[test]
+fn the_spacing_of_a_border_has_wps_bytes() {
+    let changes = |commands: &str| {
+        let source = format!("Type (\"one\")\nTextBorderCreate (SingleBorder!; NoFill!; ParagraphBorder!)\n{commands}\nTextBorderEnd (Save!)");
+        let (doc, run) = play_with(&source, "[]");
+        assert_eq!(run.unwrap().unknown_commands, Vec::<String>::new());
+        let code = doc.tokens().iter().find_map(|t| match t {
+            wp_core::Token::RawVariable(v) if (v.group, v.subgroup) == (0xD3, 0x0F) => Some(v.clone()),
+            _ => None,
+        });
+        let data = code.unwrap().non_deletable_and_deletable().unwrap().0.to_vec();
+        data[14..].to_vec()
+    };
+    let inside = "BorderInsideSpacing (Bottom: 0.1\"; Left: 0.2\"; Right: 0.3\"; Top: 0.4\")";
+    let outside = "BorderOutsideSpacing (Left: 0.5\"; Right: 0.6\"; Top: 0.7\"; Bottom: 0.8\")";
+    assert_eq!(
+        changes(&format!("BorderSetSpacing (No!)\n{inside}\n{outside}")),
+        [0x18, 0, 0, 0x80, 0x14, 0, 0, 0x58, 2, 0, 0x78, 0, 0xF0, 0, 0x68, 1, 0xE0, 1, 0x58, 2, 0xD0, 2, 0x48, 3, 0xC0, 3]
+    );
+    assert_eq!(changes(inside), [0x0E, 0, 0, 0x80, 0x0A, 0, 0, 0x10, 0x78, 0, 0xF0, 0, 0x68, 1, 0xE0, 1]);
+    assert_eq!(changes(outside), [0x0E, 0, 0, 0x80, 0x0A, 0, 0, 8, 0x58, 2, 0xD0, 2, 0x48, 3, 0xC0, 3]);
+    assert_eq!(changes("BorderSetSpacing (No!)"), [8, 0, 0, 0x80, 4, 0, 0, 0x40, 2, 0]);
+}

@@ -35,7 +35,7 @@ impl Args<'_> {
 
     /// A measurement. The interpreter gives one with a unit as whole WP units; a whole number below
     /// 12 is taken for inches without a unit, as decimals are.
-    fn wpu(&self, name: &str, at: usize) -> Option<i32> {
+    pub(crate) fn wpu(&self, name: &str, at: usize) -> Option<i32> {
         self.get(name, at).map(|v| match v {
             MacroValue::Int(n) if !(-11..=11).contains(n) => (*n).clamp(-MOST_WPU, MOST_WPU) as i32,
             v => Wpu::from_inches(v.as_f64().clamp(-1000.0, 1000.0)).0,
@@ -136,6 +136,19 @@ fn run_draft(
             let own = choice.fill.map(FillStyle::colors).unwrap_or_default();
             let given = [shaded("fore", 0).unwrap_or(own[0]), shaded("back", 5).unwrap_or(own[1])];
             choice.fill_colors = Some(given).filter(|c| *c != own);
+        }
+        (Draft::Border(_, choice), "bordersetspacing") => {
+            // With Automatic Spacing WP forgets what was set before.
+            let automatic = args.flag("state", 0, ["no", "yes"]).unwrap_or(true);
+            choice.spacing = if automatic { Default::default() } else { crate::border_styles::BorderSpacing { automatic: Some(false), ..choice.spacing } };
+        }
+        (Draft::Border(_, choice), "borderinsidespacing" | "borderoutsidespacing") => {
+            let inside = command == "borderinsidespacing";
+            // WP puts the four values into its places for left, right, top and bottom as they come,
+            // although it calls those of the inside bottom, left, right and top.
+            let names = if inside { ["bottom", "left", "right", "top"] } else { ["left", "right", "top", "bottom"] };
+            let values = [0, 1, 2, 3].map(|i| args.wpu(names[i], i).unwrap_or(0).clamp(0, 0xFFFF) as u16);
+            *(if inside { &mut choice.spacing.inside } else { &mut choice.spacing.outside }) = Some(values);
         }
         (Draft::Border(_, choice), "textborderstyle") => choice.border = border_style(args, "style", 0),
         (Draft::Border(_, choice), "textborderfillstyle") => choice.fill = fill_style(args, "fillname", 0),

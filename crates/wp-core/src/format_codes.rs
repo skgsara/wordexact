@@ -197,6 +197,20 @@ impl Document {
         }
     }
 
+    /// The first place of the paragraph that `at` is in.
+    pub(crate) fn paragraph_start_at(&self, at: usize) -> usize {
+        let mut start = at.min(self.tokens().len());
+        while start > self.min_cursor() && !self.tokens()[start - 1].is_paragraph_end() {
+            start -= 1;
+        }
+        start
+    }
+
+    /// Put a code at the start of the paragraph, where WP puts those of a paragraph.
+    pub(crate) fn insert_paragraph_code(&mut self, code: RawVariableFunction) {
+        self.insert_at_paragraph_start(vec![code]);
+    }
+
     /// Format > Page > Force Page: this paragraph starts an odd, an even or a new page.
     pub fn insert_force_page(&mut self, force: ForcedPage) {
         self.insert_at_paragraph_start(vec![force_page_code(force)]);

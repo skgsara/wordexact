@@ -62,6 +62,25 @@ pub enum ToolsAction {
     CharacterMap,
 }
 
+/// The dialog a macro command such as `FontDlg` opens.
+pub fn dialog_for_command(name: &str) -> Option<crate::canvas::UiAction> {
+    use crate::canvas::UiAction as A;
+    Some(match name {
+        "fontdlg" => A::ShowFontDialog,
+        "printdlg" => A::ShowPrintExportDialog,
+        "formatmarginsdlg" | "marginsdlg" => A::ShowMarginsDialog,
+        "linespacingdlg" => A::ShowLineSpacingDialog,
+        "pagenumberingdlg" => A::ShowPageNumberingDialog,
+        "languagedlg" => A::Tools(ToolsAction::Language),
+        "charmappingdlg" => A::Tools(ToolsAction::CharacterMap),
+        "mergedlg" => A::Tools(ToolsAction::Merge(crate::merge_actions::MergeAction::Start)),
+        "mergecodesdlg" => A::Tools(ToolsAction::Merge(crate::merge_actions::MergeAction::Codes)),
+        "outlinedefinedlg" => A::Tools(ToolsAction::DefineOutline),
+        "spelldlg" | "spellcheckdlg" => A::ShowSpellCheckerDialog,
+        _ => return None,
+    })
+}
+
 fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
@@ -567,6 +586,7 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
             let place = st.part_place(index);
             st.store_part_views();
             st.close_document_at(index);
+            st.record_command("SubstructureExit ()".into());
             if let Some(at) = place.filter(|_| !short_form.trim().is_empty() && !section.trim().is_empty()) {
                 let known = st.document().full_forms().into_iter().find(|f| f.at == at);
                 if known.is_some_and(|f| f.short_form != short_form.trim() || f.section != section.trim()) {

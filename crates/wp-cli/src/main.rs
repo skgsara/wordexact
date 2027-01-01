@@ -210,6 +210,9 @@ enum Subcommands {
         input: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
+        /// JSON list of answers for the dialogs the macro shows: [{"button": "OK", "values": {"Name": "x"}}].
+        #[arg(long)]
+        answers: Option<PathBuf>,
         #[arg(long = "font-dir")]
         font_dirs: Vec<PathBuf>,
         #[arg(long)]
@@ -1007,6 +1010,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             macro_path,
             input,
             out,
+            answers,
             font_dirs,
             dump_codes,
             fixed_date,
@@ -1023,6 +1027,9 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 host.doc_path = Some(p.to_string_lossy().into_owned());
             }
             host.fixed_date = fixed_date;
+            if let Some(p) = answers {
+                host.answers = serde_json::from_slice(&fs::read(&p)?)?;
+            }
             let lay_out = |doc: &Document| renderer.layout_document(doc, true);
             host.layout = Some(wp_core::MacroLayout::new(&lay_out));
             let run = execute_macro(&source, &mut host, DEFAULT_MAX_MACRO_STEPS)?;
@@ -2556,6 +2563,7 @@ mod tests {
             .execute(Command::PlayMacro {
                 path: Some(wcm_path),
                 source: None,
+                answers: Vec::new(),
             })
             .unwrap();
         assert_eq!(run["ok"], true);

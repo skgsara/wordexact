@@ -59,6 +59,11 @@ impl Document {
         true
     }
 
+    /// The definition of the outline at the cursor.
+    pub(crate) fn outline_pid_at_cursor(&self) -> Option<u16> {
+        self.outline_state_at(self.cursor).pid
+    }
+
     /// Remove a definition no code uses.
     pub fn delete_outline_definition(&mut self, pid: u16) -> bool {
         let used = |t: &Token| matches!(t, Token::RawVariable(v) if v.outline_define().is_some_and(|d| d.0 == Some(pid)));
