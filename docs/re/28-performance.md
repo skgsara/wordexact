@@ -7,60 +7,84 @@ and the 16 MiB table of [note 13](13-cross-platform-parity-matrix.md): that benc
 
 ## Results
 
-`python3 scripts/bench_vs_xwp.py --trials 3 --cpu 0.10 --mem 24 --gate`, 2026-12-31, after the work
-described under "What was slow". Both programs in the same container image with 0.10 CPU, 24 MiB and
-no swap; Corel's fonts; Reveal Codes off at the start; spelling checked while typing. Median of 3.
+`python3 scripts/bench_vs_xwp.py --trials 3 --cpu 0.10 --mem 24 --gate`, 2027-01-01, after the
+second round of work described under "What was slow" (commit `38bd525`). Both programs in the same
+container image with 0.10 CPU, 24 MiB and no swap; Corel's fonts; Reveal Codes off at the start;
+spelling checked while typing. Median of 3. Other jobs used the machine's four processors during
+the run.
 
 Wall milliseconds until the work is finished:
 
 | Step | 2 pages | WP | 40 pages | WP | 200 pages | WP | rich | WP |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| Open | 708 | 4066 | 650 | 4115 | 874 | 4173 | 622 | 4047 |
-| Type 600 characters | 201 | 463 | 292 | 370 | 267 | 431 | 384 | 376 |
-| One key, alone | 20 | 223 | 16 | 211 | 18 | 215 | 17 | 211 |
-| Ctrl+End after an edit | 45 | 125 | **197** | 114 | **978** | 178 | 93 | 196 |
-| 10 x Page Down | 226 | 209 | 185 | 297 | 254 | 294 | 176 | 385 |
-| 10 x Page Up | 198 | 229 | 181 | 204 | 265 | 389 | **348** | 296 |
-| Reveal Codes on | 32 | 31 | 30 | 30 | 36 | 30 | 30 | 29 |
-| Reveal Codes off | 32 | 30 | 30 | 29 | 33 | 30 | 29 | 29 |
-| Ctrl+End | 30 | 41 | 29 | 111 | 31 | 330 | 29 | 29 |
-| Ctrl+Home | 31 | 39 | 30 | 29 | 30 | 29 | 29 | 29 |
-| Down held, 60 keys at 30 a second | 2106 | 2038 | 2036 | 2032 | 2089 | 2061 | 2037 | 2036 |
-| Scroll arrow, 20 clicks at 30 a second | 669 | 670 | 669 | 669 | 673 | 671 | 669 | 669 |
-| Save | 34 | 31 | 30 | 29 | **85** | 32 | 30 | 29 |
-| Peak RSS, MiB | 21.9 | 9.3 | 25.5 | 9.5 | 35.4 | 10.7 | 24.0 | 9.9 |
+| Open | 670 | 3872 | 707 | 4046 | 899 | 4160 | 635 | 4070 |
+| Type 600 characters | 188 | 464 | 216 | 455 | 267 | 365 | 290 | 366 |
+| One key, alone | 22 | 214 | 19 | 213 | 17 | 212 | 17 | 213 |
+| Ctrl+End after an edit | 46 | 198 | 43 | 97 | 42 | 206 | 63 | 197 |
+| 10 x Page Down | 167 | 171 | 205 | 308 | 208 | 296 | 188 | 392 |
+| 10 x Page Up | 168 | 180 | 207 | 379 | 195 | 204 | 205 | 295 |
+| Reveal Codes on | 30 | 31 | 30 | 30 | 30 | 29 | 30 | 30 |
+| Reveal Codes off | 31 | 30 | 30 | 30 | 29 | 30 | 30 | 30 |
+| Ctrl+End | 30 | 30 | 30 | 40 | 29 | 328 | 30 | 122 |
+| Ctrl+Home | 30 | 32 | 30 | 29 | 29 | 30 | 30 | 29 |
+| Down held, 60 keys at 30 a second | 2044 | 2049 | 2045 | 2054 | 2039 | 2035 | 2038 | 2041 |
+| Scroll arrow, 20 clicks at 30 a second | 670 | 670 | 670 | 672 | 669 | 669 | 670 | 669 |
+| Save | 30 | 30 | 29 | 29 | 29 | 30 | 30 | 30 |
+| Peak RSS, MiB | 22.0 | 9.3 | 24.0 | 9.6 | 27.3 | 10.7 | 23.3 | 9.8 |
+| Peak of the container's count, MiB | 7.2 | 5.1 | 9.2 | 5.1 | 15.0 | 7.6 | 8.3 | 4.9 |
 
 Processor milliseconds of the program plus those of the X server. This is the steadier figure:
-under 0.10 CPU a program runs 10 ms and then waits 90 ms, so a wall time can be off by 100 ms, and
-four other jobs were using the machine during the run.
+under 0.10 CPU a program runs 10 ms and then waits 90 ms, so a wall time can be off by 100 ms.
 
 | Step | 2 pages | WP | 40 pages | WP | 200 pages | WP | rich | WP |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| Type 600 characters | 26+25 | 56+101 | 34+93 | 50+102 | 32+21 | 54+62 | 34+62 | 45+68 |
-| Ctrl+End after an edit | 6+2 | 24+6 | 28+3 | 20+7 | **111+2** | 28+7 | 16+3 | 28+7 |
-| 10 x Page Down | 10+16 | 25+19 | 30+19 | 40+23 | 28+18 | 40+23 | 28+16 | 46+23 |
-| 10 x Page Up | 10+12 | 26+23 | 19+15 | 31+26 | 27+19 | 44+28 | 25+16 | 35+23 |
-| Reveal Codes on | 5+3 | 4+3 | 5+2 | 4+4 | 5+3 | 4+3 | 5+3 | 4+4 |
-| Ctrl+End | 3+3 | 12+5 | 5+3 | 18+5 | 5+3 | 41+11 | 4+2 | 17+6 |
-| Down held | 91+69 | 165+81 | 98+67 | 151+72 | 90+63 | 143+75 | 38+48 | 156+69 |
-| Scroll arrow | **47+31** | 21+23 | **49+25** | 19+22 | **48+26** | 20+23 | **48+25** | 17+19 |
-| Save | 4+3 | 3+1 | 7+3 | 4+1 | **18+3** | 6+1 | 5+2 | 5+1 |
+| Type 600 characters | 28+22 | 54+96 | 32+93 | 58+60 | 35+39 | 51+99 | 36+93 | 51+104 |
+| Ctrl+End after an edit | 6+3 | 24+8 | 9+3 | 18+7 | 11+3 | 29+7 | 17+3 | 30+9 |
+| 10 x Page Down | 9+15 | 26+21 | 29+17 | 41+24 | 29+17 | 41+23 | 27+17 | 47+24 |
+| 10 x Page Up | 12+17 | 23+21 | 28+18 | 42+28 | 28+17 | 31+27 | 25+17 | 36+24 |
+| Reveal Codes on | 4+2 | 4+4 | 5+3 | 4+4 | 5+3 | 4+4 | 5+3 | 4+4 |
+| Ctrl+End | 4+3 | 12+6 | 5+3 | 18+6 | 5+2 | 42+10 | 4+3 | 18+6 |
+| Down held, 60 keys at 30 a second | 50+58 | 155+83 | 51+56 | 149+68 | 51+53 | 154+74 | 28+45 | 158+75 |
+| Scroll arrow, 20 clicks at 30 a second | 14+17 | 22+22 | 16+17 | 20+23 | 16+16 | 19+23 | 14+17 | 19+22 |
+| Save | 3+2 | 3+1 | 4+2 | 4+1 | 7+2 | 6+1 | 4+2 | 5+1 |
 
-Bold: slower than WP by more than the gate allows (10 % plus 5 ms), so **the gate still fails**. All
-trials that ran saved the right text and none ran out of memory. In the first run one of the three
-trials of wordexact at 40 pages ended before its window appeared; why is not known (the container
-was gone, and its output with it). The 40-page columns are from a second run of that size alone, in
-which all three trials ran.
+**The gate passes in this run** (`--gate` exits with 0: no step slower than WP by more than
+10 % plus 5 ms in wall or processor time, all text saved, nothing killed). It is the first run
+that does. Two things make a single run say less than it seems:
 
-A second run on 2027-01-01 (2 trials, 40 and 200 pages, after the repair of the caret beside a
-box) failed the same steps and no other: Ctrl+End after an edit 176 ms against 109 at 40 pages and
-1012 ms, 106+3 ms CPU against 196 ms, 28+7 at 200; the scroll arrow 47+25 and 49+25 ms CPU against
-19+23 and 18+22; Save at 200 pages 81 ms, 16+2 ms CPU against 31 ms, 6+1. All four trials of
-wordexact showed a window.
+- Typing 600 characters has two outcomes for *both* programs, and which one a trial gets does not
+  depend on the program: in 41 of 92 trials of this day the X server needed 60 to 180 ms for the
+  step instead of 20 to 35. By outcome, the medians of all trials are: wordexact 198 ms and
+  30+22 ms CPU (30 trials) or 309 ms and 36+94 (16 trials); WP 377 ms and 46+31 (21 trials) or
+  374 ms and 51+100 (25 trials). With three trials a size the median can fall on either side for
+  either program: the run before this one (same code but for the pacing of frames, below)
+  failed the gate for this step at 2 and 40 pages (410 ms against 365; 459 ms and 34+90 against
+  356 and 45+31), and in the table above 40 pages pass with 32+93 against 58+60. What the X
+  server does in those trials was not found.
+- Wall times differ by up to 100 ms between trials. A run of 5 trials at 2 and 40 pages, before
+  the pacing of frames was changed, failed only 10 x Page Up at 2 pages by wall time (231 ms
+  against 193, with 10+16 ms CPU against 23+20).
 
-Before this work, on the same day and machine (program CPU, ms): Ctrl+End after an edit 36 at 40
-pages and 150 at 200; 10 x Page Down 63 and 63; Reveal Codes on 11 and 11; Ctrl+End 11 and 16; Save 9
-and 33; layout left for idle time after opening 187 at 200 pages, now 122.
+
+The steps that the round before was slower in, on the same machine, before and after
+(median of 3; wordexact before, wordexact now, WP now):
+
+| Step | before | now | WP |
+|---|--:|--:|--:|
+| Ctrl+End after an edit, 40 pages, wall | 217 | 43 | 97 |
+| the same, program CPU | 27.7 | 9.3 | 17.8 |
+| Ctrl+End after an edit, 200 pages, wall | 967 | 42 | 206 |
+| the same, program CPU | 106.9 | 10.9 | 28.9 |
+| Scroll arrow, 200 pages, program + X CPU | 49.8+26.3 | 15.7+16.3 | 18.9+23.1 |
+| Save, 200 pages, wall | 102.5 | 29.4 | 29.5 |
+| the same, program + X CPU | 17.2+2.6 | 7.4+2.1 | 6.1+1.4 |
+| 10 x Page Up, 200 pages, wall | 320 | 195 | 204 |
+| Peak RSS, 2 / 40 / 200 pages / rich, MiB | 22.0 / 25.5 / 35.3 / 24.1 | 22.0 / 24.0 / 27.3 / 23.3 | 9.3 / 9.6 / 10.7 / 9.8 |
+| Peak of the container's count, MiB | 7 / 10.9 / 22.9 / 9.1 | 7.2 / 9.2 / 15.0 / 8.3 | 5.1 / 5.1 / 7.6 / 4.9 |
+
+All trials saved the right text, none ran out of memory, and every trial showed a window.
+
+The results of 2026-12-31, before this round, are in the history of this file.
 
 ## What was slow, and what was done
 
@@ -103,31 +127,69 @@ Found with callgrind, with `time_the_steps` and with single trials of the benchm
   second of silence that ends the step. A save now counts as activity, and the benchmark waits for
   such work before it saves.
 
+Second round, 2027-01-01 (instruction counts from callgrind on the 200-page document, times from
+`time_the_steps` on the machine without a limit):
+
+- **Ctrl+End after an edit laid every page out again**, character by character: 203 million
+  instructions and 96 ms for 197 pages. The line ends of plain paragraphs are now kept from one
+  layout to the next (`layout/kept_lines.rs`, under "Design"), so a page whose paragraphs have
+  only moved is put together from known lines: 6 ms for the same 197 pages, 0.03 ms a page.
+- **Every step of a scroll sent the whole pane to the X server.** The canvas now calls FLTK's
+  `fl_scroll`, which copies the rows that stay inside the server (`XCopyArea`; `BitBlt` on
+  Windows), and sends the strip that comes in, the place the caret had, and whatever else the
+  frame changed (`RowsMoved`). Per click the program needs 0.75 ms instead of 2.5 and the server
+  0.85 instead of 1.3.
+- **Saving read every token several times**: 135 million instructions at 200 pages. One SHA-256 of
+  the new bytes was 44 million of them; a 128-bit checksum that is not cryptographic takes its
+  place (`wp_core::content_mark`, 1 million). The passes for file names, short codes, table
+  numbers, paragraph styles and unpaired codes read only the codes of the document now, which the
+  token buffer can list without a look at the text, and the text is written as bytes straight from
+  the buffer. 51 million instructions were left before the last two of these steps, which were
+  measured by time only: `save_as` takes 4.7 ms instead of 15.3.
+- **A token took 16 bytes.** In a document it takes 4 now (`TokenBuffer`, under "Design"): 7.6 MiB
+  less at 200 pages.
+- **Memory used while a file is read stayed with the program.** The list of 16-byte tokens that a
+  file is read into is taken over in pieces and shrinks as the buffer grows, and after a file is
+  opened the C library is asked to give back what is free (`malloc_trim`; glibc only). At 200 pages
+  the program holds 9.7 MiB of its own after opening instead of 13.8.
+- **A frame that was stopped counted as a slow frame.** Frames keep three times the cost of
+  the last one apart, and the cost was the time that had passed. With a tenth of a processor the
+  program is stopped for 90 ms now and then; a frame that met such a stop held the next one back
+  by up to 250 ms while the processor was free. The cost is now the time the thread ran
+  (`WorkClock`, Linux; elsewhere as before). In the trials where the X server is busy (see
+  "Results") typing 600 characters took 195 to 305 ms after the change and 256 to 691 before.
+
 ## Still slower than WP
 
-- **Ctrl+End after an edit, at 40 and 200 pages.** The 600 characters typed before it have moved
-  every page break, so every page is laid out again: 0.55 ms of processor time a page, 111 ms at
-  200 pages against WP's 28. WP keeps the line ends of a paragraph in the document (soft returns)
-  and only has to count lines; wordexact breaks every line again. What would help: line ends kept
-  for a paragraph whose text and state have not changed, or a layout of unseen pages without
-  glyphs (`finalize_line_core` is 16 % of a page, `make_char_pending_item` 26 %, copies of
-  `LayoutState` at every space 5 %). Layout in idle time begins only after 2 s without a key, at
-  2 pages every 20 ms; starting sooner would help here, but its bursts would count against the keys.
-- **The scroll arrow.** The picture is made by moving rows, but the whole pane is still sent to the
-  X server through `fl_draw_image` for every step (2.4 ms of the program a click against 1.0).
-  WP copies the area inside the server. This step is new in the benchmark; a click scrolls 24 px
-  here and 20 px in WP.
-- **Saving 200 pages**: 18 ms against 6 in the run above. The encoder was changed once more after
-  it (a plain loop once nothing is left to replace); a run of 200 pages alone then gave 50 ms and
-  15+2 ms against WP's 29 ms and 6+1 ms. Of 159 million instructions before that last change, 44
-  million were the one SHA-256 of the new bytes (65 instructions a byte); the rest is encoding
-  and several more passes over the tokens (codes to complete, paragraph styles, merge codes).
-- **10 x Page Up in "rich"** by wall time only (348 ms against 296); it used less processor time
-  than WP (25+16 ms against 35+23).
-- **Memory** is 2.3 to 3.3 times WP's. At 200 pages 10.2 of 17.5 MiB of the program's own memory
-  are the tokens, 16 bytes each; 14.8 MiB are the program file and libraries. An 8-byte token would
-  save 5.1 MiB at 200 pages; it was not tried, because every variant with a pointer needs the
-  pointer and a tag, so codes would have to move into a table of their own.
+No step, in the run above. What is left:
+
+- **Memory.** Resident memory is 2.4 to 2.6 times WP's (22.0 / 24.0 / 27.3 / 23.3 MiB against 9.3
+  / 9.6 / 10.7 / 9.8); the container's count is 1.4 to 2.0 times WP's and stays under the 24 MiB
+  limit (15.0 MiB at 200 pages, 22.9 before). Where it is, measured from `/proc/<pid>/smaps` on
+  the machine without a limit after opening and Ctrl+End (`wp-gui`, no-pango build):
+
+  | | 2 pages | 200 pages |
+  |---|--:|--:|
+  | Resident, MiB | 19.6 | 23.9 |
+  | Program file (6.3 MiB of code, 3.1 MiB of data in the file) | 8.2 | 8.1 |
+  | Libraries and font files (libc 1.6, X11 0.8, FreeType 0.7, fontconfig and others) | 6.0 | 6.0 |
+  | Heap | 2.7 | 6.5 |
+  | Other memory of its own (the picture of the pane is 1.9) | 2.6 | 3.3 |
+
+  The document at 200 pages is 2.5 MiB of tokens (10.2 before) and about 2 MiB of what the
+  layout keeps of each page: start state, size and kept lines. Before this round the program
+  held 13.8 MiB of its own at 200 pages after opening (17.5 before the tokens became
+  smaller); it holds 9.7 now. Two thirds of what is resident at 2 pages is the program
+  and its libraries, which a machine short of memory can drop and read again. Of the code,
+  `wp-core` is 2.7 MiB, FreeType 0.5, `wp-gui` 0.5, `wp-render` 0.4 (symbol sizes of a build with
+  symbols). Not done: a smaller program (which parts of the code a session touches was not
+  measured), the glyph cache (512 KiB at most), reading a file straight into the token buffer
+  instead of a list of 16-byte tokens first (the peak while opening 200 pages).
+- **Opening leaves work for idle time**: 123 ms of processor time at 200 pages, which starts 2 s
+  after the last key. Kept lines do not help a first layout.
+- **The first layout of a page** still costs what it did, about 0.5 ms: typing in a long paragraph
+  measures its page for every frame.
+
 
 ## Design
 
@@ -147,10 +209,58 @@ Found with callgrind, with `time_the_steps` and with single trials of the benchm
   if what they show has changed.
 - **Spelling** is checked for the visible pages only, once for a revision of the document and of
   the dictionary (`PageRenderer::spell_spans_in`).
+- **Kept lines** (`crates/wp-core/src/layout/kept_lines.rs`). WP keeps the soft returns of a
+  paragraph in the document; wordexact keeps them beside it. A *run* is what the layout made of a
+  stretch of plain characters that it met with an empty line and that a hard return ends: for each
+  line where the next one starts, which token the layout was looking at when it ended the line,
+  its height before and after line spacing, and its baseline. Runs belong to a `PagedLayout`, are
+  moved with the tokens behind an edit and dropped when an edit touches them
+  (`KeptLines::edit`). `layout_single_page` makes runs whenever it measures such a paragraph, and
+  uses them when the page is wanted only for its size and its end (`LayoutScratch::sparse`): the
+  lines are then placed without glyphs, the page says so (`SinglePageOutcome::sparse`), and
+  `PagedLayout` keeps only its outline. A page that is shown is always measured in full.
+  What a run depends on, and how each is answered for:
+  - The characters: a run holds nothing but `Token::Char` and its `Token::HardReturn`.
+  - The formatting: the whole `LayoutState` at the first line is kept with the run and must be
+    equal, except the page number, the other numbers of the page and the place of a Force Page
+    code (`PageBound`), which differ from page to page and which no character reads. The
+    margins, justification and line spacing of the first line are kept as well.
+  - What stands around the paragraph: a run is neither made nor used while the page has a box,
+    beside boxes, in columns, in a table cell, in a note, inside a paragraph border, a hyperlink
+    or hidden text, after a Cancel Hyphenation code, while a number or a merge command is being
+    written out, or with kerning (`is_plain_body` and the conditions at the one place in
+    `layout_single_page` where a run starts).
+  - Where the page ends: the fast path asks the same question as the slow one, line by line, with
+    the height that the run kept (`overflows_page`), and leaves the loop in the same state when
+    the answer is yes: the same token, the same start of the next page. Widow/Orphan, Block
+    Protect, centered pages, footnotes and everything else after the loop see the same lines,
+    only without glyphs.
+  - Where a run is entered: at its first line, or at a later one, by a page that starts there or by
+    a layout that has measured the lines before. That is right because a run is only kept if each
+    of its lines starts as a page would start there: the words carried over from the line before
+    fit on it (a first-line indent can make that false; such a paragraph gets no run).
+  Pages likely to be shown (those of the view being made, of the last window, and the one that
+  should hold the caret) are laid out in full at once; a wrong guess costs a second layout and
+  changes nothing else.
 - **Scrolling** moves the rows of the picture (`PixelBuffer::scroll_rows`), paints the strip that
-  comes into the window, and then compares the pages as any other frame does. The whole pane is
-  still sent to the window.
-- **Tokens** hold rare codes in a box; the gap buffer is one allocation; font names are interned.
+  comes into the window, and then compares the pages as any other frame does. The renderer tells
+  what it did (`RenderedView::moved`: the rows, the distance, and up to five rectangles painted
+  afterwards: the strip, the place where the old caret is now, changed lines, the Reveal Codes
+  pane, the new caret). `AppState::take_frame_move` passes that on if exactly one frame was made
+  since the last draw, and the canvas then calls `fl_scroll` and sends only the rectangles.
+  `fl_scroll` asks through a callback for what it could not copy (rows that were under another
+  window, or everything if the window is scaled by a fraction). `fltk-sys` 1.5.24 has no binding
+  for it, so `canvas.rs` names the C++ symbol as each compiler spells it; the three spellings were
+  taken from `clang++ -target`, and only the Itanium one (Linux, macOS, MinGW) was linked and run
+  here. Every other frame is sent as before.
+- **Tokens** of a document take four bytes each (`crates/wp-core/src/token_buffer.rs`). A
+  `TokenBuffer` is a gap buffer of numbers: a character below U+3000 and each of the five plain
+  codes (hard and soft return, tab, hard space, hard page) stands for itself, and every other
+  token is kept in a list that its number points into. Reading gives `&Token` as before, for the
+  plain ones from a table that is part of the program (196 KiB, of which only the pages that are
+  read take memory). Outside a document a `Token` is what it was: 16 bytes, 8 on 32-bit. The
+  buffer lists the tokens that are not characters (`non_chars`) and those with contents
+  (`kept_codes`) without reading the text. Font names are interned.
 - **Searching** reads the text one character at a time, and the clipboard and the undo history hold
   plain characters as text, not as tokens (`CopiedText`). Cut deletes without a list of the tokens
   that go (`delete_range_quietly`), Paste of text with simple codes puts it into the document one
@@ -159,8 +269,16 @@ Found with callgrind, with `time_the_steps` and with single trials of the benchm
   35.9 MiB (was 66.6), Paste 37.7 MiB (was 87.5); after the Cut the program holds 25.9 MiB. The
   document itself takes 31.0 MiB when opened, so neither fits into 24 MiB of resident memory.
 - **Saving** needs only the page count and the places of tabs and page breaks (`SaveLayout`), so no
-  page is laid out again for it. The tokens are encoded in one pass through `PatchedTokens`. The
-  file is read back before a save only if its size or time are not those we left it with.
+  page is laid out again for it. One look at the codes tells which kinds a document has
+  (`CodeKinds`); a pass that could find nothing is left out, and the others read the codes only.
+  If nothing is to be replaced or added, the text goes into the file as bytes straight from the
+  buffer (`TokenBuffer::encode_text`), otherwise through `PatchedTokens` as before. Tests compare
+  with a save in which every pass runs (`encode_wpd_with(.., true)`).
+  What remains of the check that nobody else has changed the file: the size and the time of the
+  file as we left it (a time in whole seconds is not trusted); only if they differ, the file is
+  read and its 128-bit mark (MurmurHash3) compared with the mark of what we read or wrote. The
+  mark is no protection against a file made on purpose to have the same mark; SHA-256 is still
+  used where files are compared for tests.
 
 `layout_single_page` must stay a function of its arguments. A new field in `LayoutState` that holds
 a token number must be moved in `LayoutState::shift_tokens`, as `table_resume.table_start_tok` and
@@ -195,6 +313,36 @@ Other checks of the same kind:
 | `patched_tokens_are_those_of_the_chain_of_iterators` (`document.rs`) | the tokens that are saved |
 | `cutting_and_pasting_a_long_text_takes_little_memory` (`tests/long_text.rs`) | bytes allocated for Cut, Paste, Undo and Redo |
 
+Added in the second round:
+
+| Test | Compares |
+|---|---|
+| `paged_layout_equals_full_layout_after_edits` (as above) | now also every exact page with a layout that keeps no lines (`PagedLayout::without_kept_lines`, `same_pages_as`): start, state, tokens read, text, size. `PAGED_PLAIN` switches the kept lines off for the whole run |
+| `pages_behind_an_edit_get_their_lines_from_the_layout_before` (`tests/paged_layout.rs`) | 240 paragraphs, text typed at the top four times: caret, page count, every page, and that pages were made from kept lines |
+| `kept_lines_give_way_to_what_stands_around_a_paragraph` (`tests/paged_layout.rs`) | 24 things between plain paragraphs (box, columns, table, footnote, endnote, header and footer, Widow/Orphan, Block Protect, conditional end of page, hyphenation, justification, line spacing, font size, bold, hanging indent, margins, hyperlink, page numbers, centered pages, hard page, tabs and long words, comment), 26 edits above each that move every paragraph through every place |
+| `a_window_that_moves_its_rows_shows_the_frame_after_painting_what_it_is_told` (`wp-render`) | a window kept by moving rows and painting `RowsMoved::then` with the frame, with and without Reveal Codes, caret moved, text typed, caret blinking |
+| `scripts/test_phase3_gui_xvfb.py`, step 5 | the screen after 16 scroll steps (wheel and arrow) with the program's own picture, with and without another window over the text: 0 pixels differ |
+| `saving_leaves_out_only_passes_that_find_nothing` (`document.rs`) | the file with the file in which every pass runs, for the fixtures as they are and after edits that add each kind of code |
+| `token_buffer::tests` | 4000 random edits against a list of tokens, the lists of codes, the bytes of the text, JSON |
+| `content_mark_is_murmur3_x64_128` (`hash.rs`) | the reference values |
+| `freed_memory_goes_back_to_the_system` (`wp-gui`, glibc) | resident memory before and after |
+
+Runs of the second round, all without a difference unless said: `paged_layout` with seeds 7 to 8
+and 40 rounds, 31 to 33, 77 to 79 and 140 to 142 with 50 rounds on the WP 6 to 8 corpus, the
+shipped files and the fixtures (143 documents, 21,450 checks and 2,540 pages made from kept lines
+in the last run, which was on the final code); `paint_fuzz` with Corel's fonts, seeds 61 to 63,
+311 to 313 and 520 to 522 with 60 rounds (372 runs each), and with the built-in widths, seeds 161
+to 164, 411 to 414 and 620 to 623 with 120 rounds (72 runs each). The tests of `wp-core` and
+`wp-render` pass on `i686-unknown-linux-gnu` (561 tests). On the final code also: the unedited
+save (`test_lossless_roundtrip.py`, 148 of 148 files unchanged), the nine offline suites
+(`diff_phase*.py --wp-cli-only`), and the five window suites under Xvfb.
+
+**One run differs, and did before this round:** `fb5f0ed416f1_421232.wp` (WP 6 to 8 corpus) with
+`PAGED_FIRST_SEED=32 PAGED_ROUNDS=50`, round 39, after a hard page break was put between WP's own
+marks (`0xE2`) near token 19356: `PagedLayout` has one page more than the full layout (a page of
+one line that starts at token 19336). It happens with `PAGED_PLAIN` and in the code before this
+round (`fcd51d2`) as well, so it is not the kept lines. Not repaired.
+
 Last run with larger settings, 2026-12-31: `paged_layout` with 2 seeds and 40 rounds on the corpus,
 the shipped templates and the fixtures; `paint_fuzz` with Corel's fonts, 3 seeds and 60 rounds on the
 same files (372 runs); both without a difference. The layout as JSON (with and without Corel's
@@ -219,8 +367,16 @@ after typing a sentence equal those of the version before this work.
 `scripts/bench_vs_xwp.py` sends keys with xdotool and waits until both the program and the X server
 have been quiet for 0.6 s; the last burst of CPU ends the step. X server CPU is reported apart. It
 reads the saved file back. `--gate` exits with 1 if a step is slower by more than 10 % plus 5 ms,
-text is lost or the program is killed; **it fails today** for the steps above. It needs the
-reference files and Docker, so it does not run in CI.
+text is lost or the program is killed. It needs the reference files and Docker, so it does not
+run in CI.
+
+- One trial of 15 in the first round ended before a window appeared. 100 starts of `wp-gui` with
+  the 40-page document under 0.10 CPU and 24 MiB, on a machine busy with other work, all drew
+  their window (2027-01-01), so the program is not known to fail. What the benchmark did wrong:
+  it started the program 0.7 s after the X server without asking whether the server listened,
+  and a program that cannot open the display ends at once. It now waits for the server's socket.
+  That this was the cause of the one trial is a guess.
+- `--tag` goes into the names of the containers, for machines where several runs share Docker.
 
 - A burst is CPU within one look of 10 ms above a threshold: 0.7 ms, or half as much again as the
   largest burst seen while the program idles for 3 s, if that is more (at most 3 ms). A blink of
