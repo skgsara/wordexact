@@ -382,7 +382,7 @@ def main() -> int:
         return 0
     tmp = Path(tempfile.mkdtemp(prefix="wx_safe_"))
     xvfb = subprocess.Popen(
-        ["Xvfb", f":{args.display}", "-screen", "0", "1024x768x24", "-ac"],
+        ["Xvfb", f":{args.display}", "-screen", "0", "1024x768x24", "-ac", "-noreset"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

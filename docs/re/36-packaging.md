@@ -76,7 +76,9 @@ TeX Gyre fonts and the word list.
 ## CI (`ci.yml`)
 
 - **gui-linux**: `scripts/run_gui_checks.py` runs the six window scripts in 31 parts, four at a time,
-  each with an X server of its own.
+  each with an X server of its own. The servers run with `-noreset`: without it Xvfb starts anew when
+  its last program ends, and a program that connects in that moment cannot open the display (7 of
+  894 quick starts, 0 of 1159 with it).
 - **package-linux**: licences, desktop files and shell scripts; the x86_64 package, installed on four
   systems.
 - **Windows jobs**: `scripts/test_windows_gui.py` types into `wp-gui.exe` with real key events,

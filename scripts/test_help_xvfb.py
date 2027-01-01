@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 from test_phase14_gui_xvfb import Phase14
@@ -215,7 +216,7 @@ def main() -> int:
         print("\n".join(CHECKS))
         return 0
     tmp = Path(tempfile.mkdtemp(prefix="wx_help_"))
-    xvfb = subprocess.Popen(["Xvfb", f":{args.display}", "-screen", "0", "1280x860x24", "-ac"],
+    xvfb = subprocess.Popen(["Xvfb", f":{args.display}", "-screen", "0", "1280x860x24", "-ac", "-noreset"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     suite = Help(args, tmp)
     failed = 0
@@ -231,11 +232,11 @@ def main() -> int:
                 print(f"[{name}] {res}", flush=True)
             except Exception as e:  # report every check, not only the first failure
                 failed += 1
-                print(f"[{name}] FAILED: {type(e).__name__}: {e}", flush=True)
+                step = [f.lineno for f in traceback.extract_tb(e.__traceback__) if f.filename == __file__]
+                ends = [g.proc.poll() for g in suite.open]
+                print(f"[{name}] FAILED at line {step}: {type(e).__name__}: {e} (exit codes {ends})", flush=True)
             finally:
                 for g in suite.open:
-                    if not g.alive() and g.proc.returncode:
-                        print(f"[{name}] the program ended with {g.proc.returncode}")
                     g.stop()
                 suite.open.clear()
     finally:

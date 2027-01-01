@@ -42,7 +42,7 @@ inside() {
   check "installed; $("${gui}" --version); all libraries found"
 
   apt-get install -yqq --no-install-recommends xvfb xdotool >/dev/null 2>&1
-  Xvfb "${DISPLAY}" -screen 0 1024x768x24 >/dev/null 2>&1 &
+  Xvfb "${DISPLAY}" -screen 0 1024x768x24 -noreset >/dev/null 2>&1 &
   sleep 1
   printf '%s\n' '{"cmd":"insert_text","text":"First line.\n"}' '{"cmd":"save_wpd","path":"/tmp/letter.wpd"}' \
     | "${cli}" json >/dev/null

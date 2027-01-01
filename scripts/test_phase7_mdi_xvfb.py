@@ -185,7 +185,7 @@ def main() -> int:
     display_num = args.display
     xvfb_log = open(OUT_DIR / "xvfb.log", "w")
     xvfb = subprocess.Popen(
-        ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac"],
+        ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac", "-noreset"],
         stdout=xvfb_log,
         stderr=subprocess.STDOUT,
     )
