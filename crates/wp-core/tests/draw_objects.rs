@@ -247,3 +247,35 @@ fn a_box_in_a_line_stands_by_its_edge_or_its_middle_on_the_baseline() {
         assert!((page.lines[1].y_top_wpu - line.y_top_wpu - down).abs() <= 2, "{style} {place}: {}", page.lines[1].y_top_wpu);
     }
 }
+
+/// WP 8.1's print of Center Current Page with a box 1500 high and three lines of text: the top of
+/// the box and the baseline of the first line.
+#[test]
+fn a_centered_page_takes_its_boxes_along() {
+    use wp_core::CenterPageMode;
+    // Anchor, vertical flags and offset, and wrapping.
+    for (anchor, v_flags, offset, wrap, box_top, baseline) in [
+        (0, 1, 0, 3, 5368, 7341),
+        (0, 0, 3000, 3, 6650, 5031),
+        (0, 0, 3000, 0, 6650, 5031),
+        (0, 1 | 1 << 2, 0, 0, 10_500, 1381),
+        (0, 1 | 2 << 2, 0, 0, 8075, 3606),
+        (1, 1, 0, 0, 5750, 5931),
+    ] {
+        let mut doc = Document::new();
+        doc.insert_center_page(CenterPageMode::CurrentOn);
+        let at = doc.insert_box_named("Figure").unwrap();
+        doc.change_box(at, |b| {
+            b.set_anchor(anchor);
+            (b.h_flags, b.v_flags, b.v_offset, b.wrap) = (1, v_flags, offset, wrap);
+            (b.width, b.height) = ((0, 1500), (0, 1500));
+        });
+        doc.insert_str("Zeile\nzwei\ndrei");
+        let out = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+        let page = &out.pages[0];
+        let got = (page.graphics_boxes[0].y_wpu, page.lines[0].baseline_y_wpu);
+        // The letters of this test have other heights than WP's: up to 4 a line.
+        assert_eq!(got.0, box_top, "{anchor} {v_flags} {wrap}: {got:?}");
+        assert!((got.1 - baseline).abs() < 4, "{anchor} {v_flags} {wrap}: {got:?}");
+    }
+}

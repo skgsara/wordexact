@@ -563,6 +563,8 @@ impl Decoder {
             fill = None;
             self.shade(&outline, pattern);
         }
+        // The fill is below the pieces of the line.
+        let at = self.out.primitives.len();
         if let Some(rgb) = stroke.filter(|_| self.pen.dash != 0 || !closed && self.pen.ends != [1; 2]) {
             if self.dashes(&outline, closed, rgb) {
                 stroke = None;
@@ -579,7 +581,7 @@ impl Decoder {
             | VectorPrimitive::PolyCurve { fill_rgb, stroke_rgb, .. } => (*fill_rgb, *stroke_rgb) = (fill, stroke),
             _ => {}
         }
-        self.out.primitives.push(p);
+        self.out.primitives.insert(at, p);
     }
 
     fn shading(&self, fg: [u8; 3]) -> Option<FillPattern> {

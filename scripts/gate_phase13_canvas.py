@@ -91,6 +91,11 @@ def render(cli: Path, wpd: Path, zoom: int, page: int, env: dict, tmp: Path, siz
     return out
 
 
+# Files with codes of old wordexact versions. WP shows nothing of these, so its pictures are taken of
+# what wordexact makes of the file when it saves it.
+PRIVATE = {"phase9_m3_old_boxes.wpd"}
+
+
 def measure(wpd: Path, zoom: int, pages: int, pics: dict, cli: Path, env: dict, tmp: Path, diff: Path | None) -> dict:
     layout = json.loads(subprocess.run([str(cli), "layout", "--wpd", str(wpd)], env=env, cwd=tmp, capture_output=True,
                                        text=True, check=True).stdout)
@@ -182,6 +187,17 @@ def check_files(files: list[Path], cli: Path, display: int = 110) -> bool:
     return gate(a) == 0
 
 
+def converted(f: dict, cli: Path) -> dict:
+    """The file as wordexact saves it, in WP's own codes."""
+    out = CP.CACHE.parent / "converted" / f["name"]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    script = [{"cmd": "open_wpd", "path": str(f["path"])}, {"cmd": "save_wpd", "path": str(out)}]
+    r = subprocess.run([str(cli), "json"], input="\n".join(map(json.dumps, script)), capture_output=True, text=True)
+    if r.returncode or '"ok":false' in r.stdout:
+        sys.exit(f"{f['name']}: {r.stdout[-300:]}{r.stderr[-300:]}")
+    return f | {"path": out, "sha": hashlib.sha256(out.read_bytes()).hexdigest()}
+
+
 def gate(a: argparse.Namespace) -> int:
     cli = a.wp_cli.resolve()
     env = dict(os.environ)
@@ -193,6 +209,7 @@ def gate(a: argparse.Namespace) -> int:
                 if f["name"] in REAL or f["set"] == "native" and any(part in REAL for part in re.split("[_.]", f["name"]))]
     else:
         docs = [f for f in CP.collect(["fixtures"]) if not a.only or a.only in f["name"]]
+    docs = [converted(f, cli) if f["name"] in PRIVATE else f for f in docs]
     CP.print_missing(docs, f"{os.environ.get('WORDEXACT_CONTAINER', 'wordexact')}_gate_{os.getpid()}", (0, 1))
     files = [f["path"] for f in docs]
     printed = {f["path"]: CP.read_wp(CP.cached(f)) for f in docs}

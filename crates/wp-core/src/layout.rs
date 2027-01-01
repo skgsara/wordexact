@@ -911,6 +911,12 @@ impl LayoutGraphicsBox {
         Some(crate::graphics::SharedGraphic::from_fill(self.fill_pattern?, size))
     }
 
+    /// Whether text runs through the box.
+    fn is_through(&self) -> bool {
+        use crate::codes::BoxWrapType;
+        matches!(self.wrap, BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront)
+    }
+
     /// Move the box and all that is in it.
     pub(crate) fn shift(&mut self, dx: i32, dy: i32) {
         self.x_wpu += dx;
@@ -10356,6 +10362,12 @@ fn layout_single_page(
                 .last()
                 .map(|l| l.y_top_wpu + l.line_height_wpu)
                 .unwrap_or(chrome.body_top_wpu);
+            // Boxes that text stands beside or below belong to what is centered (live WP 8.1, note 38).
+            let moves = |b: &LayoutGraphicsBox| {
+                !b.is_through() && b.token_index < next_page_start_tok
+            };
+            let box_bottom = active_exclusions.iter().map(|e| e.y1_wpu).max().filter(|_| graphics_boxes.iter().any(moves));
+            let last_bottom = last_bottom.max(box_bottom.unwrap_or(0));
             let content_h = (last_bottom - chrome.body_top_wpu).max(0);
             let avail_h = (chrome.body_bottom_wpu - chrome.body_top_wpu).max(0);
             let shift_y = ((avail_h - content_h).max(0)) / 2;
@@ -10371,6 +10383,7 @@ fn layout_single_page(
                     f.y_wpu += shift_y;
                 }
                 patterns.iter_mut().for_each(|b| b.shift(0, shift_y));
+                graphics_boxes.iter_mut().filter(|b| moves(b)).for_each(|b| b.shift(0, shift_y));
                 for r in &mut table_rules {
                     r.y0_wpu += shift_y;
                     r.y1_wpu += shift_y;

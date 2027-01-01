@@ -76,6 +76,11 @@ baseline counts as depth of the line, together with the descenders of the letter
 two heights and 3 lines; all baselines agree within 2, but for one text box smaller than the room
 around its text.
 
+**Center page** (`D1 04`, `D1 05`). What is centered reaches from the top margin to the lower end of the
+text or of the lowest box that text stands beside or below, with the 200 around it. These boxes move down
+with the text, wherever they are anchored; boxes in front of or behind the text stay. Live: 8 pages, all
+places equal to 1.
+
 ## 4. Captions
 
 Section bit 2000: width byte (bits 0-1: kind; bits 2-3: quarter turns counterclockwise), width u16.
