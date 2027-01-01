@@ -171,10 +171,10 @@ the subject of the other notes.
 | Line > Center | Shift+F7 | working |  |
 | Line > Flush Right | Shift+Ctrl+F7 | working | Alt+F7 too |
 | Line > Flush Right with Dot Leaders |  | working |  |
-| Line > Other Codes... |  | shallow | a submenu with five of its codes; no dialog |
+| Line > Other Codes... |  | working | WP's dialog (Ctrl+F6); 14 of its 16 codes, see note 32 |
 | Paragraph > Format... |  | working | WP's codes, see note 32 |
-| Paragraph > Drop Cap |  | missing |  |
-| Paragraph > Border/Fill... |  | missing |  |
+| Paragraph > Drop Cap |  | missing | wp-core neither reads nor lays out a drop cap |
+| Paragraph > Border/Fill... |  | working | WP's codes, see note 32; 11 of WP's 30 border styles, fills as shades of black, no Customize Style |
 | Paragraph > Indent | F7 | working |  |
 | Paragraph > Hanging Indent | Ctrl+F7 | working |  |
 | Paragraph > Double Indent |  | working |  |
@@ -195,14 +195,14 @@ the subject of the other notes.
 | Page > Page Numbering > Insert Page Number > Volume Number |  | working |  |
 | Page > Page Numbering > Insert Page Number > Total Pages |  | working |  |
 | Page > Page Numbering > Count Pages... |  | shallow |  |
-| Page > Border/Fill... |  | missing |  |
+| Page > Border/Fill... |  | missing | wp-core reads the paragraph border only; a page border needs new layout |
 | Justification > Left | Ctrl+L | working |  |
 | Justification > Right | Ctrl+R | working |  |
 | Justification > Center | Ctrl+E | working |  |
 | Justification > Full | Ctrl+J | working |  |
 | Justification > All |  | working |  |
 | Margins... | Ctrl+F8 | working |  |
-| Make It Fit... |  | missing |  |
+| Make It Fit... |  | working | WP's dialog and codes, see note 32; the factor is found in wordexact's own layout |
 | Keep Text Together... |  | working |  |
 | Typesetting > Advance... |  | working |  |
 | Typesetting > Overstrike... |  | missing | bytes read, see note 32; no layout |
@@ -294,12 +294,12 @@ the subject of the other notes.
 | Edit | 23 | 17 | 2 | 4 |
 | View | 13 | 6 | 3 | 4 |
 | Insert | 46 | 23 | 8 | 15 |
-| Format | 51 | 37 | 4 | 10 |
+| Format | 51 | 40 | 3 | 8 |
 | Tools | 32 | 15 | 9 | 8 |
 | Window | 5 | 3 | 2 | 0 |
 | Help | 6 | 1 | 1 | 4 |
 | Program (control window) | 8 | 3 | 2 | 3 |
-| **All** | 216 | 118 | 37 | 61 |
+| **All** | 216 | 121 | 36 | 59 |
 
 Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
 places, because both are in WP's menus.

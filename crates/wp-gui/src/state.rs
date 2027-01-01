@@ -212,6 +212,19 @@ impl DocumentSession {
     }
 }
 
+/// Text taken out with Backspace, Delete or by typing over a selection.
+#[derive(Debug, Clone)]
+struct Deletion {
+    tokens: Vec<Token>,
+    prefix: Option<WpdPrefix>,
+    /// Document, revision and cursor after the deletion: the next Backspace or Delete in this
+    /// state adds to it instead of starting a new one.
+    after: (u64, u64, usize),
+}
+
+/// How many deletions Undelete offers.
+const UNDELETE_DEPTH: usize = 3;
+
 /// What an editing window of a part belongs to.
 #[derive(Debug, Clone)]
 struct PartLink {
@@ -282,6 +295,8 @@ pub struct AppState {
     show_tabs_override: bool,
     /// Copied plain text and tokens, with the prefix of the document they came from.
     internal_clipboard: Option<(String, CopiedText, Option<WpdPrefix>)>,
+    /// The last deletions, the newest last, for Undelete (Shift+Ctrl+Z). WP keeps three.
+    deletions: Vec<Deletion>,
     config: RenderConfig,
     renderer: PageRenderer,
     rendered_opt: Option<RenderedView>,
@@ -350,6 +365,7 @@ impl AppState {
             mdi_mode: MdiMode::Maximized,
             show_tabs_override: false,
             internal_clipboard: None,
+            deletions: Vec::new(),
             config,
             renderer,
             rendered_opt,
@@ -1144,6 +1160,37 @@ impl AppState {
         self.apply_m1_edit("Paragraph Format", |doc, _| doc.set_paragraph_format(spec));
     }
 
+    /// Format > Make It Fit: font size, line spacing and margins at the start of the document
+    /// are scaled until it has `desired` pages. Returns the factor in thousandths.
+    pub fn make_it_fit(&mut self, desired: usize, items: &wp_core::fit::FitItems) -> Result<u32, String> {
+        let size = self.rendered().document_layout.pages.first().map_or(600, |p| p.initial_size_50pt);
+        let fitted = {
+            let renderer = &self.renderer;
+            let pages = |doc: &Document| renderer.layout_document(doc, false).page_count();
+            wp_core::fit::make_it_fit(self.document(), desired, items, size, 0x1_0000, &pages)
+        };
+        match fitted {
+            Ok((_, 1000)) => Ok(1000),
+            Ok((_, permille)) => {
+                let items = *items;
+                self.apply_m1_edit("Make It Fit", |doc, sel| {
+                    *sel = None;
+                    doc.apply_fit(permille, &items, size, 0x1_0000);
+                });
+                Ok(permille)
+            }
+            Err(wp_core::fit::FitError::NothingToAdjust) => Err("Choose at least one item to adjust.".to_string()),
+            Err(wp_core::fit::FitError::OutOfRange) => {
+                Err(format!("The document cannot be made to fill {desired} page(s) with the chosen items."))
+            }
+        }
+    }
+
+    /// Format > Paragraph > Border/Fill.
+    pub fn set_paragraph_border(&mut self, border: Option<i16>, fill: Option<[u8; 3]>, this_paragraph_only: bool) {
+        self.apply_m1_edit("Paragraph Border", |doc, _| doc.set_paragraph_border(border, fill, this_paragraph_only));
+    }
+
     /// Ctrl+D: today's date as text, in the date format at the cursor.
     pub fn insert_date_text(&mut self) {
         let format = self.active().document.date_format_at_cursor();
@@ -1353,11 +1400,100 @@ impl AppState {
         self.render_after_edit();
     }
 
+    // ---- Undelete (Shift+Ctrl+Z) ----
+
+    fn selected_tokens(&self) -> Vec<Token> {
+        match self.normalized_selection() {
+            Some((lo, hi)) => self.document().copied_range(lo, hi).tokens(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The token Backspace (`before`) or Delete is about to take out.
+    fn tokens_at_cursor(&self, before: bool) -> (usize, Vec<Token>) {
+        let doc = self.document();
+        let (c, len) = (doc.cursor(), doc.tokens().len());
+        let range = if before { c.saturating_sub(1)..c } else { c..(c + 1).min(len) };
+        (len, doc.copied_range(range.start, range.end).tokens())
+    }
+
+    fn deletion_state(&self) -> (u64, u64, usize) {
+        let doc = self.document();
+        (doc.doc_id(), doc.revision(), doc.cursor())
+    }
+
+    fn note_selection_deleted(&mut self, tokens: Vec<Token>) {
+        if tokens.is_empty() {
+            return;
+        }
+        let (prefix, after) = (self.document().wpd_prefix().cloned(), self.deletion_state());
+        self.deletions.push(Deletion { tokens, prefix, after });
+        let extra = self.deletions.len().saturating_sub(UNDELETE_DEPTH);
+        self.deletions.drain(..extra);
+    }
+
+    /// Remember what one Backspace or Delete took out. A run of them is one deletion.
+    fn note_deletion(&mut self, (len_before, tokens): (usize, Vec<Token>), backward: bool) {
+        // Only when exactly that token went: paired codes go together and are not kept.
+        if tokens.len() != 1 || self.document().tokens().len() + 1 != len_before {
+            return;
+        }
+        let now = self.deletion_state();
+        // The state the run was in before this key: one revision and, backwards, one token ago.
+        let before = (now.0, now.1.wrapping_sub(1), now.2 + usize::from(backward));
+        match self.deletions.last_mut().filter(|d| d.after == before) {
+            Some(last) => {
+                if backward {
+                    last.tokens.splice(0..0, tokens);
+                } else {
+                    last.tokens.extend(tokens);
+                }
+                last.after = now;
+            }
+            None => self.note_selection_deleted(tokens),
+        }
+    }
+
+    /// How many deletions Undelete can show.
+    pub fn undelete_count(&self) -> usize {
+        self.deletions.len()
+    }
+
+    /// Put deletion `n` (0 is the newest) at the cursor and select it, as WP shows it while
+    /// its Undelete bar is open.
+    pub fn undelete_show(&mut self, n: usize) -> bool {
+        let Some(d) = self.deletions.iter().rev().nth(n).cloned() else { return false };
+        self.edit_with_undo(|doc, sel| {
+            let start = doc.cursor();
+            doc.insert_tokens_from(d.prefix.as_ref(), &d.tokens);
+            *sel = Some(start);
+        });
+        self.active_mut().preferred_x_wpu = None;
+        self.re_render_at_caret();
+        true
+    }
+
+    /// Take the shown deletion out again (Cancel, Next and Previous of the bar).
+    pub fn undelete_hide(&mut self) {
+        self.undo();
+    }
+
+    /// Restore: the shown deletion stays.
+    pub fn undelete_keep(&mut self) {
+        self.active_mut().selection_anchor = None;
+        self.active_mut().dirty = true;
+        self.note_activity();
+        self.set_status_message("Undelete");
+        self.re_render_at_caret();
+    }
+
     pub fn delete_backward(&mut self) {
         if self.normalized_selection().is_some() {
+            let gone = self.selected_tokens();
             self.edit_with_undo(|doc, sel| {
                 Self::delete_active_selection_in(doc, sel);
             });
+            self.note_selection_deleted(gone);
             self.macro_recorder.record(RecordedAction::DeleteBackward);
             self.active_mut().dirty = true;
             self.active_mut().preferred_x_wpu = None;
@@ -1371,10 +1507,12 @@ impl AppState {
             self.re_render();
             return;
         }
+        let gone = self.tokens_at_cursor(true);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
             doc.delete_backward();
         });
+        self.note_deletion(gone, true);
         self.macro_recorder.record(RecordedAction::DeleteBackward);
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
@@ -1384,9 +1522,11 @@ impl AppState {
 
     pub fn delete_forward(&mut self) {
         if self.normalized_selection().is_some() {
+            let gone = self.selected_tokens();
             self.edit_with_undo(|doc, sel| {
                 Self::delete_active_selection_in(doc, sel);
             });
+            self.note_selection_deleted(gone);
             self.macro_recorder.record(RecordedAction::DeleteForward);
             self.active_mut().dirty = true;
             self.active_mut().preferred_x_wpu = None;
@@ -1400,10 +1540,12 @@ impl AppState {
             self.re_render();
             return;
         }
+        let gone = self.tokens_at_cursor(false);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
             doc.delete_forward();
         });
+        self.note_deletion(gone, false);
         self.macro_recorder.record(RecordedAction::DeleteForward);
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
@@ -2045,6 +2187,14 @@ impl AppState {
         self.apply_m1_edit("Inserted Soft Hyphen", |doc, sel| {
             Self::delete_active_selection_in(doc, sel);
             doc.insert_soft_hyphen();
+        });
+    }
+
+    /// Other Codes > Left [Hd Left Tab]: a left tab that stays one when the tab stops change.
+    pub fn insert_hard_left_tab(&mut self) {
+        self.apply_m1_edit("Hd Left Tab", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_hard_left_tab();
         });
     }
 
@@ -6298,6 +6448,57 @@ mod tests {
         assert!(state.close_document_at(0));
         assert_eq!(state.document_count(), 1);
         assert!(!state.in_part_view());
+    }
+
+    #[test]
+    fn make_it_fit_brings_two_pages_to_one_and_undo_brings_them_back() {
+        let text: String = (0..70).map(|i| format!("Line {i} of the text that is to be fitted.\n")).collect();
+        let mut state = test_state(&text, false);
+        state.finish_layout();
+        assert_eq!(state.rendered().document_layout.page_count(), 2);
+        let permille = state.make_it_fit(1, &wp_core::fit::FitItems::default()).unwrap();
+        assert!(permille < 1000);
+        state.finish_layout();
+        assert_eq!(state.rendered().document_layout.page_count(), 1);
+        assert!(state.undo());
+        state.finish_layout();
+        assert_eq!(state.rendered().document_layout.page_count(), 2);
+        let none = wp_core::fit::FitItems { font_size: false, line_spacing: false, ..Default::default() };
+        assert!(state.make_it_fit(1, &none).is_err());
+    }
+
+    /// Undelete offers the last three deletions: a run of Backspaces is one of them, a
+    /// deleted selection another. The shown one is selected; Cancel takes it out again.
+    #[test]
+    fn undelete_shows_and_restores_the_last_deletions() {
+        let mut state = test_state("one two three", false);
+        for _ in 0..5 {
+            state.delete_backward();
+        }
+        assert_eq!(state.document().plain_text(), "one two ");
+        assert_eq!(state.undelete_count(), 1);
+        state.insert_text("x");
+        state.delete_backward();
+        assert_eq!(state.undelete_count(), 2);
+        // A selection: "two ".
+        state.move_word_left(true);
+        state.delete_forward();
+        assert_eq!((state.document().plain_text(), state.undelete_count()), ("one ".to_string(), 3));
+
+        assert!(state.undelete_show(0));
+        assert_eq!(state.document().plain_text(), "one two ");
+        assert_eq!(state.normalized_selection().map(|(a, b)| b - a), Some(4));
+        state.undelete_hide();
+        assert_eq!(state.document().plain_text(), "one ");
+        assert!(state.undelete_show(2));
+        assert_eq!(state.document().plain_text(), "one three");
+        state.undelete_keep();
+        assert_eq!(state.normalized_selection(), None);
+        assert_eq!(state.document().plain_text(), "one three");
+        assert!(!state.undelete_show(3));
+        // Restoring is one step for Undo.
+        assert!(state.undo());
+        assert_eq!(state.document().plain_text(), "one ");
     }
 
     #[test]

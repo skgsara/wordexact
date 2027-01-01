@@ -155,13 +155,28 @@ pressed in the live program first; the full list of what each key did there is i
 Unchanged and the same in WP: Ctrl+A, Ctrl+B, Ctrl+I, Ctrl+U, Ctrl+G, Ctrl+S, Ctrl+W, Ctrl+X, Ctrl+C,
 Ctrl+V, Ctrl+Z, Ctrl+F4.
 
+Changed on 2027-01-01, each after the key was pressed in live WP:
+
+| Key | Command | Before |
+|---|---|---|
+| Ctrl+F6 | Other Codes (WP's dialog) | next document |
+| Ctrl+Tab | an indent code (`[Hd Left Ind]`); inside a table a tab, as before | next document |
+| Shift+Ctrl+Z | Undelete: WP's bar with Restore, Next, Previous, Cancel; the deleted text stands selected at the cursor while it is open | nothing |
+| Shift+Ctrl+B | a bullet paragraph | nothing |
+| Ctrl+H | an outline item | nothing |
+
+Documents are changed from the Window menu (Next Document, Previous Document and the list), as
+in WP, which has no key for it either. Undelete keeps the last three deletions made with
+Backspace or Delete (a run of them is one deletion) or by deleting a selection; text taken out
+by Cut or by typing over a selection is not kept, and WP's rule for what ends a run was not
+studied.
+
 Keys that still differ from WP:
 
-- Ctrl+F6 and Ctrl+Tab go to the next document (Shift: the one before). In WP Ctrl+F6 opens Other
-  Codes and Ctrl+Tab writes an indent code. They stay because no other key changes the document,
-  and wordexact has no Other Codes dialog yet.
-- Shift+Ctrl+Z is Undelete in WP and Alt+Shift+F1 is Grammatik; wordexact has neither, so the keys do nothing.
-- Shift+Ctrl+B (a bullet paragraph), Ctrl+H (outline item) and Ctrl+K are not bound.
+- Alt+Shift+F1 is Grammatik in WP; wordexact has none, so the key does nothing.
+- Ctrl+K does nothing, as in WP.
+- Ctrl+H and Shift+Ctrl+B insert wordexact's outline item at the cursor; in WP the whole paragraph
+  becomes the item. Not compared further.
 - F1 shows the list of keys; there is no help text yet.
 
 The profiles `WpWin8` and `Wp60Dos` keep the keys wordexact had before (`legacy_keydown`). They were

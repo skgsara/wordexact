@@ -520,8 +520,133 @@ class Phase14(Suite):
         return f"OK ({len(seen)} editing windows; the file holds {', '.join(sorted(got))})"
 
 
+    def click_in(self, g: Gui, wid: str, x: int, y: int) -> None:
+        v = dict(line.split("=") for line in g.run("getwindowgeometry", "--shell", wid).split())
+        g.run("mousemove", int(v["X"]) + x, int(v["Y"]) + y)
+        g.run("click", 1)
+        time.sleep(0.4)
+
+    def borders(self) -> str:
+        """Format > Paragraph > Border/Fill writes WP's Paragraph Border codes."""
+        doc = self.make("borders.wpd", {"cmd": "insert_text", "text": "First.\nSecond paragraph.\nThird.\n"})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+Home", "Down")
+        self.menu(g, "r", "p", sub=1)
+        wid = g.dialog("Paragraph Border", 5.0)
+        # Border Style: the entry after <None> (Single); Fill Style: the second (10% Fill).
+        self.click_in(g, wid, 170, 39)
+        g.key("Down", "Return")
+        self.click_in(g, wid, 170, 129)
+        g.key("Down", "Down", "Return")
+        g.shot("paragraph_border")
+        g.key("Return")
+        g.no_dialog()
+        g.key("ctrl+s")
+        time.sleep(0.5)
+        data = doc.read_bytes()
+        on = data.find(bytes([0xD3, 0x0F, 0x35, 0x00, 0x87, 0x02]))
+        end = data.find(bytes([0xD3, 0x0F, 0x40, 0x00, 0x86, 0x02, 0, 0, 0, 0, 0x19, 0x00]))
+        assert 0 < on < end, f"no border code for one paragraph and its end: {on}, {end}"
+        assert self.codes(doc).count("[Para Border]") == 2, self.codes(doc)
+        shutil.copy(doc, self.shots / "borders.wpd")
+        return "OK (D3 0F with flags 87 at the paragraph, flags 86 at the next, as WP writes them)"
+
+
+    def fit(self) -> str:
+        """Format > Make It Fit brings two pages to one with WP's two codes at the start."""
+        text = "".join(f"Line {i} of the text that is to be fitted.\n" for i in range(70))
+        doc = self.make("fit.wpd", {"cmd": "insert_text", "text": text})
+
+        def pages() -> int:
+            out = subprocess.check_output([str(self.cli), "layout", "--wpd", str(doc)], env=self.env)
+            return json.loads(out)["page_count"]
+
+        before = pages()
+        g = self.start("--no-reveal-codes", doc)
+        self.menu(g, "r", "i")
+        wid = g.dialog("Make It Fit", 5.0)
+        g.shot("make_it_fit")
+        self.click_in(g, wid, 186, 61)
+        g.key("ctrl+a")
+        g.run("type", "1")
+        g.key("Tab")
+        self.click_in(g, wid, 34, 207)
+        g.no_dialog()
+        g.key("ctrl+s")
+        time.sleep(0.5)
+        after = pages()
+        data = doc.read_bytes()
+        assert (before, after) == (2, 1), (before, after)
+        assert bytes([0xD4, 0x1B]) in data and bytes([0xD3, 0x01]) in data
+        return f"OK ({before} pages -> {after}; font size and line spacing codes at the start)"
+
+
+    def othercodes(self) -> str:
+        """Ctrl+F6 opens WP's Other Codes dialog; its codes are written with WP's bytes."""
+        doc = self.make("other.wpd", {"cmd": "insert_text", "text": "start\n"})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+End")
+        # Radio buttons by their place in the dialog: (x, y) of the button, then what WP writes.
+        rows = [
+            ((24, 34), bytes([0xE0, 0x10])),                     # Left [Hd Left Tab]
+            ((24, 60), bytes([0xE0, 0x50])),                     # Center [Hd Center Tab]
+            ((264, 86), bytes([0xE0, 0x92])),                    # Right [...Hd Right Tab]
+            ((264, 112), bytes([0xE0, 0xD2])),                   # Decimal [...Hd Dec Tab]
+            ((24, 159), bytes([ord("a"), 0x84, ord("b")])),      # Hyphen
+            ((24, 185), bytes([0x2D, ord("b"), 0xCC])),          # Hyphen Character
+            ((24, 211), bytes([ord("a"), 0x82, ord("b")])),      # Soft Hyphen
+            ((24, 237), bytes([ord("a"), 0x86, ord("b")])),      # Hyphenation Soft Return
+            ((24, 263), bytes([ord("a"), 0x90, ord("b")])),      # Cancel Hyphenation of Word
+        ]
+        for n, ((x, y), _) in enumerate(rows):
+            g.type("a")
+            g.key("ctrl+F6")
+            wid = g.dialog("Other Codes", 5.0)
+            if n == 0:
+                g.shot("other_codes")
+            self.click_in(g, wid, x, y)
+            self.click_in(g, wid, 36, 308)
+            g.no_dialog()
+            g.type("b")
+            g.key("Return")
+        g.key("ctrl+s")
+        time.sleep(0.5)
+        data = doc.read_bytes()
+        missing = [want.hex() for _, want in rows if want not in data]
+        assert not missing, f"not in the file: {missing}"
+        shutil.copy(doc, self.shots / "other.wpd")
+        return f"OK ({len(rows)} codes of the dialog with WP's bytes)"
+
+
+    def undelete(self) -> str:
+        """Shift+Ctrl+Z opens WP's Undelete bar; Restore puts the deleted text back."""
+        doc = self.make("undelete.wpd", {"cmd": "insert_text", "text": "one two three"})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+End", "BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace")
+        g.key("ctrl+shift+z")
+        wid = g.dialog("Undelete", 5.0)
+        g.shot("undelete")
+        self.click_in(g, wid, 258, 26)  # Cancel: the text goes again
+        g.no_dialog()
+        g.type("X")
+        g.key("ctrl+shift+z")
+        wid = g.dialog("Undelete", 5.0)
+        self.click_in(g, wid, 38, 26)  # Restore
+        g.no_dialog()
+        # Ctrl+Tab writes an indent, Shift+Ctrl+B a bullet paragraph.
+        g.key("Return", "ctrl+Tab")
+        g.type("in")
+        g.key("ctrl+s")
+        time.sleep(0.5)
+        out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(doc)], env=self.env)
+        info = json.loads(out)
+        assert info["plain_text"].startswith("one two Xthree"), info["plain_text"]
+        assert "[Hd Left Ind]in" in info["reveal_codes"], info["reveal_codes"]
+        return "OK (Cancel leaves the text out, Restore puts 'three' back; Ctrl+Tab is an indent)"
+
+
 CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars", "symbols",
-          "parts")
+          "parts", "borders", "fit", "othercodes", "undelete")
 
 
 def main() -> int:

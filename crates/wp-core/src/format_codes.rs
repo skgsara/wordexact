@@ -82,6 +82,42 @@ pub fn paragraph_format_codes(
     out
 }
 
+/// The forms of the Paragraph Border code (`0xD3 0x0F`) that WP 8.1 writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParagraphBorderCode {
+    /// From this paragraph on.
+    On,
+    /// "Apply border to current paragraph only": WP follows it with `EndOfOne` at the start of
+    /// the next paragraph.
+    OnForOne,
+    /// The end of a border of one paragraph.
+    EndOfOne,
+    /// The Off button of the dialog.
+    Off,
+}
+
+/// Paragraph Border/Fill: the packets of the border and the fill (`0` for none of them).
+///
+/// After the two packet numbers WP keeps 14 zero bytes and `02 00 00 00`, then what its
+/// formatter notes for itself (the top of the paragraph and the height of its first line; in an
+/// `EndOfOne` code the size of the frame). wordexact writes zeros there, which WP fills in.
+pub fn paragraph_border_code(border_pid: u16, fill_pid: u16, form: ParagraphBorderCode) -> RawVariableFunction {
+    use ParagraphBorderCode::*;
+    let (flags, pids, own, noted) = match form {
+        On => (0x80, [border_pid, fill_pid], 0, 20),
+        OnForOne => (0x87, [border_pid, fill_pid], 0, 20),
+        EndOfOne => (0x86, [0, 0], 7, 24),
+        Off => (0x80, [0, 0], 0, 20),
+    };
+    let mut body = vec![flags, 2];
+    body.extend(pids.iter().flat_map(|p| p.to_le_bytes()));
+    body.extend((18u16 + own).to_le_bytes());
+    body.extend([0; 14]);
+    body.extend([2, 0, 0, 0]);
+    body.extend(std::iter::repeat_n(0, usize::from(own) + noted));
+    RawVariableFunction::new(0xD3, 0x0F, body)
+}
+
 fn new_value(rv: &RawVariableFunction, group: u8, subgroup: u8) -> Option<&[u8]> {
     if (rv.group, rv.subgroup) != (group, subgroup) {
         return None;
@@ -186,6 +222,32 @@ impl Document {
         }
     }
 
+    /// Format > Paragraph > Border/Fill: one of WP's own border styles (by its number, see
+    /// `native_graphics::SYSTEM_BORDERS`) and a fill colour, for the paragraph of the cursor
+    /// alone or from it on. Neither of them switches the border off, as the Off button does.
+    pub fn set_paragraph_border(&mut self, border: Option<i16>, fill: Option<[u8; 3]>, this_paragraph_only: bool) {
+        use crate::native_graphics::{fill_packet, system_border_packet};
+        if border.is_none() && fill.is_none() {
+            return self.insert_at_paragraph_start(vec![paragraph_border_code(0, 0, ParagraphBorderCode::Off)]);
+        }
+        let prefix = self.wpd_prefix_for_edit();
+        let border_pid = border.map_or(0, |id| system_border_packet(prefix, id));
+        let fill_pid = fill.map_or(0, |rgb| fill_packet(prefix, rgb));
+        if !this_paragraph_only {
+            return self.insert_at_paragraph_start(vec![paragraph_border_code(border_pid, fill_pid, ParagraphBorderCode::On)]);
+        }
+        // The end goes to the start of the next paragraph, if there is one.
+        let cursor = self.cursor();
+        let len = self.tokens().len();
+        let next = (cursor.min(len)..len).find(|&i| self.tokens()[i].is_paragraph_end()).map(|i| i + 1);
+        if let Some(next) = next {
+            self.set_cursor(next);
+            self.insert_tokens(&[Token::RawVariable(paragraph_border_code(0, 0, ParagraphBorderCode::EndOfOne))]);
+            self.set_cursor(cursor);
+        }
+        self.insert_at_paragraph_start(vec![paragraph_border_code(border_pid, fill_pid, ParagraphBorderCode::OnForOne)]);
+    }
+
     /// Format > Paragraph > Format, from this paragraph on.
     pub fn set_paragraph_format(&mut self, new: &ParagraphFormatSpec) {
         let old = self.paragraph_format_at_cursor();
@@ -252,6 +314,90 @@ mod tests {
             &[0xD3, 0x0D, 0x0E, 0x00, 0x00, 0x02, 0x00, 0x2C, 0x01, 0x00, 0x00, 0x0E, 0x00, 0xD3],
         ];
         assert_eq!(codes.iter().map(bytes).collect::<Vec<_>>(), wp);
+    }
+
+    /// The Paragraph Border codes of files saved by WP 8.1, with zeros where WP's formatter
+    /// had noted positions: a border from here on, one for this paragraph with its end, and Off.
+    #[test]
+    fn paragraph_border_codes_are_written_as_wp_writes_them() {
+        use ParagraphBorderCode::*;
+        let head = |flags: u8, a: u8, b: u8, own: u8| {
+            let mut v = vec![0xD3, 0x0F, 0, 0, flags, 2, a, 0, b, 0, own, 0];
+            v.extend([0; 14]);
+            v.extend([2, 0, 0, 0]);
+            v
+        };
+        let whole = |mut v: Vec<u8>, rest: usize| {
+            v.extend(vec![0; rest]);
+            let size = (v.len() + 3) as u8;
+            v[2] = size;
+            v.extend([size, 0, 0xD3]);
+            v
+        };
+        // WP: D3 0F 35 00 80 02 05 00 00 00 12 00 <14 zeros> 02 00 00 00 <20 noted> 35 00 D3
+        assert_eq!(bytes(&paragraph_border_code(5, 0, On)), whole(head(0x80, 5, 0, 0x12), 20));
+        assert_eq!(bytes(&paragraph_border_code(5, 0, On)).len(), 0x35);
+        // WP: D3 0F 35 00 87 02 05 00 07 00 12 00 ...
+        assert_eq!(bytes(&paragraph_border_code(5, 7, OnForOne)), whole(head(0x87, 5, 7, 0x12), 20));
+        // WP: D3 0F 40 00 86 02 00 00 00 00 19 00 <14 zeros> 02 00 00 00 <7 and 24 noted> 40 00 D3
+        assert_eq!(bytes(&paragraph_border_code(9, 9, EndOfOne)), whole(head(0x86, 0, 0, 0x19), 31));
+        assert_eq!(bytes(&paragraph_border_code(0, 0, EndOfOne)).len(), 0x40);
+        assert_eq!(bytes(&paragraph_border_code(0, 0, Off)), whole(head(0x80, 0, 0, 0x12), 20));
+    }
+
+    #[test]
+    fn a_border_for_one_paragraph_ends_at_the_next_and_off_ends_one_that_goes_on() {
+        let mut doc = Document::new();
+        doc.insert_str("first\nsecond para\nthird");
+        let second = doc.tokens().iter().position(|t| t.is_paragraph_end()).unwrap() + 1;
+        doc.set_cursor(second + 3);
+        doc.set_paragraph_border(Some(-1), Some([0xE6; 3]), true);
+        let second = doc.tokens().iter().position(|t| t.is_paragraph_end()).unwrap() + 1;
+        let codes: Vec<(usize, u8, Vec<u16>)> = doc
+            .tokens()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| match t {
+                Token::RawVariable(rv) if (rv.group, rv.subgroup) == (0xD3, 0x0F) => Some((i, rv.body[0], rv.prefix_ids())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes.len(), 2, "{}", doc.reveal_codes_string());
+        assert_eq!((codes[0].0, codes[0].1), (second, 0x87), "{}", doc.reveal_codes_string());
+        assert!(codes[0].2.iter().all(|p| *p != 0) && codes[0].2.len() == 2);
+        assert_eq!((codes[1].1, codes[1].2.clone()), (0x86, vec![0, 0]));
+        assert!(doc.tokens()[codes[1].0 - 1].is_paragraph_end());
+        assert_eq!(doc.tokens()[codes[1].0 + 1], Token::Char('t'));
+        // The layout frames the second paragraph alone.
+        let layout = crate::layout::layout_document_pages(
+            &doc,
+            &crate::layout::FallbackMetrics,
+            &crate::layout::LayoutOptions::default(),
+        );
+        let page = &layout.pages[0];
+        assert_eq!(page.table_fills.len(), 1);
+        let (top, bottom) = (page.table_fills[0].y_wpu, page.table_fills[0].y_wpu + page.table_fills[0].height_wpu);
+        assert!(top <= page.lines[1].y_top_wpu && page.lines[1].y_top_wpu < bottom);
+        assert!(page.lines[0].y_top_wpu < top && bottom <= page.lines[2].y_top_wpu + page.lines[2].line_height_wpu);
+        assert!(!page.table_rules.is_empty());
+        // Saved and read again, the codes and their packets are the same.
+        let again = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+        assert_eq!(again.reveal_codes_string().matches("[Para Border]").count(), 2);
+
+        // From a paragraph on, and Off in a later one.
+        let mut doc = Document::new();
+        doc.insert_str("first\nsecond");
+        doc.set_paragraph_border(Some(-13), None, false);
+        doc.set_paragraph_border(None, None, false);
+        let flags: Vec<u8> = doc
+            .tokens()
+            .iter()
+            .filter_map(|t| match t {
+                Token::RawVariable(rv) if (rv.group, rv.subgroup) == (0xD3, 0x0F) => Some(rv.body[0]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, [0x80, 0x80]);
     }
 
     #[test]

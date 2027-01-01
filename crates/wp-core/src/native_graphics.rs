@@ -877,6 +877,33 @@ fn ensure_fill(prefix: &mut WpdPrefix, rgb: [u8; 3]) -> u16 {
     ensure_packet(prefix, PACKET_FILL, 0x09, data)
 }
 
+/// The packet of WP's own border style `id` (see [`SYSTEM_BORDERS`]), added if it is not there.
+pub(crate) fn system_border_packet(prefix: &mut WpdPrefix, id: i16) -> u16 {
+    ensure_border(prefix, &Border::system(id))
+}
+
+/// The packet of a fill of one colour, added if it is not there.
+pub(crate) fn fill_packet(prefix: &mut WpdPrefix, rgb: [u8; 3]) -> u16 {
+    ensure_fill(prefix, rgb)
+}
+
+/// WP's own border styles that wordexact can write, by the name in WP's Border Style list and
+/// the number WP stores for them. Read from files saved by live WP 8.1 with each style
+/// (docs/re/32-format-menu-codes.md).
+pub const SYSTEM_BORDERS: [(&str, i16); 11] = [
+    ("Single", -1),
+    ("Heavy", -13),
+    ("Thick", -5),
+    ("Dashed", -3),
+    ("Dotted", -4),
+    ("Double", -2),
+    ("Heavy Double", -14),
+    ("Thick/Thin 1", -8),
+    ("Thin/Thick 1", -7),
+    ("Button", -10),
+    ("Extra Thick", -6),
+];
+
 fn open_style_on(pid: u16, hash: u16, number: u8) -> Token {
     let ([p0, p1], [h0, h1]) = (pid.to_le_bytes(), hash.to_le_bytes());
     Token::RawVariable(RawVariableFunction::new(

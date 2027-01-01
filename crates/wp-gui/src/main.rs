@@ -9,6 +9,7 @@ mod backup;
 mod box_edit;
 mod canvas;
 mod dialogs;
+mod format_dialogs;
 mod icons;
 mod mdi;
 mod menus;
@@ -1950,17 +1951,60 @@ fn main() {
                     st_rc.borrow_mut().insert_soft_hyphen();
                     need_redraw = true;
                 }
-                UiAction::InsertHardHyphen => {
-                    st_rc.borrow_mut().insert_hard_hyphen();
+                UiAction::Undelete => {
+                    use format_dialogs::UndeleteButton as B;
+                    let count = st_rc.borrow().undelete_count();
+                    if count == 0 {
+                        st_rc.borrow_mut().set_status_message("Nothing to undelete");
+                    } else {
+                        // The deletion stands selected at the cursor while the bar is open.
+                        let canvas = chrome_rc.borrow().as_ref().map(|h| h.canvas.clone());
+                        let show = |n: usize| {
+                            st_rc.borrow_mut().undelete_show(n);
+                            if let Some(mut c) = canvas.clone() {
+                                c.redraw();
+                            }
+                        };
+                        let shown = Cell::new(0usize);
+                        show(0);
+                        let closed = format_dialogs::show_undelete_bar(|b| {
+                            st_rc.borrow_mut().undelete_hide();
+                            let step = if b == B::Next { 1 } else { count - 1 };
+                            shown.set((shown.get() + step) % count);
+                            show(shown.get());
+                        });
+                        match closed {
+                            B::Restore => st_rc.borrow_mut().undelete_keep(),
+                            _ => st_rc.borrow_mut().undelete_hide(),
+                        }
+                    }
+                    need_full_redraw = true;
+                }
+                UiAction::InsertOutlineItem { bullet } => {
+                    st_rc.borrow_mut().insert_outline_item(1, bullet, "");
                     need_redraw = true;
                 }
-                UiAction::InsertHyphSoftReturn => {
-                    st_rc.borrow_mut().insert_hyphenation_soft_return();
-                    need_redraw = true;
-                }
-                UiAction::InsertCancelHyph => {
-                    st_rc.borrow_mut().insert_cancel_hyphenation();
-                    need_redraw = true;
+                UiAction::ShowOtherCodesDialog => {
+                    use format_dialogs::OtherCode as C;
+                    if let Some(code) = format_dialogs::show_other_codes_dialog() {
+                        let mut st = st_rc.borrow_mut();
+                        match code {
+                            C::HardTab(0, false) => st.insert_hard_left_tab(),
+                            C::HardTab(kind, dot_leader) => st.insert_tab_action(match kind {
+                                0 => wp_core::TabAction::LeftTab { dot_leader },
+                                1 => wp_core::TabAction::CenterTab { dot_leader },
+                                2 => wp_core::TabAction::RightTab { dot_leader },
+                                _ => wp_core::TabAction::DecimalTab { dot_leader },
+                            }),
+                            C::Hyphen => st.insert_hard_hyphen(),
+                            C::HyphenCharacter => st.insert_token(Token::Char('-')),
+                            C::SoftHyphen => st.insert_soft_hyphen(),
+                            C::HyphenationSoftReturn => st.insert_hyphenation_soft_return(),
+                            C::CancelHyphenation => st.insert_cancel_hyphenation(),
+                            C::HardSpace => st.insert_token(Token::HardSpace),
+                        }
+                        need_redraw = true;
+                    }
                 }
                 UiAction::ApplyTabSet(def) => {
                     st_rc.borrow_mut().insert_tab_set(&def);
@@ -2604,6 +2648,29 @@ fn main() {
                         st_rc.borrow_mut().set_letter_word_spacing(letter, word);
                         need_full_redraw = true;
                     }
+                }
+                UiAction::ShowMakeItFitDialog => {
+                    st_rc.borrow_mut().finish_layout();
+                    let pages = st_rc.borrow().rendered().document_layout.page_count();
+                    if let Some((desired, items)) = format_dialogs::show_make_it_fit_dialog(pages) {
+                        let res = st_rc.borrow_mut().make_it_fit(desired, &items);
+                        if let Err(msg) = res {
+                            dialogs::show_error_dialog(&msg);
+                        }
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowParagraphBorderDialog => {
+                    use format_dialogs::ParagraphBorderChoice as C;
+                    match format_dialogs::show_paragraph_border_dialog() {
+                        Some(C::Off) => st_rc.borrow_mut().set_paragraph_border(None, None, false),
+                        // OK with <None> twice changes nothing, as in WP.
+                        Some(C::Set { border: None, fill: None, .. }) | None => {}
+                        Some(C::Set { border, fill, this_paragraph_only }) => {
+                            st_rc.borrow_mut().set_paragraph_border(border, fill, this_paragraph_only)
+                        }
+                    }
+                    need_redraw = true;
                 }
                 UiAction::ShowParagraphFormatDialog => {
                     let now = st_rc.borrow().document().paragraph_format_at_cursor();

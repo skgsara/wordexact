@@ -3844,6 +3844,12 @@ impl Document {
         )));
     }
 
+    /// Insert a hard left tab (`0xE0 0x10`, `[Hd Left Tab]`), as WP's Other Codes dialog does.
+    /// The Tab key writes `0xE0 0x11`.
+    pub fn insert_hard_left_tab(&mut self) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::new(0xE0, 0x10, vec![0x00, 0x00, 0x00])));
+    }
+
     /// Insert a Hanging Indent (`[Hd Left Ind]` followed by `[Hd Back Tab]`) at the cursor.
     pub fn insert_hanging_indent(&mut self) {
         self.insert_tab_action(crate::codes::TabAction::LeftIndent);

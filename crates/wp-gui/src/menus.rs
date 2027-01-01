@@ -217,18 +217,9 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         normal,
         A::InsertTabAction(TabAction::FlushRight { dot_leader: true }),
     );
-    // WP opens one Other Codes dialog; these are the codes of it that wordexact can insert.
-    add("Fo&rmat/&Line/&Other Codes/Hard Space", none, normal, A::InsertHardSpace);
-    add("Fo&rmat/&Line/&Other Codes/Hyphen", none, normal, A::InsertHardHyphen);
-    add("Fo&rmat/&Line/&Other Codes/Soft Hyphen", none, normal, A::InsertSoftHyphen);
-    add(
-        "Fo&rmat/&Line/&Other Codes/Hyphenation Soft Return",
-        none,
-        normal,
-        A::InsertHyphSoftReturn,
-    );
-    add("Fo&rmat/&Line/&Other Codes/Cancel Hyphenation of Word", none, normal, A::InsertCancelHyph);
-    add("Fo&rmat/&Paragraph/&Format...", none, div, A::ShowParagraphFormatDialog);
+    add("Fo&rmat/&Line/&Other Codes...", ctrl | f(6), normal, A::ShowOtherCodesDialog);
+    add("Fo&rmat/&Paragraph/&Format...", none, normal, A::ShowParagraphFormatDialog);
+    add("Fo&rmat/&Paragraph/&Border\\/Fill...", none, div, A::ShowParagraphBorderDialog);
     add(
         "Fo&rmat/&Paragraph/&Indent",
         f(7),
@@ -320,6 +311,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         A::InsertJustification(Justification::All),
     );
     add("Fo&rmat/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
+    add("Fo&rmat/Make &It Fit...", none, normal, A::ShowMakeItFitDialog);
     add("Fo&rmat/&Keep Text Together...", none, normal, A::ShowKeepTogetherDialog);
     add("Fo&rmat/&Typesetting/&Advance...", none, normal, A::ShowAdvanceDialog);
     add(
@@ -385,8 +377,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // ours: one frame holds all documents, so these four have no counterpart in WP.
     add("&Window/Maximize", none, radio, A::SetMdiMaximized);
     add("&Window/Document Tabs", none, toggle, A::ToggleDocTabs);
-    add("&Window/Next Document", ctrl | f(6), normal, A::NextDocument);
-    add("&Window/Previous Document", sc | f(6), normal, A::PrevDocument);
+    add("&Window/&Next Document", none, normal, A::NextDocument);
+    add("&Window/&Previous Document", none, normal, A::PrevDocument);
     add("&Window/Reset Layout", none, div, A::ResetView);
 
     // Help
