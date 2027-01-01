@@ -47,6 +47,8 @@ WPRC = PRINT_DIR / "wprc"
 SETTINGS = (".wpc8x.set", "passpost.prs")
 DOCKER_IMAGE = "debian:bookworm-slim"
 PRINTER = "Passthru PostScript"
+TYPE1_INSIDE = "/usr/X11R6/lib/X11/fonts/Type1"
+SHLIB_INSIDE = "/usr/lib/wp8/shlib10"
 
 # The one changed byte: the displacement of a conditional jump after the first
 # `malloc`, so that a failed first request is tried again (docs/re/09, section 1).
@@ -228,7 +230,8 @@ echo "$b" >> /out/.done
 done"""
 
 
-def print_files(files: list[Path], out_dir: Path, timeout: int = 300, name: str | None = None) -> dict[Path, Path | None]:
+def print_files(files: list[Path], out_dir: Path, timeout: int = 300, name: str | None = None,
+                type1_dir: Path | None = None, shlib_dir: Path | None = None) -> dict[Path, Path | None]:
     """Print each file with WP; returns the PostScript file for each, or None when WP gave none.
 
     The PostScript is written to `out_dir` as `<n>.ps`, n counting from 1 in the order given.
@@ -245,8 +248,14 @@ def print_files(files: list[Path], out_dir: Path, timeout: int = 300, name: str 
         width = len(str(len(files)))
         for i, f in enumerate(files, 1):
             shutil.copyfile(f, work / "in" / f"{i:0{width}d}")
-        cmd = docker_args(name, [(work / "in", "/in", "ro"), (work / "out", "/out", "rw"),
-                                 (WPRC.resolve(), "/wprc", "ro")], {})
+        mounts = [(work / "in", "/in", "ro"), (work / "out", "/out", "rw"), (WPRC.resolve(), "/wprc", "ro")]
+        if type1_dir is not None:
+            # WP reads its Type 1 faces from this one directory; another one takes its place.
+            mounts.append((type1_dir.resolve(), TYPE1_INSIDE, "ro"))
+        if shlib_dir is not None:
+            # A copy of shlib10 whose wp.drs (the font list `wpfi` writes) names other faces.
+            mounts.append((shlib_dir.resolve(), SHLIB_INSIDE, "ro"))
+        cmd = docker_args(name, mounts, {})
         cmd.insert(2, "--rm")
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         run = subprocess.run(cmd + [DOCKER_IMAGE, "sh", "-c", PRINT_SH % (timeout, PRINTER)],
