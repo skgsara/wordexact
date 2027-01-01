@@ -137,9 +137,10 @@ def main() -> int:
     ap.add_argument("--json", type=Path, help="keep everything that was read, by face")
     ap.add_argument("--container", default=f"wx3_canvas_faces_{os.getpid()}")
     args = ap.parse_args()
-    # WP stops in the middle of a print when some fonts lack an accented capital: these are printed
-    # apart, and where they fail the letter without its accent has to do.
+    # WP stops in the middle of a print at an accented capital of most Bitstream faces, so these are
+    # measured in WP's own faces only; elsewhere the letter without its accent has to do.
     groups = [CHARS + [(4, n) for n in range(0, 103)], accented(range(0xE0, 0x100)), accented(range(0xC0, 0xE0))]
+    groups_of = lambda f: groups if "-WP" in f else groups[:2]
     out = {}
     for start in range(0, len(args.faces), 3):
         faces = args.faces[start:start + 3]
@@ -149,18 +150,18 @@ def main() -> int:
                 docs[f, 0, 0] = Path(tmp) / f"{i}.wpd"
                 document(f, LINE_SIZES, [], docs[f, 0, 0])
                 for s in SIZES:
-                    for k, chars in enumerate(groups):
+                    for k, chars in enumerate(groups_of(f)):
                         docs[f, s, k] = Path(tmp) / f"{i}_{s}_{k}.wpd"
                         document(f, (s,), chars, docs[f, s, k])
-            got = P.print_files(list(docs.values()), Path(tmp) / "ps", name=args.container)
+            got = P.print_files(list(docs.values()), Path(tmp) / "ps", timeout=12, name=args.container)
             for f in faces:
-                found = [{s: letters(got[docs[f, s, k]], len(chars)) for s in SIZES} for k, chars in enumerate(groups)]
+                found = [{s: letters(got[docs[f, s, k]], len(chars)) for s in SIZES} for k, chars in enumerate(groups_of(f))]
                 if not found[0][SIZES[0]]:
                     print(f"{f}: not printed", flush=True)
                     continue
                 font = re.sub(r"\d{4,}$", "", found[0][SIZES[0]][0][0])
                 widths = {}
-                for part, chars in zip(found, groups):
+                for part, chars in zip(found, groups_of(f)):
                     widths |= solve(font, SIZES, part, chars)
                 lines = first_lines(got[docs[f, 0, 0]])
                 print(f"{f}: {font}, {len(widths)} characters, {sum(len(v) == 1 for v in widths.values())} exact, "

@@ -2527,10 +2527,11 @@ fn finalize_line_core(
     };
 
     let mut x_offset_wpu = 0i32;
-    let mut extra_per_space_sub = 0i64;
     let mut extra_per_letter_sub = 0i64;
-    let mut extra_space_rem = 0i64;
-    let space_count = items[..vis_end]
+    let mut space_extra = measure::SpaceExtra::default();
+    // Only what stands behind the last tab is justified.
+    let just_from = items[..vis_end].iter().rposition(|it| it.kind == PendingKind::Tab).map_or(0, |i| i + 1);
+    let space_count = items[just_from..vis_end]
         .iter()
         .filter(|it| it.kind == PendingKind::Space)
         .count() as i64;
@@ -2540,19 +2541,23 @@ fn finalize_line_core(
             Justification::Left => {}
             Justification::Center => x_offset_wpu = slack_wpu / 2,
             Justification::Right => x_offset_wpu = slack_wpu,
-            Justification::Full if !matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage) => {}
+            // The last line of a paragraph is only ever pushed together, when it is too wide.
+            Justification::Full
+                if !matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage)
+                    && vis_w_wpu <= avail_w_wpu => {}
             Justification::Full | Justification::All => {
                 let mut slack_sub = just_slack_sub;
-                let between = items[..vis_end].iter().filter(|it| it.glyph.is_some()).count().saturating_sub(1) as i64;
+                let between = items[just_from..vis_end].iter().filter(|it| it.glyph.is_some()).count().saturating_sub(1) as i64;
                 let over = slack_sub - space_count * MAX_SPACE_STRETCH_WPU * SUB_WPU_PER_WPU;
                 if over > 0 && between > 0 {
                     extra_per_letter_sub = over / between;
                     slack_sub -= extra_per_letter_sub * between;
                 }
-                if space_count > 0 {
-                    extra_per_space_sub = slack_sub.div_euclid(space_count);
-                    extra_space_rem = slack_sub.rem_euclid(space_count);
-                }
+                space_extra = if extra_per_letter_sub > 0 {
+                    measure::SpaceExtra::exact(slack_sub, space_count)
+                } else {
+                    measure::SpaceExtra::of_line(avail_w_wpu, vis_w_wpu, space_count)
+                };
             }
         }
     }
@@ -2612,15 +2617,12 @@ fn finalize_line_core(
             it.sub_wpu_width
         };
         let mut stretched = false;
-        if i < vis_end && it.kind == PendingKind::Space && extra_per_space_sub != 0 {
-            step += extra_per_space_sub;
-            if seen_spaces < extra_space_rem {
-                step += 1;
-            }
+        if (just_from..vis_end).contains(&i) && it.kind == PendingKind::Space && !space_extra.is_none() {
+            step += space_extra.of_space(seen_spaces);
             seen_spaces += 1;
             stretched = true;
         }
-        if i + 1 < vis_end && extra_per_letter_sub > 0 && it.glyph.is_some() {
+        if i >= just_from && i + 1 < vis_end && extra_per_letter_sub > 0 && it.glyph.is_some() {
             step += extra_per_letter_sub;
             stretched = true;
         }
@@ -2760,11 +2762,8 @@ fn finalize_line_core(
             };
             if let Some(p) = &in_print {
                 step = p.steps[i];
-            } else if it.kind == PendingKind::Space && extra_per_space_sub != 0 {
-                step += extra_per_space_sub;
-                if hseen < extra_space_rem {
-                    step += 1;
-                }
+            } else if i >= just_from && it.kind == PendingKind::Space && !space_extra.is_none() {
+                step += space_extra.of_space(hseen);
                 hseen += 1;
             }
             let gx1 = ml + div_round_i64(hx_sub + step, SUB_WPU_PER_WPU) as i32;

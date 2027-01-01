@@ -129,6 +129,9 @@ enum Subcommands {
         /// Draw the marks of View > Show ¶ (spaces, hard returns, tabs, indents).
         #[arg(long)]
         show_symbols: bool,
+        /// Zoom in percent, as in the View menu (25 to 400).
+        #[arg(long, default_value_t = 100)]
+        zoom: u16,
     },
     /// Export a .wpd document to deterministic PostScript (DSC 3.0).
     ExportPs {
@@ -814,6 +817,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             no_kerning: _,
             spell_as_you_go,
             show_symbols,
+            zoom,
         } => {
             let mut doc = match wpd {
                 Some(path) => {
@@ -848,6 +852,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 selection: None,
                 show_spell_as_you_go: spell_as_you_go,
                 show_symbols,
+                zoom_percent: zoom,
                 ..RenderConfig::default()
             };
             let renderer = build_renderer(&font_dirs);

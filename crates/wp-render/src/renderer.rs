@@ -2483,46 +2483,17 @@ impl PageRenderer {
                 continue;
             }
             // Rows below the line are not drawn: descenders and rules under the text end there.
-            let text_clip = [doc_clip[0], doc_clip[1], doc_clip[2], doc_clip[3].min(rows.cut)];
-            run_columns(&line.glyphs, &px, &mut columns);
-            for (gi, g) in line.glyphs.iter().enumerate() {
-                let gx = sheet_x.saturating_add(columns[gi]);
-                // The start of the next glyph, for lines under the text.
-                let next_gx = match line.glyphs.get(gi + 1) {
-                    Some(n) if n.x_wpu == g.x_wpu.saturating_add(g.advance_wpu) => sheet_x.saturating_add(columns[gi + 1]),
-                    _ => gx.saturating_add(px(i64::from(g.advance_wpu))),
-                };
-                let gy = wpu_to_screen_y(g.baseline_y_wpu) + rows.shift;
-                let adv_px = scale.scale_i32(Wpu(g.advance_wpu).to_pixels(dpi)).max(1);
-
-                let in_sel = sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi);
-                if let Some([r, g_, b]) = g.highlight_rgb.filter(|_| !in_sel && !g.reverse_video) {
-                    let height = (line_bot_px - line_top_px).max(1);
-                    buf.fill_rect_clipped(gx, line_top_px, adv_px, height, [r, g_, b, 255], doc_clip);
+            // Nor is the pixel column at the left margin, where WP puts its text cursor.
+            let left = match line.glyphs.first() {
+                Some(g) if g.x_wpu >= line.margin_left_wpu => {
+                    sheet_x.saturating_add(px(i64::from(line.margin_left_wpu))).saturating_add(1)
                 }
-                let fg = if in_sel {
-                    if g.reverse_video {
-                        buf.fill_rect_clipped(
-                            gx,
-                            line_top_px,
-                            adv_px,
-                            (line_bot_px - line_top_px).max(1),
-                            paper,
-                            doc_clip,
-                        );
-                        ink
-                    } else {
-                        paper
-                    }
-                } else if g.reverse_video {
-                    buf.fill_rect_clipped(
-                        gx,
-                        line_top_px,
-                        adv_px,
-                        (line_bot_px - line_top_px).max(1),
-                        ink,
-                        doc_clip,
-                    );
+                _ => i32::MIN,
+            };
+            let text_clip = [doc_clip[0].max(left), doc_clip[1], doc_clip[2], doc_clip[3].min(rows.cut)];
+            run_columns(&line.glyphs, &px, &mut columns);
+            let ink_of = |g: &wp_core::layout::PositionedGlyph| {
+                if sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi) {
                     paper
                 } else if g.redline {
                     redline_ink
@@ -2530,18 +2501,30 @@ impl PageRenderer {
                     [g.color_rgb[0], g.color_rgb[1], g.color_rgb[2], 255]
                 } else {
                     ink
-                };
+                }
+            };
+            for (gi, g) in line.glyphs.iter().enumerate() {
+                let gx = sheet_x.saturating_add(columns[gi]);
+                let gy = wpu_to_screen_y(g.baseline_y_wpu) + rows.shift;
+                let adv_px = scale.scale_i32(Wpu(g.advance_wpu).to_pixels(dpi)).max(1);
 
+                let in_sel = sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi);
+                if let Some([r, g_, b]) = g.highlight_rgb.filter(|_| !in_sel) {
+                    let height = (line_bot_px - line_top_px).max(1);
+                    buf.fill_rect_clipped(gx, line_top_px, adv_px, height, [r, g_, b, 255], doc_clip);
+                }
+                // WP 8.1 shows reverse video text, which its menus do not offer, like other text.
+                let fg = ink_of(g);
                 if !g.is_space {
                     let drawn = self
                         .catalog
                         .with_cached_glyph(&g.style, render_dpi, raster_mode, g.ch, |bmp| {
-                            buf.blit_cached_glyph(
+                            buf.blit_glyph_over_neighbor(
                                 gx + bmp.bitmap_left as i32,
                                 gy - bmp.bitmap_top as i32,
                                 bmp,
                                 fg,
-                                Some(text_clip),
+                                text_clip,
                             );
                         })
                         .is_some();
@@ -2549,8 +2532,20 @@ impl PageRenderer {
                         draw_missing_glyph_box(buf, gx, gy, adv_px - 1, 8, fg, doc_clip);
                     }
                 }
-
-                // Underline, Double Underline, and Strikeout decorations.
+            }
+            // Underline, double underline and strikeout.
+            for (gi, g) in line.glyphs.iter().enumerate() {
+                if !(g.underline || g.double_underline || g.strikeout) {
+                    continue;
+                }
+                let gx = sheet_x.saturating_add(columns[gi]);
+                // The start of the next glyph, for lines under the text.
+                let next_gx = match line.glyphs.get(gi + 1) {
+                    Some(n) if n.x_wpu == g.x_wpu.saturating_add(g.advance_wpu) => sheet_x.saturating_add(columns[gi + 1]),
+                    _ => gx.saturating_add(px(i64::from(g.advance_wpu))),
+                };
+                let gy = wpu_to_screen_y(g.baseline_y_wpu) + rows.shift;
+                let fg = ink_of(g);
                 if g.underline || g.double_underline {
                     // One pixel thick in the second row below the baseline, from the start of
                     // the glyph to the start of the next one inclusive; double: also the fourth
@@ -2568,7 +2563,7 @@ impl PageRenderer {
                         - scale
                             .scale_i32(Wpu(g.strikeout_offset_wpu).to_pixels(dpi))
                             .max(2);
-                    buf.fill_rect_clipped(gx, st_y, (next_gx - gx + 1).max(1), 1, fg, doc_clip);
+                    buf.fill_rect_clipped(gx, st_y, (next_gx - gx + 1).max(1), 1, fg, text_clip);
                 }
             }
         }

@@ -298,6 +298,44 @@ impl PixelBuffer {
         }
     }
 
+    /// Draws a glyph as WP 8.1 does: its whole box is copied, so that it takes away what the glyph
+    /// before it left there. The background comes back in the color found in the box.
+    pub(crate) fn blit_glyph_over_neighbor(
+        &mut self,
+        x: i32,
+        y: i32,
+        glyph: &CachedGlyph,
+        rgba: [u8; 4],
+        clip: [i32; 4],
+    ) {
+        if matches!(glyph.pixels, GlyphPixels::Mono1Bit { .. }) {
+            let (x0, y0) = (x.max(clip[0]).max(0), y.max(clip[1]).max(0));
+            let x1 = (x + i32::from(glyph.width)).min(clip[2]).min(self.width as i32);
+            let y1 = (y + i32::from(glyph.height)).min(clip[3]).min(self.height as i32);
+            if x0 < x1 && y0 < y1 {
+                let at = |px: i32, py: i32| ((py as usize) * (self.width as usize) + px as usize) * 4;
+                // What is left of the glyph before stands at the left side of the box.
+                let mut taken = Vec::new();
+                for py in y0..y1 {
+                    let row = &self.data[at(x0, py)..at(x1 - 1, py) + 4];
+                    taken.extend(row.chunks_exact(4).enumerate().filter(|(_, p)| **p == rgba).map(|(i, _)| (x0 + i as i32, py)));
+                }
+                if !taken.is_empty() {
+                    let ground = (y0..y1)
+                        .flat_map(|py| (x0..x1).rev().map(move |px| (px, py)))
+                        .map(|(px, py)| self.get_pixel(px as u32, py as u32))
+                        .find(|p| *p != rgba);
+                    if let Some(ground) = ground {
+                        for (px, py) in taken {
+                            self.blend_pixel(px, py, ground, 255);
+                        }
+                    }
+                }
+            }
+        }
+        self.blit_cached_glyph(x, y, glyph, rgba, Some(clip));
+    }
+
     /// Fill an axis-aligned rectangle clipped to buffer bounds.
     pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
         let x0 = x.min(self.width);

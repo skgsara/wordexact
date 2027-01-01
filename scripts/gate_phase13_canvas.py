@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Phase 13 gate: the document canvas against the window of live WP 8.1, exactly.
+
+For the first pages of every fixture (and, with --zoom, at other zooms) four things are
+compared, without tolerance:
+
+  pages  the number of pages of the whole document: wordexact's against WP's own print
+  lines  text lines whose letters are the same and end at the same place as in WP's print
+  rows   text lines of the page that stand in WP's pixel rows: of the shifts -3 to 3, the
+         line coincides best with WP's picture at shift 0
+  ink    dark pixels of WP's picture that are dark here too, and dark pixels only here
+
+The floors in `tests/data/canvas_floors.json` hold for each fixture what was reached. The
+gate fails when a figure is below its floor; `--raise` writes better figures into the
+file and never a worse one. A figure below 100 % is printed as NOT EXACT: passing this
+gate means "no worse than recorded", not "the same as WP".
+
+  python3 scripts/gate_phase13_canvas.py            # build as users get it
+  python3 scripts/gate_phase13_canvas.py --raise
+  python3 scripts/gate_phase13_canvas.py --zoom 75 150 --only phase2 --diff /tmp/d
+
+WP's pictures are taken once (wp_window.py, about 2 s a page) and kept in the gitignored
+`reference/canvas_work/window/`. Needs Docker, Xvfb and ImageMagick for the first run only.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import compare_print as CP  # noqa: E402
+import wp_window as W  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+FLOORS = ROOT / "tests" / "data" / "canvas_floors.json"
+MAX_PAGES = 3
+LINES_FROM = ("pages", "lines", "rows", "ink")
+
+
+def ink_rows(png: Path, area: tuple[int, int, int, int]) -> list[int]:
+    """Dark pixels of a part of a picture: one integer a row, bit 0 the leftmost column."""
+    x, y, w, h = area
+    raw = subprocess.run(["convert", str(png), "-crop", f"{w}x{h}+{x}+{y}", "+repage", "-colorspace", "Gray",
+                          "-depth", "8", "gray:-"], capture_output=True, check=True).stdout
+    assert len(raw) == w * h, (png, len(raw), w, h)
+    table = bytes(0x31 if v < 128 else 0x30 for v in range(256))
+    bits = raw.translate(table)[::-1]  # the last pixel becomes the highest bit
+    n = len(bits)
+    return [int(bits[n - (r + 1) * w:n - r * w], 2) for r in range(h)]
+
+
+def count(rows: list[int]) -> int:
+    return sum(r.bit_count() for r in rows)
+
+
+def common(a: list[int], b: list[int], shift: int = 0) -> int:
+    """Ink of `a` that is also in `b` moved down by `shift` rows."""
+    return sum((r & b[i - shift]).bit_count() for i, r in enumerate(a) if r and 0 <= i - shift < len(b))
+
+
+def page_shift(wp: list[int], us: list[int]) -> int:
+    """How far WP's window is scrolled: the shift at which the pictures agree best."""
+    best = max(range(-1100, 1101), key=lambda s: (common(wp[::1], us, s), -abs(s)))
+    return best if common(wp, us, best) else 0
+
+
+def render(cli: Path, wpd: Path, zoom: int, page: int, env: dict, tmp: Path, size: tuple[int, int]) -> Path:
+    out = tmp / f"{wpd.stem}_{zoom}_{page}.png"
+    r = subprocess.run([str(cli), "render", "--wpd", str(wpd), "--out", str(out), "--width", str(size[0]),
+                        "--height", str(size[1]), "--zoom", str(zoom), "--page-origin-x", "0", "--page-origin-y", "0",
+                        "--page", str(page)], env=env, cwd=tmp, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"render {wpd.name}: {r.stderr[-300:]}")
+    return out
+
+
+def measure(wpd: Path, zoom: int, pages: int, pics: dict, cli: Path, env: dict, tmp: Path, diff: Path | None) -> dict:
+    layout = json.loads(subprocess.run([str(cli), "layout", "--wpd", str(wpd)], env=env, cwd=tmp, capture_output=True,
+                                       text=True, check=True).stdout)
+    got = {"ink": 0, "wp_ink": 0, "our_ink": 0, "rows": 0, "row_lines": 0, "pages": len(layout["pages"])}
+    bad = []
+    q = (2400 + zoom) // (2 * zoom)  # WPU to a pixel (docs/re/29, 6.1)
+    w, h = W.AREA[2], W.AREA[3]
+    for page in range(1, pages + 1):
+        wp = ink_rows(pics[wpd, zoom, page], W.AREA)
+        us = ink_rows(render(cli, wpd, zoom, page, env, tmp, (w, h)), (0, 0, w, h))
+        shift = 0 if page == 1 else page_shift(wp, us)
+        both = common(wp, us, shift)
+        got["ink"] += both
+        got["wp_ink"] += count(wp)
+        seen = [r for i, r in enumerate(us) if 0 <= i + shift < h]
+        got["our_ink"] += count(seen)
+        for ln in layout["pages"][page - 1]["lines"] if page <= len(layout["pages"]) else []:
+            if not ln["text"].strip():
+                continue
+            top, bottom = ln["y_top_wpu"] // q, (ln["y_top_wpu"] + ln["line_height_wpu"]) // q + 1
+            if top + shift < 3 or bottom + shift > h - 3:
+                continue
+            part = us[top:bottom]
+            # Only as wide as the line: another column may stand beside it.
+            x0 = max(0, ln["x_start_wpu"] // q - 2)
+            x1 = min(w, (ln["x_start_wpu"] + ln["width_wpu"]) // q + 3)
+            mask = ((1 << x1) - 1) ^ ((1 << x0) - 1)
+            part = [r & mask for r in part]
+            if not count(part):
+                continue
+            fit = {s: sum((r & wp[top + i + shift + s]).bit_count() for i, r in enumerate(part)) for s in range(-3, 4)}
+            best = max(fit, key=lambda s: (fit[s], -abs(s)))
+            got["row_lines"] += 1
+            got["rows"] += best == 0
+            if best:
+                bad.append(f"page {page}: {ln['text'][:40]!r} stands {best:+d} rows from here in WP")
+        if diff:
+            overlay(wp, us, shift, diff / f"{wpd.stem}_{zoom}_{page}.ppm")
+    got["bad_rows"] = bad
+    return got
+
+
+def overlay(wp: list[int], us: list[int], shift: int, out: Path) -> None:
+    """Black: both, red: WP only, blue: wordexact only."""
+    w, h = W.AREA[2], W.AREA[3]
+    data = bytearray(b"\xff" * (3 * w * h))
+    for y, r in enumerate(wp):
+        o = us[y - shift] if 0 <= y - shift < len(us) else 0
+        for bits, rgb in ((r & o, b"\0\0\0"), (r & ~o, b"\xff\0\0"), (o & ~r, b"\x30\x60\xff")):
+            while bits:
+                x = (bits & -bits).bit_length() - 1
+                data[3 * (y * w + x):3 * (y * w + x) + 3] = rgb
+                bits &= bits - 1
+    out.write_bytes(b"P6 %d %d 255\n" % (w, h) + data)
+    subprocess.run(["convert", str(out), str(out.with_suffix(".png"))], check=True)
+    out.unlink()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--wp-cli", type=Path, default=ROOT / "target/release/wp-cli")
+    ap.add_argument("--zoom", nargs="+", type=int, default=[100])
+    ap.add_argument("--only", help="fixtures whose name contains this")
+    ap.add_argument("--corel-fonts", action="store_true", help="with Corel's fonts of reference/, not as users get it")
+    ap.add_argument("--raise", dest="lift", action="store_true", help="write figures that are better into the floors")
+    ap.add_argument("--diff", type=Path, help="directory for pictures of the differences")
+    ap.add_argument("--display", type=int, default=110)
+    ap.add_argument("--verbose", action="store_true")
+    a = ap.parse_args()
+    cli = a.wp_cli.resolve()
+    env, cwd = dict(os.environ), None
+    files = [f["path"] for f in CP.collect(["fixtures"]) if not a.only or a.only in f["name"]]
+    shown = {f["path"]: f for f in CP.collect(["fixtures"])}
+    printed = {f: CP.read_wp(CP.cached(shown[f])) for f in files}
+    todo = [(f, z, p) for f in files for z in a.zoom for p in range(1, min(MAX_PAGES, len(printed[f])) + 1)]
+    pics = W.capture(todo, a.display, cli)
+    floors = json.loads(FLOORS.read_text()) if FLOORS.is_file() else {}
+    if a.diff:
+        a.diff.mkdir(parents=True, exist_ok=True)
+        a.diff = a.diff.resolve()
+    failed, exact = [], 0
+    print(f"{'':36}{'pages':>9}{'lines':>10}{'rows':>10}{'ink of WP':>16}{'':>8}{'only here':>11}")
+    total = {"ink": 0, "wp_ink": 0, "rows": 0, "row_lines": 0, "extra": 0}
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        if a.corel_fonts:
+            (tmp / "reference").symlink_to(ROOT / "reference")
+        else:
+            env["WORDEXACT_METRICS"] = "/nonexistent"
+
+        def job(x):
+            f, z = x
+            g = measure(f, z, min(MAX_PAGES, len(printed[f])), pics, cli, env, tmp, a.diff)
+            r = subprocess.run([str(cli), "export-ps", "--wpd", str(f), "--out", str(tmp / f"{f.stem}{z}.ps"),
+                                "--postscript-printer"], env=env, cwd=tmp, capture_output=True, text=True)
+            if r.returncode:
+                sys.exit(r.stderr)
+            n, _ = CP.compare_pages(printed[f], CP.read_ours(tmp / f"{f.stem}{z}.ps"))
+            return g | {"lines": n["text"], "wp_lines": n["lines"], "wp_pages": n["wp_pages"]}
+
+        with ThreadPoolExecutor(2) as pool:
+            work = [(f, z) for f in files for z in a.zoom]
+            for (f, z), g in zip(work, pool.map(job, work)):
+                name = f.stem + ("" if z == 100 else f" {z} %") + (" corel" if a.corel_fonts else "")
+                share = 100 * g["ink"] / max(1, g["wp_ink"])
+                extra = g["our_ink"] - g["ink"]
+                now = {"pages": int(g["pages"] == g["wp_pages"]), "lines": g["lines"], "rows": g["rows"], "ink": g["ink"],
+                       "extra": extra}
+                full = (now["pages"] and g["lines"] == g["wp_lines"] and g["rows"] == g["row_lines"]
+                        and g["ink"] == g["wp_ink"] and not extra)
+                exact += full
+                floor = floors.get(name, {})
+                low = [k for k in LINES_FROM if now[k] < floor.get(k, 0)]
+                if extra > floor.get("extra", 1 << 40):
+                    low.append("extra")
+                failed += [f"{name}: {k} {now[k]}, floor {floor[k]}" for k in low]
+                print(f"{name[:35]:36}{g['pages']:>5}/{g['wp_pages']:<3}{g['lines']:>6}/{g['wp_lines']:<3}"
+                      f"{g['rows']:>6}/{g['row_lines']:<3}{g['ink']:>8}/{g['wp_ink']:<7}{share:>7.2f}%{extra:>11}"
+                      f"  {'EXACT' if full else 'NOT EXACT'}{'  BELOW FLOOR: ' + ', '.join(low) if low else ''}")
+                if a.verbose:
+                    print("\n".join("    " + b for b in g["bad_rows"]))
+                for k in ("ink", "wp_ink", "rows", "row_lines"):
+                    total[k] += g[k]
+                total["extra"] += extra
+                if a.lift:
+                    best = {k: max(now[k], floor.get(k, 0)) for k in LINES_FROM}
+                    best["extra"] = min(extra, floor.get("extra", extra))
+                    floors[name] = best
+    print(f"\n{total['ink']} of WP's {total['wp_ink']} dark pixels ({100 * total['ink'] / max(1, total['wp_ink']):.2f} %) "
+          f"are dark here too, {total['extra']} only here; {total['rows']} of {total['row_lines']} text lines stand in "
+          f"WP's rows; {exact} of {len(files) * len(a.zoom)} exact")
+    if a.lift:
+        FLOORS.parent.mkdir(parents=True, exist_ok=True)
+        FLOORS.write_text(json.dumps(floors, indent=1, sort_keys=True) + "\n")
+        print(f"floors written to {FLOORS}")
+    for f in failed:
+        print("FAIL", f)
+    print("gate: " + ("FAILED" if failed else "no figure below its floor"))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

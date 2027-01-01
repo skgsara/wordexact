@@ -21,6 +21,51 @@ pub(super) fn space_sub(metrics: &dyn FontMetricsProvider, style: &FontStyle) ->
     div_round_i64(i64::from(style.size_50pt), 9) * SUB_WPU_PER_WPU
 }
 
+/// What justification adds to the spaces of a line.
+///
+/// WP counts it in pixels of its window at 100 % (12 WPU): the width of the line less that of its
+/// text, each rounded to whole pixels, divided among the spaces in 1/256 pixel, rounded towards 0.
+/// The spaces before a letter then move it by whole WPU, rounded towards 0. Found from the columns of 4,000
+/// letters in 56 justified lines of WP's window, all of which it gives.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SpaceExtra {
+    /// For one space, in 1/`unit` WPU.
+    each: i64,
+    /// Spaces that get 1/3000 WPU more, when `unit` is that.
+    more: i64,
+    in_pixels: bool,
+}
+
+impl SpaceExtra {
+    /// For text `text` WPU wide with `spaces` spaces in a line `room` WPU wide.
+    pub(super) fn of_line(room: i32, text: i32, spaces: i64) -> Self {
+        let pixels = |wpu: i32| (i64::from(wpu) + 6).div_euclid(12);
+        let missing = pixels(room) - pixels(text);
+        Self { each: if spaces > 0 { missing * 256 / spaces } else { 0 }, more: 0, in_pixels: true }
+    }
+
+    /// Exactly `total_sub` in all.
+    pub(super) fn exact(total_sub: i64, spaces: i64) -> Self {
+        if spaces == 0 {
+            return Self::default();
+        }
+        Self { each: total_sub.div_euclid(spaces), more: total_sub.rem_euclid(spaces), in_pixels: false }
+    }
+
+    pub(super) fn is_none(&self) -> bool {
+        self.each == 0 && self.more == 0
+    }
+
+    /// For the space number `index` of the line, counted from 0.
+    pub(super) fn of_space(&self, index: i64) -> i64 {
+        if self.in_pixels {
+            let before = |spaces: i64| spaces * self.each * 12 / 256;
+            return (before(index + 1) - before(index)) * SUB_WPU_PER_WPU;
+        }
+        self.each + i64::from(index < self.more)
+    }
+}
+
 /// Average width of small letters and spaces in English text, in 1/1000 em. The weights are those
 /// of the average width in TrueType fonts; WP's own figures differ from it by 3% at most.
 fn average_width_em(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> i32 {
