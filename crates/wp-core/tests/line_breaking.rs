@@ -517,3 +517,80 @@ fn the_courier_of_the_printer_has_two_sizes() {
     assert_eq!(font_choice::printer_size(font_choice::LINE_PRINTER, 350), 425);
     assert_eq!(font_choice::printer_size("Courier-WP", 350), 350);
 }
+
+/// Dot leaders as WP 8.1 shows them (screen shots of `d1` and `d_m`, 12 point Times, stops at 5000
+/// and 8000): the dots stand on a grid of one dot and one space (117) counted from the left edge of
+/// the paper, from the end of the text on, as long as a dot fits in front of what follows. In WP
+/// the first dots after `a`, `abc`, `alpha` and a tab at the margin are at 1404, 1521, 1638 and 1287,
+/// the last ones before `x` at 5000 and `yy` at 7800 at 4914 and 7722, whatever the left margin.
+#[test]
+fn dot_leaders_stand_on_a_grid_of_the_page() {
+    use wp_core::codes::{TabAlign, TabSetDef, TabStop};
+    let dots = |margin: Option<i32>, text: &str| {
+        let mut d = Document::new();
+        if let Some(m) = margin {
+            d.insert_tokens(&[Token::MarginLeft(Wpu(m))]);
+        }
+        let stops = vec![
+            TabStop { pos_wpu: 5000, align: TabAlign::Left, dot_leader: true },
+            TabStop { pos_wpu: 8000, align: TabAlign::Right, dot_leader: true },
+        ];
+        d.insert_tab_set(&TabSetDef { relative: false, stops, ..Default::default() });
+        d.insert_tokens(&[chars(text), vec![Token::Tab], chars("x"), vec![Token::Tab], chars("yy")].concat());
+        let p = &layout(&d).pages[0];
+        let line = &p.lines[0];
+        let x_of = |c: char| line.glyphs.iter().find(|g| g.ch == c).map(|g| g.x_wpu).unwrap();
+        let text_end = line.glyphs.iter().take_while(|g| g.ch != '.').last().map_or(margin.unwrap_or(1200), |g| g.x_wpu + g.advance_wpu);
+        assert_eq!(x_of('x'), 5000);
+        let found = line.glyphs.iter().filter(|g| g.ch == '.').map(|g| (g.x_wpu, g.advance_wpu)).collect::<Vec<_>>();
+        (found, text_end, x_of('y'))
+    };
+    for (margin, text) in [(None, "a"), (None, "ab"), (None, "abc"), (None, "alpha"), (None, "i"), (None, ""), (Some(1260), "a"), (Some(1260), "ab")] {
+        let (found, text_end, y) = dots(margin, text);
+        // One dot and one space of the test font (50 and 67 in WP's Times).
+        let (dot, step) = (found[0].1, found[1].0 - found[0].0);
+        assert!(step > dot && found.iter().all(|d| d.0 % step == 0 && d.1 == dot), "{margin:?} {text:?}: {found:?}");
+        let xs: Vec<i32> = found.iter().map(|d| d.0).collect();
+        assert_eq!(xs[0], (text_end + step - 1) / step * step, "first dot after {text:?} ending at {text_end}");
+        let last_before_x = (5000 - dot) / step * step;
+        assert!(xs.contains(&last_before_x) && !xs.contains(&(last_before_x + step)), "{xs:?}");
+        assert_eq!(xs.last(), Some(&((y - dot) / step * step)));
+        let before_x = xs.iter().filter(|&&x| x < 5000).count() as i32;
+        assert_eq!(before_x, (last_before_x - xs[0]) / step + 1, "no place is left out");
+    }
+    // The grid does not move with the margin.
+    let (at_1200, at_1260) = (dots(None, "").0, dots(Some(1260), "").0);
+    assert!(at_1260.len() > 40 && at_1260.iter().all(|d| at_1200.contains(d)), "{at_1260:?}");
+}
+
+/// Text before a right or decimal tab stop that is wider than the room goes back to the leftmost
+/// place WP's printer reaches, 348 from the paper edge, then grows to the right and wraps at the
+/// margin (line walk of `ur`: 28 words of `ab` end at 7449, of 36 the first 34 end at 8985).
+#[test]
+fn text_too_wide_for_a_right_tab_starts_at_the_printer_edge() {
+    use wp_core::codes::{TabAlign, TabSetDef, TabStop};
+    let lines = |align, words: usize| {
+        let mut d = Document::new();
+        if let Some(align) = align {
+            let stops = vec![TabStop { pos_wpu: 7000, align, dot_leader: false }];
+            d.insert_tab_set(&TabSetDef { relative: false, stops, ..Default::default() });
+            d.insert_tokens(&[Token::Tab]);
+        }
+        d.insert_tokens(&chars(vec!["ab"; words].join(" ").as_str()));
+        let p = &layout(&d).pages[0];
+        let ends = |l: &LayoutLine| (l.glyphs.first().map_or(0, |g| g.x_wpu), l.glyphs.last().map_or(0, |g| g.x_wpu + g.advance_wpu));
+        p.lines.iter().map(ends).collect::<Vec<_>>()
+    };
+    let (one, two) = (lines(None, 1)[0].1 - 1200, lines(None, 2)[0].1 - 1200);
+    let width = |words: usize| one + (two - one) * (words as i32 - 1);
+    for align in [TabAlign::Right, TabAlign::Decimal] {
+        let a = Some(align);
+        assert_eq!(lines(a, 14), [(7000 - width(14), 7000)], "{align:?}");
+        assert_eq!(lines(a, 26), [(7000 - width(26), 7000)]);
+        assert!(7000 - width(28) < 348);
+        assert_eq!(lines(a, 28), [(348, 348 + width(28))]);
+        assert_eq!(lines(a, 32), [(348, 348 + width(32))]);
+        let fit = (1..40).rev().find(|&n| 348 + width(n) <= 9000).unwrap();
+        assert_eq!(lines(a, fit + 2), [(348, 348 + width(fit)), (1200, 1200 + width(2))]);
+    }
+}

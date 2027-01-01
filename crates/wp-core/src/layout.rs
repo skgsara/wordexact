@@ -2125,14 +2125,19 @@ impl TabTarget {
     /// Where text begins that would have to begin at `start_sub` to be aligned, on a line filled up to
     /// `before_sub`. Text that is too wide goes back over the text before it, at the margins no
     /// further than the left one.
-    fn aligned_start_sub(self, start_sub: i64, before_sub: i64) -> i64 {
+    /// `floor_sub` is the leftmost place of text at a right or decimal tab stop.
+    fn aligned_start_sub(self, start_sub: i64, before_sub: i64, floor_sub: i64) -> i64 {
         match self {
-            Self::FixedWpu(_) => start_sub,
+            Self::FixedWpu(_) => start_sub.max(floor_sub),
             Self::CellDecimal(_) => start_sub.max(before_sub),
             Self::MarginCenter | Self::MarginRight => start_sub.max(0),
         }
     }
 }
+
+/// Leftmost place WP's default printer reaches, from the left edge of the paper. Text that is too
+/// wide for its place before a right or decimal tab stop goes no further left.
+const PRINTER_LEFT_EDGE_WPU: i32 = 348;
 
 #[inline]
 fn resolve_tab_target_sub(target: TabTarget, avail_sub: i64) -> i64 {
@@ -2155,6 +2160,15 @@ struct TabMeta {
     dot_dec: Decorations,
     dot_lm: FontLineMetrics,
     decimal_align_char: char,
+    /// Leftmost place of the text at a right or decimal tab stop, from the start of the line:
+    /// the left edge of what WP's printer reaches. `i32::MIN` for other tabs.
+    floor_wpu: i32,
+}
+
+impl TabMeta {
+    fn floor_sub(&self) -> i64 {
+        if self.floor_wpu == i32::MIN { i64::MIN } else { i64::from(self.floor_wpu) * SUB_WPU_PER_WPU }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2335,7 +2349,7 @@ fn compute_tab_widths_override(
                 }
                 crate::codes::TabAlign::Left => 0,
             };
-            let w = tm.target.aligned_start_sub(target_sub - seg_w_sub, prefix_sub) - prefix_sub;
+            let w = tm.target.aligned_start_sub(target_sub - seg_w_sub, prefix_sub, tm.floor_sub()) - prefix_sub;
             overrides[i] = Some(w);
             had_override = true;
             prefix_sub += w;
@@ -2541,9 +2555,10 @@ fn finalize_line_core(
                 if tm.dot_leader && tm.dot_step_wpu > 0 {
                     let gap_wpu = div_round_i64(step, SUB_WPU_PER_WPU) as i32;
                     let end_gx = gx + gap_wpu;
-                    let pad = tm.dot_adv_wpu.max(20);
-                    let mut dx = gx + (tm.dot_step_wpu / 2).max(10);
-                    while dx + tm.dot_adv_wpu <= end_gx - pad / 2 {
+                    // WP 8.1 sets the dots on a grid that starts at the left edge of the paper:
+                    // every place from the end of the text on that has room for a dot.
+                    let mut dx = gx + (tm.dot_step_wpu - gx.rem_euclid(tm.dot_step_wpu)) % tm.dot_step_wpu;
+                    while dx + tm.dot_adv_wpu <= end_gx {
                         glyphs.push(PositionedGlyph {
                             token_index: it.token_index,
                             ch: tm.dot_leader_char,
@@ -2869,6 +2884,7 @@ fn build_tab_meta(
         dot_dec,
         dot_lm,
         decimal_align_char: state.decimal_align_char,
+        floor_wpu: i32::MIN,
     }
 }
 
@@ -2930,14 +2946,18 @@ fn make_tab_pending_item_with_action(
     let tab_sub = (next_stop_wpu * SUB_WPU_PER_WPU - cur_sub_wpu).max(0);
     let lm = default_metrics_for(state, metrics);
     let tab_meta = if align != crate::codes::TabAlign::Left || dot_leader {
-        Some(Box::new(build_tab_meta(
+        let mut meta = build_tab_meta(
             align,
             dot_leader,
             TabTarget::FixedWpu(next_stop_wpu as i32),
             sp_wpu,
             state,
             metrics,
-        )))
+        );
+        if matches!(align, crate::codes::TabAlign::Right | crate::codes::TabAlign::Decimal) {
+            meta.floor_wpu = (PRINTER_LEFT_EDGE_WPU - line_left_wpu).min(0);
+        }
+        Some(Box::new(meta))
     } else {
         None
     };

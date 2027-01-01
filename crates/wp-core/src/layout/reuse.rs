@@ -17,7 +17,7 @@ struct LineEnd {
     /// End of everything before the aligned tab that is still open.
     before_sub: i64,
     /// Target, alignment and decimal character of the open tab.
-    tab: Option<(TabTarget, crate::codes::TabAlign, char)>,
+    tab: Option<(TabTarget, crate::codes::TabAlign, char, i64)>,
     /// Width of the text after the open tab, and of its part before the decimal character.
     text_sub: i64,
     decimal_sub: Option<i64>,
@@ -27,7 +27,7 @@ impl LineEnd {
     fn add(&mut self, it: &PendingItem) {
         use crate::codes::TabAlign;
         if it.kind != PendingKind::Tab {
-            if let (None, Some((_, _, dec)), Some((ch, _, _))) =
+            if let (None, Some((_, _, dec, _)), Some((ch, _, _))) =
                 (self.decimal_sub, self.tab, it.glyph.as_ref())
             {
                 if *ch == dec {
@@ -49,7 +49,7 @@ impl LineEnd {
         let target = resolve_tab_target_sub(tm.target, self.avail_sub);
         if tm.align != TabAlign::Left {
             self.aligned = true;
-            self.tab = Some((tm.target, tm.align, tm.decimal_align_char));
+            self.tab = Some((tm.target, tm.align, tm.decimal_align_char, tm.floor_sub()));
         } else if matches!(tm.target, TabTarget::FixedWpu(_)) && self.aligned {
             self.before_sub += (target - end).max(0);
         } else {
@@ -59,7 +59,7 @@ impl LineEnd {
 
     fn end(&self) -> i64 {
         use crate::codes::TabAlign;
-        let start = self.tab.map_or(self.before_sub, |(target, align, _)| {
+        let start = self.tab.map_or(self.before_sub, |(target, align, _, floor)| {
             let left_of_target = match align {
                 TabAlign::Left => 0,
                 TabAlign::Center => self.text_sub / 2,
@@ -67,7 +67,7 @@ impl LineEnd {
                 TabAlign::Decimal => self.decimal_sub.unwrap_or(self.text_sub),
             };
             let start = resolve_tab_target_sub(target, self.avail_sub) - left_of_target;
-            target.aligned_start_sub(start, self.before_sub)
+            target.aligned_start_sub(start, self.before_sub, floor)
         });
         start + self.text_sub
     }

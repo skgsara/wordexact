@@ -57,7 +57,19 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 - `E0 10` and `E0 12` are hard left tabs and stay left tabs at any stop; `E0 11` and `E0 13` take the
   kind of the stop.
 - Right, center and decimal text that is too wide for its place goes back over the text before it. Text
-  set at the margins (`E0 40`, `E0 80`) goes back to the left margin and only then wraps.
+  set at the margins (`E0 40`, `E0 80`) goes back to the left margin and only then wraps. Text at a
+  right or decimal tab stop goes back to 348 from the left edge of the paper, the leftmost place WP's
+  printer reaches, then grows to the right and wraps at the right margin (stop at 7000, words of 189
+  with spaces of 67: 26 words end at 7000, 28 at 7449, 32 at 8473, and of 36 the first 34 end at 8985).
+- Dot leaders: the dots stand on a grid that starts at the left edge of the paper. Its step is one dot
+  and one space of the font (50 + 67 = 117 in 12 point Times), whatever the left margin. A dot is set at
+  every grid place from the end of the text before the tab on (no gap is needed: `alpha` ends at 1634 and
+  the first dot is at 1638), as long as the dot itself ends at or before the text that follows (the last
+  dots before text at 5000, 7800 and 8620 are at 4914, 7722 and 8541). This is what WP's window shows
+  (pixel columns of two screen shots at 100 dpi, left margins 1200 and 1260). WP's PostScript print
+  differs: there every width is a whole number of 1/300 inch, the step is 120, the grid starts at the
+  left margin, the first dot keeps at least a space from the text (gaps of 64 and less are left empty,
+  76 and more are used) and the last one ends a whole step before the text. wordexact follows the window.
 - `D3 0A` to `0D` (paragraph spacing, first line, left and right adjustment) take effect in the next paragraph.
 - Binding offset `D1 0F` (edge u8: 0 left, 1 right, 2 top, 3 bottom; width u16) adds to the margin of its
   edge on pages with an odd number, and to that of the opposite edge on even ones. Tab stops, tables, columns,
@@ -256,9 +268,18 @@ native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 29
   two that were printed, WP's print agrees with wordexact and not with the view WP saved.
 - Imported equations are 5 to 15% too high.
 - One file (`2be9`) has footnotes that WP prints as a single line running off the page. This is not imitated.
-- Text at a center tab that runs over the right margin: WP breaks it as if it began where all the text up
-  to the next tab, centered, would begin, so more words can stay on the line, beyond the margin.
-- Dot leaders: WP puts the dots on a grid of the page (every 7.2 pt at 12 points), wordexact begins it at the text.
+- Text at a center tab that runs over the right margin. Measured 2027-01-01 with paragraphs of `n`
+  equal words (189 wide, space 67) after a center tab at 5000, 7000 and 8000, right margin at 9000,
+  given to WP without stored line ends. WP places the text as if it began at `stop - T / 2`, where `T`
+  is the width of all the text up to the next tab or the end of the line as the file has it, and ends
+  the line at the last word that ends at or before the margin. Then it does the same again with the
+  shorter line it has just made, and again: with the stop at 7000 the first line has 15, 16, 17 words for
+  16, 18, 20 words in all (one such step), 16, 17, 17 for 22, 24, 26 (two steps), 16, 16, 17 for 28, 30,
+  32 (three steps) and 19 for 36 to 70. The steps lead towards the line that fits when it is centered
+  on the stop (15 words), which is what wordexact sets at once, but WP stops before it and the line then
+  reaches beyond the margin (17 words end at 9143). How many steps WP takes, and what it does when
+  the text is longer than a line (19 words), was not found; a file that is opened with its line ends
+  stored is not laid out again (three rounds through WP gave the same lines). Not imitated.
 - Bullets and symbols of sets 4, 5 and 6 come from fonts of other widths.
 - `planweek`: 2 pages here without Corel's faces, 1 with them; WP's window has 1 and its print 2.
 - Lines below 2.6 point are too high here (63 against 57 at 2 point, 64 against 62 at 2.28 point); from
