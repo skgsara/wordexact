@@ -431,6 +431,8 @@ pub struct FileMenuPrefs {
     /// Read linked spreadsheets again when a document is opened.
     pub links_on_open: bool,
     pub link_icons: bool,
+    /// QuickList of the file dialogs: `path` or `path|description`, one in a line.
+    pub quicklist: String,
     /// Personal Info of ExpressDocs: name, title, company, address, city, phone, fax.
     pub personal: [String; 7],
 }
@@ -444,6 +446,7 @@ impl Default for FileMenuPrefs {
             templates_dir: String::new(),
             links_on_open: false,
             link_icons: true,
+            quicklist: String::new(),
             personal: Default::default(),
         }
     }
@@ -460,6 +463,7 @@ impl FileMenuPrefs {
             ("templates_dir".into(), self.templates_dir.clone()),
             ("links_on_open".into(), self.links_on_open.to_string()),
             ("link_icons".into(), self.link_icons.to_string()),
+            ("quicklist".into(), self.quicklist.clone()),
         ];
         out.extend(Self::PERSONAL.iter().zip(&self.personal).map(|(k, v)| (format!("personal_{k}"), v.clone())));
         out
@@ -473,6 +477,7 @@ impl FileMenuPrefs {
             "versions_dir" => self.versions_dir = val.into(),
             "templates_dir" => self.templates_dir = val.into(),
             "links_on_open" => self.links_on_open = parse_bool_val(val)?,
+            "quicklist" => self.quicklist = val.into(),
             "link_icons" => self.link_icons = parse_bool_val(val)?,
             _ => {
                 let at = key.strip_prefix("personal_").and_then(|k| Self::PERSONAL.iter().position(|p| *p == k));

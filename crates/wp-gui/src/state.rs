@@ -894,7 +894,6 @@ impl AppState {
         release_freed_memory();
     }
 
-    #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
         self.active().dirty
     }
@@ -4011,6 +4010,13 @@ impl AppState {
         doc.refresh_styles();
         doc.refresh_filenames(&full_path_text(path));
         wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
+        // Linked spreadsheets are read only if the user chose so in Spreadsheet Link Options.
+        if self.preferences.file_menu.links_on_open {
+            let (_, problems) = wp_core::sheet_link::update_all(&mut doc, Some(path));
+            if !problems.is_empty() {
+                self.save_warning = Some(problems.join("\n"));
+            }
+        }
         // Only given after the import asked for one, so the file is protected.
         let file_password = password.map(str::to_string);
         let target_idx = if in_new_tab {
@@ -4487,6 +4493,57 @@ impl AppState {
         self.re_render();
     }
 
+    /// Show a document that was made and not opened: it has no name yet.
+    pub fn open_made_document(&mut self, doc: Document, what: &str) -> usize {
+        let at = self.open_merged_document(doc, &wp_core::MergeReport::default());
+        self.set_status_message(format!("New document: {what}"));
+        at
+    }
+
+    /// Put a made document in place of the empty one in front.
+    pub fn replace_empty_document(&mut self, doc: Document) {
+        let at = self.active_session;
+        self.open_merged_document(doc, &wp_core::MergeReport::default());
+        self.close_document_at(at);
+    }
+
+    /// The open document whose file is `path`.
+    pub fn document_index_of(&self, path: &Path) -> Option<usize> {
+        let full = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let path = full(path);
+        self.sessions.iter().position(|s| s.file_path.as_deref().is_some_and(|p| full(p) == path))
+    }
+
+    pub fn set_file_menu_prefs(&mut self, prefs: wp_core::prefs::FileMenuPrefs) {
+        self.config.show_link_icons = prefs.link_icons;
+        self.preferences.file_menu = prefs;
+    }
+
+    /// Take out the codes that a web page has no place for: the number of them.
+    pub fn format_as_web_page(&mut self) -> usize {
+        let gone: Vec<usize> = {
+            let doc = self.document();
+            let page = |t: &Token| match t {
+                Token::MarginTop(_) | Token::MarginBottom(_) | Token::MarginLeft(_) | Token::MarginRight(_) => true,
+                // Page format, columns, tab stops, headers and watermarks.
+                Token::RawVariable(f) => matches!((f.group, f.subgroup), (0xD1 | 0xD6, _) | (0xD2, 0..=2) | (0xD3, 0x04)),
+                _ => false,
+            };
+            doc.tokens().iter().enumerate().skip(doc.min_cursor()).filter(|(_, t)| page(t)).map(|(i, _)| i).collect()
+        };
+        if !gone.is_empty() {
+            self.apply_m1_edit("Format as Web Document", |doc, sel| {
+                *sel = None;
+                let cursor = doc.cursor();
+                for &i in gone.iter().rev() {
+                    doc.delete_range(i, i + 1);
+                }
+                doc.set_cursor(cursor - gone.iter().filter(|i| **i < cursor).count());
+            });
+        }
+        gone.len()
+    }
+
     /// Show the result of a merge in a new tab.
     pub fn open_merged_document(
         &mut self,
@@ -4633,8 +4690,17 @@ impl AppState {
         &self,
         opts: &wp_core::PrintJobOptions,
     ) -> Result<wp_core::PrintJobReport, String> {
+        self.print_document(&self.active().document, opts)
+    }
+
+    /// Print a document that need not be open.
+    pub fn print_document(
+        &self,
+        document: &Document,
+        opts: &wp_core::PrintJobOptions,
+    ) -> Result<wp_core::PrintJobReport, String> {
         let layout = self.renderer.layout_document_with_options(
-            &self.active().document,
+            document,
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,

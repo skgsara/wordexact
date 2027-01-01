@@ -321,6 +321,8 @@ pub struct RenderConfig {
     pub size_ratios: wp_core::SizeAttributeRatios,
     pub zoom_percent: u16,
     pub show_comments: bool,
+    /// Icons beside linked spreadsheets (Spreadsheet Link Options).
+    pub show_link_icons: bool,
     /// Draw wavy red Spell-As-You-Go underlines under flagged words (defaults `false` to preserve pre-M4 pixel parity).
     pub show_spell_as_you_go: bool,
     /// View > Show ¶: draw WP's marks for spaces, hard returns, tabs and indents.
@@ -363,6 +365,7 @@ impl Default for RenderConfig {
             size_ratios: wp_core::SizeAttributeRatios::default(),
             zoom_percent: 100,
             show_comments: true,
+            show_link_icons: true,
             show_spell_as_you_go: false,
             show_symbols: false,
             show_graphics: true,
@@ -376,6 +379,7 @@ impl RenderConfig {
     /// Apply user preferences from `wp_core::Preferences` to this render config.
     pub fn apply_preferences(&mut self, prefs: &wp_core::Preferences) {
         self.show_margin_guides = prefs.display.show_margin_guides;
+        self.show_link_icons = prefs.file_menu.link_icons;
         self.show_table_gridlines = prefs.display.show_table_gridlines;
         self.reveal_codes_ratio_bps = u16::from(prefs.display.reveal_codes_ratio_pct.clamp(12, 70)) * 100;
         self.reveal_wrap_lines = prefs.display.reveal_wrap_lines;
@@ -456,6 +460,8 @@ pub struct RenderedView {
     pub moved: Option<RowsMoved>,
     /// The codes that View > Show ¶ marked in this picture.
     symbol_marks: Vec<(usize, crate::show_symbols::Symbol)>,
+    /// Icons of linked spreadsheets as drawn.
+    link_icons: Vec<crate::link_icons::LinkIcon>,
 }
 
 impl RenderedView {
@@ -723,6 +729,8 @@ pub struct PageRenderer {
     frames_moved: std::cell::Cell<usize>,
     /// The codes View > Show ¶ marks on the pages of the frame being drawn.
     symbol_marks: std::cell::RefCell<Vec<(usize, crate::show_symbols::Symbol)>>,
+    /// The icons of linked spreadsheets in the frame being drawn.
+    link_icons: std::cell::RefCell<Vec<crate::link_icons::LinkIcon>>,
 }
 
 /// The misspelled text of the pages drawn last, so that a frame without an edit checks nothing.
@@ -755,6 +763,7 @@ impl PageRenderer {
             spell_cache: Default::default(),
             frames_moved: Default::default(),
             symbol_marks: Default::default(),
+            link_icons: Default::default(),
         }
     }
 
@@ -767,6 +776,7 @@ impl PageRenderer {
             spell_cache: Default::default(),
             frames_moved: Default::default(),
             symbol_marks: Default::default(),
+            link_icons: Default::default(),
         }
     }
 
@@ -1057,6 +1067,13 @@ impl PageRenderer {
             }
         }
         let symbol_marks = self.symbol_marks.borrow().clone();
+        let link_icons = if config.show_link_icons && config.view_mode != ViewMode::Draft {
+            let shown = page_rects.iter().filter(|r| r.y + r.h > -2 && r.y < split_y as i32 + 2);
+            crate::link_icons::places(doc, doc_layout, shown, scale, config.dpi)
+        } else {
+            Vec::new()
+        };
+        self.link_icons.borrow_mut().clone_from(&link_icons);
         let spell_opt: Option<&[(usize, usize)]> = if config.show_spell_as_you_go {
             Some(&spell_spans)
         } else {
@@ -1183,6 +1200,12 @@ impl PageRenderer {
                         });
                     }
                 }
+                if rv.link_icons != link_icons {
+                    for &(_, y, _) in rv.link_icons.iter().chain(&link_icons) {
+                        let strip = DirtyRect { x: 0, y, w, h: crate::link_icons::HEIGHT };
+                        doc_dirty = doc_dirty.union(strip.intersect(DirtyRect { x: 0, y: 0, w, h: split_y as i32 }));
+                    }
+                }
                 then[2] = doc_dirty;
                 if !doc_dirty.is_empty() {
                     let clip = [0, doc_dirty.y, w, doc_dirty.y + doc_dirty.h];
@@ -1274,6 +1297,7 @@ impl PageRenderer {
             rv.last_spell_dict_rev = self.spell_dict_rev;
             rv.spell_spans = spell_spans;
             rv.symbol_marks = symbol_marks;
+            rv.link_icons = link_icons;
             return dirty.clamp_to(config.width_px, config.height_px);
         }
 
@@ -1348,6 +1372,7 @@ impl PageRenderer {
             spell_spans,
             moved: None,
             symbol_marks,
+            link_icons,
         });
         DirtyRect::full(config.width_px, config.height_px)
     }
@@ -1882,6 +1907,7 @@ impl PageRenderer {
                 }
             }
         }
+        crate::link_icons::draw(buf, &self.link_icons.borrow(), doc_clip);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3535,6 +3561,7 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
         && a.size_ratios == b.size_ratios
         && a.zoom_percent == b.zoom_percent
         && a.show_comments == b.show_comments
+        && a.show_link_icons == b.show_link_icons
         && a.show_spell_as_you_go == b.show_spell_as_you_go
         && a.show_symbols == b.show_symbols
         && a.show_graphics == b.show_graphics

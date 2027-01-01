@@ -304,10 +304,10 @@ fn page_settings_follow_every_edit_of_the_first_codes() {
 /// Each of these codes used to be read again for each that followed: minutes instead of a moment.
 #[test]
 fn html_with_many_tags_in_front_of_its_text() {
-    let html = format!("<html><body>{}{}text", "<b>x</b>".repeat(40_000), "<i><u>".repeat(40_000));
+    let html = format!("<html><body>{}{}text", "<b>x</b>y".repeat(40_000), "<i><u>".repeat(40_000));
     let d = wp_core::convert::import_html(html.as_bytes());
-    assert_eq!(d.plain_text(), format!("{}text", "x".repeat(40_000)));
-    assert!(d.tokens().len() >= 120_004, "{}", d.tokens().len());
+    assert_eq!(d.plain_text(), format!("{}text", "xy".repeat(40_000)));
+    assert!(d.tokens().len() >= 160_004, "{}", d.tokens().len());
 }
 
 /// A code of 24 bytes is one token. Room for a token a byte let files of some MiB run out of memory.

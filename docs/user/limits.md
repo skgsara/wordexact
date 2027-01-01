@@ -6,7 +6,7 @@ wordexact is not finished. Keep a copy of documents that matter.
 ## Commands
 <!-- index: Grammatik; version control; Internet Publisher -->
 
-Commands of WordPerfect 8.1 that wordexact does not have are not in its menus. The larger ones are: Grammatik, ExpressDocs templates, the address book, version control, the Internet Publisher, spreadsheet links, drawing shapes on the page, and selecting columns or rectangles of text. Codes of these features in a document are kept when it is saved.
+Commands of WordPerfect 8.1 that wordexact does not have are not in its menus. The larger ones are: Grammatik, the address book, drawing shapes on the page, and selecting columns or rectangles of text. Codes of these features in a document are kept when it is saved.
 
 ## Differences you may notice
 <!-- index: line breaks differ; page breaks differ -->

@@ -3,6 +3,7 @@
 //! wordexact has and WP's menus do not are marked `ours` below and listed in that note.
 
 use crate::canvas::UiAction;
+use crate::file_actions::FileAction as X;
 use crate::format_actions::FormatAction as F;
 use fltk::enums::{Key, Shortcut};
 use fltk::menu::MenuFlag;
@@ -78,6 +79,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
 
     // File
     add("&File/&New", none, div, A::NewDoc);
+    add("&File/ExpressDocs...", none, normal, A::File(X::ExpressDocs));
     add("&File/&Open...", none, normal, A::OpenDoc);
     add("&File/&Close", ctrl | f(4), normal, A::CloseDoc);
     add("&File/&Save", ctrl | 's', normal, A::SaveDoc);
@@ -85,8 +87,14 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // ours: WP asks for the password in its Save As dialog.
     add("&File/Save Password-Protected...", none, normal, A::SaveDocEncrypted);
     add("&File/Save A&ll", sc | 's', div, A::SaveAll);
+    add("&File/Remote Open...", none, normal, A::File(X::RemoteOpen));
+    add("&File/&Remote Save...", none, div, A::File(X::RemoteSave));
     add("&File/Propert&ies/Document &Summary...", none, normal, A::ShowDocumentSummaryDialog);
     add("&File/Propert&ies/Document &Info...", none, normal, A::ShowDocumentInfo);
+    add("&File/&Version Control/&Save Current...", none, normal, A::File(X::VersionSave));
+    add("&File/&Version Control/&Retrieve Current...", none, div, A::File(X::VersionRetrieve));
+    add("&File/&Version Control/Retrieve &Document...", none, normal, A::File(X::VersionRetrieveDocument));
+    add("&File/&Version Control/&Preferences...", none, normal, A::File(X::VersionPreferences));
     add("&File/&Document/&Subdocument...", none, normal, A::ShowMasterDocDialog);
     add("&File/&Document/&Expand Master...", none, normal, A::ShowMasterDocDialog);
     add("&File/&Document/&Condense Master...", none, div, A::ShowMasterDocDialog);
@@ -118,10 +126,18 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&File/Pa&ge Setup/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
     add("&File/Pa&ge Setup/&Two-Sided Printing...", none, normal, A::Format(F::TwoSided));
     add("&File/&Print...", f(5), normal, A::ShowPrintExportDialog);
+    add("&File/Print Document", none, div, A::File(X::PrintDocument));
+    add("&File/Internet Publisher...", none, normal, A::File(X::InternetPublisher));
+    add("&File/Send &to/&Mail...", none, normal, A::File(X::SendMail));
+    add("&File/Send &to/&HTML...", none, normal, A::File(X::SendHtml));
     // ours: WP 8.1 for Linux has no PDF export, and its PostScript goes through Print.
     add("&File/Export PDF...", none, normal, A::ExportPdf);
     add("&File/Export PostScript...", none, div, A::ExportPostScript);
     // ours: in WP these two are in the control window (Preferences button, Program > Exit).
+    // These are in the Program menu of WP's control window.
+    add("&File/File Manager...", none, normal, A::File(X::FileManager));
+    add("&File/Printer Control...", none, normal, A::File(X::PrinterControl));
+    add("&File/Remote Window...", none, normal, A::File(X::RemoteWindow));
     add("&File/Preferences...", none, normal, A::ShowPreferencesDialog);
     add("&File/E&xit", sc | f(4), normal, A::ExitApp);
 
@@ -196,6 +212,11 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Insert/Co&mment/&Edit", none, normal, A::EditCommentNear);
     add("&Insert/Co&mment/Convert &to Text", none, normal, A::ConvertCommentNear);
     add("&Insert/E&quation...", none, div, A::ShowEquationDialog);
+    add("&Insert/&Spreadsheet\\/Database/&Import...", none, normal, A::File(X::SheetImport));
+    add("&Insert/&Spreadsheet\\/Database/&Create Link...", none, normal, A::File(X::SheetLink));
+    add("&Insert/&Spreadsheet\\/Database/&Edit Link...", none, normal, A::File(X::SheetEdit));
+    add("&Insert/&Spreadsheet\\/Database/&Update...", none, normal, A::File(X::SheetUpdate));
+    add("&Insert/&Spreadsheet\\/Database/&Options...", none, normal, A::File(X::SheetOptions));
     add("&Insert/&Other/&Filename", none, normal, A::InsertFilename(false));
     add("&Insert/&Other/&Path and Filename", none, normal, A::InsertFilename(true));
     add("&Insert/&Other/&Counter...", none, normal, A::ShowCounterDialog);

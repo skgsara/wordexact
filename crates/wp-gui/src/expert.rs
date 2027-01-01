@@ -5,6 +5,7 @@
 //! left out: add a line to [`pages`] when a command is built.
 
 use crate::canvas::UiAction;
+use crate::file_actions::FileAction;
 use crate::format_actions::FormatAction;
 use fltk::app;
 use fltk::button::Button;
@@ -212,7 +213,11 @@ fn pages() -> Vec<Page> {
                 ("Save", Command(A::SaveDoc)),
                 ("Update References", Command(A::RunGenerate)),
                 ("Save as New File", Command(A::SaveDocAs)),
-                ("Print", Command(A::ShowPrintExportDialog)),
+                (
+                    "Print",
+                    List(vec![("Entire Document", A::File(FileAction::PrintDocument)), ("Other...", A::ShowPrintExportDialog)]),
+                ),
+                ("Publish", Command(A::File(FileAction::SendHtml))),
                 ("Collaborate", Go(COLLABORATE)),
             ],
             tip: "Update the references last, so that contents, index and cross-references have the final page numbers.",
@@ -239,6 +244,7 @@ fn pages() -> Vec<Page> {
                 ("Add a Comment", Command(A::ShowCommentDialog)),
                 ("Compare Documents", Command(A::ShowCompareDialog)),
                 ("Save in Another Format", Command(A::SaveDocAs)),
+                ("Email this Document", Command(A::File(FileAction::SendMail))),
                 ("Fill Document Summary", Command(A::ShowDocumentSummaryDialog)),
             ],
             tip: "Ask for the changed document back in the WordPerfect format, and compare it with yours.",

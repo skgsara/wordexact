@@ -78,6 +78,8 @@ pub enum UiAction {
     ShowZoomDialog,
     /// Commands of `format_actions`.
     Format(crate::format_actions::FormatAction),
+    /// Commands of `file_actions`.
+    File(crate::file_actions::FileAction),
     ShowLineHeightDialog,
     ShowForcePageDialog,
     ShowParagraphFormatDialog,
