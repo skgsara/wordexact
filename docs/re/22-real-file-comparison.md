@@ -299,6 +299,22 @@ build contains, before and after this round: legacy text 281/285, pages 257/283,
 to 127,715 of 133,383, codes equal to WP's 388,387 to 388,421 of 397,659; WP 6-8 text 49/49, pages
 47/49, line ends 19,802 of 20,306; shipped text 99/99, pages 97/99, line ends 294 of 404.
 
+### The four converted files whose text differs (2027-01-01)
+
+281 of 285 converted files have WP's text. In the other four the words that WP lacks stand in the
+bytes of the old file, so the difference is a loss of WP's (its converter `cvt` and its window give
+the same text):
+
+| File | What WP does |
+|---|---|
+| `3efd09e0b4ea` (WP 5.1) | drops one character in five places: `wentto`, `knowof`, `Chif`, `stared`, `thestone`. The file has `went to`, `know of`, `Chief`, `started`, `the stone` |
+| `b216cd7f5fc3` (WP 5.1) | the same once: `Prevously` for `Previously` |
+| `1ff026964873` (WP 5.1) | behind the footer code at the start of the second copy of its text WP goes on 2,708 characters later, in the middle of a sentence (`XXCharge was not adopted`), writes `..` behind 37 paragraphs from there on and leaves out the last page (`CERTIFICATE OF SERVICE`) |
+| `93c781cf8f4f` (WP 4.2 or the first Mac version, no file header) | does not know the format and shows the codes as letters of the Greek and math sets; wordexact reads `Fridrich trba` |
+
+One more file, `812d181f1bef` (WP 3 for the Mac), stops WP with a dialog, so there is nothing to
+compare it with.
+
 ### Left to later work, counted
 
 | Group | Count |
