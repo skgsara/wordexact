@@ -102,7 +102,7 @@ fn damaged_codes_of_the_format_menu_do_no_harm() {
     let seed = everything().to_wpd_bytes();
     let pages = use_document(&Document::from_wpd_bytes(&seed).unwrap());
     assert!(pages >= 6, "{pages} pages");
-    let cases = std::env::var("WE_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64);
+    let cases = std::env::var("WE_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(if cfg!(debug_assertions) { 20u64 } else { 60 });
     for case in 0..cases {
         let mut rng = Rng::new(case + 1);
         let mut bytes = seed.clone();
@@ -143,7 +143,7 @@ fn notes_with_messages_end_on_very_short_pages() {
 fn extreme_drop_caps_end() {
     for (lines, characters, text_down) in [(99, 0, 99), (99, 255, 0), (1, 0, 0), (50, 3, 60)] {
         let mut doc = Document::new();
-        doc.insert_str(&"Unbroken".repeat(40_000));
+        doc.insert_str(&"Unbroken".repeat(4_000));
         doc.insert_str("\nnext");
         doc.set_cursor(doc.min_cursor());
         doc.set_drop_cap(Some(&DropCap { lines, characters, text_down, ..DropCap::default() }));

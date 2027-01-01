@@ -3908,6 +3908,10 @@ fn layout_subdocument(
 
         let is_brk = matches!(tok, Token::HardReturn | Token::HardPage)
             || matches!(tok, Token::RawVariable(r) if r.is_hard_eol() || r.is_hard_page() || r.is_hard_eol_soft_page());
+        // WP notes in an endnote where it began a new page; that is no line of its own.
+        if current.is_empty() && matches!(tok, Token::RawVariable(rv) if (rv.group, rv.subgroup) == (0xD0, 0x1C)) {
+            continue;
+        }
         if is_brk {
             // Unclosed inline number tag ends cleanly at line break.
             skip_inline_number = None;
@@ -6830,11 +6834,11 @@ fn balanced_row(
         if from >= total {
             break;
         }
+        let above = para_border::room_above(&flow.frames, &flow.lines[from]);
         let target = match count - ci as i32 {
             ..=1 => i32::MAX,
-            n => left.saturating_add(n - 1) / n,
+            n => left.saturating_add(above).saturating_add(n - 1) / n,
         };
-        let above = para_border::room_above(&flow.frames, &flow.lines[from]);
         let (mut to, mut used, mut block) = (from, above, 0);
         while to < total && used.saturating_add(block) < target {
             used = used.saturating_add(height(to));
@@ -9870,7 +9874,7 @@ fn layout_single_page(
             }
         }
 
-        let patterns = para_border::draw(frames, &lines, &mut table_fills, &mut table_rules);
+        let mut patterns = para_border::draw(frames, &lines, &mut table_fills, &mut table_rules);
         drop_cap::finish(caps, &mut lines, &mut table_fills, &mut table_rules);
 
         // Center Current Page / Center Pages: vertically center body content between margins.
@@ -9893,6 +9897,7 @@ fn layout_single_page(
                 for f in &mut table_fills {
                     f.y_wpu += shift_y;
                 }
+                patterns.iter_mut().for_each(|b| b.shift(0, shift_y));
                 for r in &mut table_rules {
                     r.y0_wpu += shift_y;
                     r.y1_wpu += shift_y;

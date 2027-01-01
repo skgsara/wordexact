@@ -259,3 +259,27 @@ fn a_printer_command_reads_only_ordinary_files_and_only_for_the_printer() {
     doc.insert_str("a");
     assert_eq!(pages(&doc)[0].printer_commands.iter().map(|c| &c.1).collect::<Vec<_>>(), [&command]);
 }
+
+#[test]
+fn the_page_break_wp_notes_in_an_endnote_is_no_line() {
+    // Headers and notes are laid out by the same code.
+    let note = |with: bool| {
+        let mut doc = Document::new();
+        let mark = Token::RawVariable(RawVariableFunction::new(0xD0, 0x1C, vec![0, 15, 0]));
+        let body: Vec<Token> = with.then_some(mark).into_iter().chain(chars("words")).collect();
+        doc.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, &body);
+        pages(&doc)[0].header_lines.iter().map(|l| (l.y_top_wpu, l.text())).collect::<Vec<_>>()
+    };
+    assert_eq!(note(true), note(false));
+}
+
+#[test]
+fn a_centered_page_takes_its_fills_along() {
+    let mut doc = Document::new();
+    doc.insert_center_page(CenterPageMode::CurrentOn);
+    doc.insert_str("a");
+    doc.set_paragraph_border(&looks("Single", "Waves"), false);
+    let page = pages(&doc).remove(0);
+    let fill = page.graphics_boxes.iter().find(|b| b.fill_pattern.is_some()).unwrap();
+    assert_eq!(fill.y_wpu, page.lines[0].y_top_wpu - FRAME);
+}

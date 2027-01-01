@@ -184,6 +184,10 @@ pub(super) fn place(
         at_x += item.advance_wpu;
     }
     let top = y_top + down;
+    // Room for what hangs below the line makes the frame higher, not the letters smaller.
+    let under_line =
+        if cap.allow_descender { size_wpu.min(WP81_AUTO_LEADING_WPU) - own.descender_wpu } else { 0 };
+    let height = height + under_line;
     let mut rules = Vec::new();
     for (e, vertical, x, y, length) in [
         (2, false, left, top, frame_width),
@@ -220,18 +224,13 @@ pub(super) fn place(
         }
     });
     let text_down_wpu = down + i32::from(cap.text_down) * body.line_height_wpu;
-    let foot = if cap.allow_descender {
-        baseline - own.descender_wpu + size_wpu.min(WP81_AUTO_LEADING_WPU)
-    } else {
-        baseline + edge(3) + above
-    };
     Some(CapRoom {
         gaps: gaps.collect(),
         area: BoxExclusion {
             x0_wpu: left.min(x),
             y0_wpu: y_top,
             x1_wpu: right,
-            y1_wpu: if cap.no_wrap { y_top } else { foot },
+            y1_wpu: if cap.no_wrap { y_top } else { baseline + edge(3) + above + under_line },
             wrap: BoxWrapType::SquareRight,
         },
         text_down_wpu,
