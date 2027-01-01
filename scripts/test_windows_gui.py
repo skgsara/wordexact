@@ -62,8 +62,14 @@ def send(vk: int, flags: int) -> None:
     time.sleep(0.01)
 
 
+# Called before each key: brings the window of the program back if another one came in front of it.
+before_key = []
+
+
 def key(combo: str) -> None:
     """Press a key such as "ctrl+s" or "F9"."""
+    for check in before_key:
+        check()
     codes = [VK[p] if p in VK else ord(p.upper()) for p in combo.split("+")]
     for c in codes:
         send(c, 0)
@@ -77,6 +83,8 @@ def type_text(text: str) -> None:
         code = user32.VkKeyScanW(ord(ch))
         if code == -1:
             raise ValueError(f"no key for {ch!r}")
+        for check in before_key:
+            check()
         shift = code >> 8 & 1
         if shift:
             send(VK["shift"], 0)
@@ -92,6 +100,7 @@ class Gui:
         self.proc = subprocess.Popen([str(exe), *args])
         self.main = self.window("wordexact")
         self.front(self.main)
+        before_key[:] = [self.keep_front]
 
     def windows(self) -> dict[int, str]:
         found: dict[int, str] = {}
@@ -120,9 +129,17 @@ class Gui:
             time.sleep(0.1)
         raise AssertionError(f"no window named {title!r} among {list(self.windows().values())}")
 
+    def keep_front(self) -> None:
+        """Windows' own pages and its search come to the front by themselves on GitHub's machines and
+        would take the keys. A window of the program itself may be there: its dialogs."""
+        if user32.GetForegroundWindow() not in self.windows():
+            print("another window came to the front:", describe_front())
+            self.front(self.active)
+
     def front(self, hwnd: int) -> None:
         """Bring a window to the front. A press of Alt lets a background process do that; if another
         program holds on to the front, click on the title bar as a person would."""
+        self.active = hwnd
         for n in range(30):
             if user32.GetForegroundWindow() == hwnd:
                 return
@@ -172,11 +189,11 @@ def describe_front() -> str:
 
 def close_setup_page() -> None:
     """GitHub's Windows 11 ARM machines show Windows' own page for a Microsoft account over the whole
-    screen, and it keeps the front. End it there; never on a person's computer."""
+    screen, and sometimes its search, and they keep the front. End them there; never on a person's computer."""
     pid, text, name = front_window()
-    if os.environ.get("GITHUB_ACTIONS") == "true" and text == "Microsoft account" and name.startswith("Windows.UI.Core"):
+    if os.environ.get("GITHUB_ACTIONS") == "true" and text in ("Microsoft account", "Search") and name.startswith("Windows.UI.Core"):
         done = subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, text=True)
-        print("closed Windows' page for a Microsoft account:", (done.stdout + done.stderr).strip())
+        print(f"closed Windows' own window {text!r}:", (done.stdout + done.stderr).strip())
         time.sleep(1)
 
 

@@ -45,8 +45,8 @@ A reviewer printed 13,536 more at sizes not in the file; all equal.
   that are repaired after it. Look at the newest run of the pull request.
 
 GitHub's Windows ARM machines show Windows' own page for a Microsoft account over the screen; the window
-test ends it there. Once, on `fca53aa`, the program did not end after Shift+Ctrl+F4 on that machine; the cause is
-not known, and the test now says more. `.gitattributes` keeps Git for Windows from changing line ends: help pages and tables
+test ends it there. Windows' search can come to the front there too and take the keys; the test looks before each key.
+`.gitattributes` keeps Git for Windows from changing line ends: help pages and tables
 are built into the programs. CI runs for pull requests, pushes to `main` and by hand; the release
 workflow also when a push changes the packaging.
 
