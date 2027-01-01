@@ -993,14 +993,22 @@ pub enum Command {
     /// Commands of the Format menu, read by [`Command::parse`].
     #[serde(skip)]
     Format(crate::format_commands::FormatCommand),
+    /// Commands of the File menu and of linked spreadsheets.
+    #[serde(skip)]
+    File(crate::file_commands::FileCommand),
 }
 
 impl Command {
     /// Read one line of JSON. The error is that of the command the line names.
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
+        let unknown = |e: &serde_json::Error| e.to_string().starts_with("unknown variant");
         serde_json::from_str(json).or_else(|err| match serde_json::from_str(json) {
             Ok(command) => Ok(Self::Format(command)),
-            Err(other) if other.to_string().starts_with("unknown variant") => Err(err),
+            Err(other) if unknown(&other) => match serde_json::from_str(json) {
+                Ok(command) => Ok(Self::File(command)),
+                Err(other) if unknown(&other) => Err(err),
+                Err(other) => Err(other),
+            },
             Err(other) => Err(other),
         })
     }
@@ -3225,6 +3233,11 @@ impl JsonSession {
                 };
                 self.doc.insert_center_page(m);
                 Ok(serde_json::json!({ "ok": true, "mode": mode }))
+            }
+            Command::File(command) => {
+                let done = command.run(self)?;
+                self.sync_render_selection();
+                Ok(done)
             }
             Command::Format(command) => {
                 let done = command.run(&mut self.doc)?;

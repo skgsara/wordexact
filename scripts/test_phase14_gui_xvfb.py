@@ -684,9 +684,9 @@ class Phase14(Suite):
         g.shot("wp_print")
         self.click_in(g, wid, 230, 287)          # Output Options...
         opt = g.dialog("Output Options", 5.0)
-        self.click_in(g, opt, 200, 107)          # Print to File
+        self.click_in(g, opt, 200, 159)          # Print to File
         g.run("type", str(spool))
-        self.click_in(g, opt, 40, 164)           # OK
+        self.click_in(g, opt, 40, 218)           # OK
         time.sleep(0.3)
         self.click_in(g, wid, 34, 323)           # OK
         g.no_dialog()

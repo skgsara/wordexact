@@ -888,6 +888,11 @@ impl AppState {
         self.active_mut().file_path = path;
     }
 
+    /// Whether another program has the file at `path` open, or a window of ours that is not its owner.
+    pub fn in_use_elsewhere(&self, path: &Path) -> bool {
+        self.sessions.iter().all(|s| s.file_lock.refuses(s.file_path.as_deref(), path))
+    }
+
     /// Record which file (and format) the active document was loaded from.
     pub fn set_opened_file(
         &mut self,
@@ -901,7 +906,6 @@ impl AppState {
         release_freed_memory();
     }
 
-    #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
         self.active().dirty
     }
@@ -4020,6 +4024,13 @@ impl AppState {
         doc.refresh_styles();
         doc.refresh_filenames(&full_path_text(path));
         wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
+        // Linked spreadsheets are read only if the user chose so in Spreadsheet Link Options.
+        if self.preferences.file_menu.links_on_open {
+            let (_, problems) = wp_core::sheet_link::update_all(&mut doc, Some(path));
+            if !problems.is_empty() {
+                self.save_warning = Some(problems.join("\n"));
+            }
+        }
         // Only given after the import asked for one, so the file is protected.
         let file_password = password.map(str::to_string);
         let target_idx = if in_new_tab {
@@ -4098,11 +4109,11 @@ impl AppState {
         use wp_core::DocumentFormat as F;
         let s = self.active();
         match s.disk_format {
-            F::Wp51 | F::Wp50 | F::Wp42 => false,
             F::WpdEncrypted => s.password.is_some(),
             F::Wpd68 => true,
-            // These writers cannot encrypt.
-            F::WpdOle2 | F::Rtf | F::Html | F::PlainText => s.password.is_none(),
+            // The other writers cannot encrypt. What a format cannot hold is lost only after the
+            // question that every Save in another format asks.
+            other => other.is_written() && s.password.is_none(),
         }
     }
 
@@ -4493,6 +4504,57 @@ impl AppState {
         self.re_render();
     }
 
+    /// Show a document that was made and not opened: it has no name yet.
+    pub fn open_made_document(&mut self, doc: Document, what: &str) -> usize {
+        let at = self.open_merged_document(doc, &wp_core::MergeReport::default());
+        self.set_status_message(format!("New document: {what}"));
+        at
+    }
+
+    /// Put a made document in place of the empty one in front.
+    pub fn replace_empty_document(&mut self, doc: Document) {
+        let at = self.active_session;
+        self.open_merged_document(doc, &wp_core::MergeReport::default());
+        self.close_document_at(at);
+    }
+
+    /// The open document whose file is `path`.
+    pub fn document_index_of(&self, path: &Path) -> Option<usize> {
+        let full = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let path = full(path);
+        self.sessions.iter().position(|s| s.file_path.as_deref().is_some_and(|p| full(p) == path))
+    }
+
+    pub fn set_file_menu_prefs(&mut self, prefs: wp_core::prefs::FileMenuPrefs) {
+        self.config.show_link_icons = prefs.link_icons;
+        self.preferences.file_menu = prefs;
+    }
+
+    /// Take out the codes that a web page has no place for: the number of them.
+    pub fn format_as_web_page(&mut self) -> usize {
+        let gone: Vec<usize> = {
+            let doc = self.document();
+            let page = |t: &Token| match t {
+                Token::MarginTop(_) | Token::MarginBottom(_) | Token::MarginLeft(_) | Token::MarginRight(_) => true,
+                // Page format, columns, tab stops, headers and watermarks.
+                Token::RawVariable(f) => matches!((f.group, f.subgroup), (0xD1 | 0xD6, _) | (0xD2, 0..=2) | (0xD3, 0x04)),
+                _ => false,
+            };
+            doc.tokens().iter().enumerate().skip(doc.min_cursor()).filter(|(_, t)| page(t)).map(|(i, _)| i).collect()
+        };
+        if !gone.is_empty() {
+            self.apply_m1_edit("Format as Web Document", |doc, sel| {
+                *sel = None;
+                let cursor = doc.cursor();
+                for &i in gone.iter().rev() {
+                    doc.delete_range(i, i + 1);
+                }
+                doc.set_cursor(cursor - gone.iter().filter(|i| **i < cursor).count());
+            });
+        }
+        gone.len()
+    }
+
     /// Show the result of a merge in a new tab.
     pub fn open_merged_document(
         &mut self,
@@ -4655,8 +4717,27 @@ impl AppState {
         &self,
         opts: &wp_core::PrintJobOptions,
     ) -> Result<wp_core::PrintJobReport, String> {
-        let layout = self.renderer.layout_document_with_options(
-            &self.active().document,
+        self.print_document(&self.active().document, opts)
+    }
+
+    /// Print a document that need not be open.
+    pub fn print_document(
+        &self,
+        document: &Document,
+        opts: &wp_core::PrintJobOptions,
+    ) -> Result<wp_core::PrintJobReport, String> {
+        self.print_document_with(document, opts, false)
+    }
+
+    /// Like `print_document`; `no_graphics` leaves the places of pictures empty.
+    pub fn print_document_with(
+        &self,
+        document: &Document,
+        opts: &wp_core::PrintJobOptions,
+        no_graphics: bool,
+    ) -> Result<wp_core::PrintJobReport, String> {
+        let mut layout = self.renderer.layout_document_with_options(
+            document,
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
@@ -4664,6 +4745,11 @@ impl AppState {
                 ..LayoutOptions::default()
             },
         );
+        if no_graphics {
+            for page in &mut layout.pages {
+                std::sync::Arc::make_mut(page).graphics_boxes.retain(|b| b.content.graphic().is_none());
+            }
+        }
         let provider: Option<&dyn wp_core::FontEmbedProvider> =
             if opts.export_options.font_embed_mode == FontEmbedMode::EmbedType1 {
                 Some(self.renderer.catalog())
@@ -7095,13 +7181,13 @@ mod tests {
     fn saving_over_another_format_needs_an_answer() {
         use wp_core::DocumentFormat as F;
         let d = TestDir::new("formats");
-        let old = d.path("old.wp");
-        fs::write(&old, wp51_bytes("legacy text")).unwrap();
+        let old = d.path("old.ws");
+        fs::write(&old, b"legacy text\r\n\x1A").unwrap();
         let mut state = test_state("", false);
         assert_eq!(state.save_need(), SaveNeed::FileName);
         state.open_document_file(&old, false, None).unwrap();
         state.insert_text("x");
-        assert_eq!(state.save_need(), SaveNeed::Format(F::Wp51));
+        assert_eq!(state.save_need(), SaveNeed::Format(F::WordStar));
         assert!(!state.can_keep_disk_format());
         // The original format has no writer: the file must stay as it is and stay modified.
         let before = fs::read(&old).unwrap();
@@ -7113,6 +7199,16 @@ mod tests {
         assert!(!state.is_dirty());
         assert_eq!(state.save_need(), SaveNeed::Nothing);
         assert_eq!(wp_core::detect_format(&fs::read(&old).unwrap(), None), F::Wpd68);
+
+        // A WP 5.1 file can stay one, if the user says so.
+        let older = d.path("older.wp");
+        fs::write(&older, wp51_bytes("legacy text")).unwrap();
+        state.open_document_file(&older, false, None).unwrap();
+        state.insert_text("x");
+        assert_eq!(state.save_need(), SaveNeed::Format(F::Wp51));
+        assert!(state.can_keep_disk_format());
+        state.save_in_place(None).unwrap();
+        assert_eq!(wp_core::detect_format(&fs::read(&older).unwrap(), None), F::Wp51);
 
         // Other formats keep their format, ask every time (as WP does), and clear the flag.
         let rtf = d.path("note.rtf");
@@ -7178,6 +7274,7 @@ mod tests {
             assert!(s.is_dirty());
             assert_eq!(fs::read(&a).unwrap(), mine);
         }
+        assert!(other.in_use_elsewhere(&a) && !state.in_use_elsewhere(&a));
         // Under another name the document is an ordinary one, and that file is taken now.
         other.save_document_file(&b, None, None).unwrap();
         assert!(!other.window_title().contains("Read Only"));

@@ -352,19 +352,35 @@ pub(crate) fn translate(file: &[u8], doc_start: usize) -> (WpdPrefix, Vec<u8>) {
 /// Positions are in columns of 1/10 inch and lines of 1/6 inch. Fonts are pitch and printer font
 /// numbers that mean nothing without the printer; WP's converter keeps 12 point Courier for them.
 pub(crate) fn translate_wp42(s: &[u8]) -> (WpdPrefix, Vec<u8>) {
-    let (prefix, open_style) = WpdPrefix::minimal_wp81();
+    let (mut prefix, open_style) = WpdPrefix::minimal_wp81();
     let mut out = encode_document_area(&open_style);
+    wp42_codes(s, &mut prefix, None, &mut out);
+    (prefix, out)
+}
+
+/// The codes of a WP 4.2 text, or of a header or note (`note`) in it.
+fn wp42_codes(s: &[u8], prefix: &mut WpdPrefix, part: Option<Option<NoteKind>>, out: &mut Vec<u8>) {
     let col = |c: u8| (u16::from(c) * 120).to_le_bytes();
     let mut i = 0;
     // Superscript and subscript hold for one character.
     let mut one_char = None;
     while let Some(&b) = s.get(i) {
         i += 1;
-        if b < 0xC0 {
-            wp42_byte(b, &mut one_char, &mut out);
+        if let (0x8D, Some(Some(kind))) = (b, part) {
+            note_number(kind, out);
             continue;
         }
-        let Some(len) = s[i..].iter().take(128).position(|&x| x == b) else {
+        if b < 0xC0 {
+            wp42_byte(b, &mut one_char, out);
+            continue;
+        }
+        let len = match b {
+            // One letter, which can be the one with the number of the code itself.
+            0xE1 if s.get(i + 1) == Some(&b) => Some(1),
+            0xD1 | 0xE2 if part.is_none() => wp42_text_end(&s[i..], b),
+            _ => s[i..].iter().take(128).position(|&x| x == b),
+        };
+        let Some(len) = len else {
             continue;
         };
         let body = &s[i..i + len];
@@ -373,25 +389,69 @@ pub(crate) fn translate_wp42(s: &[u8]) -> (WpdPrefix, Vec<u8>) {
             // Margins as the first and the last text column of a letter page.
             (0xC0, &[old_left, old_right, left, right]) => {
                 if left != old_left {
-                    put_nd(&mut out, 0xD2, 0x00, &col(left));
+                    put_nd(out, 0xD2, 0x00, &col(left));
                 }
                 if right != old_right {
                     let right = 85u8.saturating_sub(right).saturating_sub(1);
-                    put_nd(&mut out, 0xD2, 0x01, &col(right));
+                    put_nd(out, 0xD2, 0x01, &col(right));
                 }
             }
-            (0xC3, &[_, pos, old]) => put_tab(&mut out, 0x40, col(pos), col(old)),
-            (0xC4, &[_, pos, old]) => put_tab(&mut out, 0xD0, col(pos), col(old)),
-            (0xCC, &[_, pos]) => put_tab(&mut out, 0x30, col(pos), col(pos)),
+            // Header or footer: which one and where, its margins, the text, and the kind again.
+            (0xD1, body) if body.len() >= 6 && part.is_none() => {
+                let kind = [HeaderFooterKind::HeaderA, HeaderFooterKind::HeaderB, HeaderFooterKind::FooterA, HeaderFooterKind::FooterB]
+                    [usize::from(body[0] & 3)];
+                let occurrence = match body[0] >> 2 & 7 {
+                    1 => HeaderFooterOccurrence::Every,
+                    2 => HeaderFooterOccurrence::Odd,
+                    3 => HeaderFooterOccurrence::Even,
+                    _ => HeaderFooterOccurrence::Discontinue,
+                };
+                let text = body.get(6..body.len() - 3).unwrap_or(&[]);
+                let pid = match occurrence {
+                    HeaderFooterOccurrence::Discontinue => None,
+                    _ => wp42_part(text, prefix, None),
+                };
+                if pid.is_some() || occurrence == HeaderFooterOccurrence::Discontinue {
+                    put_token(out, RawVariableFunction::header_footer(kind, occurrence, pid));
+                }
+            }
+            (0xE2, body) if body.len() >= 9 && part.is_none() => {
+                let kind = if body[0] & 2 != 0 { NoteKind::Endnote } else { NoteKind::Footnote };
+                if let Some(pid) = wp42_part(&body[9..], prefix, Some(kind)) {
+                    put_note(prefix, kind, pid, out);
+                }
+            }
+            // Date: a format of 30 bytes, filled up with zeros, in the digits of WP 5.
+            (0xEB, body) => {
+                let end = body.iter().position(|&c| c == 0).unwrap_or(body.len());
+                put_date(&body[..end], prefix, out);
+            }
+            (0xC3, &[_, pos, old]) => put_tab(out, 0x40, col(pos), col(old)),
+            (0xC4, &[_, pos, old]) => put_tab(out, 0xD0, col(pos), col(old)),
+            // A letter: WP 8.1 writes Latin 1 and the signs of the PC below it.
+            (0xE1, &[c]) => {
+                let c = match c {
+                    0xA0..=0xFF => char::from(c),
+                    0x80..=0x9F => crate::exchange::codepage::letter(437, c),
+                    0x07 => '\u{2022}',
+                    _ => ' ',
+                };
+                if let Some((set, n)) = crate::wp_charsets::unicode_to_wp_extended_char(c) {
+                    out.extend_from_slice(&[0xF0, n, set, 0xF0]);
+                } else {
+                    out.push(SPACE);
+                }
+            }
+            (0xCC, &[_, pos]) => put_tab(out, 0x30, col(pos), col(pos)),
             // Page length: old and new form lines and half lines of text.
             (0xD0, &[_, _, lines, half_lines]) => {
                 let height = u16::from(lines) * 200;
                 let bottom = height.saturating_sub(1000 + u16::from(half_lines) * 100);
-                put_nd(&mut out, 0xD1, 0x00, &1000u16.to_le_bytes());
-                put_nd(&mut out, 0xD1, 0x01, &bottom.to_le_bytes());
+                put_nd(out, 0xD1, 0x00, &1000u16.to_le_bytes());
+                put_nd(out, 0xD1, 0x01, &bottom.to_le_bytes());
                 if height >= 1200 {
                     put_token(
-                        &mut out,
+                        out,
                         RawVariableFunction::paper_size(10_200, i32::from(height)),
                     );
                 }
@@ -408,12 +468,59 @@ pub(crate) fn translate_wp42(s: &[u8]) -> (WpdPrefix, Vec<u8>) {
                         nd.extend_from_slice(&col(c));
                     }
                 }
-                put_nd(&mut out, 0xD3, 0x04, &nd);
+                put_nd(out, 0xD3, 0x04, &nd);
             }
             _ => {}
         }
     }
-    (prefix, out)
+}
+
+/// Where the text of a header (`D1`) or note (`E2`) ends. Letters and codes in it can hold the same byte.
+fn wp42_text_end(s: &[u8], code: u8) -> Option<usize> {
+    let mut i = if code == 0xD1 { 6 } else { 9 };
+    while i < 60_000 {
+        let b = *s.get(i)?;
+        i += match b {
+            _ if b == code => return Some(i),
+            0xE1 => 3,
+            0xC0..=0xFE => s[i + 1..].iter().take(128).position(|&x| x == b).map_or(1, |n| n + 2),
+            _ => 1,
+        };
+    }
+    None
+}
+
+/// The packet with the text of a WP 4.2 header or note.
+fn wp42_part(s: &[u8], prefix: &mut WpdPrefix, note: Option<NoteKind>) -> Option<u16> {
+    if prefix.packets.len() >= MAX_PACKETS {
+        return None;
+    }
+    let mut inner = Vec::new();
+    wp42_codes(s, prefix, Some(note), &mut inner);
+    Some(prefix.append_packet(0x02, 0x08, 1, crate::wpd::prefix::PrefixPacket::make_subdocument_data(&inner)))
+}
+
+/// A Date Code with the text it shows today.
+fn put_date(format: &[u8], prefix: &mut WpdPrefix, out: &mut Vec<u8>) {
+    if prefix.packets.len() >= MAX_PACKETS {
+        return;
+    }
+    let pid = prefix.append_packet(0, 0x65, 1, vec![0]);
+    put_pid(out, 0xD4, 0x20, 0x83, pid, &[]);
+    for b in date_text(format, today()).bytes() {
+        plain_text(b, out);
+    }
+    put_var(out, 0xD4, 0x21, &[3, 0, 0]);
+}
+
+/// The codes of a note whose text is packet `pid`.
+fn put_note(prefix: &mut WpdPrefix, kind: NoteKind, pid: u16, out: &mut Vec<u8>) {
+    let style = prefix.ensure_note_ref_style(kind);
+    put_token(out, RawVariableFunction::note_on_code(kind, pid));
+    put_token(out, RawVariableFunction::note_ref_style_on(kind, style));
+    note_number(kind, out);
+    put_token(out, RawVariableFunction::note_ref_style_off());
+    put_token(out, RawVariableFunction::note_off_code(kind));
 }
 
 /// One-byte WP 4.2 code, as `cvt` translates it.
@@ -971,15 +1078,7 @@ impl Translator<'_> {
 
     /// Date Code: a format string whose digits stand for the parts of today's date.
     fn date(&mut self, format: &[u8], out: &mut Vec<u8>) {
-        let text = date_text(format, today());
-        let Some(pid) = self.packet(0, 0x65, vec![0]) else {
-            return;
-        };
-        put_pid(out, 0xD4, 0x20, 0x83, pid, &[]);
-        for b in text.bytes() {
-            plain_text(b, out);
-        }
-        put_var(out, 0xD4, 0x21, &[3, 0, 0]);
+        put_date(format, &mut self.prefix, out);
     }
 
     /// The numbered reference WP writes for a footnote or endnote.
@@ -987,12 +1086,7 @@ impl Translator<'_> {
         if self.prefix.packets.len() >= MAX_PACKETS {
             return;
         }
-        let style = self.prefix.ensure_note_ref_style(kind);
-        put_token(out, RawVariableFunction::note_on_code(kind, pid));
-        put_token(out, RawVariableFunction::note_ref_style_on(kind, style));
-        note_number(kind, out);
-        put_token(out, RawVariableFunction::note_ref_style_off());
-        put_token(out, RawVariableFunction::note_off_code(kind));
+        put_note(&mut self.prefix, kind, pid, out);
     }
 
     /// Prefix ID of the WP 6-8 style for a WP 5.x style, by the number and name its code gives.
@@ -1216,7 +1310,7 @@ fn today() -> (i64, usize, i64, usize) {
 }
 
 /// Gregorian date of a day number counted from 1970-01-01.
-fn civil_date(days: i64) -> (i64, usize, i64, usize) {
+pub(crate) fn civil_date(days: i64) -> (i64, usize, i64, usize) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -1372,6 +1466,14 @@ fn wp6_character(set: u8, ch: u8) -> (u8, u8) {
         .iter()
         .find(|&&(s, first, last, ..)| s == set && (first..=last).contains(&ch))
         .map_or((set, ch), |&(_, first, _, to, at)| (to, at + (ch - first)))
+}
+
+/// The place of a WP 6-8 character in WP 5.x.
+pub(crate) fn wp5_character(set: u8, ch: u8) -> (u8, u8) {
+    MOVED_CHARACTERS
+        .iter()
+        .find(|&&(_, first, last, to, at)| to == set && (at..=at + (last - first)).contains(&ch))
+        .map_or((set, ch), |&(s, first, _, _, at)| (s, first + (ch - at)))
 }
 
 /// Tab class of a WP 5.x tab: the upper bits say which kind, 0x10 adds dot leaders.

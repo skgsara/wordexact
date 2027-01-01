@@ -10,6 +10,7 @@ mod ft_ffi;
 pub mod local_time;
 pub mod renderer;
 mod sheet;
+mod link_icons;
 pub mod show_symbols;
 pub mod t1;
 

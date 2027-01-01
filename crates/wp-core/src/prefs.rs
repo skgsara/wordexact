@@ -416,6 +416,80 @@ impl Default for EnvironmentPrefs {
     }
 }
 
+/// What the dialogs of the File menu and of Insert > Spreadsheet/Database remember.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileMenuPrefs {
+    /// Version Control: how many temporary versions are kept.
+    pub versions_most: u16,
+    /// All version files in one directory, or each beside its document.
+    pub versions_single: bool,
+    /// That directory; empty for one beside the settings.
+    pub versions_dir: String,
+    /// Directory of the user's own ExpressDocs templates; empty for one beside the settings.
+    pub templates_dir: String,
+    /// Read linked spreadsheets again when a document is opened.
+    pub links_on_open: bool,
+    pub link_icons: bool,
+    /// QuickList of the file dialogs: `path` or `path|description`, one in a line.
+    pub quicklist: String,
+    /// Personal Info of ExpressDocs: name, title, company, address, city, phone, fax.
+    pub personal: [String; 7],
+}
+
+impl Default for FileMenuPrefs {
+    fn default() -> Self {
+        Self {
+            versions_most: 10,
+            versions_single: true,
+            versions_dir: String::new(),
+            templates_dir: String::new(),
+            links_on_open: false,
+            link_icons: true,
+            quicklist: String::new(),
+            personal: Default::default(),
+        }
+    }
+}
+
+impl FileMenuPrefs {
+    const PERSONAL: [&'static str; 7] = ["name", "title", "company", "address", "city", "phone", "fax"];
+
+    fn fields(&self) -> Vec<(String, String)> {
+        let mut out = vec![
+            ("versions_most".to_string(), self.versions_most.to_string()),
+            ("versions_single".into(), self.versions_single.to_string()),
+            ("versions_dir".into(), self.versions_dir.clone()),
+            ("templates_dir".into(), self.templates_dir.clone()),
+            ("links_on_open".into(), self.links_on_open.to_string()),
+            ("link_icons".into(), self.link_icons.to_string()),
+            ("quicklist".into(), self.quicklist.clone()),
+        ];
+        out.extend(Self::PERSONAL.iter().zip(&self.personal).map(|(k, v)| (format!("personal_{k}"), v.clone())));
+        out
+    }
+
+    /// `None` if the value is wrong; keys of a later version are passed over.
+    fn set(&mut self, key: &str, val: &str) -> Option<()> {
+        match key {
+            "versions_most" => self.versions_most = val.parse::<u16>().ok()?.clamp(1, 999),
+            "versions_single" => self.versions_single = parse_bool_val(val)?,
+            "versions_dir" => self.versions_dir = val.into(),
+            "templates_dir" => self.templates_dir = val.into(),
+            "links_on_open" => self.links_on_open = parse_bool_val(val)?,
+            "quicklist" => self.quicklist = val.into(),
+            "link_icons" => self.link_icons = parse_bool_val(val)?,
+            _ => {
+                let at = key.strip_prefix("personal_").and_then(|k| Self::PERSONAL.iter().position(|p| *p == k));
+                if let Some(i) = at {
+                    self.personal[i] = val.into();
+                }
+            }
+        }
+        Some(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilesPrefs {
     pub default_dir: String,
@@ -623,6 +697,7 @@ pub struct Preferences {
     pub colors: ColorsPrefs,
     pub print: PrintPrefs,
     pub proofing: ProofingPrefs,
+    pub file_menu: FileMenuPrefs,
 }
 
 fn fmt_rgb_hex(rgb: [u8; 3]) -> String {
@@ -756,6 +831,14 @@ impl Preferences {
             escape_ini_val(&self.files.supplemental_macros_dir)
         ));
         out.push_str(&format!("styles_dir = {}\n", escape_ini_val(&self.files.styles_dir)));
+
+        // Written only when something differs, so that files of older versions stay as they are.
+        if self.file_menu != FileMenuPrefs::default() {
+            out.push_str("\n[file_menu]\n");
+            for (name, value) in self.file_menu.fields() {
+                out.push_str(&format!("{name} = {}\n", escape_ini_val(&value)));
+            }
+        }
 
         out.push_str("\n[summary]\n");
         out.push_str(&format!(
@@ -1042,6 +1125,11 @@ impl Preferences {
                     prefs.files.supplemental_macros_dir = unescape_ini_val(val);
                 }
                 ("files", "styles_dir") => prefs.files.styles_dir = unescape_ini_val(val),
+                ("file_menu", key) => {
+                    if prefs.file_menu.set(key, &unescape_ini_val(val)).is_none() {
+                        return Err(invalid());
+                    }
+                }
                 ("summary", "default_subject_text") => {
                     prefs.summary.default_subject_text = unescape_ini_val(val);
                 }

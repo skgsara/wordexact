@@ -189,6 +189,38 @@ impl AppState {
         self.document().hidden_text_at(at).is_some()
     }
 
+    /// File > Document > Default Font, and Initial Font of the Font dialog.
+    pub fn set_default_font(&mut self, family: &str, size_pt: f64) {
+        let size = (size_pt * 50.0).round().clamp(50.0, 60_000.0) as u16;
+        let command = format!("DocInitialFont (Name: {}; PointSize: {})", quoted(family), size / 3);
+        self.format_edit("Default Font", command, |doc, _| doc.set_initial_font(family, size));
+    }
+
+    /// Underline Options of the Font dialog: whether spaces and tabs are underlined.
+    pub fn underline_options(&self) -> [bool; 2] {
+        self.document().underline_gaps()
+    }
+
+    /// Set them from the cursor on, or for the selected text.
+    pub fn set_underline_options(&mut self, new: [bool; 2]) {
+        let (old, mut range) = (self.underline_options(), self.normalized_selection());
+        for (tabs, name) in [(false, "UnderlineSpaces"), (true, "UnderlineTabs")] {
+            let (on, before) = (new[usize::from(tabs)], old[usize::from(tabs)]);
+            if on == before {
+                continue;
+            }
+            self.format_edit("Underline Options", format!("{name} (State: {})", on_off(on)), |doc, _| {
+                let Some((lo, hi)) = &mut range else { return doc.insert_underline_gaps(tabs, on) };
+                let length = doc.tokens().len();
+                doc.set_cursor(*lo);
+                doc.insert_underline_gaps(tabs, on);
+                *hi = (*hi + doc.tokens().len()).saturating_sub(length);
+                doc.set_cursor(*hi);
+                doc.insert_underline_gaps(tabs, before);
+            });
+        }
+    }
+
     /// The Hidden box of the Font dialog.
     pub fn toggle_hidden_text(&mut self) {
         let range = self.normalized_selection();
@@ -594,9 +626,7 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
         FormatAction::DefaultFont => {
             let (faces, (family, size)) = (state.borrow().font_faces(), state.borrow().initial_font());
             let Some(new) = wp_dialogs::show_font_dialog(&faces, &family, size, &[]) else { return false };
-            let size = (new.size_pt * 50.0).round().clamp(50.0, 60_000.0) as u16;
-            let command = format!("DocInitialFont (Name: {}; PointSize: {})", quoted(&new.family), size / 3);
-            state.borrow_mut().format_edit("Default Font", command, |doc, _| doc.set_initial_font(&new.family, size));
+            state.borrow_mut().set_default_font(&new.family, new.size_pt);
         }
         FormatAction::CurrentStyle => {
             let (now, other) = document_style(state.borrow().document());

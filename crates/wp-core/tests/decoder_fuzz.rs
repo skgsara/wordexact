@@ -300,3 +300,41 @@ fn ragged_tables_keep_their_text_without_multiplying_memory() {
     assert!(doc.tokens().len() < 200_000);
     assert_eq!(doc.plain_text().matches('w').count(), 500);
 }
+
+/// A copy of a .docx file with its parts stored as they are, so that changed bytes reach the XML.
+fn stored_zip(bytes: &[u8]) -> Vec<u8> {
+    use wp_core::exchange::zip::{Archive, Writer};
+    let zip = Archive::open(bytes).expect("a zip file");
+    let mut out = Writer::stored();
+    let names: Vec<String> = zip.names().map(str::to_string).collect();
+    for n in names {
+        out.add(&n, &zip.file(&n).expect("a part"));
+    }
+    out.finish()
+}
+
+#[test]
+fn mutated_word_files_and_others_never_panic() {
+    let at = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/exchange/rich.");
+    let file = |e: &str| std::fs::read(format!("{at}{e}")).expect("fixture");
+    let wordstar = b".he Title #\x0D\x0A.lm 5\x0D\x0A\x02Bol\xE4\x02 \x13tex\xF4\x13 sof\xF4\x8D\x0Alin\xE5\xA0\xA0her\xE5\x0D\x0A\
+        \x1D\x10\0\x03\x01\0\0\0Note.\x10\0\x1Dx\x1B\x82\x1C end\x0D\x0A.pa\x0D\x0A\x1A";
+    let seeds = vec![
+        ("doc", file("doc")),
+        ("docx", stored_zip(&file("docx"))),
+        ("docx-packed", file("docx")),
+        ("rtf", file("rtf")),
+        ("html", file("html")),
+        ("ws", wordstar.to_vec()),
+        ("csv", b"\"a\",\"b\"\"c\"\n1,\"two\nlines\"\n".to_vec()),
+    ];
+    run(seeds, 150, |name, bytes| {
+        let format = DocumentFormat::from_name(name.split('-').next().unwrap());
+        let Ok((doc, _)) = import_document(bytes, format, None, None) else { return false };
+        for to in ["docx", "rtf", "html", "wp51", "wp50", "wp42", "ascii", "csv"] {
+            let to = DocumentFormat::from_name(to).unwrap();
+            assert!(wp_core::export_document(&doc, to, None).is_ok(), "{to:?}");
+        }
+        true
+    });
+}

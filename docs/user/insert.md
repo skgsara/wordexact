@@ -58,6 +58,19 @@ A comment is a note to yourself or others that is not printed.
 - **Comment > Edit** opens the comment before the cursor; so does a double click on its mark.
 - **Comment > Convert to Text** puts its text into the document.
 
+## Spreadsheets
+<!-- index: Import Data; Create Spreadsheet Link; Edit Spreadsheet Link; Spreadsheet Link Options; Update; spreadsheet; Excel; Lotus 1-2-3; CSV -->
+
+These commands read CSV, Lotus 1-2-3 (WK1) and Excel files (XLS, XLSX). Type the name of the file and press Tab. Then choose a range from the list, or type one such as `A1:D4`, `Sheet2!A1:B5` or a name. The cells become a table, text with tabs, or a merge data file.
+
+- **Spreadsheet/Database > Import...** puts the cells in once.
+- **Spreadsheet/Database > Create Link...** also remembers the file, so that the cells can be read again.
+- **Spreadsheet/Database > Edit Link...** gives the link at the cursor another file, range or form.
+- **Spreadsheet/Database > Update...** reads all links again.
+- **Spreadsheet/Database > Options...** has **Update on Retrieve**, which reads the links when a document is opened, and **Show Link Icons**, the marks in the margin.
+
+wordexact does not calculate the formulas of a spreadsheet: it shows the results stored in the file. Links to other computers and to devices are not followed. What you change in linked cells is lost at the next update.
+
 ## Other
 <!-- index: Counters; counter; filename, in the text; insert a file -->
 

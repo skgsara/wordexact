@@ -619,6 +619,13 @@ pub fn online_help() {
     }
 }
 
+/// The web browser on a page with nothing of ours on it.
+pub fn browse_the_web() {
+    if let Err(e) = open_in_browser("https://www.wikipedia.org/") {
+        crate::dialogs::show_error_dialog(&format!("The web browser could not be started: {e}"));
+    }
+}
+
 fn open_in_browser(url: &str) -> std::io::Result<()> {
     let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])

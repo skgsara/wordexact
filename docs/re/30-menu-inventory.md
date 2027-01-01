@@ -30,19 +30,19 @@ the subject of the other notes.
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
 | New |  | working | File > New |
-| ExpressDocs... |  | missing |  |
+| ExpressDocs... |  | working | eleven templates of our own and the user's directory, see [note 41](41-file-menu.md) |
 | Open... | F4 | working | WP's file dialog rebuilt, see [note 34](34-wp-dialogs.md) |
 | Close | Ctrl+F4 | working |  |
 | Save | Ctrl+S | working |  |
 | Save As... | F3 | working | WP's file dialog rebuilt, see note 34 |
-| Remote Open... |  | missing |  |
-| Remote Save... |  | missing |  |
+| Remote Open... |  | working | with `scp` in place of `rcp`, see note 41 |
+| Remote Save... |  | working | same |
 | Properties > Document Summary... |  | working |  |
 | Properties > Document Info... |  | working |  |
-| Version Control > Save Current... |  | missing |  |
-| Version Control > Retrieve Current... |  | missing |  |
-| Version Control > Retrieve Document... |  | missing |  |
-| Version Control > Preferences... |  | missing |  |
+| Version Control > Save Current... |  | working | WP's own file format, see note 41 |
+| Version Control > Retrieve Current... |  | working | see note 41 |
+| Version Control > Retrieve Document... |  | working | see note 41 |
+| Version Control > Preferences... |  | working | see note 41 |
 | Document > Subdocument... |  | shallow | one Master Document dialog serves all three |
 | Document > Expand Master... |  | shallow | same dialog |
 | Document > Condense Master... |  | shallow | same dialog |
@@ -56,11 +56,11 @@ the subject of the other notes.
 | Page Setup > Margins... | Ctrl+F8 | working |  |
 | Page Setup > Two-Sided Printing... |  | working | see note 37 |
 | Print... | F5 | working | WP's dialog rebuilt, see note 34 |
-| Print Document |  | missing |  |
-| Internet Publisher... |  | missing |  |
-| Send to > Novell GroupWise... |  | missing |  |
-| Send to > Mail... |  | missing |  |
-| Send to > HTML... |  | shallow | converter only (wp-cli convert, Save As type) |
+| Print Document |  | working | prints at once, as WP does |
+| Internet Publisher... |  | working | without Browser Preferences, see note 41 |
+| Send to > Novell GroupWise... |  | missing | grey in WP without GroupWise; left out |
+| Send to > Mail... |  | working | shows the message in the user's mail program, see note 41 |
+| Send to > HTML... |  | working | see note 41 |
 
 ### Edit
 
@@ -147,11 +147,11 @@ the subject of the other notes.
 | Comment > Edit |  | working | the comment before the cursor; also a double click on the comment mark |
 | Comment > Convert to Text |  | working | the comment before the cursor |
 | Equation... |  | shallow | own equation format |
-| Spreadsheet/Database > Import... |  | missing |  |
-| Spreadsheet/Database > Create Link... |  | missing |  |
-| Spreadsheet/Database > Edit Link... |  | missing |  |
-| Spreadsheet/Database > Update... |  | missing |  |
-| Spreadsheet/Database > Options... |  | missing |  |
+| Spreadsheet/Database > Import... |  | working | CSV, WK1, XLS, XLSX; see note 41 |
+| Spreadsheet/Database > Create Link... |  | working | see note 41 |
+| Spreadsheet/Database > Edit Link... |  | working | see note 41 |
+| Spreadsheet/Database > Update... |  | working | see note 41 |
+| Spreadsheet/Database > Options... |  | working | see note 41 |
 | Other > Filename |  | working | WP's code, see note 31 |
 | Other > Path and Filename |  | working | WP's code, see note 31 |
 | Other > Counter... |  | working |  |
@@ -279,10 +279,10 @@ the subject of the other notes.
 |---|---|---|---|
 | New Window | Ctrl+N | shallow | a new document in the same window |
 | Open Window... |  | shallow | File > Open |
-| Remote Window... |  | missing |  |
+| Remote Window... |  | shallow | X11 only and not tried with a second machine, see note 41 |
 | Save All | Shift+Ctrl+S | working | File > Save All |
-| File Manager... |  | missing |  |
-| Printer Control... |  | missing |  |
+| File Manager... |  | working | the Open dialog, see note 41 |
+| Printer Control... |  | working | printers and jobs of the system (CUPS), see note 41 |
 | Exit | Shift+Ctrl+F4 | working | File > Exit |
 | Preferences (button) |  | working | File > Preferences |
 

@@ -2,17 +2,22 @@
 <!-- index: files; formats; file formats -->
 
 ## What can be opened
-<!-- index: import; WordPerfect 5.1; WordPerfect 4.2; RTF; HTML; text files -->
+<!-- index: import; Microsoft Word; docx; WordStar; WordPerfect 5.1; WordPerfect 4.2; RTF; HTML; text files -->
 
 - WordPerfect 6, 7, 8 and later documents (`.wpd`, `.wpt`, `.frm`), also with a password
 - WordPerfect 4.2, 5.0 and 5.1, DOS and Mac
+- Microsoft Word: `.docx`, and `.doc` of Word 6 to 2003 without a password
 - Rich Text Format, HTML, and plain text
+- WordStar (files whose name ends in `.ws`)
+- Spreadsheets, with Insert > Spreadsheet/Database
 
 ## What can be saved
 <!-- index: save in another format; export; Save Format -->
 
 - WordPerfect 6/7/8, which keeps everything
-- Rich Text Format, HTML, and plain text, which keep the text and the common formatting only
+- Microsoft Word (`.docx`), Rich Text Format and HTML, which keep the text, notes, tables, pictures and the common formatting
+- WordPerfect 5.1, 5.0 and 4.2, without pictures; 5.0 and 4.2 also without tables
+- ASCII and ISO Latin text: with an end behind every line, or one for a paragraph (Generic Word Processor); Unicode text; delimited text, with fields in quotes
 - PDF and PostScript, with File > Export
 
 ## Your files are safe

@@ -8,11 +8,42 @@
 - **Open...** shows the files of a directory (F4). Type a name, a path or the start of a name, or double-click. A protected document asks for its password.
 - **Close** closes the document in front (Ctrl+F4). If it has changes you are asked first.
 
+## ExpressDocs
+<!-- index: ExpressDocs; templates; Personal Info; ExpressDocs Directory; letter, from a template; memo; fax; resume; invoice -->
+
+**ExpressDocs...** makes a document from a template. Choose one in the list and press **Select**. It asks for what it needs, such as the name of the recipient, and puts your own name and address in. **File Info** changes the description of a template in your own directory.
+
+- **User Info** holds your name, title, company, address, phone and fax. You are asked for them the first time. Leave out what you do not want in your documents.
+- **Folder...** names the directory of your own templates. It is `.wprc/templates` in your home directory if you choose none.
+
+A template of your own is a WordPerfect document whose name ends in `.wpt`. Its descriptive name (File > Properties > Document Summary) stands in the list. It can ask with the merge command GETSTRING and show the answer with VARIABLE, see Tools > Merge. The variables wptName, wptTitl, wptComp, wptAddr, wptCity, wptPhon and wptFax hold your User Info. The text `*BEGIN*` marks where typing starts.
+
+## Version control
+<!-- index: Version Control; Version Control Save Current; Version Control Save; Version Control Retrieve; Version Control Preferences; versions of a document; older text, get back -->
+
+Version Control keeps earlier states of a document in one file beside your settings, or beside the document.
+
+- **Version Control > Save Current...** saves the document and keeps its state as a version, with a comment.
+- **Version Control > Retrieve Current...** lists the versions. Choose one and press **Retrieve**. **Yes** puts it in place of the document; the state before that is kept as a permanent version, if it was none yet. **No** opens it as a new document.
+- **Version Control > Retrieve Document...** does the same for a file that is not open.
+- **Version Control > Preferences...** sets how many temporary versions are kept, and where.
+
+Temporary versions make room: when there are more than the number you set, the oldest goes. Permanent versions always stay. WordPerfect 8.1 for Linux reads the same files.
+
+## Files on other computers
+<!-- index: Remote Open; Remote Save; Remote Display; Remote Window; scp -->
+
+- **Remote Open...** fetches a file from another computer and opens it as a new document, or puts it into the text.
+- **Remote Save...** writes a copy of the document there.
+- **Remote Window...** opens a new window of wordexact on another X display, such as `host:0`.
+
+The files are copied with `scp`, so you need an account there and a key that works without typing a password.
+
 ## Save
 <!-- index: Save; Save As; Save Format; Save Password-Protected; password, save with; Save All -->
 
 - **Save** writes the document to its file (Ctrl+S or F10). A document that came from another format asks which format to write. A document marked (Read Only) is open in another window, and Save asks for another name.
-- **Save As...** writes it under another name or in another format (F3).
+- **Save As...** writes it under another name or in another format (F3). Mark **Save with Password** to protect the file.
 - **Save Password-Protected...** asks for a password. Nobody can open the file without it, you included.
 - **Save All** saves every open document that was changed (Shift+Ctrl+S).
 
@@ -62,9 +93,29 @@ All three open the same dialog.
 <!-- index: Print; Output Options; Select Printer; PDF; PostScript; copies; two-sided printing -->
 
 - **Print...** prints all pages, this page, or the pages you type, such as 1,3-5 (F5). **Output Options...** in that dialog has reverse order, both sides, and printing into a file.
+- **Print Document** prints the whole document at once, without a dialog.
+- **Printer Control...** shows your printers and the jobs that wait. **Cancel Job** takes one out.
 - **Export PDF...** writes a PDF file that looks like the printed pages.
 - Text in a font of the printer (Times, Helvetica, Courier) has other widths on paper than in the window, as in WordPerfect. Its lines and pages can then end at other places.
 - **Export PostScript...** writes the same as PostScript.
+
+## Web pages and mail
+<!-- index: Internet Publisher; Publish to HTML; web page; Send Mail; mail; attachment -->
+
+- **Internet Publisher...** starts a web page, takes out of a document what a page cannot show, publishes it, or starts your browser.
+- **Send to > HTML...** writes the document as a web page. Its pictures go into a directory beside the page.
+- **Send to > Mail...** asks whether to attach the document, and for address, subject and text. Then your mail program shows the message. Nothing is sent until you send it there.
+
+## File Manager
+<!-- index: File Manager; File Manager Setup; QuickFinder; QuickList; Viewer; Copy; Move/Rename; Delete; Change Mode; Other Directory; Create Directory; First Page; Entire Document; copy a file; delete a file; find a file -->
+
+**File Manager...** is the dialog of Open with its menus. Mark a file in the list first.
+
+- The menu **Files** copies, moves, renames, deletes and prints files, makes directories, and changes who may read a file.
+- The menu **Display** shows the descriptive names of documents, files whose name begins with a dot, and the QuickList.
+- The menu **Search** finds the files that hold a word, on their first page or anywhere. **QuickFinder...** looks through other directories too.
+- **View...** shows the text of a file without opening it.
+- The **QuickList** holds the directories you need often. Write them in Display > Change File Manager Setup.
 
 ## Preferences
 <!-- index: Preferences; Display Preferences; Environment Preferences; Files Preferences; Summary Preferences; Font Preferences; Convert Preferences; Application Bar Preferences; Keyboard Preferences; Colors Preferences; Print Preferences; units of measure; timed backup, set the interval; keyboard, choose -->

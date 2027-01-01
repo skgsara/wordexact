@@ -2,7 +2,7 @@
 //! with FLTK widgets (docs/re/34-wp-dialogs.md). A control that wordexact has no function for
 //! is grey and tells why in its QuickTip.
 
-use crate::dialogs::{FontDialogResult, PrintExportDialogResult};
+use crate::dialogs::{FontDialogResult, PrintExportDialogResult, PrintWhat};
 use crate::part_dialogs::help_button;
 use fltk::app;
 use fltk::browser::HoldBrowser;
@@ -12,12 +12,12 @@ use fltk::enums::{Align, CallbackTrigger, Color, Font, FrameType};
 use fltk::frame::Frame;
 use fltk::group::Group;
 use fltk::input::Input;
-use fltk::menu::{Choice, MenuBar, MenuFlag};
+use fltk::menu::Choice;
 use fltk::misc::Spinner;
 use fltk::prelude::*;
 use fltk::window::Window;
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use wp_core::Attribute;
 
@@ -95,13 +95,22 @@ pub fn show_font_dialog(
     show_font_dialog_with(faces, family, size_50pt, active, None)
 }
 
-/// The Font dialog with the Hidden box as given, `None` where hidden text makes no sense.
+/// What the Font dialog shows besides font and attributes when it is for the text.
+pub struct FontOfText {
+    pub hidden: bool,
+    /// Underline Options: spaces, tabs.
+    pub underlined: [bool; 2],
+    /// The document's initial font and its size in 1/50 pt.
+    pub initial: (String, u32),
+}
+
+/// The Font dialog; `text` is `None` where only a font is chosen.
 pub fn show_font_dialog_with(
     faces: &[String],
     family: &str,
     size_50pt: u32,
     active: &[Attribute],
-    hidden_now: Option<bool>,
+    text: Option<&FontOfText>,
 ) -> Option<FontDialogResult> {
     let mut win = Window::default().with_size(440, 438).with_label("Font");
     win.make_modal(true);
@@ -174,8 +183,8 @@ pub fn show_font_dialog_with(
         checks.push((c, *attr));
     }
     let mut hidden = CheckButton::new(360, 118, 70, 22, "Hidden");
-    match hidden_now {
-        Some(on) => hidden.set_value(on),
+    match text {
+        Some(t) => hidden.set_value(t.hidden),
         None => grey(&mut hidden, "Text can be hidden with Format > Font only"),
     }
     appearance.end();
@@ -204,8 +213,11 @@ pub fn show_font_dialog_with(
     let mut spaces = CheckButton::new(254, 216, 80, 22, "Spaces");
     spaces.set_value(true);
     let mut tabs = CheckButton::new(358, 216, 60, 22, "Tabs");
-    for c in [&mut spaces, &mut tabs] {
-        grey(c, "Not available: wordexact underlines spaces and not tabs, which is WP's default");
+    for (i, c) in [&mut spaces, &mut tabs].into_iter().enumerate() {
+        match text {
+            Some(t) => c.set_value(t.underlined[i]),
+            None => grey(c, "Only for the text, with Format > Font"),
+        }
     }
     underline.end();
 
@@ -242,7 +254,19 @@ pub fn show_font_dialog_with(
     let mut font_map = Button::new(248, 324, 64, 22, "Font Map...");
     grey(&mut font_map, "Not available: wordexact chooses printer fonts by itself");
     let mut initial = Button::new(362, 324, 70, 22, "Initial Font...");
-    grey(&mut initial, "Not available: use File > Document > Default Font");
+    let chosen_initial: Rc<RefCell<Option<(String, f64)>>> = Rc::default();
+    match text {
+        Some(t) => {
+            let (faces, now, chosen) = (faces.to_vec(), t.initial.clone(), chosen_initial.clone());
+            initial.set_callback(move |_| {
+                let (family, size) = chosen.borrow().as_ref().map_or(now.clone(), |(f, pt)| (f.clone(), (pt * 50.0) as u32));
+                if let Some(new) = show_font_dialog(&faces, &family, size, &[]) {
+                    *chosen.borrow_mut() = Some((new.family, new.size_pt));
+                }
+            });
+        }
+        None => grey(&mut initial, "This is the initial font, or one of a style"),
+    }
     let mut resulting = Frame::new(8, 352, 300, 18, "");
     resulting.set_align(Align::Left | Align::Inside);
     let mut install = Button::new(358, 354, 74, 22, "Install Fonts...");
@@ -333,6 +357,8 @@ pub fn show_font_dialog_with(
         color_rgb,
         attrs: out,
         hidden: hidden.value(),
+        underlined: [spaces.value(), tabs.value()],
+        initial: chosen_initial.take(),
     })
 }
 
@@ -345,39 +371,73 @@ struct OutputOptions {
     collate: bool,
     duplex: i32,
     spool: String,
+    summary: bool,
+    /// 0 both, 1 odd, 2 even.
+    odd_even: i32,
 }
 
-fn show_output_options(current: &OutputOptions) -> Option<OutputOptions> {
-    let mut win = Window::default().with_size(330, 190).with_label("Output Options");
+fn show_output_options(current: &OutputOptions, has_summary: bool) -> Option<OutputOptions> {
+    let mut win = Window::default().with_size(330, 246).with_label("Output Options");
     win.make_modal(true);
-    let mut reverse = CheckButton::new(12, 10, 300, 22, "Print in Reverse Order (Back to Front)");
+    let mut summary = CheckButton::new(12, 10, 300, 22, "Print Document Summary");
+    summary.set_value(current.summary);
+    if !has_summary {
+        grey(&mut summary, "This document has no summary (File > Properties > Document Summary)");
+    }
+    let mut odd_even = Choice::new(130, 92, 186, 22, "Print Odd/Even Pages:");
+    odd_even.set_text_size(DIALOG_PX);
+    odd_even.add_choice("Both|Odd|Even");
+    odd_even.set_value(current.odd_even);
+    let mut reverse = CheckButton::new(12, 36, 300, 22, "Print in Reverse Order (Back to Front)");
     reverse.set_value(current.reverse);
-    let mut collate = CheckButton::new(12, 36, 300, 22, "Collate Copies");
+    let mut collate = CheckButton::new(12, 62, 300, 22, "Collate Copies");
     collate.set_value(current.collate);
-    let mut duplex = Choice::new(130, 66, 186, 22, "Two-Sided Printing:");
+    let mut duplex = Choice::new(130, 120, 186, 22, "Two-Sided Printing:");
     duplex.set_text_size(DIALOG_PX);
     duplex.add_choice("Off|Long Edge|Short Edge");
     duplex.set_value(current.duplex);
-    let mut spool = Input::new(130, 96, 186, 22, "Print to File:");
+    let mut spool = Input::new(130, 148, 186, 22, "Print to File:");
     spool.set_text_size(DIALOG_PX);
     spool.set_value(&current.spool);
     spool.set_tooltip("A file name sends the print data there instead of to the printer");
-    separator(136, 330);
-    let ok = ReturnButton::new(12, 150, 56, 28, "OK");
-    let cancel = Button::new(140, 152, 52, 26, "Cancel");
-    let _help = help_button(268, 152, 48, 26);
+    separator(190, 330);
+    let ok = ReturnButton::new(12, 204, 56, 28, "OK");
+    let cancel = Button::new(140, 206, 52, 26, "Cancel");
+    let _help = help_button(268, 206, 48, 26);
     small_labels(&win);
     crate::dialogs::run_modal(win, ok, cancel).then(|| OutputOptions {
         reverse: reverse.value(),
         collate: collate.value(),
         duplex: duplex.value(),
         spool: spool.value(),
+        summary: summary.value(),
+        odd_even: odd_even.value(),
     })
+}
+
+/// "Document on Disk": the file to print. WP asks for pages here too; those of wordexact's dialog
+/// are for the open document.
+fn ask_document_on_disk() -> Option<PathBuf> {
+    let name = crate::file_forms::ask_path("Document on Disk", "Filename:", "")?;
+    let path = PathBuf::from(&name);
+    if name.is_empty() {
+        return None;
+    }
+    if !path.is_file() {
+        crate::dialogs::show_error_dialog(&format!("File not found -- {name}"));
+        return None;
+    }
+    Some(path)
 }
 
 /// WP's Print dialog: Current Printer with Select..., Print Selection, Copies, Document
 /// Settings, Initialize..., Output Options..., OK, Cancel, Help.
-pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<PrintExportDialogResult> {
+pub fn show_print_dialog(
+    current_page: usize,
+    total_pages: usize,
+    has_summary: bool,
+    has_selection: bool,
+) -> Option<PrintExportDialogResult> {
     let printers = wp_core::list_printers();
     let mut win = Window::default().with_size(335, 339).with_label("Print");
     win.make_modal(true);
@@ -420,8 +480,10 @@ pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<Prin
     {
         let mut r = RadioRoundButton::new(12, 78 + 27 * i as i32, 114, 22, None).with_label(label);
         r.set_value(i == 0);
-        if i >= 3 {
-            grey(&mut r, "Not available: wordexact prints the open document by pages");
+        if i == 4 && !has_summary {
+            grey(&mut r, "This document has no summary (File > Properties > Document Summary)");
+        } else if i == 5 && !has_selection {
+            grey(&mut r, "No text is selected");
         }
         radios.push(r);
     }
@@ -452,7 +514,7 @@ pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<Prin
     print_color.set_value(0);
     grey(&mut print_color, "Not available, as in WP for a printer without colour");
     let mut no_graphics = CheckButton::new(144, 214, 170, 22, "Do Not Print Graphics");
-    grey(&mut no_graphics, "Not available: graphics are always printed");
+    no_graphics.set_tooltip("Pictures and charts are left out; their places stay empty");
     settings.end();
 
     let mut pages = Input::new(70, 250, 58, 22, "Pages:");
@@ -467,7 +529,7 @@ pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<Prin
         let options = Rc::clone(&options);
         output.set_callback(move |_| {
             let now = options.borrow().clone();
-            if let Some(next) = show_output_options(&now) {
+            if let Some(next) = show_output_options(&now, has_summary) {
                 *options.borrow_mut() = next;
             }
         });
@@ -483,15 +545,29 @@ pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<Prin
         let result = Rc::clone(&result);
         let mut w = win.clone();
         ok.set_callback(move |_| {
-            let page_subset = match radios.iter().position(|r| r.value()) {
+            let o = options.borrow().clone();
+            let selection = radios.iter().position(|r| r.value());
+            let what = match selection {
+                Some(3) => match ask_document_on_disk() {
+                    Some(path) => PrintWhat::File(path),
+                    None => return,
+                },
+                Some(4) => PrintWhat::Summary,
+                Some(5) => PrintWhat::SelectedText,
+                _ => PrintWhat::Document,
+            };
+            let page_subset = match selection {
                 Some(1) => wp_core::PageSubset::Pages(vec![current_page.max(1)]),
                 Some(2) => match wp_core::PageSubset::parse(&pages.value()) {
                     Ok(s) => s,
                     Err(e) => return crate::dialogs::show_error_dialog(&e.to_string()),
                 },
-                _ => wp_core::PageSubset::All,
+                _ => match o.odd_even {
+                    1 => wp_core::PageSubset::OddOnly,
+                    2 => wp_core::PageSubset::EvenOnly,
+                    _ => wp_core::PageSubset::All,
+                },
             };
-            let o = options.borrow().clone();
             *result.borrow_mut() = Some(PrintExportDialogResult {
                 options: wp_core::ExportOptions {
                     font_embed_mode: wp_core::FontEmbedMode::EmbedType1,
@@ -508,6 +584,9 @@ pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<Prin
                     _ => wp_core::DuplexMode::Simplex,
                 },
                 spool_to_file: Some(o.spool.trim()).filter(|s| !s.is_empty()).map(PathBuf::from),
+                what,
+                no_graphics: no_graphics.value(),
+                with_summary: o.summary,
             });
             w.hide();
         });
@@ -525,278 +604,6 @@ pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<Prin
     out
 }
 
-// ---- Open (F4) and Save As (F3) ----
-
-/// A directory as WP's file dialog lists it: files on the left, directories on the right.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Listing {
-    pub files: Vec<String>,
-    pub dirs: Vec<String>,
-    /// Sum of the sizes of the files.
-    pub bytes: u64,
-}
-
-/// Read `dir`: names sorted, hidden entries left out unless `hidden`.
-pub fn list_dir(dir: &Path, hidden: bool) -> Listing {
-    let mut out = Listing::default();
-    let Ok(entries) = std::fs::read_dir(dir) else { return out };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') && !hidden {
-            continue;
-        }
-        match e.metadata() {
-            Ok(m) if m.is_dir() => out.dirs.push(name),
-            Ok(m) => {
-                out.bytes += m.len();
-                out.files.push(name);
-            }
-            Err(_) => {}
-        }
-    }
-    out.files.sort_by_key(|n| n.to_lowercase());
-    out.dirs.sort_by_key(|n| n.to_lowercase());
-    out
-}
-
-/// What a name typed into the Filename field means in `dir`.
-pub fn typed_path(dir: &Path, typed: &str) -> PathBuf {
-    let typed = typed.trim();
-    match typed.strip_prefix("~/").zip(std::env::var_os("HOME")) {
-        Some((rest, home)) => PathBuf::from(home).join(rest),
-        None => dir.join(typed),
-    }
-}
-
-/// The formats of the File Format list of Save As, with the extension that selects them.
-const SAVE_FORMATS: [(&str, &str); 4] =
-    [("WordPerfect 6.x/7/8", "wpd"), ("Rich Text Format (RTF)", "rtf"), ("HTML", "html"), ("ASCII Text", "txt")];
-
-fn show_file_dialog(save: bool, start: &Path, preset: &str) -> Option<PathBuf> {
-    let title = if save { "Save As" } else { "Open" };
-    let h = if save { 523 } else { 462 };
-    let mut win = Window::default().with_size(505, h).with_label(title);
-    win.make_modal(true);
-
-    let mut menu = MenuBar::new(0, 0, 505, 26, "");
-    menu.set_frame(FrameType::UpBox);
-    let hidden = Rc::new(Cell::new(false));
-    let refresh: Rc<RefCell<Box<dyn FnMut()>>> = Rc::new(RefCell::new(Box::new(|| {})));
-    for item in ["&Files/Copy...", "&Files/Move\\/Rename...", "&Files/Delete...", "&Search/QuickFinder...", "&Search/Name Search"] {
-        // Not available: wordexact's dialog chooses a file and does not manage files.
-        menu.add(item, fltk::enums::Shortcut::None, MenuFlag::Inactive, |_| {});
-    }
-    {
-        let (hidden, refresh) = (Rc::clone(&hidden), Rc::clone(&refresh));
-        menu.add("&Display/Hidden Files", fltk::enums::Shortcut::None, MenuFlag::Toggle, move |_| {
-            hidden.set(!hidden.get());
-            (refresh.borrow_mut())();
-        });
-    }
-
-    heading(12, 36, 200, if save { "Filename/Current Selection:" } else { "Current Selection:" });
-    let mut name = Input::new(12, 56, 230, 22, "");
-    name.set_text_size(DIALOG_PX);
-    name.set_value(preset);
-    heading(262, 36, 200, "Current Directory:");
-    let mut dir_label = Frame::new(262, 56, 232, 22, "");
-    dir_label.set_align(Align::Left | Align::Inside | Align::Clip);
-
-    heading(12, 94, 200, "File List (Regular Mode)");
-    let mut files = HoldBrowser::new(12, 110, 232, 186, "");
-    files.set_text_size(DIALOG_PX);
-    heading(262, 94, 200, "Directory List");
-    let mut dirs = HoldBrowser::new(262, 110, 232, 186, "");
-    dirs.set_text_size(DIALOG_PX);
-
-    heading(12, 314, 200, "Name Search:");
-    let mut search = Input::new(12, 332, 232, 24, "");
-    search.set_text_size(DIALOG_PX);
-    let mut view = Button::new(262, 334, 40, 22, "View...");
-    grey(&mut view, "Not available: wordexact has no file viewer");
-    let mut finder = Button::new(422, 334, 72, 22, "QuickFinder...");
-    grey(&mut finder, "Not available: wordexact has no QuickFinder index");
-    let mut counts = Frame::new(12, 368, 232, 36, "");
-    counts.set_frame(FrameType::EngravedFrame);
-    let mut toggles = Group::new(262, 368, 232, 36, "");
-    toggles.set_frame(FrameType::EngravedFrame);
-    let mut show_dirs = CheckButton::new(268, 375, 110, 22, "Directory List");
-    show_dirs.set_value(true);
-    let mut quicklist = CheckButton::new(428, 375, 64, 22, "QuickList");
-    grey(&mut quicklist, "Not available: wordexact keeps no QuickList of directories");
-    toggles.end();
-    {
-        let mut dirs = dirs.clone();
-        show_dirs.set_callback(move |c| if c.value() { dirs.show() } else { dirs.hide() });
-    }
-
-    let mut format = Choice::new(84, 432, 250, 24, "File Format:");
-    format.set_text_size(DIALOG_PX);
-    let mut with_password = CheckButton::new(366, 433, 126, 22, "Save with Password");
-    if save {
-        let mut options = Frame::new(12, 422, 482, 44, "Save Options");
-        options.set_frame(FrameType::EngravedFrame);
-        options.set_align(Align::TopLeft);
-        options.set_label_font(Font::HelveticaBold);
-        for (label, _) in SAVE_FORMATS {
-            format.add_choice(&label.replace('/', "\\/"));
-        }
-        format.set_value(0);
-        grey(&mut with_password, "Use File > Save Password-Protected... to give the document a password");
-    } else {
-        format.hide();
-        with_password.hide();
-    }
-
-    separator(h - 56, 505);
-    let mut ok = ReturnButton::new(12, h - 40, 56, 28, if save { "OK" } else { "Open" });
-    let mut cancel = Button::new(228, h - 38, 52, 26, "Cancel");
-    let _help = help_button(446, h - 38, 48, 26);
-    small_labels(&win);
-    menu.set_text_size(DIALOG_PX);
-
-    let dir = Rc::new(RefCell::new(if start.is_dir() { start.to_path_buf() } else { PathBuf::from("/") }));
-    *refresh.borrow_mut() = {
-        let (dir, hidden) = (Rc::clone(&dir), Rc::clone(&hidden));
-        let (mut files, mut dirs, mut dir_label, mut counts) = (files.clone(), dirs.clone(), dir_label.clone(), counts.clone());
-        Box::new(move || {
-            let here = dir.borrow().clone();
-            let listing = list_dir(&here, hidden.get());
-            files.clear();
-            listing.files.iter().for_each(|f| files.add(&f.replace('@', "@@")));
-            dirs.clear();
-            dirs.add(".  Current");
-            dirs.add("..  Parent");
-            listing.dirs.iter().for_each(|d| dirs.add(&d.replace('@', "@@")));
-            let mut shown = here.display().to_string();
-            if !shown.ends_with('/') {
-                shown.push('/');
-            }
-            dir_label.set_label(&shown);
-            counts.set_label(&format!(
-                "Files: {}     Dirs: {}     Usage: {} Bytes",
-                listing.files.len(),
-                listing.dirs.len() + 2,
-                listing.bytes
-            ));
-        })
-    };
-    (refresh.borrow_mut())();
-
-    let result: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
-    // OK with a directory in the field goes there; with a file name it answers.
-    let accept: Rc<RefCell<Box<dyn FnMut()>>> = {
-        let (dir, refresh, result) = (Rc::clone(&dir), Rc::clone(&refresh), Rc::clone(&result));
-        let (mut name, format, mut w) = (name.clone(), format.clone(), win.clone());
-        Rc::new(RefCell::new(Box::new(move || {
-            let typed = name.value();
-            if typed.trim().is_empty() {
-                return;
-            }
-            let mut path = typed_path(&dir.borrow(), &typed);
-            if path.is_dir() {
-                *dir.borrow_mut() = path.canonicalize().unwrap_or(path);
-                name.set_value("");
-                return (refresh.borrow_mut())();
-            }
-            if save {
-                let ext = SAVE_FORMATS[format.value().clamp(0, 3) as usize].1;
-                if format.value() > 0 && path.extension().is_none() {
-                    path.set_extension(ext);
-                }
-                if path.exists() {
-                    let msg = format!("{} already exists. Replace it?", path.display());
-                    if dialog::choice2_default(&msg, "No", "Yes", "") != Some(1) {
-                        return;
-                    }
-                }
-            } else if !path.is_file() {
-                return crate::dialogs::show_error_dialog(&format!("File not found -- {}", path.display()));
-            }
-            *result.borrow_mut() = Some(path);
-            w.hide();
-        })))
-    };
-    {
-        let accept = Rc::clone(&accept);
-        ok.set_callback(move |_| (accept.borrow_mut())());
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-    {
-        // A click names the file, a double click takes it.
-        let (mut name, accept) = (name.clone(), Rc::clone(&accept));
-        files.set_callback(move |l| {
-            if let Some(t) = l.selected_text() {
-                name.set_value(&t.replace("@@", "@"));
-                if app::event_clicks() {
-                    (accept.borrow_mut())();
-                }
-            }
-        });
-    }
-    {
-        let (dir, refresh) = (Rc::clone(&dir), Rc::clone(&refresh));
-        dirs.set_callback(move |l| {
-            if !app::event_clicks() {
-                return;
-            }
-            let here = dir.borrow().clone();
-            let next = match l.value() {
-                0 | 1 => return,
-                2 => here.parent().map(Path::to_path_buf).unwrap_or(here),
-                _ => here.join(l.selected_text().unwrap_or_default().replace("@@", "@")),
-            };
-            *dir.borrow_mut() = next;
-            (refresh.borrow_mut())();
-        });
-    }
-    {
-        // Name Search: the first file that starts with what is typed.
-        let (mut files, mut name) = (files.clone(), name.clone());
-        search.set_trigger(CallbackTrigger::Changed);
-        search.set_callback(move |s| {
-            let typed = s.value().to_lowercase();
-            for i in 1..=files.size() {
-                let entry = files.text(i).unwrap_or_default().replace("@@", "@");
-                if !typed.is_empty() && entry.to_lowercase().starts_with(&typed) {
-                    files.select(i);
-                    files.middle_line(i);
-                    name.set_value(&entry);
-                    break;
-                }
-            }
-        });
-    }
-    let _ = name.take_focus();
-    let _ = name.set_position(0);
-    let _ = name.set_mark(name.value().len() as i32);
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// WP's Open dialog (F4), opened on `dir` (the directory of the document in the window) or on
-/// the current directory.
-pub fn open_file_dialog(dir: Option<&Path>) -> Option<PathBuf> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    show_file_dialog(false, dir.filter(|d| d.is_dir()).unwrap_or(&cwd), "")
-}
-
-/// WP's Save As dialog (F3), opened on the directory and name of `suggested`.
-pub fn save_file_dialog(suggested: Option<&Path>) -> Option<PathBuf> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let dir = suggested.and_then(Path::parent).filter(|d| d.is_dir()).map(Path::to_path_buf).unwrap_or(cwd);
-    let name = suggested.and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or("");
-    show_file_dialog(true, &dir, name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -807,24 +614,5 @@ mod tests {
         assert_eq!(size_text(485), "9.7");
         assert_eq!(size_text(525), "10.5");
         assert_eq!(size_text(601), "12.02");
-    }
-
-    #[test]
-    fn a_directory_is_listed_as_files_and_directories_without_hidden_entries() {
-        let dir = std::env::temp_dir().join(format!("wx_list_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("Sub")).unwrap();
-        std::fs::write(dir.join("b.wpd"), b"12345").unwrap();
-        std::fs::write(dir.join("A.txt"), b"1").unwrap();
-        std::fs::write(dir.join(".hidden"), b"1").unwrap();
-        let l = list_dir(&dir, false);
-        assert_eq!((l.files.clone(), l.dirs.clone(), l.bytes), (vec!["A.txt".to_string(), "b.wpd".to_string()], vec!["Sub".to_string()], 6));
-        assert_eq!(list_dir(&dir, true).files.len(), 3);
-        assert_eq!(typed_path(&dir, " b.wpd "), dir.join("b.wpd"));
-        // A full path stands for itself ("/etc/x" is not one on Windows, where it lacks a drive).
-        let full = dir.join("Sub").join("x");
-        assert_eq!(typed_path(&dir, full.to_str().unwrap()), full);
-        assert_eq!(list_dir(&dir.join("missing"), false), Listing::default());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

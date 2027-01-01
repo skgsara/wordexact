@@ -33,6 +33,10 @@ pub trait MergeHost {
     fn keyboard(&mut self, _prompt: &str) -> Option<String> {
         None
     }
+    /// Variables that have a value before the merge begins.
+    fn variables(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
     /// The answer to `GETSTRING`.
     fn get_string(&mut self, _prompt: &str, _title: &str) -> Option<String> {
         None
@@ -251,11 +255,12 @@ pub fn run_merge(
     adopt_fields(&mut doc, &mut data);
     let total_records = data.records.len();
     let copies = opts.copies_per_record.max(1);
+    let first_variables = host.variables().iter().map(|(k, v)| (variable_key(k), text_tokens(v))).collect();
     let mut merge = Merge {
         host,
         prefix: doc.clone(),
         sources: vec![Source { data: Rc::new(data), record: 0, selected }],
-        variables: BTreeMap::new(),
+        variables: first_variables,
         files: BTreeMap::new(),
         date: opts.fixed_date.clone().unwrap_or_else(crate::dates::today_long),
         page_off: !opts.separate_pages,

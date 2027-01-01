@@ -1137,6 +1137,10 @@ impl TableLook {
         }
     }
 
+    pub(crate) fn has_default_line(&self) -> bool {
+        self.default_line.is_some()
+    }
+
     /// The lines drawn inside the cell for side `side`, given the matching side of its neighbour
     /// (`None` at the edge of the table or page).
     fn resolve<'a>(&'a self, cell: &'a CellLook, side: usize, neighbor: Option<&Side>) -> Option<&'a LineLook> {

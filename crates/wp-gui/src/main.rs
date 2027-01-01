@@ -17,6 +17,10 @@ mod console;
 mod dialogs;
 mod expert;
 mod file_lock;
+mod file_actions;
+mod file_dialog;
+mod file_forms;
+mod file_tools;
 mod format_actions;
 mod format_dialogs;
 mod format_forms;
@@ -1320,11 +1324,23 @@ fn save_as(state: &Rc<RefCell<AppState>>) -> Option<Result<usize, String>> {
             st.document_display_name(st.active_document_index()),
         )
     };
-    let target = wp_dialogs::save_file_dialog(suggested.as_deref())?;
-    let ext_format = target
-        .extension()
-        .and_then(|e| e.to_str())
-        .and_then(wp_core::DocumentFormat::from_name);
+    let target = file_actions::ask_save_as(state, suggested.as_deref())?;
+    let (chosen, with_password, target) = (target.format, target.password, target.path);
+    let ext_format = chosen.or_else(|| {
+        target
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(wp_core::DocumentFormat::from_name)
+    });
+    if with_password {
+        let pw = dialogs::show_password_dialog("Password Protection", "Password for this file:")?;
+        let res = state.borrow_mut().save_document_file(
+            &target,
+            Some(wp_core::DocumentFormat::WpdEncrypted),
+            Some(&pw),
+        );
+        return Some(res);
+    }
     // Only the WordPerfect 6/7/8 writer can encrypt.
     let keep = match password {
         Some(pw) if matches!(ext_format, None | Some(wp_core::DocumentFormat::Wpd68)) => {
@@ -1341,7 +1357,7 @@ fn save_as(state: &Rc<RefCell<AppState>>) -> Option<Result<usize, String>> {
     };
     let res = state
         .borrow_mut()
-        .save_document_file(&target, None, keep.as_deref());
+        .save_document_file(&target, chosen, keep.as_deref());
     Some(res)
 }
 
@@ -1680,10 +1696,7 @@ fn main() {
                     need_full_redraw = true;
                 }
                 UiAction::OpenDoc => {
-                    let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
-                    if let Some(path) = wp_dialogs::open_file_dialog(doc_dir.as_deref()) {
-                        need_full_redraw |= open_asking(&st_rc, &path);
-                    }
+                    need_full_redraw |= file_actions::open(&st_rc, false);
                 }
                 UiAction::CloseDoc => {
                     let active = st_rc.borrow().active_document_index();
@@ -1827,7 +1840,13 @@ fn main() {
                             .to_string();
                         (cur, total, stem)
                     };
-                    if let Some(req) = wp_dialogs::show_print_dialog(cur_pg, total_pg) {
+                    let (has_summary, has_selection) = {
+                        let st = st_rc.borrow();
+                        (st.document().document_summary().is_some(), st.normalized_selection().is_some())
+                    };
+                    if let Some(req) =
+                        wp_dialogs::show_print_dialog(cur_pg, total_pg, has_summary, has_selection)
+                    {
                         let opts = wp_core::PrintJobOptions {
                             printer_name: req.printer_name,
                             copies: req.copies,
@@ -1843,7 +1862,7 @@ fn main() {
                             dry_run: false,
                             spool_to_file: req.spool_to_file,
                         };
-                        let res = st_rc.borrow().print_active_document(&opts);
+                        let res = file_actions::print_as_asked(&st_rc, &req.what, req.no_graphics, req.with_summary, &opts);
                         match res {
                             Ok(rep) => report_output_done(&st_rc, format!(
                                 "Printed ({} bytes, {})",
@@ -2694,8 +2713,7 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::InsertFile => {
-                    let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
-                    if let Some(path) = wp_dialogs::open_file_dialog(doc_dir.as_deref()) {
+                    if let Some(path) = file_actions::pick(&st_rc) {
                         let res = st_rc.borrow_mut().insert_file(&path);
                         if let Err(e) = res {
                             dialogs::show_error_dialog(&e);
@@ -2728,6 +2746,7 @@ fn main() {
                     }
                 }
                 UiAction::Format(action) => need_full_redraw |= format_actions::run(action, &st_rc),
+                UiAction::File(action) => need_full_redraw |= file_actions::run(action, &st_rc),
                 UiAction::ShowParagraphFormatDialog => {
                     let now = st_rc.borrow().document().paragraph_format_at_cursor();
                     if let Some(spec) = dialogs::show_paragraph_format_dialog(&now) {
@@ -2913,11 +2932,25 @@ fn main() {
                     };
                     let _ = resolved;
                     let faces = st_rc.borrow().font_faces();
-                    let hidden = st_rc.borrow().in_hidden_text();
-                    if let Some(res) = wp_dialogs::show_font_dialog_with(&faces, &family, size_50pt, &active_attrs, Some(hidden)) {
-                        if res.hidden != hidden {
+                    let text = {
+                        let st = st_rc.borrow();
+                        let (initial, size) = st.initial_font();
+                        wp_dialogs::FontOfText { hidden: st.in_hidden_text(), underlined: st.underline_options(), initial: (initial, size) }
+                    };
+                    if let Some(mut res) = wp_dialogs::show_font_dialog_with(&faces, &family, size_50pt, &active_attrs, Some(&text)) {
+                        if let Some((initial, pt)) = res.initial.take() {
+                            // Text that had the old initial font, and was given no other, has the new one.
+                            let untouched = res.family == family && (res.size_pt * 50.0).round() as u32 == size_50pt;
+                            st_rc.borrow_mut().set_default_font(&initial, pt);
+                            if untouched {
+                                let (family, size, _) = st_rc.borrow().active_font_info();
+                                (res.family, res.size_pt) = (family, f64::from(size) / 50.0);
+                            }
+                        }
+                        if res.hidden != text.hidden {
                             st_rc.borrow_mut().toggle_hidden_text();
                         }
+                        st_rc.borrow_mut().set_underline_options(res.underlined);
                         st_rc.borrow_mut().apply_font_selection(
                             &res.family,
                             res.size_pt,
@@ -3237,9 +3270,9 @@ fn main() {
                         "Enter password to encrypt this .wpd file:",
                     ) {
                         let suggested = st_rc.borrow().save_as_suggestion();
-                        if let Some(path) = wp_dialogs::save_file_dialog(suggested.as_deref()) {
+                        if let Some(target) = file_actions::ask_save_as(&st_rc, suggested.as_deref()) {
                             let res = st_rc.borrow_mut().save_document_file(
-                                &path,
+                                &target.path,
                                 Some(wp_core::DocumentFormat::WpdEncrypted),
                                 Some(&pw),
                             );

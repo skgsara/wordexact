@@ -5392,7 +5392,7 @@ fn layout_region_lines(
                 idx += 1;
                 continue;
             }
-            if break_on_hcol && rv.group == 0xD0 && rv.subgroup == 0x1A {
+            if break_on_hcol && ends_the_columns(tokens, idx) {
                 if !current.is_empty() || ends_in_empty_line(tokens, &lines) {
                     let fb = default_metrics_for(&state, metrics);
                     if let Some(max_y) = stop_at_y {
@@ -6734,6 +6734,29 @@ struct ColumnsPageOutput {
     notes: ColumnNotes,
 }
 
+/// Whether the code at `at` is one of the hard columns WP writes where columns end (`D0 1A`): only
+/// codes stand between it and the end of the columns. With text behind it, it is a break like any
+/// other. WP 8.1 writes such files when it opens a WP 5.1 file with margins set within columns.
+fn ends_the_columns(tokens: &TokenBuffer, at: usize) -> bool {
+    let code = |i: usize| match &tokens[i] {
+        Token::RawVariable(rv) => Some(rv),
+        _ => None,
+    };
+    if !code(at).is_some_and(|rv| rv.is_terminating_hard_column()) {
+        return false;
+    }
+    for i in at + 1..tokens.len() {
+        match (code(i), &tokens[i]) {
+            (_, Token::HardPage) => return true,
+            (Some(rv), _) if rv.is_hard_page() || rv.column_def_info().is_some() => return true,
+            (Some(rv), _) if rv.is_terminating_hard_column() => {}
+            (_, t) if t.is_paragraph_end() || t.to_plain_text().is_some() => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 /// End of the column text that starts at `start_tok` (next Column Define/Off, HardPage, or EOF).
 fn columns_region_end(tokens: &TokenBuffer, start_tok: usize) -> usize {
     (start_tok..tokens.len())
@@ -6991,7 +7014,7 @@ fn layout_columns_on_page(
             let mut cs = start_tok;
             for i in start_tok..region_end {
                 if let Token::RawVariable(rv) = &tokens[i] {
-                    if rv.group == 0xD0 && rv.subgroup == 0x1A {
+                    if ends_the_columns(tokens, i) {
                         if i > cs || cells.is_empty() {
                             cells.push((cs, i));
                         }

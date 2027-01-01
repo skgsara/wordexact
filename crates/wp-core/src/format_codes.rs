@@ -31,6 +31,25 @@ impl Default for ParagraphFormatSpec {
     }
 }
 
+impl ParagraphFormatSpec {
+    /// Take over the value of a paragraph format code; others change nothing.
+    pub fn apply(&mut self, rv: &RawVariableFunction) {
+        let Some(data) = new_value(rv, 0xD3, rv.subgroup) else { return };
+        let short = || data.get(..2).map_or(0, |b| i16::from_le_bytes([b[0], b[1]]));
+        match rv.subgroup {
+            0x0A => {
+                if let Some(b) = data.first_chunk() {
+                    self.spacing_fp16 = u32::from_le_bytes(*b);
+                }
+            }
+            0x0B => self.first_line_wpu = short(),
+            0x0C => self.left_adjust_wpu = short(),
+            0x0D => self.right_adjust_wpu = short(),
+            _ => {}
+        }
+    }
+}
+
 fn code(group: u8, subgroup: u8, new: &[u8], old: &[u8]) -> RawVariableFunction {
     let mut body = vec![0x00];
     body.extend((new.len() as u16).to_le_bytes());
