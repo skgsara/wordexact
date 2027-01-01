@@ -5,8 +5,9 @@ use super::boxes::style_rules;
 use super::{LayoutBoxContent, LayoutGraphicsBox, LineBreakKind, LayoutLine, LayoutRect, LayoutRule, LayoutState};
 use crate::codes::{BoxAnchor, BoxWrapType, GraphicsBoxKind, RawVariableFunction};
 use crate::document::Document;
-use crate::fill::FillPattern;
-use crate::native_graphics::{line_between_columns, read_border, read_fill, Border, LineStyle};
+use crate::border_styles::own_colors;
+use crate::fill::{FillKind, FillPattern};
+use crate::native_graphics::{line_between_columns, read_border, read_fill_in, tint, Border, LineStyle};
 use std::sync::Arc;
 
 /// Space WP sets by itself between the lines of a frame and the text.
@@ -29,14 +30,20 @@ pub(super) struct ParagraphBorder {
 /// A fill: its color, or its average color and how it is painted.
 pub(super) type Fill = ([u8; 3], Option<FillPattern>);
 
-/// Border and fill of a Paragraph Border or Page Border code.
+/// Border and fill of a Paragraph Border or Page Border code. WP shows nothing for a fill that
+/// changes from one colour to another, neither on the screen nor in print.
 pub(super) fn read_pids(rv: &RawVariableFunction, doc: &Document) -> (Option<Border>, Option<Fill>) {
     let pids = rv.prefix_ids();
     let prefix = doc.wpd_prefix();
     let pid = |n: usize| pids.get(n).copied().filter(|&p| p != 0);
-    let border = pid(0).zip(prefix).and_then(|(p, prefix)| read_border(prefix, p));
-    let fill = pid(1).zip(prefix).and_then(|(p, prefix)| read_fill(prefix, p));
-    (border, fill)
+    let (border_color, fill_colors) = own_colors(rv).unwrap_or_default();
+    let mut border = pid(0).zip(prefix).and_then(|(p, prefix)| read_border(prefix, p));
+    if let (Some(border), Some([r, g, b, shade])) = (&mut border, border_color) {
+        let lines = border.edges.iter_mut().flatten().flat_map(|edge| &mut edge.lines);
+        lines.for_each(|line| line.rgb = tint([r, g, b], shade));
+    }
+    let fill = pid(1).zip(prefix).and_then(|(p, prefix)| read_fill_in(prefix, p, fill_colors));
+    (border, fill.filter(|f| !matches!(f.1, Some(FillPattern { kind: FillKind::Gradient { .. }, .. }))))
 }
 
 impl ParagraphBorder {

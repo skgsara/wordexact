@@ -226,6 +226,11 @@ impl LayoutState {
             lm.ascender_wpu = height * 3 / 4;
             lm.descender_wpu = lm.ascender_wpu - height;
         }
+        if self.leading_wpu != 0 {
+            let added = self.leading_wpu.max(1 - lm.line_height_wpu);
+            lm.line_height_wpu += added;
+            lm.descender_wpu -= added;
+        }
         lm
     }
 }

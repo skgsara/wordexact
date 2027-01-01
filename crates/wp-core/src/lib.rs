@@ -50,6 +50,7 @@ pub mod refs;
 mod table_edit;
 pub mod table_formula;
 pub mod sheet;
+pub mod typesetting;
 pub mod undo;
 pub mod units;
 pub mod fill;

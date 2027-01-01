@@ -1119,6 +1119,7 @@ impl RawVariableFunction {
     /// see `docs/re/22-real-file-comparison.md`; codes WP itself does not show are listed there.
     fn wp_code_name(&self) -> Option<&'static str> {
         Some(match (self.group, self.subgroup) {
+            (0xD1, 0x0F) => "Binding Width",
             (0xD1, 0x10) => "Pg Border",
             (0xD1, 0x18) => "Pg Num Fmt",
             // These raise and lower the numbers that WP counts by itself.
@@ -4380,9 +4381,10 @@ impl Token {
             Token::RawVariable(v) => match (v.group, v.subgroup) {
                 // What the formatter notes beside line and page ends.
                 (0xE2, _) => true,
-                // Binding offset; the ends of a table row's visible part; the mark of a
+                // A binding offset of nothing; the ends of a table row's visible part; the mark of a
                 // style WP changed by itself; the state of its checks while typing.
-                (0xD1, 0x0F) | (0xD4, 0x10 | 0x11 | 0x54 | 0x5F) => true,
+                (0xD1, 0x0F) => v.binding_offset().is_none_or(|(_, width)| width == 0),
+                (0xD4, 0x10 | 0x11 | 0x54 | 0x5F) => true,
                 _ => false,
             },
             _ => false,

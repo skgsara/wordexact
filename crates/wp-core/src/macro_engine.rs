@@ -1688,6 +1688,7 @@ struct Interpreter {
     search_matches: usize,
     replacements: usize,
     graphics: Option<crate::macro_graphics::Draft>,
+    format: Option<crate::macro_format::Draft>,
     messages: Vec<String>,
     unknown_commands: Vec<String>,
     keep_blank_merge_lines: bool,
@@ -1715,6 +1716,7 @@ impl Interpreter {
             search_matches: 0,
             replacements: 0,
             graphics: None,
+            format: None,
             messages: Vec::new(),
             unknown_commands: Vec::new(),
             keep_blank_merge_lines: false,
@@ -2569,7 +2571,7 @@ impl Interpreter {
         if crate::macro_tables::run(&lower, &args, host.document_mut(), Self::parse_attr_enum) {
             return Ok(());
         }
-        if crate::macro_format::run(&lower, &args, host, Self::parse_attr_enum) {
+        if crate::macro_format::run(&mut self.format, &lower, &args, host, Self::parse_attr_enum) {
             return Ok(());
         }
         if crate::macro_tables::run_grid(&lower, &args, host) {

@@ -292,6 +292,7 @@ fn empty_sheet(page: &PageLayout, slot: &SheetSlot) -> PageLayout {
         footer_lines: Vec::new(),
         page_number_line: None,
         line_numbers: Vec::new(),
+        printer_commands: Vec::new(),
         lines: Vec::new(),
         watermark_lines: Default::default(),
         footnote_lines: Vec::new(),
@@ -331,6 +332,7 @@ fn add_page(sheet: &mut PageLayout, page: &PageLayout, slot: &SheetSlot) {
         link
     }));
     sheet.lines.extend(lines(&page.lines));
+    sheet.printer_commands.extend(page.printer_commands.iter().cloned());
     sheet.line_numbers.extend(lines(&page.line_numbers));
     sheet.header_lines.extend(lines(&page.header_lines));
     sheet.footer_lines.extend(lines(&page.footer_lines));

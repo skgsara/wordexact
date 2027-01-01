@@ -708,6 +708,9 @@ pub struct PageLayout {
     pub footer_lines: Vec<LayoutLine>,
     #[serde(default)]
     pub page_number_line: Option<LayoutLine>,
+    /// Text for a PostScript printer, each to be sent before the letter of a token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub printer_commands: Vec<(usize, Vec<u8>)>,
     /// Numbers of Line Numbering, each at the height of its line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub line_numbers: Vec<LayoutLine>,
@@ -1439,6 +1442,8 @@ struct LayoutState {
     letter_word_spacing: (u16, u16),
     /// Line height set by a code instead of the font's; 0 = automatic.
     fixed_line_wpu: i32,
+    /// Added to the height of every line (Line Height [Leading] Adjustment).
+    leading_wpu: i32,
     widow_orphan: bool,
     center_current_page: bool,
     center_pages: bool,
@@ -1632,6 +1637,7 @@ impl LayoutState {
             bound: [0; 4],
             letter_word_spacing: (100, 100),
             fixed_line_wpu: 0,
+            leading_wpu: 0,
             widow_orphan: false,
             center_current_page: false,
             center_pages: false,
@@ -1940,6 +1946,7 @@ impl LayoutState {
                             || rv.line_spacing_fp16().is_some()
                             || rv.text_color_rgb().is_some()
                             || rv.tab_set_def().is_some()
+                            || rv.leading_adjustment().is_some()
                             || line_numbers::is_code(rv)) =>
                 {
                     self.apply_inline_formatting_token(tok, doc);
@@ -2094,6 +2101,10 @@ impl LayoutState {
                         }
                         _ => self.base_size_50pt = sz.max(50),
                     }
+                    handled = true;
+                }
+                if let Some(leading) = raw.leading_adjustment() {
+                    self.leading_wpu = leading.into();
                     handled = true;
                 }
                 if let Some(cap) = raw.drop_cap() {
@@ -3526,6 +3537,7 @@ fn layout_subdocument(
         bound: page_state.bound,
         letter_word_spacing: (100, 100),
         fixed_line_wpu: 0,
+        leading_wpu: 0,
         widow_orphan: false,
         center_current_page: false,
         center_pages: false,
@@ -3971,6 +3983,32 @@ fn layout_subdocument(
             as i64
             * SUB_WPU_PER_WPU;
         let eff_cur_sub = current.end_sub(None, eff_max_sub);
+        let struck = match tok {
+            Token::RawVariable(rv) => rv.overstrike_chars().filter(|c| !c.is_empty()),
+            _ => None,
+        };
+        let items = struck.as_deref().map(|chars| overstrike_items(0, chars, &state, metrics, options));
+        for item in items.into_iter().flatten() {
+            push_pending(
+                item,
+                tok,
+                &mut current,
+                &mut cur_sub_wpu,
+                &mut last_char,
+                &mut last_break_after,
+                &mut lines,
+                &mut y_top_wpu,
+                &mut line_margin_left,
+                &mut line_margin_right,
+                &mut line_just,
+                &mut line_spacing_fp16,
+                &mut state,
+                &mut dummy_cursor,
+            );
+        }
+        if struck.is_some() {
+            continue;
+        }
         if let Some(mut it) = make_token_pending_item(
             tok,
             0,
@@ -4138,6 +4176,7 @@ fn build_page_number_line(
         bound: [0; 4],
         letter_word_spacing: (100, 100),
         fixed_line_wpu: 0,
+        leading_wpu: 0,
         widow_orphan: false,
         center_current_page: false,
         center_pages: false,
@@ -4272,6 +4311,11 @@ fn compute_page_chrome(
                 }
             }
         }
+    }
+    if let Some(first) = header_lines.first().filter(|_| doc.baseline_placement()) {
+        let up = state.margin_top_wpu - first.baseline_y_wpu;
+        shift_lines_y(&mut header_lines, up);
+        shift_rects_rules(&mut fills, &mut rules, 0, up);
     }
     if !header_lines.is_empty() {
         let sep_y = hdr_y + state.header_distance_wpu;
@@ -5240,6 +5284,10 @@ fn layout_region_lines(
             as i64
             * SUB_WPU_PER_WPU;
         let eff_cur_sub = current.end_sub(None, max_sub);
+        let overstrike = match tok {
+            Token::RawVariable(rv) => rv.overstrike_chars().filter(|c| !c.is_empty()),
+            _ => None,
+        };
         let items: Vec<PendingItem> = match note_text {
             _ if merge_text.is_some() => merge_text
                 .iter()
@@ -5255,6 +5303,9 @@ fn layout_region_lines(
                         it
                     })
                     .collect()
+            }
+            None if overstrike.is_some() => {
+                overstrike_items(idx, overstrike.as_deref().unwrap_or_default(), &state, metrics, options)
             }
             None => make_token_pending_item(
                 tok,
@@ -7420,6 +7471,10 @@ fn layout_single_page(
         let page_number_method = state.page_number_method;
 
         let mut y_top_wpu = chrome.body_top_wpu;
+        if doc.baseline_placement() {
+            // The first baseline of the page stands at the margin, not the top of the line.
+            y_top_wpu -= default_metrics_for(&state, metrics).ascender_wpu;
+        }
         let mut lines: Vec<LayoutLine> = Vec::new();
         let mut table_fills: Vec<LayoutRect> = Vec::new();
         let mut table_rules: Vec<LayoutRule> = Vec::new();
@@ -10009,6 +10064,11 @@ fn layout_single_page(
                 footer_lines: chrome.footer_lines,
                 page_number_line: chrome.page_number_line,
                 line_numbers,
+                printer_commands: crate::typesetting::commands_in(
+                    doc,
+                    page_start_tok..next_page_start_tok,
+                    f1_skip_depth_at_page_start,
+                ),
                 lines,
                 watermark_lines: chrome.watermark.lines,
                 footnote_lines,

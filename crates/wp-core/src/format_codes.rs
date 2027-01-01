@@ -5,6 +5,7 @@
 //! Every layout below was read from files made in live WP 8.1 (docs/re/32-format-menu-codes.md).
 //! Each code holds the new value, then the value that was in force before it.
 
+use crate::border_styles::BorderFill;
 use crate::codes::{ForcedPage, RawVariableFunction, Token};
 use crate::document::Document;
 
@@ -96,26 +97,10 @@ pub enum ParagraphBorderCode {
     Off,
 }
 
-/// Paragraph Border/Fill: the packets of the border and the fill (`0` for none of them).
-///
-/// After the two packet numbers WP keeps 14 zero bytes and `02 00 00 00`, then what its
-/// formatter notes for itself (the top of the paragraph and the height of its first line; in an
-/// `EndOfOne` code the size of the frame). wordexact writes zeros there, which WP fills in.
+/// A Paragraph Border code for the packets of a border and a fill, 0 for none; see
+/// `border_styles::border_code`.
 pub fn paragraph_border_code(border_pid: u16, fill_pid: u16, form: ParagraphBorderCode) -> RawVariableFunction {
-    use ParagraphBorderCode::*;
-    let (flags, pids, own, noted) = match form {
-        On => (0x80, [border_pid, fill_pid], 0, 20),
-        OnForOne => (0x87, [border_pid, fill_pid], 0, 20),
-        EndOfOne => (0x86, [0, 0], 7, 24),
-        Off => (0x80, [0, 0], 0, 20),
-    };
-    let mut body = vec![flags, 2];
-    body.extend(pids.iter().flat_map(|p| p.to_le_bytes()));
-    body.extend((18u16 + own).to_le_bytes());
-    body.extend([0; 14]);
-    body.extend([2, 0, 0, 0]);
-    body.extend(std::iter::repeat_n(0, usize::from(own) + noted));
-    RawVariableFunction::new(0xD3, 0x0F, body)
+    crate::border_styles::border_code(0xD3, [border_pid, fill_pid], &[2, 0, 0, 0], form)
 }
 
 fn new_value(rv: &RawVariableFunction, group: u8, subgroup: u8) -> Option<&[u8]> {
@@ -225,20 +210,17 @@ impl Document {
         }
     }
 
-    /// Format > Paragraph > Border/Fill: one of WP's own border styles (by its number, see
-    /// `native_graphics::SYSTEM_BORDERS`) and a fill colour, for the paragraph of the cursor
-    /// alone or from it on. Neither of them switches the border off, as the Off button does.
-    pub fn set_paragraph_border(&mut self, border: Option<i16>, fill: Option<[u8; 3]>, this_paragraph_only: bool) {
-        use crate::native_graphics::{fill_packet, system_border_packet};
-        if border.is_none() && fill.is_none() {
+    /// Format > Paragraph > Border/Fill, for the paragraph of the cursor alone or from it on.
+    /// Neither border nor fill switches the border off, as the Off button does.
+    pub fn set_paragraph_border(&mut self, choice: &BorderFill, this_paragraph_only: bool) {
+        if choice.border.is_none() && choice.fill.is_none() {
             return self.insert_at_paragraph_start(vec![paragraph_border_code(0, 0, ParagraphBorderCode::Off)]);
         }
-        let prefix = self.wpd_prefix_for_edit();
-        let border_pid = border.map_or(0, |id| system_border_packet(prefix, id));
-        let fill_pid = fill.map_or(0, |rgb| fill_packet(prefix, rgb));
         if !this_paragraph_only {
-            return self.insert_at_paragraph_start(vec![paragraph_border_code(border_pid, fill_pid, ParagraphBorderCode::On)]);
+            let code = choice.code(self, 0xD3, ParagraphBorderCode::On);
+            return self.insert_at_paragraph_start(vec![code]);
         }
+        let on = choice.code(self, 0xD3, ParagraphBorderCode::OnForOne);
         // The end goes to the start of the next paragraph. WP ends the last paragraph of a
         // document with a hard return for it; without the end code the border would go on
         // over everything typed behind it later.
@@ -257,7 +239,7 @@ impl Document {
             }
         }
         self.set_cursor(cursor);
-        self.insert_at_paragraph_start(vec![paragraph_border_code(border_pid, fill_pid, ParagraphBorderCode::OnForOne)]);
+        self.insert_at_paragraph_start(vec![on]);
     }
 
     /// Format > Paragraph > Format, from this paragraph on.
@@ -270,6 +252,12 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn choice(border: &str, fill: &str) -> BorderFill {
+        use crate::border_styles::{BorderStyle, FillStyle};
+        let (border, fill) = (BorderStyle::by_name(border), FillStyle::by_name(fill));
+        BorderFill { border, fill, ..BorderFill::default() }
+    }
 
     fn bytes(rv: &RawVariableFunction) -> Vec<u8> {
         // The whole code as it stands in a file: group, subgroup, size, body, size, group.
@@ -363,7 +351,7 @@ mod tests {
         doc.insert_str("first\nsecond para\nthird");
         let second = doc.tokens().iter().position(|t| t.is_paragraph_end()).unwrap() + 1;
         doc.set_cursor(second + 3);
-        doc.set_paragraph_border(Some(-1), Some([0xE6; 3]), true);
+        doc.set_paragraph_border(&choice("Single", "10% Fill"), true);
         let second = doc.tokens().iter().position(|t| t.is_paragraph_end()).unwrap() + 1;
         let codes: Vec<(usize, u8, Vec<u16>)> = doc
             .tokens()
@@ -400,7 +388,7 @@ mod tests {
         // it (`87 ... CC 86` in a file saved by WP), so that text typed later is not framed.
         let mut doc = Document::new();
         doc.insert_str("only");
-        doc.set_paragraph_border(Some(-1), None, true);
+        doc.set_paragraph_border(&choice("Single", ""), true);
         assert_eq!(doc.reveal_codes_string().matches("[Para Border]").count(), 2, "{}", doc.reveal_codes_string());
         assert!(doc.reveal_codes_string().ends_with("only[HRt][Para Border]"), "{}", doc.reveal_codes_string());
         assert_eq!(doc.tokens()[doc.cursor() - 1], Token::Char('y'));
@@ -419,8 +407,8 @@ mod tests {
         // From a paragraph on, and Off in a later one.
         let mut doc = Document::new();
         doc.insert_str("first\nsecond");
-        doc.set_paragraph_border(Some(-13), None, false);
-        doc.set_paragraph_border(None, None, false);
+        doc.set_paragraph_border(&choice("Heavy", ""), false);
+        doc.set_paragraph_border(&BorderFill::default(), false);
         let flags: Vec<u8> = doc
             .tokens()
             .iter()

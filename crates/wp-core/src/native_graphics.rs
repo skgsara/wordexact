@@ -301,12 +301,25 @@ pub(crate) fn line_between_columns(prefix: &WpdPrefix, pid: u16) -> Option<LineS
 
 /// A fill style: its color, or its average color and how it is painted.
 pub(crate) fn read_fill(prefix: &WpdPrefix, pid: u16) -> Option<([u8; 3], Option<FillPattern>)> {
+    read_fill_in(prefix, pid, None)
+}
+
+/// [`read_fill`] with other colors: foreground and background, each with its shade in percent.
+pub(crate) fn read_fill_in(
+    prefix: &WpdPrefix,
+    pid: u16,
+    colors: Option<[[u8; 4]; 2]>,
+) -> Option<([u8; 3], Option<FillPattern>)> {
     let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_FILL)?;
     let b = style_sections(pkt)?.1.nth(1)?;
-    let bg = tint([*b.get(5)?, *b.get(6)?, *b.get(7)?], *b.get(8)?);
-    let shade = u32::from((*b.get(4)?).min(100));
+    let [f, g] = match colors {
+        Some(colors) => colors,
+        None => [*b.get(1..)?.first_chunk()?, *b.get(5..)?.first_chunk()?],
+    };
+    let bg = tint([g[0], g[1], g[2]], g[3]);
+    let shade = u32::from(f[3].min(100));
     let mix = |f: u8, g: u8| ((u32::from(f) * shade + u32::from(g) * (100 - shade) + 50) / 100) as u8;
-    let fg = std::array::from_fn(|i| mix(b[1 + i], bg[i]));
+    let fg = std::array::from_fn(|i| mix(f[i], bg[i]));
     let data = b.get(12..).unwrap_or_default();
     let kind = match (b.get(9), data) {
         (Some(0), [_, number @ 1..=31, ..]) => FillKind::Pattern(*number),
@@ -887,33 +900,6 @@ fn ensure_fill(prefix: &mut WpdPrefix, rgb: [u8; 3]) -> u16 {
     let data = style_packet(&[], &[name_field(id, &name), body]);
     ensure_packet(prefix, PACKET_FILL, 0x09, data)
 }
-
-/// The packet of WP's own border style `id` (see [`SYSTEM_BORDERS`]), added if it is not there.
-pub(crate) fn system_border_packet(prefix: &mut WpdPrefix, id: i16) -> u16 {
-    ensure_border(prefix, &Border::system(id))
-}
-
-/// The packet of a fill of one colour, added if it is not there.
-pub(crate) fn fill_packet(prefix: &mut WpdPrefix, rgb: [u8; 3]) -> u16 {
-    ensure_fill(prefix, rgb)
-}
-
-/// WP's own border styles that wordexact can write, by the name in WP's Border Style list and
-/// the number WP stores for them. Read from files saved by live WP 8.1 with each style
-/// (docs/re/32-format-menu-codes.md).
-pub const SYSTEM_BORDERS: [(&str, i16); 11] = [
-    ("Single", -1),
-    ("Heavy", -13),
-    ("Thick", -5),
-    ("Dashed", -3),
-    ("Dotted", -4),
-    ("Double", -2),
-    ("Heavy Double", -14),
-    ("Thick/Thin 1", -8),
-    ("Thin/Thick 1", -7),
-    ("Button", -10),
-    ("Extra Thick", -6),
-];
 
 fn open_style_on(pid: u16, hash: u16, number: u8) -> Token {
     let ([p0, p1], [h0, h1]) = (pid.to_le_bytes(), hash.to_le_bytes());
