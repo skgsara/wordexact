@@ -271,20 +271,61 @@ code), so no pair without text stays behind. Pairs nest: an attribute stays on u
 has had its Off code.
 `Document::toggle_attribute_over` and `toggle_attribute` follow this.
 
-**Inside a heading WP changes the style, not the text.** Heading 1 is an automatic style ("Para
-Style: Auto Heading 1"). Toggling Bold inside it wrote no Bold code into the text. WP rewrote the
-style itself (new hash in `DD 04/06/08`; the begin codes now hold `F2 0C` and, behind `D4 0A`,
-`F3 0C`), so every Heading 1 paragraph changed, and it left an invisible `D4 54` code at the cursor
-that names two packets: the style (`0x30`) and a new packet of type `0x7B` with a copy of the
-style. A second toggle gave a second `D4 54` and a second `0x7B` packet. Reveal Codes shows
-nothing for `D4 54`.
+**Inside a word the whole word is toggled (2027-01-01).** With the cursor between two letters
+and no block, `AttributeAppearanceToggle (Bold!)` and a typed `X` gave
+`[Bold On]alXpha[Bold Off] beta gamma`; two toggles and `X` gave no code; in bold text the word
+became `[Bold Off]beXta[Bold On]`. At the start or the end of a word the pair stands at the
+cursor (`alpha [Bold On]X[Bold Off]beta`, `alpha[Bold On]X[Bold Off] beta`).
+`Document::toggle_attribute` does the same.
 
-wordexact does not do that. It writes `[Bold Off]..[Bold On]` around the words inside the heading
-(an Off/On pair, the reverse of the usual order) and draws those words without bold. WP 8.1 opens
-such a file and saves the pair unchanged, but **draws the words bold**: an Off code in the text does
-not end an attribute that the style switched on (case e8, `Ti[Bold Off]X[Bold On]tle words` in
-Heading 2). So the two programs show such a heading differently. Open: update the automatic style
-as WP does, and draw an Off/On pair inside a style as WP does.
+**Inside a heading (measured again on 2027-01-01).** Two cases, which differ in the style:
+
+1. *A heading whose style is not WP's automatic one* (a Heading 1 written by wordexact; its style
+   packet has the flag byte `0C` at offset 27). Bold toggled inside `Title` and `X` typed: WP wrote
+   `[Bold Off]TiXtle[Bold On] words` into the text and left the style alone. It draws `TiXtle`
+   without bold and `words` bold, also after the file was saved and opened again (pictures of
+   the window, both). That is the form wordexact writes and how it draws it. The earlier entry
+   in the list of defects, that WP draws such a pair bold, was not seen again in this form.
+2. *WP's own Heading 1* (`StyleOn (Heading1Style!)`; Reveal Codes shows `Para Style: Auto
+   Heading 1`; flag byte `57`). The same keys wrote no Bold code. WP changed the style:
+
+   | Where | Before | After the toggle |
+   |---|---|---|
+   | packet `0x30` of the style | lengths `06 1F 11 06`, hash `66 7C` | lengths `06 22 11 03`, hash `FE AA`: `F3 0C` added behind `D4 0A` in the second begin part, taken out of the end part |
+   | new packet `0x7B` | | a copy of the packet as it was (hash `66 7C`) |
+   | at the cursor | | `D4 54` with flags `80` and two packet numbers: the style and the `0x7B` packet |
+   | codes of the heading | `DD 04` `F2 0C` `F2 01` `DD 05` `DD 06` `E0 40` `D4 0A` `DD 07` .. `DD 08` `D4 0B` `8C` `88` `D0 04` `8C` `F3 0C` `F3 01` `DD 09` | the same with hash `FE AA`, `F3 0C` in front of `DD 07` and only `F3 01` in the end codes |
+
+   In the window every Heading 1 loses bold at once. The other headings get the new codes in
+   the file when WP formats them (after the cursor was moved through the document all had
+   them; saved at once, the second heading still had the old codes and the old hash).
+   Reveal Codes shows nothing for `D4 54`.
+
+   **The change does not survive.** The saved file was opened again in WP (in a new session,
+   and also in the same one): both headings are bold, and WP's next save has the style packet
+   equal to the `0x7B` packet again (hash `66 7C`) and the old codes in every heading; `D4 54`
+   and the `0x7B` packet stay. So WP 8.1 for Linux undoes its own automatic update on opening.
+
+   `D4 54` is not special to headings: two corpus files (`fb5f..`, `f3e4..`) hold it for the
+   document's initial style (kind `01`), with `0x7B` packets of earlier forms of that style.
+   There WP's save keeps the style packet as it is and drops the `D4 54` codes.
+
+What wordexact does:
+
+- `D4 54` shows nothing and is no place for the cursor.
+- `Document::refresh_styles` does what WP does on opening: for a `D4 54` that names one of
+  WP's own paragraph styles and a `0x7B` packet of the same style with other contents, the
+  style packet gets the contents of the `0x7B` packet (the one with the lowest number if there
+  are several; two toggles in a row were not tried) and every paragraph of the style gets its
+  codes anew. On the file above it gives WP's own second save, code for code. The desktop
+  program calls it when it opens a file, `wp-cli layout` before it lays out, and `wp-cli json`
+  has `refresh_styles`; plain loading does not, so an unedited save is still the file as it was.
+- Style codes whose hash differs from the packet's *without* a `D4 54` are left alone: three
+  corpus files have such codes (63 in all), and writing them anew from the packet moved their
+  lines away from WP's (`8256..` from 2 pages, as in WP, to 3).
+- wordexact does not write the automatic update itself. The hash of the changed style could
+  not be derived (`66 7C` to `FE AA`), and a file in that form comes back unchanged in WP
+  anyway. A toggle inside any heading writes the Off/On pair of case 1, which WP keeps.
 
 Rules that keep such pairs whole in wordexact (tests `style_edits.rs`, `attr_fuzz.rs`):
 

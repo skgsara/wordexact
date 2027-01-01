@@ -2101,11 +2101,22 @@ impl Document {
 
     /// Toggle a paired character attribute at the cursor using WordPerfect semantics.
     ///
+    /// - With the cursor inside a word (a letter or digit on both sides) the whole word is
+    ///   toggled, as if it were a block: live WP 8.1 gave `[Bold On]AlXpha[Bold Off]` after a
+    ///   toggle and an `X` typed between `Al` and `pha`, and no code after two toggles.
     /// - If inactive and immediately before `AttrOn`, steps past it into the existing run.
     /// - If inactive otherwise, inserts `[AttrOn, AttrOff]` and leaves the cursor between them.
     /// - If active and immediately before `AttrOff`, steps past `AttrOff`.
     /// - If active inside a span, splits it by inserting `[AttrOff, AttrOn]` with cursor between.
     pub fn toggle_attribute(&mut self, attr: Attribute) {
+        let in_word = |t: Option<&Token>| matches!(t, Some(Token::Char(c)) if c.is_alphanumeric());
+        let min = self.min_cursor();
+        if self.cursor > min && in_word(self.tokens.get(self.cursor - 1)) && in_word(self.tokens.get(self.cursor)) {
+            let lo = (min..self.cursor).rev().find(|&i| !in_word(self.tokens.get(i))).map_or(min, |i| i + 1);
+            let hi = (self.cursor..self.tokens.len()).find(|&i| !in_word(self.tokens.get(i))).unwrap_or(self.tokens.len());
+            self.toggle_attribute_over(attr, lo, hi);
+            return;
+        }
         // Not inside the codes of a style, a note reference or a number: WP writes those anew.
         self.leave_expansion();
         let next = self.tokens.get(self.cursor);
@@ -6252,6 +6263,136 @@ impl Document {
     pub fn insert_date_format(&mut self, items: &[u16]) {
         let old = self.date_format_at_cursor();
         self.insert_token(Token::RawVariable(crate::dates::date_format_code(items, Some(&old))));
+    }
+
+    /// Undo the changes WP 8.1 made by itself to its automatic paragraph styles, as WP does
+    /// when it opens a document, and return how many paragraphs changed.
+    ///
+    /// When an attribute is switched inside a heading of WP's own (`Auto Heading 1`), WP
+    /// changes the style: new codes and a new hash in the style packet, a copy of the old
+    /// style in a packet of type `0x7B`, and a `D4 54` code at the cursor that names both
+    /// (docs/re/18). Opened again, WP shows such a file with the old style: it writes the
+    /// packet and the codes of every paragraph back as they were. This does the same. Like
+    /// [`Self::refresh_dates`] it is no edit of the user's; plain loading never calls it, so a
+    /// file is still saved as it came.
+    pub fn refresh_styles(&mut self) -> usize {
+        const STYLE_HISTORY: u8 = 0x7B;
+        let Some(prefix) = self.wpd_prefix.as_ref() else {
+            return 0;
+        };
+        let system_paragraph_style = |data: &[u8]| {
+            let as_style = crate::wpd::PrefixPacket {
+                id: 0,
+                flags: 0,
+                packet_type: crate::wpd::PACKET_STYLE_DATA,
+                use_count: 0,
+                hidden_count: 0,
+                data: data.to_vec(),
+            };
+            as_style.parse_style_data().filter(|d| d.kind == StyleKind::Paragraph).and_then(|d| d.system_id)
+        };
+        // For each changed style the oldest copy: it has the lowest number.
+        let mut restore: std::collections::BTreeMap<u16, u16> = Default::default();
+        for tok in self.tokens.iter() {
+            let Token::RawVariable(v) = tok else { continue };
+            if (v.group, v.subgroup) != (0xD4, 0x54) {
+                continue;
+            }
+            let [style, copy] = v.prefix_ids()[..] else { continue };
+            let (Some(now), Some(before)) = (prefix.packet_by_id(style), prefix.packet_by_id(copy)) else { continue };
+            if now.packet_type != crate::wpd::PACKET_STYLE_DATA || before.packet_type != STYLE_HISTORY || now.data == before.data {
+                continue;
+            }
+            let system = system_paragraph_style(&now.data);
+            if system.is_some() && system == system_paragraph_style(&before.data) {
+                let oldest = restore.entry(style).or_insert(copy);
+                *oldest = (*oldest).min(copy);
+            }
+        }
+        if restore.is_empty() {
+            return 0;
+        }
+        self.snapshot_prefix_replace_if_capturing();
+        let mut defs: std::collections::BTreeMap<u16, Option<crate::wpd::StyleDefinition>> = Default::default();
+        if let Some(prefix) = self.wpd_prefix.as_mut() {
+            for (&style, &copy) in &restore {
+                let Some(data) = prefix.packet_by_id(copy).map(|p| p.data.clone()) else { continue };
+                if let Some(packet) = prefix.packets.iter_mut().find(|p| p.id == style) {
+                    packet.data = data;
+                    defs.insert(style, packet.parse_style_data());
+                }
+            }
+        }
+        self.note_prefix_mutated();
+        let mut stale: Vec<(usize, u16)> = Vec::new();
+        for (i, tok) in self.tokens.iter().enumerate() {
+            let Token::RawVariable(v) = tok else { continue };
+            let Some((StyleMarkerKind::ParaBeginOn1 | StyleMarkerKind::ParaBeginOn2 | StyleMarkerKind::ParaEndOn, Some(pid))) =
+                v.style_marker()
+            else {
+                continue;
+            };
+            let Some(Some(def)) = defs.get(&pid) else { continue };
+            let hash = v.non_deletable_and_deletable().and_then(|(nd, _)| Some(u16::from_le_bytes([*nd.first()?, *nd.get(1)?])));
+            if hash.is_some_and(|hash| hash != def.hash) {
+                stale.push((i, pid));
+            }
+        }
+        let mut paragraphs = 0;
+        for &(at, pid) in stale.iter().rev() {
+            let Some(def) = defs.get(&pid).cloned().flatten() else { continue };
+            let Token::RawVariable(marker) = &self.tokens[at] else { continue };
+            let Some((kind, _)) = marker.style_marker() else { continue };
+            let (end_kind, sub) = match kind {
+                StyleMarkerKind::ParaBeginOn1 => (StyleMarkerKind::ParaBeginOff1, 0x04),
+                StyleMarkerKind::ParaBeginOn2 => (StyleMarkerKind::ParaBeginOff2, 0x06),
+                _ => (StyleMarkerKind::ParaEndOff, 0x08),
+            };
+            // The codes are a few tokens; a style that never ends is left alone.
+            let Some(end) = (at + 1..self.tokens.len().min(at + 256)).find(|&i| {
+                matches!(&self.tokens[i], Token::RawVariable(v) if v.style_marker().is_some())
+            }) else {
+                continue;
+            };
+            if !matches!(&self.tokens[end], Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == end_kind)) {
+                continue;
+            }
+            // What is not the style's own stays: the paragraph's Hard Return, WP's marks
+            // beside it and its undo text.
+            let kept: Vec<Token> = self
+                .tokens
+                .iter_range(at + 1..end)
+                .filter(|t| t.is_paragraph_end() || t.is_unseen_mark() || Self::undo_mark(t).is_some())
+                .cloned()
+                .collect();
+            let mut inner = match kind {
+                StyleMarkerKind::ParaBeginOn1 => def.on_part1.clone(),
+                StyleMarkerKind::ParaBeginOn2 => def.on_part2.clone(),
+                _ => def.off_part1.clone(),
+            };
+            inner.extend(kept);
+            if kind == StyleMarkerKind::ParaEndOn {
+                inner.extend(def.off_part2.iter().cloned());
+            }
+            let mut fresh = marker.clone();
+            let flags_and_pids = fresh.body.len()
+                - fresh.non_deletable_and_deletable().map_or(0, |(nd, d)| nd.len() + d.len());
+            if fresh.body.len() < flags_and_pids + 2 || fresh.subgroup != sub {
+                continue;
+            }
+            fresh.body[flags_and_pids..flags_and_pids + 2].copy_from_slice(&def.hash.to_le_bytes());
+            let (old_len, new_len) = (end - at, 1 + inner.len());
+            let mut replacement = vec![Token::RawVariable(fresh)];
+            replacement.extend(inner);
+            self.splice_tokens_raw(at, end, replacement);
+            if self.cursor >= end {
+                self.cursor = self.cursor + new_len - old_len;
+            } else if self.cursor > at {
+                self.cursor = at + new_len;
+            }
+            paragraphs += usize::from(kind == StyleMarkerKind::ParaBeginOn1);
+        }
+        paragraphs
     }
 
     /// Bring the date codes of the text, headers, footers and notes up to date. Returns the

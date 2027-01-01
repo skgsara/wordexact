@@ -661,7 +661,9 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             no_kerning: _,
         } => {
             let bytes = fs::read(&wpd)?;
-            let doc = Document::from_wpd_bytes(&bytes)?;
+            let mut doc = Document::from_wpd_bytes(&bytes)?;
+            // As WP shows the file: with the codes of each style as the style is now.
+            doc.refresh_styles();
             let renderer = build_renderer(&font_dirs);
             let doc_layout = renderer.layout_document(&doc, kerning);
             let page = doc_layout.first_page();

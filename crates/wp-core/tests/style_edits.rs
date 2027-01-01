@@ -353,9 +353,10 @@ fn deleting_half_of_a_reversed_pair_in_a_heading_keeps_the_style_codes() {
         for first_half in [true, false] {
             let mut doc = heading("Title words");
             let style = style_codes(&doc);
-            doc.set_cursor(at(&doc, 't'));
+            // At the start of a word: inside one WP toggles the whole word.
+            doc.set_cursor(at(&doc, 'w'));
             doc.toggle_attribute(Attribute::Bold);
-            assert_eq!(own_codes(&doc, Attribute::Bold), "Ti-+tle words");
+            assert_eq!(own_codes(&doc, Attribute::Bold), "Title -+words");
             // The cursor is between the two codes.
             let between = doc.cursor();
             match (forward, first_half) {
@@ -378,16 +379,17 @@ fn a_reversed_pair_in_one_heading_does_not_pair_with_codes_of_the_next() {
     doc.set_cursor(at(&doc, 'T'));
     doc.insert_str("\n");
     assert_eq!(styles(&doc, StyleMarkerKind::ParaEndOn), 2);
-    doc.set_cursor(at(&doc, 'n'));
+    // At the start of each word: inside one WP toggles the whole word.
+    doc.set_cursor(at(&doc, 'O'));
     doc.toggle_attribute(Attribute::Bold);
-    doc.set_cursor(at(&doc, 'w'));
+    doc.set_cursor(at(&doc, 'T'));
     doc.toggle_attribute(Attribute::Bold);
-    assert_eq!(own_codes(&doc, Attribute::Bold), "O-+neT-+wo");
+    assert_eq!(own_codes(&doc, Attribute::Bold), "-+One-+Two");
     let style = style_codes(&doc);
     // Delete the On code of the first heading.
-    doc.set_cursor(at(&doc, 'n'));
+    doc.set_cursor(at(&doc, 'O'));
     assert_eq!(doc.delete_backward(), Some(Token::AttrOn(Attribute::Bold)));
-    assert_eq!(own_codes(&doc, Attribute::Bold), "OneT-+wo");
+    assert_eq!(own_codes(&doc, Attribute::Bold), "One-+Two");
     assert_eq!(style_codes(&doc), style);
 }
 
@@ -656,4 +658,111 @@ fn a_block_deleted_or_pasted_across_two_headings_leaves_one_style() {
         }
     }
     assert_eq!(open_attributes(&doc), 0);
+}
+
+#[test]
+fn an_attribute_toggled_inside_a_word_goes_to_the_whole_word() {
+    // Live WP 8.1: `alpha beta`, cursor between `al` and `pha`, Bold, `X` gave
+    // `[Bold On]alXpha[Bold Off] beta`; Bold twice and `X` gave no code at all.
+    let typed = |toggles: usize| {
+        let mut doc = Document::new();
+        doc.insert_str("alpha beta");
+        doc.set_cursor(at(&doc, 'p'));
+        for _ in 0..toggles {
+            doc.toggle_attribute(Attribute::Bold);
+        }
+        doc.insert_str("X");
+        doc.reveal_codes_string()
+    };
+    assert!(typed(1).ends_with("[Bold On]alXpha[Bold Off] beta"), "{}", typed(1));
+    assert!(typed(2).ends_with("alXpha beta") && !typed(2).contains("Bold"), "{}", typed(2));
+    // At the start or the end of a word the pair stands at the cursor.
+    let mut doc = Document::new();
+    doc.insert_str("alpha beta");
+    doc.set_cursor(at(&doc, 'b'));
+    doc.toggle_attribute(Attribute::Bold);
+    doc.insert_str("X");
+    assert!(doc.reveal_codes_string().ends_with("alpha [Bold On]X[Bold Off]beta"), "{}", doc.reveal_codes_string());
+    // Inside a bold heading the word gets an Off/On pair, which WP draws without bold.
+    let mut doc = heading("Title words");
+    doc.set_cursor(at(&doc, 't'));
+    doc.toggle_attribute(Attribute::Bold);
+    assert!(doc.reveal_codes_string().contains("[Bold Off]Title[Bold On] words"), "{}", doc.reveal_codes_string());
+}
+
+/// A document in the state WP 8.1 leaves after it changed its automatic Heading 1 by itself:
+/// the style packet with other codes and another hash, a `0x7B` packet with the style as it
+/// was, and a `D4 54` code that names both (docs/re/18). Returns it with the document before.
+fn heading_changed_by_wp(with_mark: bool) -> (Document, Document) {
+    let before = heading("Title");
+    let mut doc = before.clone();
+    let pid = doc.styles().iter().find(|s| s.kind == StyleKind::Paragraph).unwrap().pid;
+    let old = doc.wpd_prefix().unwrap().packet_by_id(pid).unwrap().clone();
+    assert!(doc.update_style(pid, &[Token::AttrOn(Attribute::Italic)], &[Token::AttrOff(Attribute::Italic)]));
+    let prefix = doc.ensure_wpd_prefix_mut();
+    let copy = prefix.packets.iter().map(|p| p.id).max().unwrap() + 1;
+    prefix.packets.push(wp_core::wpd::PrefixPacket { id: copy, packet_type: 0x7B, ..old.clone() });
+    let changed = prefix.packets.iter_mut().find(|p| p.id == pid).unwrap();
+    changed.data[28] ^= 0x5A;
+    if with_mark {
+        let [p0, p1] = pid.to_le_bytes();
+        let [c0, c1] = copy.to_le_bytes();
+        doc.set_cursor(at(&doc, 't'));
+        doc.insert_token(Token::RawVariable(wp_core::RawVariableFunction::new(
+            0xD4,
+            0x54,
+            vec![0x80, 0x02, p0, p1, c0, c1, 0x00, 0x00],
+        )));
+    }
+    // The codes in the text carry the new hash, as WP writes them.
+    let tokens: Vec<Token> = doc
+        .tokens()
+        .iter()
+        .cloned()
+        .map(|t| match t {
+            Token::RawVariable(mut v) if v.style_marker().is_some_and(|m| m.1 == Some(pid)) => {
+                v.body[6] ^= 0x5A;
+                Token::RawVariable(v)
+            }
+            t => t,
+        })
+        .collect();
+    let doc = Document::from_wpd_bytes(&with_text(&doc.to_wpd_bytes(), &tokens)).unwrap();
+    assert!(doc.reveal_codes_string().contains("[Italic On]"));
+    (doc, before)
+}
+
+#[test]
+fn a_style_wp_changed_by_itself_comes_back_as_wp_shows_it_on_opening() {
+    let (mut doc, before) = heading_changed_by_wp(true);
+    let file = doc.to_wpd_bytes();
+    assert_eq!(Document::from_wpd_bytes(&file).unwrap().to_wpd_bytes(), file, "loading alone changes nothing");
+    assert_eq!(doc.refresh_styles(), 1);
+    assert_eq!(doc.reveal_codes_string(), before.reveal_codes_string(), "D4 54 shows nothing");
+    let pid = doc.styles().iter().find(|s| s.kind == StyleKind::Paragraph).unwrap().pid;
+    let data = |d: &Document| d.wpd_prefix().unwrap().packet_by_id(pid).unwrap().data.clone();
+    assert_eq!(data(&doc), data(&before), "the style packet is the old one again");
+    let marker_hashes = |d: &Document| -> Vec<Vec<u8>> {
+        d.tokens()
+            .iter()
+            .filter_map(|t| match t {
+                Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.1.is_some()) => {
+                    v.non_deletable_and_deletable().map(|(nd, _)| nd.to_vec())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(marker_hashes(&doc), marker_hashes(&before));
+    assert_eq!(doc.refresh_styles(), 0, "once is enough");
+}
+
+#[test]
+fn a_changed_style_without_wps_mark_is_left_alone() {
+    // Three corpus files hold style codes whose hash is not the packet's; refreshing them
+    // moved their lines away from WP's, so nothing is done without a `D4 54` code.
+    let (mut doc, _) = heading_changed_by_wp(false);
+    let file = doc.to_wpd_bytes();
+    assert_eq!(doc.refresh_styles(), 0);
+    assert_eq!(doc.to_wpd_bytes(), file);
 }

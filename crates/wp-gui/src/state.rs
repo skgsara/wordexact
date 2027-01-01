@@ -534,6 +534,7 @@ impl AppState {
         let mut doc = Document::from_wpd_bytes(&bytes)
             .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
         doc.refresh_dates(&DateTime::now());
+        doc.refresh_styles();
         doc.refresh_filenames(&full_path_text(path));
         wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
         let mut base_cfg = self.config;
@@ -3572,6 +3573,7 @@ impl AppState {
         })?;
         // As WP does. The file on disk keeps its old dates until the person saves.
         doc.refresh_dates(&DateTime::now());
+        doc.refresh_styles();
         doc.refresh_filenames(&full_path_text(path));
         wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
         // Only given after the import asked for one, so the file is protected.
