@@ -416,6 +416,21 @@ impl Document {
         packet.and_then(|p| p.data.get(27)).is_some_and(|flags| flags & LIST_GOES_ON == LIST_GOES_ON)
     }
 
+    /// The end of the second pair of start codes of a style, where only tabs and indents stand between it and
+    /// the first pair, which ends at `first_end`.
+    fn list_begin_with_tabs(&self, first_end: usize) -> Option<usize> {
+        let is_tab = |t: &Token| t.is_tab() || matches!(t, Token::RawVariable(v) if v.group == 0xE0);
+        let tabs = self.tokens.iter_range(first_end..self.tokens.len()).take_while(|t| is_tab(t)).count();
+        let second = first_end + tabs;
+        let is_second = matches!(self.tokens.get(second), Some(Token::RawVariable(v)) if (v.group, v.subgroup) == (0xDD, 0x06));
+        if tabs == 0 || !is_second {
+            return None;
+        }
+        let rest = self.tokens.iter_range(second..self.tokens.len()).take_while(|t| !t.is_paragraph_end());
+        let ends = |t: &Token| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x07));
+        rest.enumerate().find(|(_, t)| ends(t)).map(|(i, _)| second + i + 1)
+    }
+
     /// First token of the paragraph style that is open at `pos`, seen from inside its paragraph.
     pub(super) fn open_paragraph_style(&self, pos: usize) -> Option<usize> {
         let mut undo_depth = 0usize;
@@ -460,6 +475,9 @@ impl Document {
         }
         let items = |range: Range<usize>| range.map(|i| Some(self.tokens[i].clone()));
         let Some(begin_end) = self.para_style_codes_end(start) else { return };
+        // Tabs in front of the mark of a list item stand between its start codes and go on with them.
+        let list_begin = self.list_begin_with_tabs(begin_end);
+        let begin_end = list_begin.unwrap_or(begin_end);
         let mut paragraphs = vec![Paragraph::default()];
         let mut outer_close = Vec::new();
         let mut open = 1usize;
@@ -543,8 +561,10 @@ impl Document {
         // WP's tabs can stand between the two pairs of start codes: a paragraph without the second gets both anew.
         let style = self.style_of_code(start);
         let next_begin: Vec<Item> = match style {
-            Some(style) => RawVariableFunction::para_style_on_tokens(&style).into_iter().map(Some).collect(),
-            None => begin.clone(),
+            Some(style) if list_begin.is_none() => {
+                RawVariableFunction::para_style_on_tokens(&style).into_iter().map(Some).collect()
+            }
+            _ => begin.clone(),
         };
         let moves_down = count > 1 && may_go_on && is_empty(&paragraphs[0]);
         let first = usize::from(moves_down);

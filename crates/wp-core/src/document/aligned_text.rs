@@ -395,6 +395,22 @@ impl Document {
         (has_mark && is_end(&self.tokens[self.cursor - 1])).then_some(mark)
     }
 
+    /// Backspace at the start of the text of a list item takes the style away. Tabs typed there stand between
+    /// its codes and stay: put them in front of the style.
+    pub(super) fn free_tabs_of_list_mark(&mut self) {
+        let Some((start, mark)) = self.open_paragraph_style(self.cursor).zip(self.list_mark_at_cursor()) else { return };
+        let tabs = self.tabs_in_front_of(mark).max(start);
+        if tabs < mark {
+            let moved = self.splice_tokens_raw(tabs, mark, Vec::new());
+            self.splice_tokens_raw(start, start, moved);
+        }
+    }
+
+    /// Where the tabs and indents that end at `at` begin.
+    fn tabs_in_front_of(&self, at: usize) -> usize {
+        (0..at).rev().take_while(|&i| tab_code(&self.tokens[i]).is_some()).last().unwrap_or(at)
+    }
+
     /// Press the Tab key, as WP 8.1 does outside a table with its QuickIndent on:
     ///
     /// - at the start of a paragraph, where only codes and tabs stand in front, a tab;
@@ -409,7 +425,13 @@ impl Document {
         self.leave_expansion();
         self.cursor = self.cursor.max(self.min_cursor());
         if let Some(mark) = self.list_mark_at_cursor() {
-            self.splice_tokens_raw(mark, mark, vec![Token::Tab]);
+            // The first one is a tab; the next ones are indents, which WP puts in front of it.
+            let at = self.tabs_in_front_of(mark);
+            let code = match at < mark {
+                true => Token::RawVariable(RawVariableFunction::hard_left_indent()),
+                false => Token::Tab,
+            };
+            self.splice_tokens_raw(at, at, vec![code]);
             self.cursor += 1;
             return;
         }

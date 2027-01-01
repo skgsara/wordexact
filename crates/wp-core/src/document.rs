@@ -1205,6 +1205,7 @@ impl Document {
         let token = match ch {
             '\n' => Token::HardReturn,
             '\t' => Token::Tab,
+            '\u{A0}' => Token::HardSpace,
             other => Token::Char(other),
         };
         self.insert_token(token);
@@ -1227,6 +1228,7 @@ impl Document {
             let map_ch = |ch: char| match ch {
                 '\n' => Token::HardReturn,
                 '\t' => Token::Tab,
+                '\u{A0}' => Token::HardSpace,
                 other => Token::Char(other),
             };
             let mut batch = Vec::with_capacity(text.len());
@@ -1395,6 +1397,7 @@ impl Document {
         if let Some(removed) = self.delete_char_style_at(self.cursor - 1) {
             return Some(removed);
         }
+        self.free_tabs_of_list_mark();
         if let Some(removed) = self.delete_expansion_at(self.cursor - 1) {
             return Some(removed);
         }
@@ -1809,7 +1812,8 @@ impl Document {
                     _ => Some(end),
                 }
             }
-            (0xD4 | 0xD5 | 0xD7 | 0xDA, ..) | (0xDD, 0x08 | 0x0A, true) => close(start),
+            // `06` begins a unit of its own where tabs stand between the two pairs of start codes.
+            (0xD4 | 0xD5 | 0xD7 | 0xDA, ..) | (0xDD, 0x06 | 0x08 | 0x0A, true) => close(start),
             _ => None,
         }
     }

@@ -48,7 +48,10 @@ impl QuickCorrectEngine {
             return;
         }
         if typed == '"' || typed == '\'' {
-            return self.smart_quote(doc, at, typed);
+            if self.options.quick_symbols {
+                self.make_dash(doc, at, false);
+            }
+            return self.smart_quote(doc, doc.cursor() - 1, typed);
         }
         if typed == ' ' {
             self.drop_second_space(doc, at);
@@ -165,8 +168,8 @@ impl QuickCorrectEngine {
         }
     }
 
-    /// Two hyphens in front of `at` become an en dash and three an em dash, between two words or standing
-    /// alone. More are left for a line.
+    /// Two hyphens in front of `at` become an en dash and three an em dash, but not those at the end of a word
+    /// with a space behind them. More are left for a line.
     fn make_dash(&self, doc: &mut Document, at: usize, space_behind: bool) {
         let min = doc.min_cursor();
         let count = (min..at).rev().take_while(|&i| char_at(doc, Some(i)) == Some('-')).count();
@@ -175,7 +178,7 @@ impl QuickCorrectEngine {
         }
         let lo = at - count;
         let space_before = lo == min || char_at(doc, Some(lo - 1)).is_none_or(char::is_whitespace);
-        if space_before == space_behind {
+        if space_before || !space_behind {
             replace(doc, lo, at, if count == 2 { "\u{2013}" } else { "\u{2014}" });
         }
     }
@@ -190,8 +193,8 @@ impl QuickCorrectEngine {
         let min = doc.min_cursor();
         let start = (min..end).rev().take_while(|&i| char_at(doc, Some(i)).is_some_and(char::is_alphanumeric)).last();
         let Some(start) = start.filter(|&s| end - s >= 3) else { return };
-        let word: String = (start..end).filter_map(|i| char_at(doc, Some(i))).collect();
-        let (number, suffix) = word.split_at(word.len().saturating_sub(2).min(word.len()));
+        let text = |lo: usize, hi: usize| (lo..hi).filter_map(|i| char_at(doc, Some(i))).collect::<String>();
+        let (number, suffix) = (text(start, end - 2), text(end - 2, end));
         let Ok(number) = number.parse::<u32>() else { return };
         let right = match (number % 10, number % 100) {
             (_, 11..=13) => "th",
@@ -377,6 +380,7 @@ mod tests {
             ("\"Hi\" said 'x' and 6' tall 5\" end. ", "“Hi” said ‘x’ and 6' tall 5\" end. "),
             ("(quote 'in \"deep\" x) [\"a\"] -\"b\" a\"b", "(Quote ‘in “deep” x) [“a”] -“b” a”b"),
             ("a--b a---b c -- d e --- f", "A–b a—b c – d e — f"),
+            ("a --b c --\"d\" e--\"f\" (--g h-- i", "A –b c –“d” e–“f” (–g h-- i"),
             ("x --\n1--5, x--- y -----z", "X –\n1–5, x--- y -----z"),
             ("one. two  three.  four. Five  \nsix.\nseven\neight", "One. Two three.  Four. Five \nsix.\nSeven\neight"),
             ("one TWo THree dOG. and next? so! it a.m. is", "One Two Three dOG. And next? So! It a.m. is"),
@@ -416,6 +420,7 @@ mod tests {
             ("c)\tfirst\nsecond", "c) first|d) second"),
             ("I.\tfirst\nsecond", "i. First|ii. Second"),
             ("10.\tfirst", "10. First"),
+            ("née\n1é ", "Née|1é"),
         ] {
             let doc = typed(keys);
             let lines = crate::layout::layout_document_pages(&doc, &crate::layout::FallbackMetrics, &Default::default())

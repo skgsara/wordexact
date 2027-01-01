@@ -16,7 +16,7 @@ fn span(n: usize) -> u8 {
 }
 
 impl EditableCell {
-    fn columns(&self) -> std::ops::Range<usize> {
+    pub(crate) fn columns(&self) -> std::ops::Range<usize> {
         self.col_idx..self.col_idx + usize::from(self.col_span.max(1))
     }
 
@@ -114,7 +114,7 @@ impl EditableTable {
     }
 
     /// The cell that covers column `col` of `row` from above.
-    fn covering_cell(&mut self, row: usize, col: usize) -> Option<&mut EditableCell> {
+    pub(crate) fn covering_cell(&mut self, row: usize, col: usize) -> Option<&mut EditableCell> {
         self.rows[..row]
             .iter_mut()
             .rev()

@@ -366,15 +366,32 @@ impl Document {
                 true
             }
             CellCopy::Row => {
+                // Cells of the rows above that go on below also go on through the new rows.
+                let goes_on: Vec<EditableCell> =
+                    t.rows.get(row).map(|l| l.cells.iter().filter(|c| c.covered_from_above).cloned().collect()).unwrap_or_default();
                 for (i, line) in from.rows.iter().enumerate() {
                     shift_table_formulas(t, true, row + i, 1);
                     let mut line = line.clone();
                     fit_row(&mut line.cells, t.col_widths.len());
+                    for c in &goes_on {
+                        let meets = |o: &EditableCell| o.col_idx < c.columns().end && c.col_idx < o.columns().end;
+                        if line.cells.iter().filter(|o| meets(o)).all(|o| {
+                            c.col_idx <= o.col_idx && o.columns().end <= c.columns().end
+                        }) {
+                            line.cells.retain(|o| !meets(o));
+                            let at = line.cells.iter().position(|o| o.col_idx > c.col_idx).unwrap_or(line.cells.len());
+                            line.cells.insert(at, c.clone());
+                            if let Some(owner) = t.covering_cell(row + i, c.col_idx) {
+                                owner.row_span = owner.row_span.saturating_add(1).min(0x7F);
+                            }
+                        }
+                    }
                     t.rows.insert((row + i).min(t.rows.len()), line);
                 }
+                mend_joined_cells(t);
                 true
             }
-            CellCopy::Column => paste_columns(t, &from, col, width),
+            CellCopy::Column => paste_columns(t, &from, col, width) && mend_joined_cells(t),
         })
     }
 
@@ -437,6 +454,34 @@ fn cells_in(t: &EditableTable, block: &CellBlock) -> Vec<(usize, usize)> {
     let rows = (block.first_row..=block.last_row).filter(|&r| r < t.rows.len());
     rows.flat_map(|r| (0..t.rows[r].cells.len()).filter(move |&i| inside(&t.rows[r].cells[i])).map(move |i| (r, i)))
         .collect()
+}
+
+/// Make the cells joined over rows agree with the cells below them: what was pasted can be lower or higher
+/// than the table, or stand in the middle of a joined cell. Always `true`.
+fn mend_joined_cells(t: &mut EditableTable) -> bool {
+    let mut covered = Vec::new();
+    for row in 0..t.rows.len() {
+        for index in 0..t.rows[row].cells.len() {
+            let (col, span) = (t.rows[row].cells[index].col_idx, t.rows[row].cells[index].col_span);
+            let high = usize::from(t.rows[row].cells[index].row_span);
+            if t.rows[row].cells[index].covered_from_above {
+                if !covered.contains(&(row, col)) {
+                    let cell = &mut t.rows[row].cells[index];
+                    (cell.covered_from_above, cell.row_span) = (false, 1);
+                }
+                continue;
+            }
+            let goes_on = |r: &usize| {
+                let below = t.rows.get(*r).and_then(|l| l.cells.iter().find(|c| c.col_idx == col));
+                below.is_some_and(|c| c.covered_from_above && c.col_span == span)
+            };
+            let last = (row + 1..row + high.max(1)).take_while(goes_on).last().unwrap_or(row);
+            covered.extend((row + 1..=last).map(|r| (r, col)));
+            t.rows[row].cells[index].row_span = (last - row + 1) as u8;
+        }
+        covered.retain(|c| c.0 > row);
+    }
+    true
 }
 
 /// Make a row have exactly `cols` columns.
@@ -559,4 +604,94 @@ fn row_code(row: Option<&RawVariableFunction>, cell: Option<&RawVariableFunction
     }
     attrs.take_cell_from(cell.and_then(CellCode::parse).as_ref());
     attrs.to_code(&blank)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{layout_document_pages, FallbackMetrics};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// Every row fills the table without holes, and cells joined over rows agree with the cells below them.
+    fn check(doc: &Document) {
+        let bytes = doc.to_wpd_bytes();
+        assert!(Document::from_wpd_bytes(&bytes).unwrap().to_wpd_bytes() == bytes);
+        for t in scan_doc_tables(&doc.tokens) {
+            for (r, row) in t.rows.iter().enumerate() {
+                let mut at = 0;
+                for c in &row.cells {
+                    assert_eq!(c.col_idx, at, "row {r}: a hole in front of a cell");
+                    at += usize::from(c.col_span.max(1));
+                    assert!(r + usize::from(c.row_span.max(1)) <= t.rows.len(), "row {r}: a cell reaches below the table");
+                    let covers = |k: usize, m: &ScannedCell| {
+                        !m.covered_from_above
+                            && m.col_idx == c.col_idx
+                            && m.col_span == c.col_span
+                            && k + usize::from(m.row_span.max(1)) > r
+                    };
+                    let mut above = t.rows[..r].iter().enumerate();
+                    let covered = above.any(|(k, row)| row.cells.iter().any(|m| covers(k, m)));
+                    assert_eq!(covered, c.covered_from_above, "row {r}: joined cells");
+                }
+                assert_eq!(at, t.col_widths.len(), "row {r}");
+            }
+        }
+    }
+
+    /// Cut, copy, paste, delete and join at random, also rows and columns between tables of other sizes.
+    #[test]
+    fn tables_stay_whole() {
+        for seed in 1..400u64 {
+            let mut r = Rng(seed * 104_729 + 3);
+            let mut doc = Document::new();
+            doc.insert_str("x\n");
+            for _ in 0..2 {
+                let (cols, rows) = (1 + r.below(5), 1 + r.below(5));
+                let cells: Vec<Vec<Token>> = (0..cols * rows).map(|_| vec![Token::Char('c')]).collect();
+                doc.insert_table(cols, rows, None, &cells, None);
+                doc.insert_str("\ny\n");
+            }
+            let mut clip = None;
+            let mut done = Vec::new();
+            let run = || {
+                for _ in 0..12 {
+                    let (min, len) = (doc.min_cursor(), doc.tokens.len());
+                    let (a, b) = (min + r.below(len - min + 1), min + r.below(len - min + 1));
+                    let what = [CellCopy::Selection, CellCopy::Row, CellCopy::Column][r.below(3)];
+                    let op = r.below(11);
+                    done.push((op, what, a, b));
+                    doc.set_cursor(a);
+                    match (op, doc.cells_between(a, b), &clip) {
+                        (0, Some(k), _) => _ = doc.clear_cells(&k),
+                        (1, Some(k), _) => _ = doc.delete_cell_rows(&k),
+                        (2, Some(k), _) => _ = doc.delete_cell_columns(&k),
+                        (3 | 4, Some(k), _) => clip = doc.copy_cells(&k, what),
+                        (5, Some(k), _) => {
+                            clip = doc.copy_cells(&k, what);
+                            doc.cut_cells(&k, what);
+                        }
+                        (6, Some(k), _) => _ = doc.toggle_cell_attribute(&k, Attribute::ReverseVideo),
+                        (7, Some(k), _) => _ = doc.merge_table_cells(k.first_row, k.first_col, k.last_row, k.last_col),
+                        (8.., _, Some(cells)) => _ = doc.paste_cells(None, cells),
+                        _ => {}
+                    }
+                    check(&doc);
+                }
+                layout_document_pages(&doc, &FallbackMetrics, &Default::default());
+            };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                panic!("seed {seed}: {done:?}");
+            }
+        }
+    }
 }
