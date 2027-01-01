@@ -717,7 +717,7 @@ pub fn edit_outline(now: &OutlineStylePacket, new: bool) -> Option<OutlineStyleP
     form.note(176, 136, 130, 18, "Quick Numbers:");
     let quick_names = ["Paragraph", "Outline", "Legal", "Bullets", "User defined"];
     let quick_kinds = [OutlinePreset::Paragraph, OutlinePreset::Outline, OutlinePreset::Legal2, OutlinePreset::Bullets];
-    let preset = |k: OutlinePreset| OutlineStylePacket::from_preset(k, "").templates;
+    let preset = |k: OutlinePreset| OutlineStylePacket::of_wp(k).templates;
     let found = quick_kinds.iter().position(|k| preset(*k) == now.templates).unwrap_or(4);
     let quick = form.choice(176, 156, 132, "", &quick_names, found);
     form.note(14, 250, 60, 22, "Options:");
