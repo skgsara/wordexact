@@ -67,6 +67,12 @@ enum Kind {
     Open,
     Save,
     Manage,
+    /// Insert > File.
+    Insert,
+    /// Insert > Graphics > From File.
+    Image,
+    /// A directory for a field.
+    Directory,
 }
 
 /// Settings of the dialog that last as long as the program runs.
@@ -477,8 +483,12 @@ fn show(kind: Kind, start: &Path, preset: &str, quick: &str) -> Shown {
         Kind::Open => "Open",
         Kind::Save => "Save As",
         Kind::Manage => "File Manager",
+        Kind::Insert => "Insert File",
+        Kind::Image => "Insert Image",
+        Kind::Directory => "Select Directory",
     };
-    let h = if save { 523 } else { 462 };
+    let image = kind == Kind::Image;
+    let h = if save || image { 523 } else { 462 };
     let mut win = Window::default().with_size(505, h).with_label(title);
     win.make_modal(true);
     let mut menu = MenuBar::new(0, 0, 505, 26, "");
@@ -520,6 +530,19 @@ fn show(kind: Kind, start: &Path, preset: &str, quick: &str) -> Shown {
     format.set_label_size(PX);
     let mut with_password = CheckButton::new(360, 433, 132, 22, "Save with Password");
     with_password.set_label_size(PX);
+    let mut on_disk = CheckButton::new(24, 433, 200, 22, "Image on Disk");
+    on_disk.set_label_size(PX);
+    if image {
+        let mut options = Frame::new(12, 422, 482, 44, "Retrieve Options");
+        options.set_frame(FrameType::EngravedFrame);
+        options.set_align(Align::TopLeft);
+        options.set_label_font(Font::HelveticaBold);
+        options.set_label_size(PX);
+        format.hide();
+        with_password.hide();
+    } else {
+        on_disk.hide();
+    }
     if save {
         let mut options = Frame::new(12, 422, 482, 44, "Save Options");
         options.set_frame(FrameType::EngravedFrame);
@@ -547,8 +570,12 @@ fn show(kind: Kind, start: &Path, preset: &str, quick: &str) -> Shown {
 
     let mut line = Frame::new(0, h - 56, 505, 2, "");
     line.set_frame(FrameType::EngravedFrame);
-    let mut ok = ReturnButton::new(12, h - 40, 56, 28, if save { "OK" } else { "Open" });
-    let mut cancel = Button::new(226, h - 38, 56, 26, if kind == Kind::Manage { "Close" } else { "Cancel" });
+    let mut ok = ReturnButton::new(12, h - 40, 56, 28, match kind {
+        Kind::Open | Kind::Manage => "Open",
+        Kind::Insert | Kind::Image => "Insert",
+        Kind::Save | Kind::Directory => "OK",
+    });
+    let mut cancel = Button::new(226, h - 38, 56, 26, "Cancel");
     let _help = help_button(446, h - 38, 48, 26);
     for w in [&mut ok as &mut dyn LabelSize, &mut cancel] {
         w.small();
@@ -610,9 +637,19 @@ fn show(kind: Kind, start: &Path, preset: &str, quick: &str) -> Shown {
     // OK with a directory in the field goes there; with a file name it answers.
     let accept: Rc<RefCell<dyn FnMut()>> = {
         let (b, result) = (b.clone(), result.clone());
-        let (mut name, format, password, mut w) = (name.clone(), format.clone(), with_password.clone(), win.clone());
+        let password = if image { on_disk.clone() } else { with_password.clone() };
+        let (mut name, format, mut w) = (name.clone(), format.clone(), win.clone());
         Rc::new(RefCell::new(move || {
             let typed = name.value();
+            if kind == Kind::Directory {
+                let dir = tools::typed_path(&b.borrow().dir, &typed);
+                let dir = if typed.trim().is_empty() { b.borrow().dir.clone() } else { dir };
+                if !dir.is_dir() {
+                    return show_error_dialog(&format!("Directory not found -- {}", dir.display()));
+                }
+                *result.borrow_mut() = Answer::File(dir, None, false);
+                return w.hide();
+            }
             if typed.trim().is_empty() {
                 return;
             }
@@ -736,7 +773,7 @@ fn show(kind: Kind, start: &Path, preset: &str, quick: &str) -> Shown {
     add("&Files/&Copy...", plain, Box::new(|b| copy_or_move(b, false)));
     add("&Files/&Delete...", plain, Box::new(delete));
     add("&Files/Change M&ode...", MenuFlag::MenuDivider, Box::new(change_mode));
-    if kind != Kind::Save {
+    if matches!(kind, Kind::Open | Kind::Manage) {
         let mut pick = |path: &str, flags: MenuFlag, make: fn(PathBuf) -> Picked| {
             let (result, mut w) = (result.clone(), win.clone());
             add(path, flags, Box::new(move |b| match b.borrow().chosen() {
@@ -823,6 +860,32 @@ fn pick(kind: Kind, dir: Option<&Path>, quick: &str, keep: KeepList) -> Option<P
         Answer::File(path, ..) => Some(Picked::Open(path)),
         Answer::Picked(p) => Some(p),
         Answer::Nothing => None,
+    }
+}
+
+/// Insert > File.
+pub fn insert_file(dir: Option<&Path>, quick: &str) -> Option<PathBuf> {
+    one(Kind::Insert, dir, quick)
+}
+
+/// Insert > Graphics > From File: the file, and whether the picture stays on disk.
+pub fn insert_image(dir: Option<&Path>, quick: &str) -> Option<(PathBuf, bool)> {
+    let cwd = here();
+    match show(Kind::Image, dir.filter(|d| d.is_dir()).unwrap_or(&cwd), "", quick).answer {
+        Answer::File(path, _, on_disk) => Some((path, on_disk)),
+        _ => None,
+    }
+}
+
+/// A directory for a field of another dialog.
+pub fn choose_directory(dir: Option<&Path>) -> Option<PathBuf> {
+    one(Kind::Directory, dir, "")
+}
+
+fn one(kind: Kind, dir: Option<&Path>, quick: &str) -> Option<PathBuf> {
+    match pick(kind, dir, quick, &mut |_| ()) {
+        Some(Picked::Open(p)) => Some(p),
+        _ => None,
     }
 }
 

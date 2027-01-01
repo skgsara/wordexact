@@ -123,13 +123,16 @@ pub fn open(state: &State, manager: bool) -> bool {
     }
 }
 
+/// Choose a picture to insert.
+pub fn pick_image(state: &State) -> Option<(PathBuf, bool)> {
+    let (dir, quick) = (directory(state), prefs(state).quicklist);
+    file_dialog::insert_image(dir.as_deref(), &quick)
+}
+
 /// Choose a file without opening it, for a command that reads it.
 pub fn pick(state: &State) -> Option<PathBuf> {
     let (dir, quick) = (directory(state), prefs(state).quicklist);
-    match file_dialog::open(dir.as_deref(), &quick, &mut |_| ()) {
-        Some(Picked::Open(p)) => Some(p),
-        _ => None,
-    }
+    file_dialog::insert_file(dir.as_deref(), &quick)
 }
 
 // ----------------------------------------------------------------------- Print
@@ -181,6 +184,14 @@ pub(crate) fn print_summary(state: &State) {
     let page = state.borrow().document_summary().map(|s| summary_page(&s));
     let Some(page) = page else { return };
     let result = state.borrow().print_document(&page, &print_options("Document Summary".into(), page.duplex()));
+    told(state, result);
+}
+
+/// A page of the help, printed by its Print button.
+pub(crate) fn print_help(state: &State, title: &str, text: &str) {
+    let mut doc = Document::new();
+    doc.insert_str(text);
+    let result = state.borrow().print_document(&doc, &print_options(format!("Help - {title}"), doc.duplex()));
     told(state, result);
 }
 
@@ -839,7 +850,7 @@ fn update_links(state: &State) -> bool {
         show_error_dialog("Unable to find spreadsheet link");
         return false;
     }
-    if button_dialog("Update", "Update All Spreadsheet Links?", ["&Yes", "&No"]) != Some(0) {
+    if button_dialog("Update Spreadsheet Link", "Update All Spreadsheet Links?", ["&Yes", "&No"]) != Some(0) {
         return false;
     }
     let document = state.borrow().file_path().map(Path::to_path_buf);

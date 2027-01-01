@@ -4,8 +4,8 @@
 use crate::format_forms::{whole, Form};
 use fltk::button::Button;
 use fltk::dialog;
-use fltk::enums::{Color, FrameType};
-use fltk::frame::Frame;
+use fltk::draw;
+use fltk::enums::Color;
 use fltk::menu::Choice;
 use fltk::prelude::*;
 use std::cell::Cell;
@@ -49,7 +49,10 @@ pub(crate) fn swatch(mut button: Button, start: [u8; 4], changed: Rc<Cell<bool>>
         cell.set([r, g, bl, shade]);
         changed.set(true);
         b.set_color(Color::from_rgb(r, g, bl));
-        b.redraw();
+        // A picture beside it may show the color.
+        if let Some(mut win) = b.window() {
+            win.redraw();
+        }
     });
     out
 }
@@ -76,25 +79,36 @@ pub fn border_fill(what: &str, now: &BorderFill) -> Option<BorderChoice> {
     let front = swatch(front_button, own[0], fill_changed.clone());
     let back = swatch(back_button, own[1], fill_changed.clone());
 
-    let mut page = Frame::new(262, 10, 80, 122, "");
-    page.set_frame(FrameType::BorderBox);
-    page.set_color(Color::White);
-    let mut sample = Frame::new(270, 20, 64, 102, "");
-    let show = {
-        let (border, fill) = (border.clone(), fill.clone());
-        move || {
-            let rgb = picked(&fill, &FILL_STYLES).map_or([255; 3], FillStyle::average);
-            sample.set_color(color(&rgb));
-            sample.set_frame(if border.value() > 0 { FrameType::BorderBox } else { FrameType::FlatBox });
-            sample.redraw();
-        }
+    let picture = {
+        let (border, fill, line, front, back) = (border.clone(), fill.clone(), line.clone(), front.clone(), back.clone());
+        let (line_changed, fill_changed) = (border_changed.clone(), fill_changed.clone());
+        let looks: Vec<_> = BORDER_STYLES.iter().map(|s| s.look()).collect();
+        let whole_page = what == "Page";
+        form.preview(262, 10, 80, 122, move |x, y, w, h| {
+            crate::page_forms::sheet(x, y, w, h);
+            // Around the page, or around the paragraph in the middle of it.
+            let (x, y, w, h) = if whole_page { (x + 7, y + 7, w - 18, h - 18) } else { (x + 9, y + 32, w - 22, h - 68) };
+            if let Some(f) = picked(&fill, &FILL_STYLES) {
+                let mut rgb = f.average();
+                if fill_changed.get() {
+                    // As much of each as the style has of black and white.
+                    let part = u32::from(rgb[0]);
+                    let (f, b) = (front.get(), back.get());
+                    rgb = std::array::from_fn(|i| ((u32::from(f[i]) * (255 - part) + u32::from(b[i]) * part) / 255) as u8);
+                }
+                draw::draw_rect_fill(x, y, w, h, color(&rgb));
+            }
+            crate::page_forms::lines(x + 6, y + 8, w - 12, h - 14, 4, Color::from_rgb(120, 120, 120));
+            if let Some(b) = usize::try_from(border.value() - 1).ok().and_then(|i| looks.get(i)) {
+                crate::pictures::border(x, y, w, h, b, line_changed.get().then(|| color(&line.get())));
+            }
+        })
     };
-    show.clone()();
     for mut list in [border.clone(), fill.clone()] {
-        let mut show = show.clone();
-        list.set_callback(move |_| show());
+        let mut picture = picture.clone();
+        list.set_callback(move |_| picture.redraw());
     }
-    let only = form.check(8, 190, &format!("Apply border to current {} only", what.to_lowercase()), what == "Paragraph");
+    let only = form.check(8, 190, &format!("Apply border to current {} only", what.to_lowercase()), true);
     let off = form.end_button(342, 12, 32, "Off");
     if !form.run(216) {
         return off.get().then(|| BorderChoice { looks: BorderFill::default(), only_this: false });

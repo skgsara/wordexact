@@ -1210,6 +1210,20 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// Spaces and letters in an inch at WP's optimal spacing, for Set Pitch. Measured in live WP 8.1: a
+    /// space is a third of the size of the font (Galliard, Charter), a letter of a fixed width is itself
+    /// (Courier). What WP takes for the letters of other fonts is not known: 0.410 of the size in Galliard,
+    /// 0.4155 in Charter. Here it is 0.413, which can be one percent off.
+    pub fn pitch_at_cursor(&self) -> [f64; 2] {
+        use wp_core::layout::FontMetricsProvider;
+        let (family, size_50pt, _, _) = self.font_and_layout_at_cursor();
+        let style = wp_core::FontStyle { family: family.as_str().into(), bold: false, italic: false, size_50pt };
+        let catalog = self.renderer.catalog();
+        let [i, m] = ['i', 'M'].map(|c| catalog.char_width_em(&style, c));
+        let em = if i == m { [f64::from(m) / 1000.0; 2] } else { [1.0 / 3.0, 0.413] };
+        em.map(|w| 72.0 * 50.0 / (w * f64::from(size_50pt.max(1))))
+    }
+
     pub fn active_font_info(&self) -> (String, u32, Option<String>) {
         let (family, size_50pt, _, _) = self.font_and_layout_at_cursor();
         let doc = &self.active().document;
@@ -1942,6 +1956,7 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    #[cfg(test)]
     pub fn insert_image_box(
         &mut self,
         image_bytes: &[u8],

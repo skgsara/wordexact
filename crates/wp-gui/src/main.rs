@@ -25,6 +25,7 @@ mod equation_editor;
 mod expert;
 mod file_lock;
 mod fit_text;
+mod pictures;
 mod file_actions;
 mod file_dialog;
 mod file_forms;
@@ -2489,17 +2490,7 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::ShowInsertImageBoxDialog => {
-                    if let Some(res) = dialogs::show_insert_image_box_dialog() {
-                        if let Err(err) = st_rc.borrow_mut().insert_image_box(
-                            &res.bytes,
-                            res.def,
-                            res.caption.as_deref(),
-                        ) {
-                            dialogs::show_error_dialog(&err);
-                        } else {
-                            need_full_redraw = true;
-                        }
-                    }
+                    need_full_redraw |= graphics_actions::insert_image(&st_rc);
                 }
                 UiAction::ShowTextBoxDialog => {
                     st_rc.borrow_mut().create_text_box();
@@ -3946,6 +3937,10 @@ fn main() {
     let _ = canvas.clone().take_focus();
 
     help::watch_for_f1();
+    {
+        let st = Rc::clone(&shared_state);
+        help::set_printer(move |title, text| file_actions::print_help(&st, title, text));
+    }
     if let Some(w) = startup_warning {
         dialogs::show_error_dialog(&w);
     }

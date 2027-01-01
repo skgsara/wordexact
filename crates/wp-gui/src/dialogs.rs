@@ -8,7 +8,7 @@ use fltk::dialog::{self, FileDialog, FileDialogOptions, FileDialogType};
 use fltk::enums::{Align, Color, Font, FrameType};
 use fltk::frame::Frame;
 use fltk::group::{Group, Scroll, Tabs};
-use fltk::input::{FloatInput, Input, IntInput, MultilineInput};
+use fltk::input::{Input, IntInput, MultilineInput};
 use fltk::menu::Choice;
 use fltk::prelude::*;
 use fltk::window::Window;
@@ -23,7 +23,7 @@ use wp_core::{
     InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, PartNumber, PartNumberOp,
     PageNumberMethod, Preferences, RawVariableFunction,
     RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabSetDef,
-    Token, Wpu, WP_CHARSET_COUNT,
+    Token, WP_CHARSET_COUNT,
 };
 
 /// `text` as one entry of a menu: these characters would divide it or mark a letter.
@@ -742,7 +742,8 @@ pub fn show_zoom_dialog(current: crate::state::ZoomChoice) -> Option<crate::stat
         _ => "100".to_string(),
     });
     let ok = ReturnButton::new(8, 198, 70, 26, "OK");
-    let cancel = Button::new(152, 198, 70, 26, "Cancel");
+    let cancel = Button::new(84, 198, 70, 26, "Cancel");
+    let _help = crate::part_dialogs::help_button(166, 198, 56, 26);
     win.end();
     if !run_modal(win, ok, cancel) {
         return None;
@@ -803,16 +804,37 @@ pub fn show_about_dialog() {
          License: MIT OR Apache-2.0. Based in part on the work of the FLTK project \
          (https://www.fltk.org) and of the FreeType Team (https://www.freetype.org)."
     );
-    show_info_window("About wordexact", msg, 420, 215);
+    while let Some(more) = show_info_window("About wordexact", msg, 420, 215, &["License...", "Copyright..."]) {
+        if more == 0 {
+            show_info_window("License", include_str!("../../../LICENSE-MIT"), 560, 420, &[]);
+        } else {
+            let text = "Copyright (c) 2026 The wordexact contributors.\n\n\
+                 FLTK: Copyright (c) 1998-2026 Bill Spitzak and others.\n\
+                 FreeType: Copyright (c) 1996-2026 The FreeType Project.\n\
+                 Bitstream Charter and Courier 10 Pitch: Copyright (c) 1989-1992 Bitstream Inc., Cambridge, MA.\n\n\
+                 WordPerfect is a trademark of its owner, who has no part in this program.";
+            show_info_window("Copyright", text, 480, 250, &[]);
+        }
+    }
 }
 
-fn show_info_window(title: &str, body: &str, w: i32, h: i32) {
+/// Text with OK, and with other buttons in front of it; the answer is which of those was pressed.
+fn show_info_window(title: &str, body: &str, w: i32, h: i32, more: &[&str]) -> Option<usize> {
     let mut win = Window::default().with_size(w, h).with_label(title);
     win.make_modal(true);
     let mut frame = Frame::new(14, 12, w - 28, h - 58, "");
     frame.set_frame(FrameType::ThinDownBox);
     frame.set_align(Align::Left | Align::Top | Align::Inside | Align::Wrap);
     frame.set_label(body);
+    let pressed = Rc::new(std::cell::Cell::new(None));
+    for (i, name) in more.iter().enumerate() {
+        let mut b = Button::new(14 + 100 * i as i32, h - 38, 92, 26, None).with_label(name);
+        let (pressed, mut win) = (pressed.clone(), win.clone());
+        b.set_callback(move |_| {
+            pressed.set(Some(i));
+            win.hide();
+        });
+    }
     let mut ok = ReturnButton::new(w - 92, h - 38, 78, 26, "OK");
     {
         let mut w_close = win.clone();
@@ -823,6 +845,7 @@ fn show_info_window(title: &str, body: &str, w: i32, h: i32) {
     while win.shown() {
         app::wait();
     }
+    pressed.get()
 }
 
 /// Result returned from the Motif Print / Export dialog.
@@ -2207,13 +2230,6 @@ pub fn show_counter_dialog() -> Option<CounterDialogResult> {
 // ============================================================================
 
 #[derive(Debug, Clone)]
-pub struct ImageBoxDialogResult {
-    pub bytes: Vec<u8>,
-    pub def: wp_core::GraphicsBoxDef,
-    pub caption: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 pub struct TableBordersShadingDialogResult {
     pub meta: wp_core::TableProMeta,
     pub cell_style: Option<wp_core::TableCellStyle>,
@@ -2253,19 +2269,6 @@ pub(crate) fn choice_to_border_style(idx: i32) -> wp_core::BorderLineStyle {
         6 => wp_core::BorderLineStyle::ThinThick,
         7 => wp_core::BorderLineStyle::ThickThin,
         _ => wp_core::BorderLineStyle::Single,
-    }
-}
-
-fn choice_to_wrap_type(idx: i32) -> wp_core::BoxWrapType {
-    match idx {
-        1 => wp_core::BoxWrapType::SquareLeft,
-        2 => wp_core::BoxWrapType::SquareRight,
-        3 => wp_core::BoxWrapType::SquareLargest,
-        4 => wp_core::BoxWrapType::NeitherSide,
-        5 => wp_core::BoxWrapType::NoWrapBehind,
-        6 => wp_core::BoxWrapType::NoWrapInFront,
-        7 => wp_core::BoxWrapType::ContourBoth,
-        _ => wp_core::BoxWrapType::SquareBoth,
     }
 }
 
@@ -2312,133 +2315,6 @@ pub(crate) fn choose_picture_file() -> Option<std::path::PathBuf> {
     fd.set_filter("Graphics\t*.{wpg,bmp,png,jpg,jpeg,tif,tiff,eps,wmf}");
     fd.show();
     Some(fd.filename()).filter(|p| !p.as_os_str().is_empty())
-}
-
-pub fn show_insert_image_box_dialog() -> Option<ImageBoxDialogResult> {
-    let mut win = Window::default().with_size(430, 290).with_label("Insert Image Box");
-    win.make_modal(true);
-
-    let path_in = Input::new(95, 16, 245, 24, "Image File:");
-    let mut browse_btn = Button::new(346, 16, 68, 24, "Browse...");
-    {
-        let mut p_in = path_in.clone();
-        browse_btn.set_callback(move |_| {
-            let mut fd = FileDialog::new(FileDialogType::BrowseFile);
-            fd.set_title("Select Graphic File");
-            fd.set_filter("Graphics\t*.{wpg,bmp,png,jpg,jpeg,tif,tiff,eps,wmf}");
-            fd.show();
-            let chosen = fd.filename();
-            if !chosen.as_os_str().is_empty() {
-                p_in.set_value(&chosen.to_string_lossy());
-            }
-        });
-    }
-
-    let mut anchor_ch = Choice::new(95, 50, 120, 24, "Anchor:");
-    anchor_ch.add_choice("Paragraph|Page|Character");
-    anchor_ch.set_value(0);
-
-    let mut align_ch = Choice::new(294, 50, 120, 24, "Align:");
-    align_ch.add_choice("Left|Center|Right|Full");
-    align_ch.set_value(0);
-
-    let mut wrap_ch = Choice::new(95, 84, 160, 24, "Wrap:");
-    wrap_ch.add_choice("Square Both|Square Left|Square Right|Square Largest|Neither Side|Behind Text|In Front|Contour Both");
-    wrap_ch.set_value(1);
-
-    let mut border_ch = Choice::new(320, 84, 94, 24, "Border:");
-    border_ch.add_choice("None|Single|Double|Thick|Dashed|Dotted");
-    border_ch.set_value(1);
-
-    let mut w_in = FloatInput::new(95, 118, 90, 24, "Width (in):");
-    w_in.set_value("2.5");
-    let mut h_in = FloatInput::new(294, 118, 90, 24, "Height (in):");
-    h_in.set_value("0");
-
-    let mut cap_pos_ch = Choice::new(95, 152, 130, 24, "Caption Pos:");
-    cap_pos_ch.add_choice("None|Bottom Outside|Top Outside|Bottom Inside|Top Inside");
-    cap_pos_ch.set_value(1);
-    let cap_in = Input::new(95, 186, 319, 24, "Caption:");
-
-    let mut ok = ReturnButton::new(244, 240, 80, 28, "OK");
-    let mut cancel = Button::new(334, 240, 80, 28, "Cancel");
-
-    let result: Rc<RefCell<Option<ImageBoxDialogResult>>> = Rc::new(RefCell::new(None));
-    {
-        let res = result.clone();
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let p = path_in.value();
-            if p.trim().is_empty() {
-                show_error_dialog("Please choose an image or vector graphic file.");
-                return;
-            }
-            let bytes = match std::fs::read(p.trim()) {
-                Ok(b) => b,
-                Err(e) => {
-                    show_error_dialog(&format!("Failed to read file: {e}"));
-                    return;
-                }
-            };
-            if let Err(e) = wp_core::decode_graphic(&bytes) {
-                show_error_dialog(&format!("Unsupported or invalid graphic: {e}"));
-                return;
-            }
-            let width_wpu = Wpu::from_inches(w_in.value().parse::<f64>().unwrap_or(2.5).max(0.1)).0;
-            let h_raw = h_in.value().parse::<f64>().unwrap_or(0.0);
-            let height_wpu = if h_raw > 0.05 { Wpu::from_inches(h_raw).0 } else { 0 };
-            let cap_pos = match cap_pos_ch.value() {
-                1 => wp_core::CaptionPosition::BottomOutside,
-                2 => wp_core::CaptionPosition::TopOutside,
-                3 => wp_core::CaptionPosition::BottomInside,
-                4 => wp_core::CaptionPosition::TopInside,
-                _ => wp_core::CaptionPosition::None,
-            };
-            let caption = {
-                let s = cap_in.value();
-                if s.trim().is_empty() { None } else { Some(s) }
-            };
-            let def = wp_core::GraphicsBoxDef {
-                kind: wp_core::GraphicsBoxKind::Image,
-                anchor: match anchor_ch.value() {
-                    1 => wp_core::BoxAnchor::Page,
-                    2 => wp_core::BoxAnchor::Character,
-                    _ => wp_core::BoxAnchor::Paragraph,
-                },
-                horiz_align: match align_ch.value() {
-                    1 => wp_core::BoxHorizAlign::Center,
-                    2 => wp_core::BoxHorizAlign::Right,
-                    3 => wp_core::BoxHorizAlign::Full,
-                    _ => wp_core::BoxHorizAlign::Left,
-                },
-                wrap: choice_to_wrap_type(wrap_ch.value()),
-                width_wpu,
-                height_wpu,
-                border: wp_core::BorderEdgeStyle {
-                    style: choice_to_border_style(border_ch.value()),
-                    thickness_wpu: 12,
-                    rgb: [0, 0, 0],
-                },
-                caption_pos: if caption.is_some() { cap_pos } else { wp_core::CaptionPosition::None },
-                caption_label: caption.clone().unwrap_or_default(),
-                ..wp_core::GraphicsBoxDef::default()
-            };
-            *res.borrow_mut() = Some(ImageBoxDialogResult { bytes, def, caption });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    crate::fit_text::show(&mut win);
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
 }
 
 /// Table Pro Borders, Fill & Shading dialog.

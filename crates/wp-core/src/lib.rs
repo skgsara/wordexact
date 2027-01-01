@@ -62,6 +62,7 @@ pub mod native_graphics;
 pub mod native_table;
 pub mod note_options;
 pub mod outline;
+pub mod overstrike;
 pub mod paper;
 pub mod picture_change;
 mod portable_math;

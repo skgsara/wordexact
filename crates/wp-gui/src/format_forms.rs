@@ -453,7 +453,7 @@ pub fn line_numbering(now: &LineNumberingChoice, faces: &[String], body: (&str, 
             let rows = (start..start + 8).map(|n| {
                 let shown = on.value() && n >= first && (n - first) % step == 0;
                 let number = if shown { method.format_number(n as u32) } else { String::new() };
-                format!("{number}\tLine of text\n")
+                format!("{number}\tLine Numbering Sample\n")
             });
             sample.set_label(&rows.collect::<String>().replace('\t', "  "));
         }
@@ -517,14 +517,34 @@ pub enum OverstrikeAnswer {
     Go { forward: bool },
 }
 
-/// WP's Overstrike dialog. Previous and Next are there when a code is shown.
-pub fn overstrike(shown: Option<&str>) -> Option<OverstrikeAnswer> {
-    let form = Form::new("Overstrike", 290, 120);
-    let mut field = form.text(90, 10, 110, "Characters:", shown.unwrap_or_default());
+/// WP's Overstrike dialog. Previous and Next are there when the document has a code.
+pub fn overstrike(shown: Option<&str>, others: bool) -> Option<OverstrikeAnswer> {
+    let form = Form::new("Overstrike", 360, 116);
+    form.frame(6, 18, 348, 36, "Overstrike Characters");
+    let mut field = form.text(82, 25, 230, "Characters:", shown.unwrap_or_default());
     let _ = field.take_focus();
-    let moves = shown.map(|_| [form.end_button(14, 40, 70, "Previous"), form.end_button(90, 40, 70, "Next")]);
-    if !form.run(72) {
-        let [previous, next] = moves?;
+    // WP's list of sizes and looks that the characters can have.
+    let mut codes = fltk::menu::MenuButton::new(318, 25, 30, 22, "");
+    codes.set_tooltip("Codes");
+    codes.set_text_size(PX);
+    {
+        let field = field.clone();
+        for (name, _) in wp_core::overstrike::OVERSTRIKE_ATTRIBUTES {
+            let mut field = field.clone();
+            codes.add(name, fltk::enums::Shortcut::None, fltk::menu::MenuFlag::Normal, move |_| {
+                let (from, to) = (field.position().min(field.mark()), field.position().max(field.mark()));
+                let text = field.value();
+                let (on, off) = (format!("[{name} On]"), format!("[{name} Off]"));
+                let inside = text.get(from as usize..to as usize).unwrap_or("").to_string();
+                let _ = field.replace(from, to, &format!("{on}{inside}{off}"));
+                let _ = field.set_position(from + (on.len() + inside.len()) as i32);
+                let _ = field.take_focus();
+            });
+        }
+    }
+    let moves = [form.end_button_if(others, 152, 74, 62, "Previous"), form.end_button_if(others, 220, 74, 62, "Next")];
+    if !form.run_at(64, 88) {
+        let [previous, next] = moves;
         return (previous.get() || next.get()).then(|| OverstrikeAnswer::Go { forward: next.get() });
     }
     Some(field.value()).filter(|t| !t.trim().is_empty()).map(OverstrikeAnswer::Characters)
@@ -535,7 +555,16 @@ pub fn printer_command() -> Option<PrinterCommand> {
     let form = Form::new("Printer Command", 330, 130);
     form.frame(8, 18, 314, 62, "Sent to Printer");
     let kind = form.radios(&[(14, 24, "Command"), (110, 24, "Filename"), (200, 24, "Pause Printer")], 0);
-    let mut field = form.text(14, 50, 300, "", "");
+    let mut field = form.text(14, 50, 270, "", "");
+    {
+        let (mut field, kind) = (field.clone(), kind.clone());
+        form.file_button(288, 50).set_callback(move |_| {
+            if let Some(p) = crate::file_dialog::choose_file(None) {
+                field.set_value(&p.display().to_string());
+                kind.choose(1);
+            }
+        });
+    }
     let _ = field.take_focus();
     if !form.run(92) {
         return None;
@@ -578,29 +607,85 @@ pub struct Typesetting {
     pub baseline: bool,
 }
 
-/// WP's Word Spacing and Letterspacing dialog, without the Set Pitch choices.
-pub fn word_letter_spacing(now: &Typesetting) -> Option<Typesetting> {
+/// WP's Word Spacing and Letterspacing dialog. `pitch` is how many spaces and how many letters make an inch
+/// at 100 percent; Set Pitch counts in it and only changes the percentage.
+pub fn word_letter_spacing(now: &Typesetting, pitch: [f64; 2]) -> Option<Typesetting> {
     let form = Form::new("Word Spacing and Letterspacing", 430, 330);
-    let side = |x: i32, title: &str, value: u16| {
-        form.frame(x, 18, 200, 80, title);
+    let side = |x: i32, title: &str, value: u16, pitch: f64| {
+        form.frame(x, 18, 200, 106, title);
         let chosen = match value {
             0 => 0,
             100 => 1,
             _ => 2,
         };
         let rows = [(x + 6, 22, "Normal"), (x + 6, 46, "WordPerfect Optimal"), (x + 6, 70, "Percent of Optimal:")];
-        (form.radios(&rows, chosen), form.number(x + 146, 70, 46, "", if value == 0 { 100 } else { value.into() }))
+        let radios = form.radios(&rows, chosen);
+        let start = if value == 0 { 100 } else { value.into() };
+        let percent = form.spin(x + 140, 70, 56, "", start, (50, 250));
+        let shown = move |percent: i64| {
+            let text = format!("{:.2}", pitch * 100.0 / percent.max(1) as f64);
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        let set = form.text(x + 140, 96, 43, "Set Pitch:", &shown(start));
+        form.step(&set, -0.1, (pitch / 2.5, pitch * 2.0));
+        let busy = Rc::new(Cell::new(false));
+        {
+            let (mut set, busy) = (set.clone(), busy.clone());
+            let mut percent = percent.clone();
+            percent.set_trigger(fltk::enums::CallbackTrigger::Changed);
+            percent.set_callback(move |p| {
+                if !busy.replace(true) {
+                    set.set_value(&shown(whole(p, 1, 999, 100)));
+                    busy.set(false);
+                }
+            });
+        }
+        {
+            let (mut percent, mut set) = (percent.clone(), set.clone());
+            set.set_trigger(fltk::enums::CallbackTrigger::Changed);
+            set.set_callback(move |s| {
+                if let Some(p) = s.value().trim().parse::<f64>().ok().filter(|p| *p > 0.0 && !busy.get()) {
+                    busy.set(true);
+                    percent.set_value(&format!("{}", (pitch * 100.0 / p).clamp(1.0, 999.0) as i64));
+                    busy.set(false);
+                }
+            });
+        }
+        let active = {
+            let (mut percent, mut set) = (percent.clone(), set.clone());
+            move |which: usize| {
+                if which == 2 {
+                    percent.activate();
+                    set.activate();
+                } else {
+                    percent.deactivate();
+                    set.deactivate();
+                }
+            }
+        };
+        active.clone()(chosen);
+        radios.on_choose(active);
+        (radios, percent)
     };
-    let word = side(8, "Word Spacing", now.spacing.1);
-    let letter = side(222, "Letterspacing", now.spacing.0);
-    form.frame(8, 118, 414, 54, "Word Spacing Justification Limits");
-    let least = form.number(200, 122, 50, "Compressed to (0% - 100%):", now.limits.0.into());
-    let most = form.number(200, 146, 50, "Expanded to (100% - 9999%):", now.limits.1.into());
-    form.frame(8, 192, 414, 32, "Line Height [Leading] Adjustment");
-    let adjust = form.check(14, 197, "Adjust Leading", now.leading_wpu != 0);
-    let leading = form.length(300, 197, 60, "Between Lines:", now.leading_wpu.into());
-    let kerning = form.check(8, 232, "Automatic Kerning", now.kerning);
-    let baseline = form.check(8, 256, "Baseline Placement for Typesetting", now.baseline);
+    let word = side(8, "Word Spacing", now.spacing.1, pitch[0]);
+    let letter = side(222, "Letterspacing", now.spacing.0, pitch[1]);
+    form.frame(8, 144, 200, 82, "Word Spacing Justification Limits");
+    form.note(14, 148, 90, 34, "Compressed to:\n[0% to 100%]");
+    let least = form.spin(140, 152, 56, "", now.limits.0.into(), (0, 100));
+    form.note(14, 186, 100, 34, "Expanded to:\n[100% to 9999%]");
+    let most = form.spin(140, 190, 56, "", now.limits.1.into(), (100, 9999));
+    form.frame(222, 144, 200, 82, "Line Height [Leading] Adjustment");
+    let mut adjust = form.check(228, 152, "Adjust Leading", now.leading_wpu != 0);
+    let mut leading = form.spin_length(340, 190, 64, "Between Lines:", now.leading_wpu.into(), (-1200, 9999));
+    {
+        let mut field = leading.clone();
+        adjust.set_callback(move |c| if c.value() { field.activate() } else { field.deactivate() });
+        if !adjust.value() {
+            leading.deactivate();
+        }
+    }
+    let kerning = form.check(8, 234, "Automatic Kerning", now.kerning);
+    let baseline = form.check(8, 258, "Baseline Placement for Typesetting", now.baseline);
     if !form.run(284) {
         return None;
     }

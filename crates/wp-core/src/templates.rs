@@ -23,7 +23,7 @@ use crate::wpd::DocumentSummary;
 pub const BEGIN_MARK: &str = "*BEGIN*";
 /// The variables of the Personal Info, in the order of the dialog.
 pub const PERSONAL_VARIABLES: [&str; 7] = ["wptName", "wptTitl", "wptComp", "wptAddr", "wptCity", "wptPhon", "wptFax"];
-pub const PERSONAL_LABELS: [&str; 7] = ["Name:", "Title:", "Company:", "Address:", "City, State Zip:", "Phone:", "Fax:"];
+pub const PERSONAL_LABELS: [&str; 7] = ["Name:", "Title:", "Company:", "Address:", "City/State/Zip:", "Phone:", "Fax:"];
 
 /// File name, description and source. In a source `{ask V;Prompt}` asks, `{var V}` shows the
 /// answer again, `{my Name}` is of the Personal Info, `{b}` `{i}` switch attributes, `{size 18}`,

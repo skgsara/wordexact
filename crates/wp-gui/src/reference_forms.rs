@@ -528,7 +528,7 @@ pub fn include_subdocument() -> Option<String> {
     let form = Form::new("Include Subdocument", 320, 110);
     form.note(8, 6, 200, 18, "Subdocument Name:");
     let mut name = form.text(8, 28, 236, "", "");
-    let mut browse = push(250, 28, 60, "Find...");
+    let mut browse = form.file_button(250, 28);
     {
         let mut field = name.clone();
         browse.set_callback(move |_| {

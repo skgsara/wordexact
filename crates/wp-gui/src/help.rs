@@ -277,7 +277,15 @@ struct HelpWindow {
     visited: RefCell<Vec<String>>,
 }
 
+type Printer = Box<dyn Fn(&str, &str)>;
+
+/// What the Print button does with the title and the text of a page.
+pub fn set_printer(print: impl Fn(&str, &str) + 'static) {
+    PRINTER.set(Some(Box::new(print)));
+}
+
 thread_local! {
+    static PRINTER: RefCell<Option<Printer>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<Rc<HelpWindow>>> = const { RefCell::new(None) };
     /// The Search window is open, perhaps from a button of the help window.
     static SEARCHING: Cell<bool> = const { Cell::new(false) };
@@ -300,7 +308,8 @@ impl HelpWindow {
         let mut search = button(88, 66, "&Search");
         let mut history = MenuButton::new(158, 6, 84, 26, "&History");
         let mut back = button(246, 56, "&Back");
-        let mut close = button(306, 56, "C&lose");
+        let mut print = button(306, 56, "&Print");
+        let mut close = button(366, 56, "C&lose");
         let mut view = TextDisplay::new(4, 38, w - 8, h - 42, "");
         view.set_buffer(TextBuffer::default());
         view.set_frame(FrameType::DownBox);
@@ -336,6 +345,13 @@ impl HelpWindow {
         });
         back.set_callback(|_| {
             with(HelpWindow::go_back);
+        });
+        print.set_callback(|_| {
+            let page = with(|h| h.visited.borrow().last().cloned()).flatten().unwrap_or(CONTENTS.into());
+            let file = page.split('#').next().unwrap_or(CONTENTS).to_string();
+            if let Some((_, source)) = pages().find(|(name, _)| *name == file) {
+                PRINTER.with_borrow(|p| p.as_ref().map(|print| print(&title_of(&file), &render(source).text)));
+            }
         });
         close.set_callback(|_| {
             with(|h| h.win.clone().hide());

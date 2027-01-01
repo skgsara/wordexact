@@ -5,6 +5,7 @@
 //! Numbers, widths, gaps and colours below were read from a file saved by live WP 8.1 with each
 //! style in turn (docs/re/37-format-commands.md).
 
+use crate::native_graphics::Border;
 use crate::native_graphics::{
     ensure_packet, line_style_packet, name_field, style_name, style_packet, LineStyle, StyleLine, PACKET_BORDER,
     PACKET_FILL,
@@ -127,6 +128,30 @@ impl BorderStyle {
             _ => return None,
         };
         BORDER_STYLES.iter().find(|s| s.id == Some(id))
+    }
+
+    fn edge_lines(&self, edge: usize) -> LineStyle {
+        match self.lines[usize::from(matches!(edge, 1 | 3))] {
+            EdgeLines::System(id) => LineStyle::system(id),
+            EdgeLines::Named(_, lines) => {
+                LineStyle { lines: lines.iter().map(|&(width, gap, rgb)| StyleLine { width, gap, rgb, dash: 0 }).collect() }
+            }
+        }
+    }
+
+    /// The lines and shadow of the style, for a picture of it.
+    pub fn look(&self) -> Border {
+        let edges = std::array::from_fn(|edge| {
+            (self.edges >> edge & 1 == 1).then(|| {
+                let mut lines = self.edge_lines(edge);
+                if let Some(rgb) = self.color {
+                    lines.lines.iter_mut().for_each(|l| l.rgb = rgb);
+                }
+                lines
+            })
+        });
+        let shadow = self.shadow.map_or((0, 0, BLACK), |rgb| (3, SHADOW_WPU, rgb));
+        Border { edges, shadow, ..Border::default() }
     }
 
     /// The prefix packet of the style, added if the document does not have it.

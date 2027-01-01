@@ -522,8 +522,8 @@ pub fn columns(now: &Columns, active: bool, room: i32) -> Option<ColumnsAnswer> 
         let mut c = c.clone();
         c.set_size(24, 22);
     }
-    let mut more = form.button(172, 326, 22, "@-28>");
-    let mut less = form.button(172, 220, 22, "@-22>");
+    let mut more = form.button(172, 326, 22, "@-22>");
+    let mut less = form.button(172, 220, 22, "@-28>");
     more.set_tooltip("Next columns");
     less.set_tooltip("Columns before");
     let picture = {

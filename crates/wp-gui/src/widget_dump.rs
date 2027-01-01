@@ -9,7 +9,7 @@
 //! it can be used, `1` if it takes the keyboard, the width and height its label needs, label, value, entries.
 
 use fltk::app;
-use fltk::browser::HoldBrowser;
+use fltk::browser::{CheckBrowser, HoldBrowser};
 use fltk::button::{Button, CheckButton, RadioButton, RadioRoundButton, ReturnButton, ToggleButton};
 use fltk::input::Input;
 use fltk::menu::{Choice, MenuBar, MenuButton};
@@ -90,6 +90,10 @@ fn children(out: &mut String, depth: usize, group: &impl GroupExt, focus: Option
             ("MenuBar", String::new(), entries(&m))
         } else if let Some(i) = Input::from_dyn_widget(&w) {
             ("Input", i.value(), String::new())
+        } else if let Some(b) = CheckBrowser::from_dyn_widget(&w) {
+            let n = b.nitems() as i32;
+            let on = (1..=n).filter(|&i| b.checked(i)).map(|i| i.to_string()).collect::<Vec<_>>();
+            ("List", on.join(" "), (1..=n).filter_map(|i| b.text(i)).collect::<Vec<_>>().join("|"))
         } else if let Some(b) = HoldBrowser::from_dyn_widget(&w) {
             let lines = (1..=b.size()).take(400).filter_map(|n| b.text(n)).collect::<Vec<_>>();
             ("List", b.selected_text().unwrap_or_default(), lines.join("|"))

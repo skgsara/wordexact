@@ -714,6 +714,6 @@ fn overstruck_characters_share_the_room_of_the_widest() {
     let wp = [0x00, 0x06, 0x00, 0x61, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x59, 0x00, 0x59, 0x00, 0x01, 0x00, 0xB5, 0x00, 0x2B, 0x00];
     let code = RawVariableFunction::new(0xD4, 0x29, wp.to_vec());
     assert_eq!(code.overstrike_chars(), Some(vec!['a', '/']));
-    let ours = RawVariableFunction::overstrike(&['a', '/']);
+    let ours = RawVariableFunction::overstrike(&wp_core::overstrike::overstrike_parts("a/"));
     assert_eq!(ours.body[..9], wp[..9], "the part that cannot be deleted is WP's");
 }

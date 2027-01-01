@@ -1676,6 +1676,14 @@ impl WpdPrefix {
             .find(|&cid| self.graphics_data_bytes(cid).is_some())
     }
 
+    /// The file name of a picture that stays on disk (`Image on Disk`): the packet has only the name.
+    pub fn picture_on_disk(&self, pid: u16) -> Option<String> {
+        let p = self.packet_by_id(pid).filter(|p| p.packet_type == PACKET_GRAPHICS_BOX_STYLE && p.flags & 1 == 0)?;
+        let units = p.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|u| *u != 0);
+        let name: String = char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect();
+        (!name.is_empty()).then_some(name)
+    }
+
     /// Return the decoded Extended Document Summary (`0x12`) packet, if present.
     pub fn document_summary(&self) -> Option<DocumentSummary> {
         self.packets

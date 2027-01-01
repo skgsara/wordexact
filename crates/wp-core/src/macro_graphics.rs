@@ -39,6 +39,8 @@ pub(crate) struct BoxDraft {
     /// Face, size and color of an equation, if the macro set one of them.
     equation: Option<(Option<String>, Option<u16>, Option<[u8; 4]>)>,
     image: Vec<u8>,
+    /// Name of the file, if it stays one.
+    on_disk: Option<String>,
     content: Vec<Token>,
     caption: Vec<Token>,
     /// Where the text that is being edited starts in the document, and whether it is the caption.
@@ -491,7 +493,9 @@ impl BoxDraft {
     fn insert(self, doc: &mut Document) {
         let mut spec = self.spec;
         let equation: String;
-        let content = if !self.image.is_empty() {
+        let content = if self.on_disk.is_some() {
+            None
+        } else if !self.image.is_empty() {
             Some(NewContent::Image(&self.image))
         } else if self.content.is_empty() {
             None
@@ -508,6 +512,10 @@ impl BoxDraft {
         }
         Self::named_looks(&self.border, &self.fill, &mut spec, doc);
         doc.insert_box_spec(spec, content, &self.caption);
+        if let Some(file) = &self.on_disk {
+            let at = (0..doc.cursor()).rev().find(|&i| doc.box_at(i).is_some());
+            at.map(|at| doc.set_box_picture_on_disk(at, file));
+        }
         if let Some((face, size, color)) = self.equation {
             let at = (0..doc.cursor()).rev().find(|&i| doc.box_at(i).is_some());
             at.map(|at| doc.set_equation_font(at, face.as_deref(), size, color));
@@ -534,7 +542,10 @@ impl BoxDraft {
             doc.change_box(at, |b| *b = spec);
         }
         if !self.image.is_empty() {
-            doc.set_box_picture(at, Some(&self.image));
+            match &self.on_disk {
+                Some(file) => doc.set_box_picture_on_disk(at, file),
+                None => doc.set_box_picture(at, Some(&self.image)),
+            };
         } else if !self.content.is_empty() {
             doc.set_box_source(at, &self.content, self.spec.content == CONTENT_EQUATION);
         }
@@ -597,8 +608,10 @@ impl BoxDraft {
             }
             // Mode; file name.
             "boximageretrieve" => {
-                if let Some(b) = args.last().and_then(|a| std::fs::read(a.1.as_string()).ok()) {
+                let file = args.last().map(|a| a.1.as_string()).unwrap_or_default();
+                if let Ok(b) = std::fs::read(&file) {
                     self.image = b;
+                    self.on_disk = (first == "leaveexternal").then_some(file);
                 }
             }
             "boxattachto" => {

@@ -3341,7 +3341,7 @@ impl Document {
     /// Insert an Overstrike code (`0xD4 0x29`, Format > Typesetting > Overstrike): `chars` are
     /// printed over each other, centered, in the room of the widest.
     pub fn insert_overstrike(&mut self, chars: &str) {
-        let chars: Vec<char> = chars.chars().filter(|c| !c.is_control()).take(32).collect();
+        let chars = crate::overstrike::overstrike_parts(chars);
         if !chars.is_empty() {
             self.insert_token(Token::RawVariable(RawVariableFunction::overstrike(&chars)));
         }
@@ -5526,9 +5526,10 @@ impl Document {
     /// if it cannot be decoded.
     pub fn graphics_packet(&self, pid: u16) -> Option<crate::graphics::SharedGraphic> {
         let prefix = self.wpd_prefix.as_ref()?;
-        let data_pid = prefix.graphics_ref_data_pid(pid)?;
-        let bytes = prefix.graphics_data_bytes(data_pid)?;
-        crate::graphics::SharedGraphic::from_encoded(bytes)
+        match prefix.graphics_ref_data_pid(pid) {
+            Some(data_pid) => crate::graphics::SharedGraphic::from_encoded(prefix.graphics_data_bytes(data_pid)?),
+            None => crate::graphics::SharedGraphic::on_disk(&prefix.picture_on_disk(pid)?),
+        }
     }
 
     /// The chart in the box at `at`, WP's or ours.

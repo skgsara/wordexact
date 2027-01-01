@@ -449,11 +449,13 @@ fn define_outline(state: &Rc<RefCell<AppState>>) -> bool {
 }
 
 fn condense(state: &Rc<RefCell<AppState>>) -> bool {
-    let names = wp_core::generate::subdocument_paths(state.borrow().document())[1].clone();
-    if names.is_empty() {
-        dialogs::show_error_dialog("No subdocument is expanded here.");
+    // WP lists those that are not expanded too; nothing happens to them.
+    let [closed, mut names] = wp_core::generate::subdocument_paths(state.borrow().document());
+    if names.is_empty() && closed.is_empty() {
+        dialogs::show_error_dialog("There is no subdocument in this document.");
         return false;
     }
+    names.extend(closed);
     let Some(answer) = forms::condense_master(&names) else { return false };
     let mut done = false;
     let mut problems = Vec::new();

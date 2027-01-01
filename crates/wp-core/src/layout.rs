@@ -4,6 +4,7 @@
 //! or OS-specific rendering dependencies.
 
 use crate::afm::{AfmMetrics, WP81_AUTO_LEADING_WPU};
+use crate::overstrike::OverstrikePart;
 use crate::native_graphics::LineStyle;
 use crate::codes::{
     Attribute, ColumnDef, ColumnType, ForcedPage, HeaderFooterKind, HeaderFooterOccurrence, InlineNumberKind,
@@ -3333,13 +3334,28 @@ fn make_merge_pending_item(
 /// in the room of the widest, which is what the code takes on the line.
 fn overstrike_items(
     token_index: usize,
-    chars: &[char],
+    parts: &[OverstrikePart],
     state: &LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> Vec<PendingItem> {
-    let glyphs: Vec<PendingItem> =
-        chars.iter().map(|&ch| make_char_pending_item(token_index, ch, state, metrics, options, None)).collect();
+    // Attributes count for the characters behind them, inside the code only.
+    let mut own: Option<Box<LayoutState>> = None;
+    let mut glyphs: Vec<PendingItem> = Vec::with_capacity(parts.len());
+    for &part in parts {
+        let (attribute, on) = match part {
+            OverstrikePart::Char(ch) => {
+                let state = own.as_deref().unwrap_or(state);
+                glyphs.push(make_char_pending_item(token_index, ch, state, metrics, options, None));
+                continue;
+            }
+            OverstrikePart::On(a) => (a, true),
+            OverstrikePart::Off(a) => (a, false),
+        };
+        let own = own.get_or_insert_with(|| Box::new(state.clone()));
+        let count = &mut own.attr_counts[usize::from(attribute.to_wpd_code())];
+        *count = if on { *count + 1 } else { count.saturating_sub(1) };
+    }
     let widest = glyphs.iter().map(|g| g.sub_wpu_width).max().unwrap_or(0);
     let lm = default_metrics_for(state, metrics);
     let gap = |sub: i64| PendingItem {
@@ -4615,7 +4631,7 @@ fn layout_subdocument(
             * SUB_WPU_PER_WPU;
         let eff_cur_sub = current.end_sub(None, eff_max_sub);
         let struck = match tok {
-            Token::RawVariable(rv) => rv.overstrike_chars().filter(|c| !c.is_empty()),
+            Token::RawVariable(rv) => rv.overstrike_parts().filter(|c| !c.is_empty()),
             _ => None,
         };
         let items = struck.as_deref().map(|chars| overstrike_items(tok_index, chars, &state, metrics, options));
@@ -6023,7 +6039,7 @@ fn layout_region_lines(
             * SUB_WPU_PER_WPU;
         let eff_cur_sub = current.end_sub(None, max_sub);
         let overstrike = match tok {
-            Token::RawVariable(rv) => rv.overstrike_chars().filter(|c| !c.is_empty()),
+            Token::RawVariable(rv) => rv.overstrike_parts().filter(|c| !c.is_empty()),
             _ => None,
         };
         let items: Vec<PendingItem> = match note_text {
@@ -8966,7 +8982,7 @@ fn layout_single_page(
                 }
             }
             if let Token::RawVariable(rv) = tok {
-                if let Some(chars) = rv.overstrike_chars().filter(|c| !c.is_empty()) {
+                if let Some(chars) = rv.overstrike_parts().filter(|c| !c.is_empty()) {
                     if current.is_empty() {
                         state.enter_frame(&mut y_top_wpu, &mut frames);
                     }
