@@ -7955,6 +7955,9 @@ fn layout_single_page(
                         .take_while(|&i| !tokens[i].is_line_break())
                         .find(|&i| matches!(&tokens[i], Token::RawVariable(r) if r.is_endnote_placement_off()))
                         .map_or(idx + 1, |off| off + 1);
+                    max_inspected_tok = max_inspected_tok.max(
+                        (after_place..tokens.len()).find(|&i| tokens[i].is_line_break()).unwrap_or(tokens.len()),
+                    );
                     let page_full = lines.is_empty()
                         && !endnote_lines.is_empty()
                         && after_place < tokens.len()
@@ -7975,6 +7978,9 @@ fn layout_single_page(
                     state.outline.apply(rv);
                     state.last_outline_marker =
                         state.outline.marker_text(tokens.iter_range(idx + 1..tokens.len()));
+                    max_inspected_tok = max_inspected_tok.max(
+                        (idx + 1..tokens.len()).find(|&i| tokens[i].is_line_break()).unwrap_or(tokens.len()),
+                    );
                     idx += 1;
                     continue;
                 }
@@ -8158,7 +8164,7 @@ fn layout_single_page(
                             state.line_margins().0,
                             state.line_margins().1,
                             chrome.body_bottom_wpu,
-                            (tokens, idx + 1),
+                            (tokens, idx + 1, &mut max_inspected_tok),
                             &lines,
                             &mut box_row,
                             min_room_wpu(&state, metrics),
@@ -8698,7 +8704,7 @@ fn layout_single_page(
                     base.0,
                     base.1,
                     chrome.body_bottom_wpu,
-                    (tokens, idx),
+                    (tokens, idx, &mut max_inspected_tok),
                     &lines,
                     &mut box_row,
                     min_room_wpu(&state, metrics),
@@ -10540,7 +10546,7 @@ fn constrain_margins_for_exclusions(
 
 /// `constrain_margins_for_exclusions` for a new line, or `None` if there is no room below the boxes
 /// and only empty lines follow on the page, from token `next.1` on. WP 8.1 leaves those lines where
-/// they are.
+/// they are. `next.2` grows to the last token read, so that an edit there lays this page out again.
 #[allow(clippy::too_many_arguments)]
 fn line_start_beside_boxes(
     exclusions: &[BoxExclusion],
@@ -10550,7 +10556,7 @@ fn line_start_beside_boxes(
     base_ml: i32,
     base_mr: i32,
     bottom_wpu: i32,
-    next: (&TokenBuffer, usize),
+    next: (&TokenBuffer, usize, &mut usize),
     lines: &[LayoutLine],
     row: &mut BoxRow,
     min_room_wpu: i32,
@@ -10560,21 +10566,23 @@ fn line_start_beside_boxes(
     let margins = constrain_margins_for_exclusions(
         exclusions, y_top_wpu, line_h_wpu, page_w_wpu, base_ml, base_mr, lines, row, min_room_wpu,
     );
-    if *y_top_wpu > top
-        && *y_top_wpu + line_h_wpu > bottom_wpu
-        && only_empty_lines_follow(next.0, next.1)
-    {
-        *y_top_wpu = top;
-        *row = before;
-        return None;
+    if *y_top_wpu > top && *y_top_wpu + line_h_wpu > bottom_wpu {
+        let (empty, read) = only_empty_lines_follow(next.0, next.1);
+        *next.2 = (*next.2).max(read);
+        if empty {
+            *y_top_wpu = top;
+            *row = before;
+            return None;
+        }
     }
     Some(margins)
 }
 
-/// `true` if nothing is shown between token `from` and the next hard page or the end.
-fn only_empty_lines_follow(tokens: &TokenBuffer, from: usize) -> bool {
+/// Whether nothing is shown between token `from` and the next hard page or the end, and the last
+/// token that tells.
+fn only_empty_lines_follow(tokens: &TokenBuffer, from: usize) -> (bool, usize) {
     let mut deleted = 0usize;
-    for t in tokens.iter_range(from..tokens.len()) {
+    for (at, t) in (from..).zip(tokens.iter_range(from..tokens.len())) {
         match t {
             Token::RawFixed { code: 0xF1, payload } => match payload.first() {
                 Some(0) => deleted += 1,
@@ -10582,15 +10590,15 @@ fn only_empty_lines_follow(tokens: &TokenBuffer, from: usize) -> bool {
                 _ => {}
             },
             _ if deleted > 0 => {}
-            Token::HardPage => return true,
-            Token::RawVariable(rv) if rv.is_hard_page() => return true,
-            Token::RawVariable(rv) if rv.is_table_def_on() => return false,
+            Token::HardPage => return (true, at),
+            Token::RawVariable(rv) if rv.is_hard_page() => return (true, at),
+            Token::RawVariable(rv) if rv.is_table_def_on() => return (false, at),
             t if t.is_line_break() => {}
-            t if t.is_tab() || t.to_plain_text().is_some() => return false,
+            t if t.is_tab() || t.to_plain_text().is_some() => return (false, at),
             _ => {}
         }
     }
-    true
+    (true, tokens.len())
 }
 
 /// Shared pure-integer origin `(x_wpu, y_wpu)` for an equation inside its `LayoutGraphicsBox` content rect.
