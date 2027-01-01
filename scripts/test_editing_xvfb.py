@@ -375,7 +375,8 @@ class Editing(P.Phase14):
             codes = self.codes(out)
             assert "X [Bold On]bold[Bold Off]" in codes, codes
         finally:
-            other.no_dialog()
+            # A QuickTip can be open beside the window, which is no dialog.
+            g.run("windowfocus", "--sync", new[0])
             other.key("shift+ctrl+F4")
             time.sleep(0.8)
         assert main() == before, "the first window is still there, the other is closed"
