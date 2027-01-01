@@ -2518,6 +2518,11 @@ impl Document {
                 self.ensure_wpd_prefix_mut().adopt_packets(source, &mut tokens);
             }
         }
+        // A table does not stand in a paragraph style.
+        if tokens.iter().any(|t| matches!(t, Token::RawVariable(v) if v.is_table_def_on())) && !self.is_inside_table(self.cursor) {
+            self.leave_expansion();
+            self.end_paragraph_style_here();
+        }
         self.insert_owned_tokens(tokens);
     }
 

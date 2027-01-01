@@ -740,7 +740,9 @@ impl Document {
         let Some(end) = self.next_style_end(self.cursor, true) else { return };
         let Some(after) = self.para_style_codes_end(end) else { return };
         let text_start = self.para_style_codes_end(start).unwrap_or(start).min(self.cursor);
-        if !self.tokens.iter_range(text_start..self.cursor).any(is_typed_text) {
+        // An item of a list without text is ended too: WP leaves its mark on a line above the table.
+        let is_list = self.tokens.iter_range(start..text_start).any(is_typed_text);
+        if !is_list && !self.tokens.iter_range(text_start..self.cursor).any(is_typed_text) {
             return;
         }
         let mut close = self.style_end_without_return(end..after);
