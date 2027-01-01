@@ -3,6 +3,7 @@
 //! The layout of the code was read from files and recorded macros of live WP 8.1
 //! (docs/re/35-format-commands.md).
 
+use crate::border_styles::BorderFill;
 use crate::codes::{Attribute, RawVariableFunction, Token};
 use crate::document::Document;
 
@@ -84,6 +85,19 @@ impl DropCap {
 
     pub fn set_margin_percent(&mut self, percent: u8) {
         self.into_margin = (u32::from(percent.min(100)) * 0x1_0000 / 100).min(0xFFFF) as u16;
+    }
+
+    /// Take the border and fill of `looks`. Styles that are not in WP's lists, and so have no name
+    /// here, stay unless others were chosen.
+    pub fn set_looks(&mut self, doc: &mut Document, looks: &BorderFill) {
+        let old = BorderFill::of_pids(doc, [self.border_pid, self.fill_pid], None);
+        let (border, fill) = looks.packets(doc);
+        if looks.border != old.border {
+            self.border_pid = border;
+        }
+        if looks.fill != old.fill {
+            self.fill_pid = fill;
+        }
     }
 
     /// Turn an attribute of the letters on or off, whatever the text has.

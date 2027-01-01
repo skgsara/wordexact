@@ -247,6 +247,17 @@ impl Document {
         }
     }
 
+    /// Line style packet of the separator code in force at the cursor.
+    fn separator_style_at_cursor(&self) -> Option<u16> {
+        (0..self.cursor().min(self.tokens().len())).rev().find_map(|i| match &self.tokens()[i] {
+            Token::RawVariable(rv) => match rv.footnote_option()? {
+                FootnoteOption::Separator { style, .. } => Some(style),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
     /// Write what differs from the options in force: the numbering method at the cursor, the rest
     /// at the start of the page, where WP puts it. In the middle of a line these codes end it.
     pub fn set_note_options(&mut self, kind: NoteKind, new: &NoteOptions, page_start: usize) {
@@ -266,7 +277,11 @@ impl Document {
             add(new.below_text != old.below_text, BelowText(new.below_text));
             if new.separator != old.separator {
                 let Separator { style, place, width_wpu: width, above_wpu: above, below_wpu: below } = new.separator;
-                let style = style.and_then(|name| line_styles::packet(self.wpd_prefix_for_edit(), name)).unwrap_or(0);
+                // A style that is not in WP's list goes by the name of its single line; it stays.
+                let kept = self.separator_style_at_cursor().filter(|_| style == old.separator.style);
+                let style = kept.unwrap_or_else(|| {
+                    style.and_then(|name| line_styles::packet(self.wpd_prefix_for_edit(), name)).unwrap_or(0)
+                });
                 codes.push(RawVariableFunction::note_option_code(FootnoteOption::Separator {
                     style,
                     place,

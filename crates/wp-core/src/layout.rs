@@ -720,7 +720,7 @@ pub struct PageLayout {
     pub page_number_line: Option<LayoutLine>,
     /// Text for a PostScript printer, each to be sent before the letter of a token.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub printer_commands: Vec<(usize, Vec<u8>)>,
+    pub printer_commands: Vec<(usize, crate::typesetting::PrinterCommand)>,
     /// Redlined text is marked in the margin; on paper it has no color then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redline_in_margin: bool,
@@ -816,8 +816,12 @@ impl LayoutGraphicsBox {
     /// Whether this is no box of the document but a border or fill behind a page or paragraph.
     /// Draft view does not show the one of a page.
     pub fn is_page_frame(&self) -> bool {
+        self.anchor == crate::codes::BoxAnchor::Page && self.is_frame()
+    }
+
+    /// [`Self::is_page_frame`], also for a border or fill of paragraphs or a drop cap.
+    pub fn is_frame(&self) -> bool {
         self.token_index == 0
-            && self.anchor == crate::codes::BoxAnchor::Page
             && self.wrap == crate::codes::BoxWrapType::NoWrapBehind
             && matches!(&self.content, LayoutBoxContent::TextBox { lines } if lines.is_empty())
     }

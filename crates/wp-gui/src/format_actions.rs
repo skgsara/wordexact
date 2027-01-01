@@ -2,7 +2,7 @@
 //! and recorded as WP's macro commands. See docs/re/35-format-commands.md.
 
 use crate::border_forms::{self, BorderChoice, DropCapChoice};
-use crate::format_forms::{self as forms, LineNumberingChoice, OverstrikeAnswer, DocumentStyle, QuickFormatWhat, Typesetting};
+use crate::format_forms::{self as forms, LineNumberingChoice, NumberFont, OverstrikeAnswer, DocumentStyle, QuickFormatWhat, Typesetting};
 use crate::note_forms::{self, NoteNumberChange};
 use crate::wp_dialogs;
 use crate::state::AppState;
@@ -88,11 +88,17 @@ impl AppState {
 
     fn line_numbering_choice(&self) -> LineNumberingChoice {
         let doc = self.document();
+        let numbering = doc.line_numbering_at_cursor().unwrap_or_default();
+        let name = |pid| doc.wpd_prefix().and_then(|p| p.packet_by_id(pid)).and_then(|p| p.desired_font_name());
+        let font = numbering.font.clone().map(|font| NumberFont {
+            family: name(font.face_pid).unwrap_or_else(|| self.initial_font().0),
+            font,
+        });
         LineNumberingChoice {
-            numbering: doc.line_numbering_at_cursor().unwrap_or_default(),
+            numbering,
             method: doc.line_number_method_at_cursor(),
             start: doc.line_number_set_at_cursor(),
-            font: None,
+            font,
         }
     }
 
@@ -155,7 +161,7 @@ impl AppState {
         self.apply_m1_edit("Drop Cap", |doc, _| {
             let Some(DropCapChoice { mut cap, font, looks }) = choice else { return doc.set_drop_cap(None) };
             cap.font_pid = if font.is_empty() { 0 } else { doc.font_packet_for(&font) };
-            (cap.border_pid, cap.fill_pid) = looks.packets(doc);
+            cap.set_looks(doc, &looks);
             doc.set_drop_cap(Some(&cap));
         });
         command.into_iter().for_each(|c| self.record_command(c));
@@ -189,7 +195,7 @@ impl AppState {
         let begins = !self.in_hidden_text();
         let command = format!("HiddenText (State: {})", on_off(begins));
         self.format_edit("Hidden Text", command, |doc, _| match range {
-            Some((lo, hi)) => doc.toggle_hidden_text(lo, hi),
+            Some((lo, hi)) => doc.set_hidden_text(lo, hi, begins),
             None => doc.insert_token(Token::RawVariable(RawVariableFunction::hidden_text_code(begins))),
         });
     }

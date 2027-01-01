@@ -37,8 +37,8 @@ impl Args<'_> {
     /// 12 is taken for inches without a unit, as decimals are.
     fn wpu(&self, name: &str, at: usize) -> Option<i32> {
         self.get(name, at).map(|v| match v {
-            MacroValue::Int(n) if n.abs() >= 12 => *n as i32,
-            v => Wpu::from_inches(v.as_f64()).0,
+            MacroValue::Int(n) if !(-11..=11).contains(n) => (*n).clamp(-MOST_WPU, MOST_WPU) as i32,
+            v => Wpu::from_inches(v.as_f64().clamp(-1000.0, 1000.0)).0,
         })
     }
 
@@ -68,6 +68,9 @@ impl Args<'_> {
         Some([part("red", at)?, part("green", at + 1)?, part("blue", at + 2)?])
     }
 }
+
+/// Larger than any length on a page.
+const MOST_WPU: i64 = 1_200_000;
 
 /// What commands between a Create or Begin command and its End work on.
 #[derive(Debug, Clone)]
@@ -141,12 +144,13 @@ fn run_draft(
             if args.flag("state", 0, ["cancel", "save"]) == Some(false) {
                 return Some(());
             }
-            // With a selection WP frames the paragraphs in it alone, as its dialog does.
+            // With a selection WP frames the paragraphs in it alone, as its dialog does. A page
+            // border goes on from this page also then.
             let only = host.selection_anchor().is_some();
             let doc = host.document_mut();
             if kind == 0 {
                 let start = doc.hard_page_start();
-                doc.set_page_border(&choice, start, only);
+                doc.set_page_border(&choice, start, false);
             } else {
                 doc.set_paragraph_border(&choice, only);
             }
@@ -179,7 +183,7 @@ fn run_draft(
                 if let Some(font) = font {
                     cap.font_pid = doc.font_packet_for(&font);
                 }
-                (cap.border_pid, cap.fill_pid) = looks.packets(doc);
+                cap.set_looks(doc, &looks);
                 doc.set_drop_cap(Some(&cap));
             }
             _ => return None,
@@ -354,7 +358,7 @@ pub(crate) fn run(
                 if from == to {
                     doc.insert_token(crate::codes::Token::RawVariable(code));
                 } else {
-                    doc.toggle_hidden_text(from, to);
+                    doc.set_hidden_text(from, to, wanted);
                 }
             }
         }

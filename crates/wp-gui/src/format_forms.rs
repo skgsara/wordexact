@@ -185,6 +185,10 @@ pub(crate) fn whole(field: &IntInput, low: i64, high: i64, old: i64) -> i64 {
 }
 
 pub(crate) fn wpu(field: &Input, low: i32, high: i32, old: i32) -> i32 {
+    // The field shows thousandths of an inch; what was not touched keeps its exact value.
+    if field.value() == wpu_to_inches(old) {
+        return old.clamp(low, high);
+    }
     inches_to_wpu(&field.value()).map_or(old, |n| n.clamp(low, high))
 }
 
@@ -536,7 +540,7 @@ pub fn document_style(now: &DocumentStyle, other: &str) -> Option<DocumentStyle>
     form.run(196).then(|| DocumentStyle {
         margins: std::array::from_fn(|i| wpu(&margins[i], 0, 60_000, now.margins[i])),
         justification: justification.value().clamp(0, 4) as u8,
-        spacing_fp16: spacing.value().trim().replace(',', ".").parse::<f64>().map_or(now.spacing_fp16, |v| {
+        spacing_fp16: spacing.value().trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite()).map_or(now.spacing_fp16, |v| {
             (v.clamp(0.5, 8.0) * 65_536.0).round() as u32
         }),
     })

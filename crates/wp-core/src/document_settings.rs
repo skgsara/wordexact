@@ -188,25 +188,34 @@ impl Document {
     /// Make the tokens from `from` to `to` hidden text, or shown text again if they begin inside
     /// of hidden text.
     pub fn toggle_hidden_text(&mut self, from: usize, to: usize) {
-        let (from, to) = (from.min(to).max(self.min_cursor()), from.max(to).min(self.tokens().len()));
-        let was_hidden = self.hidden_text_at(from).is_some();
-        let goes_on = self.hidden_text_at(to).is_some();
+        let from = from.min(to);
+        self.set_hidden_text(from, to.max(from), self.hidden_text_at(from).is_none());
+    }
+
+    /// Make the tokens from `from` to `to` hidden text or not. What stands around them stays as it is.
+    pub fn set_hidden_text(&mut self, from: usize, to: usize, hidden: bool) {
+        let from = from.clamp(self.min_cursor(), self.tokens().len());
+        let to = to.clamp(from, self.tokens().len());
+        let before = self.hidden_text_at(from).is_some();
+        let after = self.hidden_text_at(to).is_some();
         let inside: Vec<usize> = (from..to)
             .filter(|&i| matches!(&self.tokens()[i], Token::RawVariable(rv) if rv.hidden_text().is_some()))
             .collect();
-        let end = to - inside.len();
+        let mut end = to - inside.len();
         for at in inside.into_iter().rev() {
             self.delete_range(at, at + 1);
         }
         let code = |begins| Token::RawVariable(RawVariableFunction::hidden_text_code(begins));
-        // What follows keeps being shown or hidden.
-        if goes_on == was_hidden {
+        if after != hidden {
             self.set_cursor(end);
-            self.insert_tokens(&[code(was_hidden)]);
+            self.insert_tokens(&[code(after)]);
         }
-        self.set_cursor(from);
-        self.insert_tokens(&[code(!was_hidden)]);
-        self.set_cursor(end + 1);
+        if before != hidden {
+            self.set_cursor(from);
+            self.insert_tokens(&[code(hidden)]);
+            end += 1;
+        }
+        self.set_cursor(end);
     }
 }
 

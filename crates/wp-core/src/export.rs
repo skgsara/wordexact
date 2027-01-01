@@ -2483,7 +2483,8 @@ fn render_ps_text(
         return render_ps_lines(ps, all, layout.page_height_wpu, registry, cur_font, cur_rgb);
     }
     let mut commands = layout.printer_commands.iter().peekable();
-    let send = |ps: &mut String, bytes: &[u8], cur_font: &mut Option<(String, i64)>| {
+    let send = |ps: &mut String, command: &crate::typesetting::PrinterCommand, cur_font: &mut Option<(String, i64)>| {
+        let bytes = command.bytes().unwrap_or_default();
         ps.extend(bytes.iter().filter(|b| b.is_ascii()).map(|b| char::from(*b)));
         ps.push('\n');
         // The command may have changed the font.
@@ -2495,18 +2496,18 @@ fn render_ps_text(
             render_ps_lines(ps, [&part], layout.page_height_wpu, registry, cur_font, cur_rgb);
         };
         let mut rest = &line.glyphs[..];
-        while let Some((token, bytes)) = commands.peek() {
+        while let Some((token, command)) = commands.peek() {
             let Some(at) = rest.iter().position(|g| g.token_index > *token) else { break };
             let (before, after) = rest.split_at(at);
             part(ps, cur_font, cur_rgb, before);
-            send(ps, bytes, cur_font);
+            send(ps, command, cur_font);
             rest = after;
             commands.next();
         }
         part(ps, cur_font, cur_rgb, rest);
     }
-    for (_, bytes) in commands {
-        send(ps, bytes, cur_font);
+    for (_, command) in commands {
+        send(ps, command, cur_font);
     }
 }
 

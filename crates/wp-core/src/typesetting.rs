@@ -8,27 +8,37 @@
 use crate::codes::{RawVariableFunction, Token};
 use crate::document::Document;
 use crate::wpd::prefix::WpdPrefix;
+use serde::{Deserialize, Serialize};
+use std::io::Read;
 
 /// Prefix packet with the text of a printer command, or the name of a file that holds one.
 const PACKET_PRINTER_COMMAND: u8 = 0x24;
+
+const MOST_FILE_BYTES: u64 = 1 << 20;
 
 /// Spaces of justified lines may shrink and grow to these percentages.
 pub const DEFAULT_LIMITS: (u16, u16) = (60, 400);
 
 /// A Printer Command: text that goes to the printer as it is, `<27>` standing for character 27,
 /// or the name of a file with such text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrinterCommand {
     Text(String),
     File(String),
 }
 
 impl PrinterCommand {
-    /// The bytes sent to the printer. `None` if the file cannot be read.
+    /// The bytes sent to the printer. `None` if the file cannot be read. The name comes from the
+    /// document, so only an ordinary file is opened, and no more of it read than a command can be.
     pub fn bytes(&self) -> Option<Vec<u8>> {
         match self {
             Self::Text(text) => Some(command_bytes(text)),
-            Self::File(name) => std::fs::read(name).ok(),
+            Self::File(name) => {
+                let mut out = Vec::new();
+                let file = std::fs::metadata(name).ok().filter(|m| m.is_file()).and_then(|_| std::fs::File::open(name).ok())?;
+                file.take(MOST_FILE_BYTES).read_to_end(&mut out).ok()?;
+                Some(out)
+            }
         }
     }
 }
@@ -192,7 +202,7 @@ pub(crate) fn commands_in(
     doc: &Document,
     range: std::ops::Range<usize>,
     mut undone: usize,
-) -> Vec<(usize, Vec<u8>)> {
+) -> Vec<(usize, PrinterCommand)> {
     let Some(prefix) = doc.wpd_prefix() else { return Vec::new() };
     if !prefix.packets.iter().any(|p| p.packet_type == PACKET_PRINTER_COMMAND) {
         return Vec::new();
@@ -207,7 +217,7 @@ pub(crate) fn commands_in(
                 _ => {}
             },
             Token::RawVariable(rv) if undone == 0 && rv.is_printer_command() => {
-                out.extend(rv.printer_command(prefix).and_then(|c| c.bytes()).map(|bytes| (at, bytes)));
+                out.extend(rv.printer_command(prefix).map(|command| (at, command)));
             }
             _ => {}
         }

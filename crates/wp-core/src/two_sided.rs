@@ -83,6 +83,20 @@ impl Document {
         self.put_page_codes(codes, at);
     }
 
+    /// Take away the codes `old` names from the start of the page to its text, or to the cursor
+    /// where that is further on: there they would win over new ones at the start.
+    pub(crate) fn remove_page_codes(&mut self, page_start: usize, old: impl Fn(&Self, &RawVariableFunction) -> bool) {
+        let mut next = page_start;
+        while let Some(token) = self.tokens().get(next) {
+            match token {
+                Token::RawVariable(rv) if old(self, rv) => self.remove_code(next),
+                Token::RawVariable(_) => next += 1,
+                _ if next < self.cursor() => next += 1,
+                _ => break,
+            }
+        }
+    }
+
     /// Put codes for a whole page where its text begins, as WP does, in place of those of the same
     /// kind that stand there.
     pub(crate) fn put_page_codes(&mut self, codes: Vec<RawVariableFunction>, page_start: usize) {
@@ -90,17 +104,11 @@ impl Document {
             return;
         }
         let at = page_start.clamp(self.min_cursor(), self.tokens().len());
-        let replaced = |rv: &RawVariableFunction| codes.iter().any(|c| (c.group, c.subgroup) == (rv.group, rv.subgroup));
-        let mut cursor = self.cursor();
-        let mut next = at;
-        while let Some(Token::RawVariable(rv)) = self.tokens().get(next) {
-            if replaced(rv) {
-                self.remove_code(next);
-                cursor -= usize::from(cursor > next);
-            } else {
-                next += 1;
-            }
-        }
+        let replaced = |_: &Self, rv: &RawVariableFunction| {
+            codes.iter().any(|c| (c.group, c.subgroup) == (rv.group, rv.subgroup))
+        };
+        self.remove_page_codes(at, replaced);
+        let cursor = self.cursor();
         self.set_cursor(at);
         let count = codes.len();
         self.insert_tokens(&codes.into_iter().map(Token::RawVariable).collect::<Vec<_>>());

@@ -1902,7 +1902,7 @@ impl PageRenderer {
             return;
         }
 
-        if !show_graphics && !gbox.is_page_frame() {
+        if !show_graphics && !gbox.is_frame() {
             // WP's empty frame, with the room of the caption.
             let (x0, x1) = (wpu_to_screen_x(gbox.x_wpu), wpu_to_screen_x(gbox.x_wpu + gbox.width_wpu));
             let lines = gbox.caption_lines.iter();

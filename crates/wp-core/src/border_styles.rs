@@ -457,8 +457,16 @@ impl Document {
             let pid = self.wpd_prefix_for_edit().add_subdocument_packet(&[Token::RawVariable(end)]);
             codes.push(Token::RawVariable(RawVariableFunction::delay_codes_code(pid, 1)));
         }
-        let cursor = self.cursor();
         let at = page_start.clamp(self.min_cursor(), self.tokens().len());
+        // In place of the one this page has, with the Delay code that ended it. Two would leave
+        // the older one in force.
+        let is_border = |rv: &RawVariableFunction| (rv.group, rv.subgroup) == (0xD1, 0x10);
+        self.remove_page_codes(at, |doc, rv| {
+            let delayed = rv.delay_codes_spec().and_then(|d| doc.subdocument_tokens(d.subdoc_pid));
+            let ends_one = |t: &Token| matches!(t, Token::RawVariable(rv) if is_border(rv));
+            is_border(rv) || delayed.is_some_and(|codes| !codes.is_empty() && codes.iter().all(ends_one))
+        });
+        let cursor = self.cursor();
         let count = codes.len();
         self.set_cursor(at);
         self.insert_tokens(&codes);
