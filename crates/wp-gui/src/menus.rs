@@ -3,6 +3,7 @@
 //! wordexact has and WP's menus do not are marked `ours` below and listed in that note.
 
 use crate::canvas::UiAction;
+use crate::format_actions::FormatAction as F;
 use fltk::enums::{Key, Shortcut};
 use fltk::menu::MenuFlag;
 use wp_core::{
@@ -109,9 +110,13 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         normal,
         A::RemoveCompareMarkings(RemoveMarkingsMode::RejectChanges),
     );
+    add("&File/&Document/Default &Font...", none, normal, A::Format(F::DefaultFont));
+    add("&File/&Document/Current Document St&yle...", none, normal, A::Format(F::CurrentStyle));
+    add("&File/&Document/Redline &Method...", none, normal, A::Format(F::RedlineMethod));
     add("&File/Pa&ge Setup/Page &Size...", none, normal, A::ShowPageSizeDialog);
     add("&File/Pa&ge Setup/Sub&divide Page...", none, normal, A::ShowSubdivideDialog);
     add("&File/Pa&ge Setup/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
+    add("&File/Pa&ge Setup/&Two-Sided Printing...", none, normal, A::Format(F::TwoSided));
     add("&File/&Print...", f(5), normal, A::ShowPrintExportDialog);
     // ours: WP 8.1 for Linux has no PDF export, and its PostScript goes through Print.
     add("&File/Export PDF...", none, normal, A::ExportPdf);
@@ -153,7 +158,10 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&View/Two Pages", none, radio | div, A::SetTwoPageView);
     add("&View/&Toolbars...", none, normal, A::ShowToolbarsDialog);
     add("&View/&Ruler", none, toggle | div, A::ToggleRulerBar);
-    add("&View/&Guidelines", none, toggle | div, A::ToggleMarginGuides);
+    add("&View/G&uidelines...", none, div, A::Format(F::Guidelines));
+    add("&View/&Graphics", none, toggle, A::Format(F::ToggleGraphics));
+    add("&View/Tab&le Gridlines", none, toggle, A::Format(F::ToggleTableGridlines));
+    add("&View/Hidden Te&xt", none, toggle, A::Format(F::ToggleHiddenText));
     // ours: WP shows comments always.
     add("&View/Show Comments", none, toggle, A::ToggleShowComments);
     add("&View/&Show \u{b6}", none, toggle, A::ToggleShowSymbols);
@@ -170,12 +178,12 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Insert/&Header\\/Footer...", none, normal, A::ShowHeaderFooterDialog);
     add("&Insert/&Footnote/&Create", none, normal, A::ShowFootnoteDialog);
     add("&Insert/&Footnote/&Edit...", none, normal, A::EditNoteDialog(NoteKind::Footnote));
-    add("&Insert/&Footnote/&New Number...", none, normal, A::NoteNumberDialog(NoteKind::Footnote));
-    add("&Insert/&Footnote/&Options...", none, normal, A::NoteOptionsDialog(NoteKind::Footnote));
+    add("&Insert/&Footnote/&New Number...", none, normal, A::Format(F::NoteNumber(NoteKind::Footnote)));
+    add("&Insert/&Footnote/&Options...", none, normal, A::Format(F::NoteOptions(NoteKind::Footnote)));
     add("&Insert/&Endnote/&Create", none, normal, A::ShowEndnoteDialog);
     add("&Insert/&Endnote/&Edit...", none, normal, A::EditNoteDialog(NoteKind::Endnote));
-    add("&Insert/&Endnote/&New Number...", none, normal, A::NoteNumberDialog(NoteKind::Endnote));
-    add("&Insert/&Endnote/&Options...", none, normal, A::NoteOptionsDialog(NoteKind::Endnote));
+    add("&Insert/&Endnote/&New Number...", none, normal, A::Format(F::NoteNumber(NoteKind::Endnote)));
+    add("&Insert/&Endnote/&Options...", none, normal, A::Format(F::NoteOptions(NoteKind::Endnote)));
     add("&Insert/&Endnote/&Placement...", none, normal, A::InsertEndnotePlacement);
     add("&Insert/&Watermark...", none, div, A::ShowWatermarkDialog);
     add("&Insert/&Graphics/&From File...", none, normal, A::ShowInsertImageBoxDialog);
@@ -198,7 +206,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("Fo&rmat/&Font...", f(9), normal, A::ShowFontDialog);
     add("Fo&rmat/&Line/&Tab Set...", none, normal, A::ShowTabSetDialog);
     add("Fo&rmat/&Line/&Height...", none, normal, A::ShowLineHeightDialog);
-    add("Fo&rmat/&Line/&Spacing...", none, div, A::ShowLineSpacingDialog);
+    add("Fo&rmat/&Line/&Spacing...", none, normal, A::ShowLineSpacingDialog);
+    add("Fo&rmat/&Line/&Numbering...", none, div, A::Format(F::LineNumbering));
     add(
         "Fo&rmat/&Line/&Center",
         shift | f(7),
@@ -219,7 +228,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     );
     add("Fo&rmat/&Line/&Other Codes...", ctrl | f(6), normal, A::ShowOtherCodesDialog);
     add("Fo&rmat/&Paragraph/&Format...", none, normal, A::ShowParagraphFormatDialog);
-    add("Fo&rmat/&Paragraph/&Border\\/Fill...", none, div, A::ShowParagraphBorderDialog);
+    add("Fo&rmat/&Paragraph/Dro&p Cap", none, normal, A::Format(F::DropCap));
+    add("Fo&rmat/&Paragraph/&Border\\/Fill...", none, div, A::Format(F::Border { page: false }));
     add(
         "Fo&rmat/&Paragraph/&Indent",
         f(7),
@@ -243,6 +253,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("Fo&rmat/Pa&ge/Page Set&up/Page &Size...", none, normal, A::ShowPageSizeDialog);
     add("Fo&rmat/Pa&ge/Page Set&up/Sub&divide Page...", none, normal, A::ShowSubdivideDialog);
     add("Fo&rmat/Pa&ge/Page Set&up/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
+    add("Fo&rmat/Pa&ge/Page Set&up/&Two-Sided Printing...", none, normal, A::Format(F::TwoSided));
     add("Fo&rmat/Pa&ge/&Center...", none, normal, A::ShowCenterPageDialog);
     add("Fo&rmat/Pa&ge/S&uppress...", none, normal, A::ShowSuppressDialog);
     add("Fo&rmat/Pa&ge/&Delay Codes...", none, normal, A::ShowDelayCodesDialog);
@@ -280,6 +291,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         normal,
         A::InsertNumber(InlineNumberKind::TotalPages),
     );
+    add("Fo&rmat/Pa&ge/Page &Numbering/&Count Pages...", none, normal, A::Format(F::CountPages));
+    add("Fo&rmat/Pa&ge/&Border\\/Fill...", none, normal, A::Format(F::Border { page: true }));
     add(
         "Fo&rmat/&Justification/&Left",
         ctrl | 'l',
@@ -314,14 +327,13 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("Fo&rmat/Make &It Fit...", none, normal, A::ShowMakeItFitDialog);
     add("Fo&rmat/&Keep Text Together...", none, normal, A::ShowKeepTogetherDialog);
     add("Fo&rmat/&Typesetting/&Advance...", none, normal, A::ShowAdvanceDialog);
-    add(
-        "Fo&rmat/&Typesetting/&Word\\/Letter Spacing...",
-        none,
-        div,
-        A::ShowWordLetterSpacingDialog,
-    );
+    add("Fo&rmat/&Typesetting/&Overstrike...", none, normal, A::Format(F::Overstrike));
+    add("Fo&rmat/&Typesetting/&Printer Command...", none, normal, A::Format(F::PrinterCommand));
+    add("Fo&rmat/&Typesetting/&Word\\/Letter Spacing...", none, normal, A::Format(F::WordLetterSpacing));
+    add("Fo&rmat/&Typesetting/&Manual Kerning...", none, div, A::Format(F::ManualKerning));
     add("Fo&rmat/En&velope...", none, normal, A::ShowEnvelopeDialog);
     add("Fo&rmat/La&bels...", none, div, A::ShowLabelsDialog);
+    add("Fo&rmat/&QuickFormat...", none, normal, A::Format(F::QuickFormat));
     add("Fo&rmat/&Styles...", sc | f(8), div, A::ShowStylesDialog);
     // ours: in WP the table commands are on the table's QuickMenu and property bar.
     add("Fo&rmat/Table/Insert Row", none, normal, A::TableInsertRow);
@@ -349,11 +361,12 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Tools/&Macro/&Edit...", none, div, A::ShowMacroEditorDialog);
     add("&Tools/M&erge...", shift | f(9), normal, A::ShowMailMergeDialog);
     add("&Tools/So&rt...", sc | f(9), normal, A::ShowSortDialog);
-    add("&Tools/Define &Outline...", none, normal, A::ShowOutlineBulletsDialog);
+    add("&Tools/Define &Outline...", none, normal, A::Format(F::DefineOutline));
     // ours: in WP these two are on the outline property bar.
     add("&Tools/Outline Promote", none, normal, A::PromoteOutline);
     add("&Tools/Outline Demote", none, normal, A::DemoteOutline);
     add("&Tools/&Highlight/&On", none, normal, A::Highlight);
+    add("&Tools/&Highlight/&Print\\/Show", none, toggle, A::Format(F::ToggleHighlight));
     add("&Tools/&Highlight/&Remove", none, normal, A::RemoveHighlight);
     add("&Tools/&Highlight/&Color...", none, div, A::ShowHighlightColorDialog);
     add("&Tools/H&yperlink...", none, normal, A::ShowHyperlinkDialog);
@@ -510,7 +523,10 @@ mod tests {
             "View/Page",
             "View/Two Pages",
             "View/Ruler",
-            "View/Guidelines",
+            "View/Graphics",
+            "View/Table Gridlines",
+            "View/Hidden Text",
+            "Tools/Highlight/Print\\/Show",
             "View/Show Comments",
             "View/Reveal Codes",
             "Window/Cascade",

@@ -9,16 +9,21 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod backup;
+mod block_format;
+mod border_forms;
 mod box_edit;
 mod canvas;
 mod console;
 mod dialogs;
 mod expert;
+mod format_actions;
 mod format_dialogs;
+mod format_forms;
 mod help;
 mod icons;
 mod mdi;
 mod menus;
+mod note_forms;
 mod ruler;
 #[cfg(test)]
 mod paint_fuzz;
@@ -842,6 +847,10 @@ impl ChromeHandles {
         }
         set_active(&mut self.btn_prev_page, cur_page > 0);
         set_active(&mut self.btn_next_page, cur_page + 1 < total_pages);
+        let views = shared_state.try_borrow().map_or([true, false, false, true], |s| {
+            let c = s.config();
+            [c.show_graphics, c.table_gridlines, s.document().shows_hidden_text(), c.show_highlight]
+        });
         let (spell_ayg, show_comments, show_symbols) = shared_state.try_borrow().map_or((false, true, false), |s| {
             (s.show_spell_as_you_go(), s.config().show_comments, s.config().show_symbols)
         });
@@ -858,7 +867,8 @@ impl ChromeHandles {
                     zoom_pct,
                     spell_ayg,
                     show_comments,
-                    show_symbols
+                    show_symbols,
+                    views
                 ),
                 (&cur_fam, cur_sz, cur_just, cur_spacing, &custom_styles),
                 (bold, italic, underline, dbl_und, strike, redline, sm_caps, sup, sub),
@@ -1055,7 +1065,12 @@ impl ChromeHandles {
         set_menu_checked(&mut self.menu, "View/Ruler", vis_rl);
         set_menu_checked(&mut self.menu, "Window/Document Tabs", tabs_override || tabs_vis);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
-        set_menu_checked(&mut self.menu, "View/Guidelines", show_guides);
+        for (path, on) in ["View/Graphics", "View/Table Gridlines", "View/Hidden Text", "Tools/Highlight/Print\\/Show"]
+            .into_iter()
+            .zip(views)
+        {
+            set_menu_checked(&mut self.menu, path, on);
+        }
         set_menu_checked(&mut self.menu, "View/Show Comments", show_comments);
         set_menu_checked(&mut self.menu, "View/Show \u{b6}", show_symbols);
         set_menu_checked(
@@ -1365,21 +1380,6 @@ fn report_macro_problems(state: &Rc<RefCell<AppState>>, error: Option<String>) {
     let warning = state.borrow_mut().take_save_warning();
     for msg in [warning, error].into_iter().flatten() {
         dialogs::show_error_dialog(&msg);
-    }
-}
-
-/// What a dialog wants to create, after carrying out a request to edit something instead.
-fn created<T>(
-    st: &Rc<RefCell<AppState>>,
-    answer: Option<dialogs::Created<T>>,
-    need_redraw: &mut bool,
-) -> Option<T> {
-    match answer? {
-        dialogs::Created::New(res) => Some(res),
-        dialogs::Created::Edit(part) => {
-            *need_redraw |= box_edit::edit_part(st, part);
-            None
-        }
     }
 }
 
@@ -1848,7 +1848,11 @@ fn main() {
                             printer_name: req.printer_name,
                             copies: req.copies,
                             collate: req.collate,
-                            duplex: req.duplex,
+                            // The dialog decides; left off, the document does.
+                            duplex: match req.duplex {
+                                wp_core::DuplexMode::Simplex => st_rc.borrow().document().duplex(),
+                                chosen => chosen,
+                            },
                             job_title: base_name.clone(),
                             payload_format: wp_core::PrintPayloadFormat::PostScript,
                             export_options: req.options,
@@ -2005,14 +2009,11 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::ClearSelection => {
-                    need_redraw = st_rc.borrow_mut().clear_selection();
+                    let stopped = st_rc.borrow_mut().stop_quick_format();
+                    need_redraw = st_rc.borrow_mut().clear_selection() || stopped;
                 }
                 UiAction::ToggleRevealCodes => {
                     st_rc.borrow_mut().toggle_reveal_codes();
-                    need_redraw = true;
-                }
-                UiAction::ToggleMarginGuides => {
-                    st_rc.borrow_mut().toggle_margin_guides();
                     need_redraw = true;
                 }
                 UiAction::ToggleRulerBar => {
@@ -2227,28 +2228,6 @@ fn main() {
                                 "Note {number} does not exist. The document has {count}."
                             )),
                         }
-                    }
-                }
-                UiAction::NoteNumberDialog(kind) => {
-                    if let Some(value) = part_dialogs::show_note_number_dialog(kind) {
-                        st_rc.borrow_mut().set_note_number(kind, value);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::NoteOptionsDialog(kind) => {
-                    let res = dialogs::show_footnote_endnote_dialog(kind);
-                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
-                        let mut st = st_rc.borrow_mut();
-                        if let Some(opts) = res.footnote_options {
-                            st.set_footnote_options(opts);
-                        }
-                        if let Some(method) = res.method {
-                            st.set_note_method(kind, method);
-                        }
-                        if let Some(val) = res.set_number {
-                            st.set_note_number(kind, val);
-                        }
-                        need_redraw = true;
                     }
                 }
                 UiAction::InsertEndnotePlacement => {
@@ -2753,13 +2732,6 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
-                UiAction::ShowWordLetterSpacingDialog => {
-                    let now = st_rc.borrow().document().letter_word_spacing_at_cursor();
-                    if let Some((letter, word)) = dialogs::show_word_letter_spacing_dialog(now) {
-                        st_rc.borrow_mut().set_letter_word_spacing(letter, word);
-                        need_full_redraw = true;
-                    }
-                }
                 UiAction::ShowMakeItFitDialog => {
                     st_rc.borrow_mut().finish_layout();
                     let pages = st_rc.borrow().rendered().document_layout.page_count();
@@ -2771,18 +2743,7 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
-                UiAction::ShowParagraphBorderDialog => {
-                    use format_dialogs::ParagraphBorderChoice as C;
-                    match format_dialogs::show_paragraph_border_dialog() {
-                        Some(C::Off) => st_rc.borrow_mut().set_paragraph_border(None, None, false),
-                        // OK with <None> twice changes nothing, as in WP.
-                        Some(C::Set { border: None, fill: None, .. }) | None => {}
-                        Some(C::Set { border, fill, this_paragraph_only }) => {
-                            st_rc.borrow_mut().set_paragraph_border(border, fill, this_paragraph_only)
-                        }
-                    }
-                    need_redraw = true;
-                }
+                UiAction::Format(action) => need_full_redraw |= format_actions::run(action, &st_rc),
                 UiAction::ShowParagraphFormatDialog => {
                     let now = st_rc.borrow().document().paragraph_format_at_cursor();
                     if let Some(spec) = dialogs::show_paragraph_format_dialog(&now) {
@@ -2968,7 +2929,11 @@ fn main() {
                     };
                     let _ = resolved;
                     let faces = st_rc.borrow().font_faces();
-                    if let Some(res) = wp_dialogs::show_font_dialog(&faces, &family, size_50pt, &active_attrs) {
+                    let hidden = st_rc.borrow().in_hidden_text();
+                    if let Some(res) = wp_dialogs::show_font_dialog_with(&faces, &family, size_50pt, &active_attrs, Some(hidden)) {
+                        if res.hidden != hidden {
+                            st_rc.borrow_mut().toggle_hidden_text();
+                        }
                         st_rc.borrow_mut().apply_font_selection(
                             &res.family,
                             res.size_pt,

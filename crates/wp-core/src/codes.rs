@@ -1,5 +1,6 @@
 //! WordPerfect linear streaming tokens and Reveal Codes formatting.
 
+use crate::note_options::FootnoteOption;
 use crate::units::Wpu;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -1085,10 +1086,16 @@ impl RawVariableFunction {
         }
         if let Some(opt) = self.footnote_option() {
             return Some(match opt {
-                FootnoteOption::Separator { .. } => "Footnote Sep Ln".to_string(),
-                FootnoteOption::SpaceBetween(_) => "Footnote Space".to_string(),
-                FootnoteOption::RestartEachPage(_) => "Footnote Num Each Pg".to_string(),
-            });
+                FootnoteOption::Separator { .. } => "Footnote Sep Ln",
+                FootnoteOption::SpaceBetween(NoteKind::Footnote, _) => "Footnote Space",
+                FootnoteOption::SpaceBetween(NoteKind::Endnote, _) => "Endnote Space",
+                FootnoteOption::KeepTogether(NoteKind::Footnote, _) => "Footnote Min",
+                FootnoteOption::KeepTogether(NoteKind::Endnote, _) => "Endnote Min",
+                FootnoteOption::RestartEachPage(_) => "Footnote Num Each Pg",
+                FootnoteOption::ContinuedMessage(_) => "Footnote Cont Msg",
+                FootnoteOption::BelowText(_) => "Footnote Pos",
+            }
+            .to_string());
         }
         if self.bookmark_pid().is_some() {
             return Some("Bookmark".to_string());
@@ -1111,6 +1118,12 @@ impl RawVariableFunction {
         if let Some((name, ..)) = self.ref_reveal_name() {
             return Some(name.to_string());
         }
+        if let Some(on) = self.hidden_text() {
+            return Some(if on { "Hidden On" } else { "Hidden Off" }.to_string());
+        }
+        if let Some(numbering) = self.line_numbering() {
+            return Some(if numbering.on { "Ln Num: On" } else { "Ln Num: Off" }.to_string());
+        }
         self.wp_code_name().map(str::to_string)
     }
 
@@ -1118,6 +1131,7 @@ impl RawVariableFunction {
     /// see `docs/re/22-real-file-comparison.md`; codes WP itself does not show are listed there.
     fn wp_code_name(&self) -> Option<&'static str> {
         Some(match (self.group, self.subgroup) {
+            (0xD1, 0x0F) => "Binding Width",
             (0xD1, 0x10) => "Pg Border",
             (0xD1, 0x18) => "Pg Num Fmt",
             // These raise and lower the numbers that WP counts by itself.
@@ -1145,7 +1159,11 @@ impl RawVariableFunction {
             (0xD4, 0x01) => "Thousands Sep",
             (0xD4, 0x02) => "Undrln Space",
             (0xD4, 0x03) => "Undrln Tab",
+            (0xD4, 0x15) => "Ptr Cmnd",
             (0xD4, 0x16) => "Kern",
+            (0xD4, 0x24) => "Just Lim",
+            (0xD4, 0x28) => "Pause Ptr",
+            (0xD4, 0x29) => "Ovrstk",
             (0xE0, 0x18) => "Hd Tbl Tab",
             (0xE0, 0x48) => "Hd Center on Pos",
             (0xE0, 0xC0) => "Hd Tab",
@@ -1170,6 +1188,8 @@ impl RawVariableFunction {
             (0xD9, 0x04) => "Chap Num Meth",
             (0xD8, 0x03) => "Sec Pg Num Set",
             (0xD8, 0x04) => "Chap Num Set",
+            (0xD8, 0x09) => "Ln Num Set",
+            (0xD9, 0x09) => "Ln Num Meth",
             _ => return None,
         })
     }
@@ -2430,21 +2450,6 @@ impl RawVariableFunction {
         )
     }
 
-    /// Decode the native footnote formatting codes: Separator Line (`0xD1 0x0E`), Space Between
-    /// Notes (`0xD1 0x07`) and Restart Numbering on Each Page (`0xD1 0x0B`).
-    pub fn footnote_option(&self) -> Option<FootnoteOption> {
-        if self.group != 0xD1 || !matches!(self.subgroup, 0x07 | 0x0B | 0x0E) {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let word = |i: usize| Some(i32::from(u16::from_le_bytes([*nd.get(i)?, *nd.get(i + 1)?])));
-        Some(match self.subgroup {
-            0x07 => FootnoteOption::SpaceBetween(word(0)?),
-            0x0B => FootnoteOption::RestartEachPage(*nd.first()? != 0),
-            _ => FootnoteOption::Separator { width: word(5)?, above: word(0)?, below: word(2)? },
-        })
-    }
-
     /// Build the native codes for `opts`; `line_pid` is the separator's `0x42` line style packet.
     pub fn footnote_options_codes(opts: FootnoteOptions, line_pid: u16) -> [Self; 3] {
         let word = |v: i32| (v.clamp(0, i32::from(u16::MAX)) as u16).to_le_bytes();
@@ -2908,28 +2913,6 @@ impl CounterCode {
     }
 }
 
-/// One native footnote formatting code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FootnoteOption {
-    Separator { width: i32, above: i32, below: i32 },
-    SpaceBetween(i32),
-    RestartEachPage(bool),
-}
-
-impl FootnoteOptions {
-    pub fn apply(&mut self, option: FootnoteOption) {
-        match option {
-            FootnoteOption::Separator { width, above, below } => {
-                self.separator_width_wpu = width;
-                self.space_above_separator_wpu = above;
-                self.space_below_separator_wpu = below;
-            }
-            FootnoteOption::SpaceBetween(w) => self.space_between_notes_wpu = w,
-            FootnoteOption::RestartEachPage(r) => self.restart_each_page = r,
-        }
-    }
-}
-
 /// Footnote formatting & numbering options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FootnoteOptions {
@@ -2938,6 +2921,24 @@ pub struct FootnoteOptions {
     pub space_between_notes_wpu: i32,
     pub space_above_separator_wpu: i32,
     pub space_below_separator_wpu: i32,
+    /// Line style packet of the separator: `None` is WP's single line, `Some(0)` no line.
+    #[serde(default)]
+    pub separator_style: Option<u16>,
+    #[serde(default)]
+    pub separator_place: crate::note_options::SeparatorPlace,
+    /// Notes stand right below the text and not at the foot of the page.
+    #[serde(default)]
+    pub below_text: bool,
+    #[serde(default)]
+    pub continued_message: bool,
+    /// At least this much of a note that goes on to the next page stays on the first.
+    #[serde(default = "crate::note_options::default_keep_together")]
+    pub keep_together_wpu: i32,
+    /// Space between endnotes, and how much of one to keep together.
+    #[serde(default = "crate::note_options::default_endnote_space")]
+    pub endnote_space_wpu: i32,
+    #[serde(default = "crate::note_options::default_keep_together")]
+    pub endnote_keep_wpu: i32,
 }
 
 impl Default for FootnoteOptions {
@@ -2948,6 +2949,13 @@ impl Default for FootnoteOptions {
             space_between_notes_wpu: 200,
             space_above_separator_wpu: 192,
             space_below_separator_wpu: 192,
+            separator_style: None,
+            separator_place: crate::note_options::SeparatorPlace::Left,
+            below_text: false,
+            continued_message: false,
+            keep_together_wpu: crate::note_options::default_keep_together(),
+            endnote_space_wpu: crate::note_options::default_endnote_space(),
+            endnote_keep_wpu: crate::note_options::default_keep_together(),
         }
     }
 }
@@ -3869,7 +3877,7 @@ impl NoteNumbering {
         (list[0] != '\0').then_some(Self::Characters(list))
     }
 
-    fn chars(&self) -> impl Iterator<Item = char> + '_ {
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
         let list: &[char] = match self {
             Self::Characters(list) => list,
             Self::Method(_) => &[],
@@ -3892,20 +3900,13 @@ impl NoteNumbering {
     }
 }
 
+/// A to Z, then AA, BB to ZZ, AAA and so on, as WP 8.1 writes page and line numbers.
 fn format_alpha(n: u32, upper: bool) -> String {
-    if n == 0 {
-        return "0".to_string();
-    }
-    let mut rem = n;
-    let mut bytes = Vec::new();
-    while rem > 0 {
-        rem -= 1;
-        let ch = ((rem % 26) as u8) + if upper { b'A' } else { b'a' };
-        bytes.push(ch);
-        rem /= 26;
-    }
-    bytes.reverse();
-    String::from_utf8(bytes).unwrap_or_else(|_| n.to_string())
+    let Some(n) = n.checked_sub(1).filter(|n| *n < 26 * 64) else {
+        return n.to_string();
+    };
+    let letter = char::from(if upper { b'A' } else { b'a' } + (n % 26) as u8);
+    letter.to_string().repeat((n / 26 + 1) as usize)
 }
 
 fn format_roman(n: u32, upper: bool) -> String {
@@ -4440,9 +4441,10 @@ impl Token {
                 (0xE2, _) => true,
                 // Around a long stretch of text in a cell.
                 (0xE1, 0x00 | 0x01) => true,
-                // Binding offset; the ends of a table row's visible part; the mark of a
+                // A binding offset of nothing; the ends of a table row's visible part; the mark of a
                 // style WP changed by itself; the state of its checks while typing.
-                (0xD1, 0x0F) | (0xD4, 0x10 | 0x11 | 0x54 | 0x5F) => true,
+                (0xD1, 0x0F) => v.binding_offset().is_none_or(|(_, width)| width == 0),
+                (0xD4, 0x10 | 0x11 | 0x54 | 0x5F) => true,
                 _ => false,
             },
             _ => false,

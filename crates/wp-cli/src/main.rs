@@ -1,6 +1,7 @@
 //! Headless CLI and JSON line-protocol runner for automated differential testing.
 
 mod diff;
+mod format_commands;
 mod json_session;
 
 pub use json_session::{Command, JsonSession};
@@ -548,7 +549,7 @@ fn run_json_stream<R: BufRead>(
         if trimmed.is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Command>(trimmed) {
+        let response = match Command::parse(trimmed) {
             Ok(cmd) => match session.execute(cmd) {
                 Ok(resp) => resp,
                 Err(err) => {
@@ -748,6 +749,10 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                         "line_count": pg.lines.len(),
                         "lines": pg.lines.iter().map(serialize_line).collect::<Vec<_>>(),
                     });
+                    if !pg.line_numbers.is_empty() {
+                        obj["line_numbers"] =
+                            serde_json::json!(pg.line_numbers.iter().map(serialize_line).collect::<Vec<_>>());
+                    }
                     if !pg.footnote_lines.is_empty() {
                         obj["footnote_lines"] =
                             serde_json::json!(pg.footnote_lines.iter().map(serialize_line).collect::<Vec<_>>());
@@ -1859,13 +1864,25 @@ mod tests {
         assert!(named_format("--from", Some("docx")).is_err());
     }
 
+    #[test]
+    fn a_wrong_command_says_what_is_wrong_with_it() {
+        let error = |json: &str| Command::parse(json).unwrap_err().to_string();
+        assert!(error(r#"{"cmd":"insert_text"}"#).contains("missing field `text`"));
+        assert!(error(r#"{"cmd":"set_drop_cap"}"#).contains("missing field `lines`"));
+        assert!(error(r#"{"cmd":"nonsense"}"#).contains("unknown variant `nonsense`"));
+        for chars in ["chars", "text"] {
+            let json = format!(r#"{{"cmd":"insert_overstrike","{chars}":"a/"}}"#);
+            assert!(matches!(Command::parse(&json), Ok(Command::InsertOverstrike { .. })));
+        }
+    }
+
     /// Right after `insert_table` the cursor is behind the table; the answer was a bare
     /// `{"ok": false}`.
     #[test]
     fn a_table_command_outside_a_table_says_why() {
         let mut session = test_session();
         let run = |session: &mut JsonSession, json: &str| {
-            session.execute(serde_json::from_str::<Command>(json).unwrap()).unwrap()
+            session.execute(Command::parse(json).unwrap()).unwrap()
         };
         run(&mut session, r#"{"cmd":"insert_text","text":"Before"}"#);
         run(&mut session, r#"{"cmd":"press_key","key":"enter"}"#);

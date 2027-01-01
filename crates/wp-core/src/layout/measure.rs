@@ -224,6 +224,10 @@ impl FontMetricsProvider for CachedMetrics<'_> {
         Some(table[at]).filter(|&em| em != i32::MAX)
     }
 
+    fn cap_height_em(&self, style: &FontStyle) -> i32 {
+        self.inner.cap_height_em(style)
+    }
+
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
         let at = ch as usize;
         if at >= 128 {
@@ -296,6 +300,11 @@ impl LayoutState {
             lm.line_height_wpu = height;
             lm.ascender_wpu = height * 3 / 4;
             lm.descender_wpu = lm.ascender_wpu - height;
+        }
+        if self.leading_wpu != 0 {
+            let added = self.leading_wpu.max(1 - lm.line_height_wpu);
+            lm.line_height_wpu += added;
+            lm.descender_wpu -= added;
         }
         lm
     }

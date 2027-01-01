@@ -1300,6 +1300,10 @@ fn is_postscript_font(style: &FontStyle) -> bool {
         && [PRINTER_TIMES, PRINTER_UNIVERS, PRINTER_COURIER].iter().any(|face| style.family.starts_with(face))
 }
 
+/// Height of the capitals in WP's own faces, in thousandths of the size.
+const WP_CAP_HEIGHTS: [(&str, i32); 4] =
+    [("Roman-WP", 660), ("Times New Roman", 660), ("Helve-WP", 720), ("Arial", 720)];
+
 /// Cap height and descender depth that give the baselines WP uses for the fonts of a printer.
 fn printer_vertical(style: &FontStyle) -> Option<(i32, i32)> {
     if is_postscript_font(style) {
@@ -1329,6 +1333,16 @@ fn printer_vertical(style: &FontStyle) -> Option<(i32, i32)> {
 }
 
 impl FontMetricsProvider for FontCatalog {
+    fn cap_height_em(&self, style: &FontStyle) -> i32 {
+        // Measured in WP's PostScript: the height of a drop cap divided by the size of its letters.
+        if let Some((_, height)) = WP_CAP_HEIGHTS.iter().find(|(name, _)| style.family.starts_with(name)) {
+            return *height;
+        }
+        let Some(afm) = self.metrics_for(style) else { return 662 };
+        let table = self.table_face(style).and_then(|face| face.vertical);
+        printer_vertical(style).or(table).map_or(afm.cap_height, |v| v.0)
+    }
+
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
         if let Some(width) = self.table_face(style).and_then(|face| face.width(ch)) {
             return width;

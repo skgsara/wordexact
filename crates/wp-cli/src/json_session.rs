@@ -459,6 +459,7 @@ pub enum Command {
     },
     /// Format > Typesetting > Overstrike: the characters printed over each other.
     InsertOverstrike {
+        #[serde(alias = "text")]
         chars: String,
     },
     InsertDelayCodes {
@@ -989,6 +990,20 @@ pub enum Command {
     DumpRevealCodes,
     DumpLayout,
     GetState,
+    /// Commands of the Format menu, read by [`Command::parse`].
+    #[serde(skip)]
+    Format(crate::format_commands::FormatCommand),
+}
+
+impl Command {
+    /// Read one line of JSON. The error is that of the command the line names.
+    pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json).or_else(|err| match serde_json::from_str(json) {
+            Ok(command) => Ok(Self::Format(command)),
+            Err(other) if other.to_string().starts_with("unknown variant") => Err(err),
+            Err(other) => Err(other),
+        })
+    }
 }
 
 fn default_one_usize() -> usize {
@@ -1550,6 +1565,10 @@ impl JsonSession {
                 if let Some(map) = obj.as_object_mut() {
                     if !pg.watermark_lines.is_empty() {
                         map.insert("watermark_line_count".into(), pg.watermark_lines.len().into());
+                    }
+                    if !pg.line_numbers.is_empty() {
+                        let numbers: Vec<_> = pg.line_numbers.iter().map(serialize_line).collect();
+                        map.insert("line_numbers".into(), numbers.into());
                     }
                     if !pg.footnote_lines.is_empty() {
                         map.insert("footnote_line_count".into(), pg.footnote_lines.len().into());
@@ -3206,6 +3225,11 @@ impl JsonSession {
                 };
                 self.doc.insert_center_page(m);
                 Ok(serde_json::json!({ "ok": true, "mode": mode }))
+            }
+            Command::Format(command) => {
+                let done = command.run(&mut self.doc)?;
+                self.sync_render_selection();
+                Ok(done)
             }
             Command::InsertOverstrike { chars } => {
                 self.delete_active_selection();

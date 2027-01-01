@@ -1705,6 +1705,7 @@ struct Interpreter {
     /// For `PosLineUp` and `PosLineDown`, see `macro_layout::move_by_line`.
     line_goal: Option<(usize, i32)>,
     graphics: Option<crate::macro_graphics::Draft>,
+    format: Option<crate::macro_format::Draft>,
     messages: Vec<String>,
     unknown_commands: Vec<String>,
     keep_blank_merge_lines: bool,
@@ -1734,6 +1735,7 @@ impl Interpreter {
             copied: None,
             line_goal: None,
             graphics: None,
+            format: None,
             messages: Vec::new(),
             unknown_commands: Vec::new(),
             keep_blank_merge_lines: false,
@@ -2683,6 +2685,9 @@ impl Interpreter {
         let lower = name.to_ascii_lowercase();
         let args = self.eval_args(raw_args, host)?;
         if crate::macro_tables::run(&lower, &args, host.document_mut(), Self::parse_attr_enum) {
+            return Ok(());
+        }
+        if crate::macro_format::run(&mut self.format, &lower, &args, host, Self::parse_attr_enum) {
             return Ok(());
         }
         if crate::macro_tables::run_grid(&lower, &args, host) {
@@ -4924,6 +4929,8 @@ pub enum RecordedAction {
     QuickCorrectAdd { from: String, to: String },
     SpellAddWord(String),
     Sort { record_type: String, order: String },
+    /// A whole command as it stands in the macro.
+    Command(String),
 }
 
 /// Records editing actions into live-WP-8.1-compatible PerfectScript source / `.wcm` bytes.
@@ -5005,6 +5012,10 @@ impl MacroRecorder {
                     out.push_str(&format!("Type ({{Text: \"{esc}\"}})\n"));
                 }
                 RecordedAction::HardReturn => out.push_str("HardReturn ()\n"),
+                RecordedAction::Command(line) => {
+                    out.push_str(line);
+                    out.push('\n');
+                }
                 RecordedAction::Tab => out.push_str("Tab ()\n"),
                 RecordedAction::HardSpace => out.push_str("HardSpace ()\n"),
                 RecordedAction::HardPageBreak => out.push_str("HardPageBreak ()\n"),

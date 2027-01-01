@@ -843,7 +843,13 @@ impl Document {
         }
     }
 
-    fn note_prefix_mutated(&mut self) {
+    /// What decides which notes count has changed.
+    pub(crate) fn count_notes_again(&mut self) {
+        self.notes_changed = true;
+        self.settle_note_numbers();
+    }
+
+    pub(crate) fn note_prefix_mutated(&mut self) {
         self.record_full_doc_dirty();
     }
 
@@ -2560,7 +2566,9 @@ impl Document {
         matches!(token, Token::RawVariable(rv)
             if rv.note_on().is_some()
                 || rv.note_set_number().is_some()
+                || rv.note_number_step().is_some()
                 || rv.note_numbering().is_some()
+                || rv.hidden_text().is_some()
                 || rv.endnote_placement().is_some())
     }
 
@@ -2590,6 +2598,7 @@ impl Document {
         let mut number_on: Option<usize> = None;
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
         let mut notes: Vec<(u16, NoteKind, String)> = Vec::new();
+        let mut hidden_text = crate::merge_codes::MergeView::new(self.wpd_prefix());
         for (i, tok) in self.tokens.iter().enumerate() {
             match Self::undo_mark(tok) {
                 Some(0) => hidden += 1,
@@ -2597,6 +2606,7 @@ impl Document {
                 _ => {}
             }
             let Token::RawVariable(rv) = tok else { continue };
+            let unseen = hidden_text.hides(tok);
             if hidden > 0 {
                 continue;
             }
@@ -2609,16 +2619,18 @@ impl Document {
                 continue;
             }
             if let Some(opts) = rv.footnote_option() {
-                if let crate::codes::FootnoteOption::RestartEachPage(r) = opts {
+                if let crate::note_options::FootnoteOption::RestartEachPage(r) = opts {
                     by_page = r;
                 }
             } else if let Some((kind, value)) = rv.note_set_number() {
                 seq[slot(kind)] = value.saturating_sub(1);
+            } else if let Some((kind, step)) = rv.note_number_step() {
+                seq[slot(kind)] = crate::note_options::stepped(seq[slot(kind)], step, 0);
             } else if let Some((kind, method)) = rv.note_numbering() {
                 methods[slot(kind)] = method;
             } else if rv.endnote_placement() == Some(true) {
                 seq[1] = 0;
-            } else if let Some((kind, pid)) = rv.note_on() {
+            } else if let Some((kind, pid)) = rv.note_on().filter(|_| !unseen) {
                 seq[slot(kind)] += 1;
                 let text = methods[slot(kind)].format_number(seq[slot(kind)]);
                 open = Some((kind, text.clone())).filter(|_| !(by_page && kind == NoteKind::Footnote));
@@ -4299,7 +4311,7 @@ impl Document {
     }
 
     /// What `read` finds in the last code in front of the cursor that it knows.
-    fn last_code<T>(&self, read: impl Fn(&RawVariableFunction) -> Option<T>) -> Option<T> {
+    pub(crate) fn last_code<T>(&self, read: impl Fn(&RawVariableFunction) -> Option<T>) -> Option<T> {
         self.tokens.iter_range(0..self.cursor).rev().find_map(|t| match t {
             Token::RawVariable(v) => read(v),
             _ => None,
@@ -4684,9 +4696,9 @@ impl Document {
     /// Insert Footnote Options (`0xD1 0x0E` / `0x07` / `0x0B`) at the cursor.
     pub fn set_footnote_options(&mut self, opts: crate::codes::FootnoteOptions) {
         let line = self.ensure_wpd_prefix_mut().add_default_table_border_packet();
-        self.insert_tokens(
-            &RawVariableFunction::footnote_options_codes(opts, line).map(Token::RawVariable),
-        );
+        // At the start of the page, where WP puts them: in the middle of a line they end it.
+        let codes = RawVariableFunction::footnote_options_codes(opts, line).to_vec();
+        self.put_page_codes(codes, self.hard_page_start());
     }
 
     /// Enumerate all Footnotes/Endnotes in document order as `(token_idx, kind, subdoc_pid, plain_text)`.

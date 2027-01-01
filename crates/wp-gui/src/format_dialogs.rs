@@ -4,141 +4,14 @@
 use crate::part_dialogs::help_button;
 use fltk::app;
 use fltk::button::{Button, CheckButton, RadioRoundButton, ReturnButton};
-use fltk::enums::{Align, Color, FrameType};
+use fltk::enums::{Align, FrameType};
 use fltk::frame::Frame;
 use fltk::group::Group;
 use fltk::input::Input;
-use fltk::menu::Choice;
 use fltk::prelude::*;
 use fltk::window::Window;
 use std::cell::Cell;
 use std::rc::Rc;
-use wp_core::native_graphics::SYSTEM_BORDERS;
-
-/// What the Paragraph Border dialog asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParagraphBorderChoice {
-    /// The Off button: no border from this paragraph on.
-    Off,
-    /// One of WP's border styles by its number, a fill, and whether for this paragraph only.
-    Set { border: Option<i16>, fill: Option<[u8; 3]>, this_paragraph_only: bool },
-}
-
-/// Percent of black of the entries of the Fill Style list after `<None>`.
-pub const FILL_PERCENTS: [u8; 11] = [5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
-
-/// The colour of a fill of `percent` black on white.
-pub fn fill_rgb(percent: u8) -> [u8; 3] {
-    let p = u32::from(percent.min(100));
-    [((255 * (100 - p) + 50) / 100) as u8; 3]
-}
-
-/// WP's Paragraph Border dialog: Border Options (Border Style, Customize Style...), Fill Options
-/// (Fill Style, Foreground, Background), "Apply border to current paragraph only", a sample page,
-/// Off, OK, Cancel and Help.
-pub fn show_paragraph_border_dialog() -> Option<ParagraphBorderChoice> {
-    let mut win = Window::default().with_size(377, 263).with_label("Paragraph Border");
-    win.make_modal(true);
-
-    let mut borders = Group::new(8, 18, 240, 72, "Border Options");
-    borders.set_frame(FrameType::EngravedFrame);
-    borders.set_align(Align::TopLeft);
-    let mut border = Choice::new(106, 28, 134, 22, "Border Style:");
-    border.add_choice("<None>");
-    for (name, _) in SYSTEM_BORDERS {
-        border.add_choice(&name.replace('/', "\\/"));
-    }
-    border.set_value(0);
-    let mut customize = Button::new(130, 60, 96, 22, "Customize Style...");
-    customize.set_tooltip("Not available: wordexact writes WP's own border styles only");
-    customize.deactivate();
-    borders.end();
-
-    let mut fills = Group::new(8, 108, 240, 76, "Fill Options");
-    fills.set_frame(FrameType::EngravedFrame);
-    fills.set_align(Align::TopLeft);
-    let mut fill = Choice::new(106, 118, 134, 22, "Fill Style:");
-    fill.add_choice("<None>");
-    for p in FILL_PERCENTS {
-        fill.add_choice(&format!("{p}% Fill"));
-    }
-    fill.set_value(0);
-    let mut fg = Button::new(84, 152, 18, 18, "Foreground:");
-    fg.set_align(Align::Left);
-    fg.set_color(Color::Black);
-    let mut bg = Button::new(198, 152, 18, 18, "Background:");
-    bg.set_align(Align::Left);
-    bg.set_color(Color::White);
-    for b in [&mut fg, &mut bg] {
-        b.set_tooltip("Not available: fills are shades of black on white");
-        b.deactivate();
-    }
-    fills.end();
-
-    // The sample page: the chosen fill inside the chosen frame.
-    let mut page = Frame::new(262, 10, 80, 122, "");
-    page.set_frame(FrameType::BorderBox);
-    page.set_color(Color::White);
-    let mut sample = Frame::new(270, 20, 64, 102, "");
-    sample.set_frame(FrameType::FlatBox);
-    sample.set_color(Color::White);
-    {
-        let mut sample = sample.clone();
-        let (mut b, mut f) = (border.clone(), fill.clone());
-        let (border, fill) = (border.clone(), fill.clone());
-        let mut update = move || {
-            let rgb = match fill.value() {
-                i if i >= 1 => fill_rgb(FILL_PERCENTS[(i - 1) as usize % FILL_PERCENTS.len()]),
-                _ => [255; 3],
-            };
-            sample.set_color(Color::from_rgb(rgb[0], rgb[1], rgb[2]));
-            sample.set_frame(if border.value() > 0 { FrameType::BorderBox } else { FrameType::FlatBox });
-            sample.redraw();
-        };
-        let mut u1 = update.clone();
-        b.set_callback(move |_| u1());
-        f.set_callback(move |_| update());
-    }
-
-    let mut off = Button::new(346, 12, 26, 20, "Off");
-    let mut one = CheckButton::new(8, 190, 250, 22, "Apply border to current paragraph only");
-    one.set_value(true);
-    let mut sep = Frame::new(0, 216, 377, 2, "");
-    sep.set_frame(FrameType::EngravedFrame);
-    let mut ok = ReturnButton::new(8, 226, 56, 28, "OK");
-    let mut cancel = Button::new(166, 226, 56, 28, "Cancel");
-    let _help = help_button(318, 226, 50, 28);
-
-    // 1: OK, 2: Off.
-    let pressed = Rc::new(Cell::new(0u8));
-    for (n, mut b) in [(1u8, ok.as_base_widget()), (2, off.as_base_widget())] {
-        let pressed = Rc::clone(&pressed);
-        let mut w = win.clone();
-        b.set_callback(move |_| {
-            pressed.set(n);
-            w.hide();
-        });
-    }
-    let _ = (&mut ok, &mut off);
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    match pressed.get() {
-        1 => Some(ParagraphBorderChoice::Set {
-            border: usize::try_from(border.value() - 1).ok().and_then(|i| SYSTEM_BORDERS.get(i)).map(|b| b.1),
-            fill: usize::try_from(fill.value() - 1).ok().and_then(|i| FILL_PERCENTS.get(i)).map(|p| fill_rgb(*p)),
-            this_paragraph_only: one.value(),
-        }),
-        2 => Some(ParagraphBorderChoice::Off),
-        _ => None,
-    }
-}
 
 /// WP's Make It Fit dialog: Pages (current number, desired number of filled pages) and Items to
 /// Adjust (the four margins, Font Size, Line Spacing; the last two are on when it opens).
@@ -311,17 +184,4 @@ pub fn show_other_codes_dialog() -> Option<OtherCode> {
             OtherCode::ThousandsSeparator(_) => separator.value().chars().next().map(OtherCode::ThousandsSeparator),
             code => Some(code),
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fills_are_shades_of_black_on_white() {
-        assert_eq!(fill_rgb(0), [255; 3]);
-        assert_eq!(fill_rgb(10), [230; 3]);
-        assert_eq!(fill_rgb(50), [128; 3]);
-        assert_eq!(fill_rgb(100), [0; 3]);
-    }
 }

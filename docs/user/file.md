@@ -35,6 +35,13 @@ A master document holds links to other documents, its subdocuments, such as the 
 
 All three open the same dialog.
 
+## Settings of the whole document
+<!-- index: Default Font; Current Document Style; Redline Method; font of the document -->
+
+- **Document > Default Font...** sets the font the document starts with. Headers, footers and notes use it too.
+- **Document > Current Document Style...** sets the margins, justification and line spacing the document starts with.
+- **Document > Redline Method...** chooses how redlined text is marked on paper: in the printer's own way, or with a character beside the line.
+
 ## Compare documents
 <!-- index: Add Compare Markings; compare documents; redline; strikeout; revisions -->
 
@@ -49,6 +56,7 @@ All three open the same dialog.
 - **Page Setup > Page Size...** sets the paper and its direction from this page on.
 - **Page Setup > Subdivide Page...** divides every sheet into smaller pages, for a folded leaflet for example.
 - **Page Setup > Margins...** sets the four margins (Ctrl+F8). They hold from the cursor on.
+- **Page Setup > Two-Sided Printing...** moves the text away from the edge where the pages are bound, and asks the printer for both sides of the paper.
 
 ## Print and export
 <!-- index: Print; Output Options; Select Printer; PDF; PostScript; copies; two-sided printing -->

@@ -71,3 +71,19 @@ fn macro_commands_do_the_same_unless_reveal_codes_is_open() {
     // The hyphen of `Type` is the code of the hyphen key.
     assert!(play("PosDocBottom ()\nType (\"x-y\")").ends_with("x-y"));
 }
+
+#[test]
+fn an_overstrike_is_one_letter() {
+    let two = |more: &str| {
+        let mut doc = Document::new();
+        doc.insert_str("two");
+        doc.insert_overstrike("a/");
+        doc.insert_str(more);
+        doc
+    };
+    assert_eq!(keys(&mut two(""), "<1"), "two1?");
+    assert_eq!(keys(&mut two(""), "<<1"), "tw1o?");
+    assert_eq!(keys(&mut two("z"), "^>>>>1"), "two?1z");
+    assert_eq!(keys(&mut two(""), "B"), "two");
+    assert_eq!(keys(&mut two("z"), "^>>>D"), "twoz");
+}

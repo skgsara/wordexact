@@ -48,6 +48,7 @@ Other codes ask for text (KEYBOARD), put in the date (DATE), or decide (IF, ELSE
 
 - **Highlight > On** colors the selected text as with a marker pen, **Highlight > Remove** takes that away.
 - **Highlight > Color...** chooses the color.
+- **Highlight > Print/Show** shows and prints the color, or leaves it out.
 
 ## Links and bookmarks
 <!-- index: Hyperlink; hyperlink; web address; Bookmark; bookmark; QuickMark -->

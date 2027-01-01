@@ -46,15 +46,15 @@ the subject of the other notes.
 | Document > Subdocument... |  | shallow | one Master Document dialog serves all three |
 | Document > Expand Master... |  | shallow | same dialog |
 | Document > Condense Master... |  | shallow | same dialog |
-| Document > Default Font... |  | missing |  |
-| Document > Current Document Style... |  | missing |  |
-| Document > Redline Method... |  | shallow | only in Preferences |
+| Document > Default Font... |  | working | see [note 37](37-format-commands.md) |
+| Document > Current Document Style... |  | shallow | margins, justification and line spacing; other codes are kept but not edited, see note 37 |
+| Document > Redline Method... |  | working | see note 37 |
 | Document > Add Compare Markings... |  | working |  |
 | Document > Remove Compare Markings... |  | working | three menu items instead of one dialog |
 | Page Setup > Page Size... |  | working |  |
 | Page Setup > Subdivide Page... |  | working |  |
 | Page Setup > Margins... | Ctrl+F8 | working |  |
-| Page Setup > Two-Sided Printing... |  | shallow | a duplex choice in the print dialog |
+| Page Setup > Two-Sided Printing... |  | working | see note 37 |
 | Print... | F5 | working | WP's dialog rebuilt, see note 34 |
 | Print Document |  | missing |  |
 | Internet Publisher... |  | missing |  |
@@ -99,11 +99,11 @@ the subject of the other notes.
 | Web Page |  | missing |  |
 | Toolbars... |  | shallow | a dialog with three bars: Property Bar, Application Bar and the toolbar (WP lists more toolbars) |
 | Ruler |  | working | Alt+Shift+F3 in WP (pressed live), not shown in the menu |
-| Guidelines... |  | shallow | margin guides toggle only |
+| Guidelines... |  | shallow | Margins with Headers/Footers only; not Table, Columns and Use as Default |
 | Shadow Cursor |  | missing |  |
-| Graphics |  | missing |  |
-| Table Gridlines |  | shallow | only in Preferences |
-| Hidden Text |  | missing | wp-core has no hidden attribute yet |
+| Graphics |  | working | empty frames as in WP |
+| Table Gridlines |  | shallow | grey lines in place of lines and fills; cells without lines show none |
+| Hidden Text |  | working | see note 37; the Hidden box of the Font dialog makes it |
 | Show ¶ |  | working | WP's marks, drawn by wp-render; see "Show ¶" below |
 | Reveal Codes | Shift+Ctrl+F3 | working | Alt+F3 too |
 | Zoom... |  | working |  |
@@ -119,12 +119,12 @@ the subject of the other notes.
 | Header/Footer... |  | working | WP's dialog; the text is typed in a window of its own, not on the page ([note 33](33-editing-parts.md)) |
 | Footnote > Create |  | working | an empty note in an editing window, see note 33 |
 | Footnote > Edit... |  | working | WP's dialog, then the editing window |
-| Footnote > New Number... |  | shallow | New Number only; Increase and Decrease are grey (WP's code for them not read) |
-| Footnote > Options... |  | shallow | method, characters, restart, separator, spacing; not WP's dialog |
+| Footnote > New Number... |  | working | Increase, Decrease and New Number, see note 37 |
+| Footnote > Options... |  | shallow | WP's dialog with its separator dialog; not Edit Numbering Style, see note 37 |
 | Endnote > Create |  | working | as Footnote |
 | Endnote > Edit... |  | working | as Footnote |
-| Endnote > New Number... |  | shallow | as Footnote |
-| Endnote > Options... |  | shallow | numbering method only |
+| Endnote > New Number... |  | working | as Footnote |
+| Endnote > Options... |  | shallow | as Footnote |
 | Endnote > Placement... |  | working |  |
 | Watermark... |  | working | WP's dialog and an editing window of its own, as in WP; an image as watermark is not offered |
 | Graphics > From File... | F11 | working |  |
@@ -167,14 +167,14 @@ the subject of the other notes.
 | Line > Tab Set... |  | working |  |
 | Line > Height... |  | working | WP's code, see note 32 |
 | Line > Spacing... |  | working |  |
-| Line > Numbering... |  | missing | bytes read, see note 32; no layout |
+| Line > Numbering... |  | working | see note 37 |
 | Line > Center | Shift+F7 | working |  |
 | Line > Flush Right | Shift+Ctrl+F7 | working | Alt+F7 too |
 | Line > Flush Right with Dot Leaders |  | working |  |
 | Line > Other Codes... |  | working | WP's dialog (Ctrl+F6); 14 of its 16 codes, see note 32 |
 | Paragraph > Format... |  | working | WP's codes, see note 32 |
-| Paragraph > Drop Cap |  | missing | wp-core neither reads nor lays out a drop cap |
-| Paragraph > Border/Fill... |  | working | WP's codes, see note 32; 11 of WP's 30 border styles, fills as shades of black, no Customize Style |
+| Paragraph > Drop Cap |  | working | the settings of WP's drop cap property bar stand in one dialog, see note 37 |
+| Paragraph > Border/Fill... |  | working | all 30 border and 31 fill styles, colours; no Customize Style, see notes 32 and 35 |
 | Paragraph > Indent | F7 | working |  |
 | Paragraph > Hanging Indent | Ctrl+F7 | working |  |
 | Paragraph > Double Indent |  | working |  |
@@ -183,7 +183,7 @@ the subject of the other notes.
 | Page > Page Setup > Page Size... |  | working | same four commands as File > Page Setup |
 | Page > Page Setup > Subdivide Page... |  | working |  |
 | Page > Page Setup > Margins... | Ctrl+F8 | working |  |
-| Page > Page Setup > Two-Sided Printing... |  | shallow |  |
+| Page > Page Setup > Two-Sided Printing... |  | working | as File > Page Setup |
 | Page > Center... |  | working |  |
 | Page > Suppress... |  | working |  |
 | Page > Delay Codes... |  | working |  |
@@ -194,8 +194,8 @@ the subject of the other notes.
 | Page > Page Numbering > Insert Page Number > Chapter Number |  | working |  |
 | Page > Page Numbering > Insert Page Number > Volume Number |  | working |  |
 | Page > Page Numbering > Insert Page Number > Total Pages |  | working |  |
-| Page > Page Numbering > Count Pages... |  | shallow |  |
-| Page > Border/Fill... |  | missing | wp-core reads the paragraph border only; a page border needs new layout |
+| Page > Page Numbering > Count Pages... |  | working | wordexact counts pages by itself; the dialog says how many |
+| Page > Border/Fill... |  | working | as for paragraphs, see note 37 |
 | Justification > Left | Ctrl+L | working |  |
 | Justification > Right | Ctrl+R | working |  |
 | Justification > Center | Ctrl+E | working |  |
@@ -205,14 +205,14 @@ the subject of the other notes.
 | Make It Fit... |  | working | WP's dialog and codes, see note 32; the factor is found in wordexact's own layout |
 | Keep Text Together... |  | working |  |
 | Typesetting > Advance... |  | working |  |
-| Typesetting > Overstrike... |  | missing | bytes read, see note 32; no layout |
-| Typesetting > Printer Command... |  | missing |  |
-| Typesetting > Word/Letter Spacing... |  | shallow | word spacing and letterspacing; not the justification limits, leading adjustment, kerning and baseline choices of WP's dialog |
-| Typesetting > Manual Kerning... |  | missing |  |
+| Typesetting > Overstrike... |  | working | see notes 32 and 35 |
+| Typesetting > Printer Command... |  | working | see note 37 |
+| Typesetting > Word/Letter Spacing... |  | shallow | all but the two Set Pitch choices, see note 37 |
+| Typesetting > Manual Kerning... |  | working | see note 37 |
 | Envelope... |  | working |  |
 | Labels... |  | working |  |
-| QuickFormat... |  | missing |  |
-| Graphics Styles... |  | missing |  |
+| QuickFormat... |  | working | see note 37 |
+| Graphics Styles... |  | missing | not started, see note 37 |
 | Styles... | Shift+Ctrl+F8 | working | Alt+F8 too |
 
 ### Tools
@@ -238,9 +238,9 @@ the subject of the other notes.
 | Address Book... |  | missing |  |
 | Merge... | Shift+F9 | shallow | about 29 merge commands only warn |
 | Sort... | Shift+Ctrl+F9 | working | Alt+F9 too |
-| Define Outline... |  | shallow | opens the Bullets & Numbering dialog |
+| Define Outline... |  | shallow | WP's seven definitions; no Create, Edit and Options |
 | Highlight > On |  | working |  |
-| Highlight > Print/Show |  | missing |  |
+| Highlight > Print/Show |  | working | see note 37 |
 | Highlight > Remove |  | working |  |
 | Highlight > Color... |  | working |  |
 | Hyperlink... |  | working |  |
@@ -266,9 +266,9 @@ the subject of the other notes.
 
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
-| Contents... | F1 | working | our own pages in a help window, see [note 35](35-help.md) |
-| Search for Help on... |  | working | see note 35 |
-| PerfectExpert |  | shallow | WP's panel and pages; the buttons whose command is missing here are left out, see note 35 |
+| Contents... | F1 | working | our own pages in a help window, see [note 37](35-help.md) |
+| Search for Help on... |  | working | see note 37 |
+| PerfectExpert |  | shallow | WP's panel and pages; the buttons whose command is missing here are left out, see note 37 |
 | Macros... |  | working | our pages about macros and the list of commands |
 | Online Help |  | working | opens the project's page after asking; WP has a submenu with three of Corel's web pages and a manual |
 | About Corel WordPerfect... |  | working | Help > About wordexact |
@@ -290,16 +290,16 @@ the subject of the other notes.
 
 | Menu | Commands | Working | Shallow | Missing |
 |---|---:|---:|---:|---:|
-| File | 32 | 13 | 6 | 13 |
+| File | 32 | 16 | 5 | 11 |
 | Edit | 23 | 17 | 2 | 4 |
-| View | 13 | 6 | 3 | 4 |
-| Insert | 46 | 23 | 8 | 15 |
-| Format | 51 | 40 | 3 | 8 |
-| Tools | 32 | 15 | 9 | 8 |
+| View | 13 | 8 | 3 | 2 |
+| Insert | 46 | 25 | 6 | 15 |
+| Format | 51 | 49 | 1 | 1 |
+| Tools | 32 | 16 | 9 | 7 |
 | Window | 5 | 5 | 0 | 0 |
 | Help | 6 | 5 | 1 | 0 |
 | Program (control window) | 8 | 3 | 2 | 3 |
-| **All** | 216 | 123 | 34 | 59 |
+| **All** | 216 | 140 | 29 | 47 |
 
 Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
 places, because both are in WP's menus.

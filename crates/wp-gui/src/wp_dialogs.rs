@@ -92,6 +92,17 @@ pub fn show_font_dialog(
     size_50pt: u32,
     active: &[Attribute],
 ) -> Option<FontDialogResult> {
+    show_font_dialog_with(faces, family, size_50pt, active, None)
+}
+
+/// The Font dialog with the Hidden box as given, `None` where hidden text makes no sense.
+pub fn show_font_dialog_with(
+    faces: &[String],
+    family: &str,
+    size_50pt: u32,
+    active: &[Attribute],
+    hidden_now: Option<bool>,
+) -> Option<FontDialogResult> {
     let mut win = Window::default().with_size(440, 438).with_label("Font");
     win.make_modal(true);
 
@@ -163,7 +174,10 @@ pub fn show_font_dialog(
         checks.push((c, *attr));
     }
     let mut hidden = CheckButton::new(360, 118, 70, 22, "Hidden");
-    grey(&mut hidden, "Not available: wordexact has no hidden text");
+    match hidden_now {
+        Some(on) => hidden.set_value(on),
+        None => grey(&mut hidden, "Text can be hidden with Format > Font only"),
+    }
     appearance.end();
 
     let mut position = Choice::new(322, 148, 86, 22, "Position:");
@@ -228,7 +242,7 @@ pub fn show_font_dialog(
     let mut font_map = Button::new(248, 324, 64, 22, "Font Map...");
     grey(&mut font_map, "Not available: wordexact chooses printer fonts by itself");
     let mut initial = Button::new(362, 324, 70, 22, "Initial Font...");
-    grey(&mut initial, "Not available: the document's initial font cannot be changed yet");
+    grey(&mut initial, "Not available: use File > Document > Default Font");
     let mut resulting = Frame::new(8, 352, 300, 18, "");
     resulting.set_align(Align::Left | Align::Inside);
     let mut install = Button::new(358, 354, 74, 22, "Install Fonts...");
@@ -318,6 +332,7 @@ pub fn show_font_dialog(
         size_pt: size_in.value().trim().parse::<f64>().unwrap_or(f64::from(size_50pt) / 50.0).clamp(4.0, 144.0),
         color_rgb,
         attrs: out,
+        hidden: hidden.value(),
     })
 }
 

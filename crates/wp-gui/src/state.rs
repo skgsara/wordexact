@@ -15,9 +15,9 @@ use wp_core::{
     execute_macro, expand_master_document, generate_document, remove_compare_markings, AdvanceKind,
     Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
     CopiedText, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
-    FindOptions, FontEmbedMode, FootnoteOptions, GenerateReport, HeaderFooterKind,
+    FindOptions, FontEmbedMode, GenerateReport, HeaderFooterKind,
     HeaderFooterOccurrence, HyperlinkDef, PagedLayout, InlineNumberKind, Justification,
-    LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport, NoteKind,
+    LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences,
     RawVariableFunction, RecordedAction, RemoveMarkingsMode, StyleKind, TabAction, TabSetDef,
     TocPageFormat, Token, UndoLog, WatermarkKind, WpdPrefix, Wpu, DEFAULT_MAX_MACRO_STEPS,
@@ -318,6 +318,7 @@ pub struct AppState {
     /// The graphics box with handles: document, its revision, and the token of the box.
     pub(crate) selected_box: Option<(u64, u64, usize)>,
     macro_recorder: MacroRecorder,
+    pub(crate) quick_format: Option<crate::format_actions::QuickFormat>,
     last_find: String,
     last_replace: String,
     last_macro_path: Option<PathBuf>,
@@ -386,6 +387,7 @@ impl AppState {
             prefs_path: None,
             selected_box: None,
             macro_recorder: MacroRecorder::new(),
+            quick_format: None,
             last_find: String::new(),
             last_replace: String::new(),
             last_macro_path: None,
@@ -1044,8 +1046,12 @@ impl AppState {
 
     /// Formatting at the caret; costs the tokens of one page at most.
     pub fn caret_format(&self) -> Option<wp_core::CaretFormat> {
+        self.format_at(self.active().document.cursor())
+    }
+
+    pub(crate) fn format_at(&self, at: usize) -> Option<wp_core::CaretFormat> {
         let s = self.active();
-        s.layout_cache.format_at(s.document.cursor(), &s.document)
+        s.layout_cache.format_at(at, &s.document)
     }
 
     /// Return `(family, size_50pt, justification, line_spacing)` active at the current cursor.
@@ -1193,13 +1199,6 @@ impl AppState {
         self.apply_m1_edit("Force Page", |doc, _| doc.insert_force_page(force));
     }
 
-    /// Format > Typesetting > Word/Letter Spacing (WP's `0xD4 0x23`).
-    pub fn set_letter_word_spacing(&mut self, letter: u16, word: u16) {
-        self.apply_m1_edit("Word/Letter Spacing", |doc, _| {
-            doc.set_letter_word_spacing(letter, word)
-        });
-    }
-
     /// Format > Paragraph > Format (WP's `0xD3 0x0A` to `0x0D`).
     pub fn set_paragraph_format(&mut self, spec: &wp_core::format_codes::ParagraphFormatSpec) {
         self.apply_m1_edit("Paragraph Format", |doc, _| doc.set_paragraph_format(spec));
@@ -1239,11 +1238,6 @@ impl AppState {
         faces.sort_by_key(|f| f.to_lowercase());
         faces.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         faces
-    }
-
-    /// Format > Paragraph > Border/Fill.
-    pub fn set_paragraph_border(&mut self, border: Option<i16>, fill: Option<[u8; 3]>, this_paragraph_only: bool) {
-        self.apply_m1_edit("Paragraph Border", |doc, _| doc.set_paragraph_border(border, fill, this_paragraph_only));
     }
 
     /// Ctrl+D: today's date as text, in the date format at the cursor.
@@ -2186,6 +2180,17 @@ impl AppState {
         self.document().active_tab_set_at_cursor()
     }
 
+    /// Font and size of the document where no code says otherwise.
+    pub(crate) fn initial_font(&self) -> (String, u32) {
+        let layout = &self.rendered().layout;
+        (layout.initial_font_family.clone(), layout.initial_size_50pt)
+    }
+
+    /// Add a whole macro command to the macro being recorded.
+    pub(crate) fn record_command(&mut self, command: String) {
+        self.macro_recorder.record(RecordedAction::Command(command));
+    }
+
     pub(crate) fn apply_m1_edit(&mut self, msg: impl Into<String>, f: impl FnOnce(&mut Document, &mut Option<usize>)) {
         self.edit_with_undo(f);
         self.active_mut().dirty = true;
@@ -2375,35 +2380,6 @@ impl AppState {
             self.re_render();
         }
         ok
-    }
-
-    pub fn set_note_number(&mut self, kind: NoteKind, value: u16) {
-        let lbl = match kind {
-            NoteKind::Footnote => "Footnote",
-            NoteKind::Endnote => "Endnote",
-        };
-        self.apply_m1_edit(format!("Set {lbl} number to {value}"), move |doc, sel| {
-            *sel = None;
-            doc.set_note_number(kind, value);
-        });
-    }
-
-    pub fn set_note_method(&mut self, kind: NoteKind, method: wp_core::NoteNumbering) {
-        let lbl = match kind {
-            NoteKind::Footnote => "Footnote",
-            NoteKind::Endnote => "Endnote",
-        };
-        self.apply_m1_edit(format!("Set {lbl} numbering method"), move |doc, sel| {
-            *sel = None;
-            doc.set_note_method(kind, method);
-        });
-    }
-
-    pub fn set_footnote_options(&mut self, opts: FootnoteOptions) {
-        self.apply_m1_edit("Updated Footnote Options", move |doc, sel| {
-            *sel = None;
-            doc.set_footnote_options(opts);
-        });
     }
 
     pub fn insert_endnote_placement(&mut self, restart_numbering: bool) {
@@ -3604,6 +3580,16 @@ impl AppState {
         }
     }
 
+    /// Change what the window shows, for all documents.
+    pub fn change_view(&mut self, change: impl FnOnce(&mut RenderConfig)) {
+        change(&mut self.config);
+        self.re_render();
+    }
+
+    pub(crate) fn active_document_mut(&mut self) -> &mut Document {
+        &mut self.active_mut().document
+    }
+
     pub fn toggle_margin_guides(&mut self) {
         let next = !self.active().show_margin_guides;
         self.active_mut().show_margin_guides = next;
@@ -3912,6 +3898,7 @@ impl AppState {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
                 device: wp_core::OutputDevice::Printer,
+                hide_highlight: !self.config.show_highlight,
                 ..LayoutOptions::default()
             },
         );
@@ -3941,6 +3928,7 @@ impl AppState {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
                 device: wp_core::OutputDevice::Printer,
+                hide_highlight: !self.config.show_highlight,
                 ..LayoutOptions::default()
             },
         );
@@ -5152,10 +5140,7 @@ impl AppState {
     }
 
     pub fn set_font_face_only(&mut self, family: &str) {
-        self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_font_face(family, None);
-        });
+        self.change_font(Some(family), None);
         self.macro_recorder.record(RecordedAction::FontFace {
             family: family.to_string(),
             size_pt: None,
@@ -5169,10 +5154,7 @@ impl AppState {
     pub fn set_font_size_only(&mut self, size_pt: f64) {
         let clamped_pt = size_pt.clamp(4.0, 144.0);
         let size_50pt = (clamped_pt * 50.0).round() as u32;
-        self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_font_size(size_50pt);
-        });
+        self.change_font(None, Some(size_50pt));
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
@@ -5180,10 +5162,7 @@ impl AppState {
     }
 
     pub fn insert_justification(&mut self, just: Justification) {
-        self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_justification(just);
-        });
+        self.change_justification(just);
         self.macro_recorder
             .record(RecordedAction::Justification(just));
         self.active_mut().dirty = true;
@@ -5194,10 +5173,7 @@ impl AppState {
 
     pub fn insert_line_spacing(&mut self, spacing: f64) {
         let sp = spacing.clamp(0.5, 8.0);
-        self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_line_spacing(sp);
-        });
+        self.change_line_spacing(sp);
         self.macro_recorder.record(RecordedAction::LineSpacing(sp));
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
@@ -5216,20 +5192,34 @@ impl AppState {
         let size_50pt = (clamped_pt * 50.0).round() as u32;
         let cur_sel = self.normalized_selection();
         let mut toggled_attrs = Vec::new();
+        // Only what the dialog changed gets codes.
+        let at = cur_sel.map_or(self.document().cursor(), |s| s.0 + 1);
+        let now = self.format_at(at).map(|f| (f.family().to_string(), f.size_50pt()));
+        let now = now.unwrap_or_else(|| self.initial_font());
+        let face = Some(family).filter(|f| cur_sel.is_some() || *f != now.0);
+        let size = Some(size_50pt).filter(|s| cur_sel.is_some() || *s != now.1);
+        let behind = cur_sel.map(|(_, hi)| {
+            let after = self.format_at(hi).map(|f| (f.family().to_string(), f.size_50pt()));
+            (after.unwrap_or_else(|| self.initial_font()), crate::block_format::color_at(self.document(), hi))
+        });
         self.edit_with_undo(|doc, sel| {
-            if let Some((lo, hi)) = cur_sel {
-                doc.set_cursor(lo);
-                doc.insert_font_face(family, Some(size_50pt));
-                if let Some([r, g, b]) = color_rgb {
-                    doc.insert_text_color(r, g, b);
+            if let (Some((lo, hi)), Some((font, color))) = (cur_sel, &behind) {
+                let (mut lo, mut hi) = crate::block_format::set_font(doc, (face, size), font, lo, hi);
+                if let Some(rgb) = color_rgb {
+                    (lo, hi) = crate::block_format::set_color(doc, rgb, *color, lo, hi);
                 }
-                let shift = doc.cursor().saturating_sub(lo);
                 for &attr in attrs {
-                    doc.apply_attribute_to_range(attr, lo + shift, hi + shift);
+                    doc.apply_attribute_to_range(attr, lo, hi);
                 }
                 *sel = None;
             } else {
-                doc.insert_font_face(family, Some(size_50pt));
+                match (face, size) {
+                    (Some(face), _) => {
+                        doc.insert_font_face(face, size);
+                    }
+                    (None, Some(size)) => doc.insert_font_size(size),
+                    (None, None) => {}
+                }
                 if let Some([r, g, b]) = color_rgb {
                     doc.insert_text_color(r, g, b);
                 }
@@ -5993,7 +5983,7 @@ mod tests {
             left_adjust_wpu: 900,
             ..Default::default()
         });
-        state.set_letter_word_spacing(120, 100);
+        state.apply_m1_edit("Word/Letter Spacing", |doc, _| doc.set_letter_word_spacing(120, 100));
         let codes = state.document().reveal_codes_string();
         assert!(
             codes.ends_with("first[HRt][Ln Height][Force][Lft Mar Adj]second[Wrd/Ltr Spacing]"),

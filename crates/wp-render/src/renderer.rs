@@ -325,6 +325,12 @@ pub struct RenderConfig {
     pub show_spell_as_you_go: bool,
     /// View > Show ¶: draw WP's marks for spaces, hard returns, tabs and indents.
     pub show_symbols: bool,
+    /// View > Graphics. Without it a graphics box is an empty frame.
+    pub show_graphics: bool,
+    /// View > Table Gridlines: thin grey lines in place of the lines and fills of tables.
+    pub table_gridlines: bool,
+    /// Tools > Highlight > Print/Show.
+    pub show_highlight: bool,
 }
 
 impl Default for RenderConfig {
@@ -359,6 +365,9 @@ impl Default for RenderConfig {
             show_comments: true,
             show_spell_as_you_go: false,
             show_symbols: false,
+            show_graphics: true,
+            table_gridlines: false,
+            show_highlight: true,
         }
     }
 }
@@ -918,6 +927,7 @@ impl PageRenderer {
         LayoutOptions {
             enable_kerning: config.enable_kerning,
             size_ratios: config.size_ratios,
+            hide_highlight: !config.show_highlight,
             ..LayoutOptions::default()
         }
     }
@@ -1550,7 +1560,7 @@ impl PageRenderer {
 
             // Graphics boxes behind text/tables (NoWrapBehind).
             for gbox in &page.graphics_boxes {
-                if gbox.wrap == BoxWrapType::NoWrapBehind {
+                if gbox.wrap == BoxWrapType::NoWrapBehind && !(is_draft && gbox.is_page_frame()) {
                     self.draw_graphics_box(
                         buf,
                         gbox,
@@ -1565,12 +1575,13 @@ impl PageRenderer {
                         ink,
                         paper,
                         redline_ink,
+                        config.show_graphics,
                     );
                 }
             }
 
             // Table cell fills and rules (Phase 5 M2), clipped to the dirty region.
-            for fill in &page.table_fills {
+            for fill in page.table_fills.iter().filter(|_| !config.table_gridlines) {
                 let fx = wpu_to_screen_x(fill.x_wpu);
                 let fy = wpu_to_screen_y(fill.y_wpu);
                 let fw = scale
@@ -1590,8 +1601,12 @@ impl PageRenderer {
             }
             if config.show_table_gridlines {
                 for rule in &page.table_rules {
-                    let thick = table_rule_px(rule.thickness_wpu, scale, config.dpi);
-                    let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
+                    let (thick, rgba) = if config.table_gridlines {
+                        (1, margin_guide)
+                    } else {
+                        let [r, g, b] = rule.rgb;
+                        (table_rule_px(rule.thickness_wpu, scale, config.dpi), [r, g, b, 255])
+                    };
                     if rule.y0_wpu == rule.y1_wpu {
                         let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
                         let x1 = wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu));
@@ -1643,6 +1658,7 @@ impl PageRenderer {
                         ink,
                         paper,
                         redline_ink,
+                        config.show_graphics,
                     );
                 }
             }
@@ -1709,6 +1725,25 @@ impl PageRenderer {
                         doc_clip,
                     );
                 }
+            }
+            if !page.line_numbers.is_empty() {
+                self.draw_layout_lines(
+                    buf,
+                    &page.line_numbers,
+                    &[],
+                    None,
+                    sheet_x,
+                    sheet_y,
+                    y_off_wpu,
+                    scale,
+                    config.dpi,
+                    render_dpi,
+                    config.raster_mode,
+                    doc_clip,
+                    ink,
+                    paper,
+                    redline_ink,
+                );
             }
             if !page.footnote_lines.is_empty() {
                 self.draw_layout_lines(
@@ -1825,6 +1860,7 @@ impl PageRenderer {
                         ink,
                         paper,
                         redline_ink,
+                        config.show_graphics,
                     );
                 }
             }
@@ -1864,6 +1900,7 @@ impl PageRenderer {
         ink: [u8; 4],
         paper: [u8; 4],
         redline_ink: [u8; 4],
+        show_graphics: bool,
     ) {
         let wpu_to_screen_x = |wpu: i32| -> i32 {
             sheet_x + scale.wpu_to_px(wpu, dpi)
@@ -1881,6 +1918,21 @@ impl PageRenderer {
             scale.wpu_to_px(900, dpi).max(64)
         };
         if by1 + cap_pad < doc_clip[1] || by0 - cap_pad > doc_clip[3] {
+            return;
+        }
+
+        if !show_graphics && !gbox.is_frame() {
+            // WP's empty frame, with the room of the caption.
+            let (x0, x1) = (wpu_to_screen_x(gbox.x_wpu), wpu_to_screen_x(gbox.x_wpu + gbox.width_wpu));
+            let lines = gbox.caption_lines.iter();
+            let (top, foot) = lines.fold((gbox.y_wpu, gbox.y_wpu + gbox.height_wpu), |(top, foot), l| {
+                (top.min(l.y_top_wpu), foot.max(l.y_top_wpu + l.line_height_wpu))
+            });
+            let (y0, y1) = (wpu_to_screen_y(top), wpu_to_screen_y(foot));
+            let (w, h) = ((x1 - x0).max(1), (y1 - y0).max(1));
+            for (x, y, w, h) in [(x0, y0, w, 1), (x0, y1, w + 1, 1), (x0, y0, 1, h), (x1, y0, 1, h)] {
+                buf.fill_rect_clipped(x, y, w, h, ink, doc_clip);
+            }
             return;
         }
 
@@ -3483,6 +3535,9 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
         && a.show_comments == b.show_comments
         && a.show_spell_as_you_go == b.show_spell_as_you_go
         && a.show_symbols == b.show_symbols
+        && a.show_graphics == b.show_graphics
+        && a.table_gridlines == b.table_gridlines
+        && a.show_highlight == b.show_highlight
 }
 
 /// The marks of View > Show ¶ for the body lines of one page (`crate::show_symbols`).
@@ -3897,6 +3952,7 @@ fn page_diff_vertical_band(
         || old_p.table_rules != new_p.table_rules
         || old_p.watermark_lines != new_p.watermark_lines
         || old_p.footnote_lines != new_p.footnote_lines
+        || old_p.line_numbers != new_p.line_numbers
         || old_p.footnote_rules != new_p.footnote_rules
         || old_p.endnote_lines != new_p.endnote_lines
         || !same_but_for_token(&old_p.comments, &new_p.comments, |c| &mut c.token_index)

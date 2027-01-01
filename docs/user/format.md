@@ -4,25 +4,29 @@
 A setting from this menu holds from the cursor on, to the next setting of its kind. With text selected, it holds for that text if it is about letters (font, size, color), and from the start of the selection if it is about lines and pages.
 
 ## Font
-<!-- index: Font; font; size of letters; bold; italic; underline; superscript; subscript; small caps; color of text; Color -->
+<!-- index: Font; QuickFormat; font; size of letters; bold; italic; underline; superscript; subscript; small caps; color of text; Color -->
 
 **Font...** has the face, the style, the size, the looks of letters, their position and their color (F9).
 
+**QuickFormat...** copies the look of the text at the cursor: choose it, then select the text that is to look the same. Esc ends it.
+
 ## Line
-<!-- index: Tab Set; tab stops; dot leaders; Line Height; Line Spacing; double spacing; center a line; flush right; Other Codes; hard space; soft hyphen; end of centering -->
+<!-- index: Line Numbering; Tab Set; tab stops; dot leaders; Line Height; Line Spacing; double spacing; center a line; flush right; Other Codes; hard space; soft hyphen; end of centering -->
 
 - **Line > Tab Set...** sets tab stops: left, center, right or decimal, with dots before them if you like. They can be counted from the margin or from the edge of the paper.
 - **Line > Height...** sets the distance between lines: as the font needs it, or fixed.
 - **Line > Spacing...** sets single, double or other spacing.
+- **Line > Numbering...** prints numbers beside the lines, as in legal papers.
 - **Line > Center** centers the text that follows (Shift+F7).
 - **Line > Flush Right** moves it to the right margin (Alt+F7). **Line > Flush Right with Dot Leaders** fills the gap with dots.
 - **Line > Other Codes...** has codes that are seldom needed (Ctrl+F6): hyphens that appear only at the end of a line, spaces where no line ends, tabs of a given kind, and the end of centered text.
 
 ## Paragraph
-<!-- index: Paragraph Format; first line indent; Paragraph Border; border; fill; Indent; hanging indent; back tab -->
+<!-- index: Paragraph Format; drop cap; first line indent; Paragraph Border; border; fill; Indent; hanging indent; back tab -->
 
 - **Paragraph > Format...** sets the indent of the first line, the margins of paragraphs, and the space between them.
 - **Paragraph > Border/Fill...** draws lines around paragraphs and shades them.
+- **Paragraph > Drop Cap** makes the first letter of the paragraph three lines high. Choose it again in that paragraph to change the letter's height, place, font and border.
 - **Paragraph > Indent** moves the whole paragraph to the next tab stop (F7).
 - **Paragraph > Hanging Indent** does that and leaves the first line at the margin (Ctrl+F7).
 - **Paragraph > Double Indent** moves it in from both sides.
@@ -34,15 +38,18 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 **Columns...** has four kinds. Newspaper columns run from the foot of one to the head of the next. Balanced ones end at the same height. Parallel columns keep what belongs together side by side, as in a script; with block protect they never divide a row between two pages.
 
 ## Page
-<!-- index: Page Size; Margins; Subdivide Page; Center Page(s); Suppress; Delay Codes; Force Page; Page Numbering; Number Values; Insert Page Number; chapter number; total pages -->
+<!-- index: Page Size; Page Border; Margins; Subdivide Page; Center Page(s); Suppress; Delay Codes; Force Page; Page Numbering; Number Values; Insert Page Number; chapter number; total pages -->
 
 - **Page > Page Setup > Page Size...**, **Page > Page Setup > Subdivide Page...** and **Page > Page Setup > Margins...** are the commands of [File > Page Setup](file.md#page-setup).
+- **Page > Page Setup > Two-Sided Printing...** is there as well.
+- **Page > Border/Fill...** draws a frame around the page and shades it: this page, or all that follow.
 - **Page > Center...** centers the text between the top and the bottom of this page, or of all that follow.
 - **Page > Suppress...** leaves headers, footers, watermarks or page numbers off this page.
 - **Page > Delay Codes...** lets settings begin some pages later.
 - **Page > Force Page...** makes this page an odd or even one, or begins a new page here.
 - **Page > Page Numbering > Numbering...** puts page numbers on the pages and chooses their position and kind.
 - **Page > Page Numbering > Number Values...** sets the number of this page, and of the chapter and volume.
+- **Page > Page Numbering > Count Pages...** tells how many pages the document has.
 - **Page > Page Numbering > Insert Page Number > Page Number** puts the number of the page into the text (Ctrl+P). The others put in **Page > Page Numbering > Insert Page Number > Secondary Number**, **Page > Page Numbering > Insert Page Number > Chapter Number**, **Page > Page Numbering > Insert Page Number > Volume Number** and **Page > Page Numbering > Insert Page Number > Total Pages**.
 
 ## Justification
@@ -61,10 +68,13 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 - **Keep Text Together...** keeps single lines of a paragraph, a selected block, or a number of lines from being divided between two pages.
 
 ## Typesetting
-<!-- index: Advance; Word Spacing and Letterspacing; spacing between words; spacing between letters -->
+<!-- index: Overstrike; Manual Kerning; Printer Command; Advance; Word Spacing and Letterspacing; spacing between words; spacing between letters -->
 
 - **Typesetting > Advance...** moves the text that follows up, down, left, right, or to an exact place on the page.
 - **Typesetting > Word/Letter Spacing...** sets the space between words and between letters.
+- **Typesetting > Overstrike...** prints several characters in the same place.
+- **Typesetting > Manual Kerning...** moves two letters closer together or further apart.
+- **Typesetting > Printer Command...** sends a command to a PostScript printer. Use it only if you know the printer's language.
 
 ## Envelopes and labels
 <!-- index: Envelope; Labels; address; bar code -->

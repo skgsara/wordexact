@@ -105,14 +105,9 @@ each style in the list:
 | Thick | -5 | | Heavy Double | -14 |
 | Extra Thick | -6 | | | |
 
-Hairline, Shadow and Triple are stored by their names with their lines spelled out; they and the
-other 16 entries of WP's list (Heavy Shadow, Thin Right/Left, Thin Top/Bottom, Thick Right/Left,
-Thick Top/Bottom, Thin Bottom, Thick/Thin 2, Thin/Thick 2, Single Blue, Single Red, Single Green,
-Cyan Mat, Gray Mat, Column All, Spacing Only, Column Between) are not offered by wordexact.
-
-WP's "10% Fill" is a fill packet with black as foreground at 10 percent on white. wordexact writes
-its fills as it does for boxes: a fill of one colour, here the shade of grey (5 to 100 percent).
-WP shows it as a custom fill style. Foreground, Background and Customize Style are grey.
+The other styles are stored by their names with their lines spelled out. wordexact now has all 30
+styles, WP's 31 fill styles by name, and the colours of both: see [note 37](37-format-commands.md).
+Customize Style is not offered.
 
 `Document::set_paragraph_border` and `paragraph_border_code` in `format_codes.rs`; check `borders`
 of `scripts/test_phase14_gui_xvfb.py`.
@@ -255,8 +250,8 @@ wide as its widest character, and every character is centered in that room (the 
 under the middle of the `W`). wordexact lays the code out this way in the text of the page
 (`layout::overstrike_items`) and writes it with `Document::insert_overstrike` (`insert_overstrike` in
 `wp-cli json`): WP 8.1 opens such a file, sets the lines as wordexact does and fills in its measures.
-Not done: the menu command, the name in Reveal Codes (the code shows as `[Var:D429]`), overstrike in
-table cells, headers and notes (the code takes no room there), and a line end inside the code.
+Since then the command has its dialog, the code its name `[Ovrstk]`, and it is drawn in table cells,
+headers and notes too. Not done: a line end inside the code.
 
 **Line Numbering** (`D3 12`, `[Ln Num]`), switched on with the dialog's defaults:
 
@@ -266,8 +261,8 @@ D3 12 3D 00 80 01 00 00 19 00 86 E3 01 00 00 00 00 07 D0 02 01 00 01 00 00 58 02
 ```
 
 `D0 02` is 720 WPU, the 0.6" of "From Left Edge of Page"; `01 00 01 00` fit the starting number
-and interval of 1. The rest is not decoded. wordexact draws no line numbers, so the command is
-not offered.
+and interval of 1. The whole code and the layout of the numbers are in
+[note 37](37-format-commands.md).
 
 The dialogs of these commands, as captured: Line Numbering has Turn Line Numbering On, Numbering
 Method, Starting Line Number, First Printing Line Number, Numbering Interval, From Left Edge of

@@ -5,6 +5,7 @@
 //! left out: add a line to [`pages`] when a command is built.
 
 use crate::canvas::UiAction;
+use crate::format_actions::FormatAction;
 use fltk::app;
 use fltk::button::Button;
 use fltk::enums::{Align, Font, FrameType};
@@ -105,7 +106,7 @@ fn pages() -> Vec<Page> {
                 ),
                 ("Add Page Numbers", Command(A::ShowPageNumberingDialog)),
                 ("Add Headers and Footers", Command(A::ShowHeaderFooterDialog)),
-                ("Guidelines On/Off", Command(A::ToggleMarginGuides)),
+                ("Guidelines On/Off", Command(A::Format(FormatAction::Guidelines))),
                 (
                     "Zoom View",
                     List(vec![("Full Page", A::SetFitPageView), ("Other...", A::ShowZoomDialog)]),
@@ -152,7 +153,7 @@ fn pages() -> Vec<Page> {
                 ("Add Bullet/Number List", Command(A::ShowOutlineBulletsDialog)),
                 ("Change Line Spacing", Command(A::ShowLineSpacingDialog)),
                 ("Make It Fit", Command(A::ShowMakeItFitDialog)),
-                ("Guidelines On/Off", Command(A::ToggleMarginGuides)),
+                ("Guidelines On/Off", Command(A::Format(FormatAction::Guidelines))),
             ],
             tip: "Alt+F3 shows the codes behind the formatting. Delete a code to take its effect away.",
             help: "format.md",
@@ -176,7 +177,10 @@ fn pages() -> Vec<Page> {
                 ),
                 (
                     "Add Borders & Fills",
-                    List(vec![("Paragraph", A::ShowParagraphBorderDialog)]),
+                    List(vec![
+                        ("Paragraph", A::Format(FormatAction::Border { page: false })),
+                        ("Page", A::Format(FormatAction::Border { page: true })),
+                    ]),
                 ),
             ],
             tip: "Click a picture and press Shift+F11 to change its size, its place, or how text flows around it.",

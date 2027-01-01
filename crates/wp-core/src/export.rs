@@ -952,7 +952,8 @@ fn glyph_fg_rgb(g: &PositionedGlyph) -> (u8, u8, u8) {
     if g.reverse_video {
         (255, 255, 255)
     } else if g.redline {
-        (191, 0, 0)
+        // As WP prints it.
+        (255, 64, 64)
     } else {
         (g.color_rgb[0], g.color_rgb[1], g.color_rgb[2])
     }
@@ -2490,19 +2491,53 @@ fn render_ps_page_body(
         }
     }
 
-    render_ps_lines(
-        ps,
-        layout.all_drawable_lines().into_iter(),
-        layout.page_height_wpu,
-        registry,
-        &mut cur_font,
-        &mut cur_rgb,
-    );
+    render_ps_text(ps, layout, registry, &mut cur_font, &mut cur_rgb);
 
     for gbox in &layout.graphics_boxes {
         if gbox.wrap == crate::codes::BoxWrapType::NoWrapInFront {
             render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb, images);
         }
+    }
+}
+
+/// The text of a page, with its printer commands where they stand in it.
+fn render_ps_text(
+    ps: &mut String,
+    layout: &PageLayout,
+    registry: &FontRegistry,
+    cur_font: &mut Option<(String, i64)>,
+    cur_rgb: &mut (u8, u8, u8),
+) {
+    let all = layout.all_drawable_lines();
+    if layout.printer_commands.is_empty() {
+        return render_ps_lines(ps, all, layout.page_height_wpu, registry, cur_font, cur_rgb);
+    }
+    let mut commands = layout.printer_commands.iter().peekable();
+    let send = |ps: &mut String, command: &crate::typesetting::PrinterCommand, cur_font: &mut Option<(String, i64)>| {
+        let bytes = command.bytes().unwrap_or_default();
+        ps.extend(bytes.iter().filter(|b| b.is_ascii()).map(|b| char::from(*b)));
+        ps.push('\n');
+        // The command may have changed the font.
+        *cur_font = None;
+    };
+    for line in all {
+        let part = |ps: &mut String, cur_font: &mut _, cur_rgb: &mut _, glyphs: &[PositionedGlyph]| {
+            let part = crate::layout::LayoutLine { glyphs: glyphs.to_vec(), ..line.clone() };
+            render_ps_lines(ps, [&part], layout.page_height_wpu, registry, cur_font, cur_rgb);
+        };
+        let mut rest = &line.glyphs[..];
+        while let Some((token, command)) = commands.peek() {
+            let Some(at) = rest.iter().position(|g| g.token_index > *token) else { break };
+            let (before, after) = rest.split_at(at);
+            part(ps, cur_font, cur_rgb, before);
+            send(ps, command, cur_font);
+            rest = after;
+            commands.next();
+        }
+        part(ps, cur_font, cur_rgb, rest);
+    }
+    for (_, command) in commands {
+        send(ps, command, cur_font);
     }
 }
 

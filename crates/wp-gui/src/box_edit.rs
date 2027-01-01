@@ -13,7 +13,7 @@ use fltk::window::Window;
 use std::cell::RefCell;
 use std::rc::Rc;
 use wp_core::native_graphics::BoxSpec;
-use wp_core::{BoxAnchor, NoteKind, Wpu};
+use wp_core::{BoxAnchor, Wpu};
 use wp_render::{CanvasHit, DirtyRect};
 
 const HANDLE_PX: i32 = 7;
@@ -252,11 +252,6 @@ impl AppState {
         let doc = self.document();
         match part {
             EditPart::Header(subgroup) => doc.header_code_near(doc.cursor(), subgroup),
-            EditPart::Note(kind) => {
-                let notes = doc.list_notes(Some(kind));
-                let next = notes.iter().find(|n| n.0 >= doc.cursor());
-                next.or(notes.last()).map(|n| n.0)
-            }
         }
     }
 
@@ -267,7 +262,6 @@ impl AppState {
 pub enum EditPart {
     /// Subgroup of the `0xD6` code: header A and B, footer A and B, watermark A and B.
     Header(u8),
-    Note(NoteKind),
 }
 
 /// Open the editing window of the part that `part` names. Returns `false` if there is none.

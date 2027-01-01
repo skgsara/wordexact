@@ -16,8 +16,8 @@ use crate::wpd::prefix::{
 
 const PACKET_BOX_STYLE: u8 = 0x41;
 const PACKET_LINE_STYLE: u8 = 0x42;
-const PACKET_FILL: u8 = 0x43;
-const PACKET_BORDER: u8 = 0x44;
+pub(crate) const PACKET_FILL: u8 = 0x43;
+pub(crate) const PACKET_BORDER: u8 = 0x44;
 const PACKET_LINE_COMPANION: u8 = 0x45;
 const PACKET_EQUATION_CACHE: u8 = 0x64;
 
@@ -236,7 +236,12 @@ fn style_sections(pkt: &PrefixPacket) -> Option<(Vec<u16>, Sections<'_>)> {
     Some((kids, Sections(pkt.data.get(at + 2..)?)))
 }
 
-fn read_line_style(prefix: &WpdPrefix, pid: u16) -> Option<LineStyle> {
+/// The name field of a line, fill or border style: see [`name_field`].
+pub(crate) fn style_name(prefix: &WpdPrefix, pid: u16) -> Option<&[u8]> {
+    style_sections(prefix.packet_by_id(pid)?)?.1.next().filter(|name| name.len() >= 4)
+}
+
+pub(crate) fn read_line_style(prefix: &WpdPrefix, pid: u16) -> Option<LineStyle> {
     let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_LINE_STYLE)?;
     let body = style_sections(pkt)?.1.nth(1)?;
     let mut records = Sections(body.get(4..)?);
@@ -296,12 +301,25 @@ pub(crate) fn line_between_columns(prefix: &WpdPrefix, pid: u16) -> Option<LineS
 
 /// A fill style: its color, or its average color and how it is painted.
 pub(crate) fn read_fill(prefix: &WpdPrefix, pid: u16) -> Option<([u8; 3], Option<FillPattern>)> {
+    read_fill_in(prefix, pid, None)
+}
+
+/// [`read_fill`] with other colors: foreground and background, each with its shade in percent.
+pub(crate) fn read_fill_in(
+    prefix: &WpdPrefix,
+    pid: u16,
+    colors: Option<[[u8; 4]; 2]>,
+) -> Option<([u8; 3], Option<FillPattern>)> {
     let pkt = prefix.packet_by_id(pid).filter(|p| p.packet_type == PACKET_FILL)?;
     let b = style_sections(pkt)?.1.nth(1)?;
-    let bg = tint([*b.get(5)?, *b.get(6)?, *b.get(7)?], *b.get(8)?);
-    let shade = u32::from((*b.get(4)?).min(100));
+    let [f, g] = match colors {
+        Some(colors) => colors,
+        None => [*b.get(1..)?.first_chunk()?, *b.get(5..)?.first_chunk()?],
+    };
+    let bg = tint([g[0], g[1], g[2]], g[3]);
+    let shade = u32::from(f[3].min(100));
     let mix = |f: u8, g: u8| ((u32::from(f) * shade + u32::from(g) * (100 - shade) + 50) / 100) as u8;
-    let fg = std::array::from_fn(|i| mix(b[1 + i], bg[i]));
+    let fg = std::array::from_fn(|i| mix(f[i], bg[i]));
     let data = b.get(12..).unwrap_or_default();
     let kind = match (b.get(9), data) {
         (Some(0), [_, number @ 1..=31, ..]) => FillKind::Pattern(*number),
@@ -794,7 +812,7 @@ fn sized(out: &mut Vec<u8>, field: &[u8]) {
 
 /// Name field of a style packet: WP's own number, or the length of a name and the name. WP takes
 /// styles with the same name field for one style.
-fn name_field(id: Option<i16>, name: &str) -> Vec<u8> {
+pub(crate) fn name_field(id: Option<i16>, name: &str) -> Vec<u8> {
     match id {
         Some(id) => [vec![0, 0], id.to_le_bytes().to_vec()].concat(),
         None => {
@@ -804,7 +822,7 @@ fn name_field(id: Option<i16>, name: &str) -> Vec<u8> {
     }
 }
 
-fn style_packet(kids: &[u16], fields: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn style_packet(kids: &[u16], fields: &[Vec<u8>]) -> Vec<u8> {
     let mut body = Vec::new();
     fields.iter().for_each(|f| sized(&mut body, f));
     let mut out = (kids.len() as u16).to_le_bytes().to_vec();
@@ -814,7 +832,7 @@ fn style_packet(kids: &[u16], fields: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Find a packet with the same data, or add it.
-fn ensure_packet(prefix: &mut WpdPrefix, ty: u8, flags: u8, data: Vec<u8>) -> u16 {
+pub(crate) fn ensure_packet(prefix: &mut WpdPrefix, ty: u8, flags: u8, data: Vec<u8>) -> u16 {
     match prefix.packets.iter().find(|p| p.packet_type == ty && p.data == data) {
         Some(p) => p.id,
         None => prefix.append_packet(flags, ty, 1, data),
@@ -822,6 +840,16 @@ fn ensure_packet(prefix: &mut WpdPrefix, ty: u8, flags: u8, data: Vec<u8>) -> u1
 }
 
 fn ensure_line_style(prefix: &mut WpdPrefix, style: &LineStyle) -> u16 {
+    let name = match style.lines.first() {
+        Some(l) => format!("Line {}-{:02X}{:02X}{:02X}", style.thickness(), l.rgb[0], l.rgb[1], l.rgb[2]),
+        None => "Line".into(),
+    };
+    line_style_packet(prefix, style, &name)
+}
+
+/// The packet of a line style, added if it is not there. WP's own styles are stored by their
+/// number and not by `name`.
+pub(crate) fn line_style_packet(prefix: &mut WpdPrefix, style: &LineStyle, name: &str) -> u16 {
     let id = style.system_id();
     let mut body = vec![0];
     body.extend((style.thickness().clamp(0, 0xFFFF) as u16).to_le_bytes());
@@ -834,11 +862,7 @@ fn ensure_line_style(prefix: &mut WpdPrefix, style: &LineStyle) -> u16 {
         r.extend([100, 0, l.dash]);
         sized(&mut body, &r);
     }
-    let name = match style.lines.first() {
-        Some(l) => format!("Line {}-{:02X}{:02X}{:02X}", style.thickness(), l.rgb[0], l.rgb[1], l.rgb[2]),
-        None => "Line".into(),
-    };
-    let data = style_packet(&[], &[name_field(id, &name), body]);
+    let data = style_packet(&[], &[name_field(id, name), body]);
     ensure_packet(prefix, PACKET_LINE_STYLE, 0x09, data)
 }
 
@@ -876,33 +900,6 @@ fn ensure_fill(prefix: &mut WpdPrefix, rgb: [u8; 3]) -> u16 {
     let data = style_packet(&[], &[name_field(id, &name), body]);
     ensure_packet(prefix, PACKET_FILL, 0x09, data)
 }
-
-/// The packet of WP's own border style `id` (see [`SYSTEM_BORDERS`]), added if it is not there.
-pub(crate) fn system_border_packet(prefix: &mut WpdPrefix, id: i16) -> u16 {
-    ensure_border(prefix, &Border::system(id))
-}
-
-/// The packet of a fill of one colour, added if it is not there.
-pub(crate) fn fill_packet(prefix: &mut WpdPrefix, rgb: [u8; 3]) -> u16 {
-    ensure_fill(prefix, rgb)
-}
-
-/// WP's own border styles that wordexact can write, by the name in WP's Border Style list and
-/// the number WP stores for them. Read from files saved by live WP 8.1 with each style
-/// (docs/re/32-format-menu-codes.md).
-pub const SYSTEM_BORDERS: [(&str, i16); 11] = [
-    ("Single", -1),
-    ("Heavy", -13),
-    ("Thick", -5),
-    ("Dashed", -3),
-    ("Dotted", -4),
-    ("Double", -2),
-    ("Heavy Double", -14),
-    ("Thick/Thin 1", -8),
-    ("Thin/Thick 1", -7),
-    ("Button", -10),
-    ("Extra Thick", -6),
-];
 
 fn open_style_on(pid: u16, hash: u16, number: u8) -> Token {
     let ([p0, p1], [h0, h1]) = (pid.to_le_bytes(), hash.to_le_bytes());

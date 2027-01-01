@@ -86,8 +86,8 @@ fn is_code(t: &Token) -> bool {
         Token::RawFixed { code: 0xF1, .. } => true,
         Token::RawVariable(v) => match v.group {
             0xD1..=0xD3 | 0xDD => true,
-            // Not the codes of tables.
-            0xD4 => v.subgroup <= 0x29 || v.subgroup >= 0x3E,
+            // Not the codes of tables, nor Overstrike (0x29), which is one letter to the keys.
+            0xD4 => v.subgroup < 0x29 || v.subgroup >= 0x3E,
             _ => false,
         },
         t => t.is_unseen_mark(),

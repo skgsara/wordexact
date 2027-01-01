@@ -336,6 +336,45 @@ def headers_pages(s):
     s.text("Page two")
     s.enter()
 
+def format_menu(s):
+    """Line numbers, a drop cap, borders, hidden text, typesetting (docs/re/37)."""
+    for command in (
+          {"cmd": "insert_text", "text": "First paragraph of some length.\nSecond paragraph.\nThird one here.\nFourth."},
+          {"cmd": "press_key", "key": "ctrl+Home"},
+          {"cmd": "set_page_border", "border": "Thick/Thin 2", "fill": "5% Fill", "only_this": True},
+          {"cmd": "set_two_sided", "edge": 1, "offset_wpu": 300, "duplex": "long"},
+          {"cmd": "set_line_numbering", "interval": 2, "from_margin": True},
+          {"cmd": "set_line_number_method", "method": 4}, {"cmd": "set_line_number", "number": 3},
+          {"cmd": "set_drop_cap", "lines": 2, "margin_percent": 50, "border": "Shadow", "fill": "20% Fill",
+           "font": "Helve-WP"},
+          {"cmd": "press_key", "key": "ctrl+End"},
+          {"cmd": "set_paragraph_border", "border": "Gray Mat", "fill": "Waves", "border_color": [255, 0, 0, 100],
+           "fill_colors": [[0, 0, 255, 100], [255, 255, 255, 100]], "only_this": True},
+          {"cmd": "insert_text", "text": " More"}, {"cmd": "insert_overstrike", "text": "a/"},
+          {"cmd": "insert_printer_command", "text": "%<65>"},
+          {"cmd": "set_typesetting", "leading_wpu": 60, "kerning": True, "justification_limits": [50, 300],
+           "baseline_placement": True},
+          {"cmd": "toggle_hidden_text", "from": 20, "to": 30},
+          {"cmd": "set_redline_method", "method": "alternating", "character": "#"},
+          {"cmd": "set_initial_font", "family": "Helve-WP", "size_50pt": 700}):
+        s.send(**command)
+
+
+def note_options(s):
+    """Options and steps of notes, with each kind of separator."""
+    for command in (
+          {"cmd": "insert_text", "text": "Text"},
+          {"cmd": "set_note_options", "below_text": True, "continued_message": True, "restart_each_page": True,
+           "space_wpu": 300, "keep_together_wpu": 900,
+           "separator": {"style": "Triple 2", "place": 4, "position_wpu": 2400, "width_wpu": 2000, "above_wpu": 100,
+                         "below_wpu": 240}},
+          {"cmd": "insert_footnote", "text": "first"}, {"cmd": "step_note_number", "up": True},
+          {"cmd": "insert_footnote", "text": "second"}, {"cmd": "step_note_number", "up": False},
+          {"cmd": "insert_footnote", "text": "third"},
+          {"cmd": "set_note_options", "endnote": True, "space_wpu": 400, "keep_together_wpu": 900},
+          {"cmd": "step_note_number", "endnote": True, "up": True}, {"cmd": "insert_endnote", "text": "end"}):
+        s.send(**command)
+
 
 def captions(s):
     above = dict(TEXT_BOX, caption_pos="top_outside", caption_label="")
@@ -392,7 +431,8 @@ HardReturn ()
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
-    subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps)}
+    subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
+    format_menu, note_options)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:

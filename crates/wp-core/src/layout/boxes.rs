@@ -255,6 +255,7 @@ pub(super) struct RegionBoxes {
     top: Option<(usize, i32)>,
     /// The row of rooms beside the boxes that the text is in.
     row: BoxRow,
+    caps: Vec<super::drop_cap::PlacedCap>,
 }
 
 impl RegionBoxes {
@@ -320,7 +321,7 @@ impl RegionBoxes {
         lines: &[LayoutLine],
         y_top: &mut i32,
     ) -> (i32, i32) {
-        let (left, right) = state.line_margins();
+        let (left, right) = super::drop_cap::margins(state, *y_top);
         if self.is_empty() {
             return (left, right);
         }
@@ -330,6 +331,16 @@ impl RegionBoxes {
 
     pub(super) fn is_empty(&self) -> bool {
         self.exclusions.is_empty()
+    }
+
+    /// Large first letters and the room they take.
+    pub(super) fn add_cap(&mut self, cap: super::drop_cap::PlacedCap, area: BoxExclusion) {
+        self.caps.push(cap);
+        self.exclusions.push(area);
+    }
+
+    pub(super) fn take_caps(&mut self) -> Vec<super::drop_cap::PlacedCap> {
+        std::mem::take(&mut self.caps)
     }
 
     /// Attach the boxes to the lines they stand at, so that they move and split with them.
@@ -416,42 +427,6 @@ pub(super) fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical
             from = to + gap;
         }
         at += t + i32::from(l.gap);
-    }
-}
-
-/// The four sides of a frame (left, right, top, bottom), all inside `x`, `y`, `width`, `height`. With
-/// several parallel lines each ends at the line of the same number of the side it meets, counted from
-/// outside, as in WP's print.
-pub(super) fn frame_rules(
-    out: &mut Vec<LayoutRule>,
-    edges: &[Option<LineStyle>; 4],
-    (x, y): (i32, i32),
-    (width, height): (i32, i32),
-) {
-    // Distance of line `i` of a side from the outer edge. Lines are stored from the outside in.
-    let inset = |side: usize, i: usize| {
-        edges[side].as_ref().map_or(0, |s| {
-            let i = i.min(s.lines.len().saturating_sub(1));
-            s.lines[..i].iter().map(|l| i32::from(l.width).max(1) + i32::from(l.gap)).sum::<i32>()
-        })
-    };
-    for side in [2usize, 3, 0, 1] {
-        let Some(style) = &edges[side] else { continue };
-        let vertical = side < 2;
-        let crossing = if vertical { [2, 3] } else { [0, 1] };
-        for (i, line) in style.lines.iter().enumerate() {
-            let (from, to) = (inset(crossing[0], i), inset(crossing[1], i));
-            let depth = inset(side, i);
-            let (long, wide) = if vertical { (height, width) } else { (width, height) };
-            let along = long - from - to;
-            let across = match side {
-                0 | 2 => depth,
-                _ => wide - depth - i32::from(line.width).max(1),
-            };
-            let one = LineStyle { lines: vec![line.clone()] };
-            let (lx, ly) = if vertical { (x + across, y + from) } else { (x + from, y + across) };
-            style_rules(out, &one, vertical, lx, ly, along.max(1));
-        }
     }
 }
 
@@ -809,7 +784,8 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
         rules.push(rule(x + d, y + h, x + w, y + h));
         rules.push(rule(x + w, y + d, x + w, y + h));
     }
-    frame_rules(&mut rules, &border.edges, (x, y), (w, h));
+    let frame = LayoutRect { x_wpu: x, y_wpu: y, width_wpu: w, height_wpu: h, rgb: [0; 3] };
+    super::para_border::border_rules(&mut rules, &border, &frame);
 
     let wrap = s.wrap_type();
     let through = matches!(wrap, BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront);
