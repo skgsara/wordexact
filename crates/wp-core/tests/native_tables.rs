@@ -447,3 +447,47 @@ fn a_justified_line_with_few_spaces_is_spread_between_letters() {
     assert_eq!(gaps(1).len(), 3);
     assert!(gaps(1)[0] > g[0]);
 }
+
+/// Live WP 8.1 (docs/re/25): `FloatingCellFormula ("Table A.A1+Table A.B2")` stores the names as
+/// `TABLE A.A1`, with the space of the table's name. wordexact wrote `TABLE_A.A1`, which WP's
+/// `TableCalculateAll` turned into "??".
+#[test]
+fn a_floating_cell_names_a_table_cell_as_wp_does() {
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    for typed in ["TABLE_A.A1+TABLE_A.B2", "Table A.A1+Table A.B2", "TABLE A.A1 + table a.b2"] {
+        let mut doc = Document::new();
+        doc.insert_str("Table doc\n");
+        let cells: Vec<Vec<Token>> = ["1", "2", "3", "4"].iter().map(|c| c.chars().map(Token::Char).collect()).collect();
+        assert!(doc.insert_table(2, 2, None, &cells, None));
+        doc.move_cursor_doc_end();
+        doc.insert_str("\nTotal: ");
+        doc.insert_floating_cell("", typed, CellNumberFormat::General);
+        assert!(doc.plain_text().ends_with("Total: 5"), "{typed}: {:?}", doc.plain_text());
+        let bytes = doc.to_wpd_bytes();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        // Name token, length in bytes, the name: as in WP's own file.
+        let mut wp_form = vec![0x0A, 0x14, 0x00];
+        wp_form.extend(utf16("TABLE A.A1"));
+        assert!(has(&wp_form), "{typed}");
+        assert!(!has(&utf16("TABLE_A")), "{typed}");
+        // Read back, the formula is in the form used here and gives the same value.
+        let mut again = Document::from_wpd_bytes(&bytes).unwrap();
+        again.recalculate_tables();
+        assert!(again.plain_text().ends_with("Total: 5"), "{typed}: {:?}", again.plain_text());
+    }
+}
+
+/// WP's help gives `"Floating Cell A + Floating Cell B"` as a formula.
+#[test]
+fn a_floating_cell_names_another_as_wp_does() {
+    let mut doc = Document::new();
+    doc.insert_str("a ");
+    doc.insert_floating_cell("", "2+3", CellNumberFormat::General);
+    doc.insert_str(" b ");
+    doc.insert_floating_cell("", "Floating Cell A * 4", CellNumberFormat::General);
+    assert_eq!(doc.plain_text(), "a 5 b 20");
+    let bytes = doc.to_wpd_bytes();
+    let name: Vec<u8> = "FLOATING CELL A".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    // Once in the name packet, once in the formula.
+    assert_eq!(bytes.windows(name.len()).filter(|w| *w == name).count(), 2);
+}

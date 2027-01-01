@@ -84,7 +84,10 @@ STOP, STRLEN, STRPOS, SUBSTDATA, SUBSTFORM, SUBSTR, SWITCH, TOLOWER, TOUPPER, VA
 
 PRINT, SYSTEM, CHAINMACRO, EMBEDMACRO and NESTMACRO do nothing and add a warning to the report: a form
 must not start programs or macros. The commands about the screen, the keys and the speed of a merge that
-someone watches do nothing; WP's results without anybody at the keys are the same. Files named by a form are only looked for in the folder of the form. Work, output and
+someone watches do nothing, and since 2026-12-31 each of them adds a warning ("REWRITE is skipped"):
+BEEP, CANCELOFF, CANCELON, DISPLAYSTOP, PROCESSON, PROCESSOFF, REWRITE, STEPOFF, STEPON, FEPOFF,
+FEPON, REPEATROW, ONCANCEL, ONERROR, PROMPT, STATUSPROMPT and WAIT. None of the 17 was compared
+with a live WP merge one by one; REPEATROW at least is expected to change WP's result. Files named by a form are only looked for in the folder of the form. Work, output and
 depth are limited, so a form that never ends stops with a warning.
 
 **Checked:** Corel's `form.ltr` merged with its address data file gives 8 records whose 187 lines of

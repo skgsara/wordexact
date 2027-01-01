@@ -94,6 +94,31 @@ floating cell number type. Names are in capitals; WP does not find others,
 although formulas may refer to them in any case. Built-in lines: 0 single (16), -1 double, -2 dashed, -3 dotted,
 -4 thick (80), -5 extra thick (160), -6 thin/thick, -7 thick/thin, -8 and -9 button.
 
+### Names in formulas
+
+A formula names a cell of another table, or a floating cell, by token `0A`, the length in bytes
+and the name in UTF-16. Live WP 8.1 (2026-12-31): a file with a 2 x 2 table (WP's name for it:
+`TABLE A`, packet `0x61`) was opened and a macro ran `FloatingCellCreate ()`,
+`FloatingCellFormula ("Table A.A1+Table A.B2")`, `TableCalculateAll ()`. WP showed 5 and stored
+
+`D4 44` .. number type `00 00 00`, error `00 00`, flags `03`, the value 5.0 as a double, token
+length `2F 00`, then `0A 14 00` `TABLE A.A1`, `01`, `0A 14 00` `TABLE A.B2`
+
+so the name is stored **in capitals and with the space of the table's name**, whichever way it
+was typed (`TABLE A.A1` gave the same bytes). Behind the non-deletable data WP has `06 00 07 00`
+and six zero bytes: the numbers of the packets of the table in front of the cell (number type and
+name); they are there for a formula without any name too.
+
+wordexact wrote `TABLE_A.A1`, its own way of writing the name as one word, into the file. WP's
+`TableCalculateAll` then showed "??". Changing only the two underscores of that file to spaces
+made WP show $5.00, so the name was the whole fault; the packet numbers behind are not needed.
+Now a name is written in capitals with spaces for `_`, and read back with `_` for the spaces.
+A formula may be typed as `TABLE_A.A1`, `Table A.A1` or `Floating Cell A`
+(`native_formula::join_names`). Checked both ways: WP calculates $5.00 in a wordexact file with
+either spelling, and wordexact reads WP's file and calculates 5.
+
+Not covered: a table whose own name holds an underscore cannot be told from one with a space.
+
 ## How WP draws a table
 
 - Lines lie inside the box of the cell. The painted end of a line includes its thickness.

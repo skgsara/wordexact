@@ -193,6 +193,24 @@ are numbered again when a box is inserted, pasted, cut or restored.
 WP shows `[Box]` and `[Graph Line]` for all kinds. Only with the cursor on the code does it show
 more, such as `Box (Char Anc.): Edit Num 4;Button`. wordexact always shows the short form.
 
+### What WP adds behind a box: `E2 00` and `B0`
+
+When WP 8.1 saves a wordexact file with a box that leaves no room for text beside it, it writes
+behind the box code a row of pairs `E2 00` + `B0` and then one more `E2 00`, in front of the
+Hard Return. For a chart 2100 WPU high with a caption there are 12 pairs, for a text box 780 WPU
+high 5, for a picture with text beside it none (only the last `E2 00`).
+
+| Code | Non-deletable data | Read as |
+|---|---|---|
+| `E2 00` in each pair | `01`, then `B0 04`, `B1 04`, `B0 04`, `B1 04` (1200, 1201, twice) | this line has no room for text: it runs from 1200 to 1201 WPU |
+| `B0` | none (single byte) | end of a line that WP leaves empty beside the box |
+| last `E2 00` | `00`, then 1200, 9000, 1200, 9000 | the full width between the margins again |
+
+The numbers are what WP wrote; the reading of them is an inference from the counts and the box
+heights. WP's Reveal Codes shows `[Box (Para Anc.): Edit Num 1;Figure: image.wpg][HRt]` and
+nothing for these codes, so wordexact hides them too (they stay in the file). They used to show
+as `[Var:E200]` and `[0xB0]`. `E2 00` is also the code found 352 times in 9 files of the corpus.
+
 ## Old files of wordexact
 
 Codes `DB 80` become `DF` when a file is opened. A box whose picture cannot be decoded keeps the old

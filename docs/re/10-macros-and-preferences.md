@@ -106,3 +106,54 @@ All 11/11 offline checks pass (`macro_01_deterministic`, `macro_01_text_and_page
 ### Workspace Tests, CI & Regressions
 - `cargo test --workspace`: **71/71 passed, 0 warnings** (`wp-cli` 8, `wp-core` 38 + 7 `wpd_roundtrip`, `wp-gui` 10, `wp-render` 8).
 - **Cross-platform CI (`.github/workflows/ci.yml`):** Verified green on GitHub Actions run [`52656902708`](https://github.com/skgsara/wordexact/actions/runs/52656902708) (`0121828`): **58/58 `[MATCH]`**, `0` `[MISMATCH]` bit-for-bit across `ubuntu-latest` and `windows-latest` (5 Phase 3 + 29 Phase 4 + 6 Phase 5 M1 + 6 Phase 5 M2 + 6 Phase 5 M3 + 6 Phase 5 M4 digests).
+
+## Shipped macros, unknown commands and live checks (2026-12-31)
+
+**Unknown commands are reported.** A command the engine does not have was skipped without a
+word and the run counted as a success. Now each such command is named once in `messages`
+("unknown command JustifyAll: skipped") and listed in `MacroRunResult::unknown_commands`;
+`wp-cli play-macro` prints the list and `"ok": false` when it is not empty, and the window's
+status line names them.
+
+**All 28 US macros shipped with WP 8.1 parse** (16 before). The forms that were missing:
+
+| Form | Example from WP's macros |
+|---|---|
+| a parameter left out, also the first | `FileSave(; ; Prompt!)`, `XDialogAddText("D";"T";32;20;;;;"text")` |
+| a list between braces, over several lines | `ForEach(Place;{` newline `"Top Left";` newline ... `})` .. `EndFor` |
+| a question mark inside a label | `Call(EveryThingOK?@)` |
+| whole-number division and remainder as words | `50 + (20 * (Width DIV 87))`, `a MOD b` |
+| `Declare` without parentheses, with sizes | `Declare Month[1,3]` |
+| `Case` and `Case Call` | `Case Call(Kind;{1; One@; 2; Two@}; Other@)` |
+| several named values between braces | `{Spacing:ColumnWidth; SpacingDef: Fixed!; ...}` |
+
+`ForEach`, `Case`, `Case Call` and `DIV` also run. A parameter that is left out counts as not
+given. Played without a window, 7 of the 28 macros use only known commands, 17 name unknown ones
+and 4 run into the step limit, because they wait in a loop for a dialog that never answers.
+25 command names are reported as unknown in these runs: `XDialog*` (13 names), `AppExecute`,
+`ButtonBarSelect`, `GetString`, `Hypertext`, `HypertextCreate`, `LineCenterEnd`, `NotFound`,
+`OnNotFound`, `StyleCodes`, `StyleEditBegin`, `TableDisableCellLocks`. Commands behind a dialog
+that never opens are not reached, so the full list is longer.
+
+**Commands added, each checked by playing the same macro in live WP 8.1 and in wordexact** and
+comparing the text and the formatting codes of the two saved files (letters without regard to
+case, because WP's QuickCorrect capitalises the first letter of a sentence; WP's undo text and
+`0x88` left out):
+
+| Commands | What WP 8.1 wrote | Result |
+|---|---|---|
+| `JustifyLeft`, `JustifyCenter`, `JustifyRight`, `JustifyFull`, `JustifyAll` | `D3 05` with 00, 02, 03, 01, 04 at the **start of the paragraph**, also when the command comes in the middle of a line | equal |
+| `LineCenter`, `LineFlushRight` | `E0 40`, `E0 80` at the cursor | equal |
+| `PosLineBegin`, `PosLineEnd`, `PosLineVeryBegin`, `PosLineVeryEnd`, `PosDocVeryTop` | text typed after each lands at the same place | equal |
+| `Display (Off!)` | nothing in the document | equal |
+| `FileNew`, `SwitchDoc (n)` | two documents, each gets the text typed while it was current | equal, both files |
+| `Close (No!)`, `CloseNoSave ()` after `FileNew` | back in the first document | equal |
+
+`PosDocVeryBottom` does not exist in WP 8.1 ("does not exist in the product interface
+description"). `Close` on the only document leaves WP without a document window; wordexact then
+starts an empty document and says so in `messages`. In the window, `Close` and `SwitchDoc` from a
+macro are not connected yet and report that. `MacroStatusPrompt` is accepted without effect; it
+was not played in WP.
+
+`FileSave (name; WordPerfect_60!; Yes!)`, the form WP's own macros use, wrote an encrypted file:
+the format was taken for a password. Only a string in that place is a password now.

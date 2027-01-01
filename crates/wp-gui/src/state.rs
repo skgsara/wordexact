@@ -1009,7 +1009,7 @@ impl AppState {
         let maybe_sel = self.normalized_selection();
         self.edit_with_undo(|doc, sel| {
             if let Some((lo, hi)) = maybe_sel {
-                doc.apply_attribute_to_range(attr, lo, hi);
+                doc.toggle_attribute_over(attr, lo, hi);
                 *sel = None;
             } else {
                 *sel = None;
@@ -3966,10 +3966,14 @@ impl AppState {
                 }
                 self.active_mut().preferred_x_wpu = None;
                 self.note_activity();
-                self.set_status_message(format!(
-                    "Macro ran ({} commands)",
-                    run.commands_executed
-                ));
+                self.set_status_message(match run.unknown_commands.len() {
+                    0 => format!("Macro ran ({} commands)", run.commands_executed),
+                    n => format!(
+                        "Macro ran ({} commands); {n} unknown skipped: {}",
+                        run.commands_executed,
+                        run.unknown_commands.join(", ")
+                    ),
+                });
                 self.re_render_at_caret();
                 Ok(run)
             }

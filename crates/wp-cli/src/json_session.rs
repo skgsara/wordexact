@@ -1723,6 +1723,18 @@ impl JsonSession {
         Ok(on_tokens)
     }
 
+    /// The answer of a table command: when nothing was changed, the reason goes with it.
+    fn table_outcome(&self, ok: bool, command: &str) -> serde_json::Value {
+        if ok {
+            return serde_json::json!({ "ok": true });
+        }
+        let why = match self.doc.table_context_at_cursor() {
+            None => "the cursor is not in a table; move it into a cell first",
+            Some(_) => "the table has no such cell, row or column, or the change is not possible there",
+        };
+        serde_json::json!({ "ok": false, "error": format!("{command}: {why}") })
+    }
+
     pub fn execute(&mut self, cmd: Command) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         match cmd {
             Command::NewDoc => {
@@ -1850,7 +1862,7 @@ impl JsonSession {
             }
             Command::ToggleAttr { attr } => {
                 if let Some((lo, hi)) = self.normalized_selection() {
-                    self.doc.apply_attribute_to_range(attr, lo, hi);
+                    self.doc.toggle_attribute_over(attr, lo, hi);
                     self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
                     self.selection_anchor = None;
                     self.sync_render_selection();
@@ -2857,6 +2869,7 @@ impl JsonSession {
                     "ok": true,
                     "steps_executed": run.steps_executed,
                     "commands_executed": run.commands_executed,
+                    "unknown_commands": run.unknown_commands,
                     "messages": run.messages,
                     "search_matches": run.search_matches,
                     "replacements": run.replacements,
@@ -3773,50 +3786,50 @@ impl JsonSession {
             }
             Command::TableInsertRow { above } => {
                 let ok = self.doc.insert_table_row(above);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_insert_row"))
             }
             Command::TableDeleteRow => {
                 let ok = self.doc.delete_table_row();
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_delete_row"))
             }
             Command::TableInsertCol { left } => {
                 let ok = self.doc.insert_table_col(left);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_insert_col"))
             }
             Command::TableDeleteCol => {
                 let ok = self.doc.delete_table_col();
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_delete_col"))
             }
             Command::TableMergeCells { r0, c0, r1, c1 } => {
                 let ok = self.doc.merge_table_cells(r0, c0, r1, c1);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_merge_cells"))
             }
             Command::TableSplitCell {
                 split_cols,
                 split_rows,
             } => {
                 let ok = self.doc.split_table_cell(split_cols, split_rows);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_split_cell"))
             }
             Command::TableSetProMeta { meta } => {
                 let ok = self.doc.set_table_pro_meta(meta);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_pro_meta"))
             }
             Command::TableSetRowHeader { is_header } => {
                 let ok = self.doc.set_table_row_header(is_header);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_row_header"))
             }
             Command::TableSetFormat { format } => {
                 let ok = self.doc.set_table_format(&format);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_format"))
             }
             Command::TableSetRowFormat { row, format } => {
                 let ok = self.doc.set_table_row_format(row, &format);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_row_format"))
             }
             Command::TableSetColumnFormat { col, format } => {
                 let ok = self.doc.set_table_column_format(col, &format);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_column_format"))
             }
             Command::TableGetFormat => Ok(serde_json::json!({
                 "ok": self.doc.is_in_table(),
@@ -3826,7 +3839,7 @@ impl JsonSession {
             })),
             Command::TableSetCellStyle { row, col, style } => {
                 let ok = self.doc.set_table_cell_style(row, col, style);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_cell_style"))
             }
             Command::TableSetCellFormula {
                 row,
@@ -3837,7 +3850,7 @@ impl JsonSession {
                 let ok = self
                     .doc
                     .set_table_cell_formula(row, col, &formula, num_format);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_cell_formula"))
             }
             Command::InsertFloatingCell {
                 name,

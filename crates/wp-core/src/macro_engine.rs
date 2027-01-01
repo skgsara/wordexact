@@ -222,6 +222,8 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    /// `a DIV b`: the whole number of times `b` goes into `a`.
+    IntDiv,
     Mod,
 }
 
@@ -240,6 +242,8 @@ pub enum Expr {
     Var(String),
     SysVar(String),
     Index { name: String, indices: Vec<Expr> },
+    /// `{a; b; c}`: the values `ForEach` goes through.
+    List(Vec<Expr>),
     Call { name: String, args: Vec<CallArg> },
     Unary { op: UnOp, expr: Box<Expr> },
     Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
@@ -277,6 +281,19 @@ pub enum Stmt {
         start: Expr,
         end: Expr,
         step: Option<Expr>,
+        body: Vec<Stmt>,
+    },
+    /// `Case` and `Case Call`: go to, or call, the label of the first value equal to `test`.
+    CaseOf {
+        test: Expr,
+        cases: Vec<(Expr, String)>,
+        default: Option<String>,
+        call: bool,
+    },
+    /// `ForEach (var; {a; b; c})` .. `EndFor`: the body once for each value.
+    ForEach {
+        var: String,
+        items: Vec<Expr>,
         body: Vec<Stmt>,
     },
     Switch {
@@ -497,7 +514,15 @@ fn tokenize_macro(source: &str) -> Result<Vec<LexTok>, MacroError> {
         // Identifiers, enums (`Ident!`), labels (`Ident@`)
         if ch.is_alphabetic() || ch == '_' {
             let start = i;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.') {
+            // A label may hold a question mark (`EveryThingOK?@` in WP's own calfill.wcm).
+            let in_name = |i: usize| {
+                let c = chars[i];
+                c.is_alphanumeric()
+                    || c == '_'
+                    || c == '.'
+                    || (c == '?' && chars.get(i + 1).is_some_and(|n| n.is_alphanumeric() || *n == '_' || *n == '@'))
+            };
+            while i < chars.len() && in_name(i) {
                 i += 1;
             }
             let name: String = chars[start..i].iter().collect();
@@ -706,6 +731,7 @@ impl Parser {
             "while" => return self.parse_while(),
             "repeat" => return self.parse_repeat(),
             "fornext" | "for" => return self.parse_for(),
+            "foreach" => return self.parse_for_each(),
             "switch" => return self.parse_switch(),
             "label" => {
                 self.bump();
@@ -792,6 +818,19 @@ impl Parser {
                     Ok(Stmt::OnCancel(target))
                 };
             }
+            "declare" if !matches!(self.peek_at(1), TokKind::LParen) => {
+                // `Declare Month[1,3]`: the name, and sizes that an array here does not need.
+                self.bump();
+                let mut decl_name = String::new();
+                while !matches!(self.peek().kind, TokKind::Newline | TokKind::Eof) {
+                    if let (true, TokKind::Ident(n)) = (decl_name.is_empty(), &self.peek().kind) {
+                        decl_name = n.clone();
+                    }
+                    self.bump();
+                }
+                return Ok(Stmt::Declare { name: decl_name });
+            }
+            "case" => return self.parse_case(),
             "declare" => {
                 self.bump();
                 self.expect(&TokKind::LParen, "'('")?;
@@ -960,6 +999,72 @@ impl Parser {
         Ok(Stmt::Repeat { body, until })
     }
 
+    /// `Case (test; {value; Label@; ...}; Default@)` goes to the label of the first value equal
+    /// to `test`; `Case Call (...)` calls it and comes back.
+    fn parse_case(&mut self) -> Result<Stmt, MacroError> {
+        let kw = self.bump();
+        let call = self.eat_ident_ci("call");
+        self.expect(&TokKind::LParen, "'('")?;
+        let mut args = self.parse_arg_list_inner()?.into_iter().map(|a| a.expr);
+        self.expect(&TokKind::RParen, "')'")?;
+        let (Some(test), Some(list)) = (args.next(), args.next()) else {
+            return Err(MacroError::SyntaxError {
+                line: kw.line,
+                message: "Case requires (test; {value; label; ...})".to_string(),
+            });
+        };
+        let label = |e: &Expr| match e {
+            Expr::Literal(MacroValue::Label(l)) | Expr::Var(l) => Some(l.clone()),
+            _ => None,
+        };
+        let items = match list {
+            Expr::List(items) => items,
+            other => vec![other],
+        };
+        let mut cases = Vec::new();
+        for pair in items.chunks(2) {
+            let [value, target] = pair else { break };
+            let Some(target) = label(target) else {
+                return Err(MacroError::SyntaxError {
+                    line: kw.line,
+                    message: "Case: a label must follow each value".to_string(),
+                });
+            };
+            cases.push((value.clone(), target));
+        }
+        let default = args.next().as_ref().and_then(label);
+        Ok(Stmt::CaseOf { test, cases, default, call })
+    }
+
+    fn parse_for_each(&mut self) -> Result<Stmt, MacroError> {
+        let kw = self.bump();
+        self.expect(&TokKind::LParen, "'('")?;
+        let args = self.parse_arg_list_inner()?;
+        self.expect(&TokKind::RParen, "')'")?;
+        let mut args = args.into_iter().map(|a| a.expr);
+        let Some(Expr::Var(var)) = args.next() else {
+            return Err(MacroError::SyntaxError {
+                line: kw.line,
+                message: "ForEach first argument must be a variable name".to_string(),
+            });
+        };
+        let mut items = Vec::new();
+        for arg in args {
+            match arg {
+                Expr::List(list) => items.extend(list),
+                other => items.push(other),
+            }
+        }
+        let body = self.parse_block(&["endfor"])?;
+        if !self.eat_ident_ci("endfor") {
+            return Err(MacroError::SyntaxError {
+                line: self.peek().line,
+                message: "expected EndFor".to_string(),
+            });
+        }
+        Ok(Stmt::ForEach { var, items, body })
+    }
+
     fn parse_for(&mut self) -> Result<Stmt, MacroError> {
         let kw = self.bump(); // ForNext / For
         self.expect(&TokKind::LParen, "'('")?;
@@ -1059,9 +1164,16 @@ impl Parser {
             if matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
                 break;
             }
+            // A parameter may be left out: `FileSave(; ; Prompt!)`.
+            if matches!(self.peek().kind, TokKind::Semi | TokKind::Comma) {
+                self.bump();
+                args.push(CallArg { name: None, expr: Expr::Literal(MacroValue::Empty) });
+                continue;
+            }
             // WP 8.1 recorded macros wrap named parameters in `{Text: "..."}`.
             let braced = if matches!(self.peek().kind, TokKind::LBrace) {
                 self.bump();
+                self.skip_newlines();
                 true
             } else {
                 false
@@ -1078,8 +1190,28 @@ impl Parser {
             } else {
                 None
             };
-            let expr = self.parse_expr()?;
+            let mut expr = self.parse_expr()?;
             if braced {
+                // More values behind the first make a list; it may run over several lines.
+                self.skip_newlines();
+                if matches!(self.peek().kind, TokKind::Semi | TokKind::Comma) {
+                    let mut items = vec![expr];
+                    while matches!(self.peek().kind, TokKind::Semi | TokKind::Comma) {
+                        self.bump();
+                        self.skip_newlines();
+                        if matches!(self.peek().kind, TokKind::RBrace) {
+                            break;
+                        }
+                        // `{Spacing: 1.0; SpacingDef: Fixed!}`: values with their names.
+                        if matches!((&self.peek().kind, self.peek_at(1)), (TokKind::Ident(_), TokKind::Colon)) {
+                            self.bump();
+                            self.bump();
+                        }
+                        items.push(self.parse_expr()?);
+                        self.skip_newlines();
+                    }
+                    expr = Expr::List(items);
+                }
                 self.expect(&TokKind::RBrace, "'}'")?;
             }
             args.push(CallArg { name, expr });
@@ -1192,6 +1324,8 @@ impl Parser {
                 TokKind::Star => BinOp::Mul,
                 TokKind::Slash => BinOp::Div,
                 TokKind::Percent => BinOp::Mod,
+                _ if self.is_ident_ci("div") => BinOp::IntDiv,
+                _ if self.is_ident_ci("mod") && !matches!(self.peek_at(1), TokKind::LParen) => BinOp::Mod,
                 _ => break,
             };
             self.bump();
@@ -1333,6 +1467,28 @@ pub trait MacroHost {
     fn on_save_warning(&mut self, msg: &str) {
         self.log_message(msg);
     }
+    /// `FileNew` or `FileOpen` is about to give the host another document with `set_document`;
+    /// the current one stays open behind it, as in WP. A host that keeps the documents it is
+    /// handed in `set_document` (a window with several documents) has nothing to do here.
+    fn put_document_aside(&mut self) {}
+    /// `Close`: drop the current document and go back to the one used before it. `Some(false)`
+    /// if there is no other document, `None` if this host cannot close documents.
+    fn close_document(&mut self) -> Option<bool> {
+        None
+    }
+    /// `SwitchDoc`: make the document with this number the current one, as WP counts its
+    /// windows. `Some(false)` if there is none, `None` if this host cannot switch.
+    fn switch_document(&mut self, _number: i64) -> Option<bool> {
+        None
+    }
+}
+
+/// A document a macro has open but is not working on.
+struct OtherDocument {
+    number: usize,
+    doc: Document,
+    path: Option<String>,
+    password: Option<String>,
 }
 
 /// Self-contained headless `MacroHost` wrapping a `&mut Document`.
@@ -1351,6 +1507,10 @@ pub struct HeadlessMacroHost<'a> {
     pub thesaurus: Thesaurus,
     pub spell_as_you_go: bool,
     pub fixed_date: Option<String>,
+    /// Documents that are open behind the current one, the last one used at the end.
+    other_documents: Vec<OtherDocument>,
+    /// Number of the current document's window, as `SwitchDoc` counts.
+    document_number: usize,
 }
 
 impl<'a> HeadlessMacroHost<'a> {
@@ -1370,7 +1530,17 @@ impl<'a> HeadlessMacroHost<'a> {
             thesaurus: Thesaurus::new(),
             spell_as_you_go: false,
             fixed_date: None,
+            other_documents: Vec::new(),
+            document_number: 1,
         }
+    }
+
+    fn show(&mut self, other: OtherDocument) {
+        self.document_number = other.number;
+        *self.doc = other.doc;
+        self.doc_password = other.password;
+        self.doc_path = other.path;
+        self.selection_anchor = None;
     }
 }
 
@@ -1438,6 +1608,39 @@ impl MacroHost for HeadlessMacroHost<'_> {
     fn doc_password(&self) -> Option<&str> {
         self.doc_password.as_deref()
     }
+    fn put_document_aside(&mut self) {
+        let doc = std::mem::replace(&mut *self.doc, Document::new());
+        self.other_documents.push(OtherDocument {
+            number: self.document_number,
+            doc,
+            path: self.doc_path.take(),
+            password: self.doc_password.take(),
+        });
+        // WP gives a new window the lowest free number.
+        let taken = |n: &usize| self.other_documents.iter().any(|d| d.number == *n);
+        self.document_number = (1..).find(|n| !taken(n)).unwrap_or(1);
+    }
+    fn close_document(&mut self) -> Option<bool> {
+        match self.other_documents.pop() {
+            Some(previous) => {
+                self.show(previous);
+                Some(true)
+            }
+            None => Some(false),
+        }
+    }
+    fn switch_document(&mut self, number: i64) -> Option<bool> {
+        if number == self.document_number as i64 {
+            return Some(true);
+        }
+        let Some(k) = self.other_documents.iter().position(|d| d.number as i64 == number) else {
+            return Some(false);
+        };
+        let other = self.other_documents.remove(k);
+        self.put_document_aside();
+        self.show(other);
+        Some(true)
+    }
 }
 
 /// Summary returned after executing a macro.
@@ -1449,6 +1652,10 @@ pub struct MacroRunResult {
     pub search_matches: usize,
     pub replacements: usize,
     pub quit_early: bool,
+    /// Commands of the macro that the engine does not know and skipped, each once, in the order
+    /// they came up. A run with any of them did not do all the macro asked for.
+    #[serde(default)]
+    pub unknown_commands: Vec<String>,
 }
 
 enum Flow {
@@ -1478,6 +1685,7 @@ struct Interpreter {
     replacements: usize,
     graphics: Option<crate::macro_graphics::Draft>,
     messages: Vec<String>,
+    unknown_commands: Vec<String>,
     keep_blank_merge_lines: bool,
 }
 
@@ -1502,6 +1710,7 @@ impl Interpreter {
             replacements: 0,
             graphics: None,
             messages: Vec::new(),
+            unknown_commands: Vec::new(),
             keep_blank_merge_lines: false,
         }
     }
@@ -1681,6 +1890,35 @@ impl Interpreter {
                 }
                 Ok(Flow::None)
             }
+            Stmt::CaseOf { test, cases, default, call } => {
+                let value = self.eval_expr(test, host)?;
+                let mut target = default.clone();
+                for (case, label) in cases {
+                    if self.eval_expr(case, host)?.compare_eq(&value) {
+                        target = Some(label.clone());
+                        break;
+                    }
+                }
+                match target {
+                    Some(label) if *call => self.exec_stmt(&Stmt::Call(label), host),
+                    Some(label) => Ok(Flow::Jump(label)),
+                    None => Ok(Flow::None),
+                }
+            }
+            Stmt::ForEach { var, items, body } => {
+                let vkey = var.to_ascii_lowercase();
+                for item in items {
+                    self.tick()?;
+                    let value = self.eval_expr(item, host)?;
+                    self.vars.insert(vkey.clone(), value);
+                    match self.exec_block(body, host)? {
+                        Flow::None | Flow::Continue => {}
+                        Flow::Break => break,
+                        other => return Ok(other),
+                    }
+                }
+                Ok(Flow::None)
+            }
             Stmt::Switch {
                 expr,
                 cases,
@@ -1747,7 +1985,8 @@ impl Interpreter {
                 return Some(v);
             }
         }
-        args.get(pos).map(|(_, v)| v)
+        // A parameter left out between two semicolons was not given.
+        args.get(pos).map(|(_, v)| v).filter(|v| !matches!(v, MacroValue::Empty))
     }
 
     fn eval_expr(&mut self, expr: &Expr, host: &mut dyn MacroHost) -> Result<MacroValue, MacroError> {
@@ -1825,6 +2064,13 @@ impl Interpreter {
                         }
                         MacroValue::Float(l.as_f64() / d)
                     }
+                    BinOp::IntDiv => {
+                        let d = r.as_f64();
+                        if d == 0.0 {
+                            return Err(MacroError::RuntimeError("division by zero".to_string()));
+                        }
+                        MacroValue::Int((l.as_f64() / d).trunc() as i64)
+                    }
                     BinOp::Mod => {
                         let d = r.as_f64();
                         if d == 0.0 {
@@ -1838,6 +2084,10 @@ impl Interpreter {
                     }
                 })
             }
+            Expr::List(items) => match items.first() {
+                Some(first) => self.eval_expr(first, host),
+                None => Ok(MacroValue::Empty),
+            },
             Expr::Call { name, args } => {
                 let evaled = self.eval_args(args, host)?;
                 self.eval_builtin_fn(name, &evaled, host)
@@ -2238,7 +2488,10 @@ impl Interpreter {
             .filter(|(lo, hi)| lo != hi);
         if let Some((lo, hi)) = sel {
             self.last_selection = Some((lo, hi));
-            host.document_mut().apply_attribute_to_range(attr, lo, hi);
+            match mode {
+                None => host.document_mut().toggle_attribute_over(attr, lo, hi),
+                Some(_) => host.document_mut().apply_attribute_to_range(attr, lo, hi),
+            }
             host.set_selection_anchor(None);
             return;
         }
@@ -2467,6 +2720,23 @@ impl Interpreter {
                     host.document_mut().insert_justification(j);
                 }
             }
+            "justifyleft" | "justifycenter" | "justifyright" | "justifyfull" | "justifyall" => {
+                let j = match &lower[7..] {
+                    "center" => Justification::Center,
+                    "right" => Justification::Right,
+                    "full" => Justification::Full,
+                    "all" => Justification::All,
+                    _ => Justification::Left,
+                };
+                // WP 8.1 puts the code at the start of the paragraph, wherever the cursor is in
+                // it (docs/re/10).
+                let doc = host.document_mut();
+                let (at, len) = (doc.cursor(), doc.tokens().len());
+                doc.move_cursor_line_start();
+                doc.insert_justification(j);
+                let added = doc.tokens().len() - len;
+                doc.set_cursor(at + added);
+            }
             "linespacing" => {
                 if let Some(v) = Self::arg(&args, &["spacing"], 0) {
                     host.document_mut().insert_line_spacing(v.as_f64());
@@ -2483,13 +2753,13 @@ impl Interpreter {
                 host.document_mut()
                     .insert_tab_action(crate::codes::TabAction::BackTab);
             }
-            "center" => {
+            "center" | "linecenter" => {
                 host.document_mut()
                     .insert_tab_action(crate::codes::TabAction::CenterOnMargins {
                         dot_leader: false,
                     });
             }
-            "flushright" => {
+            "flushright" | "lineflushright" => {
                 host.document_mut()
                     .insert_tab_action(crate::codes::TabAction::FlushRight { dot_leader: false });
             }
@@ -2831,7 +3101,9 @@ impl Interpreter {
                     }
                 }
             }
-            "posdoctop" => {
+            // What WP shows on the screen while a macro plays does not change the document.
+            "display" | "macrostatusprompt" => {}
+            "posdoctop" | "posdocverytop" => {
                 host.set_selection_anchor(None);
                 host.document_mut().move_cursor_doc_start();
             }
@@ -2839,11 +3111,11 @@ impl Interpreter {
                 host.set_selection_anchor(None);
                 host.document_mut().move_cursor_doc_end();
             }
-            "poslinebeg" => {
+            "poslinebeg" | "poslinebegin" | "poslineverybegin" => {
                 host.set_selection_anchor(None);
                 host.document_mut().move_cursor_line_start();
             }
-            "poslineend" => {
+            "poslineend" | "poslineveryend" => {
                 host.set_selection_anchor(None);
                 host.document_mut().move_cursor_line_end();
             }
@@ -4018,10 +4290,37 @@ impl Interpreter {
                 let _ = sort_document(host.document_mut(), &opts);
             }
             "filenew" => {
+                host.put_document_aside();
                 host.set_selection_anchor(None);
                 host.set_document(Document::new());
                 host.set_doc_password(None);
                 host.set_doc_path(None);
+            }
+            "close" | "closenosave" => {
+                // WP 8.1 goes back to the document that was open before. Changes are not saved
+                // here: a macro saves with FileSave.
+                host.set_selection_anchor(None);
+                match host.close_document() {
+                    Some(true) => {}
+                    Some(false) => {
+                        self.messages.push(format!(
+                            "{name}: the last document was closed; WP 8.1 has no document window then"
+                        ));
+                        host.set_document(Document::new());
+                        host.set_doc_password(None);
+                        host.set_doc_path(None);
+                    }
+                    None => self.messages.push(format!("{name}: closing a document is not possible here; skipped")),
+                }
+            }
+            "switchdoc" => {
+                let wanted = Self::arg(&args, &["docnum", "document", "number"], 0).map_or(0, MacroValue::as_i64);
+                host.set_selection_anchor(None);
+                match host.switch_document(wanted) {
+                    Some(true) => {}
+                    Some(false) => self.messages.push(format!("SwitchDoc: there is no document {wanted}")),
+                    None => self.messages.push("SwitchDoc: switching documents is not possible here; skipped".to_string()),
+                }
             }
             "fileopen" => {
                 let p = Self::arg(&args, &["filename", "path"], 0)
@@ -4034,6 +4333,11 @@ impl Interpreter {
                 let (opened, fmt) =
                     import_document(&bytes, None, Some(Path::new(&p)), pw.as_deref())
                         .map_err(|e| file_error("FileOpen", &p, e))?;
+                // WP opens a file in a window of its own, unless the current one is unused.
+                let unused = host.doc_path().is_none() && host.document().plain_text().is_empty();
+                if !unused {
+                    host.put_document_aside();
+                }
                 host.set_selection_anchor(None);
                 host.set_document(opened);
                 host.set_doc_password(pw.filter(|_| fmt == DocumentFormat::WpdEncrypted));
@@ -4045,7 +4349,10 @@ impl Interpreter {
                     .or_else(|| host.doc_path().map(str::to_string));
                 // Without a password argument the document keeps the one it has; an empty one
                 // asks for an unprotected file.
+                // The second parameter of WP's FileSave is the format (`WordPerfect_60!`), not a
+                // password; only a string there is taken for one.
                 let pw = Self::arg(&args, &["password"], 1)
+                    .filter(|v| !matches!(v, MacroValue::Enum(_) | MacroValue::Empty))
                     .map(MacroValue::as_string)
                     .or_else(|| host.doc_password().map(str::to_string))
                     .filter(|s| !s.is_empty());
@@ -4120,8 +4427,12 @@ impl Interpreter {
                 .map_err(|e| MacroError::RuntimeError(format!("Print: {e}")))?;
             }
             _ => {
-                // Unknown UI-specific commands are safely ignored for forward compatibility
-                // with real WP 8.1 macros (e.g. XDialog*/ButtonBar*).
+                // A command this engine does not have is skipped, and the run says so: the
+                // document may now differ from what WP 8.1 would have made of the macro.
+                if !self.unknown_commands.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                    self.messages.push(format!("unknown command {name}: skipped"));
+                    self.unknown_commands.push(name.to_string());
+                }
             }
         }
         Ok(())
@@ -4237,7 +4548,8 @@ fn collect_labels(stmts: &[Stmt], out: &mut BTreeMap<String, Vec<Stmt>>) {
             }
             Stmt::While { body, .. }
             | Stmt::Repeat { body, .. }
-            | Stmt::ForNext { body, .. } => collect_labels(body, out),
+            | Stmt::ForNext { body, .. }
+            | Stmt::ForEach { body, .. } => collect_labels(body, out),
             Stmt::Switch {
                 cases,
                 default_body,
@@ -4269,6 +4581,7 @@ pub fn execute_macro(
         search_matches: interp.search_matches,
         replacements: interp.replacements,
         quit_early,
+        unknown_commands: interp.unknown_commands,
     })
 }
 

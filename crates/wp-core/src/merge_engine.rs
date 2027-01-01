@@ -859,11 +859,16 @@ impl Merge<'_> {
                     self.assign(&name, Vec::new());
                 }
                 cmd::PRINT => self.warn(command, "is not supported; the text stays in the document"),
-                // Commands about the screen, the keys and the speed of a merge.
-                0x00 | 0x02 | 0x03 | 0x07 | 0x15 | 0x19 | 0x1A | 0x1B | 0x1D..=0x21 => {}
+                // Commands about the screen, the keys and the speed of a merge: BEEP, CANCELOFF,
+                // CANCELON, DISPLAYSTOP, PROCESSON, PROCESSOFF, REWRITE, STEPOFF, STEPON, FEPOFF,
+                // FEPON and REPEATROW. They are skipped, and the result says so: REPEATROW at
+                // least changes what WP writes.
+                0x00 | 0x02 | 0x03 | 0x07 | 0x15 | 0x19 | 0x1A | 0x1B | 0x1D..=0x21 => {
+                    self.warn(command, "is skipped");
+                }
                 cmd::BREAK | cmd::ENDIF | cmd::FIELDNAMES => {}
                 // ONCANCEL, ONERROR, PROMPT, STATUSPROMPT and WAIT concern a merge that is watched.
-                0x76 | 0x78 | 0x7A | 0x7C | 0x90 => {}
+                0x76 | 0x78 | 0x7A | 0x7C | 0x90 => self.warn(command, "is skipped: nobody watches this merge"),
                 _ => self.warn(command, "is not supported"),
             }
         }

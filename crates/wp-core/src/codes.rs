@@ -686,11 +686,13 @@ impl RawVariableFunction {
 
     /// Build an inline Display Number On (`0xDA 0x04` / `0x14`, 13 bytes matching WP 8.1) function.
     pub fn inline_number_on_code(kind: InlineNumberKind) -> Self {
-        RawVariableFunction::new(
-            0xDA,
-            kind.on_subgroup(),
-            vec![0x03, 0x01, 0x00, 0x00, 0x00, 0x00],
-        )
+        // WP 8.1 writes 13 bytes for a page number and 11 for the number of a note (620 note
+        // references of the corpus, and its own save of a wordexact file).
+        let body = match kind {
+            InlineNumberKind::FootnoteNumber | InlineNumberKind::EndnoteNumber => vec![0x03, 0x01, 0x00, 0x00],
+            _ => vec![0x03, 0x01, 0x00, 0x00, 0x00, 0x00],
+        };
+        RawVariableFunction::new(0xDA, kind.on_subgroup(), body)
     }
 
     /// Build an inline Display Number Off (`0xDA 0x05` / `0x15`, 10 bytes matching WP 8.1) function.

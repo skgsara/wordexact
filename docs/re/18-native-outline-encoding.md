@@ -95,6 +95,21 @@ Without the wrapper WP adds its own styled number beside ours, which gave "11".
 For a document style that the user made, the number is `0xFF`. The hash must be the one in the style
 packet: WP finds the style by it, and `0x0002` turned a bold style into numbered, indented text.
 
+**The number is text between the number codes.** In WP's own files a reference is
+`DA 0E` (11 bytes: `DA 0E 0B 00 03 01 00 00 0B 00 DA`), the digits as plain characters, `DA 0F`;
+the note itself starts with the same three items (620 references and 779 notes in the corpus, all
+of this form; a page number `DA 04` is 13 bytes long). wordexact used to write 13 bytes and no
+digits; WP 8.1 then added "1", "2" on its next save, so the text of the file changed (seen in 6 of
+33 files of the Phase 10 gate). Now `Document::renumber_notes` writes the digits whenever a note,
+a set-number code, a numbering method or an endnote placement comes or goes, counting as the
+layout does (start value, method, restart at an endnote placement). After that, WP's save of a
+new document with two footnotes and an endnote leaves the text equal
+(`scripts/gate_phase10_live.py --only 'notes|combo'`).
+
+Not covered: footnotes that restart at 1 on each page keep the digits they have (the count
+needs the layout), and an edit that does not touch a note leaves all digits alone, so a file
+written by an older wordexact gets them only when a note is added or removed.
+
 ## 5. Footnote options
 
 | Code | Contents |
@@ -166,6 +181,90 @@ While editing:
   code of a style takes the style from the text. The codes that end columns are deleted together.
 - Formatting applied from one table cell to another gets its own codes in each cell.
 
+### The end of centred text: `0x88`
+
+WP 8.1 writes the single byte `0x88` behind text that follows `[Hd Center on Marg]` (`E0 40`) or
+`[Hd Flush Right]` (`E0 80`), in front of the line end or of the next such code. A macro that typed
+a plain line, a centred line, a flush-right line and a line with all three gave
+
+`Plain[HRt]` `E0 40` `mid` `88` `[HRt]` `E0 80` `right` `88` `[HRt]` `left` `E0 40` `mid` `88` `E0 80` `right` `88` `[HRt]`
+
+and Reveal Codes showed `[Hd Center on Marg]mid[HRt]`, nothing for `0x88`. WP's converter `cvt`
+writes the same byte for the "end of centring or alignment" code `0x83` of WP 5.1. In the corpus
+it stands 10,156 times, mostly in front of `D0 04`, `D0 0A`, `E0 90` and `E0 91`.
+
+A Heading 1 line is centred, so it ends with `0x88` too. After "old" was typed and deleted at the
+end of such a line of a wordexact file, WP saved
+
+`Name` `DD 08` `F3 0C` `F3 01` `DD 09` `F1 00` `F1 02` `old` `F1 03` `F1 01` `88` `D0 04` `XY`
+
+that is: the text kept for undo stands behind the end codes of the style, then `0x88`, then the
+Hard Return. wordexact now hides `0x88` in Reveal Codes, Backspace passes over it, and Delete
+from the end of `Name` removes it together with the Hard Return, so one key joins the paragraphs
+(test `one_key_joins_paragraphs_over_wp_undo_text_and_the_end_of_centred_text`). wordexact does
+not write `0x88` itself yet.
+
+### Attribute pairs (live WP 8.1, 2026-12-31)
+
+Macros typed the text, toggled Bold with `AttributeAppearanceToggle (Bold!)`, with or without a
+block made by `SelectMode (On!)`, and saved. The codes below are what WP wrote, without the text
+it keeps for its own undo (`F1 00` .. `F1 01`).
+
+| Case | Before | Action | WP's result |
+|---|---|---|---|
+| e2 | `[Bold On]aaa bbb ccc[Bold Off]` | cursor before `bbb`, toggle, type `X` | `[Bold On]aaa [Bold Off]X[Bold On]bbb ccc[Bold Off]` |
+| e9 | as e2 | toggle, `X`, toggle, `Y` | `[Bold On]aaa [Bold Off]X[Bold On]Ybbb ccc[Bold Off]`: the second toggle steps over `[Bold On]` |
+| e3 | `plain [Bold On]bold[Bold Off] more` | block over the line, toggle | `[Bold On]plain bold more[Bold Off]`: the inner pair is gone |
+| e4 | as e3 | block `ain bo`, toggle | `pl[Bold On]ain bold[Bold Off] more`: no new Off code inside the bold word |
+| e7 | as e3 | block `bold more`, toggle | `plain [Bold On]bold more[Bold Off]` |
+| e5 | `[Bold On]aaa bbb ccc[Bold Off]` | block over the line, toggle | no Bold code left |
+| e6 | as e5 | block `bbb`, toggle | `[Bold On]aaa [Bold Off]bbb[Bold On] ccc[Bold Off]` |
+| nested | `[Bold On]aaaa [Bold On]bbbb[Bold Off] cccc[Bold Off] dddd` (written by wordexact) | open, save | `cccc` is drawn bold; WP saves the inner pair as `F2 8C` .. `F3 8C` (attribute byte with bit 7 set) |
+| delete | `[Bold On]ab[Bold Off]cd[Bold On]ef[Bold Off]` | block `bcde`, `SelectDelete ()` | `[Bold On]a[Bold Off][Bold On]f[Bold Off]`: codes between stay |
+| heading | Heading 1 over `Title words` | cursor after `Ti`, toggle, type `X` | see below |
+| r2 | `[Bold On]aaa[Bold Off][Bold On]bbb[Bold Off]` | block `aaabbb`, toggle | no Bold code left |
+| r3 | `plain [Und On]bold[Und Off] more` | block `bold`, toggle Underline | no Underline code left, no empty pair |
+| r6 | `[Bold On]aaa bbb ccc[Bold Off]` | block `bbb`, toggle; block `bbb` again, toggle | the one pair again: `[Bold On]aaa bbb ccc[Bold Off]` |
+
+So: a block gets the attribute unless all of its text has it already, and then loses it; codes of
+the attribute inside the block go; a code is written at an edge of the block only where the state
+changes there. A code of the attribute that stands directly at an edge of the block counts as
+inside it (r2, r3, r6: a block made with the cursor keys ends between the last letter and the Off
+code), so no pair without text stays behind. Pairs nest: an attribute stays on until every On code
+has had its Off code.
+`Document::toggle_attribute_over` and `toggle_attribute` follow this.
+
+**Inside a heading WP changes the style, not the text.** Heading 1 is an automatic style ("Para
+Style: Auto Heading 1"). Toggling Bold inside it wrote no Bold code into the text. WP rewrote the
+style itself (new hash in `DD 04/06/08`; the begin codes now hold `F2 0C` and, behind `D4 0A`,
+`F3 0C`), so every Heading 1 paragraph changed, and it left an invisible `D4 54` code at the cursor
+that names two packets: the style (`0x30`) and a new packet of type `0x7B` with a copy of the
+style. A second toggle gave a second `D4 54` and a second `0x7B` packet. Reveal Codes shows
+nothing for `D4 54`.
+
+wordexact does not do that. It writes `[Bold Off]..[Bold On]` around the words inside the heading
+(an Off/On pair, the reverse of the usual order) and draws those words without bold. WP 8.1 opens
+such a file and saves the pair unchanged, but **draws the words bold**: an Off code in the text does
+not end an attribute that the style switched on (case e8, `Ti[Bold Off]X[Bold On]tle words` in
+Heading 2). So the two programs show such a heading differently. Open: update the automatic style
+as WP does, and draw an Off/On pair inside a style as WP does.
+
+Rules that keep such pairs whole in wordexact (tests `style_edits.rs`, `attr_fuzz.rs`):
+
+- The codes inside a style's begin and end codes are never taken as the partner of a code in the
+  text, nor are codes in WP's undo text.
+- Deleting one half of an Off/On pair in a styled paragraph deletes the other half.
+- Enter inside such a pair closes it in the first paragraph and opens it again in the second.
+- When the style goes or another one is applied, when paragraphs are joined, and after a paste,
+  an Off code that no On code precedes is removed together with the On code that followed it.
+
+Random-edit check (`cargo test -p wp-core --test attr_fuzz`, see its header for the settings):
+20,000 sessions of 60 edits with headings and without paste gave no unpaired code and no changed
+style code. With copy and paste of random ranges, 2 of 8,000 sessions still end with an Off code
+without On. In both, Backspace or Delete first joined two paragraphs that each had a style and
+left both styles in one paragraph (`[end of Heading 2][start of Heading 1]` with no line end
+between); the paste into that paragraph then went wrong. That joining is the open defect.
+
 ## 8. Live verification
 
 Each document was opened in `xwp`, its CPU use sampled, text typed at the start, after moving the
@@ -183,4 +282,13 @@ cursor over the first items and at the end, saved with Ctrl+S, and the saved tex
 | Files saved by `xwp`, edited and saved by wordexact, opened again | same |
 | Remaining private codes `0xDB 0x40..=0x9B` (links, marks, lists, cross references, subdocument links, boxes, charts, equations, floating cells, table formulas, merge), after text and at document start | no hang, no text lost |
 
-The remaining `0xDB` codes are still shown as `[Unknown]` by WP.
+The remaining `0xDB` codes are shown as `[Unknown]` by WP in old files until wordexact has saved
+them again; new files do not hold them ([23](23-native-graphics.md) to [26](26-native-refs.md)).
+
+`python3 scripts/gate_phase11_unknown.py` repeats this for 27 documents, one per feature family:
+it opens each in `xwp` with Reveal Codes on, looks for the `[Unknown]` chip on the screen and
+compares the codes and packets of WP's saved file with those of the file it opened. The picture
+of the chip is taken from the run itself (a file with the undefined code `DB 7F`), so none is
+kept in the repository. Run of 2026-12-31: 27 of 27 passed; the two old fixtures
+`phase9_m3_old_boxes.wpd` and `legacy_reference_codes.wpd`, given by name, fail with 7 and 8
+chips on one screen, as they must.

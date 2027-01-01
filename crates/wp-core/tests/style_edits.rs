@@ -212,8 +212,9 @@ fn raw_tokens(file: &[u8]) -> Vec<Token> {
     wp_core::wpd::decode_document_area(&file[area..]).unwrap()
 }
 
-/// WP keeps deleted text just before the end codes of a style. Backspace behind the paragraph used
-/// to remove the marker that ends that text, and the rest of the document vanished with it.
+/// Deleted text that WP keeps just before the end codes of a style. Backspace behind the paragraph
+/// used to remove the marker that ends that text, and the rest of the document vanished with it.
+/// Where live WP 8.1 really put such text is in `heading_with_wp_undo_text` below.
 #[test]
 fn backspace_behind_a_styled_line_that_ends_in_undo_text() {
     let doc = heading("Name");
@@ -288,6 +289,263 @@ fn a_style_ends_before_the_definition_of_a_list() {
             let last = doc.tokens().iter().rposition(|t| matches!(t, Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == StyleMarkerKind::ParaBeginOn1))).unwrap();
             let list_end = doc.tokens().iter().position(|t| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xD3, 0x09))).unwrap();
             assert_eq!(last, list_end + 1);
+        }
+    }
+}
+
+/// Codes of `attr` in the text, without those a style brings with it: `+` On, `-` Off, letters
+/// for text. Text WP keeps for its undo is left out.
+fn own_codes(doc: &Document, attr: Attribute) -> String {
+    use StyleMarkerKind as K;
+    let (mut in_codes, mut hidden, mut out) = (false, 0, String::new());
+    for t in doc.tokens().iter() {
+        match t {
+            Token::RawFixed { code: 0xF1, payload } => match payload.first() {
+                Some(0) => hidden += 1,
+                Some(1) => hidden -= 1,
+                _ => {}
+            },
+            _ if hidden > 0 => {}
+            Token::RawVariable(v) if v.style_marker().is_some() => {
+                let kind = v.style_marker().unwrap().0;
+                in_codes = matches!(kind, K::ParaBeginOn1 | K::ParaBeginOn2 | K::ParaEndOn
+                    | K::CharBeginOn | K::CharEndOn | K::OpenOn);
+            }
+            _ if in_codes => {}
+            Token::AttrOn(a) if *a == attr => out.push('+'),
+            Token::AttrOff(a) if *a == attr => out.push('-'),
+            Token::Char(c) => out.push(*c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The codes between a style's markers, as text.
+fn style_codes(doc: &Document) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut open: Option<String> = None;
+    for t in doc.tokens().iter() {
+        match t {
+            Token::RawVariable(v) if v.style_marker().is_some() => {
+                if let Some(codes) = open.take() {
+                    out.push(codes);
+                } else {
+                    open = Some(String::new());
+                }
+            }
+            other => {
+                if let Some(codes) = open.as_mut() {
+                    codes.push_str(&format!("{other:?};"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The audit's five steps: Bold is toggled in a heading whose style sets Bold, which writes
+/// `[Bold Off][Bold On]`; deleting that `[Bold On]` took the `[Bold Off]` out of the style's end
+/// codes and left the user's own `[Bold Off]` alone.
+#[test]
+fn deleting_half_of_a_reversed_pair_in_a_heading_keeps_the_style_codes() {
+    for forward in [true, false] {
+        for first_half in [true, false] {
+            let mut doc = heading("Title words");
+            let style = style_codes(&doc);
+            doc.set_cursor(at(&doc, 't'));
+            doc.toggle_attribute(Attribute::Bold);
+            assert_eq!(own_codes(&doc, Attribute::Bold), "Ti-+tle words");
+            // The cursor is between the two codes.
+            let between = doc.cursor();
+            match (forward, first_half) {
+                (true, true) => drop(doc.set_cursor(between - 1)),
+                (false, false) => drop(doc.set_cursor(between + 1)),
+                _ => {}
+            }
+            let removed = if forward { doc.delete_forward() } else { doc.delete_backward() };
+            assert!(matches!(removed, Some(Token::AttrOn(_) | Token::AttrOff(_))), "{removed:?}");
+            assert_eq!(own_codes(&doc, Attribute::Bold), "Title words", "forward {forward}, first {first_half}");
+            assert_eq!(style_codes(&doc), style, "forward {forward}, first {first_half}");
+            assert_eq!(open_attributes(&doc), 0);
+        }
+    }
+}
+
+#[test]
+fn a_reversed_pair_in_one_heading_does_not_pair_with_codes_of_the_next() {
+    let mut doc = heading("OneTwo");
+    doc.set_cursor(at(&doc, 'T'));
+    doc.insert_str("\n");
+    assert_eq!(styles(&doc, StyleMarkerKind::ParaEndOn), 2);
+    doc.set_cursor(at(&doc, 'n'));
+    doc.toggle_attribute(Attribute::Bold);
+    doc.set_cursor(at(&doc, 'w'));
+    doc.toggle_attribute(Attribute::Bold);
+    assert_eq!(own_codes(&doc, Attribute::Bold), "O-+neT-+wo");
+    let style = style_codes(&doc);
+    // Delete the On code of the first heading.
+    doc.set_cursor(at(&doc, 'n'));
+    assert_eq!(doc.delete_backward(), Some(Token::AttrOn(Attribute::Bold)));
+    assert_eq!(own_codes(&doc, Attribute::Bold), "OneT-+wo");
+    assert_eq!(style_codes(&doc), style);
+}
+
+#[test]
+fn a_lone_code_takes_no_far_partner_of_another_pair() {
+    let mut doc = Document::new();
+    doc.insert_tokens(&[
+        Token::AttrOn(Attribute::Bold),
+        Token::Char('a'),
+        Token::AttrOff(Attribute::Bold),
+        Token::Char('b'),
+        Token::AttrOn(Attribute::Bold),
+        Token::Char('c'),
+    ]);
+    doc.set_cursor(at(&doc, 'c'));
+    doc.delete_backward();
+    assert_eq!(own_codes(&doc, Attribute::Bold), "+a-bc");
+}
+
+/// Live WP 8.1, case e9 of docs/re/18: Bold off, a letter, Bold again inside a bold run gives
+/// `[Bold On]aaa [Bold Off]X[Bold On]Ybbb ccc[Bold Off]`. The second toggle steps over the On code.
+#[test]
+fn toggling_before_an_on_code_steps_into_the_run() {
+    let mut doc = Document::new();
+    doc.toggle_attribute(Attribute::Bold);
+    doc.insert_str("aaa bbb");
+    doc.set_cursor(at(&doc, 'b'));
+    doc.toggle_attribute(Attribute::Bold);
+    doc.insert_str("X");
+    doc.toggle_attribute(Attribute::Bold);
+    doc.insert_str("Y");
+    assert_eq!(own_codes(&doc, Attribute::Bold), "+aaa -X+Ybbb-");
+}
+
+fn block_toggle(codes: &str, from: char, to_after: char) -> String {
+    let mut doc = Document::new();
+    let tokens: Vec<Token> = codes
+        .chars()
+        .map(|c| match c {
+            '+' => Token::AttrOn(Attribute::Bold),
+            '-' => Token::AttrOff(Attribute::Bold),
+            c => Token::Char(c),
+        })
+        .collect();
+    doc.insert_tokens(&tokens);
+    let lo = if from == '^' { doc.min_cursor() } else { at(&doc, from) };
+    let hi = if to_after == '$' { doc.tokens().len() } else { at(&doc, to_after) + 1 };
+    doc.toggle_attribute_over(Attribute::Bold, lo, hi);
+    own_codes(&doc, Attribute::Bold)
+}
+
+/// Live WP 8.1, cases e3 to e7 of docs/re/18.
+#[test]
+fn toggling_over_a_block_follows_wp() {
+    // e3: the block holds a whole pair: the pair goes, the block is bold.
+    assert_eq!(block_toggle("plain+bold-more", '^', '$'), "+plainboldmore-");
+    // e4: the block ends inside a bold run: the run grows to the left.
+    assert_eq!(block_toggle("plain+bold-more", 'a', 'o'), "pl+ainbold-more");
+    // e5: all of it is bold: bold goes.
+    assert_eq!(block_toggle("+abcdef-", '^', '$'), "abcdef");
+    // e6: words inside a bold run lose it.
+    assert_eq!(block_toggle("+abcdef-", 'c', 'd'), "+ab-cd+ef-");
+    // e7: the block starts in a bold run and ends in plain text: the run grows to the right.
+    assert_eq!(block_toggle("plain+bold-more", 'b', '$'), "plain+boldmore-");
+}
+
+/// Live WP 8.1, cases r2, r3 and r6 of docs/re/18: a block that reaches up to a code of the
+/// attribute, but not over it, leaves no pair without text.
+#[test]
+fn a_block_next_to_a_code_of_its_attribute_leaves_no_empty_pair() {
+    // r3: exactly the bold word, between its codes.
+    assert_eq!(block_toggle("plain+bold-more", 'b', 'd'), "plainboldmore");
+    // r2: two runs side by side, from behind the first On code to the last letter.
+    assert_eq!(block_toggle("+abc-+def-", 'a', 'f'), "abcdef");
+    // r6: taking bold from a word and giving it back leaves the one pair there was.
+    let mut doc = Document::new();
+    doc.toggle_attribute(Attribute::Bold);
+    doc.insert_str("ab cd ef");
+    for expected in ["+ab -cd+ ef-", "+ab cd ef-"] {
+        let (lo, hi) = (at(&doc, 'c'), at(&doc, 'd') + 1);
+        doc.toggle_attribute_over(Attribute::Bold, lo, hi);
+        assert_eq!(own_codes(&doc, Attribute::Bold), expected);
+    }
+    // Codes of another attribute between do not hide the code at the edge.
+    let mut doc = Document::new();
+    doc.toggle_attribute(Attribute::Bold);
+    doc.toggle_attribute(Attribute::Italic);
+    doc.insert_str("word");
+    let (lo, hi) = (at(&doc, 'w'), at(&doc, 'd') + 1);
+    doc.toggle_attribute_over(Attribute::Bold, lo, hi);
+    assert_eq!(own_codes(&doc, Attribute::Bold), "word");
+    assert_eq!(own_codes(&doc, Attribute::Italic), "+word-");
+}
+
+#[test]
+fn toggling_over_the_text_of_a_bold_heading_leaves_the_style_codes() {
+    let mut doc = heading("Title");
+    let style = style_codes(&doc);
+    let (lo, hi) = (at(&doc, 'T'), at(&doc, 'e') + 1);
+    doc.toggle_attribute_over(Attribute::Bold, lo, hi);
+    assert_eq!(own_codes(&doc, Attribute::Bold), "-Title+");
+    assert_eq!(style_codes(&doc), style);
+    let (lo, hi) = (at(&doc, 'T'), at(&doc, 'e') + 1);
+    doc.toggle_attribute_over(Attribute::Bold, lo, hi);
+    assert_eq!(own_codes(&doc, Attribute::Bold), "Title");
+    assert_eq!(style_codes(&doc), style);
+}
+
+/// What live WP 8.1 wrote after "old" was typed and deleted at the end of a Heading 1 line of a
+/// wordexact file (docs/re/18): the text it keeps for undo stands behind the end codes of the
+/// style, then the invisible end of the centred text (`0x88`), then the Hard Return.
+fn heading_with_wp_undo_text() -> Document {
+    let doc = heading("Name");
+    let mut tokens: Vec<Token> = doc.tokens().iter().cloned().collect();
+    let mark = |sub: u8, id: u8| Token::RawFixed { code: 0xF1, payload: Box::new(vec![sub, id, 0]) };
+    tokens.extend([mark(0, 2), mark(2, 1), Token::Char('o'), Token::Char('l'), Token::Char('d'), mark(3, 1), mark(1, 2)]);
+    tokens.extend([Token::RawSingleByte(0x88), Token::HardReturn, Token::Char('X'), Token::Char('Y')]);
+    let file = with_text(&doc.to_wpd_bytes(), &tokens);
+    let doc = Document::from_wpd_bytes(&file).unwrap();
+    assert_eq!(doc.to_wpd_bytes(), file, "WP's arrangement is kept");
+    doc
+}
+
+#[test]
+fn one_key_joins_paragraphs_over_wp_undo_text_and_the_end_of_centred_text() {
+    let whole = heading_with_wp_undo_text();
+    assert_eq!(whole.plain_text(), "Name\nXY");
+    assert!(!whole.reveal_codes_string().contains("0x88"), "WP shows nothing for 0x88");
+    let end_of_name = at(&whole, 'e') + 1;
+    let start_of_xy = at(&whole, 'X');
+    // Delete from the end of "Name", from every place between it and the Hard Return.
+    for pos in end_of_name..start_of_xy {
+        let mut doc = whole.clone();
+        doc.set_cursor(pos);
+        let removed = doc.delete_forward();
+        assert!(removed.as_ref().is_some_and(Token::is_paragraph_end), "at {pos}: {removed:?}");
+        assert_eq!(doc.plain_text(), "NameXY", "at {pos}");
+        assert!(!doc.tokens().iter().any(|t| *t == Token::RawSingleByte(0x88)), "at {pos}");
+        assert_eq!(styles(&doc, StyleMarkerKind::ParaEndOn), 1);
+    }
+    // Backspace at the start of "XY".
+    let mut doc = whole.clone();
+    doc.set_cursor(start_of_xy);
+    assert!(doc.delete_backward().as_ref().is_some_and(Token::is_paragraph_end));
+    assert_eq!(doc.plain_text(), "NameXY");
+    assert!(!doc.tokens().iter().any(|t| *t == Token::RawSingleByte(0x88)));
+    // Backspace just behind the invisible code takes a letter, not the code.
+    let mut doc = whole.clone();
+    doc.set_cursor(start_of_xy - 1);
+    assert_eq!(doc.delete_backward(), Some(Token::Char('e')));
+    assert_eq!(doc.plain_text(), "Nam\nXY");
+    // No single key loses more than one character.
+    for pos in whole.min_cursor()..=whole.tokens().len() {
+        for backward in [true, false] {
+            let mut doc = whole.clone();
+            doc.set_cursor(pos);
+            if backward { doc.delete_backward() } else { doc.delete_forward() };
+            assert!(doc.plain_text().chars().count() >= 6, "at {pos}, backward {backward}: {:?}", doc.plain_text());
         }
     }
 }
