@@ -57,18 +57,20 @@ pub(super) fn spacing_extra(
 }
 
 /// Space above the baseline and below it for a face with cap height `cap_em` and descender depth
-/// `desc_em` (both positive, in 1/1000 em).
+/// `desc_em` (both positive, in 1/1000 em). WP's window puts the baseline of every fixed-pitch face at
+/// 11/16 of the line; its print goes by the face, as with others.
 pub(super) fn line_split(size_50pt: u32, cap_em: i32, desc_em: i32, fixed_pitch: bool) -> (i32, i32) {
     let em = (size_50pt / 3) as i32;
-    if fixed_pitch {
+    if fixed_pitch && !printed::active() {
         let below = (em * 5 + 8) / 16;
         return (em - below, below);
     }
     let wpu = |v: i32| div_round_i64(i64::from(v) * i64::from(size_50pt), SUB_WPU_PER_WPU) as i32;
     let (cap, desc) = (wpu(cap_em), wpu(desc_em));
     let rest = em - cap - desc;
-    let below = desc + rest.div_euclid(2) + rest.rem_euclid(2) - WP81_AUTO_LEADING_WPU / 2;
-    (em + WP81_AUTO_LEADING_WPU - below, below)
+    let leading = if fixed_pitch { 0 } else { WP81_AUTO_LEADING_WPU };
+    let below = desc + rest.div_euclid(2) + rest.rem_euclid(2) - leading / 2;
+    (em + leading - below, below)
 }
 
 /// How far bold, italic and bold italic text of the printer's Times reaches below that of the
@@ -81,7 +83,8 @@ const PRINTER_TIMES_DEPTH: [(u32, [i32; 3]); 18] = [
 ];
 
 /// See [`PRINTER_TIMES_DEPTH`]. Other faces are measured like their regular one; only the bold
-/// italic of Roman-WP is a little lower.
+/// italic of Roman-WP stands a little higher (in WP's print: 1, 2, 4 WPU at 12, 24 and 48 point). The
+/// fonts of a PostScript printer have measures of their own for each style.
 fn style_depth(style: &FontStyle) -> i32 {
     // Asked for every character, and nearly always for the style of the one before.
     thread_local!(static LAST: Cell<Option<(FontStyle, i32)>> = const { Cell::new(None) });
@@ -102,6 +105,9 @@ fn style_depth_of(style: &FontStyle) -> i32 {
         (false, true) => 1,
         (true, true) => 2,
     };
+    if OutputDevice::postscript_fonts() && style.family.starts_with("Printer ") {
+        return 0;
+    }
     if style.family.starts_with(crate::font_choice::PRINTER_TIMES) {
         let near = |size: u32| size.abs_diff(style.size_50pt);
         let (size, depths) = PRINTER_TIMES_DEPTH.into_iter().min_by_key(|&(size, _)| near(size)).unwrap_or_default();
@@ -109,7 +115,7 @@ fn style_depth_of(style: &FontStyle) -> i32 {
         return div_round_i64(scaled, i64::from(size.max(1))) as i32;
     }
     if column == 2 && style.family.starts_with("Roman-WP") {
-        return (style.size_50pt / 600) as i32;
+        return -((style.size_50pt / 600) as i32);
     }
     0
 }

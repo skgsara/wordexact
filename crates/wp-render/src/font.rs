@@ -936,7 +936,8 @@ impl FontCatalog {
         let Some(afm) = self.metrics_for(style) else {
             return FallbackMetrics.line_metrics_wpu(style);
         };
-        let table = self.table_face(style);
+        // Attributes do not move the baseline of a face: only its own measures count.
+        let table = self.table_face(&FontStyle { bold: false, italic: false, ..*style });
         let vertical = printer_vertical(style).or_else(|| table.as_ref().and_then(|face| face.vertical));
         if vertical.is_none() && table.is_none() {
             return line_metrics_from_afm(&afm, style.size_50pt);
@@ -1262,6 +1263,23 @@ fn is_postscript_font(style: &FontStyle) -> bool {
 
 /// Cap height and descender depth that give the baselines WP uses for the fonts of a printer.
 fn printer_vertical(style: &FontStyle) -> Option<(i32, i32)> {
+    if is_postscript_font(style) {
+        // Found from the first baseline of pages WP printed in 18 sizes from 6 to 48 point; they
+        // give all 216 of them.
+        let bold = style.bold || style.family.contains("Bold");
+        let italic = style.italic || style.family.contains("Italic");
+        return Some(if style.family.starts_with(PRINTER_TIMES) {
+            match (bold, italic) {
+                (_, false) => (691, 233),
+                (false, true) => (750, 275),
+                (true, true) => (690, 228),
+            }
+        } else if style.family.starts_with(PRINTER_UNIVERS) {
+            if bold { (718, 186) } else { (714, 198) }
+        } else {
+            (633, 258)
+        });
+    }
     if style.family.starts_with(PRINTER_TIMES) {
         Some((674, 217))
     } else if style.family.starts_with(PRINTER_UNIVERS) {

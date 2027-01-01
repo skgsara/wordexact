@@ -53,21 +53,19 @@ FOR_WP = {"Humanist 521 Bold Condensed": "Humanist 521 Condensed Bold"}
 SIZES = (3090, 3083, 3076, 3097, 3069, 3041, 3006)
 LINE_SIZES = (350, 400, 450, 500, 550, 600, 700, 800, 900, 1000, 1200, 1400, 1800, 2400)
 CHARS = [(0, n) for n in range(33, 127)]
-# WP stops in the middle of a print of about 7 MB, so a face takes several documents.
-DOCUMENTS = (LINE_SIZES,) + tuple((s,) for s in SIZES)
 MARK = "@@@"
 
 
-def extended() -> list[tuple[int, int]]:
-    """Set and number of the accented letters and signs of CP1252, and all of set 4."""
-    out = [(4, n) for n in range(1, 103)]
-    text = "".join(ch for b in range(0xC0, 0x100) for ch in [bytes([b]).decode("cp1252")])
+def accented(codes: range) -> list[tuple[int, int]]:
+    """Set and number of letters given by their codes in CP1252."""
+    out = []
+    text = bytes(codes).decode("cp1252")
     with tempfile.TemporaryDirectory() as tmp:
         f = Path(tmp) / "x.wpd"
         run_cli([{"cmd": "type_text", "text": text}, {"cmd": "save_wpd", "path": str(f)}])
         data = f.read_bytes()
         for code in M.raw_codes(data[C.u32(data, 4):]):
-            if code[0] == 0xF0 and (code[2], code[1]) not in out:
+            if code[0] == 0xF0 and code[2] == 1:
                 out.append((code[2], code[1]))
     return out
 
@@ -103,33 +101,34 @@ def document(face: str, sizes: tuple[int, ...], chars: list[tuple[int, int]], de
     dest.write_bytes(bytes(out))
 
 
-def read(files: list[Path], chars: list[tuple[int, int]]) -> dict:
-    """Widths by character, and by size the room above the first baseline and the line height."""
-    seen, lines = [], {}
-    for ps in files:
-        info = P.parse_ps(ps.read_bytes())
-        for page in info["page_list"]:
-            runs = page["runs"]
-            ys = sorted({r["y"] for r in runs})
-            if len(ys) == 2 and all(r["text"] == "x" for r in runs):
-                lines[len(lines)] = (ys[0] - 1200, ys[1] - ys[0])
-                continue
-            for r in runs:
-                adv = info["fonts"][r["font"]]["adv"]
-                seen += [(r["font"], adv[c]) for c in r["codes"]]
-    if len(lines) != len(LINE_SIZES) or len(seen) != len(chars) * len(SIZES):
-        raise ValueError(f"{len(lines)} line pages, {len(seen)} letters for {len(chars) * len(SIZES)}")
-    own = re.sub(r"\d{4,}$", "", seen[0][0])
+def solve(font: str, sizes: tuple[int, ...], found: dict[int, list[tuple[str, int]]], chars) -> dict:
+    """Possible widths of each character from its advance at each size."""
     allowed: dict[tuple[int, int], set[int]] = {}
-    for k, (font, adv) in enumerate(seen):
-        ch, s = chars[k % len(chars)], SIZES[k // len(chars)]
-        if re.sub(r"\d{4,}$", "", font) != own:
-            allowed[ch] = set()
-            continue
-        fits = {w for w in range(0, 2200) if 4 * (((2 * w * s + 3000) // 6000 + 2) // 4) == adv}
-        allowed[ch] = allowed[ch] & fits if ch in allowed else fits
-    return {"font": own, "widths": {c: sorted(v) for c, v in allowed.items() if v},
-            "lines": {s: lines[i] for i, s in enumerate(LINE_SIZES)}}
+    for s in sizes:
+        for ch, (name, adv) in zip(chars, found.get(s, [])):
+            fits = {w for w in range(0, 2200) if 4 * (((2 * w * s + 3000) // 6000 + 2) // 4) == adv}
+            if re.sub(r"\d{4,}$", "", name) != font:
+                fits = set()
+            allowed[ch] = allowed.get(ch, fits) & fits
+    return {c: sorted(v) for c, v in allowed.items() if v}
+
+
+def letters(ps: Path | None, count: int) -> list[tuple[str, int]]:
+    """Font and advance of every letter; nothing when WP did not print all of them."""
+    if ps is None:
+        return []
+    info = P.parse_ps(ps.read_bytes())
+    out = [(r["font"], info["fonts"][r["font"]]["adv"][c])
+           for page in info["page_list"] for r in page["runs"] for c in r["codes"]]
+    return out if len(out) == count else []
+
+
+def first_lines(ps: Path) -> dict[int, tuple[int, int]]:
+    """By size the room above the first baseline of a page, and the height of a line."""
+    pages = [sorted({r["y"] for r in page["runs"]}) for page in P.parse_ps(ps.read_bytes())["page_list"]]
+    pages = [ys for ys in pages if ys]
+    assert len(pages) == len(LINE_SIZES), len(pages)
+    return {s: (ys[0] - 1200, ys[1] - ys[0]) for s, ys in zip(LINE_SIZES, pages)}
 
 
 def main() -> int:
@@ -138,26 +137,35 @@ def main() -> int:
     ap.add_argument("--json", type=Path, help="keep everything that was read, by face")
     ap.add_argument("--container", default=f"wx3_canvas_faces_{os.getpid()}")
     args = ap.parse_args()
-    chars = CHARS + extended()
+    # WP stops in the middle of a print when some fonts lack an accented capital: these are printed
+    # apart, and where they fail the letter without its accent has to do.
+    groups = [CHARS + [(4, n) for n in range(0, 103)], accented(range(0xE0, 0x100)), accented(range(0xC0, 0xE0))]
     out = {}
     for start in range(0, len(args.faces), 3):
-        group = args.faces[start:start + 3]
+        faces = args.faces[start:start + 3]
         with tempfile.TemporaryDirectory() as tmp:
-            docs = {f: [Path(tmp) / f"{i}_{k}.wpd" for k in range(len(DOCUMENTS))] for i, f in enumerate(group)}
-            for f, ds in docs.items():
-                for d, sizes in zip(ds, DOCUMENTS):
-                    document(f, sizes, chars, d)
-            got = P.print_files([d for ds in docs.values() for d in ds], Path(tmp) / "ps", name=args.container)
-            for f, ds in docs.items():
-                try:
-                    r = read([got[d] for d in ds], chars)
-                except (ValueError, KeyError, AttributeError) as e:
-                    print(f"{f}: not read: {e}", flush=True)
+            docs = {}
+            for i, f in enumerate(faces):
+                docs[f, 0, 0] = Path(tmp) / f"{i}.wpd"
+                document(f, LINE_SIZES, [], docs[f, 0, 0])
+                for s in SIZES:
+                    for k, chars in enumerate(groups):
+                        docs[f, s, k] = Path(tmp) / f"{i}_{s}_{k}.wpd"
+                        document(f, (s,), chars, docs[f, s, k])
+            got = P.print_files(list(docs.values()), Path(tmp) / "ps", name=args.container)
+            for f in faces:
+                found = [{s: letters(got[docs[f, s, k]], len(chars)) for s in SIZES} for k, chars in enumerate(groups)]
+                if not found[0][SIZES[0]]:
+                    print(f"{f}: not printed", flush=True)
                     continue
-                n = sum(len(v) == 1 for v in r["widths"].values())
-                print(f"{f}: {r['font']}, {len(r['widths'])} characters, {n} exact, lines {r['lines'][600]}", flush=True)
-                out[f] = {"font": r["font"], "lines": r["lines"],
-                          "widths": {f"{s},{n}": v for (s, n), v in r["widths"].items()}}
+                font = re.sub(r"\d{4,}$", "", found[0][SIZES[0]][0][0])
+                widths = {}
+                for part, chars in zip(found, groups):
+                    widths |= solve(font, SIZES, part, chars)
+                lines = first_lines(got[docs[f, 0, 0]])
+                print(f"{f}: {font}, {len(widths)} characters, {sum(len(v) == 1 for v in widths.values())} exact, "
+                      f"lines {lines[600]}", flush=True)
+                out[f] = {"font": font, "lines": lines, "widths": {f"{s},{n}": v for (s, n), v in widths.items()}}
         if args.json:
             args.json.write_text(json.dumps(out))
     return 0
