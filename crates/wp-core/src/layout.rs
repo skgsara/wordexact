@@ -3605,12 +3605,14 @@ fn layout_subdocument(
                         line_just: &mut Justification,
                         line_spacing_fp16: &mut u32,
                         state: &mut LayoutState,
-                        dummy_cursor: &mut Option<LayoutCursor>| {
+                        dummy_cursor: &mut Option<LayoutCursor>,
+                        boxes: &mut boxes::RegionBoxes| {
         if item.kind == PendingKind::Tab {
             *last_char = None;
         } else if let Some((ch, ref st, _)) = item.glyph {
             *last_char = Some((ch, st.clone()));
         }
+        let line_count = lines.len();
         let max_sub = (state.page_width_wpu - *line_margin_left - *line_margin_right).max(MIN_LINE_WPU) as i64
             * SUB_WPU_PER_WPU;
         let would_overflow = overflows(
@@ -3653,7 +3655,7 @@ fn layout_subdocument(
                     None,
                     dummy_cursor,
                 );
-                (*line_margin_left, *line_margin_right) = state.line_margins();
+                (*line_margin_left, *line_margin_right) = boxes.line_margins(state, metrics, lines, y_top_wpu);
                 *line_just = state.justification;
                 *line_spacing_fp16 = state.line_spacing_fp16;
                 *current = tail;
@@ -3678,10 +3680,38 @@ fn layout_subdocument(
                 );
                 *cur_sub_wpu = 0;
                 *last_break_after = None;
-                (*line_margin_left, *line_margin_right) = state.line_margins();
+                (*line_margin_left, *line_margin_right) = boxes.line_margins(state, metrics, lines, y_top_wpu);
                 *line_just = state.justification;
                 *line_spacing_fp16 = state.line_spacing_fp16;
             }
+        }
+        // A room beside a box that is narrower than the word cuts it, as on a page.
+        while !boxes.is_empty() && lines.len() != line_count && !current.is_empty() {
+            let max_sub = max_sub_of(state.page_width_wpu, *line_margin_left, *line_margin_right);
+            if current.end_sub(None, max_sub) + item.sub_wpu_width <= max_sub {
+                break;
+            }
+            let rest = current.split_off(items_that_fit(current, max_sub));
+            finalize_line_into(
+                lines,
+                y_top_wpu,
+                state.page_width_wpu,
+                std::mem::take(current),
+                0,
+                0,
+                *line_margin_left,
+                *line_margin_right,
+                *line_just,
+                *line_spacing_fp16,
+                LineBreakKind::SoftReturn,
+                default_metrics_for(state, metrics),
+                None,
+                dummy_cursor,
+            );
+            (*line_margin_left, *line_margin_right) = boxes.line_margins(state, metrics, lines, y_top_wpu);
+            *current = rest;
+            *cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
+            *last_break_after = None;
         }
         if ends_line {
             return;
@@ -3735,7 +3765,8 @@ fn layout_subdocument(
                         &mut line_spacing_fp16,
                         &mut state,
                         &mut dummy_cursor,
-                    );
+                &mut boxes,
+            );
                 }
                 continue;
             }
@@ -3795,17 +3826,9 @@ fn layout_subdocument(
                     cur_sub_wpu += item.sub_wpu_width;
                     current.push(item);
                 }
-                if !boxes.is_empty() && current.is_empty() {
-                    let h = default_metrics_for(&state, metrics).line_height_wpu;
-                    (line_margin_left, line_margin_right) = boxes.margins(
-                        &mut y_top_wpu,
-                        h,
-                        state.page_width_wpu,
-                        state.margin_left_wpu,
-                        state.margin_right_wpu,
-                        &lines,
-                        min_room_wpu(&state, metrics),
-                    );
+                // Text before the code on its line, such as the number of a note, moves beside the box.
+                if !boxes.is_empty() {
+                    (line_margin_left, line_margin_right) = boxes.line_margins(&state, metrics, &lines, &mut y_top_wpu);
                 }
                 continue;
             }
@@ -3859,7 +3882,8 @@ fn layout_subdocument(
                         &mut line_spacing_fp16,
                         &mut state,
                         &mut dummy_cursor,
-                    );
+                &mut boxes,
+            );
                 }
                 skip_inline_number = Some(on_kind);
                 continue;
@@ -3893,7 +3917,7 @@ fn layout_subdocument(
             last_char = None;
             last_break_after = None;
             state.start_paragraph();
-            (line_margin_left, line_margin_right) = state.line_margins();
+            (line_margin_left, line_margin_right) = boxes.line_margins(&state, metrics, &lines, &mut y_top_wpu);
             line_just = state.justification;
             line_spacing_fp16 = state.line_spacing_fp16;
             continue;
@@ -3926,7 +3950,7 @@ fn layout_subdocument(
                     cur_sub_wpu = 0;
                     last_char = None;
                     last_break_after = None;
-                    (line_margin_left, line_margin_right) = state.line_margins();
+                    (line_margin_left, line_margin_right) = boxes.line_margins(&state, metrics, &lines, &mut y_top_wpu);
                     line_spacing_fp16 = state.line_spacing_fp16;
                 }
             }
@@ -3936,7 +3960,7 @@ fn layout_subdocument(
             if current.is_empty() {
                 state.before_line();
                 line_just = state.justification;
-                (line_margin_left, line_margin_right) = state.line_margins();
+                (line_margin_left, line_margin_right) = boxes.line_margins(&state, metrics, &lines, &mut y_top_wpu);
                 line_spacing_fp16 = state.line_spacing_fp16;
             }
             continue;
@@ -3992,6 +4016,7 @@ fn layout_subdocument(
                 &mut line_spacing_fp16,
                 &mut state,
                 &mut dummy_cursor,
+                &mut boxes,
             );
         }
     }
@@ -4947,6 +4972,8 @@ fn layout_region_lines(
                 if let Some(item) = boxes.add(&g, &at, &lines, current.is_empty(), y_top_wpu) {
                     current.push(item);
                 }
+                // Text before the code on its line moves beside the box.
+                margins_line = usize::MAX;
                 idx += 1;
                 continue;
             }
@@ -5365,6 +5392,51 @@ fn layout_region_lines(
                 max_sub = (state.page_width_wpu - line_margin_right - line_margin_left).max(120)
                     as i64
                     * SUB_WPU_PER_WPU;
+            }
+            // Beside a box the next room can be narrower than the word that was taken along: WP cuts
+            // it where the room ends, as on a page.
+            while !boxes.is_empty() && current_line != lines.len() && !current.is_empty() {
+                if current.end_sub(None, max_sub) + item.sub_wpu_width <= max_sub {
+                    break;
+                }
+                let fits = items_that_fit(&current, max_sub);
+                let fb = default_metrics_for(&state, metrics);
+                let (_, _, lh) = compute_line_height_and_baseline(&current[..fits], line_spacing_fp16, fb);
+                if stop_at_y.is_some_and(|max_y| !lines.is_empty() && y_top_wpu + lh > max_y) {
+                    break;
+                }
+                let rest = current.split_off(fits);
+                let end_tok = current.last().map_or(idx, |it| it.token_index + 1);
+                finalize_line_into(
+                    &mut lines,
+                    &mut y_top_wpu,
+                    state.page_width_wpu,
+                    std::mem::take(&mut current),
+                    line_start_tok,
+                    end_tok,
+                    line_margin_left,
+                    line_margin_right,
+                    line_just,
+                    line_spacing_fp16,
+                    LineBreakKind::SoftReturn,
+                    fb,
+                    cursor_tok,
+                    &mut cursor_pos,
+                );
+                line_start_tok = rest.first().map_or(item.token_index, |it| it.token_index);
+                margins_line = lines.len();
+                (line_margin_left, line_margin_right) = boxes.margins(
+                    &mut y_top_wpu,
+                    fb.line_height_wpu,
+                    state.page_width_wpu,
+                    state.line_margins().0,
+                    state.line_margins().1,
+                    &lines,
+                    min_room_wpu(&state, metrics),
+                );
+                max_sub = max_sub_of(state.page_width_wpu, line_margin_left, line_margin_right);
+                current = rest;
+                last_break_after = None;
             }
             if ends_line {
                 continue;
@@ -9374,15 +9446,7 @@ fn layout_single_page(
                         if cur_sub_wpu + item.sub_wpu_width <= max_sub {
                             break;
                         }
-                        let mut fits = 0usize;
-                        let mut sub = 0i64;
-                        for it in current.iter() {
-                            if sub + it.sub_wpu_width > max_sub && fits > 0 {
-                                break;
-                            }
-                            sub += it.sub_wpu_width;
-                            fits += 1;
-                        }
+                        let fits = items_that_fit(&current, max_sub);
                         if check_overflow(
                             lines.is_empty(),
                             y_top_wpu,
@@ -10435,6 +10499,16 @@ impl Default for BoxRow {
 fn min_room_wpu(state: &LayoutState, metrics: &dyn FontMetricsProvider) -> i32 {
     let (_, style, _) = state.effective_style_and_offset('M');
     2 * measure::average_advance_wpu(metrics, &style)
+}
+
+/// How many of `items` fit in a room: at least one.
+fn items_that_fit(items: &[PendingItem], room_sub: i64) -> usize {
+    let mut sub = 0i64;
+    let over = items.iter().position(|it| {
+        sub += it.sub_wpu_width;
+        sub > room_sub
+    });
+    over.unwrap_or(items.len()).max(1)
 }
 
 /// The rooms that boxes leave in a line from `y0` to `y1` between `left` and `right`, from the

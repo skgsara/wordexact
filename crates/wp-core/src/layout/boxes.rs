@@ -304,6 +304,22 @@ impl RegionBoxes {
         )
     }
 
+    /// Margins of the next line in the font in force.
+    pub(super) fn line_margins(
+        &mut self,
+        state: &LayoutState,
+        metrics: &dyn FontMetricsProvider,
+        lines: &[LayoutLine],
+        y_top: &mut i32,
+    ) -> (i32, i32) {
+        let (left, right) = state.line_margins();
+        if self.is_empty() {
+            return (left, right);
+        }
+        let height = default_metrics_for(state, metrics).line_height_wpu;
+        self.margins(y_top, height, state.page_width_wpu, left, right, lines, min_room_wpu(state, metrics))
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.exclusions.is_empty()
     }

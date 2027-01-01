@@ -429,7 +429,7 @@ class WpPage:
 def read_wp(path: Path) -> list[dict]:
     """The pages of a PostScript file by WP; kept beside it, as reading takes long."""
     kept = path.with_suffix(f".v{PARSER_VERSION}.pickle")
-    if kept.is_file():
+    if kept.is_file() and kept.stat().st_mtime >= path.stat().st_mtime:
         return pickle.loads(kept.read_bytes())
     data = path.read_bytes()
     if not data:

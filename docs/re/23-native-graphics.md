@@ -198,6 +198,13 @@ right edge; the second pair has the indent in it):
 `BC` stands where a word was cut at the end of a room. wordexact does not write these codes; WP adds
 them when it lays the file out.
 
+- A word wider than the room is cut where the room ends, in table cells, headers and notes as on a page.
+  Text that stands before the code on the same line, such as the number of a note, moves beside the box.
+  Checked 2027-01-01 against WP's print of 16 documents (boxes 2500 to 7200 wide, rooms of 600 to 1700).
+  Where the box code begins the paragraph, all lines on the page, in cells and in headers are equal (six
+  documents). Two habits of WP are not imitated: in a footnote, and in every place when text stands before
+  the code, the lines *below* the box keep the ends they have without the box.
+
 ### Tables beside a box
 
 Measured with 10 documents (a paragraph box 2000 wide at the left, in the middle or at the right and a
