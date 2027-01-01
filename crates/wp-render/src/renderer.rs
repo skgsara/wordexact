@@ -653,7 +653,24 @@ pub struct PageRenderer {
     catalog: FontCatalog,
     spell_dict: wp_core::SpellDictionary,
     spell_dict_rev: u64,
+    spell_cache: std::cell::RefCell<SpellCache>,
+    /// Frames drawn by moving rows of the picture before, for a scroll.
+    frames_moved: std::cell::Cell<usize>,
 }
+
+/// The misspelled text of the pages drawn last, so that a frame without an edit checks nothing.
+#[derive(Default)]
+struct SpellCache {
+    /// Document, its revision and the revision of the dictionary that the spans belong to.
+    of: (u64, u64, u64),
+    /// Tokens of a page and the spans found for them.
+    pages: Vec<(std::ops::Range<usize>, Vec<(usize, usize)>)>,
+    /// How often text was checked.
+    checks: usize,
+}
+
+/// More pages than a window shows.
+const SPELL_CACHE_PAGES: usize = 8;
 
 impl Default for PageRenderer {
     fn default() -> Self {
@@ -668,6 +685,8 @@ impl PageRenderer {
             catalog: FontCatalog::discover_default(),
             spell_dict: wp_core::SpellDictionary::new(),
             spell_dict_rev: 0,
+            spell_cache: Default::default(),
+            frames_moved: Default::default(),
         }
     }
 
@@ -677,12 +696,35 @@ impl PageRenderer {
             catalog: FontCatalog::from_dirs(dirs),
             spell_dict: wp_core::SpellDictionary::new(),
             spell_dict_rev: 0,
+            spell_cache: Default::default(),
+            frames_moved: Default::default(),
         }
     }
 
     /// Borrow the loaded font catalog.
     pub fn catalog(&self) -> &FontCatalog {
         &self.catalog
+    }
+
+    /// The misspelled text among the tokens `range` of a page, checked once for each state of
+    /// the document and the dictionary.
+    fn spell_spans_in(&self, doc: &Document, range: std::ops::Range<usize>) -> Vec<(usize, usize)> {
+        let mut cache = self.spell_cache.borrow_mut();
+        let of = (doc.doc_id(), doc.revision(), self.spell_dict_rev);
+        if cache.of != of {
+            cache.of = of;
+            cache.pages.clear();
+        }
+        if let Some((_, spans)) = cache.pages.iter().find(|(r, _)| *r == range) {
+            return spans.clone();
+        }
+        let spans = self.spell_dict.issue_spans_in(doc, range.clone());
+        cache.checks += 1;
+        if cache.pages.len() >= SPELL_CACHE_PAGES {
+            cache.pages.remove(0);
+        }
+        cache.pages.push((range, spans.clone()));
+        spans
     }
 
     /// Borrow the active spell-check dictionary.
@@ -851,6 +893,7 @@ impl PageRenderer {
                     let top = r.y + px(c.cursor.y_top_wpu - r.content_y_offset_wpu);
                     Some((top, top + px(c.cursor.line_height_wpu).max(8)))
                 });
+                paged.keep_window(want);
                 return (layout, caret);
             }
             // Only ever more pages, so that this ends.
@@ -912,7 +955,7 @@ impl PageRenderer {
                 let glyphs = || doc_layout.pages[r.page_index].lines.iter().flat_map(|l| &l.glyphs);
                 let tokens = || glyphs().map(|g| g.token_index);
                 if let (Some(a), Some(b)) = (tokens().min(), tokens().max()) {
-                    spell_spans.extend(self.spell_dict.issue_spans_in(doc, a..b + 1));
+                    spell_spans.extend(self.spell_spans_in(doc, a..b + 1));
                 }
             }
             spell_spans.sort_unstable();
@@ -923,6 +966,19 @@ impl PageRenderer {
         } else {
             None
         };
+        // A vertical scroll and nothing else: every page stands `dy` pixels lower than before.
+        let scrolled_by = view.as_ref().and_then(|rv| {
+            let before = rv.last_config?;
+            let dy = before.scroll_y_px.checked_sub(config.scroll_y_px)?;
+            let moved = |(old, new): (&PageScreenRect, &PageScreenRect)| {
+                PageScreenRect { y: old.y.saturating_add(dy), ..*old } == *new
+            };
+            let same = static_config_eq(&RenderConfig { scroll_y_px: config.scroll_y_px, ..before }, config)
+                && rv.page_rects.len() == page_rects.len()
+                && rv.page_rects.iter().zip(&page_rects).all(moved)
+                && rv.document_layout.pages.len() == doc_layout.pages.len();
+            (same && dy != 0 && dy.unsigned_abs() < split_y).then_some(dy)
+        });
         let can_reuse_buf = view.as_ref().is_some_and(|rv| {
             rv.last_doc_id == doc_id
                 && rv.last_spell_dict_rev == self.spell_dict_rev
@@ -930,10 +986,11 @@ impl PageRenderer {
                 && rv.buffer.height() == config.height_px
                 && rv.split_y_px == split_y
                 && rv.show_reveal_codes == reveal_active
-                && rv.page_rects == page_rects
-                && rv
-                    .last_config
-                    .is_some_and(|pc| static_config_eq(&pc, config))
+                && (scrolled_by.is_some()
+                    || rv.page_rects == page_rects
+                        && rv
+                            .last_config
+                            .is_some_and(|pc| static_config_eq(&pc, config)))
         });
 
         let mut dirty = old_caret_dirty;
@@ -950,7 +1007,36 @@ impl PageRenderer {
                     None
                 }
             });
-            let is_cursor_only = rv.last_doc_revision == rev && prev_sel == sel;
+            let is_cursor_only =
+                rv.last_doc_revision == rev && prev_sel == sel && scrolled_by.is_none();
+            if let Some(dy) = scrolled_by {
+                // Move the rows that stay in the window and paint the strip that comes into it.
+                // What else has changed on the pages is found below, as without a scroll.
+                rv.buffer.scroll_rows(0, split_y, dy);
+                self.frames_moved.set(self.frames_moved.get() + 1);
+                let strip = if dy > 0 {
+                    [0, 0, w, dy]
+                } else {
+                    [0, split_y as i32 + dy, w, split_y as i32]
+                };
+                self.paint_document_pane_region(
+                    &mut rv.buffer,
+                    doc_layout,
+                    &page_rects,
+                    config,
+                    sel,
+                    spell_opt,
+                    split_y,
+                    scale,
+                    strip,
+                );
+                dirty = dirty.union(DirtyRect {
+                    x: 0,
+                    y: 0,
+                    w,
+                    h: split_y as i32,
+                });
+            }
 
             if is_cursor_only {
                 // Fast Path A: cursor-only move on the same document revision; skip document pane.
@@ -3568,6 +3654,134 @@ fn unpaired_reveal_label(doc: &Document, tok: &Token) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Looking for the pages in the window began with a layout of the first page.
+    #[test]
+    fn a_frame_far_from_the_first_page_does_not_lay_it_out() {
+        let renderer = PageRenderer::new();
+        let mut doc = Document::new();
+        let sentence = "The quick brown fox jumps over the lazy dog while the committee reviews. ";
+        for i in 0..150 {
+            doc.insert_str(&format!("Paragraph {i}. {}\n\n", sentence.repeat(6)));
+        }
+        let mut config = RenderConfig::default();
+        let mut paged = PagedLayout::new();
+        renderer.visible_layout(&doc, &config, &mut paged);
+        while paged.advance(50, &doc, renderer.catalog()) {}
+        config.scroll_y_px = 6000;
+        // The first frame still has the lines of the window before.
+        renderer.visible_layout(&doc, &config, &mut paged);
+        let (layout, _) = renderer.visible_layout(&doc, &config, &mut paged);
+        assert!(layout.pages[0].lines.is_empty() && layout.cursor.unwrap().page_index > 12);
+        let before = paged.laid_out();
+        for _ in 0..5 {
+            let (layout, _) = renderer.visible_layout(&doc, &config, &mut paged);
+            assert!(layout.pages.iter().any(|p| !p.lines.is_empty()));
+        }
+        assert_eq!(paged.laid_out(), before);
+    }
+
+    /// A scroll painted the whole window again.
+    #[test]
+    fn a_scroll_moves_the_rows_and_paints_the_strip_that_comes_in() {
+        let renderer = PageRenderer::new();
+        let mut doc = Document::new();
+        let sentence = "The quick brown fox jumps over the lazy dog while the comittee reviews. ";
+        for i in 0..40 {
+            doc.insert_str(&format!("Paragraph {i}. {}\n\n", sentence.repeat(6)));
+        }
+        doc.set_cursor(doc.min_cursor() + 700);
+        let mut config = RenderConfig {
+            show_spell_as_you_go: true,
+            show_reveal_codes: true,
+            ..RenderConfig::default()
+        };
+        let (mut paged, mut view) = (PagedLayout::new(), None);
+        renderer.render_with_cache_into(&doc, &config, &mut paged, &mut view);
+        let mut moved = 0;
+        // Down and up, by a line, by most of the window, across a page break, and with the
+        // caret moved or text typed in the same frame.
+        for (step, dy) in [24, 24, 3, -40, 200, 150, 400, 300, -17, -500, 90, 250].into_iter().enumerate() {
+            config.scroll_y_px += dy;
+            match step % 4 {
+                1 => {
+                    doc.set_cursor(doc.cursor() + 90);
+                }
+                2 => doc.insert_str("typed wrod "),
+                _ => {}
+            }
+            let before = renderer.frames_moved.get();
+            let dirty = renderer.render_with_cache_into(&doc, &config, &mut paged, &mut view);
+            moved += renderer.frames_moved.get() - before;
+            let shown = &view.as_ref().unwrap().buffer;
+            let fresh = renderer.render(&doc, &config);
+            assert!(shown.as_bytes() == fresh.as_bytes(), "step {step}, scrolled by {dy}");
+            assert!(dirty.y == 0 && dirty.h >= view.as_ref().unwrap().split_y_px as i32);
+        }
+        assert!(moved >= 6, "{moved} frames moved rows");
+    }
+
+    /// Every frame checked the spelling of the pages in the window again.
+    #[test]
+    fn a_frame_without_an_edit_checks_no_spelling() {
+        let renderer = PageRenderer::new();
+        let mut doc = Document::new();
+        doc.insert_str("Some text with a mispeled word in it.\n");
+        let config = RenderConfig {
+            show_spell_as_you_go: true,
+            ..RenderConfig::default()
+        };
+        let (mut paged, mut view) = (PagedLayout::new(), None);
+        let checks = || renderer.spell_cache.borrow().checks;
+        renderer.render_with_cache_into(&doc, &config, &mut paged, &mut view);
+        let spans = view.as_ref().unwrap().spell_spans.clone();
+        assert_eq!((checks(), spans.len()), (1, 1));
+        // A move of the caret and a scroll are frames of the same text.
+        doc.set_cursor(doc.min_cursor() + 3);
+        renderer.render_with_cache_into(&doc, &config, &mut paged, &mut view);
+        let scrolled = RenderConfig { scroll_y_px: 30, ..config };
+        renderer.render_with_cache_into(&doc, &scrolled, &mut paged, &mut view);
+        assert_eq!(checks(), 1);
+        assert_eq!(view.as_ref().unwrap().spell_spans, spans);
+        doc.insert_str("x");
+        renderer.render_with_cache_into(&doc, &config, &mut paged, &mut view);
+        assert_eq!(checks(), 2);
+        let from_scratch = renderer.spell_dictionary().issue_spans_in(&doc, 0..doc.tokens().len());
+        assert_eq!(view.as_ref().unwrap().spell_spans, from_scratch);
+    }
+
+    /// With the caret far away, every frame of a scroll laid the pages in the window out again.
+    #[test]
+    fn scrolling_away_from_the_caret_keeps_the_lines_of_the_pages_shown() {
+        let renderer = PageRenderer::new();
+        let mut doc = Document::new();
+        let sentence = "The quick brown fox jumps over the lazy dog while the committee reviews. ";
+        for i in 0..150 {
+            doc.insert_str(&format!("Paragraph {i}. {}\n\n", sentence.repeat(6)));
+        }
+        let mut config = RenderConfig::default();
+        let mut paged = PagedLayout::new();
+        renderer.visible_layout(&doc, &config, &mut paged);
+        while paged.advance(50, &doc, renderer.catalog()) {}
+        assert!(paged.exact_pages() > 12, "{} pages", paged.exact_pages());
+        let before = paged.laid_out();
+        let mut shown = std::collections::BTreeSet::new();
+        for step in 0..60 {
+            config.scroll_y_px = step * 24;
+            let (layout, _) = renderer.visible_layout(&doc, &config, &mut paged);
+            let with_lines = |p: &std::sync::Arc<wp_core::PageLayout>| !p.lines.is_empty();
+            shown.extend((0..layout.pages.len()).filter(|&i| with_lines(&layout.pages[i])));
+            let whole = layout_document_pages(&doc, renderer.catalog(), &PageRenderer::layout_options(&config));
+            for (i, page) in layout.pages.iter().enumerate().filter(|(_, p)| with_lines(p)) {
+                assert!(**page == *whole.pages[i], "step {step}, page {i}");
+            }
+        }
+        // The caret's page and its neighbours are laid out once; so is each page that comes
+        // into the window.
+        let work = paged.laid_out() - before;
+        assert!(shown.len() < 12, "{shown:?}");
+        assert!(work <= shown.len() + 2, "{work} pages laid out for {shown:?}");
+    }
 
     #[test]
     fn characters_no_font_can_draw_are_hollow_boxes() {

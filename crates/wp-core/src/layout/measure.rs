@@ -2,6 +2,7 @@
 //! that ends a line. Rules and test vectors: `docs/re/27-line-breaking.md`.
 
 use super::*;
+use std::cell::{Cell, RefCell};
 
 /// Right hyphenation zone of a new document, in 1/256 of the line width.
 pub(super) const DEFAULT_HZONE_RIGHT_256: u8 = 10;
@@ -77,6 +78,17 @@ const PRINTER_TIMES_DEPTH: [(u32, [i32; 3]); 18] = [
 /// See [`PRINTER_TIMES_DEPTH`]. Other faces are measured like their regular one; only the bold
 /// italic of Roman-WP is a little lower.
 fn style_depth(style: &FontStyle) -> i32 {
+    // Asked for every character, and nearly always for the style of the one before.
+    thread_local!(static LAST: Cell<Option<(FontStyle, i32)>> = const { Cell::new(None) });
+    if let Some((_, depth)) = LAST.get().filter(|(s, _)| s == style) {
+        return depth;
+    }
+    let depth = style_depth_of(style);
+    LAST.set(Some((*style, depth)));
+    depth
+}
+
+fn style_depth_of(style: &FontStyle) -> i32 {
     let bold = style.bold || style.family.contains("Bold");
     let italic = style.italic || style.family.contains("Italic");
     let column = match (bold, italic) {
@@ -95,6 +107,88 @@ fn style_depth(style: &FontStyle) -> i32 {
         return (style.size_50pt / 600) as i32;
     }
     0
+}
+
+/// A font's answers, remembered while one page is laid out: text asks for the same few styles
+/// and characters again and again. The font must not change during that time.
+pub(super) struct CachedMetrics<'a> {
+    inner: &'a dyn FontMetricsProvider,
+    /// Widths of ASCII characters in the two styles asked for last; `i32::MIN` is "not yet".
+    widths: RefCell<[Option<(FontStyle, [i32; 128])>; 2]>,
+    lines: Cell<[Option<(FontStyle, FontLineMetrics)>; 2]>,
+    fixed: Cell<[Option<(FontStyle, bool)>; 2]>,
+}
+
+impl<'a> CachedMetrics<'a> {
+    pub(super) fn new(inner: &'a dyn FontMetricsProvider) -> Self {
+        Self {
+            inner,
+            widths: RefCell::new([None; 2]),
+            lines: Cell::new([None; 2]),
+            fixed: Cell::new([None; 2]),
+        }
+    }
+}
+
+/// The value kept for `style` in a cache of the two styles used last, or a new one from `make`.
+fn two_styles<T: Copy>(
+    cache: &Cell<[Option<(FontStyle, T)>; 2]>,
+    style: &FontStyle,
+    make: impl FnOnce() -> T,
+) -> T {
+    let [first, second] = cache.get();
+    if let Some((_, value)) = first.filter(|(s, _)| s == style) {
+        return value;
+    }
+    let value = match second.filter(|(s, _)| s == style) {
+        Some((_, value)) => value,
+        None => make(),
+    };
+    cache.set([Some((*style, value)), first]);
+    value
+}
+
+impl FontMetricsProvider for CachedMetrics<'_> {
+    fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
+        let at = ch as usize;
+        if at >= 128 {
+            return self.inner.char_width_em(style, ch);
+        }
+        let mut widths = self.widths.borrow_mut();
+        if !widths[0].as_ref().is_some_and(|(s, _)| s == style) {
+            widths.swap(0, 1);
+            if !widths[0].as_ref().is_some_and(|(s, _)| s == style) {
+                widths[0] = Some((*style, [i32::MIN; 128]));
+            }
+        }
+        let Some((_, table)) = widths[0].as_mut() else {
+            return self.inner.char_width_em(style, ch);
+        };
+        if table[at] == i32::MIN {
+            table[at] = self.inner.char_width_em(style, ch);
+        }
+        table[at]
+    }
+
+    fn kern_em(&self, style: &FontStyle, left: char, right: char) -> i32 {
+        self.inner.kern_em(style, left, right)
+    }
+
+    fn char_advance_wpu(&self, style: &FontStyle, ch: char) -> i32 {
+        self.inner.char_advance_wpu(style, ch)
+    }
+
+    fn kern_wpu(&self, style: &FontStyle, left: char, right: char) -> i32 {
+        self.inner.kern_wpu(style, left, right)
+    }
+
+    fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics {
+        two_styles(&self.lines, style, || self.inner.line_metrics_wpu(style))
+    }
+
+    fn is_fixed_pitch(&self, style: &FontStyle) -> bool {
+        two_styles(&self.fixed, style, || self.inner.is_fixed_pitch(style))
+    }
 }
 
 /// Line metrics of a style. Bold and italic do not change the height of a line.
@@ -215,6 +309,53 @@ mod tests {
             let (above, below) = line_split(size, 564, 154, true);
             assert_eq!((above, above + below), (ascent, size as i32 / 3));
         }
+    }
+
+    /// Counts what a layout asks of the font.
+    #[derive(Default)]
+    struct Counting {
+        widths: Cell<usize>,
+        lines: Cell<usize>,
+    }
+
+    impl FontMetricsProvider for Counting {
+        fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
+            self.widths.set(self.widths.get() + 1);
+            FallbackMetrics.char_width_em(style, ch)
+        }
+        fn char_advance_wpu(&self, style: &FontStyle, ch: char) -> i32 {
+            FallbackMetrics.char_advance_wpu(style, ch)
+        }
+        fn kern_wpu(&self, style: &FontStyle, left: char, right: char) -> i32 {
+            FallbackMetrics.kern_wpu(style, left, right)
+        }
+        fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics {
+            self.lines.set(self.lines.get() + 1);
+            FallbackMetrics.line_metrics_wpu(style)
+        }
+    }
+
+    /// Every character asked the font for its width and for the height of its line.
+    #[test]
+    fn a_page_asks_the_font_once_for_a_style_and_a_character() {
+        let mut doc = Document::new();
+        for i in 0..60 {
+            doc.insert_str(&format!("Paragraph {i} of plain text that fills its lines. "));
+            doc.toggle_attribute(Attribute::Bold);
+            doc.insert_str("Some of it is bold, ");
+            doc.toggle_attribute(Attribute::Bold);
+            doc.insert_str("and the rest is not: the quick brown fox jumps over the lazy dog.\n");
+        }
+        let chars = doc.tokens().iter().filter(|t| matches!(t, Token::Char(_))).count();
+        let font = Counting::default();
+        let opts = LayoutOptions::default();
+        let layout = layout_document_pages(&doc, &font, &opts);
+        assert!(layout == layout_document_pages(&doc, &FallbackMetrics, &opts));
+        let pages = layout.pages.len();
+        assert!(chars > 6000 && pages >= 2, "{chars} characters on {pages} pages");
+        let (widths, lines) = (font.widths.get(), font.lines.get());
+        assert!(widths < 200 * pages, "{widths} widths asked for {chars} characters");
+        assert!(lines < 200 * pages, "{lines} line heights asked for {chars} characters");
     }
 
     #[test]

@@ -202,6 +202,48 @@ pub enum UiAction {
     SyncChrome,
 }
 
+impl UiAction {
+    /// Moves of the caret that need the picture only once they are done. Many of them may wait
+    /// in the queue while a key is held, and they are drawn together in the next frame.
+    pub fn waits_for_frame(&self) -> bool {
+        matches!(
+            self,
+            UiAction::MoveLeft(_)
+                | UiAction::MoveRight(_)
+                | UiAction::MoveWordLeft(_)
+                | UiAction::MoveWordRight(_)
+                | UiAction::MoveUp(_)
+                | UiAction::MoveDown(_)
+                | UiAction::MoveDocStart(_)
+                | UiAction::MoveDocEnd(_)
+                | UiAction::MovePageUp(_)
+                | UiAction::MovePageDown(_)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UiAction;
+
+    /// A held Page Down drew a whole picture for every key in the queue.
+    #[test]
+    fn page_keys_wait_for_the_frame_like_the_arrows() {
+        for a in [
+            UiAction::MovePageUp(false),
+            UiAction::MovePageDown(true),
+            UiAction::MoveDown(false),
+            UiAction::MoveDocEnd(false),
+        ] {
+            assert!(a.waits_for_frame(), "{a:?}");
+        }
+        // These read the lines of the last picture, or change more than the caret.
+        for a in [UiAction::MoveLineEnd(false), UiAction::SaveDoc] {
+            assert!(!a.waits_for_frame(), "{a:?}");
+        }
+    }
+}
+
 /// Custom FLTK widget owning the Motif sunken canvas frame and blitting `wp-render`'s framebuffer.
 #[derive(Clone)]
 pub struct DocumentCanvas {

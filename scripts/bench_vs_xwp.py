@@ -10,7 +10,10 @@ What is timed
 What is counted
   Program CPU comes from the container's cgroup (all processes, nanoseconds). X server CPU comes
   from /proc/<pid>/schedstat and is reported on its own and in the total, because a program can move
-  its work into the server. The program's idle rate (caret blink) is measured and subtracted.
+  its work into the server. The program's idle rate (caret blink) is measured and subtracted, and
+  a burst no larger than the largest one seen while idling does not prolong a step. Work that a
+  program puts off until it has been idle is waited for before the steps it could fall into, and
+  reported as "background".
 
 What is checked
   After typing and saving, the saved file is read back and must hold the text typed: exactly the
@@ -51,8 +54,11 @@ TYPED = (
 # pages -> paragraphs of four sentences and a blank line (US Letter, 1" margins, 12 pt)
 PARAGRAPHS = {"2": 8, "40": 240, "200": 1170, "rich": 90}
 # Steps whose totals are compared by --gate.
-GATED = ["open", "type_600", "key_ms", "end_after_edit", "pgdn_10", "reveal_on", "reveal_off", "ctrl_end",
-         "ctrl_home", "save"]
+GATED = ["open", "type_600", "key_ms", "end_after_edit", "pgdn_10", "pgup_10", "reveal_on", "reveal_off",
+         "ctrl_end", "ctrl_home", "down_60", "scroll_20", "save"]
+# The down arrow of the vertical scroll bar, from the corner of the window as it opens on the
+# 1024x768 screen used here. Found on screenshots; a click scrolls 20 px in WP and 24 in wp-gui.
+SCROLL_ARROW = {"xwp": ("872", "623"), "wordexact": ("861", "616")}
 
 
 # --- inputs ---------------------------------------------------------------------------------
@@ -161,13 +167,24 @@ class Probe:
     def __init__(self, cg: Cgroup, xpid: int, quiet: float, limit: float):
         self.cg, self.xpid, self.quiet, self.limit = cg, xpid, quiet, limit
         self.idle_app = self.idle_x = 0.0  # ms per second
+        # CPU within one 10 ms look that counts as work. A caret blink must stay below it.
+        self.burst_app = self.burst_x = 0.7
 
     def measure_idle(self, seconds: float = 3.0) -> None:
-        a, x, t = self.cg.cpu_ms(), sched_ms(self.xpid), time.monotonic()
-        time.sleep(seconds)
+        """Rate and largest burst of an idle program: several blinks of the caret."""
+        a0, x0, t = self.cg.cpu_ms(), sched_ms(self.xpid), time.monotonic()
+        a, x, top_a, top_x = a0, x0, 0.0, 0.0
+        while time.monotonic() - t < seconds:
+            time.sleep(0.01)
+            na, nx = self.cg.cpu_ms(), sched_ms(self.xpid)
+            top_a, top_x = max(top_a, na - a), max(top_x, nx - x)
+            a, x = na, nx
         dt = time.monotonic() - t
-        self.idle_app = (self.cg.cpu_ms() - a) / dt
-        self.idle_x = (sched_ms(self.xpid) - x) / dt
+        self.idle_app = (a - a0) / dt
+        self.idle_x = (x - x0) / dt
+        # Half as much again as the largest blink, but never so high that real work is missed.
+        self.burst_app = min(max(0.7, 1.5 * top_a), 3.0)
+        self.burst_x = min(max(0.7, 1.5 * top_x), 3.0)
 
     def step(self, action, quiet: float | None = None) -> dict:
         """Run `action`; wall ms to the end of the last CPU burst, and CPU ms spent, net of idle."""
@@ -185,8 +202,8 @@ class Probe:
         while time.monotonic() - t0 < self.limit:
             time.sleep(0.01)
             na, nx, now = self.cg.cpu_ms(), sched_ms(self.xpid), time.monotonic()
-            # A caret blink costs well under this in 10 ms; real work does not.
-            if na - a > 0.7 or nx - x > 0.7:
+            # A caret blink costs less than this in 10 ms; real work does not.
+            if na - a > self.burst_app or nx - x > self.burst_x:
                 last, end_a, end_x = now, na, nx
             a, x = na, nx
             if now - max(last, sent) > quiet:
@@ -316,6 +333,7 @@ def trial(engine: str, i: int, pages: str, src: Path, a, stg: Path, loader: str)
         r["background_open"] = p.step(lambda: None, quiet=3.5)
         p.measure_idle()
         r["idle_ms_per_s"] = {"app": round(p.idle_app, 2), "x": round(p.idle_x, 2)}
+        r["burst_ms"] = {"app": round(p.burst_app, 2), "x": round(p.burst_x, 2)}
         typed = (TYPED + " ") * 5
         key = lambda k: (lambda: xdo(env, "key", "--clearmodifiers", k))
         r["type_600"] = p.step(lambda: xdo(env, "type", "--delay", "0", "--clearmodifiers", typed))
@@ -330,10 +348,22 @@ def trial(engine: str, i: int, pages: str, src: Path, a, stg: Path, loader: str)
         # Work left for idle time. Reported, not gated: nobody waits for it, but it is not free.
         r["background"] = p.step(lambda: None, quiet=3.5)
         r["pgdn_10"] = p.step(lambda: [key("Page_Down")() for _ in range(10)])
+        r["pgup_10"] = p.step(lambda: [key("Page_Up")() for _ in range(10)])
         r["reveal_on"] = p.step(key("alt+F3"))
         r["reveal_off"] = p.step(key("alt+F3"))
         r["ctrl_end"] = p.step(key("ctrl+End"))
         r["ctrl_home"] = p.step(key("ctrl+Home"))
+        # A held key: 60 Down arrows at 30 a second. The wall time is mostly the 2 s of sending.
+        held = ["key", "--clearmodifiers", "--delay", "33", "--repeat", "60", "Down"]
+        r["down_60"] = p.step(lambda: xdo(env, *held))
+        p.step(key("ctrl+Home"))
+        # 20 clicks on the down arrow of the scroll bar, 30 a second.
+        arrow = ["mousemove", "--window", win, *SCROLL_ARROW[engine], "click", "--repeat", "20", "--delay", "33", "1"]
+        r["scroll_20"] = p.step(lambda: xdo(env, *arrow))
+        xdo(env, "mousemove", "--window", win, x, y)
+        # A program may start work it has put off once it has been idle for a while. Let that
+        # happen now, so that it is not taken for a part of saving.
+        r["background_before_save"] = p.step(lambda: None, quiet=2.6)
         saved = io / src.name
         before = saved.stat().st_mtime_ns
         r["save"] = p.step(key("ctrl+s"), quiet=1.0)
@@ -381,12 +411,13 @@ def report(rows: list[dict], a) -> tuple[str, list[str]]:
                         break
                     if v["xwp"] is not None and v["wordexact"] > v["xwp"] * (1 + a.tolerance) + a.slack_ms:
                         bad.append(f"{pages}p {step} {what}: {v['wordexact']} ms against {v['xwp']} ms")
-        for what, step in (("opening", "background_open"), ("the edits", "background")):
-            out.append(f"  work left for idle time after {what}, cpu ms: " + ", ".join(f"{e} {median_of(sel[e], step, 'cpu')}" for e in a.engines))
+        for what, step in (("after opening", "background_open"), ("after the edits", "background"),
+                           ("before saving", "background_before_save")):
+            out.append(f"  work left for idle time {what}, cpu ms: " + ", ".join(f"{e} {median_of(sel[e], step, 'cpu')}" for e in a.engines))
         for e in a.engines:
             for r in sel[e]:
                 out.append(f"  {e} #{r['trial']}: peak {r.get('rss_peak_mib')} MiB, cgroup {r.get('cgroup_peak_mib')} MiB, "
-                           f"idle {r.get('idle_ms_per_s')}, text {r.get('text')}, oom {r['oom_killed']}"
+                           f"idle {r.get('idle_ms_per_s')}, burst {r.get('burst_ms')}, text {r.get('text')}, oom {r['oom_killed']}"
                            + (f", FAILED {r['failed']}" if "failed" in r else ""))
                 if e == "wordexact" and (r.get("text") != "ok" or r["oom_killed"] or not r["alive"]):
                     bad.append(f"{pages}p trial {r['trial']}: text {r.get('text')}, oom {r['oom_killed']}, {r.get('failed', '')}")

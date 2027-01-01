@@ -73,6 +73,9 @@ impl LineEnd {
     }
 }
 
+/// Items a new line has room for: a line of 12-point text between one-inch margins has about 90.
+const LINE_ITEMS: usize = 96;
+
 /// The items of the line being filled.
 #[derive(Debug, Clone, Default)]
 pub(super) struct PendingLine {
@@ -106,6 +109,11 @@ impl PendingLine {
 
     pub(super) fn push(&mut self, item: PendingItem) {
         self.end.add(&item);
+        // Room for a line of text at once: every line starts as an empty list, and growing it
+        // step by step copies the items six or seven times.
+        if self.items.capacity() == 0 {
+            self.items.reserve(LINE_ITEMS);
+        }
         self.items.push(item);
     }
 
@@ -122,7 +130,9 @@ impl PendingLine {
     }
 
     pub(super) fn split_off(&mut self, at: usize) -> Self {
-        let tail = self.items.split_off(at);
+        // The tail is the start of the next line, so it gets the room of a line too.
+        let mut tail = Vec::with_capacity(LINE_ITEMS.max(self.items.len().saturating_sub(at)));
+        tail.extend(self.items.drain(at..));
         self.measure(self.end.avail_sub);
         tail.into()
     }

@@ -176,6 +176,90 @@ fn cell_key(code: &RawVariableFunction, text: &str) -> u64 {
     h.finish()
 }
 
+/// The tokens of a document as they are saved: some replaced by a completed form, some followed
+/// by codes that were missing. Both lists are in the order of the tokens; an entry is used when
+/// its token comes, and one that does not follow the order stops its list.
+#[derive(Clone)]
+pub(crate) struct PatchedTokens<'a, I> {
+    tokens: I,
+    at: usize,
+    replaced: std::slice::Iter<'a, (usize, Token)>,
+    /// Where the next entry of `replaced` belongs; `usize::MAX` when there is none.
+    next_replaced: usize,
+    added: std::slice::Iter<'a, (usize, Vec<Token>)>,
+    next_added: usize,
+    /// Codes that follow the token given last.
+    pending: std::slice::Iter<'a, Token>,
+}
+
+impl<'a, I: Iterator<Item = &'a Token>> PatchedTokens<'a, I> {
+    pub(crate) fn new(
+        tokens: I,
+        replaced: &'a [(usize, Token)],
+        added: &'a [(usize, Vec<Token>)],
+    ) -> Self {
+        Self {
+            tokens,
+            at: 0,
+            next_replaced: replaced.first().map_or(usize::MAX, |(at, _)| *at),
+            replaced: replaced.iter(),
+            next_added: added.first().map_or(usize::MAX, |(at, _)| *at),
+            added: added.iter(),
+            pending: [].iter(),
+        }
+    }
+}
+
+impl<'a, I: Iterator<Item = &'a Token>> Iterator for PatchedTokens<'a, I> {
+    type Item = &'a Token;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a Token> {
+        if let Some(code) = self.pending.next() {
+            return Some(code);
+        }
+        let mut tok = self.tokens.next()?;
+        let at = self.at;
+        self.at += 1;
+        // Runs of plain text pass these two tests and nothing else.
+        if at == self.next_replaced {
+            if let Some((_, completed)) = self.replaced.next() {
+                tok = completed;
+            }
+            self.next_replaced = self.replaced.as_slice().first().map_or(usize::MAX, |(at, _)| *at);
+        }
+        if at == self.next_added {
+            if let Some((_, codes)) = self.added.next() {
+                self.pending = codes.iter();
+            }
+            self.next_added = self.added.as_slice().first().map_or(usize::MAX, |(at, _)| *at);
+        }
+        Some(tok)
+    }
+
+    /// Once nothing is left to replace or to add, the rest is a plain loop over the tokens.
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(mut self, init: B, mut f: F) -> B {
+        let mut acc = init;
+        loop {
+            let plain = self.next_replaced == usize::MAX && self.next_added == usize::MAX;
+            if plain && self.pending.as_slice().is_empty() {
+                return self.tokens.fold(acc, f);
+            }
+            match self.next() {
+                Some(tok) => acc = f(acc, tok),
+                None => return acc,
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (least, most) = self.tokens.size_hint();
+        let codes = |(_, c): &(usize, Vec<Token>)| c.len();
+        let added = self.pending.len() + self.added.as_slice().iter().map(codes).sum::<usize>();
+        (least, most.map(|n| n + added))
+    }
+}
+
 impl Clone for Document {
     fn clone(&self) -> Self {
         Self {
@@ -380,13 +464,7 @@ impl Document {
                 .into_iter()
                 .map(|(at, pid, hash)| (at, RawVariableFunction::para_style_second_codes(pid, hash, &[])))
                 .collect();
-        let mut next = completed.iter().peekable();
-        let mut second = second_codes.iter().peekable();
-        let body = self.tokens.iter().enumerate().flat_map(move |(i, tok)| {
-            let tok = next.next_if(|(at, _)| *at == i).map_or(tok, |(_, t)| t);
-            let added = second.next_if(|(at, _)| *at == i).map_or(&[][..], |(_, codes)| codes);
-            std::iter::once(tok).chain(added)
-        });
+        let body = PatchedTokens::new(self.tokens.iter(), &completed, &second_codes);
         let body = open_style.iter().chain(body);
         let mut doc_area = match ByteCharacters::of(prefix) {
             Some(characters) => {
@@ -693,22 +771,14 @@ impl Document {
     fn insert_token_raw(&mut self, pos: usize, token: Token) {
         let p = pos.min(self.tokens.len());
         if let Some(cap) = self.undo_capture.as_mut() {
-            if let Some(last) = cap.token_patches.last_mut() {
-                if last.removed.is_empty() && last.pos + last.inserted.len() == p {
-                    last.inserted.push(token.clone());
-                } else {
-                    cap.token_patches.push(TokenPatch {
-                        pos: p,
-                        removed: Vec::new(),
-                        inserted: vec![token.clone()],
-                    });
-                }
-            } else {
-                cap.token_patches.push(TokenPatch {
+            let joins = |last: &TokenPatch| last.removed.is_empty() && last.pos + last.inserted.len() == p;
+            match cap.token_patches.last_mut().filter(|last| joins(last)) {
+                Some(last) => last.inserted.push(token.clone()),
+                None => cap.token_patches.push(TokenPatch {
                     pos: p,
-                    removed: Vec::new(),
-                    inserted: vec![token.clone()],
-                });
+                    removed: CopiedText::default(),
+                    inserted: [token.clone()].into_iter().collect(),
+                }),
             }
         }
         self.note_undo_marks(std::slice::from_ref(&token));
@@ -723,8 +793,8 @@ impl Document {
         if let Some(cap) = self.undo_capture.as_mut() {
             cap.token_patches.push(TokenPatch {
                 pos,
-                removed: vec![removed.clone()],
-                inserted: Vec::new(),
+                removed: [removed.clone()].into_iter().collect(),
+                inserted: CopiedText::default(),
             });
         }
         self.record_token_edit(pos, pos + 1, -1);
@@ -749,6 +819,28 @@ impl Document {
         self.notes_changed |= removed.iter().any(Self::numbers_notes);
         self.renumber_captions(boxes.iter().chain(&removed));
         removed
+    }
+
+    /// `splice_tokens_raw` without the tokens that go: they are written into the undo history
+    /// as text and codes, and never stand in a list of their own.
+    fn replace_tokens_quietly(&mut self, lo: usize, hi: usize, replacement: Vec<Token>) {
+        let boxes = replacement.iter().any(Self::has_caption)
+            || self.tokens.iter_range(lo..hi).any(Self::has_caption);
+        self.note_undo_marks(&replacement);
+        if let Some(cap) = self.undo_capture.as_mut() {
+            cap.token_patches.push(TokenPatch {
+                pos: lo,
+                removed: self.tokens.iter_range(lo..hi).cloned().collect(),
+                inserted: replacement.iter().cloned().collect(),
+            });
+        }
+        let count = replacement.len();
+        self.tokens.discard_range(lo, hi);
+        self.tokens.insert_iter(lo, replacement);
+        self.record_token_edit(lo, hi, count as isize - (hi - lo) as isize);
+        if boxes {
+            self.renumber_all_captions();
+        }
     }
 
     fn splice_tokens_only(
@@ -780,11 +872,13 @@ impl Document {
                 self.record_token_edit(lo, hi, ins_len as isize - rem_len as isize);
                 return removed;
             }
-            let removed = self.tokens.splice_range(lo, hi, replacement.clone());
+            // Text and codes for the history; the tokens themselves go into the document.
+            let inserted = replacement.iter().cloned().collect();
+            let removed = self.tokens.splice_range(lo, hi, replacement);
             cap.token_patches.push(TokenPatch {
                 pos: lo,
-                removed: removed.clone(),
-                inserted: replacement,
+                removed: removed.iter().cloned().collect(),
+                inserted,
             });
             self.record_token_edit(lo, hi, ins_len as isize - rem_len as isize);
             removed
@@ -802,7 +896,7 @@ impl Document {
         for patch in entry.token_patches.iter().rev() {
             let end = patch.pos + patch.inserted.len();
             self.tokens
-                .splice_range(patch.pos, end, patch.removed.iter().cloned());
+                .replace_range(patch.pos, end, patch.removed.iter());
             let delta = patch.removed.len() as isize - patch.inserted.len() as isize;
             self.record_token_edit(patch.pos, end, delta);
         }
@@ -835,7 +929,7 @@ impl Document {
         for patch in &entry.token_patches {
             let end = patch.pos + patch.removed.len();
             self.tokens
-                .splice_range(patch.pos, end, patch.inserted.iter().cloned());
+                .replace_range(patch.pos, end, patch.inserted.iter());
             let delta = patch.inserted.len() as isize - patch.removed.len() as isize;
             self.record_token_edit(patch.pos, end, delta);
         }
@@ -1936,6 +2030,10 @@ impl Document {
     /// Insert a slice of tokens sequentially at the cursor position. Copies of notes, headers,
     /// comments and boxes that are in the text already get packets of their own.
     pub fn insert_tokens(&mut self, tokens: &[Token]) {
+        self.insert_owned_tokens(tokens.to_vec());
+    }
+
+    fn insert_owned_tokens(&mut self, tokens: Vec<Token>) {
         if tokens.is_empty() {
             return;
         }
@@ -1963,9 +2061,9 @@ impl Document {
 
     /// Copied text may hold one half of a pair of undo markers. Drop the markers and the hidden
     /// text then, so they cannot hide what follows the insertion.
-    fn without_split_undo_text(tokens: &[Token]) -> Vec<Token> {
+    fn without_split_undo_text(tokens: Vec<Token>) -> Vec<Token> {
         let (mut hidden, mut shown, mut split) = (0i32, 0i32, false);
-        for t in tokens {
+        for t in &tokens {
             match Self::undo_mark(t) {
                 Some(0) => hidden += 1,
                 Some(1) => hidden -= 1,
@@ -1976,12 +2074,12 @@ impl Document {
             split |= hidden < 0 || shown < 0;
         }
         if !split && hidden == 0 && shown == 0 {
-            return tokens.to_vec();
+            return tokens;
         }
         // An end marker without a start means the copied text began inside hidden text.
         let mut depth = 0i32;
         let mut lowest = 0i32;
-        for t in tokens {
+        for t in &tokens {
             match Self::undo_mark(t) {
                 Some(0) => depth += 1,
                 Some(1) => depth -= 1,
@@ -1992,11 +2090,11 @@ impl Document {
         let mut depth = -lowest;
         let mut out = Vec::with_capacity(tokens.len());
         for t in tokens {
-            match Self::undo_mark(t) {
+            match Self::undo_mark(&t) {
                 Some(0) => depth += 1,
                 Some(1) => depth -= 1,
                 Some(_) => {}
-                None if depth == 0 => out.push(t.clone()),
+                None if depth == 0 => out.push(t),
                 None => {}
             }
         }
@@ -2009,7 +2107,12 @@ impl Document {
     /// this document does not hold under the same number are copied into it, so that no code ends
     /// up pointing at an unrelated packet.
     pub fn insert_tokens_from(&mut self, source: Option<&WpdPrefix>, tokens: &[Token]) {
-        let mut tokens = tokens.to_vec();
+        self.insert_owned_tokens_from(source, tokens.to_vec());
+    }
+
+    /// [`Self::insert_tokens_from`] for tokens that are not needed afterwards: a long text is
+    /// not copied on its way into the document.
+    pub fn insert_owned_tokens_from(&mut self, source: Option<&WpdPrefix>, mut tokens: Vec<Token>) {
         if let Some(source) = source {
             let has_refs = |t: &Token| {
                 matches!(t, Token::RawVariable(v) if v.prefix_ids().iter().any(|&p| p != 0))
@@ -2020,7 +2123,39 @@ impl Document {
                 self.ensure_wpd_prefix_mut().adopt_packets(source, &mut tokens);
             }
         }
-        self.insert_tokens(&tokens);
+        self.insert_owned_tokens(tokens);
+    }
+
+    /// [`Self::insert_tokens_from`] for text from the clipboard. Plain text with simple codes
+    /// goes into the document one token at a time, and into the undo history as it is: it never
+    /// stands in a list of tokens.
+    pub fn insert_copied_from(&mut self, source: Option<&WpdPrefix>, text: &CopiedText) {
+        if !text.is_plain() {
+            return self.insert_owned_tokens_from(source, text.tokens());
+        }
+        if text.is_empty() {
+            return;
+        }
+        // What `insert_owned_tokens` does when no token has to be changed on its way in.
+        self.leave_expansion();
+        self.cursor = self.cursor.max(self.min_cursor());
+        let (pos, count) = (self.cursor, text.len());
+        let at = pos.min(self.tokens.len());
+        if let Some(cap) = self.undo_capture.as_mut() {
+            let joins = |last: &TokenPatch| last.removed.is_empty() && last.pos + last.inserted.len() == at;
+            match cap.token_patches.last_mut().filter(|last| joins(last)) {
+                Some(last) => last.inserted.extend(text.iter()),
+                None => cap.token_patches.push(TokenPatch {
+                    pos: at,
+                    removed: CopiedText::default(),
+                    inserted: text.clone(),
+                }),
+            }
+        }
+        self.tokens.insert_iter(at, text.iter());
+        self.record_token_edit(at, at, count as isize);
+        self.cursor += count;
+        self.settle_paragraph_style(pos..pos + count);
     }
 
     /// Whether `token` takes part in the numbering of notes.
@@ -2150,10 +2285,17 @@ impl Document {
 
     /// Number the captions of boxes again after `changed` tokens came or went.
     fn renumber_captions<'a>(&mut self, changed: impl IntoIterator<Item = &'a Token>) {
-        let is_box = |t: &Token| matches!(t, Token::RawVariable(rv) if rv.group == 0xDF && rv.subgroup < 3);
-        if !changed.into_iter().any(is_box) {
-            return;
+        if changed.into_iter().any(Self::has_caption) {
+            self.renumber_all_captions();
         }
+    }
+
+    /// A graphics box, whose caption has a number.
+    fn has_caption(t: &Token) -> bool {
+        matches!(t, Token::RawVariable(rv) if rv.group == 0xDF && rv.subgroup < 3)
+    }
+
+    fn renumber_all_captions(&mut self) {
         let Some(prefix) = &self.wpd_prefix else { return };
         let updates = crate::native_graphics::caption_updates(prefix, self.tokens.iter());
         if updates.is_empty() {
@@ -2178,12 +2320,19 @@ impl Document {
     /// - Styles, tables and merge commands that are partly inside keep their codes (see
     ///   `block_edit`).
     pub fn delete_range(&mut self, start: usize, end: usize) -> Vec<Token> {
-        let removed = self.delete_range_unsettled(start, end);
+        let removed = self.delete_range_and(start, end, true);
         self.settle_note_numbers();
         removed
     }
 
-    fn delete_range_unsettled(&mut self, start: usize, end: usize) -> Vec<Token> {
+    /// [`Self::delete_range`] for a caller that does not want the tokens: a long text is not
+    /// copied on its way out.
+    pub fn delete_range_quietly(&mut self, start: usize, end: usize) {
+        self.delete_range_and(start, end, false);
+        self.settle_note_numbers();
+    }
+
+    fn delete_range_and(&mut self, start: usize, end: usize, collect: bool) -> Vec<Token> {
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
@@ -2301,7 +2450,7 @@ impl Document {
 
         let style_end = self.keep_split_groups(lo, hi, &mut keep);
 
-        let mut removed = Vec::with_capacity(range_len);
+        let mut removed = Vec::with_capacity(if collect { range_len } else { 0 });
         let mut kept = Vec::new();
         let mut kept_before_first_on = 0usize;
         let mut saw_kept_on = false;
@@ -2314,7 +2463,7 @@ impl Document {
                     kept_before_first_on += 1;
                 }
                 kept.push(tok.clone());
-            } else {
+            } else if collect {
                 removed.push(tok.clone());
             }
         }
@@ -2322,7 +2471,11 @@ impl Document {
         if let Some((at, codes)) = style_end {
             self.splice_tokens_raw(at.start, at.end, codes);
         }
-        self.splice_tokens_raw(lo, hi, kept);
+        if collect {
+            self.splice_tokens_raw(lo, hi, kept);
+        } else {
+            self.replace_tokens_quietly(lo, hi, kept);
+        }
         self.cursor = (lo + kept_before_first_on).clamp(self.min_cursor(), self.tokens.len());
         // Text that came into a paragraph with another style may hold pairs that switched off
         // an attribute of its old style.
@@ -4892,7 +5045,7 @@ impl Document {
         let e = end.max(s).min(self.tokens.len());
         let old_cursor = self.cursor;
         let replacement = if self.unpaired_undo_marks(s, e).is_empty() {
-            Self::without_split_undo_text(replacement)
+            Self::without_split_undo_text(replacement.to_vec())
         } else {
             replacement.to_vec()
         };
@@ -6522,4 +6675,65 @@ fn auto_mirror_off_tokens(on_tokens: &[Token]) -> Vec<Token> {
         }
     }
     off
+}
+
+#[cfg(test)]
+mod patched_tests {
+    use super::*;
+
+    /// The chain of iterators that `PatchedTokens` replaces.
+    fn slow<'a>(
+        tokens: &'a [Token],
+        replaced: &'a [(usize, Token)],
+        added: &'a [(usize, Vec<Token>)],
+    ) -> Vec<&'a Token> {
+        let mut next = replaced.iter().peekable();
+        let mut second = added.iter().peekable();
+        let body = tokens.iter().enumerate().flat_map(move |(i, tok)| {
+            let tok = next.next_if(|(at, _)| *at == i).map_or(tok, |(_, t)| t);
+            let added = second.next_if(|(at, _)| *at == i).map_or(&[][..], |(_, codes)| codes);
+            std::iter::once(tok).chain(added)
+        });
+        body.collect()
+    }
+
+    #[test]
+    fn patched_tokens_are_those_of_the_chain_of_iterators() {
+        let tokens: Vec<Token> = "The quick brown fox".chars().map(Token::Char).collect();
+        let big = |c: char| Token::Char(c.to_ascii_uppercase());
+        let codes = |n: usize| vec![Token::HardSpace; n];
+        let cases: [(Vec<(usize, Token)>, Vec<(usize, Vec<Token>)>); 6] = [
+            (vec![], vec![]),
+            (vec![(0, big('t')), (4, big('q')), (18, big('x'))], vec![]),
+            (vec![], vec![(0, codes(2)), (3, codes(0)), (4, codes(1)), (18, codes(3))]),
+            (vec![(4, big('q')), (5, big('u'))], vec![(4, codes(2)), (5, codes(1)), (40, codes(1))]),
+            // Out of order or twice at one place: the list goes no further, as before.
+            (vec![(4, big('q')), (4, big('z')), (9, big('k'))], vec![(7, codes(1)), (2, codes(2))]),
+            (vec![(30, big('q')), (2, big('e'))], vec![(6, codes(1)), (6, codes(2)), (8, codes(1))]),
+        ];
+        for (i, (replaced, added)) in cases.iter().enumerate() {
+            let fast = PatchedTokens::new(tokens.iter(), replaced, added);
+            let (least, most) = fast.size_hint();
+            // `for_each` goes through `fold`, `collect` through `next`.
+            let mut folded = Vec::new();
+            fast.clone().for_each(|t| folded.push(t));
+            let fast: Vec<&Token> = fast.collect();
+            assert_eq!(fast, slow(&tokens, replaced, added), "case {i}");
+            assert_eq!(folded, fast, "case {i}");
+            assert!(least <= fast.len() && fast.len() <= most.unwrap(), "case {i}");
+        }
+    }
+
+    /// Saving walked every character through four nested iterators, twice.
+    #[test]
+    fn a_long_plain_text_is_encoded_as_before() {
+        let mut doc = Document::new();
+        for i in 0..300 {
+            doc.insert_str(&format!("Paragraph {i}.\tThe quick brown fox jumps over the lazy dog.\n"));
+        }
+        let bytes = doc.to_wpd_bytes_laid_out();
+        let back = Document::from_wpd_bytes(&bytes).unwrap();
+        assert_eq!(back.plain_text_range(0, back.tokens().len()), doc.plain_text_range(0, doc.tokens().len()));
+        assert_eq!(back.to_wpd_bytes_laid_out(), bytes);
+    }
 }
