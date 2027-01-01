@@ -770,7 +770,8 @@ impl Parser {
                 }
                 return Ok(Stmt::Break);
             }
-            "continue" => {
+            // WP's word is `Next`: go on with the following turn of the loop.
+            "next" | "continue" if !matches!(self.peek_at(1), TokKind::Assign) => {
                 self.bump();
                 if matches!(self.peek().kind, TokKind::LParen) {
                     self.bump();
@@ -1868,53 +1869,53 @@ impl Interpreter {
                 step,
                 body,
             } => {
-                // `For (i; 1; i <= 3; i + 1)`: WP's `For` has a condition and the next value.
-                // `ForNext (i; 1; 3; 1)` has an end and a step.
-                let condition = matches!(
-                    end,
-                    Expr::Binary { op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, .. }
-                );
-                if let (true, Some(next)) = (condition, step) {
-                    let key = var.to_ascii_lowercase();
-                    let first = self.eval_expr(start, host)?;
-                    self.vars.insert(key.clone(), first);
-                    while self.eval_expr(end, host)?.as_bool() {
-                        self.tick()?;
-                        match self.exec_block(body, host)? {
-                            Flow::None | Flow::Continue => {}
-                            Flow::Break => break,
-                            other => return Ok(other),
-                        }
-                        let value = self.eval_expr(next, host)?;
-                        self.vars.insert(key.clone(), value);
-                    }
-                    return Ok(Flow::None);
-                }
-                let s = self.eval_expr(start, host)?.as_f64();
-                let e = self.eval_expr(end, host)?.as_f64();
-                let st = match step {
-                    Some(se) => self.eval_expr(se, host)?.as_f64(),
-                    None => 1.0,
-                };
-                if st == 0.0 {
-                    return Ok(Flow::None);
-                }
-                let vkey = var.to_ascii_lowercase();
-                let mut cur = s;
-                while (st > 0.0 && cur <= e + 1e-9) || (st < 0.0 && cur >= e - 1e-9) {
-                    self.tick()?;
-                    let v = if (cur - cur.round()).abs() < 1e-9 {
-                        MacroValue::Int(cur.round() as i64)
-                    } else {
-                        MacroValue::Float(cur)
+                // As live WP 8.1 runs them (docs/re/35-help.md): both set the variable first, and both
+                // work out their last two values anew for every turn. `For (i; 1; i <= 3; i + 1)`
+                // has a condition and the next value, `ForNext (i; 1; 3; 1)` an end and a step.
+                let key = var.to_ascii_lowercase();
+                let first = self.eval_expr(start, host)?;
+                self.vars.insert(key.clone(), first.clone());
+                let mut limit = self.eval_expr(end, host)?;
+                let conditional = matches!(limit, MacroValue::Bool(_));
+                // Without a step WP counts up when the end is higher, and down otherwise.
+                let usual = if first.as_f64() < limit.as_f64() { 1 } else { -1 };
+                loop {
+                    let by = match step {
+                        Some(next) if !conditional => self.eval_expr(next, host)?,
+                        _ => MacroValue::Int(usual),
                     };
-                    self.vars.insert(vkey.clone(), v);
+                    let now = self.vars.get(&key).map_or(0.0, MacroValue::as_f64);
+                    let goes_on = if conditional {
+                        limit.as_bool()
+                    } else if by.as_f64() > 0.0 {
+                        now <= limit.as_f64() + 1e-9
+                    } else {
+                        by.as_f64() < 0.0 && now >= limit.as_f64() - 1e-9
+                    };
+                    if !goes_on {
+                        break;
+                    }
+                    self.tick()?;
                     match self.exec_block(body, host)? {
                         Flow::None | Flow::Continue => {}
                         Flow::Break => break,
                         other => return Ok(other),
                     }
-                    cur += st;
+                    let value = match step {
+                        Some(next) if conditional => self.eval_expr(next, host)?,
+                        other => {
+                            let by = match other {
+                                Some(step) => self.eval_expr(step, host)?,
+                                None => MacroValue::Int(if conditional { 1 } else { usual }),
+                            };
+                            match (self.vars.get(&key).cloned().unwrap_or(MacroValue::Empty), by) {
+                                (MacroValue::Int(a), MacroValue::Int(b)) => MacroValue::Int(a.saturating_add(b)),
+                                (a, b) => MacroValue::Float(a.as_f64() + b.as_f64()),
+                            }
+                        }
+                    };
+                    self.vars.insert(key.clone(), value);
+                    limit = self.eval_expr(end, host)?;
                 }
                 Ok(Flow::None)
             }
@@ -2178,7 +2179,23 @@ impl Interpreter {
                     .unwrap_or(0);
                 MacroValue::Int(idx)
             }
-            "strnum" | "numstr" => MacroValue::Str(get(0).map(MacroValue::as_string).unwrap_or_default()),
+            "strnum" => {
+                let s = get(0).map(MacroValue::as_string).unwrap_or_default();
+                match (s.trim().parse::<i64>(), s.trim().parse::<f64>()) {
+                    (Ok(n), _) => MacroValue::Int(n),
+                    (_, Ok(f)) if f.is_finite() => MacroValue::Float(f),
+                    _ => MacroValue::Str(s),
+                }
+            }
+            // As in live WP: a whole number is written as it is, any other with the number of
+            // decimals asked for, or six.
+            "numstr" => MacroValue::Str(match get(0) {
+                Some(MacroValue::Float(f)) => {
+                    let decimals = get(1).map_or(6, MacroValue::as_i64).clamp(0, 15) as usize;
+                    format!("{f:.decimals$}")
+                }
+                v => v.map(MacroValue::as_string).unwrap_or_default(),
+            }),
             "int" => MacroValue::Int(get(0).map(|v| v.as_f64().trunc() as i64).unwrap_or(0)),
             "round" => MacroValue::Int(get(0).map(|v| v.as_f64().round() as i64).unwrap_or(0)),
             "min" => {
@@ -2223,10 +2240,18 @@ impl Interpreter {
                 MacroValue::Int(s.chars().next().map(|c| c as i64).unwrap_or(0))
             }
             "datestring" => {
-                let d = host.fixed_date().unwrap_or("2026-01-01");
-                MacroValue::Str(d.to_string())
+                let d = host.fixed_date().map(str::to_string);
+                MacroValue::Str(d.unwrap_or_else(|| {
+                    let now = crate::dates::DateTime::now();
+                    format!("{:04}-{:02}-{:02}", now.year, now.month, now.day)
+                }))
             }
-            "timestring" => MacroValue::Str("00:00:00".to_string()),
+            "timestring" => MacroValue::Str(if host.fixed_date().is_some() {
+                "00:00:00".to_string()
+            } else {
+                let now = crate::dates::DateTime::now();
+                format!("{:02}:{:02}:{:02}", now.hour, now.minute, now.second)
+            }),
             "spellcheckword" => {
                 let w = get(0).map(MacroValue::as_string).unwrap_or_default();
                 let ok = host

@@ -279,6 +279,8 @@ struct HelpWindow {
 
 thread_local! {
     static WINDOW: RefCell<Option<Rc<HelpWindow>>> = const { RefCell::new(None) };
+    /// The Search window is open, perhaps from a button of the help window.
+    static SEARCHING: Cell<bool> = const { Cell::new(false) };
     /// The position the mouse went down at, to tell a click from selecting text.
     static PRESSED: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
 }
@@ -329,7 +331,7 @@ impl HelpWindow {
         });
         search.set_callback(|_| {
             if let Some(target) = show_search_dialog() {
-                with(|h| h.go(&target));
+                show(&target);
             }
         });
         back.set_callback(|_| {
@@ -570,10 +572,12 @@ pub fn show_search_dialog() -> Option<String> {
         cancel.set_callback(move |_| win.hide());
     }
     let _ = typed.take_focus();
+    SEARCHING.set(true);
     win.show();
     while win.shown() {
         app::wait();
     }
+    SEARCHING.set(false);
     let target = chosen.borrow().clone();
     target
 }
@@ -654,8 +658,9 @@ extern "C" fn on_unhandled(event: std::ffi::c_int) -> std::ffi::c_int {
     let Some(dialog) = app::modal() else {
         return 0;
     };
-    // On the help window itself the key does nothing.
-    if with(|h| h.win.is_same(&dialog)) != Some(true) {
+    // In the help's own windows the key does nothing: a new help window would take the place of the
+    // one whose button opened Search.
+    if !SEARCHING.get() && with(|h| h.win.is_same(&dialog)) != Some(true) {
         show(&topic_for_dialog(&dialog.label()));
     }
     1

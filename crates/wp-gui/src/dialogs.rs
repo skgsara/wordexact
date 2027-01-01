@@ -2903,10 +2903,6 @@ pub struct DelayCodesDialogResult {
     pub deferred_tokens: Vec<Token>,
 }
 
-/// WordPerfect 8.1 Symbols (`Ctrl+W`) dialog with all 15 character sets and a 16-column grid.
-///
-/// Clicking `Insert` invokes `on_insert(set, char_num)` without closing the dialog, or
-/// `Insert & Close` inserts and closes.
 /// The font the symbols are shown in. Without Pango a label is drawn from one font only, and
 /// most interface fonts lack many of WP's characters; DejaVu Sans has nearly all of them and is
 /// on every Debian and Ubuntu. Where it is missing the system picks another.
@@ -2921,6 +2917,10 @@ fn symbol_font() -> fltk::enums::Font {
     }
 }
 
+/// WordPerfect 8.1 Symbols (`Ctrl+W`) dialog with all 15 character sets and a 16-column grid.
+///
+/// Clicking `Insert` invokes `on_insert(set, char_num)` without closing the dialog, or
+/// `Insert & Close` inserts and closes.
 pub fn show_wp_chars_dialog(on_insert: Rc<dyn Fn(u8, u8)>) {
     let cur_set = Rc::new(RefCell::new(4u8)); // Default Set 4: Typographic Symbols (classic WP 8.1)
     let cur_char = Rc::new(RefCell::new(34u8)); // Default em-dash (4,34)

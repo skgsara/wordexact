@@ -149,6 +149,7 @@ jobs:
           foreach ($exe in "wp-gui.exe", "wp-cli.exe") {
             $dlls = dumpbin /nologo /dependents "dist/$exe" | Select-String '^\s+(\S+\.(dll|drv))$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
             "$exe loads: $dlls"
+            if ($dlls -notcontains "KERNEL32.dll") { throw "the list of DLLs of $exe was not read" }
             if ($dlls -match '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt)') { throw "$exe needs a runtime that a clean Windows does not have" }
           }
       - uses: actions/upload-artifact@v4

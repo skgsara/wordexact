@@ -33,10 +33,11 @@ EndFor
 - `//` starts a remark.
 
 ## Control
-<!-- index: If; For; While; Repeat; Switch; Call; Label; macro, stop -->
+<!-- index: If; For; ForNext; While; Repeat; Next; Break; Switch; Call; Label; macro, stop -->
 
 - `If (...) ... Else ... EndIf`
-- `For (variable; start; condition; step) ... EndFor`, and `ForEach (variable; {list}) ... EndFor`
+- `For (variable; start; condition; step) ... EndFor`, `ForNext (variable; start; end; step) ... EndFor`, and `ForEach (variable; {list}) ... EndFor`
+- `Next` goes on with the following turn of a loop, `Break` leaves the loop.
 - `While (...) ... EndWhile`, and `Repeat ... Until (...)`
 - `Switch (value) CaseOf 1: ... CaseOf 2: ... Default: ... EndSwitch`
 - `Label (Name@) ... Return`, with `Call (Name@)` and `Go (Name@)`

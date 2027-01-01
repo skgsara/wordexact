@@ -200,7 +200,41 @@ class Help(Phase14):
         return "OK (a password is asked for, a missing file is reported in the window, and ends a test option)"
 
 
-CHECKS = ("pages", "search", "dialogs", "expert", "online", "start_files")
+    def windows_come_and_go(self) -> str:
+        """F1 inside the help's own Search, and the end of the program with help windows open."""
+        g = self.start("--no-reveal-codes", self.doc("life.wpd"))
+        g.key("F1")
+        wid = self.titled(g, "wordexact Help - Contents")
+        self.click_in(g, wid, 120, 19)  # Search, from the button of the window itself
+        dlg = self.titled(g, "Search")
+        g.key("F1")
+        time.sleep(0.6)
+        g.shot("help_of_search")
+        assert g.proc.poll() is None, "F1 in the Search window ended the program"
+        # Close what stands in front, then choose a topic.
+        for w in [w for w in g.windows() if w not in (g.main, wid, dlg)]:
+            g.run("windowfocus", "--sync", w)
+            g.key("Escape")
+        g.run("windowfocus", "--sync", dlg)
+        g.run("type", "--delay", "30", "waterm")
+        g.key("Return")
+        time.sleep(0.6)
+        g.shot("topic_after_help")
+        assert g.proc.poll() is None, "the program ended"
+        helps = [w for w in g.windows() if "Help - Watermark" in g.name(w)]
+        assert helps, f"no topic: {[g.name(w) for w in g.windows()]}"
+        # Shift+Ctrl+F4 ends the program although its help and the panel are open.
+        g.run("windowraise", g.main, "windowfocus", "--sync", g.main)
+        self.open_menu(g, "e")
+        self.titled(g, "PerfectExpert")
+        g.run("windowfocus", "--sync", g.main)
+        g.key("ctrl+shift+F4")
+        g.run("keyup", "F4", "shift", "ctrl")
+        assert g.proc.wait(5) == 0, g.proc.returncode
+        return "OK (F1 in Search, a topic after it, the end of the program with windows open)"
+
+
+CHECKS = ("pages", "search", "dialogs", "expert", "online", "start_files", "windows_come_and_go")
 
 
 def main() -> int:

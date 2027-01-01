@@ -300,10 +300,24 @@ pub fn parse_windows_printer_csv(csv: &str) -> Vec<PrinterInfo> {
     out
 }
 
+/// A command without a console window of its own: on Windows one would open for a moment each time
+/// the window program `wp-gui.exe`, which has no console, starts PowerShell.
+fn quiet_command(program: &str) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Query installed OS printers (gracefully returns empty list if no spooler is installed).
 pub fn list_printers() -> Vec<PrinterInfo> {
     if cfg!(target_os = "windows") {
-        let out = Command::new("powershell.exe")
+        let out = quiet_command("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -403,7 +417,7 @@ pub fn print_document_layout(
         ));
         fs::write(&tmp_path, &payload)?;
         let win_plan = plan_print_command(PrintTargetOs::Windows, opts, &tmp_path.display().to_string());
-        let res = Command::new(&win_plan.program).args(&win_plan.args).output();
+        let res = quiet_command(&win_plan.program).args(&win_plan.args).output();
         let _ = fs::remove_file(&tmp_path);
         return match res {
             Ok(o) if o.status.success() => Ok(PrintJobReport {
