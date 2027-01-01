@@ -4309,6 +4309,7 @@ fn parse_number_kind(part: &str) -> Result<InlineNumberKind, Box<dyn std::error:
     use wp_core::PartNumber;
     Ok(match part {
         "page" => InlineNumberKind::PageNumber,
+        "formatted_page" => InlineNumberKind::FormattedPage,
         "secondary_page" => InlineNumberKind::Part(PartNumber::SecondaryPage),
         "chapter" => InlineNumberKind::Part(PartNumber::Chapter),
         "volume" => InlineNumberKind::Part(PartNumber::Volume),

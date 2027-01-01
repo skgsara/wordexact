@@ -675,9 +675,10 @@ impl Translator<'_> {
         let mut rest = s;
         while let Some((code, len)) = read_code(rest) {
             rest = &rest[len..];
-            // The first cell of a row belongs to the row code; anything else closes the row.
+            // The first cell of a row belongs to the row code; anything else closes the row. WP puts the code of a
+            // header between them in front of the row.
             if st.row.as_ref().is_some_and(|r| r.open)
-                && !matches!(code, Code::Var(0xD4 | 0xDC, ..))
+                && !matches!(code, Code::Var(0xD4 | 0xD5 | 0xDC, ..))
             {
                 self.table_cell(st, &[0x13, 0, 1, 1], out);
             }
@@ -918,7 +919,21 @@ impl Translator<'_> {
             }
             // ---- Display ----
             (0xD8, 0x00) => self.date(body, out),
-            (0xD8, 0x03) => page_number(out),
+            (0xD8, 0x03) => {
+                for code in [0x40, 0x41] {
+                    put_var(out, 0xD4, code, &[3, 0, 0]);
+                }
+            }
+            // Page number style: the old and the new text of 30 letters, in which 2 is the number.
+            (0xD3, 0x12) if body.len() >= 60 => {
+                let text = body[30..60].iter().take_while(|&&c| c != 0);
+                let units = text.map(|&c| if c == 2 { 0xF920 } else { u16::from(c) }).chain([0]);
+                if let Some(pid) = self.packet(0, 0x62, units.flat_map(u16::to_le_bytes).collect()) {
+                    let mut code = Vec::new();
+                    put_pid(&mut code, 0xD1, 0x18, 0x80, pid, &[]);
+                    self.page_code(true, st, &code, out);
+                }
+            }
             (0xD8, 0x01) if body.len() >= 5 => {
                 let level = body[0] & 0x7F;
                 put_var(out, 0xD4, 0x32, &[3, 4, 0, 0, 0, level, body[0] >> 7]);

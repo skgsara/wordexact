@@ -2077,6 +2077,36 @@ impl LayoutState {
     }
 
     /// Apply the codes in table cells that stay in force after their cell.
+    /// The page number in its format: `Page 3 of 7`.
+    fn formatted_page_number(&self, page: u32, total_pages: usize, uses_total_pages: &mut bool) -> String {
+        let fmt = self.page_number_format.as_deref().unwrap_or("\u{F920}");
+        *uses_total_pages |= fmt.contains(crate::wpd::FORMAT_TOTAL_PAGES);
+        let mut expanded = fmt
+            .replace('\u{F920}', &self.page_number_method.format_number(page))
+            .replace(crate::wpd::FORMAT_TOTAL_PAGES, &self.part_numbers.total_pages_text(total_pages));
+        for (part, mark) in PartNumber::ALL.into_iter().zip(crate::wpd::FORMAT_PARTS) {
+            expanded = expanded.replace(mark, &self.part_numbers.text(part));
+        }
+        expanded
+    }
+
+    /// Delay Codes in the cells of a table count from the page that shows the cell.
+    fn delay_codes_of(&mut self, tokens: &TokenBuffer, lines: &[LayoutLine]) {
+        let mut found = BTreeMap::new();
+        for l in lines {
+            // Codes behind the last letter of a cell belong to its last line.
+            let behind = tokens.iter_range(l.end_token.min(tokens.len())..tokens.len());
+            let codes = behind.take_while(|t| matches!(t, Token::RawVariable(v) if v.group != 0xD0)).count();
+            for (i, tok) in tokens.iter_range(l.start_token..(l.end_token + codes).min(tokens.len())).enumerate() {
+                let Token::RawVariable(rv) = tok else { continue };
+                if let Some(d) = rv.delay_codes_spec() {
+                    found.insert(l.start_token + i, (d.pages_to_delay, d.subdoc_pid));
+                }
+            }
+        }
+        self.delayed_codes.extend(found.into_values());
+    }
+
     fn apply_table_codes(&mut self, doc: &Document, tokens: &TokenBuffer, range: std::ops::Range<usize>) {
         let mut undo_depth = 0usize;
         for tok in tokens.iter_range(range.start..range.end.min(tokens.len())) {
@@ -4240,6 +4270,9 @@ fn layout_subdocument(
                         state.page_number_method.format_number(displayed_page_num)
                     }
                     InlineNumberKind::Part(part) => page_state.part_numbers.text(part),
+                    InlineNumberKind::FormattedPage => {
+                        page_state.formatted_page_number(displayed_page_num, total_pages, uses_total_pages)
+                    }
                     InlineNumberKind::TotalPages => {
                         *uses_total_pages = true;
                         page_state.part_numbers.total_pages_text(total_pages)
@@ -4579,19 +4612,7 @@ fn build_page_number_line(
     options: &LayoutOptions,
     uses_total_pages: &mut bool,
 ) -> LayoutLine {
-    let fmt = state.page_number_format.as_deref().unwrap_or("\u{F920}");
-    if fmt.contains(crate::wpd::FORMAT_TOTAL_PAGES) {
-        *uses_total_pages = true;
-    }
-    let page_str = state.page_number_method.format_number(displayed_page_num);
-    let total_str = state.part_numbers.total_pages_text(total_pages);
-    let mut expanded = fmt
-        .replace('\u{F920}', &page_str)
-        .replace(crate::wpd::FORMAT_TOTAL_PAGES, &total_str);
-    for (part, mark) in PartNumber::ALL.into_iter().zip(crate::wpd::FORMAT_PARTS) {
-        expanded = expanded.replace(mark, &state.part_numbers.text(part));
-    }
-
+    let expanded = state.formatted_page_number(displayed_page_num, total_pages, uses_total_pages);
     let pn_family = state
         .page_number_font_family
         .as_deref()
@@ -5484,6 +5505,10 @@ fn layout_region_lines(
             Token::RawVariable(rv) => match rv.inline_number_on() {
                 Some(InlineNumberKind::PageNumber) => Some(state.page_number_method.format_number(state.text_numbers.0)),
                 Some(InlineNumberKind::Part(part)) => Some(state.text_numbers.1.text(part)),
+                // Without the number of pages, which the text of a cell or a box does not know.
+                Some(InlineNumberKind::FormattedPage) => {
+                    Some(state.formatted_page_number(state.text_numbers.0, 1, &mut false))
+                }
                 _ => None,
             },
             _ => None,
@@ -8213,6 +8238,7 @@ fn layout_single_page(
             );
             line_start_footnotes_len = page_footnotes.len();
             last_break_footnotes_len = page_footnotes.len();
+            state.delay_codes_of(tokens, &out.lines[out.repeated_lines..]);
             let base_li = lines.len();
             for (k, mut l) in out.lines.into_iter().enumerate() {
                 l.line_index = base_li + k;
@@ -8579,6 +8605,9 @@ fn layout_single_page(
                             state.page_number_method.format_number(state.text_numbers.0)
                         }
                         InlineNumberKind::Part(part) => state.text_numbers.1.text(part),
+                        InlineNumberKind::FormattedPage => {
+                            state.formatted_page_number(state.text_numbers.0, estimated_total_pages, &mut page_uses_total_pages)
+                        }
                         InlineNumberKind::TotalPages => {
                             page_uses_total_pages = true;
                             state.part_numbers.total_pages_text(estimated_total_pages)
@@ -8976,6 +9005,7 @@ fn layout_single_page(
                         next_page_f1 = f1_skip_depth;
                         break;
                     }
+                    state.delay_codes_of(tokens, &out.lines);
                     // A block may end in a cell of a table that goes on over the page.
                     let placed_to = out.lines.iter().map(|l| l.end_token).fold(idx, usize::max);
                     if let Some(on) = last_block_protect(tokens, idx..placed_to) {
