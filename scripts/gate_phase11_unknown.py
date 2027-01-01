@@ -428,11 +428,61 @@ HardReturn ()
 ''')
 
 
+def definitions(s):
+    """Lists and tables with styles, page number formats, captions and a concordance (docs/re/40)."""
+    s.text("Words of the text here")
+    s.enter()
+    for spec in (
+          {"kind": "list", "name": "Pictures", "formats": ["follows_entry_parens"], "captions": "figure",
+           "page_format": "p. [Pg #]", "styles": ["Index1"]},
+          {"kind": "authorities", "name": "Cases", "formats": ["flush_right"], "underlining_allowed": False,
+           "combine": False, "page_format": "[Chp #]-[Pg #]"},
+          {"kind": "index", "formats": ["follows_entry"], "styles": ["List", "Index2"], "concordance": "/batch/in/words.wpd",
+           "page_format": "[Vol #]/[Pg #]"},
+          {"kind": "contents", "levels": 3, "formats": ["none", "follows_entry", "flush_right_dot_leader"],
+           "wrap_last_level": True, "styles": ["TableOfCont2"], "page_format": "[Pg #] of [Tot Pages #]"}):
+        s.send(cmd="insert_definition", **spec)
+        s.enter()
+
+
+def own_outlines(s):
+    """Outline definitions of the user, with styles for the levels and with numbers only."""
+    s.send(cmd="store_outline", name="Mine", description="My numbers", levels=["I-", "I.a)", "(1)", "1.", "a.", "i.", "0", "1"],
+           with_styles=True)
+    s.send(cmd="store_outline", name="Plain", levels=["1)", "a)", "i)", "1", "a", "i", "A", "I"])
+    s.send(cmd="begin_outline", name="Mine")
+    s.send(cmd="insert_outline_item", level=1)
+    s.text("one")
+    s.enter()
+    s.text("two")
+    s.enter()
+    s.send(cmd="demote_outline")
+    s.text("below")
+    s.enter()
+    s.send(cmd="insert_text", text="plain")
+    s.enter()
+    s.send(cmd="begin_outline", name="Plain")
+    s.send(cmd="insert_outline_item", level=1)
+    s.text("numbers only")
+
+
+def note_styles(s):
+    """The number of a note in the text and in the note, as the Styles Editor changes them."""
+    s.text("Text")
+    s.send(cmd="insert_footnote", text="first")
+    s.send(cmd="set_note_number_style", endnote=False, in_note=False, before="(", after=")")
+    s.send(cmd="set_note_number_style", endnote=False, in_note=True, before="", after="] ")
+    s.text(" more")
+    s.send(cmd="insert_footnote", text="second")
+    s.send(cmd="insert_endnote", text="end")
+    s.send(cmd="set_note_number_style", endnote=True, in_note=True, before="", after=". ")
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options)}
+    format_menu, note_options, definitions, own_outlines, note_styles)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:

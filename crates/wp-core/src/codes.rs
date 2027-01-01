@@ -2487,16 +2487,17 @@ impl RawVariableFunction {
 
     /// Build Outline Define (`0xD3 0x0E`), referencing a `0x31` Outline Style packet.
     ///
-    /// The trailing flag byte is WP 8.1's own "Paragraph Numbers" value: items stay plain
-    /// `[Para Num]` codes instead of being rewrapped in per-level paragraph styles.
-    pub fn outline_define_code(pid: u16, hash: u16, methods: &[u8; 8]) -> Self {
+    /// WP repeats the flag byte of the packet; its paragraph styles too.
+    pub fn outline_define_code(pid: u16, style: &crate::outline::OutlineStylePacket) -> Self {
         let mut body = vec![0x80, 0x09];
         body.extend_from_slice(&pid.to_le_bytes());
-        body.extend_from_slice(&[0; 16]); // no per-level paragraph styles
+        for style in style.styles {
+            body.extend_from_slice(&style.to_le_bytes());
+        }
         body.extend_from_slice(&[0x0B, 0x00]);
-        body.extend_from_slice(&hash.to_le_bytes());
-        body.extend_from_slice(methods);
-        body.push(OUTLINE_FLAGS_PLAIN_NUMBERS);
+        body.extend_from_slice(&style.hash.to_le_bytes());
+        body.extend_from_slice(&style.methods);
+        body.push(style.flags);
         RawVariableFunction::new(0xD3, 0x0E, body)
     }
 
@@ -2514,7 +2515,7 @@ impl RawVariableFunction {
     /// (WP 8.1 keeps counting across definitions unless told otherwise).
     pub fn outline_start_codes(pid: u16, style: &crate::outline::OutlineStylePacket) -> [Self; 2] {
         [
-            Self::outline_define_code(pid, style.hash, &style.methods),
+            Self::outline_define_code(pid, style),
             Self::para_number_set_code(&[0; 8]),
         ]
     }
@@ -4445,6 +4446,8 @@ impl Token {
                 // style WP changed by itself; the state of its checks while typing.
                 (0xD1, 0x0F) => v.binding_offset().is_none_or(|(_, width)| width == 0),
                 (0xD4, 0x10 | 0x11 | 0x54 | 0x5F) => true,
+                // An index mark that a concordance made.
+                (0xD4, 0x14) => true,
                 _ => false,
             },
             _ => false,

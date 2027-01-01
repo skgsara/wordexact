@@ -3,6 +3,7 @@
 mod diff;
 mod format_commands;
 mod json_session;
+mod tools_commands;
 
 pub use json_session::{Command, JsonSession};
 
@@ -1153,7 +1154,10 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 enable_kerning: kerning,
                 ..LayoutOptions::default()
             };
-            let report = wp_core::generate_document(&mut doc, &catalog, &opts);
+            let (report, missing) = wp_core::generate::generate_document_in(&mut doc, &catalog, &opts, input.parent());
+            for file in missing {
+                eprintln!("the concordance file {file} was not found");
+            }
             let out_bytes = if doc.save_needs_layout() {
                 doc.to_wpd_bytes_with_layout(&wp_core::layout_document_pages(&doc, &catalog, &opts))
             } else {

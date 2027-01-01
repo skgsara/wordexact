@@ -72,8 +72,10 @@ fn separator(now: Separator) -> Option<Separator> {
     })
 }
 
-/// WP's Footnote Options and Endnote Options dialogs, without Edit Numbering Style.
-pub fn note_options(kind: NoteKind, now: &NoteOptions) -> Option<NoteOptions> {
+/// WP's Footnote Options and Endnote Options dialogs. The second part of the answer is set by the
+/// buttons of Edit Numbering Style, which also keep the options: `false` for the number in the
+/// text, `true` for the one in the note.
+pub fn note_options(kind: NoteKind, now: &NoteOptions) -> Option<(NoteOptions, Option<bool>)> {
     const METHODS: [&str; 6] =
         ["Numbers", "Lowercase Letters", "Uppercase Letters", "Lowercase Roman", "Uppercase Roman", "Characters"];
     let foot = kind == NoteKind::Footnote;
@@ -86,8 +88,11 @@ pub fn note_options(kind: NoteKind, now: &NoteOptions) -> Option<NoteOptions> {
     let method = form.choice(66, 22, 130, "Method:", &METHODS, chosen);
     let chars = form.text(264, 22, 44, "Characters:", &characters);
     let restart = foot.then(|| form.check(14, 48, "Restart Numbering on Each Page", now.restart_each_page));
-    form.frame(8, 92, 304, 32, "Spacing Between Notes");
-    let space = form.length(66, 97, 60, "Space:", now.space_wpu);
+    form.frame(8, 92, 148, 32, "Edit Numbering Style");
+    let in_text = form.end_button(12, 97, 68, "In Text...");
+    let in_note = form.end_button(84, 97, 68, "In Note...");
+    form.frame(162, 92, 150, 32, "Spacing Between Notes");
+    let space = form.length(220, 97, 60, "Space:", now.space_wpu);
     let title = if foot { "Continued Footnotes" } else { "Continued Endnotes" };
     form.frame(8, 144, 304, 54, title);
     let keep = form.length(240, 149, 60, &format!("Amount of {} to Keep Together:", name(kind)), now.keep_together_wpu);
@@ -107,14 +112,16 @@ pub fn note_options(kind: NoteKind, now: &NoteOptions) -> Option<NoteOptions> {
         });
         place
     });
-    if !form.run(if foot { 312 } else { 210 }) {
+    let ok = form.run(if foot { 312 } else { 210 });
+    let style = (in_text.get() || in_note.get()).then(|| in_note.get());
+    if !ok && style.is_none() {
         return None;
     }
     let numbering = match PageNumberMethod::from_wpd_code(method.value().max(0) as u8) {
         Some(m) if method.value() < 5 => m.into(),
         _ => NoteNumbering::characters(chars.value().trim().chars()).unwrap_or(now.numbering),
     };
-    Some(NoteOptions {
+    let options = NoteOptions {
         numbering,
         space_wpu: wpu(&space, 0, 0xFFFF, now.space_wpu),
         keep_together_wpu: wpu(&keep, 0, 0xFFFF, now.keep_together_wpu),
@@ -122,5 +129,6 @@ pub fn note_options(kind: NoteKind, now: &NoteOptions) -> Option<NoteOptions> {
         continued_message: message.map_or(now.continued_message, |c| c.value()),
         below_text: place.map_or(now.below_text, |p| p.chosen() == 0),
         separator: chosen_line.get(),
-    })
+    };
+    Some((options, style))
 }

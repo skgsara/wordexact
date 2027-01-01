@@ -22,6 +22,8 @@ const BLIT_STRIP_ROWS: i32 = 32;
 /// High-level editor/window actions dispatched from keyboard, mouse, menus, and toolbar.
 #[derive(Debug, Clone)]
 pub enum UiAction {
+    /// Commands of the Tools menu and its bars.
+    Tools(crate::tools_actions::ToolsAction),
     NewDoc,
     OpenDoc,
     CloseDoc,
@@ -188,9 +190,6 @@ pub enum UiAction {
     PromoteOutline,
     DemoteOutline,
     ShowCounterDialog,
-    ShowMarkTextDialog,
-    RunGenerate,
-    ShowMasterDocDialog,
     ShowCompareDialog,
     RemoveCompareMarkings(wp_core::RemoveMarkingsMode),
     ToggleShowComments,
@@ -219,7 +218,6 @@ pub enum UiAction {
     ShowMacroPlayDialog,
     ShowMacroRecordDialog,
     ToggleMacroPause,
-    ShowMacroEditorDialog,
     ShowDocumentInfo,
     ShowAboutDialog,
 
@@ -1158,7 +1156,7 @@ fn xwp8_keydown(key: Key, mods: Shortcut, text: &str, in_table: bool) -> Option<
             (8, 3) => Some(UiAction::ShowStylesDialog),
             (9, 0) => Some(UiAction::ShowFontDialog),
             (9, 1) => Some(UiAction::ShowMailMergeDialog),
-            (9, 2) => Some(UiAction::RunGenerate),
+            (9, 2) => Some(UiAction::Tools(crate::tools_actions::ToolsAction::Generate)),
             (9, 3) => Some(UiAction::ShowSortDialog),
             (10, 0) => Some(UiAction::SaveDoc),
             (10, 1) | (10, 3) => Some(UiAction::ShowMacroPlayDialog),
@@ -1496,7 +1494,7 @@ mod tests {
             (Key::F5, ctrl, "SetDraftView"),
             (Key::F7, ctrl, "InsertHangingIndent"),
             (Key::F8, ctrl, "ShowMarginsDialog"),
-            (Key::F9, ctrl, "RunGenerate"),
+            (Key::F9, ctrl, "Tools(Generate)"),
             (Key::F10, ctrl, "ShowMacroRecordDialog"),
             (Key::F11, ctrl, "InsertGraphicsLine(false)"),
             (Key::F1, sc, "ShowThesaurusDialog"),

@@ -8,7 +8,7 @@ use wp_core::merge_codes;
 use wp_core::{
     compare_documents, condense_master_document_with, CondenseOptions, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, export_pdf_with_options,
-    export_postscript_with_options, generate_document, remove_compare_markings, sha256_hex,
+    export_postscript_with_options, remove_compare_markings, sha256_hex,
     AdvanceKind, Attribute, CaseMode, CenterPageMode, ColumnType, CompareGranularity,
     CompareOptions, CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document,
     DocumentSummary, ExportMetadata, ExportOptions, FindOptions, FontEmbedMode, FootnoteOptions,
@@ -993,15 +993,23 @@ pub enum Command {
     /// Commands of the Format menu, read by [`Command::parse`].
     #[serde(skip)]
     Format(crate::format_commands::FormatCommand),
+    /// Commands of the Tools menu, read by [`Command::parse`].
+    #[serde(skip)]
+    Tools(crate::tools_commands::ToolsCommand),
 }
 
 impl Command {
     /// Read one line of JSON. The error is that of the command the line names.
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json).or_else(|err| match serde_json::from_str(json) {
-            Ok(command) => Ok(Self::Format(command)),
-            Err(other) if other.to_string().starts_with("unknown variant") => Err(err),
-            Err(other) => Err(other),
+        fn other<T: serde::de::DeserializeOwned>(json: &str) -> Option<Result<T, serde_json::Error>> {
+            let read = serde_json::from_str(json);
+            (!matches!(&read, Err(e) if e.to_string().starts_with("unknown variant"))).then_some(read)
+        }
+        serde_json::from_str(json).or_else(|err| {
+            if let Some(command) = other(json) {
+                return command.map(Self::Format);
+            }
+            other(json).map_or(Err(err), |command| command.map(Self::Tools))
         })
     }
 }
@@ -1376,7 +1384,7 @@ impl JsonSession {
         let cmd = match lower.as_str() {
             "return" | "enter" => {
                 self.delete_active_selection();
-                self.doc.insert_token(Token::HardReturn);
+                self.doc.press_enter_key();
                 self.macro_recorder.record(RecordedAction::HardReturn);
                 self.preferred_x_wpu = None;
                 return Ok(self.state_json());
@@ -3231,6 +3239,11 @@ impl JsonSession {
                 self.sync_render_selection();
                 Ok(done)
             }
+            Command::Tools(command) => {
+                let done = command.run(self)?;
+                self.sync_render_selection();
+                Ok(done)
+            }
             Command::InsertOverstrike { chars } => {
                 self.delete_active_selection();
                 self.doc.insert_overstrike(&chars);
@@ -3651,8 +3664,14 @@ impl JsonSession {
                     size_ratios: self.config.size_ratios,
                     ..LayoutOptions::default()
                 };
-                let report = generate_document(&mut self.doc, self.renderer.catalog(), &opts);
-                Ok(serde_json::json!({ "ok": true, "report": report }))
+                let dir = crate::tools_commands::document_directory(self);
+                let (report, missing) =
+                    wp_core::generate::generate_document_in(&mut self.doc, self.renderer.catalog(), &opts, dir.as_deref());
+                let mut done = serde_json::json!({ "ok": true, "report": report });
+                if !missing.is_empty() {
+                    done["concordance_not_found"] = missing.into();
+                }
+                Ok(done)
             }
             Command::InsertSubdocLink { path } => {
                 self.doc.insert_subdoc_link(&path);
@@ -3685,7 +3704,7 @@ impl JsonSession {
                 let rep = condense_master_document_with(
                     &mut self.doc,
                     &dir,
-                    CondenseOptions { save_subdocs, overwrite_changed, discard_unsaved },
+                    CondenseOptions { save_subdocs, overwrite_changed, discard_unsaved, ..Default::default() },
                 )?;
                 Ok(serde_json::json!({ "ok": true, "report": rep }))
             }

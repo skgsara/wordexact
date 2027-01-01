@@ -16,20 +16,20 @@ use crate::macro_engine::{MacroHost, MacroValue};
 use crate::units::Wpu;
 
 /// Parameters of a command: by name as WP records them, or by place.
-struct Args<'a>(&'a [(Option<String>, MacroValue)]);
+pub(crate) struct Args<'a>(pub(crate) &'a [(Option<String>, MacroValue)]);
 
 impl Args<'_> {
-    fn get(&self, name: &str, at: usize) -> Option<&MacroValue> {
+    pub(crate) fn get(&self, name: &str, at: usize) -> Option<&MacroValue> {
         let named = self.0.iter().find(|(k, _)| k.as_deref() == Some(name)).map(|(_, v)| v);
         let by_place = || self.0.get(at).filter(|(k, _)| k.is_none()).map(|(_, v)| v);
         named.or_else(by_place).filter(|v| !matches!(v, MacroValue::Empty))
     }
 
-    fn text(&self, name: &str, at: usize) -> Option<String> {
+    pub(crate) fn text(&self, name: &str, at: usize) -> Option<String> {
         self.get(name, at).map(MacroValue::as_string)
     }
 
-    fn int(&self, name: &str, at: usize) -> Option<i64> {
+    pub(crate) fn int(&self, name: &str, at: usize) -> Option<i64> {
         self.get(name, at).map(MacroValue::as_i64)
     }
 
@@ -44,7 +44,7 @@ impl Args<'_> {
 
     /// One of WP's enumerated values: its number, or the name in `names`, which are in the order
     /// of the numbers.
-    fn choice(&self, name: &str, at: usize, names: &[&str]) -> Option<usize> {
+    pub(crate) fn choice(&self, name: &str, at: usize, names: &[&str]) -> Option<usize> {
         let value = self.get(name, at)?;
         if let MacroValue::Int(n) = value {
             return usize::try_from(*n).ok();
@@ -54,7 +54,7 @@ impl Args<'_> {
     }
 
     /// Whether the second of two enumerated values was given.
-    fn flag(&self, name: &str, at: usize, names: [&str; 2]) -> Option<bool> {
+    pub(crate) fn flag(&self, name: &str, at: usize, names: [&str; 2]) -> Option<bool> {
         let on = self.choice(name, at, &names);
         on.map(|n| n != 0).or_else(|| self.get(name, at).map(MacroValue::as_bool))
     }

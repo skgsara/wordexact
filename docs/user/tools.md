@@ -13,11 +13,12 @@
 The built-in word list is American English.
 
 ## Macro
-<!-- index: Macro Editor; macro, play; macro, record; macro, edit; Play Macro; Record Macro -->
+<!-- index: Macro Toolbar; Macro Command Inserter; macro, play; macro, record; macro, edit; Play Macro; Record Macro; Edit Macro -->
 
-- **Macro > Play...** plays a macro file (Alt+F10).
+- **Macro > Play...** asks for the name of a macro and plays it (Alt+F10). A name alone means a file of the macro folder (File > Preferences > Files); `.wcm` need not be typed.
 - **Macro > Record...** writes down what you do until you choose it again (Ctrl+F10). **Macro > Pause** interrupts the recording.
-- **Macro > Edit...** opens an editor for the text of a macro.
+- **Macro > Edit...** opens the text of a macro in a window of its own. A name that does not exist begins a new macro.
+- **Macro > Macro Toolbar** shows the bar for macros: Play, Command Inserter, Save & Compile and Save As. It is there by itself in the window of a macro. Play works in the document you used before. The Command Inserter lists the commands with their parameters.
 
 See [Macros](macros.md).
 
@@ -38,9 +39,12 @@ Other codes ask for text (KEYBOARD), put in the date (DATE), or decide (IF, ELSE
 **Sort...** puts lines, paragraphs, records or the rows of a table in order, by up to several keys (Alt+F9).
 
 ## Outline
-<!-- index: outline, levels -->
+<!-- index: Outline Define; Edit Outline Definition; Copy Outline Definition; outline, levels; outline, own numbers -->
 
-- **Define Outline...** opens the dialog of Insert > Bullets & Numbering.
+- **Define Outline...** starts a numbered outline at the cursor. Choose the kind of numbers; Start New Outline begins at 1 again.
+  - Create... makes a kind of your own. Choose a level, then type its number as it looks for the first item: `1`, `a`, `A`, `i`, `I` and `0` (two digits) stand for the number, all else is printed as typed, such as `(a)` or `1.1`.
+  - Numbers and Styles gives every item an indented style: Enter makes the next item, Tab at its start moves it one level down. Numbers Only puts just the number.
+  - Edit... changes a kind, and the numbers in the text with it. Options copies, deletes, retrieves from another document or saves.
 - **Outline Promote** and **Outline Demote** move the item one level up or down.
 
 ## Highlight
@@ -57,8 +61,16 @@ Other codes ask for text (KEYBOARD), put in the date (DATE), or decide (IF, ELSE
 - **Bookmark...** gives a place or a piece of text a name to go to.
 - **Set QuickMark** marks this place (Shift+Ctrl+Q), and **Find QuickMark** comes back to it (Ctrl+Q).
 
-## References
-<!-- index: Reference / Mark Text; list; index; cross-reference; table of contents; table of authorities; Generate -->
+## Reference
+<!-- index: Reference; list; index; cross-reference; table of contents; table of authorities; Generate; Define List; Define Index; Define Table of Contents; Define Table of Authorities; Create List; Edit List; Create Table of Authorities; Edit Table of Authorities; Create Full Form; Edit Full Form; Counter; Page Number Format; List Style; Index Styles; Table of Contents Styles; concordance; captions, list of -->
 
-- **Reference > Table of Contents**, **Reference > List**, **Reference > Index**, **Reference > Table of Authorities** and **Reference > Cross-Reference** open one dialog. In it you first mark the text that belongs into the list, and then define where the list stands.
-- **Reference > Generate...** writes all lists and numbers anew (Ctrl+F9). Do it again when the text has changed.
+Each of these commands shows a bar above the page. Mark the places with it first, then put the list where it belongs with Define..., and write it with Generate....
+
+- **Reference > Table of Contents**: select a heading and press Mark 1 to Mark 5 for its level.
+- **Reference > List**: type the name of the list, select the text, press Mark. In Define..., Create... makes a list. Auto Reference Box Captions lists the captions of all figures (or other boxes) without any marks.
+- **Reference > Index**: type a heading, or select the word, and press Mark. In Define... you can name a concordance: a document with one word or phrase in each paragraph. All its words go into the index by themselves, and words that only begin alike do not. An index mark beside a word in the concordance gives it another heading.
+- **Reference > Cross-Reference**: give a place a name with Mark Target, and refer to it elsewhere with Mark Reference. The button Reference says what is shown: the page, the number of a note, a caption or an item.
+- **Reference > Table of Authorities**: select an authority where it is named in full and press Create Full Form.... Mark later places with its short form. Every section has a name and a table of its own.
+- **Reference > Generate...** writes all tables, lists and references (Ctrl+F9). Do it again when the text has changed.
+
+Page Numbering... in the dialogs gives the numbers a form of their own, such as `Page [Pg #]`.

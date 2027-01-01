@@ -126,6 +126,10 @@ pub fn bullet_style_name(level: u8) -> String {
     format!("Bullet {}", level.clamp(1, 8))
 }
 
+/// WP's own paragraph styles of the items of an outline, system IDs `0xB4` to `0xBB`.
+const LEVEL_STYLES: [&str; 8] =
+    ["Level 1", "Level 2", "Level 3", "Level 4", "Level 5", "Level 6", "Level 7", "Level 8"];
+
 /// Map WP 6/7/8 built-in style system IDs (`0x30` bytes 32..36 when `name_end_off == 0x24`).
 pub fn system_style_name(sys_id: u32) -> Option<&'static str> {
     match sys_id {
@@ -135,6 +139,7 @@ pub fn system_style_name(sys_id: u32) -> Option<&'static str> {
         0x00C6 => Some("Heading 3"),
         0x00C7 => Some("Heading 4"),
         0x00C8 => Some("Heading 5"),
+        0x00B4..=0x00BB => Some(LEVEL_STYLES[sys_id as usize - 0xB4]),
         _ => crate::refs::system_style_name(sys_id),
     }
 }
@@ -148,7 +153,7 @@ pub fn system_style_id_for_name(name: &str) -> Option<u32> {
         "Heading 3" => Some(0x00C6),
         "Heading 4" => Some(0x00C7),
         "Heading 5" => Some(0x00C8),
-        _ => None,
+        _ => LEVEL_STYLES.iter().position(|n| *n == name).map(|n| 0xB4 + n as u32),
     }
 }
 
@@ -1914,19 +1919,25 @@ impl PrefixPacket {
                 off += 2;
             }
         }
+        let text_end = usize::from(word(31)?);
         Some(OutlineStylePacket {
             name,
             hash: word(19)?,
             methods: d.get(21..29)?.try_into().ok()?,
             templates,
+            description: d.get(name_end..text_end).map(decode_utf16le_nul_terminated).unwrap_or_default(),
+            flags: *d.get(18)?,
+            styles: std::array::from_fn(|i| word(2 + 2 * i).unwrap_or(0)),
         })
     }
 
     /// Encode an Outline Style (`0x31`) packet payload in WP 8.1's layout.
     pub fn make_outline_style(def: &OutlineStylePacket) -> Vec<u8> {
         let mut out = vec![0x08, 0x00];
-        out.extend_from_slice(&[0; 16]); // no per-level paragraph styles
-        out.push(crate::codes::OUTLINE_FLAGS_PLAIN_NUMBERS);
+        for style in def.styles {
+            out.extend_from_slice(&style.to_le_bytes());
+        }
+        out.push(def.flags);
         out.extend_from_slice(&def.hash.to_le_bytes());
         out.extend_from_slice(&def.methods);
         out.resize(47, 0);
@@ -1936,6 +1947,9 @@ impl PrefixPacket {
         out.extend_from_slice(&[0, 0]);
         let name_end = (out.len() as u16).to_le_bytes();
         out[29..31].copy_from_slice(&name_end);
+        for u in def.description.encode_utf16().take(127) {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
         out.extend_from_slice(&[0, 0]);
         for (i, t) in def.templates.iter().enumerate() {
             let off = (out.len() as u16).to_le_bytes();

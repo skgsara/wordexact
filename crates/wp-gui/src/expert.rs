@@ -6,6 +6,8 @@
 
 use crate::canvas::UiAction;
 use crate::format_actions::FormatAction;
+use crate::tool_bar::BarKind;
+use crate::tools_actions::ToolsAction;
 use fltk::app;
 use fltk::button::Button;
 use fltk::enums::{Align, Font, FrameType};
@@ -132,11 +134,11 @@ fn pages() -> Vec<Page> {
                 (
                     "Mark Text",
                     List(vec![
-                        ("Cross-Reference", A::ShowMarkTextDialog),
-                        ("Table of Contents", A::ShowMarkTextDialog),
-                        ("List", A::ShowMarkTextDialog),
-                        ("Index", A::ShowMarkTextDialog),
-                        ("Table of Authorities", A::ShowMarkTextDialog),
+                        ("Cross-Reference", A::Tools(ToolsAction::Bar(BarKind::CrossReference))),
+                        ("Table of Contents", A::Tools(ToolsAction::Bar(BarKind::Contents))),
+                        ("List", A::Tools(ToolsAction::Bar(BarKind::List))),
+                        ("Index", A::Tools(ToolsAction::Bar(BarKind::Index))),
+                        ("Table of Authorities", A::Tools(ToolsAction::Bar(BarKind::Authorities))),
                     ]),
                 ),
             ],
@@ -210,7 +212,7 @@ fn pages() -> Vec<Page> {
             intro: "",
             buttons: vec![
                 ("Save", Command(A::SaveDoc)),
-                ("Update References", Command(A::RunGenerate)),
+                ("Update References", Command(A::Tools(ToolsAction::Generate))),
                 ("Save as New File", Command(A::SaveDocAs)),
                 ("Print", Command(A::ShowPrintExportDialog)),
                 ("Collaborate", Go(COLLABORATE)),

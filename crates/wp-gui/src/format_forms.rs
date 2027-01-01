@@ -19,7 +19,7 @@ use wp_core::line_number::{LineNumberFont, LineNumbering};
 use wp_core::print::DuplexMode;
 use wp_core::two_sided::TwoSided;
 use wp_core::typesetting::PrinterCommand;
-use wp_core::{AdvanceKind, OutlinePreset, PageNumberMethod, RedlineMethod};
+use wp_core::{AdvanceKind, PageNumberMethod, RedlineMethod};
 
 /// Letters of the size WP's dialogs have.
 const PX: i32 = 12;
@@ -140,8 +140,16 @@ impl Form {
 
     /// A button that ends the dialog by itself. The cell says whether it did.
     pub(crate) fn end_button(&self, x: i32, y: i32, w: i32, label: &str) -> Rc<Cell<bool>> {
+        self.end_button_if(true, x, y, w, label)
+    }
+
+    /// [`Self::end_button`], grey unless `active`.
+    pub(crate) fn end_button_if(&self, active: bool, x: i32, y: i32, w: i32, label: &str) -> Rc<Cell<bool>> {
         let mut b = Button::new(x, y, w, 22, None).with_label(label);
         b.set_label_size(PX);
+        if !active {
+            b.deactivate();
+        }
         let pressed = Rc::new(Cell::new(false));
         let (out, mut win) = (pressed.clone(), self.win.clone());
         b.set_callback(move |_| {
@@ -151,15 +159,28 @@ impl Form {
         out
     }
 
+    /// The window of the dialog, for a control that closes it.
+    pub(crate) fn window(&self) -> Window {
+        self.win.clone()
+    }
+
     /// The line above the buttons, then OK, Cancel and Help. Shows the dialog; `true` for OK.
-    pub(crate) fn run(mut self, y: i32) -> bool {
+    pub(crate) fn run(self, y: i32) -> bool {
+        self.run_as(y, Some("OK"), "Cancel")
+    }
+
+    /// [`Self::run`] with other names on the two buttons; without a first name that one is grey.
+    pub(crate) fn run_as(mut self, y: i32, first: Option<&str>, second: &str) -> bool {
         let w = self.width;
         self.win.set_size(w, y + 43);
         let mut sep = Frame::new(0, y, w, 2, "");
         sep.set_frame(FrameType::EngravedFrame);
-        let ok = ReturnButton::new(8, y + 9, 56, 26, "OK");
+        let mut ok = ReturnButton::new(8, y + 9, 56.max(8 * first.unwrap_or("OK").len() as i32 + 30), 26, None).with_label(first.unwrap_or("Insert"));
+        if first.is_none() {
+            ok.deactivate();
+        }
         *self.ok.borrow_mut() = Some(ok.clone());
-        let cancel = Button::new((w - 54) / 2, y + 9, 54, 26, "Cancel");
+        let cancel = Button::new((w - 54) / 2, y + 9, 54, 26, None).with_label(second);
         let _help = help_button(w - 58, y + 9, 50, 26);
         run_modal(self.win, ok, cancel)
     }
@@ -172,6 +193,13 @@ impl Radios {
     pub(crate) fn choose(&self, which: usize) {
         for (i, b) in self.0.iter().enumerate() {
             b.clone().set_value(i == which);
+        }
+    }
+
+    /// Run `change` when button `which` is chosen.
+    pub(crate) fn on_choice(&self, which: usize, mut change: impl FnMut() + 'static) {
+        if let Some(b) = self.0.get(which) {
+            b.clone().set_callback(move |_| change());
         }
     }
 
@@ -469,29 +497,6 @@ pub fn quick_format() -> Option<QuickFormatWhat> {
     })
 }
 
-/// WP's Define Outline dialog, for the definitions WP has by itself.
-pub fn define_outline() -> Option<(OutlinePreset, bool)> {
-    const NAMES: [(&str, u8); 7] =
-        [("Bullets", 5), ("Headings", 6), ("Legal", 2), ("Legal 2", 3), ("Numbers", 4), ("Outline", 1), ("Paragraph", 0)];
-    let form = Form::new("Define Outline", 300, 150);
-    let name = form.choice(70, 12, 220, "Name:", &NAMES.map(|n| n.0), 6);
-    let mut levels = Frame::new(70, 40, 220, 40, None);
-    levels.set_align(Align::Left | Align::Inside | Align::Wrap);
-    levels.set_label_size(PX);
-    let preset = |i: i32| OutlinePreset::from_u8(NAMES[i.clamp(0, 6) as usize].1).unwrap_or(OutlinePreset::Legal);
-    let mut list = name.clone();
-    let describe = move |f: &mut Frame, i: i32| f.set_label(&format!("Levels: {}", sample_levels(preset(i))));
-    describe(&mut levels, name.value());
-    list.set_callback(move |c| describe(&mut levels, c.value()));
-    let start = form.check(8, 84, "Start New Outline", true);
-    form.run(112).then(|| (preset(name.value()), start.value()))
-}
-
-/// The first numbers of each level, for the dialog.
-fn sample_levels(preset: OutlinePreset) -> String {
-    (1..=5u8).map(|level| wp_core::outline::format_outline_marker(preset, level, &[1; 8]) + "  ").collect()
-}
-
 /// WP's Guidelines dialog, with the guidelines wordexact draws: margins with headers and footers.
 pub fn guidelines(margins: bool) -> Option<bool> {
     let form = Form::new("Guidelines", 220, 100);
@@ -514,37 +519,4 @@ pub fn count_pages(pages: usize) {
     // There is nothing to cancel: this one only takes the Escape key.
     let hidden = Button::new(256, 76, 1, 1, None);
     run_modal(win, close, hidden);
-}
-
-/// What the Current Document Style dialog is set to.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DocumentStyle {
-    /// Left, right, top, bottom.
-    pub margins: [i32; 4],
-    pub justification: u8,
-    pub spacing_fp16: u32,
-}
-
-/// File > Document > Current Document Style: the settings the whole document starts with. WP shows
-/// its style editor here; wordexact offers the settings a document style is mostly used for and
-/// keeps any other code. `other` names those.
-pub fn document_style(now: &DocumentStyle, other: &str) -> Option<DocumentStyle> {
-    let form = Form::new("Current Document Style", 330, 250);
-    form.frame(8, 18, 314, 60, "Margins");
-    let names = ["Left:", "Right:", "Top:", "Bottom:"];
-    let margins: [Input; 4] = std::array::from_fn(|i| {
-        let (x, y) = (70 + 150 * (i as i32 % 2), 24 + 26 * (i as i32 / 2));
-        form.length(x, y, 70, names[i], now.margins[i])
-    });
-    let kinds = ["Left", "Full", "Center", "Right", "All"];
-    let justification = form.choice(100, 90, 120, "Justification:", &kinds, now.justification.min(4).into());
-    let spacing = form.text(100, 118, 60, "Line Spacing:", &format!("{}", f64::from(now.spacing_fp16) / 65_536.0));
-    form.note(8, 146, 314, 40, &if other.is_empty() { String::new() } else { format!("Other codes, kept: {other}") });
-    form.run(196).then(|| DocumentStyle {
-        margins: std::array::from_fn(|i| wpu(&margins[i], 0, 60_000, now.margins[i])),
-        justification: justification.value().clamp(0, 4) as u8,
-        spacing_fp16: spacing.value().trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite()).map_or(now.spacing_fp16, |v| {
-            (v.clamp(0.5, 8.0) * 65_536.0).round() as u32
-        }),
-    })
 }

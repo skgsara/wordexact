@@ -80,7 +80,8 @@ def alike(a: str, b: str) -> bool:
     """Equal but for what WP does by itself: a capital at the start of a sentence, line ends of its own (CF, D0 01)
     and the long form of a line end (D0 04 for CC, both a Hard Return)."""
     def plain(t: str) -> str:
-        t = t.replace("<8C>", "")
+        t = re.sub(r"<8C><88>(?=<D0 04)", "", t).replace("<8C>", "")
+        t = re.sub(r"<DD 08[^>]*><DD 09[^>]*>$", "", t)  # WP closes the last style only when it needs to
         t = re.sub(r"<D0 04[^>]*>", "|", t)
         t = re.sub(r"<CF>|<D0 01[^>]*>", "_", t)
         return re.sub(r"<[^>]*>|[^<]", lambda m: m[0] if m[0][0] == "<" else m[0].lower(), t)

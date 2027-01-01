@@ -10,7 +10,7 @@ use crate::atomic_file::{atomic_write, backup_original};
 use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
     InlineNumberKind, PartNumber, PartNumberOp,
-    Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefList, DefToa, DefToc,
+    Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefToa, DefToc,
     GraphicsBoxDef, HeaderFooterKind, HeaderFooterOccurrence, HyperlinkDef, NoteKind,
     PageNumberMethod, PageNumberPosition, RawVariableFunction, TabAlign, TabSetDef, TabStop,
     TocPageFormat, Token, WatermarkKind,
@@ -18,7 +18,7 @@ use crate::codes::{
 use crate::compare::{compare_documents, remove_compare_markings, CompareOptions, RemoveMarkingsMode};
 use crate::convert::{detect_format, export_document, import_document, DocumentFormat};
 use crate::document::{CaseMode, Document, FindOptions};
-use crate::generate::{condense_master_document_with, CondenseOptions, expand_master_document, generate_document};
+use crate::generate::{condense_master_document_with, CondenseOptions, expand_master_document};
 use crate::layout::{layout_document_pages, FallbackMetrics, Justification, LayoutOptions};
 use crate::dates::{date_format_from_text, DateTime};
 use crate::merge_codes::{
@@ -1706,6 +1706,7 @@ struct Interpreter {
     line_goal: Option<(usize, i32)>,
     graphics: Option<crate::macro_graphics::Draft>,
     format: Option<crate::macro_format::Draft>,
+    outline: Option<crate::macro_refs::OutlineDraft>,
     messages: Vec<String>,
     unknown_commands: Vec<String>,
     keep_blank_merge_lines: bool,
@@ -1736,6 +1737,7 @@ impl Interpreter {
             line_goal: None,
             graphics: None,
             format: None,
+            outline: None,
             messages: Vec::new(),
             unknown_commands: Vec::new(),
             keep_blank_merge_lines: false,
@@ -2693,6 +2695,18 @@ impl Interpreter {
         if crate::macro_tables::run_grid(&lower, &args, host) {
             return Ok(());
         }
+        if lower == "tocdefine" {
+            let list = raw_args.iter().find_map(|a| match &a.expr {
+                Expr::List(items) => Some(items),
+                _ => None,
+            });
+            let levels = list.into_iter().flatten().map(|e| self.eval_expr(e, host)).collect::<Result<Vec<_>, _>>()?;
+            crate::macro_refs::define_contents(&args, &levels, host);
+            return Ok(());
+        }
+        if crate::macro_refs::run(&mut self.outline, &lower, &args, host) {
+            return Ok(());
+        }
 
         if !creates_box_from_file(&args)
             && crate::macro_graphics::run(&mut self.graphics, &lower, &args, host.document_mut())
@@ -2789,7 +2803,7 @@ impl Interpreter {
             }
             "hardreturn" | "hrt" => {
                 self.delete_active_selection(host);
-                host.document_mut().insert_token(Token::HardReturn);
+                host.document_mut().press_enter_key();
             }
             "tabkey" if host.document().table_context_at_cursor().is_some() => {
                 host.document_mut().table_move_next_cell(true);
@@ -4056,7 +4070,7 @@ impl Interpreter {
                 }
             }
             "listmark" => {
-                let name = Self::arg(&args, &["name"], 0).map(MacroValue::as_string).unwrap_or_default();
+                let name = Self::arg(&args, &["listname", "name"], 0).map(MacroValue::as_string).unwrap_or_default();
                 let cursor = host.document().cursor();
                 let (lo, hi) = match host.selection_anchor() {
                     Some(a) => (a, cursor),
@@ -4064,10 +4078,6 @@ impl Interpreter {
                 };
                 host.document_mut().mark_list_range(&name, lo, hi);
                 host.set_selection_anchor(None);
-            }
-            "listdefinition" => {
-                let name = Self::arg(&args, &["name"], 0).map(MacroValue::as_string).unwrap_or_default();
-                host.document_mut().insert_def_list(&DefList { name, ..DefList::default() });
             }
             "indexmark" | "marktextindex" => {
                 let heading = Self::arg(&args, &["heading"], 0)
@@ -4140,13 +4150,21 @@ impl Interpreter {
                 host.document_mut().insert_cross_ref(&kind, &target);
             }
             "generatedoc" | "generate" => {
-                let _ = generate_document(
-                    host.document_mut(),
-                    &FallbackMetrics,
-                    &LayoutOptions::default(),
-                );
+                let base = host.doc_path().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
+                let mut work = crate::generate::Generator::start(host.document_mut(), base.as_deref());
+                while !work.is_done() {
+                    let laid_out = host.laid_out();
+                    work.pass(host.document_mut(), |doc| {
+                        laid_out.unwrap_or_else(|| {
+                            std::sync::Arc::new(layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default()))
+                        })
+                    });
+                }
+                for file in &work.missing {
+                    host.log_message(&format!("{name}: the concordance file {file} was not found"));
+                }
             }
-            "subdocinclude" | "subdocumentinclude" => {
+            "subdocumentinclude" => {
                 if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
                     host.document_mut().insert_subdoc_link(&v.as_string());
                 }
@@ -4174,6 +4192,7 @@ impl Interpreter {
                     save_subdocs: save,
                     overwrite_changed: overwrite,
                     discard_unsaved: discard,
+                    ..CondenseOptions::default()
                 };
                 let rep = condense_master_document_with(host.document_mut(), Path::new(&dir), options)?;
                 if !rep.missing_paths.is_empty() {
@@ -4696,11 +4715,7 @@ impl Interpreter {
             "exportpdf" | "exportpostscript" => {
                 if let Some(v) = Self::arg(&args, &["filename", "path", "out"], 0) {
                     let p = v.as_string();
-                    let dl = layout_document_pages(
-                        host.document(),
-                        &FallbackMetrics,
-                        &LayoutOptions::default(),
-                    );
+                    let dl = laid_out_by(host);
                     let bytes = if lower == "exportpdf" {
                         crate::export::export_pdf_document(&dl)
                     } else {
@@ -4719,11 +4734,7 @@ impl Interpreter {
                     .unwrap_or(true);
                 let spool_to_file = Self::arg(&args, &["outfile", "spool"], 3)
                     .map(|v| std::path::PathBuf::from(v.as_string()));
-                let dl = layout_document_pages(
-                    host.document(),
-                    &FallbackMetrics,
-                    &LayoutOptions::default(),
-                );
+                let dl = laid_out_by(host);
                 print_document_layout(
                     &dl,
                     None,
@@ -4749,6 +4760,13 @@ impl Interpreter {
         }
         Ok(())
     }
+}
+
+/// The document of `host` laid out with its own fonts, or with rough widths if it has none.
+fn laid_out_by(host: &dyn MacroHost) -> std::sync::Arc<crate::layout::DocumentLayout> {
+    host.laid_out().unwrap_or_else(|| {
+        std::sync::Arc::new(layout_document_pages(host.document(), &FallbackMetrics, &LayoutOptions::default()))
+    })
 }
 
 fn file_error(command: &str, path: &str, err: impl std::fmt::Display) -> MacroError {

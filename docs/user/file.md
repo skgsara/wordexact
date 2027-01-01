@@ -30,16 +30,14 @@ See [Files and formats](files.md) for what happens when a disk is full.
 A master document holds links to other documents, its subdocuments, such as the chapters of a book.
 
 - **Document > Subdocument...** puts a link to a document at the cursor.
-- **Document > Expand Master...** brings in the text of the subdocuments.
-- **Document > Condense Master...** takes it out again, and can save it to the files it came from.
-
-All three open the same dialog.
+- **Document > Expand Master...** brings in the text of the subdocuments you mark.
+- **Document > Condense Master...** takes it out again, and saves it to the files it came from. You choose both for each subdocument.
 
 ## Settings of the whole document
 <!-- index: Default Font; Current Document Style; Redline Method; font of the document -->
 
 - **Document > Default Font...** sets the font the document starts with. Headers, footers and notes use it too.
-- **Document > Current Document Style...** sets the margins, justification and line spacing the document starts with.
+- **Document > Current Document Style...** opens the codes the whole document starts with in a window of its own, the Styles Editor. Choose margins, a font or line spacing in the menus there, and press OK in the bar. Cancel leaves the style as it was.
 - **Document > Redline Method...** chooses how redlined text is marked on paper: in the printer's own way, or with a character beside the line.
 
 ## Compare documents

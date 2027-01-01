@@ -2,7 +2,7 @@
 //! and recorded as WP's macro commands. See docs/re/37-format-commands.md.
 
 use crate::border_forms::{self, BorderChoice, DropCapChoice};
-use crate::format_forms::{self as forms, LineNumberingChoice, NumberFont, OverstrikeAnswer, DocumentStyle, QuickFormatWhat, Typesetting};
+use crate::format_forms::{self as forms, LineNumberingChoice, NumberFont, OverstrikeAnswer, QuickFormatWhat, Typesetting};
 use crate::note_forms::{self, NoteNumberChange};
 use crate::wp_dialogs;
 use crate::state::AppState;
@@ -13,9 +13,10 @@ use wp_core::drop_cap::DropCap;
 use wp_core::line_number::LineNumbering;
 use wp_core::note_options::{NoteOptions, SeparatorPlace};
 use wp_core::print::DuplexMode;
+use wp_core::style_contents::EditedStyle;
 use wp_core::two_sided::TwoSided;
 use wp_core::typesetting::PrinterCommand;
-use wp_core::{line_styles, AdvanceKind, Attribute, Document, NoteKind, NoteNumbering, PageNumberMethod, RedlineMethod, Token, Wpu};
+use wp_core::{line_styles, AdvanceKind, Attribute, Document, NoteKind, NoteNumbering, PageNumberMethod, RedlineMethod, Token};
 use wp_core::codes::{RawVariableFunction, StyleMarkerKind};
 
 /// The look of text that QuickFormat gives to text selected next.
@@ -53,14 +54,12 @@ pub enum FormatAction {
     WordLetterSpacing,
     ManualKerning,
     DefaultFont,
-    CurrentStyle,
     RedlineMethod,
     TwoSided,
     CountPages,
     NoteNumber(NoteKind),
     NoteOptions(NoteKind),
     QuickFormat,
-    DefineOutline,
     Guidelines,
     ToggleHiddenText,
     ToggleGraphics,
@@ -310,47 +309,6 @@ fn line_numbering_command(new: &LineNumberingChoice) -> String {
     text + ")"
 }
 
-/// The document style as far as its dialog shows it, and its other codes.
-fn document_style(doc: &Document) -> (DocumentStyle, Vec<Token>) {
-    let mut style = DocumentStyle { margins: [1200; 4], justification: 0, spacing_fp16: 65_536 };
-    let mut other = Vec::new();
-    for code in doc.initial_codes() {
-        match &*code.typed() {
-            Token::MarginLeft(w) => style.margins[0] = w.0,
-            Token::MarginRight(w) => style.margins[1] = w.0,
-            Token::MarginTop(w) => style.margins[2] = w.0,
-            Token::MarginBottom(w) => style.margins[3] = w.0,
-            Token::RawVariable(rv) => {
-                if let Some(kind) = rv.justification_code() {
-                    style.justification = kind;
-                } else if let Some(spacing) = rv.line_spacing_fp16() {
-                    style.spacing_fp16 = spacing;
-                } else {
-                    other.push(code);
-                }
-            }
-            t if t.is_unseen_mark() => {}
-            _ => other.push(code),
-        }
-    }
-    (style, other)
-}
-
-/// Codes for what is not WP's default.
-fn document_style_codes(style: &DocumentStyle) -> Vec<Token> {
-    let [l, r, t, b] = style.margins.map(Wpu);
-    let margins = [Token::MarginLeft(l), Token::MarginRight(r), Token::MarginTop(t), Token::MarginBottom(b)];
-    let mut codes: Vec<Token> =
-        margins.into_iter().zip(style.margins).filter(|(_, w)| *w != 1200).map(|(code, _)| code).collect();
-    if style.justification != 0 {
-        codes.push(Token::RawVariable(RawVariableFunction::justification(style.justification)));
-    }
-    if style.spacing_fp16 != 65_536 {
-        codes.push(Token::RawVariable(RawVariableFunction::line_spacing(style.spacing_fp16)));
-    }
-    codes
-}
-
 fn first_letter(doc: &Document, lo: usize, hi: usize) -> usize {
     (lo..hi.min(doc.tokens().len())).find(|&i| matches!(&doc.tokens()[i], Token::Char(_))).unwrap_or(lo)
 }
@@ -598,18 +556,6 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
             let command = format!("DocInitialFont (Name: {}; PointSize: {})", quoted(&new.family), size / 3);
             state.borrow_mut().format_edit("Default Font", command, |doc, _| doc.set_initial_font(&new.family, size));
         }
-        FormatAction::CurrentStyle => {
-            let (now, other) = document_style(state.borrow().document());
-            let names: String = {
-                let st = state.borrow();
-                other.iter().filter_map(|t| st.document().reveal_label_for_token(t)).collect()
-            };
-            let Some(new) = forms::document_style(&now, &names).filter(|new| *new != now) else { return false };
-            let codes = document_style_codes(&new).into_iter().chain(other).collect::<Vec<_>>();
-            state.borrow_mut().apply_m1_edit("Current Document Style", |doc, _| {
-                doc.set_initial_codes(&codes);
-            });
-        }
         FormatAction::RedlineMethod => {
             let now = state.borrow().document().redline_method();
             let Some((method, mark)) = forms::redline_method(now).filter(|new| *new != now) else { return false };
@@ -654,10 +600,19 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
         }
         FormatAction::NoteOptions(kind) => {
             let now = state.borrow().document().note_options_at_cursor(kind);
-            let Some(new) = note_forms::note_options(kind, &now).filter(|new| *new != now) else { return false };
+            let Some((new, style)) = note_forms::note_options(kind, &now) else { return false };
+            let edit_style = |state: &Rc<RefCell<AppState>>| {
+                let Some(in_note) = style else { return };
+                state.borrow_mut().open_style_view(EditedStyle::NoteNumber { kind, in_note });
+            };
+            if new == now {
+                edit_style(state);
+                return style.is_some();
+            }
             let command = note_options_command(kind, &now, &new);
             let start = state.borrow().page_start();
             state.borrow_mut().format_edit("Note Options", command, |doc, _| doc.set_note_options(kind, &new, start));
+            edit_style(state);
         }
         FormatAction::QuickFormat => {
             if state.borrow_mut().stop_quick_format() {
@@ -666,16 +621,6 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
             let Some(what) = forms::quick_format() else { return false };
             state.borrow_mut().start_quick_format(what);
             return state.borrow_mut().apply_quick_format();
-        }
-        FormatAction::DefineOutline => {
-            let Some((preset, restart)) = forms::define_outline() else { return false };
-            state.borrow_mut().apply_m1_edit("Define Outline", |doc, _| {
-                let before = doc.cursor();
-                doc.insert_outline_define(preset, None);
-                if !restart && doc.cursor() == before + 2 {
-                    doc.remove_code(before + 1);
-                }
-            });
         }
         FormatAction::Guidelines => {
             let now = state.borrow().config().show_margin_guides;

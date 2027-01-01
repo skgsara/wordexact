@@ -394,6 +394,11 @@ impl Document {
     pub fn press_tab_key(&mut self, place: TabKeyPlace) {
         self.leave_expansion();
         self.cursor = self.cursor.max(self.min_cursor());
+        // At the start of an item the key moves it one level down.
+        if self.is_at_item_start() {
+            self.demote_outline_at_cursor();
+            return;
+        }
         let flush = |sub: u8| is_flush_right(sub);
         if self.alignment_code_before(self.cursor).is_some_and(|(_, sub)| flush(sub)) {
             return;

@@ -1,0 +1,229 @@
+//! Outline definitions of the user: WP's Define Outline dialog with Create, Edit and Options
+//! (`docs/re/40-tools-menu.md`).
+
+use super::Document;
+use crate::codes::{RawVariableFunction, StyleMarkerKind, Token};
+use crate::outline::{OutlineState, OutlineStylePacket};
+use crate::wpd::{StyleKind, PACKET_OUTLINE_STYLE};
+
+/// System number of WP's paragraph style `Level 1`; the other seven follow.
+const LEVEL_1: u32 = 0xB4;
+
+impl Document {
+    /// The outline definitions this document holds, each name once.
+    pub fn outline_definitions(&self) -> Vec<(u16, OutlineStylePacket)> {
+        let mut out: Vec<(u16, OutlineStylePacket)> = Vec::new();
+        for p in self.wpd_prefix().iter().flat_map(|p| &p.packets) {
+            let Some(def) = p.parse_outline_style() else { continue };
+            match out.iter_mut().find(|(_, d)| d.name.eq_ignore_ascii_case(&def.name)) {
+                // The last one is the one in force for new items.
+                Some(old) => *old = (p.id, def),
+                None => out.push((p.id, def)),
+            }
+        }
+        out.sort_by_key(|(_, d)| d.name.to_lowercase());
+        out
+    }
+
+    /// Store `def` in the document, in place of definition `old`. Codes that start an outline with
+    /// `old` take the new settings, and the numbers of its items are written again.
+    pub fn store_outline_definition(&mut self, def: &OutlineStylePacket, old: Option<u16>) -> u16 {
+        let data = crate::wpd::PrefixPacket::make_outline_style(def);
+        let prefix = self.wpd_prefix_for_edit();
+        let Some(pid) = old else {
+            let pid = prefix.append_packet(0x09, PACKET_OUTLINE_STYLE, 1, data);
+            self.note_prefix_mutated();
+            return pid;
+        };
+        if let Some(p) = prefix.packets.iter_mut().find(|p| p.id == pid) {
+            p.data = data;
+        }
+        self.note_prefix_mutated();
+        let starts: Vec<usize> = (0..self.tokens.len())
+            .filter(|&i| matches!(&self.tokens[i], Token::RawVariable(v) if v.outline_define().is_some_and(|d| d.0 == Some(pid))))
+            .collect();
+        for i in starts {
+            self.replace_code(i, Token::RawVariable(RawVariableFunction::outline_define_code(pid, def)));
+        }
+        self.renumber_outline_items();
+        pid
+    }
+
+    /// Start an outline with a stored definition at the cursor; `restart` begins at 1 again. WP
+    /// writes the code for that only where an item has been counted.
+    pub fn begin_outline(&mut self, pid: u16, restart: bool) -> bool {
+        let Some(def) = self.wpd_prefix().and_then(|p| p.outline_style_by_pid(pid)) else { return false };
+        let codes = RawVariableFunction::outline_start_codes(pid, &def).map(Token::RawVariable);
+        let counted = self.outline_state_at(self.cursor).counts != [0; 8];
+        self.insert_tokens(if restart && counted { &codes } else { &codes[..1] });
+        true
+    }
+
+    /// Remove a definition no code uses.
+    pub fn delete_outline_definition(&mut self, pid: u16) -> bool {
+        let used = |t: &Token| matches!(t, Token::RawVariable(v) if v.outline_define().is_some_and(|d| d.0 == Some(pid)));
+        if self.tokens.iter().any(used) {
+            return false;
+        }
+        if let Some(p) = self.wpd_prefix_for_edit().packets.iter_mut().find(|p| p.id == pid) {
+            (p.packet_type, p.flags) = (0, 0);
+            p.data.clear();
+        }
+        self.note_prefix_mutated();
+        true
+    }
+
+    /// Take the user's outline definitions of another document over; the names that came.
+    pub fn retrieve_outline_definitions(&mut self, from: &Document) -> Vec<String> {
+        let mine = self.outline_definitions();
+        let mut names = Vec::new();
+        for (_, mut def) in from.outline_definitions().into_iter().filter(|(_, d)| !d.is_system()) {
+            def.styles = [0; 8]; // they are packets of the other document
+            let old = mine.iter().find(|(_, d)| d.name.eq_ignore_ascii_case(&def.name)).map(|d| d.0);
+            self.store_outline_definition(&def, old);
+            names.push(def.name);
+        }
+        names
+    }
+
+    /// The definition and the numbers that an item at `pos` belongs to.
+    pub(super) fn outline_in_force(&self, pos: usize) -> Option<(OutlineState, OutlineStylePacket)> {
+        let state = self.outline_state_at(pos);
+        let def = self.wpd_prefix()?.outline_style_by_pid(state.pid?)?;
+        Some((state, def))
+    }
+
+    /// The codes of an item in WP's style `Level n`, and its end codes; `None` where the
+    /// definition has numbers only.
+    fn level_style_codes(&mut self, pos: usize, level: u8) -> Option<[Vec<Token>; 2]> {
+        let (mut state, def) = self.outline_in_force(pos)?;
+        if !def.uses_level_styles() {
+            return None;
+        }
+        crate::outline::advance_outline_counts(&mut state.counts, level);
+        let own = def.styles[usize::from(level) - 1];
+        if let Some(style) = self.wpd_prefix()?.packet_by_id(own).and_then(|p| p.parse_style_data()) {
+            return Some([RawVariableFunction::para_style_on_tokens(&style), RawVariableFunction::para_style_off_tokens(&style)]);
+        }
+        let indent = || Token::RawVariable(RawVariableFunction::hard_left_indent());
+        let codes = |number: Vec<Token>| {
+            let mut out: Vec<Token> = (1..level).map(|_| indent()).collect();
+            out.extend(number);
+            out.push(indent());
+            out
+        };
+        let shown = codes(crate::outline::outline_item_tokens(&state, &def, level));
+        // The style itself shows the number 0.
+        let none = OutlineState { counts: [0; 8], ..state.clone() };
+        let in_style = codes(crate::outline::outline_item_tokens(&none, &def, level));
+        let id = LEVEL_1 + u32::from(level) - 1;
+        let prefix = self.ensure_wpd_prefix_mut();
+        let known = prefix.packets.iter().filter_map(|p| p.parse_style_data()).find(|d| d.system_id == Some(id));
+        let pid = match known {
+            Some(d) => {
+                prefix.update_style_data_packet(d.pid, &[], &in_style, &[], &[]);
+                d.pid
+            }
+            None => {
+                prefix.add_style_data_packet(&format!("Level {level}"), StyleKind::Paragraph, &[], &in_style, &[], &[]).0
+            }
+        };
+        let mut style = prefix.packet_by_id(pid)?.parse_style_data()?;
+        style.on_part2 = shown;
+        Some([RawVariableFunction::para_style_on_tokens(&style), RawVariableFunction::para_style_off_tokens(&style)])
+    }
+
+    /// Make the paragraph at the cursor an item in the style of its level. `false` where items are
+    /// numbers without a style.
+    pub(super) fn insert_level_style(&mut self, level: u8) -> bool {
+        self.cursor = self.cursor.max(self.min_cursor());
+        let Some([on, off]) = self.level_style_codes(self.cursor, level) else { return false };
+        for para in self.paragraphs_in(self.cursor, self.cursor).into_iter().rev() {
+            self.set_paragraph_style(para, &on, &off);
+        }
+        self.enter_paragraph_style();
+        true
+    }
+
+    /// Begin codes of the `Level n` style of the paragraph at the cursor, and the level.
+    fn level_style_codes_here(&self) -> Option<(std::ops::Range<usize>, u8)> {
+        let start = self.open_paragraph_style(self.cursor)?;
+        let Token::RawVariable(v) = &self.tokens[start] else { return None };
+        let id = self.wpd_prefix()?.packet_by_id(v.style_marker()?.1?)?.parse_style_data()?.system_id?;
+        let level = id.checked_sub(LEVEL_1).filter(|n| *n < 8)? as u8 + 1;
+        Some((start..self.para_style_codes_end(start)?, level))
+    }
+
+    /// Level of the item in which the cursor is, where items have a style of their own.
+    pub fn outline_item_level(&self) -> Option<u8> {
+        self.level_style_codes_here().map(|(_, level)| level)
+    }
+
+    /// Whether the cursor stands at the start of an item's text.
+    pub fn is_at_item_start(&self) -> bool {
+        let shown = |r: std::ops::Range<usize>| self.tokens.iter_range(r).any(|t| t.to_plain_text().is_some());
+        self.level_style_codes_here().is_some_and(|(codes, _)| !shown(codes.end.min(self.cursor)..self.cursor))
+    }
+
+    /// The Enter key. In an item WP 8.1 makes the next item of the same level; in an item without
+    /// text it moves the item down and leaves an empty line in front of it.
+    pub fn press_enter_key(&mut self) {
+        let Some((codes, level)) = self.level_style_codes_here() else {
+            return self.insert_token(Token::HardReturn);
+        };
+        let end = (codes.end..self.tokens.len())
+            .find(|&i| self.style_kind(i) == Some(StyleMarkerKind::ParaEndOn) || self.tokens[i].is_paragraph_end())
+            .unwrap_or(self.tokens.len());
+        if !self.tokens.iter_range(codes.end..end).any(|t| t.to_plain_text().is_some()) {
+            self.splice_tokens_raw(codes.start, codes.start, vec![Token::HardReturn]);
+            self.cursor += 1;
+            return;
+        }
+        self.insert_token(Token::HardReturn);
+        if self.outline_item_level().is_none() {
+            self.insert_level_style(level);
+        }
+        self.renumber_outline_items();
+    }
+
+    /// Make the item at the cursor plain text (WP's `OutlineChangeToBodyText`).
+    pub fn outline_item_to_text(&mut self) -> bool {
+        let Some((codes, _)) = self.level_style_codes_here() else { return false };
+        let Some(para) = self.paragraphs_in(codes.start, codes.start).into_iter().next() else { return false };
+        self.set_paragraph_style(para, &[], &[]);
+        self.renumber_outline_items();
+        true
+    }
+
+    /// Write the numbers of all items as they are now.
+    pub(super) fn renumber_outline_items(&mut self) {
+        let Some(prefix) = self.wpd_prefix() else { return };
+        let definitions: std::collections::BTreeMap<u16, OutlineStylePacket> =
+            prefix.packets.iter().filter_map(|p| Some((p.id, p.parse_outline_style()?))).collect();
+        let mut state = OutlineState::default();
+        let mut changed: Vec<(usize, usize, Vec<Token>)> = Vec::new();
+        for i in 0..self.tokens.len() {
+            let Token::RawVariable(v) = &self.tokens[i] else { continue };
+            let level = v.outline_item_on();
+            if !state.apply(v) {
+                continue;
+            }
+            let (Some(level), Some(def)) = (level, state.pid.and_then(|pid| definitions.get(&pid))) else { continue };
+            let off = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_outline_item_off());
+            let Some(len) = self.tokens.iter_range(i..self.tokens.len()).take(64).position(off) else { continue };
+            let new = crate::outline::outline_item_tokens(&state, def, level);
+            if !self.tokens.iter_range(i..i + len + 1).eq(new.iter()) {
+                changed.push((i, i + len + 1, new));
+            }
+        }
+        for (start, end, new) in changed.into_iter().rev() {
+            let new_end = start + new.len();
+            self.splice_tokens_raw(start, end, new);
+            if self.cursor >= end {
+                self.cursor = self.cursor - end + new_end;
+            } else if self.cursor > start {
+                self.cursor = new_end;
+            }
+        }
+    }
+}

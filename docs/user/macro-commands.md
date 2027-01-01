@@ -29,7 +29,7 @@ These are the commands wordexact carries out. Any other command is skipped, and 
 
 ## Notes, lists and references
 
-`CounterDecrement`, `CounterDisplay`, `CounterIncrement`, `CrossRefMarkTarget`, `EndnoteCreate`, `EndnotePlacement`, `FootnoteCreate`, `Generate`, `GenerateDoc`, `IndexMark`, `ListDefinition`, `ListMark`, `SubdocInclude`, `ToAMarkShortForm`, `ToCMark`
+`CounterDecrement`, `CounterDisplay`, `CounterIncrement`, `CrossRefMarkReference`, `CrossRefMarkTarget`, `EndnoteCreate`, `EndnotePlacement`, `FootnoteCreate`, `Generate`, `GenerateDoc`, `IndexDefinition`, `IndexMark`, `ListDefinition`, `ListDefinitionCreate`, `ListDefinitionDelete`, `ListDefinitionEditBox`, `ListDefinitionMode`, `ListDefinitionRename`, `ListDefinitionRetrieve`, `ListDefinitionStyle`, `ListMark`, `MasterDocCondense`, `MasterDocExpand`, `OutlineBeginNew`, `OutlineChangeToBodyText`, `OutlineFamilyDemote`, `OutlineFamilyPromote`, `OutlineParagraphDemote`, `OutlineParagraphPromote`, `OutlineStyleCopy`, `OutlineStyleCreate`, `OutlineStyleDelete`, `OutlineStyleDescription`, `OutlineStyleEditBegin`, `OutlineStyleEditEnd`, `OutlineStyleLevel`, `OutlineStyleNumberFormat`, `OutlineStyleNumbersOnly`, `OutlineStyleRename`, `OutlineStyleRetrieve`, `OutlineStyleSelect`, `SubdocInclude`, `ToADefinition`, `ToADefinitionCombine`, `ToADefinitionCreate`, `ToADefinitionDelete`, `ToADefinitionMode`, `ToADefinitionRename`, `ToADefinitionRetrieve`, `ToADefinitionStyle`, `ToADefinitionUnderline`, `ToAEditSection`, `ToAEditShortForm`, `ToAMark`, `ToAMarkShortForm`, `ToCDefine`, `ToCMark`
 
 ## Tables
 

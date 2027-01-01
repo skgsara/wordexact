@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Drive the real wp-gui in Xvfb through the commands of the Tools menu (docs/re/40-tools-menu.md).
+
+Each check works as a person does, with the menus, bars and dialogs, and reads the result from the
+saved file. Pictures of the dialogs go to --shots.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import test_phase14_gui_xvfb as P
+
+
+class Tools(P.Phase14):
+    BAR_Y = 102  # the middle of a tool's bar below the top of the window
+
+    def state(self, path: Path, *cmds: dict) -> list[dict]:
+        """Answers of `wp-cli json` for a saved document."""
+        script = self.tmp / "ask.jsonl"
+        script.write_text("".join(json.dumps(c) + "\n" for c in ({"cmd": "open_wpd", "path": str(path)}, *cmds)))
+        out = subprocess.check_output([str(self.cli), "json", "--script", str(script)], env=self.env, text=True)
+        return [json.loads(line) for line in out.splitlines()][1:]
+
+    def bar(self, g: P.Gui, x: int) -> None:
+        """Click on the bar."""
+        gx, gy, _, _ = self.geometry(g)
+        g.run("mousemove", gx + x, gy + self.BAR_Y)
+        g.run("click", 1)
+        g.run("mousemove", gx + x, gy + 300)  # a QuickTip would count as a window
+        time.sleep(0.4)
+
+    def give(self, g: P.Gui, title: str, *fills: tuple, shot: str = "") -> None:
+        """Like `answer`, where another dialog comes back."""
+        wid = g.dialog(title, 5.0)
+        for x, y, text in fills:
+            self.fill(g, wid, x, y, text)
+        if shot:
+            g.shot(shot)
+        g.key("Return")
+
+    def reference(self, g: P.Gui, index: int) -> None:
+        self.menu(g, "t", "f", sub=index)
+        time.sleep(0.4)
+
+    def lists(self) -> str:
+        """The bar and the dialogs of a list: create, mark, insert, generate."""
+        doc = self.make("lists.wpd", {"cmd": "insert_text", "text": "First words\nSecond words\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        self.reference(g, 0)
+        g.shot("bar_list")
+        self.bar(g, 281)  # Define...
+        wid = g.dialog("Define List")
+        g.shot("define_list_empty")
+        self.click_in(g, wid, 450, 37)  # Create...
+        self.give(g, "Create List", (200, 18, "Figures"), shot="create_list")
+        wid = g.dialog("Define List")
+        g.shot("define_list")
+        self.click_in(g, wid, 450, 73)  # Edit...
+        wid = g.dialog("Edit List")
+        self.click_in(g, wid, 220, 119)  # Page Numbering...
+        sub = g.dialog("Page Number Format")
+        self.click_in(g, sub, 20, 43)
+        self.fill(g, sub, 80, 70, "p. [Pg #]")
+        g.shot("page_number_format")
+        g.key("Return")
+        g.dialog("Edit List")
+        g.key("Return")
+        wid = g.dialog("Define List")
+        g.key("Escape")
+        g.no_dialog()
+        g.key("ctrl+Home", "shift+End")
+        self.bar(g, 130)
+        g.key("ctrl+a")
+        g.run("type", "Figures")
+        self.bar(g, 228)  # Mark
+        g.key("ctrl+End")
+        self.bar(g, 281)
+        wid = g.dialog("Define List")
+        g.key("Return")  # Insert
+        g.no_dialog()
+        g.key("ctrl+F9")
+        self.answer(g, "Generate", shot="generate")
+        time.sleep(0.5)
+        codes, _ = self.saved(g, doc)
+        assert "First words[" in codes and "First words" in codes.split("[Def Mark", 1)[1], codes
+        text = self.state(doc, {"cmd": "list_references"})[0]
+        assert text["lists"] == ["Figures"] and text["definitions"][0]["page_format"] == "p. [Pg #]", text
+        out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(doc)], env=self.env)
+        plain = json.loads(out)["plain_text"]
+        assert "First wordsp. 1" in plain.replace("\t", ""), plain
+        shutil.copy(doc, self.shots / "lists.wpd")
+        return "OK (Create, Edit with page format, Mark, Insert, Generate)"
+
+    def index(self) -> str:
+        """Index marks from the bar, and a concordance."""
+        words = self.make("words.wpd", {"cmd": "insert_text", "text": "pears\napples\n"})
+        doc = self.make("index.wpd", {"cmd": "insert_text", "text": "Some apples and pears.\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+Home", "ctrl+shift+Right")
+        self.reference(g, 1)
+        g.shot("bar_index")
+        self.bar(g, 471)  # Mark: the selected word is the heading
+        g.key("ctrl+End")
+        self.bar(g, 524)  # Define...
+        self.answer(g, "Define Index", (120, 277, words.name), shot="define_index")
+        g.key("ctrl+F9")
+        self.answer(g, "Generate")
+        time.sleep(0.5)
+        codes, data = self.saved(g, doc)
+        plain = self.plain(doc)
+        rows = [line for line in plain.splitlines() if line]
+        assert rows[1:] == ["apples1", "pears1", "Some1"], rows
+        assert data.count(bytes([0xD4, 0x14])) == 2, "WP's mark for each word of the concordance"
+        return f"OK ({rows[1:]})"
+
+    def plain(self, doc: Path) -> str:
+        out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(doc)], env=self.env)
+        return json.loads(out)["plain_text"]
+
+    def crossref(self) -> str:
+        """Mark Target and Mark Reference, with another kind of reference."""
+        doc = self.make("xref.wpd", {"cmd": "insert_text", "text": "See \nmore"}, {"cmd": "press_key", "key": "ctrl+enter"},
+                        {"cmd": "insert_text", "text": "Target"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        self.reference(g, 2)
+        self.bar(g, 360)
+        g.run("type", "place")
+        g.shot("bar_crossref")
+        self.bar(g, 600)  # Mark Target
+        g.key("ctrl+Home", "End")
+        self.bar(g, 505)  # Mark Reference
+        g.key("ctrl+F9")
+        self.answer(g, "Generate")
+        time.sleep(0.5)
+        codes, _ = self.saved(g, doc)
+        assert self.plain(doc).startswith("See 2"), self.plain(doc)
+        assert "[Target" in codes and "[Ref Pg" in codes, codes
+        return "OK (page 2)"
+
+    def contents(self) -> str:
+        """Mark 1 and Mark 2, and a table of contents with two levels."""
+        doc = self.make("toc.wpd", {"cmd": "insert_text", "text": "One\nTwo\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        self.reference(g, 3)
+        g.shot("bar_contents")
+        g.key("ctrl+Home", "shift+End")
+        self.bar(g, 210)
+        g.key("Down", "Home", "shift+End")
+        self.bar(g, 263)
+        g.key("ctrl+End")
+        self.bar(g, 483)
+        wid = g.dialog("Define Table of Contents")
+        self.click_in(g, wid, 169, 13)  # one level more
+        g.shot("define_contents")
+        g.key("Return")
+        g.no_dialog()
+        g.key("ctrl+F9")
+        self.answer(g, "Generate")
+        time.sleep(0.5)
+        self.saved(g, doc)
+        rows = [line for line in self.plain(doc).splitlines() if line]
+        assert rows == ["One", "Two", "One1", "Two1"], rows
+        return "OK (two levels)"
+
+    def authorities(self) -> str:
+        """A full form in its own window, a short form, and the table."""
+        doc = self.make("toa.wpd", {"cmd": "insert_text", "text": "Ames v. Bell rules.\nAmes again\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        self.reference(g, 4)
+        g.shot("bar_authorities")
+        g.key("ctrl+Home", "shift+ctrl+Right", "shift+ctrl+Right", "shift+ctrl+Right")
+        self.bar(g, 353)  # Create Full Form...
+        self.answer(g, "Create Full Form", (190, 18, "Cases"), (190, 48, "Ames"), shot="create_full_form")
+        time.sleep(0.6)
+        g.key("ctrl+End")
+        g.type(" (1999)")
+        g.shot("full_form_window")
+        self.bar(g, 540)  # Close
+        time.sleep(0.5)
+        g.key("ctrl+End")
+        self.bar(g, 541)  # Define...
+        wid = g.dialog("Define Table of Authorities")
+        g.shot("define_authorities")
+        self.click_in(g, wid, 450, 37)
+        self.give(g, "Create Table of Authorities", (200, 18, "Cases"), shot="create_authorities")
+        g.dialog("Define Table of Authorities")
+        g.key("Return")
+        g.no_dialog()
+        g.key("ctrl+F9")
+        self.answer(g, "Generate")
+        time.sleep(0.5)
+        self.saved(g, doc)
+        assert "Ames v. Bell  (1999)1" in self.plain(doc), self.plain(doc)
+        refs = self.state(doc, {"cmd": "list_references"})[0]
+        assert refs["full_forms"][0]["short_form"] == "Ames" and refs["sections"] == ["Cases"], refs
+        return "OK (full form edited in its window)"
+
+    def outlines(self) -> str:
+        """Define Outline: a definition of one's own; Enter and Tab in its items."""
+        doc = self.make("outl.wpd", {"cmd": "insert_text", "text": "Text\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        self.menu(g, "t", "o")
+        wid = g.dialog("Outline Define")
+        g.shot("outline_define")
+        self.click_in(g, wid, 250, 35)  # Create...
+        wid = g.dialog("Edit Outline Definition")
+        self.fill(g, wid, 200, 18, "Mine")
+        self.fill(g, wid, 215, 116, "A)")
+        g.shot("edit_outline")
+        g.key("Return")
+        g.dialog("Outline Define")
+        g.key("Return")
+        g.no_dialog()
+        self.menu(g, "i", "n")
+        self.answer(g, "Bullets")
+        codes, _ = self.saved(g, doc)
+        outlines = self.state(doc, {"cmd": "list_outlines"})[0]["outlines"]
+        mine = [o for o in outlines if o["name"] == "Mine"]
+        assert mine and mine[0]["templates"][0] == "A)", outlines
+        assert "[Outline" in codes, codes
+        return "OK (definition stored and started)"
+
+    def styles(self) -> str:
+        """The Styles Editor for the number of notes: OK keeps, Cancel leaves."""
+        doc = self.make("fn.wpd", {"cmd": "insert_text", "text": "Text"}, {"cmd": "insert_footnote", "text": "note"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+Home")
+        for keep in (False, True):
+            self.menu(g, "i", "f", sub=3)
+            wid = g.dialog("Footnote Options")
+            self.click_in(g, wid, 46, 108)  # In Text...
+            time.sleep(0.8)
+            g.key("ctrl+End")
+            g.type(")" if keep else "?")
+            g.shot("styles_editor_note")
+            # OK and Cancel stand behind "Style: Ftn#inDoc".
+            self.bar(g, 163 if keep else 210)
+            time.sleep(0.5)
+        self.saved(g, doc)
+        assert self.plain(doc) == "Text1)", self.plain(doc)
+        return "OK (1) in the text"
+
+    def master(self) -> str:
+        """Subdocument, Expand Master and Condense Master with their lists."""
+        self.make("a.wpd", {"cmd": "insert_text", "text": "Chapter A"})
+        self.make("b.wpd", {"cmd": "insert_text", "text": "Chapter B"})
+        doc = self.make("master.wpd", {"cmd": "insert_text", "text": "Master\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        for name in ("a.wpd", "b.wpd"):
+            self.menu(g, "f", "d", sub=0)
+            self.answer(g, "Include Subdocument", (120, 38, name), shot="include_subdocument")
+        self.menu(g, "f", "d", sub=1)
+        wid = g.dialog("Expand Master Document")
+        self.click_in(g, wid, 20, 54)  # not the second
+        g.shot("expand_master")
+        g.key("Return")
+        g.no_dialog()
+        time.sleep(0.5)
+        self.saved(g, doc)
+        text = self.plain(doc)
+        assert "Chapter A" in text and "Chapter B" not in text, text
+        self.menu(g, "f", "d", sub=2)
+        self.answer(g, "Condense/Save Subdocuments", shot="condense_master")
+        time.sleep(0.5)
+        self.saved(g, doc)
+        assert "Chapter" not in self.plain(doc), self.plain(doc)
+        return "OK (one of two expanded, then condensed)"
+
+    def macros(self) -> str:
+        """Record with Edit After, the macro's window with its bar, Save & Compile, Play by name."""
+        doc = self.make("mac.wpd", {"cmd": "insert_text", "text": "x\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End", "ctrl+F10")
+        wid = g.dialog("Record Macro")
+        g.run("type", "first")
+        self.click_in(g, wid, 18, 67)
+        g.shot("record_macro")
+        g.key("Return")
+        g.no_dialog()
+        g.type("ab")
+        g.key("ctrl+F10")
+        time.sleep(0.6)
+        g.shot("macro_window")
+        file = self.tmp / "first.wcm"
+        assert file.exists(), "no first.wcm beside the document"
+        assert "first.wcm" in self.title(g), self.title(g)
+        g.key("ctrl+End")
+        g.type('\nType ("cd")')
+        self.bar(g, 288)  # Save & Compile
+        time.sleep(0.4)
+        source = subprocess.check_output([str(self.cli), "inspect-macro", "--macro", str(file)], env=self.env, text=True)
+        assert "cd" in source, source
+        self.bar(g, 160)  # Command Inserter...
+        wid = g.dialog("Macro Command Inserter")
+        g.run("type", "HardReturn")
+        g.shot("command_inserter")
+        g.key("Return")
+        g.no_dialog()
+        g.key("ctrl+s")
+        time.sleep(0.4)
+        g.key("ctrl+F4")
+        time.sleep(0.5)
+        g.key("alt+F10")
+        g.dialog("Play Macro")
+        g.run("type", "first")
+        g.shot("play_macro")
+        g.key("Return")
+        g.no_dialog()
+        time.sleep(0.5)
+        self.saved(g, doc)
+        assert self.plain(doc) == "x\nababcd\n", repr(self.plain(doc))
+        return "OK (recorded, edited in a window, compiled, played by name)"
+
+
+CHECKS = ("lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
+
+if __name__ == "__main__":
+    sys.exit(P.main(Tools, CHECKS, __doc__, "tools_gui"))
