@@ -21,7 +21,7 @@ pub use font::{
 pub use ft_ffi::FtError;
 pub use renderer::{
     reveal_codes_split_y, CanvasHit, DirtyRect, PageRenderer, PageScreenRect, RenderConfig,
-    RenderedView, RevealHitBox, ScaleRatio, ViewMode, INTER_PAGE_GAP_PX,
+    RenderedView, RevealHitBox, RowsMoved, ScaleRatio, ViewMode, INTER_PAGE_GAP_PX,
 };
 
 use thiserror::Error;

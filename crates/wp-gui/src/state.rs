@@ -262,6 +262,9 @@ pub struct AppState {
     renderer: PageRenderer,
     rendered_opt: Option<RenderedView>,
     last_dirty_rect: Option<DirtyRect>,
+    /// The one frame since the last draw was made by moving the rows of the frame before, so the
+    /// window can move what it shows instead of being sent every row.
+    frame_move: Option<wp_render::RowsMoved>,
     has_focus: bool,
     cursor_blink_on: bool,
     suppress_cursor: bool,
@@ -330,6 +333,7 @@ impl AppState {
             renderer,
             rendered_opt,
             last_dirty_rect: Some(initial_dirty),
+            frame_move: None,
             has_focus: true,
             cursor_blink_on: true,
             suppress_cursor,
@@ -384,6 +388,8 @@ impl AppState {
         if rect.is_empty() {
             return;
         }
+        // Whatever else changed is not part of a move of rows.
+        self.frame_move = None;
         self.last_dirty_rect = Some(match self.last_dirty_rect {
             Some(prev) => prev.union(rect),
             None => rect,
@@ -392,7 +398,19 @@ impl AppState {
 
     /// Consume and return the accumulated pixel `DirtyRect` since the last draw.
     pub fn take_last_dirty_rect(&mut self) -> Option<DirtyRect> {
+        self.frame_move = None;
         self.last_dirty_rect.take()
+    }
+
+    /// If the window shows the frame of the last draw and exactly one frame was made since, by
+    /// moving rows: how to make the new frame out of what the window shows. Consumes the dirty
+    /// rectangle too.
+    pub fn take_frame_move(&mut self) -> Option<wp_render::RowsMoved> {
+        let moved = self.frame_move.take();
+        if moved.is_some() {
+            self.last_dirty_rect = None;
+        }
+        moved
     }
 
     /// Inspect the pending pixel `DirtyRect` without clearing it.
@@ -3406,7 +3424,11 @@ impl AppState {
         if let Some(msg) = failure {
             self.set_status_message(msg);
         }
+        // Only the first frame after a draw can be a move of what the window shows.
+        let first = self.last_dirty_rect.is_none();
         self.record_dirty(dirty);
+        let moved = self.rendered_opt.as_ref().and_then(|rv| rv.moved);
+        self.frame_move = moved.filter(|_| first && failure.is_none());
     }
 
     #[cfg(test)]

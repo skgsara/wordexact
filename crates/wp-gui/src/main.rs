@@ -3760,7 +3760,8 @@ fn main() {
             if let Ok(mut guard) = st.try_borrow_mut() {
                 guard.set_scroll_y(val);
             }
-            c.redraw();
+            // The canvas moves the rows it shows and is sent only the strip that comes in.
+            c.redraw_dirty();
         });
     }
     {
@@ -3904,9 +3905,10 @@ fn main() {
             let resolved = st.active_font_info().2.unwrap_or_default();
             let ft_ver = st.freetype_version_string();
             println!(
-                "{{\"ok\":true,\"mode\":\"smoke\",\"gui_drawn\":{},\"draw_count\":{},\"width\":{},\"height\":{},\"dpi\":{},\"resolved_font\":\"{}\",\"freetype_version\":\"{}\",\"show_reveal_codes\":{},\"rgba_sha256\":\"{}\"}}",
+                "{{\"ok\":true,\"mode\":\"smoke\",\"gui_drawn\":{},\"draw_count\":{},\"frames_moved\":{},\"width\":{},\"height\":{},\"dpi\":{},\"resolved_font\":\"{}\",\"freetype_version\":\"{}\",\"show_reveal_codes\":{},\"rgba_sha256\":\"{}\"}}",
                 draws > 0,
                 draws,
+                canvas::FRAMES_MOVED_IN_WINDOW.load(std::sync::atomic::Ordering::Relaxed),
                 fb.width(),
                 fb.height(),
                 st.config().dpi,
