@@ -418,9 +418,20 @@ code at the end of its footnote must show no chip in the text and one in the foo
 (the first attempt showed none, because the length of the text inside the packet had not been
 raised; that is how the check proved itself). Table cells are part of the document text.
 Run of 2027-01-01: 27 of 27 documents passed, 6 subdocuments opened (a footnote, an endnote,
-Header A, Watermark A, a text box, a comment), none with a chip. Not opened: captions of
-boxes, equations, the codes held by a Delay code, and more than five notes or boxes of one
-document.
+Header A, Watermark A, a text box, a comment), none with a chip. More than five
+notes or boxes of one document are not opened.
+
+Captions, equations and Delay codes were added later the same day. `BoxEdit (n)` with
+`BoxCaptionEdit ()` opens a caption. For an equation `BoxContentEdit ()` opens WP's equation
+editor, which has no Reveal Codes: there the macro types `+z`, closes the editor and the box
+(`Close (Yes!)`, `BoxEnd (Save!)`), and the source in the saved file must be the old one with
+`+z` in front. No macro command opens the codes of a Delay code that is already there; two
+clicks on its `[Delay]` chip do, and the chip is found by a picture taken from a probe file of
+the run. The detector proves itself in a caption and in a Delay code too. Two documents were
+added: `captions` (a text box and an equation with captions) and `delay` (margins,
+justification, hyphenation and centred page, delayed by one page). Run: 29 of 29 documents
+passed, 15 parts opened (6 as before, 4 captions, 1 more text box, 3 equations, the Delay
+code), no chip, 4.5 minutes with two WP programs side by side (`--jobs`).
 
 ## 9. The heading that is being typed (2027-01-01)
 
