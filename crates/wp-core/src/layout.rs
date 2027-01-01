@@ -1229,7 +1229,8 @@ impl PageLayout {
         (last.token_index + 1).min(line.end_token).max(min_cursor)
     }
 
-    fn line_at_pos_wpu(&self, x_wpu: i32, y_wpu: i32) -> &LayoutLine {
+    /// The line at a place of the page, or the nearest one. The page must have lines.
+    pub fn line_at_pos_wpu(&self, x_wpu: i32, y_wpu: i32) -> &LayoutLine {
         // When multiple lines overlap vertically (table cells or multi-column lines), prefer
         // the line whose horizontal interval contains (or is closest to) `x_wpu`.
         let mut best_y_match: Option<(&LayoutLine, i32)> = None;

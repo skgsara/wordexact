@@ -14,6 +14,8 @@ pub(crate) struct Selected {
 /// A rectangle to draw in reverse video: left, top, right and bottom.
 pub(crate) struct Reversed {
     pub(crate) rect: [i32; 4],
+    /// The line of the page whose text this is.
+    pub(crate) line: Option<usize>,
     /// A whole cell: the lines of the table inside of it are drawn again, in the color of the paper.
     pub(crate) is_cell: bool,
 }
@@ -38,14 +40,14 @@ impl Selected {
 
     /// The selected places of `page`.
     pub(crate) fn places(&self, page: &PageLayout) -> Vec<Reversed> {
-        let text = |rect| Reversed { rect, is_cell: false };
+        let text = |line, rect| Reversed { rect, line: Some(line), is_cell: false };
         match self.shape {
             SelectShape::Cells => {
                 let inside = |at: usize| {
                     let next = self.spans.partition_point(|&(lo, _)| lo <= at);
                     next.checked_sub(1).is_some_and(|i| at <= self.spans[i].1)
                 };
-                page.cells().filter(|&(at, _)| inside(at)).map(|(_, rect)| Reversed { rect, is_cell: true }).collect()
+                page.cells().filter(|&(at, _)| inside(at)).map(|(_, rect)| Reversed { rect, line: None, is_cell: true }).collect()
             }
             SelectShape::Text => {
                 let (lo, hi) = self.spans[0];
@@ -54,7 +56,7 @@ impl Selected {
                     .map(|r| {
                         let line = &page.lines[r.line_index];
                         let right = if goes_on(line, hi) { page.page_width_wpu - line.margin_right_wpu } else { r.x_end_wpu };
-                        text([r.x_start_wpu, r.y_top_wpu, right.max(r.x_end_wpu), r.y_top_wpu + r.line_height_wpu])
+                        text(r.line_index, [r.x_start_wpu, r.y_top_wpu, right.max(r.x_end_wpu), r.y_top_wpu + r.line_height_wpu])
                     })
                     .collect()
             }
@@ -71,7 +73,7 @@ impl Selected {
                             let end = l.glyphs.iter().rfind(|g| g.token_index < hi);
                             x1 = x1.max(end.map_or(x1, |g| g.x_wpu + g.advance_wpu));
                         }
-                        Some(text([x0, l.y_top_wpu, x1.max(x0 + 40), l.y_top_wpu + l.line_height_wpu]))
+                        Some(text(i, [x0, l.y_top_wpu, x1.max(x0 + 40), l.y_top_wpu + l.line_height_wpu]))
                     })
                     .collect()
             }
@@ -85,5 +87,48 @@ fn goes_on(line: &LayoutLine, hi: usize) -> bool {
         LineBreakKind::EndOfDocument => false,
         LineBreakKind::SoftReturn | LineBreakKind::SoftPage => hi >= line.end_token,
         _ => hi > line.end_token,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CanvasHit, PageRenderer, RenderConfig};
+    use wp_core::{Attribute, Document, Token};
+
+    /// A click on the column of a letter puts the cursor in front of it, and a selection up to there
+    /// ends there, at every zoom.
+    #[test]
+    fn clicks_and_selections_follow_the_letters_at_every_zoom() {
+        let mut doc = Document::new();
+        for word in "minimum will illicit offices filled with illustrious jigs still".split(' ') {
+            doc.insert_str(word);
+            doc.insert_token(Token::AttrOn(Attribute::Italic));
+            doc.insert_str(" fit ");
+            doc.insert_token(Token::AttrOff(Attribute::Italic));
+        }
+        let renderer = PageRenderer::new();
+        for zoom in [50u16, 75, 90, 100, 117, 150, 183, 200] {
+            let mut config = RenderConfig { width_px: 2000, height_px: 900, zoom_percent: zoom, ..Default::default() };
+            config.show_margin_guides = false;
+            let plain = renderer.render_with_metrics(&doc, &config);
+            let rect = plain.page_rects[0];
+            for line in &plain.document_layout.pages[0].lines {
+                let y = rect.y + plain.scale.wpu_to_px(line.y_top_wpu + line.line_height_wpu / 2, config.dpi);
+                for (i, g) in line.glyphs.iter().enumerate().skip(1).step_by(5) {
+                    config.selection = Some((line.start_token, g.token_index));
+                    let view = renderer.render_with_metrics(&doc, &config);
+                    // The last black column of the block: the letter begins behind it.
+                    let row = rect.y + view.scale.wpu_to_px(line.y_top_wpu, config.dpi);
+                    let black = |x: i32| view.buffer.get_pixel(x as u32, row as u32) == [0, 0, 0, 255];
+                    let Some(end) = (0..1999).rev().find(|&x| black(x)).map(|x| x + 1) else { panic!("no block") };
+                    assert_eq!(
+                        plain.hit_test_point(end, y, 0),
+                        CanvasHit::Document { token_index: g.token_index },
+                        "zoom {zoom}, letter {i} {:?} at column {end}",
+                        g.ch
+                    );
+                }
+            }
+        }
     }
 }

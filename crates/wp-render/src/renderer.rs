@@ -533,13 +533,38 @@ impl RenderedView {
         if let Some(rect) = self.page_rect_for_point(px_x, px_y) {
             let wpu_x = self.scale.unscale_px_to_wpu(px_x - rect.x, dpi);
             let wpu_y = rect.content_y_offset_wpu + self.scale.unscale_px_to_wpu(px_y - rect.y, dpi);
-            return self
-                .document_layout
-                .hit_test_page_wpu(rect.page_index, wpu_x, wpu_y, min_cursor);
+            let page = self.document_layout.pages.get(rect.page_index).filter(|p| !p.lines.is_empty());
+            let in_letters = page.and_then(|p| self.hit_test_line(p.line_at_pos_wpu(wpu_x, wpu_y), px_x - rect.x, min_cursor));
+            return in_letters.unwrap_or_else(|| {
+                self.document_layout.hit_test_page_wpu(rect.page_index, wpu_x, wpu_y, min_cursor)
+            });
         }
         let wpu_x = self.scale.unscale_px_to_wpu(px_x - self.sheet_x_px, dpi);
         let wpu_y = self.scale.unscale_px_to_wpu(px_y - self.sheet_y_px, dpi);
         self.layout.hit_test_wpu(wpu_x, wpu_y, min_cursor)
+    }
+
+    /// The place between two letters of `line` nearest to a pixel column of the page, by the columns
+    /// in which the letters are drawn. `None` in front of the first letter.
+    fn hit_test_line(&self, line: &LayoutLine, x: i32, min_cursor: usize) -> Option<usize> {
+        let text_dpi = i128::from(self.scale.text_dpi(self.dpi.max(1)));
+        let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, text_dpi, 1200) };
+        let mut columns = Vec::new();
+        run_columns(&line.glyphs, &px, &mut columns);
+        if x <= *columns.first()? {
+            return None;
+        }
+        let end = |i: usize| {
+            let g = &line.glyphs[i];
+            let behind = g.x_wpu.saturating_add(g.advance_wpu);
+            column_at(&line.glyphs, &columns, &px, behind).unwrap_or_else(|| px(i64::from(behind)))
+        };
+        let hit = (0..line.glyphs.len()).find(|&i| 2 * x < columns[i] + end(i));
+        let at = match hit {
+            Some(i) => line.glyphs[i].token_index,
+            None => (line.glyphs.last()?.token_index + 1).min(line.end_token),
+        };
+        Some(at.max(min_cursor))
     }
 
     pub fn page_rect_for_point(&self, px_x: i32, px_y: i32) -> Option<PageScreenRect> {
@@ -1671,7 +1696,18 @@ impl PageRenderer {
             // Crisp WP 8.1 black selection highlight behind selected body tokens.
             for place in sel.map(|s| s.places(page)).unwrap_or_default() {
                 let [x0, y0, x1, y1] = place.rect;
-                let (left, right) = (wpu_to_screen_x(x0), wpu_to_screen_x(x1));
+                // The edges stand where the letters beside them are drawn.
+                let text_px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, i128::from(render_dpi), 1200) };
+                let columns = place.line.and_then(|i| page.lines.get(i)).map(|line| {
+                    let mut columns = Vec::new();
+                    run_columns(&line.glyphs, &text_px, &mut columns);
+                    (line, columns)
+                });
+                let edge = |wpu: i32| {
+                    let at = columns.as_ref().and_then(|(line, c)| column_at(&line.glyphs, c, &text_px, wpu));
+                    at.map_or_else(|| wpu_to_screen_x(wpu), |c| sheet_x + c)
+                };
+                let (left, right) = (edge(x0), edge(x1));
                 let top = wpu_to_screen_y(y0);
                 // A line of text keeps its height in pixels wherever it stands; cells touch.
                 let bottom = if place.is_cell {
