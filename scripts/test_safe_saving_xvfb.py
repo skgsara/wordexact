@@ -341,6 +341,9 @@ class Suite:
         assert "(Read Only)" in b.name(b.main) and "(Read Only)" not in a.name(a.main)
         a.type("AAAA ")
         a.key("ctrl+s")
+        end = time.monotonic() + 5
+        while d.read_bytes() == original and time.monotonic() < end:
+            time.sleep(0.1)
         assert (self.tmp / "shared.wpdBK!").read_bytes() == original, "preferences not loaded"
         first = d.read_bytes()
         b.type("BBBB ")
@@ -349,13 +352,18 @@ class Suite:
         b.shot("read_only")
         b.key("Escape")
         b.no_dialog()
-        assert d.read_bytes() == first and "*" in b.name(b.main)
+        assert d.read_bytes() == first, "the read-only window changed the file"
+        assert "*" in b.name(b.main), b.name(b.main)
         # A program without the lock: WP 8.1 replaces what it wrote, without a question.
         d.write_bytes(original)
         a.type("CC ")
         a.key("ctrl+s")
-        assert a.windows() == [a.main]
-        assert "AAAA" in self.text(d) and "CC" in self.text(d)
+        end = time.monotonic() + 5
+        while d.read_bytes() == original and time.monotonic() < end:
+            time.sleep(0.1)
+        assert a.windows() == [a.main], [a.name(w) for w in a.windows()]
+        text = self.text(d)
+        assert "AAAA" in text and "CC" in text, text
         ini.unlink()
 
 
