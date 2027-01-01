@@ -731,6 +731,16 @@ mod tests {
         assert_eq!(ScaleRatio::new(150, 100), ScaleRatio { num: 3, den: 2 });
         assert_eq!(ScaleRatio::from_percent(25), ScaleRatio { num: 1, den: 4 });
         assert_eq!(ScaleRatio::from_percent(400), ScaleRatio { num: 4, den: 1 });
+        // WP 8.1's zoom steps (note 29, section 6.1): a whole number of WPU per pixel.
+        for (pct, q, r) in [(100u16, 12u32, 100u32), (75, 16, 75), (150, 8, 150), (110, 11, 109), (130, 9, 133), (180, 7, 171), (70, 17, 70), (50, 24, 50), (200, 6, 200), (250, 5, 240)] {
+            assert_eq!(ScaleRatio::wpu_per_pixel(pct), q, "{pct} %");
+            assert_eq!(ScaleRatio::from_percent(pct), ScaleRatio::new(12, q), "{pct} %");
+            assert_eq!(ScaleRatio::from_percent(pct).text_dpi(100), r, "{pct} %");
+        }
+        // 115, 120 and 125 % look the same.
+        assert_eq!(ScaleRatio::from_percent(115), ScaleRatio::from_percent(125));
+        assert_eq!(ScaleRatio::from_percent(115), ScaleRatio::from_percent(120));
+        assert_eq!(ScaleRatio::ONE.text_dpi(100), 100);
         assert_eq!(ScaleRatio::new(1, 2).scale_i32(1), 1);
         assert_eq!(ScaleRatio::new(1, 2).scale_i32(-1), -1);
         assert_eq!(ScaleRatio::new(3, 2).scale_i32(3), 5);

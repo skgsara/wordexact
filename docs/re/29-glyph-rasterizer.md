@@ -268,10 +268,10 @@ WP does not use the requested zoom exactly.
 - `r = floor(1200/q)` pixels per inch: 109 at 110 %, 133 at 130 %, 171 at 180 %, 70 at 70 %.
 - Vertical positions use q, horizontal text positions and the font size use r. Every zoom is rasterized again at its own ppem = floor((s·r + 600)/3600); bitmaps are never scaled.
 
-### 6.2 Vertical (verified, 72 lines at 75, 100, 200 %, and all lines of section 0)
-Y = top of the line from the top of the page, A = ascent, both in WPU (appendix).
-- Baseline = round(Y/q) + round(2·A/q) − round(A/q). The last two terms are not the same as round(A/q).
-- Rows from round((Y + line height)/q) on are not drawn: descenders are cut there.
+### 6.2 Vertical (verified, 72 lines at 75, 100, 200 %, and all lines of section 0; restated in 9.10)
+Y = top of the line from the top of the page, H = its height, A = its ascent, D = H - A its descent, all in WPU (appendix).
+- Baseline row = round(Y/q) + round(H/q) - round(D/q): the line's height and its descent are rounded to pixels on their own. (First written as round(Y/q) + round(2·A/q) - round(A/q), which is the same number for the proportional faces it was fitted on and wrong for a fixed-pitch line, 9.10.)
+- Rows from round((Y + H)/q) on are not drawn: descenders, and the second line of a double underline, are cut there.
 
 ### 6.3 Horizontal (verified)
 - Advances are whole WPU per character ([note 27](27-line-breaking.md), section 1).
@@ -285,11 +285,12 @@ Y = top of the line from the top of the page, A = ascent, both in WPU (appendix)
 ### 6.4 Underline, strikeout (verified for 6 to 72 pt, 100 to 200 %)
 Rows are counted from the baseline, 0 = first row below it. Lines are 1 px thick at every size and zoom tested and run from the start column of the run to the start column of the next run, inclusive.
 - Underline: row 1. Double underline: rows 1 and 3. Rows outside the line (6.2) are not drawn, so at 6 pt and 100 % there is no underline.
-- Strikeout: **open.** One row above the baseline at a height that depends only on ppem and face. For Helve-WP: 8→3, 11..15→4, 16..18→5, 19..21→6, 22..23→7, 24..29→8, 30..31→9, 33→10, 36→11, 39..41→12, 44→13, 50→15, 61→18, 72→21, 83→24, 100→29. round(0.0984·s/q) is right in 50 of 64 cases and never more than 1 px off.
+- Strikeout: its height is **open**; its length is that of the underline. One row above the baseline at a height that depends only on ppem and face. For Helve-WP: 8→3, 11..15→4, 16..18→5, 19..21→6, 22..23→7, 24..29→8, 30..31→9, 33→10, 36→11, 39..41→12, 44→13, 50→15, 61→18, 72→21, 83→24, 100→29. round(0.0984·s/q) is right in 50 of 64 cases and never more than 1 px off. A search for a closed form in the pixels per em (a·p + c rounded, floored or raised; the difference of two rounded products) fits at most 30 of the 33 values listed; the height probably comes from a rasterized glyph. wordexact still uses the strikeout position of the layout.
 
-### 6.5 Table rules (measured on one table, rule width 12 WPU)
+### 6.5 Tables (rules measured on one table, rule width 12 WPU; text on two tables at 100 %)
 - Inner and top rules start at round(y/q), y from the page edge. The bottom and right rules end at the rounded outer edge.
-- Thickness by q: 24 to 9 → 1; 8, 7, 6 → 2; 5 → 3; 4 → 4; 3 → 5. No formula is claimed.
+- Thickness by q: 24 to 9 → 1; 8, 7, 6 → 2; 5 → 3; 4 → 4; 3 → 5. No formula is claimed; in use as a table.
+- **The first line of a cell is counted from the rule above it**: its top row is the row of the rule, plus the rule's thickness in pixels, plus the rounded top margin of the row (at 100 %: rule row + 1 + 8). Measured on 5 table rows of two fixtures (11 cell lines): rule rows 183, 214, 282, 363, 394 and baselines at 207, 238, 306, 387, 418, where round(Y/q) would give one row less in four of the five. "Rule row + round((12 + 100)/q)" fits the same data; the two differ only at other zooms, which were not measured. The second line of a cell is an ordinary line (one case). WP's own `?Line` and the baseline in its print agree with wordexact's Y for these lines, so this is a rule of the screen only.
 - Graphics lines were not tested.
 
 ## 7. Open points
@@ -370,13 +371,33 @@ WP's captures hold 95,994 ink pixels; with `t1` wordexact draws 100,663 where Fr
 
 - The run rule and the underline rows are in use for all text. A jump in a line (tab, indent) starts a run rounded from the page edge; that case is not in 6.3 and was not measured separately.
 - With both and `t1`, the first line of `minimal_hello` (bold, regular and italic Roman-WP, 12 pt) is equal to WP's window pixel for pixel: 428 of 428. In the second line 182 of 204 coincide: two letters stand one pixel further left than in WP, which comes from the advance widths of the layout, not from the rule.
-- The baseline formula of 6.2 was tried with the ascent of wordexact's layout: 269 pixels fewer in total (`phase2_gate` +443, two fixtures with tables and several fonts -710). It is not in use; the line tops and ascents of the layout have to agree with the appendix first.
+- (Superseded by 9.10.) The baseline formula of 6.2 was tried with the ascent of wordexact's layout: 269 pixels fewer in total (`phase2_gate` +443, two fixtures with tables and several fonts -710). It is not in use; the line tops and ascents of the layout have to agree with the appendix first.
 - Cutting rows at the bottom of the line (6.2) changed -28 pixels and the opaque copy (6.3) -5; neither is in use, and neither could be confirmed or refuted on these captures.
 - Review check with a document of its own (Roman-WP at 36, 12 and 20 pt, 100 %, live window): underline rows and their first and last columns equal WP's at all three sizes, and the 12 pt line with bold, italic and underlined runs coincides in 1,374 of WP's 1,393 ink pixels. The cut of 6.2 is real there: in a 12 pt line WP leaves the row of the second line of a double underline (row 3) empty and ends the descenders of `g`, `j`, `q`, `y` one row earlier, while wordexact draws both. At 36 and 20 pt wordexact's baseline is one row off WP's (above at 36 pt, below at 20 pt), the underline with it. Glyphs at sizes not used while writing (21, 29, 37, 41, 58, 100, 200, 375 pixels per em; eight faces): 5,827 of 5,828 equal; at 10 pixels per em 719 of 752.
-- Not done: zoom steps (6.1), strikeout (6.4), bold smear (5.2; `t1::synth::smear_bold` exists, no face of the fixtures needs it), table rules (6.5).
+- Not done in that round: zoom steps (6.1), strikeout (6.4), bold smear (5.2; `t1::synth::smear_bold` exists, no face of the fixtures needs it), table rules (6.5). See 9.10 for what followed; the bold smear and the strikeout height are still open.
 
 ### 9.9 A stem without width (to 3.1, 3.3)
 A vertical stem whose two edges are the same value keeps the width 0: its place is found by 3.1 as for a one-pixel stem (floor + 1/2), but 3.3 is not applied, so nothing is drawn 7/8 px wide there. Holds for the one glyph that has such a stem among the installed faces (Amelia `$`, 14, 25 and 35 pixels per em); with 3.3 applied its right side is a pixel too wide in four rows. Horizontal stems without width: no face has one, not known.
+
+### 9.10 Screen rows and columns, second round (to section 6), 2027-01-01
+Checked on the window captures of the 14 fixtures at 100 %, now that the letters themselves are WP's. Method: for each of the 152 text lines that lie fully in a capture, the vertical shift (-3 to 3 rows) at which wordexact's pixels of that line coincide best with WP's.
+
+| drawing | lines at shift 0 | -1 | +1 | coinciding ink (of 95,994) |
+|---|---|---|---|---|
+| baseline rounded as one position | 141 | 5 | 5 | 72,109 |
+| 6.2 as first written (2·A, A) | 140 | 0 | 11 | 71,830 |
+| 6.2 with H and D | 141 | 0 | 10 | 72,383 |
+| the same, cut at the line bottom, cell lines from their rule (6.5) | **151** | 0 | 0 | 73,514 |
+| the same with zoom steps and strikeout length (no effect at 100 %) | 151 | 0 | 0 | 73,520 |
+
+- The one line left (shift -3) is in `phase9_m3_old_boxes`, where the layout puts a line elsewhere.
+- The five lines the first row has too low are ordinary lines (14 pt at the top of a page, lines in columns); the first form of 6.2 repairs them but puts a fixed-pitch 10 pt line (H 166, A 114 at Y 2172) in row 190 where WP has 191; with H and D it is 191.
+- The ten lines then still one row high are exactly the first lines of table cells: see 6.5.
+- The cut: drawing only rows above round((Y + H)/q) removes 493 of wordexact's ink pixels in these captures, of which 480 are not ink in WP. Cutting at round(Y/q) + round(H/q) instead removes nothing, so that form is not WP's.
+- With the bundled fonts only the last row reads 68,341 before the zoom change (67,562 with the first row's drawing).
+- In use since this round: the rows above; the caret at the column of the letter behind it (6.3) instead of the rounded page position; spelling marks at the columns and rows of their letters; strikeout as long as the underline; zoom steps of 6.1 (`ScaleRatio::from_percent`; text columns and glyph sizes use r, page geometry q); the thickness table of 6.5. Zoom steps, thickness and the caret were not compared with a live window in this round: the zoom figures are those of 6.1, and WP's own caret was not measured.
+- What the layout would have to change for the rows: nothing was found. The line tops and ascents of these fixtures are WP's (`?Line` of the live program equals wordexact's Y on the two table fixtures line for line, and the ascents are the appendix's). What still differs inside a line is horizontal: with the best shift per line 74,446 of wordexact's 97,225 ink pixels in these lines coincide, 72,547 without a shift, so about 23 % of the ink stands in other columns than WP's (advance widths and justified spaces, bold and italic faces, text beside boxes).
+- One number for the layout: WP's print puts the baseline of the fixed-pitch 10 pt line 117 WPU below its top; wordexact has 114 (the screen row is the same).
 
 ## 10. The fill stage as the program does it
 
