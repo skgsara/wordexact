@@ -344,6 +344,7 @@ class Editing(P.Phase14):
         """Window > New Window opens a window of its own, and what is copied in one is pasted in the other
         with its codes."""
         doc = self.make("windows.wpd", {"cmd": "insert_text", "text": "bold"})
+        self.env["XDG_RUNTIME_DIR"] = str(self.home)  # where the windows share the clipboard
         g = self.start("--no-reveal-codes", doc)
         g.key("ctrl+Home", "shift+End", "F6", "ctrl+a", "ctrl+c")
         main = lambda: [w for w in g.run("search", "--onlyvisible", "--name", "wordexact").split()]
