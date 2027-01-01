@@ -1077,8 +1077,12 @@ impl DocumentCanvas {
                                 _ => None,
                             };
                             let done = action.is_some() || app::event_key() == Key::Escape;
-                            let modifier = app::event_key().bits() >= Key::ShiftL.bits();
-                            if action.is_none() && !(modifier && !done) {
+                            // Commands from the keyboard are for the box; what moves or types is not.
+                            let key = app::event_key().bits();
+                            let command = key >= Key::ShiftL.bits()
+                                || (Key::F1.bits()..=Key::F12.bits()).contains(&key)
+                                || app::event_state().intersects(Shortcut::Ctrl | Shortcut::Alt);
+                            if action.is_none() && (done || !command) {
                                 if let Ok(mut st) = ev_state.try_borrow_mut() {
                                     st.select_box(None);
                                 }

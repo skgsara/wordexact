@@ -38,6 +38,14 @@ class Graphics(P.Phase14):
         time.sleep(0.5)
         return self.graphics(doc)
 
+    def part_text(self, path: Path, at: int) -> str:
+        """Text of the box at a token of a file."""
+        script = self.tmp / "part.jsonl"
+        commands = [{"cmd": "open_wpd", "path": str(path)}, {"cmd": "get_part_text", "token_index": at}]
+        script.write_text("\n".join(map(json.dumps, commands)))
+        out = subprocess.run([self.cli, "json", "--script", script], capture_output=True, text=True, check=True).stdout
+        return json.loads(out.splitlines()[-1])["text"]
+
     def drag(self, g: P.Gui, *places: tuple[int, int]) -> None:
         """Press at the first place, let go at the last."""
         g.run("mousemove", *places[0])
@@ -97,12 +105,16 @@ class Graphics(P.Phase14):
         assert all(b["style"] == "Draw Object" for b in found)
         # Undo takes the last one away.
         g.key("ctrl+z")
-        assert len(self.saved_graphics(g, doc)) == 7
+        time.sleep(0.5)
+        found = self.saved_graphics(g, doc)
+        assert len(found) == 7, [b["shape"] for b in found]
         # Escape ends drawing: the mouse selects text again and no shape comes.
         self.shape(g, "Rectangle")
+        time.sleep(0.5)
         g.key("Escape")
         self.drag(g, (300, 600), (400, 660))
-        assert len(self.saved_graphics(g, doc)) == 7
+        found = self.saved_graphics(g, doc)
+        assert len(found) == 7, [b["shape"] for b in found]
         return "OK (8 shapes, Undo, Escape)"
 
     def boxes(self) -> str:
@@ -131,7 +143,7 @@ class Graphics(P.Phase14):
         choose("Border/Fill...")
         wid = g.dialog("Box Border/Fill")
         self.click_in(g, wid, 170, 45)
-        g.key("Up", "Up", "Return")  # from Spacing Only, near the end of the list
+        g.key("Down", "Down", "Return")
         g.shot("box_border")
         g.key("Return")
         g.no_dialog()
@@ -287,7 +299,51 @@ class Graphics(P.Phase14):
         return "OK (new border style, changed Figure style)"
 
 
-CHECKS = ("styles", "shapes", "boxes", "order", "lines", "custombox", "barcode")
+    def equation(self) -> str:
+        """Insert > Equation: words from the palettes and typed ones, its font, and changing it later."""
+        doc = self.make("equation.wpd", {"cmd": "insert_text", "text": "Equation "})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        self.menu(g, "i", "q")
+        wid = g.dialog("Equation Editor")
+        g.type("x^2 ")
+        self.click_in(g, wid, 40, 280)  # Keyword: OVER
+        g.type("2 + ")
+        self.click_in(g, wid, 80, 46)  # Commands
+        g.key("Down")
+        g.key("Down")
+        g.key("Down")
+        g.key("Return")
+        time.sleep(0.5)
+        g.shot("equation_greek")
+        self.click_in(g, wid, 17, 76)  # alpha
+        self.click_in(g, wid, 40, 280)
+        self.menu(g, "o", "e")
+        wid = g.dialog("Equation Font")
+        self.fill(g, wid, 130, 53, "18")
+        g.key("Return")
+        g.dialog("Equation Editor")
+        g.shot("equation_editor")
+        self.click_in(g, wid := g.dialog("Equation Editor"), 40, 408)  # OK
+        g.no_dialog()
+        g.shot("equation_page")
+        box = self.saved_graphics(g, doc)[0]
+        assert box["style"] == "Inline Equation", box
+        text = self.part_text(doc, box["token_index"])
+        assert text.strip() == "x^2 OVER 2 + alpha", text
+        g.key("shift+F11")
+        wid = g.dialog("Equation Editor")
+        g.key("ctrl+End")
+        g.type("+ 1")
+        self.click_in(g, wid, 40, 408)
+        g.no_dialog()
+        self.saved_graphics(g, doc)
+        text = self.part_text(doc, box["token_index"])
+        assert text.strip() == "x^2 OVER 2 + alpha + 1", text
+        return "OK (palettes, typing, font, changed afterwards)"
+
+
+CHECKS = ("equation", "styles", "shapes", "boxes", "order", "lines", "custombox", "barcode")
 
 if __name__ == "__main__":
     P.CHECKS, P.Phase14 = CHECKS, Graphics

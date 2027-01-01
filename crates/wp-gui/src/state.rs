@@ -1912,27 +1912,6 @@ impl AppState {
         });
     }
 
-    pub fn insert_equation_box(
-        &mut self,
-        source: &str,
-        def: wp_core::GraphicsBoxDef,
-        inline: bool,
-        caption: Option<&str>,
-    ) {
-        let cap_toks: Option<Vec<Token>> = caption
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().map(Token::Char).collect());
-        let label = if inline {
-            "Inserted inline equation"
-        } else {
-            "Inserted equation box"
-        };
-        self.apply_m1_edit(label, |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_equation_box(source, def, inline, cap_toks.as_deref());
-        });
-    }
-
     pub fn table_next_cell(&mut self) {
         let before_len = self.document().tokens().len();
         let moved = self.active_mut().document.table_move_next_cell(true);
@@ -6854,12 +6833,9 @@ mod tests {
     #[test]
     fn phase9_m3_gui_state_graphics_equations_and_table_pro() {
         let mut state = AppState::new(Document::new(), RenderConfig::default());
-        state.insert_equation_box(
-            "e^{i pi} + 1 = 0",
-            wp_core::GraphicsBoxDef::default(),
-            true,
-            None,
-        );
+        state.apply_m1_edit("Equation", |doc, _| {
+            doc.insert_equation_box("e^{i pi} + 1 = 0", wp_core::GraphicsBoxDef::default(), true, None);
+        });
         state.insert_chart_box(
             &wp_core::ChartSpec {
                 chart_type: wp_core::ChartType::Bar,

@@ -226,6 +226,10 @@ pub(crate) fn run(draft: &mut Option<Draft>, name: &str, args: &Args, doc: &mut 
                 fill_command(f, &name["fill".len()..], args);
             }
         }
+        // Parts of a style outside of one do nothing, as in WP.
+        "borderleftline" | "borderrightline" | "bordertopline" | "borderbottomline" | "bordercornerradius"
+        | "borderdropshadow" | "borderinsidespacing" | "borderoutsidespacing" | "bordersetspacing" | "fillcolors"
+        | "fillpattern" | "fillsetgradient" => {}
         _ => return false,
     }
     true

@@ -15,6 +15,7 @@ mod box_edit;
 mod canvas;
 mod console;
 mod dialogs;
+mod equation_editor;
 mod expert;
 mod format_actions;
 mod format_dialogs;
@@ -2631,22 +2632,7 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
-                UiAction::ShowEquationDialog => {
-                    let st_p = st_rc.clone();
-                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
-                        let st = st_p.borrow();
-                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
-                    });
-                    if let Some(res) = dialogs::show_equation_dialog(render_cb, None) {
-                        st_rc.borrow_mut().insert_equation_box(
-                            &res.source,
-                            res.def,
-                            res.inline,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
-                }
+                UiAction::ShowEquationDialog => need_full_redraw |= equation_editor::insert(&st_rc),
                 UiAction::TableNextCell => {
                     st_rc.borrow_mut().table_next_cell();
                     need_full_redraw = true;

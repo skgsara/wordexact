@@ -38,7 +38,7 @@
 **Watermark...** puts large, light text behind the pages. It works as a header does; Shading sets how dark it is.
 
 ## Graphics
-<!-- index: Insert Image Box; Custom Box; picture; image; Vector Drawing Editor; drawing; Insert Chart; chart; Equation Editor; equation; Insert Text Box; text box; lines, horizontal and vertical -->
+<!-- index: Insert Image Box; Custom Box; picture; image; Vector Drawing Editor; drawing; Insert Chart; chart; Equation Editor; Equation Font; equation; Insert Text Box; text box; lines, horizontal and vertical -->
 
 - **Graphics > From File...** puts in a picture (F11): WPG, PNG, JPEG, BMP, TIFF, EPS or WMF.
 - **Graphics > Draw Picture** opens a small drawing program.
@@ -46,7 +46,7 @@
 - **Graphics > Custom Box...** puts in an empty box of a style you choose from a list; the text beside the list says what the style gives. In a box for text you can type at once.
 - **Shape > Horizontal Line** draws a line from margin to margin (Ctrl+F11), **Shape > Vertical Line** one from top to bottom.
 - **Text Box** puts in a box with text of its own (Alt+F11).
-- **Equation...** sets a formula from words such as `SUM FROM {i=1} TO n`.
+- **Equation...** sets a formula from words such as `SUM FROM {i=1} TO n`. The palettes on the left hold all words and signs: Keyword puts in the word, Symbol the character. The formula is shown as you write; if something is missing, the line at the bottom says so, and the page then shows nothing. Font > Equation Font gives it another font, size or color.
 
 Shift+F11 changes a box later. See [Edit a graphics box](edit.md#edit-a-graphics-box).
 

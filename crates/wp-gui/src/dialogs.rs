@@ -4057,14 +4057,6 @@ pub struct ChartDialogResult {
 }
 
 #[derive(Debug, Clone)]
-pub struct EquationDialogResult {
-    pub source: String,
-    pub def: wp_core::GraphicsBoxDef,
-    pub inline: bool,
-    pub caption: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 pub struct TableBordersShadingDialogResult {
     pub meta: wp_core::TableProMeta,
     pub cell_style: Option<wp_core::TableCellStyle>,
@@ -4180,6 +4172,15 @@ fn make_preview_doc_with_wpu(w_wpu: i32, h_wpu: i32) -> wp_core::Document {
         margin_bottom: Wpu(0),
     });
     doc
+}
+
+/// Ask for a text file to read, or to write.
+pub(crate) fn choose_text_file(save: bool) -> Option<std::path::PathBuf> {
+    let kind = if save { FileDialogType::BrowseSaveFile } else { FileDialogType::BrowseFile };
+    let mut fd = FileDialog::new(kind);
+    fd.set_title(if save { "Save As" } else { "Insert File" });
+    fd.show();
+    Some(fd.filename()).filter(|p| !p.as_os_str().is_empty())
 }
 
 /// Insert Image Box (`0xDB 0x80`) from a WPG/BMP/PNG/JPEG/TIFF/EPS file.
@@ -4754,156 +4755,6 @@ pub fn show_chart_dialog(
                 ..wp_core::GraphicsBoxDef::default()
             };
             *res.borrow_mut() = Some(ChartDialogResult { chart, def, caption: cap });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Interactive WP Equation Editor dialog with command/symbol palette and live `wp-render` preview.
-pub fn show_equation_dialog(
-    render_preview: Rc<dyn Fn(&wp_core::Document, u32, u32) -> Vec<u8>>,
-    source: Option<&str>,
-) -> Option<EquationDialogResult> {
-    let mut win = Window::default().with_size(520, 390).with_label("Equation Editor");
-    win.make_modal(true);
-
-    let mut src_in = MultilineInput::new(16, 16, 488, 72, "");
-    src_in.set_value(source.unwrap_or_default());
-
-    let palette: [(&str, &str); 8] = [
-        ("OVER", " {a} OVER {b} "),
-        ("SQRT", " SQRT {x} "),
-        ("SUM", " SUM FROM {i=1} TO n "),
-        ("INT", " INT FROM a TO b "),
-        ("MATRIX", " MATRIX { 1 & 0 # 0 & 1 } "),
-        ("alpha", " alpha "),
-        ("pi", " pi "),
-        ("+-", " +- "),
-    ];
-    let rgba_rc = Rc::new(RefCell::new(Vec::<u8>::new()));
-    let preview_w = 488u32;
-    let preview_h = 132u32;
-
-    let refresh = {
-        let si = src_in.clone();
-        let rb = rgba_rc.clone();
-        let r_fn = render_preview.clone();
-        Rc::new(move || {
-            let mut d = make_preview_doc_with_wpu(5000, 1800);
-            d.insert_equation_box(
-                &si.value(),
-                wp_core::GraphicsBoxDef {
-                    kind: wp_core::GraphicsBoxKind::Equation,
-                    anchor: wp_core::BoxAnchor::Page,
-                    horiz_align: wp_core::BoxHorizAlign::Center,
-                    vert_align: wp_core::BoxVertAlign::Center,
-                    width_wpu: 4800,
-                    height_wpu: 1600,
-                    inside_pad_wpu: 60,
-                    outside_space_wpu: 0,
-                    border: wp_core::BorderEdgeStyle::none(),
-                    ..wp_core::GraphicsBoxDef::default()
-                },
-                false,
-                None,
-            );
-            *rb.borrow_mut() = r_fn(&d, preview_w, preview_h);
-        })
-    };
-    refresh();
-    let preview = make_preview_frame(16, 134, preview_w as i32 + 4, preview_h as i32 + 4, rgba_rc);
-
-    let mut bx = 16;
-    for (lbl, snippet) in palette {
-        let mut btn = Button::new(bx, 98, 58, 26, lbl);
-        let mut si = src_in.clone();
-        let rf = refresh.clone();
-        let mut pv = preview.clone();
-        btn.set_callback(move |_| {
-            let mut cur = si.value();
-            cur.push_str(snippet);
-            si.set_value(&cur);
-            rf();
-            pv.redraw();
-        });
-        bx += 61;
-    }
-
-    let inline_chk = CheckButton::new(16, 282, 160, 24, "Inline with text");
-    let cap_in = Input::new(236, 282, 268, 24, "Caption:");
-    if source.is_some() {
-        // Both belong to the box, which has commands of its own.
-        inline_chk.clone().hide();
-        cap_in.clone().hide();
-    }
-    let mut prev_btn = Button::new(16, 336, 96, 28, "Preview");
-    {
-        let rf = refresh.clone();
-        let mut pv = preview.clone();
-        prev_btn.set_callback(move |_| {
-            rf();
-            pv.redraw();
-        });
-    }
-    let mut ok = ReturnButton::new(334, 336, 80, 28, if source.is_some() { "OK" } else { "Insert" });
-    let mut cancel = Button::new(424, 336, 80, 28, "Cancel");
-
-    let result: Rc<RefCell<Option<EquationDialogResult>>> = Rc::new(RefCell::new(None));
-    {
-        let res = result.clone();
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let inline = inline_chk.is_checked();
-            let cap = {
-                let s = cap_in.value();
-                if inline || s.trim().is_empty() { None } else { Some(s) }
-            };
-            let def = wp_core::GraphicsBoxDef {
-                kind: if inline {
-                    wp_core::GraphicsBoxKind::InlineEquation
-                } else {
-                    wp_core::GraphicsBoxKind::Equation
-                },
-                anchor: if inline {
-                    wp_core::BoxAnchor::Character
-                } else {
-                    wp_core::BoxAnchor::Paragraph
-                },
-                horiz_align: wp_core::BoxHorizAlign::Center,
-                wrap: wp_core::BoxWrapType::NeitherSide,
-                width_wpu: if inline { 0 } else { 4800 },
-                height_wpu: if inline { 0 } else { 1500 },
-                border: if inline {
-                    wp_core::BorderEdgeStyle::none()
-                } else {
-                    wp_core::BorderEdgeStyle::default()
-                },
-                caption_pos: if cap.is_some() {
-                    wp_core::CaptionPosition::BottomOutside
-                } else {
-                    wp_core::CaptionPosition::None
-                },
-                caption_label: cap.clone().unwrap_or_default(),
-                ..wp_core::GraphicsBoxDef::default()
-            };
-            *res.borrow_mut() = Some(EquationDialogResult {
-                source: src_in.value(),
-                def,
-                inline,
-                caption: cap,
-            });
             w.hide();
         });
     }

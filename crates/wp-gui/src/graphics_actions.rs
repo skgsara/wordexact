@@ -194,7 +194,7 @@ impl AppState {
     }
 
     /// Change the document; the box whose place the change returns is selected.
-    fn box_edit_at(&mut self, message: &str, f: impl FnOnce(&mut wp_core::Document) -> Option<usize>) {
+    pub(crate) fn box_edit_at(&mut self, message: &str, f: impl FnOnce(&mut wp_core::Document) -> Option<usize>) {
         let scroll = self.scroll_metrics();
         let mut at = None;
         self.apply_m1_edit(message, |doc, sel| {
@@ -460,7 +460,7 @@ fn box_command(command: BoxCommand, st: &Rc<RefCell<AppState>>) -> bool {
             match spec.content {
                 CONTENT_TEXT => return st.borrow_mut().open_part_view(at, false),
                 CONTENT_IMAGE => return box_command(B::Image, st),
-                CONTENT_EQUATION => return edit_equation(st, at),
+                CONTENT_EQUATION => return crate::equation_editor::change(st, at),
                 _ => return box_command(B::Content, st),
             }
         }
@@ -606,23 +606,6 @@ fn edit_style(st: &Rc<RefCell<AppState>>, sort: StyleSort, name: &str) -> bool {
     }
 }
 
-/// The equation editor for the equation of a box.
-fn edit_equation(st: &Rc<RefCell<AppState>>, at: usize) -> bool {
-    let source = st.borrow().document().part_text(at).map(|p| p.1).unwrap_or_default();
-    let preview = st.clone();
-    let render = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
-        crate::dialogs::render_box_preview_rgba(preview.borrow().renderer(), d, w, h)
-    });
-    let Some(new) = crate::dialogs::show_equation_dialog(render, Some(&source)) else { return false };
-    if new.source == source {
-        return false;
-    }
-    st.borrow_mut().box_edit_at("Edited Equation", |doc| {
-        doc.set_part_text(at, &new.source);
-        Some(at)
-    });
-    true
-}
 
 /// Ask for a picture file and read it.
 fn read_picture() -> Option<Vec<u8>> {
