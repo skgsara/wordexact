@@ -66,7 +66,7 @@ impl AppState {
     }
 
     /// Select the tokens from `start` to `end` and bring them into view.
-    pub(crate) fn select_tokens(&mut self, start: usize, end: usize) {
+    pub(crate) fn select_found(&mut self, start: usize, end: usize) {
         let s = self.active_mut();
         s.selection_anchor = Some(start.max(s.document.min_cursor()));
         s.document.set_cursor(end);

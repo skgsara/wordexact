@@ -5136,6 +5136,8 @@ pub fn show_envelope_dialog(detected_mailing: Option<&str>) -> Option<EnvelopeDi
     if let Some(addr) = detected_mailing {
         mail_in.set_value(addr);
     }
+    crate::address_forms::address_button(8, 80, 108, &ret_in, false);
+    crate::address_forms::address_button(8, 160, 108, &mail_in, false);
     let chk_postnet = CheckButton::new(120, 218, 240, 22, "Include POSTNET barcode");
     chk_postnet.set_checked(true);
     let chk_append = CheckButton::new(120, 242, 240, 22, "Append to current document");
@@ -5210,6 +5212,7 @@ pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
 
     let mut entries_in = MultilineInput::new(115, 52, 294, 196, "Labels (blank line\nseparates):");
     entries_in.set_value("Alice Smith\n123 Main St\nAnytown, CA 90210\n\nBob Jones\n456 Oak Ave\nPortland, OR 97201");
+    crate::address_forms::address_button(8, 110, 102, &entries_in, true);
 
     let mut here = Button::new(16, 264, 120, 28, "Use in Document");
     let mut off = Button::new(144, 264, 80, 28, "Off");

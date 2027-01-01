@@ -4,6 +4,7 @@
 //! token stream, document model, and `.wpd` binary parser/writer.
 //! Strictly free of GUI, FreeType, X11, and OS-specific rendering dependencies.
 
+pub mod address_book;
 pub mod afm;
 pub mod atomic_file;
 pub mod border_styles;

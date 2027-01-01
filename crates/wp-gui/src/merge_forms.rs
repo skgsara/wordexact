@@ -410,6 +410,8 @@ pub struct MergeSettings {
 
 pub const CURRENT: &str = "<Current Document>";
 pub const NO_DATA: &str = "<None>";
+/// The address book of the person.
+pub const BOOK: &str = "<Address Book>";
 pub const NEW: &str = "<New Document>";
 pub const PRINTER: &str = "<Printer>";
 
@@ -464,7 +466,7 @@ pub fn perform(now: &mut MergeSettings, folder: Option<&Path>) -> PerformAnswer 
     let mut fields = Vec::new();
     for (i, (label, value, own)) in [
         ("Form File:", &now.form, &[CURRENT][..]),
-        ("Data File:", &now.data, &[CURRENT, NO_DATA]),
+        ("Data File:", &now.data, &[CURRENT, BOOK, NO_DATA]),
         ("Output File:", &now.output, &[NEW, CURRENT, PRINTER]),
     ]
     .into_iter()

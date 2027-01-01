@@ -39,6 +39,20 @@ Grammatik goes through the document and stops at each problem. It names the kind
 
 The rules are wordexact's own. They look at a few words at a time: articles, verbs that do not fit their subject, wrong verb forms, words that sound alike, doubled words, commas and brackets, and wordy or worn expressions. They do not understand a sentence, so many mistakes stay unmarked, and now and then a right sentence is marked.
 
+## Address Book
+<!-- index: Address Book; addresses; vCard; CSV; contacts -->
+
+**Address Book...** keeps names and addresses.
+
+- **New...**, **Edit...** and **Delete** change the entries. A double click on an entry opens it.
+- Type into **Find** to see only the entries that have these words. **Group** shows one group. The **Groups** button makes groups and puts the chosen entries into them.
+- **Import...** takes entries from a vCard file (`.vcf`) or from a CSV file whose first line names the fields. **Export...** writes the chosen entries, or all that are listed, as a vCard or, with the ending `.csv`, as a table.
+- **Insert** puts the addresses of the chosen entries into the text.
+
+The dialogs of Envelope and Labels have a button for the address book. In Perform Merge choose **Address Book** as the data file; the fields have the names of the dialog, and `Address` is the whole address.
+
+The book is the file `addresses.json` beside your preferences (the folder `.wprc` in your home folder). Only you can read it. It is not encrypted.
+
 ## Merge
 <!-- index: Merge; mail merge; form letter; data file; labels, print addresses on -->
 

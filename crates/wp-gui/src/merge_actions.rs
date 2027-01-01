@@ -1,7 +1,7 @@
 //! The commands of Tools > Merge and of the bars of form and data files (docs/re/40-tools-menu.md).
 
 use crate::dialogs;
-use crate::merge_forms::{self as forms, FieldAnswer, MergeSettings, MergeStep, OtherFile, PerformAnswer, CURRENT, NEW, NO_DATA, PRINTER};
+use crate::merge_forms::{self as forms, BOOK, FieldAnswer, MergeSettings, MergeStep, OtherFile, PerformAnswer, CURRENT, NEW, NO_DATA, PRINTER};
 use crate::state::AppState;
 use crate::wp_dialogs;
 use std::cell::RefCell;
@@ -120,6 +120,10 @@ fn read_data(state: &State, name: &str) -> Result<MergeDataSource, String> {
     match name {
         // One record without fields: the form is written once.
         NO_DATA | "" => Ok(MergeDataSource { records: vec![Default::default()], ..Default::default() }),
+        BOOK => {
+            let book = wp_core::address_book::AddressBook::load(&crate::address_forms::book_path(&st))?;
+            Ok(wp_core::address_book::merge_data(&book.search("", None)))
+        }
         CURRENT => st.document().merge_data().ok_or_else(|| "The document in the window holds no records.".to_string()),
         _ => {
             let path = find(name, st.folder_of_document().as_deref());

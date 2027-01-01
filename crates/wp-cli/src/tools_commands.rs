@@ -147,6 +147,23 @@ pub enum ToolsCommand {
     },
     /// Tools > Language > Character Mapping: `US ASCII`, `Cyrillic` or `Greek`.
     SetCharacterMap { name: String },
+    /// The address book in the file `path`: first take in the file `import`, `add` entries, `remove`
+    /// them by number, then look for `find` in `group` and write what was found to `export`.
+    AddressBook {
+        path: PathBuf,
+        #[serde(default)]
+        import: Option<PathBuf>,
+        #[serde(default)]
+        add: Vec<wp_core::address_book::Entry>,
+        #[serde(default)]
+        remove: Vec<u64>,
+        #[serde(default)]
+        find: String,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        export: Option<PathBuf>,
+    },
     /// What Tools > Grammatik finds, with a writing style of WP's names.
     CheckGrammar {
         #[serde(default)]
@@ -247,6 +264,24 @@ impl ToolsCommand {
                 use wp_core::language::CharacterMap;
                 let map = CharacterMap::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(&name));
                 doc.set_character_map(map.ok_or("no such character map")?);
+            }
+            Self::AddressBook { path, import, add, remove, find, group, export } => {
+                use wp_core::address_book::{self, AddressBook};
+                let mut new = import.map(|p| address_book::import(&p)).transpose()?.unwrap_or_default();
+                new.extend(add);
+                let (book, added) = if new.is_empty() && remove.is_empty() {
+                    (AddressBook::load(&path)?, 0)
+                } else {
+                    AddressBook::update(&path, |b| {
+                        b.remove(&remove);
+                        b.add_all(new)
+                    })?
+                };
+                let found = book.search(&find, group.as_deref());
+                if let Some(to) = export {
+                    address_book::export(&to, &found)?;
+                }
+                return Ok(serde_json::json!({ "ok": true, "added": added, "groups": book.groups, "entries": found }));
             }
             Self::CheckGrammar { style, formality, only } => {
                 use wp_core::grammar::{check_grammar, GrammarOptions, RuleClass};

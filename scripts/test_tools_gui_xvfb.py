@@ -436,7 +436,45 @@ class Tools(P.Phase14):
         assert "Greek\0".encode("utf-16-le") in data, "the map is in the file"
         return f"OK ({marked} blue pixels; replaced, undone, language, map)"
 
-CHECKS = ("writing", "merge", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
+    def addresses(self) -> str:
+        """The address book: new entry, search, groups, import; used in an envelope."""
+        people = self.tmp / "people.csv"
+        people.write_text("First Name,Last Name,City,E-mail\nBob,Berg,Oslo,bob@example.org\nCleo,Dahl,Rome,\n")
+        doc = self.make("letter.wpd", {"cmd": "insert_text", "text": "To:\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        self.menu(g, "t", "a")
+        wid = g.dialog("Address Book")
+        self.click_in(g, wid, 560, 73)  # New...
+        sub = g.dialog("New Address")
+        for x, y, text in ((170, 19, "Ann"), (400, 19, "Lee"), (200, 113, "1 High Street"), (170, 154, "Bergen"), (170, 182, "5003")):
+            self.fill(g, sub, x, y, text)
+        g.shot("new_address")
+        g.key("Return")
+        wid = g.dialog("Address Book")
+        self.click_in(g, wid, 560, 201)  # Import...
+        sub = g.dialog("Open")
+        g.run("type", str(people))
+        g.key("Return")
+        sub = g.dialog("Address Book")
+        time.sleep(0.5)
+        g.shot("imported")
+        g.key("Return")
+        time.sleep(0.5)
+        g.shot("address_book")
+        self.fill(g, wid, 390, 19, "ann")
+        g.shot("address_found")
+        g.key("Return")  # Insert the only one found
+        g.no_dialog()
+        plain = self.saved(g, doc)[0]
+        assert "Ann Lee[HRt]1 High Street[HRt]Bergen, 5003" in plain, plain
+        book = next(Path(self.env["HOME"]).rglob("addresses.json"))
+        assert (book.stat().st_mode & 0o777) == 0o600, "others can read the book"
+        names = [e["last_name"] for e in json.loads(book.read_text())["entries"]]
+        assert sorted(names) == ["Berg", "Dahl", "Lee"], names
+        return f"OK ({names}, inserted, private)"
+
+CHECKS = ("addresses", "writing", "merge", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
 
 if __name__ == "__main__":
     sys.exit(P.main(Tools, CHECKS, __doc__, "tools_gui"))

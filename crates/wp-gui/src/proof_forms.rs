@@ -71,7 +71,7 @@ impl Run {
             check_grammar(st.document(), from..end, &options).into_iter().find(|i| i.start_tok >= self.at)
         };
         if let Some(i) = &found {
-            state.borrow_mut().select_tokens(i.start_tok, i.end_tok);
+            state.borrow_mut().select_found(i.start_tok, i.end_tok);
         }
         self.issue = found;
     }

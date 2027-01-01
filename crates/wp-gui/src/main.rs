@@ -8,6 +8,7 @@
 // A window program on Windows: no console opens beside it (see `console`).
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod address_forms;
 mod backup;
 mod block_format;
 mod border_forms;
@@ -3329,6 +3330,7 @@ fn main() {
                 }
                 UiAction::ShowEnvelopeDialog => {
                     let detected = wp_core::detect_mailing_address(st_rc.borrow().document());
+                    address_forms::use_book(address_forms::book_path(&st_rc.borrow()));
                     if let Some(req) = dialogs::show_envelope_dialog(detected.as_deref()) {
                         st_rc
                             .borrow_mut()
@@ -3337,6 +3339,7 @@ fn main() {
                     }
                 }
                 UiAction::ShowLabelsDialog => {
+                    address_forms::use_book(address_forms::book_path(&st_rc.borrow()));
                     let req = dialogs::show_labels_dialog();
                     if let Some(req) = &req {
                         match &req.form {

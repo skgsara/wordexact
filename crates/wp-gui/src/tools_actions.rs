@@ -52,6 +52,7 @@ pub enum ToolsAction {
     EditMacro,
     Merge(crate::merge_actions::MergeAction),
     Grammatik,
+    AddressBook,
     /// Tools > Proofread: 0 off, 1 spelling, 2 grammar.
     Proofread(u8),
     TogglePrompt,
@@ -622,6 +623,12 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
                 Ok(report) => dialogs::show_error_dialog(&format!("Not found:\n{}", report.missing_paths.join("\n"))),
                 Err(e) => dialogs::show_error_dialog(&e),
             }
+        }
+        T::AddressBook => {
+            let path = crate::address_forms::book_path(&state.borrow());
+            let Some(entries) = crate::address_forms::address_book(path, "Insert") else { return false };
+            let text: Vec<String> = entries.iter().map(|e| e.address()).collect();
+            state.borrow_mut().insert_text(&text.join("\n\n"));
         }
         T::Grammatik => {
             crate::proof_forms::grammatik(state);
