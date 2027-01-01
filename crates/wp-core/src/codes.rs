@@ -1697,6 +1697,41 @@ impl RawVariableFunction {
         }
     }
 
+    /// `[Undrln Space]` (`0xD4 0x02`) and `[Undrln Tab]` (`0xD4 0x03`): whether it is the one for
+    /// tabs, and whether they are underlined from here on.
+    pub fn underlines_gaps(&self) -> Option<(bool, bool)> {
+        if self.group != 0xD4 || !matches!(self.subgroup, 0x02 | 0x03) {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        nd.first().map(|&on| (self.subgroup == 0x03, on != 0))
+    }
+
+    /// Build the code that says whether spaces, or with `tabs` tabs, are underlined, with the
+    /// value in force before.
+    pub fn underline_gaps_code(tabs: bool, on: bool, before: bool) -> Self {
+        let body = vec![0x00, 0x01, 0x00, u8::from(on), u8::from(before)];
+        RawVariableFunction::new(0xD4, if tabs { 0x03 } else { 0x02 }, body)
+    }
+
+    /// `[Thousands Sep]` (`0xD4 0x01`): the character between groups of three digits in numbers
+    /// that tables calculate.
+    pub fn thousands_separator(&self) -> Option<char> {
+        if (self.group, self.subgroup) != (0xD4, 0x01) {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let code = u16::from_le_bytes(nd.get(..2)?.try_into().ok()?);
+        char::from_u32(code.into()).filter(|c| *c != '\0')
+    }
+
+    /// Build a Thousands Separator code, with the character in force before.
+    pub fn thousands_separator_code(ch: char, before: char) -> Self {
+        let code = |c: char| u16::try_from(u32::from(c)).unwrap_or(0x2C).to_le_bytes();
+        let ([a, b], [c, d]) = (code(ch), code(before));
+        RawVariableFunction::new(0xD4, 0x01, vec![0x00, 0x02, 0x00, a, b, c, d])
+    }
+
     /// Build a Dot Leader specification (`0xD4 0x1E`) variable function.
     pub fn dot_leader_code(ch: char, spaces: u8) -> Self {
         let code = (ch as u32).min(u16::MAX as u32) as u16;

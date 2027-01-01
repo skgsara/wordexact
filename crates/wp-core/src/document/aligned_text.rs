@@ -2,7 +2,7 @@
 //! and what its Tab key does (docs/re/18, "The end of centred text" and "The Tab key").
 
 use super::Document;
-use crate::codes::{RawVariableFunction, TabAction, TabAlign, Token};
+use crate::codes::{Attribute, RawVariableFunction, TabAction, TabAlign, Token};
 use crate::layout::DocumentLayout;
 use std::ops::Range;
 
@@ -368,6 +368,7 @@ impl Document {
     /// - a centre, right, decimal or dot-leader stop gets the tab of its kind;
     /// - at the left end of a later line the paragraph gets a hanging indent, or its first tab
     ///   becomes an indent;
+    /// - in underlined text always a tab (double underline makes no difference);
     /// - behind flush-right text and behind the last tab stop nothing happens.
     pub fn press_tab_key(&mut self, place: TabKeyPlace) {
         self.leave_expansion();
@@ -376,13 +377,15 @@ impl Document {
         if self.alignment_code_before(self.cursor).is_some_and(|(_, sub)| flush(sub)) {
             return;
         }
-        if place.line_start && !place.first_line {
+        // In underlined text the key makes a tab, for lines to be filled in.
+        let underlined = self.is_attribute_active(Attribute::Underline);
+        if place.line_start && !place.first_line && !underlined {
             return self.indent_paragraph_by_tab();
         }
         let Some((align, dot_leader)) = place.stop else { return };
         let key_code = |sub: u8| Token::RawVariable(RawVariableFunction::new(0xE0, sub, vec![0x00, 0x00, 0x00]));
         let token = match (align, dot_leader) {
-            (TabAlign::Left, false) if place.first_line && self.is_behind_text(self.cursor) => {
+            (TabAlign::Left, false) if place.first_line && !underlined && self.is_behind_text(self.cursor) => {
                 Token::RawVariable(RawVariableFunction::hard_left_indent())
             }
             (TabAlign::Left, false) => Token::Tab,

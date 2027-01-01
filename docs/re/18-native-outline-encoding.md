@@ -279,6 +279,7 @@ of a word, WP adds a space on both sides (`mi` + `foo` + `d` gives `mi foo`); wo
 | behind text in a later line | `E0 11` |
 | the next stop is a centre, right or decimal stop | `E0 51`, `E0 91`, `E0 D1`, in both places |
 | the next stop has a dot leader: left, centre, right, decimal | `E0 13`, `E0 53`, `E0 93`, `E0 D3` |
+| where Underline is on (double underline does not count) | always a tab of the stop's kind, `E0 11` for a left stop |
 | behind the last tab stop; behind flush-right text | nothing |
 | at the left end of a later line, nothing in front of the first line | `E0 30` `E0 00` in front of the paragraph: a hanging indent |
 | the same, tabs in front of the first line | every `E0 11` there becomes `E0 30` |

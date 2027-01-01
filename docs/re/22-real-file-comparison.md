@@ -271,8 +271,8 @@ Each code was put between letters in a new file and the Reveal Codes window was 
 | `E0 C0` | Hd Tab | | WP writes `88` behind its text |
 | `F2 8C` .. `F3 8C` | Ignore: Bold (pointed chips) | attribute with bit 7 | an attribute switched on inside itself; `F2 85` alone comes back as `F2 05` |
 
-wordexact shows these names. Not applied to the layout: underlining of spaces and tabs, the
-thousands separator, kerning, centring on a position, `E0 C0`.
+wordexact shows these names. Since the third round of 2027-01-01 they have their effect on the
+layout too ([note 32](32-format-menu-codes.md), "Codes about gaps and alignment"); `[Kern]` has none in WP either.
 
 Still raw here: `00` (5 + 5, inside note numbers and merge parameters), `B9` (3 + 3; alone
 between letters it comes back from WP as a Hard Return), `E1 00/01`, `D2 00` in one form and

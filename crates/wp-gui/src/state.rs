@@ -2257,6 +2257,14 @@ impl AppState {
         });
     }
 
+    /// Other Codes > Thousands Separator.
+    pub fn insert_thousands_separator(&mut self, ch: char) {
+        self.apply_m1_edit(format!("Thousands separator: {ch}"), |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_thousands_separator(ch);
+        });
+    }
+
     /// Other Codes > Left [Hd Left Tab]: a left tab that stays one when the tab stops change.
     pub fn insert_hard_left_tab(&mut self) {
         self.apply_m1_edit("Hd Left Tab", |doc, sel| {

@@ -591,6 +591,8 @@ class Phase14(Suite):
             ((24, 211), bytes([ord("a"), 0x82, ord("b")])),      # Soft Hyphen
             ((24, 237), bytes([ord("a"), 0x86, ord("b")])),      # Hyphenation Soft Return
             ((24, 263), bytes([ord("a"), 0x90, ord("b")])),      # Cancel Hyphenation of Word
+            ((264, 183), bytes([ord("a"), 0x89, ord("b")])),     # End Centering/Alignment
+            ((264, 207), bytes([0xD4, 0x01, 0x0E, 0, 0, 0x02, 0, 0x3B, 0, 0x2C, 0, 0x0E, 0, 0xD4])),  # Thousands Separator ;
         ]
         for n, ((x, y), _) in enumerate(rows):
             g.type("a")
@@ -598,6 +600,11 @@ class Phase14(Suite):
             wid = g.dialog("Other Codes", 5.0)
             if n == 0:
                 g.shot("other_codes")
+            if n + 1 == len(rows):  # the field of the separator, which holds a comma
+                self.click_in(g, wid, 395, 207)
+                g.key("End")
+                g.key("BackSpace")
+                g.type(";")
             self.click_in(g, wid, x, y)
             self.click_in(g, wid, 36, 308)
             g.no_dialog()

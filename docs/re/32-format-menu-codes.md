@@ -157,14 +157,66 @@ Insert, Cancel, Help. Each code was inserted between two letters in live WP and 
 | Hyphenation Soft Return [HyphSRt] | `86` | written |
 | Cancel Hyphenation of Word [Cancel Hyph] | `90`, in front of the word | written |
 | Hard Space [HSpace] | `81` | written |
-| End Centering/Alignment [End Cntr/Align] | `89`, after centred text | grey: the layout does not follow the code |
-| Thousands Separator | nothing, with `;` in its field and without | grey |
+| End Centering/Alignment [End Cntr/Align] | `89`, after centred text | written |
+| Thousands Separator | `D4 01` with the character of the field and the one in force before | written |
 
 WP's tab codes carry the position of the tab (`E0 10 0C 00 00 00 00 08 07 0C 00 E0`); wordexact
 writes the tab codes of this dialog without it, as it always wrote the centre, right and decimal
 tabs. Live WP opened a file with nine of the codes made through wordexact's dialog and named them
 `[Hd Left Tab]`, `[Hd Center Tab]`, `[...Hd Right Tab]`, `[...Hd Dec Tab]` and `[- Hyphen]` in
 Reveal Codes. Check `othercodes` of `scripts/test_phase14_gui_xvfb.py`.
+
+The field of Thousands Separator holds the character in force (a comma). Inserting it unchanged
+writes a code that WP drops when it saves; that is why an earlier try found nothing. With `.` in the
+field WP wrote `D4 01 0E 00 00 02 00 2E 00 2C 00 0E 00 D4` (both with the radio button first and with the
+field first). wordexact writes the two codes since 2027-01-01 (third round).
+
+## Codes about gaps and alignment, laid out since 2027-01-01
+
+Measured with macros (`UnderlineSpaces`, `UnderlineTabs`, `Kerning`, `ThousandsSeparator`,
+`EndCenterOrAlignment`, `SoftHyphen`, `OverstrikeCreate`, `Advance`), with the places WP stores in
+its alignment codes, with `scripts/wp_line_probe.py` and by comparing pictures of both windows.
+
+**Underlined spaces and tabs** (`D4 02`, `D4 03`; new value, old value). Spaces are underlined
+unless the code says no, tabs are not unless it says yes. "Tabs" are all gaps that codes make: tabs,
+indents, and the room in front of centred and flush-right text. Both hold for double underline too.
+On ten lines with every combination the two windows show the same underlines.
+
+**Kern** (`D4 16`). No effect: lines of `AVAVAVAVAV`, `ToToToToTo` and `P.P.P.P.P.` are as wide with the
+code as without in ITC Galliard, Caslon Openface and Roman-WP (WP's window, and the same strings in
+its PostScript); other names tried fell back to one of these. wordexact sets nothing differently either.
+
+**End Centering/Alignment** (`89`). The text in front of it is placed as if nothing followed; the
+text behind it goes on from there. Checked for centred text, centre, right and decimal tabs. Behind
+flush-right text there is no room left, so the next word goes to the next line; WP then removes
+the code when it saves (`E0 80 some 88 CF aa bb`), which wordexact does not do.
+
+**Center on Position** (`E0 48`) centres its text on the place where the code stands, over the text
+in front of it (WP stores the centre, 2425 WPU behind `abcdefghij klm`).
+
+**Flush right goes on to the end of the line.** Behind flush-right text WP ignores tabs,
+indents and further alignment codes: it stores them as `E0 30 0A 00 40 00 00 0A 00 E0`, with flag bit
+`40` and no place, and the line ends where `rightxx` without the indent ends. wordexact does the
+same with and without the flag.
+
+**Soft hyphens, Overstrike and Advance** do not end centred or aligned text. They did in
+wordexact: `mid` `82` `dle` was centred on `mid` alone. Start of the centred line in WP with a soft
+hyphen or a Hyphenation Soft Return inside: that of the plain word, 4646.
+
+**`E0 C0`** stands in cells with the number type Accounting, behind the currency sign
+(`$` `E0 C0` `4,500`, 9 times in two shipped templates): the sign stays at the left of the cell,
+the number stands where the cell's numbers are. wordexact drew them together; now as in WP
+(`balance.wpt`, compared in pictures). Outside a table WP 8.1 gave the first such code of a line no
+width and the second the width of a tab; that is not followed.
+
+**Characters of numbers in tables.** `D4 00` (decimal alignment character) and `D4 01` also say how
+calculated numbers are written, from their place in the text on: with `.` and `,` WP wrote
+`2.469.134,00`, with a space `2 469 134.00`. They also say how typed numbers are read. wordexact
+calculates the same way. One case differs: when `D4 01` is the first code of the document, WP
+used neither code; with the two in the other order, or any text in front, both.
+
+Tests: `crates/wp-core/tests/gap_codes.rs`. The page counts, line ends and texts of the 434 real
+files are the same before and after this change.
 
 ## Overstrike and line numbering
 

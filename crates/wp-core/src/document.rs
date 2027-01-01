@@ -8,7 +8,7 @@ use crate::codes::{
 use crate::token_buffer::TokenBuffer;
 use crate::wpd::SaveLayout;
 use crate::native_table::{
-    self, row_format, CellCode, ColumnFormat, FloatingCell, NumberType, RowFormat, TableFormat,
+    self, row_format, CellCode, NumberMarks, ColumnFormat, FloatingCell, NumberType, RowFormat, TableFormat,
     UndoText, MIN_COLUMN_WPU,
 };
 use crate::merge_codes::{self, MergeFileKind};
@@ -4239,6 +4239,39 @@ impl Document {
         ));
     }
 
+    /// Underline spaces, or with `tabs` tabs, in underlined text from the cursor on, or stop it.
+    /// Without a code spaces are underlined and tabs are not.
+    pub fn insert_underline_gaps(&mut self, tabs: bool, on: bool) {
+        let before = self.last_code(|v| v.underlines_gaps().filter(|g| g.0 == tabs).map(|g| g.1));
+        let code = RawVariableFunction::underline_gaps_code(tabs, on, before.unwrap_or(!tabs));
+        self.insert_token(Token::RawVariable(code));
+    }
+
+    /// Insert a Thousands Separator (`0xD4 0x01`): tables behind it write their numbers with `ch`.
+    pub fn insert_thousands_separator(&mut self, ch: char) {
+        let before = self.last_code(RawVariableFunction::thousands_separator).unwrap_or(',');
+        self.insert_token(Token::RawVariable(RawVariableFunction::thousands_separator_code(ch, before)));
+    }
+
+    /// Insert `[Kern]` (`0xD4 0x16`). WP 8.1 sets no text differently for it.
+    pub fn insert_kerning(&mut self, on: bool) {
+        let kern = |v: &RawVariableFunction| {
+            let nd = v.non_deletable_and_deletable().filter(|_| (v.group, v.subgroup) == (0xD4, 0x16))?.0;
+            nd.first().copied()
+        };
+        let before = self.last_code(kern).unwrap_or(0);
+        let code = RawVariableFunction::new(0xD4, 0x16, vec![0x00, 0x01, 0x00, u8::from(on), before]);
+        self.insert_token(Token::RawVariable(code));
+    }
+
+    /// What `read` finds in the last code in front of the cursor that it knows.
+    fn last_code<T>(&self, read: impl Fn(&RawVariableFunction) -> Option<T>) -> Option<T> {
+        self.tokens.iter_range(0..self.cursor).rev().find_map(|t| match t {
+            Token::RawVariable(v) => read(v),
+            _ => None,
+        })
+    }
+
     /// Insert a Dot Leader specification (`0xD4 0x1E`) token at the cursor.
     pub fn insert_dot_leader(&mut self, ch: char, spaces: u8) {
         self.insert_token(Token::RawVariable(RawVariableFunction::dot_leader_code(
@@ -5981,9 +6014,11 @@ impl Document {
             let (row, index) = (row.unwrap_or(ctx.row), col.unwrap_or(ctx.col));
             let number = crate::native_formula::literal_number(&crate::native_formula::encode_formula(formula, 0, 0));
             let text = number.and_then(|v| native_table::NumberType::encode(num_format).format(v));
+            let marks = NumberMarks::all_of(&self.tokens);
             let tables = scan_doc_tables(&self.tokens);
             let cell = tables.get(ctx.table_index).and_then(|t| t.rows.get(row)?.cells.get(index));
             if let (Some(text), Some(cell)) = (text, cell) {
+                let text = NumberMarks::at(&marks, cell.end_tok).write(text);
                 self.replace_cell_text(cell.body_start, cell.end_tok, &text);
             }
             let _ = self.recalculate_tables();
@@ -6052,13 +6087,15 @@ impl Document {
     /// the code comes from WP itself.
     fn outdated_cell_numbers(&self) -> Vec<(usize, Token, (u64, bool))> {
         let mut out = Vec::new();
+        let marks = NumberMarks::all_of(&self.tokens);
         for t in scan_doc_tables(&self.tokens) {
             let columns = &t.number_types;
             for cell in t.rows.iter().flat_map(|r| &r.cells).filter(|c| !c.covered_from_above) {
                 let Some(Token::RawVariable(rv)) = self.tokens.get(cell.marker_tok) else { continue };
                 let Some(mut code) = CellCode::parse(rv) else { continue };
                 let text = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
-                if code.sync_number(&text, columns.get(cell.col_idx).copied().unwrap_or_default()) {
+                let column = columns.get(cell.col_idx).copied().unwrap_or_default();
+                if code.sync_number(&text, column, NumberMarks::at(&marks, cell.end_tok)) {
                     let key = cell_key(rv, &text);
                     if !self.kept_numbers.contains(&key) {
                         out.push((cell.marker_tok, Token::RawVariable(code.to_code(rv)), (key, !code.is_from_wordexact(rv))));
@@ -6096,7 +6133,7 @@ impl Document {
     /// A formula that uses something wordexact cannot calculate keeps the result it has.
     pub fn recalculate_tables(&mut self) -> crate::table_formula::RecalcReport {
         use crate::table_formula::{
-            eval_formula, needs_another_pass, parse_numeric_cell_text, CalcTable, FormulaEnv,
+            eval_formula, needs_another_pass, CalcTable, FormulaEnv,
             RecalcReport, NOT_CALCULATED,
         };
         use std::collections::{BTreeMap, BTreeSet};
@@ -6107,6 +6144,8 @@ impl Document {
         for (at, tok, _) in self.outdated_cell_numbers() {
             self.replace_tok_span(at, at + 1, &[tok]);
         }
+        let marks = NumberMarks::all_of(&self.tokens);
+        let marks_at = |at: usize| NumberMarks::at(&marks, at);
         let scanned = scan_doc_tables(&self.tokens);
         // Formula cells: table, row, scanned cell and number type.
         let mut cells = Vec::new();
@@ -6125,7 +6164,7 @@ impl Document {
                     if !code.text_format().ignore_calc {
                         values[r][c] = code.value().or_else(|| {
                             let txt = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
-                            parse_numeric_cell_text(&txt)
+                            marks_at(cell.end_tok).read(&txt)
                         });
                     }
                     if code.has_formula() {
@@ -6151,7 +6190,7 @@ impl Document {
                 let Some((begin, cell)) = open.take() else { continue };
                 let name = cell.name(self.wpd_prefix.as_ref()).unwrap_or_default();
                 let txt = tokens_plain_text_slice(&self.tokens, begin + 1, i);
-                floating_map.insert(name.clone(), (cell.formula(), parse_numeric_cell_text(&txt)));
+                floating_map.insert(name.clone(), (cell.formula(), marks_at(i).read(&txt)));
                 if let Some(formula) = cell.formula() {
                     floating.push((begin, i, name, formula, cell.number()));
                 }
@@ -6240,7 +6279,8 @@ impl Document {
             };
             // A date or another currency: the text would be wrong, so the cell stays as it is.
             let Some(text) = text else { continue };
-            self.replace_cell_text(start, end, &text);
+            // Cells are changed from the back, so the places of the codes in front are the same.
+            self.replace_cell_text(start, end, &NumberMarks::at(&marks, end).write(text));
             let Some(Token::RawVariable(rv)) = self.tokens.get(code_tok) else { continue };
             let mut new = rv.clone();
             match CellCode::parse(rv) {

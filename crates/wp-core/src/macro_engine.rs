@@ -2642,7 +2642,7 @@ impl Interpreter {
                 self.typeover = Self::arg(&args, &["state"], 0).map(MacroValue::as_bool).unwrap_or(!self.typeover);
             }
             "selectdelete" => self.delete_active_selection(host),
-            "linecenterend" => {
+            "linecenterend" | "endcenteroralignment" => {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::RawSingleByte(crate::codes::END_CENTER_ALIGN));
             }
@@ -2966,6 +2966,20 @@ impl Interpreter {
                 host.document_mut()
                     .insert_tab_action(crate::codes::TabAction::DecimalTab { dot_leader: true });
             }
+            "underlinespaces" | "underlinetabs" | "kerning" => {
+                if let Some(on) = Self::arg(&args, &["state"], 0).map(MacroValue::as_bool) {
+                    match lower.as_str() {
+                        "kerning" => host.document_mut().insert_kerning(on),
+                        name => host.document_mut().insert_underline_gaps(name == "underlinetabs", on),
+                    }
+                }
+            }
+            "thousandsseparator" => {
+                let arg = Self::arg(&args, &["character"], 0).map(MacroValue::as_string);
+                if let Some(ch) = arg.and_then(|s| s.chars().next()) {
+                    host.document_mut().insert_thousands_separator(ch);
+                }
+            }
             "decimalalignmentcharacter" => {
                 if let Some(v) = Self::arg(&args, &["character"], 0) {
                     let ch = match v {
@@ -3010,7 +3024,7 @@ impl Interpreter {
                     ));
                 }
             }
-            "softhyphen" => {
+            "softhyphen" | "hyphensoft" => {
                 host.document_mut().insert_soft_hyphen();
             }
             "hardhyphen" => {

@@ -1396,6 +1396,8 @@ struct LayoutState {
     // Phase 9 M1 state:
     tab_set: Option<crate::codes::TabSetDef>,
     decimal_align_char: char,
+    /// Spaces (the default) and tabs (not the default) are underlined with the text around them.
+    underlines: GapUnderline,
     dot_leader_char: char,
     dot_leader_spaces: u8,
     hyphenation_enabled: bool,
@@ -1589,6 +1591,7 @@ impl LayoutState {
             size_ratios: options.size_ratios,
             tab_set: None,
             decimal_align_char: '.',
+            underlines: GapUnderline::default(),
             dot_leader_char: '.',
             dot_leader_spaces: 1,
             hyphenation_enabled: false,
@@ -2073,6 +2076,10 @@ impl LayoutState {
                     self.decimal_align_char = ch;
                     handled = true;
                 }
+                if let Some((tabs, on)) = raw.underlines_gaps() {
+                    *(if tabs { &mut self.underlines.tabs } else { &mut self.underlines.spaces }) = on;
+                    handled = true;
+                }
                 if let Some((ch, sp)) = raw.dot_leader_spec() {
                     self.dot_leader_char = ch;
                     self.dot_leader_spaces = sp;
@@ -2230,7 +2237,12 @@ impl PendingItem {
     /// Whether the item takes part in the height of its line. Tabs and codes that center text or
     /// move it to the right margin do not.
     fn has_height(&self) -> bool {
-        self.kind != PendingKind::Tab
+        !matches!(self.kind, PendingKind::Tab | PendingKind::Gap)
+    }
+
+    /// Whether the item is a letter or a space, and not the blank that underlines a tab.
+    fn has_letter(&self) -> bool {
+        self.glyph.is_some() && self.kind != PendingKind::Tab
     }
 
     /// Whether the item counts in the height of a line that ends with it and a hard return.
@@ -2244,7 +2256,55 @@ enum PendingKind {
     Glyph,
     Space,
     HardSpace,
+    /// A tab, an indent, or a code that aligns what follows it.
     Tab,
+    /// Room without a letter in the text: a soft hyphen that is not used, the steps between the
+    /// characters of an Overstrike code, an Advance to the side. Aligned text goes on behind it.
+    Gap,
+}
+
+/// Which gaps in underlined text are underlined: `[Undrln Space]` and `[Undrln Tab]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GapUnderline {
+    spaces: bool,
+    tabs: bool,
+}
+
+impl Default for GapUnderline {
+    fn default() -> Self {
+        Self { spaces: true, tabs: false }
+    }
+}
+
+impl GapUnderline {
+    /// Take the underline from a space, or give a tab one, as the codes in front of it say.
+    fn apply(self, item: &mut PendingItem, state: &LayoutState) {
+        match item.kind {
+            PendingKind::Space | PendingKind::HardSpace if !self.spaces => {
+                if let Some((_, _, dec)) = &mut item.glyph {
+                    (dec.underline, dec.double_underline) = (false, false);
+                }
+            }
+            PendingKind::Tab if self.tabs && (item.tab_meta.is_some() || item.sub_wpu_width != 0) => {
+                let dec = Decorations::from_state(state);
+                if dec.underline || dec.double_underline {
+                    // A blank as wide as the tab, only to carry the line.
+                    let only_lines = Decorations {
+                        underline: dec.underline,
+                        double_underline: dec.double_underline,
+                        color_rgb: dec.color_rgb,
+                        ..Decorations::default()
+                    };
+                    let (_, style, _) = state.effective_style_and_offset(' ');
+                    item.glyph = Some((' ', style, only_lines));
+                    if let Some(meta) = &mut item.tab_meta {
+                        (meta.dot_dec.underline, meta.dot_dec.double_underline) = (false, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2537,7 +2597,7 @@ fn finalize_line_core(
             Justification::Full if !matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage) => {}
             Justification::Full | Justification::All => {
                 let mut slack_sub = just_slack_sub;
-                let between = items[..vis_end].iter().filter(|it| it.glyph.is_some()).count().saturating_sub(1) as i64;
+                let between = items[..vis_end].iter().filter(|it| it.has_letter()).count().saturating_sub(1) as i64;
                 let over = slack_sub - space_count * MAX_SPACE_STRETCH_WPU * SUB_WPU_PER_WPU;
                 if over > 0 && between > 0 {
                     extra_per_letter_sub = over / between;
@@ -2601,7 +2661,7 @@ fn finalize_line_core(
             seen_spaces += 1;
             stretched = true;
         }
-        if i + 1 < vis_end && extra_per_letter_sub > 0 && it.glyph.is_some() {
+        if i + 1 < vis_end && extra_per_letter_sub > 0 && it.has_letter() {
             step += extra_per_letter_sub;
             stretched = true;
         }
@@ -2639,8 +2699,12 @@ fn finalize_line_core(
                         dx += tm.dot_step_wpu;
                     }
                 }
-            } else if let Some((ch, ref style, dec)) = it.glyph {
-                let advance_wpu = if stretched {
+            }
+            if let Some((ch, ref style, dec)) = it.glyph {
+                // The blank of an underlined tab is as wide as the tab, to either side.
+                let advance_wpu = if it.kind == PendingKind::Tab {
+                    (div_round_i64(run_sub + step, SUB_WPU_PER_WPU) as i32 + ml - gx).max(0)
+                } else if stretched {
                     let next_gx = ml + div_round_i64(run_sub + step, SUB_WPU_PER_WPU) as i32;
                     (next_gx - gx).max(0)
                 } else {
@@ -2822,7 +2886,7 @@ fn overstrike_items(
     let lm = default_metrics_for(state, metrics);
     let gap = |sub: i64| PendingItem {
         token_index,
-        kind: PendingKind::Tab,
+        kind: PendingKind::Gap,
         sub_wpu_width: sub,
         advance_wpu: div_round_i64(sub, SUB_WPU_PER_WPU) as i32,
         y_shift_wpu: 0,
@@ -3110,6 +3174,9 @@ fn make_token_pending_item(
             item.sub_wpu_width = i64::from(width) * SUB_WPU_PER_WPU;
         }
     }
+    if state.underlines != GapUnderline::default() {
+        state.underlines.apply(&mut item, state);
+    }
     Some(item)
 }
 
@@ -3123,6 +3190,10 @@ fn unspaced_token_item(
     options: &LayoutOptions,
     last_char: Option<&(char, FontStyle)>,
 ) -> Option<PendingItem> {
+    // WP 8.1 marks a tab behind flush-right text with this flag: it has no effect.
+    if matches!(tok, Token::RawVariable(v) if v.group == 0xE0 && v.body.first().is_some_and(|f| f & 0x40 != 0)) {
+        return None;
+    }
     // A hard left tab (`0x10`, with dots `0x12`) stays one at stops of another kind. The soft ones
     // that the Tab key makes (`0x11`, `0x13`) follow the kind of their stop.
     let tab = match tok {
@@ -3134,6 +3205,18 @@ fn unspaced_token_item(
         return Some(make_tab_pending_item_with_action(
             token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, hard,
         ));
+    }
+    if tab == Some(0x48) {
+        // Centered on the place where the code stands, over the text in front of it if need be.
+        let here = TabTarget::FixedWpu(div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU) as i32);
+        let mut item = make_margin_align_pending_item(
+            token_index, crate::codes::TabAlign::Center, here, false, state, metrics,
+        );
+        item.can_break_after = false;
+        if let Some(meta) = item.tab_meta.as_mut() {
+            meta.floor_wpu = (PRINTER_LEFT_EDGE_WPU - line_left_wpu).min(0);
+        }
+        return Some(item);
     }
     match &*tok.typed() {
         Token::Tab => Some(make_tab_pending_item(
@@ -3322,11 +3405,25 @@ fn unspaced_token_item(
                 hyperlink_slot: None,
             })
         }
+        // What an alignment code or an aligning tab governs ends here: as a tab without width.
+        Token::RawSingleByte(crate::codes::END_CENTER_ALIGN) => Some(PendingItem {
+            token_index,
+            kind: PendingKind::Tab,
+            sub_wpu_width: 0,
+            advance_wpu: 0,
+            y_shift_wpu: 0,
+            line_metrics: default_metrics_for(state, metrics),
+            can_break_after: false,
+            suppress_at_wrap: false,
+            glyph: None,
+            tab_meta: None,
+            hyperlink_slot: None,
+        }),
         Token::RawSingleByte(crate::codes::HYPH_SOFT | crate::codes::HYPH_SOFT_RETURN) => {
             let lm = default_metrics_for(state, metrics);
             Some(PendingItem {
                 token_index,
-                kind: PendingKind::Tab,
+                kind: PendingKind::Gap,
                 sub_wpu_width: 0,
                 advance_wpu: 0,
                 y_shift_wpu: 0,
@@ -3467,6 +3564,7 @@ fn layout_subdocument(
         size_ratios: options.size_ratios,
         tab_set: None,
         decimal_align_char: '.',
+        underlines: GapUnderline::default(),
         dot_leader_char: '.',
         dot_leader_spaces: 1,
         hyphenation_enabled: false,
@@ -3546,10 +3644,13 @@ fn layout_subdocument(
                         line_spacing_fp16: &mut u32,
                         state: &mut LayoutState,
                         dummy_cursor: &mut Option<LayoutCursor>| {
-        if item.kind == PendingKind::Tab {
+        if matches!(item.kind, PendingKind::Tab | PendingKind::Gap) {
             *last_char = None;
         } else if let Some((ch, ref st, _)) = item.glyph {
             *last_char = Some((ch, st.clone()));
+        }
+        if current.ignores(&item) {
+            return;
         }
         let max_sub = (state.page_width_wpu - *line_margin_left - *line_margin_right).max(MIN_LINE_WPU) as i64
             * SUB_WPU_PER_WPU;
@@ -4058,6 +4159,7 @@ fn build_page_number_line(
         size_ratios: options.size_ratios,
         tab_set: None,
         decimal_align_char: '.',
+        underlines: GapUnderline::default(),
         dot_leader_char: '.',
         dot_leader_spaces: 1,
         hyphenation_enabled: false,
@@ -4795,7 +4897,14 @@ fn layout_region_lines(
     let mut note_label: Option<String> = None;
     let mut skip_note_number = false;
 
+    // In a cell with amounts of money `E0 C0` stands behind the currency sign: the sign is at the
+    // left of the cell, the amount where it always is.
+    let sign_tab = |tok: &Token| matches!(tok, Token::RawVariable(v) if v.group == 0xE0 && matches!(v.subgroup, 0xC0 | 0xC2));
     let decimal_tab = |state: &LayoutState, idx: usize| {
+        let signed = (idx..end_tok).map(|i| &tokens[i]).take_while(|t| !t.is_line_break()).any(sign_tab);
+        if signed && !sign_tab(&tokens[idx]) {
+            return None;
+        }
         let target = TabTarget::CellDecimal(table_cell?.decimal_wpu?);
         let align = crate::codes::TabAlign::Decimal;
         let mut tab = make_margin_align_pending_item(idx, align, target, false, state, metrics);
@@ -5169,6 +5278,7 @@ fn layout_region_lines(
                     })
                     .collect()
             }
+            None if sign_tab(tok) => decimal_tab(&state, idx).into_iter().collect(),
             None => make_token_pending_item(
                 tok,
                 idx,
@@ -5183,7 +5293,10 @@ fn layout_region_lines(
             .collect(),
         };
         for mut item in items {
-            if item.kind == PendingKind::Tab {
+            if current.ignores(&item) {
+                continue;
+            }
+            if matches!(item.kind, PendingKind::Tab | PendingKind::Gap) {
                 last_char = None;
             } else if let Some((ch, ref st, _)) = item.glyph {
                 last_char = Some((ch, st.clone()));
@@ -8544,7 +8657,7 @@ fn layout_single_page(
                             let lm = default_metrics_for(&state, metrics);
                             current.push(PendingItem {
                                 token_index: idx,
-                                kind: PendingKind::Tab,
+                                kind: PendingKind::Gap,
                                 sub_wpu_width: delta_sub,
                                 advance_wpu: div_round_i64(delta_sub, SUB_WPU_PER_WPU) as i32,
                                 y_shift_wpu: 0,
@@ -9079,9 +9192,13 @@ fn layout_single_page(
                 idx += usize::from(!is_number);
                 continue;
             };
+            if current.ignores(&item) {
+                idx += usize::from(!is_number);
+                continue;
+            }
             item.hyperlink_slot = active_hyperlink_slot;
 
-            if item.kind == PendingKind::Tab {
+            if matches!(item.kind, PendingKind::Tab | PendingKind::Gap) {
                 last_char = None;
             } else if let Some((ch, ref st, _)) = item.glyph {
                 last_char = Some((ch, st.clone()));

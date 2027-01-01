@@ -182,6 +182,70 @@ impl NumberType {
     }
 }
 
+/// The characters that numbers in tables are written with: `[Thousands Sep]` (`D4 01`) and
+/// `[Dec/Align Char]` (`D4 00`) change them from their place in the text on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NumberMarks {
+    pub thousands: char,
+    pub decimal: char,
+}
+
+impl Default for NumberMarks {
+    fn default() -> Self {
+        Self { thousands: ',', decimal: '.' }
+    }
+}
+
+impl NumberMarks {
+    /// The marks in force from each code on, in the order of the text.
+    pub(crate) fn all_of(tokens: &crate::TokenBuffer) -> Vec<(usize, Self)> {
+        let mut now = Self::default();
+        let mut out = Vec::new();
+        for (i, tok) in tokens.non_chars() {
+            let Token::RawVariable(v) = tok else { continue };
+            match (v.thousands_separator(), v.decimal_align_char()) {
+                (Some(c), _) => now.thousands = c,
+                (None, Some(c)) => now.decimal = c,
+                _ => continue,
+            }
+            out.push((i, now));
+        }
+        out
+    }
+
+    /// Those in force at token `at` of the text that gave `all`.
+    pub(crate) fn at(all: &[(usize, Self)], at: usize) -> Self {
+        let n = all.partition_point(|(i, _)| *i < at);
+        n.checked_sub(1).map_or_else(Self::default, |k| all[k].1)
+    }
+
+    /// `text`, a number with `,` and `.`, with these marks.
+    pub(crate) fn write(self, text: String) -> String {
+        if self == Self::default() {
+            return text;
+        }
+        let mark = |c| match c {
+            ',' => self.thousands,
+            '.' => self.decimal,
+            c => c,
+        };
+        text.chars().map(mark).collect()
+    }
+
+    /// The number in `text`, which has these marks.
+    pub(crate) fn read(self, text: &str) -> Option<f64> {
+        if self == Self::default() {
+            return crate::table_formula::parse_numeric_cell_text(text);
+        }
+        let plain: String = text
+            .chars()
+            .filter(|&c| c == self.decimal || c != self.thousands)
+            .map(|c| if c == self.decimal { '.' } else { c })
+            .collect();
+        crate::table_formula::parse_numeric_cell_text(&plain)
+    }
+}
+
 /// Narrowest column that is laid out; damaged files can ask for less.
 pub(crate) const MIN_COLUMN_WPU: i32 = 12;
 
@@ -616,13 +680,13 @@ impl CellCode {
 
     /// Make the stored number match the text of a cell without a formula. WP calculates with the
     /// stored number, not with the text. Returns `true` if anything changed.
-    pub fn sync_number(&mut self, text: &str, column: NumberType) -> bool {
+    pub(crate) fn sync_number(&mut self, text: &str, column: NumberType, marks: NumberMarks) -> bool {
         let kind = self.number_type().unwrap_or(column);
         if self.has_formula() || matches!(kind.decode(), CellNumberFormat::Text | CellNumberFormat::Date(_)) {
             return false;
         }
         let stored = self.value();
-        let shown = crate::table_formula::parse_numeric_cell_text(text);
+        let shown = marks.read(text);
         let same = match (stored, shown) {
             (None, None) => self.content().is_none(),
             (Some(v), Some(s)) => kind.shows(v, s),

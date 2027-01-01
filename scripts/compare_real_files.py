@@ -682,7 +682,8 @@ def shown_text(ours: Wpd, info: dict) -> str:
 
 
 def compare(files: list[dict], args) -> int:
-    tmp = CACHE / "ours"
+    # Beside the report, so that comparisons of several builds at once do not share it.
+    tmp = args.out.resolve().parent / f"{args.out.stem}_ours"
     tmp.mkdir(parents=True, exist_ok=True)
     cli = args.wp_cli.resolve()
     with ThreadPoolExecutor(args.jobs) as pool:

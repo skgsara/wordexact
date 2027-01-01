@@ -2039,6 +2039,10 @@ fn main() {
                             C::HyphenationSoftReturn => st.insert_hyphenation_soft_return(),
                             C::CancelHyphenation => st.insert_cancel_hyphenation(),
                             C::HardSpace => st.insert_token(Token::HardSpace),
+                            C::EndAlignment => {
+                                st.insert_token(Token::RawSingleByte(wp_core::codes::END_CENTER_ALIGN));
+                            }
+                            C::ThousandsSeparator(ch) => st.insert_thousands_separator(ch),
                         }
                         need_redraw = true;
                     }
