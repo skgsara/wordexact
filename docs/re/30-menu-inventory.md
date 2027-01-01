@@ -31,10 +31,10 @@ the subject of the other notes.
 |---|---|---|---|
 | New |  | working | File > New |
 | ExpressDocs... |  | missing |  |
-| Open... | F4 | working | native file chooser, not WP's file manager dialog |
+| Open... | F4 | working | WP's file dialog rebuilt, see [note 34](34-wp-dialogs.md) |
 | Close | Ctrl+F4 | working |  |
 | Save | Ctrl+S | working |  |
-| Save As... | F3 | working |  |
+| Save As... | F3 | working | WP's file dialog rebuilt, see note 34 |
 | Remote Open... |  | missing |  |
 | Remote Save... |  | missing |  |
 | Properties > Document Summary... |  | working |  |
@@ -55,7 +55,7 @@ the subject of the other notes.
 | Page Setup > Subdivide Page... |  | working |  |
 | Page Setup > Margins... | Ctrl+F8 | working |  |
 | Page Setup > Two-Sided Printing... |  | shallow | a duplex choice in the print dialog |
-| Print... | F5 | working | export-oriented dialog, not WP's control set |
+| Print... | F5 | working | WP's dialog rebuilt, see note 34 |
 | Print Document |  | missing |  |
 | Internet Publisher... |  | missing |  |
 | Send to > Novell GroupWise... |  | missing |  |
@@ -163,7 +163,7 @@ the subject of the other notes.
 
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
-| Font... | F9 | working | simplified dialog |
+| Font... | F9 | working | WP's dialog rebuilt, see note 34 |
 | Line > Tab Set... |  | working |  |
 | Line > Height... |  | working | WP's code, see note 32 |
 | Line > Spacing... |  | working |  |
@@ -311,7 +311,7 @@ its menus stay where removing them would lose a function:
 
 | Command | Why it stays |
 |---|---|
-| File > Save Password-Protected... | WP asks for the password in its own Save As dialog; wordexact uses the system's file dialog |
+| File > Save Password-Protected... | WP asks for the password from its Save As dialog (Save with Password); that check box is grey in wordexact's |
 | File > Export PDF..., Export PostScript... | WP 8.1 for Linux has no PDF export |
 | File > Preferences..., Exit, Save All | in WP's control window (Preferences button, Program menu); wordexact has one window |
 | File > Document > Remove Strikeout Only, Reject Compare Changes | choices of WP's Remove Compare Markings dialog |

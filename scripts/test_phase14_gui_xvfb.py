@@ -645,8 +645,62 @@ class Phase14(Suite):
         return "OK (Cancel leaves the text out, Restore puts 'three' back; Ctrl+Tab is an indent)"
 
 
+    def wpdialogs(self) -> str:
+        """WP's Font, Print, Save As and Open dialogs do their work."""
+        doc = self.make("wpd.wpd", {"cmd": "insert_text", "text": "Some text\n"})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+End")
+        # Font: the style Bold from the list and 14 in the Font Size field.
+        g.key("F9")
+        wid = g.dialog("Font", 5.0)
+        g.shot("wp_font")
+        self.click_in(g, wid, 40, 225)           # Font Style: Bold
+        self.click_in(g, wid, 218, 33)           # Font Size field
+        g.key("ctrl+a")
+        g.run("type", "14")
+        self.click_in(g, wid, 36, 414)           # OK
+        g.no_dialog()
+        g.type("big")
+        # Save As: a new name in the Filename field.
+        g.key("F3")
+        wid = g.dialog("Save As", 5.0)
+        g.shot("wp_save_as")
+        g.key("ctrl+a")
+        g.run("type", "copy.wpd")
+        g.key("Return")
+        g.no_dialog()
+        copy = self.tmp / "copy.wpd"
+        assert copy.exists(), "Save As wrote no copy.wpd beside the document"
+        codes = self.codes(copy)
+        assert "[Font Size:14pt][Bold On]big" in codes, codes
+        # Print: Output Options, print to a file, OK.
+        spool = self.tmp / "out.ps"
+        g.key("F5")
+        wid = g.dialog("Print", 5.0)
+        g.shot("wp_print")
+        self.click_in(g, wid, 230, 287)          # Output Options...
+        opt = g.dialog("Output Options", 5.0)
+        self.click_in(g, opt, 200, 107)          # Print to File
+        g.run("type", str(spool))
+        self.click_in(g, opt, 40, 164)           # OK
+        time.sleep(0.3)
+        self.click_in(g, wid, 34, 323)           # OK
+        g.no_dialog()
+        assert spool.exists() and spool.read_bytes().startswith(b"%!PS"), "no PostScript in the print file"
+        # Open: the first document by its name.
+        g.key("F4")
+        wid = g.dialog("Open", 5.0)
+        g.shot("wp_open")
+        g.run("type", "wpd.wpd")
+        g.key("Return")
+        g.no_dialog()
+        assert "wpd.wpd" in self.title(g), self.title(g)
+        return "OK (Font: Bold 14 pt; Save As copy.wpd; Print to a file; Open by name)"
+
+
 CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars", "symbols",
-          "parts", "borders", "fit", "othercodes", "undelete")
+          "parts", "borders", "fit", "othercodes", "undelete",
+          "wpdialogs")
 
 
 def main() -> int:

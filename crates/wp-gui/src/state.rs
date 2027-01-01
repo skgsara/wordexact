@@ -1186,6 +1186,16 @@ impl AppState {
         }
     }
 
+    /// The font faces the Font dialog lists: WP's three printer faces and every family the
+    /// renderer has found, sorted.
+    pub fn font_faces(&self) -> Vec<String> {
+        let mut faces: Vec<String> = ["Roman-WP", "Helve-WP", "Courier-WP"].map(String::from).to_vec();
+        faces.extend(self.renderer.catalog().families());
+        faces.sort_by_key(|f| f.to_lowercase());
+        faces.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        faces
+    }
+
     /// Format > Paragraph > Border/Fill.
     pub fn set_paragraph_border(&mut self, border: Option<i16>, fill: Option<[u8; 3]>, this_paragraph_only: bool) {
         self.apply_m1_edit("Paragraph Border", |doc, _| doc.set_paragraph_border(border, fill, this_paragraph_only));

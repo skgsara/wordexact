@@ -19,6 +19,7 @@ mod paint_fuzz;
 mod part_dialogs;
 mod state;
 mod table_dialogs;
+mod wp_dialogs;
 
 use canvas::{DocumentCanvas, UiAction, CANVAS_BEZEL_PX};
 use fltk::app;
@@ -1206,7 +1207,7 @@ fn save_as(state: &Rc<RefCell<AppState>>) -> Option<Result<usize, String>> {
             st.document_display_name(st.active_document_index()),
         )
     };
-    let target = dialogs::save_file_dialog(suggested.as_deref())?;
+    let target = wp_dialogs::save_file_dialog(suggested.as_deref())?;
     let ext_format = target
         .extension()
         .and_then(|e| e.to_str())
@@ -1551,7 +1552,8 @@ fn main() {
                     need_full_redraw = true;
                 }
                 UiAction::OpenDoc => {
-                    if let Some(path) = dialogs::open_file_dialog() {
+                    let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
+                    if let Some(path) = wp_dialogs::open_file_dialog(doc_dir.as_deref()) {
                         let replace_empty = st_rc.borrow().is_single_empty_untitled();
                         let mut password: Option<String> = None;
                         loop {
@@ -1711,58 +1713,28 @@ fn main() {
                             .to_string();
                         (cur, total, stem)
                     };
-                    if let Some(req) = dialogs::show_print_export_dialog(cur_pg, total_pg) {
-                        match req.format {
-                            dialogs::ExportFormatChoice::Pdf => {
-                                let preset = format!("{base_name}.pdf");
-                                if let Some(path) = dialogs::save_pdf_file_dialog(Some(&preset)) {
-                                    let res = st_rc.borrow().export_pdf_file(&path, &req.options);
-                                    match res {
-                                        Ok(n) => report_output_done(&st_rc, format!(
-                                            "Exported PDF ({n} bytes)"
-                                        )),
-                                        Err(e) => dialogs::show_error_dialog(&e),
-                                    }
-                                    need_redraw = true;
-                                }
-                            }
-                            dialogs::ExportFormatChoice::PostScript => {
-                                let preset = format!("{base_name}.ps");
-                                if let Some(path) = dialogs::save_ps_file_dialog(Some(&preset)) {
-                                    let res = st_rc.borrow().export_ps_file(&path, &req.options);
-                                    match res {
-                                        Ok(n) => report_output_done(&st_rc, format!(
-                                            "Exported PostScript ({n} bytes)"
-                                        )),
-                                        Err(e) => dialogs::show_error_dialog(&e),
-                                    }
-                                    need_redraw = true;
-                                }
-                            }
-                            dialogs::ExportFormatChoice::NativePrinter => {
-                                let opts = wp_core::PrintJobOptions {
-                                    printer_name: req.printer_name,
-                                    copies: req.copies,
-                                    collate: req.collate,
-                                    duplex: req.duplex,
-                                    job_title: base_name.clone(),
-                                    payload_format: wp_core::PrintPayloadFormat::PostScript,
-                                    export_options: req.options,
-                                    dry_run: false,
-                                    spool_to_file: req.spool_to_file,
-                                };
-                                let res = st_rc.borrow().print_active_document(&opts);
-                                match res {
-                                    Ok(rep) => report_output_done(&st_rc, format!(
-                                        "Printed ({} bytes, {})",
-                                        rep.payload_bytes,
-                                        &rep.payload_sha256[..rep.payload_sha256.len().min(8)]
-                                    )),
-                                    Err(e) => dialogs::show_error_dialog(&e),
-                                }
-                                need_redraw = true;
-                            }
+                    if let Some(req) = wp_dialogs::show_print_dialog(cur_pg, total_pg) {
+                        let opts = wp_core::PrintJobOptions {
+                            printer_name: req.printer_name,
+                            copies: req.copies,
+                            collate: req.collate,
+                            duplex: req.duplex,
+                            job_title: base_name.clone(),
+                            payload_format: wp_core::PrintPayloadFormat::PostScript,
+                            export_options: req.options,
+                            dry_run: false,
+                            spool_to_file: req.spool_to_file,
+                        };
+                        let res = st_rc.borrow().print_active_document(&opts);
+                        match res {
+                            Ok(rep) => report_output_done(&st_rc, format!(
+                                "Printed ({} bytes, {})",
+                                rep.payload_bytes,
+                                &rep.payload_sha256[..rep.payload_sha256.len().min(8)]
+                            )),
+                            Err(e) => dialogs::show_error_dialog(&e),
                         }
+                        need_redraw = true;
                     }
                 }
                 UiAction::ExportPdf => {
@@ -2621,7 +2593,8 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::InsertFile => {
-                    if let Some(path) = dialogs::open_file_dialog() {
+                    let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
+                    if let Some(path) = wp_dialogs::open_file_dialog(doc_dir.as_deref()) {
                         let res = st_rc.borrow_mut().insert_file(&path);
                         if let Err(e) = res {
                             dialogs::show_error_dialog(&e);
@@ -2855,9 +2828,9 @@ fn main() {
                         let (f, s, r) = st.active_font_info();
                         (f, s, r, st.document().active_attributes())
                     };
-                    if let Some(res) =
-                        dialogs::show_font_dialog(&family, size_50pt, resolved.as_deref(), &active_attrs)
-                    {
+                    let _ = resolved;
+                    let faces = st_rc.borrow().font_faces();
+                    if let Some(res) = wp_dialogs::show_font_dialog(&faces, &family, size_50pt, &active_attrs) {
                         st_rc.borrow_mut().apply_font_selection(
                             &res.family,
                             res.size_pt,
@@ -3177,7 +3150,7 @@ fn main() {
                         "Enter password to encrypt this .wpd file:",
                     ) {
                         let suggested = st_rc.borrow().save_as_suggestion();
-                        if let Some(path) = dialogs::save_file_dialog(suggested.as_deref()) {
+                        if let Some(path) = wp_dialogs::save_file_dialog(suggested.as_deref()) {
                             let res = st_rc.borrow_mut().save_document_file(
                                 &path,
                                 Some(wp_core::DocumentFormat::WpdEncrypted),
