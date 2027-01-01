@@ -152,8 +152,62 @@ class Editing(P.Phase14):
         assert self.text(doc) == text, repr(self.text(doc))
         return "OK"
 
+    def find_text(self, g: P.Gui, lowest: bool = False) -> tuple[int, int]:
+        """The first (or last) row of the page with letters: a place inside its first word."""
+        from PIL import Image
+        x, y, w, h = self.geometry(g)
+        shot = self.shots / "page.png"
+        subprocess.run(["import", "-window", "root", str(shot)], env=self.env, check=True)
+        px = Image.open(shot).convert("L").load()
+        rows = [v for v in range(y + 110, y + h - 60) if sum(px[u, v] < 60 for u in range(x + 100, x + 220)) > 4]
+        groups = [[rows[0]]]
+        for v in rows[1:]:
+            groups[-1].append(v) if v - groups[-1][-1] < 3 else groups.append([v])
+        self.rows = [(x + 120, sum(r) // len(r)) for r in groups]
+        return self.rows[-1 if lowest else 0]
 
-CHECKS = ("selectcells", "selectlines")
+    def onpage(self) -> str:
+        """A header, a note and a text box edited with a click where they stand; a click in the text ends it."""
+        doc = self.make("onpage.wpd",
+                        {"cmd": "insert_header_footer", "kind": "header_a", "text": "Header here", "occurrence": "all"},
+                        {"cmd": "insert_text", "text": "Body of the text.\nSecond line."},
+                        {"cmd": "insert_footnote", "text": "Footnote"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        self.find_text(g)
+        header, body = self.rows[0], self.rows[1]
+        self.click(g, *header)
+        assert "Header A" in self.title(g), self.title(g)
+        g.key("Home")
+        g.type("My ")
+        g.shot("header_on_page")
+        assert self.find_text(g)[1] == header[1] and len(self.rows) >= 3, "the text of the page stays in view"
+        # Save keeps the header open and writes the whole document.
+        g.key("ctrl+s")
+        assert "Header A" in self.title(g), self.title(g)
+        assert "Body of the text." in self.text(doc), self.text(doc)
+        self.click(g, *body)
+        assert "Header" not in self.title(g), self.title(g)
+        g.key("Home")
+        g.type("The ")
+        g.key("ctrl+s")
+        out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(doc), "--parts"], env=self.env, text=True)
+        assert "My Header here" in out, out[-500:]
+        assert "The Body of the text." in self.text(doc), self.text(doc)
+        # Insert > Footnote > Create types at the foot of the page; File > Close comes back.
+        self.menu(g, "i", "f", sub=0)
+        assert "Footnote" in self.title(g), self.title(g)
+        g.type("second note")
+        g.shot("note_on_page")
+        g.key("ctrl+F4")
+        assert "Footnote" not in self.title(g) and "onpage" in self.title(g), self.title(g)
+        g.key("ctrl+z")
+        g.key("ctrl+s")
+        out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(doc), "--parts"], env=self.env, text=True)
+        assert "second note" not in out, "one Undo takes the visit back"
+        return "OK"
+
+
+CHECKS = ("selectcells", "selectlines", "onpage")
 
 if __name__ == "__main__":
     sys.exit(P.main(Editing, CHECKS))

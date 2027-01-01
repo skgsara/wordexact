@@ -1685,7 +1685,22 @@ fn main() {
                     dialogs::show_error_dialog(&problem);
                 }
             }
+            // A part is never printed or exported by itself: the document it belongs to is.
+            if matches!(
+                action,
+                UiAction::ExportPdf
+                    | UiAction::ExportPostScript
+                    | UiAction::ShowPrintExportDialog
+                    | UiAction::SaveDocEncrypted
+                    | UiAction::SaveAll
+                    | UiAction::ExitApp
+            ) {
+                need_full_redraw |= st_rc.borrow_mut().show_whole_document();
+            }
             match action {
+                UiAction::CloseDoc if st_rc.borrow().on_page() => {
+                    need_full_redraw = st_rc.borrow_mut().leave_part();
+                }
                 UiAction::NewDoc => {
                     st_rc.borrow_mut().new_document_tab();
                     need_full_redraw = true;
@@ -1767,6 +1782,14 @@ fn main() {
                         handles.apply_bar_visibility(&st_rc);
                     }
                     return;
+                }
+                UiAction::SaveDoc | UiAction::SaveDocAs if st_rc.borrow().on_page() => {
+                    let place = st_rc.borrow_mut().suspend_part();
+                    let _ = try_save_current(&st_rc, matches!(action, UiAction::SaveDocAs));
+                    if let Some(place) = place {
+                        st_rc.borrow_mut().resume_part(place);
+                    }
+                    need_full_redraw = true;
                 }
                 UiAction::SaveDoc | UiAction::SaveDocAs if st_rc.borrow().in_part_view() => {
                     // Save in an editing window saves the document it belongs to, as in WP.
@@ -2566,14 +2589,8 @@ fn main() {
                     }
                 }
                 UiAction::ShowTextBoxDialog => {
-                    if let Some(res) = dialogs::show_text_box_dialog() {
-                        st_rc.borrow_mut().insert_text_box(
-                            &res.body,
-                            res.def,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
+                    st_rc.borrow_mut().create_text_box();
+                    need_full_redraw = true;
                 }
                 UiAction::InsertGraphicsLine(vertical) => {
                     st_rc.borrow_mut().insert_graphics_line(vertical);

@@ -82,9 +82,9 @@ the subject of the other notes.
 | Select > Paragraph |  | working | same range as WP (checked live) |
 | Select > Page |  | working |  |
 | Select > All |  | working | Ctrl+A in WP too (pressed live) |
-| Select > Tabular Column |  | missing |  |
-| Select > Rectangle |  | missing |  |
-| Select > Table |  | missing | WP selects whole cells; see "Commands looked at in live WP" |
+| Select > Tabular Column |  | working | see [note 39](39-editing-selections.md) |
+| Select > Rectangle |  | working | see note 39 |
+| Select > Table |  | working | whole cells, see note 39 |
 | Edit Graphic Box... | Shift+F11 | working |  |
 | Edit Graphic Line... |  | missing |  |
 | Find and Replace... | Ctrl+F2 | working | F2 opens it too in WP |
@@ -116,9 +116,9 @@ the subject of the other notes.
 | Date/Time... |  | working | Ctrl+D inserts the date text in WP |
 | Bullets & Numbering... |  | working |  |
 | Table... | F12 | working |  |
-| Header/Footer... |  | working | WP's dialog; the text is typed in a window of its own, not on the page ([note 33](33-editing-parts.md)) |
-| Footnote > Create |  | working | an empty note in an editing window, see note 33 |
-| Footnote > Edit... |  | working | WP's dialog, then the editing window |
+| Header/Footer... |  | working | WP's dialog; the text is typed on the page ([note 33](33-editing-parts.md)) |
+| Footnote > Create |  | working | typed on the page, see note 33 |
+| Footnote > Edit... |  | working | WP's dialog, then on the page |
 | Footnote > New Number... |  | working | Increase, Decrease and New Number, see note 37 |
 | Footnote > Options... |  | shallow | WP's dialog with its separator dialog; not Edit Numbering Style, see note 37 |
 | Endnote > Create |  | working | as Footnote |
@@ -142,7 +142,7 @@ the subject of the other notes.
 | Shape > Circle |  | missing |  |
 | Shape > Ellipse |  | missing |  |
 | Shape > Arrow |  | missing |  |
-| Text Box |  | working | Alt+F11 and Shift+Ctrl+F11 in WP |
+| Text Box |  | working | an empty box with the cursor in it, as in WP; Alt+F11 and Shift+Ctrl+F11 in WP |
 | Comment > Create |  | working | a window of its own, as in WP |
 | Comment > Edit |  | working | the comment before the cursor; also a double click on the comment mark |
 | Comment > Convert to Text |  | working | the comment before the cursor |

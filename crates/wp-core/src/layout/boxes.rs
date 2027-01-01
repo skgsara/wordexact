@@ -633,6 +633,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             _ => 0,
         };
         shift_lines_y(&mut out.lines, dy);
+        super::on_page::belong_to(&mut out.lines, s.text_pid);
         LayoutBoxContent::TextBox { lines: out.lines }
     } else {
         match at.doc.graphics_packet(s.image_pid) {
@@ -686,6 +687,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
         }
         cap_h = out.end_y_wpu;
         caption = std::mem::take(&mut out.lines);
+        super::on_page::belong_to(&mut caption, s.caption_pid);
     }
     let outer = s.caption_flags >> 2 & 3 == 0 && s.caption_pid != 0;
     // How far the caption reaches out of the box: left, right, top, bottom.

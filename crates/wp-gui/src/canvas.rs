@@ -872,9 +872,11 @@ impl DocumentCanvas {
                             // a double click.
                             let mut open_box = None;
                             if let Ok(mut st) = ev_state.try_borrow_mut() {
-                                let mut grip = st.grip_at_px(local_x, local_y);
+                                // The text of a box is edited where it is clicked.
+                                let in_text = !shift && st.over_part_text(local_x, local_y);
+                                let mut grip = st.grip_at_px(local_x, local_y).filter(|_| !in_text);
                                 if grip.is_none() {
-                                    let at = st.box_at_px(local_x, local_y, false).filter(|_| !shift);
+                                    let at = st.box_at_px(local_x, local_y, false).filter(|_| !shift && !in_text);
                                     if at.is_some() || st.selected_box().is_some() {
                                         st.select_box(at);
                                         wid.redraw();

@@ -1016,7 +1016,8 @@ impl PageRenderer {
         }
     }
 
-    fn render_layout_into(
+    /// Render `doc` as `doc_layout` has it. [`Self::render_with_cache_into`] lays it out first.
+    pub fn render_layout_into(
         &self,
         doc: &Document,
         config: &RenderConfig,
@@ -1740,6 +1741,25 @@ impl PageRenderer {
                     }
                 }
             }
+
+            // The text of the document while a part on the page is edited.
+            self.draw_layout_lines(
+                buf,
+                &page.other_lines,
+                &page.table_rules,
+                None,
+                sheet_x,
+                sheet_y,
+                y_off_wpu,
+                scale,
+                config.dpi,
+                render_dpi,
+                config.raster_mode,
+                doc_clip,
+                ink,
+                paper,
+                redline_ink,
+            );
 
             // Draw body lines (selection-aware), footnotes/endnotes, then non-editable header/footer/page-number lines (omitted in Draft View).
             self.draw_layout_lines(
@@ -4012,6 +4032,7 @@ fn page_diff_vertical_band(
         || old_p.footer_separator_y_wpu != new_p.footer_separator_y_wpu
         || old_p.header_lines != new_p.header_lines
         || old_p.footer_lines != new_p.footer_lines
+        || old_p.other_lines != new_p.other_lines
         || old_p.page_number_line != new_p.page_number_line
         || old_p.table_fills != new_p.table_fills
         || old_p.table_rules != new_p.table_rules

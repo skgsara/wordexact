@@ -4036,13 +4036,6 @@ pub struct ImageBoxDialogResult {
 }
 
 #[derive(Debug, Clone)]
-pub struct TextBoxDialogResult {
-    pub body: String,
-    pub def: wp_core::GraphicsBoxDef,
-    pub caption: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 pub struct VectorDrawDialogResult {
     pub scene: wp_core::VectorScene,
     pub def: wp_core::GraphicsBoxDef,
@@ -4297,87 +4290,6 @@ pub fn show_insert_image_box_dialog() -> Option<ImageBoxDialogResult> {
                 ..wp_core::GraphicsBoxDef::default()
             };
             *res.borrow_mut() = Some(ImageBoxDialogResult { bytes, def, caption });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Insert a shaded/bordered Text Box (`0xDB 0x80`).
-pub fn show_text_box_dialog() -> Option<TextBoxDialogResult> {
-    let mut win = Window::default().with_size(420, 310).with_label("Insert Text Box");
-    win.make_modal(true);
-
-    let mut body_in = MultilineInput::new(90, 16, 314, 96, "Text:");
-    body_in.set_value("Callout text box");
-
-    let mut w_in = FloatInput::new(90, 124, 90, 24, "Width (in):");
-    w_in.set_value("3.0");
-    let mut h_in = FloatInput::new(284, 124, 90, 24, "Height (in):");
-    h_in.set_value("1.0");
-
-    let mut border_ch = Choice::new(90, 158, 120, 24, "Border:");
-    border_ch.add_choice("None|Single|Double|Thick|Dashed|Dotted");
-    border_ch.set_value(1);
-    let mut fill_in = Input::new(284, 158, 90, 24, "Fill RGB:");
-    fill_in.set_value("#F0F4FA");
-
-    let mut wrap_ch = Choice::new(90, 192, 160, 24, "Wrap:");
-    wrap_ch.add_choice("Square Both|Square Left|Square Right|Square Largest|Neither Side|Behind Text|In Front|Contour Both");
-    wrap_ch.set_value(0);
-    let cap_in = Input::new(90, 226, 314, 24, "Caption:");
-
-    let mut ok = ReturnButton::new(234, 266, 80, 28, "OK");
-    let mut cancel = Button::new(324, 266, 80, 28, "Cancel");
-
-    let result: Rc<RefCell<Option<TextBoxDialogResult>>> = Rc::new(RefCell::new(None));
-    {
-        let res = result.clone();
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let cap = {
-                let s = cap_in.value();
-                if s.trim().is_empty() { None } else { Some(s) }
-            };
-            let def = wp_core::GraphicsBoxDef {
-                kind: wp_core::GraphicsBoxKind::TextBox,
-                anchor: wp_core::BoxAnchor::Paragraph,
-                wrap: choice_to_wrap_type(wrap_ch.value()),
-                width_wpu: Wpu::from_inches(w_in.value().parse::<f64>().unwrap_or(3.0).max(0.5)).0,
-                height_wpu: {
-                    let h = h_in.value().parse::<f64>().unwrap_or(1.0);
-                    if h > 0.1 { Wpu::from_inches(h).0 } else { 0 }
-                },
-                border: wp_core::BorderEdgeStyle {
-                    style: choice_to_border_style(border_ch.value()),
-                    thickness_wpu: 12,
-                    rgb: [0, 0, 0],
-                },
-                fill_rgb: parse_rgb_hex(&fill_in.value()),
-                caption_pos: if cap.is_some() {
-                    wp_core::CaptionPosition::BottomOutside
-                } else {
-                    wp_core::CaptionPosition::None
-                },
-                caption_label: cap.clone().unwrap_or_default(),
-                ..wp_core::GraphicsBoxDef::default()
-            };
-            *res.borrow_mut() = Some(TextBoxDialogResult {
-                body: body_in.value(),
-                def,
-                caption: cap,
-            });
             w.hide();
         });
     }

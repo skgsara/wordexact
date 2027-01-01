@@ -158,6 +158,7 @@ fn outline_of(p: &PageLayout) -> PageLayout {
         printer_commands: Vec::new(),
         redline_in_margin: false,
         lines: Vec::new(),
+        other_lines: Vec::new(),
         watermark_lines: Arc::default(),
         footnote_lines: Vec::new(),
         footnote_rules: Vec::new(),
@@ -381,6 +382,33 @@ impl PagedLayout {
             } else {
                 s.clean = false;
             }
+            s.drop_detail();
+        }
+    }
+
+    /// The text of a header, a note or a box that page `page` shows has changed, and nothing in front
+    /// of that page: lay out from there. Pages before it that show the same header are left as they
+    /// are until the document is laid out anew.
+    pub fn part_changed(&mut self, doc: &Document, options: &LayoutOptions, page: usize) {
+        let same = self.doc_id == doc.doc_id() && self.options == *options;
+        if !same || page >= self.head.len() {
+            return self.sync(doc, options);
+        }
+        self.revision = doc.revision();
+        self.total_passes = 0;
+        let mut moved = self.head.split_off(page);
+        let first = moved[0].entry.clone();
+        if let Some(last) = moved.last_mut() {
+            last.after = match self.frontier.take() {
+                Some(f) => After::Exit(Box::new(f)),
+                None => After::EndOfDocument,
+            };
+        }
+        self.frontier = Some(first);
+        moved.extend(self.tail.drain(..));
+        self.tail = moved.into();
+        for s in self.tail.iter_mut() {
+            s.clean = false;
             s.drop_detail();
         }
     }

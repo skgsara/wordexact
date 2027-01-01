@@ -39,6 +39,8 @@ mod kept_lines;
 mod line_numbers;
 mod measure;
 mod note_area;
+mod on_page;
+pub use on_page::{PartLine, PartOnPage};
 mod page_border;
 mod page_end;
 mod paged;
@@ -614,6 +616,9 @@ pub struct LayoutLine {
     /// The table cell whose first line on the page this is.
     #[serde(skip)]
     pub cell: Option<Box<CellPlace>>,
+    /// For a line of a header, footer, note, text box or caption (`on_page.rs`).
+    #[serde(skip)]
+    pub(crate) part: Option<Box<on_page::PartLine>>,
 }
 
 /// Where a table cell stands, from the left margin and the top of its first line on the page.
@@ -797,6 +802,9 @@ pub struct PageLayout {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub line_numbers: Vec<LayoutLine>,
     pub lines: Vec<LayoutLine>,
+    /// The text of the page while a header, a note or a box on it is edited; `lines` holds that then.
+    #[serde(skip)]
+    pub other_lines: Vec<LayoutLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watermark_lines: Arc<Vec<LayoutLine>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3121,6 +3129,7 @@ fn finalize_line_core(
         grown_wpu: 0,
         measured: Vec::new(),
         cell: None,
+        part: None,
     });
 
     if let Some(line) = lines.last_mut() {
@@ -4104,7 +4113,7 @@ fn layout_subdocument(
             MergeShown::Text(text) => {
                 for ch in text.chars() {
                     push_pending(
-                        make_merge_pending_item(0, ch, &state, metrics, options),
+                        make_merge_pending_item(tok_index, ch, &state, metrics, options),
                         tok,
                         &mut current,
                         &mut cur_sub_wpu,
@@ -4217,7 +4226,7 @@ fn layout_subdocument(
                 };
                 for ch in expanded.chars() {
                     let it = make_char_pending_item(
-                        0,
+                        tok_index,
                         ch,
                         &state,
                         metrics,
@@ -4373,7 +4382,7 @@ fn layout_subdocument(
             Token::RawVariable(rv) => rv.overstrike_chars().filter(|c| !c.is_empty()),
             _ => None,
         };
-        let items = struck.as_deref().map(|chars| overstrike_items(0, chars, &state, metrics, options));
+        let items = struck.as_deref().map(|chars| overstrike_items(tok_index, chars, &state, metrics, options));
         for item in items.into_iter().flatten() {
             push_pending(
                 item,
@@ -4398,7 +4407,7 @@ fn layout_subdocument(
         }
         if let Some(mut it) = make_token_pending_item(
             tok,
-            0,
+            tok_index,
             eff_cur_sub,
             line_margin_left,
             &state,
@@ -4459,9 +4468,7 @@ fn layout_subdocument(
 
     drop_cap::finish(boxes.take_caps(), &mut lines, &mut art.fills, &mut art.rules);
     boxes.finish(&mut lines);
-    for g in lines.iter_mut().flat_map(|l| &mut l.glyphs) {
-        g.token_index = 0;
-    }
+    on_page::number(&mut lines, sub_tokens);
     let lines_end = lines.last().map_or(start_y_wpu, |l| l.y_top_wpu + l.line_height_wpu);
     let mut end_y_wpu = if table_end > 0 { y_top_wpu.max(lines_end) } else { lines_end };
     state.leave_frame(&mut end_y_wpu, &mut frames, &lines);
@@ -4700,6 +4707,7 @@ fn compute_page_chrome(
                         None,
                     );
                     hdr_y = header.end_y_wpu;
+                    on_page::belong_to(&mut header.lines, pid);
                     header_lines.append(&mut header.lines);
                     rules.append(&mut header.rules);
                     fills.append(&mut header.fills);
@@ -4744,6 +4752,7 @@ fn compute_page_chrome(
                         None,
                     );
                     ftr_h = footer.end_y_wpu;
+                    on_page::belong_to(&mut footer.lines, pid);
                     footer_lines.append(&mut footer.lines);
                     footer_rules.append(&mut footer.rules);
                     footer_fills.append(&mut footer.fills);
@@ -7435,7 +7444,7 @@ fn layout_pending_endnotes_into(
                 crate::codes::NoteKind::Footnote => state.footnote_method,
                 crate::codes::NoteKind::Endnote => state.endnote_method,
             };
-            layout_subdocument_lines(
+            let mut lines = layout_subdocument_lines(
                 doc,
                 &sub_toks,
                 state,
@@ -7448,7 +7457,9 @@ fn layout_pending_endnotes_into(
                 options,
                 uses_total_pages,
                 Some((note.kind, note.num, method)),
-            )
+            );
+            on_page::belong_to(&mut lines, note.pid);
+            lines
         } else {
             continue;
         };
@@ -7646,7 +7657,7 @@ impl<'a> BlockNotes<'a> {
             return Vec::new();
         };
         let page_state = LayoutState { note_column: column, ..self.page_state.clone() };
-        layout_subdocument_lines(
+        let mut lines = layout_subdocument_lines(
             self.doc,
             &sub_toks,
             &page_state,
@@ -7659,7 +7670,9 @@ impl<'a> BlockNotes<'a> {
             self.options,
             uses_total_pages,
             Some((note.kind, note.num, note.method)),
-        )
+        );
+        on_page::belong_to(&mut lines, note.pid);
+        lines
     }
 
     /// Laid-out footnotes referred to between two tokens.
@@ -8363,7 +8376,7 @@ fn layout_single_page(
                         crate::codes::NoteKind::Footnote => {
                             let num = state.footnote_seq;
                             if let Some(sub_toks) = doc.subdocument_tokens(pid) {
-                                let flines = layout_subdocument_lines(
+                                let mut flines = layout_subdocument_lines(
                                     doc,
                                     &sub_toks,
                                     &state,
@@ -8377,6 +8390,7 @@ fn layout_single_page(
                                     &mut page_uses_total_pages,
                                     Some((crate::codes::NoteKind::Footnote, num, state.footnote_method)),
                                 );
+                                on_page::belong_to(&mut flines, pid);
                                 page_footnotes.push(flines);
                                 // Whether the line may stay with this note shows when the line is full.
                             }
@@ -9684,6 +9698,7 @@ fn layout_single_page(
                             grown_wpu: 0,
             measured: Vec::new(),
             cell: None,
+            part: None,
                         });
                         y_top_wpu += l.height_wpu;
                         sparse = true;
@@ -10603,6 +10618,7 @@ fn layout_single_page(
                 body_bottom_wpu: chrome.body_bottom_wpu,
                 header_separator_y_wpu: chrome.header_separator_y_wpu,
                 footer_separator_y_wpu: chrome.footer_separator_y_wpu,
+                other_lines: Vec::new(),
                 initial_font_family: initial_font_family.to_string(),
                 initial_size_50pt,
                 header_lines: chrome.header_lines,

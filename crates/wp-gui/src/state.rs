@@ -44,6 +44,7 @@ pub enum SaveNeed {
 }
 
 /// A file's path in full, as a file name code shows it.
+mod on_page;
 mod select;
 pub use select::DeleteCells;
 
@@ -245,6 +246,8 @@ struct PartLink {
     title: String,
     /// Revision of the window's document that the parent holds.
     stored_rev: u64,
+    /// Edited on the page and not in a window.
+    live: Option<on_page::Live>,
 }
 
 /// Shown on the canvas and status bar when a document cannot be drawn.
@@ -502,15 +505,15 @@ impl AppState {
     // ---- MDI Multi-Document APIs ----
 
     pub fn document_count(&self) -> usize {
-        self.sessions.len()
+        self.windows()
     }
 
     pub fn active_document_index(&self) -> usize {
-        self.active_session
+        self.page_session()
     }
 
     pub fn document_tab_labels(&self) -> Vec<String> {
-        self.sessions.iter().map(DocumentSession::tab_label).collect()
+        self.sessions.iter().take(self.windows()).map(DocumentSession::tab_label).collect()
     }
 
     pub fn document_display_name(&self, index: usize) -> String {
@@ -538,7 +541,7 @@ impl AppState {
     }
 
     pub fn tab_bar_visible(&self) -> bool {
-        self.sessions.len() > 1 || self.show_tabs_override
+        self.windows() > 1 || self.show_tabs_override
     }
 
     pub fn show_tabs_override(&self) -> bool {
@@ -581,6 +584,7 @@ impl AppState {
 
     /// Open a new untitled MDI tab, switch to it, and return its 0-based index.
     pub fn new_document_tab(&mut self) -> usize {
+        self.leave_part();
         let mut base_cfg = self.config;
         self.preferences.display.default_view.apply_to_render_view(&mut base_cfg.view_mode);
         base_cfg.zoom_percent = self.preferences.display.default_zoom.percent();
@@ -607,6 +611,7 @@ impl AppState {
 
     /// Load a `.wpd` file into a brand-new MDI tab without touching existing open tabs on error.
     pub fn open_wpd_in_new_tab(&mut self, path: &Path) -> Result<usize, String> {
+        self.leave_part();
         let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         let mut doc = Document::from_wpd_bytes(&bytes)
             .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
@@ -682,6 +687,7 @@ impl AppState {
             Some(Token::RawVariable(v)) => v.subgroup,
             _ => 0,
         };
+        let live = self.begin_on_page(kind, pid, at);
         let letter = if subgroup % 2 == 0 { "A" } else { "B" };
         let what = match kind {
             K::Header => format!("Header {letter}"),
@@ -696,19 +702,32 @@ impl AppState {
         let title = format!("{} - {what}", self.sessions[parent_index].display_name());
         doc.refresh_dates(&DateTime::now());
         let mut base_cfg = self.config;
-        base_cfg.scroll_x_px = 0;
-        base_cfg.scroll_y_px = 0;
-        base_cfg.page_index = None;
+        if live.is_none() {
+            base_cfg.scroll_x_px = 0;
+            base_cfg.scroll_y_px = 0;
+            base_cfg.page_index = None;
+        }
         let mut session = DocumentSession::new(1, doc, &base_cfg);
-        session.part = Some(PartLink { parent, pid, at, caption, title, stored_rev: session.document.revision() });
+        if live.is_some() {
+            let from = self.active();
+            (session.scroll_x_px, session.scroll_y_px) = (from.scroll_x_px, from.scroll_y_px);
+            session.page_index = from.page_index;
+        }
+        let stored_rev = session.document.revision();
+        session.part = Some(PartLink { parent, pid, at, caption, title, stored_rev, live });
         self.sessions.push(session);
         self.active_session = self.sessions.len() - 1;
         if let Some(ref mut rv) = self.rendered_opt {
             rv.invalidate_pixel_cache();
         }
         self.note_activity();
-        self.set_status_message(format!("Editing {what}: File > Close puts it back"));
+        self.set_status_message(match live {
+            Some(_) => format!("Editing {what}: click in the text to go back"),
+            None => format!("Editing {what}: File > Close puts it back"),
+        });
+        // A part that is not in the window comes into it with the cursor.
         self.re_render();
+        self.re_render_at_caret();
         true
     }
 
@@ -724,6 +743,7 @@ impl AppState {
     pub fn store_part_views(&mut self) -> Option<String> {
         let mut problem = None;
         let mut stored = false;
+        self.keep_part();
         let back = self.active_session;
         for i in 0..self.sessions.len() {
             let Some(link) = self.sessions[i].part.clone() else { continue };
@@ -780,6 +800,7 @@ impl AppState {
 
     /// Switch the active MDI tab, reusing the single shared `PixelBuffer`.
     pub fn switch_document(&mut self, index: usize) -> bool {
+        self.leave_part();
         if index >= self.sessions.len() || index == self.active_session {
             return false;
         }
@@ -793,6 +814,7 @@ impl AppState {
     }
 
     pub fn next_document(&mut self) -> bool {
+        self.leave_part();
         if self.sessions.len() <= 1 {
             return false;
         }
@@ -801,6 +823,7 @@ impl AppState {
     }
 
     pub fn prev_document(&mut self) -> bool {
+        self.leave_part();
         if self.sessions.len() <= 1 {
             return false;
         }
@@ -1870,31 +1893,6 @@ impl AppState {
             select::take_out(&area, doc, sel);
             let line = wp_core::native_graphics::LineSpec::new(vertical, (None, None), None, None, [0; 3]);
             doc.insert_graphics_line(&line);
-        });
-    }
-
-    pub fn insert_text_box(
-        &mut self,
-        body_text: &str,
-        def: wp_core::GraphicsBoxDef,
-        caption: Option<&str>,
-    ) {
-        let mut body_toks = Vec::new();
-        for (i, line) in body_text.split('\n').enumerate() {
-            if i > 0 {
-                body_toks.push(Token::HardReturn);
-            }
-            for ch in line.chars().filter(|&c| c != '\r') {
-                body_toks.push(Token::Char(ch));
-            }
-        }
-        let cap_toks: Option<Vec<Token>> = caption
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().map(Token::Char).collect());
-        let area = self.selected_area();
-        self.apply_m1_edit("Inserted text box", |doc, sel| {
-            select::take_out(&area, doc, sel);
-            doc.insert_text_box(&body_toks, def, cap_toks.as_deref());
         });
     }
 
@@ -3388,14 +3386,20 @@ impl AppState {
     fn move_vertical(&mut self, delta_lines: isize, extend: bool) {
         self.prepare_cursor_move(extend);
         let opts = PageRenderer::layout_options(&self.config);
-        let s = &mut self.sessions[self.active_session];
-        let moved = s.layout_cache.move_cursor_vertical(
-            &s.document,
-            self.renderer.catalog(),
-            &opts,
-            delta_lines,
-            s.preferred_x_wpu,
-        );
+        let moved = if self.on_page() {
+            let (at, x) = (self.document().cursor(), self.active().preferred_x_wpu);
+            let min = self.document().min_cursor();
+            self.rendered().document_layout.move_cursor_vertical(at, delta_lines, x, min)
+        } else {
+            let s = &mut self.sessions[self.active_session];
+            s.layout_cache.move_cursor_vertical(
+                &s.document,
+                self.renderer.catalog(),
+                &opts,
+                delta_lines,
+                s.preferred_x_wpu,
+            )
+        };
         let s = self.active_mut();
         if let Some((new_tok, target_x)) = moved {
             s.preferred_x_wpu = Some(target_x);
@@ -3416,6 +3420,9 @@ impl AppState {
     }
 
     pub fn click_at(&mut self, px_x: i32, px_y: i32, clicks: i32, shift: bool) -> CanvasHit {
+        if clicks == 0 && !shift && self.follow_click(px_x, px_y) {
+            self.active_mut().selection_anchor = None;
+        }
         let hit = self.hit_test(px_x, px_y);
         let shift = shift || (self.select_mode && clicks == 0);
         let token_index = match hit {
@@ -3776,6 +3783,9 @@ impl AppState {
         if self.defer {
             // Keep page positions in step with each edit; everything else waits for the frame.
             let opts = PageRenderer::layout_options(&self.config);
+            if self.on_page() {
+                return;
+            }
             let s = &mut self.sessions[self.active_session];
             s.layout_cache.sync(&s.document, &opts);
         } else {
@@ -3801,9 +3811,14 @@ impl AppState {
         self.sync_config_from_active();
         let mut moved = false;
         if self.active().view_mode == ViewMode::PageDirect {
-            let s = &mut self.sessions[self.active_session];
-            let (_, caret) =
-                self.renderer.visible_layout(&s.document, &self.config, &mut s.layout_cache);
+            let caret = if self.on_page() {
+                self.re_render();
+                let at = self.rendered().cursor_screen_rect();
+                at.map(|(_, y, _, h)| (y, y + h))
+            } else {
+                let s = &mut self.sessions[self.active_session];
+                self.renderer.visible_layout(&s.document, &self.config, &mut s.layout_cache).1
+            };
             let split = self.rendered().split_y_px as i32;
             if let (Some((top, bottom)), true) = (caret, split > 24) {
                 let dy = if top < 8 { top - 8 } else { (bottom - (split - 8)).max(0) };
@@ -3823,7 +3838,8 @@ impl AppState {
 
     /// Lay out a few more pages after the ones in the window. `true` while there is more.
     pub fn layout_step(&mut self, pages: usize) -> bool {
-        let s = &mut self.sessions[self.active_session];
+        let index = self.page_session();
+        let s = &mut self.sessions[index];
         s.layout_cache
             .advance(pages, &s.document, self.renderer.catalog())
     }
@@ -3845,7 +3861,7 @@ impl AppState {
     }
 
     pub fn layout_complete(&self) -> bool {
-        self.active().layout_cache.is_complete()
+        self.sessions[self.page_session()].layout_cache.is_complete()
     }
 
     pub fn re_render(&mut self) {
@@ -3862,9 +3878,14 @@ impl AppState {
         self.config.selection_shape = self.selection_shape();
         self.config.show_cursor =
             !self.suppress_cursor && self.has_focus && self.cursor_blink_on && sel.is_none();
+        let part = if self.on_page() { self.layout_with_part() } else { None };
         let s = &mut self.sessions[self.active_session];
-        let (dirty, failure) =
-            render_or_notice(&self.renderer, s, &self.config, &mut self.rendered_opt);
+        let (dirty, failure) = match part {
+            Some(layout) => {
+                (self.renderer.render_layout_into(&s.document, &self.config, &layout, &mut self.rendered_opt), None)
+            }
+            None => render_or_notice(&self.renderer, s, &self.config, &mut self.rendered_opt),
+        };
         if let Some(msg) = failure {
             self.set_status_message(msg);
         }
@@ -4027,6 +4048,7 @@ impl AppState {
         in_new_tab: bool,
         password: Option<&str>,
     ) -> Result<usize, OpenDocError> {
+        self.leave_part();
         let (bytes, stamp) = read_stamped(path)
             .map_err(|e| OpenDocError::Message(format!("Failed to read {}: {e}", path.display())))?;
         let (mut doc, fmt) = wp_core::import_document(&bytes, None, Some(path), password).map_err(|e| {
@@ -4528,6 +4550,7 @@ impl AppState {
         merged: Document,
         report: &wp_core::MergeReport,
     ) -> usize {
+        self.leave_part();
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
         base_cfg.scroll_y_px = 0;
@@ -4552,6 +4575,7 @@ impl AppState {
     }
 
     pub fn create_envelope(&mut self, spec: &wp_core::EnvelopeSpec, append_to_active: bool) {
+        self.leave_part();
         if append_to_active {
             self.edit_with_undo(|doc, sel| {
                 *sel = None;
@@ -4616,6 +4640,7 @@ impl AppState {
         form: &wp_core::sheet::LabelForm,
         entries: &[String],
     ) -> usize {
+        self.leave_part();
         let lbl_doc = wp_core::labels_document(form, entries);
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
@@ -4905,6 +4930,7 @@ impl AppState {
         last: MacroFileState,
         displaced: Vec<(Document, MacroFileState)>,
     ) {
+        self.leave_part();
         let idx = self.active_session;
         let mut displaced = displaced.into_iter();
         let Some((first_doc, first)) = displaced.next() else {
@@ -5070,6 +5096,7 @@ impl AppState {
     }
 
     fn go_to_page_index(&mut self, page_idx: usize) -> bool {
+        self.leave_part();
         let s = &mut self.sessions[self.active_session];
         let start = s
             .layout_cache
@@ -5131,7 +5158,8 @@ impl AppState {
     pub fn finish_layout(&mut self) {
         self.flush_render();
         if !self.layout_complete() {
-            let s = &mut self.sessions[self.active_session];
+            let index = self.page_session();
+            let s = &mut self.sessions[index];
             s.layout_cache
                 .ensure_page(usize::MAX, &s.document, self.renderer.catalog());
             self.re_render();
@@ -5323,13 +5351,13 @@ impl AppState {
         let s = self.active();
         let name = s.display_name();
         let star = if s.dirty { " *" } else { "" };
-        if self.sessions.len() <= 1 {
+        if self.windows() <= 1 {
             format!("wordexact — {name}{star}")
         } else {
             format!(
                 "wordexact — {name}{star} [{}/{}]",
-                self.active_session + 1,
-                self.sessions.len()
+                self.page_session() + 1,
+                self.windows()
             )
         }
     }
@@ -6673,6 +6701,9 @@ mod tests {
     #[test]
     fn parts_are_edited_in_windows_of_their_own_and_put_back() {
         let mut state = test_state("Body", false);
+        // Draft view does not show a header on the page.
+        state.active_mut().view_mode = ViewMode::Draft;
+        state.re_render();
         state.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, "");
         assert!(state.open_part_before_cursor());
         assert_eq!(state.document_count(), 2);
@@ -6716,6 +6747,7 @@ mod tests {
         doc.insert_str("Body");
         let cfg = RenderConfig { width_px: 850, height_px: 568, ..RenderConfig::default() };
         let mut state = AppState::new(doc, cfg);
+        state.active_mut().view_mode = ViewMode::Draft;
         assert!(state.dirty_document_indices().is_empty());
         let at = state.document().header_code_near(0, 0).unwrap();
         assert!(state.open_part_view(at, false));
