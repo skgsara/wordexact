@@ -384,9 +384,30 @@ What wordexact does:
 - Style codes whose hash differs from the packet's *without* a `D4 54` are left alone: three
   corpus files have such codes (63 in all), and writing them anew from the packet moved their
   lines away from WP's (`8256..` from 2 pages, as in WP, to 3).
-- wordexact does not write the automatic update itself. The hash of the changed style could
-  not be derived (`66 7C` to `FE AA`), and a file in that form comes back unchanged in WP
-  anyway. A toggle inside any heading writes the Off/On pair of case 1, which WP keeps.
+- **Writing the update in WP's form (third round, 2027-01-01).** `Document::switch_in_automatic_style`
+  does what WP does, and the macro commands for attributes use it: for paragraph styles whose
+  flag byte has bit `40`, with the cursor in such a paragraph or a block inside one. The rules,
+  from 30 macros in live WP (bold, italics, underline, sizes, positions; headings 1 to 5; twice
+  the same; a block; the end of the heading):
+  - the new code goes to the end of the second begin part, or of the first if the second is
+    empty. If the opposite code of the same attribute stands in that part, it goes instead and
+    no new one comes (Heading 4, bold: `F2 0C` is taken out);
+  - the second end part gets an Off code for every attribute that is on at the end of the begin
+    parts, in the order in which they came on; other codes in it stay behind these;
+  - a size goes off before another one comes on, as a change of its own with its own `D4 54`;
+  - each change adds a `0x7B` packet (index flags `0B`, use count 2) with the form before it.
+
+  15 cases on files of WP give the same codes and the same packets, but for the hash. WP opened
+  three of the files and treated them as its own: it went back to the old style.
+  The hash is a checksum over the codes: each byte is added after the sum was turned left by one
+  bit (shown by 20 styles that differ in one byte), but what WP starts with and adds at the end
+  was not found. WP does not check it: a file with another number in all places is opened
+  in the same way. wordexact writes the same kind of sum, and WP's own number for a form that is
+  in the file already.
+- **The window of wordexact still writes the Off/On pair of case 1** when an attribute is switched
+  in such a heading, because WP loses its own form on the next opening, and the pair stays.
+  Taking the `D4 54` codes out of the file does not help: WP 8.1 goes back to the old form all
+  the same. Whether the window should follow WP here is for the owner to decide.
 
 Rules that keep such pairs whole in wordexact (tests `style_edits.rs`, `attr_fuzz.rs`):
 

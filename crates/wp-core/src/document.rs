@@ -29,6 +29,8 @@ mod block_edit;
 pub(crate) use block_edit::nested_tables_as_text;
 pub use block_edit::DEFAULT_HIGHLIGHT;
 mod aligned_text;
+mod automatic_style;
+use automatic_style::STYLE_HISTORY;
 pub use aligned_text::TabKeyPlace;
 mod copied_text;
 pub use copied_text::CopiedText;
@@ -6420,7 +6422,6 @@ impl Document {
     /// [`Self::refresh_dates`] it is no edit of the user's; plain loading never calls it, so a
     /// file is still saved as it came.
     pub fn refresh_styles(&mut self) -> usize {
-        const STYLE_HISTORY: u8 = 0x7B;
         let Some(prefix) = self.wpd_prefix.as_ref() else {
             return 0;
         };
@@ -6468,75 +6469,7 @@ impl Document {
             }
         }
         self.note_prefix_mutated();
-        let mut stale: Vec<(usize, u16)> = Vec::new();
-        for (i, tok) in self.tokens.iter().enumerate() {
-            let Token::RawVariable(v) = tok else { continue };
-            let Some((StyleMarkerKind::ParaBeginOn1 | StyleMarkerKind::ParaBeginOn2 | StyleMarkerKind::ParaEndOn, Some(pid))) =
-                v.style_marker()
-            else {
-                continue;
-            };
-            let Some(Some(def)) = defs.get(&pid) else { continue };
-            let hash = v.non_deletable_and_deletable().and_then(|(nd, _)| Some(u16::from_le_bytes([*nd.first()?, *nd.get(1)?])));
-            if hash.is_some_and(|hash| hash != def.hash) {
-                stale.push((i, pid));
-            }
-        }
-        let mut paragraphs = 0;
-        for &(at, pid) in stale.iter().rev() {
-            let Some(def) = defs.get(&pid).cloned().flatten() else { continue };
-            let Token::RawVariable(marker) = &self.tokens[at] else { continue };
-            let Some((kind, _)) = marker.style_marker() else { continue };
-            let (end_kind, sub) = match kind {
-                StyleMarkerKind::ParaBeginOn1 => (StyleMarkerKind::ParaBeginOff1, 0x04),
-                StyleMarkerKind::ParaBeginOn2 => (StyleMarkerKind::ParaBeginOff2, 0x06),
-                _ => (StyleMarkerKind::ParaEndOff, 0x08),
-            };
-            // The codes are a few tokens; a style that never ends is left alone.
-            let Some(end) = (at + 1..self.tokens.len().min(at + 256)).find(|&i| {
-                matches!(&self.tokens[i], Token::RawVariable(v) if v.style_marker().is_some())
-            }) else {
-                continue;
-            };
-            if !matches!(&self.tokens[end], Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == end_kind)) {
-                continue;
-            }
-            // What is not the style's own stays: the paragraph's Hard Return, WP's marks
-            // beside it and its undo text.
-            let kept: Vec<Token> = self
-                .tokens
-                .iter_range(at + 1..end)
-                .filter(|t| t.is_paragraph_end() || t.is_unseen_mark() || Self::undo_mark(t).is_some())
-                .cloned()
-                .collect();
-            let mut inner = match kind {
-                StyleMarkerKind::ParaBeginOn1 => def.on_part1.clone(),
-                StyleMarkerKind::ParaBeginOn2 => def.on_part2.clone(),
-                _ => def.off_part1.clone(),
-            };
-            inner.extend(kept);
-            if kind == StyleMarkerKind::ParaEndOn {
-                inner.extend(def.off_part2.iter().cloned());
-            }
-            let mut fresh = marker.clone();
-            let flags_and_pids = fresh.body.len()
-                - fresh.non_deletable_and_deletable().map_or(0, |(nd, d)| nd.len() + d.len());
-            if fresh.body.len() < flags_and_pids + 2 || fresh.subgroup != sub {
-                continue;
-            }
-            fresh.body[flags_and_pids..flags_and_pids + 2].copy_from_slice(&def.hash.to_le_bytes());
-            let (old_len, new_len) = (end - at, 1 + inner.len());
-            let mut replacement = vec![Token::RawVariable(fresh)];
-            replacement.extend(inner);
-            self.splice_tokens_raw(at, end, replacement);
-            if self.cursor >= end {
-                self.cursor = self.cursor + new_len - old_len;
-            } else if self.cursor > at {
-                self.cursor = at + new_len;
-            }
-            paragraphs += usize::from(kind == StyleMarkerKind::ParaBeginOn1);
-        }
-        paragraphs
+        self.rewrite_styled_paragraphs(&defs)
     }
 
     /// Bring the date codes of the text, headers, footers and notes up to date. Returns the

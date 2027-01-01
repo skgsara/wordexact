@@ -2484,10 +2484,6 @@ impl Interpreter {
         }
     }
 
-    /// `PosDocTop ()` and `PosLineBegin ()` stand behind the codes that begin the document or
-    /// the line and in front of its first letter, tab or alignment code; `PosDocVeryTop ()` and
-    /// `PosLineVeryBegin ()` stand in front of the codes (seen in live WP 8.1: `[Bold On]` and
-    /// the begin codes of a heading are passed, `[Hd Center on Marg]` is not).
     fn move_by_line(&mut self, host: &mut dyn MacroHost, by: LineMove) {
         self.before_cursor_command(host);
         let layout = host.laid_out();
@@ -2511,14 +2507,22 @@ impl Interpreter {
         })
     }
 
+    /// `PosDocTop ()` and `PosLineBegin ()` stand behind the codes that begin the document or
+    /// the line and in front of its first letter, tab or alignment code; `PosDocVeryTop ()` and
+    /// `PosLineVeryBegin ()` stand in front of the codes (seen in live WP 8.1: `[Bold On]` and
+    /// the begin codes of a heading are passed, `[Hd Center on Marg]` is not).
     fn step_over_leading_codes(host: &mut dyn MacroHost) {
         let doc = host.document();
         let tokens = doc.tokens();
         let mut pos = doc.cursor();
         // Between the On and Off codes of a style everything belongs to the style.
         let mut in_style = false;
+        // Text WP keeps for its own undo is not there for the cursor, nor are its marks.
+        let mut undo = crate::native_table::UndoText::default();
         while let Some(tok) = tokens.get(pos) {
             let code = match tok {
+                _ if undo.hides(tok) => true,
+                Token::RawFixed { code: 0xF1, .. } => true,
                 Token::RawVariable(v) if v.group == 0xDD => {
                     in_style = v.subgroup & 1 == 0;
                     true
@@ -2573,6 +2577,13 @@ impl Interpreter {
             .selection_anchor()
             .map(|a| (a.min(host.document().cursor()), a.max(host.document().cursor())))
             .filter(|(lo, hi)| lo != hi);
+        // In a heading whose style is automatic WP changes the style, block or not.
+        let wanted = mode.is_none_or(|on| on != host.document().is_attribute_active(attr));
+        let (lo, hi) = sel.unwrap_or((host.document().cursor(), host.document().cursor()));
+        if wanted && host.document_mut().switch_in_automatic_style(attr, lo, hi) {
+            host.set_selection_anchor(None);
+            return;
+        }
         if let Some((lo, hi)) = sel {
             self.last_selection = Some((lo, hi));
             let anchor_first = host.selection_anchor() == Some(lo);
