@@ -35,11 +35,13 @@ pub struct PartAnswer {
     pub shading_pct: u8,
 }
 
-/// A button that is there because WP has it and does nothing yet.
+/// WP's Help button: opens the page about the dialog it is in.
 pub fn help_button(x: i32, y: i32, w: i32, h: i32) -> Button {
     let mut b = Button::new(x, y, w, h, "Help");
-    b.set_tooltip("wordexact has no help text yet");
-    b.deactivate();
+    b.set_callback(|b| {
+        let title = b.window().map(|w| w.label()).unwrap_or_default();
+        crate::help::show(&crate::help::topic_for_dialog(&title));
+    });
     b
 }
 

@@ -104,6 +104,7 @@ def count_color(rgb: bytes, predicate) -> int:
 
 def wait_for_window(env: dict[str, str], pattern: str, timeout: float = 10.0) -> str:
     deadline = time.monotonic() + timeout
+    seen = ""  # found twice: the window of a program that has just ended may still be listed
     while time.monotonic() < deadline:
         res = subprocess.run(
             ["xdotool", "search", "--name", pattern],
@@ -112,8 +113,9 @@ def wait_for_window(env: dict[str, str], pattern: str, timeout: float = 10.0) ->
             text=True,
         )
         ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-        if ids:
-            return ids[-1]
+        if ids and ids[-1] == seen:
+            return seen
+        seen = ids[-1] if ids else ""
         time.sleep(0.15)
     raise RuntimeError(f"Timed out waiting for window matching {pattern!r} in Xvfb")
 
@@ -162,7 +164,7 @@ def main() -> int:
     display_num = args.display
     xvfb_log = open(OUT_DIR / "xvfb.log", "w")
     xvfb = subprocess.Popen(
-        ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac"],
+        ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac", "-noreset"],
         stdout=xvfb_log,
         stderr=subprocess.STDOUT,
     )

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<!-- Written by packaging/make_icons.py. -->
+<polygon fill="#263238" points="36,8 164,8 220,64 220,248 36,248"/>
+<polygon fill="#ffffff" points="46,18 154,18 210,74 210,238 46,238"/>
+<polygon fill="#263238" points="154,18 164,8 220,64 210,74 154,74"/>
+<polygon fill="#cfd8dc" points="162,24 204,66 162,66"/>
+<polygon fill="#607d8b" points="64,46 136,46 136,60 64,60"/>
+<polygon fill="#607d8b" points="64,78 192,78 192,90 64,90"/>
+<polygon fill="#607d8b" points="64,104 192,104 192,116 64,116"/>
+<polygon fill="#607d8b" points="64,130 148,130 148,142 64,142"/>
+<polygon fill="#ef6c00" points="156,124 164,124 164,148 156,148"/>
+<polygon fill="#00695c" points="8,164 248,164 248,224 8,224"/>
+<polygon fill="#e0f2f1" points="24,176 82,176 104,194 82,212 24,212"/>
+<polygon fill="#e0f2f1" points="232,176 174,176 152,194 174,212 232,212"/>
+<polygon fill="#ef6c00" points="120,176 136,176 136,212 120,212"/>
+</svg>

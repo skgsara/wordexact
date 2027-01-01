@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=wordexact
+GenericName=Word Processor
+Comment=Write and edit WordPerfect documents
+Exec=wordexact %F
+Icon=wordexact
+Terminal=false
+Categories=Office;WordProcessor;
+MimeType=application/vnd.wordperfect;application/rtf;text/rtf;
+Keywords=WordPerfect;wpd;document;letter;text;
+StartupWMClass=wordexact

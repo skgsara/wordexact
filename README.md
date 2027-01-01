@@ -6,6 +6,8 @@ Uses a **Hybrid UI architecture**: `fltk-rs` provides the classic Motif-style wi
 
 > **Status: in development, not ready for release.** wordexact does not yet reach WP 8.1 parity. A check against the real program found large gaps in file compatibility, display, speed and features: see [the current status](docs/STATUS.md), [the audit](docs/AUDIT-2026-12-30.md) and [ROADMAP.md](ROADMAP.md) Phases 10-15.
 
+The help pages of the program are in [docs/user](docs/user/index.md) (F1 in the program). How packages for Linux and Windows are built and tested is in [docs/re/36-packaging.md](docs/re/36-packaging.md).
+
 ## Workspace Crates
 
 | Crate | Role | Rendering / GUI Deps |

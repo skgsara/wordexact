@@ -62,6 +62,11 @@ pub enum UiAction {
     /// Ctrl+D in WP: today's date as text.
     InsertDateText,
     ShowHelpContents,
+    SearchHelp,
+    /// The panel of buttons of the Help menu.
+    TogglePerfectExpert,
+    ShowMacroHelp,
+    OnlineHelp,
     SelectSentence,
     SelectParagraph,
     SelectPage,

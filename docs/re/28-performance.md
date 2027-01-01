@@ -185,6 +185,24 @@ No step, in the run above. What is left:
   symbols). Not done: a smaller program (which parts of the code a session touches was not
   measured), the glyph cache (512 KiB at most), reading a file straight into the token buffer
   instead of a list of 16-byte tokens first (the peak while opening 200 pages).
+  Looked at again on 2027-01-01 (release `no-pango` build, 2-page document, no limit), idle after
+  opening: 20.1 MiB resident. Of it 14.1 are unchanged pages of files: the program 7.6, libraries 5.3,
+  fontconfig's caches and font files 1.1. The program's own memory is 6.0: heap 3.5, the picture of
+  the pane 1.9. Two findings:
+
+  - Most of the mapped file pages are needed only at the start. Typing, moving and drawing afterwards
+    touched 1.8 MiB of the program file. When the mappings were dropped after the start (a test with
+    `madvise(MADV_DONTNEED)`), resident memory fell to 8.9 MiB and was 14.4 after typing. This is
+    **not** built in: the peak stays the same, the pages are in the file cache either way, and the
+    system can already take them back. It would change the number and not the machine.
+  - The thesaurus took 0.5 MiB from the start and is now made when a word is looked up. Idle: 19.7 MiB
+    resident, 5.5 of its own. With 0.10 CPU and 24 MiB (`bench_vs_xwp.py`, one or two trials each) the
+    container's count at 2 pages went from 7.2-7.5 to 6.4-6.6 MiB; at 200 pages it did not change (15.2
+    and 15.5), and peak resident memory did not change beyond the spread of the runs (21.1-22.2
+    before, 22.1-22.3 after, at 2 pages).
+
+  What is left of its own memory and could go without more work for each key: nothing large. The
+  picture of the pane (1.9 MiB) is what makes a key cheap, parsed fonts are 0.6, font metrics 0.25.
 - **Opening leaves work for idle time**: 123 ms of processor time at 200 pages, which starts 2 s
   after the last key. Kept lines do not help a first layout.
 - **The first layout of a page** still costs what it did, about 0.5 ms: typing in a long paragraph

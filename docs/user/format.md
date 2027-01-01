@@ -1,0 +1,91 @@
+# Format menu
+<!-- index: Format menu -->
+
+A setting from this menu holds from the cursor on, to the next setting of its kind. With text selected, it holds for that text if it is about letters (font, size, color), and from the start of the selection if it is about lines and pages.
+
+## Font
+<!-- index: Font; font; size of letters; bold; italic; underline; superscript; subscript; small caps; color of text; Color -->
+
+**Font...** has the face, the style, the size, the looks of letters, their position and their color (F9).
+
+## Line
+<!-- index: Tab Set; tab stops; dot leaders; Line Height; Line Spacing; double spacing; center a line; flush right; Other Codes; hard space; soft hyphen; end of centering -->
+
+- **Line > Tab Set...** sets tab stops: left, center, right or decimal, with dots before them if you like. They can be counted from the margin or from the edge of the paper.
+- **Line > Height...** sets the distance between lines: as the font needs it, or fixed.
+- **Line > Spacing...** sets single, double or other spacing.
+- **Line > Center** centers the text that follows (Shift+F7).
+- **Line > Flush Right** moves it to the right margin (Alt+F7). **Line > Flush Right with Dot Leaders** fills the gap with dots.
+- **Line > Other Codes...** has codes that are seldom needed (Ctrl+F6): hyphens that appear only at the end of a line, spaces where no line ends, tabs of a given kind, and the end of centered text.
+
+## Paragraph
+<!-- index: Paragraph Format; first line indent; Paragraph Border; border; fill; Indent; hanging indent; back tab -->
+
+- **Paragraph > Format...** sets the indent of the first line, the margins of paragraphs, and the space between them.
+- **Paragraph > Border/Fill...** draws lines around paragraphs and shades them.
+- **Paragraph > Indent** moves the whole paragraph to the next tab stop (F7).
+- **Paragraph > Hanging Indent** does that and leaves the first line at the margin (Ctrl+F7).
+- **Paragraph > Double Indent** moves it in from both sides.
+- **Paragraph > Back Tab** moves the first line one tab stop to the left.
+
+## Columns
+<!-- index: Columns; newspaper columns; parallel columns -->
+
+**Columns...** has four kinds. Newspaper columns run from the foot of one to the head of the next. Balanced ones end at the same height. Parallel columns keep what belongs together side by side, as in a script; with block protect they never divide a row between two pages.
+
+## Page
+<!-- index: Page Size; Margins; Subdivide Page; Center Page(s); Suppress; Delay Codes; Force Page; Page Numbering; Number Values; Insert Page Number; chapter number; total pages -->
+
+- **Page > Page Setup > Page Size...**, **Page > Page Setup > Subdivide Page...** and **Page > Page Setup > Margins...** are the commands of [File > Page Setup](file.md#page-setup).
+- **Page > Center...** centers the text between the top and the bottom of this page, or of all that follow.
+- **Page > Suppress...** leaves headers, footers, watermarks or page numbers off this page.
+- **Page > Delay Codes...** lets settings begin some pages later.
+- **Page > Force Page...** makes this page an odd or even one, or begins a new page here.
+- **Page > Page Numbering > Numbering...** puts page numbers on the pages and chooses their position and kind.
+- **Page > Page Numbering > Number Values...** sets the number of this page, and of the chapter and volume.
+- **Page > Page Numbering > Insert Page Number > Page Number** puts the number of the page into the text (Ctrl+P). The others put in **Page > Page Numbering > Insert Page Number > Secondary Number**, **Page > Page Numbering > Insert Page Number > Chapter Number**, **Page > Page Numbering > Insert Page Number > Volume Number** and **Page > Page Numbering > Insert Page Number > Total Pages**.
+
+## Justification
+<!-- index: justification; align text; center text -->
+
+- **Justification > Left** lines up the left side (Ctrl+L), **Justification > Right** the right side (Ctrl+R).
+- **Justification > Center** centers every line (Ctrl+E).
+- **Justification > Full** lines up both sides, except in the last line of a paragraph (Ctrl+J).
+- **Justification > All** lines up the last line too.
+
+## Margins and fit
+<!-- index: Margins; Make It Fit; Keep Text Together; widow; orphan; block protect; conditional end of page -->
+
+- **Margins...** sets the left, right, top and bottom margins (Ctrl+F8).
+- **Make It Fit...** changes margins, font size and line spacing, as you allow, until the document has the number of pages you ask for.
+- **Keep Text Together...** keeps single lines of a paragraph, a selected block, or a number of lines from being divided between two pages.
+
+## Typesetting
+<!-- index: Advance; Word Spacing and Letterspacing; spacing between words; spacing between letters -->
+
+- **Typesetting > Advance...** moves the text that follows up, down, left, right, or to an exact place on the page.
+- **Typesetting > Word/Letter Spacing...** sets the space between words and between letters.
+
+## Envelopes and labels
+<!-- index: Envelope; Labels; address; bar code -->
+
+- **Envelope...** makes an envelope from the address in the letter, with a US postal bar code if you like.
+- **Labels...** lays out sheets of labels.
+
+## Styles
+<!-- index: Styles; Create Style; styles; headings -->
+
+**Styles...** keeps formatting under a name (Alt+F8). Change the style, and all text that uses it changes. Five heading levels are there from the start, and they are in the property bar too.
+
+## Table
+<!-- index: Table Format; Table Borders & Fill; Table Formula; table, rows and columns; join cells; split a cell; formula; calculate -->
+
+These commands work on the table, or the cell, the cursor is in.
+
+- **Table > Insert Row**, **Table > Delete Row**, **Table > Insert Column** and **Table > Delete Column** change its size.
+- **Table > Join Cells** joins the cell with the one beside it, **Table > Split Cell** divides it.
+- **Table > Header Row** repeats the row at the top of every page the table runs onto.
+- **Table > Format...** has the alignment, margins, number format and size of cells, columns and the table.
+- **Table > Borders/Fill...** has its lines and shades.
+- **Table > Formula...** puts a formula into the cell, such as `A1+B1` or `SUM(A1:A5)`.
+- **Table > Calculate** works out all formulas again.

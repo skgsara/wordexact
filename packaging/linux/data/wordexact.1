@@ -1,0 +1,95 @@
+.TH WORDEXACT 1 "@DATE@" "wordexact @VERSION@" "User Commands"
+.SH NAME
+wordexact \- word processor for WordPerfect documents
+.SH SYNOPSIS
+.B wordexact
+.RI [ options ]
+.RI [ file ...]
+.SH DESCRIPTION
+.B wordexact
+opens a window in which documents are written and edited.
+It reads and writes the files of WordPerfect 6 to 8 and imports WordPerfect 4.2 and 5.x, RTF,
+HTML and plain text.
+Every
+.I file
+opens in a document of its own. Without a file, the program starts with an empty document.
+.PP
+Press F1 for help, or Shift+Ctrl+F4 to leave the program.
+.SH OPTIONS
+.TP
+.B \-h, \-\-help
+Print the options and exit.
+.TP
+.B \-V, \-\-version
+Print the version and exit.
+.TP
+.BI \-\-font\-dir " dir"
+Also use the Type 1 fonts (.pfb with .afm) in
+.IR dir .
+May be given more than once.
+.TP
+.BI \-\-prefs " file"
+Use
+.I file
+for the preferences in place of the usual one.
+.TP
+.BI \-\-macro " file"
+Play this macro after the start.
+.TP
+.BI \-\-dpi " number"
+Draw the page at this many dots per inch (100 if not given).
+.TP
+.BI \-\-canvas\-size " WxH"
+Size of the page area in pixels.
+.TP
+.BR \-\-reveal\-codes ", " \-\-no\-reveal\-codes
+Start with the Reveal Codes pane open or closed.
+.TP
+.B \-\-ruler
+Show the ruler.
+.TP
+.B \-\-tabs
+Show the document tabs even for one document.
+.TP
+.B \-\-cascade
+Show the documents as cascaded windows.
+.TP
+.BR \-\-fit\-page ", " \-\-draft ", " \-\-two\-page
+Start in this view.
+.TP
+.B \-\-no\-margin\-guides
+Hide the guide lines at the margins.
+.TP
+.B \-\-spell\-as\-you\-go
+Mark words that are not in the word list.
+.SS Options for tests
+.TP
+.B \-\-hide\-cursor
+Do not draw the cursor.
+.TP
+.BI \-\-dump\-canvas " file.png"
+Draw the document into a picture without opening a window, and print a description as JSON.
+.TP
+.BI \-\-smoke\-exit\-ms " time"
+Open the window, print a description as JSON after this many milliseconds, and exit.
+.TP
+.BI \-\-smoke\-dump\-canvas " file.png"
+Save the page area as a picture when
+.B \-\-smoke\-exit\-ms
+ends the program.
+.SH FILES
+.TP
+.I ~/.wprc/wordexact.ini
+The preferences.
+.TP
+.I ~/.wprc/backup/
+Timed backups of documents that were changed and not saved.
+.SH ENVIRONMENT
+.TP
+.B WORDEXACT_FONT_DIR
+Directories with Type 1 fonts, separated by colons.
+.SH EXIT STATUS
+0 after a normal end, 1 if a file or macro could not be used, 2 for a wrong option.
+.SH SEE ALSO
+.BR wordexact\-cli (1),
+https://github.com/skgsara/wordexact

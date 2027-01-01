@@ -5,11 +5,17 @@
 //! `wp-render`'s deterministic pure-Rust RGBA8 pixel buffer onto `DocumentCanvas`
 //! via `fltk::draw::draw_image()`.
 
+// A window program on Windows: no console opens beside it (see `console`).
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod backup;
 mod box_edit;
 mod canvas;
+mod console;
 mod dialogs;
+mod expert;
 mod format_dialogs;
+mod help;
 mod icons;
 mod mdi;
 mod menus;
@@ -135,6 +141,14 @@ impl Default for CliOptions {
     }
 }
 
+/// The name the program was started by: packages install it as `wordexact`.
+fn program_name() -> String {
+    std::env::args_os()
+        .next()
+        .and_then(|a| Path::new(&a).file_stem().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "wp-gui".into())
+}
+
 fn parse_cli_args() -> Result<CliOptions, String> {
     let mut opts = CliOptions::default();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -142,9 +156,15 @@ fn parse_cli_args() -> Result<CliOptions, String> {
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
+            "--version" | "-V" => {
+                console::attach();
+                println!("wordexact {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
+                console::attach();
                 println!(
-                    "Usage: wp-gui [OPTIONS] [FILE.wpd ...]\n\n\
+                    "Usage: {} [OPTIONS] [FILE.wpd ...]\n\n\
                      Options:\n\
                        --font-dir <DIR>             Add Type 1 (.pfb/.afm) font directory (repeatable)\n\
                        --prefs <FILE.ini>           Load preferences INI file explicitly\n\
@@ -164,7 +184,9 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                        --hide-cursor                Suppress document caret for deterministic captures\n\
                        --dump-canvas <OUT.png>      Render headlessly without X11/GUI and emit JSON SHA-256\n\
                        --smoke-exit-ms <MS>         Launch native window, paint, emit JSON, exit after MS\n\
-                       --smoke-dump-canvas <PNG>    Save framebuffer PNG when --smoke-exit-ms fires"
+                       --smoke-dump-canvas <PNG>    Save framebuffer PNG when --smoke-exit-ms fires\n\
+                       --version                    Print the version and exit",
+                    program_name()
                 );
                 std::process::exit(0);
             }
@@ -272,8 +294,31 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Also returns a warning to show once the window is open.
-fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), String> {
+type FirstFile = (PathBuf, wp_core::DocumentFormat, state::FileMark, Option<state::DiskStamp>);
+
+fn read_first_file(path: &Path) -> Result<(Document, FirstFile), String> {
+    let (bytes, stamp) = state::read_stamped(path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let (mut doc, format) = wp_core::import_document(&bytes, None, Some(path), None)
+        .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+    wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
+    Ok((doc, (path.to_path_buf(), format, wp_core::content_mark(&bytes), stamp)))
+}
+
+struct Startup {
+    state: AppState,
+    /// To show once the window is open.
+    warning: Option<String>,
+    /// Files that could not be opened without the window: they need a password, or an error
+    /// message that is seen.
+    to_ask: Vec<PathBuf>,
+}
+
+fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
+    // A test option or a macro must not run on without its file.
+    let may_ask =
+        opts.dump_canvas.is_none() && opts.smoke_exit_ms.is_none() && opts.macro_path.is_none();
+    let mut to_ask = Vec::new();
     let renderer = if opts.font_dirs.is_empty() {
         PageRenderer::new()
     } else {
@@ -281,15 +326,17 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
     };
     let mut first_file = None;
     let doc = match opts.file_paths.first() {
-        Some(path) => {
-            let (bytes, stamp) = state::read_stamped(path)
-                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-            let (mut doc, format) = wp_core::import_document(&bytes, None, Some(path), None)
-                .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
-            wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
-            first_file = Some((path.clone(), format, wp_core::content_mark(&bytes), stamp));
-            doc
-        }
+        Some(path) => match read_first_file(path) {
+            Ok((doc, file)) => {
+                first_file = Some(file);
+                doc
+            }
+            Err(_) if may_ask => {
+                to_ask.push(path.clone());
+                seed_document()
+            }
+            Err(e) => return Err(e),
+        },
         None => seed_document(),
     };
     let config = RenderConfig {
@@ -335,12 +382,13 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
     }
     if opts.file_paths.len() > 1 {
         for path in &opts.file_paths[1..] {
-            state
-                .open_document_file(path, true, None)
-                .map_err(|e| match e {
-                    state::OpenDocError::NeedPassword(msg)
-                    | state::OpenDocError::Message(msg) => msg,
-                })?;
+            match state.open_document_file(path, true, None) {
+                Ok(_) => {}
+                Err(_) if may_ask => to_ask.push(path.clone()),
+                Err(
+                    state::OpenDocError::NeedPassword(msg) | state::OpenDocError::Message(msg),
+                ) => return Err(msg),
+            }
         }
         state.switch_document(0);
     }
@@ -354,7 +402,31 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
         state.play_macro_file(macro_path)?;
         warning = warning.or(state.take_save_warning());
     }
-    Ok((state, warning))
+    Ok(Startup { state, warning, to_ask })
+}
+
+/// Open a file as File > Open does, asking for a password or showing why it cannot be opened.
+/// Tells whether the window shows something new.
+fn open_asking(st_rc: &Rc<RefCell<AppState>>, path: &Path) -> bool {
+    let replace_empty = st_rc.borrow().is_single_empty_untitled();
+    let mut password: Option<String> = None;
+    loop {
+        let res =
+            st_rc.borrow_mut().open_document_file(path, !replace_empty, password.as_deref());
+        match res {
+            Ok(_) => return true,
+            Err(state::OpenDocError::NeedPassword(msg)) => {
+                match dialogs::show_password_dialog("Open Password-Protected Document", &msg) {
+                    Some(pw) => password = Some(pw),
+                    None => return false,
+                }
+            }
+            Err(state::OpenDocError::Message(err)) => {
+                dialogs::show_error_dialog(&err);
+                return false;
+            }
+        }
+    }
 }
 
 /// Show the result of an export or print, warning when some text lies off the paper.
@@ -1439,18 +1511,23 @@ fn main() {
     let opts = match parse_cli_args() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("error: {e}");
+            console::fatal(&e);
             std::process::exit(2);
         }
     };
 
-    let (initial_state, startup_warning) = match build_initial_state(&opts) {
+    if opts.dump_canvas.is_some() || opts.smoke_exit_ms.is_some() {
+        console::attach();
+    }
+    let startup = match build_initial_state(&opts) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error: {e}");
+            console::fatal(&e);
             std::process::exit(1);
         }
     };
+
+    let (initial_state, startup_warning, to_ask) = (startup.state, startup.warning, startup.to_ask);
 
     // Pure headless render mode (no X11/display initialization).
     if let Some(out_path) = &opts.dump_canvas {
@@ -1615,34 +1692,7 @@ fn main() {
                 UiAction::OpenDoc => {
                     let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
                     if let Some(path) = wp_dialogs::open_file_dialog(doc_dir.as_deref()) {
-                        let replace_empty = st_rc.borrow().is_single_empty_untitled();
-                        let mut password: Option<String> = None;
-                        loop {
-                            let res = st_rc.borrow_mut().open_document_file(
-                                &path,
-                                !replace_empty,
-                                password.as_deref(),
-                            );
-                            match res {
-                                Ok(_) => {
-                                    need_full_redraw = true;
-                                    break;
-                                }
-                                Err(state::OpenDocError::NeedPassword(msg)) => {
-                                    match dialogs::show_password_dialog(
-                                        "Open Password-Protected Document",
-                                        &msg,
-                                    ) {
-                                        Some(pw) => password = Some(pw),
-                                        None => break,
-                                    }
-                                }
-                                Err(state::OpenDocError::Message(err)) => {
-                                    dialogs::show_error_dialog(&err);
-                                    break;
-                                }
-                            }
-                        }
+                        need_full_redraw |= open_asking(&st_rc, &path);
                     }
                 }
                 UiAction::CloseDoc => {
@@ -1754,7 +1804,26 @@ fn main() {
                     st_rc.borrow_mut().insert_date_text();
                     need_redraw = true;
                 }
-                UiAction::ShowHelpContents => dialogs::show_shortcuts_dialog(),
+                UiAction::ShowHelpContents
+                | UiAction::SearchHelp
+                | UiAction::ShowMacroHelp
+                | UiAction::OnlineHelp
+                | UiAction::TogglePerfectExpert => {
+                    let handles = chrome_rc.borrow().clone();
+                    // Afterwards: the end of this function gives the keyboard back to the page,
+                    // which would put its window in front.
+                    app::add_timeout3(0.0, move |_| match &action {
+                        UiAction::SearchHelp => help::search(),
+                        UiAction::ShowMacroHelp => help::show(help::MACROS),
+                        UiAction::OnlineHelp => help::online_help(),
+                        UiAction::TogglePerfectExpert => {
+                            if let Some(h) = &handles {
+                                expert::toggle(&h.window, Rc::clone(&h.dispatch));
+                            }
+                        }
+                        _ => help::show(help::CONTENTS),
+                    });
+                }
                 UiAction::ShowPrintExportDialog => {
                     st_rc.borrow_mut().finish_layout();
                     let (cur_pg, total_pg, base_name) = {
@@ -3439,6 +3508,9 @@ fn main() {
         .with_label(&shared_state.borrow().window_title());
     wind.make_resizable(true);
     wind.size_range(520, 360, 0, 0);
+    // The desktop finds the menu entry of a window, and its icon, by this name.
+    wind.set_xclass("wordexact");
+    wind.set_icon(icons::program_icon());
 
     let mut root_col = Flex::default_fill().column();
     root_col.set_margin(0);
@@ -4113,10 +4185,15 @@ fn main() {
     wind.show();
     let _ = canvas.clone().take_focus();
 
+    help::watch_for_f1();
     if let Some(w) = startup_warning {
         dialogs::show_error_dialog(&w);
     }
-    if interactive && offer_leftover_backups(&shared_state) {
+    let mut opened = false;
+    for path in &to_ask {
+        opened |= open_asking(&shared_state, path);
+    }
+    if (interactive && offer_leftover_backups(&shared_state)) || opened {
         let handles = chrome_cell.borrow().clone();
         if let Some(mut h) = handles {
             h.sync(&shared_state);

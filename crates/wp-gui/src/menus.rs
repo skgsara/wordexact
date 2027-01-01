@@ -382,7 +382,12 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Window/Reset Layout", none, div, A::ResetView);
 
     // Help
-    add("&Help/&Contents...", f(1), div, A::ShowHelpContents);
+    add("&Help/&Contents...", f(1), normal, A::ShowHelpContents);
+    add("&Help/&Search for Help on...", none, normal, A::SearchHelp);
+    add("&Help/Perfect&Expert", none, div, A::TogglePerfectExpert);
+    add("&Help/&Macros...", none, div, A::ShowMacroHelp);
+    // WP has a submenu with Corel's old web pages here.
+    add("&Help/&Online Help...", none, div, A::OnlineHelp);
     add("&Help/&About wordexact...", none, normal, A::ShowAboutDialog);
 
     v

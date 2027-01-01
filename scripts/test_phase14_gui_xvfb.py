@@ -124,7 +124,7 @@ class Phase14(Suite):
     def dialogs(self) -> str:
         g = self.start("--no-reveal-codes", self.doc("dialogs.wpd"))
         rows = [
-            ("F1", "Keyboard Shortcuts"),
+            ("F1", "wordexact Help"),
             ("F2", "Find"),
             ("F5", "Print"),
             ("F9", "Font"),
@@ -187,7 +187,7 @@ class Phase14(Suite):
         time.sleep(0.5)
         g.shot("help_menu")
         g.key("Down", "Return")
-        g.dialog("Keyboard Shortcuts", 5.0)
+        g.dialog("wordexact Help", 5.0)
         g.key("Escape")
         g.no_dialog()
         # View > Toolbars...: switch the toolbar off, and the page moves up.
@@ -734,10 +734,14 @@ def main() -> int:
     ap.add_argument("--display", type=int, default=97)
     ap.add_argument("--shots", type=Path, default=REPO_ROOT / "reference" / "phase14_gui")
     ap.add_argument("--only", help="run one check by name")
+    ap.add_argument("--list", action="store_true", help="print the names of the checks")
     args = ap.parse_args()
+    if args.list:
+        print("\n".join(CHECKS))
+        return 0
     tmp = Path(tempfile.mkdtemp(prefix="wx_p14_"))
     xvfb = subprocess.Popen(
-        ["Xvfb", f":{args.display}", "-screen", "0", "1024x768x24", "-ac"],
+        ["Xvfb", f":{args.display}", "-screen", "0", "1024x768x24", "-ac", "-noreset"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
