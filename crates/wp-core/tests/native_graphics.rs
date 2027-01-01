@@ -1117,3 +1117,22 @@ fn cell_text_stays_clear_of_a_box_beside_the_table() {
     assert_eq!(starts[..6], [3320, 3320, 3320, 3320, 3320, 1300]);
     assert_eq!(find(&lines, "d").1, 3464);
 }
+
+/// The space above a paragraph box counts as soon as the box is moved down (boxes 300 to 600 below
+/// the top of their paragraph with 120 around them: `y_300` to `y_600` in WP 8.1).
+#[test]
+fn text_stays_clear_of_the_space_above_a_lowered_box() {
+    let starts = |offset: i32| {
+        let mut doc = Document::new();
+        doc.insert_text_box(&chars("b"), GraphicsBoxDef { y_offset_wpu: offset, ..side_box(BoxHorizAlign::Left, 2000, 0) }, None);
+        doc.insert_str(&WORDS.repeat(8));
+        let out = layout(&doc);
+        out.pages[0].lines.iter().take(3).map(|l| l.x_start_wpu).collect::<Vec<_>>()
+    };
+    // Lines are 224 high; the room beside the box starts at 3320.
+    assert_eq!(starts(0), [3320, 3320, 3320]);
+    assert_eq!(starts(330), [3320, 3320, 3320], "the first line ends 14 below the space above the box");
+    assert_eq!(starts(350), [1200, 3320, 3320]);
+    assert_eq!(starts(560), [1200, 3320, 3320]);
+    assert_eq!(starts(600), [1200, 1200, 3320]);
+}

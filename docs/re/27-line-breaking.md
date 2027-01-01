@@ -292,17 +292,31 @@ native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 29
   moves to the next page. With Corel's Roman-WP visible every line end of the page equals WP's. The
   cause was the width table of this face; with the measured widths of section 6, 444 of the
   file's 445 line ends and its page count equal WP's.
-- `44de` page 7 (9 pages here, 10 in WP): WP's text area ends at 12802, here at 12827; the footnote
-  block is 615 high in both. The footer is `[Font Size 9.96pt]`, a file name code (`D4 2E` .. `D4 2F`),
-  `[Font Size 11.46pt]`, Flush Right, hard return. Here it is 190 + 215 high, in WP 25 more. The two
-  size codes carry flags `87` and `86` (a pair WP wrote itself). With the first flag changed to `80`
-  WP's text area also ends at 12827; with other sizes written into either code WP's does not move. A
-  footer `[Font Size 9.96pt]small[Font Size 11.46pt]` and a hard return, without the pair flags and the
-  file name, takes 190 + 215 in WP as here. What the pair flags change is not known.
-- `d822`, pages with Header A (18, 20, 22, ...): WP's text starts at 1945, here at 1420. The header
-  holds a vertical graphics line (`DF 02`), five line ends `B0` whose stored bounds (`E2 00`) leave
-  1 WPU of room, a hard return and an indent. WP gives it 7 lines of 224; here it is as high as the
-  graphics line (1043). Header B, with a horizontal line (`DF 01`), is 7 lines high in both.
+- `44de` (was 9 pages here, 10 in WP; now 10): its footer is `[Font Size 9.96pt]`, a file name code,
+  `[Font Size 11.46pt]`, Flush Right, hard return, and WP gives it 215 + 215 where wordexact had
+  190 + 215. Two rules were found on 2027-01-01 with footers made for the purpose (text of the page in
+  lines 10 WPU high, so that the place where it ends gives the height of the footer to 10 WPU):
+  - In a footer, a Flush Right that only a hard return follows has the height of the font in force.
+    Footers with 9.96 point `x`, a size code, Flush Right and a hard return: with a code for 11.46
+    point the footer is 426 to 436 high (215 + 215), with one for 18 point and a second line `z`
+    966 to 976 (3 x 324). Without the hard return, without Flush Right, with a tab instead, or with
+    the code behind Flush Right the first line stays 190, as it does in the text of the page (there the
+    line was measured directly: 190). The file name code plays no part: text in its place gives the same.
+  - Size codes with flags `87` and `86` are a pair. The `86` code brings back the size that was in
+    force before the `87` code, whatever size is written in it, and does nothing if no `87` code is
+    open (12 point text, `87` 24 point, text, `86` with 6 point written in it, text: the last text is
+    12 point; with `80` in place of `87` it stays 24 point; `86` then `87`: the first does nothing).
+    Other low flag bits were not understood (`81`/`82` set the whole line in the last size).
+  Not explained: with the 18 point code and no second line the footer is 666 to 676 high, about 24
+  more than 2 x 324; wordexact gives 648.
+- `d822`, pages with a header that holds a paragraph box 243 below its top: WP's text starts at 1945,
+  here it started at 1420. The header is a box with 200 WPU of space around it and a hard return. WP
+  keeps text out of the space above a box too, as soon as the box is lower than the top of its
+  paragraph: the first line would end 19 above the box, so it and the next four rows stay empty
+  (`B0` codes in the file) and the two lines of the header follow below. Measured apart with boxes 300
+  to 600 below their paragraph and 120 around them (a line beside the box as soon as it reaches into
+  that space: at 330 yes, at 350 no; at 560 yes, at 600 no). Now equal: the page count is WP's 85.
+  (The earlier reading of this header as a graphics line was wrong: `DF 01` and `DF 02` are boxes.)
 - A font size code at the end of a line, before or after Flush Right, Center, a tab or an indent,
   does not raise the line in WP (10 point text, 24 point code: the line stays 190); a space after the
   code does. wordexact agrees in all 16 cases tried.

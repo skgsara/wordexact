@@ -144,6 +144,9 @@ Measured in 88 documents with two or three paragraph boxes, all placed alike by 
   than the room starts at its left and reaches into the margin. A box of full width gets the width of
   the room.
 - Space around the boxes before it counts, that around the box itself does not.
+- The space above a paragraph box keeps text away like the box itself, from the top of the paragraph
+  down: a box lowered by 330 with 120 around it takes the first line of 224 beside it, one lowered by
+  350 does not.
 - If the first room is narrower than about 160 WPU (150 is too narrow, 170 is not), or there is none, the
   box goes down by whole lines of text until there is room, also if there is room further right.
 - A box with text on one side only takes the other side as well; one with text on neither side takes

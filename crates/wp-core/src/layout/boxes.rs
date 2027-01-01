@@ -799,7 +799,12 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
         flow,
         exclusion: (!inline && !through).then_some(BoxExclusion {
             x0_wpu: x - reach[0] - outside[0],
-            y0_wpu: y - reach[2] - if anchor == BoxAnchor::Page { outside[2] } else { 0 },
+            // The space above a paragraph box counts too, down from the top of its paragraph.
+            y0_wpu: if anchor == BoxAnchor::Page {
+                y - reach[2] - outside[2]
+            } else {
+                (y - reach[2] - outside[2]).max(at.paragraph_top.min(y - reach[2]))
+            },
             x1_wpu: x + w + reach[1] + outside[1],
             y1_wpu: y + h + reach[3] + outside[3],
             wrap,

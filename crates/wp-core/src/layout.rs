@@ -1451,6 +1451,8 @@ struct LayoutState {
     column_border: Option<LineStyle>,
     /// Page margins (left and right edge) while the margins above are those of a column or cell.
     box_frame: Option<(i32, i32)>,
+    /// Font sizes in force before the paired size codes (flag `0x87`) that are still open.
+    sizes_before_pairs: Vec<u32>,
     /// Boxes of the page that the text of a table cell runs beside, with their heights counted
     /// from the top of its row. Set only for the layout of that cell.
     beside_boxes: Rc<[BoxExclusion]>,
@@ -1626,6 +1628,7 @@ impl LayoutState {
             column_border: None,
             box_frame: None,
             beside_boxes: Rc::default(),
+            sizes_before_pairs: Vec::new(),
         }
     }
 
@@ -2012,7 +2015,22 @@ impl LayoutState {
                     }
                 }
                 if let Some(sz) = raw.font_size_50pt() {
-                    self.base_size_50pt = sz.max(50);
+                    // WP 8.1 writes some size changes as a pair with flags 0x87 and 0x86. The
+                    // second one brings back the size from before the first, whatever size it
+                    // holds, and does nothing without a first one.
+                    let pair = if raw.subgroup == 0x1B { raw.flags() } else { None };
+                    match pair {
+                        Some(0x87) => {
+                            self.sizes_before_pairs.push(self.base_size_50pt);
+                            self.base_size_50pt = sz.max(50);
+                        }
+                        Some(0x86) => {
+                            if let Some(before) = self.sizes_before_pairs.pop() {
+                                self.base_size_50pt = before;
+                            }
+                        }
+                        _ => self.base_size_50pt = sz.max(50),
+                    }
                     handled = true;
                 }
                 if let Some(jcode) = raw.justification_code() {
@@ -2160,6 +2178,9 @@ struct TabMeta {
     dot_dec: Decorations,
     dot_lm: FontLineMetrics,
     decimal_align_char: char,
+    /// A Flush Right in a header or footer: it counts in the height of a line that ends with it
+    /// and a hard return.
+    high_at_line_end: bool,
     /// Leftmost place of the text at a right or decimal tab stop, from the start of the line:
     /// the left edge of what WP's printer reaches. `i32::MIN` for other tabs.
     floor_wpu: i32,
@@ -2192,6 +2213,11 @@ impl PendingItem {
     /// move it to the right margin do not.
     fn has_height(&self) -> bool {
         self.kind != PendingKind::Tab
+    }
+
+    /// Whether the item counts in the height of a line that ends with it and a hard return.
+    fn has_height_at_line_end(&self) -> bool {
+        self.tab_meta.as_ref().is_some_and(|m| m.high_at_line_end)
     }
 }
 
@@ -2250,10 +2276,21 @@ fn compute_line_height_and_baseline(
     spacing_fp16: u32,
     fallback_metrics: FontLineMetrics,
 ) -> (i32, i32, i32) {
+    line_height_and_baseline(items, spacing_fp16, fallback_metrics, false)
+}
+
+/// [`compute_line_height_and_baseline`] for a line that ends with a hard return or not.
+fn line_height_and_baseline(
+    items: &[PendingItem],
+    spacing_fp16: u32,
+    fallback_metrics: FontLineMetrics,
+    hard_end: bool,
+) -> (i32, i32, i32) {
+    let at_end = items.last().filter(|it| hard_end && it.has_height_at_line_end());
     let mut max_asc = 0i32;
     let mut max_desc_abs = 0i32;
     let mut max_lh = 0i32;
-    for it in items.iter().filter(|it| it.has_height()) {
+    for it in items.iter().filter(|it| it.has_height()).chain(at_end) {
         if it.line_metrics.ascender_wpu > max_asc {
             max_asc = it.line_metrics.ascender_wpu;
         }
@@ -2418,8 +2455,9 @@ fn finalize_line_core(
     cursor_pos: &mut Option<LayoutCursor>,
     mut hyperlinks_out: Option<(&mut Vec<LayoutHyperlink>, &[crate::codes::HyperlinkDef])>,
 ) {
+    let hard_end = matches!(ended_by, LineBreakKind::HardReturn);
     let (line_height_wpu, baseline_rel_wpu, _) =
-        compute_line_height_and_baseline(&items, spacing_fp16, fallback_metrics);
+        line_height_and_baseline(&items, spacing_fp16, fallback_metrics, hard_end);
     // WP 8.1 places the line's leading above the baseline (baseline sits descender height
     // above the bottom of the line box), verified within < 0.7 px across all 3 gate fixtures.
     let baseline_y_wpu = *y_top_wpu + baseline_rel_wpu;
@@ -2885,6 +2923,7 @@ fn build_tab_meta(
         dot_lm,
         decimal_align_char: state.decimal_align_char,
         floor_wpu: i32::MIN,
+        high_at_line_end: false,
     }
 }
 
@@ -3405,6 +3444,7 @@ fn layout_subdocument(
         column_border: None,
         box_frame: None,
         beside_boxes: Rc::default(),
+        sizes_before_pairs: Vec::new(),
     };
 
     if let Some((x, width)) = state.note_column {
@@ -3799,7 +3839,7 @@ fn layout_subdocument(
             as i64
             * SUB_WPU_PER_WPU;
         let eff_cur_sub = current.end_sub(None, eff_max_sub);
-        if let Some(it) = make_token_pending_item(
+        if let Some(mut it) = make_token_pending_item(
             tok,
             0,
             eff_cur_sub,
@@ -3809,6 +3849,11 @@ fn layout_subdocument(
             options,
             last_char.as_ref(),
         ) {
+            // In a header or footer a Flush Right with only a hard return after it has the
+            // height of the font in force, so a font size code in front of it raises the line.
+            if let Some(meta) = it.tab_meta.as_mut().filter(|m| m.target == TabTarget::MarginRight) {
+                meta.high_at_line_end = note_num_override.is_none();
+            }
             push_pending(
                 it,
                 tok,
@@ -3990,6 +4035,7 @@ fn build_page_number_line(
         column_border: None,
         box_frame: None,
         beside_boxes: Rc::default(),
+        sizes_before_pairs: Vec::new(),
     };
 
     let mut items = Vec::with_capacity(expanded.len());

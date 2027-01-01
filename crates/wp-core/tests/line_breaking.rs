@@ -594,3 +594,53 @@ fn text_too_wide_for_a_right_tab_starts_at_the_printer_edge() {
         assert_eq!(lines(a, fit + 2), [(348, 348 + width(fit)), (1200, 1200 + width(2))]);
     }
 }
+
+fn size_code(size_50pt: u32, flags: u8) -> Token {
+    let mut rv = RawVariableFunction::font_size(size_50pt);
+    rv.body[0] = flags;
+    Token::RawVariable(rv)
+}
+
+/// Size codes with flags `0x87` and `0x86` are a pair that WP 8.1 writes itself. The second one
+/// brings back the size from before the first, whatever size it holds, and does nothing alone
+/// (documents `f_A` to `f_G`: 12 point text, a code for 24 point, text, a code for 6 point, text).
+#[test]
+fn the_second_of_two_paired_size_codes_restores_the_size() {
+    let sizes = |first: u8, second: u8| {
+        let d = doc(&[chars("aaa"), vec![size_code(1200, first)], chars("bbb"), vec![size_code(300, second)], chars("ccc\nddd")]);
+        let p = &layout(&d).pages[0];
+        let of = |c: char| p.lines.iter().flat_map(|l| &l.glyphs).find(|g| g.ch == c).map(|g| g.style.size_50pt).unwrap();
+        [of('a'), of('b'), of('c'), of('d')]
+    };
+    assert_eq!(sizes(0x80, 0x80), [600, 1200, 300, 300]);
+    assert_eq!(sizes(0x87, 0x86), [600, 1200, 600, 600], "the size written in the second code does not count");
+    assert_eq!(sizes(0x80, 0x86), [600, 1200, 1200, 1200], "alone it does nothing");
+    assert_eq!(sizes(0x87, 0x80), [600, 1200, 300, 300]);
+    assert_eq!(sizes(0x86, 0x87), [600, 600, 300, 300]);
+}
+
+/// In a footer a Flush Right that only a hard return follows has the height of the font in force:
+/// a size code in front of it raises the line (footers `q_SxBFR`, `q_SxLFRzR`, `q_SxLF`, `q_SxLR`
+/// and `q_SxFLR` in WP 8.1, read from where the text of the page ends). In the text it does not.
+#[test]
+fn a_size_code_before_flush_right_raises_a_footer_line() {
+    let fr = || Token::RawVariable(RawVariableFunction::tab_action_code(TabAction::FlushRight { dot_leader: false }));
+    let (small, big) = (|| size_code(498, 0x80), || size_code(900, 0x80));
+    let footer = |tokens: Vec<Token>| {
+        let mut d = Document::new();
+        d.insert_header_footer(HeaderFooterKind::FooterA, HeaderFooterOccurrence::Every, &tokens);
+        d.insert_tokens(&chars("text"));
+        let p = &layout(&d).pages[0];
+        p.footer_lines.iter().map(|l| l.line_height_wpu).collect::<Vec<_>>()
+    };
+    let x = Token::Char('x');
+    let ret = Token::HardReturn;
+    // 9.96 point text is 190 high, an 18 point line 324.
+    assert_eq!(footer(vec![small(), x.clone(), big(), fr(), ret.clone()]), [324, 324]);
+    assert_eq!(footer(vec![small(), x.clone(), big(), fr(), ret.clone(), Token::Char('z'), ret.clone()]), [324, 324, 324]);
+    assert_eq!(footer(vec![small(), x.clone(), big(), fr()]), [190], "without a hard return the line stays");
+    assert_eq!(footer(vec![small(), x.clone(), big(), ret.clone()]), [190, 324], "without Flush Right too");
+    assert_eq!(footer(vec![small(), x.clone(), fr(), big(), ret.clone()]), [190, 324], "the code must stand in front");
+    let d = doc(&[vec![small(), x.clone(), big(), fr(), ret.clone()], chars("next")]);
+    assert_eq!(tops_and_heights(&d)[0].1, 190, "in the text of the page the line is not raised");
+}
