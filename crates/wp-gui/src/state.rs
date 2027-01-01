@@ -1569,6 +1569,10 @@ impl AppState {
             self.re_render();
             return;
         }
+        // With Reveal Codes closed the keys pass the codes, as in WP 8.1.
+        if !self.active().show_reveal_codes && !wp_core::step_to_letter(&mut self.active_mut().document, false) {
+            return;
+        }
         let gone = self.tokens_at_cursor(true);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
@@ -1600,6 +1604,9 @@ impl AppState {
             self.active_mut().selection_anchor = None;
             self.note_activity();
             self.re_render();
+            return;
+        }
+        if !self.active().show_reveal_codes && !wp_core::step_to_letter(&mut self.active_mut().document, true) {
             return;
         }
         let gone = self.tokens_at_cursor(false);
@@ -3272,7 +3279,7 @@ impl AppState {
             }
         }
         self.prepare_cursor_move(extend);
-        self.active_mut().document.move_cursor_left();
+        self.move_one_place(false);
         self.finish_cursor_move(true);
     }
 
@@ -3287,8 +3294,18 @@ impl AppState {
             }
         }
         self.prepare_cursor_move(extend);
-        self.active_mut().document.move_cursor_right();
+        self.move_one_place(true);
         self.finish_cursor_move(true);
+    }
+
+    /// A code is a place for the cursor only while Reveal Codes is open, as in WP 8.1.
+    fn move_one_place(&mut self, forward: bool) {
+        let s = self.active_mut();
+        match (s.show_reveal_codes, forward) {
+            (false, _) => wp_core::move_by_character(&mut s.document, forward),
+            (true, true) => _ = s.document.move_cursor_right(),
+            (true, false) => _ = s.document.move_cursor_left(),
+        }
     }
 
     pub fn move_word_left(&mut self, extend: bool) {

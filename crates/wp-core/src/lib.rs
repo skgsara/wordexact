@@ -120,7 +120,7 @@ pub use document::{
     TabKeyPlace, DEFAULT_HIGHLIGHT,
 };
 pub use gap_buffer::GapBuffer;
-pub use macro_layout::MacroLayout;
+pub use macro_layout::{move_by_character, step_to_letter, MacroLayout};
 pub use token_buffer::TokenBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{

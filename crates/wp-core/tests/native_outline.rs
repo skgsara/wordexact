@@ -143,7 +143,7 @@ fn bullets_are_paragraph_styles() {
         doc.insert_bullet_item(1);
         doc.insert_str(text);
     }
-    doc.set_cursor(doc.tokens().len() - 1);
+    doc.set_cursor(find(&doc, "Two").1);
     assert!(doc.demote_outline_at_cursor());
     let mut promoted = doc.clone();
     assert!(promoted.promote_outline_at_cursor());
@@ -273,9 +273,12 @@ fn no_edit_can_save_half_a_code_pair() {
         back.set_cursor(pos + 1);
         fwd.set_cursor(pos);
         let (before, after) = (back.delete_backward(), fwd.delete_forward());
-        if style_ends.iter().any(|r| r.contains(&pos)) && pos < heading_end {
-            // It also steps over the end codes of the bullet.
-            assert_eq!((before, after), (Some(Token::Char('b')), Some(Token::HardReturn)));
+        if let Some(codes) = style_ends.iter().find(|r| r.contains(&pos) && pos < heading_end) {
+            // It also steps over the end codes of the bullet, or deletes the Hard Return in them.
+            let ret = codes.clone().find(|&i| doc.tokens()[i] == Token::HardReturn).unwrap();
+            let back = if pos < ret { Token::Char('b') } else { Token::HardReturn };
+            let ahead = if pos <= ret { ret } else { codes.end() + 1 };
+            assert_eq!((before, after), (Some(back), doc.tokens().get(ahead).cloned()));
         } else if pos < heading_end {
             assert_eq!(before.as_ref(), doc.tokens().get(pos));
             assert_eq!(after.as_ref(), doc.tokens().get(pos));
@@ -612,7 +615,8 @@ fn styled(doc: &Document) -> Vec<(String, String)> {
                     para.0 = doc.style_name_by_pid(v.prefix_ids()[0]).unwrap();
                     open += 1;
                 }
-                (0xDD, 9) => open -= 1,
+                // The Hard Return of the paragraph stands in the codes that begin here.
+                (0xDD, 8) => open -= 1,
                 _ => {}
             }
         }
@@ -675,12 +679,6 @@ fn a_heading_replaces_a_style_as_wp_writes_it() {
     let mut doc = Document::new();
     doc.insert_bullet_item(1);
     doc.insert_str("Alpha\nBeta");
-    let bullet = doc.wpd_prefix().unwrap().clone().ensure_bullet_style(1);
-    let hrt = doc.tokens().iter().position(Token::is_paragraph_end).unwrap();
-    doc.set_cursor(hrt);
-    doc.insert_token(Token::RawVariable(RawVariableFunction::style_para_end_on(bullet.pid, bullet.hash)));
-    doc.set_cursor(hrt + 2);
-    doc.insert_token(Token::RawVariable(RawVariableFunction::style_para_end_off()));
     let wp_like = doc.clone();
     let pid = doc.ensure_builtin_heading_style(1);
 
@@ -722,8 +720,9 @@ fn a_heading_leaves_wp_undo_text_alone() {
     let pos = |g, s| t.iter().position(|t| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (g, s)));
     let end = pos(0xDD, 9).unwrap();
     assert!(pos(0xDD, 4).unwrap() < at + 1);
-    assert_eq!(t[end + 1], Token::HardReturn);
-    assert_eq!(doc.plain_text_range(end + 1, t.len()), "\nplain");
+    // The codes that end the style hold the Hard Return.
+    assert!(t[pos(0xDD, 8).unwrap()..end].contains(&Token::HardReturn));
+    assert_eq!(doc.plain_text_range(end + 1, t.len()), "plain");
 }
 
 /// Pressing Enter inside a heading made WP 8.1 hang on the saved file.
@@ -742,7 +741,7 @@ fn a_style_stretched_by_enter_is_saved_per_paragraph() {
     };
     let (_, one) = find(&doc, "One");
     let (_, two) = find(&doc, "two");
-    assert_eq!(split(one, "\n\n"), ["Heading 1:One", ":", "Heading 1: two", ":plain"]);
+    assert_eq!(split(one, "\n\n"), ["Heading 1:One", ":", ": two", ":plain"]);
     assert_eq!(split(two, "\n"), ["Heading 1:One two", ":", ":plain"]);
 
     let mut doc = Document::new();

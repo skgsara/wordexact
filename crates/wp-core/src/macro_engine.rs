@@ -2484,6 +2484,23 @@ impl Interpreter {
         }
     }
 
+    fn move_by_character(&mut self, host: &mut dyn MacroHost, forward: bool) {
+        self.before_cursor_command(host);
+        if !host.show_reveal_codes() {
+            crate::macro_layout::move_by_character(host.document_mut(), forward);
+        } else if forward {
+            host.document_mut().move_cursor_right();
+        } else {
+            host.document_mut().move_cursor_left();
+        }
+    }
+
+    /// Whether an indent at the cursor has a tab stop to go to; without one WP 8.1 inserts none.
+    fn indent_has_stop(host: &mut dyn MacroHost) -> bool {
+        let layout = host.laid_out();
+        crate::macro_layout::tab_key_place(host.document(), layout.as_deref()).stop.is_some()
+    }
+
     fn move_by_line(&mut self, host: &mut dyn MacroHost, by: LineMove) {
         self.before_cursor_command(host);
         let layout = host.laid_out();
@@ -2646,7 +2663,14 @@ impl Interpreter {
                             }
                         }
                     }
-                    host.document_mut().insert_str(&text);
+                    // The hyphen key writes WP's Hyphen code, and so does this command.
+                    for (i, part) in text.split('-').enumerate() {
+                        if i > 0 {
+                            let hyphen = Token::RawSingleByte(crate::codes::HYPH_HARD);
+                            host.document_mut().insert_token(hyphen);
+                        }
+                        host.document_mut().insert_str(part);
+                    }
                 }
             }
             "typeover" => {
@@ -2657,18 +2681,24 @@ impl Interpreter {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::RawSingleByte(crate::codes::END_CENTER_ALIGN));
             }
-            "stylesystemon" => {
+            "stylesystemon" | "styleon" => {
+                let sname = Self::arg(&args, &["style", "name"], 0).map(MacroValue::as_string).unwrap_or_default();
+                let named = host.document().styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(&sname));
                 // The headings; WP's other system styles are not built.
-                let name = Self::arg(&args, &["style"], 0).map(|v| v.as_string().to_ascii_lowercase()).unwrap_or_default();
+                let name = sname.to_ascii_lowercase();
                 let level = name.strip_prefix("heading").and_then(|rest| rest.trim_end_matches("style").parse::<u8>().ok());
-                match level.filter(|l| (1..=5).contains(l)) {
-                    Some(level) => {
-                        let pid = host.document_mut().ensure_builtin_heading_style(level);
+                let pid = match (named.filter(|_| lower == "styleon"), level.filter(|l| (1..=5).contains(l))) {
+                    (Some(def), _) => Some(def.pid),
+                    (None, Some(level)) => Some(host.document_mut().ensure_builtin_heading_style(level)),
+                    (None, None) => None,
+                };
+                match pid {
+                    Some(pid) => {
                         let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
                         host.document_mut().apply_style_to_range(pid, lo, hi);
                     }
                     None => {
-                        let what = format!("StyleSystemOn ({name})");
+                        let what = format!("{} ({name})", if lower == "styleon" { "StyleOn" } else { "StyleSystemOn" });
                         if !self.unknown_commands.contains(&what) {
                             self.messages.push(format!("unknown command {what}: skipped"));
                             self.unknown_commands.push(what);
@@ -2736,20 +2766,22 @@ impl Interpreter {
             }
             "indent" | "paragraphindent" => {
                 self.delete_active_selection(host);
-                host.document_mut()
-                    .insert_token(Token::RawVariable(RawVariableFunction::hard_left_indent()));
+                if Self::indent_has_stop(host) {
+                    host.document_mut()
+                        .insert_token(Token::RawVariable(RawVariableFunction::hard_left_indent()));
+                }
             }
             "deletecharprevious" | "backspace" => {
                 if host.selection_anchor().is_some_and(|a| a != host.document().cursor()) {
                     self.delete_active_selection(host);
-                } else {
+                } else if host.show_reveal_codes() || crate::macro_layout::step_to_letter(host.document_mut(), false) {
                     host.document_mut().delete_backward();
                 }
             }
             "deletecharnext" | "delete" => {
                 if host.selection_anchor().is_some_and(|a| a != host.document().cursor()) {
                     self.delete_active_selection(host);
-                } else {
+                } else if host.show_reveal_codes() || crate::macro_layout::step_to_letter(host.document_mut(), true) {
                     host.document_mut().delete_forward();
                 }
             }
@@ -2924,11 +2956,16 @@ impl Interpreter {
                 }
             }
             "hangingindent" | "paragraphhangingindent" => {
-                host.document_mut().insert_hanging_indent();
+                match Self::indent_has_stop(host) {
+                    true => host.document_mut().insert_hanging_indent(),
+                    false => host.document_mut().insert_tab_action(crate::codes::TabAction::BackTab),
+                }
             }
             "indentleftright" | "doubleindent" => {
-                host.document_mut()
-                    .insert_tab_action(crate::codes::TabAction::DoubleIndent);
+                if Self::indent_has_stop(host) {
+                    host.document_mut()
+                        .insert_tab_action(crate::codes::TabAction::DoubleIndent);
+                }
             }
             "backtab" => {
                 host.document_mut()
@@ -2957,7 +2994,9 @@ impl Interpreter {
                     "tabcenter" => crate::codes::TabAction::CenterTab { dot_leader: dot },
                     "tabright" => crate::codes::TabAction::RightTab { dot_leader: dot },
                     "tabdecimal" => crate::codes::TabAction::DecimalTab { dot_leader: dot },
-                    _ => crate::codes::TabAction::LeftTab { dot_leader: dot },
+                    // A hard tab, as from the dialog Other Codes.
+                    _ if !dot => return Ok(host.document_mut().insert_hard_left_tab()),
+                    _ => crate::codes::TabAction::LeftTab { dot_leader: true },
                 };
                 host.document_mut().insert_tab_action(act);
             }
@@ -3292,15 +3331,6 @@ impl Interpreter {
                 let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
                 host.document_mut().apply_style_to_range(pid, lo, hi);
             }
-            "styleon" => {
-                if let Some(v) = Self::arg(&args, &["style", "name"], 0) {
-                    let sname = v.as_string();
-                    if let Some(def) = host.document().styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(&sname)) {
-                        let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
-                        host.document_mut().apply_style_to_range(def.pid, lo, hi);
-                    }
-                }
-            }
             // What WP shows on the screen while a macro plays does not change the document.
             "display" | "macrostatusprompt" => {}
             "posdoctop" | "posdocverytop" => {
@@ -3324,12 +3354,10 @@ impl Interpreter {
                 self.move_by_line(host, LineMove::End);
             }
             "poscharprevious" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_left();
+                self.move_by_character(host, false);
             }
             "poscharnext" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_right();
+                self.move_by_character(host, true);
             }
             "poswordprevious" => {
                 self.before_cursor_command(host);

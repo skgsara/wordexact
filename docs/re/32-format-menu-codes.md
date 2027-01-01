@@ -171,6 +171,11 @@ writes a code that WP drops when it saves; that is why an earlier try found noth
 field WP wrote `D4 01 0E 00 00 02 00 2E 00 2C 00 0E 00 D4` (both with the radio button first and with the
 field first). wordexact writes the two codes since 2027-01-01 (third round).
 
+These codes, `D4 00` to `D4 03` and `D4 16`, hold the value in force before them. In WP's files one that
+has no text behind it yet is replaced by the next of its kind, also over attribute codes, and there is
+none that changes nothing (17 commands in four macros). wordexact does the same since the review of this
+round; it wrote every one.
+
 ## Codes about gaps and alignment, laid out since 2027-01-01
 
 Measured with macros (`UnderlineSpaces`, `UnderlineTabs`, `Kerning`, `ThousandsSeparator`,

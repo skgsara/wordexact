@@ -82,7 +82,15 @@ impl Document {
     /// WP 8.1 itself goes back to the earlier form when it opens the saved file, and so does
     /// [`Self::refresh_styles`].
     pub fn switch_in_automatic_style(&mut self, attr: Attribute, lo: usize, hi: usize) -> bool {
-        let Some((pid, mut style)) = self.automatic_style_at(self.cursor) else {
+        // The end of the line stands behind the end codes, or in front of the Hard Return in them.
+        let mut at = self.leave_style_codes(self.cursor);
+        // Behind both pairs of start codes: a mark between them would part them.
+        let second = |i: &usize| self.style_kind(*i) == Some(StyleMarkerKind::ParaBeginOn2);
+        if let Some(on) = (at..self.tokens.len()).take_while(|&i| self.tokens[i].to_plain_text().is_none()).find(second) {
+            let end = (on..self.tokens.len()).find(|&i| self.style_kind(i) == Some(StyleMarkerKind::ParaBeginOff2));
+            at = end.map_or(at, |end| end + 1);
+        }
+        let Some((pid, mut style)) = self.automatic_style_at(at) else {
             return false;
         };
         if self.tokens.iter_range(lo..hi.min(self.tokens.len())).any(Token::is_paragraph_end) {
@@ -91,6 +99,7 @@ impl Document {
         // Another size that is on goes off first, with a change of its own.
         let on = left_on(style.on_part1.iter().chain(&style.on_part2));
         let rival = ONE_OF.iter().find(|set| set.contains(&attr)).and_then(|set| on.iter().find(|a| **a != attr && set.contains(a)));
+        self.cursor = at;
         for attr in rival.copied().into_iter().chain([attr]) {
             let next = switched(&style, attr);
             style = self.replace_automatic_style(pid, &style, next);

@@ -128,6 +128,12 @@ only the first field of the data file has a value, that of the last record; the 
 third round. Nine forms with three records were merged in both programs, seven with REPEATROW and
 two with STEPON; all nine results are equal code for code.
 
+Five more forms in the review: three are equal (REPEATROW beside a condition; in a table and before it; fields
+behind the table). Two are not, both with a field behind the command: with REPEATROW in front of the
+fields of its row (`{REPEATROW}{Tier}`, `{Name}`), `{Note}` in the next row is empty in WP and has the
+value of the last record here; with the command in three rows, `{Tier}` behind the second command
+still has its value in WP and is empty here. The rule behind this was not found.
+
 **Checked:** Corel's `form.ltr` merged with its address data file gives 8 records whose 187 lines of
 text equal WP's own merge. Before this change wordexact found 3 records and filled no field. WP in turn
 merges a form and a data file made by wordexact and fills every field.

@@ -25,6 +25,10 @@ fn is_decimal_tab(sub: u8) -> bool {
     matches!(sub, 0xD0..=0xD3)
 }
 
+fn is_center(sub: u8) -> bool {
+    matches!(sub, 0x40 | 0x42)
+}
+
 /// Whether WP 8.1 ends the text behind the code with `0x88`: centre on margin or position,
 /// flush right, and centre, right and decimal tabs.
 fn aligns_text(sub: u8) -> bool {
@@ -52,7 +56,8 @@ pub struct TabKeyPlace {
     pub first_line: bool,
     /// At the left end of its line.
     pub line_start: bool,
-    /// The next tab stop: its kind, and whether it has a dot leader. `None` behind the last one.
+    /// The next tab stop: its kind, and whether it has a dot leader. `None` behind the last one
+    /// in front of the right margin.
     pub stop: Option<(TabAlign, bool)>,
 }
 
@@ -79,20 +84,25 @@ impl TabKeyPlace {
         // A line that begins with the soft end stored in a file starts behind it.
         let start = (line.start_token..doc.cursor()).find(|&i| !soft(&doc.tokens()[i]));
         place.line_start = !place.first_line && start.is_none();
+        let Some(page) = layout.pages.get(page) else { return place };
+        let caret = layout.cursor.as_ref().filter(|c| c.cursor.token_index == doc.cursor());
+        let x = caret.map_or_else(|| page.token_x_wpu_on_line(line.line_index, doc.cursor()), |c| c.cursor.x_wpu);
+        /// A stop nearer than about a space does not count.
+        const SPACE_WPU: i32 = 50;
+        // A stop at the right margin, or behind it, is none.
+        let right = page.page_width_wpu - line.margin_right_wpu;
+        let usable = |at: &i32| (x + SPACE_WPU..right).contains(at);
         let tabs = doc.active_tab_set_at_cursor();
-        if tabs != Default::default() {
-            let caret = layout.cursor.as_ref().filter(|c| c.cursor.token_index == doc.cursor());
-            let x = match (caret, layout.pages.get(page)) {
-                (Some(caret), _) => caret.cursor.x_wpu,
-                (None, Some(page)) => page.token_x_wpu_on_line(line.line_index, doc.cursor()),
-                _ => line.x_start_wpu,
-            };
-            /// A stop nearer than about a space does not count.
-            const SPACE_WPU: i32 = 50;
+        place.stop = if tabs == Default::default() {
+            const EVERY_WPU: i32 = 600;
+            let behind = (x + SPACE_WPU - line.margin_left_wpu).max(1);
+            let next = line.margin_left_wpu + (behind + EVERY_WPU - 1) / EVERY_WPU * EVERY_WPU;
+            usable(&next).then_some((TabAlign::Left, false))
+        } else {
             let origin = if tabs.relative { line.margin_left_wpu - i32::from(tabs.origin_wpu) } else { 0 };
-            let next = tabs.stops.iter().find(|s| i32::from(s.pos_wpu) + origin >= x + SPACE_WPU);
-            place.stop = next.map(|s| (s.align, s.dot_leader));
-        }
+            let next = tabs.stops.iter().find(|s| usable(&(i32::from(s.pos_wpu) + origin)));
+            next.map(|s| (s.align, s.dot_leader))
+        };
         place
     }
 }
@@ -168,6 +178,13 @@ impl Document {
         let marked = pos > self.min_cursor() && self.tokens.get(pos - 1) == Some(&END_MARK);
         let moves = marked && !token.is_line_break() && tab_code(token).is_none();
         if moves && self.in_aligned_text(pos - 1) { pos - 1 } else { pos }
+    }
+
+    /// The end of the block `[lo, hi)` for the codes of an attribute: WP writes the one that ends
+    /// the attribute in front of the mark of aligned text.
+    pub(super) fn block_end_in_aligned_text(&self, lo: usize, hi: usize) -> usize {
+        let marked = hi > lo + 1 && self.tokens.get(hi - 1) == Some(&END_MARK);
+        if marked && self.in_aligned_text(hi - 1) { hi - 1 } else { hi }
     }
 
     /// The character that decimal tabs align, at `pos`.
@@ -257,8 +274,9 @@ impl Document {
     ///
     /// - behind aligned text at the end of the paragraph, and in front of the next tab, indent or
     ///   alignment code, but not behind flush-right text there;
+    /// - not behind centred text in front of another centre code;
     /// - behind a decimal tab in front of the first decimal character;
-    /// - under centre justification not behind flush-right text.
+    /// - none at all under centre and right justification.
     ///
     /// With `strays`, marks in a paragraph without an alignment code go as well.
     pub(super) fn settle_aligned_text(&mut self, lo: usize, hi: usize, strays: bool) {
@@ -292,10 +310,11 @@ impl Document {
                 marks.push(i);
             } else if last || code.is_some() || point {
                 let wanted = match governing.0 {
-                    Some((_, sub)) if is_flush_right(sub) => last && self.justification_code_at(i) != Some(2),
+                    Some((_, sub)) if is_flush_right(sub) => last,
+                    Some((_, sub)) if is_center(sub) => !code.is_some_and(is_center),
                     Some(_) => true,
                     None => false,
-                };
+                } && !matches!(self.justification_code_at(i), Some(2 | 3));
                 let in_place = wanted && marks.last().is_some_and(|&m| m + 1 == i);
                 if in_place {
                     marks.pop();
@@ -344,8 +363,9 @@ impl Document {
     /// WP 8.1 takes the next mark of the line away when a letter is typed in front of it and
     /// writes it again with the next cursor key, attribute or line end. wordexact keeps it in
     /// the text; this is the mark that is left out of a file saved straight after such a letter.
-    /// Two kinds stay in WP's file too: the mark in front of a decimal character, and the marks
-    /// of a line whose alignment code was inserted after the line end was there.
+    /// Two other kinds stay in WP's file too: the mark in front of a decimal character, and the marks
+    /// of a line whose alignment code was inserted after the line end was there. So does the one in
+    /// the end codes of a heading.
     pub(super) fn mark_taken_by_typing(&self) -> Option<usize> {
         if self.typed_last != Some((self.revision, self.cursor)) || self.fresh_alignment {
             return None;
@@ -353,6 +373,7 @@ impl Document {
         let paragraph = self.paragraph_around(self.cursor);
         let at = (self.cursor..paragraph.end).find(|&i| self.tokens[i] == END_MARK)?;
         let ends = self.tokens.get(at + 1).is_some_and(|t| t.is_paragraph_end() || tab_code(t).is_some());
+        let ends = ends && self.style_codes_around(at).is_none();
         (ends && self.mark_belongs_to_code(self.cursor)).then_some(at)
     }
 

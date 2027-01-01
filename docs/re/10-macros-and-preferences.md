@@ -225,3 +225,9 @@ it is in this repository). Commands built and compared in this round, each in
 
 `PosDocTop` and `PosLineBeg` now pass the marks of WP's undo text too, so they stand inside the
 heading at the top of a file made by WP, as in WP.
+
+Added in the review of this round: `StyleOn (Heading1Style!)` to `Heading5Style!`; `TabLeft (Normal!)` writes
+the hard tab `E0 10`; `Type` writes `-` as the Hyphen code `84`, as the key does; `PosCharNext`,
+`PosCharPrevious`, `DeleteCharNext` and `DeleteCharPrevious` pass codes while Reveal Codes is closed
+(note 18, section 11). Still unlike WP: `Undo` is not known, and paragraph codes such as `LineSpacing` stay at
+the cursor where WP puts them at the start of the paragraph.

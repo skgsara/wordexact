@@ -76,6 +76,8 @@ def only_word_inserted(old: bytes, new: bytes) -> bool:
 
 
 def check(cli: pathlib.Path, path: pathlib.Path, work: pathlib.Path) -> list[str]:
+    if not is_document(path):
+        return ["not a finished WP 6-8 document"]
     old = path.read_bytes()
     out = {k: work / f"{k}.wpd" for k in ("same", "undone", "word")}
     opened = {"cmd": "open_wpd", "path": str(path)}

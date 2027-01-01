@@ -167,12 +167,12 @@ character. Therefore:
   already there, including a bullet (WP dropped a bullet nested in a heading);
 - paragraph, page and outline setting codes at the start of the paragraph stay before the style. With
   an outline definition (`D3 0E`, `D8 06`) inside, WP dropped the last character or hung;
-- saving splits a style that was stretched by editing, e.g. by Enter inside a heading.
+- saving splits a style that was stretched by editing.
 
 While editing:
 
-- Enter, a hard page or pasted paragraphs inside a heading give each paragraph its own codes at once.
-  A table in a heading ends the heading before it.
+- Enter, a hard page or pasted paragraphs inside a heading: see section 10. A table in a heading ends
+  the heading before it.
 - WP keeps tabs, indents and fonts at the start of a heading between `DD 05` and `DD 06`. A break there
   leaves one heading without `DD 06`/`DD 07`; saving adds an empty pair (none of WP's own files that
   were checked lacks it).
@@ -249,6 +249,9 @@ differs in something else (see the end of this section). `D` is a decimal tab (`
 | a part of a line, or a line with its end, pasted into or behind centred text | the mark stands at the new end: `Cmid~|` and `oo` give `Cmidoo~|` |
 | `ReplaceAll` in centred text or a number, also of the last letters, also taking or bringing the decimal point | as if it had been typed |
 | Flush Right inserted at the end of `Cmid~|` | `Cmid~R~|`: the new code has its mark at once |
+| two centred lines joined | `ConeCtwo~|`: no mark between two centre codes; between all other kinds there is one |
+| any of them under centre or right justification | no mark at all; under full and all justification as always |
+| an attribute switched at the end of `Cab~|`, or for a block that ends there | `Cab+c-~|`: its codes stand in front of the mark |
 
 **A letter typed last.** A letter takes away the next mark behind it in the line, wherever in the
 line it is typed: `X` in front of `aCmid~|` gives `XaCmid|`, `s` in the centred part of
@@ -280,12 +283,15 @@ of a word, WP adds a space on both sides (`mi` + `foo` + `d` gives `mi foo`); wo
 | the next stop is a centre, right or decimal stop | `E0 51`, `E0 91`, `E0 D1`, in both places |
 | the next stop has a dot leader: left, centre, right, decimal | `E0 13`, `E0 53`, `E0 93`, `E0 D3` |
 | where Underline is on (double underline does not count) | always a tab of the stop's kind, `E0 11` for a left stop |
-| behind the last tab stop; behind flush-right text | nothing |
+| behind the last tab stop, where a stop at the right margin or beyond counts as none (the same in a cell and for stops of `TabSet`); behind flush-right text | nothing. An indent is not inserted there either, only the back tab of a hanging indent |
 | at the left end of a later line, nothing in front of the first line | `E0 30` `E0 00` in front of the paragraph: a hanging indent |
 | the same, tabs in front of the first line | every `E0 11` there becomes `E0 30` |
 | the same, `E0 30` in front | `E0 30` `E0 00` is added behind it |
 | the same, `E0 30` `E0 00` in front | another `E0 30` in front of the `E0 00` |
 | the same, `a` and an indent in front of the text | another `E0 30` behind that indent |
+
+With QuickCorrect on, the key also makes the first letter of the sentence in front of it a capital
+(`kk`, Ctrl+Tab gives `Kk`, seen in live WP).
 
 The first two rows are WP's QuickIndent. `Document::press_tab_key` does all of them; it is told
 the line and the tab stop by `TabKeyPlace::of`, from the layout. The Tab key and Ctrl+Tab of the
@@ -439,8 +445,9 @@ key pressed by a macro; the codes below are WP's save, without its undo text.
 | `DeleteCharNext` at the end of `plain`, Heading 2 `Two` behind; `DeleteCharPrevious` at the start of `Two` | `plainTwo`: no style code left |
 
 So the paragraph that is joined to another loses its style, and the one in front keeps its own.
-WP leaves the joined text behind the end codes of the first style (and the `88` where it was);
-wordexact does the same with the text and writes `88` at the new end of the line.
+WP left the joined text behind the end codes of the first style, because that file had the Hard
+Return behind the end codes, the form wordexact wrote then. With the Hard Return inside them, as in
+WP's own files and now in wordexact's too, the joined text is in the heading (section 10).
 
 `Document::unstyle_joined_paragraph_at` does this after Delete, Backspace, the deletion of a
 block and a paste: a second paragraph style in one paragraph is taken out, begin and end codes,
@@ -530,3 +537,74 @@ the file in which wordexact had completed the heading; test
 `scripts/wp_code_probe.py` is the tool used here: it plays many small macros in one WP session
 (about five seconds for six) and prints the codes of the saved files, with `--ours` next to
 those of `wp-cli play-macro`.
+
+## 10. Headings in WP's own form (review of 2027-01-01)
+
+Measured with `scripts/wp_code_probe.py`, 50 cases about headings and styles, all with Reveal Codes
+closed.
+
+**The codes of the five headings**, now the same in wordexact (`ensure_builtin_heading_style`; it wrote
+Heading 3 as Large without bold, left out the indent of 4 and 5, and the contents mark of all):
+
+| Heading | First start part | Second start part | First end part | Second end part | Flags |
+|---|---|---|---|---|---|
+| 1 | bold, very large | centre (`E0 40`), `D4 0A` | `D4 0B` | the attributes off | `57` |
+| 2 | bold, large, `D4 0A` | | `D4 0B` | the attributes off | `57` |
+| 3 | bold, `D4 0A` | | `D4 0B` | bold off | `57` |
+| 4 | | indent (`E0 30`), bold, `D4 0A` | `D4 0B` | bold off | `5F` |
+| 5 | | indent, italics, `D4 0A` | `D4 0B` | italics off | `5F` |
+
+**The Hard Return stands in the end codes:** `DD 08`, first end part, `8C`, (`88`), the return or hard
+page, `8C`, second end part, `DD 09`. wordexact wrote it behind `DD 09`. WP read that, but
+then worked differently in such a paragraph. Now `hold_returns` brings the end codes into WP's form after
+every edit that makes them. In a table cell WP does the same with the cell code; wordexact leaves the
+cell code outside.
+
+**Enter.** Bit `08` of the flag byte says whether the style goes on behind Enter. It is set in
+Heading 4 and 5 and in styles made with `StyleCreate`.
+
+| Keys | Heading 1 to 3 | Heading 4, 5 and styles of the user |
+|---|---|---|
+| Enter or a hard page in the middle of `abcd` | `{ab}`, then `cd` plain | `{ab}`, `{cd}` |
+| Enter twice there | `{ab}`, empty, `cd` | `{ab}`, empty without style, `{cd}` |
+| Enter at the end | the next line is plain | the next line has the style |
+| Enter at the start, or in an empty heading | an empty line in front, the heading moves down | the same |
+
+(An earlier version of this page said that every Enter makes two headings.) Paragraphs pasted into
+the middle leave the text behind them plain in WP, also in Heading 4; wordexact gives it the style there
+if the style goes on.
+
+**Joining.** Delete at the end of a heading, Backspace at the start of the line behind it, and a block
+deleted over the line end take the next line into the heading, `{abcdef}`, whatever style it had.
+
+**Faults this showed in files of WP's**, all repaired, tests in `style_edits.rs`:
+
+- In the heading without end codes at the end of a file, Enter in the middle put the rest of the
+  line in front of the cursor, a table got the end codes inside its definition, and a pasted
+  paragraph left a heading without an end.
+- A style applied to the line behind a heading was applied to that heading too.
+- A style applied in the empty first cell of a table went around the table's definition.
+- Deleting the start of a heading, or joining it to plain text, left its end codes behind.
+- A table made inside a heading leaves the rest of the line behind it with end codes but no start codes in
+  WP's file. Their `D4 0B` was dropped by a plain open and save (17 bytes).
+- A copy of a part of a heading took half of the contents mark along, and the save then dropped the
+  other half from the style.
+
+Not built: Justification, Font, FontSize and LineSpacing inside a heading of WP's own also change the
+automatic style (the code goes to the end of the first start part, its opposite into the second end
+part, and `D4 54` to the cursor). WP drops that on the next opening, like the attributes: four
+files of WP's own, opened and saved again by WP, had the old styles back.
+
+## 11. Cursor and delete keys (review of 2027-01-01)
+
+Typed in live WP 8.1 and played as macros, in `ab`, bold `cd`, `ef`:
+
+- With Reveal Codes closed codes are no places. Right passes the codes in front of the next letter
+  and that letter; Left passes a letter and the codes in front of it. So the cursor is always right
+  behind a letter. Delete and Backspace take the next letter on their side and leave the codes, also an
+  empty pair.
+- With Reveal Codes open each code is a place, and the two keys delete codes.
+
+`move_by_character` and `step_to_letter` do this for the window and the macro commands. Tests
+`crates/wp-core/tests/cursor_keys.rs`. Not done: with `SelectMode (On!)` Enter, Tab and other codes
+leave the block alone in WP (the next letter replaces it); wordexact deletes the block.

@@ -75,6 +75,45 @@ fn spaces_and_tabs_are_underlined_as_the_codes_say() {
     assert_eq!(codes, [[0, 1], [1, 0], [1, 0]]);
 }
 
+/// As in the files of live WP 8.1: a code with no text behind it is replaced by the next of its
+/// kind, and there is no code that changes nothing.
+#[test]
+fn a_setting_code_replaces_the_one_before_it_and_says_what_was_in_force() {
+    let codes = |edit: &dyn Fn(&mut Document)| -> Vec<(u8, Vec<u8>)> {
+        let mut doc = Document::new();
+        edit(&mut doc);
+        let of = |t: &Token| match t {
+            Token::RawVariable(v) if v.group == 0xD4 => Some((v.subgroup, v.body[3..].to_vec())),
+            _ => None,
+        };
+        doc.tokens().iter().filter_map(of).collect()
+    };
+    assert_eq!(codes(&|d| {
+        d.insert_underline_gaps(true, true);
+        d.insert_underline_gaps(true, false);
+        d.insert_underline_gaps(false, true);
+        d.insert_underline_gaps(false, false);
+    }), [(2, vec![0, 1])]);
+    assert_eq!(codes(&|d| {
+        d.insert_underline_gaps(false, false);
+        d.toggle_attribute(Attribute::Bold);
+        d.insert_underline_gaps(false, true);
+    }), []);
+    assert_eq!(codes(&|d| {
+        d.insert_thousands_separator(' ');
+        d.insert_thousands_separator('\'');
+        d.insert_kerning(true);
+        d.insert_str("a");
+        d.insert_kerning(true);
+    }), [(1, vec![0x27, 0, 0x2C, 0]), (0x16, vec![1, 0])]);
+    assert_eq!(codes(&|d| {
+        d.insert_decimal_align_char(',');
+        d.insert_str("a");
+        d.insert_decimal_align_char(';');
+        d.insert_decimal_align_char('!');
+    }), [(0, vec![0x2C, 0, 0x2E, 0]), (0, vec![0x21, 0, 0x2C, 0])]);
+}
+
 #[test]
 fn text_behind_the_end_of_alignment_follows_without_moving_what_is_aligned() {
     let typed = |before: TabAction, text: &str| {

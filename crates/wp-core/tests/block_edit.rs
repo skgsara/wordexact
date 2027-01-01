@@ -16,15 +16,15 @@ fn find(doc: &Document, text: &str) -> usize {
     doc.find_text(text, 0, opts).unwrap_or_else(|| panic!("{text:?} not found")).0
 }
 
-/// Text with `{H`, `}H`, `{c` and `}c` for the start and end codes of headings and character
-/// styles, and `<T`, `|`, `/` and `T>` for a table's definition, cells, rows and end.
+/// Text with `{H`, `}H`, `{c` and `}c` for the start and end codes of headings (whose end codes hold
+/// the Hard Return) and character styles, and `<T`, `|`, `/` and `T>` for a table's definition, cells, rows and end.
 fn show(tokens: &[Token]) -> String {
     let mut out = String::new();
     for t in tokens {
         if let Token::RawVariable(v) = t {
             out += match v.style_marker().map(|m| m.0) {
                 Some(StyleMarkerKind::ParaBeginOn1) => "{H",
-                Some(StyleMarkerKind::ParaEndOff) => "}H",
+                Some(StyleMarkerKind::ParaEndOn) => "}H",
                 Some(StyleMarkerKind::CharBeginOn) => "{c",
                 Some(StyleMarkerKind::CharEndOff) => "}c",
                 _ if v.is_table_def_on() => "<T",
@@ -127,41 +127,34 @@ fn copying_part_of_a_style_copies_attributes_only() {
     }
 }
 
-/// WP 8.1 may save the Hard Return of a styled paragraph inside the style's end codes.
+/// WP 8.1 writes the Hard Return of a styled paragraph inside the style's end codes, between the
+/// two end parts of the style.
 #[test]
 fn hard_return_inside_style_end_codes() {
-    let doc = || {
-        let mut doc = styled();
-        let end = |doc: &Document, sub: u8| {
-            doc.tokens()
-                .iter()
-                .position(|t| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, sub)))
-                .unwrap()
-        };
-        let mut body = doc.tokens().to_vec();
-        let (on, off) = (end(&doc, 8), end(&doc, 9));
-        // The end mark of the centred heading goes with the Hard Return.
-        let ret: Vec<Token> = body.drain(off + 1..off + 3).collect();
-        assert_eq!(ret, [Token::RawSingleByte(0x88), Token::HardReturn]);
-        body.splice(on + 1..on + 1, ret);
-        doc.replace_body_tokens_preserving_prefix(body.split_off(doc.min_cursor()));
-        assert_eq!(show_doc(&doc), "intro\n{Halpha one\n}Hbravo {cthree}c\n{Hcharlie}H\n");
-        doc
-    };
+    let doc = styled();
+    let on = doc.tokens().iter().position(|t| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 8)));
+    let codes = doc.tokens().to_vec()[on.unwrap() + 1..][..8].to_vec();
+    let is = |t: &Token, group, sub| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (group, sub));
+    assert!(is(&codes[0], 0xD4, 0x0B) && is(&codes[7], 0xDD, 0x09));
+    let (beside, mark) = (Token::RawSingleByte(0x8C), Token::RawSingleByte(0x88));
+    let off = |a| Token::AttrOff(a);
+    let want = [beside.clone(), mark, Token::HardReturn, beside, off(Attribute::Bold), off(Attribute::VeryLarge)];
+    assert_eq!(codes[1..7], want);
+
     let joined = "intro\n{Halpha onebravo {cthree}c}H\n{Hcharlie}H\n";
-    let mut d = doc();
+    let mut d = styled();
     d.set_cursor(find(&d, "bravo"));
     assert_eq!(d.delete_backward(), Some(Token::HardReturn));
     assert_eq!(show_doc(&d), joined);
-    let mut d = doc();
+    let mut d = styled();
     d.set_cursor(find(&d, "one") + 3);
     assert_eq!(d.delete_forward(), Some(Token::HardReturn));
     assert_eq!(show_doc(&d), joined);
     // A block that ends in front of that Hard Return leaves it alone.
-    let mut d = doc();
+    let mut d = styled();
     let lo = find(&d, "one");
     d.delete_range(lo, lo + 4);
-    assert_eq!(show_doc(&d), "intro\n{Halpha \n}Hbravo {cthree}c\n{Hcharlie}H\n");
+    assert_eq!(show_doc(&d), "intro\n{Halpha }H\nbravo {cthree}c\n{Hcharlie}H\n");
 }
 
 #[test]
@@ -187,8 +180,8 @@ fn style_ends_in_deleted_text_do_not_count() {
         [&body[doc.min_cursor()..at], &hidden, &body[at..]].concat(),
     );
     doc.delete_range(find(&doc, "one"), find(&doc, "ree"));
-    // The first `}H` is the hidden one.
-    assert_eq!(show_doc(&doc), "intro\n{Halpha }H{cree}c}H\n{Hcharlie}H\n");
+    // The first `}H` is the hidden one, with its Hard Return.
+    assert_eq!(show_doc(&doc), "intro\n{Halpha }H\n{cree}c}H\n{Hcharlie}H\n");
 }
 
 #[test]

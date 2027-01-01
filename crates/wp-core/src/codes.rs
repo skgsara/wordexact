@@ -1685,9 +1685,14 @@ impl RawVariableFunction {
 
     /// Build a Decimal/Align Character (`0xD4 0x00`) variable function.
     pub fn decimal_align_char_code(ch: char) -> Self {
-        let code = (ch as u32).min(u16::MAX as u32) as u16;
-        let [c0, c1] = code.to_le_bytes();
-        RawVariableFunction::new(0xD4, 0x00, vec![0x00, 0x02, 0x00, c0, c1, b'.', 0x00])
+        Self::decimal_align_char_code_after(ch, '.')
+    }
+
+    /// The same with the character in force before.
+    pub fn decimal_align_char_code_after(ch: char, before: char) -> Self {
+        let code = |c: char| u16::try_from(u32::from(c)).unwrap_or(u16::MAX).to_le_bytes();
+        let ([a, b], [c, d]) = (code(ch), code(before));
+        RawVariableFunction::new(0xD4, 0x00, vec![0x00, 0x02, 0x00, a, b, c, d])
     }
 
     /// Decode Decimal/Align Character (`0xD4 0x00`).

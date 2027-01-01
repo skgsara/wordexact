@@ -301,6 +301,27 @@ fn a_heading_without_end_codes_keeps_its_contents_mark() {
     doc.set_cursor(end);
     doc.insert_str("\nBody");
     let bytes = doc.to_wpd_bytes();
-    assert_eq!([count(&bytes, [0xDD, 0x04]), count(&bytes, [0xDD, 0x08])], [2, 2]);
-    assert_eq!([count(&bytes, [0xD4, 0x0A]), count(&bytes, [0xD4, 0x0B])], [2, 2]);
+    // A style of the user's goes on after Enter.
+    assert_eq!([count(&bytes, [0xDD, 0x04]), count(&bytes, [0xDD, 0x08])], [3, 3]);
+    assert_eq!([count(&bytes, [0xD4, 0x0A]), count(&bytes, [0xD4, 0x0B])], [3, 3]);
+}
+
+/// A table made inside a heading leaves the rest of the heading behind it with end codes only, in
+/// WP 8.1's own file. The contents mark in them has no other half and must stay too.
+#[test]
+fn end_codes_without_a_start_keep_their_contents_mark() {
+    let mut doc = Document::new();
+    doc.insert_str("Title\nrest");
+    let pid = doc.ensure_builtin_heading_style(2);
+    let at = doc.min_cursor();
+    doc.apply_style_to_range(pid, at, at + 1);
+    let mut bytes = doc.to_wpd_bytes();
+    // Take the start codes of the heading away.
+    let from = bytes.windows(2).position(|w| w == [0xDD, 0x04]).unwrap();
+    let to = from + bytes[from..].windows(5).position(|w| w == *b"Title").unwrap();
+    bytes.drain(from..to);
+    let len = bytes.len() as u32;
+    bytes[20..24].copy_from_slice(&len.to_le_bytes());
+    assert_eq!(doc_area(&bytes).windows(2).filter(|w| *w == [0xD4, 0x0B]).count(), 1);
+    assert_eq!(Document::from_wpd_bytes(&bytes).unwrap().to_wpd_bytes(), bytes);
 }

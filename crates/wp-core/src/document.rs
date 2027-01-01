@@ -1256,6 +1256,7 @@ impl Document {
         let removed = self.delete_backward_unsettled();
         if removed.as_ref().is_some_and(Token::is_paragraph_end) {
             self.unstyle_joined_paragraph();
+            self.hold_return_here();
         }
         if let Some(strays) = strays {
             self.settle_aligned_text(self.cursor, self.cursor, strays);
@@ -1328,12 +1329,12 @@ impl Document {
             let end_codes = (begin_end..len)
                 .take_while(|&i| !is_begin(&self.tokens[i]))
                 .find(|&i| is_end(&self.tokens[i]))
-                .and_then(|i| Some(i..self.expansion_end(i)?));
+                .and_then(|i| Some(i..self.para_style_codes_end(i)?));
             // The end codes first: they stand behind the begin codes.
             for gone in end_codes.into_iter().chain([second..begin_end]) {
                 // A Hard Return held by the end codes stays; so do halves of WP's undo marks.
                 let mut kept = self.unpaired_undo_marks(gone.start, gone.end);
-                kept.extend(self.tokens.iter_range(gone.clone()).filter(|t| t.is_paragraph_end()).cloned());
+                kept.extend(self.return_in(gone.clone()));
                 let shrink = gone.len() - kept.len().min(gone.len());
                 self.splice_tokens_raw(gone.start, gone.end, kept);
                 if self.cursor >= gone.end {
@@ -1411,6 +1412,7 @@ impl Document {
         let removed = self.delete_forward_unsettled();
         if removed.as_ref().is_some_and(Token::is_paragraph_end) {
             self.unstyle_joined_paragraph();
+            self.hold_return_here();
         }
         if let Some(strays) = strays {
             self.settle_aligned_text(self.cursor, self.cursor, strays);
@@ -1646,9 +1648,11 @@ impl Document {
             let end = (unit.end..self.tokens.len())
                 .take_while(|&i| !is_start(&self.tokens[i]))
                 .find(|&i| is_end(&self.tokens[i]))
-                .and_then(|i| Some(i..self.expansion_end(i)?));
+                .and_then(|i| Some(i..self.para_style_codes_end(i)?));
             if let Some(end) = end {
-                let kept = self.unpaired_undo_marks(end.start, end.end);
+                // The Hard Return in them stays.
+                let mut kept = self.unpaired_undo_marks(end.start, end.end);
+                kept.extend(self.return_in(end.clone()));
                 self.splice_tokens_raw(end.start, end.end, kept);
             }
         }
@@ -1672,6 +1676,11 @@ impl Document {
             self.cursor = start;
         }
         removed
+    }
+
+    /// The paragraph end among the style codes `codes`.
+    fn return_in(&self, codes: std::ops::Range<usize>) -> Option<Token> {
+        self.tokens.iter_range(codes).find(|t| t.is_paragraph_end()).cloned()
     }
 
     /// The codes at the other end of the hypertext link of which `unit` is one end.
@@ -2197,6 +2206,7 @@ impl Document {
         }
         // Not inside the codes of a style, a note reference or a number: WP writes those anew.
         self.leave_expansion();
+        self.cursor = self.place_in_aligned_text(&Token::AttrOn(attr));
         let next = self.tokens.get(self.cursor);
         if !self.is_attribute_active(attr) {
             if next == Some(&Token::AttrOn(attr)) {
@@ -2221,6 +2231,7 @@ impl Document {
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
+        let hi = self.block_end_in_aligned_text(lo, hi);
         let (lo, hi) = self.cover_whole_units(lo, hi);
         let (lo, hi) = self.cover_style_codes(lo, hi);
         for (lo, hi) in self.cell_parts(lo, hi).into_iter().rev() {
@@ -2245,6 +2256,7 @@ impl Document {
         let len = self.tokens.len();
         let lo = start.min(end).clamp(min, len);
         let hi = start.max(end).clamp(min, len);
+        let hi = self.block_end_in_aligned_text(lo, hi);
         let (lo, hi) = self.cover_whole_units(lo, hi);
         let (lo, hi) = self.cover_style_codes(lo, hi);
         // The codes of a style end the attributes of its text, so the text of each styled
@@ -2408,8 +2420,10 @@ impl Document {
         if let Some(prefix) = self.wpd_prefix.as_mut() {
             prefix.separate_own_packets(self.tokens.iter(), &mut tokens);
         }
+        // Nothing can be left of halves of codes.
+        let Some(first) = tokens.first() else { return };
         let count = tokens.len();
-        let pos = self.place_in_aligned_text(&tokens[0]);
+        let pos = self.place_in_aligned_text(first);
         self.cursor = pos;
         let strays = self.settles_after(pos, &tokens);
         let has_attr = tokens.iter().any(|t| matches!(t, Token::AttrOn(_) | Token::AttrOff(_)));
@@ -2706,6 +2720,7 @@ impl Document {
         let strays = self.mark_belongs_to_code(start.max(end));
         let removed = self.delete_range_and(start, end, true);
         self.unstyle_joined_paragraph_at(self.cursor, false);
+        self.hold_return_here();
         self.settle_aligned_text(self.cursor, self.cursor, strays);
         self.settle_note_numbers();
         removed
@@ -2717,6 +2732,7 @@ impl Document {
         let strays = self.mark_belongs_to_code(start.max(end));
         self.delete_range_and(start, end, false);
         self.unstyle_joined_paragraph_at(self.cursor, false);
+        self.hold_return_here();
         self.settle_aligned_text(self.cursor, self.cursor, strays);
         self.settle_note_numbers();
     }
@@ -3665,53 +3681,30 @@ impl Document {
         if let Some(existing) = self.styles().into_iter().find(|s| s.name == name) {
             return existing.pid;
         }
-        let (on_part1, on_part2, off_part2): (Vec<Token>, Vec<Token>, Vec<Token>) = match lvl {
-            1 => (
-                vec![
-                    Token::AttrOn(Attribute::Bold),
-                    Token::AttrOn(Attribute::VeryLarge),
-                ],
-                vec![Token::RawVariable(RawVariableFunction::center_on_margins())],
-                vec![
-                    Token::AttrOff(Attribute::Bold),
-                    Token::AttrOff(Attribute::VeryLarge),
-                ],
-            ),
-            2 => (
-                vec![
-                    Token::AttrOn(Attribute::Bold),
-                    Token::AttrOn(Attribute::Large),
-                ],
-                Vec::new(),
-                vec![
-                    Token::AttrOff(Attribute::Bold),
-                    Token::AttrOff(Attribute::Large),
-                ],
-            ),
-            3 => (
-                vec![Token::AttrOn(Attribute::Large)],
-                Vec::new(),
-                vec![Token::AttrOff(Attribute::Large)],
-            ),
-            4 => (
-                vec![Token::AttrOn(Attribute::Bold)],
-                Vec::new(),
-                vec![Token::AttrOff(Attribute::Bold)],
-            ),
-            _ => (
-                vec![Token::AttrOn(Attribute::Italic)],
-                Vec::new(),
-                vec![Token::AttrOff(Attribute::Italic)],
-            ),
+        use Attribute::{Bold, Italic, Large, VeryLarge};
+        let on = |attrs: &[Attribute]| attrs.iter().map(|a| Token::AttrOn(*a)).collect::<Vec<_>>();
+        let indent = || vec![Token::RawVariable(RawVariableFunction::hard_left_indent())];
+        let [mark, mark_end] = crate::refs::toc_mark(lvl);
+        // The codes, the flags and the numbers of WP 8.1's own headings, as its files have them.
+        let (attrs, mut on_part1, mut on_part2, flags, hash): (&[Attribute], _, _, u8, u16) = match lvl {
+            1 => {
+                let center = vec![Token::RawVariable(RawVariableFunction::center_on_margins())];
+                (&[Bold, VeryLarge], on(&[Bold, VeryLarge]), center, 0x57, 0x7C66)
+            }
+            2 => (&[Bold, Large], on(&[Bold, Large]), Vec::new(), 0x57, 0xEBD9),
+            3 => (&[Bold], on(&[Bold]), Vec::new(), 0x57, 0x2056),
+            4 => (&[Bold], Vec::new(), [indent(), on(&[Bold])].concat(), 0x5F, 0xA937),
+            _ => (&[Italic], Vec::new(), [indent(), on(&[Italic])].concat(), 0x5F, 0xC7B8),
         };
-        let (pid, _hash) = self.ensure_wpd_prefix_mut().add_style_data_packet(
-            &name,
-            StyleKind::Paragraph,
-            &on_part1,
-            &on_part2,
-            &[],
-            &off_part2,
-        );
+        if on_part2.is_empty() { &mut on_part1 } else { &mut on_part2 }.push(mark);
+        let off_part2: Vec<Token> = attrs.iter().map(|a| Token::AttrOff(*a)).collect();
+        let prefix = self.ensure_wpd_prefix_mut();
+        let (pid, _) =
+            prefix.add_style_data_packet(&name, StyleKind::Paragraph, &on_part1, &on_part2, &[mark_end], &off_part2);
+        if let Some(packet) = prefix.packets.iter_mut().find(|p| p.id == pid) {
+            packet.data[27] = flags;
+            packet.data[28..30].copy_from_slice(&hash.to_le_bytes());
+        }
         pid
     }
 
@@ -3769,6 +3762,11 @@ impl Document {
     /// text are returned.
     fn paragraphs_in(&self, lo: usize, hi: usize) -> Vec<std::ops::Range<usize>> {
         let len = self.tokens.len();
+        // Behind the Hard Return in the end codes of a style the next paragraph begins.
+        let lo = match self.style_codes_around(lo) {
+            Some(codes) if (codes.start..lo).any(|i| self.tokens[i].is_paragraph_end()) => codes.end,
+            _ => lo,
+        };
         // An empty range at the start of a paragraph, as on an empty line, is in that paragraph.
         let hi = hi.max(lo + 1);
         let mut out = Vec::new();
@@ -3831,9 +3829,14 @@ impl Document {
                 .iter_range(p.clone())
                 .any(|t| t.to_plain_text().is_some_and(|c| c != '\n'))
         };
+        // In front of the first cell of a table there is no paragraph, only the table's definition.
+        let is_definition = |p: &std::ops::Range<usize>| {
+            self.tokens.iter_range(p.clone()).any(|t| matches!(t, Token::RawVariable(v) if v.is_table_def_on()))
+        };
         if out.iter().any(has_text) {
             out.retain(has_text);
         } else {
+            out.retain(|p| !is_definition(p));
             out.truncate(1);
         }
         out
@@ -3919,6 +3922,7 @@ impl Document {
         let strays = self.mark_belongs_to_code(para.start);
         self.splice_tokens_raw(para.start, para.end, new);
         self.drop_orphan_attribute_codes(para.start, para.start + new_len);
+        self.hold_returns(para.start, para.start + new_len);
         self.settle_aligned_text(para.start, para.start, strays);
     }
 
@@ -4236,34 +4240,62 @@ impl Document {
 
     /// Insert a Decimal/Align Character (`0xD4 0x00`) token at the cursor.
     pub fn insert_decimal_align_char(&mut self, ch: char) {
-        self.insert_token(Token::RawVariable(
-            RawVariableFunction::decimal_align_char_code(ch),
-        ));
+        let code = |before| RawVariableFunction::decimal_align_char_code_after(ch, before);
+        self.insert_setting(ch, '.', RawVariableFunction::decimal_align_char, code);
     }
 
     /// Underline spaces, or with `tabs` tabs, in underlined text from the cursor on, or stop it.
     /// Without a code spaces are underlined and tabs are not.
     pub fn insert_underline_gaps(&mut self, tabs: bool, on: bool) {
-        let before = self.last_code(|v| v.underlines_gaps().filter(|g| g.0 == tabs).map(|g| g.1));
-        let code = RawVariableFunction::underline_gaps_code(tabs, on, before.unwrap_or(!tabs));
-        self.insert_token(Token::RawVariable(code));
+        let read = |v: &RawVariableFunction| v.underlines_gaps().filter(|g| g.0 == tabs).map(|g| g.1);
+        self.insert_setting(on, !tabs, read, |before| RawVariableFunction::underline_gaps_code(tabs, on, before));
     }
 
     /// Insert a Thousands Separator (`0xD4 0x01`): tables behind it write their numbers with `ch`.
     pub fn insert_thousands_separator(&mut self, ch: char) {
-        let before = self.last_code(RawVariableFunction::thousands_separator).unwrap_or(',');
-        self.insert_token(Token::RawVariable(RawVariableFunction::thousands_separator_code(ch, before)));
+        let code = |before| RawVariableFunction::thousands_separator_code(ch, before);
+        self.insert_setting(ch, ',', RawVariableFunction::thousands_separator, code);
     }
 
     /// Insert `[Kern]` (`0xD4 0x16`). WP 8.1 sets no text differently for it.
     pub fn insert_kerning(&mut self, on: bool) {
-        let kern = |v: &RawVariableFunction| {
+        let read = |v: &RawVariableFunction| {
             let nd = v.non_deletable_and_deletable().filter(|_| (v.group, v.subgroup) == (0xD4, 0x16))?.0;
-            nd.first().copied()
+            nd.first().map(|&on| on != 0)
         };
-        let before = self.last_code(kern).unwrap_or(0);
-        let code = RawVariableFunction::new(0xD4, 0x16, vec![0x00, 0x01, 0x00, u8::from(on), before]);
-        self.insert_token(Token::RawVariable(code));
+        let code = |before| RawVariableFunction::new(0xD4, 0x16, vec![0x00, 0x01, 0x00, u8::from(on), u8::from(before)]);
+        self.insert_setting(on, false, read, code);
+    }
+
+    /// Insert the code that sets something to `value` from the cursor on; `code` makes it from
+    /// the value before. As in the files of WP 8.1, it takes the place of such a code that has
+    /// no text behind it yet, and there is none that changes nothing.
+    fn insert_setting<T: PartialEq>(
+        &mut self,
+        value: T,
+        default: T,
+        read: impl Fn(&RawVariableFunction) -> Option<T>,
+        code: impl Fn(T) -> RawVariableFunction,
+    ) {
+        self.leave_expansion();
+        let min = self.min_cursor();
+        let mut at = self.cursor;
+        while at > min {
+            at -= 1;
+            match &self.tokens[at] {
+                Token::AttrOn(_) | Token::AttrOff(_) => {}
+                Token::RawVariable(v) if read(v).is_some() => {
+                    self.remove_token_raw(at);
+                    self.cursor -= 1;
+                }
+                Token::RawVariable(v) if v.group == 0xD4 && matches!(v.subgroup, 0x00..=0x03 | 0x16) => {}
+                _ => break,
+            }
+        }
+        let before = self.last_code(read).unwrap_or(default);
+        if before != value {
+            self.insert_token(Token::RawVariable(code(before)));
+        }
     }
 
     /// What `read` finds in the last code in front of the cursor that it knows.

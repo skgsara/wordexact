@@ -20,7 +20,7 @@ fn headings() -> (Document, u16) {
 }
 
 /// Codes of the text: `+b` on, `-b` off for bold, `i`, `v`, `l`; `{` `}` for the start and end
-/// codes of the style, `#` for `D4 54`.
+/// codes of the style, which hold the Hard Return, `#` for `D4 54`.
 fn shown(doc: &Document) -> String {
     let letter = |a: &Attribute| match a {
         Attribute::Bold => 'b',
@@ -39,10 +39,11 @@ fn shown(doc: &Document) -> String {
             Token::HardReturn => "|".into(),
             Token::RawVariable(v) => match (v.group, v.subgroup) {
                 (0xDD, 0x04) => "{".into(),
-                (0xDD, 0x09) => "}".into(),
+                (0xDD, 0x08) => "}".into(),
                 (0xD4, 0x54) => "#".into(),
                 _ => String::new(),
             },
+            Token::RawSingleByte(0x8C) => String::new(),
             _ => "?".into(),
         })
         .collect()
@@ -57,11 +58,11 @@ fn switch(doc: &mut Document, attr: Attribute) -> bool {
 fn every_paragraph_of_the_style_follows_and_the_old_form_is_kept() {
     let (mut doc, pid) = headings();
     let before = doc.wpd_prefix().unwrap().packet_by_id(pid).unwrap().data.clone();
-    assert_eq!(shown(&doc), "{+b+vOne-b-v}|{+b+vTwo-b-v}|plain");
+    assert_eq!(shown(&doc), "{+b+vOne}|-b-v{+b+vTwo}|-b-vplain");
     let n = doc.tokens().iter().position(|t| *t == Token::Char('n')).unwrap();
     doc.set_cursor(n);
     assert!(switch(&mut doc, Attribute::Italic));
-    assert_eq!(shown(&doc), "{+b+v+iO#ne-b-v-i}|{+b+v+iTwo-b-v-i}|plain");
+    assert_eq!(shown(&doc), "{+b+v+iO#ne}|-b-v-i{+b+v+iTwo}|-b-v-iplain");
     assert_eq!(doc.tokens()[doc.cursor()], Token::Char('n'));
     let prefix = doc.wpd_prefix().unwrap();
     let copy = prefix.packets.iter().find(|p| p.packet_type == 0x7B).unwrap();
@@ -79,7 +80,7 @@ fn every_paragraph_of_the_style_follows_and_the_old_form_is_kept() {
     let mut again = Document::from_wpd_bytes(&bytes).unwrap();
     assert_eq!(again.to_wpd_bytes(), bytes);
     assert_eq!(again.refresh_styles(), 2);
-    assert_eq!(shown(&again), "{+b+vO#ne-b-v}|{+b+vTwo-b-v}|plain");
+    assert_eq!(shown(&again), "{+b+vO#ne}|-b-v{+b+vTwo}|-b-vplain");
 }
 
 #[test]
@@ -90,12 +91,12 @@ fn switching_back_takes_the_code_away_again() {
     doc.set_cursor(o);
     // The On code of bold stands in the same part of the style, so it goes.
     assert!(switch(&mut doc, Attribute::Bold));
-    assert_eq!(shown(&doc), "{+v#One-v}|{+vTwo-v}|plain");
+    assert_eq!(shown(&doc), "{+v#One}|-v{+vTwo}|-vplain");
     assert!(switch(&mut doc, Attribute::Italic) && switch(&mut doc, Attribute::Italic));
-    assert_eq!(shown(&doc), "{+v###One-v}|{+vTwo-v}|plain");
+    assert_eq!(shown(&doc), "{+v###One}|-v{+vTwo}|-vplain");
     // One size takes the place of another, in two steps.
     assert!(switch(&mut doc, Attribute::Large));
-    assert_eq!(shown(&doc), "{+l#####One-l}|{+lTwo-l}|plain");
+    assert_eq!(shown(&doc), "{+l#####One}|-l{+lTwo}|-lplain");
     // A form that was there before has its number again.
     let (mut doc, pid2) = headings();
     doc.set_cursor(o);

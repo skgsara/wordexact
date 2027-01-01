@@ -9,23 +9,24 @@ const RIGHT: TabAction = TabAction::FlushRight { dot_leader: false };
 /// The text with `|` for a Hard Return, `C` `c` `R` `r` for centre and flush right without and
 /// with dot leader, and `~` for `0x88`.
 fn shown(doc: &Document) -> String {
-    doc.tokens()
-        .iter()
-        .skip(doc.min_cursor())
-        .map(|t| match t {
-            Token::Char(c) => *c,
-            Token::RawSingleByte(0x88) => '~',
-            Token::RawVariable(v) if v.group == 0xE0 => match v.subgroup {
-                0x40 => 'C',
-                0x42 => 'c',
-                0x80 => 'R',
-                0x82 => 'r',
-                _ => '?',
-            },
-            t if t.is_paragraph_end() => '|',
+    doc.tokens().iter().skip(doc.min_cursor()).map(shown_token).collect()
+}
+
+fn shown_token(t: &Token) -> String {
+    let c = match t {
+        Token::Char(c) => *c,
+        Token::RawSingleByte(0x88) => '~',
+        Token::RawVariable(v) if v.group == 0xE0 => match v.subgroup {
+            0x40 => 'C',
+            0x42 => 'c',
+            0x80 => 'R',
+            0x82 => 'r',
             _ => '?',
-        })
-        .collect()
+        },
+        t if t.is_paragraph_end() => '|',
+        _ => '?',
+    };
+    c.to_string()
 }
 
 /// Keys: letters are typed, `|` Enter, `C` Center, `R` Flush Right, `<` and `>` cursor keys,
@@ -211,7 +212,7 @@ fn a_decimal_tab_has_the_mark_in_front_of_the_decimal_character() {
     // The character goes: the mark moves to the end; a new one brings it back.
     let mut doc = typed("12.50\nx");
     doc.move_cursor_doc_start();
-    (0..4).for_each(|_| drop(doc.move_cursor_right()));
+    (0..4).for_each(|_| _ = doc.move_cursor_right());
     doc.delete_backward();
     doc.move_cursor_line_end();
     assert_eq!(tabs(&doc), "<D0>1250~|x", "cursor {}", doc.cursor());
@@ -352,4 +353,86 @@ fn the_tab_key_at_the_left_of_a_later_line_indents_the_paragraph() {
     assert_eq!(run(&[LeftIndent, tab], "abc"), "<ind><ind>abcX");
     assert_eq!(run(&[LeftIndent], "abc"), "<ind><ind><back>abcX");
     assert_eq!(run(&[LeftIndent, BackTab], "abc"), "<ind><ind><back>abcX");
+}
+
+/// Live WP 8.1: no mark at all under centre and right justification, and none between two centre
+/// codes, which meet when two centred lines are joined.
+#[test]
+fn where_wp_writes_no_mark() {
+    use wp_core::Justification;
+    let line = |just: Option<Justification>| {
+        let mut doc = Document::new();
+        if let Some(just) = just {
+            doc.insert_justification(just);
+        }
+        for action in [TabAction::DecimalTab { dot_leader: false }, TabAction::RightTab { dot_leader: false }, RIGHT] {
+            doc.insert_tab_action(action);
+            doc.insert_str("1.5");
+            doc.insert_token(Token::HardReturn);
+        }
+        doc.tokens().iter().filter(|t| **t == Token::RawSingleByte(0x88)).count()
+    };
+    assert_eq!(line(None), 3);
+    assert_eq!(line(Some(Justification::Full)), 3);
+    assert_eq!(line(Some(Justification::Center)), 0);
+    assert_eq!(line(Some(Justification::Right)), 0);
+    assert_eq!(after("Cone|Ctwo|^$D"), "ConeCtwo~|");
+    assert_eq!(after("Cone|Rtwo|^$D"), "Cone~Rtwo~|");
+}
+
+/// Attribute codes at the end of aligned text stand in front of the mark (live WP 8.1).
+#[test]
+fn attributes_at_the_end_of_aligned_text_stand_in_front_of_the_mark() {
+    use wp_core::Attribute::Bold;
+    let codes = |doc: &Document| -> String {
+        let letter = |t: &Token| match t {
+            Token::AttrOn(_) => "+".into(),
+            Token::AttrOff(_) => "-".into(),
+            t => shown_token(t),
+        };
+        doc.tokens().iter().skip(doc.min_cursor()).map(letter).collect()
+    };
+    let mut doc = Document::new();
+    keys(&mut doc, "Cab|^$");
+    doc.toggle_attribute(Bold);
+    doc.insert_char('c');
+    assert_eq!(codes(&doc), "Cab+c-~|");
+    // A block that ends there, by both ways to format it.
+    for toggle in [true, false] {
+        let mut doc = Document::new();
+        keys(&mut doc, "Cab|");
+        let (from, to) = (doc.min_cursor() + 2, doc.min_cursor() + 4);
+        if toggle { doc.toggle_attribute_over(Bold, from, to) } else { doc.apply_attribute_to_range(Bold, from, to) }
+        assert_eq!(codes(&doc), "Ca+b-~|");
+    }
+}
+
+/// Live WP 8.1: the next tab stop must lie in front of the right margin. With the stops of a new
+/// document twelve tabs fit in a line of 6.5 inches.
+#[test]
+fn a_tab_stop_at_the_right_margin_is_none() {
+    use wp_core::{layout_document_pages, FallbackMetrics, LayoutOptions};
+    let press = |doc: &mut Document| {
+        let layout = layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default());
+        doc.press_tab_key(TabKeyPlace::of(doc, &layout));
+    };
+    let mut doc = Document::new();
+    (0..15).for_each(|_| press(&mut doc));
+    assert_eq!(doc.tokens().len() - doc.min_cursor(), 12);
+    let mut doc = Document::new();
+    let stop = |pos_wpu| wp_core::TabStop { pos_wpu, align: TabAlign::Left, dot_leader: false };
+    doc.insert_tab_set(&wp_core::TabSetDef { relative: false, origin_wpu: 0, stops: vec![stop(3000), stop(9600)] });
+    let before = doc.tokens().len();
+    (0..4).for_each(|_| press(&mut doc));
+    assert_eq!(doc.tokens().len() - before, 1);
+}
+
+/// Nothing is left of a copied half of WP's undo marks; the paste stopped the program.
+#[test]
+fn pasting_half_an_undo_mark_changes_nothing() {
+    let mut doc = Document::new();
+    keys(&mut doc, "Cab|");
+    let half = Token::RawFixed { code: 0xF1, payload: Box::new(vec![0, 1, 0]) };
+    doc.insert_tokens(&[half]);
+    assert_eq!(shown(&doc), "Cab~|");
 }
