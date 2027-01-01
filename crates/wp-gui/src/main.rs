@@ -4090,7 +4090,15 @@ fn main() {
         let smoke_draws = Rc::clone(&draw_counter);
         let smoke_dump = opts.smoke_dump_canvas.clone();
         let delay = (exit_ms as f64 / 1000.0).max(0.05);
-        app::add_timeout3(delay, move |_| {
+        // A slow machine can need longer than that to show the window for the first time. Wait for
+        // it, up to 20 s more; a window that is never drawn is still reported as such.
+        let mut more = 200;
+        app::add_timeout3(delay, move |again| {
+            if smoke_draws.get() == 0 && more > 0 {
+                more -= 1;
+                app::repeat_timeout3(0.1, again);
+                return;
+            }
             let st = smoke_state.borrow();
             if let Some(path) = &smoke_dump {
                 if let Err(e) = save_png_creating_parent(&st, path) {
