@@ -242,14 +242,18 @@ class Graphics(P.Phase14):
         assert line["thickness_wpu"] in (60, 120) and line["style"] is None, line
         return "OK (Create and Edit Graphics Line, WP's styles and one of the document)"
 
+    def row(self, g: P.Gui, wid: str, x: int, y: int, index: int) -> None:
+        """Choose a line of the list at a place by its number: the height of the lines depends on the font."""
+        self.click_in(g, wid, x, y)
+        g.key(*["Up"] * 6, *["Down"] * index)
+
     def custombox(self) -> str:
         doc = self.make("custombox.wpd", {"cmd": "insert_text", "text": "Custom\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
         self.submenu(g, "i", "g", at=[3])
         wid = g.dialog("Custom Box")
-        self.click_in(g, wid, 50, 43)  # the first; the height of a row depends on the font
-        g.key(*["Down"] * 4)  # Table
+        self.row(g, wid, 50, 60, 4)  # Table
         g.shot("custom_box")
         g.key("Return")
         g.no_dialog()
@@ -289,8 +293,7 @@ class Graphics(P.Phase14):
         g.key("Return")
         wid = g.dialog("Graphics Styles")
         self.click_in(g, wid, 16, 33)  # Box
-        self.click_in(g, wid, 60, 111)
-        g.key(*["Down"] * 3)  # Figure
+        self.row(g, wid, 60, 125, 3)  # Figure
         self.click_in(g, wid, 200, 62)  # Edit
         wid = g.dialog("Edit Box Style")
         g.shot("edit_box_style")
@@ -305,8 +308,7 @@ class Graphics(P.Phase14):
         g.no_dialog()
         self.submenu(g, "i", "g", at=[3])
         wid = g.dialog("Custom Box")
-        self.click_in(g, wid, 50, 43)
-        g.key(*["Down"] * 3)  # Figure
+        self.row(g, wid, 50, 60, 3)  # Figure
         g.key("Return")
         g.no_dialog()
         box = self.saved_graphics(g, doc)[0]
