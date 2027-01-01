@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -129,6 +130,7 @@ class Gui:
             time.sleep(0.2)
             if user32.GetForegroundWindow() == hwnd:
                 return
+            close_setup_page()
             if n % 2 == 0:
                 send(VK["alt"], 0)
                 send(VK["alt"], KEYUP)
@@ -152,14 +154,30 @@ def click_title(hwnd: int) -> None:
             time.sleep(0.3)
 
 
-def describe_front() -> str:
+def front_window() -> tuple[int, str, str]:
+    """The process, title and class of the window in front."""
     hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return "no window"
-    text, name = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
-    user32.GetWindowTextW(wintypes.HWND(hwnd), text, 256)
-    user32.GetClassNameW(wintypes.HWND(hwnd), name, 256)
-    return f"{text.value!r} of class {name.value!r}"
+    text, name, pid = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256), wintypes.DWORD()
+    if hwnd:
+        user32.GetWindowTextW(wintypes.HWND(hwnd), text, 256)
+        user32.GetClassNameW(wintypes.HWND(hwnd), name, 256)
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+    return pid.value, text.value, name.value
+
+
+def describe_front() -> str:
+    pid, text, name = front_window()
+    return f"{text!r} of class {name!r}, process {pid}" if pid else "no window"
+
+
+def close_setup_page() -> None:
+    """GitHub's Windows 11 ARM machines show Windows' own page for a Microsoft account over the whole
+    screen, and it keeps the front. End it there; never on a person's computer."""
+    pid, text, name = front_window()
+    if os.environ.get("GITHUB_ACTIONS") == "true" and text == "Microsoft account" and name.startswith("Windows.UI.Core"):
+        done = subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, text=True)
+        print("closed Windows' page for a Microsoft account:", (done.stdout + done.stderr).strip())
+        time.sleep(1)
 
 
 def codes(cli: Path, doc: Path) -> str:
