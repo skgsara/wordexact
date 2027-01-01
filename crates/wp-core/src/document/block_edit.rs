@@ -398,12 +398,13 @@ impl Document {
     /// with a style. As in WP 8.1, Enter or a hard page in a heading makes two headings, and a
     /// paragraph never has two styles. An empty paragraph loses the style.
     pub(super) fn settle_paragraph_style(&mut self, inserted: Range<usize>) {
-        let is_begin = |i: usize| self.style_kind(i) == Some(StyleMarkerKind::ParaBeginOn1);
-        let disturbs = |i: usize| self.tokens[i].is_paragraph_end() || is_begin(i);
-        if !inserted.clone().any(disturbs) {
+        let begins = |i: usize| self.style_kind(i) == Some(StyleMarkerKind::ParaBeginOn1);
+        if !inserted.clone().any(|i| self.tokens[i].is_paragraph_end() || begins(i)) {
             return;
         }
         let Some(start) = self.open_paragraph_style(inserted.start) else { return };
+        let inserted = self.finish_paragraph_style(start, inserted);
+        let is_begin = |i: usize| self.style_kind(i) == Some(StyleMarkerKind::ParaBeginOn1);
         /// `None` stands for the cursor.
         type Item = Option<Token>;
         #[derive(Default)]
@@ -552,6 +553,34 @@ impl Document {
         };
         // A paragraph that lost the style has no use for pairs that switched its attributes off.
         self.drop_orphan_attribute_codes(start, start + len);
+    }
+
+    /// WP 8.1 saves the heading that is being typed at the end of a text without its end codes and
+    /// writes them with the next paragraph end. Does that for the style that begins at `start`, if
+    /// a paragraph end is among the `inserted` tokens; returns where those stand afterwards.
+    /// A bullet has nothing to switch off, so its paragraph end is enough.
+    fn finish_paragraph_style(&mut self, start: usize, inserted: Range<usize>) -> Range<usize> {
+        let Some(at) = inserted.clone().find(|&i| self.tokens[i].is_paragraph_end()) else { return inserted };
+        if self.next_style_end(start + 1, true).is_some() {
+            return inserted;
+        }
+        let pid = match &self.tokens[start] {
+            Token::RawVariable(v) => v.style_marker().and_then(|m| m.1),
+            _ => None,
+        };
+        let packet = pid.and_then(|pid| self.wpd_prefix.as_ref()?.packet_by_id(pid));
+        let Some(style) = packet.and_then(|p| p.parse_style_data()) else { return inserted };
+        if style.off_part1.is_empty() && style.off_part2.is_empty() {
+            return inserted;
+        }
+        let close = RawVariableFunction::para_style_off_tokens(&style);
+        let len = close.len();
+        self.splice_tokens_raw(at, at, close);
+        if self.cursor >= at {
+            self.cursor += len;
+        }
+        let first = if at == inserted.start { inserted.start + len } else { inserted.start };
+        first..inserted.end + len
     }
 
     /// End the paragraph style that is open at the cursor and take it from the rest of its

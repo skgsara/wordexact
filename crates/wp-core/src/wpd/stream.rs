@@ -22,6 +22,12 @@ pub(crate) fn unpaired_expansion_codes_at<'a>(tokens: impl Iterator<Item = (usiz
     let mut unpaired = Vec::new();
     let mut links = LinkPairs::default();
     let mut undo_depth = 0usize;
+    // The start codes of a paragraph style, and the list marks in them while it has no end codes.
+    // WP 8.1 saves the heading that is typed last without end codes, so its mark has no other
+    // half either (docs/re/18, section 9).
+    let mut in_begin = false;
+    let mut unfinished: Vec<usize> = Vec::new();
+    let mut kept: Vec<usize> = Vec::new();
     tokens.for_each(|(i, tok)| {
         // Nearly all tokens are text, and only an open link looks at text.
         if matches!(tok, Token::Char(_)) && links.current.is_none() {
@@ -53,6 +59,17 @@ pub(crate) fn unpaired_expansion_codes_at<'a>(tokens: impl Iterator<Item = (usiz
             }
             _ => return,
         };
+        match (v.group, v.subgroup) {
+            (0xDD, sub @ 0x04..=0x07) => {
+                if sub == 0x04 {
+                    kept.append(&mut unfinished);
+                }
+                in_begin = sub & 1 == 0;
+            }
+            (0xDD, 0x08) => unfinished.clear(),
+            (0xD4, 0x0A) if in_begin => unfinished.push(i),
+            _ => {}
+        }
         match v.expansion_pair().or(v.mark_pair()) {
             Some((g, s, true)) => unpaired.extend(open.insert((g, s), i)),
             Some((g, s, false)) if open.remove(&(g, s)).is_none() => unpaired.push(i),
@@ -61,6 +78,8 @@ pub(crate) fn unpaired_expansion_codes_at<'a>(tokens: impl Iterator<Item = (usiz
     });
     unpaired.extend(open.into_values());
     unpaired.extend(links.finish());
+    kept.append(&mut unfinished);
+    unpaired.retain(|i| kept.binary_search(i).is_err());
     unpaired.sort_unstable();
     unpaired.dedup();
     unpaired

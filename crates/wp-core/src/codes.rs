@@ -2477,6 +2477,14 @@ impl RawVariableFunction {
         out
     }
 
+    /// The codes that end a paragraph in `style`: `DD 08`, both end parts, `DD 09`.
+    pub(crate) fn para_style_off_tokens(style: &crate::wpd::StyleDefinition) -> Vec<Token> {
+        let mut out = vec![Token::RawVariable(Self::style_para_end_on(style.pid, style.hash))];
+        out.extend(style.off_part1.iter().chain(&style.off_part2).cloned());
+        out.push(Token::RawVariable(Self::style_para_end_off()));
+        out
+    }
+
     /// The second pair of the start codes of a paragraph style (`0xDD 0x06`, `0x07`) around `codes`.
     pub(crate) fn para_style_second_codes(pid: u16, hash: u16, codes: &[Token]) -> Vec<Token> {
         let mut out = vec![Token::RawVariable(Self::style_on_marker(0x06, 0x82, pid, hash, &[]))];

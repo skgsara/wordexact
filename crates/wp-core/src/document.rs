@@ -4087,14 +4087,7 @@ impl Document {
             }
             StyleKind::Paragraph => {
                 open_seq = RawVariableFunction::para_style_on_tokens(&def);
-                close_seq.push(Token::RawVariable(
-                    RawVariableFunction::style_para_end_on(pid, def.hash),
-                ));
-                close_seq.extend(def.off_part1);
-                close_seq.extend(def.off_part2);
-                close_seq.push(Token::RawVariable(
-                    RawVariableFunction::style_para_end_off(),
-                ));
+                close_seq = RawVariableFunction::para_style_off_tokens(&def);
             }
             StyleKind::Open => unreachable!(),
         }

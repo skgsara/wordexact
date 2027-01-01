@@ -421,3 +421,31 @@ Run of 2027-01-01: 27 of 27 documents passed, 6 subdocuments opened (a footnote,
 Header A, Watermark A, a text box, a comment), none with a chip. Not opened: captions of
 boxes, equations, the codes held by a Delay code, and more than five notes or boxes of one
 document.
+
+## 9. The heading that is being typed (2027-01-01)
+
+Live WP 8.1, `StyleOn (Heading1Style!)`, then the file saved at once. `DD 04` .. `DD 07` are the
+start codes, `DD 08` .. `DD 09` the end codes, `|` a paragraph end:
+
+| Keys | WP's file |
+|---|---|
+| nothing, or `Title` | start codes, `Title`, end of the file: **no end codes** |
+| `Title`, Enter, `Body` | start codes, `Title`, `DD 08` .. `DD 09` with the Hard Return inside, `Body` |
+| the first file opened again, `Title`, Enter, `Body` | the same |
+| `Title`, `StyleOff ()`, `b` | start codes, `Titleb`: `StyleOff` changes nothing |
+| a heading typed into a table cell | end codes with the cell code `D0 0A` or row code `D0 0B` inside |
+
+So only the last paragraph of a file can lack the end codes. The start codes of Heading 1 to 5
+hold the mark for the table of contents, `D4 0A`, and its other half `D4 0B` stands in the end
+codes. wordexact took the single `D4 0A` for one half of a broken pair and left it out when it
+saved: a plain open and save lost 13 bytes. Now a list mark in the start codes of a style that
+has no end codes is kept (`unpaired_expansion_codes`), and the first paragraph end that is
+inserted into such a style writes the end codes of the style packet, as WP does
+(`finish_paragraph_style`). Checks: 18 files made with live WP, six of them with such a heading,
+are equal byte for byte after open and save (five were not before); WP opened, edited and saved
+the file in which wordexact had completed the heading; test
+`a_heading_without_end_codes_keeps_its_contents_mark` with synthetic bytes.
+
+`scripts/wp_code_probe.py` is the tool used here: it plays many small macros in one WP session
+(about five seconds for six) and prints the codes of the saved files, with `--ours` next to
+those of `wp-cli play-macro`.
