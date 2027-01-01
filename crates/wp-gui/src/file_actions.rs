@@ -1,7 +1,7 @@
 //! Commands of the File menu, of Insert > Spreadsheet/Database and of WP's control window
 //! (docs/re/41-file-menu.md).
 
-use crate::dialogs::{button_dialog, show_error_dialog};
+use crate::dialogs::{button_dialog, show_error_dialog, PrintWhat};
 use crate::file_dialog::{self, Picked, SaveTarget};
 use crate::file_forms::{self as forms, Job, Mail, Publisher, SheetChoice, TemplateAnswer};
 use crate::state::AppState;
@@ -135,6 +135,79 @@ fn print_now(state: &State) {
         st.print_active_document(&print_options(title, st.document().duplex()))
     };
     told(state, result);
+}
+
+/// The Print dialog's OK.
+pub fn print_as_asked(
+    state: &State,
+    what: &PrintWhat,
+    no_graphics: bool,
+    with_summary: bool,
+    opts: &wp_core::PrintJobOptions,
+) -> Result<wp_core::PrintJobReport, String> {
+    let st = state.borrow();
+    let doc = st.document();
+    let whole = || doc.document_summary().map(|s| summary_page(&s)).ok_or_else(|| "This document has no summary".to_string());
+    let report = match what {
+        PrintWhat::Document => st.print_document_with(doc, opts, no_graphics),
+        PrintWhat::Summary => st.print_document_with(&whole()?, opts, no_graphics),
+        PrintWhat::SelectedText => {
+            let (a, b) = st.normalized_selection().ok_or("No text is selected")?;
+            st.print_document_with(&only_selection(doc, a, b), opts, no_graphics)
+        }
+        PrintWhat::File(path) => {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let (doc, _) = wp_core::import_document(&bytes, None, Some(path), None).map_err(|e| format!("{}: {e}", path.display()))?;
+            st.print_document_with(&doc, opts, no_graphics)
+        }
+    }?;
+    // A job of its own; into a file only one goes.
+    if with_summary && *what == PrintWhat::Document && opts.spool_to_file.is_none() {
+        st.print_document_with(&whole()?, opts, false)?;
+    }
+    Ok(report)
+}
+
+/// The document summary as a page.
+fn summary_page(s: &wp_core::DocumentSummary) -> Document {
+    let mut doc = Document::new();
+    let date = |d: &Option<wp_core::SummaryDate>| d.as_ref().map(wp_core::SummaryDate::format_iso).unwrap_or_default();
+    for (name, value) in [
+        ("Descriptive Name", s.descriptive_name.clone()),
+        ("Descriptive Type", s.descriptive_type.clone()),
+        ("Creation Date", date(&s.creation_date)),
+        ("Revision Date", date(&s.revision_date)),
+        ("Author", s.author.clone()),
+        ("Typist", s.typist.clone()),
+        ("Subject", s.subject.clone()),
+        ("Account", s.account.clone()),
+        ("Keywords", s.keywords.clone()),
+        ("Abstract", s.abstract_text.clone()),
+    ] {
+        if !value.trim().is_empty() {
+            doc.toggle_attribute(wp_core::Attribute::Bold);
+            doc.insert_str(&format!("{name}:"));
+            doc.toggle_attribute(wp_core::Attribute::Bold);
+            doc.insert_str(&format!(" {value}\n\n"));
+        }
+    }
+    doc
+}
+
+/// The selected text alone, with the formatting that holds where it begins.
+fn only_selection(doc: &Document, a: usize, b: usize) -> Document {
+    use wp_core::Token;
+    let text = |t: &Token| {
+        t.is_paragraph_end()
+            || t.to_plain_text().is_some()
+            || matches!(t, Token::RawVariable(f) if matches!(f.group, 0xD0 | 0xD7 | 0xDF | 0xE0) || (f.group == 0xD4 && (0x2A..=0x2C).contains(&f.subgroup)))
+    };
+    let first = doc.min_cursor();
+    let tokens: Vec<Token> =
+        doc.tokens().iter().enumerate().take(b).skip(first).filter(|(i, t)| *i >= a || !text(t)).map(|(_, t)| t.clone()).collect();
+    let mut out = doc.clone();
+    out.replace_body_tokens_preserving_prefix(tokens);
+    out
 }
 
 /// Files > Print File(s): a file that stays closed.
@@ -781,6 +854,18 @@ pub fn run(action: FileAction, state: &State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_text_is_printed_alone_in_its_look() {
+        let mut doc = Document::new();
+        doc.insert_str("one\n");
+        doc.insert_font_size(900);
+        doc.insert_str("two three");
+        let n = doc.tokens().len();
+        let out = only_selection(&doc, n - 9, n - 6);
+        assert_eq!(out.plain_text(), "two");
+        assert!(out.reveal_codes_string().contains("[Font Size:18pt]two"), "{}", out.reveal_codes_string());
+    }
 
     #[test]
     fn a_mail_is_only_shown_in_the_mail_program() {

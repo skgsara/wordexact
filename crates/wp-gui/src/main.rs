@@ -1856,7 +1856,13 @@ fn main() {
                             .to_string();
                         (cur, total, stem)
                     };
-                    if let Some(req) = wp_dialogs::show_print_dialog(cur_pg, total_pg) {
+                    let (has_summary, has_selection) = {
+                        let st = st_rc.borrow();
+                        (st.document().document_summary().is_some(), st.normalized_selection().is_some())
+                    };
+                    if let Some(req) =
+                        wp_dialogs::show_print_dialog(cur_pg, total_pg, has_summary, has_selection)
+                    {
                         let opts = wp_core::PrintJobOptions {
                             printer_name: req.printer_name,
                             copies: req.copies,
@@ -1872,7 +1878,7 @@ fn main() {
                             dry_run: false,
                             spool_to_file: req.spool_to_file,
                         };
-                        let res = st_rc.borrow().print_active_document(&opts);
+                        let res = file_actions::print_as_asked(&st_rc, &req.what, req.no_graphics, req.with_summary, &opts);
                         match res {
                             Ok(rep) => report_output_done(&st_rc, format!(
                                 "Printed ({} bytes, {})",

@@ -4699,7 +4699,17 @@ impl AppState {
         document: &Document,
         opts: &wp_core::PrintJobOptions,
     ) -> Result<wp_core::PrintJobReport, String> {
-        let layout = self.renderer.layout_document_with_options(
+        self.print_document_with(document, opts, false)
+    }
+
+    /// Like `print_document`; `no_graphics` leaves the places of pictures empty.
+    pub fn print_document_with(
+        &self,
+        document: &Document,
+        opts: &wp_core::PrintJobOptions,
+        no_graphics: bool,
+    ) -> Result<wp_core::PrintJobReport, String> {
+        let mut layout = self.renderer.layout_document_with_options(
             document,
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
@@ -4708,6 +4718,11 @@ impl AppState {
                 ..LayoutOptions::default()
             },
         );
+        if no_graphics {
+            for page in &mut layout.pages {
+                std::sync::Arc::make_mut(page).graphics_boxes.retain(|b| b.content.graphic().is_none());
+            }
+        }
         let provider: Option<&dyn wp_core::FontEmbedProvider> =
             if opts.export_options.font_embed_mode == FontEmbedMode::EmbedType1 {
                 Some(self.renderer.catalog())

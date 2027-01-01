@@ -2,7 +2,7 @@
 //! with FLTK widgets (docs/re/34-wp-dialogs.md). A control that wordexact has no function for
 //! is grey and tells why in its QuickTip.
 
-use crate::dialogs::{FontDialogResult, PrintExportDialogResult};
+use crate::dialogs::{FontDialogResult, PrintExportDialogResult, PrintWhat};
 use crate::part_dialogs::help_button;
 use fltk::app;
 use fltk::browser::HoldBrowser;
@@ -345,39 +345,73 @@ struct OutputOptions {
     collate: bool,
     duplex: i32,
     spool: String,
+    summary: bool,
+    /// 0 both, 1 odd, 2 even.
+    odd_even: i32,
 }
 
-fn show_output_options(current: &OutputOptions) -> Option<OutputOptions> {
-    let mut win = Window::default().with_size(330, 190).with_label("Output Options");
+fn show_output_options(current: &OutputOptions, has_summary: bool) -> Option<OutputOptions> {
+    let mut win = Window::default().with_size(330, 246).with_label("Output Options");
     win.make_modal(true);
-    let mut reverse = CheckButton::new(12, 10, 300, 22, "Print in Reverse Order (Back to Front)");
+    let mut summary = CheckButton::new(12, 10, 300, 22, "Print Document Summary");
+    summary.set_value(current.summary);
+    if !has_summary {
+        grey(&mut summary, "This document has no summary (File > Properties > Document Summary)");
+    }
+    let mut odd_even = Choice::new(130, 92, 186, 22, "Print Odd/Even Pages:");
+    odd_even.set_text_size(DIALOG_PX);
+    odd_even.add_choice("Both|Odd|Even");
+    odd_even.set_value(current.odd_even);
+    let mut reverse = CheckButton::new(12, 36, 300, 22, "Print in Reverse Order (Back to Front)");
     reverse.set_value(current.reverse);
-    let mut collate = CheckButton::new(12, 36, 300, 22, "Collate Copies");
+    let mut collate = CheckButton::new(12, 62, 300, 22, "Collate Copies");
     collate.set_value(current.collate);
-    let mut duplex = Choice::new(130, 66, 186, 22, "Two-Sided Printing:");
+    let mut duplex = Choice::new(130, 120, 186, 22, "Two-Sided Printing:");
     duplex.set_text_size(DIALOG_PX);
     duplex.add_choice("Off|Long Edge|Short Edge");
     duplex.set_value(current.duplex);
-    let mut spool = Input::new(130, 96, 186, 22, "Print to File:");
+    let mut spool = Input::new(130, 148, 186, 22, "Print to File:");
     spool.set_text_size(DIALOG_PX);
     spool.set_value(&current.spool);
     spool.set_tooltip("A file name sends the print data there instead of to the printer");
-    separator(136, 330);
-    let ok = ReturnButton::new(12, 150, 56, 28, "OK");
-    let cancel = Button::new(140, 152, 52, 26, "Cancel");
-    let _help = help_button(268, 152, 48, 26);
+    separator(190, 330);
+    let ok = ReturnButton::new(12, 204, 56, 28, "OK");
+    let cancel = Button::new(140, 206, 52, 26, "Cancel");
+    let _help = help_button(268, 206, 48, 26);
     small_labels(&win);
     crate::dialogs::run_modal(win, ok, cancel).then(|| OutputOptions {
         reverse: reverse.value(),
         collate: collate.value(),
         duplex: duplex.value(),
         spool: spool.value(),
+        summary: summary.value(),
+        odd_even: odd_even.value(),
     })
+}
+
+/// "Document on Disk": the file to print. WP asks for pages here too; those of wordexact's dialog
+/// are for the open document.
+fn ask_document_on_disk() -> Option<PathBuf> {
+    let name = crate::file_forms::ask_path("Document on Disk", "Filename:", "")?;
+    let path = PathBuf::from(&name);
+    if name.is_empty() {
+        return None;
+    }
+    if !path.is_file() {
+        crate::dialogs::show_error_dialog(&format!("File not found -- {name}"));
+        return None;
+    }
+    Some(path)
 }
 
 /// WP's Print dialog: Current Printer with Select..., Print Selection, Copies, Document
 /// Settings, Initialize..., Output Options..., OK, Cancel, Help.
-pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<PrintExportDialogResult> {
+pub fn show_print_dialog(
+    current_page: usize,
+    total_pages: usize,
+    has_summary: bool,
+    has_selection: bool,
+) -> Option<PrintExportDialogResult> {
     let printers = wp_core::list_printers();
     let mut win = Window::default().with_size(335, 339).with_label("Print");
     win.make_modal(true);
@@ -420,8 +454,10 @@ pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<Prin
     {
         let mut r = RadioRoundButton::new(12, 78 + 27 * i as i32, 114, 22, None).with_label(label);
         r.set_value(i == 0);
-        if i >= 3 {
-            grey(&mut r, "Not available: wordexact prints the open document by pages");
+        if i == 4 && !has_summary {
+            grey(&mut r, "This document has no summary (File > Properties > Document Summary)");
+        } else if i == 5 && !has_selection {
+            grey(&mut r, "No text is selected");
         }
         radios.push(r);
     }
@@ -452,7 +488,7 @@ pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<Prin
     print_color.set_value(0);
     grey(&mut print_color, "Not available, as in WP for a printer without colour");
     let mut no_graphics = CheckButton::new(144, 214, 170, 22, "Do Not Print Graphics");
-    grey(&mut no_graphics, "Not available: graphics are always printed");
+    no_graphics.set_tooltip("Pictures and charts are left out; their places stay empty");
     settings.end();
 
     let mut pages = Input::new(70, 250, 58, 22, "Pages:");
@@ -467,7 +503,7 @@ pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<Prin
         let options = Rc::clone(&options);
         output.set_callback(move |_| {
             let now = options.borrow().clone();
-            if let Some(next) = show_output_options(&now) {
+            if let Some(next) = show_output_options(&now, has_summary) {
                 *options.borrow_mut() = next;
             }
         });
@@ -483,15 +519,29 @@ pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<Prin
         let result = Rc::clone(&result);
         let mut w = win.clone();
         ok.set_callback(move |_| {
-            let page_subset = match radios.iter().position(|r| r.value()) {
+            let o = options.borrow().clone();
+            let selection = radios.iter().position(|r| r.value());
+            let what = match selection {
+                Some(3) => match ask_document_on_disk() {
+                    Some(path) => PrintWhat::File(path),
+                    None => return,
+                },
+                Some(4) => PrintWhat::Summary,
+                Some(5) => PrintWhat::SelectedText,
+                _ => PrintWhat::Document,
+            };
+            let page_subset = match selection {
                 Some(1) => wp_core::PageSubset::Pages(vec![current_page.max(1)]),
                 Some(2) => match wp_core::PageSubset::parse(&pages.value()) {
                     Ok(s) => s,
                     Err(e) => return crate::dialogs::show_error_dialog(&e.to_string()),
                 },
-                _ => wp_core::PageSubset::All,
+                _ => match o.odd_even {
+                    1 => wp_core::PageSubset::OddOnly,
+                    2 => wp_core::PageSubset::EvenOnly,
+                    _ => wp_core::PageSubset::All,
+                },
             };
-            let o = options.borrow().clone();
             *result.borrow_mut() = Some(PrintExportDialogResult {
                 options: wp_core::ExportOptions {
                     font_embed_mode: wp_core::FontEmbedMode::EmbedType1,
@@ -508,6 +558,9 @@ pub fn show_print_dialog(current_page: usize, total_pages: usize) -> Option<Prin
                     _ => wp_core::DuplexMode::Simplex,
                 },
                 spool_to_file: Some(o.spool.trim()).filter(|s| !s.is_empty()).map(PathBuf::from),
+                what,
+                no_graphics: no_graphics.value(),
+                with_summary: o.summary,
             });
             w.hide();
         });

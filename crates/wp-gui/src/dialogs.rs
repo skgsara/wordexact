@@ -1329,6 +1329,20 @@ pub struct PrintExportDialogResult {
     pub collate: bool,
     pub duplex: wp_core::DuplexMode,
     pub spool_to_file: Option<PathBuf>,
+    pub what: PrintWhat,
+    pub no_graphics: bool,
+    /// The document summary as well.
+    pub with_summary: bool,
+}
+
+/// Print Selection of the Print dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrintWhat {
+    Document,
+    /// Document on Disk: a file that stays closed.
+    File(PathBuf),
+    Summary,
+    SelectedText,
 }
 
 /// Prompt to choose a destination `.pdf` path.
