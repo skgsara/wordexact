@@ -233,6 +233,21 @@ impl<'a, I: Iterator<Item = &'a Token>> Iterator for PatchedTokens<'a, I> {
         Some(tok)
     }
 
+    /// Once nothing is left to replace or to add, the rest is a plain loop over the tokens.
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(mut self, init: B, mut f: F) -> B {
+        let mut acc = init;
+        loop {
+            let plain = self.next_replaced == usize::MAX && self.next_added == usize::MAX;
+            if plain && self.pending.as_slice().is_empty() {
+                return self.tokens.fold(acc, f);
+            }
+            match self.next() {
+                Some(tok) => acc = f(acc, tok),
+                None => return acc,
+            }
+        }
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         let (least, most) = self.tokens.size_hint();
         let codes = |(_, c): &(usize, Vec<Token>)| c.len();
@@ -6134,8 +6149,12 @@ mod patched_tests {
         for (i, (replaced, added)) in cases.iter().enumerate() {
             let fast = PatchedTokens::new(tokens.iter(), replaced, added);
             let (least, most) = fast.size_hint();
+            // `for_each` goes through `fold`, `collect` through `next`.
+            let mut folded = Vec::new();
+            fast.clone().for_each(|t| folded.push(t));
             let fast: Vec<&Token> = fast.collect();
             assert_eq!(fast, slow(&tokens, replaced, added), "case {i}");
+            assert_eq!(folded, fast, "case {i}");
             assert!(least <= fast.len() && fast.len() <= most.unwrap(), "case {i}");
         }
     }
