@@ -91,6 +91,8 @@ Names and bytes of all 30 border styles, 31 fill styles and 32 line styles are i
 Single" is number -10 and "Extra Thick Single" is -4, the line of the border style "Thick".
 
 Not done: Customize Style, round corners (kept in the file, drawn square), column borders in this dialog.
+Fills that are not one colour are painted with the first line of text they belong to, so a frame in a table row that
+is divided between pages has its pattern on the first page only.
 WP strokes dashed and dotted lines; wordexact draws them as small rectangles with its own pattern.
 
 ## Hidden text
