@@ -264,7 +264,12 @@ impl RawVariableFunction {
         if self.group == 0xE0 {
             return (matches!(self.subgroup, 0x10 | 0x11) && non_del.is_empty()).then_some(Token::Tab);
         }
-        let wpu = Wpu(i32::from(u16::from_le_bytes(non_del.try_into().ok()?)));
+        // A margin that starts inside a paragraph can hold four more bytes, WP's own note of where
+        // the one before it stands.
+        if !matches!(non_del.len(), 2 | 6) {
+            return None;
+        }
+        let wpu = Wpu(i32::from(u16::from_le_bytes(non_del.first_chunk().copied()?)));
         match (self.group, self.subgroup) {
             (0xD2, 0x00) => Some(Token::MarginLeft(wpu)),
             (0xD2, 0x01) => Some(Token::MarginRight(wpu)),
@@ -484,7 +489,7 @@ impl RawVariableFunction {
         let (non_del, _) = self.non_deletable_and_deletable()?;
         if non_del.len() >= 4 && non_del[0] == 0x01 && non_del[1] == 0x00 {
             let val = u16::from_le_bytes([non_del[2], non_del[3]]) as u32;
-            (val > 0).then_some(val)
+            Some(val)
         } else {
             None
         }
@@ -1131,6 +1136,7 @@ impl RawVariableFunction {
                 NAMES[usize::from(sub) - 1][usize::from(self.group == 0xDC)]
             }
             (0xD0, 0x1C) => "THPg",
+            (0xD1, 0x08) => "Endnote Space",
             (0xD1, 0x0C) => "Footnote Cont Msg",
             (0xD1, 0x13) => "Dbl-Sided Print",
             // The codes of a Delay code that have come due; WP shows the whole run as one code.
@@ -1154,6 +1160,7 @@ impl RawVariableFunction {
             (0xD3, 0x0E) => "Outline",
             (0xD3, 0x0F) => "Para Border",
             (0xD3, 0x13) => "Force",
+            (0xD3, 0x17) => "Dropcap Definition",
             (0xD4, 0x1C) => "Lang",
             (0xD4, 0x20) => "Date",
             (0xD4, 0x22) => "Date Fmt",
@@ -1988,8 +1995,9 @@ impl RawVariableFunction {
         if nd.len() < 3 {
             return None;
         }
-        let mode = nd[0];
-        match (self.subgroup, mode) {
+        // Bit 0: from the edge of the paper, or from where the text is. With 2, 3, 80, 82 and 83
+        // WP 8.1 moved the text as with 0 and 1.
+        match (self.subgroup, nd[0] & 1) {
             (0x04, 0x00) => {
                 let s = i16::from_le_bytes([nd[1], nd[2]]) as i32;
                 if s < 0 {
@@ -4137,6 +4145,10 @@ pub const HYPH_CANCEL: u8 = 0x90;
 /// What `LineCenterEnd ()` writes in WP 8.1: the text behind it is no longer centred or flush
 /// right. Reveal Codes shows `[End Cntr/Align]`.
 pub const END_CENTER_ALIGN: u8 = 0x89;
+/// A soft hyphen that stood at the end of a line; WP 8.1 writes it again as `0x82`.
+pub const HYPH_SOFT_AT_END: u8 = 0x83;
+/// A hard page as WP's converter writes it for WP 5.x files; WP 8.1 shows `[HPg]`.
+pub const HARD_PAGE_OF_WP5: u8 = 0xB4;
 /// A Hard Return that fell to the top of a page; WP shows `[Dorm HRt]` and gives it no line.
 pub const DORMANT_HARD_RETURN: u8 = 0x87;
 
@@ -4399,6 +4411,7 @@ impl Token {
         use std::borrow::Cow;
         match self {
             Token::RawVariable(v) => v.typed_equivalent().map_or(Cow::Borrowed(self), Cow::Owned),
+            Token::RawSingleByte(HARD_PAGE_OF_WP5) => Cow::Owned(Token::HardPage),
             _ => Cow::Borrowed(self),
         }
     }
@@ -4412,12 +4425,16 @@ impl Token {
             // centred text. 8C: beside the Hard Return in the end codes of a paragraph style.
             // 8D, 8E: around text WP does not show. 9B, 9C: a word its checks while typing
             // have seen. A2, A3: around a word they skip. B0, B3: line ends of lines left empty.
+            // 00: zeros in merge parameters and note numbers. BA: behind a hyphen that ended a line
+            // of a WP 5.x file.
             Token::RawSingleByte(b) => {
-                matches!(b, 0x85 | 0x88 | 0x8C | 0x8D | 0x8E | 0x9B | 0x9C | 0xA2 | 0xA3 | 0xB0 | 0xB3 | 0xBC)
+                matches!(b, 0x00 | 0xBA | 0x85 | 0x88 | 0x8C | 0x8D | 0x8E | 0x9B | 0x9C | 0xA2 | 0xA3 | 0xB0 | 0xB3 | 0xBC)
             }
             Token::RawVariable(v) => match (v.group, v.subgroup) {
                 // What the formatter notes beside line and page ends.
                 (0xE2, _) => true,
+                // Around a long stretch of text in a cell.
+                (0xE1, 0x00 | 0x01) => true,
                 // Binding offset; the ends of a table row's visible part; the mark of a
                 // style WP changed by itself; the state of its checks while typing.
                 (0xD1, 0x0F) | (0xD4, 0x10 | 0x11 | 0x54 | 0x5F) => true,
@@ -4446,6 +4463,7 @@ impl Token {
     pub fn is_line_break(&self) -> bool {
         match self {
             Token::HardReturn | Token::SoftReturn | Token::HardPage => true,
+            Token::RawSingleByte(HARD_PAGE_OF_WP5) => true,
             Token::RawVariable(v) => v.is_hard_eol() || v.is_hard_page() || v.is_soft_eol(),
             _ => false,
         }
@@ -4457,7 +4475,7 @@ impl Token {
         match self {
             Token::HardReturn | Token::HardPage => true,
             // Single-byte table row/cell ends, hard column and hard end-of-line codes.
-            Token::RawSingleByte(b) => matches!(b, 0xBD..=0xCC),
+            Token::RawSingleByte(b) => matches!(*b, 0xBD..=0xCC | HARD_PAGE_OF_WP5),
             Token::RawVariable(v) => v.group == 0xD0 && !v.is_soft_eol(),
             _ => false,
         }
@@ -4512,7 +4530,8 @@ impl fmt::Display for Token {
                     write!(f, "[WPChar:{set},{char_num}]")
                 }
             }
-            Token::RawSingleByte(HYPH_SOFT) => write!(f, "[- Soft Hyphen]"),
+            Token::RawSingleByte(HYPH_SOFT | HYPH_SOFT_AT_END) => write!(f, "[- Soft Hyphen]"),
+            Token::RawSingleByte(0xB9) => write!(f, "[THRt]"),
             Token::RawSingleByte(HYPH_HARD) => write!(f, "[- Hyphen]"),
             Token::RawSingleByte(HYPH_SOFT_RETURN) => write!(f, "[Hyph SRt]"),
             Token::RawSingleByte(HYPH_CANCEL) => write!(f, "[Cancel Hyph]"),

@@ -209,6 +209,19 @@ the number stands where the cell's numbers are. wordexact drew them together; no
 (`balance.wpt`, compared in pictures). Outside a table WP 8.1 gave the first such code of a line no
 width and the second the width of a tab; that is not followed.
 
+**Advance** (`D4 04` to the side, `D4 05` up and down; mode, amount as `i16`). Bit 0 of the mode
+says "from the edge of the paper". Measured with amounts of 600, -300, -600, 3000 and 4800 WPU
+behind `thr` on the third line of a page:
+
+- Up, Down and From Top of Page do not end the line: the text behind the code goes on where
+  the text in front of it ends, only higher or lower, and the next line follows from that height
+  (WP's window: `ee` 600 WPU below `thr`, `four` at 2472). wordexact began a new line at the left
+  margin and a line too low; now the places of all lines are WP's.
+- Left goes over the text in front, and From Left Edge also left of the margin. wordexact stopped
+  at the margin.
+- An amount that leads past the foot of the page: WP goes on to later pages in a way of its own; not
+  followed. In headers, notes and table cells the codes have no effect here.
+
 **Characters of numbers in tables.** `D4 00` (decimal alignment character) and `D4 01` also say how
 calculated numbers are written, from their place in the text on: with `.` and `,` WP wrote
 `2.469.134,00`, with a space `2 469 134.00`. They also say how typed numbers are read. wordexact

@@ -2183,7 +2183,7 @@ impl Document {
             let inside = |t: Option<&Token>| match t {
                 Some(Token::Char(c)) => !c.is_whitespace(),
                 Some(Token::ExtendedChar { .. } | Token::AttrOn(_) | Token::AttrOff(_)) => true,
-                Some(Token::RawSingleByte(b)) => matches!(*b, crate::codes::HYPH_SOFT | crate::codes::HYPH_HARD),
+                Some(Token::RawSingleByte(b)) => matches!(*b, crate::codes::HYPH_SOFT | crate::codes::HYPH_SOFT_AT_END | crate::codes::HYPH_HARD),
                 _ => false,
             };
             let lo = (min..self.cursor).rev().find(|&i| !inside(self.tokens.get(i))).map_or(min, |i| i + 1);

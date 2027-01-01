@@ -3419,7 +3419,9 @@ fn unspaced_token_item(
             tab_meta: None,
             hyperlink_slot: None,
         }),
-        Token::RawSingleByte(crate::codes::HYPH_SOFT | crate::codes::HYPH_SOFT_RETURN) => {
+        Token::RawSingleByte(
+            crate::codes::HYPH_SOFT | crate::codes::HYPH_SOFT_AT_END | crate::codes::HYPH_SOFT_RETURN,
+        ) => {
             let lm = default_metrics_for(state, metrics);
             Some(PendingItem {
                 token_index,
@@ -4913,7 +4915,7 @@ fn layout_region_lines(
     };
 
     'tokens: while idx < end_tok {
-        let tok = page_end::wake(&tokens[idx]);
+        let tok = page_end::wake_at(tokens, idx);
 
         if let Token::RawFixed { code: 0xF1, payload } = tok {
             if let Some(&sub) = payload.first() {
@@ -7327,7 +7329,7 @@ fn layout_single_page(
         if !only_footnotes && state.table_resume.is_none() && state.parallel_resume.is_empty() {
             while pre_idx < tokens.len() {
                 max_inspected_tok = max_inspected_tok.max(pre_idx);
-                let tok = page_end::wake(&tokens[pre_idx]);
+                let tok = page_end::wake_at(tokens, pre_idx);
                 if let Token::RawFixed { code: 0xF1, payload } = tok {
                     if let Some(&sub) = payload.first() {
                         if sub == 0x00 {
@@ -7349,6 +7351,7 @@ fn layout_single_page(
                         tok,
                         Token::RawSingleByte(
                                 crate::codes::HYPH_SOFT
+                                    | crate::codes::HYPH_SOFT_AT_END
                                     | crate::codes::HYPH_HARD
                                     | crate::codes::HYPH_SOFT_RETURN
                                     | crate::codes::HYPH_CANCEL
@@ -7766,7 +7769,7 @@ fn layout_single_page(
 
         while idx < tokens.len() {
             max_inspected_tok = max_inspected_tok.max(idx);
-            let tok = page_end::wake(&tokens[idx]);
+            let tok = page_end::wake_at(tokens, idx);
             // A run of kept lines is plain characters up to a hard return.
             if new_run.is_some() && !matches!(&tokens[idx], Token::Char(_) | Token::HardReturn) {
                 new_run = None;
@@ -8646,13 +8649,15 @@ fn layout_single_page(
                             let cur_wpu = div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU) as i32;
                             let target_wpu = match adv_kind {
                                 crate::codes::AdvanceKind::Left => {
-                                    (cur_wpu - amt_wpu).clamp(0, page_width_wpu)
+                                    cur_wpu - amt_wpu
                                 }
                                 crate::codes::AdvanceKind::Right => {
-                                    (cur_wpu + amt_wpu).clamp(0, page_width_wpu)
+                                    cur_wpu + amt_wpu
                                 }
-                                _ => (amt_wpu - line_margin_left).clamp(0, page_width_wpu),
-                            };
+                                _ => amt_wpu - line_margin_left,
+                            }
+                            // Text can go left of the margin, but not off the paper.
+                            .clamp(-line_margin_left, page_width_wpu);
                             let delta_sub = (target_wpu as i64 * SUB_WPU_PER_WPU) - cur_sub_wpu;
                             let lm = default_metrics_for(&state, metrics);
                             current.push(PendingItem {
@@ -8673,7 +8678,12 @@ fn layout_single_page(
                         crate::codes::AdvanceKind::Up
                         | crate::codes::AdvanceKind::Down
                         | crate::codes::AdvanceKind::FromTopEdge => {
+                            // Behind text on the line the rest goes on where that text ends,
+                            // only higher or lower; the lines below follow from there.
+                            let mut text_end_sub = 0;
                             if !current.is_empty() {
+                                let avail = (page_width_wpu - line_margin_left - line_margin_right).max(MIN_LINE_WPU);
+                                text_end_sub = current.end_sub(None, i64::from(avail) * SUB_WPU_PER_WPU);
                                 let fb = default_metrics_for(&state, metrics);
                                 finalize_line_core(
                                     &mut lines,
@@ -8702,6 +8712,7 @@ fn layout_single_page(
                                 last_break_state = state.clone();
                                 last_break_f1 = f1_skip_depth;
                 last_break_footnotes_len = page_footnotes.len();
+                                y_top_wpu = lines.last().map_or(y_top_wpu, |l| l.y_top_wpu);
                             }
                             y_top_wpu = match adv_kind {
                                 crate::codes::AdvanceKind::Up => {
@@ -8712,6 +8723,22 @@ fn layout_single_page(
                                 }
                                 _ => amt_wpu.clamp(0, (page_height_wpu - 120).max(0)),
                             };
+                            if text_end_sub != 0 {
+                                current.push(PendingItem {
+                                    token_index: idx,
+                                    kind: PendingKind::Gap,
+                                    sub_wpu_width: text_end_sub,
+                                    advance_wpu: div_round_i64(text_end_sub, SUB_WPU_PER_WPU) as i32,
+                                    y_shift_wpu: 0,
+                                    line_metrics: default_metrics_for(&state, metrics),
+                                    can_break_after: false,
+                                    suppress_at_wrap: false,
+                                    glyph: None,
+                                    tab_meta: None,
+                                    hyperlink_slot: None,
+                                });
+                                cur_sub_wpu = text_end_sub;
+                            }
                         }
                     }
                     idx += 1;
@@ -9252,6 +9279,7 @@ fn layout_single_page(
                                     tokens.get(it.token_index),
                                     Some(Token::RawSingleByte(
                                         crate::codes::HYPH_SOFT
+                                    | crate::codes::HYPH_SOFT_AT_END
                                             | crate::codes::HYPH_SOFT_RETURN
                                             | crate::codes::HYPH_HARD
                                     ))
@@ -9345,7 +9373,7 @@ fn layout_single_page(
                     let resume_tok = current[break_after].token_index + 1;
                     let broke_at_soft_hyph = matches!(
                         tokens.get(current[break_after].token_index),
-                        Some(Token::RawSingleByte(crate::codes::HYPH_SOFT))
+                        Some(Token::RawSingleByte(crate::codes::HYPH_SOFT | crate::codes::HYPH_SOFT_AT_END))
                     );
                     let tail = current.split_off(break_after + 1);
                     if broke_at_soft_hyph {

@@ -181,3 +181,79 @@ fn numbers_of_tables_are_written_with_the_characters_set_before_them() {
     assert_eq!(table(Some('.'), Some(',')), "2.469.134,00");
     assert_eq!(table(Some(' '), None), "2 469 134.00");
 }
+
+/// Placed by `scripts/wp_line_probe.py` in live WP 8.1: the text behind the code stands 600 WPU
+/// lower, where the text in front of it ends, and the next line follows from there.
+#[test]
+fn a_vertical_advance_goes_on_in_the_same_line() {
+    let mut doc = Document::new();
+    doc.insert_str("one\nthr");
+    doc.insert_advance(wp_core::AdvanceKind::Down, 600);
+    doc.insert_str("ee\nfour\n");
+    let all = lines(&doc);
+    let y = |text: &str| all.iter().find(|l| l.text() == text).unwrap().y_top_wpu;
+    assert_eq!(y("ee") - y("thr"), 600);
+    assert_eq!(y("four") - y("ee"), y("thr") - y("one"));
+    let thr = all.iter().find(|l| l.text() == "thr").unwrap().glyphs[2].clone();
+    assert!((place(&doc, 'e') - 1200) > 0, "{thr:?}");
+    let ee = all.iter().find(|l| l.text() == "ee").unwrap();
+    assert!((ee.glyphs[0].x_wpu - (thr.x_wpu + thr.advance_wpu)).abs() <= 1);
+    // To the side it can go over the text in front of it, and left of the margin.
+    let mut doc = Document::new();
+    doc.insert_str("ab");
+    let end = place(&doc, 'b') + lines(&doc)[0].glyphs[1].advance_wpu;
+    doc.insert_advance(wp_core::AdvanceKind::Left, 600);
+    doc.insert_str("c");
+    assert_eq!(place(&doc, 'c'), end - 600);
+}
+
+/// Codes that had no name here, as the Reveal Codes window of WP 8.1 shows them.
+#[test]
+fn the_last_raw_codes_have_their_names_or_are_hidden() {
+    let var = |group: u8, sub: u8, nd: &[u8]| {
+        let mut body = vec![0x00, nd.len() as u8, 0x00];
+        body.extend_from_slice(nd);
+        Token::RawVariable(RawVariableFunction::new(group, sub, body))
+    };
+    let shown = |tok: Token| {
+        let mut doc = Document::new();
+        doc.insert_tokens(&[Token::Char('a'), tok, Token::Char('b')]);
+        let all = doc.reveal_codes_string();
+        all[all.rfind("]a").map_or(0, |i| i + 1)..].to_string()
+    };
+    assert_eq!(shown(Token::RawSingleByte(0x00)), "ab");
+    assert_eq!(shown(Token::RawSingleByte(0xBA)), "ab");
+    assert_eq!(shown(Token::RawSingleByte(0x83)), "a[- Soft Hyphen]b");
+    assert_eq!(shown(Token::RawSingleByte(0xB4)), "a[HPg]b");
+    assert_eq!(shown(Token::RawSingleByte(0xB9)), "a[THRt]b");
+    assert_eq!(shown(var(0xD1, 0x08, &[0, 0])), "a[Endnote Space]b");
+    assert_eq!(shown(var(0xD3, 0x17, &[0; 4])), "a[Dropcap Definition]b");
+    assert_eq!(shown(var(0xE1, 0x00, &[0; 4])), "ab");
+    assert_eq!(shown(var(0xE1, 0x01, &[0; 4])), "ab");
+    assert_eq!(shown(var(0xD8, 0x02, &[1, 0, 0, 0])), "a[Pg Num Set:0]b");
+}
+
+#[test]
+fn the_hard_page_of_a_converted_file_ends_the_page_except_before_force_page() {
+    let pages = |tokens: &[Token]| {
+        let mut doc = Document::new();
+        doc.insert_str("one");
+        doc.insert_tokens(tokens);
+        doc.insert_str("two");
+        layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default()).pages.len()
+    };
+    let page = Token::RawSingleByte(0xB4);
+    let force = Token::RawVariable(RawVariableFunction::new(0xD3, 0x13, vec![0, 1, 0, 1]));
+    assert_eq!(pages(&[page.clone()]), 2);
+    assert_eq!(pages(&[Token::HardReturn, page.clone(), force.clone()]), pages(&[Token::HardReturn, force]));
+}
+
+/// A left margin that starts inside a paragraph carries four bytes more in some files.
+#[test]
+fn a_margin_code_with_wps_own_note_still_sets_the_margin() {
+    let code = vec![0x07, 6, 0, 0xFB, 0x04, 0x4A, 0xD3, 0, 0, 0xB0, 0x04];
+    let mut doc = Document::new();
+    doc.insert_tokens(&[Token::RawVariable(RawVariableFunction::new(0xD2, 0x00, code))]);
+    doc.insert_str("a");
+    assert_eq!(place(&doc, 'a'), 0x4FB);
+}

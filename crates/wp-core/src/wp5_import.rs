@@ -764,8 +764,11 @@ impl Translator<'_> {
                     put_nd(out, 0xD8, 0x02, &[1, 0, lo, hi]);
                 }
             }
-            (0xD3, 0x06) if body.len() >= 5 => {
-                put_nd(out, 0xD4, 0x05, &[body[0], body[3], body[4]])
+            // Advance: bit 0 from the edge of the paper, bit 1 to the side. WP 8.1 leaves one with
+            // bit 7 out.
+            (0xD3, 0x06) if body.len() >= 5 && body[0] & 0x80 == 0 => {
+                let sub = if body[0] & 2 != 0 { 0x04 } else { 0x05 };
+                put_nd(out, 0xD4, sub, &[body[0] & 1, body[3], body[4]])
             }
             (0xD3, 0x07) if body.len() >= 3 => put_nd(out, 0xD3, 0x13, &body[2..3]),
             (0xD3, 0x0A) if body.len() >= 4 => put_nd(out, 0xD4, 0x23, &body[body.len() - 4..]),

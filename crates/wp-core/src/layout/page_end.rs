@@ -11,11 +11,26 @@ const DORMANT_RETURN: u8 = 0x87;
 /// The return WP puts in itself, before a paragraph format code that stands inside a line.
 const TEMPORARY_RETURN: u8 = 0xB9;
 
-/// A dormant or temporary hard return counts as a hard return, except where [`text_start`] passes over it.
+/// A dormant or temporary hard return counts as a hard return, except where [`text_start`] passes
+/// over it.
 pub(super) fn wake(tok: &Token) -> &Token {
     match tok {
         Token::RawSingleByte(DORMANT_RETURN | TEMPORARY_RETURN) => &Token::HardReturn,
         _ => tok,
+    }
+}
+
+/// [`wake`] for token `at` of a text. The hard page of a converted file is one, but not in front
+/// of a Force Page code: there it is the page end WP 5.x had put in for that code, which makes its
+/// own here.
+pub(super) fn wake_at(tokens: &TokenBuffer, at: usize) -> &Token {
+    let tok = &tokens[at];
+    if *tok != Token::RawSingleByte(crate::codes::HARD_PAGE_OF_WP5) {
+        return wake(tok);
+    }
+    match tokens.get(at + 1) {
+        Some(Token::RawVariable(v)) if (v.group, v.subgroup) == (0xD3, 0x13) => tok,
+        _ => &Token::HardPage,
     }
 }
 

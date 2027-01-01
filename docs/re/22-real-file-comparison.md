@@ -274,11 +274,30 @@ Each code was put between letters in a new file and the Reveal Codes window was 
 wordexact shows these names. Since the third round of 2027-01-01 they have their effect on the
 layout too ([note 32](32-format-menu-codes.md), "Codes about gaps and alignment"); `[Kern]` has none in WP either.
 
-Still raw here: `00` (5 + 5, inside note numbers and merge parameters), `B9` (3 + 3; alone
-between letters it comes back from WP as a Hard Return), `E1 00/01`, `D2 00` in one form and
-`D3 17`: 11 codes in the 49 corpus files and 12 in the 99 shipped files (6,674 and 1,280
-before). Text equal, page counts and equal line ends of the two sets are as before (49/49 and
-99/99, 46/49 and 99/99, 20,060 of 20,307 and 296 of 406).
+**The rest of the raw codes (2027-01-01, third round).** No code of the 434 real files is shown
+raw any more (11 in the 49 corpus files, 12 in the 99 shipped and 182 in the 286 converted ones
+before). Each code was put between two letters of a file, and the Reveal Codes window read:
+
+| Code | Reveal Codes | What it is | Here |
+|---|---|---|---|
+| `00` | nothing | zeros in merge parameters, note numbers, Undo text | hidden |
+| `83` | - Soft Hyphen | a soft hyphen that stood at a line end in a WP 5.x file; WP saves it as `82` | named, breaks a line as `82` does |
+| `B4` | HPg | the page end WP 5.x put in, mostly in front of a Force Page code; WP saves it as `D0 1C` (`[THPg]`) or drops it there | named; ends the page, but not in front of Force Page, which does that itself |
+| `B9` | THRt in front of a code that must stand at the start of a line, HRt between letters | the return WP puts in itself | named `THRt`; was laid out as a return already |
+| `BA` | nothing | behind a hyphen that ended a line of a WP 5.x file | hidden |
+| `D1 08` | Endnote Space | | named |
+| `D2 00` with six bytes `new, x x x x` and flags `07` | Lft Mar (pointed chip), `[THRt]` in front | a margin that starts inside a paragraph | sets the margin |
+| `D3 17` | Dropcap Definition | 47 bytes, three packets; the letter stands between `E2 05` and `E2 04` | named; the large letter is not drawn |
+| `D4 05` | VAdv | see [note 32](32-format-menu-codes.md) | laid out |
+| `D8 02` with the value 0 | Pg Num Set | the page number 0, and 1 for the next page (`?Page` in WP) | the same |
+| `E1 00`, `E1 01` | nothing | around a long text in a table cell of one file | hidden |
+
+The converter also wrote a wrong code: an Advance of a WP 5.x file has its direction in the first
+byte (bit 0 from the edge of the paper, bit 1 to the side, bit 7: WP leaves the code out), and
+Advance to the side became `D4 05` instead of `D4 04`. Figures of the whole comparison with what a
+build contains, before and after this round: legacy text 281/285, pages 257/283, line ends 127,647
+to 127,715 of 133,383, codes equal to WP's 388,387 to 388,421 of 397,659; WP 6-8 text 49/49, pages
+47/49, line ends 19,802 of 20,306; shipped text 99/99, pages 97/99, line ends 294 of 404.
 
 ### Left to later work, counted
 

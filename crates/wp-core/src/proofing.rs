@@ -1078,7 +1078,7 @@ fn scan_words_in(doc: &Document, range: std::ops::Range<usize>) -> Vec<(usize, u
             // inside a word don't break it.
             Token::AttrOn(_)
             | Token::AttrOff(_)
-            | Token::RawSingleByte(HYPH_SOFT | HYPH_SOFT_RETURN | HYPH_CANCEL) => continue,
+            | Token::RawSingleByte(HYPH_SOFT | crate::codes::HYPH_SOFT_AT_END | HYPH_SOFT_RETURN | HYPH_CANCEL) => continue,
             _ => None,
         };
         match ch {
