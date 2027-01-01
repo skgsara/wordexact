@@ -644,7 +644,8 @@ class Phase14(Suite):
         out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(doc)], env=self.env)
         info = json.loads(out)
         assert info["plain_text"].startswith("one two Xthree"), info["plain_text"]
-        assert "[Tab]t[Hd Left Ind]in" in info["reveal_codes"], info["reveal_codes"]
+        # QuickCorrect makes the word in front of the tab begin with a capital, as in WP.
+        assert "[Tab]T[Hd Left Ind]in" in info["reveal_codes"], info["reveal_codes"]
         return "OK (Cancel leaves the text out, Restore puts 'three' back; Ctrl+Tab is a tab, then an indent)"
 
 

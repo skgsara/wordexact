@@ -561,17 +561,15 @@ impl Document {
     /// A bullet has nothing to switch off, so its paragraph end is enough.
     fn finish_paragraph_style(&mut self, start: usize, inserted: Range<usize>) -> Range<usize> {
         let Some(at) = inserted.clone().find(|&i| self.tokens[i].is_paragraph_end()) else { return inserted };
-        // Behind what was inserted the text is as it was: an end comes before the next start.
-        if self.next_style_end(inserted.end, true).is_some() {
-            return inserted;
-        }
         let pid = match &self.tokens[start] {
             Token::RawVariable(v) => v.style_marker().and_then(|m| m.1),
             _ => None,
         };
         let packet = pid.and_then(|pid| self.wpd_prefix.as_ref()?.packet_by_id(pid));
         let Some(style) = packet.and_then(|p| p.parse_style_data()) else { return inserted };
-        if style.off_part1.is_empty() && style.off_part2.is_empty() {
+        // Behind what was inserted the text is as it was: an end comes before the next start.
+        let ends_by_itself = style.off_part1.is_empty() && style.off_part2.is_empty();
+        if ends_by_itself || self.next_style_end(inserted.end, true).is_some() {
             return inserted;
         }
         let close = RawVariableFunction::para_style_off_tokens(&style);

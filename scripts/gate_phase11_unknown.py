@@ -357,10 +357,42 @@ def delay(s):
     s.enter()
 
 
+def gaps(s):
+    s.send(cmd="play_macro", source='''Application (A1; "WordPerfect"; Default; "US")
+UnderlineSpaces (No!)
+UnderlineTabs (Yes!)
+AttributeAppearanceToggle (Underline!)
+Type ("one two")
+Tab ()
+Type ("three")
+AttributeAppearanceToggle (Underline!)
+HardReturn ()
+LineCenter ()
+Type ("mid")
+EndCenterOrAlignment ()
+Type ("after")
+HardReturn ()
+TabDecimal (Normal!)
+Type ("12.50")
+Tab ()
+Type ("x")
+HardReturn ()
+TabSet (Relative!; {2i; TabCenter!; 3i; TabRightDot!})
+TabKey ()
+Type ("c")
+HardReturn ()
+ThousandsSeparator (".")
+DecimalAlignmentCharacter (",")
+Kerning (On!)
+Type ("end")
+HardReturn ()
+''')
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
-    subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay)}
+    subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:

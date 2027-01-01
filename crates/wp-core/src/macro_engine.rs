@@ -3734,7 +3734,28 @@ impl Interpreter {
                     origin_wpu: 0,
                     stops: Vec::new(),
                 };
-                if let Some(v) = Self::arg(&args, &["position", "pos"], 0) {
+                if let Some(Expr::List(items)) = raw_args.get(1).map(|a| &a.expr) {
+                    // WP's own form: `TabSet (Relative!; {2i; TabCenter!; 3i; TabRightDot!})`. The
+                    // places count from the left edge of the paper, also for Relative!.
+                    let values = items.iter().map(|e| self.eval_expr(e, host)).collect::<Result<Vec<_>, _>>()?;
+                    for pair in values.chunks(2) {
+                        let kind = pair.get(1).map(|k| k.as_string().to_ascii_lowercase()).unwrap_or_default();
+                        def.stops.push(TabStop {
+                            pos_wpu: val_to_wpu(&pair[0]).0.clamp(0, i32::from(u16::MAX)) as u16,
+                            align: match kind.trim_end_matches("dot") {
+                                "tabcenter" => TabAlign::Center,
+                                "tabright" => TabAlign::Right,
+                                "tabdecimal" => TabAlign::Decimal,
+                                _ => TabAlign::Left,
+                            },
+                            dot_leader: kind.ends_with("dot"),
+                        });
+                    }
+                    def.relative = !args.first().is_some_and(|(_, v)| v.as_string().eq_ignore_ascii_case("absolute"));
+                    if def.relative {
+                        def.origin_wpu = host.document().page().margin_left.0.clamp(0, i32::from(u16::MAX)) as u16;
+                    }
+                } else if let Some(v) = Self::arg(&args, &["position", "pos"], 0) {
                     let pos = val_to_wpu(v).0.clamp(0, u16::MAX as i32) as u16;
                     let align = Self::arg(&args, &["type", "align"], 1)
                         .map(|a| match a.as_string().to_ascii_lowercase().as_str() {
