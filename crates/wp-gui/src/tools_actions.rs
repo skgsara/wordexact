@@ -51,6 +51,14 @@ pub enum ToolsAction {
     SaveMacro { new_name: bool },
     EditMacro,
     Merge(crate::merge_actions::MergeAction),
+    Grammatik,
+    /// Tools > Proofread: 0 off, 1 spelling, 2 grammar.
+    Proofread(u8),
+    TogglePrompt,
+    /// Put an offer of Prompt-As-You-Go in the place of the word.
+    TakePrompt { start: usize, end: usize, text: String },
+    Language,
+    CharacterMap,
 }
 
 fn quoted(text: &str) -> String {
@@ -614,6 +622,37 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
                 Ok(report) => dialogs::show_error_dialog(&format!("Not found:\n{}", report.missing_paths.join("\n"))),
                 Err(e) => dialogs::show_error_dialog(&e),
             }
+        }
+        T::Grammatik => {
+            crate::proof_forms::grammatik(state);
+        }
+        T::Proofread(level) => state.borrow_mut().set_proofread(level),
+        T::TogglePrompt => {
+            state.borrow_mut().change_proofing(|p| p.prompt_as_you_go = !p.prompt_as_you_go);
+        }
+        T::TakePrompt { start, end, text } => {
+            let mut st = state.borrow_mut();
+            // Typing may have gone on since the offer was made.
+            if end <= st.document().tokens().len() {
+                st.replace_found(start, end, &text);
+            }
+        }
+        T::Language => {
+            let now = {
+                let st = state.borrow();
+                let at = st.selection_pair().map_or(st.document().cursor(), |(a, b)| a.min(b));
+                st.document().writing_at(at)
+            };
+            let Some(new) = crate::proof_forms::language(now).filter(|n| *n != now) else { return false };
+            state.borrow_mut().set_language(new);
+        }
+        T::CharacterMap => {
+            let (now, bytes) = {
+                let st = state.borrow();
+                (st.document().character_map(), st.document().to_wpd_bytes().len())
+            };
+            let Some(map) = crate::proof_forms::character_map(&now, bytes) else { return false };
+            state.borrow_mut().apply_m1_edit("Character Mapping", |doc, _| doc.set_character_map(map));
         }
         T::Merge(action) => return crate::merge_actions::run(action, state),
         T::CondenseMaster => return condense(state),

@@ -90,7 +90,6 @@ pub enum UiAction {
     InsertFile,
     /// View > Toolbars: choose which bars are shown.
     ShowToolbarsDialog,
-    SetSpellAsYouGo(bool),
     ShowFindReplaceDialog,
     ShowGoToDialog,
     ConvertCase(CaseMode),
@@ -731,6 +730,36 @@ impl DocumentCanvas {
                             }
                             let popup_x = app::event_x();
                             let popup_y = app::event_y();
+                            let grammar = match &spell_issue {
+                                None if !in_reveal => ev_state.try_borrow().ok().and_then(|st| st.marked_grammar_at_caret()),
+                                _ => None,
+                            };
+                            if let Some(issue) = grammar {
+                                let picked = {
+                                    let mut menu = dyn_spell_menu.borrow_mut();
+                                    menu.clear();
+                                    menu.set_pos(popup_x, popup_y);
+                                    let all = issue.suggestions.iter().map(|s| &s[..]).chain(["Grammatik..."]);
+                                    for (i, text) in all.enumerate() {
+                                        let last = i + 1 == issue.suggestions.len();
+                                        let flag = if last { fltk::menu::MenuFlag::MenuDivider } else { fltk::menu::MenuFlag::Normal };
+                                        menu.add(&text.replace('/', "\\/"), Shortcut::None, flag, |_| {});
+                                    }
+                                    menu.popup();
+                                    menu.value()
+                                };
+                                let tools = |action| dispatch(UiAction::Tools(action));
+                                match usize::try_from(picked).ok().map(|i| (i, issue.suggestions.get(i))) {
+                                    Some((_, Some(text))) => tools(crate::tools_actions::ToolsAction::TakePrompt {
+                                        start: issue.start_tok,
+                                        end: issue.end_tok,
+                                        text: text.clone(),
+                                    }),
+                                    Some((i, None)) if i == issue.suggestions.len() => tools(crate::tools_actions::ToolsAction::Grammatik),
+                                    _ => {}
+                                }
+                                return true;
+                            }
                             if let Some(iss) = spell_issue {
                                 let suggs: Vec<String> =
                                     iss.suggestions.iter().take(5).cloned().collect();
@@ -1126,6 +1155,7 @@ fn xwp8_keydown(key: Key, mods: Shortcut, text: &str, in_table: bool) -> Option<
             (1, 0) => Some(UiAction::ShowHelpContents),
             (1, 2) => Some(UiAction::ShowSpellCheckerDialog),
             (1, 3) => Some(UiAction::ShowThesaurusDialog),
+            (1, 4) => Some(UiAction::Tools(crate::tools_actions::ToolsAction::Grammatik)),
             (2, 0) | (2, 2) => Some(UiAction::ShowFindReplaceDialog),
             (3, 0) => Some(UiAction::SaveDocAs),
             (3, 1) => Some(UiAction::SaveDoc),
@@ -1510,6 +1540,7 @@ mod tests {
             (Key::F5, alt, "SetPageDirectView"),
             (Key::F7, alt, "InsertTabAction(FlushRight { dot_leader: false })"),
             (Key::F9, alt, "ShowSortDialog"),
+            (Key::F1, alt | shift, "Tools(Grammatik)"),
             (Key::F3, alt | shift, "ToggleRulerBar"),
             (Key::F7, alt | shift, "InsertTabAction(DecimalTab { dot_leader: false })"),
             (ch('l'), ctrl, "InsertJustification(Left)"),

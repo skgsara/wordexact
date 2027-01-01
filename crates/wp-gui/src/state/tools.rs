@@ -65,6 +65,135 @@ impl AppState {
         }
     }
 
+    /// Select the tokens from `start` to `end` and bring them into view.
+    pub(crate) fn select_tokens(&mut self, start: usize, end: usize) {
+        let s = self.active_mut();
+        s.selection_anchor = Some(start.max(s.document.min_cursor()));
+        s.document.set_cursor(end);
+        s.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render_at_caret();
+    }
+
+    /// Put `new` in the place of what the grammar checker found. What both have in common at the
+    /// ends stays as it is, with its codes.
+    pub(crate) fn replace_found(&mut self, start: usize, end: usize, new: &str) {
+        let doc = self.document();
+        let shown = |i: usize| doc.tokens().get(i).and_then(|t| t.to_plain_text());
+        let (mut lo, mut hi, mut new) = (start, end, new);
+        while let (Some(c), true) = (new.chars().next(), lo < hi) {
+            match shown(lo) {
+                Some(d) if d == c => new = &new[c.len_utf8()..],
+                Some(_) => break,
+                None => {}
+            }
+            lo += 1;
+        }
+        while let (Some(c), true) = (new.chars().next_back(), lo < hi) {
+            match shown(hi - 1) {
+                Some(d) if d == c => new = &new[..new.len() - c.len_utf8()],
+                Some(_) => break,
+                None => {}
+            }
+            hi -= 1;
+        }
+        let new = new.to_string();
+        self.spell_replace_span(lo, hi, &new);
+    }
+
+    /// What the blue mark at the caret is about, while Grammar-As-You-Go is on.
+    pub(crate) fn marked_grammar_at_caret(&self) -> Option<wp_core::grammar::GrammarIssue> {
+        if self.proofread() < 2 {
+            return None;
+        }
+        let doc = self.document();
+        let at = doc.cursor();
+        let around = wp_core::grammar::paragraphs_around(doc, at..at);
+        let found = wp_core::grammar::check_grammar(doc, around, &wp_core::grammar::GrammarOptions::as_you_go());
+        found.into_iter().find(|i| (i.start_tok..=i.end_tok).contains(&at))
+    }
+
+    /// Where hunspell lists for other languages than English are looked for: in `dictionaries`
+    /// beside the preferences, then where Linux systems keep them.
+    pub(crate) fn use_word_lists(&mut self, settings: Option<&Path>) {
+        let own = settings.map(|d| d.join("dictionaries"));
+        let system = ["/usr/share/hunspell", "/usr/share/myspell/dicts", "/usr/share/myspell"].map(PathBuf::from);
+        self.renderer.spell_dictionary_mut().list_folders = own.into_iter().chain(system).collect();
+    }
+
+    /// Change what the writing tools do, and remember it for the next session.
+    pub(crate) fn change_proofing(&mut self, change: impl FnOnce(&mut wp_core::ProofingPrefs)) {
+        change(&mut self.preferences.proofing);
+        self.save_proofing();
+        self.note_activity();
+    }
+
+    fn save_proofing(&mut self) {
+        // Captures and tests have no place for preferences.
+        if let Some(path) = self.prefs_path.clone() {
+            let said = self.status_message.clone();
+            if let Err(e) = self.save_preferences_file(&path) {
+                self.set_status_message(format!("The settings apply only to this session: {e}"));
+                return;
+            }
+            self.status_message = said;
+        }
+    }
+
+    /// What Prompt-As-You-Go offers for the word at the caret.
+    pub(crate) fn prompt_as_you_go(&self) -> Option<crate::proof_forms::Prompt> {
+        use crate::proof_forms::{Prompt, PromptKind};
+        let doc = self.document();
+        let at = doc.cursor();
+        let around = wp_core::grammar::paragraphs_around(doc, at..at);
+        let found = wp_core::grammar::check_grammar(doc, around, &wp_core::grammar::GrammarOptions::as_you_go());
+        if let Some(i) = found.into_iter().find(|i| (i.start_tok..=i.end_tok).contains(&at) && !i.suggestions.is_empty()) {
+            return Some(Prompt { word: i.text, span: (i.start_tok, i.end_tok), offers: i.suggestions, kind: PromptKind::Grammar });
+        }
+        let (start, end, word) = self.current_word_span()?;
+        if word.chars().count() > 40 || !word.chars().any(char::is_alphabetic) {
+            return None;
+        }
+        let wrong = self.spell_issue_at_token(start).filter(|i| !i.word.is_empty());
+        if let Some(issue) = wrong {
+            let offers: Vec<String> = issue.suggestions.into_iter().filter(|s| !s.is_empty()).take(12).collect();
+            return Some(Prompt { word, span: (issue.start_tok, issue.end_tok), offers, kind: PromptKind::Spelling });
+        }
+        let mut offers = Vec::new();
+        for synonym in self.thesaurus().lookup(&word).into_iter().flat_map(|e| e.synonyms) {
+            if !offers.contains(&synonym) && offers.len() < 15 {
+                offers.push(synonym);
+            }
+        }
+        Some(Prompt { word, span: (start, end), offers, kind: PromptKind::Synonyms })
+    }
+
+    /// Tools > Proofread: 0 off, 1 spelling, 2 spelling and grammar.
+    pub(crate) fn proofread(&self) -> u8 {
+        let p = &self.preferences().proofing;
+        if p.grammar_as_you_go { 2 } else { u8::from(p.spell_as_you_go) }
+    }
+
+    pub(crate) fn set_proofread(&mut self, level: u8) {
+        if self.show_spell_as_you_go() != (level > 0) {
+            self.toggle_spell_as_you_go();
+        }
+        self.preferences.proofing.grammar_as_you_go = level > 1;
+        self.config.show_grammar_as_you_go = level > 1;
+        self.set_status_message(["Proofread: Off", "Spell-As-You-Go: On", "Grammar-As-You-Go: On"][usize::from(level.min(2))]);
+        self.save_proofing();
+        self.re_render();
+    }
+
+    pub(crate) fn set_language(&mut self, new: wp_core::language::Writing) {
+        let selected = self.selection_pair().map(|(a, b)| (a.min(b), a.max(b)));
+        self.apply_m1_edit("Language", |doc, sel| {
+            *sel = None;
+            doc.set_writing(new, selected);
+        });
+        self.record_command(format!("Language (Language: \"{}\")", String::from_utf8_lossy(&new.language)));
+    }
+
     /// The bar of a form or data file, unless a tool's bar was asked for or this one was removed.
     fn merge_bar(&self) -> Option<BarKind> {
         use wp_core::merge_codes::MergeFileKind as Kind;

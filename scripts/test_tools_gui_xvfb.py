@@ -389,7 +389,54 @@ class Tools(P.Phase14):
         assert "Dear Ann" in plain and "Dear Cleo" in plain and "Bob" not in plain, plain
         return "OK (data file, records, bars, field, conditions, merge into a file)"
 
-CHECKS = ("merge", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
+    def writing(self) -> str:
+        """Grammatik, Grammar-As-You-Go, Prompt-As-You-Go, Language and Character Mapping."""
+        text = "He have a dog. An book is big. They was here. Then we saw the house in the town."
+        doc = self.make("writing.wpd", {"cmd": "insert_text", "text": text})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        blue = lambda name: (g.shot(name), self.pixels(g, "640x200+0+100", "#1E3CDC"))[1]
+        assert blue("grammar_off") == 0
+        self.menu(g, "t", "r", sub=2)  # Proofread > Grammar-As-You-Go
+        time.sleep(0.5)
+        marked = blue("grammar_on")
+        assert marked > 20, f"only {marked} blue pixels"
+        g.key("alt+shift+F1")
+        wid = g.dialog("Grammatik")
+        g.shot("grammatik")
+        self.click_in(g, wid, 236, 161)  # Replace: has
+        self.click_in(g, wid, 328, 161)  # Skip: An
+        self.click_in(g, wid, 236, 161)  # Replace: were
+        g.shot("grammatik_end")
+        self.click_in(g, wid, 236, 187)  # Undo the last one
+        self.click_in(g, wid, 328, 161)  # Skip: An
+        self.click_in(g, wid, 236, 161)  # Replace again
+        self.click_in(g, wid, 328, 213)  # Close
+        g.no_dialog()
+        g.key("ctrl+Home")
+        time.sleep(1.0)
+        g.key("ctrl+End", "ctrl+Left", "ctrl+Left", "ctrl+Left", "ctrl+Left", "ctrl+Left")
+        time.sleep(1.0)
+        g.shot("prompt")
+        g.key("ctrl+Home", "ctrl+shift+Right", "ctrl+shift+Right")
+        self.menu(g, "t", "l", sub=0)
+        wid = g.dialog("Language")
+        self.fill(g, wid, 100, 163, "FR")
+        g.shot("language")
+        g.key("Return")
+        g.no_dialog()
+        self.menu(g, "t", "l", sub=2)
+        wid = g.dialog("Document Character Map")
+        self.click_in(g, wid, 60, 99)  # Greek
+        g.shot("character_map")
+        g.key("Return")
+        g.no_dialog()
+        codes, data = self.saved(g, doc)
+        want = "[Lang]He has [Lang]a dog. An book is big. They were here."
+        assert want in codes, codes
+        assert "Greek\0".encode("utf-16-le") in data, "the map is in the file"
+        return f"OK ({marked} blue pixels; replaced, undone, language, map)"
+
+CHECKS = ("writing", "merge", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
 
 if __name__ == "__main__":
     sys.exit(P.main(Tools, CHECKS, __doc__, "tools_gui"))

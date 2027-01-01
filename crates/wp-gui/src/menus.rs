@@ -354,10 +354,15 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // Tools
     add("&Tools/&Spell Check...", ctrl | f(1), normal, A::ShowSpellCheckerDialog);
     add("&Tools/&Thesaurus...", sc | f(1), normal, A::ShowThesaurusDialog);
+    add("&Tools/&Grammatik...", Shortcut::Alt | Shortcut::Shift | f(1), div, A::Tools(T::Grammatik));
     add("&Tools/&QuickCorrect...", none, normal, A::ShowQuickCorrectDialog);
-    add("&Tools/Proof&read/&Off", none, radio, A::SetSpellAsYouGo(false));
-    add("&Tools/Proof&read/&Spell-As-You-Go", none, radio, A::SetSpellAsYouGo(true));
-    add("&Tools/&Language/&Hyphenation...", none, div, A::ShowHyphenationDialog);
+    add("&Tools/Proof&read/&Off", none, radio, A::Tools(T::Proofread(0)));
+    add("&Tools/Proof&read/&Spell-As-You-Go", none, radio, A::Tools(T::Proofread(1)));
+    add("&Tools/Proof&read/&Grammar-As-You-Go", none, radio | MenuFlag::MenuDivider, A::Tools(T::Proofread(2)));
+    add("&Tools/Proof&read/&Prompt-As-You-Go", none, MenuFlag::Toggle, A::Tools(T::TogglePrompt));
+    add("&Tools/&Language/&Settings...", none, normal, A::Tools(T::Language));
+    add("&Tools/&Language/&Hyphenation...", none, normal, A::ShowHyphenationDialog);
+    add("&Tools/&Language/&Character Mapping...", none, div, A::Tools(T::CharacterMap));
     add("&Tools/&Macro/&Play...", sc | f(10), normal, A::ShowMacroPlayDialog);
     add("&Tools/&Macro/&Record...", ctrl | f(10), normal, A::ShowMacroRecordDialog);
     add("&Tools/&Macro/Pa&use", none, MenuFlag::Inactive, A::ToggleMacroPause);

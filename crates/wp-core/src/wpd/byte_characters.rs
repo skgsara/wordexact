@@ -10,7 +10,7 @@ use crate::codes::{Token, WP_INTL_SHORTHANDS};
 use crate::wp_charsets::unicode_to_wp_extended_char;
 use std::borrow::Cow;
 
-const PACKET_BYTE_CHARACTERS: u8 = 0x06;
+pub(crate) const PACKET_BYTE_CHARACTERS: u8 = 0x06;
 const BYTES: usize = 0x7F;
 
 /// Number and set of the character for each byte from `0x01`.
@@ -36,7 +36,10 @@ impl ByteCharacters {
         for tok in tokens {
             let Token::Char(ch) = *tok else { continue };
             if let Some([char_num, set]) = byte_of(ch).map(|b| self.0[usize::from(b) - 1]) {
-                *tok = Token::ExtendedChar { set, char_num };
+                *tok = match char_num {
+                    0x21..=0x7E if set == 0 => Token::Char(char::from(char_num)),
+                    _ => Token::ExtendedChar { set, char_num },
+                };
             }
         }
     }

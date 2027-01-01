@@ -31,6 +31,7 @@ mod part_dialogs;
 mod macro_forms;
 mod merge_actions;
 mod merge_forms;
+mod proof_forms;
 mod reference_forms;
 mod state;
 mod tool_bar;
@@ -379,7 +380,13 @@ fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
         state.prefs_path = Some(prefs_path.clone());
     } else if opts.dump_canvas.is_none() && opts.smoke_exit_ms.is_none() {
         // Captures and smoke tests must not depend on who runs them.
-        warning = state.load_default_preferences(&AppState::default_prefs_path());
+        let path = AppState::default_prefs_path();
+        warning = state.load_default_preferences(&path);
+        state.use_word_lists(path.parent());
+        // Settings of the writing tools are kept there from the moment they are changed.
+        if warning.is_none() {
+            state.prefs_path = Some(path);
+        }
         // Options on the command line win over the saved preferences.
         if opts.two_page || opts.draft || opts.fit_page {
             state.set_view_mode(config.view_mode);
@@ -571,6 +578,7 @@ struct ChromeHandles {
     ch_spacing: Choice,
     ch_style: Choice,
     ch_zoom: Choice,
+    prompt: fltk::menu::MenuButton,
     bar_vis: Rc<Cell<(bool, bool, bool, bool)>>,
     syncing_chrome: Rc<Cell<bool>>,
     last_styles_sig: Rc<RefCell<Vec<String>>>,
@@ -701,6 +709,48 @@ fn set_active(button: &mut Button, on: bool) {
 }
 
 impl ChromeHandles {
+    /// Prompt-As-You-Go: look the word at the caret up once the keys have been still for a moment.
+    fn follow_prompt(&mut self, shared: &Rc<RefCell<AppState>>) {
+        type Place = (u64, u64, usize, bool);
+        thread_local! {
+            static PLACE: Cell<Place> = const { Cell::new((0, 0, 0, false)) };
+            static WAITING: Cell<bool> = const { Cell::new(false) };
+        }
+        fn place(st: &AppState) -> Place {
+            let doc = st.document();
+            (doc.doc_id(), doc.revision(), doc.cursor(), st.preferences().proofing.prompt_as_you_go)
+        }
+        let Ok(now) = shared.try_borrow().map(|s| place(&s)) else { return };
+        if now.3 != self.prompt.visible() {
+            if now.3 { self.prompt.show() } else { self.prompt.hide() }
+        }
+        if PLACE.get() == now || !now.3 || WAITING.replace(true) {
+            return;
+        }
+        let (shared, mut field, dispatch) = (Rc::clone(shared), self.prompt.clone(), Rc::clone(&self.dispatch));
+        app::add_timeout3(0.3, move |timer| {
+            let Ok(st) = shared.try_borrow() else {
+                app::repeat_timeout3(0.3, timer);
+                return;
+            };
+            if st.idle_for().as_millis() < 250 {
+                app::repeat_timeout3(0.3, timer);
+                return;
+            }
+            WAITING.set(false);
+            PLACE.set(place(&st));
+            let prompt = st.prompt_as_you_go();
+            proof_forms::show_prompt(&mut field, prompt.as_ref());
+            let dispatch = Rc::clone(&dispatch);
+            field.set_callback(move |m| {
+                let Some(p) = &prompt else { return };
+                if let Some(text) = usize::try_from(m.value()).ok().and_then(|i| p.offers.get(i)) {
+                    dispatch(UiAction::Tools(tools_actions::ToolsAction::TakePrompt { start: p.span.0, end: p.span.1, text: text.clone() }));
+                }
+            });
+        });
+    }
+
     /// Draw the ruler again if it shows something else.
     fn redraw_ruler(&mut self, st: &Rc<RefCell<AppState>>) {
         if !self.ruler_bar.visible() {
@@ -834,6 +884,7 @@ impl ChromeHandles {
             return;
         };
 
+        self.follow_prompt(shared_state);
         let (_, _, vis_rl, _) = self.bar_vis.get();
         let bar = shared_state.try_borrow_mut().ok().map(|mut st| st.tool_bar());
         if let Some(bar) = bar {
@@ -871,8 +922,8 @@ impl ChromeHandles {
             let c = s.config();
             [c.show_graphics, c.table_gridlines, s.document().shows_hidden_text(), c.show_highlight]
         });
-        let (spell_ayg, show_comments, show_symbols) = shared_state.try_borrow().map_or((false, true, false), |s| {
-            (s.show_spell_as_you_go(), s.config().show_comments, s.config().show_symbols)
+        let (proofread, show_comments, show_symbols) = shared_state.try_borrow().map_or(((0, false), true, false), |s| {
+            ((s.proofread(), s.preferences().proofing.prompt_as_you_go), s.config().show_comments, s.config().show_symbols)
         });
 
         // Everything else on the bars and menus. Nothing below runs unless one of these changed.
@@ -885,7 +936,7 @@ impl ChromeHandles {
                     show_guides,
                     view_mode,
                     zoom_pct,
-                    spell_ayg,
+                    proofread,
                     show_comments,
                     show_symbols,
                     views
@@ -1080,8 +1131,10 @@ impl ChromeHandles {
         set_menu_active(&mut self.menu, "Edit/Redo", can_redo);
         set_menu_active(&mut self.menu, "Tools/Macro/Pause", macro_recording);
         set_menu_checked(&mut self.menu, "Tools/Macro/Pause", macro_paused);
-        set_menu_checked(&mut self.menu, "Tools/Proofread/Off", !spell_ayg);
-        set_menu_checked(&mut self.menu, "Tools/Proofread/Spell-As-You-Go", spell_ayg);
+        for (i, name) in ["Off", "Spell-As-You-Go", "Grammar-As-You-Go"].into_iter().enumerate() {
+            set_menu_checked(&mut self.menu, &format!("Tools/Proofread/{name}"), proofread.0 as usize == i);
+        }
+        set_menu_checked(&mut self.menu, "Tools/Proofread/Prompt-As-You-Go", proofread.1);
         set_menu_checked(&mut self.menu, "View/Ruler", vis_rl);
         set_menu_checked(&mut self.menu, "Window/Document Tabs", tabs_override || tabs_vis);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
@@ -3142,13 +3195,6 @@ fn main() {
                         }
                     }
                 }
-                UiAction::SetSpellAsYouGo(on) => {
-                    let now = st_rc.borrow().preferences().proofing.spell_as_you_go;
-                    if now != on {
-                        st_rc.borrow_mut().toggle_spell_as_you_go();
-                    }
-                    need_full_redraw = true;
-                }
                 UiAction::ShowToolbarsDialog => {
                     let (tb, pb, rl, ab) = bar_vis_cb.get();
                     if let Some((tb, pb, ab)) = dialogs::show_toolbars_dialog((tb, pb, ab)) {
@@ -3567,6 +3613,15 @@ fn main() {
         ch_zoom.add_choice(lbl);
     }
     ch_zoom.set_value(2);
+    px += 80;
+
+    // WP's Prompt-As-You-Go: other words for the one at the caret.
+    let mut prompt = fltk::menu::MenuButton::new(px, py, (win_w - px - 6).clamp(60, 116), ph, "");
+    prompt.set_label_size(11);
+    prompt.set_text_size(11);
+    prompt.set_align(Align::Left | Align::Inside | Align::Clip);
+    prompt.visible_focus(false);
+    prompt.set_tooltip("Prompt-As-You-Go");
     propbar.end();
     root_col.fixed(&propbar, PROPBAR_H);
 
@@ -3923,6 +3978,7 @@ fn main() {
         ch_spacing,
         ch_style,
         ch_zoom,
+        prompt,
         bar_vis,
         syncing_chrome,
         last_styles_sig,

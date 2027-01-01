@@ -6,9 +6,13 @@
 
 - **Spell Check...** goes through the document and stops at every word it does not know (Ctrl+F1). Add keeps a word, Skip All passes it. Load Dict... adds a word list or a Hunspell dictionary.
 - **Thesaurus...** shows words of similar and opposite meaning (Alt+F1).
+- **Grammatik...** checks grammar, punctuation and style in English (Alt+Shift+F1). See [Grammatik](#grammatik).
 - **QuickCorrect...** corrects usual slips while you type, and expands abbreviations of your own.
-- **Proofread > Spell-As-You-Go** draws a red line under unknown words; the right mouse button offers others. **Proofread > Off** ends it.
+- **Proofread** marks words while you type. **Spell-As-You-Go** puts a red line under unknown words. **Grammar-As-You-Go** also puts a blue line under mistakes in grammar. Click on a mark with the right button for suggestions.
+- **Proofread > Prompt-As-You-Go** shows other words for the one at the cursor in a field on the property bar: corrections in red and blue, or words of a similar meaning in black. Choose one and it takes the place of the word.
+- **Language > Settings...** says in which language the text from here on, or the selected text, is written. Spelling, grammar and hyphenation are for English. For other languages wordexact checks the spelling when a free word list of the hunspell kind is installed, and otherwise checks nothing there. You can also switch the writing tools off for a part of the text.
 - **Language > Hyphenation...** divides words at the ends of lines.
+- **Language > Character Mapping...** makes files with much Greek or Cyrillic text smaller. The text stays the same.
 
 The built-in word list is American English.
 
@@ -21,6 +25,19 @@ The built-in word list is American English.
 - **Macro > Macro Toolbar** shows the bar for macros: Play, Command Inserter, Save & Compile and Save As. It is there by itself in the window of a macro. Play works in the document you used before. The Command Inserter lists the commands with their parameters.
 
 See [Macros](macros.md).
+
+## Grammatik
+<!-- index: Grammatik; grammar; writing style; Prompt-As-You-Go; Grammar-As-You-Go -->
+
+Grammatik goes through the document and stops at each problem. It names the kind of problem, says what is wrong, and offers what could stand there.
+
+- **Replace** puts the chosen offer into the text. **Undo** takes the last replacement back.
+- **Skip** goes to the next problem. **Next Sentence** leaves out the rest of the sentence.
+- Clear the box beside **Rule Class** to hide this kind of problem until you close the dialog.
+- **Check** chooses what is checked: the sentence, the paragraph, the document, the rest of it, or the selected text.
+- **Options > Writing Style...** chooses a style and how formal the text is. **Edit...** switches single kinds of rules on and off.
+
+The rules are wordexact's own. They look at a few words at a time: articles, verbs that do not fit their subject, wrong verb forms, words that sound alike, doubled words, commas and brackets, and wordy or worn expressions. They do not understand a sentence, so many mistakes stay unmarked, and now and then a right sentence is marked.
 
 ## Merge
 <!-- index: Merge; mail merge; form letter; data file; labels, print addresses on -->

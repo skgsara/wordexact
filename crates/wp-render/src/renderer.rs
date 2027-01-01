@@ -323,6 +323,8 @@ pub struct RenderConfig {
     pub show_comments: bool,
     /// Draw wavy red Spell-As-You-Go underlines under flagged words (defaults `false` to preserve pre-M4 pixel parity).
     pub show_spell_as_you_go: bool,
+    /// Draw wavy blue lines under what the grammar checker finds.
+    pub show_grammar_as_you_go: bool,
     /// View > Show ¶: draw WP's marks for spaces, hard returns, tabs and indents.
     pub show_symbols: bool,
     /// View > Graphics. Without it a graphics box is an empty frame.
@@ -364,6 +366,7 @@ impl Default for RenderConfig {
             zoom_percent: 100,
             show_comments: true,
             show_spell_as_you_go: false,
+            show_grammar_as_you_go: false,
             show_symbols: false,
             show_graphics: true,
             table_gridlines: false,
@@ -388,6 +391,7 @@ impl RenderConfig {
         self.size_ratios = prefs.font.size_ratios;
         self.zoom_percent = prefs.display.default_zoom.percent();
         self.show_spell_as_you_go = prefs.proofing.spell_as_you_go;
+        self.show_grammar_as_you_go = prefs.proofing.grammar_as_you_go;
         self.view_mode = match prefs.display.default_view {
             wp_core::DefaultViewPref::FitPage => ViewMode::FitPage,
             wp_core::DefaultViewPref::Page => ViewMode::PageDirect,
@@ -452,6 +456,7 @@ pub struct RenderedView {
     pub(crate) last_spell_dict_rev: u64,
     /// The misspelled text that is underlined.
     spell_spans: Vec<(usize, usize)>,
+    grammar_spans: Vec<(usize, usize)>,
     /// Set when the last frame was made by moving the rows of the one before.
     pub moved: Option<RowsMoved>,
     /// The codes that View > Show ¶ marked in this picture.
@@ -719,6 +724,7 @@ pub struct PageRenderer {
     spell_dict: wp_core::SpellDictionary,
     spell_dict_rev: u64,
     spell_cache: std::cell::RefCell<SpellCache>,
+    grammar_cache: std::cell::RefCell<SpellCache>,
     /// Frames drawn by moving rows of the picture before, for a scroll.
     frames_moved: std::cell::Cell<usize>,
     /// The codes View > Show ¶ marks on the pages of the frame being drawn.
@@ -753,6 +759,7 @@ impl PageRenderer {
             spell_dict: wp_core::SpellDictionary::new(),
             spell_dict_rev: 0,
             spell_cache: Default::default(),
+            grammar_cache: Default::default(),
             frames_moved: Default::default(),
             symbol_marks: Default::default(),
         }
@@ -765,6 +772,7 @@ impl PageRenderer {
             spell_dict: wp_core::SpellDictionary::new(),
             spell_dict_rev: 0,
             spell_cache: Default::default(),
+            grammar_cache: Default::default(),
             frames_moved: Default::default(),
             symbol_marks: Default::default(),
         }
@@ -788,6 +796,28 @@ impl PageRenderer {
             return spans.clone();
         }
         let spans = self.spell_dict.issue_spans_in(doc, range.clone());
+        cache.checks += 1;
+        if cache.pages.len() >= SPELL_CACHE_PAGES {
+            cache.pages.remove(0);
+        }
+        cache.pages.push((range, spans.clone()));
+        spans
+    }
+
+    /// The same for the grammar checker: whole paragraphs around the tokens of a page.
+    fn grammar_spans_in(&self, doc: &Document, range: std::ops::Range<usize>) -> Vec<(usize, usize)> {
+        let mut cache = self.grammar_cache.borrow_mut();
+        let of = (doc.doc_id(), doc.revision(), 0);
+        if cache.of != of {
+            cache.of = of;
+            cache.pages.clear();
+        }
+        if let Some((_, spans)) = cache.pages.iter().find(|(r, _)| *r == range) {
+            return spans.clone();
+        }
+        let around = wp_core::grammar::paragraphs_around(doc, range.clone());
+        let found = wp_core::grammar::check_grammar(doc, around, &wp_core::grammar::GrammarOptions::as_you_go());
+        let spans: Vec<(usize, usize)> = found.iter().map(|i| (i.start_tok, i.end_tok)).collect();
         cache.checks += 1;
         if cache.pages.len() >= SPELL_CACHE_PAGES {
             cache.pages.remove(0);
@@ -1027,17 +1057,25 @@ impl PageRenderer {
         let doc_id = doc.doc_id();
         let rev = doc.revision();
         let mut spell_spans: Vec<(usize, usize)> = Vec::new();
-        if config.show_spell_as_you_go {
+        let mut grammar_spans: Vec<(usize, usize)> = Vec::new();
+        if config.show_spell_as_you_go || config.show_grammar_as_you_go {
             // One page at a time: the caret can be far from the pages in the window.
             for r in page_rects.iter().filter(|r| r.y + r.h > -2 && r.y < split_y as i32 + 2) {
                 let glyphs = || doc_layout.pages[r.page_index].lines.iter().flat_map(|l| &l.glyphs);
                 let tokens = || glyphs().map(|g| g.token_index);
                 if let (Some(a), Some(b)) = (tokens().min(), tokens().max()) {
-                    spell_spans.extend(self.spell_spans_in(doc, a..b + 1));
+                    if config.show_spell_as_you_go {
+                        spell_spans.extend(self.spell_spans_in(doc, a..b + 1));
+                    }
+                    if config.show_grammar_as_you_go {
+                        grammar_spans.extend(self.grammar_spans_in(doc, a..b + 1));
+                    }
                 }
             }
-            spell_spans.sort_unstable();
-            spell_spans.dedup();
+            for spans in [&mut spell_spans, &mut grammar_spans] {
+                spans.sort_unstable();
+                spans.dedup();
+            }
         }
         {
             // The codes View > Show ¶ marks, on the pages in the window.
@@ -1057,8 +1095,8 @@ impl PageRenderer {
             }
         }
         let symbol_marks = self.symbol_marks.borrow().clone();
-        let spell_opt: Option<&[(usize, usize)]> = if config.show_spell_as_you_go {
-            Some(&spell_spans)
+        let spell_opt: Option<[&[(usize, usize)]; 2]> = if config.show_spell_as_you_go || config.show_grammar_as_you_go {
+            Some([&spell_spans, &grammar_spans])
         } else {
             None
         };
@@ -1149,6 +1187,8 @@ impl PageRenderer {
                 let is_multipage_direct =
                     config.view_mode == ViewMode::PageDirect && page_count > 1;
                 let is_multipage_draft = config.view_mode == ViewMode::Draft && page_count > 1;
+                let marks_then = [&rv.spell_spans[..], &rv.grammar_spans].concat();
+                let marks_now = [&spell_spans[..], &grammar_spans].concat();
                 for rect in &page_rects {
                     let gap_after = if is_multipage_direct && rect.page_index + 1 < page_count {
                         INTER_PAGE_GAP_PX
@@ -1168,7 +1208,7 @@ impl PageRenderer {
                         rect,
                         gap_after,
                         prev_sel != sel,
-                        [&rv.spell_spans, &spell_spans],
+                        [&marks_then, &marks_now],
                         [&rv.symbol_marks, &symbol_marks],
                         config.dpi,
                         scale,
@@ -1273,6 +1313,7 @@ impl PageRenderer {
             rv.last_doc_revision = rev;
             rv.last_spell_dict_rev = self.spell_dict_rev;
             rv.spell_spans = spell_spans;
+            rv.grammar_spans = grammar_spans;
             rv.symbol_marks = symbol_marks;
             return dirty.clamp_to(config.width_px, config.height_px);
         }
@@ -1346,6 +1387,7 @@ impl PageRenderer {
             last_doc_revision: rev,
             last_spell_dict_rev: self.spell_dict_rev,
             spell_spans,
+            grammar_spans,
             moved: None,
             symbol_marks,
         });
@@ -1360,7 +1402,7 @@ impl PageRenderer {
         page_rects: &[PageScreenRect],
         config: &RenderConfig,
         sel: Option<(usize, usize)>,
-        spell_spans: Option<&[(usize, usize)]>,
+        spell_spans: Option<[&[(usize, usize)]; 2]>,
         split_y: u32,
         scale: ScaleRatio,
         doc_clip: [i32; 4],
@@ -1709,7 +1751,8 @@ impl PageRenderer {
                     &guide_cols,
                 );
             }
-            if let Some(spans) = spell_spans {
+            const MARKS: [[u8; 4]; 2] = [[220, 20, 20, 255], [30, 60, 220, 255]];
+            for (spans, color) in spell_spans.into_iter().flatten().zip(MARKS) {
                 if !spans.is_empty() {
                     draw_spell_squiggles(
                         buf,
@@ -1723,6 +1766,7 @@ impl PageRenderer {
                         scale,
                         config.dpi,
                         doc_clip,
+                        color,
                     );
                 }
             }
@@ -3534,6 +3578,7 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
         && a.zoom_percent == b.zoom_percent
         && a.show_comments == b.show_comments
         && a.show_spell_as_you_go == b.show_spell_as_you_go
+        && a.show_grammar_as_you_go == b.show_grammar_as_you_go
         && a.show_symbols == b.show_symbols
         && a.show_graphics == b.show_graphics
         && a.table_gridlines == b.table_gridlines
@@ -3602,8 +3647,8 @@ fn draw_spell_squiggles(
     scale: ScaleRatio,
     dpi: u32,
     doc_clip: [i32; 4],
+    color: [u8; 4],
 ) {
-    const SPELL_RED: [u8; 4] = [220, 20, 20, 255];
     let wpu_to_screen_y = |wpu: i32| -> i32 {
         sheet_y + scale.wpu_to_px(wpu - content_y_offset_wpu, dpi)
     };
@@ -3639,7 +3684,7 @@ fn draw_spell_squiggles(
                     1 | 3 => 1,
                     _ => 2,
                 };
-                buf.fill_rect_clipped(px, base_y + dy, 1, 1, SPELL_RED, doc_clip);
+                buf.fill_rect_clipped(px, base_y + dy, 1, 1, color, doc_clip);
             }
         }
     }

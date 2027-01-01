@@ -478,11 +478,36 @@ def note_styles(s):
     s.send(cmd="set_note_number_style", endnote=True, in_note=True, before="", after=". ")
 
 
+def language(s):
+    """Tools > Language: the language of a part of the text, and writing tools switched off."""
+    s.text("One ")
+    s.send(cmd="set_language", code="DE")
+    s.text("zwei ")
+    s.send(cmd="set_language", code="US", tools_off=True)
+    s.text("three ")
+    s.send(cmd="set_language", tools_off=False)
+    s.text("four")
+
+
+def greek_map(s):
+    """Tools > Language > Character Mapping, with text in a note, which the map holds for too."""
+    s.text("Καλημέρα κόσμε, word 123. ")
+    s.send(cmd="insert_footnote", text="αβγ note")
+    s.send(cmd="set_character_map", name="Greek")
+    s.text("Ωραία")
+
+
+def cyrillic_map(s):
+    """The same with Cyrillic letters, set before the text is typed."""
+    s.send(cmd="set_character_map", name="Cyrillic")
+    s.text("Привет, мир! Hello 42. Їжак")
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, definitions, own_outlines, note_styles)}
+    format_menu, note_options, definitions, own_outlines, note_styles, language, greek_map, cyrillic_map)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:

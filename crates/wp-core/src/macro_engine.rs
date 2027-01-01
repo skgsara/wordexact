@@ -4505,6 +4505,26 @@ impl Interpreter {
                     .is_some_and(|v| v.as_string().to_ascii_lowercase().starts_with("leave"));
                 self.keep_blank_merge_lines = leave;
             }
+            "language" | "writingtoolsdisable" => {
+                let doc = host.document();
+                let selected = host.selection_anchor().map(|a| (a.min(doc.cursor()), a.max(doc.cursor()))).filter(|s| s.0 < s.1);
+                let mut new = doc.writing_at(selected.map_or(doc.cursor(), |s| s.0));
+                if lower == "language" {
+                    let code = Self::arg(&args, &["language"], 0).map(MacroValue::as_string).unwrap_or_default();
+                    new.language = crate::language::code_from_text(&code)
+                        .ok_or_else(|| MacroError::RuntimeError(format!("Language: no language \"{code}\"")))?;
+                } else {
+                    new.tools_off = true;
+                }
+                host.document_mut().set_writing(new, selected);
+            }
+            "setdocumentmapping" => {
+                use crate::language::CharacterMap;
+                let name = Self::arg(&args, &["mapname"], 0).map(MacroValue::as_string).unwrap_or_default();
+                let map = CharacterMap::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(name.trim()));
+                let map = map.ok_or_else(|| MacroError::RuntimeError(format!("SetDocumentMapping: no map \"{name}\"")))?;
+                host.document_mut().set_character_map(map);
+            }
             "mergeselect" => {
                 let kind = Self::arg(&args, &["selecttype"], 0).map(|v| v.as_string().to_ascii_lowercase()).unwrap_or_default();
                 let number = |name: &str, at: usize| Self::arg(&args, &[name], at).map(|v| v.as_i64().max(1) as usize);

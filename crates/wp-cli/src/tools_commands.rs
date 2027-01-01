@@ -138,6 +138,25 @@ pub enum ToolsCommand {
         #[serde(default)]
         after: String,
     },
+    /// Tools > Language > Settings: from the cursor on, or for the selection.
+    SetLanguage {
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        tools_off: Option<bool>,
+    },
+    /// Tools > Language > Character Mapping: `US ASCII`, `Cyrillic` or `Greek`.
+    SetCharacterMap { name: String },
+    /// What Tools > Grammatik finds, with a writing style of WP's names.
+    CheckGrammar {
+        #[serde(default)]
+        style: String,
+        #[serde(default)]
+        formality: wp_core::grammar::Formality,
+        /// Only these classes.
+        #[serde(default)]
+        only: Vec<wp_core::grammar::RuleClass>,
+    },
 }
 
 fn eight(levels: &[String]) -> [String; 8] {
@@ -214,6 +233,40 @@ impl ToolsCommand {
                 if !doc.set_style_document(style, &part) {
                     return Err("the style needs the number of the note".into());
                 }
+            }
+            Self::SetLanguage { code, tools_off } => {
+                let selected = session.selection_anchor.take().map(|a| (a.min(doc.cursor()), a.max(doc.cursor())));
+                let mut new = doc.writing_at(selected.map_or(doc.cursor(), |s| s.0));
+                if let Some(code) = code {
+                    new.language = wp_core::language::code_from_text(&code).ok_or("a language has two letters")?;
+                }
+                new.tools_off = tools_off.unwrap_or(new.tools_off);
+                doc.set_writing(new, selected);
+            }
+            Self::SetCharacterMap { name } => {
+                use wp_core::language::CharacterMap;
+                let map = CharacterMap::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(&name));
+                doc.set_character_map(map.ok_or("no such character map")?);
+            }
+            Self::CheckGrammar { style, formality, only } => {
+                use wp_core::grammar::{check_grammar, GrammarOptions, RuleClass};
+                let mut options = GrammarOptions::for_style(&style, formality);
+                if !only.is_empty() {
+                    options.off = RuleClass::ALL.into_iter().filter(|c| !only.contains(c)).collect();
+                }
+                let found = check_grammar(doc, 0..usize::MAX, &options);
+                let rows: Vec<_> = found
+                    .iter()
+                    .map(|i| {
+                        let sentence: String = doc.tokens().iter_range(i.sentence.clone()).filter_map(|t| t.to_plain_text()).collect();
+                        let mut row = serde_json::json!(i);
+                        row["sentence"] = sentence.into();
+                        row["sentence_at"] = i.sentence.start.into();
+                        row
+                    })
+                    .collect();
+                let words: usize = doc.plain_text().split_whitespace().count();
+                return Ok(serde_json::json!({ "ok": true, "words": words, "issues": rows }));
             }
             Self::ListOutlines => {
                 let all: Vec<_> = doc.outline_definitions().into_iter().map(|(_, d)| d).collect();

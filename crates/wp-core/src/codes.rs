@@ -1180,6 +1180,7 @@ impl RawVariableFunction {
             (0xD3, 0x13) => "Force",
             (0xD3, 0x17) => "Dropcap Definition",
             (0xD4, 0x1C) => "Lang",
+            (0xD4, 0x2D) => "Writing Tools",
             (0xD4, 0x20) => "Date",
             (0xD4, 0x22) => "Date Fmt",
             (0xD4, 0x23) => "Wrd/Ltr Spacing",
@@ -1844,6 +1845,14 @@ impl RawVariableFunction {
             [a, b, ..] => Some([a, b]),
             _ => None,
         }
+    }
+
+    /// Whether the writing tools are off from here on (`0xD4 0x2D`).
+    pub fn writing_tools_off(&self) -> Option<bool> {
+        if (self.group, self.subgroup) != (0xD4, 0x2D) {
+            return None;
+        }
+        self.non_deletable_and_deletable()?.0.first().map(|b| *b != 0)
     }
 
     /// Decode Letter and Word Spacing (`0xD4 0x23`): widths in percent of the normal ones.

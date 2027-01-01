@@ -558,6 +558,14 @@ impl Default for ColorsPrefs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProofingPrefs {
     pub spell_as_you_go: bool,
+    pub grammar_as_you_go: bool,
+    pub prompt_as_you_go: bool,
+    /// One of [`crate::grammar::WRITING_STYLES`].
+    pub writing_style: String,
+    /// `standard`, `formal` or `informal`.
+    pub writing_formality: String,
+    /// Rule classes of Grammatik that are switched off besides those of the style, or on (`+`).
+    pub grammar_classes: String,
     pub quick_correct_enabled: bool,
     pub quick_correct_caps_sentence: bool,
     pub quick_correct_two_caps: bool,
@@ -570,10 +578,49 @@ pub struct ProofingPrefs {
     pub user_dictionary_path: String,
 }
 
+impl ProofingPrefs {
+    /// What Grammatik checks: the chosen style with the person's own changes to it.
+    pub fn grammar_options(&self) -> crate::grammar::GrammarOptions {
+        use crate::grammar::{Formality, GrammarOptions, RuleClass};
+        let formality = match &self.writing_formality[..] {
+            "formal" => Formality::Formal,
+            "informal" => Formality::Informal,
+            _ => Formality::Standard,
+        };
+        let mut options = GrammarOptions::for_style(&self.writing_style, formality);
+        for word in self.grammar_classes.split(',').map(str::trim) {
+            let (on, name) = match word.strip_prefix('+') {
+                Some(name) => (true, name),
+                None => (false, word),
+            };
+            let Some(class) = RuleClass::ALL.into_iter().find(|c| c.name() == name) else { continue };
+            options.off.retain(|c| *c != class);
+            if !on {
+                options.off.push(class);
+            }
+        }
+        options
+    }
+
+    /// Keep `options` as changes to the chosen style.
+    pub fn set_grammar_classes(&mut self, options: &crate::grammar::GrammarOptions) {
+        self.grammar_classes.clear();
+        let style = self.grammar_options();
+        let changed = crate::grammar::RuleClass::ALL.into_iter().filter(|c| style.checks(*c) != options.checks(*c));
+        let words: Vec<String> = changed.map(|c| format!("{}{}", if options.checks(c) { "+" } else { "" }, c.name())).collect();
+        self.grammar_classes = words.join(",");
+    }
+}
+
 impl Default for ProofingPrefs {
     fn default() -> Self {
         Self {
             spell_as_you_go: false,
+            grammar_as_you_go: false,
+            prompt_as_you_go: true,
+            writing_style: "General".to_string(),
+            writing_formality: "standard".to_string(),
+            grammar_classes: String::new(),
             quick_correct_enabled: true,
             quick_correct_caps_sentence: true,
             quick_correct_two_caps: true,
@@ -884,6 +931,11 @@ impl Preferences {
             "spell_as_you_go = {}\n",
             self.proofing.spell_as_you_go
         ));
+        out.push_str(&format!("grammar_as_you_go = {}\n", self.proofing.grammar_as_you_go));
+        out.push_str(&format!("prompt_as_you_go = {}\n", self.proofing.prompt_as_you_go));
+        out.push_str(&format!("writing_style = {}\n", escape_ini_val(&self.proofing.writing_style)));
+        out.push_str(&format!("writing_formality = {}\n", escape_ini_val(&self.proofing.writing_formality)));
+        out.push_str(&format!("grammar_classes = {}\n", escape_ini_val(&self.proofing.grammar_classes)));
         out.push_str(&format!(
             "quick_correct_enabled = {}\n",
             self.proofing.quick_correct_enabled
@@ -1153,6 +1205,15 @@ impl Preferences {
                 ("proofing", "spell_as_you_go") => {
                     prefs.proofing.spell_as_you_go = parse_bool_val(val).ok_or_else(invalid)?;
                 }
+                ("proofing", "grammar_as_you_go") => {
+                    prefs.proofing.grammar_as_you_go = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "prompt_as_you_go") => {
+                    prefs.proofing.prompt_as_you_go = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "writing_style") => prefs.proofing.writing_style = unescape_ini_val(val),
+                ("proofing", "writing_formality") => prefs.proofing.writing_formality = unescape_ini_val(val),
+                ("proofing", "grammar_classes") => prefs.proofing.grammar_classes = unescape_ini_val(val),
                 ("proofing", "quick_correct_enabled") => {
                     prefs.proofing.quick_correct_enabled =
                         parse_bool_val(val).ok_or_else(invalid)?;
