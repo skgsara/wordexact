@@ -218,7 +218,7 @@ def table(faces: dict, symbols: dict, known: dict[str, set[str]]) -> str:
 
     for name, v in symbols.items():
         out.append(f"face WP Symbols {name}")
-        rows({k: w[len(w) // 2] for k, w in v["widths"].items()})
+        rows({k: w[len(w) // 2] for k, w in v["widths"].items() if w[0] >= 30 and k != "4,34"})
         out.append("")
     for name, v in faces.items():
         widths = {k: next((w for w in ws if w % 2 == 0), ws[0]) for k, ws in v["widths"].items()

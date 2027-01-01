@@ -275,7 +275,10 @@ native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 29
 - `packing`, `qcashflw` and `sign4`: WP's print has 1 page as here; only the page count in WP's window is 2.
 - Four long WP 5.x files (`a155`, `8a07`, `698f`, `1fb0`) make up most of the unequal line ends. For the
   two that were printed, WP's print agrees with wordexact and not with the view WP saved.
-- Imported equations are 5 to 15% too high.
+- Imported equations are no longer too high. In WP's print of `448901` (49 pages, as here) 108 of 127 gaps of
+  more than a line and a half between lines of text have exactly WP's height; the others are 83 to 498
+  too high or too low, in sum 1.4% over WP's. In `190550` WP gives most rows of the tables and some displayed
+  lines more height than wordexact (152 to 312 WPU each); not explained.
 - One file (`2be9`) has footnotes that WP prints as a single line running off the page. This is not imitated.
 - Bullets and symbols of sets 4, 5 and 6 come from fonts of other widths.
 - `planweek`: 2 pages here without Corel's faces, 1 with them; WP's window has 1 and its print 2.

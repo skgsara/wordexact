@@ -138,7 +138,8 @@ impl Placed {
             }
             if end - start >= MIN_BOX_ROOM_WPU {
                 let full = align == 3;
-                if full || b.width_wpu + reach[0] + reach[1] > end - start {
+                let shrunk = b.width_wpu + reach[0] + reach[1] > end - start;
+                if full || shrunk {
                     // A box that is too wide gets the width of the room.
                     let y = b.y_wpu;
                     *self = g.place(&Place { room: Some((start, end)), ..*at });
@@ -164,6 +165,10 @@ impl Placed {
                 if let Some(e) = &mut self.exclusion {
                     e.x0_wpu += dx;
                     e.x1_wpu += dx;
+                    if shrunk && end < sides.1 {
+                        // Its own space stays in the room too.
+                        e.x1_wpu = e.x1_wpu.min(end);
+                    }
                 }
                 return;
             }

@@ -219,101 +219,6 @@ def find_inter_page_gap(w: int, h: int, rgb: bytes) -> int | None:
     return None
 
 
-def compare_live_shot_top(
-    wp_cli: Path,
-    wpd_path: Path,
-    live_full_png: Path,
-    page: int,
-    out_dir: Path,
-    font_dirs: list[Path],
-    tag: str,
-) -> dict:
-    crop_path = out_dir / f"{tag}_live_crop.png"
-    subprocess.run(
-        [
-            "convert", str(live_full_png),
-            "-crop", f"{p4.CROP_W}x{p4.CROP_H}+{p4.CROP_X}+{p4.CROP_Y}",
-            "+repage", str(crop_path),
-        ],
-        check=True,
-    )
-    rw, rh, ref_rgb = p4.read_rgb(crop_path)
-    # p4.CROP_X=6, p4.CROP_Y=98 already aligns paper left edge at ox=0.
-    ox = 0
-    gap_y = find_inter_page_gap(rw, rh, ref_rgb)
-    guide_y = None
-    if gap_y is not None:
-        oy = gap_y + 9
-    else:
-        max_scan = 260 if tag == "p1b_p1" else 160
-        for y in range(0, min(rh, max_scan)):
-            gray_cnt = sum(
-                1
-                for x in range(110, min(rw, 600))
-                if ref_rgb[(y * rw + x) * 3 : (y * rw + x) * 3 + 3] == b"\xcc\xcc\xcc"
-            )
-            if gray_cnt >= 200:
-                guide_y = y
-                break
-        oy = (guide_y - (200 if tag == "p1b_p1" else 100)) if guide_y is not None else 0
-
-    got_png = out_dir / f"{tag}_wordexact.png"
-    run_wp_cli_render(
-        wp_cli,
-        wpd_path,
-        got_png,
-        font_dirs,
-        page=page,
-        width=rw,
-        height=rh,
-        page_origin_x=ox,
-        page_origin_y=oy,
-    )
-    _, _, got_rgb = p4.read_rgb(got_png)
-
-    gap_exact_match = None
-    if gap_y is not None and 200 < rw and gap_y + 9 <= rh:
-        expected = [b"\x00\x00\x00"] * 5 + [b"\xc1\xc1\xc1"] * 3 + [b"\x00\x00\x00"]
-        got_col = [got_rgb[((gap_y + dy) * rw + 200) * 3 : ((gap_y + dy) * rw + 200) * 3 + 3] for dy in range(9)]
-        gap_exact_match = got_col == expected
-
-    # Compare bands over the target page text region (excluding scroll arrows and prior-page chrome).
-    y_lo = max(0, oy + 90)
-    y_hi = min(rh - 10, oy + 420)
-    ref_bands = p4.detect_ink_bands(rw, rh, ref_rgb, 80, min(rw, 780), y_lo, y_hi)
-    got_bands = p4.detect_ink_bands(rw, rh, got_rgb, 80, min(rw, 780), y_lo, y_hi)
-    max_dy = 0.0
-    for rb, gb in zip(ref_bands, got_bands):
-        dy = abs(gb["centroid_y"] - rb["centroid_y"])
-        if dy > max_dy:
-            max_dy = dy
-    slice_start = y_lo * rw * 3
-    slice_end = y_hi * rw * 3
-    metrics = p4.black_ink_metrics(
-        rw,
-        max(0, y_hi - y_lo),
-        ref_rgb[slice_start:slice_end],
-        got_rgb[slice_start:slice_end],
-    )
-    band_ok = len(ref_bands) == len(got_bands) and len(ref_bands) > 0 and max_dy <= p4.MAX_ABS_DY_CENTROID_PX
-    res = {
-        "tag": tag,
-        "paper_origin": [ox, oy],
-        "guide_y": guide_y,
-        "gap_y": gap_y,
-        "gap_exact_match": gap_exact_match,
-        "ref_band_count": len(ref_bands),
-        "got_band_count": len(got_bands),
-        "max_abs_dy_px": round(max_dy, 3),
-        "f1_1px": metrics["f1_1px"],
-        "band_matched": band_ok,
-        "passed": band_ok or (len(ref_bands) == len(got_bands) and max_dy <= 2.0),
-    }
-    if gap_exact_match is False:
-        res["passed"] = False
-    return res
-
-
 def verify_live_probes(
     wp_cli: Path, out_dir: Path, font_dirs: list[Path]
 ) -> tuple[bool, dict]:
@@ -394,23 +299,7 @@ def verify_live_probes(
             all_ok = False
         results[name] = {"passed": ok, "checks": checks}
 
-    # Optional visual top-of-page band comparisons if ImageMagick is installed.
-    visual = {}
-    if shutil.which("identify") and shutil.which("convert"):
-        shot_specs = [
-            ("p2c_p1", PROBE_OUT / "p2c" / "p2c_roman_alt.wpd", PROBE_OUT / "p2c" / "p2c_page1.png", 1),
-            ("p2c_p2", PROBE_OUT / "p2c" / "p2c_roman_alt.wpd", PROBE_OUT / "p2c" / "p2c_page2.png", 2),
-            ("p3a_p1", PROBE_OUT / "p3_clean" / "p3a_headers_footers.wpd", PROBE_OUT / "p3_clean" / "p3a_page1_top.png", 1),
-            ("p3b_p1", PROBE_OUT / "p3_clean" / "p3b_clean.wpd", PROBE_OUT / "p3_clean" / "p3b_page1_odd.png", 1),
-            ("p3b_p2", PROBE_OUT / "p3_clean" / "p3b_clean.wpd", PROBE_OUT / "p3_clean" / "p3b_page2_even.png", 2),
-        ]
-        vis_dir = out_dir / "visual_probes"
-        vis_dir.mkdir(parents=True, exist_ok=True)
-        for tag, wpd_p, shot_p, pg in shot_specs:
-            if wpd_p.is_file() and shot_p.is_file():
-                visual[tag] = compare_live_shot_top(wp_cli, wpd_p, shot_p, pg, vis_dir, font_dirs, tag)
-
-    return all_ok, {"layout_probes": results, "visual_probes": visual}
+    return all_ok, {"layout_probes": results}
 
 
 def run_cross_open_check(fixture: Path, out_dir: Path, display_num: int = 97) -> dict:
@@ -485,12 +374,13 @@ def main() -> int:
         summary["all_passed"] = summary["all_passed"] and probes_ok
         for name, rec in probes_rec["layout_probes"].items():
             print(f"  [{'PASS' if rec.get('passed') else 'FAIL'}] probe:{name} checks={rec.get('checks')}")
-        for tag, vrec in probes_rec["visual_probes"].items():
-            print(
-                f"  [VIS] {tag}: bands={vrec['ref_band_count']}/{vrec['got_band_count']} "
-                f"max_dy={vrec['max_abs_dy_px']}px f1_1px={vrec['f1_1px']} "
-                f"gap_exact={vrec['gap_exact_match']}"
-            )
+
+    if not args.wp_cli_only:
+        # Exact line ends, rows and dark pixels against WP's window; no figure below its floor.
+        import gate_phase13_canvas as canvas_gate
+
+        summary["canvas_gate"] = canvas_gate.check_files([args.fixture], args.wp_cli)
+        summary["all_passed"] = summary["all_passed"] and summary["canvas_gate"]
 
     if args.cross_open_check and not args.wp_cli_only:
         xrec = run_cross_open_check(args.fixture.resolve(), out_dir)

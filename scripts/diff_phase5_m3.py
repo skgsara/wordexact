@@ -531,61 +531,10 @@ def run_live_oracle(wp_cli: Path, fixture: Path, out_dir: Path, font_dirs: list[
 
     shots = sorted(p.name for p in xdir.glob("*.png"))
 
-    # 2. Compare wordexact embedded-PDF 100 DPI rasters vs live xwp Page 1 screenshots across fixtures.
-    vis_fixtures = [
-        ("phase2_gate", REPO_ROOT / "tests" / "fixtures" / "phase2_gate.wpd", 90, 520),
-        ("phase5_multipage", REPO_ROOT / "tests" / "fixtures" / "phase5_multipage.wpd", 90, 480),
-        ("phase5_m2", REPO_ROOT / "tests" / "fixtures" / "phase5_m2_tables_cols_styles.wpd", 90, 480),
-        ("phase5_m3", fixture, 90, 500),
-    ]
-    visual_cmp: dict[str, dict] = {}
-    if gs_exe:
-        for tag, wpd_p, y_lo, y_hi in vis_fixtures:
-            if not wpd_p.is_file():
-                continue
-            fdir = live_dir / f"vis_{tag}"
-            fdir.mkdir(parents=True, exist_ok=True)
-            if tag == "phase5_m3":
-                live_png = xdir / "p1_live.png"
-            else:
-                with Wp81DockerSession(wpd_p, fdir, display_num=96, screen="1024x768x24", wait_secs=5.5) as wp:
-                    wp.click(108, 205, wait=0.4)
-                    wp.key("ctrl+Home", wait=0.6)
-                    wp.key("ctrl+Home", wait=0.6)
-                    live_png = wp.shot("live_p1.png")
-            pdf_out = fdir / f"{tag}_embed.pdf"
-            run_export(wp_cli, "export-pdf", wpd_p, pdf_out, font_dirs, ["--embed-fonts"])
-            gs_pages = gs_render_pages(gs_exe, pdf_out, fdir / "gs_100", 100)
-            # Crop live xwp screenshot document area (CROP_W x CROP_H + CROP_X + CROP_Y)
-            crop_live = fdir / "live_crop.png"
-            subprocess.run(
-                ["convert", str(live_png), "-crop", f"{p4.CROP_W}x{p4.CROP_H}+{p4.CROP_X}+{p4.CROP_Y}", "+repage", str(crop_live)],
-                check=True,
-            )
-            crop_pdf = fdir / "pdf_crop.png"
-            subprocess.run(
-                ["convert", str(gs_pages[0]), "-crop", f"{p4.CROP_W}x{p4.CROP_H}+0+0", "+repage", str(crop_pdf)],
-                check=True,
-            )
-            rw, rh, ref_rgb = p4.read_rgb(crop_live)
-            _, _, got_rgb = p4.read_rgb(crop_pdf)
-            s0 = max(0, y_lo) * rw * 3
-            s1 = min(rh, y_hi) * rw * 3
-            metrics = p4.black_ink_metrics(rw, max(0, min(rh, y_hi) - max(0, y_lo)), ref_rgb[s0:s1], got_rgb[s0:s1])
-            visual_cmp[tag] = {
-                "f1_1px": metrics["f1_1px"],
-                "precision_1px": metrics["precision_1px"],
-                "recall_1px": metrics["recall_1px"],
-                "ref_ink_px": metrics["ref_ink_px"],
-                "got_ink_px": metrics["got_ink_px"],
-                "passed": metrics["f1_1px"] >= 0.70,
-            }
-
     return {
         "skipped": False,
         "cross_open_shots": shots,
         "cross_open_ok": all((xdir / s).is_file() and (xdir / s).stat().st_size > 0 for s in ["p1_live.png", "p1_reveal.png", "p2_live.png", "p3_live.png"]),
-        "visual_vs_embed_pdf": visual_cmp,
     }
 
 
@@ -641,11 +590,12 @@ def main() -> int:
             summary["live"] = live_rec
             if not live_rec.get("skipped"):
                 print(f"  [{'PASS' if live_rec['cross_open_ok'] else 'FAIL'}] cross_open shots={live_rec['cross_open_shots']}")
-                for tag, vr in live_rec["visual_vs_embed_pdf"].items():
-                    print(
-                        f"  [VIS-PDF] {tag}: f1_1px={vr['f1_1px']} prec={vr['precision_1px']} "
-                        f"rec={vr['recall_1px']} ink={vr['ref_ink_px']}/{vr['got_ink_px']}"
-                    )
+                # Exact line ends, rows and dark pixels against WP's window; no figure below its floor.
+                # What is exported is compared with WP's own print by compare_print.py.
+                import gate_phase13_canvas as canvas_gate
+
+                live_rec["canvas_gate"] = canvas_gate.check_files([fixture], wp_cli)
+                summary["all_passed"] = summary["all_passed"] and live_rec["canvas_gate"]
                 summary["all_passed"] = summary["all_passed"] and live_rec["cross_open_ok"]
 
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

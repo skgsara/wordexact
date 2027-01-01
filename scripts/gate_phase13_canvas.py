@@ -25,6 +25,7 @@ WP's pictures are taken once (wp_window.py, about 2 s a page) and kept in the gi
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -164,12 +165,28 @@ def main() -> int:
     ap.add_argument("--diff", type=Path, help="directory for pictures of the differences")
     ap.add_argument("--display", type=int, default=110)
     ap.add_argument("--verbose", action="store_true")
-    a = ap.parse_args()
+    ap.add_argument("--files", nargs="+", type=Path, help="these documents in place of the fixtures; floors by file name")
+    return gate(ap.parse_args())
+
+
+def check_files(files: list[Path], cli: Path, display: int = 110) -> bool:
+    """For the phase scripts: no figure of `files` is below its floor."""
+    a = argparse.Namespace(wp_cli=cli, zoom=[100], only=None, corel_fonts=False, lift=False, diff=None,
+                           display=display, verbose=False, files=files)
+    return gate(a) == 0
+
+
+def gate(a: argparse.Namespace) -> int:
     cli = a.wp_cli.resolve()
-    env, cwd = dict(os.environ), None
-    files = [f["path"] for f in CP.collect(["fixtures"]) if not a.only or a.only in f["name"]]
-    shown = {f["path"]: f for f in CP.collect(["fixtures"])}
-    printed = {f: CP.read_wp(CP.cached(shown[f])) for f in files}
+    env = dict(os.environ)
+    if a.files:
+        docs = [{"set": "files", "name": p.name, "path": p.resolve(), "sha": hashlib.sha256(p.read_bytes()).hexdigest()}
+                for p in a.files]
+    else:
+        docs = [f for f in CP.collect(["fixtures"]) if not a.only or a.only in f["name"]]
+    CP.print_missing(docs, f"wordexact_canvas_gate_{os.getpid()}", (0, 1))
+    files = [f["path"] for f in docs]
+    printed = {f["path"]: CP.read_wp(CP.cached(f)) for f in docs}
     todo = [(f, z, p) for f in files for z in a.zoom for p in range(1, min(MAX_PAGES, len(printed[f])) + 1)]
     pics = W.capture(todo, a.display, cli)
     floors = json.loads(FLOORS.read_text()) if FLOORS.is_file() else {}
