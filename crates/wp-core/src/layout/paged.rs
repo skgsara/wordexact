@@ -764,11 +764,12 @@ impl PagedLayout {
         self.ensure_page(usize::MAX, doc, metrics);
         let mut out = SaveLayout::default();
         out.pages = self.head.len();
-        let tokens = doc.tokens().iter().enumerate();
-        let codes: Vec<usize> = tokens
-            .filter(|(_, t)| needs_place(t))
-            .map(|(i, _)| i)
-            .collect();
+        let mut codes: Vec<usize> = Vec::new();
+        doc.tokens().iter().enumerate().for_each(|(i, t)| {
+            if needs_place(t) {
+                codes.push(i);
+            }
+        });
         for p in 0..self.head.len() {
             let Some((first, last)) = self.head[p].text else {
                 continue;

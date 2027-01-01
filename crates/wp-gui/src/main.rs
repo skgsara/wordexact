@@ -284,7 +284,7 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
             let (mut doc, format) = wp_core::import_document(&bytes, None, Some(path), None)
                 .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
             wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
-            first_file = Some((path.clone(), format, wp_core::sha256_hex(&bytes), stamp));
+            first_file = Some((path.clone(), format, wp_core::content_mark(&bytes), stamp));
             doc
         }
         None => seed_document(),

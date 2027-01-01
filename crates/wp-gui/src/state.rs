@@ -110,8 +110,9 @@ pub struct DocumentSession {
     file_path: Option<PathBuf>,
     /// Format of the file at `file_path` (what "Save" would overwrite).
     disk_format: wp_core::DocumentFormat,
-    /// SHA-256 of the file at `file_path` as this document last read or wrote it.
-    disk_digest: Option<String>,
+    /// Mark (`wp_core::content_mark`) of the file at `file_path` as this document last read or
+    /// wrote it.
+    disk_digest: Option<FileMark>,
     /// Size and time of that file right after it was read or written. While they are the same,
     /// the file need not be read again to know that nobody else has changed it.
     disk_stamp: Option<DiskStamp>,
@@ -668,7 +669,7 @@ impl AppState {
         &mut self,
         path: PathBuf,
         format: wp_core::DocumentFormat,
-        digest: String,
+        digest: FileMark,
         stamp: Option<DiskStamp>,
     ) {
         let s = self.active_mut();
@@ -3439,7 +3440,7 @@ impl AppState {
         let s = self.active_mut();
         s.document = doc;
         s.file_path = Some(path.to_path_buf());
-        s.disk_digest = Some(sha256_hex(&bytes));
+        s.disk_digest = Some(wp_core::content_mark(&bytes));
         s.disk_stamp = disk_stamp(path, bytes.len());
         s.dirty = false;
         s.selection_anchor = None;
@@ -3470,7 +3471,7 @@ impl AppState {
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         let s = self.active_mut();
         s.file_path = Some(path.to_path_buf());
-        s.disk_digest = Some(sha256_hex(&bytes));
+        s.disk_digest = Some(wp_core::content_mark(&bytes));
         s.disk_stamp = disk_stamp(path, bytes.len());
         s.dirty = false;
         let name = path
@@ -3607,7 +3608,7 @@ impl AppState {
             self.next_untitled_num += 1;
             session.file_path = Some(path.to_path_buf());
             session.disk_format = fmt;
-            session.disk_digest = Some(sha256_hex(&bytes));
+            session.disk_digest = Some(wp_core::content_mark(&bytes));
             session.disk_stamp = stamp;
             session.password = file_password;
             self.sessions.push(session);
@@ -3619,7 +3620,7 @@ impl AppState {
             s.document = doc;
             s.file_path = Some(path.to_path_buf());
             s.disk_format = fmt;
-            s.disk_digest = Some(sha256_hex(&bytes));
+            s.disk_digest = Some(wp_core::content_mark(&bytes));
             s.disk_stamp = stamp;
             s.password = file_password;
             s.recovered = None;
@@ -3904,7 +3905,7 @@ impl AppState {
         let s = self.active_mut();
         s.file_path = Some(path.to_path_buf());
         s.disk_format = fmt;
-        s.disk_digest = Some(sha256_hex(&bytes));
+        s.disk_digest = Some(wp_core::content_mark(&bytes));
         s.disk_stamp = disk_stamp(path, bytes.len());
         s.password = if fmt == wp_core::DocumentFormat::WpdEncrypted {
             encrypt_password.map(str::to_string)
@@ -4356,7 +4357,7 @@ impl AppState {
         let password = self.active().password.clone();
         let disk = {
             let s = self.active();
-            s.disk_digest.clone().map(|d| (s.disk_format, d))
+            s.disk_digest.map(|d| (s.disk_format, d))
         };
         let mut save_warning = None;
         let mut reveal_flag = self.active().show_reveal_codes;
@@ -5059,22 +5060,27 @@ fn same_stamp(meta: &fs::Metadata, stamp: Option<DiskStamp>) -> bool {
     fine && meta.len() == len && now == time
 }
 
-/// Whether the regular file at `path` has other contents than those with SHA-256 `digest`.
+/// What is kept of a file's contents to see later whether somebody else has changed it: a
+/// 128-bit mark that is not cryptographic. A change that nobody hides gives another mark; a
+/// file made on purpose to have the same mark would be taken for unchanged.
+pub type FileMark = [u64; 2];
+
+/// Whether the regular file at `path` has other contents than those with the mark `digest`.
 /// One that cannot be read counts as different. The file is read only if its size or time are
 /// not those of `stamp`.
-fn differs_on_disk(path: &Path, digest: &str, stamp: Option<DiskStamp>) -> bool {
+fn differs_on_disk(path: &Path, digest: &FileMark, stamp: Option<DiskStamp>) -> bool {
     let Some(meta) = fs::metadata(path).ok().filter(|m| m.is_file()) else {
         return false;
     };
-    !same_stamp(&meta, stamp) && fs::read(path).map_or(true, |bytes| sha256_hex(&bytes) != digest)
+    !same_stamp(&meta, stamp) && fs::read(path).map_or(true, |bytes| wp_core::content_mark(&bytes) != *digest)
 }
 
 /// File a macro's current document belongs to, and the revision that file holds.
 struct MacroFileState {
     path: Option<String>,
     password: Option<String>,
-    /// Format and SHA-256 of that file when the document was last read from it or written to it.
-    disk: Option<(wp_core::DocumentFormat, String)>,
+    /// Format and mark of that file when the document was last read from it or written to it.
+    disk: Option<(wp_core::DocumentFormat, FileMark)>,
     clean_rev: Option<(u64, u64)>,
     /// The macro opened, saved or created the document.
     file_changed: bool,
@@ -5151,7 +5157,7 @@ impl MacroHost for GuiMacroHost<'_> {
             .map(Path::new)
             .filter(|p| p.is_file())
             .and_then(|p| Some((p, fs::read(p).ok()?)))
-            .map(|(p, bytes)| (wp_core::detect_format(&bytes, Some(p)), sha256_hex(&bytes)));
+            .map(|(p, bytes)| (wp_core::detect_format(&bytes, Some(p)), wp_core::content_mark(&bytes)));
         self.file.path = path;
         self.file.file_changed = true;
         self.file.clean_rev = Some((self.doc.doc_id(), self.doc.revision()));
