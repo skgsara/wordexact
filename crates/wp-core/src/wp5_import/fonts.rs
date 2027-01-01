@@ -146,7 +146,13 @@ fn descriptor(metrics: &[u8]) -> Vec<u8> {
     } else if metrics[9] & 0x10 != 0 {
         (0x29, [0x11, 0x09], 0x18)
     } else {
-        (0x2C, [0x16, 0x41], 0x14)
+        // Fonts without this bit get the kind of the line printer's face, and WP prints them in Courier.
+        if metrics[11] & 0x10 != 0 { (0x2C, [0x16, 0x41], 0x14) } else { (0x30, [0x16, 0x41], 0x24) }
+    };
+    let class = match metrics[9] {
+        b if b & 0x04 != 0 => 0x15,
+        b if b & 0x10 != 0 => 0x11,
+        _ => 0x10,
     };
     let bold = metrics[11] & 0x20 != 0;
     let italic = metrics[11] & 0x08 != 0;
@@ -154,7 +160,7 @@ fn descriptor(metrics: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&metrics[..8]);
     out.extend_from_slice(&family);
     out.extend_from_slice(&[0, 0, 0, if bold { 0x90 } else { 0x60 }, u8::from(italic), kind]);
-    out.extend_from_slice(&[family[0], 0, 0x00, 0x10]);
+    out.extend_from_slice(&[class, 0, 0x00, 0x10]);
     out
 }
 
