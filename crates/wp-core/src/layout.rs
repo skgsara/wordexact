@@ -2457,6 +2457,18 @@ fn finalize_line_into(
     );
 }
 
+/// How far a raised (negative) or lowered letter stands from the baseline of a line that reaches
+/// `depth_wpu` below it. WP's print uses the full share of the size. Its window is nearer to the baseline by
+/// what the small letter itself needs less below it: 60 in place of 78 WPU for a superscript in 12
+/// point Roman-WP.
+fn raised(item: &PendingItem, depth_wpu: i32) -> i32 {
+    if item.y_shift_wpu == 0 || printed::active() {
+        return item.y_shift_wpu;
+    }
+    let less = (depth_wpu + item.line_metrics.descender_wpu).max(0);
+    item.y_shift_wpu.signum() * (item.y_shift_wpu.abs() - less).max(0)
+}
+
 /// Justifying widens the spaces of a line by up to this much. What is left then goes between all
 /// characters. Measured in WP's PostScript: 400 (Courier) to 427 (24-point Times).
 const MAX_SPACE_STRETCH_WPU: i64 = 415;
@@ -2480,8 +2492,9 @@ fn finalize_line_core(
     mut hyperlinks_out: Option<(&mut Vec<LayoutHyperlink>, &[crate::codes::HyperlinkDef])>,
 ) {
     let hard_end = matches!(ended_by, LineBreakKind::HardReturn);
-    let (line_height_wpu, baseline_rel_wpu, _) =
+    let (line_height_wpu, baseline_rel_wpu, plain_height_wpu) =
         line_height_and_baseline(&items, spacing_fp16, fallback_metrics, hard_end);
+    let depth_wpu = plain_height_wpu - baseline_rel_wpu;
     // WP 8.1 places the line's leading above the baseline (baseline sits descender height
     // above the bottom of the line box), verified within < 0.7 px across all 3 gate fixtures.
     let baseline_y_wpu = *y_top_wpu + baseline_rel_wpu;
@@ -2694,7 +2707,7 @@ fn finalize_line_core(
                     ch,
                     style: style.clone(),
                     x_wpu: gx,
-                    baseline_y_wpu: baseline_y_wpu + it.y_shift_wpu,
+                    baseline_y_wpu: baseline_y_wpu + raised(it, depth_wpu),
                     advance_wpu,
                     is_space: matches!(it.kind, PendingKind::Space | PendingKind::HardSpace),
                     underline: dec.underline,

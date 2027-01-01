@@ -3359,7 +3359,7 @@ impl AppState {
         let doc_h = rv.split_y_px.max(24) as i32;
         let line_px = rv
             .scale
-            .scale_i32(wp_core::Wpu(224).to_pixels(self.config.dpi))
+            .wpu_to_px(224, self.config.dpi)
             .max(12);
         (doc_h / line_px).max(1) as usize
     }

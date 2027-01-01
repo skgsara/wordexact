@@ -518,6 +518,22 @@ impl FontCatalog {
     /// The glyph from `crate::t1`, or `None` where that rasterizer does not apply: the font is
     /// not Type 1, has no such glyph, or the size is above 400 pixels per em.
     fn rasterize_t1(&self, slot_id: usize, size_50pt: u32, dpi: u32, slanted: bool, ch: char) -> Option<CachedGlyph> {
+        let (font, name, ppem) = self.t1_glyph(slot_id, size_50pt, dpi, ch)?;
+        mono_glyph(&crate::t1::SizedFont::new(&font, ppem, slanted)?.rasterize(name)?)
+    }
+
+    /// The glyph of text with the Outline attribute: a line one pixel thick along its contours, as in
+    /// WP 8.1's window. `None` where `crate::t1` does not apply.
+    pub(crate) fn contour_glyph(&self, style: &FontStyle, dpi: u32, ch: char) -> Option<CachedGlyph> {
+        let slot_id = self.resolve_slot(style)?;
+        let (font, name, ppem) = self.t1_glyph(slot_id, style.size_50pt, dpi, ch)?;
+        let polygons =
+            crate::t1::SizedFont::new(&font, ppem, self.is_slanted(slot_id, style))?.polygons(name)?;
+        mono_glyph(&crate::t1::contour::draw(&polygons)?)
+    }
+
+    /// What `crate::t1` needs for a character: the font, the name of the glyph and the pixels per em.
+    fn t1_glyph(&self, slot_id: usize, size_50pt: u32, dpi: u32, ch: char) -> Option<(Rc<crate::t1::Font>, &'static str, u32)> {
         use crate::t1;
         let ppem = t1::hints::Scale::ppem_for(size_50pt, dpi);
         if ppem == 0 || ppem > t1::MAX_PPEM {
@@ -544,15 +560,7 @@ impl FontCatalog {
             .filter(|n| font.charstrings.contains_key(*n))
             .or_else(|| unicode_to_adobe_glyph_name(ch).filter(|n| font.charstrings.contains_key(*n)))
             .or_else(|| bundled_fonts::extra_glyph_name(ch).filter(|n| font.charstrings.contains_key(*n)))?;
-        let bm = t1::SizedFont::new(&font, ppem, slanted)?.rasterize(name)?;
-        let row_stride = u16::try_from(bm.stride()).ok()?;
-        Some(CachedGlyph {
-            width: u16::try_from(bm.width).ok()?,
-            height: u16::try_from(bm.height).ok()?,
-            bitmap_left: i16::try_from(bm.left).ok()?,
-            bitmap_top: i16::try_from(bm.top).ok()?,
-            pixels: GlyphPixels::Mono1Bit { row_stride, bits: bm.bits.into_boxed_slice() },
-        })
+        Some((font, name, ppem))
     }
 
     /// Return the linked FreeType `(major, minor, patch)` version, if initialized.
@@ -1244,6 +1252,19 @@ fn procedural_to_cached(
         bitmap_left: pg.bitmap_left.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
         bitmap_top: pg.bitmap_top.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
         pixels,
+    })
+}
+
+fn mono_glyph(bm: &crate::t1::Bitmap) -> Option<CachedGlyph> {
+    Some(CachedGlyph {
+        width: u16::try_from(bm.width).ok()?,
+        height: u16::try_from(bm.height).ok()?,
+        bitmap_left: i16::try_from(bm.left).ok()?,
+        bitmap_top: i16::try_from(bm.top).ok()?,
+        pixels: GlyphPixels::Mono1Bit {
+            row_stride: u16::try_from(bm.stride()).ok()?,
+            bits: bm.bits.clone().into_boxed_slice(),
+        },
     })
 }
 

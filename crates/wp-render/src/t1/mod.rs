@@ -5,6 +5,7 @@
 //! pixels per em. `tests/wp_glyphs.rs` compares the result with bitmaps made by WP itself.
 
 pub mod charstring;
+pub(crate) mod contour;
 pub mod eexec;
 pub mod fill;
 pub mod fixed;

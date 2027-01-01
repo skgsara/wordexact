@@ -64,6 +64,11 @@ def common(a: list[int], b: list[int], shift: int = 0) -> int:
     return sum((r & b[i - shift]).bit_count() for i, r in enumerate(a) if r and 0 <= i - shift < len(b))
 
 
+def side_scroll(wp: list[int], us: list[int]) -> int:
+    """How many columns WP's window is scrolled to the right."""
+    return max(range(0, 900), key=lambda s: (common(wp, [r >> s for r in us]), -s))
+
+
 def page_shift(wp: list[int], us: list[int]) -> int:
     """How far WP's window is scrolled: the shift at which the pictures agree best."""
     best = max(range(-1100, 1101), key=lambda s: (common(wp[::1], us, s), -abs(s)))
@@ -87,25 +92,36 @@ def measure(wpd: Path, zoom: int, pages: int, pics: dict, cli: Path, env: dict, 
     bad = []
     q = (2400 + zoom) // (2 * zoom)  # WPU to a pixel (docs/re/29, 6.1)
     w, h = W.AREA[2], W.AREA[3]
+    wide = w if zoom <= 100 else w + 900
+    scroll = 0
     for page in range(1, pages + 1):
         wp = ink_rows(pics[wpd, zoom, page], W.AREA)
-        us = ink_rows(render(cli, wpd, zoom, page, env, tmp, (w, h)), (0, 0, w, h))
+        us = ink_rows(render(cli, wpd, zoom, page, env, tmp, (wide, h)), (0, 0, wide, h))
+        if zoom > 100:
+            scroll = side_scroll(wp, us) if page == 1 else scroll
+            us = [(r >> scroll) & ((1 << w) - 1) for r in us]
+            wp, us = wp[:h - 25], us[:h - 25]  # WP's second scroll bar is below
+        elif zoom < 100 and page <= len(layout["pages"]):
+            # Beside and below the paper there is more than paper.
+            paper = layout["pages"][page - 1]
+            right, below = paper["page_width_wpu"] // q - 1, paper["page_height_wpu"] // q - 1
+            wp, us = ([r & ((1 << right) - 1) if y < below or page > 1 else 0 for y, r in enumerate(x)] for x in (wp, us))
         shift = 0 if page == 1 else page_shift(wp, us)
         both = common(wp, us, shift)
         got["ink"] += both
         got["wp_ink"] += count(wp)
-        seen = [r for i, r in enumerate(us) if 0 <= i + shift < h]
+        seen = [r for i, r in enumerate(us) if 0 <= i + shift < len(wp)]
         got["our_ink"] += count(seen)
         for ln in layout["pages"][page - 1]["lines"] if page <= len(layout["pages"]) else []:
             if not ln["text"].strip():
                 continue
             top, bottom = ln["y_top_wpu"] // q, (ln["y_top_wpu"] + ln["line_height_wpu"]) // q + 1
-            if top + shift < 3 or bottom + shift > h - 3:
+            if top + shift < 3 or bottom + shift > len(wp) - 3:
                 continue
             part = us[top:bottom]
             # Only as wide as the line: another column may stand beside it.
-            x0 = max(0, ln["x_start_wpu"] // q - 2)
-            x1 = min(w, (ln["x_start_wpu"] + ln["width_wpu"]) // q + 3)
+            x0 = min(w, max(0, ln["x_start_wpu"] // q - 2 - scroll))
+            x1 = max(x0, min(w, (ln["x_start_wpu"] + ln["width_wpu"]) // q + 3 - scroll))
             mask = ((1 << x1) - 1) ^ ((1 << x0) - 1)
             part = [r & mask for r in part]
             if not count(part):

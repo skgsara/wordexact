@@ -80,7 +80,7 @@ def run_cli(commands: list[dict]) -> None:
         sys.exit(f"wp-cli json failed: {r.stderr[-300:]}{r.stdout[-300:]}")
 
 
-def document(face: str, sizes: tuple[int, ...], chars: list[tuple[int, int]], dest: Path) -> None:
+def document(face: str, sizes: tuple[int, ...], chars: list[tuple[int, int]], dest: Path, plain: bool = False) -> None:
     cmds = []
     for s in sizes:
         cmds += [{"cmd": "insert_font_face", "family": FOR_WP.get(face, face), "size_pt": s / 50},
@@ -94,7 +94,7 @@ def document(face: str, sizes: tuple[int, ...], chars: list[tuple[int, int]], de
     lines = b"\xCC".join(b"".join(enc[k:k + 6]) for k in range(0, len(enc), 6))
     body = bytearray(parts[0])
     for s, rest in zip(sizes, parts[1:]):
-        body += (b"x\xCCx" if s in LINE_SIZES else lines) + rest
+        body += (b"x\xCCx" if s in LINE_SIZES and not plain else lines) + rest
     out = bytearray(data[:start] + body)
     if C.u32(out, 20):
         out[20:24] = len(out).to_bytes(4, "little")
@@ -131,12 +131,66 @@ def first_lines(ps: Path) -> dict[int, tuple[int, int]]:
     return {s: (ys[0] - 1200, ys[1] - ys[0]) for s, ys in zip(LINE_SIZES, pages)}
 
 
+DASH_SIZES = (450, 500, 550, 600, 650, 700, 720, 800, 900, 1000, 1100, 1200)
+SYMBOL_SETS = {1: range(0, 242), 4: range(0, 103), 5: range(0, 255), 6: range(0, 239), 7: range(0, 230),
+               8: range(0, 219), 10: range(0, 250)}
+
+
+def print_dashes(faces: list[str], container: str) -> dict:
+    """Width of the em dash, which WP gives another share of the size above 24 point than below:
+    from sizes up to 24 point only."""
+    out = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        docs = {(f, s): Path(tmp) / f"{i}_{s}.wpd" for i, f in enumerate(faces) for s in DASH_SIZES}
+        for (f, s), d in docs.items():
+            document(f, (s,), [(4, 34)], d, plain=True)
+        got = P.print_files(list(docs.values()), Path(tmp) / "ps", timeout=12, name=container)
+        for f in faces:
+            found = {s: letters(got[docs[f, s]], 1) for s in DASH_SIZES}
+            first = next((v[0][0] for v in found.values() if v), "")
+            out[f] = solve(re.sub(r"\d{4,}$", "", first), DASH_SIZES, found, [(4, 34)]).get((4, 34), [])
+            print(f"{f}: em dash {out[f]}", flush=True)
+    return out
+
+
+def print_symbols(face: str, container: str) -> dict:
+    """Widths of the characters of WP's sets that `face` takes from symbol fonts, and the names of these."""
+    chars = [(st, n) for st, r in SYMBOL_SETS.items() for n in r]
+    groups = [chars[k:k + 24] for k in range(0, len(chars), 24)]
+    sizes, widths, fonts = SIZES[:4], {}, {}
+    with tempfile.TemporaryDirectory() as tmp:
+        docs = {(k, s): Path(tmp) / f"{k}_{s}.wpd" for k in range(len(groups)) for s in sizes}
+        for (k, s), d in docs.items():
+            document(face, (s,), groups[k], d)
+        got = P.print_files(list(docs.values()), Path(tmp) / "ps", timeout=12, name=container)
+        for k, group in enumerate(groups):
+            found = {s: letters(got[docs[k, s]], len(group)) for s in sizes}
+            if not all(found.values()):
+                print(f"{face}: {group[0]} to {group[-1]} not printed", flush=True)
+                continue
+            for i, ch in enumerate(group):
+                name = re.sub(r"\d{4,}$", "", found[sizes[0]][i][0])
+                fonts[f"{ch[0]},{ch[1]}"] = name
+                one = solve(name, sizes, {s: [found[s][i]] for s in sizes}, [ch])
+                if ch in one:
+                    widths[f"{ch[0]},{ch[1]}"] = one[ch]
+    print(f"{face}: {len(widths)} characters from {sorted(set(fonts.values()))}", flush=True)
+    return {"widths": widths, "fonts": fonts}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--faces", nargs="+", default=FACES)
     ap.add_argument("--json", type=Path, help="keep everything that was read, by face")
     ap.add_argument("--container", default=f"wx3_canvas_faces_{os.getpid()}")
+    ap.add_argument("--only", choices=("faces", "dash", "symbols"), default="faces", help="what to measure")
     args = ap.parse_args()
+    if args.only == "dash":
+        args.json.write_text(json.dumps(print_dashes(args.faces, args.container)))
+        return 0
+    if args.only == "symbols":
+        args.json.write_text(json.dumps({f: print_symbols(f, args.container) for f in args.faces}))
+        return 0
     # WP stops in the middle of a print at an accented capital of most Bitstream faces, so these are
     # measured in WP's own faces only; elsewhere the letter without its accent has to do.
     groups = [CHARS + [(4, n) for n in range(0, 103)], accented(range(0xE0, 0x100)), accented(range(0xC0, 0xE0))]
