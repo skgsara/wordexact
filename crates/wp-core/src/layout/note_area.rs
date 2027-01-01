@@ -74,6 +74,12 @@ impl Messages<'_> {
     /// `tail`, and a line with the number of the note and `(...continued)` in front of that.
     fn add(&self, head: &mut Vec<LayoutLine>, tail: &mut Vec<LayoutLine>) {
         let Some(first) = head.first().cloned() else { return };
+        // A page so short that the messages would take the room of every line of the note goes
+        // without them; otherwise the note would never end.
+        let goes_on = first.glyphs.iter().map(|g| g.ch).collect::<String>().ends_with(CONTINUED);
+        if goes_on && head.len() < 3 {
+            return;
+        }
         if let Some(mut message) = self.line(CONTINUES).filter(|_| head.len() > 1) {
             let mut last = head.remove(head.len() - 1);
             let end = message.glyphs.last().map_or(0, |g| g.x_wpu + g.advance_wpu);

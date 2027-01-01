@@ -7,7 +7,7 @@ use crate::line_number::LineNumbering;
 use std::ops::Range;
 
 /// Leftmost place the printer of a new document can print at; no number starts further left.
-const PRINTER_LEFT_EDGE_WPU: i32 = 348;
+const PRINTER_LEFT_EDGE_WPU: i32 = 360;
 
 /// Line numbering at a place of the text.
 #[derive(Debug, Clone, PartialEq, Eq)]

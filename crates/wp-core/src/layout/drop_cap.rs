@@ -7,10 +7,14 @@ use crate::codes::BoxWrapType;
 use crate::drop_cap::DropCap;
 use crate::native_graphics::{read_border, read_fill, Border, LineStyle};
 
-/// Space between a border or fill and the letters, at the sides and above and below.
-const INSIDE_WPU: (i32, i32) = (64, 62);
-/// Space between a border or fill and the text on its right.
-const OUTSIDE_WPU: i32 = 37;
+/// Leftmost place of the letters: WP's printer reaches no further.
+const PRINTER_LEFT_EDGE_WPU: i32 = 360;
+
+/// Space between a border or fill and the letters, at the sides and above and below: a tenth of
+/// the height, at the sides in steps of a 300th of an inch.
+fn inside_wpu(height: i32) -> (i32, i32) {
+    ((height + 20) / 40 * 4, height / 10)
+}
 
 /// Large letters that stand on the page beside the line `line`.
 pub(super) struct PlacedCap {
@@ -113,8 +117,8 @@ pub(super) fn place(
     let framed = border.is_some() || fill.is_some();
     let border = border.unwrap_or_else(Border::default);
     let edge = |e: usize| border.edges[e].as_ref().map_or(0, LineStyle::thickness);
-    let (side, above) = if framed { INSIDE_WPU } else { (0, 0) };
-    let letter_height = (height - edge(2) - edge(3) - 2 * above).max(body.ascender_wpu / 2);
+    let (side, above) = if framed { inside_wpu(height) } else { (0, 0) };
+    let letter_height = (height - edge(2) - edge(3) - 2 * above).max(body.ascender_wpu / 4);
 
     // As large as makes the capitals that high.
     // WP measures the regular face for bold and italic letters too.
@@ -130,11 +134,16 @@ pub(super) fn place(
         items.push(make_char_pending_item(at, c, &font, metrics, options, None));
     }
     let width: i32 = items.iter().map(|i| i.advance_wpu).sum();
-    let whole = width + 2 * side + edge(0) + edge(1) + if framed { OUTSIDE_WPU } else { 0 };
-    // Only what stands wholly in the margin keeps its distance from the text too.
     let frame_width = width + 2 * side + edge(0) + edge(1);
-    let moved = if cap.into_margin == 0xFFFF { whole } else { frame_width };
+    // Between the frame and the text on its right: a fifth of the size of the text.
+    let outside = if framed { (state.effective_style_and_offset('M').1.size_50pt / 15) as i32 } else { 0 };
+    let whole = frame_width + outside;
+    // The part in the margin counts from the frame of the first letter, however many there are.
+    // One letter that stands wholly in the margin keeps its distance from the text too.
+    let first = items.first()?.advance_wpu + frame_width - width;
+    let moved = first + if cap.into_margin == 0xFFFF && letters.len() == 1 { outside } else { 0 };
     let left = x - (i64::from(moved) * i64::from(cap.into_margin) / 0xFFFF) as i32;
+    let left = left.max(PRINTER_LEFT_EDGE_WPU.min(x));
     // The letters with what reaches above and below capitals take as much as a line of their size.
     let own = font.line_metrics(metrics, &items.first()?.glyph.as_ref()?.1);
     let down = if cap.allow_diacritic { (own.ascender_wpu - height).max(0) } else { 0 };

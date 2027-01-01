@@ -9,7 +9,7 @@ use crate::native_graphics::{Border, LineStyle};
 use std::sync::Arc;
 
 /// The edge of the paper the printer of a new document cannot reach.
-const PRINTER_EDGE_WPU: i32 = 348;
+const PRINTER_EDGE_WPU: i32 = 360;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PageBorder {
