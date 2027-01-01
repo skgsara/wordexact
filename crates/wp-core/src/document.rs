@@ -1087,15 +1087,19 @@ impl Document {
     fn delete_backward_unsettled(&mut self) -> Option<Token> {
         let min = self.min_cursor();
         let mut pos = self.skip_undo_text_backward(self.cursor);
-        // Backspace passes over the invisible end of centred text.
+        // Backspace passes over the marks WP keeps for itself, such as the end of centred text.
         let end_mark = Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT);
-        while pos > min && self.tokens.get(pos - 1) == Some(&end_mark) {
+        while pos > min && self.tokens.get(pos - 1).is_some_and(Token::is_unseen_mark) {
             pos = self.skip_undo_text_backward(pos - 1);
         }
         if pos <= min {
             return None;
         }
         self.cursor = pos;
+        if let Some(run) = self.due_delay_run_ending_at(pos - 1).filter(|run| run.start >= min) {
+            self.cursor = run.start;
+            return self.splice_tokens_raw(run.start, run.end, Vec::new()).into_iter().next();
+        }
         if let Some(before) = self.step_over_table_code_backward(pos) {
             self.cursor = before;
             return None;
@@ -1157,19 +1161,29 @@ impl Document {
         // line end gone the text does not end there any more.
         let is_end_mark = |t: Option<&Token>| t == Some(&Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT));
         let mut after = pos;
-        while is_end_mark(self.tokens.get(after)) {
+        while self.tokens.get(after).is_some_and(Token::is_unseen_mark) {
             after = self.skip_undo_text_forward(after + 1);
         }
         if after >= self.tokens.len() {
             return None;
         }
-        while is_end_mark(self.tokens.get(pos)) {
-            self.remove_token_raw(pos);
-            pos = self.skip_undo_text_forward(pos);
+        // The other marks stay where they are: WP drops them itself when it formats the text.
+        loop {
+            if is_end_mark(self.tokens.get(pos)) {
+                self.remove_token_raw(pos);
+                pos = self.skip_undo_text_forward(pos);
+            } else if self.tokens.get(pos).is_some_and(Token::is_unseen_mark) {
+                pos = self.skip_undo_text_forward(pos + 1);
+            } else {
+                break;
+            }
         }
         self.cursor = self.skip_table_codes_forward(pos)?;
         if self.cursor >= self.tokens.len() {
             return None;
+        }
+        if let Some(run) = self.due_delay_run_at(self.cursor) {
+            return self.splice_tokens_raw(run.start, run.end, Vec::new()).into_iter().next();
         }
         if let Some(removed) = self.delete_return_in_style_codes(false) {
             return removed;
@@ -1643,24 +1657,63 @@ impl Document {
         self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
     }
 
-    /// Move the cursor one token left (never crossing before `min_cursor()`).
+    /// Move the cursor one place left (never crossing before `min_cursor()`). The marks WP keeps
+    /// for itself are no places, and a run of due delayed codes is one.
     pub fn move_cursor_left(&mut self) -> bool {
         let min = self.min_cursor();
         if self.cursor <= min {
             self.cursor = min;
             return false;
         }
-        self.cursor -= 1;
+        let mut pos = self.cursor;
+        while pos > min && self.tokens[pos - 1].is_unseen_mark() {
+            pos -= 1;
+        }
+        if pos > min {
+            pos = self.due_delay_run_ending_at(pos - 1).map_or(pos - 1, |run| run.start.max(min));
+        }
+        let moved = pos != self.cursor;
+        self.cursor = pos;
+        moved
+    }
+
+    /// Move the cursor one place right, returning whether it moved.
+    pub fn move_cursor_right(&mut self) -> bool {
+        let len = self.tokens.len();
+        if self.cursor >= len {
+            return false;
+        }
+        let mut pos = self.due_delay_run_at(self.cursor).map_or(self.cursor + 1, |run| run.end);
+        while pos < len && self.tokens[pos].is_unseen_mark() {
+            pos += 1;
+        }
+        self.cursor = pos;
         true
     }
 
-    /// Move the cursor one token right, returning whether it moved.
-    pub fn move_cursor_right(&mut self) -> bool {
-        if self.cursor >= self.tokens.len() {
-            return false;
+    /// The run of delayed codes that have come due (`D1 16` .. `D1 17`) which begins at `pos`.
+    fn due_delay_run_at(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        if self.tokens.get(pos)?.due_delay_codes() != Some(true) {
+            return None;
         }
-        self.cursor += 1;
-        true
+        // The run holds page codes only; a line end means its end code is lost.
+        let end = (pos + 1..self.tokens.len())
+            .take_while(|&i| !self.tokens[i].is_line_break() && self.tokens[i].due_delay_codes() != Some(true))
+            .find(|&i| self.tokens[i].due_delay_codes() == Some(false))?;
+        Some(pos..end + 1)
+    }
+
+    /// The same run, found from its end code at `pos`.
+    fn due_delay_run_ending_at(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        if self.tokens.get(pos)?.due_delay_codes() != Some(false) {
+            return None;
+        }
+        let min = self.min_cursor();
+        let start = (min..pos)
+            .rev()
+            .take_while(|&i| !self.tokens[i].is_line_break() && self.tokens[i].due_delay_codes() != Some(false))
+            .find(|&i| self.tokens[i].due_delay_codes() == Some(true))?;
+        Some(start..pos + 1)
     }
 
     /// Move the cursor to the beginning of the editable document (`min_cursor()`).

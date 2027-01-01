@@ -178,27 +178,88 @@ wordexact already decoded some of these. The others now have WP's name in Reveal
 
 ### Not shown by WP
 
-These show nothing in WP's Reveal Codes. wordexact still shows them as raw codes.
+These show nothing in WP's Reveal Codes. Since 2027-01-01 wordexact hides them too
+(`Token::is_unseen_mark`, `HiddenCodes`).
 
 | Code | Count / files | Bytes | What is known |
 |---|---|---|---|
-| `D4 5F` | 6,027 / 93 | `00 06 00 03 00 00 00 00 01` | unknown |
+| `D4 5F` | 6,027 / 93 | `00 06 00 03 00 00 00 00 01` | state of WP's checks while typing |
 | `E2 00` | 480 / 15 | `00 09 00 01`, margin pairs, `B0 04 28 23` | column positions of the line |
-| `E2 01`, `E2 02` | 227 / 24, 481 / 26 | `00 00 00` | empty |
-| `E2 0A` | 172 / 17 | `00 04 00 <pid> 00 00` | |
-| `D1 16`, `D1 17` | 89 / 19 | `03 07 00 01 <pid> <2> 02 00`; `03 00 00` | begin and end of delayed codes that have come due; same pid as their `D1 15` |
+| `E2 01`, `E2 02` | 227 / 24, 481 / 26 | `00 00 00` | empty; `E2 01` between a line end and a soft page, `E2 02` behind `[Block Pro]` |
+| `E2 0A` | 172 / 17 | `00 04 00 <pid> 00 00` | between the codes of a `D1 16` run |
+| `E2 04`, `E2 05`, `E2 08` | 4 each, 1 file | | |
+| `D1 16`, `D1 17` | 89 / 19 | `03 07 00 01 <pid> <2> 02 00`; `03 00 00` | begin and end of delayed codes that have come due; same pid as their `D1 15`. Shown as one code, see below |
 | `D1 0F` | 28 / 10 | `00 03 00 <edge> <width>` | binding offset |
-| `D1 13` | 23 / 8 | `00 01 00 <0/1>` | in front of a paper size |
-| `D4 10` | 178 / 6 | `03 02 00 FF FF` | end of the visible part of a table row of fixed height; the text up to `8D` is hidden |
+| `D4 10`, `D4 11` | 178 / 6 | `03 02 00 FF FF` | end of the visible part of a table row of fixed height; the text up to `8D` is hidden |
 | `D0 14`, `D0 16` | 307 / 54 | as other line ends | soft line end after a hyphen; no space |
 | `88` | 10,681 / 61 | | end of centred or aligned text |
-| `9B`, `9C`, `BC`, `B0`, `8C`, `8D`, `A2`, `A3`, `90` | 238, 47, 350, 261, 1,574, 444, 5, 5, 3 | | |
+| `9B`, `9C` | 2,364 and 2,149 / 47 in the files as they came, 238 and 47 after WP's save | | `9C` word `9B`: a word WP's checks while typing have seen |
+| `A2`, `A3` | 41 / 16 | | around a word in capitals (`NIST`, `CBM`, `USPS`) that the checks skip |
+| `8C` | 1,570 / 39 | | on both sides of the Hard Return in the end codes of a paragraph style (`DD 08` `8C` `D0 04` `8C` `DD 09`) |
+| `85`, `BC` | 26, 394 / 67 | | `85 BC`: hyphen and line end made by WP's hyphenation; `84 BC`: line end behind a hyphen |
+| `B0`, `B3` | 261, 80 | | line ends of lines left empty beside a box or in columns, each behind an `E2 00` |
+| `8D`, `8E` | 540, 377 / 20 | | around text WP does not show (row overflow, parameters of hidden merge codes) |
 | `F1 n id` | 4,152 / 74 | `F1 <0..3> <u16> F1` | Undo: 0..1 encloses deleted text, 2..3 inserted text |
 
-`87` (140 / 25 files; WP 5.x `99`) is a dormant hard return, see [27-line-breaking.md](27-line-breaking.md).
+How these were checked in live WP 8.1 (2027-01-01; macros `FileOpen`, cursor commands, `Type`,
+`DeleteCharNext`, `DeleteCharPrevious`, `FileSave`, and a picture of the Reveal Codes window):
 
-`Document::plain_text` used to return text that is only kept for Undo ("desicred" for "desired").
-It no longer does.
+- **Alone between letters** (`ab` code `cd`): WP's save has no `9B`, `9C`, `8C`, `BC`, `8D`, `8E`,
+  `B3`, `85`, `A2`, `A3`, `E2 01/02/04/05/08`, `D4 10/11` any more. They are notes of the formatter
+  and of the checks while typing, written anew where they apply. `87` and `B9` between letters
+  come back as a Hard Return (`D0 04`).
+- **In their place** (a paragraph of corpus file `8338..` with `advertising 9C costs, 9B then`, one
+  of `3417..` with `door 85 BC gaans`, one of `2fc3..` with `( A2 NIST A3 )`): the save keeps them,
+  and Reveal Codes shows `costs,◊then`, `doorgaans`, `(NIST)` with nothing between.
+- **Cursor.** `PosCharPrevious` from the end, then `Type ("X")`: the X lands behind `costs,`, one key
+  later between `costs` and the comma. There is no place at `9B`. The same with `ab 9C cd 9B ef`,
+  `ab A2 CD A3 ef`, `ab 85 BC cd`, `abc 84 BC cd`.
+- **Delete, Backspace.** `DeleteCharNext` in front of a mark takes the letter behind it,
+  `DeleteCharPrevious` behind it the letter in front. After any of these edits WP's save has
+  dropped the `9B`/`9C` of that paragraph.
+
+wordexact does the same: `Document::move_cursor_left/right` pass them, Delete and Backspace take
+what stands beside them. It does not drop `9B`/`9C` after an edit; WP does that itself on opening.
+
+**Delayed codes that have come due.** On the page where a Delay code takes effect WP writes the
+delayed codes into the text between `D1 16` and `D1 17` (with `E2 0A` between them). Reveal Codes
+shows the whole run as one code, `[Delay Codes]`: in corpus file `44de..`, page 2 begins
+`D0 09` `D1 16` `D1 00` `D1 01` `D2 00` `D2 01` `D1 17` `D1 02` `D0 09` and the window shows
+`[HPg]` `[Delay Codes][Suppress][HPg]`. `DeleteCharPrevious` behind the code, or `DeleteCharNext`
+in front of it, removed `D1 16` to `D1 17` with everything between and nothing else. wordexact
+shows, steps over and deletes the run as one code (`Token::due_delay_codes`).
+
+**Reveal Codes closed or open.** With Reveal Codes closed, WP's cursor keys pass every code that
+has no width, and Delete and Backspace take the next letter: `ab[Undrln Tab]cd`, cursor behind
+`ab`, `DeleteCharNext` removes `c`. With `RevealCodes (On!)` the same keys stop at the code and
+remove it (checked for `D4 01/02/03/16`, `D3 07`, `D1 0C/13`, `E0 18/C0`). wordexact always
+behaves as WP does with Reveal Codes open. That difference is not built.
+
+### Named by WP, found on 2027-01-01
+
+Each code was put between letters in a new file and the Reveal Codes window was read.
+
+| Code | Reveal Codes | Bytes | Notes |
+|---|---|---|---|
+| `87` | Dorm HRt | | seen in corpus file `8330..` behind `[HRt-SPg]` |
+| `D4 01` | Thousands Sep | `00 02 00 <new> 00 <old> 00` | dropped on saving when new = old |
+| `D4 02` | Undrln Space | `00 01 00 <new> <old>` | dropped when new = old; 170 codes in 4 files, 167 of them `01 01` |
+| `D4 03` | Undrln Tab | `00 01 00 <new> <old>` | same |
+| `D3 07` | Leading Adj | `00 02 00 <i16>` | all 36 in the corpus are 0 |
+| `D1 0C` | Footnote Cont Msg | `00 01 00 <0/1>` | |
+| `D1 13` | Dbl-Sided Print | `00 01 00 <0/1>` | |
+| `D4 16` | Kern | `00 01 00 <0/1>` | |
+| `E0 18` | Hd Tbl Tab | as other tabs | the tab typed in a table cell; goes to the next stop, as here now |
+| `E0 48` | Hd Center on Pos | | WP writes `88` behind its text |
+| `E0 C0` | Hd Tab | | WP writes `88` behind its text |
+| `F2 8C` .. `F3 8C` | Ignore: Bold (pointed chips) | attribute with bit 7 | an attribute switched on inside itself; `F2 85` alone comes back as `F2 05` |
+
+wordexact shows these names. Not applied to the layout: underlining of spaces and tabs, the
+thousands separator, kerning, centring on a position, `E0 C0`.
+
+Still raw here: `00` (5 + 5, inside note numbers and merge parameters), `B9` (3 + 3), `E1 00/01`,
+`D3 17`, and `F2`/`F3` with other attribute numbers: 81 codes in the 49 corpus files and 14 in the
+99 shipped files (6,674 and 1,280 before).
 
 ### Left to later work, counted
 
