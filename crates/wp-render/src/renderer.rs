@@ -3371,7 +3371,9 @@ fn rows_of(
 ) -> LineRows {
     let plain_top = y_px(line.y_top_wpu);
     let pad = wp_core::native_table::DEFAULT_ROW_MARGIN_TOP;
-    let under_rule = table_rules.iter().find(|r| {
+    // Only at 100 %; at 75, 130, 150 and 200 % such a line stands like any other (note 29, section 6.5).
+    let at_full_size = len_px(3600) == 300;
+    let under_rule = table_rules.iter().filter(|_| at_full_size).find(|r| {
         r.y0_wpu == r.y1_wpu
             && line.y_top_wpu.checked_sub(r.y0_wpu) == Some(pad)
             && r.x0_wpu.min(r.x1_wpu) <= line.x_start_wpu
