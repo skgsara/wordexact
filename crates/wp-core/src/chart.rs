@@ -211,11 +211,14 @@ impl VectorScene {
         Self::of_picture(&vg)
     }
 
-    /// The shapes of any drawing, WP's included. `None`: it has parts that are no shapes, such as bitmaps.
+    /// The shapes of any drawing, WP's included. `None`: it has parts that are no shapes, such as bitmaps,
+    /// or that a [`VectorShape`] cannot hold.
     pub fn of_picture(vg: &VectorGraphic) -> Option<Self> {
         let mut shapes = Vec::new();
         for p in &vg.primitives {
             match p.clone() {
+                // One of the pieces of a dashed line, whose ends and pattern are not known here.
+                VectorPrimitive::Line { dashed: true, .. } => return None,
                 VectorPrimitive::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, dashed } => {
                     shapes.push(VectorShape::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, arrow_end: false, dashed });
                 }

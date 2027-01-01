@@ -242,8 +242,13 @@ impl Document {
         let Some(packet) = prefix.packet_by_id(start) else { return 0 };
         let Some((mut kids, sections)) = style_sections(packet) else { return 0 };
         let mut fields: Vec<Vec<u8>> = sections.map(<[u8]>::to_vec).collect();
-        if fields.len() < 9 {
+        // What `BoxSpec::from_style` needs is there; the rest may be too short in a damaged file.
+        let least = [0, 0, 1, 3, 7, 1, 1, 0, 0];
+        if fields.len() < least.len() {
             return 0;
+        }
+        for (field, least) in fields.iter_mut().zip(least) {
+            field.resize(field.len().max(least), 0);
         }
         let word = |v: u16| v.to_le_bytes();
         let mut position = vec![fields[2][0], look.general, look.h_flags];
@@ -298,17 +303,11 @@ impl Document {
     pub fn delete_graphics_style(&mut self, sort: StyleSort, name: &str) -> bool {
         let Some(pid) = self.style_packet_of(sort, name) else { return false };
         if self.is_own_graphics_style(sort, name) {
-            let used = |prefix: &WpdPrefix| {
-                prefix.packets.iter().any(|p| p.id != pid && p.child_ids().is_some_and(|k| k.contains(&pid)))
-            };
-            let in_text = self.tokens().iter().any(|t| {
-                matches!(&*t, crate::codes::Token::RawVariable(rv) if rv.prefix_ids().contains(&pid))
-            });
-            if in_text || self.wpd_prefix().is_some_and(used) {
+            let text: Vec<_> = self.tokens().iter().map(|t| t.clone()).collect();
+            if self.wpd_prefix().is_none_or(|prefix| prefix.is_used(pid, &text)) {
                 return false;
             }
-            let prefix = self.wpd_prefix_for_edit();
-            prefix.packets.retain(|p| p.id != pid);
+            self.wpd_prefix_for_edit().clear_packet(pid);
             self.note_prefix_mutated();
             return true;
         }

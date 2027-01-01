@@ -16,6 +16,9 @@ const EDGE: i32 = 30;
 pub const THIN_LINE: u16 = 12;
 /// The line widths of WP's list.
 pub const LINE_WIDTHS: [u16; 10] = [12, 24, 48, 60, 72, 84, 96, 120, 132, 144];
+/// Most corners of a new polyline or polygon: the code of a box and a record of its picture have sizes of
+/// 16 bits.
+pub const MAX_CORNERS: usize = 4000;
 /// The colors of a new shape.
 pub const NEW_FILL: [u8; 3] = [0, 0x9E, 0x9E];
 /// Distance of a shadow, and its color, when one is switched on.
@@ -267,7 +270,7 @@ impl DrawObject {
     /// or polygon, or where the mouse was pressed and let go.
     pub fn drawn(kind: ShapeKind, corners: &[[i32; 2]]) -> Option<Drawn> {
         let (&first, &last) = (corners.first()?, corners.last()?);
-        if corners.len() < 2 {
+        if !(2..=MAX_CORNERS).contains(&corners.len()) {
             return None;
         }
         let corners = if kind.has_corners() { corners.to_vec() } else { vec![first, last] };
@@ -638,11 +641,16 @@ struct Wpg(Vec<u8>);
 impl Wpg {
     fn record(&mut self, class: u8, kind: u8, parts: u8, data: &[u8]) {
         self.0.extend([class, kind, parts]);
-        match u16::try_from(data.len()) {
-            Ok(n) if n < 0xFF => self.0.push(n as u8),
+        match data.len() {
+            n @ 0..=0xFE => self.0.push(n as u8),
+            n @ 0xFF..=0x7FFF => {
+                self.0.push(0xFF);
+                self.0.extend((n as u16).to_le_bytes());
+            }
             n => {
                 self.0.push(0xFF);
-                self.0.extend(n.unwrap_or(0x7FFF).to_le_bytes());
+                self.0.extend(((n >> 16) as u16 | 0x8000).to_le_bytes());
+                self.0.extend((n as u16).to_le_bytes());
             }
         }
         self.0.extend(data);

@@ -496,6 +496,8 @@ impl GraphicsCommand {
         }
         match self {
             Self::InsertShape { shape, points, look } => {
+                // A mistake in the command changes nothing.
+                look.apply(&mut BoxSpec::default())?;
                 let kind = match shape.as_str() {
                     "line" => ShapeKind::Line,
                     "polyline" => ShapeKind::Polyline,
@@ -533,16 +535,24 @@ impl GraphicsCommand {
                 change(doc.set_graphics_line(token_index, &line), Ok(()))
             }
             Self::InsertStyledBox { style, text, image, look } => {
+                look.apply(&mut BoxSpec::default())?;
+                let picture = match &image {
+                    Some(path) => {
+                        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                        if wp_core::decode_graphic(&bytes).is_err() {
+                            return Err(format!("{} is no picture wordexact can read", path.display()));
+                        }
+                        Some(bytes)
+                    }
+                    None => None,
+                };
                 let at = doc.insert_box_named(&style).ok_or(format!("no box style {style}"))?;
                 if let Some(text) = text {
                     let equation = doc.box_at(at).is_some_and(|b| b.content == wp_core::native_graphics::CONTENT_EQUATION);
                     doc.set_box_source(at, &wp_core::text_with_numbers(&text), equation);
                 }
-                if let Some(path) = image {
-                    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                    if !doc.set_box_picture(at, Some(&bytes)) {
-                        return Err(format!("{} is no picture wordexact can read", path.display()));
-                    }
+                if picture.is_some() {
+                    doc.set_box_picture(at, picture.as_deref());
                 }
                 let mut result = Ok(());
                 doc.change_box(at, |b| result = look.apply(b));
@@ -553,6 +563,13 @@ impl GraphicsCommand {
             Self::EditBox { token_index, style, looks, caption, look } => {
                 if doc.box_at(token_index).is_none() {
                     return Err("there is no box at token_index".into());
+                }
+                look.apply(&mut BoxSpec::default())?;
+                let unknown = |sort, name: &Option<String>| {
+                    name.as_ref().is_some_and(|n| !doc.graphics_style_names(sort).iter().any(|s| s.eq_ignore_ascii_case(n.trim())))
+                };
+                if looks.as_ref().is_some_and(|l| unknown(StyleSort::Border, &l.border) || unknown(StyleSort::Fill, &l.fill)) {
+                    return Err("there is no such border or fill style".into());
                 }
                 if let Some(style) = style {
                     if !doc.set_box_style_named(token_index, &style) {

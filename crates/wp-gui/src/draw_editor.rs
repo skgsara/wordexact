@@ -71,7 +71,8 @@ fn area_of(shape: &VectorShape) -> Area {
         }),
         VectorShape::Text { x, y, text, size_50pt, .. } => {
             let em = (size_50pt / 3) as i32;
-            [*x, y - em * 7 / 10, x + text.chars().count() as i32 * em * 55 / 100, y + em * 2 / 10]
+            let width = (text.chars().count() as i64 * i64::from(em) * 55 / 100).min(1_000_000) as i32;
+            [*x, y - em * 7 / 10, x + width, y + em * 2 / 10]
         }
     }
 }

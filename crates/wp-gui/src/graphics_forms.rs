@@ -548,6 +548,8 @@ pub fn edit_line_style(name: &str, style: &LineStyle) -> Option<LineStyle> {
             (width > 0).then(|| StyleLine { width, gap: wpu(gap, 0, 6000, old.gap.into()) as u16, rgb: [c[0], c[1], c[2]], dash: pattern })
         })
         .collect();
+    // A style can have more lines than the dialog shows.
+    let lines: Vec<StyleLine> = lines.into_iter().chain(style.lines.iter().skip(6).copied()).collect();
     (!lines.is_empty()).then_some(LineStyle { lines })
 }
 

@@ -90,6 +90,7 @@ pub enum EqError {
     /// A sign or command that cannot stand here.
     Misplaced,
     TooDeep,
+    TooLarge,
 }
 
 impl std::fmt::Display for EqError {
@@ -99,6 +100,7 @@ impl std::fmt::Display for EqError {
             EqError::Unpaired => "Braces, or LEFT and RIGHT, do not pair.",
             EqError::Misplaced => "A command or sign cannot stand where it is.",
             EqError::TooDeep => "The equation is nested too deeply.",
+            EqError::TooLarge => "The equation is too large.",
         })
     }
 }
@@ -141,6 +143,16 @@ pub const SYMBOLS: &[(&str, u8)] = &[
     ("DLINE", 17), ("IMPLIES", 56), ("SETMINUS", 7), ("SUBSET", 67), ("SUPSET", 68), ("SQSUBSET", 130),
     ("SQSUPSET", 133), ("IN", 15), ("NOTIN", 209), ("OWNS", 71), ("EMPTYSET", 72), ("REAL", 52), ("IMAG", 51),
     ("MHO", 167), ("ANGSTROM", 35), ("DOTSAXIS", 220), ("DOTSLOW", 221), ("DOTSVERT", 222), ("DOTSDIAG", 223),
+];
+
+/// More words WP 8.1 knows, which its palettes do not put in: the WP character of each. Found by setting
+/// every word that is in question in live WP.
+pub const MORE_SIGNS: &[(&str, (u8, u8))] = &[
+    ("ALEPH", (9, 0)), ("BACKSLASH", (7, 140)), ("BECOMES", (6, 21)), ("EQUIV", (6, 14)), ("ERROR", (6, 48)),
+    ("GE", (6, 3)), ("GETS", (6, 22)), ("GG", (6, 78)), ("INFINITY", (6, 19)), ("INTER", (7, 62)),
+    ("LBRACK", (7, 114)), ("LE", (6, 2)), ("LITER", (6, 49)), ("LL", (6, 77)), ("LPAREN", (7, 100)),
+    ("MASSERT", (6, 92)), ("MINUSPLUS", (6, 42)), ("NE", (6, 99)), ("PLUSMINUS", (6, 1)), ("RBRACK", (7, 121)),
+    ("RPAREN", (7, 107)), ("SLASH", (7, 136)), ("UNION", (7, 61)), ("VEE", (7, 152)), ("WEDGE", (7, 150)),
 ];
 
 /// Signs without a name, which WP's palette of arrows puts in as characters: numbers in set 6.
@@ -438,7 +450,7 @@ impl Parser {
         }
         let upper = w.to_ascii_uppercase();
         let node = match upper.as_str() {
-            "SQRT" => return Ok(EqNode::Root { index: None, body: self.boxed(Self::operand)? }),
+            "SQRT" | "ROOT" => return Ok(EqNode::Root { index: None, body: self.boxed(Self::operand)? }),
             "NROOT" => {
                 let index = Some(self.boxed(Self::primary)?);
                 return Ok(EqNode::Root { index, body: self.boxed(Self::operand)? });
@@ -499,6 +511,8 @@ impl Parser {
                     sign(s.1)
                 } else if let Some(l) = LARGE.iter().find(|l| l.0 == upper) {
                     EqNode::Large(l.1)
+                } else if let Some((_, (set, n))) = MORE_SIGNS.iter().find(|s| s.0 == upper) {
+                    if *set == 7 { EqNode::Large(*n) } else { EqNode::Word { text: vec![EqChar::Wp(*set, *n)], italic: false } }
                 } else if let Some((_, n)) = greek {
                     let capital = u8::from(w.starts_with(|c: char| c.is_ascii_uppercase()));
                     EqNode::Word { text: vec![EqChar::Wp(8, n - capital)], italic: false }
@@ -536,6 +550,10 @@ impl Parser {
             Tok::Char('/') => D::Slash,
             Tok::Escaped('\\') => D::Backslash,
             Tok::Word(w) => match w.to_ascii_uppercase().as_str() {
+                "LPAREN" | "RPAREN" => D::Paren,
+                "LBRACK" | "RBRACK" => D::Bracket,
+                "SLASH" => D::Slash,
+                "BACKSLASH" => D::Backslash,
                 "LBRACE" | "RBRACE" => D::Brace,
                 "LANGLE" | "RANGLE" => D::Angle,
                 "LFLOOR" | "RFLOOR" => D::Floor,

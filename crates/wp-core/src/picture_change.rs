@@ -10,6 +10,8 @@ use crate::graphics::{
 /// 1.0 in the numbers of a [`PictureChange`].
 pub const ONE: i32 = 1 << 16;
 pub const DEFAULT_THRESHOLD: u8 = 127;
+/// Most pixels of a turned picture.
+const MAX_TURNED_PIXELS: i64 = 16 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PictureChange {
@@ -81,7 +83,7 @@ impl Affine {
             return None;
         }
         let (x, y) = (i128::from(x * i64::from(ONE) - self.e), i128::from(y * i64::from(ONE) - self.f));
-        let wide = |v: i128| (v * i128::from(ONE) / det) as i64;
+        let wide = |v: i128| (v * i128::from(ONE) / det).clamp(i64::MIN.into(), i64::MAX.into()) as i64;
         Some((
             wide(x * i128::from(self.d) - y * i128::from(self.c)),
             wide(y * i128::from(self.a) - x * i128::from(self.b)),
@@ -325,7 +327,11 @@ fn turned_raster(
         (i64::from(r.width), i64::from(r.height))
     } else {
         let long = i64::from(to.2.max(to.3));
-        ((i64::from(to.2) * most / long).max(1), (i64::from(to.3) * most / long).max(1))
+        let (w, h) = ((i64::from(to.2) * most / long).max(1), (i64::from(to.3) * most / long).max(1));
+        // A long thin picture that stands aslant would need very many, nearly all of them empty.
+        let limit = (i64::from(r.width) * i64::from(r.height) * 3).clamp(1 << 20, MAX_TURNED_PIXELS);
+        let less = if w * h > limit { ((w * h / limit) as u64).isqrt() as i64 + 1 } else { 1 };
+        ((w / less).max(1), (h / less).max(1))
     };
     let mut rgba = vec![0; (w * h * 4) as usize];
     for (i, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -334,8 +340,10 @@ fn turned_raster(
         let x = i64::from(to.0) * 2 * w + (2 * px + 1) * i64::from(to.2);
         let y = i64::from(to.1) * 2 * h + (2 * py + 1) * i64::from(to.3);
         let Some((sx, sy)) = m.back(x.div_euclid(2 * w), y.div_euclid(2 * h)) else { break };
-        let column = (sx - i64::from(from.0) * i64::from(ONE)) * i64::from(r.width);
-        let row = (sy - i64::from(from.1) * i64::from(ONE)) * i64::from(r.height);
+        // Of a picture made nearly nothing, a place may come from very far away.
+        let far = 1i64 << 40;
+        let column = (sx.clamp(-far, far) - i64::from(from.0) * i64::from(ONE)) * i64::from(r.width);
+        let row = (sy.clamp(-far, far) - i64::from(from.1) * i64::from(ONE)) * i64::from(r.height);
         let column = column.div_euclid(i64::from(from.2.max(1)) * i64::from(ONE));
         let row = row.div_euclid(i64::from(from.3.max(1)) * i64::from(ONE));
         if (0..i64::from(r.width)).contains(&column) && (0..i64::from(r.height)).contains(&row) {

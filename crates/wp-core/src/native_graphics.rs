@@ -1742,10 +1742,10 @@ fn store_picture(prefix: &mut WpdPrefix, s: &mut BoxSpec, bytes: &[u8], reuse: u
     Some(s.image_pid)
 }
 
-/// Make an equation the content of the box, in place of packet `reuse`.
 /// Packet `64` of an equation that WP has not set yet.
 const NO_FORMULA: [u8; 10] = [1, 0, 10, 0, 0, 0, 0, 0, 0, 0];
 
+/// Make an equation the content of the box, in place of packet `reuse`.
 fn store_equation(prefix: &mut WpdPrefix, s: &mut BoxSpec, source: &str, reuse: u16) -> u16 {
     s.content = CONTENT_EQUATION;
     let tokens: Vec<Token> =

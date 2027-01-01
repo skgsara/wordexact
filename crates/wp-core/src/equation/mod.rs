@@ -10,7 +10,7 @@ mod set;
 use crate::layout::{FontMetricsProvider, FontStyle, LayoutRule, PositionedGlyph};
 use serde::{Deserialize, Serialize};
 
-pub use parse::{parse_equation, EqChar, EqError, EqNode, ACCENTS, ARROWS, COMMANDS, FUNCTIONS, GREEK, GREEK_VARIANTS, LARGE, SYMBOLS};
+pub use parse::{parse_equation, EqChar, EqError, EqNode, ACCENTS, ARROWS, COMMANDS, FUNCTIONS, GREEK, GREEK_VARIANTS, LARGE, MORE_SIGNS, SYMBOLS};
 
 /// Non-axis-aligned or thin geometric stroke inside a laid-out equation (e.g. radical diagonal,
 /// stretchy delimiter curves/brackets, vector arrow heads).
@@ -89,6 +89,7 @@ pub fn set_equation(
     let node = parse_equation(source)?;
     let size = style.size_50pt.clamp(50, 36_000);
     let set = set::Setter::new(metrics, &FontStyle { size_50pt: size, ..style.clone() }).whole(&node);
+    let set = set.ok_or(EqError::TooLarge)?;
     let margin = set::MARGIN * size as i32 / set::SIZE;
     let mut items = set.items;
     for i in &mut items {

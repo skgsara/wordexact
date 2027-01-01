@@ -602,12 +602,14 @@ impl Decoder {
         let (Some((x, x1)), Some((y, y1))) = (range(0), range(1)) else { return };
         let (w, h) = ((x1 - x).max(1), (y1 - y).max(1));
         // The pieces of very many shaded areas would take too much memory; they get one color.
-        let raster = pattern.raster((w, h));
-        if raster.rgba.len() > MAX_RASTER_BYTES / 4 - self.raster_bytes.min(MAX_RASTER_BYTES / 4) {
+        let left = (MAX_RASTER_BYTES / 4).saturating_sub(self.raster_bytes);
+        let raster = (left > 0).then(|| pattern.raster((w, h))).filter(|r| r.rgba.len() <= left);
+        let Some(raster) = raster else {
+            self.raster_bytes = self.raster_bytes.max(MAX_RASTER_BYTES / 4);
             return self.out.primitives.push(VectorPrimitive::Polygon {
                 points: points.to_vec(), closed: true, fill_rgb: Some(pattern.average()), stroke_rgb: None, stroke_wpu: 1,
             });
-        }
+        };
         self.raster_bytes += raster.rgba.len();
         self.out.primitives.push(VectorPrimitive::Shaded { points: points.to_vec(), x, y, w, h, pattern, raster });
     }

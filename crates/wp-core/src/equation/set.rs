@@ -85,20 +85,27 @@ impl Look {
 /// `v * n / d`, rounded.
 pub(super) fn scale(v: i32, n: i32, d: i32) -> i32 {
     let (p, d) = (i64::from(v) * i64::from(n) * 2, i64::from(d));
-    ((p + d * p.signum()) / (2 * d)) as i32
+    ((p + d * p.signum()) / (2 * d)).clamp(-100_000_000, 100_000_000) as i32
 }
+
+/// Largest width and height of anything in an equation.
+const WIDEST: i32 = 1_000_000;
+const HIGHEST: i32 = 200_000;
+const MOST_ITEMS: usize = 100_000;
 
 pub(super) struct Setter<'a> {
     metrics: &'a dyn FontMetricsProvider,
     style: FontStyle,
     /// Size of the text set last: the delimiters around it take their width from it.
     last: i32,
+    /// Something was larger than the limits; nothing is set from there on.
+    too_large: bool,
 }
 
 /// Advance of WP's own signs at 12 points, for those that are not 120: set 6, then the Greek of set 8.
 const WIDTH_6: &[(u8, i32)] = &[
-    (1, 121), (9, 80), (17, 80), (20, 93), (31, 50), (35, 133), (36, 67), (39, 113), (44, 96), (51, 133), (52, 160),
-    (56, 153), (91, 100), (123, 153), (124, 153), (141, 133), (142, 133), (167, 150), (168, 160), (169, 160),
+    (1, 121), (9, 80), (17, 80), (20, 93), (31, 50), (35, 133), (36, 67), (39, 113), (44, 96), (48, 67), (49, 67), (51, 133), (52, 160),
+    (56, 153), (91, 100), (92, 100), (123, 153), (124, 153), (141, 133), (142, 133), (167, 150), (168, 160), (169, 160),
     (182, 93), (183, 100), (218, 133), (230, 66),
 ];
 const WIDTH_8: &[(u8, i32)] = &[
@@ -141,6 +148,9 @@ pub(super) fn large_sign(n: u8) -> LargeSign {
         128 => plain(44),
         132 => plain(47),
         184 | 191 => plain(62),
+        100 | 107 => plain(46),
+        114 | 121 => plain(37),
+        136 | 140 => plain(68),
         _ => plain(100),
     }
 }
@@ -190,6 +200,7 @@ pub(super) fn char_width(
         EqChar::Wp(6, n) => scale(table(WIDTH_6, n), size, SIZE),
         EqChar::Wp(8, n) => scale(table(WIDTH_8, n), size, SIZE),
         EqChar::Wp(7, n) => scale(large_sign(n).width, size, SIZE),
+        EqChar::Wp(9, 0) => scale(146, size, SIZE),
         EqChar::Wp(..) => 0,
         // From WP's own font.
         EqChar::Text('|') => scale(103, size, SIZE),
@@ -202,7 +213,7 @@ pub(super) fn char_width(
 
 impl<'a> Setter<'a> {
     pub fn new(metrics: &'a dyn FontMetricsProvider, style: &FontStyle) -> Self {
-        Self { metrics, style: style.clone(), last: style.size_50pt as i32 }
+        Self { metrics, style: style.clone(), last: style.size_50pt as i32, too_large: false }
     }
 
     fn char_width(&self, c: EqChar, size: i32, bold: bool, italic: bool) -> i32 {
@@ -261,6 +272,9 @@ impl<'a> Setter<'a> {
         let mut out = Set::default();
         let mut up = 0;
         for node in items {
+            if !self.check(out.width, out.ascent.max(up), out.descent.max(-up)) {
+                return Set::default();
+            }
             if let EqNode::Raise(percent) = node {
                 up += scale(look.size(), *percent, 300);
                 let (ascent, descent) = look.text_height();
@@ -282,11 +296,28 @@ impl<'a> Setter<'a> {
         out
     }
 
-    pub fn whole(&mut self, node: &EqNode) -> Set {
-        self.node(node, Look { base: self.style.size_50pt as i32, depth: 0, bold: false, italic: None })
+    /// `None`: it is too large.
+    pub fn whole(&mut self, node: &EqNode) -> Option<Set> {
+        let set = self.node(node, Look { base: self.style.size_50pt as i32, depth: 0, bold: false, italic: None });
+        (!self.too_large).then_some(set)
+    }
+
+    /// Note whether a size is beyond the limits, so that sums of a few sizes never overflow.
+    fn check(&mut self, width: i32, up: i32, down: i32) -> bool {
+        self.too_large |= width.abs() > WIDEST || up.abs().max(down.abs()) > HIGHEST;
+        !self.too_large
     }
 
     fn node(&mut self, node: &EqNode, look: Look) -> Set {
+        if self.too_large {
+            return Set::default();
+        }
+        let set = self.node_inner(node, look);
+        self.too_large |= set.items.len() > MOST_ITEMS;
+        if self.check(set.width, set.ascent, set.descent) { set } else { Set::default() }
+    }
+
+    fn node_inner(&mut self, node: &EqNode, look: Look) -> Set {
         match node {
             EqNode::Row(items) => self.row(items, look),
             EqNode::Group(body) => match &**body {
@@ -472,8 +503,13 @@ impl<'a> Setter<'a> {
 
     fn limits(&mut self, base: &EqNode, from: &EqNode, to: Option<&EqNode>, look: Look) -> Set {
         let body = self.node(base, look);
-        let below = self.node(from, look.deeper());
-        let above = to.map(|n| self.node(n, look.deeper()));
+        let mut limit = |n: &EqNode| {
+            let mut set = self.node(n, look.deeper());
+            set.width += Self::room_after(n, look.deeper());
+            set
+        };
+        let below = limit(from);
+        let above = to.map(limit);
         let width = body.width.max(below.width).max(above.as_ref().map_or(0, |a| a.width));
         let mut out = Set { width, ascent: body.ascent, descent: body.descent, items: Vec::new() };
         let middle = |w: i32| (width - w) / 2;
@@ -635,6 +671,10 @@ impl<'a> Setter<'a> {
         let columns = set_rows.iter().map(Vec::len).max().unwrap_or(0);
         let widths: Vec<i32> =
             (0..columns).map(|c| set_rows.iter().filter_map(|r| r.get(c)).map(|s| s.width).max().unwrap_or(0)).collect();
+        let sum = widths.iter().map(|w| i64::from(*w)).sum::<i64>() + columns as i64 * i64::from(look.part(132));
+        if !self.check(i32::try_from(sum).unwrap_or(i32::MAX), 0, 0) {
+            return Set::default();
+        }
         let (across, between) = match kind {
             GridKind::Matrix => (look.part(132), look.part(99) + look.gap()),
             _ => (0, look.gap()),
@@ -660,6 +700,9 @@ impl<'a> Setter<'a> {
                 x += width + across;
             }
             y -= descent;
+            if !self.check(0, 0, y) {
+                return Set::default();
+            }
         }
         let up = -y / 2 + look.part(55);
         out.items.iter_mut().for_each(|i| i.y += up);

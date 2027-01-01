@@ -1439,6 +1439,20 @@ impl WpdPrefix {
         id
     }
 
+    /// Take a packet away. Its place stays, because codes name packets by their place.
+    pub(crate) fn clear_packet(&mut self, pid: u16) {
+        if let Some(p) = self.packets.iter_mut().find(|p| p.id == pid) {
+            *p = PrefixPacket { id: pid, flags: 0, packet_type: 0, use_count: 0, hidden_count: 0, data: Vec::new() };
+        }
+    }
+
+    /// Whether a code, in `tokens` or in a packet, or another packet names the packet `pid`.
+    pub(crate) fn is_used(&self, pid: u16, tokens: &[Token]) -> bool {
+        let codes = super::stream::decode_codes(&super::stream::encode_document_area(tokens)).unwrap_or_default();
+        let uses = self.packet_uses(&codes);
+        usize::from(pid).checked_sub(1).and_then(|i| uses.get(i)).is_some_and(|u| *u != (0, 0))
+    }
+
     /// Encode `tokens` as a type-`0x08` Subdocument packet and return its 1-based prefix ID.
     pub fn add_subdocument_packet(&mut self, tokens: &[Token]) -> u16 {
         let data = PrefixPacket::make_subdocument_data(&self.encode_text(tokens));

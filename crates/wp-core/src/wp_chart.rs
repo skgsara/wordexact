@@ -32,6 +32,8 @@ const COLOR: usize = 35;
 /// Start of the settings: two words, and the corners of the chart in the picture.
 const SETTINGS_START: usize = 12;
 
+/// Rows and columns of values read and written. WP's sheets have up to some hundred; more than that is damage.
+const MOST_CELLS: usize = 999;
 const SERIES: u8 = 24;
 /// Texts of a chart: title, subtitle, both Y axes, X axis, legend and seven more.
 const TEXTS: usize = 13;
@@ -311,7 +313,7 @@ impl Cells {
 /// Text of a cell: ASCII, and WP characters as `F0`, number, set, `F0`.
 fn wp_text(text: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    for c in text.chars().take(200) {
+    for c in text.chars().take(4000) {
         match crate::wp_charsets::unicode_to_wp_extended_char(c) {
             _ if c.is_ascii() && !c.is_control() => out.push(c as u8),
             Some((set, n)) => out.extend([0xF0, n, set, 0xF0]),
@@ -368,20 +370,20 @@ fn sheet(spec: &ChartSpec) -> Vec<u8> {
     if spec.chart_type == ChartType::Pie {
         // A slice a row: its name in the legend, its label and its value.
         let values = spec.series.first().map_or(&[][..], |s| &s.values_milli);
-        for (i, name) in spec.categories.iter().enumerate().take(250) {
+        for (i, name) in spec.categories.iter().enumerate().take(MOST_CELLS) {
             let row = i as u16 + 1;
             cells.text((row, 0), name);
             cells.text((row, 1), name);
             cells.number((row, 2), values.get(i).copied().unwrap_or(0));
         }
     } else {
-        for (i, name) in spec.categories.iter().enumerate().take(250) {
+        for (i, name) in spec.categories.iter().enumerate().take(MOST_CELLS) {
             cells.text((0, i as u16 + 1), name);
         }
-        for (i, series) in spec.series.iter().enumerate().take(250) {
+        for (i, series) in spec.series.iter().enumerate().take(MOST_CELLS) {
             let row = i as u16 + 1;
             cells.text((row, 0), &series.name);
-            for (c, v) in series.values_milli.iter().enumerate().take(250) {
+            for (c, v) in series.values_milli.iter().enumerate().take(MOST_CELLS) {
                 cells.number((row, c as u16 + 1), *v);
             }
         }
@@ -506,8 +508,7 @@ pub(crate) fn read(settings: &[u8], sheet: &[u8]) -> Option<ChartSpec> {
         Value::Text(t) => t.clone(),
         Value::Number(n) => crate::chart::milli_text(*n),
     };
-    // WP's sheets have up to some hundred rows; more than that is damage.
-    let cells = cells.into_iter().filter(|c| c.0 .0 < 1000 && c.0 .1 < 1000);
+    let cells = cells.into_iter().filter(|c| usize::from(c.0 .0.max(c.0 .1)) <= MOST_CELLS);
     if chart_type == ChartType::Pie {
         let mut values: Vec<i64> = Vec::new();
         for ((row, column), v) in cells.filter(|c| c.0 .0 > 0) {

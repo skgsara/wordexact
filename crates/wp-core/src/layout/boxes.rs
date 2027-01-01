@@ -20,7 +20,6 @@ const FIXED_X: i32 = i32::MIN;
 /// Unprintable edge of the page (left, right, top, bottom) of WP's PostScript printers. A box
 /// that is fixed to the page is kept inside it.
 const PAGE_EDGE: [i32; 4] = [348, 300, 300, 264];
-/// Longest dashed line drawn as single dashes.
 
 /// A graphics code met in the text.
 pub(super) enum Graphics {

@@ -19,9 +19,9 @@ use crate::state::AppState;
 
 const KINDS: [ChartType; 6] =
     [ChartType::Bar, ChartType::StackedBar, ChartType::Line, ChartType::Area, ChartType::Scatter, ChartType::Pie];
-/// Rows and columns of the sheet, with the names.
-const ROWS: usize = 13;
-const COLUMNS: usize = 13;
+/// Least and most rows and columns of the sheet, with the names.
+const SIDE: usize = 13;
+const LONGEST: usize = 61;
 const CELL: (i32, i32) = (74, 22);
 
 /// What a new chart starts with.
@@ -46,33 +46,57 @@ fn example() -> ChartSpec {
     }
 }
 
+/// Columns of values of a chart.
+fn columns_of(chart: &ChartSpec) -> usize {
+    chart.series.iter().map(|s| s.values_milli.len()).chain([chart.categories.len()]).max().unwrap_or(0)
+}
+
+/// Rows and columns of the sheet for a chart, with room for one more.
+fn sheet_size(chart: &ChartSpec) -> (usize, usize) {
+    ((chart.series.len() + 2).clamp(SIDE, LONGEST), (columns_of(chart) + 2).clamp(SIDE, LONGEST))
+}
+
 /// The cells of the sheet: names of the columns above, those of the rows at the left.
-fn cells_of(chart: &ChartSpec) -> Vec<Vec<String>> {
-    let mut all = vec![vec![String::new(); COLUMNS]; ROWS];
-    for (c, name) in chart.categories.iter().enumerate().take(COLUMNS - 1) {
+fn cells_of(chart: &ChartSpec, (rows, columns): (usize, usize)) -> Vec<Vec<String>> {
+    let mut all = vec![vec![String::new(); columns]; rows];
+    for (c, name) in chart.categories.iter().enumerate().take(columns - 1) {
         all[0][c + 1] = name.clone();
     }
-    for (r, s) in chart.series.iter().enumerate().take(ROWS - 1) {
+    for (r, s) in chart.series.iter().enumerate().take(rows - 1) {
         all[r + 1][0] = s.name.clone();
-        for (c, v) in s.values_milli.iter().enumerate().take(COLUMNS - 1) {
+        for (c, v) in s.values_milli.iter().enumerate().take(columns - 1) {
             all[r + 1][c + 1] = milli_text(*v);
         }
     }
     all
 }
 
-/// Names and series of the sheet up to its last used row and column.
+/// Names and series of the sheet up to its last used row and column. What `old` has beyond the sheet stays.
 fn read_cells(cells: &[Vec<String>], old: &ChartSpec) -> (Vec<String>, Vec<ChartSeries>) {
     let used = |v: &str| !v.trim().is_empty();
+    let width = cells.first().map_or(1, Vec::len);
     let rows = (1..cells.len()).rev().find(|r| cells[*r].iter().any(|v| used(v))).unwrap_or(0);
-    let columns = (1..COLUMNS).rev().find(|c| cells.iter().any(|r| r.get(*c).is_some_and(|v| used(v)))).unwrap_or(0);
-    let names = (1..=columns).map(|c| cells[0][c].trim().to_string()).collect();
-    let series = (1..=rows).map(|r| ChartSeries {
-        name: cells[r][0].trim().to_string(),
-        values_milli: (1..=columns).map(|c| parse_milli_int(&cells[r][c])).collect(),
-        rgb: old.series.get(r - 1).map_or(wp_core::DEFAULT_CHART_PALETTE[(r - 1) % 6], |s| s.rgb),
-    });
-    (names, series.collect())
+    let columns = (1..width).rev().find(|c| cells.iter().any(|r| r.get(*c).is_some_and(|v| used(v)))).unwrap_or(0);
+    let (more_rows, more_columns) = (old.series.len() >= cells.len(), columns_of(old) >= width);
+    let (rows, columns) = (if more_rows { cells.len() - 1 } else { rows }, if more_columns { width - 1 } else { columns });
+    let mut names: Vec<String> = (1..=columns).map(|c| cells[0][c].trim().to_string()).collect();
+    let mut series: Vec<ChartSeries> = (1..=rows)
+        .map(|r| ChartSeries {
+            name: cells[r][0].trim().to_string(),
+            values_milli: (1..=columns).map(|c| parse_milli_int(&cells[r][c])).collect(),
+            rgb: old.series.get(r - 1).map_or(wp_core::DEFAULT_CHART_PALETTE[(r - 1) % 6], |s| s.rgb),
+        })
+        .collect();
+    if more_columns {
+        names.extend(old.categories.iter().skip(columns).cloned());
+        for (new, old) in series.iter_mut().zip(&old.series) {
+            new.values_milli.extend(old.values_milli.iter().skip(columns));
+        }
+    }
+    if more_rows {
+        series.extend(old.series.iter().skip(rows).cloned());
+    }
+    (names, series)
 }
 
 /// The editor. `table` is the text of the table the cursor is in.
@@ -95,10 +119,11 @@ fn edit(st: &Rc<RefCell<AppState>>, start: &ChartSpec, table: Option<Vec<Vec<Str
     let mut scroll = Scroll::new(6, 40, W - 12, 166, None);
     scroll.set_frame(FrameType::DownBox);
     scroll.set_type(ScrollType::Both);
-    let first = cells_of(start);
-    let cells: Vec<Vec<Input>> = (0..ROWS)
+    let size = sheet_size(start);
+    let first = cells_of(start, size);
+    let cells: Vec<Vec<Input>> = (0..size.0)
         .map(|r| {
-            (0..COLUMNS)
+            (0..size.1)
                 .map(|c| {
                     let mut i = Input::new(8 + c as i32 * CELL.0, 42 + r as i32 * CELL.1, CELL.0, CELL.1, None);
                     i.set_frame(FrameType::BorderBox);
@@ -190,7 +215,7 @@ fn edit(st: &Rc<RefCell<AppState>>, start: &ChartSpec, table: Option<Vec<Vec<Str
             load.set_callback(move |_| {
                 // In a table the series are the columns.
                 let chart = ChartSpec::from_table_grid(ChartType::Bar, "", &table);
-                for (row, values) in cells.iter().zip(cells_of(&chart)) {
+                for (row, values) in cells.iter().zip(cells_of(&chart, size)) {
                     for (cell, v) in row.iter().zip(values).filter(|(c, _)| c.active()) {
                         cell.clone().set_value(&v);
                     }
@@ -253,15 +278,37 @@ mod tests {
     #[test]
     fn the_sheet_gives_back_the_chart() {
         let chart = example();
-        let (names, series) = read_cells(&cells_of(&chart), &chart);
+        let (names, series) = read_cells(&cells_of(&chart, (SIDE, SIDE)), &chart);
         assert_eq!((names, series), (chart.categories.clone(), chart.series.clone()));
         // A row taken away, and a new one with its own color.
-        let mut cells = cells_of(&chart);
-        cells[3] = vec![String::new(); COLUMNS];
+        let mut cells = cells_of(&chart, (SIDE, SIDE));
+        cells[3] = vec![String::new(); SIDE];
         assert_eq!(read_cells(&cells, &chart).1.len(), 2);
         cells[4][0] = "West".into();
         cells[4][1] = "-1.5".into();
         let (_, series) = read_cells(&cells, &chart);
         assert_eq!((series.len(), &*series[3].name, series[3].values_milli[0]), (4, "West", -1500));
+    }
+
+    /// Charts of WP have sheets of any size; opening and closing the editor must not cut them.
+    #[test]
+    fn a_large_chart_keeps_all_rows_and_columns() {
+        for (rows, columns) in [(3, 24), (30, 4), (90, 100)] {
+            let chart = ChartSpec {
+                categories: (0..columns).map(|c| format!("c{c}")).collect(),
+                series: (0..rows)
+                    .map(|r| ChartSeries {
+                        name: format!("r{r}"),
+                        values_milli: (0..columns as i64).map(|c| (c + 1) * 1000).collect(),
+                        rgb: [r as u8; 3],
+                    })
+                    .collect(),
+                ..example()
+            };
+            let mut cells = cells_of(&chart, sheet_size(&chart));
+            assert_eq!(read_cells(&cells, &chart), (chart.categories.clone(), chart.series.clone()));
+            cells[1][1] = "7".into();
+            assert_eq!(read_cells(&cells, &chart).1[0].values_milli[..2], [7000, 2000]);
+        }
     }
 }
