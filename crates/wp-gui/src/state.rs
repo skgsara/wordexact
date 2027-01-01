@@ -1882,21 +1882,6 @@ impl AppState {
         });
     }
 
-    pub fn insert_vector_box(
-        &mut self,
-        scene: &wp_core::VectorScene,
-        def: wp_core::GraphicsBoxDef,
-        caption: Option<&str>,
-    ) {
-        let cap_toks: Option<Vec<Token>> = caption
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().map(Token::Char).collect());
-        self.apply_m1_edit("Inserted vector drawing", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_vector_box(scene, def, cap_toks.as_deref());
-        });
-    }
-
     pub fn table_next_cell(&mut self) {
         let before_len = self.document().tokens().len();
         let moved = self.active_mut().document.table_move_next_cell(true);

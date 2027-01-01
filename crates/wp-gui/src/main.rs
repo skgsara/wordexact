@@ -16,6 +16,7 @@ mod canvas;
 mod chart_editor;
 mod console;
 mod dialogs;
+mod draw_editor;
 mod equation_editor;
 mod expert;
 mod format_actions;
@@ -2602,21 +2603,7 @@ fn main() {
                     st_rc.borrow_mut().delete_selected_box();
                     need_full_redraw = true;
                 }
-                UiAction::ShowVectorDrawDialog => {
-                    let st_p = st_rc.clone();
-                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
-                        let st = st_p.borrow();
-                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
-                    });
-                    if let Some(res) = dialogs::show_vector_draw_dialog(render_cb) {
-                        st_rc.borrow_mut().insert_vector_box(
-                            &res.scene,
-                            res.def,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
-                }
+                UiAction::ShowVectorDrawDialog => need_full_redraw |= draw_editor::insert(&st_rc),
                 UiAction::ShowChartDialog => need_full_redraw |= chart_editor::insert(&st_rc),
                 UiAction::ShowEquationDialog => need_full_redraw |= equation_editor::insert(&st_rc),
                 UiAction::TableNextCell => {

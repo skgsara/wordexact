@@ -462,7 +462,10 @@ fn box_command(command: BoxCommand, st: &Rc<RefCell<AppState>>) -> bool {
             }
             match spec.content {
                 CONTENT_TEXT => return st.borrow_mut().open_part_view(at, false),
-                CONTENT_IMAGE => return box_command(B::Image, st),
+                // A drawing opens in the editor; a bitmap has only its settings.
+                CONTENT_IMAGE => {
+                    return crate::draw_editor::change(st, at).unwrap_or_else(|| box_command(B::Image, st));
+                }
                 CONTENT_EQUATION => return crate::equation_editor::change(st, at),
                 _ => return box_command(B::Content, st),
             }

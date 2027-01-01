@@ -343,7 +343,97 @@ class Graphics(P.Phase14):
         return "OK (palettes, typing, font, changed afterwards)"
 
 
-CHECKS = ("equation", "styles", "shapes", "boxes", "order", "lines", "custombox", "barcode")
+    def draw(self) -> str:
+        """Insert > Graphics > Draw Picture: a rectangle, an ellipse and a text; then one is moved and one deleted."""
+        doc = self.make("draw.wpd", {"cmd": "insert_text", "text": "Drawing "})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        self.submenu(g, "i", "g", at=[1])
+        wid = g.dialog("WP Draw")
+        x0, y0 = self.corner(g, wid)
+        canvas = (x0 + 130, y0 + 36)
+        place = lambda x, y: (canvas[0] + x, canvas[1] + y)
+        self.click_in(g, wid, 60, 34 + 25 * 5 + 12)  # Rectangle
+        self.drag(g, place(50, 50), place(100, 80), place(200, 150))
+        self.click_in(g, wid, 60, 34 + 25 * 7 + 12)  # Ellipse
+        self.drag(g, place(250, 50), place(300, 80), place(400, 150))
+        self.click_in(g, wid, 60, 34 + 25 * 1 + 12)  # Text
+        self.click(g, *place(100, 250))
+        g.dialog("Text")
+        g.type("Label")
+        g.key("Return")
+        g.dialog("WP Draw")
+        self.click_in(g, wid, 60, 34 + 12)  # Select
+        self.drag(g, place(100, 100), place(120, 120), place(150, 200))
+        g.shot("draw")
+        self.click_in(g, wid, 40, 524)  # OK
+        g.no_dialog()
+        g.shot("draw_page")
+        shapes = self.drawing(g, doc)
+        assert [s["type"] for s in shapes] == ["rect", "ellipse", "text"], shapes
+        assert abs(shapes[0]["x"] - 2222) < 60 and abs(shapes[0]["y"] - 3333) < 60, shapes[0]
+        assert shapes[2]["text"] == "Label", shapes[2]
+        # Once more: take the ellipse away.
+        g.key("shift+F11")
+        wid = g.dialog("WP Draw")
+        self.click(g, *place(325, 100))
+        g.key("Delete")
+        time.sleep(0.3)
+        self.click_in(g, wid, 40, 524)
+        g.no_dialog()
+        shapes = self.drawing(g, doc)
+        assert [s["type"] for s in shapes] == ["rect", "text"], shapes
+        return "OK (rectangle, ellipse, text, moved, deleted)"
+
+    def corner(self, g: P.Gui, wid: str) -> tuple[int, int]:
+        """Upper left corner of a window on the screen."""
+        out = subprocess.check_output(["xdotool", "getwindowgeometry", "--shell", str(wid)], text=True, env=self.env)
+        values = dict(line.split("=") for line in out.split())
+        return int(values["X"]), int(values["Y"])
+
+    def drawing(self, g: P.Gui, doc: Path) -> list[dict]:
+        box = self.saved_graphics(g, doc)[0]
+        out = self.json(doc, {"cmd": "get_drawing", "token_index": box["token_index"]})
+        return out["drawing"]["shapes"]
+
+    def json(self, doc: Path, command: dict) -> dict:
+        script = self.tmp / "one.jsonl"
+        script.write_text("\n".join(map(json.dumps, [{"cmd": "open_wpd", "path": str(doc)}, command])))
+        out = subprocess.run([self.cli, "json", "--script", script], capture_output=True, text=True).stdout
+        return json.loads(out.splitlines()[-1])
+
+    def chart(self) -> str:
+        """Insert > Graphics > Chart: another kind, title and value, and the chart changed later."""
+        doc = self.make("chart.wpd", {"cmd": "insert_text", "text": "Chart\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        self.submenu(g, "i", "g", at=[2])
+        wid = g.dialog("Chart Editor")
+        self.fill(g, wid, 260, 20, "Rain")
+        self.fill(g, wid, 110, 75, "12.5")  # first value of North
+        self.click_in(g, wid, 100, 20)
+        g.key("Down", "Down", "Return")  # Line
+        time.sleep(0.5)
+        g.shot("chart")
+        self.click_in(g, wid, 40, 498)
+        g.no_dialog()
+        g.shot("chart_page")
+        box = self.saved_graphics(g, doc)[0]
+        chart = self.json(doc, {"cmd": "get_chart", "token_index": box["token_index"]})["chart"]
+        assert (chart["chart_type"], chart["title"]) == ("line", "Rain"), chart
+        assert chart["series"][0]["values_milli"] == [12500, 50000, 65000, 85000], chart
+        g.key("shift+F11")
+        wid = g.dialog("Chart Editor")
+        self.fill(g, wid, 260, 20, "Snow")
+        self.click_in(g, wid, 40, 498)
+        g.no_dialog()
+        box = self.saved_graphics(g, doc)[0]
+        chart = self.json(doc, {"cmd": "get_chart", "token_index": box["token_index"]})["chart"]
+        assert chart["title"] == "Snow" and len(chart["series"]) == 3, chart
+        return "OK (values, kind, title, changed afterwards)"
+
+
+CHECKS = ("draw", "chart", "equation", "styles", "shapes", "boxes", "order", "lines", "custombox", "barcode")
 
 if __name__ == "__main__":
     P.CHECKS, P.Phase14 = CHECKS, Graphics

@@ -500,6 +500,23 @@ pub enum Command {
         token_index: usize,
         text: String,
     },
+    /// The chart in a box, WP's or ours.
+    GetChart {
+        token_index: usize,
+    },
+    /// Put a chart in the place of the one in a box.
+    SetChart {
+        token_index: usize,
+        chart: wp_core::ChartSpec,
+    },
+    /// The drawing in a box as shapes.
+    GetDrawing {
+        token_index: usize,
+    },
+    SetDrawing {
+        token_index: usize,
+        drawing: wp_core::VectorScene,
+    },
     /// Move and resize the graphics box at `token_index`; offsets are from where it is aligned.
     ChangeBox {
         token_index: usize,
@@ -3333,6 +3350,25 @@ impl JsonSession {
                 let toks = wp_core::text_with_numbers(&text);
                 let ok = self.doc.edit_note_subdoc(pid, &toks);
                 Ok(serde_json::json!({ "ok": ok, "pid": pid }))
+            }
+            Command::GetChart { token_index } => {
+                let chart = self.doc.box_chart(token_index).ok_or("no chart at that token")?;
+                Ok(serde_json::json!({ "ok": true, "chart": chart }))
+            }
+            Command::SetChart { token_index, chart } => {
+                // What WP set and wordexact has no name for stays.
+                let old = self.doc.box_chart(token_index).ok_or("no chart at that token")?;
+                let chart = wp_core::ChartSpec { wp_settings: old.wp_settings, ..chart };
+                let ok = self.doc.set_box_picture(token_index, Some(&chart.to_wpg2_bytes()));
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::GetDrawing { token_index } => {
+                let drawing = self.doc.box_drawing(token_index).ok_or("no drawing at that token")?;
+                Ok(serde_json::json!({ "ok": true, "drawing": drawing }))
+            }
+            Command::SetDrawing { token_index, drawing } => {
+                let ok = self.doc.set_box_picture(token_index, Some(&drawing.to_wpg2_bytes()));
+                Ok(serde_json::json!({ "ok": ok }))
             }
             Command::GetPartText { token_index } => {
                 let (kind, text) = self.doc.part_text(token_index).ok_or("no editable part at that token")?;

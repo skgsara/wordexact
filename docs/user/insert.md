@@ -38,11 +38,11 @@
 **Watermark...** puts large, light text behind the pages. It works as a header does; Shading sets how dark it is.
 
 ## Graphics
-<!-- index: Insert Image Box; Custom Box; picture; image; Vector Drawing Editor; drawing; Insert Chart; chart; Equation Editor; Equation Font; equation; Insert Text Box; text box; lines, horizontal and vertical -->
+<!-- index: Insert Image Box; Custom Box; picture; image; WP Draw; drawing; Chart Editor; chart; Equation Editor; Equation Font; equation; Insert Text Box; text box; lines, horizontal and vertical -->
 
 - **Graphics > From File...** puts in a picture (F11): WPG, PNG, JPEG, BMP, TIFF, EPS or WMF.
-- **Graphics > Draw Picture** opens a small drawing program.
-- **Graphics > Chart...** draws a chart from numbers you type.
+- **Graphics > Draw Picture** opens a drawing program. Choose a tool at the left and draw with the mouse; Select moves a shape or pulls it larger at a corner. Line and Fill choose the colors, Arrange > Front and Back the order. WordPerfect can open the drawing in its own WP Draw, and drawings made there open here.
+- **Graphics > Chart...** draws a chart from the numbers you type into a sheet: names of the columns above, names of the rows at the left. The arrow button takes the values of the table the cursor is in. WordPerfect's own charts open here too, and ours in WordPerfect.
 - **Graphics > Custom Box...** puts in an empty box of a style you choose from a list; the text beside the list says what the style gives. In a box for text you can type at once.
 - **Shape > Horizontal Line** draws a line from margin to margin (Ctrl+F11), **Shape > Vertical Line** one from top to bottom.
 - **Text Box** puts in a box with text of its own (Alt+F11).
