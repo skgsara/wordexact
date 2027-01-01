@@ -10227,7 +10227,26 @@ pub fn layout_document_pages(
         printed = shown_total_pages(&layout.pages);
         layout = layout_all_pages_pass(doc, metrics, options, printed).0;
     }
+    if options.device != OutputDevice::Screen && layout.pages.len() > 1 && layout.pages.last().is_some_and(|p| is_bare(p)) {
+        layout.pages.pop();
+    }
     layout
+}
+
+/// Nothing at all stands on `page`: WP 8.1 does not print a last page like that. One with a header or a
+/// footer it prints, and its window shows both.
+fn is_bare(page: &PageLayout) -> bool {
+    let empty = |lines: &[LayoutLine]| lines.iter().all(|l| l.glyphs.is_empty() && l.boxes.is_empty());
+    empty(&page.lines)
+        && empty(&page.header_lines)
+        && empty(&page.footer_lines)
+        && empty(&page.footnote_lines)
+        && empty(&page.endnote_lines)
+        && empty(&page.watermark_lines)
+        && page.page_number_line.is_none()
+        && page.graphics_boxes.is_empty()
+        && page.table_rules.is_empty()
+        && page.table_fills.is_empty()
 }
 
 /// Collect TOC, Index, Table of Authorities, and Cross-Reference target metadata mapped onto

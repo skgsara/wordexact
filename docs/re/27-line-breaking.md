@@ -311,8 +311,11 @@ native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 29
     14 point again, and a second `86` does nothing, also when a plain 18 point code stands
     between them (it stays 18 point).
     Other low flag bits were not understood (`81`/`82` set the whole line in the last size).
-  Not explained: with the 18 point code and no second line the footer is 666 to 676 high, about 24
-  more than 2 x 324; wordexact gives 648.
+  Checked again on 2027-01-01 in WP's print with 44 such footers (codes for 11.46, 14, 18 and 24 point; with
+  and without a second line, Flush Right or text behind it; 24 sizes of body text with lines 57 to 111
+  high): the baselines of the footer, the last line of the page and the number of lines are WP's in all
+  44. The earlier reading of a footer 24 higher with an 18 point code came from the 10 WPU high lines
+  used to measure it, not from the footer.
 - `d822`, pages with a header that holds a paragraph box 243 below its top: WP's text starts at 1945,
   here it started at 1420. The header is a box with 200 WPU of space around it and a hard return. WP
   keeps text out of the space above a box too, as soon as the box is lower than the top of its

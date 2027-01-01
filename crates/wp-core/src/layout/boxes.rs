@@ -137,26 +137,28 @@ impl Placed {
                 return;
             }
             if end - start >= MIN_BOX_ROOM_WPU {
-                if align == 3 {
+                let full = align == 3;
+                if full || b.width_wpu + reach[0] + reach[1] > end - start {
+                    // A box that is too wide gets the width of the room.
                     let y = b.y_wpu;
                     *self = g.place(&Place { room: Some((start, end)), ..*at });
                     self.shift_y(y - self.layout.y_wpu);
-                    return;
+                    if full {
+                        return;
+                    }
                 }
+                let b = &self.layout;
                 let width = b.width_wpu + reach[0] + reach[1];
-                let x = match align {
+                // The center of a room is half a unit to the right, and halves go up.
+                let aligned = match align {
                     1 => end - width,
-                    2 => start + (end - start - width) / 2,
+                    2 => start + (end - start - width).div_euclid(2) + 1,
                     _ => start,
-                } + offset;
-                // A box wider than a room at the left margin reaches into that margin: the space
-                // at its right stays inside the room, and an offset can take it further left.
-                let outside = self.exclusion.as_ref().map_or(0, |e| e.x1_wpu - (b.x_wpu - reach[0] + width));
-                let x = if width > end - start && start == sides.0 && end < sides.1 {
-                    x.min(end - width - outside.max(0))
-                } else {
-                    x.min(end - width).max(start)
                 };
+                // An offset takes a box into the margins of the text, but not to other boxes.
+                let most = if end == sides.1 { i32::MAX } else { (end - width).max(start) };
+                let least = if start == sides.0 { PAGE_EDGE[0].min(start) } else { start };
+                let x = (aligned + offset).min(most).max(least);
                 let dx = x + reach[0] - b.x_wpu;
                 self.layout.shift(dx, 0);
                 if let Some(e) = &mut self.exclusion {
@@ -718,6 +720,8 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             match (s.h_flags & 3, s.h_flags >> 2 & 3) {
                 (0, 0) => dx,
                 (_, 1) => right - total_w + dx,
+                // As in `avoid`, seen in WP's print.
+                (_, 2) if anchor == BoxAnchor::Paragraph => left + (room - total_w).div_euclid(2) + 1 + dx,
                 (_, 2) => left + (room - total_w) / 2 + dx,
                 _ => left + dx,
             }
