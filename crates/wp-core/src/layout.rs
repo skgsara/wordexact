@@ -2103,7 +2103,9 @@ impl LayoutState {
                         handled = true;
                     }
                 }
-                if let Some(sz) = raw.font_size_50pt() {
+                // A code for the face holds the size in force too; WP does not go by it (live: a file whose
+                // face code says 10 point and that has no size code is shown in 12 point).
+                if let Some(sz) = raw.font_size_50pt().filter(|_| raw.subgroup == 0x1B) {
                     // WP 8.1 writes some size changes as a pair with flags 0x87 and 0x86. The
                     // second one brings back the size from before the first, whatever size it
                     // holds, and does nothing without a first one. Pairs do not nest: after
@@ -2399,9 +2401,16 @@ fn line_height_and_baseline(
     if max_below != i32::MIN {
         max_lh = max_lh.max(max_asc + max_below);
     }
+    // A row with nothing but a hairline has no height at all (`boxes::place_line`).
+    if max_below == 0 && max_lh == 0 {
+        return (0, 0, 0);
+    }
     if max_lh == 0 {
         max_asc = fallback_metrics.ascender_wpu;
         max_lh = fallback_metrics.line_height_wpu;
+        if max_lh == 0 {
+            return (0, 0, 0);
+        }
     }
     let line_height_wpu = spaced(max_lh, spacing_fp16);
     // Line spacing adds its space below the text.
@@ -7634,7 +7643,9 @@ fn layout_single_page(
         let mut next_page_f1 = f1_skip_depth;
         let mut deferred_page_tokens: Vec<usize> = Vec::new();
         // Start of the line where Block Protect was turned on: token, state and skip depth.
-        let mut block_protect_start: Option<(usize, LayoutState, usize)> = None;
+        // Number of lines up to a graphics line behind which an advance code stands.
+    let mut rest_of_rule_row: Option<usize> = None;
+    let mut block_protect_start: Option<(usize, LayoutState, usize)> = None;
         let mut block_protect_end: Option<usize> = None;
         // Paragraph borders on this page.
         let mut frames: Vec<para_border::Frame> = Vec::new();
@@ -8815,6 +8826,11 @@ fn layout_single_page(
                         | crate::codes::AdvanceKind::Down
                         | crate::codes::AdvanceKind::FromTopEdge => {
                             if !current.is_empty() {
+                                // Behind a graphics line alone the row goes on: what is left of it has no height.
+                                let rule = |t: Option<&Token>| matches!(t, Some(Token::RawVariable(v)) if v.group == 0xDF);
+                                if current.iter().all(|it| rule(tokens.get(it.token_index))) {
+                                    rest_of_rule_row = Some(lines.len() + 1);
+                                }
                                 let fb = default_metrics_for(&state, metrics);
                                 finalize_line_core(
                                     &mut lines,
@@ -8907,7 +8923,15 @@ fn layout_single_page(
             }
             match tok {
                 Token::HardReturn => {
-                    let fb = default_metrics_for(&state, metrics);
+                    let fb = match rest_of_rule_row.take() {
+                        Some(row) if row == lines.len() && current.is_empty() => FontLineMetrics {
+                            line_height_wpu: 0,
+                            ascender_wpu: 0,
+                            descender_wpu: 0,
+                            ..default_metrics_for(&state, metrics)
+                        },
+                        _ => default_metrics_for(&state, metrics),
+                    };
                     if check_overflow(
                         lines.is_empty(),
                         y_top_wpu,
@@ -8976,7 +9000,15 @@ fn layout_single_page(
                     continue;
                 }
                 Token::RawVariable(raw) if raw.is_hard_eol() || raw.is_hard_eol_soft_page() => {
-                    let fb = default_metrics_for(&state, metrics);
+                    let fb = match rest_of_rule_row.take() {
+                        Some(row) if row == lines.len() && current.is_empty() => FontLineMetrics {
+                            line_height_wpu: 0,
+                            ascender_wpu: 0,
+                            descender_wpu: 0,
+                            ..default_metrics_for(&state, metrics)
+                        },
+                        _ => default_metrics_for(&state, metrics),
+                    };
                     if check_overflow(
                         lines.is_empty(),
                         y_top_wpu,

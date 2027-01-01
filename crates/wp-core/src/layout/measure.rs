@@ -128,18 +128,15 @@ const PRINTER_TIMES_DEPTH: [(u32, [i32; 3]); 18] = [
 ];
 
 /// See [`PRINTER_TIMES_DEPTH`]. Other faces are measured like their regular one; only the bold
-/// italic of Roman-WP stands a little higher (in WP's print: 1, 2, 4 WPU at 12, 24 and 48 point). The
-/// fonts of a PostScript printer have measures of their own for each style.
+/// italic of Roman-WP stands a little higher (in WP's print: 1, 2, 4 WPU at 12, 24 and 48 point).
 fn style_depth(style: &FontStyle) -> i32 {
     // Asked for every character, and nearly always for the style of the one before.
-    // The answer depends on the device too: a print follows a layout for the window on the same thread.
-    thread_local!(static LAST: Cell<Option<(FontStyle, bool, i32)>> = const { Cell::new(None) });
-    let printer = OutputDevice::postscript_fonts();
-    if let Some((.., depth)) = LAST.get().filter(|(s, p, _)| s == style && *p == printer) {
+    thread_local!(static LAST: Cell<Option<(FontStyle, i32)>> = const { Cell::new(None) });
+    if let Some((_, depth)) = LAST.get().filter(|(s, _)| s == style) {
         return depth;
     }
     let depth = style_depth_of(style);
-    LAST.set(Some((*style, printer, depth)));
+    LAST.set(Some((*style, depth)));
     depth
 }
 
@@ -152,9 +149,6 @@ fn style_depth_of(style: &FontStyle) -> i32 {
         (false, true) => 1,
         (true, true) => 2,
     };
-    if OutputDevice::postscript_fonts() && style.family.starts_with("Printer ") {
-        return 0;
-    }
     if style.family.starts_with(crate::font_choice::PRINTER_TIMES) {
         let near = |size: u32| size.abs_diff(style.size_50pt);
         let (size, depths) = PRINTER_TIMES_DEPTH.into_iter().min_by_key(|&(size, _)| near(size)).unwrap_or_default();
@@ -275,6 +269,11 @@ impl FontMetricsProvider for CachedMetrics<'_> {
 /// Line metrics of a style. Bold and italic do not change the height of a line.
 fn line_metrics(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> FontLineMetrics {
     let mut lm = metrics.line_metrics_wpu(style);
+    if OutputDevice::postscript_fonts() && style.family.starts_with("Printer ") {
+        // These have a baseline of their own in each style: 12 point Times Italic stands 2 WPU higher in
+        // its line, so that a line which mixes it with upright text is 226 high, not 224.
+        return lm;
+    }
     if style.bold || style.italic {
         let regular = FontStyle { bold: false, italic: false, ..style.clone() };
         let plain = metrics.line_metrics_wpu(&regular);

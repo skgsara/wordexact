@@ -515,7 +515,9 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
     // A row with nothing but the line is as high as the line.
     let mut lm = default_metrics_for(state, at.metrics);
     if !s.vertical {
-        let (above, below) = (thickness + space(0), space(1));
+        // WP counts one unit less than the line is thick: 0, 1, 2, 4, 11, 23 and 59 for lines of 1, 2, 3, 5,
+        // 12, 24 and 60 (print, 2027-01-01).
+        let (above, below) = (thickness - 1 + space(0), space(1));
         (lm.ascender_wpu, lm.descender_wpu, lm.line_height_wpu) = (above, below, above + below);
     }
     Placed {

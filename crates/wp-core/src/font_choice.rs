@@ -58,7 +58,8 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
                 (false, true) => PRINTER_UNIVERS,
                 (false, false) => PRINTER_TIMES,
             };
-            return Some(styled(face, bold, italic));
+            // Bold of the descriptor alone is not printed (four descriptors, weight 0x90 and 0xA0); italic is.
+            return Some(styled(face, false, italic));
         }
         return Some(match (fixed, sans) {
             // Average width of 16.67 letters to the inch; Courier has 0x3C.

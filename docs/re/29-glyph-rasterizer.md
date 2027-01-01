@@ -506,17 +506,22 @@ elsewhere on the screen than the cursor position says: in `1a03c8ba7ca2` a line 
   Italic under that name.
 
 Ink of WP that coincides, first three pages, with Corel's fonts: `1a03c8ba7ca2` 33% before, 98.7% now; `336216fd04e5` 39% and
-92.9%; `97a76ace5645` 40% and 86%; `0efea9fd4d5f` 48% and 69%. As users get it, with other letters at the same places: 37% and 69%,
-40% and 65%, 40% and 62%, 47% and 58%. The 14 fixtures use no such font and had not shown it.
+92.9%; `97a76ace5645` 40% and 94%; `0efea9fd4d5f` 48% and 69%. Two pages of test lines (left, centered, flush right, justified, with
+bold) in Times and in Univers are equal to WP's window in every pixel. As users get it, with other letters at the same places: 37% and 69%,
+40% and 65%, 40% and 67%, 47% and 58%. The 14 fixtures use no such font and had not shown it.
 
 ### 9.14 Baseline row by size (reviewer, 2027-01-01)
-The rows from the top of a line to its baseline were read for 42 to 47 sizes from 6 to 36 point of Roman-WP, Helve-WP and
-Courier-WP at 100 and 150%. With the top of the line rounded to pixels they depend on nothing but the size (they never go down
-as the size grows, but for one size of Courier-WP). The formula of 9.10 gives 31, 33 and 22 of 47 right at 100% and 18, 22 and 6
-of 43 at 150%: it had only been tried at the sizes of the fixtures. Sums of two rounded terms give at most 45, 39 and 42 of 46.
-Until the rule is found the rows are a table (`wp-render/src/baseline.rs`), used in single spacing. A page of justified text in
-four sizes, not used for the table, went from 26 to 35 of 35 lines in WP's row and from 89% to 99.6% of its ink (Corel's fonts).
-At 75% the rows are not in order by size even with the best rounding of the top, so something else enters there; not solved.
+The rows from the top of a line to its baseline were read for 42 to 47 sizes from 6 to 36 point, at 100 and 150%, for Roman-WP,
+Helve-WP, Courier-WP, Bitstream Arrus, and for fonts of a printer with the letters of 9.13. With the top of the line rounded to
+pixels they depend on nothing but the size and the two faces: that of the layout and that of the letters (they never go down as
+the size grows, but for one size of Courier-WP). The formula of 9.10 gives 31, 33, 22 and 39 of 47 right at 100% for the first four and 29, 29
+and 16 for Times with letters of Dutch 766 and Roman-WP and for Univers; at 150% 18, 22, 6, 22 and 30, 20, 19 of 43. It had only been tried at the
+sizes of the fixtures. Sums of two rounded terms give all 46 for Roman-WP at 100%, `floor(ascent / 12)` and one more from 30 point on,
+but at most 38 to 42 for others. Until the rule is found the rows are a table (`wp-render/src/baseline.rs`), used in
+single spacing. A page of justified text in four sizes, not used for the table, went from 26 to 35 of 35 lines in WP's row
+and from 89% to 99.6% of its ink (Corel's fonts). Bold and italic text takes the row of the upright face.
+At 75% the rows of the first four faces are not in order by size even with the best rounding of the top, so something else
+enters there; not solved.
 
 Raised and lowered text in the window does *not* go by the face as it does in print (note 9): 0.30 of the size above the
 line in Roman-WP, Helve-WP and Courier-WP alike.
