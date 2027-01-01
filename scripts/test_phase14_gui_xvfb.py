@@ -734,7 +734,11 @@ def main() -> int:
     ap.add_argument("--display", type=int, default=97)
     ap.add_argument("--shots", type=Path, default=REPO_ROOT / "reference" / "phase14_gui")
     ap.add_argument("--only", help="run one check by name")
+    ap.add_argument("--list", action="store_true", help="print the names of the checks")
     args = ap.parse_args()
+    if args.list:
+        print("\n".join(CHECKS))
+        return 0
     tmp = Path(tempfile.mkdtemp(prefix="wx_p14_"))
     xvfb = subprocess.Popen(
         ["Xvfb", f":{args.display}", "-screen", "0", "1024x768x24", "-ac"],

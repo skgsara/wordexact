@@ -3487,6 +3487,9 @@ fn main() {
         .with_label(&shared_state.borrow().window_title());
     wind.make_resizable(true);
     wind.size_range(520, 360, 0, 0);
+    // The desktop finds the menu entry of a window, and its icon, by this name.
+    wind.set_xclass("wordexact");
+    wind.set_icon(icons::program_icon());
 
     let mut root_col = Flex::default_fill().column();
     root_col.set_margin(0);

@@ -1,0 +1,242 @@
+name: Release Packages
+
+# Builds the optimized programs and packages for the 7 Linux and Windows targets, installs them on
+# clean systems and uses them there. Runs only when somebody starts it or pushes a version tag.
+# It never publishes: the most it does is make a DRAFT release, which the owner looks at and
+# publishes by hand.
+on:
+  workflow_dispatch:
+    inputs:
+      create_draft:
+        description: "Put the packages into a draft release (not visible to the public)"
+        type: boolean
+        required: false
+        default: false
+  push:
+    tags: ["v[0-9]*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  check:
+    name: Check version and licences
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag must be the version in Cargo.toml
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "wp-gui") | .version')"
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "The tag is ${GITHUB_REF_NAME}, but Cargo.toml says ${version}." >&2
+            exit 1
+          fi
+          echo "version=${version}" | tee -a "${GITHUB_OUTPUT}"
+      - name: Licences of everything in the programs
+        run: python3 packaging/licenses.py check
+
+  linux:
+    name: Build ${{ matrix.arch }} (Linux)
+    needs: check
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, i686, aarch64, armv7]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build against glibc 2.31 (Debian bullseye)
+        run: |
+          mkdir -p dist
+          docker run --rm -v "${PWD}:/src:ro" -v "${PWD}/dist:/dist" debian:bullseye \
+            bash /src/packaging/linux/build.sh "${{ matrix.arch }}" /dist/bin
+      - name: Make the .deb and the .tar.gz
+        run: python3 packaging/linux/package.py "${{ matrix.arch }}" dist/bin dist/packages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-linux-${{ matrix.arch }}
+          path: dist/packages/*
+          if-no-files-found: error
+          retention-days: 14
+
+  test-linux:
+    name: Install ${{ matrix.arch }} on clean systems
+    needs: linux
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runs_on: ubuntu-24.04
+            images: debian:bookworm debian:trixie ubuntu:22.04 ubuntu:24.04
+          - arch: i686
+            runs_on: ubuntu-24.04
+            images: i386/debian:bookworm
+            docker_args: --platform linux/386
+          - arch: aarch64
+            runs_on: ubuntu-24.04-arm
+            images: debian:bookworm debian:trixie ubuntu:22.04 ubuntu:24.04
+          - arch: armv7
+            runs_on: ubuntu-24.04
+            images: arm32v7/debian:bookworm
+            docker_args: --platform linux/arm/v7
+            qemu: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Let the kernel start ARM programs through QEMU
+        if: matrix.qemu
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: linux/arm/v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-linux-${{ matrix.arch }}
+          path: packages
+      - name: Install, open, type, save, remove (.deb)
+        env:
+          IMAGES: ${{ matrix.images }}
+          WX_DOCKER_ARGS: ${{ matrix.docker_args }}
+        run: |
+          set -euo pipefail
+          read -ra images <<<"${IMAGES:?}"
+          packaging/linux/test_install.sh packages/*.deb "${images[@]}"
+      - name: Install, open, type, save, remove (.tar.gz)
+        env:
+          IMAGES: ${{ matrix.images }}
+          WX_DOCKER_ARGS: ${{ matrix.docker_args }}
+        run: |
+          set -euo pipefail
+          read -ra images <<<"${IMAGES:?}"
+          packaging/linux/test_install.sh packages/*.tar.gz "${images[0]}"
+
+  windows:
+    name: Build ${{ matrix.arch }} (Windows)
+    needs: check
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runs_on: windows-latest, target: x86_64-pc-windows-msvc, msvc_arch: amd64 }
+          - { arch: i686, runs_on: windows-latest, target: i686-pc-windows-msvc, msvc_arch: amd64_x86 }
+          - { arch: aarch64, runs_on: windows-11-arm, target: aarch64-pc-windows-msvc, msvc_arch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+      - name: Build without a Visual C++ runtime to install
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup target add $env:TARGET
+          cargo build --locked --release -p wp-gui --features static-crt --target $env:TARGET
+          cargo build --locked --release -p wp-cli --target $env:TARGET
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item "target/$($env:TARGET)/release/wp-gui.exe", "target/$($env:TARGET)/release/wp-cli.exe" dist
+          foreach ($exe in "wp-gui.exe", "wp-cli.exe") {
+            $dlls = dumpbin /nologo /dependents "dist/$exe" | Select-String '^\s+(\S+\.(dll|drv))$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+            "$exe loads: $dlls"
+            if ($dlls -match '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt)') { throw "$exe needs a runtime that a clean Windows does not have" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-windows-${{ matrix.arch }}
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-packages:
+    name: Make the Windows packages
+    needs: windows
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-windows-*
+          path: bin
+      - name: Make the .zip and the installer of each target
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nsis
+          for arch in x86_64 i686 aarch64; do
+            python3 packaging/windows/package.py "${arch}" "bin/bin-windows-${arch}" packages
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-windows
+          path: packages/*
+          if-no-files-found: error
+          retention-days: 14
+
+  test-windows:
+    name: Install ${{ matrix.arch }} on Windows
+    needs: windows-packages
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runs_on: windows-latest }
+          - { arch: i686, runs_on: windows-latest }
+          - { arch: aarch64, runs_on: windows-11-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-windows
+          path: packages
+      - name: Install, open, type, save, remove
+        shell: pwsh
+        run: packaging/windows/test_install.ps1 -Setup (Get-Item "packages/*-windows-${{ matrix.arch }}-setup.exe").FullName
+
+  draft-release:
+    name: Draft release (not published)
+    needs: [check, test-linux, test-windows]
+    if: github.event_name == 'push' || inputs.create_draft
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: packages
+          merge-multiple: true
+      - name: Checksums, then a draft that only the owner can publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd packages
+          # Seven targets with two packages each.
+          test "$(find . -type f | wc -l)" = 14
+          sha256sum -- * >SHA256SUMS
+          cat SHA256SUMS
+          if state="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "${state}" != true ]; then
+              echo "${TAG} is already published; its files are left alone." >&2
+              exit 1
+            fi
+            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber -- *
+          else
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft --prerelease \
+              --target "${GITHUB_SHA}" --title "wordexact ${TAG#v}" \
+              --notes-file ../packaging/release-notes.md -- *
+          fi

@@ -1151,6 +1151,11 @@ pub fn icon_disabled_rgba(id: IconId) -> (i32, i32, Vec<u8>) {
     (w, h, out)
 }
 
+/// The icon of the program's window (packaging/make_icons.py draws it).
+pub fn program_icon() -> Option<fltk::image::PngImage> {
+    fltk::image::PngImage::from_data(include_bytes!("../../../packaging/icons/wordexact-48.png")).ok()
+}
+
 /// Attach both normal and Motif-disabled RGBA icons to an FLTK widget.
 pub fn apply_icon<W: WidgetExt>(widget: &mut W, id: IconId) {
     let (w, h, normal) = icon_rgba(id);

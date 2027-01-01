@@ -365,6 +365,9 @@ class Suite:
         ini.unlink()
 
 
+CHECKS = ("prompt", "full_disk", "legacy", "changed", "recovery")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--binary", type=Path, default=REPO_ROOT / "target/debug/wp-gui")
@@ -372,7 +375,11 @@ def main() -> int:
     ap.add_argument("--display", type=int, default=96)
     ap.add_argument("--shots", type=Path, default=REPO_ROOT / "reference" / "safe_saving")
     ap.add_argument("--only", help="run one check by name")
+    ap.add_argument("--list", action="store_true", help="print the names of the checks")
     args = ap.parse_args()
+    if args.list:
+        print("\n".join(CHECKS))
+        return 0
     tmp = Path(tempfile.mkdtemp(prefix="wx_safe_"))
     xvfb = subprocess.Popen(
         ["Xvfb", f":{args.display}", "-screen", "0", "1024x768x24", "-ac"],
@@ -383,7 +390,7 @@ def main() -> int:
     failed = 0
     try:
         time.sleep(1.0)
-        for name in ("prompt", "full_disk", "legacy", "changed", "recovery"):
+        for name in CHECKS:
             if args.only and args.only != name:
                 continue
             try:

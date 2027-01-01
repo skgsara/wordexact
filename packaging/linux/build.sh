@@ -41,6 +41,7 @@ echo 'Acquire::Check-Valid-Until "false";' >/etc/apt/apt.conf.d/99archive
 dpkg --add-architecture "${DEB}"
 apt-get update -q
 L="libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libfontconfig1-dev"
+# shellcheck disable=SC2046,SC2086  # lists of names
 apt-get install -yq --no-install-recommends ca-certificates curl make ninja-build pkg-config file binutils git \
   gcc g++ ${CROSS} $(printf "%s:${DEB} " ${L})
 
