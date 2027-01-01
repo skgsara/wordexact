@@ -103,7 +103,7 @@ def without_stored_text(area: bytes, at: int) -> bytes:
     new = bytearray(code[:a] + code[a + text : b] + code[b + 11 :])
     # The size stands at both ends, and that of the inner part behind the packet numbers.
     inner = 6 + 2 * code[5] if code[4] & 0x80 else 5
-    for o in (2, inner, len(new) - 4):
+    for o in (2, inner, len(new) - 3):
         new[o : o + 2] = (int.from_bytes(new[o : o + 2], "little") - gone).to_bytes(2, "little")
     return area[:start] + bytes(new) + area[start + size :]
 
