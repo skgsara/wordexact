@@ -105,7 +105,7 @@ results were compared code for code:
 |---|---|---|
 | BEEP, CANCELOFF, CANCELON, DISPLAYSTOP, PROCESSON, PROCESSOFF, REWRITE, STEPOFF, FEPOFF, FEPON | the text as without the command | equal; warning "is skipped" |
 | ONCANCEL(x), ONERROR(x), PROMPT(Say), STATUSPROMPT(Say), WAIT(5) | the text as without the command | equal; warning |
-| STEPON | WP waits for a key after every step; the merge did not end in 14 s | skipped, warning |
+| STEPON, STEPON with a STEPOFF later | WP waits for a key after every letter it writes; with the space bar pressed until the end (third round) the same text and codes as without the command | equal; warning |
 | REPEATROW | see below | built |
 
 **REPEATROW.** A form `Top`, then a table with a header row, a row `FIELD(Name)` | `FIELD(Tier)REPEATROW`
@@ -114,14 +114,19 @@ and, in a second run, a last row `last` | `row`. WP's result is one document wit
 the last row. The same form without REPEATROW gives the whole form once for each record with a
 hard page between, as before. wordexact now writes the form once and the row that holds REPEATROW
 once for each record (`repeated_row` in `merge_engine.rs`); both results equal WP's code for code,
-and WP opens and saves wordexact's result with all rows. REPEATROW outside a table row is skipped
-with a warning; that case was not tried in WP.
+and WP opens and saves wordexact's result with all rows. Outside a table row (in
+plain text, in front of a table, behind one) the command does nothing in WP: every record gets the
+whole form on a page of its own. wordexact does the same and says so in a warning.
 
 The second review merged three more forms with three records. REPEATROW in the first cell of a
 table of one row, and a form with a header row, the repeated row and a last row that holds
-`FIELD(Who)` (WP fills it from the last record), equal WP's result code for code. A form with
-REPEATROW in two rows does not: WP repeats the first of them and writes the second once with its
-field empty, wordexact repeats the first and fills the second from the last record.
+`FIELD(Who)` (WP fills it from the last record), equal WP's result code for code. REPEATROW in
+two rows, in two tables, or twice in one row: the first one uses all records, and the text up to
+the row of the second still has the last record. The row of the second comes once, and from there on
+only the first field of the data file has a value, that of the last record; the others are empty.
+(With the command twice in one row this begins behind the row.) wordexact does this since the
+third round. Nine forms with three records were merged in both programs, seven with REPEATROW and
+two with STEPON; all nine results are equal code for code.
 
 **Checked:** Corel's `form.ltr` merged with its address data file gives 8 records whose 187 lines of
 text equal WP's own merge. Before this change wordexact found 3 records and filled no field. WP in turn
