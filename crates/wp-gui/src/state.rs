@@ -4780,6 +4780,7 @@ impl AppState {
         // Without a file too: a window that is not for a test starts with these marks, as in WP 8.1.
         self.config.show_spell_as_you_go = self.preferences.proofing.spell_as_you_go;
         self.config.show_grammar_as_you_go = self.preferences.proofing.grammar_as_you_go;
+        self.re_render();
         self.status_message = status;
         problem.map(|e| format!("{e}\nThe default preferences are used (backups included)."))
     }

@@ -333,7 +333,7 @@ jobs:
             libxcursor-dev libxrender-dev libxfixes-dev \
             libfontconfig1-dev libpango1.0-dev libcairo2-dev \
             cmake ninja-build xvfb xauth xdotool imagemagick \
-            ghostscript poppler-utils \
+            ghostscript poppler-utils python3-pil \
             x11-apps xfonts-base xfonts-scalable fonts-liberation
 
       - name: Build

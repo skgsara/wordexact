@@ -597,7 +597,9 @@ class FileMenu(Phase14):
         self.quiet(g)
         assert "Footnote" not in self.title(g), self.title(g)
         whole = subprocess.run(["sh", "-c", f"ps2pdf '{self.tmp}/printed.ps' - | pdftotext - -"], capture_output=True, text=True).stdout
-        assert "On paper" in whole and "Small print" in whole, whole
+        # Where pdftotext breaks the lines depends on the fonts of the machine.
+        words = " ".join(whole.split())
+        assert "On paper" in words and "Small print" in words, whole
         return "OK (lp, lpstat and cancel were called)"
 
     def dialogs_seen(self) -> str:

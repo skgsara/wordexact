@@ -32,6 +32,9 @@ class LoggedGui(Gui):
             self.proc = subprocess.Popen([str(t.gui), *map(str, args)], env=t.env, stderr=err)
         self.main = self.wait_windows(lambda w: any("wordexact" in self.name(x) for x in w))
         self.main = next(x for x in self.main if "wordexact" in self.name(x))
+        # A window manager gives a new window the focus. There is none here, and without the focus keys
+        # such as Escape do not arrive.
+        self.run("windowfocus", "--sync", self.main)
         time.sleep(0.8)
 
 

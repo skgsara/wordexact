@@ -39,6 +39,8 @@ class Help(Phase14):
         g = self.start("--no-reveal-codes", doc)
         g.key("F1")
         wid = self.titled(g, "wordexact Help - Contents")
+        # As a window manager does with a new window.
+        g.run("windowfocus", "--sync", wid)
         # The first link, First steps.
         g.shot("contents")
         for y in range(150, 330, 8):

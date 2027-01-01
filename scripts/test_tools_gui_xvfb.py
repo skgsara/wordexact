@@ -469,6 +469,9 @@ class Tools(P.Phase14):
         doc = self.make("writing.wpd", {"cmd": "insert_text", "text": text})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         blue = lambda name: (g.shot(name), self.pixels(g, "640x200+0+100", "#1E3CDC"))[1]
+        assert blue("grammar_at_start") > 20, "the marks are on in a new window, as in WP"
+        self.menu(g, "t", "r", sub=0)  # Proofread > Off
+        time.sleep(0.5)
         assert blue("grammar_off") == 0
         self.menu(g, "t", "r", sub=2)  # Proofread > Grammar-As-You-Go
         time.sleep(0.5)

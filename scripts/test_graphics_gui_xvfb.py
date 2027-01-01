@@ -449,5 +449,4 @@ class Graphics(P.Phase14):
 CHECKS = ("draw", "chart", "equation", "styles", "shapes", "boxes", "order", "lines", "custombox", "barcode")
 
 if __name__ == "__main__":
-    P.CHECKS, P.Phase14 = CHECKS, Graphics
-    sys.exit(P.main())
+    sys.exit(P.main(Graphics, CHECKS, __doc__, "graphics_gui"))
