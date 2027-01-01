@@ -5,6 +5,8 @@
 //! `DD 0B`. Opening such a file WP puts the codes of the packet between the two, those of styles in
 //! the style with them, and so does this. Without it the document would begin without its initial font,
 //! justification and binding offset, and notes would have no number.
+//!
+//! WP also puts a return in front of some codes that stand inside a line, and drops attributes around nothing.
 
 use super::prefix::{WpdPrefix, PACKET_SUBDOCUMENT};
 use crate::codes::Token;
@@ -57,6 +59,90 @@ fn completed(prefix: &WpdPrefix, tokens: &[Token]) -> Option<Vec<Token>> {
     Some(out)
 }
 
+/// The return WP 8.1 puts in by itself, `[THRt]`.
+const TEMPORARY_RETURN: u8 = 0xB9;
+
+/// The return that goes in front of a code inside a line: one that must stand at the start of a line gets a
+/// temporary one. Read from 48 places in the files WP saved; codes for spacing, tabs and note options
+/// stay in the line (docs/re/27-line-breaking.md). WP drops a code that changes nothing, without a return.
+fn return_before(code: &Token) -> Option<Token> {
+    match code {
+        Token::MarginTop(_) | Token::MarginBottom(_) => Some(Token::RawSingleByte(TEMPORARY_RETURN)),
+        Token::RawVariable(v) => match (v.group, v.subgroup) {
+            (0xD3, 0x05) | (0xD1, 0x00 | 0x01 | 0x03) => Some(Token::RawSingleByte(TEMPORARY_RETURN)),
+            // The definition of a generated list begins a paragraph.
+            (0xD3, 0x16) => Some(Token::HardReturn),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Put in the returns of [`return_before`].
+fn with_returns(tokens: Vec<Token>) -> Vec<Token> {
+    let mut places = Vec::new();
+    let mut in_line = false;
+    // Values in force: justification, top and bottom margin.
+    let mut now = [0, 1200, 1200];
+    for (at, tok) in tokens.iter().enumerate() {
+        let set = match tok {
+            Token::RawVariable(v) if (v.group, v.subgroup) == (0xD3, 0x05) => v
+                .non_deletable_and_deletable()
+                .and_then(|(nd, _)| nd.first().map(|&b| (0, i32::from(b)))),
+            Token::MarginTop(w) => Some((1, w.0)),
+            Token::MarginBottom(w) => Some((2, w.0)),
+            _ => None,
+        };
+        if let Some((what, value)) = set {
+            if std::mem::replace(&mut now[what], value) == value {
+                continue;
+            }
+        }
+        let ends = tok.is_paragraph_end() || matches!(tok, Token::RawSingleByte(0x87 | TEMPORARY_RETURN));
+        if ends {
+            in_line = false;
+        } else if in_line && return_before(tok).is_some() {
+            places.push(at);
+            in_line = false;
+        } else if tok.is_tab() || matches!(tok, Token::RawVariable(v) if v.group == 0xE0) {
+            // Centered and right-aligned text passes over tabs.
+            in_line |= !matches!(now[0], 2 | 3);
+        } else if tok.to_plain_text().is_some() {
+            in_line = true;
+        }
+    }
+    if places.is_empty() {
+        return tokens;
+    }
+    let mut out = Vec::with_capacity(tokens.len() + places.len());
+    let mut next = places.into_iter().peekable();
+    for (at, tok) in tokens.into_iter().enumerate() {
+        if next.next_if_eq(&at).is_some() {
+            out.extend(return_before(&tok));
+        }
+        out.push(tok);
+    }
+    out
+}
+
+/// `tokens` without attributes that are switched on and off, or off and on, with nothing between. WP drops
+/// both codes; left in, they keep a return at the end of a page from going dormant.
+fn without_empty_attributes(tokens: Vec<Token>) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        let undone = match (out.last(), &tok) {
+            (Some(Token::AttrOn(a)), Token::AttrOff(b)) | (Some(Token::AttrOff(a)), Token::AttrOn(b)) => a == b,
+            _ => false,
+        };
+        if undone {
+            out.pop();
+        } else {
+            out.push(tok);
+        }
+    }
+    out
+}
+
 /// Give every system style of the document and of its headers, notes and other parts its codes.
 pub(crate) fn complete_system_styles(prefix: &mut WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
     // WP writes the hash of the initial style when it opens the file.
@@ -71,5 +157,5 @@ pub(crate) fn complete_system_styles(prefix: &mut WpdPrefix, tokens: Vec<Token>)
             prefix.update_subdocument_packet(pid, &codes);
         }
     }
-    completed(prefix, &tokens).unwrap_or(tokens)
+    with_returns(without_empty_attributes(completed(prefix, &tokens).unwrap_or(tokens)))
 }

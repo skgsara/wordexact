@@ -666,7 +666,7 @@ def collect(sets: list[str]) -> list[dict]:
 
 
 def cached(f: dict) -> Path:
-    return CACHE / (f["sha"][:16] + ".reflow.ps")
+    return CACHE / (f["sha"][:16] + ".reflow2.ps")
 
 
 def print_missing(files: list[dict], name: str, shard: tuple[int, int], batch: int = 10) -> None:

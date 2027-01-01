@@ -59,6 +59,8 @@ pub(super) struct Indents {
     pub(super) right: i32,
     /// The line being filled is the first of its paragraph.
     pub(super) first_line: bool,
+    /// How far right of the margin the line begins that the last Center on Margins code stands in.
+    pub(super) behind_margin: i32,
 }
 
 impl Default for Indents {
@@ -69,7 +71,12 @@ impl Default for Indents {
 
 impl Indents {
     pub(super) fn of_paragraph(format: ParagraphFormat) -> Self {
-        Self { format, left: 0, right: 0, first_line: true }
+        Self { format, left: 0, right: 0, first_line: true, behind_margin: 0 }
+    }
+
+    /// How much of a line an indent code on it takes, if the line begins `further` left of those after it.
+    pub(super) fn on_line(&self, further: i32) -> i32 {
+        if self.left == 0 { 0 } else { further.max(0) }
     }
 
     /// Left and right distances of the line from the margins.
@@ -100,7 +107,7 @@ pub(super) fn is_ignored(token: &Token, line: &[PendingItem], state: &LayoutStat
     }
     let has = |target: TabTarget| line.iter().any(|it| it.tab_meta.as_ref().is_some_and(|m| m.target == target));
     has(TabTarget::MarginRight)
-        || (matches!(code.and_then(RawVariableFunction::tab_action), Some(TabAction::CenterOnMargins { .. })) && has(TabTarget::MarginCenter))
+        || (matches!(code.and_then(RawVariableFunction::tab_action), Some(TabAction::CenterOnMargins { .. })) && line.iter().any(|it| it.tab_meta.as_ref().is_some_and(|m| matches!(m.target, TabTarget::MarginCenter { .. }))))
 }
 
 /// Tab stops from the left margin. The place the stops are measured from counts as one: the edge
@@ -136,6 +143,18 @@ pub(super) fn apply(
     options: &LayoutOptions,
 ) -> bool {
     let action = rv.tab_action();
+    if matches!(action, Some(TabAction::FlushRight { .. } | TabAction::CenterOnMargins { .. })) {
+        // Text set at the margins goes by those of the page, also in a paragraph that a double indent
+        // moved in from the right.
+        let (left, right) = state.line_margins();
+        if *margins.right == right {
+            *margins.right -= state.indents.right;
+        }
+        state.indents.behind_margin = if *margins.left == left { state.indents.left } else { 0 };
+        // What wraps behind the code has no indent any more.
+        (state.indents.left, state.indents.right) = (0, 0);
+        return false;
+    }
     if !matches!(action, Some(TabAction::LeftIndent | TabAction::DoubleIndent | TabAction::BackTab)) {
         return false;
     }

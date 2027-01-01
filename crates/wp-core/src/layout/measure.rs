@@ -328,7 +328,8 @@ pub(super) fn spaces_end_line(item: &PendingItem, line: &mut PendingLine, avail_
 ///
 /// `end` is the end of the line with the item, `cur_end` without it. A justified line may be a
 /// little too long, because its spaces are squeezed: by the right hyphenation zone. Its last word
-/// may stand there, but no other word can follow a space that ends beyond the margin.
+/// may stand there, but no other word can follow a space that ends beyond the margin. Of the width an
+/// indent takes from the line, `indent_wpu`, the zone has no part (60 documents).
 pub(super) fn overflows(
     end: i64,
     cur_end: i64,
@@ -337,6 +338,7 @@ pub(super) fn overflows(
     last_break: Option<usize>,
     line: &[PendingItem],
     hzone_right_256: u8,
+    indent_wpu: i32,
 ) -> bool {
     if end <= avail_sub {
         return false;
@@ -345,7 +347,8 @@ pub(super) fn overflows(
         return true;
     }
     let width = avail_sub / SUB_WPU_PER_WPU;
-    if end > width * (256 + i64::from(hzone_right_256)) / 256 * SUB_WPU_PER_WPU {
+    let text = (width - i64::from(indent_wpu)).max(0);
+    if end > (width * 256 + text * i64::from(hzone_right_256)) / 256 * SUB_WPU_PER_WPU {
         return true;
     }
     last_break

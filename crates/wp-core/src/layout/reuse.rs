@@ -762,7 +762,7 @@ mod tests {
                 item.glyph = None;
                 item.tab_meta = (rnd(3) > 0).then(|| {
                     let target = match rnd(5) {
-                        0 => TabTarget::MarginCenter,
+                        0 => TabTarget::MarginCenter { behind_margin: 0 },
                         1 => TabTarget::MarginRight,
                         2 => TabTarget::CellDecimal(pos as i32),
                         _ => TabTarget::FixedWpu(pos as i32),

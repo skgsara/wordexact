@@ -216,7 +216,7 @@ pub(super) fn place(
 ) -> PrintedLine {
     let mut steps: Vec<i64> = items.iter().map(advance).collect();
     let margin_align = items.iter().any(|it| {
-        matches!(it.tab_meta.as_ref().map(|m| m.target), Some(TabTarget::MarginCenter | TabTarget::MarginRight))
+        matches!(it.tab_meta.as_ref().map(|m| m.target), Some(TabTarget::MarginCenter { .. } | TabTarget::MarginRight))
     });
     // A tab ends at its place on the line, however wide the text before it came out. Aligned
     // text stands around that place with the width it has in print.

@@ -2111,20 +2111,13 @@ impl LayoutState {
                 }
                 if let Some((pos, font_pid, size_opt)) = raw.page_number_position() {
                     self.page_number_pos = pos;
-                    if let Some(sz) = size_opt {
-                        self.page_number_size_50pt = sz.max(50);
+                    let prefix = doc.wpd_prefix();
+                    let initial = || prefix.and_then(|p| p.initial_layout_face()).map(|f| f.1);
+                    if let Some(size) = size_opt.or_else(initial) {
+                        self.page_number_size_50pt = size.max(50);
                     }
-                    if let Some(pid) = font_pid {
-                        if pid != 0 {
-                            if let Some(name) = doc
-                                .wpd_prefix()
-                                .and_then(|p| p.packet_by_id(pid))
-                                .and_then(|pkt| pkt.layout_face())
-                            {
-                                self.page_number_font_family = Some(name);
-                            }
-                        }
-                    }
+                    self.page_number_font_family =
+                        font_pid.and_then(|pid| prefix?.packet_by_id(pid)?.layout_face());
                     handled = true;
                 }
                 if let Some(pid) = raw.page_number_format_pid() {
@@ -2523,7 +2516,8 @@ enum TabTarget {
     FixedWpu(i32),
     /// Place of the decimal point in a decimal-aligned table cell. No code stands for this tab.
     CellDecimal(i32),
-    MarginCenter,
+    /// In the middle between the margins, on a line that begins so far right of the left one.
+    MarginCenter { behind_margin: i32 },
     MarginRight,
 }
 
@@ -2536,7 +2530,7 @@ impl TabTarget {
         match self {
             Self::FixedWpu(_) => start_sub.max(floor_sub),
             Self::CellDecimal(_) => start_sub.max(before_sub),
-            Self::MarginCenter | Self::MarginRight => start_sub.max(0),
+            Self::MarginCenter { .. } | Self::MarginRight => start_sub.max(0),
         }
     }
 }
@@ -2549,7 +2543,7 @@ const PRINTER_LEFT_EDGE_WPU: i32 = 348;
 fn resolve_tab_target_sub(target: TabTarget, avail_sub: i64) -> i64 {
     match target {
         TabTarget::FixedWpu(pos) | TabTarget::CellDecimal(pos) => pos as i64 * SUB_WPU_PER_WPU,
-        TabTarget::MarginCenter => avail_sub / 2,
+        TabTarget::MarginCenter { behind_margin } => (avail_sub - i64::from(behind_margin) * SUB_WPU_PER_WPU) / 2,
         TabTarget::MarginRight => avail_sub,
     }
 }
@@ -2562,6 +2556,8 @@ struct TabMeta {
     dot_leader_char: char,
     dot_adv_wpu: i32,
     dot_step_wpu: i32,
+    /// A space of the font, which in a proportional one is a ninth of the size.
+    dot_space_wpu: i32,
     dot_style: FontStyle,
     dot_dec: Decorations,
     dot_lm: FontLineMetrics,
@@ -2968,11 +2964,11 @@ fn finalize_line_core(
     let has_margin_align = items[..vis_end].iter().any(|it| {
         matches!(
             it.tab_meta.as_ref().map(|m| m.target),
-            Some(TabTarget::MarginCenter | TabTarget::MarginRight)
+            Some(TabTarget::MarginCenter { .. } | TabTarget::MarginRight)
         )
     });
     let reported_just = match items.first().and_then(|it| it.tab_meta.as_ref()).map(|m| m.target) {
-        Some(TabTarget::MarginCenter)
+        Some(TabTarget::MarginCenter { .. })
             if !items[1.min(vis_end)..vis_end]
                 .iter()
                 .any(|it| it.kind == PendingKind::Tab) =>
@@ -3106,7 +3102,7 @@ fn finalize_line_core(
                     if in_print.is_some() {
                         // In print the grid starts at the left margin, and there is a space before the
                         // first dot and room for one more behind the last.
-                        let natural = div_round_i64(i64::from(tm.dot_style.size_50pt), 9).max(1);
+                        let natural = i64::from(tm.dot_space_wpu).max(1);
                         let gaps = div_round_i64(i64::from(tm.dot_step_wpu - tm.dot_adv_wpu), natural);
                         let (dot, space) = printed::leader(&tm.dot_style, i64::from(tm.dot_adv_wpu), natural);
                         dot_step = (dot + gaps * space).max(1) as i32;
@@ -3511,6 +3507,7 @@ fn build_tab_meta(
         dot_leader_char: dot_ch,
         dot_adv_wpu,
         dot_step_wpu,
+        dot_space_wpu: sp_wpu as i32,
         dot_style,
         dot_dec,
         dot_lm,
@@ -3755,7 +3752,7 @@ fn unspaced_token_item(
                 Some(make_margin_align_pending_item(
                     token_index,
                     crate::codes::TabAlign::Center,
-                    TabTarget::MarginCenter,
+                    TabTarget::MarginCenter { behind_margin: state.indents.behind_margin },
                     dot_leader,
                     state,
                     metrics,
@@ -4166,6 +4163,7 @@ fn layout_subdocument(
             *last_break_after,
             &current,
             state.hzone_right_256,
+            state.indents.on_line(state.line_margins().0 - *line_margin_left),
         );
         let tab_starts_line = tab_starts_line(&item, current, max_sub);
         if tab_starts_line {
@@ -6080,6 +6078,7 @@ fn layout_region_lines(
                 last_break_after,
                 &current,
                 state.hzone_right_256,
+                state.indents.on_line(state.line_margins().0 - line_margin_left),
             );
             let tab_starts_line = tab_starts_line(&item, &mut current, max_sub);
             if tab_starts_line {
@@ -10179,6 +10178,7 @@ fn layout_single_page(
                 last_break_after,
                 &current,
                 state.hzone_right_256,
+                state.indents.on_line(state.line_margins().0 - line_margin_left),
             );
             let tab_starts_line = tab_starts_line(&item, &mut current, max_sub);
             if tab_starts_line {
