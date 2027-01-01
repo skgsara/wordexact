@@ -952,6 +952,13 @@ impl LineSpec {
         true
     }
 
+    /// Use a style that is not in WP's list.
+    pub fn set_own_style(&mut self, style: LineStyle) {
+        self.thickness = style.thickness().clamp(0, 0xFFFF) as u16;
+        self.rgb = style.color();
+        (self.style, self.style_name, self.style_color) = (style, None, true);
+    }
+
     /// Build the code and add the packets it needs.
     pub fn write(&self, prefix: &mut WpdPrefix) -> RawVariableFunction {
         let is_named = |name: &&str| crate::line_styles::look(name).is_some_and(|s| s == self.style);

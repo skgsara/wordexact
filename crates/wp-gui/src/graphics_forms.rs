@@ -834,12 +834,16 @@ fn fill_names() -> Vec<(String, Option<FillKind>)> {
     out
 }
 
-/// WP's Create and Edit Graphics Line dialog.
-pub fn graphics_line(title: &str, l: &LineSpec) -> Option<LineSpec> {
+/// WP's Create and Edit Graphics Line dialog. `own` are the line styles made in the document.
+pub fn graphics_line(title: &str, l: &LineSpec, own: &[(String, LineStyle)]) -> Option<LineSpec> {
     let form = Form::new(title, 560, 400);
-    let mut names = vec!["<Own Style>"];
-    names.extend(line_styles::names());
-    let at = l.style_name.and_then(|n| names.iter().position(|x| *x == n)).unwrap_or(0);
+    let listed: Vec<&str> = std::iter::once("<Own Style>").chain(line_styles::names()).collect();
+    let first_own = listed.len();
+    let names: Vec<&str> = listed.iter().copied().chain(own.iter().map(|s| s.0.as_str())).collect();
+    let at = match l.style_name {
+        Some(n) => names.iter().position(|x| *x == n).unwrap_or(0),
+        None => own.iter().position(|s| s.1 == l.style).map_or(0, |i| first_own + i),
+    };
     let style = form.choice(90, 10, 180, "Line Style:", &names, at);
     form.frame(6, 58, 150, 32, "Line Type");
     let kind = form.radios(&[(10, 62, "Horizontal"), (84, 62, "Vertical")], usize::from(l.vertical));
@@ -904,7 +908,10 @@ pub fn graphics_line(title: &str, l: &LineSpec) -> Option<LineSpec> {
     out.space = [wpu(&above, 0, 12_000, l.space[0].into()) as u16, wpu(&below, 0, 12_000, l.space[1].into()) as u16];
     (out.style, out.style_name) = (l.style.clone(), l.style_name);
     if let Some(name) = names.get(style.value().max(0) as usize).filter(|_| style.value() as usize != at && style.value() > 0) {
-        out.set_style(name);
+        match (style.value() as usize).checked_sub(first_own) {
+            Some(i) => out.set_own_style(own[i].1.clone()),
+            None => _ = out.set_style(name),
+        }
     }
     if !own_thickness.value() {
         out.thickness = wpu(&thickness, 1, 2400, l.thickness.into()) as u16;

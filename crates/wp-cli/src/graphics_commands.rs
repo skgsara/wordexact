@@ -133,9 +133,7 @@ impl LineLook {
         if let Some(name) = &self.style {
             if !l.set_style(name) {
                 // One of the document's own.
-                let style = doc.line_style_look(name).ok_or(format!("no line style {name}"))?;
-                l.thickness = style.thickness().clamp(0, 0xFFFF) as u16;
-                (l.style, l.style_name, l.style_color) = (style, None, true);
+                l.set_own_style(doc.line_style_look(name).ok_or(format!("no line style {name}"))?);
             }
         }
         l.thickness = self.thickness_wpu.unwrap_or(l.thickness);

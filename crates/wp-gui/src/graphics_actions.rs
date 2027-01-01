@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use wp_core::draw_object::{LayerMove, ShapeKind};
 use wp_core::graphics_styles::{FillLook, StyleSort};
-use wp_core::native_graphics::{box_style_name, BoxSpec, LineSpec, CONTENT_EQUATION, CONTENT_IMAGE, CONTENT_TEXT};
+use wp_core::native_graphics::{box_style_name, BoxSpec, LineSpec, LineStyle, CONTENT_EQUATION, CONTENT_IMAGE, CONTENT_TEXT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsAction {
@@ -251,7 +251,8 @@ pub fn run(action: GraphicsAction, st: &Rc<RefCell<AppState>>) -> bool {
             });
         }
         GraphicsAction::CustomLine => {
-            let Some(line) = forms::graphics_line("Create Graphics Line", &LineSpec::horizontal()) else { return false };
+            let own = st.borrow().own_line_styles();
+            let Some(line) = forms::graphics_line("Create Graphics Line", &LineSpec::horizontal(), &own) else { return false };
             let mut st = st.borrow_mut();
             st.apply_m1_edit("Graphics Line", |doc, sel| {
                 *sel = None;
@@ -269,7 +270,8 @@ pub fn run(action: GraphicsAction, st: &Rc<RefCell<AppState>>) -> bool {
                 crate::dialogs::show_error_dialog("There is no graphics line in this document.");
                 return false;
             };
-            let Some(new) = forms::graphics_line("Edit Graphics Line", &line) else { return false };
+            let own = st.borrow().own_line_styles();
+            let Some(new) = forms::graphics_line("Edit Graphics Line", &line, &own) else { return false };
             if new == line {
                 return false;
             }
@@ -485,6 +487,14 @@ impl AppState {
         names.into_iter().filter_map(|n| doc.box_style_look(&n).map(|look| (n, look))).collect()
     }
 
+    /// Line styles made in the document.
+    fn own_line_styles(&self) -> Vec<(String, LineStyle)> {
+        let doc = self.document();
+        let mut names = doc.graphics_style_names(StyleSort::Line);
+        names.retain(|name| doc.is_own_graphics_style(StyleSort::Line, name));
+        names.into_iter().filter_map(|name| doc.line_style_look(&name).map(|look| (name, look))).collect()
+    }
+
     fn style_names(&self) -> forms::StyleNames {
         let doc = self.document();
         forms::StyleNames {
@@ -636,7 +646,10 @@ fn line_commands(first: &str, l: &LineSpec) -> Vec<String> {
         2 => "Baseline!".to_string(),
         _ => names[usize::from(flags >> 2 & 3)].to_string(),
     };
-    let mut out = vec![format!("{first} (LineType: {})", if l.vertical { "Vertical!" } else { "Horizontal!" })];
+    let mut out = vec![format!("{first} ()")];
+    if l.vertical {
+        out.push("GraphicsLineType (LineType: Vertical!)".into());
+    }
     if let Some(name) = l.style_name {
         out.push(format!("GraphicsLineStyle (Style: {})", wp_core::line_styles::macro_name(name)));
     }
@@ -650,7 +663,8 @@ fn line_commands(first: &str, l: &LineSpec) -> Vec<String> {
     }
     if !l.style_color {
         let [r, g, b] = l.rgb;
-        out.push(format!("GraphicsLineColor (Color: \"\"; Red: {r}; Green: {g}; Blue: {b}; Shade: 100)"));
+        out.push("GraphicsLineUseColor (State: No!)".into());
+        out.push(format!("GraphicsLineColor (ColorName: \"\"; Red: {r}; Green: {g}; Blue: {b}; Shade: 100)"));
     }
     if l.space != [0; 2] {
         out.push(format!("GraphicsLineSpacing ({}; {})", inches(l.space[0].into()), inches(l.space[1].into())));

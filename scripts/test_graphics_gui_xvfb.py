@@ -211,7 +211,8 @@ class Graphics(P.Phase14):
         return "OK"
 
     def lines(self) -> str:
-        doc = self.make("lines.wpd", {"cmd": "insert_text", "text": "Lines\n"})
+        own = {"cmd": "save_graphics_style", "sort": "line", "name": "Mine", "lines": [[30, 20, [0, 0, 0], 0], [10, 0, [0, 0, 0], 2]]}
+        doc = self.make("lines.wpd", {"cmd": "insert_text", "text": "Lines\n"}, own)
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
         self.submenu(g, "i", "p", at=[3])
@@ -227,7 +228,16 @@ class Graphics(P.Phase14):
         self.answer(g, "Edit Graphics Line", (396, 225, "0.1"))
         line = self.saved_graphics(g, doc)[0]
         assert line["thickness_wpu"] == 120, line
-        return "OK (Create and Edit Graphics Line)"
+        # A style of the document stands at the end of the list.
+        self.menu(g, "e", "d")
+        wid = g.dialog("Edit Graphics Line")
+        self.click_in(g, wid, 180, 21)
+        g.key(*["Down"] * 40, "Return")
+        g.key("Return")
+        g.no_dialog()
+        line = self.saved_graphics(g, doc)[0]
+        assert line["thickness_wpu"] in (60, 120) and line["style"] is None, line
+        return "OK (Create and Edit Graphics Line, WP's styles and one of the document)"
 
     def custombox(self) -> str:
         doc = self.make("custombox.wpd", {"cmd": "insert_text", "text": "Custom\n"})

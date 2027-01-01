@@ -186,7 +186,8 @@ sheet. Any other size ends them; the margins of the label stay. (`buscard1.wpt` 
 ## 11. Macro commands
 
 `BoxContentType (Image!)` must come before `BoxImageRetrieve`. Lengths need units. The size of an equation is
-`BoxEquationFontSize`. `crates/wp-core/src/macro_graphics.rs` has the commands.
+`BoxEquationFontSize`. `GraphicsLineCreate` has no parameter in WP; `GraphicsLineType (Vertical!)` follows it, and
+a color counts only after `GraphicsLineUseColor (No!)`. `crates/wp-core/src/macro_graphics.rs` has the commands.
 
 ## 12. How to check
 

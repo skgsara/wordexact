@@ -616,11 +616,11 @@
   "rows": 1
  },
  "phase9_m3_graphics_tables_eq": {
-  "extra": 27551,
-  "ink": 63991,
-  "lines": 46,
+  "extra": 11488,
+  "ink": 80313,
+  "lines": 47,
   "pages": 1,
-  "rows": 93
+  "rows": 96
  },
  "phase9_m3_graphics_tables_eq 150 %": {
   "extra": 60448,
@@ -658,11 +658,11 @@
   "rows": 97
  },
  "phase9_m3_old_boxes": {
-  "extra": 57067,
-  "ink": 12825,
-  "lines": 17,
-  "pages": 0,
-  "rows": 62
+  "extra": 11738,
+  "ink": 80063,
+  "lines": 47,
+  "pages": 1,
+  "rows": 96
  },
  "phase9_m3_old_boxes 150 %": {
   "extra": 70495,
