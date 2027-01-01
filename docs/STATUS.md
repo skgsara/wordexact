@@ -1,4 +1,4 @@
-# Status and handoff (2027-01-01, after the second round)
+# Status and handoff (2027-01-01, after the third round)
 
 Where the project stands against its goal, what is still wrong, and how to go on. The plan itself is
 [ROADMAP.md](../ROADMAP.md). The goal check that led to this state is
@@ -11,20 +11,23 @@ Where the project stands against its goal, what is still wrong, and how to go on
 | Goal | State | Evidence |
 |---|---|---|
 | Real files survive | Good | 148/148 WP 6-8 files are byte-identical after an unedited save |
-| WP accepts our files | Good on the fixtures | Live WP 8.1 opens, edits and saves 33 of 33 files: `scripts/gate_phase10_live.py`. It shows no `[Unknown]` code in 27 documents, one per feature family, nor in the 6 headers, notes and boxes the script opens: `scripts/gate_phase11_unknown.py` |
-| Same text as WP | Nearly | 281/285 old files (WP 4.2/5.x), 49/49 WP 6-8 files, 99/99 shipped templates |
-| Same page counts | Partly | 239/283 old, 47/49 WP 6-8, 97/99 shipped (99 when Corel's fonts are visible) |
-| Same line ends | Partly | 95.7% of 133,383 old, 97.5% of 20,307 WP 6-8 (98.8% with Corel's fonts), 294 of 406 shipped |
-| Codes shown raw | Nearly | 11 in the 49 WP 6-8 files and 12 in the 99 shipped files (6,674 and 1,280 before) |
-| Pixel-exact canvas | Not met | WP's own rasterizer is now the default and equals WP in every compared glyph (see below). On the 14 fixtures 71.2% of WP's ink pixels coincide with a build as users get it, 76.6% with Corel's fonts; 151 of 152 text lines stand in WP's row. What is left is horizontal: widths, justified spaces, bold and italic faces |
-| PDF parity | Partly | WP 8.1 for Linux has no PDF export; its PostScript is the reference (`scripts/wp_print_reference.py`). Page counts are compared for all files, page contents only in samples |
-| All features | Not met | 216 menu commands: 123 working, 34 shallow, 59 missing ([note 30](re/30-menu-inventory.md)). All 28 shipped macros parse; most still name commands wordexact does not know |
-| Speed and memory | Good on this machine | At 0.10 CPU and 24 MiB no measured step is slower than WP at 2, 40 and 200 pages (`bench_vs_xwp.py --gate` exits 0). Typing 600 characters is not reliably inside the gate: the X server is sometimes slow for both programs. Resident memory is 22 to 28 MiB against WP's 9 to 11; the container's count is 8 to 15 MiB against 5 to 8 |
+| WP accepts our files | Good on the fixtures | Live WP 8.1 opens, edits and saves 33 of 33 files: `scripts/gate_phase10_live.py`. It shows no `[Unknown]` code in 32 documents, one per feature family, nor in the 20 headers, notes, captions, equations, boxes and Delay codes the script opens, and loses no code: `scripts/gate_phase11_unknown.py` |
+| Same text as WP | Nearly | 281/285 old files (WP 4.2/5.x), 49/49 WP 6-8 files, 99/99 shipped templates. Of the four, two lose letters in WP, one loses a stretch of text and its last page there, one is in a format WP does not know |
+| Same page counts | Partly | 258/283 old, 48/49 WP 6-8, 99/99 shipped |
+| Same line ends | Partly | 95.8% of 133,383 old, 98.8% of 20,306 WP 6-8, 304 of 404 shipped |
+| Codes shown raw | Met on the real files | None in the 434 files of the three sets (205 before the third round) |
+| Pixel-exact canvas | Not met | First three pages, WP's ink that is ink here too: 14 fixtures 72.6% as users get it and 77.6% with Corel's fonts, 15 real files 72.0% and 88.9%. 1 of 14 fixtures is exact, with Corel's fonts. `scripts/gate_phase13_canvas.py` compares without tolerance against floors that only rise |
+| PDF parity | Partly | WP 8.1 for Linux has no PDF export; its PostScript is the reference. `scripts/compare_print.py` compares page contents. WP 6-8 files: same page count in 46 of 48, 91% of lines with the same text, 76.8% of WP's lines at the same baseline. Shipped: 94 of 97, 86%, 79.0% |
+| All features | Not met | 216 menu commands: 144 working, 29 shallow, 43 missing ([note 30](re/30-menu-inventory.md)). All 28 shipped macros parse; most still name commands wordexact does not know |
+| Speed and memory | Good on this machine | At 0.10 CPU and 24 MiB no measured step is slower than WP at 2, 40 and 200 pages (`bench_vs_xwp.py --gate` exits 0). Typing 600 characters is not reliably inside the gate: the X server is sometimes slow for both programs. Not measured again after the third round, except idle memory: 19.7 MiB resident at 2 pages against WP's 9 to 11 |
 | 7 Linux and Windows targets | Good | See "Last CI run" below |
 | macOS | Waiting | GitHub's hosted runners; opt-in in CI |
+| Packages | Made, not released | `.deb`, `.tar.gz`, `.zip` and a Windows setup program ([note 36](re/36-packaging.md)). See "Last CI run" for the release workflow |
 
 "Same" figures are for a build as users get it: the free fonts in the repository, the widths measured
-from live WP for 14 of its faces and its printer faces, and none of Corel's files. Page counts accept
+from live WP for 14 of its faces and its printer faces, and none of Corel's files. **Run comparisons from outside the repository**: inside it the
+programs find Corel's fonts in `reference/`, and the figures come out higher (the build before the third
+round gives 20,060 line ends there and 19,802 outside). Page counts accept
 either the count of WP's window or that of WP's print (they differ in a few files).
 
 Rasterizer figures: 2820 of 2820 base glyphs (3290 of 3290 with 35 px), 78,335 of 78,388 over 285
@@ -34,12 +37,27 @@ A reviewer printed 13,536 more at sizes not in the file; all equal.
 
 ## Last CI run
 
-[Run 53099667647](https://github.com/skgsara/wordexact/actions/runs/53099667647) (`03a37f8`, the merged
-state described here): all 9 jobs green on the 7 targets, and the 82 digests of their output are
-equal. This compares wordexact with itself, not with WP. The digests differ from earlier runs on
-purpose (WP's rasterizer is the default now). The Windows jobs linked FLTK's `fl_scroll` for the
-first time. The run before it failed on the three Windows targets in one new test that took `/etc/x`
-for a full path; that is repaired. CI builds debug only and runs no test that drives the window.
+The first runs of the merged third round are in progress.
+
+## What changed in the third round (2027-01-01)
+
+Four pieces of work, each checked by a second, independent review against live WP 8.1, then merged.
+
+- **Native codes (Phase 11).** The heading that lost a `D4 0A` code is repaired, and so are two more
+  losses of that kind. Headings 1 to 5 have WP's own codes, and Enter and joining work in them as in WP. `0x88`,
+  the Tab key behind text and aligned tabs follow WP. With Reveal Codes closed the keys pass codes
+  ([note 18](re/18-native-outline-encoding.md) sections 10 and 11). Every code of the real files is named.
+- **Canvas and print (Phase 13).** `compare_print.py` and `gate_phase13_canvas.py` are new and replace the
+  `f1_1px` gates. Print places letters in whole printer dots as WP does. Text in a font of the printer is
+  drawn in the window with the face WP uses there ([note 29](re/29-glyph-rasterizer.md) section 9.13). Reveal Codes rows are not
+  wrapped. Cyrillic is drawn and exported.
+- **Format menu (Phase 14, [note 37](re/37-format-commands.md)).** Line numbering, drop caps, page borders and WP's named border and
+  fill styles, hidden text, overstrike, printer commands, redline method, two-sided printing, default
+  font, note options, QuickFormat and the view switches. Choosing a font or size with text selected
+  no longer deletes the text.
+- **Release (Phase 15, notes [35](re/35-help.md) and [36](re/36-packaging.md)).** Packages for the 7 targets, a release workflow that makes at
+  most a draft, install tests on clean systems, the Help menu with 18 pages of our own, window tests in
+  CI, and macro loops as in WP.
 
 ## What changed in the second round (2027-01-01)
 
@@ -72,77 +90,55 @@ The first round of the same day is described in [the audit's follow-up](AUDIT-20
 ## Known defects
 
 Data and compatibility:
-- A WP-made file with a heading whose codes WP has not yet rewritten loses one `D4 0A` code
-  (13 bytes) on a plain open and save. The 148-file check does not catch it.
-- `0x88`: a file saved straight after a letter typed into aligned text has no mark in WP and one
-  here. Not covered: pasted or replaced text and decimal tabs. `Tab` behind flush-right text writes
-  a tab here and nothing in WP.
-- WP's automatic style update is read and refreshed but not written in WP's form (`D4 54`); the
-  Off/On pair wordexact writes is kept and drawn the same by WP.
-- With Reveal Codes closed, WP's cursor passes codes; wordexact always behaves as WP with the pane open.
-- Newly named codes have no layout effect yet: underline of spaces and tabs, kerning, thousands
-  separator, centre on position. Raw still: `00`, `B9`, `E1 00/01`, one form of `D2 00`, `D3 17`.
-- The plain Tab key writes a tab behind text where WP writes an indent.
-- 4 of 285 old files differ from WP in their text (in two, WP drops a character the source has).
-- Merge: STEPON, and REPEATROW outside a table or in two rows of one form.
-- Macros: `Type ()` writes `-` as a plain character where WP writes its hyphen code; `StyleOn` is
-  unknown; dialog, search-option, border, table-cell and note-edit commands are not built.
-- The Phase 11 gate does not open captions, equation boxes or the codes held by a Delay code.
+- Justification, font, size and line spacing set inside one of WP's own headings change the
+  automatic style in WP; here they do not (WP drops the change on the next opening).
+- Merge: STEPON does not stop for a key; two REPEATROW forms differ in one field ([note 24](re/24-native-merge.md)).
+- Macros: with `SelectMode (On!)` Enter, Tab and codes replace the block here; `Undo` is unknown; dialog,
+  search-option, table-cell and note-edit commands are not built. `ExportPdf` and `ExportPostScript`
+  lay text out with approximate widths.
+- Smart quotes, smart-paste spaces and QuickBullets while typing are not built.
+- `kalend_h.wpt` and `kalend_b.wpt` are not byte-identical after an unedited save (1,152 of 1,156 files
+  of `test_lossless_roundtrip.py --all`; the other two are style files that are not documents).
 
 Layout:
-- `PagedLayout` gives one page more than the full layout for corpus file `fb5f0ed416f1_421232.wp`
-  after a hard page break near token 19356 (`PAGED_FIRST_SEED=32 PAGED_ROUNDS=50`, round 39). Older
-  than this round.
-- Several boxes in one paragraph that push each other: WP places a box at 348 WPU from the paper
-  edge where wordexact stops at the left margin.
-- Inside table cells, headers and notes words are not cut at the end of a narrow room beside a box.
-- Center tab text running beyond the right margin (measured in [note 27](re/27-line-breaking.md), not built).
-- A footer with an 18 pt code before Flush Right is about 24 WPU higher in WP.
-- Legacy page counts stay at 239/283: 13 of the 44 differing files appear to be miscounts on WP's
-  recorded side, about 28 are real (list in [note 22](re/22-real-file-comparison.md)).
-- Line numbering (`D3 12`) is not laid out. Overstrike is not laid out in cells, headers and notes.
-- Fixed-pitch printer faces: Large and Fine, and the size edges by font descriptor.
-- Imported equations are 5 to 15% too high. Footnotes of parallel columns carried to an empty page
-  stand 13 pt too low.
+- Legacy page counts: 25 of 283 differ ([note 22](re/22-real-file-comparison.md)).
+- Advance past the foot of the page, and Advance in headers, notes and cells.
+- Parallel columns with a paragraph border and line spacing 1.5: the last line is 112 WPU too low.
+- Footnotes below the text on a page where Endnote Placement put endnotes stand 648 WPU too low.
+- In a damaged table whose cell overlaps the text behind it `PagedLayout` puts the caret on another
+  line than the full layout (`PAGED_FIRST_SEED=904`, round 24).
+- Dashed and dotted lines have our own pattern; rounded corners are drawn square.
+- File `d8226e38bd20`: the header of 77 pages is printed 132 WPU too low, and missing on page 81.
+- `greeting.wpt` shows 4 pages in the window where WP prints 1; the labels of `buscard2.wpt` stand elsewhere.
 
 Canvas:
-- At zooms other than 100% the baseline row can be one row off (150%: one lower; 75%: one higher).
-  No formula fits all measured cases ([note 29](re/29-glyph-rasterizer.md) section 9.11).
-- Synthetic italic differs from WP above about 366 px per em. Fonts with LanguageGroup 1 differ
-  (none is bundled or installed). Bold smear on the screen is not wired in.
-- WP never inks the pixel column at the left margin; its caret is one row taller; the strikeout row
-  is the layout's value; two line ends differ by one column for double underline and strikeout.
-- 11 faces WP would not print under any name tried are unverified.
-- Hit-testing and selection rectangles use the page scale, so at other zooms they can be 2 px from
-  the letters at the right end of a line.
+- Baseline rows are tables for 100 and 150%; at other zooms 467 of 657 lines (75 and 150% together)
+  stand in WP's rows.
+- Boxes, pictures, fills and tables: the fixture `phase9_m3_old_boxes` has 31% of WP's ink and 3 pages for 2.
+- Underline of raised text; single pixels of Outline; redline marks: 3 of 184 in one file elsewhere.
+- Synthetic italic differs from WP above about 366 px per em. Fonts with LanguageGroup 1 differ.
 
 Speed and memory:
-- Resident memory is 2.4 to 2.6 times WP's. At 2 pages 14 of 20 MiB are the program file and libraries.
-- Opening 200 pages leaves about 123 ms of CPU work for idle time.
-- `fl_scroll`'s repaint of rows uncovered by another window was not seen under Xvfb.
+- Resident memory is about twice WP's; the thesaurus now loads on first use.
+- The speed gate was not run after the third round. Files with printer fonts lay out slower (a rough
+  timing: 33 to 46 ms for 72 pages).
 
 Window:
-- 59 menu commands are missing and 34 shallow (Grammatik, Page Border, Drop Cap, cell selection and others).
+- 43 menu commands are missing and 29 shallow ([note 30](re/30-menu-inventory.md)).
 - Headers, footers, notes and box text are edited in a separate window; WP edits them on the page.
 - Print or Export while an editing window is active outputs the part, not its document.
-- Footnote New Number Increase/Decrease, WP's Footnote Options and Output Options dialogs.
-- Border styles stored by name (Hairline, Shadow, Triple and 16 more) and WP's fill styles.
-- Make It Fit assumes line spacing 1 at the start.
-- Some mnemonic letters in submenus go to the parent menu (cause is in the bundled FLTK).
+- The `no-pango` build, which the packages use, shows boxes for Chinese, Hebrew and Arabic file names.
 - The four rebuilt dialogs were not compared with WP control by control.
+- `fltk::app::add_handler` of fltk-rs 1.5.24 has a wrong return type: do not use it (see `help.rs`).
 
 ## Next steps
 
-1. Phase 13: page contents against WP's PostScript; the horizontal differences on the canvas (widths
-   of bold and italic faces, justified spaces); the baseline row at other zooms; replace the
-   `f1_1px` gates with exact checks.
-2. Phase 11: the `D4 0A` loss above; the remaining `0x88` cases; layout effect of the named codes;
-   captions and Delay codes in the gate; then tick the gate.
-3. Phase 14: the 59 missing commands, editing on the page, macro commands, the dialogs control by control.
-4. Phase 12: confirm the gate over several runs (the owner's tolerance is open); memory.
-5. Layout: the `PagedLayout` difference, center tabs, line numbering, the legacy page counts (the
-   oracle's own miscounts first).
-6. Phase 15.
+1. Phase 14: shapes, charts, equations and custom boxes in WP's own format; column, rectangle and cell
+   selection; editing on the page; Grammatik and the other Tools and File commands; file
+   converters including MS Word; macro commands.
+2. Phase 12: run the speed gate several times on a quiet machine; memory.
+3. Phase 13: boxes and tables on the canvas, rules and baselines in print, rows at other zooms.
+4. Phase 15: the release workflow green on GitHub, then the owner's decisions below.
 
 ## Decisions
 
@@ -159,6 +155,13 @@ Open:
 - How much slower than WP may a step be before the Phase 12 gate fails? Runs at 0.10 CPU differ by about 100 ms.
 - The check for a file changed by someone else now uses a 128-bit non-cryptographic mark instead of SHA-256 (faster save). Keep that?
 - WP leaves boxes with OLE objects empty; wordexact draws their pictures. Keep that?
+- Attributes switched in an automatic heading: the window writes an Off/On pair, which stays; WP changes
+  the style and loses that on the next opening. Keep the pair?
+- Should exports use a PostScript printer's fonts by default, as WP does (`--postscript-printer`)? Pages can
+  then end elsewhere than in the window.
+- Text at an aligned tab that is too wide runs off the paper in print, as in WP, with a warning. Keep that?
+- Packages: the `no-pango` build, no code signing, the id `io.github.skgsara.wordexact` and the maintainer
+  line "The wordexact contributors". Are these right?
 - Some files of `corpus-v1` are IMO circulars, not public domain as labelled. Postponed by the owner; to be settled before a release.
 
 ## How to check
@@ -173,15 +176,18 @@ cargo build --workspace && cargo build --workspace --release
 
 | Check | Command | Needs |
 |---|---|---|
-| Unit and integration tests | `cargo test --workspace` (723 pass; also `--target i686-unknown-linux-gnu -p wp-core -p wp-render`) | nothing |
-| Offline suites | each of `scripts/diff_phase{4_replay,5_multipage,5_m2,5_m3,5_m4,9_m1,9_m2,9_m3,9_m4}.py --wp-cli-only` (debug build) | nothing |
+| All tests and offline suites | `python3 scripts/run_checks.py` (847 tests, 9 suites, about 2 minutes) | nothing |
 | Unedited save | `python3 scripts/test_lossless_roundtrip.py` | corpus |
 | Comparison with WP | `python3 scripts/compare_real_files.py oracle`, then `printed`, then `compare` | corpus, Docker, WP |
 | WP accepts our files | `python3 scripts/gate_phase10_live.py`, `python3 scripts/gate_phase11_unknown.py` | Docker, WP |
 | WP's own print | `python3 scripts/wp_print_reference.py setup` once, then `print` | Docker, WP |
 | Letters against WP's | `python3 scripts/glyph_reference.py collect`, then `compare`; `free-setup` for the bundled fonts | Docker, WP |
 | Line positions in WP | `python3 scripts/wp_line_probe.py`, `python3 scripts/measure_wp_widths.py` | Docker, WP |
-| Window | `scripts/test_{phase3_gui,phase6_gui,phase7_mdi,safe_saving,phase14_gui}_xvfb.py` | Xvfb |
+| Canvas against WP's window | `python3 scripts/gate_phase13_canvas.py` (`--real`, `--corel-fonts`, `--zoom 75 150`) | Docker, WP the first time |
+| Print against WP's | `python3 scripts/compare_print.py print` once, then `compare --as-users` | Docker, WP the first time |
+| Codes of a macro in both programs | `python3 scripts/wp_code_probe.py --ours` | Docker, WP |
+| Window | `python3 scripts/run_gui_checks.py` (41 parts) | Xvfb |
+| Packages | `packaging/linux/build.sh`, `package.py`, `test_install.sh` ([note 36](re/36-packaging.md)) | Docker |
 | Speed | `python3 scripts/bench_vs_xwp.py --trials 3 --cpu 0.10 --mem 24 --gate` | Docker, WP, `no-pango` build |
 | Random edits | tests `paged_layout`, `paint_fuzz` (also with `PAINT_SYMBOLS=1`), `attr_fuzz` with the settings in notes [28](re/28-performance.md) and [18](re/18-native-outline-encoding.md) | nothing |
 

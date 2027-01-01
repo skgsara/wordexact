@@ -1,7 +1,8 @@
 name: Release Packages
 
 # Builds the optimized programs and packages for the 7 Linux and Windows targets, installs them on
-# clean systems and uses them there. Runs only when somebody starts it or pushes a version tag.
+# clean systems and uses them there. Runs when somebody starts it, when a version tag is pushed, and
+# as a test, without a draft, when a push to a branch changes the packaging.
 # It never publishes: the most it does is make a DRAFT release, which the owner looks at and
 # publishes by hand.
 on:
@@ -14,6 +15,8 @@ on:
         default: false
   push:
     tags: ["v[0-9]*"]
+    branches: ["**"]
+    paths: ["packaging/**", ".github/workflows/release.yml"]  # not looked at for tags
 
 permissions:
   contents: read
@@ -208,7 +211,7 @@ jobs:
   draft-release:
     name: Draft release (not published)
     needs: [check, test-linux, test-windows]
-    if: github.event_name == 'push' || inputs.create_draft
+    if: github.ref_type == 'tag' || inputs.create_draft
     runs-on: ubuntu-24.04
     permissions:
       contents: write

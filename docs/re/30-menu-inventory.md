@@ -266,9 +266,9 @@ the subject of the other notes.
 
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
-| Contents... | F1 | working | our own pages in a help window, see [note 37](35-help.md) |
-| Search for Help on... |  | working | see note 37 |
-| PerfectExpert |  | shallow | WP's panel and pages; the buttons whose command is missing here are left out, see note 37 |
+| Contents... | F1 | working | our own pages in a help window, see [note 35](35-help.md) |
+| Search for Help on... |  | working | see note 35 |
+| PerfectExpert |  | shallow | WP's panel and pages; the buttons whose command is missing here are left out, see note 35 |
 | Macros... |  | working | our pages about macros and the list of commands |
 | Online Help |  | working | opens the project's page after asking; WP has a submenu with three of Corel's web pages and a manual |
 | About Corel WordPerfect... |  | working | Help > About wordexact |
@@ -299,7 +299,7 @@ the subject of the other notes.
 | Window | 5 | 5 | 0 | 0 |
 | Help | 6 | 5 | 1 | 0 |
 | Program (control window) | 8 | 3 | 2 | 3 |
-| **All** | 216 | 140 | 29 | 47 |
+| **All** | 216 | 144 | 29 | 43 |
 
 Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
 places, because both are in WP's menus.
