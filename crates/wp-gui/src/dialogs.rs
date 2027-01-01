@@ -116,7 +116,7 @@ pub(crate) fn run_modal(mut win: Window, mut ok: ReturnButton, mut cancel: Butto
     accepted.get()
 }
 
-fn button_dialog<const N: usize>(title: &str, msg: &str, buttons: [&str; N]) -> Option<usize> {
+pub(crate) fn button_dialog<const N: usize>(title: &str, msg: &str, buttons: [&str; N]) -> Option<usize> {
     const BTN_W: i32 = 84;
     let answer: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
     let msg = wrap_long_words(msg, 56);
@@ -1341,47 +1341,15 @@ pub fn show_toolbars_dialog(shown: (bool, bool, bool)) -> Option<(bool, bool, bo
         .then(|| (checks[2].value(), checks[0].value(), checks[1].value()))
 }
 
-pub fn show_shortcuts_dialog() {
-    // The keys of WP 8.1 for Linux, as pressed in the live program (docs/re/30-menu-inventory.md).
-    let msg = "\
-F1  Help            F2  Find and Replace
-F3  Save As         F4  Open
-F5  Print           F6  Bold
-F7  Indent          F8  Select
-F9  Font            F10 Save
-F11 Image           F12 Table
-Shift+F4  New       Shift+F5  Full Page
-Shift+F7  Center    Shift+F9  Merge
-Shift+F11 Edit Box
-Ctrl+F1 Spell Check   Ctrl+F4 Close
-Ctrl+F5 Draft         Ctrl+F7 Hanging Indent
-Ctrl+F8 Margins       Ctrl+F9 Generate
-Ctrl+F10 Record Macro Ctrl+F11 Horizontal Line
-Shift+Ctrl (or Alt) with:
- F1 Thesaurus   F3 Reveal Codes   F5 Page
- F7 Flush Right F8 Styles         F9 Sort
- F10 Play Macro F11 Text Box
-Shift+Ctrl+F4 Exit    Alt+Shift+F3 Ruler
-Ctrl+L/R/E/J  Justify Left/Right/Center/Full
-Ctrl+B/I/U    Bold/Italic/Underline
-Ctrl+Z  Undo          Shift+Ctrl+R  Redo
-Ctrl+S  Save          Shift+Ctrl+S  Save All
-Ctrl+D  Date text     Ctrl+P  Page number
-Ctrl+Q  Find QuickMark (Shift: set it)
-Ctrl+G  Go To         Ctrl+W  Symbols
-Ctrl+Enter Hard Page  Ctrl+Space Hard Space";
-    show_info_window("Keyboard Shortcuts", msg, 430, 540);
-}
-
 pub fn show_about_dialog() {
-    let msg = "\
-wordexact 0.1.0\n\
-Clean-room Rust reimplementation of WordPerfect 8.1 for Linux\n\n\
-Architecture:\n\
-• wp-core: Headless WPU (1200 units/in) & .wpd codec\n\
-• wp-render: FreeType deterministic RGBA software renderer\n\
-• wp-gui: fltk-rs Motif-style shell via fl_draw_image()\n\n\
-License: MIT OR Apache-2.0";
+    let msg = concat!(
+        "wordexact ",
+        env!("CARGO_PKG_VERSION"),
+        "\n\nA word processor for WordPerfect documents, written anew after WordPerfect 8.1 for Linux. \
+         An independent program without any code of the original.\n\n\
+         License: MIT OR Apache-2.0. Based in part on the work of the FLTK project \
+         (https://www.fltk.org) and of the FreeType Team (https://www.freetype.org)."
+    );
     show_info_window("About wordexact", msg, 420, 215);
 }
 
@@ -1391,11 +1359,6 @@ fn show_info_window(title: &str, body: &str, w: i32, h: i32) {
     let mut frame = Frame::new(14, 12, w - 28, h - 58, "");
     frame.set_frame(FrameType::ThinDownBox);
     frame.set_align(Align::Left | Align::Top | Align::Inside | Align::Wrap);
-    if title == "Keyboard Shortcuts" {
-        // Columns of keys line up only in a fixed-pitch font.
-        frame.set_label_font(fltk::enums::Font::Courier);
-        frame.set_label_size(12);
-    }
     frame.set_label(body);
     let mut ok = ReturnButton::new(w - 92, h - 38, 78, 26, "OK");
     {
@@ -2944,6 +2907,20 @@ pub struct DelayCodesDialogResult {
 ///
 /// Clicking `Insert` invokes `on_insert(set, char_num)` without closing the dialog, or
 /// `Insert & Close` inserts and closes.
+/// The font the symbols are shown in. Without Pango a label is drawn from one font only, and
+/// most interface fonts lack many of WP's characters; DejaVu Sans has nearly all of them and is
+/// on every Debian and Ubuntu. Where it is missing the system picks another.
+fn symbol_font() -> fltk::enums::Font {
+    use fltk::enums::Font;
+    if cfg!(all(target_os = "linux", feature = "no-pango")) {
+        // One of the sixteen faces FLTK names, not used elsewhere in the program.
+        Font::set_font(Font::Zapfdingbats, " DejaVu Sans");
+        Font::Zapfdingbats
+    } else {
+        Font::Helvetica
+    }
+}
+
 pub fn show_wp_chars_dialog(on_insert: Rc<dyn Fn(u8, u8)>) {
     let cur_set = Rc::new(RefCell::new(4u8)); // Default Set 4: Typographic Symbols (classic WP 8.1)
     let cur_char = Rc::new(RefCell::new(34u8)); // Default em-dash (4,34)
@@ -2953,6 +2930,7 @@ pub fn show_wp_chars_dialog(on_insert: Rc<dyn Fn(u8, u8)>) {
         .with_label("Symbols (WordPerfect Characters)");
     win.make_modal(true);
 
+    let symbols = symbol_font();
     let mut set_ch = Choice::new(105, 12, 230, 24, "Character Set:");
     for id in 0..WP_CHARSET_COUNT {
         if let Some(info) = wp_charset_info(id as u8) {
@@ -2965,6 +2943,7 @@ pub fn show_wp_chars_dialog(on_insert: Rc<dyn Fn(u8, u8)>) {
     preview.set_frame(FrameType::DownBox);
     preview.set_color(fltk::enums::Color::White);
     preview.set_align(Align::Center | Align::Inside);
+    preview.set_label_font(symbols);
 
     let mut scroll = Scroll::new(12, 46, 444, 244, "");
     scroll.set_frame(FrameType::DownBox);
@@ -3022,6 +3001,7 @@ pub fn show_wp_chars_dialog(on_insert: Rc<dyn Fn(u8, u8)>) {
                 let lbl = ch.to_string();
                 b.set_label(&lbl);
                 b.set_label_size(13);
+                b.set_label_font(symbols);
                 b.set_tooltip(&format!("{set_id},{code} (U+{:04X})", ch as u32));
                 let cs = Rc::clone(&cur_set);
                 let cc = Rc::clone(&cur_char);

@@ -1,0 +1,34 @@
+# Files and formats
+<!-- index: files; formats; file formats -->
+
+## What can be opened
+<!-- index: import; WordPerfect 5.1; WordPerfect 4.2; RTF; HTML; text files -->
+
+- WordPerfect 6, 7, 8 and later documents (`.wpd`, `.wpt`, `.frm`), also with a password
+- WordPerfect 4.2, 5.0 and 5.1, DOS and Mac
+- Rich Text Format, HTML, and plain text
+
+## What can be saved
+<!-- index: save in another format; export; Save Format -->
+
+- WordPerfect 6/7/8, which keeps everything
+- Rich Text Format, HTML, and plain text, which keep the text and the common formatting only
+- PDF and PostScript, with File > Export
+
+## Your files are safe
+<!-- index: disk full; file changed by another program; data loss -->
+
+- A document is first written to a new file beside the old one. The old file is replaced only when the new one is complete. If the disk is full, the old file stays as it was, and the document stays open.
+- If another program has changed the file since you opened it, you are asked before it is replaced.
+- Codes the program does not know are kept and written back unchanged.
+
+## Backups
+<!-- index: timed backup; backup; recovery; original document backup -->
+
+- A document with changes is copied every few minutes to `.wprc/backup` in your home directory. After a crash, the next start offers it to you. The time is set in File > Preferences > Files.
+- The same dialog has Original Document Backup: before the first save, the old file is kept beside the new one under its name with `BK!` at the end.
+
+## Fonts
+<!-- index: fonts, where they come from; fonts, missing -->
+
+wordexact draws letters from Type 1 fonts (`.pfb` with `.afm`). Its own are like Times, Helvetica and Courier. A font the document names and the computer does not have is replaced by the one most like it; the name stays in the document. To add fonts, put their directory in the variable `WORDEXACT_FONT_DIR`, or start the program with `--font-dir`.

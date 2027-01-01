@@ -1868,6 +1868,28 @@ impl Interpreter {
                 step,
                 body,
             } => {
+                // `For (i; 1; i <= 3; i + 1)`: WP's `For` has a condition and the next value.
+                // `ForNext (i; 1; 3; 1)` has an end and a step.
+                let condition = matches!(
+                    end,
+                    Expr::Binary { op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, .. }
+                );
+                if let (true, Some(next)) = (condition, step) {
+                    let key = var.to_ascii_lowercase();
+                    let first = self.eval_expr(start, host)?;
+                    self.vars.insert(key.clone(), first);
+                    while self.eval_expr(end, host)?.as_bool() {
+                        self.tick()?;
+                        match self.exec_block(body, host)? {
+                            Flow::None | Flow::Continue => {}
+                            Flow::Break => break,
+                            other => return Ok(other),
+                        }
+                        let value = self.eval_expr(next, host)?;
+                        self.vars.insert(key.clone(), value);
+                    }
+                    return Ok(Flow::None);
+                }
                 let s = self.eval_expr(start, host)?.as_f64();
                 let e = self.eval_expr(end, host)?.as_f64();
                 let st = match step {

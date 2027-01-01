@@ -124,7 +124,7 @@ class Phase14(Suite):
     def dialogs(self) -> str:
         g = self.start("--no-reveal-codes", self.doc("dialogs.wpd"))
         rows = [
-            ("F1", "Keyboard Shortcuts"),
+            ("F1", "wordexact Help"),
             ("F2", "Find"),
             ("F5", "Print"),
             ("F9", "Font"),
@@ -187,7 +187,7 @@ class Phase14(Suite):
         time.sleep(0.5)
         g.shot("help_menu")
         g.key("Down", "Return")
-        g.dialog("Keyboard Shortcuts", 5.0)
+        g.dialog("wordexact Help", 5.0)
         g.key("Escape")
         g.no_dialog()
         # View > Toolbars...: switch the toolbar off, and the page moves up.

@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WHOLE = ("test_phase3_gui_xvfb.py", "test_phase6_gui_xvfb.py", "test_phase7_mdi_xvfb.py")
-SPLIT = ("test_safe_saving_xvfb.py", "test_phase14_gui_xvfb.py")
+SPLIT = ("test_safe_saving_xvfb.py", "test_phase14_gui_xvfb.py", "test_help_xvfb.py")
 
 
 def checks_of(script: str) -> list[str]:

@@ -332,7 +332,8 @@ pub struct AppState {
     /// The view Shift+F5 returns to from the full page.
     view_before_full_page: Option<ViewMode>,
     quick_correct: wp_core::QuickCorrectEngine,
-    thesaurus: wp_core::Thesaurus,
+    /// Made when a word is looked up: 0.4 MiB that most sessions never use.
+    thesaurus: std::cell::LazyCell<wp_core::Thesaurus>,
     /// `None` until the interactive shell enables Timed Backup.
     backup: Option<BackupStore>,
     last_timed_backup: Instant,
@@ -395,7 +396,7 @@ impl AppState {
             repeat_next: None,
             view_before_full_page: None,
             quick_correct,
-            thesaurus: wp_core::Thesaurus::new(),
+            thesaurus: std::cell::LazyCell::new(wp_core::Thesaurus::new),
             backup: None,
             last_timed_backup: Instant::now(),
             save_warning: None,
@@ -5536,7 +5537,7 @@ struct GuiMacroHost<'a> {
     show_spell_as_you_go: &'a mut bool,
     spell_dict: &'a mut wp_core::SpellDictionary,
     quick_correct: &'a mut wp_core::QuickCorrectEngine,
-    thesaurus: &'a wp_core::Thesaurus,
+    thesaurus: &'a std::cell::LazyCell<wp_core::Thesaurus>,
     prefs: &'a Preferences,
     file: MacroFileState,
     /// Documents the macro left for another one (`FileNew`, `FileOpen`, ...).

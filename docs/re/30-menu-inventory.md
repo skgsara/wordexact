@@ -266,11 +266,11 @@ the subject of the other notes.
 
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
-| Contents... | F1 | shallow | F1 shows the list of keys; there is no help text |
-| Search for Help on... |  | missing |  |
-| PerfectExpert |  | missing |  |
-| Macros... |  | missing |  |
-| Online Help |  | missing |  |
+| Contents... | F1 | working | our own pages in a help window, see [note 35](35-help.md) |
+| Search for Help on... |  | working | see note 35 |
+| PerfectExpert |  | shallow | WP's panel and pages; the buttons whose command is missing here are left out, see note 35 |
+| Macros... |  | working | our pages about macros and the list of commands |
+| Online Help |  | working | opens the project's page after asking; WP has a submenu with three of Corel's web pages and a manual |
 | About Corel WordPerfect... |  | working | Help > About wordexact |
 
 ### Program (control window)
@@ -297,7 +297,7 @@ the subject of the other notes.
 | Format | 51 | 40 | 3 | 8 |
 | Tools | 32 | 15 | 9 | 8 |
 | Window | 5 | 5 | 0 | 0 |
-| Help | 6 | 1 | 1 | 4 |
+| Help | 6 | 5 | 1 | 0 |
 | Program (control window) | 8 | 3 | 2 | 3 |
 | **All** | 216 | 123 | 34 | 59 |
 

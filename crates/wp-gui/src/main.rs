@@ -13,7 +13,9 @@ mod box_edit;
 mod canvas;
 mod console;
 mod dialogs;
+mod expert;
 mod format_dialogs;
+mod help;
 mod icons;
 mod mdi;
 mod menus;
@@ -1802,7 +1804,26 @@ fn main() {
                     st_rc.borrow_mut().insert_date_text();
                     need_redraw = true;
                 }
-                UiAction::ShowHelpContents => dialogs::show_shortcuts_dialog(),
+                UiAction::ShowHelpContents
+                | UiAction::SearchHelp
+                | UiAction::ShowMacroHelp
+                | UiAction::OnlineHelp
+                | UiAction::TogglePerfectExpert => {
+                    let handles = chrome_rc.borrow().clone();
+                    // Afterwards: the end of this function gives the keyboard back to the page,
+                    // which would put its window in front.
+                    app::add_timeout3(0.0, move |_| match &action {
+                        UiAction::SearchHelp => help::search(),
+                        UiAction::ShowMacroHelp => help::show(help::MACROS),
+                        UiAction::OnlineHelp => help::online_help(),
+                        UiAction::TogglePerfectExpert => {
+                            if let Some(h) = &handles {
+                                expert::toggle(&h.window, Rc::clone(&h.dispatch));
+                            }
+                        }
+                        _ => help::show(help::CONTENTS),
+                    });
+                }
                 UiAction::ShowPrintExportDialog => {
                     st_rc.borrow_mut().finish_layout();
                     let (cur_pg, total_pg, base_name) = {
@@ -4164,6 +4185,7 @@ fn main() {
     wind.show();
     let _ = canvas.clone().take_focus();
 
+    help::watch_for_f1();
     if let Some(w) = startup_warning {
         dialogs::show_error_dialog(&w);
     }

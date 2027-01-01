@@ -33,7 +33,7 @@ its windows hold is put into it. One Undo in the document takes a whole visit to
 
 - Insert > Header/Footer... and Insert > Watermark...: WP's dialogs. Create makes an empty part
   and opens its window. Two fields are not WP's: Pages (WP: a button of the editing window) and,
-  for a watermark, Shading. Help is grey: there is no help text.
+  for a watermark, Shading. Help opens the page about the dialog ([note 35](35-help.md)).
 - Insert > Footnote (Endnote) > Create makes an empty note and opens its window. Edit... asks for
   the number. New Number... sets the number; Increase and Decrease are grey, because the code WP
   writes for them has not been read. Options... is wordexact's older dialog (method, characters,

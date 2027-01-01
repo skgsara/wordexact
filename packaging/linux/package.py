@@ -120,7 +120,7 @@ def make_deb(tree: Path, arch: str, ver: str, when: int, out: Path) -> Path:
         control.write_text(
             f"Package: wordexact\nVersion: {deb_ver}\nArchitecture: {DEB_ARCH[arch]}\nMaintainer: {maintainer}\n"
             f"Installed-Size: {size}\nDepends: {depends([tree / 'bin/wordexact', tree / 'bin/wordexact-cli'])}\n"
-            "Recommends: cups-client, xdg-utils\nSection: editors\nPriority: optional\n"
+            "Recommends: cups-client, fonts-dejavu-core, xdg-utils\nSection: editors\nPriority: optional\n"
             "Homepage: https://github.com/skgsara/wordexact\n"
             "Description: word processor for WordPerfect documents\n"
             " Reads and writes the files of WordPerfect 6 to 8 and imports older ones. Menus,\n"

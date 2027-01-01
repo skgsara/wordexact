@@ -24,7 +24,7 @@ gives the reason below.
 | Font Map..., Install Fonts... | grey: no printer font mapping, fonts are found at start |
 | Initial Font... | grey: the document's initial font cannot be set yet (File > Document > Default Font is missing) |
 | OK, Cancel | work |
-| Help | grey: no help text |
+| Help | opens the page about the dialog ([note 35](35-help.md)) |
 
 ## Print (335 x 339)
 
@@ -39,7 +39,7 @@ gives the reason below.
 | Initialize... | grey: nothing is downloaded to the printer beforehand |
 | Output Options... | opens wordexact's own options: reverse order, collate, two-sided printing, print to a file. WP's Output Options dialog was not captured |
 | OK, Cancel | work |
-| Help | grey |
+| Help | opens the page about the dialog |
 
 WP 8.1 for Linux prints only; PDF and PostScript files are made with File > Export PDF... and
 Export PostScript..., which the old combined dialog also offered.
@@ -67,7 +67,7 @@ QuickList. Save As adds Save Options: File Format and Save with Password. The bu
 | menu Display | one entry of wordexact's own: Hidden Files |
 | File Format (Save As) | WordPerfect 6.x/7/8, Rich Text Format, HTML, ASCII Text; another format than the first adds its extension to a name without one. WP's list is longer |
 | Save with Password | grey: File > Save Password-Protected... does it |
-| Help | grey |
+| Help | opens the page about the dialog |
 
 Before a file is replaced wordexact asks; WP's question was not captured.
 
