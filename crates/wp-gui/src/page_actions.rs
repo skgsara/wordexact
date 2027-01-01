@@ -173,6 +173,17 @@ pub fn columns(state: &State) -> bool {
 
 /// WP's Paper Size dialog: its own definitions and those the user made.
 pub fn page_size(state: &State) -> bool {
+    let (named, size, chosen) = choose_paper(state);
+    let Some(paper) = chosen else { return false };
+    if named.as_deref() != Some(&paper.name) || (paper.width_wpu, paper.height_wpu) != size {
+        state.borrow_mut().insert_paper(&paper);
+    }
+    true
+}
+
+/// The Paper Size dialog, which keeps the definitions the user makes: name and size of the paper of this page,
+/// and the one that was chosen.
+pub fn choose_paper(state: &State) -> (Option<String>, (i32, i32), Option<Paper>) {
     let (page, mut own) = {
         let st = state.borrow();
         let own = st.preferences().file_menu.paper_sizes.lines().filter_map(Paper::from_line).collect::<Vec<_>>();
@@ -186,11 +197,7 @@ pub fn page_size(state: &State) -> bool {
         let lines: Vec<String> = own.iter().map(Paper::to_line).collect();
         file_actions::set_prefs(state, |p| p.paper_sizes = lines.join("\n"));
     }
-    let Some(paper) = chosen else { return false };
-    if named.as_deref() != Some(&paper.name) || (paper.width_wpu, paper.height_wpu) != size {
-        state.borrow_mut().insert_paper(&paper);
-    }
-    true
+    (named, size, chosen)
 }
 
 pub fn page_numbering(state: &State) -> bool {

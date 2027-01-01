@@ -650,7 +650,7 @@ pub fn envelope(now: Option<&EnvelopeSpec>, names: &[String]) -> Option<Envelope
         return_address: from.value(),
         mailing_address: to.value(),
         include_postnet: bar.value(),
-        postnet_zip: None,
+        ..EnvelopeSpec::default()
     }).filter(|e| !e.mailing_address.trim().is_empty())
 }
 

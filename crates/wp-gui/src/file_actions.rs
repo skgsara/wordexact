@@ -187,6 +187,12 @@ pub(crate) fn print_summary(state: &State) {
     told(state, result);
 }
 
+/// Print a document that is in no window, such as an envelope.
+pub(crate) fn print_alone(state: &State, doc: &Document, title: &str) {
+    let result = state.borrow().print_document(doc, &print_options(title.into(), doc.duplex()));
+    told(state, result);
+}
+
 /// A page of the help, printed by its Print button.
 pub(crate) fn print_help(state: &State, title: &str, text: &str) {
     let mut doc = Document::new();

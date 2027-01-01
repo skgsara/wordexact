@@ -34,8 +34,9 @@ pub enum BarKind {
     Authorities,
     /// The window of a full form: its short form and section.
     FullForm { short_form: String, section: String },
-    /// The window of a style: its name.
-    Style { name: String },
+    /// The window of a style: its name and description. `own`: these can be changed. `document`: it is the
+    /// initial style, which can become that of new documents.
+    Style { name: String, about: String, own: bool, document: bool },
     /// WP's Macro Toolbar: the text of the window is the source of a macro.
     Macro,
     /// A form file of a merge.
@@ -356,10 +357,32 @@ impl ToolBar {
                     Some(T::CloseFullForm { short_form: short.value(), section: section.value().unwrap_or_default() })
                 });
             }
-            BarKind::Style { name } => {
-                row.label(&format!("Style: {name}"));
-                row.button("OK", "Keep the codes as the contents of the style", || Some(T::CloseStyle(true)));
-                row.button("Cancel", "Leave the style as it was", || Some(T::CloseStyle(false)));
+            BarKind::Style { name, about, own, document } => {
+                row.label("Style Name:");
+                let mut name = row.input(120, name, "Name of the style");
+                row.label("Description:");
+                let mut about = row.input(150, about, "What the style is for");
+                if !own {
+                    name.deactivate();
+                    about.deactivate();
+                }
+                let default = document.then(|| {
+                    let w = Row::width("Use as Default") + 26;
+                    let mut c = fltk::button::CheckButton::new(row.x, row.y, w, 24, "Use as Default");
+                    c.set_label_size(PX);
+                    c.set_tooltip("New documents start with this style too");
+                    row.x += w + 4;
+                    c
+                });
+                let own = *own;
+                row.button("OK", "Keep the codes as the contents of the style", move || {
+                    Some(T::CloseStyle {
+                        keep: true,
+                        names: own.then(|| (name.value(), about.value())),
+                        default: default.as_ref().is_some_and(|d| d.value()),
+                    })
+                });
+                row.button("Cancel", "Leave the style as it was", || Some(T::CloseStyle { keep: false, names: None, default: false }));
             }
             BarKind::Form => {
                 let m = |action: M| move || Some(T::Merge(action.clone()));

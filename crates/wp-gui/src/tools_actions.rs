@@ -38,7 +38,7 @@ pub enum ToolsAction {
     DefineAuthorities,
     CloseFullForm { short_form: String, section: String },
     /// Close the window of a style, keeping the changes or not.
-    CloseStyle(bool),
+    CloseStyle { keep: bool, names: Option<(String, String)>, default: bool },
     EditStyle(EditedStyle),
     Generate,
     IncludeSubdocument,
@@ -612,8 +612,8 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
                 dialogs::show_error_dialog("This style cannot be edited here.");
             }
         }
-        T::CloseStyle(keep) => {
-            let problem = state.borrow_mut().close_style_view(keep);
+        T::CloseStyle { keep, names, default } => {
+            let problem = state.borrow_mut().close_style_view_as(keep, names, default);
             if let Some(problem) = problem {
                 dialogs::show_error_dialog(&problem);
             }

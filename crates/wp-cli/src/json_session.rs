@@ -4209,7 +4209,7 @@ impl JsonSession {
                     return_address,
                     mailing_address,
                     include_postnet,
-                    postnet_zip: None,
+                    ..wp_core::EnvelopeSpec::default()
                 };
                 if append {
                     wp_core::append_envelope_to_document(&mut self.doc, &spec);

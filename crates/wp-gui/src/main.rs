@@ -24,6 +24,7 @@ mod draw_editor;
 mod equation_editor;
 mod expert;
 mod file_lock;
+mod envelope_forms;
 mod find_forms;
 mod fit_text;
 mod list_forms;
@@ -413,6 +414,7 @@ fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
         state.load_preferences_file(prefs_path)?;
         state.prefs_path = Some(prefs_path.clone());
         state.load_user_words();
+        state.use_default_style();
     } else if opts.dump_canvas.is_none() && opts.smoke_exit_ms.is_none() {
         // Captures and smoke tests must not depend on who runs them.
         let path = AppState::default_prefs_path();
@@ -423,6 +425,7 @@ fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
             state.prefs_path = Some(path);
         }
         state.load_user_words();
+        state.use_default_style();
         // Options on the command line win over the saved preferences.
         if opts.two_page || opts.draft || opts.fit_page {
             state.set_view_mode(config.view_mode);
@@ -3041,29 +3044,8 @@ fn main() {
                     }
                 }
                 UiAction::ShowSubdivideDialog => need_full_redraw |= page_actions::subdivide(&st_rc),
-                UiAction::ShowEnvelopeDialog => {
-                    let detected = wp_core::detect_mailing_address(st_rc.borrow().document());
-                    address_forms::use_book(address_forms::book_path(&st_rc.borrow()));
-                    if let Some(req) = dialogs::show_envelope_dialog(detected.as_deref()) {
-                        st_rc
-                            .borrow_mut()
-                            .create_envelope(&req.spec, req.append_to_active);
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowLabelsDialog => {
-                    address_forms::use_book(address_forms::book_path(&st_rc.borrow()));
-                    let req = dialogs::show_labels_dialog();
-                    if let Some(req) = &req {
-                        match &req.form {
-                            Some(form) if req.new_document => {
-                                st_rc.borrow_mut().create_labels_into_new_tab(form, &req.entries);
-                            }
-                            form => st_rc.borrow_mut().insert_labels(form.as_ref()),
-                        }
-                        need_full_redraw = true;
-                    }
-                }
+                UiAction::ShowEnvelopeDialog => need_full_redraw |= envelope_forms::envelope(&st_rc),
+                UiAction::ShowLabelsDialog => need_full_redraw |= envelope_forms::labels(&st_rc),
                 UiAction::SyncChrome => {}
             }
 

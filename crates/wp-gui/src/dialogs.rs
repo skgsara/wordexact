@@ -7,14 +7,13 @@ use fltk::dialog::{self, FileDialog, FileDialogOptions, FileDialogType};
 use fltk::enums::{Align, Color, Font, FrameType};
 use fltk::frame::Frame;
 use fltk::group::{Group, Tabs};
-use fltk::input::{Input, IntInput, MultilineInput};
+use fltk::input::{Input, IntInput};
 use fltk::menu::Choice;
 use fltk::prelude::*;
 use fltk::window::Window;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use wp_core::sheet::LabelForm;
 use wp_core::{
     AdvanceKind,
     Attribute, ColorScheme, DefaultViewPref,
@@ -22,11 +21,6 @@ use wp_core::{
     PageNumberMethod, Preferences, RawVariableFunction,
     RedlineMethod, SaveWorkspacePref, TabSetDef,
     Token, };
-
-/// `text` as one entry of a menu: these characters would divide it or mark a letter.
-fn menu_text(text: &str) -> String {
-    text.replace('|', " ").replace('\\', "\\\\").replace('/', "\\/").replace('&', "&&")
-}
 
 /// Prompt to open a WordPerfect or convertible document file.
 pub fn open_file_dialog() -> Option<PathBuf> {
@@ -1838,183 +1832,6 @@ pub fn show_floating_cell_dialog() -> Option<FloatingCellDialogResult> {
 }
 
 // ---- Phase 9 M4 Motif Modal Dialogs ----
-
-/// Result returned from the Envelope modal dialog.
-#[derive(Debug, Clone)]
-pub struct EnvelopeDialogResult {
-    pub spec: wp_core::EnvelopeSpec,
-    pub append_to_active: bool,
-}
-
-/// Classic Motif Envelope dialog pre-filled with auto-detected mailing address.
-pub fn show_envelope_dialog(detected_mailing: Option<&str>) -> Option<EnvelopeDialogResult> {
-    let result: Rc<RefCell<Option<EnvelopeDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(430, 320).with_label("Envelope");
-    win.make_modal(true);
-
-    let mut size_ch = Choice::new(120, 16, 286, 24, "Envelope Size:");
-    size_ch.add_choice("#10 Commercial (9.5 x 4.125 in)|#9 Commercial|Monarch|ISO DL");
-    size_ch.set_value(0);
-
-    let mut ret_in = MultilineInput::new(120, 50, 286, 68, "Return Address:");
-    ret_in.set_value("");
-    let mut mail_in = MultilineInput::new(120, 128, 286, 82, "Mailing Address:");
-    if let Some(addr) = detected_mailing {
-        mail_in.set_value(addr);
-    }
-    crate::address_forms::address_button(8, 95, 108, &ret_in, false);
-    crate::address_forms::address_button(8, 181, 108, &mail_in, false);
-    let chk_postnet = CheckButton::new(120, 218, 240, 22, "Include POSTNET barcode");
-    chk_postnet.set_checked(true);
-    let chk_append = CheckButton::new(120, 242, 240, 22, "Append to current document");
-
-    let mut ok = ReturnButton::new(236, 276, 80, 28, "Create");
-    let mut cancel = Button::new(326, 276, 80, 28, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let size = match size_ch.value() {
-                1 => wp_core::EnvelopeSize::Com9,
-                2 => wp_core::EnvelopeSize::Monarch,
-                3 => wp_core::EnvelopeSize::Dl,
-                _ => wp_core::EnvelopeSize::Com10,
-            };
-            *res.borrow_mut() = Some(EnvelopeDialogResult {
-                spec: wp_core::EnvelopeSpec {
-                    size,
-                    return_address: ret_in.value(),
-                    mailing_address: mail_in.value(),
-                    include_postnet: chk_postnet.is_checked(),
-                    postnet_zip: None,
-                },
-                append_to_active: chk_append.is_checked(),
-            });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    crate::fit_text::show(&mut win);
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Result returned from the Labels modal dialog.
-#[derive(Debug, Clone)]
-pub struct LabelsDialogResult {
-    /// Make a new document with `entries`, or else use `form` from the current page on.
-    pub new_document: bool,
-    /// `None` ends the labels.
-    pub form: Option<LabelForm>,
-    pub entries: Vec<String>,
-}
-
-/// Labels dialog. Offers the built-in Avery forms or those of one of WP 8.1's label files.
-pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
-    use wp_core::LabelPreset as P;
-    let result: Rc<RefCell<Option<LabelsDialogResult>>> = Rc::new(RefCell::new(None));
-    let built_in = [
-        P::Avery5160, P::Avery5161, P::Avery5162, P::Avery5163, P::Avery5164, P::Avery5167, P::Avery5371,
-    ];
-    let forms = Rc::new(RefCell::new(built_in.map(|p| p.spec().form()).to_vec()));
-    let mut win = Window::default().with_size(430, 310).with_label("Labels");
-    win.make_modal(true);
-
-    let mut choice = Choice::new(115, 16, 198, 24, "Label:");
-    for form in forms.borrow().iter() {
-        choice.add_choice(&menu_text(&form.name));
-    }
-    choice.set_value(0);
-    let mut file = Button::new(321, 16, 88, 24, "Label File...");
-
-    let mut entries_in = MultilineInput::new(115, 52, 294, 196, "Labels (blank line\nseparates):");
-    entries_in.set_value("Alice Smith\n123 Main St\nAnytown, CA 90210\n\nBob Jones\n456 Oak Ave\nPortland, OR 97201");
-    crate::address_forms::address_button(8, 174, 102, &entries_in, true);
-
-    let mut here = Button::new(16, 264, 120, 28, "Use in Document");
-    let mut off = Button::new(144, 264, 80, 28, "Off");
-    let mut ok = ReturnButton::new(236, 264, 80, 28, "Create");
-    let mut cancel = Button::new(326, 264, 80, 28, "Cancel");
-
-    file.set_callback({
-        let (forms, mut choice) = (Rc::clone(&forms), choice.clone());
-        move |_| {
-            let mut dlg = FileDialog::new(FileDialogType::BrowseFile);
-            dlg.set_title("Label File");
-            dlg.set_filter("Label Files\t*.{lab,LAB}\nAll Files\t*");
-            dlg.show();
-            let path = dlg.filename();
-            if path.as_os_str().is_empty() {
-                return;
-            }
-            let read = std::fs::read(&path).ok().and_then(|b| wp_core::sheet::read_label_file(&b));
-            let Some(found) = read.filter(|f| !f.is_empty()) else {
-                return show_error_dialog("The file holds no labels.");
-            };
-            choice.clear();
-            for form in &found {
-                choice.add_choice(&menu_text(&form.name));
-            }
-            choice.set_value(0);
-            choice.redraw();
-            *forms.borrow_mut() = found;
-        }
-    });
-    let chosen = {
-        let choice = choice.clone();
-        move || forms.borrow().get(usize::try_from(choice.value()).ok()?).cloned()
-    };
-    here.set_callback({
-        let (res, mut w, chosen) = (Rc::clone(&result), win.clone(), chosen.clone());
-        move |_| {
-            let form = chosen();
-            *res.borrow_mut() = Some(LabelsDialogResult { new_document: false, form, entries: Vec::new() });
-            w.hide();
-        }
-    });
-    off.set_callback({
-        let (res, mut w) = (Rc::clone(&result), win.clone());
-        move |_| {
-            *res.borrow_mut() =
-                Some(LabelsDialogResult { new_document: false, form: None, entries: Vec::new() });
-            w.hide();
-        }
-    });
-    ok.set_callback({
-        let (res, mut w) = (Rc::clone(&result), win.clone());
-        move |_| {
-            let raw = entries_in.value().replace("\r\n", "\n");
-            let entries: Vec<String> = raw
-                .split("\n\n")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            *res.borrow_mut() = Some(LabelsDialogResult { new_document: true, form: chosen(), entries });
-            w.hide();
-        }
-    });
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    crate::fit_text::show(&mut win);
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
 
 /// Date/Time dialog result.
 #[derive(Debug, Clone)]

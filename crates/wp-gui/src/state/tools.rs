@@ -56,7 +56,18 @@ impl AppState {
         let Some(part) = session.part.as_ref() else { return self.merge_bar() };
         let parent = self.sessions.iter().find(|s| s.document.doc_id() == part.parent)?;
         if let Some(style) = part.style {
-            return Some(BarKind::Style { name: parent.document.edited_style_name(style) });
+            let doc = &parent.document;
+            let name = doc.edited_style_name(style);
+            let (about, own) = match style {
+                EditedStyle::Style(pid) => {
+                    let known = doc.styles().into_iter().find(|s| s.pid == pid);
+                    let heading = name.strip_prefix("Heading ").is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5"));
+                    (doc.style_description(pid), known.is_some_and(|s| s.system_id.is_none()) && !heading)
+                }
+                EditedStyle::Document => ("Document Initial Style".into(), false),
+                _ => (String::new(), false),
+            };
+            return Some(BarKind::Style { name, about, own, document: style == EditedStyle::Document });
         }
         let Some(Token::RawVariable(rv)) = parent.document.tokens().get(part.at).map(|t| t.clone()) else { return None };
         match parent.document.ref_code(&rv)? {
@@ -274,6 +285,60 @@ impl AppState {
         }
         self.note_activity();
         self.re_render();
+    }
+
+    /// Close the window of a style with what its bar says: another name and description, or `default`, which
+    /// makes the initial style that of new documents.
+    pub fn close_style_view_as(&mut self, keep: bool, names: Option<(String, String)>, default: bool) -> Option<String> {
+        let part = self.active().part.as_ref()?;
+        let (style, parent) = (part.style?, part.parent);
+        let problem = self.close_style_view(keep);
+        if problem.is_some() || !keep {
+            return problem;
+        }
+        let Some(at) = self.sessions.iter().position(|s| s.document.doc_id() == parent) else { return None };
+        self.switch_document(at);
+        if let (EditedStyle::Style(pid), Some((name, about))) = (style, names) {
+            let doc = self.document();
+            if doc.style_name_by_pid(pid).as_deref() != Some(name.trim()) || doc.style_description(pid) != about {
+                let mut done = false;
+                self.apply_m1_edit("Style", |doc, _| done = doc.set_style_names(pid, &name, &about));
+                if !done {
+                    return Some("The style keeps its name: another style has the new one, or it is empty.".into());
+                }
+            }
+        }
+        if default {
+            let mut plain = Document::new();
+            if let Some(from) = self.document().style_document(EditedStyle::Document) {
+                plain.set_style_document(EditedStyle::Document, &from);
+            }
+            let path = self.default_style_path()?;
+            if let Err(e) = wp_core::atomic_write(&path, &plain.to_wpd_bytes()) {
+                return Some(format!("{}: {e}", path.display()));
+            }
+        }
+        None
+    }
+
+    /// The document with the initial style of new documents.
+    fn default_style_path(&self) -> Option<PathBuf> {
+        Some(self.prefs_path.as_ref()?.with_file_name("initial.wpd"))
+    }
+
+    /// A new document, with the initial style that was made the default one.
+    pub(crate) fn blank_document(&self) -> Document {
+        let kept = self.default_style_path().and_then(|p| fs::read(p).ok());
+        kept.and_then(|b| Document::from_wpd_bytes(&b).ok()).unwrap_or_default()
+    }
+
+    /// At the start of the program: the empty document that is open gets that style too.
+    pub fn use_default_style(&mut self) {
+        let s = &self.sessions[0];
+        if s.file_path.is_none() && s.document.tokens().len() <= s.document.min_cursor() && self.default_style_path().is_some_and(|p| p.exists()) {
+            self.sessions[0].document = self.blank_document();
+            self.re_render();
+        }
     }
 
     /// Close the window of a style; `keep` puts its codes into the style first. Returns what went wrong.

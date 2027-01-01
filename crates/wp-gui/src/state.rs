@@ -645,7 +645,7 @@ impl AppState {
 
         let untitled_num = self.next_untitled_num;
         self.next_untitled_num += 1;
-        let session = DocumentSession::new(untitled_num, Document::new(), &base_cfg);
+        let session = DocumentSession::new(untitled_num, self.blank_document(), &base_cfg);
         self.sessions.push(session);
         self.active_session = self.sessions.len() - 1;
         if let Some(ref mut rv) = self.rendered_opt {
@@ -931,7 +931,7 @@ impl AppState {
             base_cfg.scroll_x_px = 0;
             base_cfg.scroll_y_px = 0;
             base_cfg.page_index = None;
-            self.sessions[0] = DocumentSession::new(1, Document::new(), &base_cfg);
+            self.sessions[0] = DocumentSession::new(1, self.blank_document(), &base_cfg);
             self.active_session = 0;
             self.next_untitled_num = 2;
         } else {
