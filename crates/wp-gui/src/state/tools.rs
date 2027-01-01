@@ -16,6 +16,9 @@ pub(super) struct ToolsState {
     bar: Option<BarKind>,
     epoch: u64,
     names: Option<KeptNames>,
+    merge: Option<crate::merge_forms::MergeSettings>,
+    /// Documents whose merge bar was removed.
+    no_merge_bar: Vec<u64>,
 }
 
 impl AppState {
@@ -50,7 +53,7 @@ impl AppState {
         if session.macro_window.is_some() {
             return Some(BarKind::Macro);
         }
-        let part = session.part.as_ref()?;
+        let Some(part) = session.part.as_ref() else { return self.merge_bar() };
         let parent = self.sessions.iter().find(|s| s.document.doc_id() == part.parent)?;
         if let Some(style) = part.style {
             return Some(BarKind::Style { name: parent.document.edited_style_name(style) });
@@ -60,6 +63,49 @@ impl AppState {
             RefCode::ToaFull { section, short_form, .. } => Some(BarKind::FullForm { short_form, section }),
             _ => None,
         }
+    }
+
+    /// The bar of a form or data file, unless a tool's bar was asked for or this one was removed.
+    fn merge_bar(&self) -> Option<BarKind> {
+        use wp_core::merge_codes::MergeFileKind as Kind;
+        if self.tools.bar.is_some() || self.tools.no_merge_bar.contains(&self.document().doc_id()) {
+            return None;
+        }
+        Some(match self.document().merge_file_kind()? {
+            Kind::Form => BarKind::Form,
+            Kind::TextData => BarKind::Data { table: false },
+            Kind::TableData => BarKind::Data { table: true },
+        })
+    }
+
+    pub fn remove_merge_bar(&mut self) {
+        let id = self.document().doc_id();
+        self.tools.no_merge_bar.push(id);
+    }
+
+    pub(crate) fn merge_settings(&self) -> crate::merge_forms::MergeSettings {
+        self.tools.merge.clone().unwrap_or_default()
+    }
+
+    pub(crate) fn keep_merge_settings(&mut self, now: crate::merge_forms::MergeSettings) {
+        self.tools.merge = Some(now);
+    }
+
+    pub(crate) fn folder_of_document(&self) -> Option<PathBuf> {
+        self.file_path().and_then(Path::parent).map(Path::to_path_buf)
+    }
+
+    /// Show the window of `path`, or open it in one.
+    pub(crate) fn show_file(&mut self, path: &Path) -> Result<(), String> {
+        let open = self.sessions.iter().position(|s| s.file_path.as_deref() == Some(path));
+        match open {
+            Some(i) => drop(self.switch_document(i)),
+            None => match self.open_document_file(path, true, None) {
+                Ok(_) => {}
+                Err(OpenDocError::Message(m) | OpenDocError::NeedPassword(m)) => return Err(m),
+            },
+        }
+        Ok(())
     }
 
     /// Where the code of the part edited in window `index` stands in its document.

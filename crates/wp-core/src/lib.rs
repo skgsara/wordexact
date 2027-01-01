@@ -41,6 +41,8 @@ mod macro_tables;
 pub mod merge;
 pub mod merge_codes;
 pub mod merge_engine;
+pub mod merge_data;
+pub mod merge_select;
 pub mod native_formula;
 pub mod native_graphics;
 pub mod native_table;

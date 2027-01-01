@@ -37,6 +37,58 @@ pub trait MergeHost {
     fn get_string(&mut self, _prompt: &str, _title: &str) -> Option<String> {
         None
     }
+    /// A command for the person who watches the merge: `BEEP`, `PROMPT`, `STATUSPROMPT`, `WAIT` and
+    /// those about the screen. They leave no trace in the text. `false` if nothing was done, which the report then says.
+    fn message(&mut self, _command: u8, _text: &str) -> bool {
+        false
+    }
+    /// Play a macro that the form names or holds, in `doc`: the document made so far, with the
+    /// cursor at its end. The error says why it was not played. A form is no program a person has
+    /// started, so a host asks first.
+    fn play_macro(&mut self, _macro: &MergeMacro, _doc: &mut Document) -> Result<(), String> {
+        Err("is not run: macros of a form are not allowed here".into())
+    }
+    /// Print the text made so far (`PRINT`). Without a printer (`false`) it stays in the document.
+    fn print(&mut self, _doc: &Document) -> bool {
+        false
+    }
+}
+
+/// The macro of `NESTMACRO` and `CHAINMACRO` (a file) or of `EMBEDMACRO` (its text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeMacro {
+    File(String),
+    Source(String),
+}
+
+/// Play `what` in `doc`. A file is looked for in `folder` only, like all files a form names.
+pub fn play_merge_macro(folder: &std::path::Path, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
+    let source = match what {
+        MergeMacro::Source(text) => text.clone(),
+        MergeMacro::File(name) => {
+            let file = name.trim().rsplit(['/', '\\', ':']).next().unwrap_or_default();
+            let mut path = folder.join(file);
+            if path.extension().is_none() {
+                path.set_extension("wcm");
+            }
+            let bytes = std::fs::read(&path).map_err(|_| format!("macro {file} was not found beside the form"))?;
+            crate::macro_engine::decode_wcm_source(&bytes).map_err(|e| format!("{file}: {e}"))?
+        }
+    };
+    let mut host = crate::macro_engine::HeadlessMacroHost::new(doc);
+    crate::macro_engine::execute_macro(&source, &mut host, 1_000_000).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// [`FolderMergeHost`] that plays the macros of the form, for a person who has agreed to that.
+pub struct MacroMergeHost(pub FolderMergeHost);
+
+impl MergeHost for MacroMergeHost {
+    fn read_document(&mut self, name: &str) -> Option<Document> {
+        self.0.read_document(name)
+    }
+    fn play_macro(&mut self, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
+        play_merge_macro(&self.0 .0, what, doc)
+    }
 }
 
 /// A host that knows no files and has no user.
@@ -207,6 +259,8 @@ struct Merge<'a> {
     chain: Option<String>,
     /// The data file to go on with after the last record.
     chain_data: Option<String>,
+    /// The macro to play in the finished document.
+    chain_macro: Option<String>,
     steps: u64,
     /// `steps` at the start of the record.
     record_steps: u64,
@@ -262,6 +316,7 @@ pub fn run_merge(
         remove_blank_lines: opts.remove_blank_lines_from_empty_fields,
         chain: None,
         chain_data: None,
+        chain_macro: None,
         steps: 0,
         record_steps: 0,
         made: 0,
@@ -313,11 +368,8 @@ pub fn run_merge(
                 merge.sources[0].record = first;
                 merge.record_steps = merge.steps;
                 if std::mem::replace(&mut emitted, true) {
-                    let page_off = merge.page_off;
-                    if !page_off {
+                    if !merge.page_off {
                         merge.push(&mut out, Token::HardPage);
-                    } else if !opts.separate_pages {
-                        merge.push(&mut out, Token::HardReturn);
                     }
                 }
                 let flow = merge.run(&program, 0..program.tokens.len(), &mut out, 0);
@@ -337,12 +389,38 @@ pub fn run_merge(
             None => break,
         }
     }
-    let Merge { prefix, mut report, warnings, .. } = merge;
+    let Merge { prefix, mut report, mut warnings, chain_macro, host, .. } = merge;
     doc = prefix;
-    report.warnings = warnings.into_iter().collect();
     doc.insert_tokens(&crate::document::nested_tables_as_text(out.tokens));
+    if let Some(name) = chain_macro {
+        if let Err(why) = host.play_macro(&MergeMacro::File(name), &mut doc) {
+            warnings.insert(format!("CHAINMACRO {why}"));
+        }
+    }
+    report.warnings = warnings.into_iter().collect();
     doc.move_cursor_doc_start();
     Ok((doc, report))
+}
+
+/// Put an envelope for each of the `selected` records after the letters in `doc`. The mailing
+/// address of `spec` holds fields as `FIELD(Name)`; lines that stay empty are left out.
+pub fn append_envelopes(doc: &mut Document, data: &MergeDataSource, selected: &[usize], spec: &crate::merge::EnvelopeSpec) {
+    for record in selected.iter().filter_map(|i| data.records.get(*i)) {
+        let fill = |line: &str| {
+            let (mut out, mut rest) = (String::new(), line);
+            while let Some((before, after)) = rest.split_once("FIELD(") {
+                let Some((name, tail)) = after.split_once(')') else { break };
+                out += before;
+                out += data.get_text(record, name).trim();
+                rest = tail;
+            }
+            out + rest
+        };
+        let lines: Vec<String> = spec.mailing_address.lines().map(fill).filter(|l| !l.trim().is_empty()).collect();
+        let one = crate::merge::EnvelopeSpec { mailing_address: lines.join("\n"), ..spec.clone() };
+        crate::merge::append_envelope_to_document(doc, &one);
+    }
+    doc.move_cursor_doc_start();
 }
 
 /// The table rows of the form that hold a REPEATROW command, one for each command: from the Row
@@ -372,6 +450,21 @@ fn repeated_rows(tokens: &[Token]) -> Vec<std::ops::Range<usize>> {
 }
 
 impl Merge<'_> {
+    /// The document made so far.
+    fn so_far(&self, out: &Output) -> Document {
+        let mut doc = self.prefix.clone();
+        doc.insert_tokens(&crate::document::nested_tables_as_text(out.tokens.clone()));
+        doc
+    }
+
+    /// Go on with `doc`, which a macro has changed.
+    fn take_over(&mut self, mut doc: Document, out: &mut Output) {
+        out.tokens = doc.tokens().iter_range(doc.min_cursor()..doc.tokens().len()).cloned().collect();
+        out.line_start = out.tokens.iter().rposition(|t| matches!(t, Token::HardReturn | Token::HardPage)).map_or(0, |i| i + 1);
+        doc.delete_range(doc.min_cursor(), doc.tokens().len());
+        self.prefix = doc;
+    }
+
     /// Count work. `false` when the form has done too much and must end.
     fn step(&mut self, n: usize) -> bool {
         self.steps = self.steps.saturating_add(n as u64);
@@ -914,21 +1007,56 @@ impl Merge<'_> {
                     self.push_all(out, rest);
                     return Flow::Stop;
                 }
-                cmd::SYSTEM => self.warn(command, "is not run: a form cannot start programs"),
-                cmd::CHAINMACRO | cmd::EMBEDMACRO | cmd::NESTMACRO => {
-                    self.warn(command, "is not run: a form cannot start macros");
+                cmd::SYSTEM => {
+                    let name = plain(&self.params(prog, on, depth)).trim().to_ascii_lowercase();
+                    let value = match name.as_str() {
+                        "page" => (1 + out.tokens.iter().filter(|t| matches!(t, Token::HardPage)).count()).to_string(),
+                        // The result has no name yet.
+                        "name" | "path" => String::new(),
+                        "column" | "row" | "cell" | "endnote" | "footnote" => "0".to_string(),
+                        "line" => {
+                            self.warn(command, "(line) is left empty: lines are not known while merging");
+                            String::new()
+                        }
+                        _ => {
+                            // WP ends the merge at a name it does not know.
+                            self.warn(command, "names something unknown; the merge ended there");
+                            return Flow::Stop;
+                        }
+                    };
+                    self.push_all(out, value.chars().map(Token::Char).collect());
+                }
+                cmd::CHAINMACRO => self.chain_macro = Some(plain(&self.params(prog, on, depth))),
+                cmd::EMBEDMACRO | cmd::NESTMACRO => {
+                    let text = plain(&self.params(prog, on, depth));
+                    let what = if command == cmd::EMBEDMACRO { MergeMacro::Source(text) } else { MergeMacro::File(text) };
+                    let mut doc = self.so_far(out);
+                    match self.host.play_macro(&what, &mut doc) {
+                        Ok(()) => self.take_over(doc, out),
+                        Err(why) => self.warn(command, &why),
+                    }
                 }
                 // Nobody presses a key while the merge runs.
                 cmd::LOOK => {
                     let name = plain(&self.params(prog, on, depth));
                     self.assign(&name, Vec::new());
                 }
-                cmd::PRINT => self.warn(command, "is not supported; the text stays in the document"),
+                cmd::PRINT => {
+                    let doc = self.so_far(out);
+                    if self.host.print(&doc) {
+                        self.report.printed += 1;
+                        *out = Output { sheet: out.sheet.take(), ..Output::default() };
+                    } else {
+                        self.warn(command, "did not print; the text stays in the document");
+                    }
+                }
                 // Commands about the screen, the keys and the speed of a merge: BEEP, CANCELOFF,
                 // CANCELON, DISPLAYSTOP, PROCESSON, PROCESSOFF, REWRITE, STEPOFF, STEPON, FEPOFF,
-                // FEPON. They are skipped, and the result says so.
+                // FEPON. They do not change the text in WP either (docs/re/40).
                 0x00 | 0x02 | 0x03 | 0x07 | 0x15 | 0x19 | 0x1A | 0x1B | 0x1D..=0x1F => {
-                    self.warn(command, "is skipped");
+                    if !self.host.message(command, "") {
+                        self.warn(command, "is skipped");
+                    }
                 }
                 // REPEATROW: `run_merge` repeats its row. Outside a table row it does nothing, in
                 // WP too.
@@ -938,8 +1066,15 @@ impl Merge<'_> {
                     }
                 }
                 cmd::BREAK | cmd::ENDIF | cmd::FIELDNAMES => {}
-                // ONCANCEL, ONERROR, PROMPT, STATUSPROMPT and WAIT concern a merge that is watched.
-                0x76 | 0x78 | 0x7A | 0x7C | 0x90 => self.warn(command, "is skipped: nobody watches this merge"),
+                // PROMPT, STATUSPROMPT and WAIT concern the person who watches the merge.
+                0x7A | 0x7C | 0x90 => {
+                    let text = plain(&self.params(prog, on, depth));
+                    if !self.host.message(command, &text) {
+                        self.warn(command, "is skipped: nobody watches this merge");
+                    }
+                }
+                // ONCANCEL and ONERROR: what to do after a break or an error.
+                0x76 | 0x78 => self.warn(command, "is skipped: the merge cannot be broken off"),
                 _ => self.warn(command, "is not supported"),
             }
         }

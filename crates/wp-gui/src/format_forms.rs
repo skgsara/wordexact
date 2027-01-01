@@ -75,14 +75,20 @@ impl Form {
             .collect();
         group.end();
         // A group of FLTK takes the Return key for Down.
+        self.return_ends(&group);
+        Radios(buttons)
+    }
+
+    /// Return in a control of `group` presses OK, as it does elsewhere in the dialog. A group in a
+    /// window would take the key to go to its next control.
+    pub(crate) fn return_ends(&self, group: &Group) {
         let ok = self.ok.clone();
-        let mut group = group;
-        group.handle(move |_, event| {
+        group.clone().handle(move |_, event| {
             let enter = matches!(app::event_key(), Key::Enter | Key::KPEnter);
-            let button = ok.borrow().clone().filter(|_| event == Event::Shortcut && enter);
+            let asked = matches!(event, Event::Shortcut | Event::KeyDown) && enter;
+            let button = ok.borrow().clone().filter(|_| asked);
             button.map(|mut ok| ok.do_callback()).is_some()
         });
-        Radios(buttons)
     }
 
     /// A field for a whole number, its label to the left.
@@ -183,6 +189,20 @@ impl Form {
         let cancel = Button::new((w - 54) / 2, y + 9, 54, 26, None).with_label(second);
         let _help = help_button(w - 58, y + 9, 50, 26);
         run_modal(self.win, ok, cancel)
+    }
+
+    /// [`Self::run`] with one button only, for dialogs whose work is done by their other controls.
+    pub(crate) fn run_until(mut self, y: i32, label: &str) {
+        let w = self.width;
+        self.win.set_size(w, y + 43);
+        let mut sep = Frame::new(0, y, w, 2, "");
+        sep.set_frame(FrameType::EngravedFrame);
+        // Return must not close a dialog in which other buttons are meant.
+        let mut unused = ReturnButton::new(0, 0, 0, 0, None);
+        unused.hide();
+        let close = Button::new(8, y + 9, 60, 26, None).with_label(label);
+        let _help = help_button(w - 58, y + 9, 50, 26);
+        run_modal(self.win, unused, close);
     }
 }
 

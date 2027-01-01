@@ -240,6 +240,8 @@ pub struct MergeOptions {
     pub remove_blank_lines_from_empty_fields: bool,
     pub record_range: Option<(usize, usize)>,
     pub filter: Option<String>,
+    /// What WP's Select Records dialog chooses.
+    pub selection: Option<crate::merge_select::RecordSelection>,
     pub copies_per_record: usize,
     /// Optional fixed date string (e.g., `"December 30, 2026"`) for deterministic CI output.
     pub fixed_date: Option<String>,
@@ -252,10 +254,15 @@ impl Default for MergeOptions {
             remove_blank_lines_from_empty_fields: true,
             record_range: None,
             filter: None,
+            selection: None,
             copies_per_record: 1,
             fixed_date: None,
         }
     }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Summary statistics returned by `execute_mail_merge`.
@@ -269,6 +276,9 @@ pub struct MergeReport {
     /// What the form asked for and did not get.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// How often PRINT sent the text made so far to the printer.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub printed: usize,
 }
 
 /// Execute a WP Mail Merge combining a Form `Document` with a `MergeDataSource`.
@@ -291,6 +301,12 @@ pub fn execute_mail_merge_with_host(
         return Err(MergeError::EmptyDataSource);
     }
 
+    let selected = selected_records(data, opts)?;
+    run_merge(form, data, selected, opts, host)
+}
+
+/// The places of the records that `opts` chooses.
+pub fn selected_records(data: &MergeDataSource, opts: &MergeOptions) -> Result<Vec<usize>, MergeError> {
     let filter_ast = if let Some(ref expr) = opts.filter {
         let trimmed = expr.trim();
         if trimmed.is_empty() {
@@ -318,13 +334,17 @@ pub fn execute_mail_merge_with_host(
         selected.push(idx);
     }
 
+    if let Some(selection) = &opts.selection {
+        let chosen = selection.select(data);
+        selected.retain(|i| chosen.contains(i));
+    }
+
     if let Some((start, end)) = opts.record_range {
         if selected.is_empty() {
             return Err(MergeError::EmptyRange { start, end });
         }
     }
-
-    run_merge(form, data, selected, opts, host)
+    Ok(selected)
 }
 
 /// Evaluate a boolean merge condition (`field="val"`, `num>=10`, `state!="NY"`, `city CONTAINS "San"`).

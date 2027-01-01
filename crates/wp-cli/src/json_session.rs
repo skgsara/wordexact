@@ -901,6 +901,17 @@ pub enum Command {
         keep_blank_lines: bool,
         #[serde(default)]
         delimiter: Option<String>,
+        /// What WP's Select Records chooses: `range`, `marked`, `fields`, `conditions`.
+        #[serde(default)]
+        selection: Option<wp_core::merge_select::RecordSelection>,
+        #[serde(default)]
+        copies: Option<usize>,
+        /// `false` writes all records after one another without page breaks.
+        #[serde(default)]
+        separate_pages: Option<bool>,
+        /// Play the macros of the form; they are looked for in this folder.
+        #[serde(default)]
+        macro_folder: Option<PathBuf>,
     },
     CreateEnvelope {
         #[serde(default)]
@@ -4040,6 +4051,10 @@ impl JsonSession {
                 fixed_date,
                 keep_blank_lines,
                 delimiter,
+                selection,
+                copies,
+                separate_pages,
+                macro_folder,
             } => {
                 let bytes = fs::read(&data_path)?;
                 let mut conv_prefs = self.preferences.convert.clone();
@@ -4050,9 +4065,18 @@ impl JsonSession {
                 let opts = wp_core::MergeOptions {
                     remove_blank_lines_from_empty_fields: !keep_blank_lines,
                     fixed_date: fixed_date.or_else(|| self.fixed_date.clone()),
+                    selection,
+                    copies_per_record: copies.unwrap_or(1).clamp(1, 999),
+                    separate_pages: separate_pages.unwrap_or(true),
                     ..wp_core::MergeOptions::default()
                 };
-                let (merged, report) = wp_core::execute_mail_merge(&self.doc, &ds, &opts)?;
+                let (merged, report) = match macro_folder {
+                    Some(folder) => {
+                        let mut host = wp_core::merge_engine::MacroMergeHost(wp_core::merge_engine::FolderMergeHost(folder));
+                        wp_core::execute_mail_merge_with_host(&self.doc, &ds, &opts, &mut host)?
+                    }
+                    None => wp_core::execute_mail_merge(&self.doc, &ds, &opts)?,
+                };
                 let wpd_bytes = merged.to_wpd_bytes_laid_out();
                 let sha = sha256_hex(&wpd_bytes);
                 if let Some(op) = out_path {

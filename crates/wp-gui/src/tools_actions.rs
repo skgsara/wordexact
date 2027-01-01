@@ -50,6 +50,7 @@ pub enum ToolsAction {
     InsertCommand,
     SaveMacro { new_name: bool },
     EditMacro,
+    Merge(crate::merge_actions::MergeAction),
 }
 
 fn quoted(text: &str) -> String {
@@ -167,13 +168,10 @@ impl AppState {
         self.record_command(definition_command(def, options));
     }
 
-    fn document_folder(&self) -> Option<PathBuf> {
-        self.file_path().and_then(Path::parent).map(Path::to_path_buf)
-    }
 
     /// Tools > Reference > Generate; the files of concordances that were not found.
     pub fn generate_document_now(&mut self) -> (GenerateReport, Vec<String>) {
-        let folder = self.document_folder();
+        let folder = self.folder_of_document();
         let (report, missing) = self.generate_with(|doc, catalog, options| {
             wp_core::generate::generate_document_in(doc, catalog, options, folder.as_deref())
         });
@@ -182,7 +180,7 @@ impl AppState {
     }
 
     fn master_edit(&mut self, change: impl FnOnce(&mut Document, &Path) -> Result<MasterDocReport, String>) -> Result<MasterDocReport, String> {
-        let folder = self.document_folder().unwrap_or_else(|| PathBuf::from("."));
+        let folder = self.folder_of_document().unwrap_or_else(|| PathBuf::from("."));
         let mut result = Err(String::new());
         self.apply_m1_edit("Master document", |doc, sel| {
             *sel = None;
@@ -273,7 +271,7 @@ fn index_after(state: &Rc<RefCell<AppState>>, toa: bool, name: &str) -> usize {
 
 /// Another document for Retrieve.
 fn open_other(state: &Rc<RefCell<AppState>>) -> Option<Document> {
-    let folder = state.borrow().document_folder();
+    let folder = state.borrow().folder_of_document();
     let path = wp_dialogs::open_file_dialog(folder.as_deref())?;
     let read = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| {
         wp_core::import_document(&b, None, Some(&path), None).map(|d| d.0).map_err(|e| e.to_string())
@@ -401,7 +399,7 @@ fn define_outline(state: &Rc<RefCell<AppState>>) -> bool {
                 changed = true;
             }
             OutlineAnswer::SaveAs => {
-                let folder = state.borrow().document_folder();
+                let folder = state.borrow().folder_of_document();
                 let Some(path) = wp_dialogs::save_file_dialog(folder.map(|f| f.join("outlines.wpd")).as_deref()) else { continue };
                 let mut out = Document::new();
                 out.retrieve_outline_definitions(state.borrow().document());
@@ -593,7 +591,7 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
             let Some(name) = forms::include_subdocument() else { return false };
             let mut st = state.borrow_mut();
             // A file beside the document is named without its folder, so both can be moved.
-            let folder = st.document_folder();
+            let folder = st.folder_of_document();
             let short = folder.and_then(|f| Path::new(&name).strip_prefix(&f).ok().map(|p| p.to_string_lossy().into_owned()));
             let name = short.unwrap_or(name);
             st.insert_subdoc_link(&name);
@@ -617,6 +615,7 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
                 Err(e) => dialogs::show_error_dialog(&e),
             }
         }
+        T::Merge(action) => return crate::merge_actions::run(action, state),
         T::CondenseMaster => return condense(state),
         T::DefineOutline => return define_outline(state),
         T::PlayWindow => {

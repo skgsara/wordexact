@@ -321,7 +321,75 @@ class Tools(P.Phase14):
         return "OK (recorded, edited in a window, compiled, played by name)"
 
 
-CHECKS = ("lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
+    def merge(self) -> str:
+        """Create Data File, Quick Data Entry, Create Form File, the bars, Perform Merge."""
+        data = self.tmp / "people.wpd"
+        empty = self.make("people.wpd", {"cmd": "insert_text", "text": ""})
+        g = self.start("--no-reveal-codes", "--hide-cursor", empty)
+        g.key("shift+F9")
+        wid = g.dialog("Merge")
+        g.shot("merge")
+        self.click_in(g, wid, 50, 41)  # Data...
+        wid = g.dialog("Create Data File")
+        for name in ("Name", "City"):
+            self.fill(g, wid, 60, 35, name)
+            self.click_in(g, wid, 285, 35)  # Add
+        g.shot("create_data_file")
+        g.key("Return")
+        wid = g.dialog("Quick Data Entry")
+        rows = [("Ann", "Oslo"), ("Bob", "Rome"), ("Cleo", "Oslo")]
+        for i, (name, city) in enumerate(rows):
+            self.fill(g, wid, 200, 42, name)
+            self.fill(g, wid, 200, 70, city)
+            if i < 2:
+                self.click_in(g, wid, 415, 35)  # New Record
+        g.shot("quick_data_entry")
+        self.click_in(g, wid, 38, 338)  # Close
+        g.no_dialog()
+        g.shot("bar_data")
+        codes, _ = self.saved(g, data)
+        assert codes.count("ENDRECORD") == 4 and "Cleo" in codes, codes
+        g.stop()
+        form = self.make("letter.wpd", {"cmd": "insert_text", "text": "Dear "},
+                         {"cmd": "set_merge_file", "kind": "form", "data_file": str(data)})
+        g = self.start("--no-reveal-codes", "--hide-cursor", form)
+        g.key("ctrl+End")
+        g.shot("bar_form")
+        self.bar(g, 75)  # Insert Field...
+        g.dialog("Insert Field Name or Number")
+        g.shot("insert_field")
+        g.key("Return")
+        g.dialog("Insert Field Name or Number")
+        g.key("Escape")
+        g.no_dialog()
+        g.key("shift+F9")
+        wid = g.dialog("Merge")
+        self.click_in(g, wid, 50, 211)  # Merge...
+        wid = g.dialog("Perform Merge")
+        g.shot("perform_merge")
+        self.click_in(g, wid, 405, 59)  # Select Records...
+        sub = g.dialog("Select Records")
+        self.click_in(g, sub, 282, 79)  # the second condition is about the City
+        g.key("Home", "Down", "Return")
+        self.fill(g, sub, 282, 109, "Os*")
+        g.shot("select_records")
+        g.key("Return")
+        wid = g.dialog("Perform Merge")
+        self.click_in(g, wid, 405, 31)  # Options...
+        g.dialog("Perform Merge Options")
+        g.shot("merge_options")
+        g.key("Return")
+        wid = g.dialog("Perform Merge")
+        out = self.tmp / "out.wpd"
+        self.fill(g, wid, 190, 105, str(out))
+        g.shot("perform_merge_ready")
+        g.key("Return")
+        g.no_dialog()
+        plain = self.plain(out)
+        assert "Dear Ann" in plain and "Dear Cleo" in plain and "Bob" not in plain, plain
+        return "OK (data file, records, bars, field, conditions, merge into a file)"
+
+CHECKS = ("merge", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
 
 if __name__ == "__main__":
     sys.exit(P.main(Tools, CHECKS, __doc__, "tools_gui"))

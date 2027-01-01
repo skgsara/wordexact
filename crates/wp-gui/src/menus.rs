@@ -363,7 +363,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Tools/&Macro/Pa&use", none, MenuFlag::Inactive, A::ToggleMacroPause);
     add("&Tools/&Macro/&Edit...", none, div, A::Tools(T::EditMacro));
     add("&Tools/&Macro/Macro &Toolbar", none, normal, A::Tools(T::Bar(BarKind::Macro)));
-    add("&Tools/M&erge...", shift | f(9), normal, A::ShowMailMergeDialog);
+    add("&Tools/M&erge...", shift | f(9), normal, A::Tools(crate::tools_actions::ToolsAction::Merge(crate::merge_actions::MergeAction::Start)));
     add("&Tools/So&rt...", sc | f(9), normal, A::ShowSortDialog);
     add("&Tools/Define &Outline...", none, normal, A::Tools(T::DefineOutline));
     // ours: in WP these two are on the outline property bar.

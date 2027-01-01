@@ -4,6 +4,7 @@
 //! (docs/re/40-tools-menu.md).
 
 use crate::canvas::UiAction;
+use crate::merge_actions::MergeAction as M;
 use crate::tools_actions::ToolsAction as T;
 use fltk::button::Button;
 use fltk::enums::{Align, Color, FrameType};
@@ -15,6 +16,7 @@ use fltk::misc::InputChoice;
 use fltk::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
+use wp_core::merge_codes::MergeDisplay;
 use wp_core::{CrossRefKind, Document};
 
 pub const TOOL_BAR_H: i32 = 32;
@@ -36,6 +38,10 @@ pub enum BarKind {
     Style { name: String },
     /// WP's Macro Toolbar: the text of the window is the source of a macro.
     Macro,
+    /// A form file of a merge.
+    Form,
+    /// A data file of a merge.
+    Data { table: bool },
 }
 
 /// The lists the fields of a bar offer.
@@ -218,6 +224,7 @@ impl ToolBar {
             let topic = match kind {
                 BarKind::Style { .. } => "format.md",
                 BarKind::Macro => "macros.md",
+                BarKind::Form | BarKind::Data { .. } => "tools.md#merge",
                 _ => "tools.md#reference",
             };
             let mut b = Button::new(row.x, row.y, 26, 24, "?");
@@ -354,6 +361,28 @@ impl ToolBar {
                 row.button("OK", "Keep the codes as the contents of the style", || Some(T::CloseStyle(true)));
                 row.button("Cancel", "Leave the style as it was", || Some(T::CloseStyle(false)));
             }
+            BarKind::Form => {
+                let m = |action: M| move || Some(T::Merge(action.clone()));
+                row.button("Insert Field...", "Put the place of a field into the form", m(M::InsertField));
+                row.button("Date", "Put in the code for the day of the merge", m(M::Date));
+                row.button("Merge Codes...", "Choose any merge command", m(M::Codes));
+                row.button("Keyboard...", "Ask for text while merging", m(M::Keyboard));
+                row.button("Merge...", "Join the form with the records", m(M::Perform));
+                row.button("Go to Data", "Show the data file of this form", m(M::OtherFile));
+                self.merge_options(&mut row, false);
+            }
+            BarKind::Data { table } => {
+                let m = |action: M| move || Some(T::Merge(action.clone()));
+                if !table {
+                    row.button("End Field", "End the field here", m(M::EndField));
+                    row.button("End Record", "End the record here", m(M::EndRecord));
+                }
+                row.button("Merge Codes...", "Choose any merge command", m(M::Codes));
+                row.button("Quick Entry...", "See and change one record after another", m(M::QuickEntry));
+                row.button("Merge...", "Join a form with these records", m(M::Perform));
+                row.button("Go to Form", "Show the form file of these records", m(M::OtherFile));
+                self.merge_options(&mut row, true);
+            }
             BarKind::Macro => {
                 row.button("Play", "Play the macro in this window", || Some(T::PlayWindow));
                 row.button("Command Inserter...", "Choose a command and put it into the text", || Some(T::InsertCommand));
@@ -370,6 +399,31 @@ impl ToolBar {
                 });
             }
         }
+    }
+
+    /// The Options button of the merge bars.
+    fn merge_options(&self, row: &mut Row, data: bool) {
+        let mut menu = MenuButton::new(row.x, row.y, 80, 24, "Options");
+        menu.set_label_size(PX);
+        menu.set_text_size(PX);
+        let mut actions = Vec::new();
+        if data {
+            actions.push(("Sort...", UiAction::Tools(T::Merge(M::Sort))));
+            actions.push(("Print...", UiAction::ShowPrintExportDialog));
+        }
+        for (name, display) in [("Display Codes", MergeDisplay::Show), ("Display as Markers", MergeDisplay::Marker), ("Hide Codes", MergeDisplay::Hide)] {
+            actions.push((name, UiAction::Tools(T::Merge(M::Display(display)))));
+        }
+        actions.push(("Remove Merge Bar", UiAction::Tools(T::Merge(M::RemoveBar))));
+        for (name, _) in &actions {
+            menu.add_choice(name);
+        }
+        let dispatch = Rc::clone(&self.dispatch);
+        menu.set_callback(move |m| {
+            if let Some((_, action)) = actions.get(m.value().max(0) as usize) {
+                dispatch(action.clone());
+            }
+        });
     }
 
     /// The next reference shows the counter `name`.

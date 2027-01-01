@@ -1208,14 +1208,18 @@ impl AppState {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         let (other, _) = wp_core::import_document(&bytes, None, Some(path), None)
             .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        Ok(self.insert_document(&other, "Insert File"))
+    }
+
+    /// Put the text and codes of `other` at the cursor. Returns how many there were.
+    pub(crate) fn insert_document(&mut self, other: &Document, title: &str) -> usize {
         let from = other.min_cursor();
         let tokens: Vec<Token> = other.tokens().iter_range(from..other.tokens().len()).cloned().collect();
-        let count = tokens.len();
-        self.apply_m1_edit("Insert File", |doc, sel| {
+        self.apply_m1_edit(title, |doc, sel| {
             Self::delete_active_selection_in(doc, sel);
             doc.insert_tokens_from(other.wpd_prefix(), &tokens);
         });
-        Ok(count)
+        tokens.len()
     }
 
     /// Format > Line > Height: `0` automatic, else fixed in WPU (WP's `0xD3 0x00`).
@@ -4512,8 +4516,17 @@ impl AppState {
         &self,
         opts: &wp_core::PrintJobOptions,
     ) -> Result<wp_core::PrintJobReport, String> {
+        self.print_document(&self.active().document, opts)
+    }
+
+    /// Print a document that need not be in a window.
+    pub(crate) fn print_document(
+        &self,
+        document: &Document,
+        opts: &wp_core::PrintJobOptions,
+    ) -> Result<wp_core::PrintJobReport, String> {
         let layout = self.renderer.layout_document_with_options(
-            &self.active().document,
+            document,
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,

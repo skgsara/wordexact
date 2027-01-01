@@ -652,3 +652,54 @@ fn a_second_repeatrow_has_only_the_first_field_left() {
     assert_eq!(merged.plain_text(), "Ann end\nBob end\nCy end");
     assert_eq!(report.warnings.len(), 1);
 }
+
+/// Live WP 8.1 (docs/re/40): NESTMACRO and EMBEDMACRO play their macro where they stand,
+/// CHAINMACRO after the last record, SYSTEM(page) gives the page of the result, and PRINT sends
+/// what was made so far and goes on with an empty document.
+#[test]
+fn a_host_plays_the_macros_of_a_form_and_prints() {
+    use wp_core::merge_engine::{play_merge_macro, MergeHost, MergeMacro};
+    struct Host {
+        printed: Vec<String>,
+        allowed: bool,
+    }
+    impl MergeHost for Host {
+        fn play_macro(&mut self, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
+            let MergeMacro::Source(_) = what else {
+                // A file: stands for one with this text.
+                return play_merge_macro(std::path::Path::new("."), &MergeMacro::Source("Type (\"ZZ\")".into()), doc);
+            };
+            if self.allowed { play_merge_macro(std::path::Path::new("."), what, doc) } else { Err("is not allowed".into()) }
+        }
+        fn print(&mut self, doc: &Document) -> bool {
+            self.printed.push(doc.plain_text());
+            self.allowed
+        }
+    }
+    let data = MergeDataSource::from_wpd_data_doc(&reload(&people(&[["Ann", "Rome"], ["Bob", "Oslo"]])));
+    let run = |command: &str, param: &str, allowed: bool| {
+        let command = wp_core::merge_codes::merge_command_by_name(command).unwrap();
+        let mut form = Document::new();
+        form.insert_str("A ");
+        form.insert_merge_command(command, param);
+        form.insert_str(" ");
+        form.insert_merge_field("Name");
+        let mut host = Host { printed: Vec::new(), allowed };
+        let (doc, report) =
+            wp_core::execute_mail_merge_with_host(&reload(&form), &data, &MergeOptions::default(), &mut host).unwrap();
+        (doc.plain_text().replace('\u{c}', "|"), host.printed, report.warnings.len())
+    };
+    let text = |s: (String, Vec<String>, usize)| (s.0.split_whitespace().collect::<Vec<_>>().join(" "), s.2);
+    assert_eq!(text(run("NESTMACRO", "zz", true)).1, 0);
+    assert!(run("NESTMACRO", "zz", true).0.matches("A ZZ ").count() == 2, "{:?}", run("NESTMACRO", "zz", true));
+    assert!(run("EMBEDMACRO", "Type (\"YY\")", true).0.contains("A YY Bob"));
+    let refused = run("EMBEDMACRO", "Type (\"YY\")", false);
+    assert!(!refused.0.contains("YY") && refused.2 == 1, "{refused:?}");
+    assert!(run("CHAINMACRO", "zz", true).0.trim_end().ends_with("A  BobZZ"), "{:?}", run("CHAINMACRO", "zz", true));
+    assert!(run("SYSTEM", "page", true).0.contains("A 2 Bob"), "{:?}", run("SYSTEM", "page", true));
+    let (rest, printed, _) = run("PRINT", "", true);
+    assert_eq!((rest.trim(), printed.len()), ("Bob", 2));
+    assert!(printed[1].contains("Ann") && printed[1].trim_end().ends_with('A'), "{printed:?}");
+    let (kept, _, warnings) = run("PRINT", "", false);
+    assert!(kept.contains("Ann") && warnings == 1, "{kept}");
+}

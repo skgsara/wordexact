@@ -29,6 +29,8 @@ mod ruler;
 mod paint_fuzz;
 mod part_dialogs;
 mod macro_forms;
+mod merge_actions;
+mod merge_forms;
 mod reference_forms;
 mod state;
 mod tool_bar;
@@ -1488,44 +1490,6 @@ fn confirm_exit_all(state: &Rc<RefCell<AppState>>) -> bool {
         }
     }
     true
-}
-
-/// Do what the Merge dialog asked for.
-fn run_merge_request(st_rc: &Rc<RefCell<AppState>>, request: dialogs::MailMergeDialogResult) {
-    use dialogs::MailMergeDialogResult as Request;
-    match request {
-        Request::InsertCommand { command, params } => {
-            st_rc.borrow_mut().insert_merge_command(command, &params);
-        }
-        Request::Display(display) => st_rc.borrow_mut().set_merge_display(display),
-        Request::RunMerge { data_path, remove_blank_lines } => {
-            let options = wp_core::MergeOptions {
-                remove_blank_lines_from_empty_fields: remove_blank_lines,
-                ..wp_core::MergeOptions::default()
-            };
-            // The merge can ask questions, so the state must not stay borrowed.
-            let form = st_rc.borrow().document().clone();
-            let folder = st_rc.borrow().file_path().and_then(|p| p.parent().map(PathBuf::from));
-            let folder = folder.or_else(|| data_path.parent().map(PathBuf::from));
-            let mut host =
-                dialogs::DialogMergeHost(wp_core::merge_engine::FolderMergeHost(folder.unwrap_or_default()));
-            let merged = std::fs::read(&data_path).map_err(|e| e.to_string()).and_then(|bytes| {
-                let prefs = st_rc.borrow().preferences().convert.clone();
-                let data = wp_core::MergeDataSource::from_file_bytes(&bytes, Some(&data_path), &prefs);
-                wp_core::execute_mail_merge_with_host(&form, &data, &options, &mut host)
-                    .map_err(|e| e.to_string())
-            });
-            match merged {
-                Ok((merged, report)) => {
-                    st_rc.borrow_mut().open_merged_document(merged, &report);
-                    if !report.warnings.is_empty() {
-                        dialogs::show_error_dialog(&report.warnings.join("\n"));
-                    }
-                }
-                Err(err) => dialogs::show_error_dialog(&err),
-            }
-        }
-    }
 }
 
 fn main() {
@@ -3300,13 +3264,6 @@ fn main() {
                         } else {
                             st_rc.borrow_mut().insert_text(&rep);
                         }
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowMailMergeDialog => {
-                    let display = st_rc.borrow().document().merge_display();
-                    if let Some(res) = dialogs::show_mail_merge_dialog(display) {
-                        run_merge_request(&st_rc, res);
                         need_full_redraw = true;
                     }
                 }

@@ -1710,6 +1710,9 @@ struct Interpreter {
     messages: Vec<String>,
     unknown_commands: Vec<String>,
     keep_blank_merge_lines: bool,
+    merge_selection: crate::merge_select::RecordSelection,
+    merge_copies: usize,
+    merge_joined: bool,
 }
 
 impl Interpreter {
@@ -1741,6 +1744,9 @@ impl Interpreter {
             messages: Vec::new(),
             unknown_commands: Vec::new(),
             keep_blank_merge_lines: false,
+            merge_selection: Default::default(),
+            merge_copies: 1,
+            merge_joined: false,
         }
     }
 
@@ -4499,7 +4505,50 @@ impl Interpreter {
                     .is_some_and(|v| v.as_string().to_ascii_lowercase().starts_with("leave"));
                 self.keep_blank_merge_lines = leave;
             }
-            // WP: MergeRun (FormFile!; "form"; DataFile!; "data"; ToNewDoc!)
+            "mergeselect" => {
+                let kind = Self::arg(&args, &["selecttype"], 0).map(|v| v.as_string().to_ascii_lowercase()).unwrap_or_default();
+                let number = |name: &str, at: usize| Self::arg(&args, &[name], at).map(|v| v.as_i64().max(1) as usize);
+                let conditions = (self.merge_selection.fields.clone(), self.merge_selection.conditions.clone());
+                self.merge_selection = crate::merge_select::RecordSelection::default();
+                match kind.trim_end_matches('!') {
+                    "range" | "2" => self.merge_selection.range = number("begin", 1).zip(number("end", 2)),
+                    "marked" | "1" => self.merge_selection.marked = Some(Vec::new()),
+                    _ => {}
+                }
+                (self.merge_selection.fields, self.merge_selection.conditions) = conditions;
+            }
+            "mergemark" => {
+                if let Some(n) = Self::arg(&args, &["recordnum"], 0) {
+                    self.merge_selection.marked.get_or_insert_with(Vec::new).push(n.as_i64().max(1) as usize);
+                }
+            }
+            "mergecondition" => {
+                let all: Vec<String> = (0..15)
+                    .map(|i| Self::arg(&args, &[&format!("condition{}", i + 1)], i).map(MacroValue::as_string).unwrap_or_default())
+                    .collect();
+                let three = |c: &[String]| [c[0].clone(), c[1].clone(), c[2].clone()];
+                self.merge_selection.fields = three(&all[..3]);
+                self.merge_selection.conditions = all[3..].chunks(3).map(three).collect();
+            }
+            "mergerepeat" => {
+                self.merge_copies = Self::arg(&args, &["numbertorepeat"], 0).map_or(1, |v| v.as_i64().clamp(1, 999) as usize);
+            }
+            "mergepagebreak" => {
+                self.merge_joined = !Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool);
+            }
+            "mergefiletype" => {
+                use crate::merge_codes::MergeFileKind as Kind;
+                let kind = Self::arg(&args, &["filetype"], 0).map(|v| v.as_string().to_ascii_lowercase()).unwrap_or_default();
+                let kind = match kind.trim_end_matches('!') {
+                    "form" | "1" => Some(Kind::Form),
+                    "tabledata" | "2" => Some(Kind::TableData),
+                    "textdata" | "4" => Some(Kind::TextData),
+                    _ => None,
+                };
+                host.document_mut().set_merge_file(kind, None);
+            }
+            // WP: MergeRun (FormFile!; "form"; DataFile!; "data"; ToNewDoc!). What the commands
+            // above have set holds for every merge after them, as in WP.
             "mergerun" => {
                 let native = matches!(args.first(), Some((_, MacroValue::Enum(_))));
                 let path = |v: Option<&MacroValue>| v.map(MacroValue::as_string).filter(|p| !p.is_empty());
@@ -4529,6 +4578,9 @@ impl Interpreter {
                 let opts = MergeOptions {
                     fixed_date: host.fixed_date().map(str::to_string),
                     remove_blank_lines_from_empty_fields: !self.keep_blank_merge_lines,
+                    selection: Some(self.merge_selection.clone()),
+                    copies_per_record: self.merge_copies.max(1),
+                    separate_pages: !self.merge_joined,
                     ..MergeOptions::default()
                 };
                 let folder = form_path
@@ -4536,7 +4588,8 @@ impl Interpreter {
                     .and_then(|p| Path::new(p).parent())
                     .map(Path::to_path_buf)
                     .unwrap_or_default();
-                let mut files = FolderMergeHost(folder);
+                // Who plays this macro has agreed to the macros of its form.
+                let mut files = crate::merge_engine::MacroMergeHost(FolderMergeHost(folder));
                 let form = form.as_ref().unwrap_or(host.document());
                 let result = if form_path.is_some() {
                     execute_mail_merge_with_host(form, &data, &opts, &mut files)
