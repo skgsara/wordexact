@@ -251,9 +251,4 @@ impl KeptLines {
         });
         self.lines = lines;
     }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> (usize, usize) {
-        (self.runs.len(), self.lines)
-    }
 }
