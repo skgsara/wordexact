@@ -1215,8 +1215,96 @@ impl Document {
     /// and so does deleting one of the two codes of a merge command.
     pub fn delete_backward(&mut self) -> Option<Token> {
         let removed = self.delete_backward_unsettled();
+        if removed.as_ref().is_some_and(Token::is_paragraph_end) {
+            self.unstyle_joined_paragraph();
+        }
         self.settle_note_numbers();
         removed
+    }
+
+    /// After two paragraphs were joined at the cursor: the second one loses its paragraph
+    /// style, begin and end codes, and the first keeps its own. Seen in live WP 8.1 for
+    /// Delete at the end of a Heading 1 in front of a Heading 2, for Backspace at the start of
+    /// the second, and for plain text in front of a heading (docs/re/18).
+    fn unstyle_joined_paragraph(&mut self) {
+        self.unstyle_joined_paragraph_at(self.cursor, true);
+    }
+
+    /// The same for the paragraph that holds token position `at`, after any edit that can
+    /// bring two paragraphs together. The cursor stays at its text. After a block was deleted
+    /// WP leaves the begin codes of a style behind plain text where the block began
+    /// (docs/re/21), so there only a second style goes (`after_text` false).
+    fn unstyle_joined_paragraph_at(&mut self, at: usize, after_text: bool) {
+        let is_begin = |t: &Token| {
+            matches!(t, Token::RawVariable(v) if matches!(v.style_marker(), Some((StyleMarkerKind::ParaBeginOn1, _))))
+        };
+        loop {
+            let min = self.min_cursor();
+            let len = self.tokens.len();
+            let at = at.clamp(min, len);
+            // The paragraph around the place. A Hard Return inside the end codes of a style
+            // belongs to the paragraph in front of it.
+            let start = (min..at).rev().find(|&i| self.tokens[i].is_paragraph_end()).map_or(min, |i| i + 1);
+            let end = (at..len).find(|&i| self.tokens[i].is_paragraph_end()).unwrap_or(len);
+            let mut content = false;
+            let mut second = None;
+            let mut hidden = self.undo_depth_at(start);
+            for i in start..end {
+                let tok = &self.tokens[i];
+                match Self::undo_mark(tok) {
+                    Some(0) => hidden += 1,
+                    Some(1) => hidden = hidden.saturating_sub(1),
+                    _ => {}
+                }
+                if hidden > 0 {
+                    continue;
+                }
+                if is_begin(tok) {
+                    if content {
+                        second = Some(i);
+                        break;
+                    }
+                    content = true;
+                } else if after_text && matches!(tok, Token::Char(_) | Token::ExtendedChar { .. } | Token::HardSpace) {
+                    content = true;
+                }
+            }
+            let Some(second) = second else {
+                return;
+            };
+            let Some(begin_end) = self.expansion_end(second) else {
+                return;
+            };
+            let pid = match &self.tokens[second] {
+                Token::RawVariable(v) => v.style_marker().and_then(|m| m.1),
+                _ => None,
+            };
+            let is_end = |t: &Token| {
+                matches!(t, Token::RawVariable(v)
+                    if matches!(v.style_marker(), Some((StyleMarkerKind::ParaEndOn, p)) if p == pid))
+            };
+            let end_codes = (begin_end..len)
+                .take_while(|&i| !is_begin(&self.tokens[i]))
+                .find(|&i| is_end(&self.tokens[i]))
+                .and_then(|i| Some(i..self.expansion_end(i)?));
+            // The end codes first: they stand behind the begin codes.
+            for gone in end_codes.into_iter().chain([second..begin_end]) {
+                // A Hard Return held by the end codes stays; so do halves of WP's undo marks.
+                let mut kept = self.unpaired_undo_marks(gone.start, gone.end);
+                kept.extend(self.tokens.iter_range(gone.clone()).filter(|t| t.is_paragraph_end()).cloned());
+                let shrink = gone.len() - kept.len().min(gone.len());
+                self.splice_tokens_raw(gone.start, gone.end, kept);
+                if self.cursor >= gone.end {
+                    self.cursor -= shrink;
+                } else if self.cursor > gone.start {
+                    self.cursor = gone.start;
+                }
+            }
+            // Without the style, pairs that switched its attributes off have nothing to do.
+            let len = self.tokens.len();
+            let end = (second..len).find(|&i| self.tokens[i].is_paragraph_end()).unwrap_or(len);
+            self.drop_orphan_attribute_codes(second, end);
+        }
     }
 
     fn delete_backward_unsettled(&mut self) -> Option<Token> {
@@ -1282,6 +1370,9 @@ impl Document {
     /// and so does deleting one of the two codes of a merge command.
     pub fn delete_forward(&mut self) -> Option<Token> {
         let removed = self.delete_forward_unsettled();
+        if removed.as_ref().is_some_and(Token::is_paragraph_end) {
+            self.unstyle_joined_paragraph();
+        }
         self.settle_note_numbers();
         removed
     }
@@ -2238,6 +2329,8 @@ impl Document {
             // Copied text may switch off an attribute of the style it came from.
             self.drop_orphan_attribute_codes(pos.min(self.cursor), self.cursor);
         }
+        self.unstyle_joined_paragraph_at(pos, false);
+        self.unstyle_joined_paragraph_at(self.cursor, false);
         self.settle_note_numbers();
     }
 
@@ -2342,6 +2435,8 @@ impl Document {
             // Copied text may switch off an attribute of the style it came from.
             self.drop_orphan_attribute_codes(pos.min(self.cursor), self.cursor);
         }
+        self.unstyle_joined_paragraph_at(pos, false);
+        self.unstyle_joined_paragraph_at(self.cursor, false);
     }
 
     /// Whether `token` takes part in the numbering of notes.
@@ -2507,6 +2602,7 @@ impl Document {
     ///   `block_edit`).
     pub fn delete_range(&mut self, start: usize, end: usize) -> Vec<Token> {
         let removed = self.delete_range_and(start, end, true);
+        self.unstyle_joined_paragraph_at(self.cursor, false);
         self.settle_note_numbers();
         removed
     }
@@ -2515,6 +2611,7 @@ impl Document {
     /// copied on its way out.
     pub fn delete_range_quietly(&mut self, start: usize, end: usize) {
         self.delete_range_and(start, end, false);
+        self.unstyle_joined_paragraph_at(self.cursor, false);
         self.settle_note_numbers();
     }
 

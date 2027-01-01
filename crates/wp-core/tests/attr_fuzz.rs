@@ -39,13 +39,17 @@ fn opens(kind: K) -> bool {
 ///
 /// Pairs may be nested and may reach over paragraphs, as in WP. Wrong are: an Off code without an
 /// On code before it, an attribute that is still on at the end, and style codes that differ from
-/// the style's own.
+/// the style's own, and two paragraph styles in one paragraph.
 fn problem(doc: &Document) -> Option<String> {
     let (mut hidden, mut in_codes) = (0usize, false);
     let mut depth = [0usize; 32];
     let mut in_style = false;
+    let mut styles_in_paragraph = 0usize;
     let mut block = String::new();
     for (i, t) in doc.tokens().iter().enumerate() {
+        if t.is_paragraph_end() && hidden == 0 {
+            styles_in_paragraph = 0;
+        }
         if let Token::RawFixed { code: 0xF1, payload } = t {
             match payload.first() {
                 Some(0) => hidden += 1,
@@ -65,6 +69,11 @@ fn problem(doc: &Document) -> Option<String> {
                             return Some(format!("token {i}: a paragraph style starts inside another"));
                         }
                         in_style = true;
+                        // As in every file of WP: after a join the second style is gone.
+                        styles_in_paragraph += 1;
+                        if styles_in_paragraph > 1 {
+                            return Some(format!("token {i}: a second paragraph style in one paragraph"));
+                        }
                     }
                     K::ParaBeginOff1 | K::ParaBeginOff2 => {
                         if !pristine(true).contains(&block) {

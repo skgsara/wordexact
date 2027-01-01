@@ -549,3 +549,111 @@ fn one_key_joins_paragraphs_over_wp_undo_text_and_the_end_of_centred_text() {
         }
     }
 }
+
+/// `One` as Heading 1, `Two` as Heading 2, then `plain`; or with `plain` between the headings.
+fn two_headings(plain_between: bool) -> Document {
+    let mut doc = Document::new();
+    doc.insert_str(if plain_between { "One\nplain\nTwo\n" } else { "One\nTwo\nplain\n" });
+    doc.ensure_initial_codes();
+    for (level, c) in [(2u8, 'T'), (1, 'O')] {
+        let pid = doc.ensure_builtin_heading_style(level);
+        let pos = at(&doc, c);
+        doc.apply_style_to_range(pid, pos, pos);
+    }
+    assert_eq!(styles(&doc, StyleMarkerKind::ParaBeginOn1), 2);
+    doc
+}
+
+/// The level of the heading style whose begin codes stand in front of `c`'s paragraph, by its
+/// size attribute: Heading 1 is Very Large, Heading 2 Large.
+fn sizes_on(doc: &Document) -> Vec<Attribute> {
+    doc.tokens()
+        .iter()
+        .filter_map(|t| match t {
+            Token::AttrOn(a @ (Attribute::VeryLarge | Attribute::Large)) => Some(*a),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn joining_two_headings_keeps_the_style_of_the_first_only() {
+    // Live WP 8.1 (docs/re/18): Delete at the end of `One` in front of `Two`.
+    let whole = two_headings(false);
+    let end_of_one = at(&whole, 'e') + 1;
+    let line_end = (end_of_one..whole.tokens().len()).find(|&i| whole.tokens()[i].is_paragraph_end()).unwrap();
+    // From every place between the text and its Hard Return.
+    for pos in end_of_one..=line_end {
+        let mut doc = whole.clone();
+        doc.set_cursor(pos);
+        let removed = doc.delete_forward();
+        assert!(removed.as_ref().is_some_and(Token::is_paragraph_end), "at {pos}: {removed:?}");
+        assert_eq!(doc.plain_text(), "OneTwo\nplain\n", "at {pos}");
+        assert_eq!(styles(&doc, StyleMarkerKind::ParaBeginOn1), 1, "at {pos}");
+        assert_eq!(styles(&doc, StyleMarkerKind::ParaEndOn), 1, "at {pos}");
+        assert_eq!(sizes_on(&doc), [Attribute::VeryLarge], "at {pos}: Heading 1 stays");
+        assert_eq!(open_attributes(&doc), 0, "at {pos}");
+    }
+}
+
+#[test]
+fn backspace_at_a_heading_takes_its_style_first_and_then_joins() {
+    // With Reveal Codes open WP's first Backspace at the start of `Two` took the style and
+    // left the Hard Return; wordexact works as WP does with Reveal Codes open.
+    let mut doc = two_headings(false);
+    doc.set_cursor(at(&doc, 'T'));
+    doc.delete_backward();
+    assert_eq!(doc.plain_text(), "One\nTwo\nplain\n");
+    assert_eq!(sizes_on(&doc), [Attribute::VeryLarge]);
+    doc.set_cursor(at(&doc, 'T'));
+    assert!(doc.delete_backward().as_ref().is_some_and(Token::is_paragraph_end));
+    assert_eq!(doc.plain_text(), "OneTwo\nplain\n");
+    assert_eq!(styles(&doc, StyleMarkerKind::ParaBeginOn1), 1);
+    assert_eq!(open_attributes(&doc), 0);
+}
+
+#[test]
+fn a_heading_joined_to_plain_text_loses_its_style() {
+    // Live WP 8.1: Delete at the end of `plain` in front of the heading `Two` gave `plainTwo`
+    // without any style code; Delete at the end of `One` in front of `plain` kept Heading 1.
+    let whole = two_headings(true);
+    let mut doc = whole.clone();
+    doc.set_cursor(at(&doc, 'p') + 5);
+    assert!(doc.delete_forward().as_ref().is_some_and(Token::is_paragraph_end));
+    assert_eq!(doc.plain_text(), "One\nplainTwo\n");
+    assert_eq!(sizes_on(&doc), [Attribute::VeryLarge]);
+    assert_eq!(styles(&doc, StyleMarkerKind::ParaEndOn), 1);
+    assert_eq!(open_attributes(&doc), 0);
+    let mut doc = whole.clone();
+    doc.set_cursor(at(&doc, 'e') + 1);
+    assert!(doc.delete_forward().as_ref().is_some_and(Token::is_paragraph_end));
+    assert_eq!(doc.plain_text(), "Oneplain\nTwo\n");
+    assert_eq!(sizes_on(&doc), [Attribute::VeryLarge, Attribute::Large]);
+}
+
+#[test]
+fn a_block_deleted_or_pasted_across_two_headings_leaves_one_style() {
+    let whole = two_headings(false);
+    let mut doc = whole.clone();
+    doc.delete_range(at(&whole, 'n'), at(&whole, 'w'));
+    assert_eq!(doc.plain_text(), "Owo\nplain\n");
+    assert_eq!(styles(&doc, StyleMarkerKind::ParaBeginOn1), 1);
+    assert_eq!(sizes_on(&doc), [Attribute::VeryLarge]);
+    assert_eq!(open_attributes(&doc), 0);
+    // The first heading with its line end, pasted into the second.
+    let mut doc = whole.clone();
+    let copied = doc.tokens_range(doc.min_cursor(), at(&whole, 'T'));
+    doc.set_cursor(at(&whole, 'w'));
+    doc.insert_tokens(&copied);
+    let mut in_paragraph = 0;
+    for t in doc.tokens().iter() {
+        if t.is_paragraph_end() {
+            in_paragraph = 0;
+        }
+        if matches!(t, Token::RawVariable(v) if matches!(v.style_marker(), Some((StyleMarkerKind::ParaBeginOn1, _)))) {
+            in_paragraph += 1;
+            assert!(in_paragraph < 2, "{}", doc.reveal_codes_string());
+        }
+    }
+    assert_eq!(open_attributes(&doc), 0);
+}

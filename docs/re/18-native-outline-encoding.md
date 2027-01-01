@@ -297,23 +297,7 @@ Rules that keep such pairs whole in wordexact (tests `style_edits.rs`, `attr_fuz
 
 Random-edit check (`cargo test -p wp-core --test attr_fuzz`, see its header for the settings):
 20,000 sessions of 60 edits with headings and without paste gave no unpaired code and no changed
-style code. With copy and paste of random ranges, 2 of 8,000 sessions still end with an Off code
-without On. In both, Backspace or Delete first joined two paragraphs that each had a style and
-left both styles in one paragraph (`[end of Heading 2][start of Heading 1]` with no line end
-between); the paste into that paragraph then went wrong. That joining is the open defect.
-
-Rules that keep such pairs whole in wordexact (tests `style_edits.rs`, `attr_fuzz.rs`):
-
-- The codes inside a style's begin and end codes are never taken as the partner of a code in the
-  text, nor are codes in WP's undo text.
-- Deleting one half of an Off/On pair in a styled paragraph deletes the other half.
-- Enter inside such a pair closes it in the first paragraph and opens it again in the second.
-- When the style goes or another one is applied, when paragraphs are joined, and after a paste,
-  an Off code that no On code precedes is removed together with the On code that followed it.
-
-Random-edit check (`cargo test -p wp-core --test attr_fuzz`, see its header for the settings):
-20,000 sessions of 60 edits with headings and without paste gave no unpaired code and no changed
-style code. With copy and paste of random ranges, 2 of 8,000 sessions still end with an Off code
+style code. With copy and paste of random ranges, 2 of 8,000 sessions ended with an Off code
 without On. In both, Backspace or Delete first joined two paragraphs that each had a style and
 left both styles in one paragraph (`[end of Heading 2][start of Heading 1]` with no line end
 between); the paste into that paragraph then went wrong.
