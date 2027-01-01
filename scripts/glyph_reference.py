@@ -69,6 +69,53 @@ FREE_DATA = REPO_ROOT / "crates/wp-render/tests/data/wp_glyphs_texgyre.txt"
 # "TeXGyreTermes-", "TeXGyreTermes-BoldItalic" became "TeXGyreTermes- Bold Italic").
 FREE_STYLE = {"Regular": "", "Bold": " Bold", "Italic": " Italic", "BoldItalic": " Bold Italic"}
 FREE = False
+FREE_VARIANT_DATA = REPO_ROOT / "crates/wp-render/tests/data/wp_glyphs_texgyre_variants.txt"
+# Variants of bundled faces for what the faces themselves do not show. Each is a copy under a
+# family name of its own (so that WP has no bold or italic face for it), with text put into its
+# Private dictionary; `attr` is the key pressed before the chart is typed.
+#   key: (source, family, text for Private, key, options of the `face` line of the export)
+VARIANTS = {
+    "qhvr-family": ("qhvr", "WXFamBlues", b"/FamilyBlues[-20 0 518 538 693 716 735 755]def\n", None,
+                    "family-blues=-20,0,518,538,693,716,735,755"),
+    "qhvr-lang1": ("qhvr", "WXLangOne", b"/LanguageGroup 1 def\n", None, "language-group=1"),
+    "qtmr-slant": ("qtmr", "WXPlainT", b"", "ctrl+i", "slanted"),
+    "qcrr-slant": ("qcrr", "WXPlainC", b"", "ctrl+i", "slanted"),
+    "qtmr-bold": ("qtmr", "WXPlainT", b"", "ctrl+b", "bold-attribute"),
+}
+
+
+def _crypt(data: bytes, r: int, decrypt: bool) -> bytes:
+    out = bytearray()
+    for c in data:
+        v = c ^ (r >> 8)
+        out.append(v)
+        r = (((c if decrypt else v) + r) * 52845 + 22719) & 0xFFFF
+    return bytes(out)
+
+
+def make_variant(stem: str, family: str, private_text: bytes, dest_dir: Path) -> Path:
+    """Write `<family>.pfb` and `.afm`: the bundled face `stem` renamed, with more Private entries."""
+    import gzip
+    data = (FREE_DIR / f"{stem}.pfb").read_bytes()
+    segs, i = [], 0
+    while i < len(data) and data[i] == 0x80 and data[i + 1] != 3:
+        n = int.from_bytes(data[i + 2:i + 6], "little")
+        segs.append((data[i + 1], data[i + 6:i + 6 + n]))
+        i += 6 + n
+    head, body, tail = segs[0][1], b"".join(s for t, s in segs if t == 2), segs[-1][1]
+    old = re.search(rb"/FamilyName\((\w+)\)", head).group(1)
+    head = head.replace(old, family.encode())
+    plain = _crypt(body, 55665, True)[4:]
+    m = re.match(rb"dup/Private (\d+) dict", plain)
+    plain = plain.replace(m.group(0), b"dup/Private %d dict" % (int(m.group(1)) + 4), 1)
+    plain = plain.replace(b"/BlueScale", private_text + b"/BlueScale", 1)
+    body = _crypt(bytes(4) + plain, 55665, False)
+    seg = lambda t, b: bytes([0x80, t]) + len(b).to_bytes(4, "little") + b
+    pfb = dest_dir / f"{family.lower()}.pfb"
+    pfb.write_bytes(seg(1, head) + seg(2, body) + seg(1, tail) + b"\x80\x03")
+    afm = gzip.decompress((FREE_DIR / f"{stem}.afm.gz").read_bytes()).replace(old, family.encode())
+    (dest_dir / f"{family.lower()}.afm").write_bytes(afm)
+    return pfb
 
 
 def glyph_dir() -> Path:
@@ -86,6 +133,13 @@ def free_faces() -> dict[str, dict]:
         out[pfb.stem] = {"key": pfb.stem, "font_name": get("FontName"), "full_name": get("FullName"),
                          "wp_name": f"{family}-{FREE_STYLE[style]}", "family": get("FamilyName"),
                          "weight": get("Weight"), "italic": "Italic" in style, "pfb": str(pfb)}
+    for key, (stem, family, _, attr, options) in VARIANTS.items():
+        base = out[stem]
+        old = base["family"]
+        out[key] = dict(base, key=key, font_name=base["font_name"].replace(old, family),
+                        full_name=base["full_name"].replace(old, family), wp_name=f"{family}-",
+                        pfb=str(FREE_LAB / "type1" / f"{family.lower()}.pfb"), attr=attr,
+                        slanted=options == "slanted", options=options, variant=True)
     return out
 
 
@@ -113,6 +167,8 @@ def free_setup(args) -> int:
     for pfb in sorted(FREE_DIR.glob("*.pfb")):
         shutil.copyfile(pfb, t1 / pfb.name)
         (t1 / f"{pfb.stem}.afm").write_bytes(gzip.decompress((FREE_DIR / f"{pfb.stem}.afm.gz").read_bytes()))
+    for stem, family, text, _, _ in VARIANTS.values():
+        make_variant(stem, family, text, t1)
     for name in ("fonts.dir", "fonts.scale"):
         (t1 / name).unlink(missing_ok=True)
     subprocess.run("mkfontscale && mkfontdir", shell=True, cwd=t1, check=True)
@@ -134,7 +190,7 @@ def free_setup(args) -> int:
     if not drs.is_file():
         sys.exit("free-setup: wpfi wrote no wp.drs")
     text = drs.read_bytes()
-    known = [f["key"] for f in free_faces().values() if f"{f['key']}.pfb".encode() in text]
+    known = [f["key"] for f in free_faces().values() if Path(f["pfb"]).name.encode() in text]
     print(f"free-setup: wp.drs lists {len(known)} of {len(free_faces())} bundled faces: {' '.join(known)}")
     return 0 if len(known) == len(free_faces()) else 1
 
@@ -202,9 +258,12 @@ def chart(face: dict, sizes: list[int], cli: Path, dest: Path) -> None:
     cmds = []
     for s in sizes:
         cmds.append({"cmd": "insert_font_face", "family": face.get("wp_name", face["full_name"]), "size_pt": s / 50})
+        attr = [{"cmd": "press_key", "key": face["attr"]}] if face.get("attr") else []
+        cmds += attr
         for part in (chars[:47], chars[47:]):
             cmds.append({"cmd": "type_text", "text": part})
             cmds.append({"cmd": "press_key", "key": "Return"})
+        cmds += attr
     cmds.append({"cmd": "save_wpd", "path": str(dest)})
     script = "\n".join(json.dumps(c) for c in cmds) + "\n"
     r = subprocess.run([str(cli), "json"], input=script, capture_output=True, text=True)
@@ -325,7 +384,7 @@ def compare(args) -> int:
                 cells.append(f"{'-':>10}")
                 continue
             ref = json.loads((glyph_dir() / f["key"] / f"{s}.json").read_text())["glyphs"]
-            got = ours(cli, f, s)["glyphs"]
+            got = ours(cli, f, s, f.get("slanted", False))["glyphs"]
             same = 0
             for code, g in ref.items():
                 if code in got and ink(g) == ink(got[code]):
@@ -354,7 +413,7 @@ def show(args) -> int:
     f = pick_faces([args.face])[0]
     s = sizes_of(args.size)[0]
     ref = json.loads((glyph_dir() / f["key"] / f"{s}.json").read_text())["glyphs"]
-    got = ours(args.wp_cli.resolve(), f, s)["glyphs"]
+    got = ours(args.wp_cli.resolve(), f, s, f.get("slanted", False))["glyphs"]
     for code in args.codes:
         a, b = ink(ref[str(code)]), ink(got.get(str(code), {"rows": [], "w": 0, "left": 0, "top": 0}))
         pts = a | b
@@ -384,25 +443,41 @@ def export(args) -> int:
     sets = stored(["all"], None)
     if not sets:
         sys.exit("nothing stored: run  free-setup  and  collect --free  first")
-    lines = ["# Glyph bitmaps that WordPerfect 8.1 for Linux made from the TeX Gyre fonts bundled in",
-             "# crates/wp-render/assets/fonts/tex-gyre (GUST Font License), taken from its PostScript",
-             "# output at 300 dpi. Written by scripts/glyph_reference.py export; format in its help.",
-             "# No font of Corel or Bitstream was used for any line of this file."]
-    count = 0
-    for f, sizes in sets:
-        lines.append(f"face {f['key']} {f['full_name']}")
-        for s in sizes:
-            data = json.loads((glyph_dir() / f["key"] / f"{s}.json").read_text())
-            lines.append(f"size {s} {data['ppem']}")
-            for code in CODES:
-                g = data["glyphs"].get(str(code))
-                if g is None:
-                    continue
-                lines.append(f"{code} {g['left']} {g['top']} {g['w']} {len(g['rows'])} {'/'.join(g['rows'])}")
-                count += 1
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text("\n".join(lines) + "\n")
-    print(f"export: {count} glyphs of {len(sets)} faces in {args.out}")
+    cli = args.wp_cli.resolve()
+    for variants, dest in ((False, args.out), (True, args.variants_out)):
+        lines = ["# Glyph bitmaps that WordPerfect 8.1 for Linux made from the TeX Gyre fonts bundled in",
+                 "# crates/wp-render/assets/fonts/tex-gyre (GUST Font License), taken from its PostScript",
+                 "# output at 300 dpi. Written by scripts/glyph_reference.py export; format in its help.",
+                 "# No font of Corel or Bitstream was used for any line of this file."]
+        if variants:
+            lines += ["# These faces are the bundled ones under another family name, changed as the words",
+                      "# after the font name say: more entries in the Private dictionary, or printed with",
+                      "# the italic attribute where the family has no italic face (slanted by WP).",
+                      "# A line `differs <size> <codes>` lists the glyphs wordexact is known to draw differently."]
+        count = 0
+        for f, sizes in sets:
+            if bool(f.get("variant")) != variants:
+                continue
+            source = VARIANTS[f["key"]][0] if variants else f["key"]
+            lines.append(f"face {source} {f['full_name']}" + (f" {f['options']}" if f.get("options") else ""))
+            for s in sizes:
+                data = json.loads((glyph_dir() / f["key"] / f"{s}.json").read_text())
+                lines.append(f"size {s} {data['ppem']}")
+                got = ours(cli, f, s, f.get("slanted", False))["glyphs"] if variants else {}
+                differs = []
+                for code in CODES:
+                    g = data["glyphs"].get(str(code))
+                    if g is None:
+                        continue
+                    lines.append(f"{code} {g['left']} {g['top']} {g['w']} {len(g['rows'])} {'/'.join(g['rows'])}")
+                    count += 1
+                    if variants and (str(code) not in got or ink(g) != ink(got[str(code)])):
+                        differs.append(str(code))
+                if differs:
+                    lines.append(f"differs {s} {','.join(differs)}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("\n".join(lines) + "\n")
+        print(f"export: {count} glyphs in {dest}")
     return 0
 
 
@@ -435,6 +510,7 @@ def main() -> int:
     fs.add_argument("--container", help="name of the Docker container")
     e = sub.add_parser("export")
     e.add_argument("--out", type=Path, default=FREE_DATA)
+    e.add_argument("--variants-out", type=Path, default=FREE_VARIANT_DATA)
     args = ap.parse_args()
     global FREE
     FREE = getattr(args, "free", False)

@@ -50,7 +50,7 @@ Base set, 94 ASCII glyphs, by face and pixels per em (in brackets the figures of
 
 The same five faces at 35 pixels per em: 470/470.
 
-Installed faces at 3.5, 6 and 8.4 pt (14, 25 and 35 pixels per em): WP printed 279 of the 306 faces under the name the chart asked for (the full name of the metrics file; why the other 27 were not found is in section 11.3), 261 of them at all three sizes. 10 of the 279 are WP's own character-set faces (phonetic, multinational, Arabic, box drawing, Japanese); their ASCII codes are not the standard Latin glyphs and they were left out. For the other 269:
+Installed faces at 3.5, 6 and 8.4 pt (14, 25 and 35 pixels per em): WP printed 279 of the 306 faces under the name the chart asked for (the full name of the metrics file; why the other 27 were not found is in section 11.4), 261 of them at all three sizes. 10 of the 279 are WP's own character-set faces (phonetic, multinational, Arabic, box drawing, Japanese); their ASCII codes are not the standard Latin glyphs and they were left out. For the other 269:
 
 | pixels per em | equal | 2026-12-31 |
 |---|---|---|
@@ -89,12 +89,14 @@ First unexplained difference: glyphs above 400 pixels per em (100 pt at 300 dpi)
 - BlueScale is limited: let h be the tallest zone. If mul(h, BlueScale) ≥ 1, use `div(1, h) − 1/65536`.
 - **StemSnap arrays: use the first literal array after the key.** Several fonts write a full array followed by PostScript that swaps in a shorter one; WP ignores that PostScript.
 - If StdHW or StdVW is missing, that axis has the value 0. If StemSnap is missing, the standard width is its only entry. (A StrokeWidth value between 20 and 400 is taken as standard width for old fonts: read, no such font installed.)
-- ForceBold has no effect on the bitmaps (8 faces set it).
+- ForceBold has no effect on the bitmaps (8 installed faces set it; a copy of a free font with `ForceBold true` gives WP's bitmaps of the unchanged font, 658 of 658).
 
 ### 2.3 Alignment zones
 - Order: BlueValues pairs, then OtherBlues pairs. The first BlueValues pair and all OtherBlues are bottom zones, the others top zones.
 - Each zone keeps lo, hi and their device values D(lo), D(hi).
-- FamilyBlues (read, no installed font has them): each D is replaced by the nearest D of a family zone of the same type if they differ by less than 1 px.
+- FamilyBlues and FamilyOtherBlues (**verified** on a copy of a free font with family zones 3 to 7 units beside its own, 7 sizes, 658 of 658 glyphs; no installed font has them): the family zones are typed like the font's own (first FamilyBlues pair and all FamilyOtherBlues bottom). For each zone, D(hi) is replaced by the nearest D(hi) among the family zones of its type if that is less than 1 px away, and D(lo) likewise by the nearest D(lo); the two are judged separately.
+- Only when family zones exist, hints are in use and the standard horizontal device width is below 1 px (or there is none): for the top zones in order, up to the first bottom zone, with d = D(hi): if the middle between d and d minus the standard width lies in the same pixel as d, and d is more than 1/8 px from a whole pixel, d becomes floor(d) + 1 px. (Read; the verified copy meets the condition at 12 and 14 pixels per em.)
+- These two steps come before the next one.
 - If there are more than two zones and D(hi) of the first is 0: a bottom zone with 1 < |D(hi)| < 1.5 px is moved to 1.5 px + 1/65536 with the same sign, so it rounds to 2.
 
 ### 2.4 Standard width tables, one per axis
@@ -157,6 +159,8 @@ Seven points: reference r, controls a b, middle m, controls c d, end e, all afte
 - If e equals m in x or in y after this: one straight line to e. Otherwise two curves.
 
 ### 3.8 Accented letters (seac) (verified)
+Checked again with the implementation: 12 accented letters at 14, 25 and 50 pixels per em in 11 faces, 396 of 396 equal; 8 of the faces build them with `seac` (288), the other three have outlines of their own.
+
 The base and the accent are rasterized separately, each with its own hints and side bearing. The accent bitmap is moved by whole pixels: x = round(mul(adx − asb + sbx, M)), y = round(mul(ady, M)). The two are combined by OR.
 
 ## 4. Outline to pixels
@@ -242,6 +246,8 @@ Removes corner pixels that make strokes look heavy where two spans touch. It loo
 
 ## 5. Synthetic styles (verified on University Roman, which has no bold or italic)
 
+Checked again with the implementation, on copies of free fonts under family names that have no italic or bold face (section 11): the italic attribute gives the slant of 5.1 (a serif and a fixed-pitch face, 7 sizes from 12 to 50 pixels per em: 1,316 of 1,316 glyphs equal, and 658 of 658 on the copy with family zones); the bold attribute gives, in print, the bitmaps of the regular face (658 of 658), as 5.2 says. The smear of 5.2 exists only on the screen and was not checked again.
+
 ### 5.1 Italic
 - Sheared before rasterizing: device x = mul(x, M) + mul(y, C), C = round(ppem · 15.2961) (0.2334 per unit; the factor fits 9 sizes, the exact constant lies in 0.23338 .. 0.23341).
 - All hints stay in use; they are applied in font units before the shear.
@@ -288,8 +294,10 @@ Rows are counted from the baseline, 0 = first row below it. Lines are 1 px thick
 
 ## 7. Open points
 - More than 400 pixels per em: WP uses another path. Glyphs are about 1 px larger; not studied.
-- Fonts with LanguageGroup 1 use an extra pass that spaces stems evenly; FamilyBlues; font matrices other than 1/1000; rotated text. No installed font or test covers them.
-- One face (infr011n) could not be read by the test's font library and was not compared.
+- **LanguageGroup 1.** WP treats such a font differently: it first collects all stems of a glyph and then places them together (an extra pass; in the program the glyph is read twice). `t1` does not have this pass. On a copy of a free font with `LanguageGroup 1` added WP's bitmaps differ from those of the unchanged font in 16 to 24 of 94 glyphs at every size (524 of 658 equal); the differing glyphs are listed in the committed data (section 11). No installed font and no bundled font sets it.
+- Font matrices other than 1/1000; rotated text. No installed font or test covers them.
+- Flex (3.7) and triple stems (3.4) need no test of their own: among the compared installed faces 88 glyphs in 6 faces use flex and 23 glyphs in 13 faces use triple stems, and all are equal; the bundled fonts have triple stems (1 or 2 glyphs a face) and no flex.
+- One face (infr011n) is not printed by WP under any name tried and was not compared.
 - Outline, shadow, small caps and superscript glyphs were seen but not measured.
 - Strikeout height, scroll offset, 70 % ties, rule thickness formula: see 6.
 
@@ -451,8 +459,41 @@ The ink of a row is the union of its spans that are not empty.
 ### 11.2 The lab and the data
 - `scripts/glyph_reference.py free-setup` copies WP's font directory and `shlib10` to the gitignored `reference/free_fonts/`, adds the 12 bundled faces and has `wpfi` write `wp.drs` there (12 of 12 listed). `collect --free` prints the charts with these two directories mounted in place of the originals (`wp_print_reference.print_files(type1_dir=, shlib_dir=)`), `compare --free` compares, `export` writes `crates/wp-render/tests/data/wp_glyphs_texgyre.txt`.
 - The file holds 7,896 bitmaps: 12 faces x 94 characters x the sizes 3, 3.5, 4, 6, 8, 8.4 and 12 pt at 300 dpi (12, 14, 16, 25, 33, 35, 50 pixels per em). Format: `face <file> <font name>`, `size <1/50 pt> <pixels per em>`, then per glyph `code left top width height rows` with hexadecimal rows, top first.
-- `crates/wp-render/tests/wp_glyphs.rs` rasterizes every one and compares the pixels. Known differences would be listed there by (face, size, code); the list is empty and the test fails if a listed glyph becomes equal, so it can only shrink.
+- `crates/wp-render/tests/wp_glyphs.rs` rasterizes every one and compares the pixels (and those of 11.3). Known differences would be listed there by (face, size, code); the list is empty and the test fails if a listed glyph becomes equal, so it can only shrink.
 - Nothing of Corel or Bitstream is in the file: outlines TeX Gyre (GUST Font License), bitmaps made by WP from them (approved by the owner on 2027-01-01).
+
+### 11.3 Variants of the free fonts
+For what the bundled faces do not show, `free-setup` also writes copies of them under family names of their own (so that WP has neither a bold nor an italic face for them), some with more entries in the Private dictionary:
+
+| copy | of | change | chart | equal |
+|---|---|---|---|---|
+| WXFamBlues | Heros | `FamilyBlues [-20 0 518 538 693 716 735 755]` | plain | 658 / 658 |
+| WXLangOne | Heros | `LanguageGroup 1` | plain | 524 / 658 (section 7) |
+| WXPlainT | Termes | none | italic attribute | 658 / 658 |
+| WXPlainC | Cursor | none | italic attribute | 658 / 658 |
+| WXPlainT | Termes | none | bold attribute | 658 / 658 (regular bitmaps) |
+
+WP's bitmaps of these are in `crates/wp-render/tests/data/wp_glyphs_texgyre_variants.txt`; the test makes the same change to the parsed font. A family name must not contain a weight word: `wpfi` listed a copy called "WXForceBold" as family "WXForce", weight "Bold".
+
+### 11.4 The names of installed faces
+`wpfi` does not keep the full name of the metrics file; it writes family, then width, then weight. 27 installed faces therefore were not found under their full name. 16 were found under the rearranged name and are equal to WP in all 4,418 glyphs printed (94 at 14, 25 and 35 pixels per em; one face at two sizes):
+
+| full name in the metrics file | WP's name |
+|---|---|
+| Swiss 721 Black Extended | Swiss 721 Extended Black |
+| Bernhard Bold Condensed | Bernhard Condensed Bold |
+| Bitstream Cooper Black Headline | Bitstream Cooper Headline Black |
+| Dutch 801 Semi-Bold Italic | Dutch 801 Semi- Bold Italic |
+| Futura Bold Condensed, Futura Medium Condensed | Futura Condensed Bold, Futura Condensed Medium |
+| Geometric Slabserif 703 Bold / Medium Condensed | Geometric Slabserif 703 Condensed Bold / Medium |
+| Humanist 521 Bold Condensed | Humanist 521 Condensed Bold |
+| ITC Fenice Regular, ITC Korinna Regular | ITC Fenice, ITC Korinna |
+| ITC Korinna Kursiv Bold | ITC Korinna Bold Kursiv |
+| LithographLight | Lithograph Light |
+| CooperBlack-WP | Cooper-WP Black |
+| Zurich Bold Condensed (Italic) | Zurich Condensed Bold (Italic) |
+
+11 are still not printed under any name tried (their own full name is in WP's list for 8 of them, yet WP prints Roman-WP or Helve-WP): ITC Avant Garde Gothic Book, Blackletter 686, Caslon Bold, Bitstream Cooper Medium and Medium Italic, Futura MdCn BT Italic, ITC Korinna Bold, ITC Korinna Kursiv Regular, Pipeline Normal, Zurich Italic, Zurich Black Extended. Probably the weight in the font code decides; not studied.
 
 ## Appendix: line height and baseline
 
